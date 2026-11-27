@@ -19,6 +19,8 @@
  * and the mainline mstar DRM driver (``prev``, ``linux``):
  *   0xc0  STRETCH_W   [11:0] stretch window width >> 1, in buffer pixels
  *   0xc4  STRETCH_H   [11:0] stretch window height, in buffer pixels
+ *   0xc8  STRETCH_HST [11:0] stretch window's left edge on the output, pixels
+ *   0xd0  STRETCH_VST [11:0] its top edge
  *   0xd4  HSTRCH      horizontal scale, buffer / output * 0x1000 (0x1000 1:1)
  *   0xd8  VSTRCH      vertical scale, the same
  *   0x200 WIN0        bit0 enable, bits[7:4] pixel format
@@ -27,6 +29,32 @@
  *   0x224 WIN0_PITCH  [10:0] stride, in 16 byte units
  * The address and pitch are in 16 byte units (<<4). Pixel format
  * 0x1 = RGB565, 0x5 = ARGB8888, 0x7 = ABGR8888.
+ *
+ * The output's size is the display timing's active area, from the OP2
+ * timing generator (bank 0x1129, open_mhal's HalDispSetTgenHde/Vde*):
+ *   0x70/0x74  HDE start / end (inclusive)   0x78/0x7c  VDE start / end
+ * With the GOP's stretch window smaller than the output and placed in it
+ * (fbdev's FBIOSET_DISPLAYLAYER_ATTRIBUTES u32Xpos/u32YPos and a
+ * destination smaller than the screen: an application's margins), the
+ * rest of the output shows the video plane, black where it has nothing.
+ * Before a timing is set (U-Boot's logo) the size comes from the GOP's
+ * window, or from the video windows.
+ *
+ * The colour engine and the gamma, applied to the video plane (the GOP is
+ * mixed in after them, as on MStar's TV chips: the UI keeps its colours),
+ * from open_mhal's HalDispColor* and HalDispPq*:
+ *   OP2 0xf0 (reg 0x3c)  colour matrix 1 control: [3:0] 0xb YUV -> RGB
+ *                        through the matrix, bit 8 brightness on
+ *   OP2 0xf4..0x114      the matrix, 9 x [12:0] sign-magnitude, 1024 = 1,
+ *                        rows R G B, columns Cr Y Cb (Y less 16, chroma
+ *                        centred)
+ *   OP2 0x118/0x11c      brightness R, G ([7:0], [15:8]), B: 0x80 none
+ *   (matrix 0, regs 0x30..0x3b, the same way when matrix 1 is off)
+ *   GAMMA bank 0x112b: reg 0 bit 0 on; R regs 0x01..0x11, G 0x12..0x22,
+ *                        B 0x23..0x33, 33 points a colour, two a register
+ *                        (low byte first), the input 0, 8, ... 256
+ * Until the colour engine is set (mi_disp sets it with the HDMI/VGA
+ * parameters) the video is converted as full-range BT.601.
  *
  * Display-top registers:
  *   0x08  VSYNC_FLAG  bit3 vsync pending, write-1-to-clear
@@ -93,12 +121,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(MStarDispState, MSTAR_DISP)
 #define MSTAR_DISP_GOP_NUM_REGS (MSTAR_DISP_GOP_SIZE / 4)
 #define MSTAR_DISP_TOP_NUM_REGS (MSTAR_DISP_TOP_SIZE / 4)
 #define MSTAR_DISP_MOP_NUM_REGS (MSTAR_DISP_MOP_SIZE / 4)
+#define MSTAR_DISP_OP2_SIZE 0x200
+#define MSTAR_DISP_OP2_NUM_REGS (MSTAR_DISP_OP2_SIZE / 4)
+/* OP2 timing generator: the active area (inclusive ends) */
+#define OP2_HDE_ST          0x70
+#define OP2_HDE_END         0x74
+#define OP2_VDE_ST          0x78
+#define OP2_VDE_END         0x7c
+/* the colour matrices: control, nine coefficients, brightness */
+#define OP2_CM0_CTL         0xc0
+#define OP2_CM1_CTL         0xf0
+#define OP2_CM_YUV2RGB      0xb
+#define OP2_CM_BRI_EN       (1 << 8)
 
 struct MStarDispState {
     SysBusDevice parent_obj;
 
     MemoryRegion gop;
     MemoryRegion gop0;
+    MemoryRegion op2;
+    MemoryRegion gamma;
     MemoryRegion top;
     MemoryRegion mop;
     QemuConsole *con;
@@ -119,6 +161,8 @@ struct MStarDispState {
 
     uint16_t gopregs[MSTAR_DISP_GOP_NUM_REGS];
     uint16_t gop0regs[MSTAR_DISP_GOP_NUM_REGS];
+    uint16_t op2regs[MSTAR_DISP_OP2_NUM_REGS];
+    uint16_t gamregs[MSTAR_DISP_OP2_NUM_REGS];
     uint16_t topregs[MSTAR_DISP_TOP_NUM_REGS];
     uint16_t mopregs[MSTAR_DISP_MOP_NUM_REGS];
 };
@@ -130,6 +174,8 @@ struct MStarDispState {
 #define GOP_TRS_CLR_H       0x94
 #define GOP_STRETCH_W       0xc0
 #define GOP_STRETCH_H       0xc4
+#define GOP_STRETCH_HST     0xc8
+#define GOP_STRETCH_VST     0xd0
 #define GOP_HSTRCH          0xd4
 #define GOP_VSTRCH          0xd8
 #define GOP_STRCH_ONE       0x1000      /* 1:1 */
@@ -265,9 +311,74 @@ static void mstar_disp_update_top_irq(MStarDispState *s)
     qemu_set_irq(s->top_irq, flag && !masked);
 }
 
-static inline uint8_t mstar_disp_clamp(int v)
+/* The video's colour: the matrix and brightness in force, the gamma. */
+typedef struct {
+    bool matrix;
+    int m[3][3];
+    int bri[3];
+    bool gamma;
+    uint8_t lut[3][256];
+} MStarDispColor;
+
+static void mstar_disp_color(MStarDispState *s, MStarDispColor *c)
 {
-    return v < 0 ? 0 : v > 255 ? 255 : v;
+    hwaddr ctl = (s->op2regs[OP2_CM1_CTL / 4] & 0xf) == OP2_CM_YUV2RGB ?
+                 OP2_CM1_CTL : OP2_CM0_CTL;
+    uint16_t v = s->op2regs[ctl / 4];
+    int i, j, k;
+
+    c->matrix = (v & 0xf) == OP2_CM_YUV2RGB;
+    for (i = 0; i < 9; i++) {
+        uint16_t r = s->op2regs[(ctl + 4 + i * 4) / 4];
+        int m = r & 0xfff;
+
+        c->m[i / 3][i % 3] = r & 0x1000 ? -m : m;
+    }
+    for (i = 0; i < 3; i++) {
+        uint16_t r = s->op2regs[(ctl + 0x28 + (i / 2) * 4) / 4];
+
+        c->bri[i] = v & OP2_CM_BRI_EN ? ((r >> ((i & 1) * 8)) & 0xff) - 0x80
+                                      : 0;
+    }
+    c->gamma = s->gamregs[0] & 1;
+    for (k = 0; c->gamma && k < 3; k++) {
+        uint8_t e[33];
+
+        for (i = 0; i < 33; i++) {
+            uint16_t r = s->gamregs[1 + k * 17 + i / 2];
+
+            e[i] = i & 1 ? r >> 8 : r & 0xff;
+        }
+        for (i = 0; i < 256; i++) {
+            j = i / 8;
+            c->lut[k][i] = e[j] + (e[j + 1] - e[j]) * (i % 8) / 8;
+        }
+    }
+}
+
+static inline uint32_t mstar_disp_yuv(const MStarDispColor *c, int yy,
+                                      int uu, int vv)
+{
+    int rgb[3], i;
+
+    if (c->matrix) {
+        for (i = 0; i < 3; i++) {
+            rgb[i] = ((c->m[i][0] * vv + c->m[i][1] * (yy - 16) +
+                       c->m[i][2] * uu) >> 10) + c->bri[i];
+        }
+    } else {
+        /* Full-range (JFIF) BT.601 YCbCr -> RGB */
+        rgb[0] = yy + ((91881 * vv) >> 16);
+        rgb[1] = yy - ((22554 * uu + 46802 * vv) >> 16);
+        rgb[2] = yy + ((116130 * uu) >> 16);
+    }
+    for (i = 0; i < 3; i++) {
+        rgb[i] = rgb[i] < 0 ? 0 : rgb[i] > 255 ? 255 : rgb[i];
+        if (c->gamma) {
+            rgb[i] = c->lut[i][rgb[i]];
+        }
+    }
+    return 0xff000000 | (rgb[0] << 16) | (rgb[1] << 8) | rgb[2];
 }
 
 /*
@@ -277,7 +388,8 @@ static inline uint8_t mstar_disp_clamp(int v)
  * enabled.
  */
 static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
-                                    uint32_t sw, uint32_t sh)
+                                    uint32_t sw, uint32_t sh,
+                                    const MStarDispColor *col)
 {
     const uint16_t *r = &s->mopregs[(MOP_WIN0 + n * MOP_WIN_STRIDE) / 4];
     uint32_t sx0 = r[MOP_WIN_HST / 4] & 0xfff;
@@ -358,13 +470,8 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
             int yy = yrow[srcx];
             int uu = crow[srcx & ~1u] - 128;         /* Cb */
             int vv = crow[(srcx & ~1u) + 1] - 128;   /* Cr */
-            /* Full-range (JFIF) BT.601 YCbCr -> RGB */
-            uint8_t rr = mstar_disp_clamp(yy + ((91881 * vv) >> 16));
-            uint8_t g = mstar_disp_clamp(yy -
-                            ((22554 * uu + 46802 * vv) >> 16));
-            uint8_t b = mstar_disp_clamp(yy + ((116130 * uu) >> 16));
 
-            d[x] = 0xff000000 | (rr << 16) | (g << 8) | b;
+            d[x] = mstar_disp_yuv(col, yy, uu, vv);
         }
     }
     return true;
@@ -374,8 +481,10 @@ static bool mstar_disp_draw_mop(MStarDispState *s, uint32_t *dst,
                                 uint32_t sw, uint32_t sh)
 {
     bool any = false;
+    MStarDispColor col;
     int n;
 
+    mstar_disp_color(s, &col);
     for (n = 0; n < MOP_NUM_WIN; n++) {
         const uint16_t *r = &s->mopregs[(MOP_WIN0 + n * MOP_WIN_STRIDE) / 4];
 
@@ -386,7 +495,7 @@ static bool mstar_disp_draw_mop(MStarDispState *s, uint32_t *dst,
             memset(dst, 0, (size_t)sw * sh * 4);
             any = true;
         }
-        mstar_disp_draw_mop_win(s, n, dst, sw, sh);
+        mstar_disp_draw_mop_win(s, n, dst, sw, sh, &col);
     }
     return any;
 }
@@ -430,6 +539,8 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
     uint32_t vr = mstar_disp_gop_ratio(s, GOP_VSTRCH);
     uint32_t src_w = (s->gopregs[GOP_STRETCH_W / 4] & 0xfff) << 1;
     uint32_t src_h = s->gopregs[GOP_STRETCH_H / 4] & 0xfff;
+    uint32_t hst = s->gopregs[GOP_STRETCH_HST / 4] & 0xfff;
+    uint32_t vst = s->gopregs[GOP_STRETCH_VST / 4] & 0xfff;
     g_autofree uint8_t *buf = NULL;
     uint32_t x, y, w, row = UINT32_MAX;
 
@@ -452,10 +563,10 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
     /* One buffer row at a time (the guest picks the pitch), each output
      * pixel the buffer pixel it scales from. */
     buf = g_malloc(w * bpp);
-    for (y = 0; y < sh; y++) {
+    for (y = vst; y < sh; y++) {
         const uint8_t *src = buf;
         uint32_t *d = dst + y * sw;
-        uint32_t sy = (uint32_t)(((uint64_t)y * vr) >> 12);
+        uint32_t sy = (uint32_t)(((uint64_t)(y - vst) * vr) >> 12);
 
         if (sy >= src_h) {
             break;
@@ -467,8 +578,8 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
             row = sy;
         }
 
-        for (x = 0; x < sw; x++) {
-            uint32_t sx = (uint32_t)(((uint64_t)x * hr) >> 12);
+        for (x = hst; x < sw; x++) {
+            uint32_t sx = (uint32_t)(((uint64_t)(x - hst) * hr) >> 12);
             uint8_t r, g, b;
 
             if (sx >= w) {
@@ -762,6 +873,60 @@ static const MemoryRegionOps mstar_disp_gop0_ops = {
     .valid.max_access_size = 4,
 };
 
+/* OP2: RIU storage, read back as written; the timing is read from it */
+static uint64_t mstar_disp_op2_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+
+    return riu_reg_read(s->op2regs, addr, size);
+}
+
+static void mstar_disp_op2_write(void *opaque, hwaddr addr, uint64_t val,
+                                 unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+
+    if (addr & 2) {
+        return;
+    }
+    s->op2regs[addr / 4] = riu_reg_merge(s->op2regs, addr, val, size);
+}
+
+static uint64_t mstar_disp_gamma_read(void *opaque, hwaddr addr,
+                                      unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+
+    return riu_reg_read(s->gamregs, addr, size);
+}
+
+static void mstar_disp_gamma_write(void *opaque, hwaddr addr, uint64_t val,
+                                   unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+
+    if (addr & 2) {
+        return;
+    }
+    s->gamregs[addr / 4] = riu_reg_merge(s->gamregs, addr, val, size);
+}
+
+static const MemoryRegionOps mstar_disp_gamma_ops = {
+    .read = mstar_disp_gamma_read,
+    .write = mstar_disp_gamma_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static const MemoryRegionOps mstar_disp_op2_ops = {
+    .read = mstar_disp_op2_read,
+    .write = mstar_disp_op2_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static const MemoryRegionOps mstar_disp_gop_ops = {
     .read = mstar_disp_gop_read,
     .write = mstar_disp_gop_write,
@@ -818,13 +983,24 @@ static void mstar_disp_gfx_update(void *opaque)
     uint32_t sw = (s->gopregs[GOP_STRETCH_W / 4] & 0xfff) << 1;
     uint32_t sh = s->gopregs[GOP_STRETCH_H / 4] & 0xfff;
 
-    if (sw && sh) {
-        /* the window, scaled to the output (rounded) */
+    uint32_t hde0 = s->op2regs[OP2_HDE_ST / 4] & 0x1fff;
+    uint32_t hde1 = s->op2regs[OP2_HDE_END / 4] & 0x1fff;
+    uint32_t vde0 = s->op2regs[OP2_VDE_ST / 4] & 0x1fff;
+    uint32_t vde1 = s->op2regs[OP2_VDE_END / 4] & 0x1fff;
+
+    if (hde1 > hde0 && vde1 > vde0 && hde1 - hde0 < 4096 && vde1 - vde0 < 4096) {
+        /* the timing's active area */
+        w = hde1 - hde0 + 1;
+        h = vde1 - vde0 + 1;
+    } else if (sw && sh) {
+        /* the window, scaled to the output (rounded), where it is placed */
         uint32_t hr = mstar_disp_gop_ratio(s, GOP_HSTRCH);
         uint32_t vr = mstar_disp_gop_ratio(s, GOP_VSTRCH);
 
         w = (uint32_t)(((uint64_t)sw * GOP_STRCH_ONE + hr / 2) / hr);
         h = (uint32_t)(((uint64_t)sh * GOP_STRCH_ONE + vr / 2) / vr);
+        w += s->gopregs[GOP_STRETCH_HST / 4] & 0xfff;
+        h += s->gopregs[GOP_STRETCH_VST / 4] & 0xfff;
         w = MIN(w, 4096);
         h = MIN(h, 4096);
     } else {
@@ -868,6 +1044,8 @@ static void mstar_disp_reset(DeviceState *dev)
 
     memset(s->gopregs, 0, sizeof(s->gopregs));
     memset(s->gop0regs, 0, sizeof(s->gop0regs));
+    memset(s->op2regs, 0, sizeof(s->op2regs));
+    memset(s->gamregs, 0, sizeof(s->gamregs));
     memset(s->topregs, 0, sizeof(s->topregs));
     memset(s->mopregs, 0, sizeof(s->mopregs));
     /*
@@ -913,6 +1091,12 @@ static void mstar_disp_init(Object *obj)
     memory_region_init_io(&s->gop0, obj, &mstar_disp_gop0_ops, s,
                           "mstar-disp.gop0", MSTAR_DISP_GOP_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->gop0);
+    memory_region_init_io(&s->op2, obj, &mstar_disp_op2_ops, s,
+                          "mstar-disp.op2", MSTAR_DISP_OP2_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->op2);
+    memory_region_init_io(&s->gamma, obj, &mstar_disp_gamma_ops, s,
+                          "mstar-disp.gamma", MSTAR_DISP_OP2_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->gamma);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->top_irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->gop_irq);
 }
@@ -924,13 +1108,17 @@ static const Property mstar_disp_properties[] = {
 
 static const VMStateDescription vmstate_mstar_disp = {
     .name = TYPE_MSTAR_DISP,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(gopregs, MStarDispState,
                              MSTAR_DISP_GOP_NUM_REGS),
         VMSTATE_UINT16_ARRAY(gop0regs, MStarDispState,
                              MSTAR_DISP_GOP_NUM_REGS),
+        VMSTATE_UINT16_ARRAY(op2regs, MStarDispState,
+                             MSTAR_DISP_OP2_NUM_REGS),
+        VMSTATE_UINT16_ARRAY(gamregs, MStarDispState,
+                             MSTAR_DISP_OP2_NUM_REGS),
         VMSTATE_UINT16_ARRAY(topregs, MStarDispState,
                              MSTAR_DISP_TOP_NUM_REGS),
         VMSTATE_UINT16_ARRAY(mopregs, MStarDispState,

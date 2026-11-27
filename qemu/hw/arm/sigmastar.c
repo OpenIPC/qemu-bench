@@ -2580,6 +2580,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, SSTAR_RIU_ADDR(0x1405, 0));
         /* GOP 0 (banks 0x1231/0x1232): fbdev's hardware cursor */
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, SSTAR_RIU_ADDR(0x1231, 0));
+        /* the OP2 timing generator: the output's size */
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 4, SSTAR_RIU_ADDR(0x1129, 0));
+        /* DISP_TOP's gamma table */
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 5, SSTAR_RIU_ADDR(0x112b, 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_DISP_TOP));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
