@@ -527,13 +527,20 @@ static void inst_write_fb(VpuInst *in, int slot, AVFrame *f)
     }
 }
 
-/* Scale (nearest) a decoded picture into a DEC_PIC output buffer, NV12. */
+/*
+ * Scale (nearest) a decoded picture into a DEC_PIC output buffer, NV12.
+ * The whole decoded frame, its padding below the crop included: mi_vdec
+ * gives the scaled picture's content as the crop's share of the output
+ * (1920x1088 with 8 lines cropped, scaled to 1280x720: Content 1280x714
+ * in mi_disp's /proc), so the firmware's scaler takes the frame, not the
+ * crop, and mi_disp shows those 714 lines in the window.
+ */
 static void inst_write_out(VpuOut *o, AVFrame *f)
 {
     g_autofree uint8_t *row = NULL;
     int ow = o->w, oh = o->h, x, y;
-    int fw = f->width - f->crop_left - f->crop_right;
-    int fh = f->height - f->crop_top - f->crop_bottom;
+    int fw = f->width;
+    int fh = f->height;
 
     if (!o->y || !o->stride || !ow || !oh || fw <= 0 || fh <= 0 ||
         (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P)) {
@@ -543,7 +550,7 @@ static void inst_write_out(VpuOut *o, AVFrame *f)
     row = g_malloc(ow + 2);
     for (y = 0; y < oh; y++) {
         const uint8_t *src = f->data[0] +
-            (f->crop_top + y * fh / oh) * f->linesize[0] + f->crop_left;
+            (y * fh / oh) * f->linesize[0];
 
         for (x = 0; x < ow; x++) {
             row[x] = src[x * fw / ow];
@@ -551,9 +558,9 @@ static void inst_write_out(VpuOut *o, AVFrame *f)
         vpu_dram_write(o->y + y * o->stride, row, ow);
     }
     for (y = 0; y < oh / 2; y++) {
-        int sy = (f->crop_top / 2) + y * (fh / 2) / (oh / 2);
-        const uint8_t *u = f->data[1] + sy * f->linesize[1] + f->crop_left / 2;
-        const uint8_t *v = f->data[2] + sy * f->linesize[2] + f->crop_left / 2;
+        int sy = y * (fh / 2) / (oh / 2);
+        const uint8_t *u = f->data[1] + sy * f->linesize[1];
+        const uint8_t *v = f->data[2] + sy * f->linesize[2];
 
         for (x = 0; x < ow / 2; x++) {
             int sx = x * (fw / 2) / (ow / 2);
