@@ -17,8 +17,10 @@
  *
  * GOP registers (16-bit, RIU 4 byte stride), from the previous branch
  * and the mainline mstar DRM driver (``prev``, ``linux``):
- *   0xc0  STRETCH_W   [11:0] crtc width >> 1
- *   0xc4  STRETCH_H   [11:0] crtc height
+ *   0xc0  STRETCH_W   [11:0] stretch window width >> 1, in buffer pixels
+ *   0xc4  STRETCH_H   [11:0] stretch window height, in buffer pixels
+ *   0xd4  HSTRCH      horizontal scale, buffer / output * 0x1000 (0x1000 1:1)
+ *   0xd8  VSTRCH      vertical scale, the same
  *   0x200 WIN0        bit0 enable, bits[7:4] pixel format
  *   0x204 WIN0_ADDRL  [15:0] framebuffer address, low
  *   0x208 WIN0_ADDRH  [11:0] framebuffer address, high
@@ -36,6 +38,14 @@
  * 0x1234/0x1235) at 1280x1024 in ARGB1555, so the 16-bit formats
  * ARGB1555 (6) and ARGB4444 (2) of MStar's GOP format field are decoded
  * as well.
+ *
+ * The GOP scales its window to the output: the SSR621Q's fbdev keeps the
+ * buffer at 1280x720 and, for a 1080p timing (FBIOSET_DISPLAYLAYER_
+ * ATTRIBUTES, screen 1920x1080), writes HSTRCH = VSTRCH = 0xaaa and
+ * leaves STRETCH_W/H at the buffer's size. The output is the window
+ * scaled by those ratios; the plane is sampled nearest-neighbour, the
+ * colour key tested on the buffer's pixels. The hardware's own stretch
+ * filter (and what it does at a keyed pixel's edge) is not modelled.
  *
  * Copyright (c) 2026 Daniel Palmer <daniel@thingy.jp>
  *
@@ -95,6 +105,9 @@ struct MStarDispState {
 #define GOP_TRS_CLR_H       0x94
 #define GOP_STRETCH_W       0xc0
 #define GOP_STRETCH_H       0xc4
+#define GOP_HSTRCH          0xd4
+#define GOP_VSTRCH          0xd8
+#define GOP_STRCH_ONE       0x1000      /* 1:1 */
 #define GOP_WIN0            0x200
 #define GOP_WIN0_EN         (1 << 0)
 #define GOP_WIN0_FMT(v)     (((v) >> 4) & 0xf)
@@ -323,6 +336,14 @@ static bool mstar_disp_draw_mop(MStarDispState *s, uint32_t *dst,
     return any;
 }
 
+/* A GOP scale register: 0 (never written, e.g. mainline DRM) is 1:1. */
+static uint32_t mstar_disp_gop_ratio(MStarDispState *s, hwaddr reg)
+{
+    uint32_t r = s->gopregs[reg / 4];
+
+    return r ? r : GOP_STRCH_ONE;
+}
+
 /* Composite the GOP (RGB overlay) plane over the surface using its alpha */
 static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
                                 uint32_t sw, uint32_t sh)
@@ -350,36 +371,56 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
     bool key_en = s->gopregs[GOP_CTRL0 / 4] & GOP_CTRL0_TRS_EN;
     uint32_t key = ((s->gopregs[GOP_TRS_CLR_H / 4] & 0xff) << 16) |
                    s->gopregs[GOP_TRS_CLR_L / 4];
+    uint32_t hr = mstar_disp_gop_ratio(s, GOP_HSTRCH);
+    uint32_t vr = mstar_disp_gop_ratio(s, GOP_VSTRCH);
+    uint32_t src_w = (s->gopregs[GOP_STRETCH_W / 4] & 0xfff) << 1;
+    uint32_t src_h = s->gopregs[GOP_STRETCH_H / 4] & 0xfff;
     g_autofree uint8_t *buf = NULL;
-    uint32_t x, y, w;
+    uint32_t x, y, w, row = UINT32_MAX;
 
     if (!(win0 & GOP_WIN0_EN) || fbaddr == MSTARV7_MIU0_BASE) {
         return;
     }
+    if (!src_w || !src_h) {
+        src_w = sw;
+        src_h = sh;
+    }
     if (pitch == 0) {
-        pitch = sw * bpp;
+        pitch = src_w * bpp;
     }
     /* What of each line fits in the pitch. */
-    w = MIN(sw, pitch / bpp);
+    w = MIN(src_w, pitch / bpp);
     if (w == 0) {
         return;
     }
 
-    /* One visible row at a time: the guest picks the pitch. */
+    /* One buffer row at a time (the guest picks the pitch), each output
+     * pixel the buffer pixel it scales from. */
     buf = g_malloc(w * bpp);
     for (y = 0; y < sh; y++) {
         const uint8_t *src = buf;
         uint32_t *d = dst + y * sw;
+        uint32_t sy = (uint32_t)(((uint64_t)y * vr) >> 12);
 
-        address_space_read(&address_space_memory,
-                           mstar_disp_dram(fbaddr, (uint64_t)y * pitch),
-                           MEMTXATTRS_UNSPECIFIED, buf, w * bpp);
+        if (sy >= src_h) {
+            break;
+        }
+        if (sy != row) {
+            address_space_read(&address_space_memory,
+                               mstar_disp_dram(fbaddr, (uint64_t)sy * pitch),
+                               MEMTXATTRS_UNSPECIFIED, buf, w * bpp);
+            row = sy;
+        }
 
-        for (x = 0; x < w; x++) {
+        for (x = 0; x < sw; x++) {
+            uint32_t sx = (uint32_t)(((uint64_t)x * hr) >> 12);
             uint8_t r, g, b;
 
+            if (sx >= w) {
+                break;
+            }
             if (is32) {
-                uint32_t px = ldl_le_p(src + x * 4);
+                uint32_t px = ldl_le_p(src + sx * 4);
                 uint8_t c0 = px & 0xff, c1 = (px >> 8) & 0xff;
                 uint8_t c2 = (px >> 16) & 0xff;
 
@@ -388,7 +429,7 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
                 g = c1;
                 b = bgr ? c2 : c0;
             } else {
-                uint16_t px = lduw_le_p(src + x * 2);
+                uint16_t px = lduw_le_p(src + sx * 2);
 
                 if (fmt == GOP_FMT_ARGB1555) {
                     r = ((px >> 10) & 0x1f) << 3;
@@ -589,8 +630,14 @@ static void mstar_disp_gfx_update(void *opaque)
     uint32_t sh = s->gopregs[GOP_STRETCH_H / 4] & 0xfff;
 
     if (sw && sh) {
-        w = sw;
-        h = sh;
+        /* the window, scaled to the output (rounded) */
+        uint32_t hr = mstar_disp_gop_ratio(s, GOP_HSTRCH);
+        uint32_t vr = mstar_disp_gop_ratio(s, GOP_VSTRCH);
+
+        w = (uint32_t)(((uint64_t)sw * GOP_STRCH_ONE + hr / 2) / hr);
+        h = (uint32_t)(((uint64_t)sh * GOP_STRCH_ONE + vr / 2) / vr);
+        w = MIN(w, 4096);
+        h = MIN(h, 4096);
     } else {
         /* No GOP timing yet (U-Boot's logo): fit the video windows. */
         uint32_t mw = 0, mh = 0;
