@@ -39,6 +39,22 @@
  * ARGB1555 (6) and ARGB4444 (2) of MStar's GOP format field are decoded
  * as well.
  *
+ * GOP 0 (banks 0x1231/0x1232, the fourth region) is the SSR621Q fbdev's
+ * hardware cursor (fbdev.ini [FB_CURSOR], FBIOSET_CURSOR_ATTRIBUTE): one
+ * window, unscaled (the i2m's GOP 0 cannot scale: fbdev.ko sets its
+ * stretch window to the output timing 1:1 and places the window in output
+ * pixels), composited above GOP 1. Its GWIN registers differ from GOP 1's
+ * (opensigmastar kernel/rgn hal_gop.c, the "GWIN type 0" branches):
+ *   0x200 WIN0        bit0 enable, bit1 pixel alpha, bits[7:4] format
+ *                     (GOP 0's own codes: 3 = ARGB1555, 4 = ARGB4444)
+ *   0x204/0x208       address, 16 byte units, as GOP 1
+ *   0x20c/0x210       H start / H end (inclusive), output pixels
+ *   0x214/0x218       V start / V end (inclusive)
+ *   0x21c PITCH       [10:0] 16 byte units
+ *   0x220/0x224       ARGB1555 alpha for an alpha bit of 0 / of 1 [7:0]
+ *   GOP 0x00 bit15    alpha inverted
+ * The cursor blends with those alphas; ARGB4444 with its 4-bit alpha.
+ *
  * The GOP scales its window to the output: the SSR621Q's fbdev keeps the
  * buffer at 1280x720 and, for a 1080p timing (FBIOSET_DISPLAYLAYER_
  * ATTRIBUTES, screen 1920x1080), writes HSTRCH = VSTRCH = 0xaaa and
@@ -58,6 +74,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
+#include "qemu/log.h"
 #include "qemu/timer.h"
 #include "ui/console.h"
 #include "qom/object.h"
@@ -81,6 +98,7 @@ struct MStarDispState {
     SysBusDevice parent_obj;
 
     MemoryRegion gop;
+    MemoryRegion gop0;
     MemoryRegion top;
     MemoryRegion mop;
     QemuConsole *con;
@@ -92,8 +110,15 @@ struct MStarDispState {
     uint32_t width;
     uint32_t height;
     bool flip;              /* panel mounted 180 degrees ("flip" property) */
+    bool trace_cursor;      /* log GOP 0 window moves per second */
+    int64_t cursor_t0;
+    uint32_t cursor_writes; /* window start writes that changed it */
+    uint32_t cursor_frames; /* frames whose window was not the last one's */
+    uint32_t frames;
+    uint32_t cursor_last;   /* the window start at the last frame */
 
     uint16_t gopregs[MSTAR_DISP_GOP_NUM_REGS];
+    uint16_t gop0regs[MSTAR_DISP_GOP_NUM_REGS];
     uint16_t topregs[MSTAR_DISP_TOP_NUM_REGS];
     uint16_t mopregs[MSTAR_DISP_MOP_NUM_REGS];
 };
@@ -120,6 +145,19 @@ struct MStarDispState {
 #define GOP_FMT_ARGB1555    0x6
 #define GOP_FMT_ARGB8888    0x5
 #define GOP_FMT_ABGR8888    0x7
+
+/* GOP 0 (the cursor): GWIN type 0 registers, from its base */
+#define GOP0_CTRL0_ALPHA_INV (1 << 15)
+#define GOP0_WIN0_PIXEL_ALPHA (1 << 1)
+#define GOP0_WIN0_HST       0x20c
+#define GOP0_WIN0_HEND      0x210
+#define GOP0_WIN0_VST       0x214
+#define GOP0_WIN0_VEND      0x218
+#define GOP0_WIN0_PITCH     0x21c
+#define GOP0_WIN0_ALPHA0    0x220
+#define GOP0_WIN0_ALPHA1    0x224
+#define GOP0_FMT_ARGB1555   0x3
+#define GOP0_FMT_ARGB4444   0x4
 
 /* Display-top registers */
 #define TOP_VSYNC_FLAG      0x08
@@ -461,6 +499,73 @@ static void mstar_disp_draw_gop(MStarDispState *s, uint32_t *dst,
     }
 }
 
+/*
+ * GOP 0, the hardware cursor: its one window, unscaled, at its place in
+ * output pixels, blended over what is below with its pixels' alpha.
+ */
+static void mstar_disp_draw_gop0(MStarDispState *s, uint32_t *dst,
+                                 uint32_t sw, uint32_t sh)
+{
+    const uint16_t *r = s->gop0regs;
+    uint16_t win0 = r[GOP_WIN0 / 4];
+    uint32_t fmt = GOP_WIN0_FMT(win0);
+    hwaddr addr = MSTARV7_MIU0_BASE +
+        ((((hwaddr)(((r[GOP_WIN0_ADDRH / 4] & 0xfff) << 16) |
+                    r[GOP_WIN0_ADDRL / 4])) << GOP_ADDR_SHIFT)
+         & (MSTARV7_MIU0_WINDOW - 1));
+    uint32_t pitch = (r[GOP0_WIN0_PITCH / 4] & 0x7ff) << GOP_ADDR_SHIFT;
+    uint32_t x0 = r[GOP0_WIN0_HST / 4] & 0xfff, x1 = r[GOP0_WIN0_HEND / 4] & 0xfff;
+    uint32_t y0 = r[GOP0_WIN0_VST / 4] & 0xfff, y1 = r[GOP0_WIN0_VEND / 4] & 0xfff;
+    uint8_t a0 = r[GOP0_WIN0_ALPHA0 / 4] & 0xff, a1 = r[GOP0_WIN0_ALPHA1 / 4] & 0xff;
+    bool inv = r[GOP_CTRL0 / 4] & GOP0_CTRL0_ALPHA_INV;
+    bool pixel_alpha = win0 & GOP0_WIN0_PIXEL_ALPHA;
+    uint8_t buf[256 * 2];
+    uint32_t x, y, w;
+
+    if (!(win0 & GOP_WIN0_EN) || x1 < x0 || y1 < y0 || !pitch ||
+        (fmt != GOP0_FMT_ARGB1555 && fmt != GOP0_FMT_ARGB4444)) {
+        return;
+    }
+    w = MIN(x1 - x0 + 1, MIN(pitch, sizeof(buf)) / 2);
+    for (y = y0; y <= y1 && y < sh; y++) {
+        uint32_t *d = dst + y * sw;
+
+        address_space_read(&address_space_memory,
+                           mstar_disp_dram(addr, (uint64_t)(y - y0) * pitch),
+                           MEMTXATTRS_UNSPECIFIED, buf, w * 2);
+        for (x = 0; x < w && x0 + x < sw; x++) {
+            uint16_t px = lduw_le_p(buf + x * 2);
+            uint32_t r8, g8, b8, a, o;
+
+            if (fmt == GOP0_FMT_ARGB1555) {
+                r8 = ((px >> 10) & 0x1f) << 3;
+                g8 = ((px >> 5) & 0x1f) << 3;
+                b8 = (px & 0x1f) << 3;
+                a = (px & 0x8000) ? a1 : a0;
+            } else {
+                r8 = ((px >> 8) & 0xf) * 0x11;
+                g8 = ((px >> 4) & 0xf) * 0x11;
+                b8 = (px & 0xf) * 0x11;
+                a = (px >> 12) * 0x11;
+            }
+            if (!pixel_alpha) {
+                a = 0xff;
+            }
+            if (inv) {
+                a = 0xff - a;
+            }
+            if (!a) {
+                continue;
+            }
+            o = d[x0 + x];
+            r8 = (r8 * a + ((o >> 16) & 0xff) * (0xff - a)) / 0xff;
+            g8 = (g8 * a + ((o >> 8) & 0xff) * (0xff - a)) / 0xff;
+            b8 = (b8 * a + (o & 0xff) * (0xff - a)) / 0xff;
+            d[x0 + x] = 0xff000000 | (r8 << 16) | (g8 << 8) | b8;
+        }
+    }
+}
+
 /* Composite the display planes into the console surface */
 static void mstar_disp_scanout(MStarDispState *s)
 {
@@ -472,6 +577,7 @@ static void mstar_disp_scanout(MStarDispState *s)
         memset(dst, 0, surface_stride(surface) * h);
     }
     mstar_disp_draw_gop(s, dst, w, h);
+    mstar_disp_draw_gop0(s, dst, w, h);
 
     /*
      * The Miyoo Mini's panel is mounted upside down, so the firmware
@@ -497,10 +603,15 @@ static void mstar_disp_gop_pulse_end(void *opaque)
     qemu_set_irq(s->gop_irq, 0);
 }
 
+static void mstar_disp_trace_cursor(MStarDispState *s);
+
 static void mstar_disp_vblank(void *opaque)
 {
     MStarDispState *s = MSTAR_DISP(opaque);
 
+    if (s->trace_cursor) {
+        mstar_disp_trace_cursor(s);
+    }
     /* display-top vsync: latch the flag (the driver acks it W1C) */
     s->topregs[TOP_VSYNC_FLAG / 4] |= TOP_VSYNC_BIT;
     mstar_disp_update_top_irq(s);
@@ -572,6 +683,67 @@ static void mstar_disp_top_write(void *opaque, hwaddr addr, uint64_t val,
     }
     mstar_disp_update_top_irq(s);
 }
+
+static uint64_t mstar_disp_gop0_read(void *opaque, hwaddr addr, unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+
+    return riu_reg_read(s->gop0regs, addr, size);
+}
+
+static void mstar_disp_gop0_write(void *opaque, hwaddr addr, uint64_t val,
+                                  unsigned size)
+{
+    MStarDispState *s = MSTAR_DISP(opaque);
+    uint16_t old;
+
+    if (addr & 2) {
+        return;
+    }
+    old = s->gop0regs[addr / 4];
+    s->gop0regs[addr / 4] = riu_reg_merge(s->gop0regs, addr, val, size);
+    /* A move rewrites the window's start (fbdev.ko: sstar_FB_SetGwinInfo) */
+    if (s->trace_cursor && old != s->gop0regs[addr / 4] &&
+        ((addr & ~3) == GOP0_WIN0_HST || (addr & ~3) == GOP0_WIN0_VST)) {
+        s->cursor_writes++;
+    }
+}
+
+/*
+ * Per second, with trace-cursor: in how many frames the cursor stood
+ * somewhere else than in the frame before (what a monitor would show),
+ * and how often the window's start was rewritten.
+ */
+static void mstar_disp_trace_cursor(MStarDispState *s)
+{
+    uint32_t at = ((uint32_t)s->gop0regs[GOP0_WIN0_HST / 4] << 16) |
+                  s->gop0regs[GOP0_WIN0_VST / 4];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_REALTIME);
+
+    s->frames++;
+    if (at != s->cursor_last) {
+        s->cursor_frames++;
+        s->cursor_last = at;
+    }
+    if (now - s->cursor_t0 >= NANOSECONDS_PER_SECOND) {
+        if (s->cursor_frames) {
+            qemu_log("mstar-disp: cursor moved in %u of %u frames, "
+                     "%u start writes, %.2f s\n", s->cursor_frames,
+                     s->frames, s->cursor_writes,
+                     (double)(now - s->cursor_t0) / NANOSECONDS_PER_SECOND);
+        }
+        s->cursor_frames = s->cursor_writes = s->frames = 0;
+        s->cursor_t0 = now;
+    }
+}
+
+static const MemoryRegionOps mstar_disp_gop0_ops = {
+    .read = mstar_disp_gop0_read,
+    .write = mstar_disp_gop0_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
 
 static const MemoryRegionOps mstar_disp_gop_ops = {
     .read = mstar_disp_gop_read,
@@ -678,6 +850,7 @@ static void mstar_disp_reset(DeviceState *dev)
     MStarDispState *s = MSTAR_DISP(dev);
 
     memset(s->gopregs, 0, sizeof(s->gopregs));
+    memset(s->gop0regs, 0, sizeof(s->gop0regs));
     memset(s->topregs, 0, sizeof(s->topregs));
     memset(s->mopregs, 0, sizeof(s->mopregs));
     /*
@@ -720,20 +893,26 @@ static void mstar_disp_init(Object *obj)
     memory_region_init_io(&s->mop, obj, &mstar_disp_mop_ops, s,
                           "mstar-disp.mop", MSTAR_DISP_MOP_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->mop);
+    memory_region_init_io(&s->gop0, obj, &mstar_disp_gop0_ops, s,
+                          "mstar-disp.gop0", MSTAR_DISP_GOP_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->gop0);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->top_irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->gop_irq);
 }
 
 static const Property mstar_disp_properties[] = {
     DEFINE_PROP_BOOL("flip", MStarDispState, flip, false),
+    DEFINE_PROP_BOOL("trace-cursor", MStarDispState, trace_cursor, false),
 };
 
 static const VMStateDescription vmstate_mstar_disp = {
     .name = TYPE_MSTAR_DISP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(gopregs, MStarDispState,
+                             MSTAR_DISP_GOP_NUM_REGS),
+        VMSTATE_UINT16_ARRAY(gop0regs, MStarDispState,
                              MSTAR_DISP_GOP_NUM_REGS),
         VMSTATE_UINT16_ARRAY(topregs, MStarDispState,
                              MSTAR_DISP_TOP_NUM_REGS),

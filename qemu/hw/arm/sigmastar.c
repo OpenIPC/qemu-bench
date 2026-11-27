@@ -2568,7 +2568,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
 
         /*
-         * The display: GOP 1 (banks 0x1234/0x1235, the plane fbdev uses), the
+         * The display: GOP 1 (banks 0x1234/0x1235, the plane fbdev uses), GOP
+         * 0 (0x1231/0x1232, its hardware cursor), the
          * display top (frame timing, vsync) and the MOP video plane, scanned
          * out to a graphic console.
          */
@@ -2577,6 +2578,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1234, 0));
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SSTAR_RIU_ADDR(0x1128, 0));
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, SSTAR_RIU_ADDR(0x1405, 0));
+        /* GOP 0 (banks 0x1231/0x1232): fbdev's hardware cursor */
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, SSTAR_RIU_ADDR(0x1231, 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_DISP_TOP));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
