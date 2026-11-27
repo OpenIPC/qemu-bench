@@ -181,11 +181,21 @@ struct MStarDispState {
  * ratios in 1/4096ths. The vendor u-boot points window 0 at the JPEG-
  * decoded boot logo; the SSR621Q's mi_disp gives each live-view channel
  * a window (the 9-split: 426x340 cells). Read off the running NVR.
+ *
+ * A cropped source (mi_disp's zoom-in window, MHAL_DISP_InputPortSetCropAttr
+ * in the i2m display HAL, hal_disp_if.c _HalDispIfSetInputPortFlip): the
+ * plane addresses point at the crop's corner, rounded down to 16 bytes,
+ * and the rest, crop x & 15, is the window's ADDR16 field (register 0x01
+ * bits 12:9, HalDispMopgSetAddr16Offset), the pixels each line starts
+ * into its first 16 bytes; the source size and the ratios are the crop's.
  */
 #define MOP_WIN0            0x200
 #define MOP_WIN_STRIDE      0x40
 #define MOP_NUM_WIN         16
 #define MOP_WIN_EN          0x00        /* bit0 enable */
+#define MOP_WIN_LB          0x04        /* [12:9] ADDR16: x offset, 0..15 */
+#define MOP_WIN_ADDR16_SHIFT 9
+#define MOP_WIN_ADDR16_MASK 0xf
 #define MOP_WIN_YADDRL      0x08
 #define MOP_WIN_YADDRH      0x0c
 #define MOP_WIN_CADDRL      0x10
@@ -279,6 +289,8 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
     uint32_t hratio = r[MOP_WIN_HRATIO / 4];
     uint32_t vratio = r[MOP_WIN_VRATIO / 4];
     uint32_t pitch = (r[MOP_WIN_PITCH / 4] & 0x1fff) << MOP_ADDR_SHIFT;
+    uint32_t xoff = (r[MOP_WIN_LB / 4] >> MOP_WIN_ADDR16_SHIFT) &
+                    MOP_WIN_ADDR16_MASK;
     /* Masked to the MIU0 window, as for the GOP (mstar_disp_draw_gop). */
     hwaddr yaddr = MSTARV7_MIU0_BASE +
         ((((hwaddr)(((r[MOP_WIN_YADDRH / 4] & 0xfff) << 16) |
@@ -299,7 +311,10 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
         pitch = ROUND_UP(w, 2);
     }
     /* Whole chroma pairs within the pitch, an odd last row included. */
-    w = MIN(w, pitch & ~1u);
+    if (xoff >= pitch) {
+        xoff = 0;
+    }
+    w = MIN(w, (pitch - xoff) & ~1u);
     if (sx1 <= sx0 || sy1 <= sy0) {
         /* No rectangle (the U-Boot logo): unscaled at the origin. */
         sx0 = sy0 = 0;
@@ -328,11 +343,13 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
 
         if (srcy != last) {
             address_space_read(&address_space_memory,
-                               mstar_disp_dram(yaddr, (uint64_t)srcy * pitch),
+                               mstar_disp_dram(yaddr,
+                                               (uint64_t)srcy * pitch + xoff),
                                MEMTXATTRS_UNSPECIFIED, yrow, w);
             address_space_read(&address_space_memory,
                                mstar_disp_dram(caddr,
-                                               (uint64_t)(srcy / 2) * pitch),
+                                               (uint64_t)(srcy / 2) * pitch +
+                                               xoff),
                                MEMTXATTRS_UNSPECIFIED, crow, w);
             last = srcy;
         }
