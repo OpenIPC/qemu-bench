@@ -65,6 +65,7 @@ struct NvtMediaState {
     uint32_t phase;             /* where in its frame or job the engine is */
     uint32_t ll_addr;           /* IPP: the linked list being worked through */
     uint32_t frames;            /* SIE: frames captured, for the pattern */
+    uint32_t direct_out;        /* direct mode: outputs this frame goes to */
     NvtMediaState *ipp_src;     /* IME: the IFE whose input it finishes */
     uint8_t jpg_q[128];         /* JPEG: luma / chroma quantisation, zig-zag */
     uint32_t jpg_lut;           /* JPEG: the LUT port's select / address */
@@ -219,14 +220,19 @@ static void sie_write_raw(NvtMediaState *s)
     }
 }
 
+static void ipp_direct_frame(NvtMediaState *sie, bool end);
+
 static void sie_frame(NvtMediaState *s)
 {
     static const uint32_t step[3] = {
         SIE_INT_START, SIE_INT_BP, SIE_INT_END,
     };
 
-    if (s->phase == 2) {
+    if (s->phase == 0) {
+        ipp_direct_frame(s, false);
+    } else if (s->phase == 2) {
         sie_write_raw(s);
+        ipp_direct_frame(s, true);
         s->frames++;
         *reg(s, SIE_DRAM) &= ~SIE_DRAM_SINGLE;
     }
@@ -273,6 +279,8 @@ typedef struct {
 
 #define IPP_CTRL            0x00
 #define IPP_LL_FIRE         (1u << 28)
+#define IME_DEND_CFG        0x58        /* direct mode, below */
+#define IME_DEND_STS        0x5C
 #define IPP_JOB_NS          (1000 * 1000)
 
 #define IPP_LL_MAX_CMDS     4096
@@ -437,7 +445,7 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
         }
         return val & ~(IPP_LL_FIRE | p->self_clear);
     }
-    if (off == p->ints) {
+    if (off == p->ints || (p == &ipp_ime && off == IME_DEND_STS)) {
         return *reg(s, off) & ~(val & s->wmask);
     }
     return val;
@@ -515,51 +523,35 @@ static IppLlResult ipp_run_job(NvtMediaState *s)
 }
 
 /*
- * The IPP chain's pixels, done when IME finishes a job: the RAW frame the
- * IFE was pointed at (input address 0x30, line offset 0x34, size 0x20,
- * sample depth CTRL1 [6:5]) becomes YUV 4:2:0 semi-planar at IME output
- * path 1 (enable 0x04 bit 2; size 0x84, Y / UV addresses 0x94 / 0x98,
- * line offsets 0x8C / 0x90): demosaiced 2x2, BT.601, scaled to the
- * output size.  DCE's and IPE's corrections are not applied.
+ * IME's output paths 1..3 (ime_eng_int_reg.h): enable bits 2..4 of
+ * function control 0 (0x04), then per path the output size, the Y / UV
+ * line offsets and the Y / UV addresses.
  */
-static void ime_write_yuv(NvtMediaState *s)
-{
-    NvtMediaState *ife = s->ipp_src;
-    uint32_t isz, osz, iw, ih, ow, oh, cw, ilofs, ylofs, uvlofs, y;
-    unsigned bits;
-    hwaddr in, ya, uva;
-    g_autofree uint16_t *bayer = NULL;
-    g_autofree uint8_t *packed = NULL, *yp = NULL, *uvp = NULL;
-    size_t line;
+static const struct {
+    hwaddr size, ylofs, uvlofs, ya, uva;
+} ime_path[3] = {
+    { 0x084, 0x08C, 0x090, 0x094, 0x098 },
+    { 0x10C, 0x114, 0x118, 0x11C, 0x120 },
+    { 0x18C, 0x194, 0x198, 0x19C, 0x1A0 },
+};
 
-    if (!ife || !(*reg(s, 0x04) & (1u << 2))) {
-        return;
-    }
-    isz = *reg(ife, 0x20);
-    osz = *reg(s, 0x84);
-    iw = isz & 0xFFFF;
-    ih = isz >> 16;
-    ow = osz & 0xFFFF;
-    oh = osz >> 16;
-    ilofs = *reg(ife, 0x34) & 0xFFFC;
-    ylofs = *reg(s, 0x8C) & 0xFFFC;
-    uvlofs = *reg(s, 0x90) & 0xFFFC;
-    bits = raw_bits[(*reg(ife, 0x04) >> 5) & 3];
-    in = *reg(ife, 0x30) & ~3u;
-    ya = *reg(s, 0x94) & ~3u;
-    uva = *reg(s, 0x98) & ~3u;
-    line = nvt_pixel_packed_size(iw, bits);
-    if (!in || !ya || !uva || iw < 2 || ih < 2 || iw > 8192 || ih > 8192 ||
-        ow < 2 || oh < 2 || ow > 8192 || oh > 8192 || ilofs < line ||
+#define IME_FUNC0           0x04
+
+/* One path: the Bayer frame as YUV 4:2:0 semi-planar at its size. */
+static void ime_write_path(NvtMediaState *s, int n, const uint16_t *bayer,
+                           uint32_t iw, uint32_t ih)
+{
+    uint32_t osz = *reg(s, ime_path[n].size), ow = osz & 0xFFFF;
+    uint32_t oh = osz >> 16, cw, y;
+    uint32_t ylofs = *reg(s, ime_path[n].ylofs) & 0xFFFFC;
+    uint32_t uvlofs = *reg(s, ime_path[n].uvlofs) & 0xFFFFC;
+    hwaddr ya = *reg(s, ime_path[n].ya) & ~3u;
+    hwaddr uva = *reg(s, ime_path[n].uva) & ~3u;
+    g_autofree uint8_t *yp = NULL, *uvp = NULL;
+
+    if (!ya || !uva || ow < 2 || oh < 2 || ow > 8192 || oh > 8192 ||
         ylofs < ow || uvlofs < ow) {
         return;
-    }
-    bayer = g_new(uint16_t, (size_t)iw * ih);
-    packed = g_malloc(line);
-    for (y = 0; y < ih; y++) {
-        dma_memory_read(&address_space_memory, in + (hwaddr)y * ilofs,
-                        packed, line, MEMTXATTRS_UNSPECIFIED);
-        nvt_pixel_unpack(bayer + (size_t)y * iw, packed, iw, bits);
     }
     /* chroma for odd sizes rounds up; only the guest's extent goes back */
     cw = (ow + 1) & ~1u;
@@ -575,6 +567,155 @@ static void ime_write_yuv(NvtMediaState *s)
                          uvp + (size_t)y * cw, ow, MEMTXATTRS_UNSPECIFIED);
     }
 }
+
+/*
+ * The IPP chain's pixels, done when IME finishes a frame: the RAW frame
+ * at IFE's input size (0x20) becomes YUV at each enabled IME output
+ * path, demosaiced 2x2, BT.601, scaled to the path's size.  DCE's and
+ * IPE's corrections are not applied.  In linked-list mode the frame is
+ * the one IFE was pointed at in DRAM (input address 0x30, line offset
+ * 0x34, sample depth CTRL1 [6:5]); in direct mode (sie != NULL) it is the
+ * sensor's, which never reaches DRAM: the SIE's pattern for this frame,
+ * and only the paths the frame was given a buffer for (direct_out bits
+ * 6..8, below) are written.
+ */
+static void ime_write_yuv(NvtMediaState *s, NvtMediaState *sie)
+{
+    NvtMediaState *ife = s->ipp_src;
+    uint32_t isz, iw, ih, ilofs, y, func = *reg(s, IME_FUNC0);
+    unsigned bits;
+    hwaddr in;
+    g_autofree uint16_t *bayer = NULL;
+    g_autofree uint8_t *packed = NULL;
+    size_t line;
+    int n;
+
+    if (sie) {
+        func &= (s->direct_out >> 6 & 7) << 2;
+    }
+    if (!ife || !(func & (7u << 2))) {
+        return;
+    }
+    isz = *reg(ife, 0x20);
+    iw = isz & 0xFFFF;
+    ih = isz >> 16;
+    if (iw < 2 || ih < 2 || iw > 8192 || ih > 8192) {
+        return;
+    }
+    bayer = g_new(uint16_t, (size_t)iw * ih);
+    if (sie) {
+        for (y = 0; y < ih; y++) {
+            nvt_pixel_pattern_line(bayer + (size_t)y * iw, iw, ih, y,
+                                   sie->frames);
+        }
+    } else {
+        ilofs = *reg(ife, 0x34) & 0xFFFC;
+        bits = raw_bits[(*reg(ife, 0x04) >> 5) & 3];
+        in = *reg(ife, 0x30) & ~3u;
+        line = nvt_pixel_packed_size(iw, bits);
+        if (!in || ilofs < line) {
+            return;
+        }
+        packed = g_malloc(line);
+        for (y = 0; y < ih; y++) {
+            dma_memory_read(&address_space_memory, in + (hwaddr)y * ilofs,
+                            packed, line, MEMTXATTRS_UNSPECIFIED);
+            nvt_pixel_unpack(bayer + (size_t)y * iw, packed, iw, bits);
+        }
+    }
+    for (n = 0; n < 3; n++) {
+        if (func & (1u << (2 + n))) {
+            ime_write_path(s, n, bayer, iw, ih);
+        }
+    }
+}
+
+/*
+ * Direct mode (kdrv_ipp's "direct func", what a vdocap bound straight to
+ * a vdoprc gets): the sensor's lines go from the SIE through IFE, DCE,
+ * IPE and IME without a stop in DRAM, so the chain runs at the sensor's
+ * pace and there are no jobs or lists.  kdrv_ipp sets each engine up
+ * through its registers, picks the mode (IFE / DCE / IPE mode field 2,
+ * IME's source bit clear) and sets START (control bit 1), which stays
+ * set; from then on each SIE frame is a frame of theirs, and they
+ * report it: DCE, IPE and IME a frame start, all four a frame end, where
+ * IME has written its outputs.  The load bits (2..5) are done as they
+ * are written: the registers have no shadow here, so a setup written
+ * during one frame is the next frame end's.
+ *
+ * The DRAM outputs are in single mode (the single-output register's mode
+ * bit): kdrv_ipp sets an output's single-enable bit when it has a buffer
+ * for the coming frame, and the engine takes the bits at the frame's
+ * start and clears them.  ctl_ipp_direct_get_single_out() reads IME's
+ * back after the start and drops the frame while any is still set
+ * ("single out not load").  DCE's and IPE's are taken the same way,
+ * though only IME's outputs are written.
+ *
+ * IME also says which frames' outputs reached DRAM: kdrv_ipp gives each
+ * frame a number, WBIT (0x58 [8:4], with bit 0 the enable), and reads
+ * the DRAM-end status (0x5C, write 1 to clear) for that bit once the
+ * frame has ended.
+ */
+#define IPP_CTRL_START      (1u << 1)
+
+typedef struct {
+    const char *name;
+    hwaddr mode;                /* the register with the mode field */
+    uint32_t mode_mask, mode_direct;
+    uint32_t frm_start, frm_end;
+    hwaddr single;              /* the single-output register, 0: none */
+    uint32_t single_mask, single_mode;
+} NvtIppDirect;
+
+static const NvtIppDirect ipp_direct[] = {
+    { "ife", 0x04, 3, 2, 0,        1u << 0 },
+    { "dce", 0x04, 3, 2, 1u << 0,  1u << 1,  0x18, 0x003, 1u << 4 },
+    { "ipe", 0x04, 3, 2, 1u << 3,  1u << 1,  0x0C, 0x00F, 1u << 4 },
+    { "ime", 0x04, 1, 0, 1u << 29, 1u << 31, 0x0C, 0x7FF, 1u << 31 },
+};
+
+static void ipp_direct_frame(NvtMediaState *sie, bool end)
+{
+    Object *board = OBJECT(sie)->parent;
+    int i;
+
+    if (strcmp(sie->engine_name, "sie")) {
+        return;                 /* SIE 1 feeds the chain */
+    }
+    for (i = 0; i < ARRAY_SIZE(ipp_direct); i++) {
+        const NvtIppDirect *d = &ipp_direct[i];
+        Object *obj = object_resolve_path_component(board, d->name);
+        NvtMediaState *e = obj ? NVT_MEDIA(obj) : NULL;
+        const NvtIppParams *p;
+
+        if (!e || !(*reg(e, IPP_CTRL) & IPP_CTRL_START) ||
+            (*reg(e, d->mode) & d->mode_mask) != d->mode_direct) {
+            continue;
+        }
+        p = e->engine->opaque;
+        if (!end && d->single) {
+            e->direct_out = d->single_mask;
+            if (*reg(e, d->single) & d->single_mode) {
+                e->direct_out &= *reg(e, d->single);
+                *reg(e, d->single) &= ~d->single_mask;
+            }
+            if (p == &ipp_ime) {
+                /* the frame's WBIT, above the outputs' eleven bits */
+                e->direct_out |= (*reg(e, IME_DEND_CFG) & 0x1F1) << 16;
+            }
+        }
+        if (end && p == &ipp_ime) {
+            ime_write_yuv(e, sie);
+            /* DRAM end only for a frame some output was written for */
+            if ((e->direct_out & (1u << 16)) && (e->direct_out & 0x7FF)) {
+                *reg(e, IME_DEND_STS) |= 1u << (e->direct_out >> 20 & 0x1F);
+            }
+        }
+        *reg(e, p->ints) |= end ? d->frm_end : d->frm_start;
+        ipp_update_irq(e);
+    }
+}
+
 
 /* A job is set up: the engines that compute do its work. */
 /*
@@ -631,7 +772,7 @@ static void ai_dump_job(NvtMediaState *s, uint32_t engine)
 static void ipp_job_work(NvtMediaState *s)
 {
     if (s->engine->opaque == &ipp_ime) {
-        ime_write_yuv(s);
+        ime_write_yuv(s, NULL);
     } else if (s->engine->opaque == &ipp_grph) {
         nvt_gfx_grph_run(s->regs);
     } else if (s->engine->opaque == &ipp_ise) {
@@ -1354,6 +1495,7 @@ static void nvt_media_reset(DeviceState *dev)
     s->ai_pending = 0;
     s->ive_done = 0;
     s->frames = 0;
+    s->direct_out = 0;
     s->jpg_lut = 0;
     memset(s->jpg_q, 0, sizeof(s->jpg_q));
     if (s->engine->reset) {
@@ -1430,7 +1572,7 @@ static int nvt_media_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -1451,6 +1593,7 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT32_V(venc_dump_dst, NvtMediaState, 4),
         VMSTATE_UINT32_V(venc_bslen, NvtMediaState, 4),
         VMSTATE_BOOL_V(venc_coding, NvtMediaState, 4),
+        VMSTATE_UINT32_V(direct_out, NvtMediaState, 5),
         VMSTATE_END_OF_LIST()
     }
 };

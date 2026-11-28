@@ -1220,11 +1220,13 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   reports DMA idle as an abort.
 
   When IME finishes a job, the RAW frame the IFE was pointed at becomes
-  YUV 4:2:0 semi-planar at IME output path 1:
+  YUV 4:2:0 semi-planar at each enabled IME output path:
   - IFE input: address `0x30`, line offset `0x34`, size `0x20`, depth
     CTRL1 [6:5];
-  - IME path 1: enable `0x04` bit 2, size `0x84`, Y and UV at `0x94` and
-    `0x98`, line offsets `0x8C` and `0x90`;
+  - IME paths 1 / 2 / 3: enable `0x04` bits 2 / 3 / 4, size `0x84` /
+    `0x10C` / `0x18C`, Y and UV at `0x94` and `0x98` / `0x11C` and
+    `0x120` / `0x19C` and `0x1A0`, line offsets `0x8C` and `0x90` /
+    `0x114` and `0x118` / `0x194` and `0x198`;
   - the conversion: 2x2 demosaic, BT.601 limited range, nearest-neighbour
     scaling to the output size.
 
@@ -1235,8 +1237,28 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   engine code reaches them through bit-field structs, and where a field
   fills a byte or a half-word the compiler stores only that
   (`ipe_eng_set_vertical_stripe_buf_reg()` writes IPE's height with a
-  `strh`). In linked-list mode the structs are buffers in RAM; set up "by
-  cpu" (`kdrv_ipp`'s direct mode) they are the registers.
+  `strh`). In linked-list mode the structs are buffers in RAM; in direct
+  mode they are the registers.
+- **Direct mode.** A `vdocap` bound to a `vdoprc` with the direct
+  function (`vcap: enable direct func`, what the Reolink E340's stock
+  firmware runs) sends the sensor's lines from the SIE through IFE, DCE,
+  IPE and IME without a stop in DRAM. There are no lists or jobs:
+  `kdrv_ipp` writes each engine's registers "by cpu", sets the mode (IFE /
+  DCE / IPE mode field 2, IME's source bit clear) and START (control
+  bit 1), and the chain then runs at the sensor's pace, driven by
+  `ctl_sie`'s events (`ctl_ipp_direct_flow_cb()`). In the model each SIE
+  frame is a frame of theirs:
+  - at its start DCE, IPE and IME raise frame start, and each engine
+    takes its single-output enables (DCE `0x18`, IPE `0x0C`, IME `0x0C`)
+    and clears them. `ctl_ipp_direct_get_single_out()` reads IME's back
+    and drops the frame while one is still set;
+  - at its end all four raise frame end. IME writes the paths that had a
+    single enable set, from the SIE's pattern for that frame, and sets
+    the frame's bit in its DRAM-end status (`0x5C`, write 1 to clear;
+    the bit is `0x58` [8:4], which `kdrv_ipp` steps for each frame).
+
+  The registers have no shadow: a setup written during one frame applies
+  from the next frame end.
 
   The graphics engines and ISE do each job's work when it completes,
   from the register file as the list left it. The driver re-sends only the
@@ -2224,7 +2246,8 @@ way: `bash qemu-boot/run-nt98562.sh -drive if=sd,format=raw,file=sd.img`.
 - The EAC's analog gains, ALC and filters (the capture is the tone or
   the host's input as is), and TX2 / TXLB output. H.26x pictures are real
   only with x264 / x265 built in, and tiled streams are intra only. The
-  IPP applies no DCE / IPE corrections and only IME output path 1,
+  IPP applies no DCE / IPE corrections, IME does no 3DNR and writes none
+  of its reference, motion, statistics or LCA outputs,
   and the sensor is a test pattern. The graphics engine has no quarter
   turns, palettes, colour keys, blending of two images or LUTs, and there
   is no affine engine. The SIE

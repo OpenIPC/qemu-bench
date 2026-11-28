@@ -96,7 +96,10 @@ plays the vendor drivers (docs/novatek.md):
     DMA idle), single job and reset; ISE's list; H.26x flags, reset and a
     picture (BS_LEN, a filler NAL); a JPEG of four grey MCUs;
   - nvt-media's registers by byte and half-word, as kdrv_ipp's "by cpu"
-    setup stores them;
+    setup stores them; direct mode, the way ctl_ipp's direct flow runs
+    it: the engines started, frame start and end from the SIE's frames,
+    the single-output enables taken at the start, IME's DRAM-end status,
+    path 2 holding the sensor's frame, a frame without a buffer, stop;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it;
@@ -3000,6 +3003,74 @@ def test_media_narrow(qt):
     qt.writel(H26X + 0x004, 0xFFFFFFFF)
 
 
+def test_ipp_direct(qt):
+    print('nvt-media direct mode (SIE to IME without DRAM)')
+    w, h = 64, 48
+    gic_enable(qt, 6)
+    qt.writel(IFE + 0x20, h << 16 | w)
+    qt.writel(IFE + 0x04, 2)                        # SIE direct
+    qt.writel(DCE + 0x04, 2)
+    qt.writel(IPE + 0x04, 2)
+    qt.writel(DCE + 0x08, 0x3)
+    qt.writel(IPE + 0x50, 0xA)
+    qt.writel(IME + 0x18, 0xA0000000)
+    # IME: path 2 at the input size
+    qt.writel(IME + 0x04, 1 << 3)
+    qt.writel(IME + 0x10C, h << 16 | w)
+    qt.writel(IME + 0x114, w)
+    qt.writel(IME + 0x118, w)
+    qt.writel(IME + 0x11C, PX_YUV)
+    qt.writel(IME + 0x120, PX_YUV + 0x1000)
+    qt.write(PX_YUV, bytes([0xAA]) * 0x2000)
+    qt.writel(IME + 0x58, 3 << 4 | 1)               # this frame: WBIT 3
+    qt.writel(IME + 0x0C, 1 << 31 | 1 << 7 | 1 << 1)    # single: path 2, ref
+    qt.writel(DCE + 0x18, 1 << 4 | 1)
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0x22)                # global load, START
+    check('START stays set, as kdrv_ipp leaves it', qt.readl(IME + 0x00),
+          0x22)
+    qt.step(FRAME_NS)
+    check('no SIE frame, no IPP frame',
+          (qt.readl(IME + 0x1C), qt.readl(DCE + 0x0C)), (0, 0))
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(FRAME_NS // 3 + 1000)
+    check('SIE frame start: DCE, IPE and IME frame start, SPI 6',
+          (qt.readl(DCE + 0x0C), qt.readl(IPE + 0x54), qt.readl(IME + 0x1C),
+           qt.readl(IFE + 0x0C), gic_pending(qt, 6)),
+          (0x1, 0x8, 1 << 29, 0, True))
+    check('the single enables are taken: ctl_ipp_direct_get_single_out() '
+          'wants them clear', (qt.readl(IME + 0x0C), qt.readl(DCE + 0x18)),
+          (1 << 31, 1 << 4))
+    check('nothing in DRAM yet, no DRAM end',
+          (qt.read(PX_YUV, 1)[0], qt.readl(IME + 0x5C)), (0xAA, 0))
+    for base, off in ((DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.step(2 * (FRAME_NS // 3))
+    check("SIE frame end: all four engines' frame end",
+          (qt.readl(IFE + 0x0C), qt.readl(DCE + 0x0C), qt.readl(IPE + 0x54),
+           qt.readl(IME + 0x1C)), (0x1, 0x2, 0x2, 1 << 31))
+    check("DRAM end status: the frame's WBIT", qt.readl(IME + 0x5C), 1 << 3)
+    qt.writel(IME + 0x5C, 1 << 3)
+    check('written back, it clears', qt.readl(IME + 0x5C), 0)
+    y = qt.read(PX_YUV, w * h)
+    check("path 2 has the sensor's frame: Y of the bars, white to black",
+          [y[4], y[12], y[60]], [180, 161, 16])
+    # the next frame was given no buffer
+    qt.write(PX_YUV, bytes([0xAA]) * 64)
+    for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.step(FRAME_NS)
+    check('a frame without single enables ends, writes nothing and '
+          'reports no DRAM end',
+          (qt.readl(IME + 0x1C) >> 31, qt.read(PX_YUV, 1)[0],
+           qt.readl(IME + 0x5C)), (1, 0xAA, 0))
+    qt.writel(IME + 0x00, 0)
+    qt.writel(IME + 0x1C, 0xFFFFFFFF)
+    qt.step(FRAME_NS)
+    check('IME stopped: its frames stop', qt.readl(IME + 0x1C), 0)
+    qt.writel(SIE + 0x00, 0)
+
+
 def jpeg_std_dht():
     """The Annex K Huffman tables, as the driver's JPEG header has them."""
     return bytes.fromhex(
@@ -5766,6 +5837,7 @@ def run(args, tmp):
     qt = QTest(args.qemu, 'nt98566')
     try:
         test_media_narrow(qt)
+        test_ipp_direct(qt)
     finally:
         qt.close()
 
