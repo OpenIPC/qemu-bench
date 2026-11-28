@@ -57,6 +57,7 @@ struct NvtMediaState {
     char *engine_name;
     uint32_t size;
     bool trace;
+    uint32_t wmask;             /* the byte lanes the current write covers */
     char *ai_dump;              /* AI: a directory to dump jobs and RAM to */
     uint32_t ai_dump_ram;       /* AI: the RAM the dump snapshots */
     const NvtMediaEngine *engine;
@@ -170,7 +171,7 @@ static uint64_t sie_write(NvtMediaState *s, hwaddr off, uint64_t val)
         }
         return val & ~(SIE_CTRL_RST | SIE_CTRL_LOAD);
     case SIE_INTS:
-        val = old & ~val;
+        val = old & ~(val & s->wmask);
         *reg(s, off) = val;
         sie_update_irq(s);
         return val;
@@ -437,7 +438,7 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
         return val & ~(IPP_LL_FIRE | p->self_clear);
     }
     if (off == p->ints) {
-        return *reg(s, off) & ~val;
+        return *reg(s, off) & ~(val & s->wmask);
     }
     return val;
 }
@@ -840,7 +841,7 @@ static uint64_t h26x_write(NvtMediaState *s, hwaddr off, uint64_t val)
         }
         return val & ~(H26X_CTRL_SWRST | H26X_CTRL_START);
     case H26X_INT_FLAG:
-        return *reg(s, off) & ~val;
+        return *reg(s, off) & ~(val & s->wmask);
     }
     return val;
 }
@@ -1042,7 +1043,7 @@ static uint64_t venc_write(NvtMediaState *s, hwaddr off, uint64_t val)
         }
         return val & ~(H26X_CTRL_SWRST | H26X_CTRL_START);
     case H26X_INT_FLAG:
-        return *reg(s, off) & ~val;
+        return *reg(s, off) & ~(val & s->wmask);
     }
     return val;
 }
@@ -1125,14 +1126,16 @@ static uint64_t jpg_write(NvtMediaState *s, hwaddr off, uint64_t val)
         }
         return val & ~(JPG_CTRL_SRST | JPG_CTRL_ABORT);
     case JPG_INT_STA:
-        return *reg(s, off) & ~val;
+        return *reg(s, off) & ~(val & s->wmask);
     case JPG_LUT:
         s->jpg_lut = val;
         return val;
     case JPG_LUT_DATA:
         /* table 1: the quantisation, luma then chroma, 4 bytes a word */
         if (((s->jpg_lut >> 12) & 0xF) == 1 && (s->jpg_lut & 0x3FF) < 32) {
-            stl_le_p(s->jpg_q + 4 * (s->jpg_lut & 0x3FF), val);
+            uint8_t *q = s->jpg_q + 4 * (s->jpg_lut & 0x3FF);
+
+            stl_le_p(q, (ldl_le_p(q) & ~s->wmask) | (val & s->wmask));
         }
         if (s->jpg_lut & (1u << 16)) {      /* auto-increment */
             s->jpg_lut = (s->jpg_lut & ~0x3FFu) | ((s->jpg_lut + 1) & 0x3FF);
@@ -1271,11 +1274,24 @@ static const NvtMediaEngine nvt_media_engines[] = {
       &ipp_ive },
 };
 
+/*
+ * The registers are 32 bits wide, but the kdrv_* engine code reaches them
+ * through bit-field structs, and where a field fills a byte or a
+ * half-word the compiler stores just that (ipe_eng_set_vertical_stripe_
+ * buf_reg() writes IPE's height with a strh).  That only shows when the
+ * structs sit on the registers themselves -- kdrv_ipp's direct mode,
+ * which sets the engines up "by cpu" -- and not in linked-list mode,
+ * where they are buffers in RAM.  A narrow write keeps the register's
+ * other bytes as they read.
+ */
 static uint64_t nvt_media_read(void *opaque, hwaddr off, unsigned size)
 {
     NvtMediaState *s = opaque;
-    uint64_t val = *reg(s, off);
+    unsigned shift = (off & 3) * 8;
+    uint64_t val;
 
+    off &= ~3ull;
+    val = *reg(s, off);
     if (s->engine->read) {
         s->engine->read(s, off, &val);
     }
@@ -1283,7 +1299,7 @@ static uint64_t nvt_media_read(void *opaque, hwaddr off, unsigned size)
         qemu_log("nvt-media %s: read  0x%03" HWADDR_PRIx " = 0x%08" PRIx64
                  "\n", s->engine_name, off, val);
     }
-    return val;
+    return extract64(val, shift, size * 8);
 }
 
 static void nvt_media_write(void *opaque, hwaddr off, uint64_t val,
@@ -1291,6 +1307,14 @@ static void nvt_media_write(void *opaque, hwaddr off, uint64_t val,
 {
     NvtMediaState *s = opaque;
 
+    s->wmask = 0xFFFFFFFF;
+    if (size < 4) {
+        unsigned shift = (off & 3) * 8;
+
+        off &= ~3ull;
+        val = deposit32(*reg(s, off), shift, size * 8, val);
+        s->wmask = MAKE_64BIT_MASK(shift, size * 8);
+    }
     if (s->trace) {
         qemu_log("nvt-media %s: write 0x%03" HWADDR_PRIx " = 0x%08" PRIx64
                  "\n", s->engine_name, off, val);
@@ -1315,7 +1339,7 @@ static const MemoryRegionOps nvt_media_ops = {
     .read = nvt_media_read,
     .write = nvt_media_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
 };
 

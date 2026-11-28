@@ -95,6 +95,8 @@ plays the vendor drivers (docs/novatek.md):
     frame / job / list end and SPI 6; the graphics engine's list end (no
     DMA idle), single job and reset; ISE's list; H.26x flags, reset and a
     picture (BS_LEN, a filler NAL); a JPEG of four grey MCUs;
+  - nvt-media's registers by byte and half-word, as kdrv_ipp's "by cpu"
+    setup stores them;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it;
@@ -2967,6 +2969,37 @@ def test_pixels(qt):
     qt.writel(JPG + 0x1C, 1)
 
 
+IFE, DCE, IPE = 0xF0C70000, 0xF0C20000, 0xF0C30000
+
+
+def test_media_narrow(qt):
+    print('nvt-media byte and half-word access')
+    # ipe_eng_set_vertical_stripe_buf_reg(): a strh on the register
+    qt.writel(IPE + 0x18, 0x11223344)
+    qt.cmd('writew 0x%x 0x%x' % (IPE + 0x18, 0x0780))
+    check('a half-word store sets its half of the register',
+          qt.readl(IPE + 0x18), 0x11220780)
+    qt.cmd('writeb 0x%x 0x%x' % (IPE + 0x1B, 0x55))
+    check('a byte store its byte', qt.readl(IPE + 0x18), 0x55220780)
+    check('and they read back narrow',
+          (int(qt.cmd('readw 0x%x' % (IPE + 0x1A)).split()[1], 16),
+           int(qt.cmd('readb 0x%x' % (IPE + 0x19)).split()[1], 16)),
+          (0x5522, 0x07))
+    qt.writel(IPE + 0x18, 0)
+    # a write-one-to-clear status register: only the written lanes clear
+    qt.writel(H26X + 0x004, 0xFFFFFFFF)
+    qt.writel(H26X + 0x000, 0x10)                   # reset: finish (bit 28)
+    qt.writel(H26X + 0x07C, 0)
+    qt.writel(H26X + 0x000, 0x100)                  # buffer full (bit 12)
+    qt.step(1000 * 1000)
+    before = qt.readl(H26X + 0x004)
+    qt.cmd('writeb 0x%x 0x%x' % (H26X + 0x005, 0x10))
+    check('a byte write of 1s to a status register clears its own bits and '
+          'no others', (before, qt.readl(H26X + 0x004)),
+          (0x10001000, 0x10000000))
+    qt.writel(H26X + 0x004, 0xFFFFFFFF)
+
+
 def jpeg_std_dht():
     """The Annex K Huffman tables, as the driver's JPEG header has them."""
     return bytes.fromhex(
@@ -5727,6 +5760,12 @@ def run(args, tmp):
     qt = QTest(args.qemu, 'nt98566')
     try:
         test_pixels(qt)
+    finally:
+        qt.close()
+
+    qt = QTest(args.qemu, 'nt98566')
+    try:
+        test_media_narrow(qt)
     finally:
         qt.close()
 

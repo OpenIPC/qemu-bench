@@ -1231,6 +1231,13 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   The machine links IME to IFE (`ipp-input`). DCE's and IPE's corrections
   are not applied.
 
+  The registers take byte and half-word accesses as well as words. The
+  engine code reaches them through bit-field structs, and where a field
+  fills a byte or a half-word the compiler stores only that
+  (`ipe_eng_set_vertical_stripe_buf_reg()` writes IPE's height with a
+  `strh`). In linked-list mode the structs are buffers in RAM; set up "by
+  cpu" (`kdrv_ipp`'s direct mode) they are the registers.
+
   The graphics engines and ISE do each job's work when it completes,
   from the register file as the list left it. The driver re-sends only the
   registers that changed, so the state carries over from job to job.
