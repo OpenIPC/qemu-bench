@@ -145,9 +145,8 @@ struct MStarDispState {
     MemoryRegion mop;
     QemuConsole *con;
     QEMUTimer *vblank;
-    QEMUTimer *gop_pulse;   /* one-shot: end of the GOP vsync pulse */
     qemu_irq top_irq;       /* display-top vsync */
-    qemu_irq gop_irq;       /* GOP/fbdev vsync */
+    qemu_irq mop_irq;       /* MOP vsync, INT_IRQ_DISP0 */
 
     uint32_t width;
     uint32_t height;
@@ -214,7 +213,11 @@ struct MStarDispState {
  * MOP vsync interrupt (bank 0x1405), from the i2m MHAL's _HalDispIrq*:
  * reg 0x02 bit 0 is the pending flag the mi_disp ISR reads, reg 0x0C bit 0
  * its mask; the HAL acks by setting the mask bit and clearing it again, so
- * setting the mask drops the flag. The interrupt line is the GOP vsync one.
+ * setting the mask drops the flag. The flag is display device 0's interrupt,
+ * INT_IRQ_DISP0 (SPI 52, level), the one MHAL_DISP_GetDevIrq hands out:
+ * mi_disp requests it for its ISR, and fbdev requests the same line, shared,
+ * for its vsync wait. fbdev's handler acks nothing, so the line is the flag
+ * and nothing else, low again once mi_disp has acked it.
  */
 #define MOP_IRQ_FLAG        0x08
 #define MOP_IRQ_MASK        0x30
@@ -262,12 +265,6 @@ struct MStarDispState {
 #define MSTAR_DISP_DEFAULT_H    480
 #define MSTAR_DISP_REFRESH_NS   (NANOSECONDS_PER_SECOND / 60)
 /*
- * How long the GOP vsync line is held per frame: long enough for the
- * level-based interrupt path to latch it, far shorter than a frame.
- */
-#define MSTAR_DISP_VSYNC_PULSE_NS   200000
-
-/*
  * RIU registers: 16 bits on a 4-byte stride, the high byte at +1; the
  * vendor drivers write bytes as well as halfwords.
  */
@@ -309,6 +306,11 @@ static void mstar_disp_update_top_irq(MStarDispState *s)
     bool masked = s->topregs[TOP_VSYNC_MASK / 4] & TOP_VSYNC_BIT;
 
     qemu_set_irq(s->top_irq, flag && !masked);
+}
+
+static void mstar_disp_update_mop_irq(MStarDispState *s)
+{
+    qemu_set_irq(s->mop_irq, s->mopregs[MOP_IRQ_FLAG / 4] & MOP_IRQ_VSYNC);
 }
 
 /* The video's colour: the matrix and brightness in force, the gamma. */
@@ -724,13 +726,6 @@ static void mstar_disp_scanout(MStarDispState *s)
     }
 }
 
-static void mstar_disp_gop_pulse_end(void *opaque)
-{
-    MStarDispState *s = MSTAR_DISP(opaque);
-
-    qemu_set_irq(s->gop_irq, 0);
-}
-
 static void mstar_disp_trace_cursor(MStarDispState *s);
 
 static void mstar_disp_vblank(void *opaque)
@@ -744,23 +739,11 @@ static void mstar_disp_vblank(void *opaque)
     s->topregs[TOP_VSYNC_FLAG / 4] |= TOP_VSYNC_BIT;
     mstar_disp_update_top_irq(s);
 
-    /* MOP vsync: latch its flag unless masked */
+    /* MOP vsync: latch its flag unless masked; the flag is the line */
     if (!(s->mopregs[MOP_IRQ_MASK / 4] & MOP_IRQ_VSYNC)) {
         s->mopregs[MOP_IRQ_FLAG / 4] |= MOP_IRQ_VSYNC;
     }
-
-    /*
-     * The GOP/fbdev vsync is a separate interrupt with no status
-     * register; the driver just counts it and wakes its vsync wait
-     * (sstar_FB_WaitForVsync). The interrupt path is level based, so
-     * an instantaneous pulse would be lost before the GIC samples it,
-     * and holding the line would storm the never-acked handler: hold
-     * the line for a short vsync-pulse interval instead.
-     */
-    qemu_set_irq(s->gop_irq, 1);
-    timer_mod(s->gop_pulse,
-              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              MSTAR_DISP_VSYNC_PULSE_NS);
+    mstar_disp_update_mop_irq(s);
 
     timer_mod(s->vblank,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MSTAR_DISP_REFRESH_NS);
@@ -965,6 +948,7 @@ static void mstar_disp_mop_write(void *opaque, hwaddr addr, uint64_t val,
     if ((addr & ~3) == MOP_IRQ_MASK &&
         (s->mopregs[MOP_IRQ_MASK / 4] & MOP_IRQ_VSYNC)) {
         s->mopregs[MOP_IRQ_FLAG / 4] &= ~MOP_IRQ_VSYNC;
+        mstar_disp_update_mop_irq(s);
     }
 }
 
@@ -1056,7 +1040,14 @@ static void mstar_disp_reset(DeviceState *dev)
      */
     s->topregs[TOP_VSYNC_MASK / 4] = TOP_VSYNC_BIT;
     mstar_disp_update_top_irq(s);
-    qemu_set_irq(s->gop_irq, 0);
+    /*
+     * The MOP vsync starts masked too, until mi_disp enables it
+     * (MHAL_DISP_EnableDevIrq). fbdev requests the line when it loads,
+     * before any of that, and never acks it: unmasked from reset it would
+     * hold the line up from the first frame on.
+     */
+    s->mopregs[MOP_IRQ_MASK / 4] = MOP_IRQ_VSYNC;
+    mstar_disp_update_mop_irq(s);
 }
 
 static void mstar_disp_realize(DeviceState *dev, Error **errp)
@@ -1069,8 +1060,6 @@ static void mstar_disp_realize(DeviceState *dev, Error **errp)
     qemu_console_resize(s->con, s->width, s->height);
 
     s->vblank = timer_new_ns(QEMU_CLOCK_VIRTUAL, mstar_disp_vblank, s);
-    s->gop_pulse = timer_new_ns(QEMU_CLOCK_VIRTUAL, mstar_disp_gop_pulse_end,
-                                s);
     timer_mod(s->vblank,
               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + MSTAR_DISP_REFRESH_NS);
 }
@@ -1098,7 +1087,7 @@ static void mstar_disp_init(Object *obj)
                           "mstar-disp.gamma", MSTAR_DISP_OP2_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->gamma);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->top_irq);
-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->gop_irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->mop_irq);
 }
 
 static const Property mstar_disp_properties[] = {
@@ -1108,8 +1097,8 @@ static const Property mstar_disp_properties[] = {
 
 static const VMStateDescription vmstate_mstar_disp = {
     .name = TYPE_MSTAR_DISP,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(gopregs, MStarDispState,
                              MSTAR_DISP_GOP_NUM_REGS),
@@ -1124,7 +1113,6 @@ static const VMStateDescription vmstate_mstar_disp = {
         VMSTATE_UINT16_ARRAY(mopregs, MStarDispState,
                              MSTAR_DISP_MOP_NUM_REGS),
         VMSTATE_TIMER_PTR(vblank, MStarDispState),
-        VMSTATE_TIMER_PTR(gop_pulse, MStarDispState),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -129,7 +129,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 
 /* GIC SPIs, which are also the vendor DTS interrupt numbers. */
 #define SS_SPI_FSP          37
-#define SS_SPI_GOP_VSYNC    52
+#define SS_SPI_DISP0        52          /* INT_IRQ_DISP0, the MOP vsync */
 #define SS_SPI_SATA         50
 #define SS_SPI_GE           57
 #define SS_SPI_EMAC         58
@@ -2587,7 +2587,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_DISP_TOP));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
-                           ss_spi(gic, intc, SS_SPI_GOP_VSYNC));
+                           ss_spi(gic, intc, SS_SPI_DISP0));
 
         /*
          * The video decoder, a Chips&Media WAVE5 VPU (mi_vdec: ioremap of

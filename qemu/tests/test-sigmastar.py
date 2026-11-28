@@ -94,6 +94,7 @@ SATA = 0x1F345000
 VPU = 0x1F344800
 GE = riu(0x1409, 0)
 TOP = riu(0x1128, 0)
+MOP = riu(0x1405, 0)
 
 IPL_SIZE = 0x200
 JEDEC = 0xC22018
@@ -391,6 +392,22 @@ def test_display(qt):
     check('vsync latched', qt.readw(TOP + 0x08) & 8, 8)
     qt.writew(TOP + 0x08, 8)
     check('W1C clears it', qt.readw(TOP + 0x08) & 8, 0)
+    # MOP vsync, INT_IRQ_DISP0 (SPI 52, MS_IRQ 20): the flag is the line
+    check('MOP vsync masked from reset', qt.readw(MOP + 0x30) & 1, 1)
+    check('nothing latched while masked',
+          (qt.readw(MOP + 0x08) & 1, intc_raw(qt, 20)), (0, 0))
+    qt.writew(MOP + 0x30, 0)                        # MHAL_DISP_EnableDevIrq
+    qt.step(20000000)
+    check('MOP vsync latched, the line up',
+          (qt.readw(MOP + 0x08) & 1, intc_raw(qt, 20)), (1, 1))
+    qt.writew(MOP + 0x30, 1)                        # the HAL's ack: mask,
+    qt.writew(MOP + 0x30, 0)                        # unmask
+    check('the ack drops flag and line until the next frame',
+          (qt.readw(MOP + 0x08) & 1, intc_raw(qt, 20)), (0, 0))
+    qt.step(20000000)
+    check('and the next frame raises them again',
+          (qt.readw(MOP + 0x08) & 1, intc_raw(qt, 20)), (1, 1))
+    qt.writew(MOP + 0x30, 1)
 
 
 def vpu_cmd(qt, cmd, inst=None, opt=None):
