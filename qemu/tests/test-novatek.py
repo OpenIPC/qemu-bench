@@ -51,6 +51,10 @@ plays the vendor drivers (docs/novatek.md):
     four-byte chunks, the DT / DR / BERR status and SPI 41, a NACK from an
     empty address followed by the driver's lone STOP, an i2cdetect-style
     quick write, and the empty second and third controllers;
+  - the OmniVision sensor on I2C 0: an OS05A10 (sensor=os05a10) reading
+    its ID 53 05 41 at 0x300A and its second ID 1c 05 0a 01 at 0x6000,
+    the one nvt_sen_os05a10.ko probes, and an OS04A10 reading 53 04 41
+    and zeros at 0x6000;
   - nvt-spi, the way spi-na51055.c drives it: the SPI_EN and SPICS_VALUE
     read-backs nvt_spi_setup() loops on, the "cs" line, the mode strobes
     not sticking, a
@@ -1134,6 +1138,26 @@ def test_i2c(qt):
     for base, name in ((I2C1, 'I2C 1'), (I2C2, 'I2C 2')):
         sts = i2c_chunk(qt, 1, 0x30 << 1, start=True, stop=True, base=base)
         check('%s is empty' % name, sts & I2C_BERR, I2C_BERR)
+
+
+def ov_read(qt, reg, length):
+    """A 16-bit register address to the OmniVision sensor at 0x36, then a
+    repeated-START read."""
+    i2c_write(qt, 0x36, [reg >> 8, reg & 0xFF], stop=False)
+    return i2c_read(qt, 0x36, length)[1]
+
+
+def test_ov_sensor_id(qt, sensor):
+    print('OmniVision sensor ID (sensor=%s)' % sensor)
+    qt.writel(I2C0 + 0x00, I2C_INTR_ALL)
+    if sensor == 'os05a10':
+        check('0x300A: 53 05 41', ov_read(qt, 0x300A, 3), b'\x53\x05\x41')
+        check('0x6000: the second ID, 1c 05 0a 01, most significant byte '
+              'first', ov_read(qt, 0x6000, 4), b'\x1c\x05\x0a\x01')
+    else:
+        check('0x300A: 53 04 41', ov_read(qt, 0x300A, 3), b'\x53\x04\x41')
+        check('0x6000 reads zeros: no second ID', ov_read(qt, 0x6000, 4),
+              bytes(4))
 
 
 # ---- nvt-spi -----------------------------------------------------------------
@@ -5613,6 +5637,13 @@ def run(args, tmp):
         test_i2c(qt)
     finally:
         qt.close()
+
+    for sensor in ('os05a10', 'os04a10'):
+        qt = QTest(args.qemu, 'nt98566,sensor=' + sensor)
+        try:
+            test_ov_sensor_id(qt, sensor)
+        finally:
+            qt.close()
 
     qt = QTest(args.qemu, 'nt98566',
                ['-device', 'w25q80,bus=spi,id=flash'])
