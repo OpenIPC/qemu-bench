@@ -958,6 +958,10 @@ gives it as its `sp2-clk` clock output. `nvt-top` passes it on to its
 takes it from there. The two fields come out of reset as PLL6 / 20,
 15 MHz, the value an E340 shows under every firmware, none of which
 writes them. Another rate scales every step time, as on the real chip.
+The gate comes out of reset closed, the one CG gate that does: an E340
+under OpenIPC, whose kernel registers no clock for that bit, reads
+`0x74` as `0xB0562FF5`, and the stock firmware opens it from a start-up
+script (`0xF0562FF5`).
 
 Without the clock the chip still answers on the bus and stores writes. A
 run bit reads back clear at once, nothing moves, `0x0A` reads 0, and the

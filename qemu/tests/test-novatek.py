@@ -6223,6 +6223,8 @@ def run(args, tmp):
         print('nt98566')
         check('same die, same chip ID', qt.readl(TOP + 0xF0) >> 16, 0x7021)
         check('no card: C_GPIO 9 high', qt.readl(GPIO + 0x00) >> 9 & 1, 1)
+        check('SP2_CLK gate (CLK_EN1 bit 30) closed out of reset, the rest '
+              'open', qt.readl(CG + 0x74), 0xBFFFFFFF)
     finally:
         qt.close()
 
