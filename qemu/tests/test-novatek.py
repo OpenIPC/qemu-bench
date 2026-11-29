@@ -56,6 +56,7 @@ plays the vendor drivers (docs/novatek.md):
     not sticking, a
     polled byte on an empty bus with TDR_EMPTY / RDR_FULL, four packets
     in one TDR write fetching the JEDEC ID of a w25q80 put on one bus,
+    SPICS_VALUE deselecting the flash and ending its command,
     two-byte packets reaching it as two bytes each in both bit orders,
     RDR_FULL through INTEN on interrupts 35 / 36 / 37, and the interrupt
     and "cs" lines driven again after a migration;
@@ -1169,13 +1170,10 @@ def spi_word(qt, base, val, packets=1):
     return qt.readl(base + 0x20)
 
 
-def spi_cs(qt, base, level, slave=None):
-    """nvt_spi_set_npcs(), then the board's wire from "cs" to a slave."""
+def spi_cs(qt, base, level):
+    """nvt_spi_set_npcs()."""
     qt.writel(base + 0x00, SPI_EN | (SPI_CS if level else 0))
-    level = bool(qt.readl(base + 0x00) & SPI_CS)
-    if slave:
-        qt.cmd('set_irq_in %s ssi-gpio-cs 0 %d' % (slave, level))
-    return level
+    return bool(qt.readl(base + 0x00) & SPI_CS)
 
 
 def test_spi(qt):
@@ -1201,35 +1199,39 @@ def test_spi(qt):
           (qt.readl(base + 0x00), qt.irqs.get(0)), (SPI_EN, False))
 
     # which bus the command line's flash landed on is QEMU's choice
-    ids = []
+    idle, ids = [], []
     for b, _ in NVT_SPI:
         spi_setup(qt, b)
+        idle.append(spi_word(qt, b, 0x9F, packets=4))
+        spi_cs(qt, b, 0)
         ids.append(spi_word(qt, b, 0x9F, packets=4))
-    check('four packets per TDR write, the first from the low byte: '
-          'JEDEC ID ef 50 14 after the command byte, on one bus',
+        spi_cs(qt, b, 1)
+    check('SPICS_VALUE high deselects the flash: a JEDEC read finds '
+          'nothing on any bus', idle, [0, 0, 0])
+    check('selected, four packets per TDR write, the first from the low '
+          'byte: JEDEC ID ef 50 14 after the command byte, on one bus',
           sorted('%08x' % (v or 0) for v in ids),
           ['00000000', '00000000', '1450ef00'])
 
-    # The machine attaches no slave and wires "cs" to nothing.  A flash
-    # from the command line has no chip select wire, so its CS input never
-    # moves and it sees no end of a command.  The read above is the
-    # flash's first command since reset and needs no boundary.  A second
-    # command does, so spi_cs() drives the flash's CS input to the level
-    # SPICS_VALUE reads back, as a board that attaches a slave would wire
-    # it.
     base = NVT_SPI[[bool(v) for v in ids].index(True)][0]
-    flash = '/machine/peripheral/flash'
+    spi_cs(qt, base, 0)
+    spi_word(qt, base, 0x9F)
+    spi_cs(qt, base, 1)
+    spi_cs(qt, base, 0)
+    jedec = spi_word(qt, base, 0x9F, packets=4) or 0
+    check('deselecting ends a command: a JEDEC read cut after its command '
+          'byte, then a whole one', '%08x' % jedec, '1450ef00')
     for lsb, tdr, want, order in (
             (False, 0x00009F00, 0x501400EF, 'the high byte first'),
             (True, 0x0000009F, 0x1450EF00, 'LSB first, the low byte first')):
-        spi_cs(qt, base, 1, flash)
+        spi_cs(qt, base, 1)
         spi_setup(qt, base, lsb=lsb, bits=16)
-        spi_cs(qt, base, 0, flash)
+        spi_cs(qt, base, 0)
         check('two two-byte packets go out as four bytes, %s: JEDEC ID ef '
               '50 14 after the command byte' % order,
               '%08x' % (spi_word(qt, base, tdr, packets=2) or 0),
               '%08x' % want)
-    spi_cs(qt, base, 1, flash)
+    spi_cs(qt, base, 1)
     spi_setup(qt, base)
 
     base, spi = next(c for c, v in zip(NVT_SPI, ids) if v == 0)
