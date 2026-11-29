@@ -133,6 +133,10 @@ plays the vendor drivers (docs/novatek.md):
     enable, and playing to a wav audiodev;
   - nvt-otp: power-up and ready, a read starting, finishing and reading a
     blank word, the done bit cleared by writing it back;
+  - nvt-rng, the way nvt-rng.c drives it: the control word out of reset
+    and after the driver's init, a fresh non-zero word on every data
+    read, the empty registers, TDES_DONE in about one control read in
+    ten and not stored by a write, the words repeated under one -seed;
   - the flash boot ROM: a synthetic NVT image (device tree at 0x10000,
     BCL1/LZ-packed "U-Boot") leaves U-Boot unpacked at
     /nvt_memory_cfg/uboot, the device tree and the "LD_NVT" SHMINFO where
@@ -3249,6 +3253,71 @@ def test_otp(qt):
     check('efuse_close: not ready again', qt.readl(OTP + 0x30) & 1, 0)
 
 
+RNG = 0xF0680000
+
+
+def rng_words(qemu, tmp, seed):
+    """Four data words read by a guest program under -seed.
+
+    The reads come from the vCPU, whose thread -seed seeds.  qtest's
+    accesses run in the main loop, which on macOS is a thread -seed
+    does not reach.
+    """
+    prog = [0xE300000C, 0xE34F0068,     # movw/movt r0, #0xF068000C
+            0xE3001000, 0xE3401010,     # movw/movt r1, #0x00100000
+            0xE3A02004,                 # mov   r2, #4
+            0xE5903000,                 # 1: ldr r3, [r0]
+            0xE4813004,                 #    str r3, [r1], #4
+            0xE2522001,                 #    subs r2, r2, #1
+            0x1AFFFFFB,                 #    bne 1b
+            0xEAFFFFFE]                 # b .
+    kernel = os.path.join(tmp, 'rng.bin')
+    open(kernel, 'wb').write(struct.pack('<%dI' % len(prog), *prog))
+    p = subprocess.Popen([qemu, '-M', 'nt98566', '-kernel', kernel,
+                          '-seed', str(seed), '-display', 'none',
+                          '-nodefaults', '-monitor', 'stdio'],
+                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT, text=True)
+    time.sleep(1)
+    out, _ = p.communicate('xp /4wx 0x100000\nquit\n', timeout=30)
+    m = re.search(r'0*100000: (.*)', out)
+    return m.group(1).split() if m else None
+
+
+def test_rng(qemu, tmp):
+    print('nvt-rng')
+    qt = QTest(qemu, 'nt98566')
+    try:
+        check('control out of reset', qt.readl(RNG) & ~(1 << 16), 0x00180070)
+        qt.writel(RNG, qt.readl(RNG) | 0x300)
+        check('control after nvt_rng_init() ORs CASR and POST',
+              qt.readl(RNG) & ~(1 << 16), 0x00180370)
+        words = [qt.readl(RNG + 0x0C) for _ in range(256)]
+        check('256 data reads: no zero, no repeat',
+              (0 in words, len(set(words))), (False, 256))
+        ones = sum(bin(w).count('1') for w in words)
+        check('about half the data bits set', 3800 < ones < 4400, True)
+        check('0x04, 0x08 and 0x10 to 0x20 read 0',
+              [qt.readl(RNG + o) for o in (4, 8, 0x10, 0x14, 0x18, 0x1C,
+                                           0x20)], [0] * 7)
+        ctrl = [qt.readl(RNG) for _ in range(1000)]
+        done = sum(c >> 16 & 1 for c in ctrl)
+        check('TDES_DONE in about one control read in ten',
+              50 < done < 160, True)
+        check('and nothing else in control moves',
+              sorted({c & ~(1 << 16) for c in ctrl}), [0x00180370])
+        qt.writel(RNG, 0x00180370 | (1 << 16))
+        check('a write of TDES_DONE does not stick',
+              sum(qt.readl(RNG) >> 16 & 1 for _ in range(200)) < 60, True)
+    finally:
+        qt.close()
+    first = rng_words(qemu, tmp, 7)
+    check('a guest reads words', first is not None and
+          '0x00000000' not in first, True)
+    check('-seed repeats them', rng_words(qemu, tmp, 7), first)
+    check('another seed, other words', rng_words(qemu, tmp, 8) != first, True)
+
+
 # ---- flash boot ROM ----------------------------------------------------
 
 def fdt_blob(tree):
@@ -6115,6 +6184,9 @@ def test_fdt(qemu, tmp):
     check('the USB host and OTP nodes ehci-na51089.c needs',
           b'nvt,ehci-nvtivot\0' in data and b'nvt,nvt_otp\0' in data, True)
     check('the PWM node pwm-na51055.c binds', b'nvt,nvt_pwm\0' in data, True)
+    check('the RNG node nvt-rng.c binds: rng@f0680000, nvt,nvt_rng',
+          find_nodes(data, ['rng@f0680000'])[0] > 0 and
+          b'nvt,nvt_rng\0' in data, True)
     check('the HDAL media nodes, units and limits',
           find_nodes(data, ['sie@f0c00000', 'ime@f0c40000', 'h26x@f0a10000',
                             'jpg@f0a00000', 'dai@f0630000', 'nvtmpp',
@@ -11868,6 +11940,7 @@ def run(args, tmp):
     finally:
         qt.close()
 
+    test_rng(args.qemu, tmp)
     test_uart_rx_after_fifo_reset(args.qemu, tmp)
     test_fdt(args.qemu, tmp)
     test_na51055(args.qemu, tmp)
