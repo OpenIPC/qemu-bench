@@ -1851,7 +1851,7 @@ def test_motor_ms41929(qt):
 
 
 def test_motor_ms32006(qt):
-    print('ingenic-ms32006 (sample_motor_i2c on I2C1)')
+    print('ms32006 (sample_motor_i2c on I2C1)')
     i2c1 = I2C0 + 0x1000
     qt.writel(i2c1 + 0x6C, 0)
     qt.writel(i2c1 + 0x04, 0x10)

@@ -1619,9 +1619,13 @@ static void ingenic_init(MachineState *ms)
         qdev_connect_gpio_out_named(gpio, "drive", 32 + 26,
                                     qdev_get_gpio_in_named(m, "reset", 0));
     } else if (ims->motor && !strcmp(ims->motor, "ms32006")) {
-        I2CSlave *m = i2c_slave_new("ingenic-ms32006", 0x10);
+        I2CSlave *m = i2c_slave_new("ms32006", 0x10);
+        Clock *clk = clock_new(OBJECT(ims), "motor-refclk");
 
+        /* the sample computes its speeds for a 24 MHz reference */
+        clock_set_hz(clk, 24000000);
         object_property_add_child(OBJECT(ims), "motor-chip", OBJECT(m));
+        qdev_connect_clock_in(DEVICE(m), "clk", clk);
         i2c_slave_realize_and_unref(m, I2C_BUS(qdev_get_child_bus(
                                     i2c[info->num_i2c > 1 ? 1 : 0], "i2c")),
                                     &error_fatal);
