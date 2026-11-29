@@ -20,7 +20,8 @@ IPL, U-Boot and kernel drivers (docs/sigmastar.md):
   - sstar-uhc: EHCI capability registers through the halves, a USB
     keyboard on the root port;
   - SATA: the AHCI capability registers, a disk on port 0;
-  - mstar-ge reads idle; mstar-disp latches vsync and clears it on W1C;
+  - mstar-ge reads idle; mstar-disp latches vsync and clears it on W1C,
+    and shows a MOP window cropped at even and odd ADDR16 offsets;
   - outside qtest: machine state migrates to a file and back, and a
     file-backed flash blocks migration.
 
@@ -145,6 +146,9 @@ class QTest:
 
     def readb(self, a):
         return int(self.cmd('readb 0x%x' % a).split()[1], 16)
+
+    def write(self, a, data):
+        self.cmd('write 0x%x %d 0x%s' % (a, len(data), data.hex()))
 
     def step(self, ns):
         self.cmd('clock_step %d' % ns)
@@ -408,6 +412,53 @@ def test_display(qt):
     check('and the next frame raises them again',
           (qt.readw(MOP + 0x08) & 1, intc_raw(qt, 20)), (1, 1))
     qt.writew(MOP + 0x30, 1)
+
+
+def screendump(qt, mon, name):
+    """The console as (width, height, RGB bytes), through the monitor."""
+    ppm = os.path.join(qt.dir, name)
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(mon)
+    c.sendall(('screendump %s\n' % ppm).encode())
+    data = b''
+    for i in range(50):
+        if os.path.exists(ppm):
+            data = open(ppm, 'rb').read()
+            hdr = data.split(b'\n', 3)
+            if len(hdr) == 4:
+                w, h = map(int, hdr[1].split())
+                if len(hdr[3]) >= w * h * 3:
+                    c.close()
+                    return w, h, hdr[3]
+        time.sleep(0.1)
+    c.close()
+    raise RuntimeError('no screendump in ' + ppm)
+
+
+def test_mop_crop(qt, mon):
+    print('mstar-disp: MOP window crop (ADDR16)')
+    # One 16x2 NV12 window, nothing else on: the console is the window.
+    # Luma 128; every chroma pair Cb 0x40, Cr 0xc0 (red, little blue).
+    Y, C = 0x100000, 0x101000                       # DRAM offsets
+    qt.write(DRAM + Y, bytes([128]) * 64)
+    qt.write(DRAM + C, bytes([0x40, 0xc0]) * 32)
+    w0 = MOP + 0x200
+    for reg, v in ((0x08, Y >> 4 & 0xffff), (0x0c, Y >> 20),
+                   (0x10, C >> 4 & 0xffff), (0x14, C >> 20),
+                   (0x18, 0), (0x1c, 15), (0x20, 0), (0x24, 1),
+                   (0x28, 2), (0x2c, 15), (0x30, 1),     # pitch 32, 16x2
+                   (0x34, 0x1000), (0x38, 0x1000), (0x00, 1)):
+        qt.writew(w0 + reg, v)
+    for xoff in (0, 1, 2, 15):
+        # mi_disp's crop: x & 15 in ADDR16, the rest in the addresses
+        # (left at the pair the crop starts in, which the hardware does).
+        qt.writew(w0 + 0x04, xoff << 9)
+        w, h, px = screendump(qt, mon, 'mop%d.ppm' % xoff)
+        first, last = px[0:3], px[(w - 1) * 3:w * 3]
+        check('crop x+%d: %dx%d, Cb and Cr in place, first and last pixel'
+              % (xoff, w, h),
+              [p[0] > 200 and p[2] < 40 for p in (first, last)], [True] * 2)
+    qt.writew(w0, 0)
 
 
 def vpu_cmd(qt, cmd, inst=None, opt=None):
@@ -4779,6 +4830,7 @@ def main():
     out = os.path.join(tmp, 'uart.out')
     pcap = os.path.join(tmp, 'net.pcap')
     disk = os.path.join(tmp, 'disk.img')
+    mon = os.path.join(tmp, 'mon.sock')
     make_image(path)
     open(disk, 'wb').truncate(1 << 20)
     qt = QTest(args.qemu, 'ssr621q,flash-file=' + path,
@@ -4787,7 +4839,8 @@ def main():
                 '-net', 'nic,netdev=n0,model=sstar-emac',
                 '-object', 'filter-dump,id=f0,netdev=n0,file=' + pcap,
                 '-device', 'usb-kbd,bus=usb-bus.0',
-                '-drive', 'if=ide,index=0,format=raw,file=' + disk])
+                '-drive', 'if=ide,index=0,format=raw,file=' + disk,
+                '-monitor', 'unix:%s,server=on,wait=off' % mon])
     try:
         test_boot_rom(qt)
         test_riu(qt)
@@ -4798,6 +4851,7 @@ def main():
         test_uhc(qt)
         test_sata(qt)
         test_display(qt)
+        test_mop_crop(qt, mon)
         test_vpu(qt)
     finally:
         qt.close()

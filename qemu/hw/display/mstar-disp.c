@@ -449,8 +449,13 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
     dh = MIN(sy1, sh - 1) - sy0 + 1;
 
     /* One source row at a time: the guest picks pitch and height. */
+    /*
+     * The chroma row starts at the pair holding the crop's first pixel: an
+     * odd ADDR16 lands it on that pair's Cr, so the pairs are counted from
+     * the even byte before it, two more bytes read for the last one.
+     */
     yrow = g_malloc(w);
-    crow = g_malloc(w);
+    crow = g_malloc(w + 2);
     for (y = 0; y < dh; y++) {
         uint32_t srcy = MIN((uint64_t)y * vratio / MOP_RATIO_ONE, h - 1);
         uint32_t *d = dst + (sy0 + y) * sw + sx0;
@@ -463,15 +468,16 @@ static bool mstar_disp_draw_mop_win(MStarDispState *s, int n, uint32_t *dst,
             address_space_read(&address_space_memory,
                                mstar_disp_dram(caddr,
                                                (uint64_t)(srcy / 2) * pitch +
-                                               xoff),
-                               MEMTXATTRS_UNSPECIFIED, crow, w);
+                                               (xoff & ~1u)),
+                               MEMTXATTRS_UNSPECIFIED, crow, w + 2);
             last = srcy;
         }
         for (x = 0; x < dw; x++) {
             uint32_t srcx = MIN((uint64_t)x * hratio / MOP_RATIO_ONE, w - 1);
             int yy = yrow[srcx];
-            int uu = crow[srcx & ~1u] - 128;         /* Cb */
-            int vv = crow[(srcx & ~1u) + 1] - 128;   /* Cr */
+            uint32_t cx = (srcx + (xoff & 1)) & ~1u;
+            int uu = crow[cx] - 128;                 /* Cb */
+            int vv = crow[cx + 1] - 128;             /* Cr */
 
             d[x] = mstar_disp_yuv(col, yy, uu, vv);
         }
