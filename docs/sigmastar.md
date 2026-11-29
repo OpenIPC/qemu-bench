@@ -763,7 +763,7 @@ its edge "FIQ" group (mask `0x44`, polarity `0x48`, write-1-to-clear status
 |---|---|
 | 37 | FSP |
 | 50 | SATA |
-| 52, 82 | GOP vsync, display top vsync |
+| 52, 82 | MOP vsync (`INT_IRQ_DISP0`: mi_disp, shared by fbdev), display top vsync |
 | 53 | video decoder (VPU) |
 | 57 | GE |
 | 58 | EMAC |
