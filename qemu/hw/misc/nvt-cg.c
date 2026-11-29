@@ -20,6 +20,14 @@
  *                        its clock (nvt_composite_gate_clk_prepare,
  *                        DO_RESET), and U-Boot does it by hand -- e.g.
  *                        0x84 bits 2 / 3 / 14 for the SDIO hosts
+ *   SP2_CLK              the second special clock, a reference a board
+ *                        can route to a pad for an external chip: the
+ *                        "sp2-clk" clock output (NA51089 only).  Source
+ *                        0x24 [11:10] (0 480 MHz, 2 PLL5, 3 PLL6: the
+ *                        Reolink E340's stepper driver takes 15 MHz from
+ *                        PLL6 / 20, and those are the reset values),
+ *                        divided by 0x40 [31:24] + 1, gated by 0x74 bit
+ *                        30 (pll.h CG_EN 62)
  *   PLLn base + 0x20/0x24/0x28  ratio bytes 0/1/2; rate = 12 MHz *
  *                        ratio / 131072 (nvt_pll_clk_recalc_rate)
  *
@@ -53,6 +61,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
+#include "hw/clock.h"
+#include "hw/qdev-clock.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
@@ -73,6 +83,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtCgState, NVT_CG)
 #define CG_SYS_RESET2       0x88
 #define CG_RESET_LINES      96
 #define CG_CLK_EN_LINES     128
+#define CG_PERI_CLK_RATE1   0x24
+#define CG_PERI_CLK_DIV1    0x40
+#define CG_CLK_EN1          0x74
+#define CG_SP2_CLK_EN       (1u << 30)
+#define CG_PLL5_RATE0       0x4560
+#define CG_PLL6_RATE0       0x44E0
 
 #define CPU_CLK_SEL_PLL8    1
 
@@ -83,6 +99,7 @@ struct NvtCgState {
     uint32_t regs[NVT_CG_SIZE / 4];
     qemu_irq sys_reset[CG_RESET_LINES];
     qemu_irq clk_en[CG_CLK_EN_LINES];
+    Clock *sp2_clk;
     uint8_t layout;
     uint32_t sleep_reg;
     bool trace;
@@ -240,6 +257,39 @@ unsigned nvt_cg_audio_rate(DeviceState *dev)
     return best;
 }
 
+static uint64_t nvt_cg_pll_hz(NvtCgState *s, hwaddr rate0)
+{
+    uint64_t ratio = (s->regs[rate0 / 4] & 0xFF) |
+                     (s->regs[rate0 / 4 + 1] & 0xFF) << 8 |
+                     (s->regs[rate0 / 4 + 2] & 0xFF) << 16;
+
+    return 12000000 * ratio / 131072;
+}
+
+static uint32_t nvt_cg_sp2_hz(NvtCgState *s)
+{
+    uint64_t hz;
+
+    if (s->layout != CG_LAYOUT_NA51089 ||
+        !(s->regs[CG_CLK_EN1 / 4] & CG_SP2_CLK_EN)) {
+        return 0;
+    }
+    switch ((s->regs[CG_PERI_CLK_RATE1 / 4] >> 10) & 3) {
+    case 0:
+        hz = 480000000;
+        break;
+    case 2:
+        hz = nvt_cg_pll_hz(s, CG_PLL5_RATE0);
+        break;
+    case 3:
+        hz = nvt_cg_pll_hz(s, CG_PLL6_RATE0);
+        break;
+    default:
+        return 0;
+    }
+    return hz / ((s->regs[CG_PERI_CLK_DIV1 / 4] >> 24) + 1);
+}
+
 static uint64_t nvt_cg_read(void *opaque, hwaddr offset, unsigned size)
 {
     NvtCgState *s = opaque;
@@ -285,6 +335,7 @@ static void nvt_cg_write(void *opaque, hwaddr offset, uint64_t val,
     if (s->layout == CG_LAYOUT_NA51068) {
         return;
     }
+    clock_update_hz(s->sp2_clk, nvt_cg_sp2_hz(s));
     if (offset >= CG_CLK_EN0 && offset <= CG_CLK_EN3) {
         for (bit = 0; bit < 32; bit++) {
             if (changed & (1u << bit)) {
@@ -333,6 +384,7 @@ static void nvt_cg_reset(DeviceState *dev)
         for (off = CG51068_RESET_FIRST; off <= CG51068_RESET_LAST; off += 4) {
             s->regs[off / 4] = 0xFFFFFFFF;
         }
+        clock_update_hz(s->sp2_clk, 0);
         return;
     }
     s->regs[CG_SYS_CLK_RATE / 4] = CPU_CLK_SEL_PLL8;
@@ -342,12 +394,22 @@ static void nvt_cg_reset(DeviceState *dev)
     for (off = CG_SYS_RESET0; off <= CG_SYS_RESET2; off += 4) {
         s->regs[off / 4] = 0xFFFFFFFF;
     }
+    /*
+     * SP2_CLK comes up as PLL6 / 20, 15 MHz.  A Reolink E340 has these
+     * two fields set under any firmware, and nothing in its loader,
+     * U-Boot or kernels writes them.
+     */
+    if (s->layout == CG_LAYOUT_NA51089) {
+        s->regs[CG_PERI_CLK_RATE1 / 4] = 3u << 10;
+        s->regs[CG_PERI_CLK_DIV1 / 4] = 0x13u << 24;
+    }
     for (i = 0; i < CG_RESET_LINES; i++) {
         qemu_irq_lower(s->sys_reset[i]);
     }
     for (i = 0; i < CG_CLK_EN_LINES; i++) {
         qemu_irq_raise(s->clk_en[i]);
     }
+    clock_update_hz(s->sp2_clk, nvt_cg_sp2_hz(s));
 }
 
 static void nvt_cg_realize(DeviceState *dev, Error **errp)
@@ -368,6 +430,7 @@ static void nvt_cg_init(Object *obj)
                              CG_RESET_LINES);
     qdev_init_gpio_out_named(DEVICE(obj), s->clk_en, "clk-en",
                              CG_CLK_EN_LINES);
+    s->sp2_clk = qdev_init_clock_out(DEVICE(obj), "sp2-clk");
 }
 
 /*
@@ -380,6 +443,8 @@ static int nvt_cg_post_load(void *opaque, int version_id)
     NvtCgState *s = opaque;
     int i;
 
+    /* set, with no update: whatever takes this clock migrates its own */
+    clock_set_hz(s->sp2_clk, nvt_cg_sp2_hz(s));
     if (s->layout == CG_LAYOUT_NA51068) {
         return 0;
     }

@@ -86,7 +86,7 @@ From `nvt-basic.dtsi`, `nvt-peri.dtsi` and U-Boot's
 | SDIO 1 / 2 | `0xF0420000` / `0xF0500000` | 30 / 31 | `nvt-sdio`, an SD card from `-drive if=sd,index=0` / `1` |
 | SDIO 3 (eMMC host) | `0xF0510000` | 32 | `nvt-sdio`, an eMMC from `-drive if=sd,index=2` |
 | PWM | `0xF0210000` | 26 | `nvt-pwm` |
-| I2C 1 / 2 / 3 | `0xF0220000` / `0xF0350000` / `0xF03A0000` | 41 / 42 / 60 | `nvt-i2c` (`/dev/i2c-0..2`); `sensor=` puts a sensor on the first |
+| I2C 1 / 2 / 3 | `0xF0220000` / `0xF0350000` / `0xF03A0000` | 41 / 42 / 60 | `nvt-i2c` (`/dev/i2c-0..2`); `sensor=` puts a sensor on the first, `ptz=` a stepper driver on the third |
 | SPI 1 / 2 / 3 | `0xF0230000` / `0xF0320000` / `0xF0340000` | 35 / 36 / 37 | `nvt-spi` (`spi0..2`), empty buses |
 | USB 2.0 (FOTG200) | `0xF0600000`, alias `0xFF600000` | 27 | `nvt-usb`, host side; devices from `-device usb-*` |
 | OTP / eFuse | `0xF0660000` | | `nvt-otp`, blank |
@@ -905,6 +905,129 @@ naming the part. `test-novatek.py` replays the driver's chunk sequences:
 the chip-ID read (address write, repeated START, read), writes and reads
 that span two chunks, a NACK and its STOP, and the `i2cdetect` quick
 write.
+
+## Pan / tilt and the IR-cut filter (`ptz=ms32006`)
+
+`-M nt98566,ptz=ms32006` attaches the pan / tilt head of the Reolink E340
+as `/machine/ptz-chip`: an `ms32006` stepper driver at 0x10 on I2C 2
+(`/dev/i2c-2`, `0xF03A0000`), the two motors behind it and the IR-cut
+filter whose coil the same chip drives. The default is `ptz=none`, and
+the address then NACKs, which is what the E340's stock application meets
+on a machine without the option.
+
+The part is named MS32006 in the E340's vendor code and behaves like a
+TMI8150-family part. No register map for the I2C variant is public. The
+model is built from three sources: captures on a real E340, the vendor
+code of its stock firmware, and the Ingenic SDKs' `sample_motor_i2c`,
+which drives a chip of the same name, at the same address, with the same
+registers. It is one model for both families (`hw/i2c/ms32006.c`,
+[ingenic.md](ingenic.md) for the Ingenic side).
+
+| Register | Use |
+|---|---|
+| `0x00` | bit 0 out of reset, bit 7 motor type (both drivers set it), bits 2 / 1 stop motor A / B (the Ingenic sample calls them pause) |
+| `0x01`, `0x02` | motor A step period, 14 bits, bits 13:8 in `0x02` [5:0]; a step takes `period * 128` reference clock cycles. `0x02` bit 7 (half steps in the Ingenic sample) and bit 6 are stored |
+| `0x03`, `0x04` | motor A step count, 12 bits, bits 11:8 in `0x04` [3:0]; `0x04` bit 7 arms the output, bit 6 is the direction, bits 5:4 are stored |
+| `0x05`..`0x08` | the same for motor B |
+| `0x09` | bit 7 / bit 6 load and run motor A / B, reading 1 until the run ends; written during a run, the bit queues one more run behind it. Bit 3 / bit 2 drive the IR-cut coil one way or the other while set |
+| `0x0A` | `0x21` with the reference clock, `0x00` without |
+| `0x0B`, `0x0C` | motor A status: `0x0B` bit 7 set once the chip left reset with a clock, bit 6 while a run is queued, bit 4 while stepping, bits 3:0 with `0x0C` the steps of the current run |
+| `0x0D`, `0x0E` | the same for motor B |
+
+A read returns the addressed register for every byte, so sixteen bytes
+read at register 0 are sixteen copies of it. The vendor code reads its
+status as two bytes at `0x8B` and `0x8D`, so bit 7 of the register number
+is taken to select auto-increment. The E340 firmware computes `period =
+(15000000 / speed) >> 7`: speed 600, its default, is one step every
+1.664 ms.
+
+### The reference clock
+
+The chip times its steps by a reference clock, and on the E340 that is
+the SoC's SP2_CLK on pad D_GPIO4. Three things have to hold for it to be
+there:
+
+- CG `0x74` bit 30, the SP2_CLK gate;
+- TOP `0x18` [11:10] = 3, SP2_CLK on its third pad;
+- TOP `0xD0` bit 4 = 0, D_GPIO4 not a GPIO.
+
+`nvt-cg` computes the rate from the source select in CG `0x24` [11:10]
+(0 480 MHz, 2 PLL5, 3 PLL6) and the divider in CG `0x40` [31:24], and
+gives it as its `sp2-clk` clock output. `nvt-top` passes it on to its
+`sp2-clk-pad` output while the pad is routed, and the chip's `clk` input
+takes it from there. The two fields come out of reset as PLL6 / 20,
+15 MHz, the value an E340 shows under every firmware, none of which
+writes them. Another rate scales every step time, as on the real chip.
+
+Without the clock the chip still answers on the bus and stores writes. A
+run bit reads back clear at once, nothing moves, `0x0A` reads 0, and the
+status bytes read `0x00` after a reset. That is what an E340 does under
+a kernel that leaves the pad a GPIO or the gate closed: OpenIPC's kernel
+did both (the pin option was not applied, and `sp2_clk` named the wrong
+gate bit), and the head stayed still with every register write
+acknowledged.
+
+### The head and the filter
+
+The properties of `/machine/ptz-chip` show what the guest did (`qom-get`;
+`pos-a`, `pos-b` and `ircut-pos` also take `qom-set`):
+
+| Property | |
+|---|---|
+| `pos-a`, `pos-b` | pan and tilt position in steps. Pan runs 0..7360 and tilt 0..1240, the travel the stock firmware works with. Pan direction bit 1 moves toward 0; tilt is wired the other way round, bit 1 toward 1240 (up). The head starts at 3680 / 620 and keeps its place across a machine reset |
+| `lost-a`, `lost-b` | steps driven into an end stop since the position was last set. There are no limit switches: the chip runs its full count either way, as the real one does |
+| `ircut` | the coil drive now: `off`, `day` (bit 3), `night` (bit 2) or `both` |
+| `ircut-pos` | the side the filter was last driven to, `unknown` until the first pulse |
+| `ircut-on-ms`, `ircut-last-ms`, `ircut-pulses` | how long the coil has been on, the length of the last pulse, the number of pulses |
+
+The stock firmware energises one coil bit for about 300 ms and then
+writes 0. A coil left on for more than `ircut-max-ms` (1000) and both
+bits set at once are logged under `-d guest_errors`.
+
+### Not known
+
+The model assumes the following. None of it is confirmed on a chip.
+
+- The reset in register 0 keeps registers `0x01`..`0x08`. On an E340
+  without the clock, `0x02` still read `0x80` after it.
+- The status bytes read 0 at power-on, and a clock that returns sets
+  their bit 7 again without a new reset.
+- A run in progress is dropped when the clock stops.
+- Writing a run bit as 0 does nothing.
+- The queue. The E340 vendor code starts each move with 20 steps at speed
+  600 and writes the rest of the move at full speed within a millisecond.
+  Under the model the second run waits for the first to end, so the head
+  starts slowly. One queued run is kept per motor, a later write replaces
+  it, and the step counter starts again with each run. A status of `0xD0`
+  seen on an E340 at the start of moves is read as bit 6 marking the
+  queued run. Writing a run bit with a count of zero queues an empty run.
+  The E340 stock firmware, run on this machine, does not settle the
+  question. It reports its own pan position from the step counters, and
+  that figure falls behind `pos-a` by about 60 steps on each jog with the
+  queue, and by about 40 when a run bit loads at once instead.
+- The stop bits. To stop a jog the vendor code sets one, reads the status,
+  writes a run of no steps and clears the bit. Here a stop bit drops the
+  motor's run and its queued one, and keeps run bits from loading while
+  it is set.
+- The count field is 12 bits in both drivers. Bits 5:4 of `0x04` / `0x08`
+  are stored and a run with them set is logged under `-d unimp`.
+- Acceleration within a run. Motors here step at the programmed period
+  from the first step, and never stall. A real E340 tilt axis stalled
+  when started at speed 1200.
+- Any pulse moves the filter, and the coil output works without the
+  clock.
+- The travel in steps. 7360 and 1240 are the stock firmware's figures; an
+  older measurement on the camera suggested about 18000 and 3000.
+  `-global ms32006.travel-a=18000 -global ms32006.travel-b=3000` sets
+  other figures, and the head then starts in the middle of them.
+- Register `0x0F`, registers above it, and writes of more than one byte.
+
+`test-novatek.py` covers the start-up sequence, runs on both axes with
+their timing and counters, both directions, a queued run, the stop bits,
+the end stops, the travel set by `-global`, each of the three clock
+conditions and the recovery, the coil pulses and both coil bits, reads
+without auto-increment, a machine reset and a migration in the middle of
+a run.
 
 ## SPI
 
