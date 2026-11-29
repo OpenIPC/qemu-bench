@@ -47,11 +47,11 @@
  * to read back and for a slave model to look up, and otherwise ignored.
  * An empty bus reads 0.
  *
- * "cs" follows SPICS_VALUE.  A board that attaches a slave connects "cs"
- * to the slave's CS input.  The NT9856x machines attach none, and a slave
- * added with -device has no such connection, so its CS input never
- * changes and it sees no end of a command.  The driver also drives a
- * cs-gpios pad, which the GPIO model handles.
+ * "cs" follows SPICS_VALUE, and so does the CS input of the slave with
+ * cs 0 on the bus, so "-device w25q80,bus=spi" gets its command
+ * boundaries.  Both carry the pin level, and the slave's own polarity
+ * decides which level selects it.  The driver also drives a cs-gpios pad,
+ * which the GPIO model handles.
  *
  * The reset values are not in the driver (setup writes every register it
  * depends on); CTRL resets with SPICS_VALUE set, the CS pin idle.
@@ -114,8 +114,17 @@ static uint32_t nvt_spi_status(NvtSpiState *s)
 
 static void nvt_spi_update(NvtSpiState *s)
 {
+    bool cs = *reg(s, SPI_CTRL) & CTRL_CS;
+    DeviceState *slave = ssi_get_cs(s->bus, 0);
+
     qemu_set_irq(s->irq, nvt_spi_status(s) & *reg(s, SPI_INTEN) & STS_MASK);
-    qemu_set_irq(s->cs, !!(*reg(s, SPI_CTRL) & CTRL_CS));
+    qemu_set_irq(s->cs, cs);
+    /* ssi.c gives an SSI_CS_NONE slave no CS input, and looking one up
+     * aborts */
+    if (slave &&
+        SSI_PERIPHERAL_GET_CLASS(slave)->cs_polarity != SSI_CS_NONE) {
+        qemu_set_irq(qdev_get_gpio_in_named(slave, SSI_GPIO_CS, 0), cs);
+    }
 }
 
 /* One TDR write: PKT_CNT packets out, as many back into RDR. */

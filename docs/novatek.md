@@ -951,11 +951,12 @@ driver wrote; clock mode and the bit order within a byte are left to the
 slave model. The interrupt and `cs` lines are driven again after a
 migration.
 
-Nothing is attached, and an empty bus reads 0. A board that attaches a
-slave connects `cs` to the slave's CS input. A slave added from the
-command line with `-device …,bus=spi` has no such connection, so its CS
-input never changes and it sees no end of a command. The reset values
-are not in the driver; CTRL resets with SPICS_VALUE set (CS high).
+Nothing is attached, and an empty bus reads 0. The CS input of the slave
+with `cs` 0 on the bus follows SPICS_VALUE as `cs` does, so a slave
+added from the command line with `-device …,bus=spi` sees each command
+start and end. Both carry the pin level, and the slave model's polarity
+decides which level selects it. The reset values are not in the driver;
+CTRL resets with SPICS_VALUE set (CS high).
 
 Without the block the registers read 0 and `nvt_spi_setup()` never
 returns, so a firmware that loads an SPI device driver at boot hangs in
@@ -971,8 +972,8 @@ so the NT9852x machines leave it out.
 `test-novatek.py` replays the driver: setup with its two read-back
 loops, the `cs` line, polled bytes on an empty bus, four packets in one
 TDR write reading the JEDEC ID of a `w25q80` put on a bus with
-`-device w25q80,bus=spi`, two-byte packets, and each instance's
-interrupt.
+`-device w25q80,bus=spi`, SPICS_VALUE deselecting that flash and
+ending its command, two-byte packets, and each instance's interrupt.
 
 ## PWM
 
