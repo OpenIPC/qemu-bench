@@ -3630,6 +3630,13 @@ static const HisiSoCConfig hi3536dv100_soc = {
      * modules are loaded later from rootfs and reach for these MMIO
      * windows; without backing storage their writes vanish and they busy-
      * loop on the next read. */
+    /* VOU: hi3536dv100.dtsi vou@13020000, interrupts <0 34 4>.  HDMI TX
+     * at 0x13000000 and its PHY at 0x13030000 (U-Boot hdmi_v2
+     * product/hi3536dv100 hdmi_product_define.h / hdmi_platform.h). */
+    .vou_irq            = 34,
+    .hdmi_base          = 0x13000000,
+    .hdmi_phy_base      = 0x13030000,
+
     .num_regbanks       = 12,
     .regbanks           = {
         { "hisi-dmac",       0x11020000, 0x1000  },
@@ -4479,10 +4486,21 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .usb_ohci_base      = 0x11000000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 5,
+    /* VOU: hi3536c.dtsi vou@13020000, interrupts <0 30 4> (OpenIPC
+     * linux hisilicon-hi3536cv100).  HDMI TX at 0x13000000 and its PHY at
+     * 0x13030000 (U-Boot hdmi_v2 product/hi3536c). */
+    .vou_irq            = 30,
+    .hdmi_base          = 0x13000000,
+    .hdmi_phy_base      = 0x13030000,
+
+    .num_regbanks       = 7,
     .regbanks           = {
         { "hisi-dmac",       0x11020000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
+        /* IO_CONFIG_REG_BASE (U-Boot arch-hi3536c platform.h): the VO
+         * driver selects the VGA / HDMI pins at +0x98 / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-gmac1",      0x100a1000, 0x1000  },  /* HIGMAC1 stub
                                                        — DT ethernet@100a1000,
                                                        responds 0 so the
@@ -6808,6 +6826,16 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(busdev, 0, pic[c->hieth_sf_irq]);
     }
 
+    /* HDMI TX: controller + PHY, a monitor on the other end (hisi-hdmitx) */
+    if (c->hdmi_base) {
+        DeviceState *hdmi = qdev_new("hisi-hdmitx");
+        SysBusDevice *busdev = SYS_BUS_DEVICE(hdmi);
+        object_property_add_child(OBJECT(machine), "hdmi", OBJECT(hdmi));
+        sysbus_realize_and_unref(busdev, &error_fatal);
+        sysbus_mmio_map(busdev, 0, c->hdmi_base);
+        sysbus_mmio_map(busdev, 1, c->hdmi_phy_base);
+    }
+
     /* Generic register banks (pin mux, DDR PHY, PWM, etc.) */
     for (n = 0; n < c->num_regbanks; n++) {
         if (c->regbanks[n].base &&
@@ -6865,6 +6893,21 @@ static void hisilicon_common_init(MachineState *machine,
              * HiSilicon's V4 / V5 vgs drivers and XMedia's xm720 xm_vgs.ko).
              * Without one it stays a register bank nothing drives.
              */
+            /*
+             * VOU: the display engine, scanned out to a console (hisi-vou,
+             * the Hi3536CV100 / DV100 VDP of the vendor vou_hal.c).
+             */
+            if (c->vou_irq && !strcmp(c->regbanks[n].name, "hisi-vou")) {
+                DeviceState *vou = qdev_new("hisi-vou");
+                SysBusDevice *busdev = SYS_BUS_DEVICE(vou);
+                object_property_add_child(OBJECT(machine), "vou",
+                                          OBJECT(vou));
+                sysbus_realize_and_unref(busdev, &error_fatal);
+                sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                sysbus_connect_irq(busdev, 0, pic[c->vou_irq]);
+                continue;
+            }
+
             if (c->vgs_irq && !strcmp(c->regbanks[n].name, "hisi-vgs")) {
                 DeviceState *vgs = qdev_new("hisi-vgs");
                 SysBusDevice *busdev = SYS_BUS_DEVICE(vgs);

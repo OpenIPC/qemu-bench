@@ -351,6 +351,14 @@ typedef struct HisiSoCConfig {
     /* VGS interrupt (GIC SPI): instantiate hisi-vgs for the "hisi-vgs"
      * register bank instead of a stub.  0 = stub. */
     uint32_t        vgs_irq;
+    /* VOU interrupt (GIC SPI): instantiate hisi-vou, the display engine
+     * with its console, for the "hisi-vou" register bank instead of a
+     * stub (Hi3536CV100 / DV100).  0 = stub. */
+    uint32_t        vou_irq;
+    /* HDMI TX controller and PHY (hisi-hdmitx, the "hisiv100" HDMI v2
+     * transmitter).  0 = none. */
+    hwaddr          hdmi_base;
+    hwaddr          hdmi_phy_base;
     /* CIPHER v1 (hisi-cipher, the CV200 family's hi_cipher.ko): 0 = none */
     hwaddr          cipher_base;
     int             cipher_irq;
