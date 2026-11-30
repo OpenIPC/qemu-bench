@@ -2,7 +2,7 @@
 """hisi-vou / hisi-hdmitx: the HiSilicon NVR display, no guest needed.
 
 QEMU runs each machine under qtest and this script plays the vendor U-Boot
-VO driver (product/hiosd/vo/hi3536c, hi3536dv100, hi3520d: startvo /
+VO driver (product/hiosd/vo/hi3536c, hi3536dv100, hi3520d, hi3521d: startvo /
 startgx / startvl) register by register, then reads the picture back with
 the monitor's screendump:
 
@@ -64,6 +64,11 @@ MACHINES = {
     # channel, mixer bkg / mix and its codes (video, graphics), the layers,
     # the channel's interrupt bit, GIC SPI
     'hi3536cv100': dict(V400, dhd=0xc000, bkg=0xb400, mix=0xb408, vcode=1,
+                        gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30),
+    # Hi3521DV100 / Hi3520DV400: Hi3536CV100's VO (the vendor's vo/hi3521d)
+    'hi3521dv100': dict(V400, dhd=0xc000, bkg=0xb400, mix=0xb408, vcode=1,
+                        gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30),
+    'hi3520dv400': dict(V400, dhd=0xc000, bkg=0xb400, mix=0xb408, vcode=1,
                         gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30),
     'hi3536dv100': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
                         gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=34),
