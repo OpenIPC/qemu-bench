@@ -257,6 +257,16 @@ static XmSoCConfig xm53x_v2_base(const char *desc)
     XmSoCConfig c = xm530_soc;
 
     c.desc = desc;
+    /*
+     * The V200 series' fixed peripheral clock is 24 MHz, not the XM530's
+     * 12: the vendor U-Boots program the UART for it (IBRD 13 at 115200)
+     * and the vendor kernels give the UART, SP804 and PL330 24 MHz and the
+     * SP805 24 MHz / 256 (XM530V200 V5.04, XM535D2 V5.02, XM535W1 V5.00,
+     * XM232 V5.03). An older XM535 image (U-Boot of April 2021) runs both
+     * at 12 MHz.
+     */
+    c.timer_freq = 24000000;
+    c.wdt_freq = 93750;
     c.sfc_text_alias = 0;
     c.flash_entry = 0x60000000;
     c.ddrc_base = 0;
