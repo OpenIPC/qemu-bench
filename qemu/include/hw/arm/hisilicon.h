@@ -251,6 +251,10 @@ typedef struct HisiSoCConfig {
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101 */
     hwaddr          gmac_base;      /* 0 = no GMAC */
     int             gmac_irq;
+    /* NULL = "hisi-gmac" (higmac); "xm-dwmac" = a Synopsys GMAC with
+     * enhanced descriptors (its "gmac" property), the TOE GMAC of the
+     * Hi3521V100/Hi3520AV100 ("stmmac" in their SDK) */
+    const char     *gmac_type;
     /* Descriptor stride in bytes (0 = device default of 32).  Set to 16
      * for SoCs whose vendor higmacv300 driver defines
      * CONFIG_HIGMAC_DESC_4_WORD — currently hi3536cv100. */
