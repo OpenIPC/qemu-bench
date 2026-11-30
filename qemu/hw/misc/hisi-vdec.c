@@ -314,23 +314,6 @@ static VdecRing *hisi_vdec_ring_at(HisiVdecState *s, uint32_t *a)
     return NULL;
 }
 
-/* len bytes of the ring from a, wrapping at its end. */
-static void ring_read(VdecRing *r, uint32_t a, uint8_t *buf, uint32_t len)
-{
-    while (len) {
-        uint32_t n = MIN(len, r->last - a);
-
-        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
-                           buf, n);
-        buf += n;
-        len -= n;
-        a += n;
-        if (a >= r->last) {
-            a = r->first;
-        }
-    }
-}
-
 static uint32_t ring_add(VdecRing *r, uint32_t a, int64_t d)
 {
     int64_t size = r->last - r->first;
@@ -516,6 +499,23 @@ static void hisi_vdec_scd_done(void *opaque)
 /* ---- VDH ---- */
 
 #ifdef HISI_VDEC_LIBAVCODEC
+/* len bytes of the ring from a, wrapping at its end. */
+static void ring_read(VdecRing *r, uint32_t a, uint8_t *buf, uint32_t len)
+{
+    while (len) {
+        uint32_t n = MIN(len, r->last - a);
+
+        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                           buf, n);
+        buf += n;
+        len -= n;
+        a += n;
+        if (a >= r->last) {
+            a = r->first;
+        }
+    }
+}
+
 static AVCodecContext *hisi_vdec_ctx(VdecRing *r, bool hevc)
 {
     const AVCodec *codec;

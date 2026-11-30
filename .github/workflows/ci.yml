@@ -295,6 +295,15 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-jpgd.py']
         run: python3 qemu/tests/test-hisi-jpgd.py
 
+      # The Hi3536DV100 video decoder as vfmw drives it: SCD jobs into a
+      # wrapping ring (start codes, RBSP), H.264 and H.265 pictures from
+      # slice messages (a NAL unit copied in front of the ring included),
+      # the report and both interrupts; pictures equal to ffmpeg's decode
+      # when built with libavcodec. And the VGS behind its VPSS (layout 1).
+      - name: HiSilicon NVR video decoder (hisi-vdec, hisi-vgs)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-vdec.py']
+        run: python3 qemu/tests/test-hisi-vdec.py
+
       # The ISP statistics hisi-vi writes (front-end and backend AE
       # histograms, AE / AWB zones, globals) in the driver's STT layouts,
       # and the front-end interrupt the ISP's per-frame work runs from.
