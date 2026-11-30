@@ -15,15 +15,23 @@
  *                  STS!Timeout!"): it reads back as the inverse of bit 4
  *   0x200 + 4n     the PHY's registers (hdmitx_read/write_phy): storage
  *
- * The clock reads stable and no cable is in (hotplug 0), so the drivers
- * skip EDID over DDC and the GUI stays on its default output; what the
- * LCD300 scans out is shown regardless.  Everything else is storage.
+ * The clock reads stable.  By default no cable is in (hotplug 0), so the
+ * drivers skip EDID over DDC and the GUI stays on its default output;
+ * what the LCD300 scans out is shown regardless.  hotplug=on plugs a
+ * sink in: bit 13 and bit 14 (receiver sense, a powered TMDS receiver
+ * on the link) read set.  trace=on logs every write (-d unimp), the
+ * sequence a boot logo or a driver programs.  Everything else is storage.
+ *
+ * NA51068 (NT98321 / NT98323) has the same transmitter, HDMI 1.4 only,
+ * at 0xFD900000, SPI 8 (NT9832x_DataSheet_Register_Map.pdf "HDMI-TX").
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
+#include "hw/qdev-properties.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -41,6 +49,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtHdmiState, NVT_HDMI)
 
 #define STS_CLK_STABLE      (1u << 12)
 #define STS_HOTPLUG         (1u << 13)
+#define STS_RSEN            (1u << 14)
 #define MUTE_STS_BIT        (1u << 10)
 #define MUTE_BIT            (1u << 4)
 
@@ -50,6 +59,8 @@ struct NvtHdmiState {
     MemoryRegion iomem;
     qemu_irq irq;
     uint32_t regs[HDMI_SIZE / 4];
+    bool hotplug;
+    bool trace;
 };
 
 static void nvt_hdmi_update_irq(NvtHdmiState *s)
@@ -65,7 +76,9 @@ static uint64_t nvt_hdmi_read(void *opaque, hwaddr offset, unsigned size)
 
     switch (offset) {
     case HDMI_STS:
-        return (val & ~STS_HOTPLUG) | STS_CLK_STABLE;
+        val &= ~(STS_HOTPLUG | STS_RSEN);
+        return val | STS_CLK_STABLE |
+               (s->hotplug ? STS_HOTPLUG | STS_RSEN : 0);
     case HDMI_MUTE_STS:
         return (val & ~MUTE_STS_BIT) |
                (s->regs[HDMI_MUTE / 4] & MUTE_BIT ? 0 : MUTE_STS_BIT);
@@ -78,6 +91,10 @@ static void nvt_hdmi_write(void *opaque, hwaddr offset, uint64_t value,
 {
     NvtHdmiState *s = opaque;
 
+    if (s->trace) {
+        qemu_log_mask(LOG_UNIMP, "nvt-hdmi: 0x%03x <- 0x%08x\n",
+                      (unsigned)offset, (uint32_t)value);
+    }
     if (offset == HDMI_INT_STS) {
         s->regs[offset / 4] &= ~value;
     } else {
@@ -124,11 +141,17 @@ static const VMStateDescription vmstate_nvt_hdmi = {
     },
 };
 
+static const Property nvt_hdmi_properties[] = {
+    DEFINE_PROP_BOOL("hotplug", NvtHdmiState, hotplug, false),
+    DEFINE_PROP_BOOL("trace", NvtHdmiState, trace, false),
+};
+
 static void nvt_hdmi_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, nvt_hdmi_reset);
+    device_class_set_props(dc, nvt_hdmi_properties);
     dc->vmsd = &vmstate_nvt_hdmi;
 }
 
