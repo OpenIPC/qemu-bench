@@ -1,8 +1,11 @@
 /*
- * HiSilicon V4 AIAO: the audio interface's DMA engines on the EV200-class
- * dies (Hi3516EV200 / EV300, Hi3518EV300, Hi3516DV200 and the Goke
- * GK7205V200 / V300, GK7202V300, GK7201V200 rebrands), 64 KiB at
- * 0x100e0000, one interrupt (SPI 42, "AIO Interrupt").  aio.ko's HAL
+ * HiSilicon AIAO: the audio interface's DMA engines.  On the V4 dies
+ * (Hi3516EV200 / EV300, Hi3518EV300, Hi3516DV200 and the Goke GK7205V200
+ * / V300, GK7202V300, GK7201V200 rebrands), 64 KiB at 0x100e0000, one
+ * interrupt (SPI 42, "AIO Interrupt"); on the Hi3536DV100 NVR, the same
+ * block at 0x13040000 (SPI 32, hi3536dv100.dtsi audio@13040000) with one
+ * capture channel (AI device 0, I2S) and two playback channels (AO device
+ * 0, I2S; AO device 1, the HDMI transmitter's input).  aio.ko's HAL
  * (AIP_HAL_* for capture, AOP_HAL_* for playback) programs it; ai.ko and
  * ao.ko take the interrupts.  The codec next door (acodec.ko, 0x100f0000)
  * only has to read back, and stays a register bank.
@@ -14,9 +17,12 @@
  *   +0x0100 + 8n, +0x0104 + 8n   capture channel n's clocks
  *   +0x0140 + 8n, +0x0144 + 8n   playback channel n's clocks
  *            first word: bits 0-26 the master clock's NCO increment over
- *            1800 MHz / 2^27; second: bits 0-3 the bit clock's divider
- *            (code 5 / 7 / 9 is 8 / 16 / 32), bits 4-6 bit clocks a frame
- *            (code 1 is 32)
+ *            the "clk-hz" reference / 2^27 (1800 MHz on V4; 786.432 MHz on
+ *            the Hi3536DV100, whose aio.ko gives 0x200000 for 12.288 MHz,
+ *            0x155555 for 8.192 MHz, 0x1d6666 for 11.2896 MHz);
+ *            second: bits 0-3 the bit clock's divider (code 5 / 7 / 9 is
+ *            8 / 16 / 32), bits 4-6 bit clocks a frame (code 1 is 32);
+ *            the same codes on both
  *   +0x1000 + 0x100n  capture channel n, +0x2000 + 0x100n  playback:
  *     +0x00  interface: bits 2-3 sample width (0 8-bit, 1 16-bit, 2 24-bit
  *            in 32), bits 4-5 and 7 the channel count (bit 7 clear: 1, or
@@ -38,8 +44,15 @@
  * transfer / byte rate of virtual time, which is what the drivers count.
  *
  * Capture is a sine at the "tone" property's frequency (1 kHz) in every
- * channel.  With an audiodev (-global hisi-aiao.audiodev=ID) playback
- * channel 0 goes to it, and with mic=on capture channel 0 comes from it.
+ * channel, or channel 0 plays the "in-wav" file (16-bit PCM, its first
+ * channel, at its own rate, looped).  With an audiodev
+ * (-global hisi-aiao.audiodev=ID) the playback channel started last goes
+ * to it (mono or stereo, as programmed), and with mic=on capture channel
+ * 0 comes from it.  "out-wav" writes what that playback channel sends to
+ * a WAV file, sample for sample at the programmed rate, whatever the
+ * host's audio does.  Without an audiodev, playback drains at the rate
+ * the clock words give, so AO's buffers empty in guest time as on a
+ * board.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -57,6 +70,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "qemu/audio.h"
+#include "qemu/bswap.h"
 #include <math.h>
 
 #define TYPE_HISI_AIAO "hisi-aiao"
@@ -119,16 +133,28 @@ struct HisiAiaoState {
     uint32_t regs[AIAO_SIZE / 4];
     HisiAiaoChn chn[AIAO_CHNS];
     uint32_t tone;
+    uint32_t clk_hz;            /* the clock the NCOs divide */
     bool trace;
     bool mic;
+    char *in_wav, *out_wav;
     AudioBackend *audio_be;
     SWVoiceOut *out;
     SWVoiceIn *in;
-    uint32_t voice_rate;
+    uint32_t voice_rate, in_rate;
+    int voice_chans;
+    int out_chn;                /* the playback channel heard: last started */
     bool in_sync;               /* a transfer's DMA is under way */
-    /* between the backend's callbacks and the transfers, in samples */
+    /* between the backend's callbacks and the transfers, in samples
+     * (play: voice_chans interleaved) */
     int16_t play[RING], rec[RING];
     unsigned play_rd, play_wr, rec_rd, rec_wr;
+    /* in-wav: its first channel */
+    int16_t *wav_in;
+    uint32_t wav_in_len, wav_in_rate;
+    /* out-wav */
+    FILE *wav_out;
+    uint32_t wav_out_rate, wav_out_bytes, wav_out_told;
+    int wav_out_chans;
 };
 
 #define REG(s, off)         ((s)->regs[(off) / 4])
@@ -179,7 +205,7 @@ static uint32_t hisi_aiao_rate(HisiAiaoChn *c)
      * 44.1 kHz family has no round number to snap to */
     const uint64_t den = (1ull << 27) * bclk_div[extract32(div, 0, 4)] *
                          fs_bits[extract32(div, 4, 3)];
-    const uint64_t fs = ((uint64_t)nco * 1800000000ull + den / 2) / den;
+    const uint64_t fs = ((uint64_t)nco * c->s->clk_hz + den / 2) / den;
 
     if (fs < 1000 || fs > 192000) {
         qemu_log_mask(LOG_GUEST_ERROR,
@@ -190,7 +216,10 @@ static uint32_t hisi_aiao_rate(HisiAiaoChn *c)
     return fs;
 }
 
-static void hisi_aiao_voice(HisiAiaoState *s, uint32_t rate);
+static void hisi_aiao_voice_out(HisiAiaoState *s, uint32_t rate, int chans);
+static void hisi_aiao_voice_in(HisiAiaoState *s, uint32_t rate);
+static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
+                              uint32_t frames, int chans, uint32_t rate);
 
 /*
  * Started, with a rate, and a transfer that is whole frames: what a
@@ -243,6 +272,9 @@ static int16_t hisi_aiao_sample(HisiAiaoChn *c, uint64_t frame, bool *live)
             return s->rec[s->rec_rd++ % RING];
         }
         return 0;
+    }
+    if (s->wav_in && c->index == 0) {
+        return s->wav_in[frame * s->wav_in_rate / c->rate % s->wav_in_len];
     }
     return (int16_t)lrint(16000.0 *
                           sin(2 * M_PI * s->tone * (double)frame / c->rate));
@@ -318,8 +350,10 @@ static bool hisi_aiao_playback(HisiAiaoChn *c)
     const uint32_t wptr = CREG(c, CH_WPTR) & PTR_MASK;
     const uint32_t rptr = CREG(c, CH_RPTR) & PTR_MASK;
     g_autofree uint8_t *buf = NULL;
+    g_autofree int16_t *pcm = NULL;
+    const bool heard = c->index == s->out_chn;
     uint32_t avail, n, bits = 0;
-    int chans, width;
+    int chans, width, oc;
     uint32_t fb;
 
     if (!size || trans > size || trans > XFER_MAX || rptr >= size) {
@@ -331,9 +365,10 @@ static bool hisi_aiao_playback(HisiAiaoChn *c)
     avail = (wptr + size - rptr) % size;
     n = MIN(avail, trans);
     fb = hisi_aiao_frame_bytes(c, &chans, &width);
-    if (s->out && c->index == 0) {
+    oc = MIN(chans, 2);
+    if (s->out && heard) {
         /* no further than the audiodev can queue: the rest waits */
-        n = MIN(n, (RING - (s->play_wr - s->play_rd)) * fb);
+        n = MIN(n, (RING - (s->play_wr - s->play_rd)) / s->voice_chans * fb);
         if (!n && avail) {
             return false;
         }
@@ -349,14 +384,25 @@ static bool hisi_aiao_playback(HisiAiaoChn *c)
                             buf + done, k, MEMTXATTRS_UNSPECIFIED);
             done += k;
         }
-        /* the first channel of each frame, as 16-bit */
-        for (uint32_t off = 0; s->out && c->index == 0 && off < n;
-             off += fb) {
-            int16_t v = width == 1 ? (int16_t)(buf[off] << 8) :
-                        width == 2 ? (int16_t)lduw_le_p(buf + off) :
-                        (int16_t)(ldl_le_p(buf + off) >> 16);
+        /* the first two channels of each frame, as 16-bit */
+        if (heard && (s->out || s->wav_out)) {
+            pcm = g_new(int16_t, n / fb * oc);
+            for (uint32_t off = 0, i = 0; off < n; off += fb) {
+                for (int ch = 0; ch < oc; ch++) {
+                    const uint8_t *p = buf + off + ch * width;
 
-            s->play[s->play_wr++ % RING] = v;
+                    pcm[i++] = width == 1 ? (int16_t)(p[0] << 8) :
+                               width == 2 ? (int16_t)lduw_le_p(p) :
+                               (int16_t)(ldl_le_p(p) >> 16);
+                }
+            }
+            for (uint32_t i = 0; s->out && i < n / fb; i++) {
+                for (int ch = 0; ch < s->voice_chans; ch++) {
+                    s->play[s->play_wr++ % RING] = pcm[i * oc +
+                                                       MIN(ch, oc - 1)];
+                }
+            }
+            hisi_aiao_wav_out(s, pcm, n / fb, oc, c->rate);
         }
         CREG(c, CH_RPTR) = (CREG(c, CH_RPTR) & ~PTR_MASK) |
                            (rptr + n) % size;
@@ -439,8 +485,14 @@ static void hisi_aiao_timing(HisiAiaoChn *c)
     c->frame_bytes = hisi_aiao_frame_bytes(c, NULL, NULL);
     c->due = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + hisi_aiao_period(c);
     c->stalled = false;
-    if (c->index == 0) {
-        hisi_aiao_voice(c->s, c->rate);
+    if (c->tx) {
+        int chans;
+
+        hisi_aiao_frame_bytes(c, &chans, NULL);
+        c->s->out_chn = c->index;
+        hisi_aiao_voice_out(c->s, c->rate, MIN(chans, 2));
+    } else if (c->index == 0) {
+        hisi_aiao_voice_in(c->s, c->rate);
     }
     if (!trans || trans > XFER_MAX || trans % c->frame_bytes) {
         qemu_log_mask(LOG_GUEST_ERROR, "hisi-aiao: %s %d: a transfer of "
@@ -627,6 +679,7 @@ static void hisi_aiao_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->play_rd = s->play_wr = s->rec_rd = s->rec_wr = 0;
+    s->out_chn = 0;
     for (int n = 0; n < AIAO_CHNS; n++) {
         timer_del(s->chn[n].timer);
         s->chn[n].rate = 0;
@@ -662,8 +715,9 @@ static void hisi_aiao_out_cb(void *opaque, int avail)
     HisiAiaoState *s = opaque;
     int16_t buf[256];
 
-    while (avail >= 2) {
-        const int n = MIN(avail / 2, ARRAY_SIZE(buf));
+    while (avail >= 2 * s->voice_chans) {
+        const int n = MIN(avail / 2, ARRAY_SIZE(buf)) / s->voice_chans *
+                      s->voice_chans;
         unsigned rd = s->play_rd;
         size_t done;
 
@@ -701,44 +755,185 @@ static void hisi_aiao_in_cb(void *opaque, int avail)
     }
 }
 
-/* the audiodev follows the rate channel 0 last started at */
-static void hisi_aiao_voice(HisiAiaoState *s, uint32_t rate)
+/* the audiodev's output follows the playback channel last started */
+static void hisi_aiao_voice_out(HisiAiaoState *s, uint32_t rate, int chans)
+{
+    struct audsettings as = {
+        .freq = rate, .nchannels = chans, .fmt = AUDIO_FORMAT_S16,
+    };
+
+    if (!s->audio_be || (rate == s->voice_rate && chans == s->voice_chans)) {
+        return;
+    }
+    s->voice_rate = rate;
+    s->voice_chans = chans;
+    s->play_rd = s->play_wr;            /* what was queued is another shape */
+    s->out = AUD_open_out(s->audio_be, s->out, "hisi-aiao.out", s,
+                          hisi_aiao_out_cb, &as);
+    AUD_set_active_out(s->out, true);
+}
+
+/* ...and its input the rate capture channel 0 last started at */
+static void hisi_aiao_voice_in(HisiAiaoState *s, uint32_t rate)
 {
     struct audsettings as = {
         .freq = rate, .nchannels = 1, .fmt = AUDIO_FORMAT_S16,
     };
 
-    if (!s->audio_be || rate == s->voice_rate) {
+    if (!s->audio_be || !s->mic || rate == s->in_rate) {
         return;
     }
-    s->voice_rate = rate;
-    s->out = AUD_open_out(s->audio_be, s->out, "hisi-aiao.out", s,
-                          hisi_aiao_out_cb, &as);
-    AUD_set_active_out(s->out, true);
-    if (s->mic) {
-        s->in = AUD_open_in(s->audio_be, s->in, "hisi-aiao.in", s,
-                            hisi_aiao_in_cb, &as);
-        AUD_set_active_in(s->in, true);
+    s->in_rate = rate;
+    s->in = AUD_open_in(s->audio_be, s->in, "hisi-aiao.in", s,
+                        hisi_aiao_in_cb, &as);
+    AUD_set_active_in(s->in, true);
+}
+
+/*
+ * out-wav: a 44-byte canonical header, its sizes kept current so the file
+ * is whole whenever QEMU stops.  It takes the rate and channels of the
+ * first playback it hears; a later one at another rate is logged, and its
+ * samples go on in the file's shape.
+ */
+static void hisi_aiao_wav_header(HisiAiaoState *s)
+{
+    uint8_t h[44];
+    const uint32_t chans = s->wav_out_chans, rate = s->wav_out_rate;
+
+    memcpy(h, "RIFF", 4);
+    stl_le_p(h + 4, 36 + s->wav_out_bytes);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    stl_le_p(h + 16, 16);
+    stw_le_p(h + 20, 1);                /* PCM */
+    stw_le_p(h + 22, chans);
+    stl_le_p(h + 24, rate);
+    stl_le_p(h + 28, rate * chans * 2);
+    stw_le_p(h + 32, chans * 2);
+    stw_le_p(h + 34, 16);
+    memcpy(h + 36, "data", 4);
+    stl_le_p(h + 40, s->wav_out_bytes);
+    if (fseek(s->wav_out, 0, SEEK_SET) == 0) {
+        fwrite(h, 1, sizeof(h), s->wav_out);
     }
+}
+
+static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
+                              uint32_t frames, int chans, uint32_t rate)
+{
+    g_autofree uint8_t *out = NULL;
+    int oc;
+
+    if (!s->wav_out || !frames) {
+        return;
+    }
+    if (!s->wav_out_rate) {
+        s->wav_out_rate = rate;
+        s->wav_out_chans = chans;
+    } else if (rate != s->wav_out_rate && rate != s->wav_out_told) {
+        qemu_log_mask(LOG_UNIMP, "hisi-aiao: out-wav is %u Hz, playback "
+                      "now %u Hz: written as it comes\n", s->wav_out_rate,
+                      rate);
+        s->wav_out_told = rate;
+    }
+    oc = s->wav_out_chans;
+    out = g_malloc(frames * oc * 2);
+    for (uint32_t i = 0; i < frames; i++) {
+        for (int ch = 0; ch < oc; ch++) {
+            stw_le_p(out + (i * oc + ch) * 2, pcm[i * chans +
+                                                  MIN(ch, chans - 1)]);
+        }
+    }
+    if (fseek(s->wav_out, 44 + s->wav_out_bytes, SEEK_SET) == 0 &&
+        fwrite(out, 1, frames * oc * 2, s->wav_out) == frames * oc * 2) {
+        s->wav_out_bytes += frames * oc * 2;
+    }
+    hisi_aiao_wav_header(s);
+    fflush(s->wav_out);
+}
+
+/* in-wav: 16-bit PCM, any rate; its first channel */
+static bool hisi_aiao_load_wav(HisiAiaoState *s, Error **errp)
+{
+    g_autofree char *data = NULL;
+    gsize len, off = 12;
+    uint32_t chans = 0, bits = 0;
+
+    if (!g_file_get_contents(s->in_wav, &data, &len, NULL) || len < 12 ||
+        memcmp(data, "RIFF", 4) || memcmp(data + 8, "WAVE", 4)) {
+        error_setg(errp, "hisi-aiao: in-wav %s: not a WAV file", s->in_wav);
+        return false;
+    }
+    while (off + 8 <= len) {
+        const uint8_t *ck = (const uint8_t *)data + off;
+        const uint32_t sz = ldl_le_p(ck + 4);
+
+        if (!memcmp(ck, "fmt ", 4) && sz >= 16 && off + 8 + sz <= len) {
+            if (lduw_le_p(ck + 8) != 1) {
+                break;
+            }
+            chans = lduw_le_p(ck + 10);
+            s->wav_in_rate = ldl_le_p(ck + 12);
+            bits = lduw_le_p(ck + 22);
+        } else if (!memcmp(ck, "data", 4) && chans && bits == 16 &&
+                   s->wav_in_rate) {
+            const uint32_t n = MIN(sz, len - off - 8) / (2 * chans);
+
+            if (!n) {
+                break;
+            }
+            s->wav_in = g_new(int16_t, n);
+            for (uint32_t i = 0; i < n; i++) {
+                s->wav_in[i] = lduw_le_p(ck + 8 + i * 2 * chans);
+            }
+            s->wav_in_len = n;
+            return true;
+        }
+        off += 8 + sz + (sz & 1);
+    }
+    error_setg(errp, "hisi-aiao: in-wav %s: wants 16-bit PCM with samples",
+               s->in_wav);
+    return false;
 }
 
 static void hisi_aiao_realize(DeviceState *dev, Error **errp)
 {
     HisiAiaoState *s = HISI_AIAO(dev);
 
+    if (!s->clk_hz) {
+        error_setg(errp, "hisi-aiao: clk-hz must not be 0");
+        return;
+    }
+    if (s->in_wav && !hisi_aiao_load_wav(s, errp)) {
+        return;
+    }
+    if (s->out_wav) {
+        s->wav_out = fopen(s->out_wav, "wb");
+        if (!s->wav_out) {
+            error_setg_errno(errp, errno, "hisi-aiao: out-wav %s",
+                             s->out_wav);
+            return;
+        }
+        s->wav_out_chans = 1;
+        hisi_aiao_wav_header(s);        /* until something plays */
+        s->wav_out_chans = 0;
+    }
     if (!s->audio_be) {
         return;
     }
     if (!AUD_backend_check(&s->audio_be, errp)) {
         return;
     }
-    hisi_aiao_voice(s, 8000);
+    hisi_aiao_voice_out(s, 8000, 1);
+    hisi_aiao_voice_in(s, 8000);
 }
 
 static const Property hisi_aiao_props[] = {
     DEFINE_AUDIO_PROPERTIES(HisiAiaoState, audio_be),
     DEFINE_PROP_BOOL("mic", HisiAiaoState, mic, false),
     DEFINE_PROP_UINT32("tone", HisiAiaoState, tone, 1000),
+    DEFINE_PROP_UINT32("clk-hz", HisiAiaoState, clk_hz, 1800000000),
+    DEFINE_PROP_STRING("in-wav", HisiAiaoState, in_wav),
+    DEFINE_PROP_STRING("out-wav", HisiAiaoState, out_wav),
     DEFINE_PROP_BOOL("trace", HisiAiaoState, trace, false),
 };
 
