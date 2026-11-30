@@ -385,6 +385,11 @@ typedef struct HisiSoCConfig {
      * soft reset at CRG + jpgd_crg_offset bit 0.  0 = stub. */
     uint32_t        jpgd_irq;
     uint32_t        jpgd_crg_offset;
+    /* Video decoder interrupts (GIC SPI): instantiate hisi-vdec, the VDH
+     * ("vdm") and SCD ("scd") of vfmw, for the "hisi-vdec" register bank
+     * instead of a stub.  0 = stub. */
+    uint32_t        vdec_irq;
+    uint32_t        vdec_scd_irq;
     /* CIPHER v1 (hisi-cipher, the CV200 family's hi_cipher.ko): 0 = none */
     hwaddr          cipher_base;
     int             cipher_irq;

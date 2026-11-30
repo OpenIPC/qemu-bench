@@ -3650,6 +3650,15 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .aiao_base          = 0x13040000,
     .aiao_irq           = 32,
     .aiao_clk_hz        = 786432000,
+    /* VDEC: hi3536dv100.dtsi vdec@13200000, interrupts "vdm" <0 21 4>,
+     * "scd" <0 23 4>.  vfmw resets the VDH through PERI_CRG41 (0xa4:
+     * bit 4 the decoder, 5 the SCD, 6 both) and waits for the acks in
+     * 0xf4 (bit 1, 0, 2; VDMHAL_V400R001_ResetVdm / ResetGlb, ResetSCD). */
+    .vdec_irq           = 21,
+    .vdec_scd_irq       = 23,
+    .crg_rst_sta_offset = 0xf4,
+    .crg_rst_sta        = { 0xa4 << 16 | 5 << 8 | 0, 0xa4 << 16 | 4 << 8 | 1,
+                            0xa4 << 16 | 6 << 8 | 2 },
 
     .num_regbanks       = 12,
     .regbanks           = {
@@ -7090,6 +7099,20 @@ static void hisilicon_common_init(MachineState *machine,
                     qdev_connect_gpio_out_named(crg_dev, "jpgd-reset", 0,
                         qdev_get_gpio_in_named(jpgd, "reset", 0));
                 }
+                continue;
+            }
+
+            /* VDEC: the VDH and its SCD (hisi-vdec), decoding what vfmw
+             * hands them */
+            if (c->vdec_irq && !strcmp(c->regbanks[n].name, "hisi-vdec")) {
+                DeviceState *vdec = qdev_new("hisi-vdec");
+                SysBusDevice *busdev = SYS_BUS_DEVICE(vdec);
+                object_property_add_child(OBJECT(machine), "vdec",
+                                          OBJECT(vdec));
+                sysbus_realize_and_unref(busdev, &error_fatal);
+                sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                sysbus_connect_irq(busdev, 0, pic[c->vdec_irq]);
+                sysbus_connect_irq(busdev, 1, pic[c->vdec_scd_irq]);
                 continue;
             }
 
