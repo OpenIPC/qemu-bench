@@ -3683,7 +3683,11 @@ static const HisiSoCConfig hi3521a_soc = {
     .name               = "hi3521a",
     .desc               = "HiSilicon Hi3521A (Cortex-A7, hybrid DVR/NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
-    .soc_id             = HISI_SOC_ID_3521V100,
+    .board_id           = 8000,     /* MACH_HI3521A (3.10 MACHINE_START) */
+    /* SC_SYSID 0x3521A100 for both packages of the die, in four byte
+     * registers at 0xEE0..0xEEC (data sheet 3.5, mach-hi3521a platform.h) */
+    .soc_id             = HISI_SOC_ID_3521AV100,
+    .chipid_byte_layout = true,
     /* External NVP6124B AHD decoder on I2C0 @ 7-bit addr 0x60. */
     .default_sensor     = "nvp6124b",
 
@@ -3698,7 +3702,10 @@ static const HisiSoCConfig hi3521a_soc = {
     .use_gic            = true,
     .gic_dist_base      = 0x10301000,
     .gic_cpu_base       = 0x10302000,
-    .gic_num_spi        = 128,
+    /* The vendor 3.10 kernel's NR_IRQS is 32 + 96 (mach-hi3521a irqs.h):
+     * a larger GIC leaves it without irq_descs for the SPIs, no timer
+     * interrupt, and calibrate_delay waits forever. */
+    .gic_num_spi        = 96,
 
     .sysctl_base        = 0x12050000,
     .crg_base           = 0x12040000,
@@ -3710,7 +3717,11 @@ static const HisiSoCConfig hi3521a_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    /* The vendor 3.10 kernel (mach-hi3521a core.c) clocks its SP804s at
+     * get_bus_clk() / 4, and OpenIPC U-Boot sets SC_CTRL timeren0ov..7ov
+     * so they run from the bus clock: 250 MHz SYS AXI (CRG default below)
+     * / 4. */
+    .timer_freq         = 62500000,
 
     /* PL022 SPI controller — DEMB DTS attaches two `rohm,dh2228fv` slaves */
     .num_spis           = 1,
@@ -3728,6 +3739,8 @@ static const HisiSoCConfig hi3521a_soc = {
     /* Gigabit Ethernet — `higmac` driver, MDIO at +0x3c0 */
     .gmac_base          = 0x100a0000,
     .gmac_irq           = 16,
+    /* Vendor hi3521a.h sets CONFIG_HIGMAC_DESC_4_WORD: 16-byte descriptors */
+    .gmac_desc_size     = 16,
 
     /* I2C0 — DesignWare register layout (vendor i2c-hisilicon.c driver),
      * matches the fork's hisi-i2c-dw model. */
@@ -3749,12 +3762,16 @@ static const HisiSoCConfig hi3521a_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_crg_defaults   = 0,
+    /* PERI_CRG13 bus_cksel[13:12] = 01, SYS AXI 250 MHz, as the SDK's
+     * reg_info tables (BUS250M) leave it: vendor get_bus_clk() reads it,
+     * and a 0 there gives the kernel's SP804 a rate of 0. */
+    .num_crg_defaults   = 1,
+    .crg_defaults       = {
+        { 0x34, 0x00001605 },
+    },
 
-    /* Stubs for blocks the kernel touches before module-load:
-     * USB-PHY/misc, DDR controller, DMAC (regbank-substituted), cipher,
-     * VDEC, IR.  Media subsystem (VIU/VOU/VPSS/JPEG/VEDU/AIO/HDMI) is
-     * loaded via vendor MPP modules from rootfs and added later if needed. */
+    /* Stubs for blocks the kernel touches before module-load: USB-PHY/
+     * misc, DDR controller, DMAC (regbank-substituted), cipher, VDEC, IR. */
     .num_regbanks       = 6,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
@@ -4152,7 +4169,11 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .name               = "hi3520dv300",
     .desc               = "HiSilicon Hi3520DV300 (Cortex-A7, single, H.264 DVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
-    .soc_id             = HISI_SOC_ID_3520DV300,
+    .board_id           = 8000,     /* MACH_HI3521A (3.10 MACHINE_START) */
+    /* SC_SYSID 0x3521A100 for both packages of the die, in four byte
+     * registers at 0xEE0..0xEEC (data sheet 3.5, mach-hi3521a platform.h) */
+    .soc_id             = HISI_SOC_ID_3521AV100,
+    .chipid_byte_layout = true,
     .default_sensor     = "nvp6124b",
 
     .ram_size_default   = 512 * MiB,
@@ -4166,7 +4187,10 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .use_gic            = true,
     .gic_dist_base      = 0x10301000,
     .gic_cpu_base       = 0x10302000,
-    .gic_num_spi        = 128,
+    /* The vendor 3.10 kernel's NR_IRQS is 32 + 96 (mach-hi3521a irqs.h):
+     * a larger GIC leaves it without irq_descs for the SPIs, no timer
+     * interrupt, and calibrate_delay waits forever. */
+    .gic_num_spi        = 96,
 
     .sysctl_base        = 0x12050000,
     .crg_base           = 0x12040000,
@@ -4178,7 +4202,11 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    /* The vendor 3.10 kernel (mach-hi3521a core.c) clocks its SP804s at
+     * get_bus_clk() / 4, and OpenIPC U-Boot sets SC_CTRL timeren0ov..7ov
+     * so they run from the bus clock: 250 MHz SYS AXI (CRG default below)
+     * / 4. */
+    .timer_freq         = 62500000,
 
     .num_spis           = 1,
     .spi_bases          = { 0x120d0000 },
@@ -4192,6 +4220,8 @@ static const HisiSoCConfig hi3520dv300_soc = {
 
     .gmac_base          = 0x100a0000,
     .gmac_irq           = 16,
+    /* Vendor hi3521a.h sets CONFIG_HIGMAC_DESC_4_WORD: 16-byte descriptors */
+    .gmac_desc_size     = 16,
 
     .num_i2c            = 1,
     .i2c_bases          = { 0x120c0000 },
@@ -4208,6 +4238,14 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .usb_ehci_irq       = 19,
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
+
+    /* PERI_CRG13 bus_cksel[13:12] = 01, SYS AXI 250 MHz, as the SDK's
+     * reg_info tables (BUS250M) leave it: vendor get_bus_clk() reads it,
+     * and a 0 there gives the kernel's SP804 a rate of 0. */
+    .num_crg_defaults   = 1,
+    .crg_defaults       = {
+        { 0x34, 0x00001605 },
+    },
 
     .num_regbanks       = 5,
     .regbanks           = {

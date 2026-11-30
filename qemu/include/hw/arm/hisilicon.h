@@ -563,7 +563,9 @@ typedef struct HisiSoCConfig {
  * SCSYSID3..1 (0xBD, 0xA9, 0xD1), told apart by SCSYSID0[31:24]: 0/1, 2, 3
  * (OpenIPC ipctool, src/hal/hisi/hal_hisi.c) */
 #define HISI_SOC_ID_3521DV100   0xBDA9D100
-#define HISI_SOC_ID_3520DV300   0x3520D300  /* placeholder; A7 sibling of Hi3521A */
+/* Hi3521A and Hi3520DV300, one die: SC_SYSID 0x3521A100 (byte registers,
+ * Hi3521A/Hi3520D V300 data sheet 3.5) */
+#define HISI_SOC_ID_3521AV100   0x3521A100
 #define HISI_SOC_ID_3520DV400   0xBDA9D100  /* SCSYSID0[31:24] = 3 */
 #define HISI_SOC_ID_3531DV100   0x3531D100  /* placeholder; A9 H.265 sibling of Hi3531A */
 #define HISI_SOC_ID_3535        0x35350100  /* placeholder; A9 dual NVR-only */
