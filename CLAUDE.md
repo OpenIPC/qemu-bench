@@ -91,7 +91,7 @@ python3 qemu/tests/test-hisi-sensor.py     # sensor timing: frame latching, grou
 python3 qemu/tests/test-hisi-aiao.py       # audio DMA: V4 rings, rates; hi3536dv100 HDMI AO, AI, TLV320AIC31
 python3 qemu/tests/test-hisi-pwm.py        # PWM on every family: clock gate, rate, latch, V5 layout
 python3 qemu/tests/test-hisi-timer-clk-sel.py  # Hi3520D SP804 clock: 3 MHz until SC_CTRL TIMERENxOV
-python3 qemu/tests/test-hisi-vdec.py       # Hi3536DV100 VDH / SCD (H.264, H.265) and its VGS
+python3 qemu/tests/test-hisi-vdec.py       # NVR decoders: DV100 VDH / SCD / VGS, 3520DV200 VEDU / VPSS
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
                                            # 8290 encoder; test-ak-isp.py, the ISP2 and the EV300's
@@ -944,8 +944,15 @@ in this order:
   VPSS on this chip has no hardware: its channels are VGS online tasks,
   `hisi-vgs` `layout` 1 (`vgs_irq` 28, `vgs_layout`): 0x670-byte nodes,
   next 0x2fc, START 0x300, status 0x304 (1 done), clear 0x308, id 0xf4.
-  `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o (pictures equal to
-  ffmpeg's decode when built with libavcodec).
+  Hi3520DV200 (`vdec_variant` 1): no VDH -- hi3520D_chnl.ko runs vfmw's
+  H.264 pictures on the VEDU (`vdec_vedu_base` 0x20620000, SPI 40; slice
+  list at +0x158, picture at +0x110 / +0x114 / +0x134, done = status bit
+  8), its SCD a block of its own (0x10150000, SPI 43, regs at +0x000,
+  0x044 pending); the same decode core. Its VPSS is `hisi-vpss-v2`
+  `layout` 1 (`vpss_v2_layout`, 0x20600000, SPI 37: next 0x3f0, START
+  0x400, status 0x404, id 0x0e0, channel 0 at 0x0a0, enable CTRL bit 2).
+  `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o / chnl / vpss.ko on
+  both (pictures equal to ffmpeg's decode when built with libavcodec).
 
 ## Adding a SoC or a device
 

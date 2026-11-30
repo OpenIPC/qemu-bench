@@ -299,8 +299,9 @@ jobs:
       # wrapping ring (start codes, RBSP), H.264 and H.265 pictures from
       # slice messages (a NAL unit copied in front of the ring included),
       # the report and both interrupts; pictures equal to ffmpeg's decode
-      # when built with libavcodec. And the VGS behind its VPSS (layout 1).
-      - name: HiSilicon NVR video decoder (hisi-vdec, hisi-vgs)
+      # when built with libavcodec. And the VGS behind its VPSS (layout 1);
+      # the Hi3520DV200's VEDU-based decode and its VPSS node engine.
+      - name: HiSilicon NVR video decoders (hisi-vdec, hisi-vgs, hisi-vpss-v2)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-vdec.py']
         run: python3 qemu/tests/test-hisi-vdec.py
 

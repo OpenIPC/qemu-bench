@@ -20,6 +20,12 @@ QEMU runs the machine under qtest and this script plays vfmw
   - VGS: a two-node chain scaling a picture into a buffer and into a
     letterbox inside another; status 1, the last node's id at 0xf4, SPI 28.
 
+And the Hi3520DV200 (variant 1), as hi3520D_vfmw.ko and hi3520D_chnl.ko
+drive it: the same SCD jobs on its own block (0x10150000, SPI 43, 0x044
+pending), the H.264 pictures on the VEDU (0x20620000, SPI 40) from
+chnl's 64-byte slice list, status bit 8; and its VPSS node engine
+(hisi-vpss-v2 layout 1, SPI 37) scaling a picture into channel 0.
+
     python3 qemu/tests/test-hisi-vdec.py [--qemu PATH]
 """
 import argparse
@@ -57,14 +63,33 @@ failures = 0
 
 
 def check(what, got, want):
+    """None in got (a GIC line qtest cannot see) matches anything"""
     global failures
+    if isinstance(got, tuple) and isinstance(want, tuple):
+        want = tuple(w if g is not None else None for g, w in zip(got, want))
+    elif got is None:
+        want = None
     ok = got == want
     failures += not ok
     print('  %s: %s (%s)' % ('PASS' if ok else 'FAIL', what,
                              hex(got) if isinstance(got, int) else got))
 
 
+def use_machine(name):
+    """the SCD and the GIC where the machine has them"""
+    global SCD, GICD, SPI_SCD
+    if name == 'hi3520dv200':
+        SCD, GICD, SPI_SCD = 0x10150000, None, 43
+    else:
+        SCD, GICD, SPI_SCD = VDEC + 0xc800, 0x10301000, 23
+
+
 def pending(qt, spi):
+    """the SPI's pending bit in the GIC; None where qtest cannot read it
+    (the Hi3520DV200's A9 MPCore distributor, which qtest's accesses do
+    not reach as a CPU's): the checks then take the block's status"""
+    if GICD is None:
+        return None
     return qt.readl(GICD + 0x200 + (32 + spi) // 32 * 4) >> ((32 + spi) % 32) & 1
 
 
@@ -282,6 +307,39 @@ def vdh_job(qt, ring, hevc, slices, raw_len, job, stats):
     return stride, mbh * 16
 
 
+VEDU, SPI_VEDU = 0x20620000, 40
+
+
+def vedu_job(qt, ring, slices, job):
+    """the picture as hi3520D_vfmw.ko's VDEC_DRV_ConfigReg / MakeSliceList
+    leave it to the VEDU: lines, the line stride at 0x134"""
+    mbh = (H + 15) // 16
+    stride = (W + 15) // 16 * 16
+    base = (ring.first - 0x1000) & ~0x3f
+    for k, rec in enumerate(slices):
+        a = ring.add(rec, 5)
+        m = SLICES + k * 0x40
+        qt.writel(m, 0x1000 | ((a & 15) * 8) << 24)
+        qt.writel(m + 4, (a & ~15) - base)
+        qt.writel(m + 6 * 4, SLICES + (k + 1) * 0x40
+                  if k + 1 < len(slices) else 0)
+    for r, v in ((0x04, 0x40000300), (0x20, 1 | 1 << 25), (0x110, OUT),
+                 (0x114, OUT + stride * mbh * 16), (0x134, stride | stride << 16),
+                 (0x140, base), (0x158, SLICES)):
+        qt.writel(VEDU + r, v)
+    qt.writel(VEDU + 0x10, 1)
+    qt.cmd('clock_step 3000000')
+    st = (qt.readl(VEDU) & 0x100, pending(qt, SPI_VEDU))
+    if job == 0 or st[0] != 0x100 or st[1] not in (1, None):
+        check('VEDU picture %d: status bit 8, SPI %d' % (job, SPI_VEDU),
+              st, (0x100, 1))
+    qt.writel(VEDU + 0x0c, 0xffffffff)
+    if job == 0:
+        check('VEDU: 0x0c clears, the line drops',
+              (qt.readl(VEDU), pending(qt, SPI_VEDU)), (0, 0))
+    return stride, mbh * 16
+
+
 def read_picture(qt, stride, rows):
     y = qt.read(OUT, stride * rows)
     c = qt.read(OUT + stride * rows, stride * rows // 2)
@@ -295,10 +353,12 @@ def read_picture(qt, stride, rows):
     return Y + bytes(U) + bytes(V)
 
 
-def test_codec(args, hevc, decode):
+def test_codec(args, hevc, decode, machine='hi3536dv100'):
     name = 'H.265' if hevc else 'H.264'
-    print('hi3536dv100: %s, %d pictures of %dx%d, %s'
-          % (name, FRAMES, W, H, 'a slice each' if hevc else 'two slices'))
+    use_machine(machine)
+    print('%s: %s, %d pictures of %dx%d, %s'
+          % (machine, name, FRAMES, W, H,
+             'a slice each' if hevc else 'two slices'))
     tmp = tempfile.mkdtemp()
     try:
         stream, ref = encode(tmp, hevc)
@@ -310,7 +370,7 @@ def test_codec(args, hevc, decode):
     check('%s: the stream cuts into %d access units' % (name, FRAMES),
           len(aus), FRAMES)
     biggest = max(len(au) for au, _ in aus)
-    qt = QTest(args.qemu, 'hi3536dv100')
+    qt = QTest(args.qemu, machine)
     try:
         ring = Ring(RING, (biggest * 3 // 2 + 0x1ff) & ~0xf)
         stats = {'combined': 0}
@@ -322,8 +382,11 @@ def test_codec(args, hevc, decode):
             slices = [recs[i] for i, (_, nal) in enumerate(units)
                       if is_slice(nal, hevc)]
             qt.write(OUT, b'\x55' * 0x20000)
-            stride, rows = vdh_job(qt, ring, hevc, slices, len(raw), k,
-                                   stats)
+            if machine == 'hi3520dv200':
+                stride, rows = vedu_job(qt, ring, slices, k)
+            else:
+                stride, rows = vdh_job(qt, ring, hevc, slices, len(raw), k,
+                                       stats)
             if decode:
                 pic = read_picture(qt, stride, rows)
                 same += pic == ref[k * fsize:(k + 1) * fsize]
@@ -347,6 +410,7 @@ def test_vgs(args):
     """two nodes: a 176x144 picture into 88x72, and into a 64x48 box at
     16,12 of a 96x72 picture whose border is filled"""
     print('hi3536dv100: VGS (layout 1), a scaled and a letterboxed node')
+    use_machine('hi3536dv100')
     qt = QTest(args.qemu, 'hi3536dv100')
     try:
         sw, sh, ss = 176, 144, 192
@@ -426,6 +490,96 @@ def test_vgs(args):
         qt.close()
 
 
+def test_vpss_3520(args):
+    """hisi-vpss-v2 layout 1: a node scaling 176x144 into 88x72 in
+    channel 0, as hi3520D_vpss.ko's VPSS_HAL_* write it"""
+    print('hi3520dv200: VPSS (hisi-vpss-v2 layout 1), one node')
+    use_machine('hi3520dv200')
+    VPSS, SPI_VPSS = 0x20600000, 37
+    qt = QTest(args.qemu, 'hi3520dv200')
+    try:
+        sw, sh, ss = 176, 144, 176
+        sy, sc = DRAM + 0x1000000, DRAM + 0x1100000
+        dy, dc, dw, dh, ds = DRAM + 0x2000000, DRAM + 0x2100000, 88, 72, 96
+        y = bytes((x * 7 + r * 3) & 0xff for r in range(sh) for x in range(ss))
+        qt.write(sy, y)
+        qt.write(sc, bytes(ss * sh // 2))
+        qt.write(dy, b'\x55' * ds * dh)
+        node = bytearray(0x400)
+
+        def put(off, v):
+            node[off:off + 4] = v.to_bytes(4, 'little')
+        put(0x000, 1 << 2)
+        put(0x004, (sw - 1) | (sh - 1) << 16)
+        put(0x060, sy)
+        put(0x064, sc)
+        put(0x068, ss | ss << 16)
+        put(0x008, (dw - 1) | (dh - 1) << 16)
+        put(0x0a0, dy)
+        put(0x0a4, dc)
+        put(0x0a8, ds | ds << 16)
+        put(0x0e0, 7)
+        put(0x0ec, 1)
+        n = DRAM + 0x0e00000
+        qt.write(n, bytes(node))
+        qt.writel(VPSS + 0x3f0, n)
+        check('VPSS: the first node reads back', qt.readl(VPSS + 0x3f0), n)
+        qt.writel(VPSS + 0x400, 1)
+        qt.cmd('clock_step 3000000')
+        check('VPSS: status 1, the node id, SPI %d' % SPI_VPSS,
+              (qt.readl(VPSS + 0x404), qt.readl(VPSS + 0xe0),
+               pending(qt, SPI_VPSS)), (1, 7, 1))
+        got = qt.read(dy, ds * dh)
+        want = bytes(y[(r * sh // dh) * ss + x * sw // dw] if x < dw else 0x55
+                     for r in range(dh) for x in range(ds))
+        check('VPSS: channel 0 scaled 176x144 -> 88x72', got == want, True)
+        qt.writel(VPSS + 0x408, 0xffffffff)
+        check('VPSS: 0x408 clears, the line drops',
+              (qt.readl(VPSS + 0x404), pending(qt, SPI_VPSS)), (0, 0))
+    finally:
+        qt.close()
+
+
+def test_vpss_cv200(args):
+    """hisi-vpss-v2 layout 0 unchanged: a CV200 node into channel 0"""
+    print('hi3516cv200: VPSS (hisi-vpss-v2 layout 0), one node')
+    VPSS = 0x20600000
+    qt = QTest(args.qemu, 'hi3516cv200')
+    try:
+        sw, sh, ss = 176, 144, 176
+        sy, dy, dw, dh, ds = DRAM + 0x1000000, DRAM + 0x2000000, 88, 72, 96
+        y = bytes((x * 5 + r) & 0xff for r in range(sh) for x in range(ss))
+        qt.write(sy, y)
+        qt.write(dy, b'\x55' * ds * dh)
+        node = bytearray(0x400)
+
+        def put(off, v):
+            node[off:off + 4] = v.to_bytes(4, 'little')
+        put(0x008, 1)
+        put(0x020, (sw - 1) | (sh - 1) << 16)
+        put(0x10c, sy)
+        put(0x114, ss | ss << 16)
+        put(0x070, (dw - 1) | (dh - 1) << 16)
+        put(0x198, dy)
+        put(0x1a0, ds | ds << 16)
+        put(0x1f4, 5)
+        put(0x1fc, 1)
+        n = DRAM + 0x0e00000
+        qt.write(n, bytes(node))
+        qt.writel(VPSS + 0x2fc, n)
+        qt.writel(VPSS + 0x300, 1)
+        qt.cmd('clock_step 3000000')
+        check('VPSS: raw / status 1, the node id',
+              (qt.readl(VPSS + 0x30c), qt.readl(VPSS + 0x304),
+               qt.readl(VPSS + 0x1f4)), (1, 1, 5))
+        got = qt.read(dy, ds * dh)
+        want = bytes(y[(r * sh // dh) * ss + x * sw // dw] if x < dw else 0x55
+                     for r in range(dh) for x in range(ds))
+        check('VPSS: channel 0 scaled 176x144 -> 88x72', got == want, True)
+    finally:
+        qt.close()
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -436,6 +590,9 @@ def main():
     for hevc in (False, True):
         test_codec(args, hevc, decode)
     test_vgs(args)
+    test_codec(args, False, decode, 'hi3520dv200')
+    test_vpss_3520(args)
+    test_vpss_cv200(args)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 
