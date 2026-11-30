@@ -4439,8 +4439,11 @@ static const HisiSoCConfig hi3535_soc = {
     .vou_layout         = 0,
     .hdmi_sii_base      = 0x20100000,
 
-    .num_regbanks       = 7,
+    .num_regbanks       = 8,
     .regbanks           = {
+        /* HINFC504 (NANDC_REG_BASE; the 3.4.35 kernel builds it in): no
+         * chip, STATUS (0x20) bit 0 ready */
+        { "hisi-nandc",      0x10000000, 0x10000 },
         /* DDRC: DMC +0x1000, PHY +0x8000; PHY INITCTRL (+0x8004) bits
          * 18:0 start DRAM init and training and clear when done */
         { "hisi-ddrc",       0x20110000, 0x10000, 0x8004, 0x7ffff },
@@ -7045,6 +7048,16 @@ static void hisilicon_common_init(MachineState *machine,
                         c->regbanks[n].base == c->xhci_base;
             qdev_prop_set_uint32(rb, "size", c->regbanks[n].size);
             qdev_prop_set_string(rb, "name", c->regbanks[n].name);
+            /*
+             * HINFC301 STATUS (0x20) bit 0, ready: a controller with no chip
+             * behind it is always ready. The 0x01 written there below is
+             * otherwise cleared by the driver's own writes, and the godarm
+             * kernel's hinfc301_cmd_ctrl() then spins on it at NAND reset.
+             */
+            if (!strcmp(c->regbanks[n].name, "hisi-nandc")) {
+                qdev_prop_set_uint32(rb, "setbits-offset", 0x20);
+                qdev_prop_set_uint32(rb, "setbits-mask", 0x01);
+            }
             if (dwc3) {
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
