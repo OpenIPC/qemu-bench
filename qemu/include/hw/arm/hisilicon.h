@@ -368,6 +368,7 @@ typedef struct HisiSoCConfig {
     /* VGS interrupt (GIC SPI): instantiate hisi-vgs for the "hisi-vgs"
      * register bank instead of a stub.  0 = stub. */
     uint32_t        vgs_irq;
+    uint32_t        vgs_layout;     /* hisi-vgs "layout": 1 = Hi3536DV100 */
     /* VOU interrupt (GIC SPI): instantiate hisi-vou, the display engine
      * with its console, for the "hisi-vou" register bank instead of a
      * stub (Hi3536CV100 / DV100, Hi3520DV200).  0 = stub. */

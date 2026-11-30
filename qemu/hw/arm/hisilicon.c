@@ -3656,6 +3656,10 @@ static const HisiSoCConfig hi3536dv100_soc = {
      * 0xf4 (bit 1, 0, 2; VDMHAL_V400R001_ResetVdm / ResetGlb, ResetSCD). */
     .vdec_irq           = 21,
     .vdec_scd_irq       = 23,
+    /* VGS: hi3536dv100.dtsi vgs@13100000, interrupts <0 28 4>; the
+     * engine behind every VPSS channel picture (hisi-vgs layout 1) */
+    .vgs_irq            = 28,
+    .vgs_layout         = 1,
     .crg_rst_sta_offset = 0xf4,
     .crg_rst_sta        = { 0xa4 << 16 | 5 << 8 | 0, 0xa4 << 16 | 4 << 8 | 1,
                             0xa4 << 16 | 6 << 8 | 2 },
@@ -7119,6 +7123,7 @@ static void hisilicon_common_init(MachineState *machine,
             if (c->vgs_irq && !strcmp(c->regbanks[n].name, "hisi-vgs")) {
                 DeviceState *vgs = qdev_new("hisi-vgs");
                 SysBusDevice *busdev = SYS_BUS_DEVICE(vgs);
+                qdev_prop_set_uint32(vgs, "layout", c->vgs_layout);
                 sysbus_realize_and_unref(busdev, &error_fatal);
                 sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
                 sysbus_connect_irq(busdev, 0, pic[c->vgs_irq]);
