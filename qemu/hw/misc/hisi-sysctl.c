@@ -15,6 +15,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "system/runstate.h"
 
@@ -247,10 +248,28 @@ static const Property hisi_sysctl_properties[] = {
     DEFINE_PROP_UINT32("sysres-offset", HisiSysctlState, sysres_offset, 0x04),
 };
 
+/*
+ * The registers, so SC_CTRL survives a snapshot or migration.  Its outputs
+ * are not re-driven on load: each consumer migrates the level it holds
+ * (sp804 clk_sel), so both sides arrive in agreement.
+ */
+static const VMStateDescription vmstate_hisi_sysctl = {
+    .name = TYPE_HISI_SYSCTL,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, HisiSysctlState, HISI_SYSCTL_NREGS),
+        VMSTATE_UINT32_ARRAY(por_regs, HisiSysctlState, HISI_SYSCTL_NREGS),
+        VMSTATE_BOOL(por_valid, HisiSysctlState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hisi_sysctl_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     device_class_set_props(dc, hisi_sysctl_properties);
+    dc->vmsd = &vmstate_hisi_sysctl;
     device_class_set_legacy_reset(dc, hisi_sysctl_reset);
 }
 
