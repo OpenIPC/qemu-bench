@@ -5882,6 +5882,18 @@ static const ARMCPRegInfo hisi_arm926_tcm_cp_reginfo[] = {
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
+/*
+ * Hi3536 (V100): the vendor 3.10 kernel's hi3536_smp_init_cpus() counts the
+ * A17 cores with "mrc p15, 1, rX, c9, c0, 4" and takes bits [1:0] + 1.
+ * QEMU's cortex-a15 has nothing at that encoding, so the read is an
+ * Undefined Instruction in setup_arch(), before the console is up.  Read
+ * as the number of CPUs given to the machine, minus one; writes ignored.
+ */
+static const ARMCPRegInfo hisi_hi3536_ncores_cp_reginfo = {
+    .name = "HI3536_NCORES", .cp = 15, .opc1 = 1, .crn = 9, .crm = 0,
+    .opc2 = 4, .access = PL1_RW, .type = ARM_CP_CONST,
+};
+
 static void hisilicon_common_init(MachineState *machine,
                                   const HisiSoCConfig *c)
 {
@@ -6134,6 +6146,12 @@ static void hisilicon_common_init(MachineState *machine,
         cpu[n] = ARM_CPU(cpuobj[n]);
         if (!strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("arm926"))) {
             define_arm_cp_regs(cpu[n], hisi_arm926_tcm_cp_reginfo);
+        }
+        if (c->soc_id == HISI_SOC_ID_3536) {
+            ARMCPRegInfo ncores = hisi_hi3536_ncores_cp_reginfo;
+
+            ncores.resetvalue = (smp_cpus - 1) & 3;
+            define_one_arm_cp_reg(cpu[n], &ncores);
         }
     }
 
