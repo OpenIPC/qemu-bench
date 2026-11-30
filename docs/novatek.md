@@ -2805,10 +2805,31 @@ checks the same from Linux:
 - the crypto self-tests pass;
 - `reboot` restarts it through the watchdog.
 
+### Display (the boot logo's path)
+
+What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
+
+- LCD310 (the SDK's "lcd300", `0xFDA00000`, SPI 10): NA51103's
+  `nvt-lcd300` model with `vtc=on`. The picture is the timing generator's:
+  black while `0x800` bit 0 is clear, at the active size of `0x808` /
+  `0x810` [15:0]; plane formats ARGB1555 (1), RGB888 in 32 bits (2),
+  ARGB8888 (5), NV12 (9). `-display` / `screendump` show it.
+- The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
+  `hotplug=on`, a monitor plugged in (status bits 12-14 set), the PHY's
+  registers storage. `trace=on` logs each write under `-d unimp`, as
+  `nvt-cg.trace=on` and `nvt-lcd300.trace=on` do; with them the SDK's
+  boot logo's HDMI PHY writes were recorded for OpenIPC's own HDMI start
+  (OpenIPC/u-boot `openipc-novatek`, `drivers/video/novatek/nvt_hdmi.c`).
+- LCD210 (`0xFDB00000`) and the TVE100 / DAC block (`0xFAD00000`) are
+  unimplemented windows (reads zero, `-d unimp`); before, nothing was
+  mapped at `0xFD000000`-`0xFDFFFFFF` or `0xFAD00000`, and accesses there
+  were not even logged.
+
 ### Not modelled on NT98323
 
 - The media engines: VCAP, VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
-  TSE, the LCD / HDMI / TV outputs, audio, the DSP and CNN.
+  TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
+  scalers, mixer and colour conversions (the planes are drawn 1:1).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
   timing (frames arrive decoded), and the PWM's pattern and repeat modes

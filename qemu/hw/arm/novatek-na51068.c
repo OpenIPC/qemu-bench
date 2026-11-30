@@ -19,9 +19,11 @@
  * USB 2.0 hosts (nvt-usb), both SATA hosts (QEMU's AHCI), both MACs
  * (nvt-eqos), the SPI020 flash controller (nvt-flash's engine, NOR or
  * NAND), the PWM, IR receiver and thermal sensor
- * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, and the second
- * core's release word.  What is left is the media blocks (VCAP, VPE, DEI,
- * OSG, codecs, displays, audio, DSP, CNN, GM2D, TSE): their windows read
+ * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
+ * core's release word, and the display path a boot logo uses: LCD310
+ * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
+ * plugged in).  What is left is the media blocks (VCAP, VPE, DEI, OSG,
+ * codecs, LCD210, TVE100, audio, DSP, CNN, GM2D, TSE): their windows read
  * as zero and are logged under -d unimp.
  */
 
@@ -77,6 +79,8 @@ static const struct {
 } na51068_windows[] = {
     { "na51068-periph1", 0xFA000000, 0x00A00000 },
     { "na51068-periph2", 0xFC000000, 0x01000000 },
+    { "na51068-periph3", 0xFD000000, 0x01000000 },  /* LCD210, ... */
+    { "na51068-tve",     0xFAD00000, 0x00100000 },  /* TVE100, the DACs */
     { "na51068-periph",  0xFE000000, 0x00D00000 },
     { "na51068-media",   0xF8000000, 0x01C00000 },  /* DSP, VCAP, SATA, USB */
 };
@@ -203,6 +207,10 @@ static const struct {
 #define NA51068_IR_BASE         0xFE540000
 #define NA51068_IRQ_IR          65
 #define NA51068_THERMAL_BASE    0xFE2C0000
+#define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
+#define NA51068_IRQ_LCD300      10
+#define NA51068_HDMI_BASE       0xFD900000
+#define NA51068_IRQ_HDMI        8
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 */
 
 /*
@@ -595,6 +603,25 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     object_property_add_child(OBJECT(machine), "thermal", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_THERMAL_BASE, 1);
+
+    /*
+     * The display path: LCD310 (the SDK's "lcd300") scans out over the
+     * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210 and
+     * the TVE100 (CVBS) stay in the unimplemented windows.
+     */
+    dev = qdev_new("nvt-lcd300");
+    qdev_prop_set_bit(dev, "vtc", true);
+    object_property_add_child(OBJECT(machine), "lcd300", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_LCD300_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_LCD300]);
+
+    dev = qdev_new("nvt-hdmi");
+    qdev_prop_set_bit(dev, "hotplug", true);
+    object_property_add_child(OBJECT(machine), "hdmi", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_HDMI_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_HDMI]);
 
     /*
      * The two DDR controllers with their arbiters (the tree's nvt_arb
