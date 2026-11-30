@@ -279,10 +279,10 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-pwm.py']
         run: python3 qemu/tests/test-hisi-pwm.py
 
-      # The Hi3536CV100 / DV100 display: a 720p60 channel's console, the
-      # mixer's background, ARGB1555 / ARGB8888 graphics and an SP420
-      # video layer through screendump, the vsync interrupt, and HDMI TX
-      # hot plug and EDID over DDC.
+      # The Hi3536CV100 / DV100 and Hi3520DV200 display: a 720p60
+      # channel's console, the mixer's background, ARGB1555 / ARGB8888
+      # graphics and an SP420 video layer through screendump, the vsync
+      # interrupt, and HDMI TX hot plug and EDID over DDC.
       - name: HiSilicon NVR display (hisi-vou, hisi-hdmitx)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-vou.py']
         run: python3 qemu/tests/test-hisi-vou.py
