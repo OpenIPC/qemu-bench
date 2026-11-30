@@ -6,6 +6,13 @@
  * access modes: register-mode (command + 64-byte data buffer),
  * DMA-mode (bulk transfers), and bus-mode (memory-mapped reads).
  *
+ * The Hi3521V100/Hi3520AV100 ("godarm") carry an earlier revision of the
+ * same controller, which its SDK calls hisfc300new: VERSION reads 0x300,
+ * the v350 register set is selected by writing 1 to VERSION_SEL (0x1FC),
+ * and there is no DMA engine (BUS_DMA_* do not exist). The vendor U-Boot
+ * writes through the command data buffer and reads through the memory
+ * window. Property "version" = 0x300 models it.
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -30,6 +37,7 @@
 #define SFC_INT_MASK            0x0128
 #define SFC_INT_CLEAR           0x012C
 #define SFC_VERSION             0x01F8
+#define SFC_VERSION_SEL         0x01FC
 
 #define SFC_BUS_CONFIG1         0x0200
 #define SFC_BUS_CONFIG2         0x0204
@@ -142,6 +150,8 @@ struct HisiSfc350State {
     /* Configuration properties */
     char    *flash_file;
     uint8_t  flash_cs;      /* chip select the NOR answers on; the other is empty */
+    uint32_t version;       /* 0x350, or 0x300: godarm, no DMA */
+    uint32_t version_sel;
 
     /* SPI flash state */
     uint8_t  sr;
@@ -382,13 +392,19 @@ static uint64_t hisi_sfc350_ctrl_read(void *opaque, hwaddr offset,
 {
     HisiSfc350State *s = HISI_SFC350(opaque);
 
+    if (s->version != SFC350_VERSION_ID &&
+        offset >= SFC_BUS_DMA_CTRL && offset <= SFC_BUS_DMA_AHB_CTRL) {
+        return 0;               /* no DMA engine before v350 */
+    }
+
     switch (offset) {
     case SFC_GLOBAL_CONFIG:     return s->global_config;
     case SFC_TIMING:            return s->timing;
     case SFC_INT_RAW_STATUS:    return s->int_raw_status;
     case SFC_INT_STATUS:        return s->int_raw_status & s->int_mask;
     case SFC_INT_MASK:          return s->int_mask;
-    case SFC_VERSION:           return SFC350_VERSION_ID;
+    case SFC_VERSION:           return s->version;
+    case SFC_VERSION_SEL:       return s->version_sel;
 
     case SFC_BUS_CONFIG1:       return s->bus_config1;
     case SFC_BUS_CONFIG2:       return s->bus_config2;
@@ -420,8 +436,16 @@ static void hisi_sfc350_ctrl_write(void *opaque, hwaddr offset,
 {
     HisiSfc350State *s = HISI_SFC350(opaque);
 
+    if (s->version != SFC350_VERSION_ID &&
+        offset >= SFC_BUS_DMA_CTRL && offset <= SFC_BUS_DMA_AHB_CTRL) {
+        qemu_log_mask(LOG_GUEST_ERROR, "hisi-sfc350: v%x has no DMA "
+                      "(write 0x%" HWADDR_PRIx ")\n", s->version, offset);
+        return;
+    }
+
     switch (offset) {
     case SFC_GLOBAL_CONFIG:     s->global_config = val; break;
+    case SFC_VERSION_SEL:       s->version_sel = val & 1; break;
     case SFC_TIMING:            s->timing = val; break;
     case SFC_INT_MASK:          s->int_mask = val; break;
     case SFC_INT_CLEAR:
@@ -604,6 +628,7 @@ static const Property hisi_sfc350_properties[] = {
     DEFINE_PROP_STRING("flash-file", HisiSfc350State, flash_file),
     /* 0xff = unset: the machine fills in its SoC's select, else CS0 */
     DEFINE_PROP_UINT8("flash-cs", HisiSfc350State, flash_cs, 0xff),
+    DEFINE_PROP_UINT32("version", HisiSfc350State, version, SFC350_VERSION_ID),
 };
 
 static void hisi_sfc350_class_init(ObjectClass *klass, const void *data)
