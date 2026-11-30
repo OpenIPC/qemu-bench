@@ -3887,6 +3887,7 @@ static const HisiSoCConfig hi3521dv100_soc = {
     .desc               = "HiSilicon Hi3521DV100 (Cortex-A7, dual-core, H.265 DVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
     .soc_id             = HISI_SOC_ID_3521DV100,
+    .chipid_byte_layout = true,            /* SCSYSID0[31:24] = 0: 3521DV100 */
     .max_cpus           = 1,
     .default_sensor     = "nvp6124b",       /* analog AHD/TVI/CVI decoder */
 
@@ -4212,6 +4213,8 @@ static const HisiSoCConfig hi3520dv400_soc = {
     .desc               = "HiSilicon Hi3520DV400 (Cortex-A7, single, H.265 DVR/encoder)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
     .soc_id             = HISI_SOC_ID_3520DV400,
+    .chipid_byte_layout = true,
+    .chip_variant       = 3,                    /* SCSYSID0[31:24] = 3: 3520DV400 */
     .default_sensor     = NULL,
 
     .ram_size_default   = 512 * MiB,
