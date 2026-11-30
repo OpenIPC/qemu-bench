@@ -3770,9 +3770,24 @@ static const HisiSoCConfig hi3521a_soc = {
         { 0x34, 0x00001605 },
     },
 
+    /* Display.  VOU ("VDP" 0x13020000 in the data sheet's address map, the
+     * Hi3536CV100's register layout: the vendor U-Boot vo/hi3521a and
+     * vo/hi3536c vou_reg.h differ in a few fields only); hi3521a_vou.ko
+     * requests Linux IRQ 62 = SPI 30.  HDMI TX at 0x13010000 (address
+     * map) is a Silicon Image core like the Hi3520D's (the SDK ships the
+     * same SiI driver for both): hi3521a_hdmi.ko reaches its PHY at
+     * 0x13011800..0x13011818, the Hi3520D's +0x1800.  JPGD at 0x13070000,
+     * Linux IRQ 66 = SPI 34 (hi3521a_jpegd.ko), soft reset PERI_CRG21
+     * (0x54) bit 0 (U-Boot dec/hi_drv_jpeg_reg.h CONFIG_HI3521A). */
+    .vou_irq            = 30,
+    .hdmi_sii_base      = 0x13010000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0x54,
+
     /* Stubs for blocks the kernel touches before module-load: USB-PHY/
-     * misc, DDR controller, DMAC (regbank-substituted), cipher, VDEC, IR. */
-    .num_regbanks       = 6,
+     * misc, DDR controller, DMAC (regbank-substituted), cipher, VDEC, IR;
+     * and the display's pin mux and the two blocks above. */
+    .num_regbanks       = 9,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
@@ -3780,6 +3795,11 @@ static const HisiSoCConfig hi3521a_soc = {
         { "hisi-ir",         0x12140000, 0x10000 },
         { "hisi-ddrc",       0x12110000, 0x10000 },
         { "hisi-misc",       0x12120000, 0x10000 },
+        /* IO_CONFIG_REG_BASE: the VO driver selects the VGA / HDMI pins
+         * at +0x98..0x9c / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 
@@ -4247,13 +4267,32 @@ static const HisiSoCConfig hi3520dv300_soc = {
         { 0x34, 0x00001605 },
     },
 
-    .num_regbanks       = 5,
+    /* Display.  VOU ("VDP" 0x13020000 in the data sheet's address map, the
+     * Hi3536CV100's register layout: the vendor U-Boot vo/hi3521a and
+     * vo/hi3536c vou_reg.h differ in a few fields only); hi3521a_vou.ko
+     * requests Linux IRQ 62 = SPI 30.  HDMI TX at 0x13010000 (address
+     * map) is a Silicon Image core like the Hi3520D's (the SDK ships the
+     * same SiI driver for both): hi3521a_hdmi.ko reaches its PHY at
+     * 0x13011800..0x13011818, the Hi3520D's +0x1800.  JPGD at 0x13070000,
+     * Linux IRQ 66 = SPI 34 (hi3521a_jpegd.ko), soft reset PERI_CRG21
+     * (0x54) bit 0 (U-Boot dec/hi_drv_jpeg_reg.h CONFIG_HI3521A). */
+    .vou_irq            = 30,
+    .hdmi_sii_base      = 0x13010000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0x54,
+
+    .num_regbanks       = 8,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-ir",         0x12140000, 0x10000 },
         { "hisi-ddrc",       0x12110000, 0x10000 },
         { "hisi-misc",       0x12120000, 0x10000 },
+        /* IO_CONFIG_REG_BASE: the VO driver selects the VGA / HDMI pins
+         * at +0x98..0x9c / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 

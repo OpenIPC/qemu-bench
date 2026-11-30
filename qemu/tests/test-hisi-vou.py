@@ -65,7 +65,8 @@ V300 = dict(vou=0x205c0000, sta=0xce04, msksta=0xce08, msk=0xce0c,
             g_cbm=0x10, g_kmax=0x14, g_kmin=0x18, g_cmask=0x1c,
             g_df=0x2c, g_dl=0x30,
             v_cbm=0x34, v_area=0x400, v_area_en=0xc04,
-            hdmi='sii', gicd=None)     # a9mpcore: secure GIC, see below
+            hdmi='sii', tx=0x201f0000,
+            gicd=None)     # a9mpcore: secure GIC, see below
 
 MACHINES = {
     # channel, mixer bkg / mix and its codes (video, graphics), the layers,
@@ -79,6 +80,15 @@ MACHINES = {
                         gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30),
     'hi3536dv100': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
                         gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=34),
+    # Hi3521A / Hi3520DV300 (one die): the Hi3536 VO block, driven like the
+    # DV100's (vou/hi3521a: "DHD1", G4, VHD1), with the Hi3520D's SiI9134
+    # HDMI TX at 0x13010000
+    'hi3521a': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
+                    gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=30,
+                    hdmi='sii', tx=0x13010000),
+    'hi3520dv300': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
+                        gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=30,
+                        hdmi='sii', tx=0x13010000),
     'hi3520dv200': dict(V300, dhd=0xa000, bkg=0x9e00, mix=0x9e14, vcode=1,
                         gcode=9, g=0x9000, v=0x0000, bit=0x10, spi=35),
 }
@@ -328,9 +338,8 @@ def test_hdmi_v2(qt):
     check('the grant follows the request down', qt.readl(HDMI + 0x6c), 0)
 
 
-def test_hdmi_sii(qt):
-    """SiI9134 TX (0x201f0000): status, master DDC in 16-byte reads, AVI"""
-    TX = 0x201f0000
+def test_hdmi_sii(qt, TX):
+    """SiI9134 TX (0x201f0000, 0x13010000): status, master DDC, AVI"""
     check('SiI9134 device ID', (qt.readl(TX + 0x8), qt.readl(TX + 0xc)),
           (0x34, 0x91))
     check('TX_STAT: TMDS clock stable, hot plug, rx sense',
@@ -474,7 +483,7 @@ def test_machine(args, name, m, out):
         qt.writel(VOU + m['msk'], 0)
 
         if m['hdmi'] == 'sii':
-            test_hdmi_sii(qt)
+            test_hdmi_sii(qt, m["tx"])
         else:
             test_hdmi_v2(qt)
     finally:
