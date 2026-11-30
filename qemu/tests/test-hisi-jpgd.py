@@ -43,6 +43,9 @@ CRG = 0x12040000
 MACHINES = {
     'hi3536dv100': dict(jpgd=0x13110000, crg=0xa0, spi=31),
     'hi3536cv100': dict(jpgd=0x13070000, crg=0xd4, spi=34),
+    # Hi3521A / Hi3520DV300: soft reset PERI_CRG21 (0x54), SPI 34
+    'hi3521a': dict(jpgd=0x13070000, crg=0x54, spi=34),
+    'hi3520dv300': dict(jpgd=0x13070000, crg=0x54, spi=34),
 }
 GICD = 0x10301000
 
