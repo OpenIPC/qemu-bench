@@ -1,5 +1,6 @@
 /*
- * HiSilicon Hi3536CV100 / Hi3536DV100 video output unit (VOU, "VDP")
+ * HiSilicon Hi3536CV100 / Hi3536DV100 / Hi3520DV200 video output unit
+ * (VOU, "VDP")
  *
  * The NVR SoCs' display engine: video layers (YUV semi-planar surfaces,
  * the live-view windows and U-Boot's "startvl" picture), graphics layers
@@ -82,12 +83,35 @@
  * The console shows one channel: the "channel" property, or by default
  * the lowest-numbered one whose interface is enabled.
  *
+ * Hi3520DV200 ("layout" 1), at 0x205c0000: the generation before, with
+ * the same parts and the same meaning of their fields, at other offsets
+ * (product/hiosd/vo/hi3520d vou_reg.h, whose VOU_REGS_S has #if 0 holes:
+ * the offsets come from compiling it):
+ *   0xce04 / 0xce08 / 0xce0c  VOINTSTA / VOMSKINTSTA / VOINTMSK, one set;
+ *          DHD0's threshold is bit 4, DSD0's bit 0, DSD1's bit 1
+ *   video  VHD0 at 0x0000, the SD layers at 0x3000 + n * 0x1000 (the
+ *          driver's VSD0 at 0x6000, VSD1 at 0x4000): CBMPARA 0x34, areas
+ *          at 0x400 + a * 0x20 (same fields), enabled by bit a of 0xc04;
+ *          no uv_order bit
+ *   graphics  G0 0x9000, G2 0x9400, G3 0x9600, HC0 0x9a00 (0x200 apart):
+ *          ADDR 0x08, STRIDE 0x0c in bytes, CBMPARA 0x10, CKEYMAX 0x14,
+ *          CKEYMIN 0x18, IRESO 0x20, DFPOS 0x2c, DLPOS 0x30
+ *   mixers  CBMBKG1 / 3 / 4 at 0x9e00 / 0x9e08 / 0x9e0c (8-bit Y [23:16],
+ *          Cb [15:8], Cr [7:0]), CBMMIX1 / 3 / 4 at 0x9e14 / 0x9e1c /
+ *          0x9e20 for DHD0 / DSD0 / DSD1; one set of layer codes: 1 VHD0,
+ *          4 VSD0, 5 VSD1, 9 G0, 0xb G2, 0xc G3, 0xe HC0
+ *   channels  DHD0 0xa000, DSD0 0xa800, DSD1 0xac00: iop is CTRL bit 7,
+ *          there is no regup in CTRL
+ * Its driver computes the background with the limited-range Rgb2Yuv(), so
+ * that layout converts YCbCr as limited-range BT.601.
+ *
  * Copyright (c) 2026 OpenIPC
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
@@ -104,21 +128,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVouState, HISI_VOU)
 #define VOU_SIZE            0x10000
 #define VOU_NREGS           (VOU_SIZE / 4)
 
-#define VOINTSTA            0x0004
-#define VOMSKINTSTA         0x0008
-#define VOINTMSK            0x000c
-#define VOINTSTA1           0x0024
-#define VOMSKINTSTA1        0x0028
-#define VOINTMSK1           0x002c
-
 #define VOU_NUM_V           5
-#define V_BASE(n)           (0x0800 + (n) * 0x1000)
-#define V_CTRL              0x000
-#define V_UPD               0x004
-#define V_CBMPARA           0x038
-#define V_PARAUP            0x040
-#define V_VFPOS             0x108
-#define V_AREA(a)           (0x200 + (a) * 0x20)
+#define VOU_NUM_G           5
+#define VOU_NUM_CH          3
+#define V_NUM_AREAS         16
+
+/* area registers, from an area's base (both generations) */
 #define V_AREA_RESO         0x00
 #define V_AREA_LADDR        0x04
 #define V_AREA_CADDR        0x08
@@ -127,28 +142,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVouState, HISI_VOU)
 #define V_AREA_VLPOS        0x14
 #define V_AREA_CTRL         0x18
 #define V_AREA_EN           (1 << 5)
-#define V_NUM_AREAS         16
-#define V_UV_ORDER          (1 << 11)
+#define V_AREA_STEP         0x20
 #define V_FMT_SP420         0x3
 #define V_FMT_SP422         0x4
 
-#define VOU_NUM_G           5
-#define G_BASE(n)           (0x6000 + (n) * 0x800)
-#define G_CTRL              0x000
-#define G_UPD               0x004
-#define G_ADDR              0x010
-#define G_STRIDE            0x01c
-#define G_IRESO             0x020
-#define G_CBMPARA           0x030
-#define G_CKEYMAX           0x034
-#define G_CKEYMIN           0x038
-#define G_PARAUP            0x044
-#define G_DFPOS             0x080
-#define G_DLPOS             0x084
+#define LAYER_UPD           0x004       /* regup [0], every layer */
 #define G_PALPHA_EN         (1 << 12)
 #define G_PREMULT           (1 << 13)
 
-/* HAL_DISP_PIXEL_FORMAT_E (vou_def.h) */
+/* HAL_DISP_PIXEL_FORMAT_E (vou_def.h), the same on both generations */
 #define G_FMT_RGB444        0x40
 #define G_FMT_RGB555        0x41
 #define G_FMT_RGB565        0x42
@@ -161,41 +163,106 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVouState, HISI_VOU)
 #define CTRL_SURFACE_EN     (1u << 31)
 #define UPD_REGUP           1
 
-#define VOU_NUM_CH          3
-#define DHD_BASE(c)         (0xc000 + (c) * 0x400)
+/* channel (sync generator) registers, from its base (both generations) */
 #define DHD_CTRL            0x00
 #define DHD_VSYNC           0x04
 #define DHD_HSYNC1          0x08
-#define DHD_HSYNC2          0x0c
 #define DHD_VPLUS           0x10
-#define DHD_PARAUP          0xec
 #define DHD_STATE           0xf0
-#define DHD_CTRL_IOP        (1 << 4)
 #define DHD_CTRL_INTF_EN    (1u << 31)
 
-/* self-clearing update requests outside the layers and channels */
-static const uint32_t vou_upd_regs[] = {
-    0x5804, 0x5810,                     /* VP0_UPD, VP0_PARAUP */
-    0x9004, 0x9018,                     /* GP0_UPD, GP0_PARAUP */
-    0xa004, 0xa804, 0xac04,             /* WBC_G0, WBC_GP0, WBC_DHD0 UPD */
-    0xd004, 0xd104, 0xd204, 0xd304,     /* INTF_UPD, per interface */
-};
+/* One generation's register map; layer indices 0..4 video, 5..9 graphics */
+typedef struct VouLayout {
+    uint32_t int_sta, int_msk_sta, int_msk;
+    uint32_t int_sta1, int_msk_sta1, int_msk1;  /* 0: no second set */
 
-/* each channel's background, mixer, and its vertical timing bits */
-static const struct {
-    uint32_t bkg, mix, int_bits;
-    int8_t code[16];        /* mixer code -> layer: 0..4 V, 5..9 G */
-    int8_t dflt[5];         /* the driver's VOU_DRV_DefLayerBindDev */
-} vou_ch[VOU_NUM_CH] = {
-    { 0xb400, 0xb408, 0x7,
-      { -1, 0, 5, -1, -1, -1, -1, -1, -1, 1, 7, -1, -1, -1, -1, -1 },
-      { 0, 1, 5, 7, -1 } },
-    { 0xb420, 0xb428, 0x70,
-      { -1, -1, -1, 3, 9, -1, -1, -1, -1, 1, 7, -1, -1, -1, -1, -1 },
-      { 3, 1, 9, -1, -1 } },
-    { 0xb600, 0xb608, 0x10000,
-      { -1, 4, 6, -1, -1, -1, -1, -1, -1, -1, 7, -1, -1, -1, -1, -1 },
-      { 4, 6, 7, -1, -1 } },
+    uint32_t v_base[VOU_NUM_V];
+    uint32_t v_cbmpara, v_paraup;
+    uint32_t v_origin;          /* the layer's video rect start, or 0 */
+    uint32_t v_area;            /* area 0 */
+    uint32_t v_area_en;         /* enable bitmask register, or 0: per area */
+    uint32_t v_uv_order;        /* CTRL bit: Cb first; 0: always Cr first */
+
+    uint32_t g_base[VOU_NUM_G];
+    uint32_t g_addr, g_stride, g_stride_shift, g_ireso, g_cbmpara;
+    uint32_t g_ckeymax, g_ckeymin, g_dfpos, g_dlpos, g_paraup;
+
+    uint32_t ch_base[VOU_NUM_CH];
+    uint32_t ch_iop;            /* CTRL bit: progressive */
+    uint32_t ch_regup;          /* CTRL bit, or 0 */
+    uint32_t ch_paraup;         /* register offset, or 0 */
+    struct {
+        uint32_t bkg, mix, int_bits, dflt_mix;
+        int8_t code[16];        /* mixer code -> layer index */
+    } ch[VOU_NUM_CH];
+    unsigned bkg_bits;          /* 10: Y [29:20]; 8: Y [23:16] */
+    bool limited;               /* YCbCr is limited range */
+
+    uint32_t upd_regs[12];      /* other self-clearing update requests */
+} VouLayout;
+
+#define V(n)                (n)
+#define G(n)                (VOU_NUM_V + (n))
+#define NO                  -1
+
+static const VouLayout vou_layouts[] = {
+    [0] = {     /* Hi3536CV100 / Hi3536DV100 */
+        .int_sta = 0x04, .int_msk_sta = 0x08, .int_msk = 0x0c,
+        .int_sta1 = 0x24, .int_msk_sta1 = 0x28, .int_msk1 = 0x2c,
+        .v_base = { 0x0800, 0x1800, 0x2800, 0x3800, 0x4800 },
+        .v_cbmpara = 0x038, .v_paraup = 0x040, .v_origin = 0x108,
+        .v_area = 0x200, .v_area_en = 0, .v_uv_order = 1 << 11,
+        .g_base = { 0x6000, 0x6800, 0x7000, 0x7800, 0x8000 },
+        .g_addr = 0x10, .g_stride = 0x1c, .g_stride_shift = 4,
+        .g_ireso = 0x20, .g_cbmpara = 0x30, .g_ckeymax = 0x34,
+        .g_ckeymin = 0x38, .g_dfpos = 0x80, .g_dlpos = 0x84,
+        .g_paraup = 0x44,
+        .ch_base = { 0xc000, 0xc400, 0xc800 },
+        .ch_iop = 1 << 4, .ch_regup = 1, .ch_paraup = 0xec,
+        .ch = {
+            /* DHD0: CBM_MIX1; 1 V0, 2 G0, 9 V1 (VP), 0xa G2 (HC0) */
+            { 0xb400, 0xb408, 0x7, 0xa291,
+              { NO, V(0), G(0), NO, NO, NO, NO, NO, NO, V(1), G(2),
+                NO, NO, NO, NO, NO } },
+            /* DHD1: CBM_MIX2; 3 V3, 4 G4, 9 V1, 0xa G2 */
+            { 0xb420, 0xb428, 0x70, 0x493,
+              { NO, NO, NO, V(3), G(4), NO, NO, NO, NO, V(1), G(2),
+                NO, NO, NO, NO, NO } },
+            /* DSD0: MIXDSD; 1 V4, 2 G1, 0xa G2 */
+            { 0xb600, 0xb608, 0x10000, 0xa21,
+              { NO, V(4), G(1), NO, NO, NO, NO, NO, NO, NO, G(2),
+                NO, NO, NO, NO, NO } },
+        },
+        .bkg_bits = 10, .limited = false,
+        .upd_regs = {
+            0x5804, 0x5810,                     /* VP0_UPD, VP0_PARAUP */
+            0x9004, 0x9018,                     /* GP0_UPD, GP0_PARAUP */
+            0xa004, 0xa804, 0xac04,             /* WBC UPDs */
+            0xd004, 0xd104, 0xd204, 0xd304,     /* INTF_UPD per interface */
+        },
+    },
+    [1] = {     /* Hi3520DV200 */
+        .int_sta = 0xce04, .int_msk_sta = 0xce08, .int_msk = 0xce0c,
+        .v_base = { 0x0000, 0x3000, 0x4000, 0x5000, 0x6000 },
+        .v_cbmpara = 0x034, .v_paraup = 0, .v_origin = 0,
+        .v_area = 0x400, .v_area_en = 0xc04, .v_uv_order = 0,
+        .g_base = { 0x9000, 0x9200, 0x9400, 0x9600, 0x9a00 },
+        .g_addr = 0x08, .g_stride = 0x0c, .g_stride_shift = 0,
+        .g_ireso = 0x20, .g_cbmpara = 0x10, .g_ckeymax = 0x14,
+        .g_ckeymin = 0x18, .g_dfpos = 0x2c, .g_dlpos = 0x30,
+        .g_paraup = 0,
+        .ch_base = { 0xa000, 0xa800, 0xac00 },
+        .ch_iop = 1 << 7, .ch_regup = 0, .ch_paraup = 0,
+#define HI3520D_CODES { NO, V(0), NO, NO, V(4), V(2), NO, NO, NO, G(0), \
+                        NO, G(2), G(3), NO, G(4), NO }
+        .ch = {
+            { 0x9e00, 0x9e14, 0x10, 0xe941, HI3520D_CODES },  /* DHD0 */
+            { 0x9e08, 0x9e1c, 0x1, 0xeb4, HI3520D_CODES },    /* DSD0 */
+            { 0x9e0c, 0x9e20, 0x2, 0xec5, HI3520D_CODES },    /* DSD1 */
+        },
+        .bkg_bits = 8, .limited = true,
+        .upd_regs = { 0x8204, 0xce40 },          /* WBCUPD, VOPARAUP */
+    },
 };
 
 #define VOU_DEFAULT_W       640
@@ -210,6 +277,8 @@ struct HisiVouState {
     QEMUTimer *vblank;
     qemu_irq irq;
 
+    uint32_t layout;
+    const VouLayout *l;
     uint32_t refresh_hz;
     int32_t channel;            /* -1: the first enabled one */
 
@@ -233,16 +302,17 @@ static int64_t vou_period_ns(HisiVouState *s)
 
 static void vou_update_irq(HisiVouState *s)
 {
-    uint32_t raw = vr(s, VOINTSTA);
+    const VouLayout *l = s->l;
+    uint32_t raw = vr(s, l->int_sta);
+    uint32_t msk = vr(s, l->int_msk) | (l->int_msk1 ? vr(s, l->int_msk1) : 0);
 
-    qemu_set_irq(s->irq, !!((raw & vr(s, VOINTMSK)) |
-                            (raw & vr(s, VOINTMSK1))));
+    qemu_set_irq(s->irq, !!(raw & msk));
 }
 
 /* A channel's active picture, from its sync generator */
 static bool vou_ch_size(HisiVouState *s, int c, uint32_t *w, uint32_t *h)
 {
-    uint32_t b = DHD_BASE(c);
+    uint32_t b = s->l->ch_base[c];
     uint32_t ctrl = vr(s, b + DHD_CTRL);
 
     if (!(ctrl & DHD_CTRL_INTF_EN)) {
@@ -250,7 +320,7 @@ static bool vou_ch_size(HisiVouState *s, int c, uint32_t *w, uint32_t *h)
     }
     *w = (vr(s, b + DHD_HSYNC1) & 0xffff) + 1;
     *h = (vr(s, b + DHD_VSYNC) & 0xfff) + 1;
-    if (!(ctrl & DHD_CTRL_IOP)) {           /* interlaced: both fields */
+    if (!(ctrl & s->l->ch_iop)) {           /* interlaced: both fields */
         *h += (vr(s, b + DHD_VPLUS) & 0xfff) + 1;
     }
     *w = MIN(*w, VOU_MAX_DIM);
@@ -291,13 +361,26 @@ static inline uint8_t clamp8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-/* full-range BT.601, the inverse of the driver's Rgb2Yuv_full() */
-static uint32_t yuv_to_rgb(int y, int cb, int cr)
+/*
+ * BT.601: full range is the inverse of the Hi3536 driver's
+ * Rgb2Yuv_full(), limited range that of the Hi3520D driver's Rgb2Yuv().
+ */
+static uint32_t yuv_to_rgb(bool limited, int y, int cb, int cr)
 {
-    int r = y + ((359 * (cr - 128)) >> 8);
-    int g = y - ((88 * (cb - 128) + 183 * (cr - 128)) >> 8);
-    int b = y + ((454 * (cb - 128)) >> 8);
+    int r, g, b;
 
+    cb -= 128;
+    cr -= 128;
+    if (limited) {
+        y = (y - 16) * 298;
+        r = (y + 409 * cr + 128) >> 8;
+        g = (y - 100 * cb - 208 * cr + 128) >> 8;
+        b = (y + 516 * cb + 128) >> 8;
+    } else {
+        r = y + ((359 * cr) >> 8);
+        g = y - ((88 * cb + 183 * cr) >> 8);
+        b = y + ((454 * cb) >> 8);
+    }
     return 0xff000000 | clamp8(r) << 16 | clamp8(g) << 8 | clamp8(b);
 }
 
@@ -341,18 +424,19 @@ static inline unsigned x6(unsigned v)
 static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
                          uint32_t W, uint32_t H)
 {
-    uint32_t b = G_BASE(n);
-    uint32_t ctrl = vr(s, b + G_CTRL), fmt = ctrl & 0xff;
-    uint32_t cbm = vr(s, b + G_CBMPARA);
+    const VouLayout *l = s->l;
+    uint32_t b = l->g_base[n];
+    uint32_t ctrl = vr(s, b), fmt = ctrl & 0xff;
+    uint32_t cbm = vr(s, b + l->g_cbmpara);
     uint32_t galpha = cbm & 0xff;
     bool palpha = cbm & G_PALPHA_EN, premult = cbm & G_PREMULT;
-    unsigned va0 = vr(s, b + G_CKEYMAX) >> 24;
-    unsigned va1 = vr(s, b + G_CKEYMIN) >> 24;
-    hwaddr addr = vr(s, b + G_ADDR);
-    uint32_t stride = (vr(s, b + G_STRIDE) & 0xffff) << 4;
-    uint32_t ireso = vr(s, b + G_IRESO);
+    unsigned va0 = vr(s, b + l->g_ckeymax) >> 24;
+    unsigned va1 = vr(s, b + l->g_ckeymin) >> 24;
+    hwaddr addr = vr(s, b + l->g_addr);
+    uint32_t stride = (vr(s, b + l->g_stride) & 0xffff) << l->g_stride_shift;
+    uint32_t ireso = vr(s, b + l->g_ireso);
     uint32_t iw = (ireso & 0xfff) + 1, ih = ((ireso >> 12) & 0xfff) + 1;
-    uint32_t df = vr(s, b + G_DFPOS), dl = vr(s, b + G_DLPOS);
+    uint32_t df = vr(s, b + l->g_dfpos), dl = vr(s, b + l->g_dlpos);
     uint32_t x0 = df & 0xfff, y0 = (df >> 12) & 0xfff;
     uint32_t x1 = dl & 0xfff, y1 = (dl >> 12) & 0xfff;
     uint32_t w = iw, h = ih, bpp, x, y;
@@ -430,15 +514,26 @@ static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
     }
 }
 
+static bool vou_area_on(HisiVouState *s, uint32_t b, int a)
+{
+    const VouLayout *l = s->l;
+
+    if (l->v_area_en) {
+        return vr(s, b + l->v_area_en) & (1u << a);
+    }
+    return vr(s, b + l->v_area + a * V_AREA_STEP + V_AREA_CTRL) & V_AREA_EN;
+}
+
 static void vou_draw_video(HisiVouState *s, int n, uint32_t *dst,
                            uint32_t W, uint32_t H)
 {
-    uint32_t b = V_BASE(n);
-    uint32_t ctrl = vr(s, b + V_CTRL), fmt = ctrl & 0xf;
-    uint32_t galpha = vr(s, b + V_CBMPARA) & 0xff;
-    uint32_t vf = vr(s, b + V_VFPOS);
+    const VouLayout *l = s->l;
+    uint32_t b = l->v_base[n];
+    uint32_t ctrl = vr(s, b), fmt = ctrl & 0xf;
+    uint32_t galpha = vr(s, b + l->v_cbmpara) & 0xff;
+    uint32_t vf = l->v_origin ? vr(s, b + l->v_origin) : 0;
     uint32_t ox = vf & 0xfff, oy = (vf >> 12) & 0xfff;
-    bool vu = !(ctrl & V_UV_ORDER);     /* 0: Cr first, YVU (NV21) */
+    bool vu = !(ctrl & l->v_uv_order);  /* Cr first, YVU (NV21) */
     int a;
 
     if (!(ctrl & CTRL_SURFACE_EN) || !galpha) {
@@ -449,17 +544,17 @@ static void vou_draw_video(HisiVouState *s, int n, uint32_t *dst,
         return;
     }
     for (a = 0; a < V_NUM_AREAS; a++) {
-        uint32_t ab = b + V_AREA(a);
-        uint32_t f = vr(s, ab + V_AREA_VFPOS), l = vr(s, ab + V_AREA_VLPOS);
+        uint32_t ab = b + l->v_area + a * V_AREA_STEP;
+        uint32_t f = vr(s, ab + V_AREA_VFPOS), e = vr(s, ab + V_AREA_VLPOS);
         uint32_t x0 = ox + (f & 0xfff), y0 = oy + ((f >> 12) & 0xfff);
-        uint32_t x1 = ox + (l & 0xfff), y1 = oy + ((l >> 12) & 0xfff);
+        uint32_t x1 = ox + (e & 0xfff), y1 = oy + ((e >> 12) & 0xfff);
         uint32_t st = vr(s, ab + V_AREA_STRIDE);
         uint32_t ls = st & 0xffff, cs = st >> 16;
         hwaddr la = vr(s, ab + V_AREA_LADDR), ca = vr(s, ab + V_AREA_CADDR);
         uint32_t w, h, x, y;
         g_autofree uint8_t *yl = NULL, *cl = NULL;
 
-        if (!(vr(s, ab + V_AREA_CTRL) & V_AREA_EN) || x1 < x0 || y1 < y0) {
+        if (!vou_area_on(s, b, a) || x1 < x0 || y1 < y0) {
             continue;
         }
         w = MIN(x1 - x0 + 1, (vr(s, ab + V_AREA_RESO) & 0xfff) + 1);
@@ -485,9 +580,9 @@ static void vou_draw_video(HisiVouState *s, int n, uint32_t *dst,
             for (x = 0; x < w; x++) {
                 const uint8_t *c = cl + (x & ~1);
                 int cb = vu ? c[1] : c[0], cr = vu ? c[0] : c[1];
-                uint32_t rgb = yuv_to_rgb(yl[x], cb, cr) & 0xffffff;
+                uint32_t rgb = yuv_to_rgb(l->limited, yl[x], cb, cr);
 
-                d[x] = blend(d[x], rgb, galpha, false);
+                d[x] = blend(d[x], rgb & 0xffffff, galpha, false);
             }
         }
     }
@@ -496,27 +591,29 @@ static void vou_draw_video(HisiVouState *s, int n, uint32_t *dst,
 static void vou_compose(HisiVouState *s, int c, uint32_t *dst,
                         uint32_t W, uint32_t H)
 {
-    uint32_t bkg = vr(s, vou_ch[c].bkg), mix = vr(s, vou_ch[c].mix);
-    uint32_t fill = yuv_to_rgb((bkg >> 22) & 0xff, (bkg >> 12) & 0xff,
-                               (bkg >> 2) & 0xff);
-    int8_t order[5];
+    const VouLayout *l = s->l;
+    uint32_t bkg = vr(s, l->ch[c].bkg), mix = vr(s, l->ch[c].mix);
+    unsigned bb = l->bkg_bits, sh = bb - 8;
+    uint32_t fill = yuv_to_rgb(l->limited, (bkg >> (2 * bb + sh)) & 0xff,
+                               (bkg >> (bb + sh)) & 0xff, (bkg >> sh) & 0xff);
     int i;
 
     for (i = 0; i < W * H; i++) {
         dst[i] = fill;
     }
-    for (i = 0; i < 5; i++) {
-        order[i] = mix ? vou_ch[c].code[(mix >> (4 * i)) & 0xf] :
-                         vou_ch[c].dflt[i];
+    if (!mix) {
+        mix = l->ch[c].dflt_mix;
     }
     for (i = 0; i < 5; i++) {
-        if (order[i] < 0) {
+        int layer = l->ch[c].code[(mix >> (4 * i)) & 0xf];
+
+        if (layer < 0) {
             continue;
         }
-        if (order[i] < VOU_NUM_V) {
-            vou_draw_video(s, order[i], dst, W, H);
+        if (layer < VOU_NUM_V) {
+            vou_draw_video(s, layer, dst, W, H);
         } else {
-            vou_draw_gfx(s, order[i] - VOU_NUM_V, dst, W, H);
+            vou_draw_gfx(s, layer - VOU_NUM_V, dst, W, H);
         }
     }
 }
@@ -557,29 +654,36 @@ static const GraphicHwOps vou_gfx_ops = {
 static void vou_vblank(void *opaque)
 {
     HisiVouState *s = HISI_VOU(opaque);
+    const VouLayout *l = s->l;
     int c, n;
 
     s->frames++;
     s->frame_start = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     for (c = 0; c < VOU_NUM_CH; c++) {
-        uint32_t b = DHD_BASE(c);
+        uint32_t b = l->ch_base[c];
 
-        s->regs[(b + DHD_CTRL) / 4] &= ~UPD_REGUP;
-        s->regs[(b + DHD_PARAUP) / 4] = 0;
+        s->regs[(b + DHD_CTRL) / 4] &= ~l->ch_regup;
+        if (l->ch_paraup) {
+            s->regs[(b + l->ch_paraup) / 4] = 0;
+        }
         if (vr(s, b + DHD_CTRL) & DHD_CTRL_INTF_EN) {
-            s->regs[VOINTSTA / 4] |= vou_ch[c].int_bits;
+            s->regs[l->int_sta / 4] |= l->ch[c].int_bits;
         }
     }
     for (n = 0; n < VOU_NUM_V; n++) {
-        s->regs[(V_BASE(n) + V_UPD) / 4] &= ~UPD_REGUP;
-        s->regs[(V_BASE(n) + V_PARAUP) / 4] = 0;
+        s->regs[(l->v_base[n] + LAYER_UPD) / 4] &= ~UPD_REGUP;
+        if (l->v_paraup) {
+            s->regs[(l->v_base[n] + l->v_paraup) / 4] = 0;
+        }
     }
     for (n = 0; n < VOU_NUM_G; n++) {
-        s->regs[(G_BASE(n) + G_UPD) / 4] &= ~UPD_REGUP;
-        s->regs[(G_BASE(n) + G_PARAUP) / 4] = 0;
+        s->regs[(l->g_base[n] + LAYER_UPD) / 4] &= ~UPD_REGUP;
+        if (l->g_paraup) {
+            s->regs[(l->g_base[n] + l->g_paraup) / 4] = 0;
+        }
     }
-    for (n = 0; n < ARRAY_SIZE(vou_upd_regs); n++) {
-        s->regs[vou_upd_regs[n] / 4] = 0;
+    for (n = 0; n < ARRAY_SIZE(l->upd_regs) && l->upd_regs[n]; n++) {
+        s->regs[l->upd_regs[n] / 4] = 0;
     }
     vou_update_irq(s);
     timer_mod(s->vblank, s->frame_start + vou_period_ns(s));
@@ -588,7 +692,7 @@ static void vou_vblank(void *opaque)
 /* DHDn_STATE: where the scan is, from the time since the frame began */
 static uint32_t vou_dhd_state(HisiVouState *s, int c)
 {
-    uint32_t b = DHD_BASE(c);
+    uint32_t b = s->l->ch_base[c];
     uint32_t vs = vr(s, b + DHD_VSYNC);
     uint32_t vact = (vs & 0xfff) + 1;
     uint32_t vtotal = vact + ((vs >> 12) & 0xff) + 1 + ((vs >> 20) & 0xff) + 1;
@@ -601,7 +705,7 @@ static uint32_t vou_dhd_state(HisiVouState *s, int c)
     if (line >= vact) {
         st |= 3;                            /* vback_blank, vblank */
     }
-    if (!(vr(s, b + DHD_CTRL) & DHD_CTRL_IOP) && (s->frames & 1)) {
+    if (!(vr(s, b + DHD_CTRL) & s->l->ch_iop) && (s->frames & 1)) {
         st |= 4;                            /* bottom field */
     }
     return st;
@@ -610,20 +714,22 @@ static uint32_t vou_dhd_state(HisiVouState *s, int c)
 static uint64_t vou_read(void *opaque, hwaddr addr, unsigned size)
 {
     HisiVouState *s = HISI_VOU(opaque);
-    uint32_t raw = vr(s, VOINTSTA);
+    const VouLayout *l = s->l;
+    uint32_t raw = vr(s, l->int_sta);
     int c;
 
     addr &= ~3;
-    switch (addr) {
-    case VOMSKINTSTA:
-        return raw & vr(s, VOINTMSK);
-    case VOINTSTA1:
+    if (addr == l->int_msk_sta) {
+        return raw & vr(s, l->int_msk);
+    }
+    if (l->int_sta1 && addr == l->int_sta1) {
         return raw;
-    case VOMSKINTSTA1:
-        return raw & vr(s, VOINTMSK1);
+    }
+    if (l->int_msk_sta1 && addr == l->int_msk_sta1) {
+        return raw & vr(s, l->int_msk1);
     }
     for (c = 0; c < VOU_NUM_CH; c++) {
-        if (addr == DHD_BASE(c) + DHD_STATE) {
+        if (addr == l->ch_base[c] + DHD_STATE) {
             return vou_dhd_state(s, c);
         }
     }
@@ -633,23 +739,19 @@ static uint64_t vou_read(void *opaque, hwaddr addr, unsigned size)
 static void vou_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     HisiVouState *s = HISI_VOU(opaque);
+    const VouLayout *l = s->l;
 
     addr &= ~3;
-    switch (addr) {
-    case VOINTSTA:
-    case VOMSKINTSTA:
-    case VOINTSTA1:
-    case VOMSKINTSTA1:
-        s->regs[VOINTSTA / 4] &= ~val;      /* write 1 to clear */
-        vou_update_irq(s);
-        return;
-    case VOINTMSK:
-    case VOINTMSK1:
-        s->regs[addr / 4] = val;
+    if (addr == l->int_sta || addr == l->int_msk_sta ||
+        (l->int_sta1 && (addr == l->int_sta1 || addr == l->int_msk_sta1))) {
+        s->regs[l->int_sta / 4] &= ~val;    /* write 1 to clear */
         vou_update_irq(s);
         return;
     }
     s->regs[addr / 4] = val;
+    if (addr == l->int_msk || (l->int_msk1 && addr == l->int_msk1)) {
+        vou_update_irq(s);
+    }
 }
 
 static const MemoryRegionOps vou_ops = {
@@ -673,6 +775,12 @@ static void vou_realize(DeviceState *dev, Error **errp)
 {
     HisiVouState *s = HISI_VOU(dev);
 
+    if (s->layout >= ARRAY_SIZE(vou_layouts)) {
+        error_setg(errp, "hisi-vou: layout %u: 0 (Hi3536CV100 / DV100) "
+                   "or 1 (Hi3520DV200)", s->layout);
+        return;
+    }
+    s->l = &vou_layouts[s->layout];
     s->width = VOU_DEFAULT_W;
     s->height = VOU_DEFAULT_H;
     s->con = graphic_console_init(dev, 0, &vou_gfx_ops, s);
@@ -694,6 +802,7 @@ static void vou_init(Object *obj)
 }
 
 static const Property vou_properties[] = {
+    DEFINE_PROP_UINT32("layout", HisiVouState, layout, 0),
     DEFINE_PROP_UINT32("refresh-hz", HisiVouState, refresh_hz, 60),
     DEFINE_PROP_INT32("channel", HisiVouState, channel, -1),
 };

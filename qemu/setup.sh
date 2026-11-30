@@ -1223,7 +1223,8 @@ fi
 # hisi-aiao, the V4 audio DMA; xm-aiao, XM's (GK7206V11A)
 # lotus-rtc/lotus-wdt, GK7206 (xmorca) RTC and 3-core SP805 watchdog block;
 # hisi-pwm, the PWM controller every HiSilicon IPC part carries;
-# hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 display and HDMI TX
+# hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 and Hi3520DV200 display
+# and HDMI TX
 for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c; do
     if ! grep -q "CONFIG_HISI_MISC', if_true: files('$b')" \
             "$QEMU_DIR/hw/misc/meson.build"; then

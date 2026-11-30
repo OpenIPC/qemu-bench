@@ -4067,6 +4067,25 @@ static const HisiSoCConfig hi3520dv200_soc = {
         { 0x04, 0x00001021 },               /* CRG1: refdiv=1 / fbdiv=33 */
         { 0x28, 0x0000000c },               /* A9_AXI_SCALE_REG */
     },
+
+    /* VOU (VDP_REG_BASE 0x205c0000, mach-hi3520d platform.h; the U-Boot
+     * VO driver's VO_BASE_ADDR): the older VDP map, hisi-vou layout 1.
+     * Its interrupt is Linux IRQ 67 = SPI 35, the constant
+     * hi3520D_vou.ko's VOU_Init passes to request_threaded_irq.  The
+     * HDMI TX is a SiI9134 core at 0x201f0000, where U-Boot's
+     * product/hiosd/hdmi/hi3520d drv_hlviic.c and hi3520D_hdmi.ko's
+     * DRV_HDMI_BoardInit (ioremap 0x201f0000, 0x10000) both put it. */
+    .vou_irq            = 35,
+    .vou_layout         = 1,
+    .hdmi_sii_base      = 0x201f0000,
+
+    .num_regbanks       = 2,
+    .regbanks           = {
+        /* IOCONFIG_BASE: the VO driver sets the VGA / HDMI pins at
+         * +0x0c / +0x78..0x84 */
+        { "hisi-pinmux",     0x200F0000, 0x1000  },
+        { "hisi-vou",        0x205c0000, 0x10000 },
+    },
 };
 
 /*
@@ -6836,6 +6855,14 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_mmio_map(busdev, 1, c->hdmi_phy_base);
     }
 
+    /* HDMI TX: a SiI9134 core (Hi3520DV200), a monitor attached */
+    if (c->hdmi_sii_base) {
+        DeviceState *hdmi = qdev_new("hisi-hdmi-sii9134");
+        object_property_add_child(OBJECT(machine), "hdmi", OBJECT(hdmi));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(hdmi), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(hdmi), 0, c->hdmi_sii_base);
+    }
+
     /* Generic register banks (pin mux, DDR PHY, PWM, etc.) */
     for (n = 0; n < c->num_regbanks; n++) {
         if (c->regbanks[n].base &&
@@ -6900,6 +6927,7 @@ static void hisilicon_common_init(MachineState *machine,
             if (c->vou_irq && !strcmp(c->regbanks[n].name, "hisi-vou")) {
                 DeviceState *vou = qdev_new("hisi-vou");
                 SysBusDevice *busdev = SYS_BUS_DEVICE(vou);
+                qdev_prop_set_uint32(vou, "layout", c->vou_layout);
                 object_property_add_child(OBJECT(machine), "vou",
                                           OBJECT(vou));
                 sysbus_realize_and_unref(busdev, &error_fatal);

@@ -1,6 +1,7 @@
 /*
- * HiSilicon HDMI TX ("hisiv100" controller + PHY) of the Hi3536CV100 /
- * Hi3536DV100 (and Hi3521DV100 / Hi3531DV100) NVR SoCs
+ * HiSilicon HDMI TX of the NVR SoCs: the "hisiv100" controller + PHY of
+ * the Hi3536CV100 / Hi3536DV100 (and Hi3521DV100 / Hi3531DV100), and the
+ * Hi3520DV200's SiI9134 core
  *
  * Enough of the transmitter that the vendor HDMI v2 driver (U-Boot's
  * product/hiosd/hdmi/hdmi_v2, the SDK's hi_hdmi.ko) brings it up as on a
@@ -33,6 +34,27 @@
  *
  * Every wait in the driver has a timeout, so a bare register file would
  * finish too -- after several seconds of DDC timeouts and with no EDID.
+ *
+ * hisi-hdmi-sii9134: the Hi3520DV200's transmitter, a Silicon Image
+ * SiI9134 core (U-Boot product/hiosd/hdmi/hi3520d, the SDK's
+ * hi3520D_hdmi.ko: both map it at 0x201f0000, 0x10000 long). Byte
+ * registers on a 4-byte stride: page 0 ("TX_SLV0") at 0x000, page 1
+ * ("TX_SLV1") at 0x400, the PHY at 0x1800. Register names from the
+ * SiI9134 TX headers:
+ *   0x000..0x00c vendor 0x0001, device 0x9134 (regs 0x00..0x03)
+ *   0x024 TX_STAT (reg 0x09): [0] TMDS clock stable (siiIsTClockStable,
+ *         polled by SW_ResetHDMITX), [1] hot plug, [2] receiver sense
+ *   0x1c0 / 0x1c4 interrupt state (regs 0x70 / 0x71), write 1 to clear
+ *   0x3b4.. master DDC (regs 0xed..0xf5): slave, segment, offset, count
+ *         low / high, status (0x3c8: no ack [5], in progress [4], FIFO
+ *         full [3]), command (0x3cc: 2 sequential read, 4 segment read,
+ *         6 write, 9 FIFO clear, 0xf abort), FIFO (0x3d0), FIFO count
+ *         (0x3d4)
+ *   0x4f8 / 0x4fc INF_CTRL1 / 2 (page 1 regs 0x3e / 0x3f): pairs of
+ *         repeat (even bit) and enable (odd bit). An InfoFrame without
+ *         repeat goes out once and its enable clears: SendAVIInfoFrame()
+ *         clears AVI repeat and gives up ("En not Zero") if enable stays.
+ * The same sink answers on the master DDC.
  *
  * Copyright (c) 2026 OpenIPC
  *
@@ -485,6 +507,200 @@ static void hdmi_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_hdmi;
 }
 
+/* ------------------------------------------------------------------ */
+/* hisi-hdmi-sii9134: the Hi3520DV200 transmitter                      */
+/* ------------------------------------------------------------------ */
+
+#define TYPE_HISI_HDMI_SII "hisi-hdmi-sii9134"
+OBJECT_DECLARE_SIMPLE_TYPE(HisiHdmiSiiState, HISI_HDMI_SII)
+
+#define SII_SIZE            0x10000
+#define SII_TX_STAT         0x024
+#define SII_INT_STATE       0x1c0
+#define SII_INT1            0x1c4
+#define SII_INT_HOT_PLUG    0x40
+#define SII_INT_RSEN        0x20
+#define SII_MDDC_SLAVE      0x3b4
+#define SII_MDDC_SEGMENT    0x3b8
+#define SII_MDDC_OFFSET     0x3bc
+#define SII_MDDC_COUNT_LO   0x3c0
+#define SII_MDDC_COUNT_HI   0x3c4
+#define SII_MDDC_STATUS     0x3c8
+#define SII_MDDC_COMMAND    0x3cc
+#define SII_MDDC_FIFO       0x3d0
+#define SII_MDDC_FIFO_CNT   0x3d4
+#define SII_INF_CTRL1       0x4f8
+#define SII_INF_CTRL2       0x4fc
+
+struct HisiHdmiSiiState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    bool hotplug;
+
+    HisiHdmiTxState sink;       /* the EDID / SCDC store and its helpers */
+    HisiDdcMaster ddc;
+    uint32_t regs[SII_SIZE / 4];
+};
+
+static void sii_ddc_cmd(HisiHdmiSiiState *s, uint32_t cmd)
+{
+    HisiDdcMaster *d = &s->ddc;
+    uint8_t slave = s->regs[SII_MDDC_SLAVE / 4] & 0xfe;
+    uint32_t seg = s->regs[SII_MDDC_SEGMENT / 4] & 0xff;
+    uint32_t off = s->regs[SII_MDDC_OFFSET / 4] & 0xff;
+    uint32_t count = (s->regs[SII_MDDC_COUNT_LO / 4] & 0xff) |
+                     (s->regs[SII_MDDC_COUNT_HI / 4] & 3) << 8;
+    uint32_t i;
+
+    d->head = d->len = 0;
+    d->writing = false;
+    cmd &= 0xf;
+    if (cmd > 7) {                          /* FIFO clear, abort, clock */
+        return;
+    }
+    if (slave != EDID_ADDR && slave != SCDC_ADDR) {
+        d->no_ack = true;
+        return;
+    }
+    d->no_ack = false;
+    d->slave = slave;
+    d->offset = off;
+    if (cmd >= 6) {
+        d->writing = true;
+        return;
+    }
+    off += (cmd == 4 || cmd == 5) ? seg * 256 : 0;
+    for (i = 0; i < count && i < DDC_BUF; i++) {
+        d->buf[i] = hdmi_sink_read(&s->sink, slave, off + i);
+    }
+    d->len = i;
+}
+
+static uint64_t sii_read(void *opaque, hwaddr addr, unsigned size)
+{
+    HisiHdmiSiiState *s = HISI_HDMI_SII(opaque);
+    HisiDdcMaster *d = &s->ddc;
+
+    addr &= ~3;
+    switch (addr) {
+    case SII_TX_STAT:
+        return 1 | (s->hotplug ? 6 : 0);    /* clock stable, HPD, RSEN */
+    case SII_MDDC_STATUS:
+        return (d->no_ack ? 0x20 : 0) | (d->len >= DDC_FIFO_DEPTH ? 8 : 0);
+    case SII_MDDC_FIFO_CNT:
+        return MIN(d->len, DDC_FIFO_DEPTH);
+    case SII_MDDC_FIFO:
+        if (d->len) {
+            d->len--;
+            return d->buf[d->head++];
+        }
+        return 0;
+    }
+    return s->regs[addr / 4];
+}
+
+static void sii_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    HisiHdmiSiiState *s = HISI_HDMI_SII(opaque);
+    int i;
+
+    addr &= ~3;
+    switch (addr) {
+    case SII_INT_STATE:
+    case SII_INT1:
+        s->regs[addr / 4] &= ~val;
+        return;
+    case SII_MDDC_FIFO:
+        if (s->ddc.writing) {
+            hdmi_sink_write(&s->sink, s->ddc.slave, s->ddc.offset++, val);
+        }
+        return;
+    case SII_MDDC_COMMAND:
+        s->regs[addr / 4] = val;
+        sii_ddc_cmd(s, val);
+        return;
+    case SII_INF_CTRL1:
+    case SII_INF_CTRL2:
+        /* without repeat, an InfoFrame is sent once: its enable clears */
+        for (i = 0; i < 8; i += 2) {
+            if (!(val & (1 << i))) {
+                val &= ~(2 << i);
+            }
+        }
+        break;
+    }
+    s->regs[addr / 4] = val;
+}
+
+static const MemoryRegionOps sii_ops = {
+    .read = sii_read,
+    .write = sii_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void sii_reset(DeviceState *dev)
+{
+    HisiHdmiSiiState *s = HISI_HDMI_SII(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    memset(&s->ddc, 0, sizeof(s->ddc));
+    s->regs[0x000 / 4] = 0x01;              /* vendor 0x0001 */
+    s->regs[0x008 / 4] = 0x34;              /* device 0x9134 */
+    s->regs[0x00c / 4] = 0x91;
+    if (s->hotplug) {
+        s->regs[SII_INT1 / 4] = SII_INT_HOT_PLUG | SII_INT_RSEN;
+        s->regs[SII_INT_STATE / 4] = 1;
+    }
+    memset(s->sink.scdc, 0, sizeof(s->sink.scdc));
+    s->sink.scdc[0x01] = 1;
+    s->sink.scdc[0x40] = 0x0f;
+}
+
+static void sii_realize(DeviceState *dev, Error **errp)
+{
+    hdmi_build_edid(&HISI_HDMI_SII(dev)->sink);
+}
+
+static void sii_init(Object *obj)
+{
+    HisiHdmiSiiState *s = HISI_HDMI_SII(obj);
+
+    memory_region_init_io(&s->iomem, obj, &sii_ops, s, TYPE_HISI_HDMI_SII,
+                          SII_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+}
+
+static const Property sii_properties[] = {
+    DEFINE_PROP_BOOL("hotplug", HisiHdmiSiiState, hotplug, true),
+};
+
+static const VMStateDescription vmstate_sii = {
+    .name = TYPE_HISI_HDMI_SII,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, HisiHdmiSiiState, SII_SIZE / 4),
+        VMSTATE_UINT8_ARRAY(sink.scdc, HisiHdmiSiiState, 256),
+        VMSTATE_STRUCT(ddc, HisiHdmiSiiState, 1, vmstate_ddc, HisiDdcMaster),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void sii_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = sii_realize;
+    device_class_set_legacy_reset(dc, sii_reset);
+    device_class_set_props(dc, sii_properties);
+    dc->vmsd = &vmstate_sii;
+}
+
 static const TypeInfo hdmi_types[] = {
     {
         .name           = TYPE_HISI_HDMITX,
@@ -492,6 +708,13 @@ static const TypeInfo hdmi_types[] = {
         .instance_size  = sizeof(HisiHdmiTxState),
         .instance_init  = hdmi_init,
         .class_init     = hdmi_class_init,
+    },
+    {
+        .name           = TYPE_HISI_HDMI_SII,
+        .parent         = TYPE_SYS_BUS_DEVICE,
+        .instance_size  = sizeof(HisiHdmiSiiState),
+        .instance_init  = sii_init,
+        .class_init     = sii_class_init,
     },
 };
 
