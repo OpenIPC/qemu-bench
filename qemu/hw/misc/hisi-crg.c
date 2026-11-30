@@ -86,6 +86,15 @@ struct HisiCrgState {
     uint32_t pwm_rst_offset;
     uint32_t pwm_rst_mask;
     qemu_irq pwm_reset;
+    /*
+     * The JPEG decoder's soft reset ("jpgd-rst-offset" / "jpgd-rst-mask"),
+     * forwarded as the "jpgd-reset" level: hisi-jpgd drops a decode and
+     * its registers while it is held (the Hi3536 U-Boot pulses it around
+     * every picture).
+     */
+    uint32_t jpgd_rst_offset;
+    uint32_t jpgd_rst_mask;
+    qemu_irq jpgd_reset;
 };
 
 static bool is_pll_status_reg(hwaddr offset)
@@ -192,6 +201,10 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
         !(old & s->pwm_rst_mask) != !(val & s->pwm_rst_mask)) {
         qemu_set_irq(s->pwm_reset, !!(val & s->pwm_rst_mask));
     }
+    if (s->jpgd_rst_mask && offset == s->jpgd_rst_offset &&
+        !(old & s->jpgd_rst_mask) != !(val & s->jpgd_rst_mask)) {
+        qemu_set_irq(s->jpgd_reset, !!(val & s->jpgd_rst_mask));
+    }
 }
 
 static const MemoryRegionOps hisi_crg_ops = {
@@ -211,6 +224,7 @@ static void hisi_crg_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->cpu1_reset, "cpu1-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->pwm_reset, "pwm-reset", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->jpgd_reset, "jpgd-reset", 1);
 }
 
 static void hisi_crg_reset(DeviceState *dev)
@@ -236,6 +250,8 @@ static const Property hisi_crg_properties[] = {
     DEFINE_PROP_UINT32("pll-lock-offset", HisiCrgState, pll_lock_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-offset", HisiCrgState, pwm_rst_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-mask", HisiCrgState, pwm_rst_mask, 0),
+    DEFINE_PROP_UINT32("jpgd-rst-offset", HisiCrgState, jpgd_rst_offset, 0),
+    DEFINE_PROP_UINT32("jpgd-rst-mask", HisiCrgState, jpgd_rst_mask, 0),
     DEFINE_PROP_UINT32("pll-lock-bits", HisiCrgState, pll_lock_bits, 0),
     DEFINE_PROP_ARRAY("rst-ack", HisiCrgState, num_rst_ack, rst_ack,
                       qdev_prop_uint32, uint32_t),

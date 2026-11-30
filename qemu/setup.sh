@@ -295,6 +295,7 @@ cp qemu/hw/misc/hisi-viu.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vpss-v2.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vou.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-hdmitx.c       "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-jpgd.c         "$QEMU_DIR/hw/misc/"
 # XMedia lotus SPC030 media (GK7206 xmorca): VI, VPSS, VGS
 cp qemu/hw/misc/lotus-vi.c qemu/hw/misc/lotus-vpss.c qemu/hw/misc/lotus-vgs.c \
                                     "$QEMU_DIR/hw/misc/"
@@ -1224,8 +1225,8 @@ fi
 # lotus-rtc/lotus-wdt, GK7206 (xmorca) RTC and 3-core SP805 watchdog block;
 # hisi-pwm, the PWM controller every HiSilicon IPC part carries;
 # hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 and Hi3520DV200 display
-# and HDMI TX
-for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c; do
+# and HDMI TX; hisi-jpgd, their JPEG decoder, on the shared jpeg-dec.c
+for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c; do
     if ! grep -q "CONFIG_HISI_MISC', if_true: files('$b')" \
             "$QEMU_DIR/hw/misc/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('$b'))" \

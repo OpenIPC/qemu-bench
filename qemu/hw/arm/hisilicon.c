@@ -3636,6 +3636,11 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .vou_irq            = 34,
     .hdmi_base          = 0x13000000,
     .hdmi_phy_base      = 0x13030000,
+    /* JPGD: hi3536dv100.dtsi jpgd@13110000, interrupts <0 31 4>; its
+     * soft reset is CRG 0xa0 bit 0, clock bit 1 (U-Boot dec
+     * hi_drv_jpeg_reg.h JPGD_CRG_REG_PHYADDR 0x120400a0). */
+    .jpgd_irq           = 31,
+    .jpgd_crg_offset    = 0xa0,
 
     .num_regbanks       = 12,
     .regbanks           = {
@@ -4511,8 +4516,13 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .vou_irq            = 30,
     .hdmi_base          = 0x13000000,
     .hdmi_phy_base      = 0x13030000,
+    /* JPGD: hi3536c.dtsi jpgd@13070000, interrupts <0 34 4>; soft reset
+     * CRG 0xd4 bit 0 (the U-Boot driver's JPGD_CRG_REG_PHYADDR
+     * 0x120400d4). */
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0xd4,
 
-    .num_regbanks       = 7,
+    .num_regbanks       = 8,
     .regbanks           = {
         { "hisi-dmac",       0x11020000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
@@ -4520,6 +4530,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
          * driver selects the VGA / HDMI pins at +0x98 / +0x174..0x180 */
         { "hisi-pinmux",     0x120F0000, 0x1000  },
         { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
         { "hisi-gmac1",      0x100a1000, 0x1000  },  /* HIGMAC1 stub
                                                        — DT ethernet@100a1000,
                                                        responds 0 so the
@@ -6284,6 +6295,10 @@ static void hisilicon_common_init(MachineState *machine,
             qdev_prop_set_uint32(crg, "pwm-rst-offset", c->pwm.crg_offset);
             qdev_prop_set_uint32(crg, "pwm-rst-mask", c->pwm.reset_mask);
         }
+        if (c->jpgd_irq) {
+            qdev_prop_set_uint32(crg, "jpgd-rst-offset", c->jpgd_crg_offset);
+            qdev_prop_set_uint32(crg, "jpgd-rst-mask", 1);
+        }
         if (c->cpu_srst_offset) {
             qdev_prop_set_uint32(crg, "cpu-srst-offset", c->cpu_srst_offset);
         }
@@ -6933,6 +6948,23 @@ static void hisilicon_common_init(MachineState *machine,
                 sysbus_realize_and_unref(busdev, &error_fatal);
                 sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
                 sysbus_connect_irq(busdev, 0, pic[c->vou_irq]);
+                continue;
+            }
+
+            /* JPGD: the hardware JPEG decoder (hisi-jpgd), its soft reset
+             * driven from the CRG */
+            if (c->jpgd_irq && !strcmp(c->regbanks[n].name, "hisi-jpgd")) {
+                DeviceState *jpgd = qdev_new("hisi-jpgd");
+                SysBusDevice *busdev = SYS_BUS_DEVICE(jpgd);
+                object_property_add_child(OBJECT(machine), "jpgd",
+                                          OBJECT(jpgd));
+                sysbus_realize_and_unref(busdev, &error_fatal);
+                sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                sysbus_connect_irq(busdev, 0, pic[c->jpgd_irq]);
+                if (crg_dev) {
+                    qdev_connect_gpio_out_named(crg_dev, "jpgd-reset", 0,
+                        qdev_get_gpio_in_named(jpgd, "reset", 0));
+                }
                 continue;
             }
 
