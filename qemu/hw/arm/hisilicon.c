@@ -4273,8 +4273,10 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .gmac_base          = 0x101c0000,                                       \
     .gmac_irq           = 87,                                               \
     .gmac_type          = "xm-dwmac",                                       \
-    .num_regbanks       = 2,                                                \
+    .num_regbanks       = 3,                                                \
     .regbanks           = {                                                 \
+        /* HINFC301 (godarm kernels build MTD_NAND_HINFC301 in): no chip */ \
+        { "hisi-nandc",      0x10000000, 0x10000 },                         \
         { "hisi-pinmux",     0x200F0000, 0x1000  },                         \
         { "hisi-vou",        0x205c0000, 0x10000 },                         \
     }
