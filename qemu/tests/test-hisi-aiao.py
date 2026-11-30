@@ -217,6 +217,60 @@ def test_hi3536dv100(a, check):
         shutil.rmtree(out, ignore_errors=True)
 
 
+def hdmi_play(q, pcm, secs):
+    """AO device 1 at 48 kHz stereo, a 32 KiB ring of pcm (8192 frames)
+    kept full for secs: the frames played, in order, are pcm repeated"""
+    r = lambda off: q.readl(A36 + off)
+    w = lambda off, v: q.writel(A36 + off, v)
+    T1, C1, size = TX + 0x100, TX_CRG + 8, 0x8000
+    q.write(TX36, b''.join(struct.pack('<hh', *f) for f in pcm))
+    w(C1, 0x200000)
+    w(C1 + 4, 0x15)
+    w(T1 + ATTR, 0x14)
+    w(T1 + ADDR, TX36)
+    w(T1 + SIZE, size)
+    w(T1 + TRANS, 0x1000)
+    w(T1 + RPTR, 0)
+    w(T1 + WPTR, size - 4)
+    w(T1 + CTRL, START)
+    rp = 0
+    for _ in range(int(secs * 100)):
+        w(T1 + WPTR, (rp - 4) % size)
+        q.cmd('clock_step %d' % 10000000)
+        rp = r(T1 + RPTR)
+    w(T1 + CTRL, 0)
+
+
+def test_wav_files(a, check):
+    """out-wav and in-wav at their edges"""
+    tmp = tempfile.mkdtemp()
+    mach = 'hi3536dv100'
+    pcm = [((7 * i) % 30000, -((7 * i) % 30000)) for i in range(8192)]
+    try:
+        # A long recording: the file holds what a WAV can (here a limit
+        # of 40000 bytes stands in for the 4 GiB one), whole, and stops
+        # there rather than wrap its sizes over its start
+        path = os.path.join(tmp, 'long.wav')
+        q = jt.QTest(a.qemu, mach, ('-global', 'hisi-aiao.out-wav=' + path,
+                                    '-global', 'hisi-aiao.out-wav-max=40000'))
+        try:
+            hdmi_play(q, pcm, 1)
+        finally:
+            q.close()
+        raw = open(path, 'rb').read()
+        with wave.open(path) as wf:
+            n = wf.getnframes()
+            got = struct.unpack('<%dh' % (2 * n), wf.readframes(n))
+        want = [v for i in range(10000) for v in pcm[i % 8192]]
+        check(len(raw) == 44 + 40000 and struct.unpack('<I', raw[4:8])[0]
+              == 36 + 40000 and n == 10000 and list(got) == want,
+              '%s: a recording longer than out-wav-max stops at it, the '
+              'file whole and its start kept (%d bytes, %d frames)'
+              % (mach, len(raw), n))
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default=os.path.join(os.path.dirname(__file__),
@@ -231,6 +285,7 @@ def main():
         fails += not ok
 
     test_hi3536dv100(a, check)
+    test_wav_files(a, check)
 
     for mach in ('hi3516ev200', 'gk7201v200'):
         q = jt.QTest(a.qemu, mach)

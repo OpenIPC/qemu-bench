@@ -50,7 +50,9 @@
  * to it (mono or stereo, as programmed), and with mic=on capture channel
  * 0 comes from it.  "out-wav" writes what that playback channel sends to
  * a WAV file, sample for sample at the programmed rate, whatever the
- * host's audio does.  Without an audiodev, playback drains at the rate
+ * host's audio does, up to the 4 GiB a WAV's sizes can say (about six
+ * hours of 48 kHz stereo; "out-wav-max" sets a lower limit, in bytes of
+ * samples) -- the rest is not written.  Without an audiodev, playback drains at the rate
  * the clock words give, so AO's buffers empty in guest time as on a
  * board.
  *
@@ -64,6 +66,7 @@
 #include "hw/sysbus.h"
 #include "qemu/timer.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "hw/qdev-properties.h"
 #include "qom/object.h"
 #include "qapi/error.h"
@@ -154,6 +157,8 @@ struct HisiAiaoState {
     /* out-wav */
     FILE *wav_out;
     uint32_t wav_out_rate, wav_out_bytes, wav_out_told;
+    uint32_t wav_out_max;       /* data bytes the file may hold */
+    bool wav_out_full;          /* said so */
     int wav_out_chans;
 };
 
@@ -817,10 +822,13 @@ static void hisi_aiao_wav_header(HisiAiaoState *s)
     }
 }
 
+#define WAV_DATA_MAX    (UINT32_MAX - 36)
+
 static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
                               uint32_t frames, int chans, uint32_t rate)
 {
     g_autofree uint8_t *out = NULL;
+    uint32_t room;
     int oc;
 
     if (!s->wav_out || !frames) {
@@ -836,6 +844,24 @@ static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
         s->wav_out_told = rate;
     }
     oc = s->wav_out_chans;
+    /*
+     * A WAV's sizes are 32-bit (RIFF size = 36 + data): what does not fit
+     * is left out, so the file stays whole rather than wrap its sizes and
+     * write over its start (about six hours of 48 kHz stereo)
+     */
+    room = (MIN(s->wav_out_max, WAV_DATA_MAX) - s->wav_out_bytes) / (oc * 2);
+    if (frames > room) {
+        if (!s->wav_out_full) {
+            warn_report("hisi-aiao: out-wav %s is full at %u bytes of "
+                        "samples: the rest of the playback is not written",
+                        s->out_wav, s->wav_out_bytes + room * oc * 2);
+            s->wav_out_full = true;
+        }
+        frames = room;
+        if (!frames) {
+            return;
+        }
+    }
     out = g_malloc(frames * oc * 2);
     for (uint32_t i = 0; i < frames; i++) {
         for (int ch = 0; ch < oc; ch++) {
@@ -843,7 +869,7 @@ static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
                                                   MIN(ch, chans - 1)]);
         }
     }
-    if (fseek(s->wav_out, 44 + s->wav_out_bytes, SEEK_SET) == 0 &&
+    if (fseeko(s->wav_out, 44 + (off_t)s->wav_out_bytes, SEEK_SET) == 0 &&
         fwrite(out, 1, frames * oc * 2, s->wav_out) == frames * oc * 2) {
         s->wav_out_bytes += frames * oc * 2;
     }
@@ -934,6 +960,8 @@ static const Property hisi_aiao_props[] = {
     DEFINE_PROP_UINT32("clk-hz", HisiAiaoState, clk_hz, 1800000000),
     DEFINE_PROP_STRING("in-wav", HisiAiaoState, in_wav),
     DEFINE_PROP_STRING("out-wav", HisiAiaoState, out_wav),
+    DEFINE_PROP_UINT32("out-wav-max", HisiAiaoState, wav_out_max,
+                       WAV_DATA_MAX),
     DEFINE_PROP_BOOL("trace", HisiAiaoState, trace, false),
 };
 
