@@ -39,9 +39,14 @@
  *        +0x010 ADDR  +0x01c STRIDE [15:0] in 16 byte units
  *        +0x020 IRESO width - 1 [11:0], height - 1 [23:12]
  *        +0x030 CBMPARA [7:0] global alpha, [12] pixel alpha on,
- *                       [13] premultiplied
- *        +0x034 CKEYMAX [31:24] va0, ARGB1555's alpha for A = 0
- *        +0x038 CKEYMIN [31:24] va1, its alpha for A = 1
+ *                       [13] premultiplied, [14] colour key on,
+ *                       [15] key mode (0 the colours inside the range are
+ *                       keyed, 1 those outside it)
+ *        +0x034 CKEYMAX [31:24] va0, ARGB1555's alpha for A = 0;
+ *                       [23:0] the key range's top, R [23:16] G B [7:0]
+ *        +0x038 CKEYMIN [31:24] va1, its alpha for A = 1; [23:0] the
+ *                       range's bottom
+ *        +0x03c CMASK   [23:0] the bits of each component compared
  *        +0x080 DFPOS / +0x084 DLPOS  display rect (inclusive)
  *   0xb400 / 0xb408     channel 0's background (CBM_BKG1) and mixer
  *                       (CBM_MIX1); 0xb420 / 0xb428 channel 1's; 0xb600 /
@@ -75,9 +80,17 @@
  * order (the driver's default order when it never programmed a mixer).
  * The YCbCr parts (background, video) are converted as full-range BT.601,
  * which is what the driver's Rgb2Yuv_full() makes of a background colour.
+ * A graphics layer's colour key makes the pixels it matches transparent,
+ * so the layers below show there: each of R, G and B, masked by CMASK, is
+ * compared with CKEYMIN and CKEYMAX masked the same way, and the pixel
+ * matches when all three are within. HiFB sets this from FBIOPUT_COLORKEY
+ * (hifb's colour convert: the key's components widened to 8 bits as the
+ * range's bottom, the bits the format lacks as its top, the format's bits
+ * as the mask, mode 0), and an NVR UI keys out the video windows that
+ * way. The model compares the colour the pixel format widens to 8 bits,
+ * before global alpha.
  * Not modelled: scaling (layers are shown 1:1), the colour space
- * converters, gamma, write-back, compression, colour keys and the CVBS
- * encoder. Registers are not double-buffered: a write shows at once, and
+ * converters, gamma, write-back, compression and the CVBS encoder. Registers are not double-buffered: a write shows at once, and
  * regup / paraup bits clear at the next frame, as the hardware's do.
  *
  * The console shows one channel: the "channel" property, or by default
@@ -95,7 +108,7 @@
  *          no uv_order bit
  *   graphics  G0 0x9000, G2 0x9400, G3 0x9600, HC0 0x9a00 (0x200 apart):
  *          ADDR 0x08, STRIDE 0x0c in bytes, CBMPARA 0x10, CKEYMAX 0x14,
- *          CKEYMIN 0x18, IRESO 0x20, DFPOS 0x2c, DLPOS 0x30
+ *          CKEYMIN 0x18, CMASK 0x1c, IRESO 0x20, DFPOS 0x2c, DLPOS 0x30
  *   mixers  CBMBKG1 / 3 / 4 at 0x9e00 / 0x9e08 / 0x9e0c (8-bit Y [23:16],
  *          Cb [15:8], Cr [7:0]), CBMMIX1 / 3 / 4 at 0x9e14 / 0x9e1c /
  *          0x9e20 for DHD0 / DSD0 / DSD1; one set of layer codes: 1 VHD0,
@@ -149,6 +162,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVouState, HISI_VOU)
 #define LAYER_UPD           0x004       /* regup [0], every layer */
 #define G_PALPHA_EN         (1 << 12)
 #define G_PREMULT           (1 << 13)
+#define G_KEY_EN            (1 << 14)
+#define G_KEY_OUT           (1 << 15)   /* key the colours outside the range */
 
 /* HAL_DISP_PIXEL_FORMAT_E (vou_def.h), the same on both generations */
 #define G_FMT_RGB444        0x40
@@ -185,7 +200,7 @@ typedef struct VouLayout {
 
     uint32_t g_base[VOU_NUM_G];
     uint32_t g_addr, g_stride, g_stride_shift, g_ireso, g_cbmpara;
-    uint32_t g_ckeymax, g_ckeymin, g_dfpos, g_dlpos, g_paraup;
+    uint32_t g_ckeymax, g_ckeymin, g_cmask, g_dfpos, g_dlpos, g_paraup;
 
     uint32_t ch_base[VOU_NUM_CH];
     uint32_t ch_iop;            /* CTRL bit: progressive */
@@ -215,7 +230,8 @@ static const VouLayout vou_layouts[] = {
         .g_base = { 0x6000, 0x6800, 0x7000, 0x7800, 0x8000 },
         .g_addr = 0x10, .g_stride = 0x1c, .g_stride_shift = 4,
         .g_ireso = 0x20, .g_cbmpara = 0x30, .g_ckeymax = 0x34,
-        .g_ckeymin = 0x38, .g_dfpos = 0x80, .g_dlpos = 0x84,
+        .g_ckeymin = 0x38, .g_cmask = 0x3c, .g_dfpos = 0x80,
+        .g_dlpos = 0x84,
         .g_paraup = 0x44,
         .ch_base = { 0xc000, 0xc400, 0xc800 },
         .ch_iop = 1 << 4, .ch_regup = 1, .ch_paraup = 0xec,
@@ -249,7 +265,8 @@ static const VouLayout vou_layouts[] = {
         .g_base = { 0x9000, 0x9200, 0x9400, 0x9600, 0x9a00 },
         .g_addr = 0x08, .g_stride = 0x0c, .g_stride_shift = 0,
         .g_ireso = 0x20, .g_cbmpara = 0x10, .g_ckeymax = 0x14,
-        .g_ckeymin = 0x18, .g_dfpos = 0x2c, .g_dlpos = 0x30,
+        .g_ckeymin = 0x18, .g_cmask = 0x1c, .g_dfpos = 0x2c,
+        .g_dlpos = 0x30,
         .g_paraup = 0,
         .ch_base = { 0xa000, 0xa800, 0xac00 },
         .ch_iop = 1 << 7, .ch_regup = 0, .ch_paraup = 0,
@@ -424,6 +441,22 @@ static inline unsigned x6(unsigned v)
     return (v << 2) | (v >> 4);
 }
 
+/* RGB888 within the colour key's range, in the bits of the mask */
+static bool vou_keyed(uint32_t rgb, uint32_t kmin, uint32_t kmax,
+                      uint32_t msk)
+{
+    int sh;
+
+    for (sh = 0; sh <= 16; sh += 8) {
+        unsigned m = (msk >> sh) & 0xff, c = (rgb >> sh) & m;
+
+        if (c < ((kmin >> sh) & m) || c > ((kmax >> sh) & m)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
                          uint32_t W, uint32_t H)
 {
@@ -433,8 +466,10 @@ static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
     uint32_t cbm = vr(s, b + l->g_cbmpara);
     uint32_t galpha = cbm & 0xff;
     bool palpha = cbm & G_PALPHA_EN, premult = cbm & G_PREMULT;
-    unsigned va0 = vr(s, b + l->g_ckeymax) >> 24;
-    unsigned va1 = vr(s, b + l->g_ckeymin) >> 24;
+    uint32_t kmax = vr(s, b + l->g_ckeymax), kmin = vr(s, b + l->g_ckeymin);
+    uint32_t kmsk = vr(s, b + l->g_cmask) & 0xffffff;
+    unsigned va0 = kmax >> 24, va1 = kmin >> 24;
+    bool key = cbm & G_KEY_EN, key_out = cbm & G_KEY_OUT;
     hwaddr addr = vr(s, b + l->g_addr);
     uint32_t stride = (vr(s, b + l->g_stride) & 0xffff) << l->g_stride_shift;
     uint32_t ireso = vr(s, b + l->g_ireso);
@@ -508,6 +543,10 @@ static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
             default:        /* RGB888, KRGB888 */
                 r = v >> 16 & 0xff; g = v >> 8 & 0xff; bl = v & 0xff;
                 break;
+            }
+            if (key && vou_keyed(r << 16 | g << 8 | bl, kmin, kmax, kmsk) !=
+                key_out) {
+                continue;                   /* keyed out: transparent */
             }
             a = a * galpha / 255;
             if (premult && galpha != 255) {
