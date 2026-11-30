@@ -4439,7 +4439,15 @@ static const HisiSoCConfig hi3535_soc = {
     .vou_layout         = 0,
     .hdmi_sii_base      = 0x20100000,
 
-    .num_regbanks       = 8,
+    /* GbE: the TOE's Synopsys GMAC (drivers/net/ethernet/stmmac Kconfig:
+     * STMMAC_IOADDR 0x12020000, IOSIZE 0x20000, IRQNUM 59 = SPI 27), PHY at
+     * 1. The kernel's second MAC (+0x4000, PHY 2) reads 0: never busy. */
+    .gmac_base          = 0x12020000,
+    .gmac_irq           = 27,
+    .gmac_type          = "xm-dwmac",
+    .gmac_phy_addr      = 1,
+
+    .num_regbanks       = 7,
     .regbanks           = {
         /* HINFC504 (NANDC_REG_BASE; the 3.4.35 kernel builds it in): no
          * chip, STATUS (0x20) bit 0 ready */
@@ -4453,9 +4461,6 @@ static const HisiSoCConfig hi3535_soc = {
         { "hisi-pwm-svb",    0x200e0000, 0x1000  },
         { "hisi-pinmux",     0x200f0000, 0x1000  },
         { "hisi-vou",        0x205c0000, 0x10000 },
-        /* GbE TOE (STMMAC_GMACADDR), no MAC model: DMA_BUS_MODE (+0x1000)
-         * software reset completes at once */
-        { "hisi-gmac",       0x12020000, 0x10000, 0x1000, 0x1 },
     },
 };
 
