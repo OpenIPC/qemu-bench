@@ -89,6 +89,11 @@ MACHINES = {
     'hi3520dv300': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
                         gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=30,
                         hdmi='sii', tx=0x13010000),
+    # Hi3536 V100: the CV100's layout and channel; DRAM at 0x40000000, the
+    # A17 MPCore's GIC, no HDMI TX model (a Silicon Image core)
+    'hi3536': dict(V400, dhd=0xc000, bkg=0xb400, mix=0xb408, vcode=1,
+                   gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30,
+                   dram=0x40000000, gicd=0x1fff1000, hdmi=None),
     'hi3520dv200': dict(V300, dhd=0xa000, bkg=0x9e00, mix=0x9e14, vcode=1,
                         gcode=9, g=0x9000, v=0x0000, bit=0x10, spi=35),
 }
@@ -363,8 +368,9 @@ def test_hdmi_sii(qt, TX):
 
 
 def test_machine(args, name, m, out):
-    print('%s: hisi-vou + %s' % (name, 'hisi-hdmi-sii9134' if m['hdmi'] ==
-                                 'sii' else 'hisi-hdmitx'))
+    print('%s: hisi-vou + %s' % (name, {'sii': 'hisi-hdmi-sii9134',
+                                        'v2': 'hisi-hdmitx'}.get(m['hdmi'],
+                                                                 'no HDMI')))
     tmp = tempfile.mkdtemp()        # short: a socket path has 108 bytes
     mon = os.path.join(tmp, 'mon.sock')
     qt = VouTest(args.qemu, name,
@@ -395,7 +401,7 @@ def test_machine(args, name, m, out):
                        [(0xff, 0xff, 0xff), (0xff, 0xff, 0)]][yy >= 90][
                            xx >= W // 2]
                 buf += argb1555(1, *col)
-        FB = DRAM + 0x1000000
+        FB = m.get('dram', DRAM) + 0x1000000
         qt.write(FB, bytes(buf))
         start_gx(qt, m, FB, W * 2, X, Y, W, H, 0x49, 0x00, 0xff)
         img = screendump(qt, mon, os.path.join(out, name + '-argb1555.ppm'))
@@ -436,7 +442,7 @@ def test_machine(args, name, m, out):
         # back to the logo, and a video layer under it
         start_gx(qt, m, FB, W * 2, X, Y, W, H, 0x49, 0x00, 0xff)
         VW, VH, VX, VY = 320, 180, 200, 150
-        YA = DRAM + 0x2000000
+        YA = m.get('dram', DRAM) + 0x2000000
         ys, cb, cr = rgb2yuv(m, 0xff, 0x80, 0)              # orange
         qt.write(YA, bytes([ys]) * (VW * VH))
         ca = start_vl(qt, m, YA, VW, VX, VY, VW, VH)
@@ -482,7 +488,9 @@ def test_machine(args, name, m, out):
               qt.readl(VOU + m['msksta']) & m['bit'], m['bit'])
         qt.writel(VOU + m['msk'], 0)
 
-        if m['hdmi'] == 'sii':
+        if m['hdmi'] is None:
+            pass
+        elif m['hdmi'] == 'sii':
             test_hdmi_sii(qt, m["tx"])
         else:
             test_hdmi_v2(qt)
