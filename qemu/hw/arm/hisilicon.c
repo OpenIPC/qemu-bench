@@ -4997,8 +4997,16 @@ static const HisiSoCConfig hi3536_soc = {
     .jpgd_irq           = 39,
     .jpgd_crg_offset    = 0x64,
 
-    .num_regbanks       = 13,
+    /* USB 3.0: a DWC3 xHCI at 0x11040000, IRQ 60 = SPI 28 (the SDK kernel's
+     * hi3536 defconfigs: HIUSB_XHCI_IOBASE / HIUSB_XHCI_IRQNUM); U-Boot's
+     * PHY bring-up writes the DWC3 global registers past the xHCI window */
+    .xhci_base          = 0x11040000,
+    .xhci_irq           = 28,
+    .xhci_dwc3_core     = true,
+
+    .num_regbanks       = 14,
     .regbanks           = {
+        { "hisi-usb3",       0x11040000, 0x10000 },
         { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-jpgd",       0x13060000, 0x10000 },
         { "hisi-a17-scu",    0x1fff0000, 0x1000  },
