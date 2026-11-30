@@ -187,6 +187,12 @@ typedef struct HisiSoCConfig {
     int             num_timers;
     hwaddr          timer_bases[HISI_MAX_TIMERS];
     int             timer_irqs[HISI_MAX_TIMERS];
+    /*
+     * GIC SPI of each block's second timer, where it has its own line
+     * (Hi3536: timer 1 -> 73, timer 5 -> 75, ...).  QEMU's sp804 ORs both
+     * halves onto one output, which then raises both SPIs.  0 = none.
+     */
+    int             timer_irqs_hi[HISI_MAX_TIMERS];
     uint32_t        timer_freq;     /* 0 = device default */
     /*
      * Reference clock the SP804s count until SC_CTRL TIMERENxOV switches
