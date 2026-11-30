@@ -6891,7 +6891,17 @@ static void hisilicon_common_init(MachineState *machine,
     }
 
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101, hi3536cv100… */
-    if (c->gmac_base) {
+    if (c->gmac_base && c->gmac_type && !strcmp(c->gmac_type, "xm-dwmac")) {
+        DeviceState *gmac = qdev_new("xm-dwmac");
+        qemu_configure_nic_device(gmac, true, NULL);
+        qdev_prop_set_bit(gmac, "gmac", true);
+        qdev_prop_set_uint32(gmac, "phy-addr",
+                             c->gmac_phy_addr ? c->gmac_phy_addr : 1);
+        SysBusDevice *busdev = SYS_BUS_DEVICE(gmac);
+        sysbus_realize_and_unref(busdev, &error_fatal);
+        sysbus_mmio_map(busdev, 0, c->gmac_base);
+        sysbus_connect_irq(busdev, 0, pic[c->gmac_irq]);
+    } else if (c->gmac_base) {
         DeviceState *gmac = qdev_new("hisi-gmac");
         qemu_configure_nic_device(gmac, true, NULL);
         if (c->gmac_desc_size) {
