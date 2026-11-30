@@ -88,7 +88,7 @@ python3 qemu/tests/test-hisi-vedu.py       # V4 VEDU (H.264/H.265) + JPGE, ffmpe
 python3 qemu/tests/test-hisi-vpss.py       # V4 VI offline + VPSS node list (wide sensors)
 python3 qemu/tests/test-hisi-isp.py        # V4 ISP statistics (FE / BE STT, AE / AWB)
 python3 qemu/tests/test-hisi-sensor.py     # sensor timing: frame latching, group hold, fps, violations
-python3 qemu/tests/test-hisi-aiao.py       # V4 audio DMA: capture / playback rings, rates
+python3 qemu/tests/test-hisi-aiao.py       # audio DMA: V4 rings, rates; hi3536dv100 HDMI AO, AI, TLV320AIC31
 python3 qemu/tests/test-hisi-pwm.py        # PWM on every family: clock gate, rate, latch, V5 layout
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
@@ -902,7 +902,19 @@ in this order:
   background. Its HDMI TX is a SiI9134 core at 0x201f0000
   (`hisi-hdmi-sii9134`, `hdmi_sii_base`: TX_STAT clock stable / hot plug,
   the master DDC, InfoFrame enables that clear without repeat).
+  A graphics layer's colour key (CBMPARA bits 14 / 15, CKEYMAX / CKEYMIN
+  / CMASK) makes the pixels it matches transparent, which is how an NVR
+  UI on HiFB (FBIOPUT_COLORKEY_HIFB) shows the video in its tiles.
   `qemu/tests/test-hisi-vou.py` checks all three through screendump.
+  Hi3536DV100 sound: `hisi-aiao` at 0x13040000 (SPI 32, NCOs over
+  786.432 MHz, `aiao_clk_hz`): AO device 1 / playback channel 1 is HDMI,
+  AI device 0 / capture channel 0 the I2S input. `-M
+  hi3536dv100,codec=tlv320aic31` puts the TLV320AIC31 (`tlv320aic31`,
+  I2C 0, 0x18) there, so the vendor's `open_tlv_320aic31.ko` loads and
+  `/dev/tlv320aic31` appears; I2C 0 has its interrupt (SPI 10), which
+  the kernel's i2c-hibvt waits for. `-global hisi-aiao.out-wav=F`
+  writes what the heard playback channel plays, `in-wav=F` is what
+  capture channel 0 records ([docs](docs/hisilicon-digital-twin.md#audio-hisi-aiao)).
   Their JPEG decoder `hisi-jpgd` (`jpgd_irq`, `jpgd_crg_offset`: DV100
   0x13110000 SPI 31 CRG 0xa0, CV100 0x13070000 SPI 34 CRG 0xd4) decodes
   from what the driver programs, not from the file's headers: it rebuilds
