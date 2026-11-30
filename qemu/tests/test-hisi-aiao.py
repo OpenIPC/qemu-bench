@@ -17,7 +17,7 @@ No guest: QEMU runs under qtest and this script writes the registers.
 
 --out keeps the hi3536dv100 WAV files (hdmi-out.wav, talk-in.wav).
 """
-import argparse, math, os, shutil, struct, sys, tempfile, wave
+import argparse, math, os, shutil, struct, subprocess, sys, tempfile, wave
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -285,6 +285,43 @@ def test_wav_files(a, check):
               brate == rate * align,
               '%s: out-wav with nothing played is an empty 8 kHz mono WAV '
               '(%s, byte rate %d)' % (mach, got, brate))
+
+        # A malformed in-wav: a chunk that says it is 0xfffffff8 or
+        # 0xfffffff7 bytes long, ahead of good fmt and data chunks, is
+        # refused at start; it is not read for ever
+        fmt = struct.pack('<4sIHHIIHH', b'fmt ', 16, 1, 1, 8000, 16000, 2, 16)
+        data = b'data' + struct.pack('<I', 8) + bytes(8)
+        for sz in (0xfffffff8, 0xfffffff7):
+            path = os.path.join(tmp, 'bad.wav')
+            body = b'WAVE' + b'LIST' + struct.pack('<I', sz) + fmt + data
+            open(path, 'wb').write(b'RIFF' + struct.pack('<I', len(body)) +
+                                   body)
+            try:
+                r = subprocess.run([a.qemu, '-M', mach, '-m', '64M',
+                                    '-display', 'none', '-nodefaults',
+                                    '-kernel', '/dev/null', '-global',
+                                    'hisi-aiao.in-wav=' + path],
+                                   stdin=subprocess.DEVNULL,
+                                   capture_output=True, text=True,
+                                   timeout=20)
+                got = r.stderr.strip().splitlines()[-1:]
+            except subprocess.TimeoutExpired:
+                got = ['hung']
+            check(got and 'runs past the end of the file' in got[0],
+                  '%s: an in-wav chunk of 0x%x bytes is refused at start '
+                  '(%s)' % (mach, sz, got[0] if got else ''))
+        # ... and a good one with an odd-sized chunk before it still loads
+        path = os.path.join(tmp, 'odd.wav')
+        body = b'WAVE' + b'junk' + struct.pack('<I', 3) + b'abc' + b'\0' + \
+            fmt + data
+        open(path, 'wb').write(b'RIFF' + struct.pack('<I', len(body)) + body)
+        r = subprocess.run([a.qemu, '-M', mach, '-m', '64M', '-display',
+                            'none', '-nodefaults', '-kernel', '/dev/null',
+                            '-global', 'hisi-aiao.in-wav=' + path],
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=20)
+        check('could not load kernel' in r.stderr, '%s: an in-wav with a '
+              'padded odd-sized chunk before its fmt loads' % mach)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

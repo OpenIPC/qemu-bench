@@ -894,8 +894,9 @@ static bool hisi_aiao_load_wav(HisiAiaoState *s, Error **errp)
     while (off + 8 <= len) {
         const uint8_t *ck = (const uint8_t *)data + off;
         const uint32_t sz = ldl_le_p(ck + 4);
+        const gsize left = len - off - 8;   /* after the chunk's header */
 
-        if (!memcmp(ck, "fmt ", 4) && sz >= 16 && off + 8 + sz <= len) {
+        if (!memcmp(ck, "fmt ", 4) && sz >= 16 && sz <= left) {
             if (lduw_le_p(ck + 8) != 1) {
                 break;
             }
@@ -916,7 +917,18 @@ static bool hisi_aiao_load_wav(HisiAiaoState *s, Error **errp)
             s->wav_in_len = n;
             return true;
         }
-        off += 8 + sz + (sz & 1);
+        /*
+         * A chunk that says it is longer than the file is a broken file:
+         * advancing by it would wrap (8 + 0xfffffff8 is 0 in 32 bits) and
+         * read the same chunk for ever
+         */
+        if (sz > left) {
+            error_setg(errp, "hisi-aiao: in-wav %s: a '%.4s' chunk of %u "
+                       "bytes runs past the end of the file", s->in_wav,
+                       (const char *)ck, sz);
+            return false;
+        }
+        off += 8 + (gsize)sz + (sz & 1);
     }
     error_setg(errp, "hisi-aiao: in-wav %s: wants 16-bit PCM with samples",
                s->in_wav);
