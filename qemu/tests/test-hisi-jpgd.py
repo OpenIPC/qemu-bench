@@ -404,6 +404,7 @@ def test_machine(args, name, m):
         if rst and b'\xff\xdd' in rst:
             decode_case(qt, m, name, rst, args.out, '4:2:0 restart interval')
         else:
+            rst = None
             print('  SKIP: this Pillow writes no restart markers')
 
         print(' refusals')
@@ -425,6 +426,24 @@ def test_machine(args, name, m):
             return bytes(d), j
         error_case(qt, m, encode(im, subsampling=2),
                    'a marker inside the scan: error', 2, corrupt)
+
+        if rst:
+            # the second restart marker (RST1) dropped, then renumbered
+            def rst_at(data, j):
+                k = data.index(b'\xff\xd1', j.ecs)
+                return k
+
+            def drop(data, j):
+                k = rst_at(data, j)
+                j.size -= 2
+                return data[:k] + data[k + 2:], j
+
+            def renumber(data, j):
+                k = rst_at(data, j)
+                return data[:k] + b'\xff\xd5' + data[k + 2:], j
+            error_case(qt, m, rst, 'a restart marker missing: error', 2, drop)
+            error_case(qt, m, rst, 'a restart marker out of sequence: error',
+                       2, renumber)
 
         print(' interrupt and reset')
         B = m['jpgd']

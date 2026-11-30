@@ -320,7 +320,7 @@ bool jpeg_dec_scan(const uint8_t *ecs, size_t len, JpegDecImage *img,
 {
     JdHuff hdc[3], hac[3];
     int32_t pred[3] = { 0 };
-    int i, mx, my, mcux, mcuy, rst = 0;
+    int i, mx, my, mcux, mcuy, rst = 0, rstn = 0;
     JdBits b;
 
     *short_stream = false;
@@ -360,14 +360,22 @@ bool jpeg_dec_scan(const uint8_t *ecs, size_t len, JpegDecImage *img,
                 /*
                  * RSTn: byte aligned, the predictions reset. The interval
                  * ends at a byte boundary, so the marker is next whether or
-                 * not the bit reader has run into it yet.
+                 * not the bit reader has run into it yet (after any 0xff
+                 * fill bytes), and it has to be the next in the RST0..RST7
+                 * sequence: one missing or out of order is a broken stream.
                  */
                 b.n = 0;
-                if (b.p + 1 < b.end && b.p[0] == 0xff &&
-                    (b.p[1] & 0xf8) == 0xd0) {
-                    b.p += 2;
-                    b.marker = false;
+                while (b.p + 2 < b.end && b.p[0] == 0xff && b.p[1] == 0xff) {
+                    b.p++;
                 }
+                if (b.p + 1 >= b.end || b.p[0] != 0xff ||
+                    b.p[1] != 0xd0 + rstn) {
+                    *err = "restart marker missing or out of sequence";
+                    goto fail;
+                }
+                b.p += 2;
+                b.marker = false;
+                rstn = (rstn + 1) & 7;
                 memset(pred, 0, sizeof(pred));
                 rst = 0;
             }
