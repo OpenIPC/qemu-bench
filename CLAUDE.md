@@ -696,8 +696,8 @@ in this order:
    (OpenIPC/firmware#2593). The Hi3536 V100 (`hi3536`, `flash_xip_boot`) runs
    in place the same way without the V1 DDR model: its table and DDR
    training need CRG PLL-lock / clock-switch status, the HPM and self-
-   clearing DDR PHY bits, and take about 2 minutes from the I/O-mapped
-   window under TCG. On aarch64 V5 the
+   clearing DDR PHY bits. `hisi-sfc350`'s window is a ROM device, so code
+   runs from it at RAM speed. On aarch64 V5 the
    gzip self-extracting `u-boot-z.bin` payload is located inside the image (by
    scanning for the reset branch + `0xdeadbeef` self-descriptor run, so a
    GSL-signed full NOR image works too), loaded at `uboot_load_addr`, and CPU0
