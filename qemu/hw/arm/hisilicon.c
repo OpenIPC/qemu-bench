@@ -4787,8 +4787,20 @@ static const HisiSoCConfig hi3536_soc = {
     /* Stub regbanks for blocks the kernel touches before module-load.
      * The A17 MPCore SCU at 0x1fff0000 (size 0x1000) sits just below
      * the GIC dist; a regbank lets vendor SMP power-up writes succeed. */
-    .num_regbanks       = 11,
+    /* VOU at 0x13020000: the SDK U-Boot's product/hiosd/vo/hi3536 (the
+     * Hi3536CV100's register layout for every block the model reads);
+     * IRQ 62 (SPI 30) is what hi3536_vou.ko (mpp_single) requests.  No
+     * HDMI TX: this die's is a Silicon Image core, unmodelled. */
+    .vou_irq            = 30,
+    /* JPGD at 0x13060000, its soft reset at CRG 0x64 bit 0 (U-Boot
+     * hiosd/dec hi_drv_jpeg_reg.h, CONFIG_HI3536: IRQ 71 = SPI 39) */
+    .jpgd_irq           = 39,
+    .jpgd_crg_offset    = 0x64,
+
+    .num_regbanks       = 13,
     .regbanks           = {
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13060000, 0x10000 },
         { "hisi-a17-scu",    0x1fff0000, 0x1000  },
         { "hisi-pmc",        0x120e0000, 0x10000 },   /* PWM / voltages */
         { "hisi-pinmux",     0x120f0000, 0x10000 },

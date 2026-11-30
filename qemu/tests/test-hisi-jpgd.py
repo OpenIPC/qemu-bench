@@ -43,6 +43,9 @@ CRG = 0x12040000
 MACHINES = {
     'hi3536dv100': dict(jpgd=0x13110000, crg=0xa0, spi=31),
     'hi3536cv100': dict(jpgd=0x13070000, crg=0xd4, spi=34),
+    # Hi3536 V100: DRAM at 0x40000000, the A17 MPCore's GIC
+    'hi3536': dict(jpgd=0x13060000, crg=0x64, spi=39, dram=0x40000000,
+                   gicd=0x1fff1000),
 }
 GICD = 0x10301000
 
@@ -330,7 +333,7 @@ def diff(a, b):
 
 def decode_case(qt, m, name, data, out_dir, tag):
     j = Jpeg(data)
-    src, out = DRAM + 0x1000000, DRAM + 0x2000000
+    src, out = m.get('dram', DRAM) + 0x1000000, m.get('dram', DRAM) + 0x2000000
     qt.write(src, data + b'\0' * 256)
     qt.write(out, b'\x55' * 0x10000)                    # a known fill
     lb = program(qt, m, j, src, out)
@@ -374,7 +377,7 @@ def decode_case(qt, m, name, data, out_dir, tag):
 
 def error_case(qt, m, data, tag, want, mangle=None):
     j = Jpeg(data)
-    src, out = DRAM + 0x1000000, DRAM + 0x2000000
+    src, out = m.get('dram', DRAM) + 0x1000000, m.get('dram', DRAM) + 0x2000000
     if mangle:
         data, j = mangle(data, j)
     qt.write(src, data + b'\0' * 256)
@@ -452,12 +455,12 @@ def test_machine(args, name, m):
         B = m['jpgd']
         data = encode(picture(64, 32), subsampling=2)
         j = Jpeg(data)
-        qt.write(DRAM + 0x1000000, data + b'\0' * 256)
-        program(qt, m, j, DRAM + 0x1000000, DRAM + 0x2000000)
+        qt.write(m.get('dram', DRAM) + 0x1000000, data + b'\0' * 256)
+        program(qt, m, j, m.get('dram', DRAM) + 0x1000000, m.get('dram', DRAM) + 0x2000000)
         qt.writel(B + R_INTMASK, 0x3e)                  # finish unmasked
         wait_int(qt, m)
         spi = 32 + m['spi']
-        pend = qt.readl(GICD + 0x200 + spi // 32 * 4) >> (spi % 32) & 1
+        pend = qt.readl(m.get('gicd', GICD) + 0x200 + spi // 32 * 4) >> (spi % 32) & 1
         check('finish unmasked: GIC SPI %d pending' % m['spi'], pend, 1)
         qt.writel(B + R_INTMASK, 0x3f)
         crg = CRG + m['crg']
@@ -471,9 +474,9 @@ def test_machine(args, name, m):
         check('released: writable again', qt.readl(B + R_STRIDE), 0x1234)
 
         # a reset while busy stops the decode before it writes the picture
-        out = DRAM + 0x2000000
+        out = m.get('dram', DRAM) + 0x2000000
         qt.write(out, b'\x55' * 4096)
-        program(qt, m, j, DRAM + 0x1000000, out)
+        program(qt, m, j, m.get('dram', DRAM) + 0x1000000, out)
         check('started: busy', qt.readl(B + R_START) & 2, 2)
         qt.writel(crg, qt.readl(crg) | 1)
         qt.writel(crg, qt.readl(crg) & ~1)
@@ -481,7 +484,7 @@ def test_machine(args, name, m):
         check('reset while busy: no status, no picture written',
               (qt.readl(B + R_INT), qt.readl(B + R_START) & 2,
                qt.read(out, 64)), (0, 0, b'\x55' * 64))
-        program(qt, m, j, DRAM + 0x1000000, out)
+        program(qt, m, j, m.get('dram', DRAM) + 0x1000000, out)
         check('and the next decode after it finishes',
               wait_int(qt, m) & 0x1f, 1)
     finally:
