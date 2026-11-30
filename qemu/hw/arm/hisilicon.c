@@ -4757,6 +4757,7 @@ typedef struct {
     MachineState parent_obj;
     char *sensor;
     char *flash_file;
+    char *codec;
 } HisiMachineState;
 
 /* ── Appended DTB fixup ────────────────────────────────────────────── */
@@ -7145,6 +7146,29 @@ static void hisilicon_common_init(MachineState *machine,
         }
     }
 
+    /*
+     * The board's audio codec on I2C 0, where it has one: codec=tlv320aic31
+     * (the NVR boards' sound input, 7-bit address 0x18)
+     */
+    {
+        HisiMachineState *hms = (HisiMachineState *)machine;
+
+        if (hms->codec && strcmp(hms->codec, "none")) {
+            if (strcmp(hms->codec, "tlv320aic31")) {
+                error_report("codec '%s': tlv320aic31 or none", hms->codec);
+                exit(1);
+            }
+            if (c->num_i2c < 1 || !i2c_devs[0]) {
+                error_report("codec '%s' requested but this SoC has no I2C",
+                             hms->codec);
+                exit(1);
+            }
+            i2c_slave_create_simple(
+                I2C_BUS(qdev_get_child_bus(i2c_devs[0], "i2c")),
+                "tlv320aic31", 0x18);
+        }
+    }
+
     if (viu) {
         sysbus_realize(SYS_BUS_DEVICE(viu), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(viu), 0, viu_base);
@@ -7331,6 +7355,20 @@ static void hisi_machine_set_sensor(Object *obj, const char *value,
     s->sensor = g_strdup(value);
 }
 
+static char *hisi_machine_get_codec(Object *obj, Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    return g_strdup(s->codec);
+}
+
+static void hisi_machine_set_codec(Object *obj, const char *value,
+                                   Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    g_free(s->codec);
+    s->codec = g_strdup(value);
+}
+
 static char *hisi_machine_get_flash_file(Object *obj, Error **errp)
 {
     HisiMachineState *s = (HisiMachineState *)obj;
@@ -7377,6 +7415,10 @@ static void hisi_machine_set_flash_file(Object *obj, const char *value,
             "SPI NOR flash image to attach to the SoC's flash "      \
             "controller (forwards to whichever device the machine "  \
             "instantiates: hisi-fmc or hisi-sfc350).");              \
+        object_class_property_add_str(oc, "codec",                   \
+            hisi_machine_get_codec, hisi_machine_set_codec);         \
+        object_class_property_set_description(oc, "codec",           \
+            "Audio codec on I2C 0: tlv320aic31 or none (default)");  \
         if (config.max_cpus > 0) {                                   \
             mc->max_cpus = config.max_cpus;                          \
         }                                                            \
