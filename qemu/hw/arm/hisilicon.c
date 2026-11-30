@@ -3601,6 +3601,9 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .num_i2c            = 1,
     .i2c_bases          = { 0x120c0000 },
     .i2c_type           = "hisi-i2c",        /* HiBVT IP */
+    /* hi3536dv100.dtsi i2c@120c0000 interrupts <0 10 4>: i2c-hibvt waits
+     * for it ("tx timeout" on every transfer when it goes nowhere) */
+    .i2c_irqs           = { 10 },
 
     .rtc_base           = 0x120b0000,
     .rtc_irq            = 5,
@@ -3641,6 +3644,12 @@ static const HisiSoCConfig hi3536dv100_soc = {
      * hi_drv_jpeg_reg.h JPGD_CRG_REG_PHYADDR 0x120400a0). */
     .jpgd_irq           = 31,
     .jpgd_crg_offset    = 0xa0,
+    /* AIAO: hi3536dv100.dtsi audio@13040000, interrupts <0 32 4>; the
+     * V4 block, its NCOs over 786.432 MHz (aio.ko's AIAOGetMclkCfg:
+     * 0x200000 for a 12.288 MHz MCLK) */
+    .aiao_base          = 0x13040000,
+    .aiao_irq           = 32,
+    .aiao_clk_hz        = 786432000,
 
     .num_regbanks       = 12,
     .regbanks           = {
@@ -6593,6 +6602,9 @@ static void hisilicon_common_init(MachineState *machine,
         DeviceState *aiao = qdev_new(c->aiao_type ? c->aiao_type
                                                    : "hisi-aiao");
         SysBusDevice *busdev = SYS_BUS_DEVICE(aiao);
+        if (c->aiao_clk_hz) {
+            qdev_prop_set_uint32(aiao, "clk-hz", c->aiao_clk_hz);
+        }
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->aiao_base);
         sysbus_connect_irq(busdev, 0, pic[c->aiao_irq]);

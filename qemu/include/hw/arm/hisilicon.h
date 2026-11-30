@@ -282,6 +282,7 @@ typedef struct HisiSoCConfig {
     hwaddr          aiao_base;      /* 0 = AIAO stays a regbank, if listed */
     int             aiao_irq;
     const char     *aiao_type;      /* NULL = "hisi-aiao", or "xm-aiao" */
+    uint32_t        aiao_clk_hz;    /* hisi-aiao "clk-hz": 0 = its default */
 
     /* RTC (SPI-bridge internal RTC) */
     hwaddr          rtc_base;       /* 0 = no RTC */
