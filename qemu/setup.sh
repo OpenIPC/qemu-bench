@@ -446,8 +446,9 @@ else
     else
         echo "  hw/arm/Kconfig already patched"
     fi
-    # DVR/NVR additions: HISI_GMAC + HISI_HIETH_SF + AHCI / USB sysbus.
-    for sym in HISI_GMAC HISI_HIETH_SF AHCI_SYSBUS USB_EHCI_SYSBUS USB_OHCI_SYSBUS USB_XHCI_SYSBUS; do
+    # DVR/NVR additions: HISI_GMAC + HISI_HIETH_SF + AHCI / USB sysbus, and
+    # XM_DWMAC, the Hi3521V100/Hi3520AV100 TOE GMAC.
+    for sym in HISI_GMAC HISI_HIETH_SF AHCI_SYSBUS USB_EHCI_SYSBUS USB_OHCI_SYSBUS USB_XHCI_SYSBUS XM_DWMAC; do
         if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
                 | grep -q "select $sym"; then
             sed -i "/^config HISILICON$/,/^$/ {

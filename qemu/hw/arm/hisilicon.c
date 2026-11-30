@@ -4101,6 +4101,95 @@ static const HisiSoCConfig hi3520dv200_soc = {
 };
 
 /*
+ * Hi3521V100 / Hi3520AV100 (DVR/NVR family, legacy): 2012, single
+ * Cortex-A9 @ 930 MHz, H.264, one die (the vendor's "godarm"; its SDK
+ * builds one U-Boot for both, godarm_config / godcare_config, and only the
+ * DDR table differs).  The Hi3520D was derived from it: the same V1-era
+ * 0x20xxxxxx map (Hi3521 SDK V1.0.8.1 kernel 3.0.y mach-godarm platform.h,
+ * U-Boot arch-godarm platform.h), the A9 mpcore at 0x20300000, the
+ * HIL2V200 at 0x20700000, the VDP at 0x205c0000.  What differs:
+ *
+ *  - clocks: busclk = APLL / 6 (godarm.h get_bus_clk(), no A9 AXI scale
+ *    term), timers and UARTs at busclk / 2.  Both SDK tables program the
+ *    APLL to 1860 MHz (CRG1 = 0x006c209b), so busclk = 310 MHz and the
+ *    timers run at 155 MHz;
+ *  - SPI flash: the controller before HISFC350 (hisfc300new), VERSION
+ *    0x300, no DMA: hisi-sfc350 with version 0x300.  NOR on CS0;
+ *  - Ethernet: a Synopsys GMAC behind the TOE at 0x101c0000 (not the
+ *    Hi3520D's hieth-sf), RGMII PHY at MDIO 1;
+ *  - HDMI: the SiI9134-class core at 0x205d0000 (HDMI_REG_BASE in the
+ *    kernel's platform.h, HDMI_REGS_ADDR in U-Boot's godarm vou_hal.c),
+ *    not 0x201f0000.
+ *
+ * IRQs per mach-godarm irqs.h: TIMER01 SPI 3, TIMER23 SPI 4, UART0/1
+ * SPI 8/9; MACH_TYPE_GODARM = 8000, the same number as Hi3520D.
+ */
+#define HISI_GODARM_COMMON                                                  \
+    .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a9"),                   \
+    .max_cpus           = 1,                                                \
+    .default_sensor     = NULL,                                             \
+    .board_id           = 8000,                                             \
+    .ram_size_default   = 256 * MiB,                                        \
+    .ram_base           = 0x80000000,                                       \
+    .sram_base          = 0x04010000,                                       \
+    .sram_size          = 16 * KiB,                                         \
+    .use_gic            = true,                                             \
+    .gic_mpcore_base    = 0x20300000,                                       \
+    .gic_num_spi        = 96,                                               \
+    .sysctl_base        = 0x20050000,                                       \
+    .crg_base           = 0x20030000,                                       \
+    .num_uarts          = 2,                                                \
+    .uart_bases         = { 0x20080000, 0x20090000 },                       \
+    .uart_irqs          = { 8, 9 },                                         \
+    .num_timers         = 2,                                                \
+    .timer_bases        = { 0x20000000, 0x20010000 },                       \
+    .timer_irqs         = { 3, 4 },                                         \
+    .timer_freq         = 155000000,                                        \
+    .fmc_ctrl_base      = 0x10010000,                                       \
+    .fmc_mem_base       = 0x58000000,                                       \
+    .fmc_type           = "hisi-sfc350",                                    \
+    .fmc_version        = 0x300,                                            \
+    .num_i2c            = 1,                                                \
+    .i2c_bases          = { 0x200d0000 },                                   \
+    .i2c_type           = "hisi-i2c",                                       \
+    .rtc_base           = 0x20060000,                                       \
+    .l2cache_base       = 0x20700000,                                       \
+    .uart_pre_enable    = true,                                             \
+    .uart_window_size   = 0x10000,                                          \
+    /* the SDK tables' APLL: refdiv 2, fbdiv 155, postdivs 1 */             \
+    .num_crg_defaults   = 2,                                                \
+    .crg_defaults       = {                                                 \
+        { 0x00, 0x09000000 },                                               \
+        { 0x04, 0x006c209b },                                               \
+    },                                                                      \
+    .vou_irq            = 35,                                               \
+    .vou_layout         = 1,                                                \
+    .hdmi_sii_base      = 0x205d0000,                                       \
+    /* STMMAC_IRQNUM 119 (Linux) = SPI 87, PHY at 1 (drivers/net/stmmac) */ \
+    .gmac_base          = 0x101c0000,                                       \
+    .gmac_irq           = 87,                                               \
+    .gmac_type          = "xm-dwmac",                                       \
+    .num_regbanks       = 2,                                                \
+    .regbanks           = {                                                 \
+        { "hisi-pinmux",     0x200F0000, 0x1000  },                         \
+        { "hisi-vou",        0x205c0000, 0x10000 },                         \
+    }
+
+static const HisiSoCConfig hi3521v100_soc = {
+    .name               = "hi3521v100",
+    .desc               = "HiSilicon Hi3521V100 (Cortex-A9, single, H.264 DVR)",
+    .soc_id             = HISI_SOC_ID_3521V100,
+    HISI_GODARM_COMMON,
+};
+
+static const HisiSoCConfig hi3520av100_soc = {
+    .name               = "hi3520av100",
+    .desc               = "HiSilicon Hi3520AV100 (Cortex-A9, single, H.264 DVR)",
+    .soc_id             = HISI_SOC_ID_3520AV100,
+    HISI_GODARM_COMMON,
+};
+
+/*
  * Hi3520DV300 (DVR/NVR family): 2016, single Cortex-A7 @ 800 MHz, H.264.
  * Per LKML hint, shares ARCH_HI3521A in the kernel — peripheral layout is
  * the same as Hi3521A, just lower clock.  Treat as Hi3521A clone with
@@ -5855,6 +5944,9 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->fmc_variant && (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc"))) {
             qdev_prop_set_uint32(fmc, "variant", c->fmc_variant);
         }
+        if (c->fmc_version && fmc_type && !strcmp(fmc_type, "hisi-sfc350")) {
+            qdev_prop_set_uint32(fmc, "version", c->fmc_version);
+        }
         /* The SoC's select, unless `-global hisi-sfc350.flash-cs=` chose one. */
         if (c->fmc_flash_cs && fmc_type && !strcmp(fmc_type, "hisi-sfc350") &&
             object_property_get_uint(OBJECT(fmc), "flash-cs", NULL) == 0xff) {
@@ -6549,7 +6641,17 @@ static void hisilicon_common_init(MachineState *machine,
     }
 
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101, hi3536cv100… */
-    if (c->gmac_base) {
+    if (c->gmac_base && c->gmac_type && !strcmp(c->gmac_type, "xm-dwmac")) {
+        DeviceState *gmac = qdev_new("xm-dwmac");
+        qemu_configure_nic_device(gmac, true, NULL);
+        qdev_prop_set_bit(gmac, "gmac", true);
+        qdev_prop_set_uint32(gmac, "phy-addr",
+                             c->gmac_phy_addr ? c->gmac_phy_addr : 1);
+        SysBusDevice *busdev = SYS_BUS_DEVICE(gmac);
+        sysbus_realize_and_unref(busdev, &error_fatal);
+        sysbus_mmio_map(busdev, 0, c->gmac_base);
+        sysbus_connect_irq(busdev, 0, pic[c->gmac_irq]);
+    } else if (c->gmac_base) {
         DeviceState *gmac = qdev_new("hisi-gmac");
         qemu_configure_nic_device(gmac, true, NULL);
         if (c->gmac_desc_size) {
@@ -7467,6 +7569,8 @@ DEFINE_HISI_MACHINE("hi3531a",     hi3531a,     hi3531a_soc)
 DEFINE_HISI_MACHINE("hi3536",      hi3536,      hi3536_soc)
 DEFINE_HISI_MACHINE("hi3521dv100", hi3521dv100, hi3521dv100_soc)
 DEFINE_HISI_MACHINE("hi3520dv200", hi3520dv200, hi3520dv200_soc)
+DEFINE_HISI_MACHINE("hi3521v100",  hi3521v100,  hi3521v100_soc)
+DEFINE_HISI_MACHINE("hi3520av100", hi3520av100, hi3520av100_soc)
 DEFINE_HISI_MACHINE("hi3520dv300", hi3520dv300, hi3520dv300_soc)
 DEFINE_HISI_MACHINE("hi3520dv400", hi3520dv400, hi3520dv400_soc)
 DEFINE_HISI_MACHINE("hi3531dv100", hi3531dv100, hi3531dv100_soc)

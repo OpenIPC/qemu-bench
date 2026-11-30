@@ -212,6 +212,7 @@ typedef struct HisiSoCConfig {
      * ("lotus,fmc" on Goke xmorca / GK7206 — same IP, shuffled offsets). */
     uint32_t        fmc_variant;
     uint8_t         fmc_flash_cs;   /* hisi-sfc350: chip select with the NOR (default 0) */
+    uint32_t        fmc_version;    /* hisi-sfc350: 0 = 0x350; 0x300 = godarm, no DMA */
     /* FMC op/DMA-done IRQ (GIC SPI).  0 = unconnected (V100 users poll);
      * the fmc100 driver waits on an interrupt for DMA completion. */
     int             fmc_irq;
@@ -250,6 +251,10 @@ typedef struct HisiSoCConfig {
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101 */
     hwaddr          gmac_base;      /* 0 = no GMAC */
     int             gmac_irq;
+    /* NULL = "hisi-gmac" (higmac); "xm-dwmac" = a Synopsys GMAC with
+     * enhanced descriptors (its "gmac" property), the TOE GMAC of the
+     * Hi3521V100/Hi3520AV100 ("stmmac" in their SDK) */
+    const char     *gmac_type;
     /* Descriptor stride in bytes (0 = device default of 32).  Set to 16
      * for SoCs whose vendor higmacv300 driver defines
      * CONFIG_HIGMAC_DESC_4_WORD — currently hi3536cv100. */
@@ -549,6 +554,7 @@ typedef struct HisiSoCConfig {
 #define HISI_SOC_ID_3536CV100   0x3536C100
 #define HISI_SOC_ID_3520DV200   0x3520D100  /* yes, V200 reports 0x3520D100 */
 #define HISI_SOC_ID_3521V100    0x35210100
+#define HISI_SOC_ID_3520AV100   0x3520A100  /* placeholder; Hi3521V100 die, own DDR table */
 #define HISI_SOC_ID_3531A       0x35310100  /* placeholder; verify on hardware */
 #define HISI_SOC_ID_3536        0x35360100  /* Hi3536 flagship; placeholder */
 #define HISI_SOC_ID_3521DV100   0x3521D100  /* placeholder; H.265 dual A7 sibling of Hi3521A */

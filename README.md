@@ -119,6 +119,7 @@ modelled yet.
 | Machine | CPU | Kernel | Boot tested | Notes |
 |---------|-----|--------|-------------|-------|
 | `hi3520dv200` | Cortex-A9 | 4.9.37 backported from vendor 3.0 | yes | V1-era 0x20xxxxxx layout, 2013 legacy DVR |
+| `hi3521v100`, `hi3520av100` | Cortex-A9 | U-Boot only so far | U-Boot | the Hi3520D's parent die ("godarm"): same map, SFC v300 without DMA, TOE GMAC (`xm-dwmac`, `gmac`), VO + SiI HDMI at 0x205d0000 |
 | `hi3520dv300` | Cortex-A7 | 4.9.37 (Hi3521A artifact reuse) | yes | shares Hi3521A SDK base per LKML |
 | `hi3520dv400` | Cortex-A7 | 3.18.20 vendor | yes | H.265 single, mobile DVR |
 | `hi3521a` | Cortex-A7 | 4.9.37 from RichStrong | yes | hybrid DVR/NVR + NVP6124B I2C-stub |
