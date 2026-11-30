@@ -357,7 +357,8 @@ static VdecRing *hisi_vdec_ring_at(HisiVdecState *s, uint32_t *a)
             r->used = ++s->tick;
             return r;
         }
-        if (*a < r->first && r->first - *a <= COMBINE_MAX) {
+        if (*a < r->first &&
+            r->first - *a <= MIN(COMBINE_MAX, r->last - r->first)) {
             *a = r->last - (r->first - *a);
             r->used = ++s->tick;
             return r;
@@ -448,6 +449,7 @@ static void hisi_vdec_scd_run(HisiVdecState *s)
     uint32_t wptr = *reg(s, SCD_BUF_INI);
     g_autofree uint8_t *src = NULL, *out = NULL;
     uint32_t len = 0, cap = 0, found = 0, n, i, o = 0, zeros;
+    uint64_t plen;
     uint32_t ps_at = UINT32_MAX;
     VdecRing *r;
 
@@ -461,15 +463,21 @@ static void hisi_vdec_scd_run(HisiVdecState *s)
     /* the source, the chain's packets end to end */
     for (n = 0; node && n < SCD_MAX_NODES; n++) {
         uint32_t a = ld32(node), b = ld32(node + 4);
-        uint32_t plen = b + 1 - a;
 
-        if (b < a || len + plen > SCD_MAX_JOB) {
+        /*
+         * The node's last byte is the guest's: its length in 64 bits, and
+         * checked against what the job has left before it is added, so
+         * no sum can wrap past the limit (or past the buffer).
+         */
+        plen = (uint64_t)b + 1 - a;
+        if (b < a || plen > SCD_MAX_JOB - len) {
             qemu_log_mask(LOG_GUEST_ERROR, "hisi-vdec: SCD packet "
-                          "%08x..%08x\n", a, b);
+                          "%08x..%08x refused (%u bytes so far)\n", a, b,
+                          len);
             break;
         }
         if (len + plen > cap) {
-            cap = MAX(len + plen, cap * 2);
+            cap = MIN(MAX(len + plen, (uint64_t)cap * 2), SCD_MAX_JOB);
             src = g_realloc(src, cap);
         }
         address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,

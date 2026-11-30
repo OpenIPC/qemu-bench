@@ -580,6 +580,71 @@ def test_vpss_cv200(args):
         qt.close()
 
 
+def scd_chain(qt, ring, nodes):
+    """an SCD job over the given (first, last) source nodes"""
+    for k, (a, b) in enumerate(nodes):
+        qt.writel(LIST + k * 12, a)
+        qt.writel(LIST + k * 12 + 4, b)
+        qt.writel(LIST + k * 12 + 8, LIST + (k + 1) * 12
+                  if k + 1 < len(nodes) else 0)
+    for r, v in ((S_LIST, LIST), (S_UP, UP), (S_UPLEN, 2 * 64),
+                 (S_FIRST, ring.first), (S_LAST, ring.last),
+                 (S_INI, ring.wptr), (S_PROT, 0), (S_MASK, 0)):
+        qt.writel(SCD + r, v)
+    qt.writel(SCD + S_START, 0)
+    qt.writel(SCD + S_START, 1)
+    qt.cmd('clock_step 1000000')
+    qt.writel(SCD + S_CLR, 1)
+
+
+def test_malicious(args):
+    """lengths and strides a guest may make up: refused, QEMU still up"""
+    print('hi3536dv100: hostile SCD nodes and VGS strides')
+    use_machine('hi3536dv100')
+    qt = QTest(args.qemu, 'hi3536dv100')
+    try:
+        ring = Ring(RING, 0x10000)
+        qt.write(SRC, b'\0\0\1\x09\xf0')
+        # a one-byte node, then one from 1 to 0xffffffff: 32-bit sums wrap
+        # to 0 there, past both the job limit and the buffer's size
+        scd_chain(qt, ring, [(SRC, SRC), (1, 0xffffffff)])
+        check('SCD: a node wrapping the length sum refused, the job ends '
+              'with the byte before it', (qt.readl(SCD + S_OVER) & 1,
+                                          qt.readl(SCD + S_EATEN)), (1, 1))
+        scd_chain(qt, ring, [(SRC, SRC + 4), (SRC + 8, SRC + 4)])
+        check('SCD: a node ending before it starts refused',
+              qt.readl(SCD + S_EATEN), 5)
+        scd_chain(qt, ring, [(SRC, SRC + 4), (DRAM, DRAM + 16 * 1024 * 1024)])
+        check('SCD: a node past the 16 MiB job limit refused',
+              qt.readl(SCD + S_EATEN), 5)
+        # VGS: strides of 64 KiB - 1 on a 176x144 picture
+        node = bytearray(0x670)
+
+        def put(off, v):
+            node[off:off + 4] = v.to_bytes(4, 'little')
+        put(0x000, 1 << 3)
+        put(0x00c, 175 | 143 << 16)
+        put(0x02c, DRAM + 0x1000000)
+        put(0x030, DRAM + 0x1100000)
+        put(0x034, 0xffffffff)
+        put(0x070, 87 | 71 << 16)
+        put(0x074, DRAM + 0x2000000)
+        put(0x078, DRAM + 0x2100000)
+        put(0x07c, 96 | 96 << 16)
+        put(0x0fc, 0x87)
+        qt.write(DRAM + 0x0e00000, bytes(node))
+        qt.write(DRAM + 0x2000000, b'\x55' * 16)
+        qt.writel(VGS + 0x2fc, DRAM + 0x0e00000)
+        qt.writel(VGS + 0x300, 1)
+        qt.cmd('clock_step 1000000')
+        check('VGS: a node with 64 KiB strides completes unwritten',
+              (qt.readl(VGS + 0x304), qt.read(DRAM + 0x2000000, 16)),
+              (1, b'\x55' * 16))
+        check('QEMU still answers', qt.readl(VDEC + V_VCTRL), 1)
+    finally:
+        qt.close()
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -590,6 +655,7 @@ def main():
     for hevc in (False, True):
         test_codec(args, hevc, decode)
     test_vgs(args)
+    test_malicious(args)
     test_codec(args, False, decode, 'hi3520dv200')
     test_vpss_3520(args)
     test_vpss_cv200(args)

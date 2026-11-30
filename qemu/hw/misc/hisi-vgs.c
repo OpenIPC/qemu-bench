@@ -346,6 +346,7 @@ static bool vgs_scale_dv(HisiVgsState *s, const uint32_t *node,
     }
     if (sw > VGS_MAX_DIM || sh > VGS_MAX_DIM || dw > VGS_MAX_DIM ||
         dh > VGS_MAX_DIM || sys < sw || scs < sw || dys < dw || dcs < dw ||
+        sys > 2 * VGS_MAX_DIM || scs > 2 * VGS_MAX_DIM ||
         bw < 2 || bh < 2 || (sw | sh) & 1) {
         qemu_log_mask(LOG_GUEST_ERROR, "hisi-vgs: bad picture %dx%d/%d,%d "
                       "-> %dx%d/%d,%d\n", sw, sh, sys, scs, dw, dh, dys, dcs);
