@@ -235,6 +235,7 @@ typedef struct HisiSoCConfig {
      * ("lotus,fmc" on Goke xmorca / GK7206 — same IP, shuffled offsets). */
     uint32_t        fmc_variant;
     uint8_t         fmc_flash_cs;   /* hisi-sfc350: chip select with the NOR (default 0) */
+    uint32_t        fmc_version;    /* hisi-sfc350: 0 = 0x350; 0x300 = godarm, no DMA */
     /* FMC op/DMA-done IRQ (GIC SPI).  0 = unconnected (V100 users poll);
      * the fmc100 driver waits on an interrupt for DMA completion. */
     int             fmc_irq;
@@ -583,6 +584,7 @@ typedef struct HisiSoCConfig {
 #define HISI_SOC_ID_3536CV100   0x3536C100
 #define HISI_SOC_ID_3520DV200   0x3520D100  /* yes, V200 reports 0x3520D100 */
 #define HISI_SOC_ID_3521V100    0x35210100
+#define HISI_SOC_ID_3520AV100   0x3520A100  /* placeholder; Hi3521V100 die, own DDR table */
 #define HISI_SOC_ID_3531A       0x35310100  /* placeholder; verify on hardware */
 #define HISI_SOC_ID_3536        0x35360100  /* Hi3536 flagship; placeholder */
 /* Hi3521DV100, Hi3536CV100 and Hi3520DV400 share one family ID, byte-wise in
