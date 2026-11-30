@@ -257,6 +257,16 @@ static XmSoCConfig xm53x_v2_base(const char *desc)
     XmSoCConfig c = xm530_soc;
 
     c.desc = desc;
+    /*
+     * The V200 series' fixed peripheral clock is 24 MHz, not the XM530's
+     * 12: the vendor U-Boots program the UART for it (IBRD 13 at 115200)
+     * and the vendor kernels give the UART, SP804 and PL330 24 MHz and the
+     * SP805 24 MHz / 256 (XM530V200 V5.04, XM535D2 V5.02, XM535W1 V5.00,
+     * XM232 V5.03). An older XM535 image (U-Boot of April 2021) runs both
+     * at 12 MHz: -M xm535,timer-clock=12000000.
+     */
+    c.timer_freq = 24000000;
+    c.wdt_freq = 93750;
     c.sfc_text_alias = 0;
     c.flash_entry = 0x60000000;
     c.ddrc_base = 0;
@@ -699,6 +709,7 @@ typedef struct XmMachineState {
     bool ahd_chips_set;
     Object *ahd0;               /* the first AHD receiver, for the VI */
     uint32_t sensor_ext;        /* 0x801e, 0x1ff: the model's default */
+    uint32_t timer_clock;       /* SP804 Hz (SP805 / 256); 0: the SoC's */
 } XmMachineState;
 
 #define XM_MACHINE(obj) ((XmMachineState *)(obj))
@@ -806,6 +817,20 @@ static void xm_attach_ahd(const XmSoCConfig *c, XmMachineState *ms, int bus,
             ms->ahd0 = OBJECT(d);
         }
     }
+}
+
+static void xm_machine_get_timer_clock(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint32(v, name, &XM_MACHINE(obj)->timer_clock, errp);
+}
+
+static void xm_machine_set_timer_clock(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint32(v, name, &XM_MACHINE(obj)->timer_clock, errp);
 }
 
 static void xm_machine_get_ahd_chips(Object *obj, Visitor *v,
@@ -1032,6 +1057,37 @@ static const MemoryRegionOps xm_sp804_latch_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * Beneath every model, the peripheral space (0x10000000-0x5fffffff): an
+ * access that no model takes reads 0 and drops writes, as QEMU's unassigned
+ * memory does, but is logged (-d unimp). On silicon most such addresses are
+ * an external abort, so a driver that reaches one is wrong even when it
+ * works here.
+ */
+static uint64_t xm_unassigned_read(void *opaque, hwaddr offset, unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "xm-unassigned: read%u 0x%08" HWADDR_PRIx "\n",
+                  size * 8, 0x10000000 + offset);
+    return 0;
+}
+
+static void xm_unassigned_write(void *opaque, hwaddr offset, uint64_t value,
+                                unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "xm-unassigned: write%u 0x%08" HWADDR_PRIx
+                  " = 0x%" PRIx64 "\n", size * 8, 0x10000000 + offset, value);
+}
+
+static const MemoryRegionOps xm_unassigned_ops = {
+    .read = xm_unassigned_read,
+    .write = xm_unassigned_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,     /* wider ones are split and logged */
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
+};
+
 /* Secondaries wait for REG_CPU1_SOFT_RST, never for boot.c's pen: at 0 it
  * would overwrite the trampoline the kernel writes there itself. */
 static void xm_write_secondary_boot(ARMCPU *cpu,
@@ -1053,6 +1109,11 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
     ARMCPU *cpus[2] = { NULL };
     ARMCPU *cpu;
     int n;
+    MemoryRegion *unassigned = g_new(MemoryRegion, 1);
+
+    memory_region_init_io(unassigned, NULL, &xm_unassigned_ops, NULL,
+                          "xm-unassigned", 0x50000000);
+    memory_region_add_subregion_overlap(sysmem, 0x10000000, unassigned, -1000);
 
     for (n = 0; n < smp_cpus; n++) {
         Object *o = object_new(machine->cpu_type);
@@ -1199,8 +1260,11 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 
     for (n = 0; n < c->num_timers; n++) {
         DeviceState *t = qdev_new("sp804");
-        qdev_prop_set_uint32(t, "freq0", c->timer_freq);
-        qdev_prop_set_uint32(t, "freq1", c->timer_freq);
+        const uint32_t freq = XM_MACHINE(machine)->timer_clock ?
+                              XM_MACHINE(machine)->timer_clock : c->timer_freq;
+
+        qdev_prop_set_uint32(t, "freq0", freq);
+        qdev_prop_set_uint32(t, "freq1", freq);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
         sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, pic[c->timer_irqs[n]]);
@@ -1505,7 +1569,9 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 
     if (c->wdt_base) {
         Clock *wdt_clk = clock_new(OBJECT(machine), "wdt-clk");
-        clock_set_hz(wdt_clk, c->wdt_freq);
+        clock_set_hz(wdt_clk, XM_MACHINE(machine)->timer_clock ?
+                              XM_MACHINE(machine)->timer_clock / 256 :
+                              c->wdt_freq);
         /* The SP805 identity, not the CMSDK one: Linux's sp805_wdt binds
          * on the AMBA ID, and that driver is what gives /dev/watchdog. */
         DeviceState *wdt = qdev_new("arm-sp805");
@@ -1668,6 +1734,13 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "ahd-chips", "NVP6158C AHD receivers on a DVR, 4 cameras " \
             "each (default: the board's)");                          \
+        object_class_property_add(OBJECT_CLASS(mc), "timer-clock",   \
+            "uint32", xm_machine_get_timer_clock,                    \
+            xm_machine_set_timer_clock, NULL, NULL);                 \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "timer-clock", "the SP804 timers' clock in Hz, the SP805 " \
+            "watchdog's that / 256 (default: the SoC's; 12000000 for " \
+            "an XM535 image of 2021)");                              \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, MACHINE, XmMachineState,        \
                             tag##_class_init, false,                  \
