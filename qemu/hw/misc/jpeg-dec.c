@@ -9,8 +9,7 @@
 #include "jpeg-dec.h"
 
 typedef struct JdHuff {
-    uint8_t bits[17];           /* codes of each length 1..16 */
-    uint8_t val[256];
+    JpegDecTable t;
     int32_t maxcode[18], valptr[17], mincode[17];
     bool ok;
 } JdHuff;
@@ -20,6 +19,7 @@ typedef struct JdBits {
     uint32_t acc;
     int n;
     bool marker;                /* a marker reached: zeros from here */
+    bool over;                  /* read past the end of the data */
 } JdBits;
 
 static const uint8_t jd_zigzag[64] = {
@@ -36,9 +36,9 @@ static void jd_huff_build(JdHuff *h)
     for (l = 1; l <= 16; l++) {
         h->valptr[l] = k;
         h->mincode[l] = code;
-        code += h->bits[l];
-        k += h->bits[l];
-        h->maxcode[l] = h->bits[l] ? code - 1 : -1;
+        code += h->t.bits[l];
+        k += h->t.bits[l];
+        h->maxcode[l] = h->t.bits[l] ? code - 1 : -1;
         code <<= 1;
     }
     h->maxcode[17] = INT32_MAX;
@@ -50,6 +50,9 @@ static int jd_bit(JdBits *b)
     if (!b->n) {
         uint8_t c = 0;
 
+        if (!b->marker && b->p >= b->end) {
+            b->over = true;
+        }
         if (!b->marker && b->p < b->end) {
             c = *b->p++;
             if (c == 0xff) {
@@ -93,7 +96,7 @@ static int jd_sym(JdBits *b, const JdHuff *h)
     for (l = 1; l <= 16; l++) {
         code = code << 1 | jd_bit(b);
         if (code <= h->maxcode[l]) {
-            return h->val[h->valptr[l] + code - h->mincode[l]];
+            return h->t.val[(h->valptr[l] + code - h->mincode[l]) & 0xff];
         }
     }
     return -1;
@@ -144,7 +147,7 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
                      const char **err)
 {
     uint16_t qt[4][64] = { { 0 } };
-    JdHuff hdc[4] = { { { 0 } } }, hac[4] = { { { 0 } } };
+    JdHuff hdc[4] = { 0 }, hac[4] = { 0 };
     int cid[3] = { 0 }, cq[3] = { 0 }, ctd[3] = { 0 }, cta[3] = { 0 };
     int restart = 0, i, k;
     size_t p = 2;
@@ -202,15 +205,15 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
                 JdHuff *h = tc ? &hac[th] : &hdc[th];
 
                 for (i = 1; i <= 16; i++) {
-                    h->bits[i] = buf[p + i];
-                    n += h->bits[i];
+                    h->t.bits[i] = buf[p + i];
+                    n += h->t.bits[i];
                 }
                 p += 17;
                 if (n > 256 || p + n > end) {
                     *err = "bad DHT";
                     return false;
                 }
-                memcpy(h->val, buf + p, n);
+                memcpy(h->t.val, buf + p, n);
                 p += n;
                 jd_huff_build(h);
             }
@@ -263,9 +266,10 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
             *err = "not a baseline JPEG";
             return false;
         case 0xda: {                    /* SOS: the scan */
-            int ns = p < end ? buf[p] : 0, mx, my, mcux, mcuy, rst = 0;
-            int32_t pred[3] = { 0 };
-            JdBits b;
+            int ns = p < end ? buf[p] : 0;
+            const uint16_t *q[3];
+            const JpegDecTable *dc[3], *ac[3];
+            bool short_stream;
 
             if (end - p < 1 || end - p < 1 + 2 * (size_t)ns) {
                 *err = "short SOS";
@@ -292,81 +296,13 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
                     return false;
                 }
             }
-            if (ns == 1) {              /* one component: no interleave */
-                img->hs[0] = img->vs[0] = img->hmax = img->vmax = 1;
-            }
-            mcux = DIV_ROUND_UP(img->w, 8 * img->hmax);
-            mcuy = DIV_ROUND_UP(img->h, 8 * img->vmax);
             for (i = 0; i < img->ncomp; i++) {
-                img->pw[i] = mcux * img->hs[i] * 8;
-                img->ph[i] = mcuy * img->vs[i] * 8;
-                img->plane[i] = g_malloc0((size_t)img->pw[i] * img->ph[i]);
+                q[i] = qt[cq[i]];
+                dc[i] = &hdc[ctd[i]].t;
+                ac[i] = &hac[cta[i]].t;
             }
-            b = (JdBits) { .p = buf + end, .end = buf + len };
-            for (my = 0; my < mcuy; my++) {
-                for (mx = 0; mx < mcux; mx++) {
-                    if (restart && rst == restart) {
-                        /* RSTn: byte aligned, the predictions reset */
-                        b.n = 0;
-                        if (b.marker && b.p + 1 < b.end &&
-                            (b.p[1] & 0xf8) == 0xd0) {
-                            b.p += 2;
-                            b.marker = false;
-                        }
-                        memset(pred, 0, sizeof(pred));
-                        rst = 0;
-                    }
-                    rst++;
-                    for (i = 0; i < img->ncomp; i++) {
-                        int bx, by;
-
-                        for (by = 0; by < img->vs[i]; by++) {
-                            for (bx = 0; bx < img->hs[i]; bx++) {
-                                int32_t blk[64] = { 0 };
-                                int s = jd_sym(&b, &hdc[ctd[i]]), j;
-
-                                if (s < 0 || s > 11) {
-                                    *err = "bad DC code";
-                                    goto fail;
-                                }
-                                pred[i] += jd_extend(jd_bits(&b, s), s);
-                                blk[0] = pred[i] * qt[cq[i]][0];
-                                for (j = 1; j < 64; ) {
-                                    int rs = jd_sym(&b, &hac[cta[i]]);
-                                    int r = rs >> 4, sz = rs & 15;
-
-                                    if (rs < 0) {
-                                        *err = "bad AC code";
-                                        goto fail;
-                                    }
-                                    if (!sz) {
-                                        if (r != 15) {
-                                            break;      /* EOB */
-                                        }
-                                        j += 16;
-                                        continue;
-                                    }
-                                    j += r;
-                                    if (j > 63) {
-                                        *err = "AC past the block";
-                                        goto fail;
-                                    }
-                                    blk[jd_zigzag[j]] =
-                                        jd_extend(jd_bits(&b, sz), sz) *
-                                        qt[cq[i]][jd_zigzag[j]];
-                                    j++;
-                                }
-                                jd_idct(blk, img->plane[i] +
-                                        (size_t)((my * img->vs[i] + by) * 8) *
-                                        img->pw[i] +
-                                        (mx * img->hs[i] + bx) * 8,
-                                        img->pw[i]);
-                            }
-                        }
-                    }
-                }
-            }
-            return true;
+            return jpeg_dec_scan(buf + end, len - end, img, q, dc, ac,
+                                 restart, &short_stream, err);
         }
         default:                        /* APPn, COM, ... */
             break;
@@ -375,6 +311,126 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
     }
     *err = "no scan";
     return false;
+}
+
+bool jpeg_dec_scan(const uint8_t *ecs, size_t len, JpegDecImage *img,
+                   const uint16_t *q[3], const JpegDecTable *dc[3],
+                   const JpegDecTable *ac[3], int restart, bool *short_stream,
+                   const char **err)
+{
+    JdHuff hdc[3], hac[3];
+    int32_t pred[3] = { 0 };
+    int i, mx, my, mcux, mcuy, rst = 0;
+    JdBits b;
+
+    *short_stream = false;
+    if ((img->ncomp != 1 && img->ncomp != 3) || img->w < 1 || img->h < 1 ||
+        img->w > 8192 || img->h > 8192) {
+        *err = "unsupported frame";
+        return false;
+    }
+    if (img->ncomp == 1) {              /* one component: no interleave */
+        img->hs[0] = img->vs[0] = 1;
+    }
+    img->hmax = img->vmax = 1;
+    for (i = 0; i < img->ncomp; i++) {
+        if (img->hs[i] < 1 || img->hs[i] > 2 || img->vs[i] < 1 ||
+            img->vs[i] > 2) {
+            *err = "unsupported sampling";
+            return false;
+        }
+        img->hmax = MAX(img->hmax, img->hs[i]);
+        img->vmax = MAX(img->vmax, img->vs[i]);
+        hdc[i].t = *dc[i];
+        hac[i].t = *ac[i];
+        jd_huff_build(&hdc[i]);
+        jd_huff_build(&hac[i]);
+    }
+    mcux = DIV_ROUND_UP(img->w, 8 * img->hmax);
+    mcuy = DIV_ROUND_UP(img->h, 8 * img->vmax);
+    for (i = 0; i < img->ncomp; i++) {
+        img->pw[i] = mcux * img->hs[i] * 8;
+        img->ph[i] = mcuy * img->vs[i] * 8;
+        img->plane[i] = g_malloc0((size_t)img->pw[i] * img->ph[i]);
+    }
+    b = (JdBits) { .p = ecs, .end = ecs + len };
+    for (my = 0; my < mcuy; my++) {
+        for (mx = 0; mx < mcux; mx++) {
+            if (restart && rst == restart) {
+                /*
+                 * RSTn: byte aligned, the predictions reset. The interval
+                 * ends at a byte boundary, so the marker is next whether or
+                 * not the bit reader has run into it yet.
+                 */
+                b.n = 0;
+                if (b.p + 1 < b.end && b.p[0] == 0xff &&
+                    (b.p[1] & 0xf8) == 0xd0) {
+                    b.p += 2;
+                    b.marker = false;
+                }
+                memset(pred, 0, sizeof(pred));
+                rst = 0;
+            }
+            rst++;
+            for (i = 0; i < img->ncomp; i++) {
+                int bx, by;
+
+                for (by = 0; by < img->vs[i]; by++) {
+                    for (bx = 0; bx < img->hs[i]; bx++) {
+                        int32_t blk[64] = { 0 };
+                        int s = jd_sym(&b, &hdc[i]), j;
+
+                        if (s < 0 || s > 11) {
+                            *err = "bad DC code";
+                            goto fail;
+                        }
+                        pred[i] += jd_extend(jd_bits(&b, s), s);
+                        blk[0] = pred[i] * q[i][0];
+                        for (j = 1; j < 64; ) {
+                            int rs = jd_sym(&b, &hac[i]);
+                            int r = rs >> 4, sz = rs & 15;
+
+                            if (rs < 0) {
+                                *err = "bad AC code";
+                                goto fail;
+                            }
+                            if (!sz) {
+                                if (r != 15) {
+                                    break;      /* EOB */
+                                }
+                                j += 16;
+                                continue;
+                            }
+                            j += r;
+                            if (j > 63) {
+                                *err = "AC past the block";
+                                goto fail;
+                            }
+                            blk[jd_zigzag[j]] = jd_extend(jd_bits(&b, sz), sz) *
+                                                q[i][jd_zigzag[j]];
+                            j++;
+                        }
+                        jd_idct(blk, img->plane[i] +
+                                (size_t)((my * img->vs[i] + by) * 8) *
+                                img->pw[i] + (mx * img->hs[i] + bx) * 8,
+                                img->pw[i]);
+                    }
+                }
+            }
+            if (b.over) {
+                *short_stream = true;
+                *err = "the data ends inside the picture";
+                goto fail;
+            }
+            if (b.marker) {
+                /* a valid scan never reads into a marker: only a restart
+                 * marker may follow, and only at the end of an interval */
+                *err = "a marker inside the scan";
+                goto fail;
+            }
+        }
+    }
+    return true;
 fail:
     jpeg_dec_free(img);
     return false;

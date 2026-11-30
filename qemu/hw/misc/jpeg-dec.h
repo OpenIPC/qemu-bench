@@ -26,4 +26,25 @@ bool jpeg_dec_decode(const uint8_t *buf, size_t len, JpegDecImage *img,
                      const char **err);
 void jpeg_dec_free(JpegDecImage *img);
 
+/* One Huffman table as a DHT segment carries it */
+typedef struct JpegDecTable {
+    uint8_t bits[17];           /* bits[n]: codes of length n (1..16) */
+    uint8_t val[256];           /* the symbols, in code order */
+} JpegDecTable;
+
+/*
+ * Decode one interleaved scan, for hardware whose driver has parsed the
+ * headers and programmed the tables itself: @ecs .. @ecs + @len is the
+ * entropy-coded data, @img comes with w, h, ncomp, hs[] and vs[] set,
+ * @q[c] is component c's quantiser in natural (raster) order, @dc[c] and
+ * @ac[c] its Huffman tables, @restart the restart interval in MCUs (0:
+ * none). On success the planes are allocated as jpeg_dec_decode() does.
+ * On failure @err says why; *@short_stream is set when the data ran out
+ * before the last MCU.
+ */
+bool jpeg_dec_scan(const uint8_t *ecs, size_t len, JpegDecImage *img,
+                   const uint16_t *q[3], const JpegDecTable *dc[3],
+                   const JpegDecTable *ac[3], int restart, bool *short_stream,
+                   const char **err);
+
 #endif
