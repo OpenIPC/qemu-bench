@@ -33,6 +33,10 @@ typedef struct HisiRegbankEntry {
     const char *name;
     hwaddr      base;     /* 0 = skip */
     uint32_t    size;
+    /* a self-clearing "start" field: written bits in autoclear_mask at
+     * autoclear_offset read back as 0, so a poll sees the command done */
+    uint32_t    autoclear_offset;
+    uint32_t    autoclear_mask;
 } HisiRegbankEntry;
 
 /*
@@ -157,6 +161,12 @@ typedef struct HisiSoCConfig {
      * writes until the table has started the DDR PHY.
      */
     bool            v1_xip_boot;
+    /*
+     * The same in-place flash boot without the V1 DDR controller model:
+     * DDR works from reset, the first stage's table and training run
+     * against register banks (Hi3535).
+     */
+    bool            xip_boot;
 
     /*
      * CRG register that reports PLL lock, one bit per PLL, and the bits

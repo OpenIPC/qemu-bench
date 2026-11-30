@@ -125,7 +125,7 @@ modelled yet.
 | `hi3521dv100` | Cortex-A7 | 3.18.20 vendor | yes | H.265 dual-A7 sibling of Hi3521A |
 | `hi3531a` | Cortex-A9 | 4.9.37 from RichStrong | yes | first A9 SMP-class (a9mpcore_priv) + XHCI |
 | `hi3531dv100` | Cortex-A9 | 3.18.20 vendor | yes | H.265 sibling of Hi3531A |
-| `hi3535` | Cortex-A9 | 4.9.37 (Hi3531A artifact reuse) | yes | A9 dual NVR-only, 2× GbE stub |
+| `hi3535` | Cortex-A9 | U-Boot only (OpenIPC `hi3535` NOR image, `flash-file=`) | U-Boot | real Hi3535 map (0x20xxxxxx, DDR 0x80000000): first stage + DDR training in place, VO (hisi-vou) + SiI HDMI, GMAC stub |
 | `hi3536` | Cortex-A17 (a15) | 4.9.37 backported from vendor 3.10 | yes | flagship — quad A17 + A7 video coproc |
 | `hi3536cv100` | Cortex-A7 | 3.18.20 vendor | yes | A7 dual entry-4K NVR |
 | `hi3536dv100` | Cortex-A7 | 4.9.37 from RichStrong | yes | first DVR/NVR-class machine added |
