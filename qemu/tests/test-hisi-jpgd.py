@@ -466,6 +466,21 @@ def test_machine(args, name, m):
         qt.writel(crg, qt.readl(crg) & ~1)
         qt.writel(B + R_STRIDE, 0x1234)
         check('released: writable again', qt.readl(B + R_STRIDE), 0x1234)
+
+        # a reset while busy stops the decode before it writes the picture
+        out = DRAM + 0x2000000
+        qt.write(out, b'\x55' * 4096)
+        program(qt, m, j, DRAM + 0x1000000, out)
+        check('started: busy', qt.readl(B + R_START) & 2, 2)
+        qt.writel(crg, qt.readl(crg) | 1)
+        qt.writel(crg, qt.readl(crg) & ~1)
+        qt.cmd('clock_step 10000000')
+        check('reset while busy: no status, no picture written',
+              (qt.readl(B + R_INT), qt.readl(B + R_START) & 2,
+               qt.read(out, 64)), (0, 0, b'\x55' * 64))
+        program(qt, m, j, DRAM + 0x1000000, out)
+        check('and the next decode after it finishes',
+              wait_int(qt, m) & 0x1f, 1)
     finally:
         qt.close()
 

@@ -49,10 +49,11 @@
  * (no code of a length the stream uses), a broken stream or one that ends
  * inside the picture end in error (the last as "continue", bit 2).
  *
- * The decode itself runs when START is written; finish (or error) is
- * raised a little later on a virtual-time timer, as the busy bit drops.
- * The CRG's reset bit for the block ("reset" input, from hisi-crg) aborts
- * a decode and clears the registers.
+ * START latches the registers and sets busy; 2 ms of virtual time later the
+ * picture is decoded from them and written, and finish (or error) is
+ * raised as the busy bit drops. The CRG's reset bit for the block ("reset"
+ * input, from hisi-crg) clears the registers and, while busy, aborts the
+ * decode before it has written anything.
  *
  * Copyright (c) 2026 OpenIPC
  *
@@ -125,11 +126,18 @@ struct HisiJpgdState {
     bool trace;
 
     uint32_t regs[JPGD_NREGS];
+    uint32_t job[JPGD_NREGS];   /* the registers as START latched them */
 };
 
 static inline uint32_t jr(HisiJpgdState *s, uint32_t off)
 {
     return s->regs[off / 4];
+}
+
+/* the running job's registers */
+static inline uint32_t jj(HisiJpgdState *s, uint32_t off)
+{
+    return s->job[off / 4];
 }
 
 static void jpgd_update_irq(HisiJpgdState *s)
@@ -150,7 +158,7 @@ static bool jpgd_dc_table(HisiJpgdState *s, int cls, JpegDecTable *t,
 
     memset(t, 0, sizeof(*t));
     for (sym = 0; sym < 12; sym++) {
-        uint32_t w = jr(s, JPGD_HDC + 4 * sym);
+        uint32_t w = jj(s, JPGD_HDC + 4 * sym);
 
         len[sym] = cls ? (w >> 20) & 0xf : (w >> 8) & 0xf;
         code8[sym] = cls ? (w >> 12) & 0xff : w & 0xff;
@@ -199,8 +207,8 @@ static bool jpgd_ac_table(HisiJpgdState *s, int cls, JpegDecTable *t,
     for (l = 0; l < 16; l++) {
         int sh = 8 * (l & 1) + 16 * cls;
 
-        min8[l] = (jr(s, JPGD_HACMIN + 4 * (l / 2)) >> sh) & 0xff;
-        base8[l] = (jr(s, JPGD_HACBASE + 4 * (l / 2)) >> sh) & 0xff;
+        min8[l] = (jj(s, JPGD_HACMIN + 4 * (l / 2)) >> sh) & 0xff;
+        base8[l] = (jj(s, JPGD_HACBASE + 4 * (l / 2)) >> sh) & 0xff;
     }
     while (maxlen < 16 && min8[maxlen] != 0xff) {
         maxlen++;
@@ -232,7 +240,7 @@ static bool jpgd_ac_table(HisiJpgdState *s, int cls, JpegDecTable *t,
         minfull = (minfull + count) << 1;
     }
     for (l = 0; l < n; l++) {
-        t->val[l] = jr(s, JPGD_HACSYM + 4 * l) >> (8 * cls);
+        t->val[l] = jj(s, JPGD_HACSYM + 4 * l) >> (8 * cls);
     }
     return true;
 }
@@ -253,12 +261,12 @@ static void jpgd_put_plane(const uint8_t *src, int sstride, int w, int h,
 /* Decode and store the picture; the INT bits it ends with */
 static uint32_t jpgd_decode(HisiJpgdState *s)
 {
-    uint32_t pictype = jr(s, JPGD_PICTYPE);
-    uint32_t size = jr(s, JPGD_PICSIZE), samp = jr(s, JPGD_SAMPLING);
-    uint32_t stride = jr(s, JPGD_STRIDE);
+    uint32_t pictype = jj(s, JPGD_PICTYPE);
+    uint32_t size = jj(s, JPGD_PICSIZE), samp = jj(s, JPGD_SAMPLING);
+    uint32_t stride = jj(s, JPGD_STRIDE);
     uint32_t ys = stride & 0xffff, cs = stride >> 16;
-    hwaddr st = jr(s, JPGD_STADD), en = jr(s, JPGD_ENDADD);
-    hwaddr bst = jr(s, JPGD_STADDR), ben = jr(s, JPGD_ENDADDR);
+    hwaddr st = jj(s, JPGD_STADD), en = jj(s, JPGD_ENDADD);
+    hwaddr bst = jj(s, JPGD_STADDR), ben = jj(s, JPGD_ENDADDR);
     uint16_t qt[3][64];
     const uint16_t *qp[3] = { qt[0], qt[1], qt[2] };
     JpegDecTable dct[2], act[2];
@@ -309,7 +317,7 @@ static uint32_t jpgd_decode(HisiJpgdState *s)
     }
 
     for (i = 0; i < 64; i++) {
-        uint32_t wd = jr(s, JPGD_QUANT + 4 * i);
+        uint32_t wd = jj(s, JPGD_QUANT + 4 * i);
 
         for (c = 0; c < 3; c++) {
             qt[c][i] = (wd >> (8 * c)) & 0xff;
@@ -339,7 +347,7 @@ static uint32_t jpgd_decode(HisiJpgdState *s)
         goto error;
     }
     if (!jpeg_dec_scan(ecs, en - st, &img, qp, dc, ac,
-                       jr(s, JPGD_DRI) & 0xffff, &short_stream, &err)) {
+                       jj(s, JPGD_DRI) & 0xffff, &short_stream, &err)) {
         goto error;
     }
 
@@ -351,7 +359,7 @@ static uint32_t jpgd_decode(HisiJpgdState *s)
                       "stride %u: clipped\n", w, ys);
         w = ys;
     }
-    jpgd_put_plane(img.plane[0], img.pw[0], w, h, jr(s, JPGD_YSTADDR), ys);
+    jpgd_put_plane(img.plane[0], img.pw[0], w, h, jj(s, JPGD_YSTADDR), ys);
 
     if (img.ncomp == 3) {
         /* 4:2:0, Cr first: each chroma sample covers 2 x 2 luma */
@@ -385,7 +393,7 @@ static uint32_t jpgd_decode(HisiJpgdState *s)
                           "stride %u: clipped\n", cw * 2, cs);
         }
         jpgd_put_plane(uv, cw * 2, MIN(cw * 2, cs), ch,
-                       jr(s, JPGD_UVSTADDR), cs);
+                       jj(s, JPGD_UVSTADDR), cs);
     }
     jpeg_dec_free(&img);
     s->regs[JPGD_TIME / 4] = (uint32_t)(mcux * mcuy * 64);
@@ -396,10 +404,23 @@ error:
     return short_stream ? JPGD_INT_CONTINUE : JPGD_INT_ERROR;
 }
 
+/*
+ * The end of the busy time: the picture is decoded and written now, from
+ * the registers START latched, so a reset while busy (which drops this
+ * timer) leaves the output buffers untouched, as stopping the block does.
+ */
 static void jpgd_done(void *opaque)
 {
     HisiJpgdState *s = HISI_JPGD(opaque);
 
+    s->result = jpgd_decode(s);
+    if (s->trace) {
+        qemu_log("hisi-jpgd: type %u mcu %ux%u samp 0x%06x stride 0x%x "
+                 "data 0x%x..0x%x -> INT 0x%x\n", jj(s, JPGD_PICTYPE),
+                 jj(s, JPGD_PICSIZE) & 0xffff, jj(s, JPGD_PICSIZE) >> 16,
+                 jj(s, JPGD_SAMPLING), jj(s, JPGD_STRIDE),
+                 jj(s, JPGD_STADD), jj(s, JPGD_ENDADD), s->result);
+    }
     s->regs[JPGD_START / 4] &= ~(JPGD_START_BUSY | JPGD_START_RUN);
     s->regs[JPGD_INT / 4] |= s->result;
     jpgd_update_irq(s);
@@ -444,14 +465,7 @@ static void jpgd_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
             return;
         }
         s->regs[JPGD_START / 4] = JPGD_START_RUN | JPGD_START_BUSY;
-        s->result = jpgd_decode(s);
-        if (s->trace) {
-            qemu_log("hisi-jpgd: type %u mcu %ux%u samp 0x%06x stride 0x%x "
-                     "data 0x%x..0x%x -> INT 0x%x\n", jr(s, JPGD_PICTYPE),
-                     jr(s, JPGD_PICSIZE) & 0xffff, jr(s, JPGD_PICSIZE) >> 16,
-                     jr(s, JPGD_SAMPLING), jr(s, JPGD_STRIDE),
-                     jr(s, JPGD_STADD), jr(s, JPGD_ENDADD), s->result);
-        }
+        memcpy(s->job, s->regs, sizeof(s->job));
         timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   JPGD_DECODE_NS);
         return;
@@ -471,6 +485,7 @@ static void jpgd_clear(HisiJpgdState *s)
 {
     timer_del(s->done);
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->job, 0, sizeof(s->job));
     s->result = 0;
     jpgd_update_irq(s);
 }
@@ -519,6 +534,7 @@ static const VMStateDescription vmstate_jpgd = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, HisiJpgdState, JPGD_NREGS),
+        VMSTATE_UINT32_ARRAY(job, HisiJpgdState, JPGD_NREGS),
         VMSTATE_UINT32(result, HisiJpgdState),
         VMSTATE_BOOL(in_reset, HisiJpgdState),
         VMSTATE_TIMER_PTR(done, HisiJpgdState),
