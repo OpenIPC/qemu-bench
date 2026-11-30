@@ -647,6 +647,50 @@ def test_split_start_code(args, decode):
             qt.close()
 
 
+def test_split_ps(args, decode):
+    """the SPS cut in the middle by the end of an SCD job: kept whole for
+    the decoder, so the first pictures decode (the ring has no other)"""
+    print('hi3536dv100: a parameter set cut between two SCD jobs')
+    use_machine('hi3536dv100')
+    tmp = tempfile.mkdtemp()
+    try:
+        stream, ref = encode(tmp, False)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        print('  SKIP: ffmpeg cannot make the stream (%s)' % e)
+        return
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    aus = access_units(stream, False)[:3]
+    sps = [p for p, nal in nal_units(aus[0][0]) if nal[0] & 0x1f == 7][0]
+    cut = sps + 3 + 5                   # five bytes into the SPS
+    qt = QTest(args.qemu, 'hi3536dv100')
+    try:
+        ring = Ring(RING, 0x40000)
+        fsize = W * H * 3 // 2
+        same = 0
+        for k, (au, _) in enumerate(aus):
+            raw_start = ring.wptr
+            parts = [au[:cut], au[cut:]] if k == 0 else [au]
+            for part in parts:
+                qt.write(SRC, part)
+                scd_chain(qt, ring, [(SRC, SRC + len(part) - 1)])
+                ring.wptr = qt.readl(SCD + S_NEXT)
+            raw = unescape(au)
+            slices = [ring.add(raw_start, p) for p, nal in nal_units(raw)
+                      if is_slice(nal, False)]
+            qt.write(OUT, b'\x55' * 0x20000)
+            stride, rows = vdh_job(qt, ring, False, slices, len(raw), 1,
+                                   {'combined': 0})
+            same += read_picture(qt, stride, rows) == \
+                ref[k * fsize:(k + 1) * fsize]
+        if decode:
+            check('three pictures equal to ffmpeg\'s decode', same, 3)
+        else:
+            print('  decoding skipped: built without libavcodec')
+    finally:
+        qt.close()
+
+
 def test_malicious(args):
     """lengths and strides a guest may make up: refused, QEMU still up"""
     print('hi3536dv100: hostile SCD nodes and VGS strides')
@@ -707,6 +751,7 @@ def main():
     test_vgs(args)
     test_malicious(args)
     test_split_start_code(args, decode)
+    test_split_ps(args, decode)
     test_codec(args, False, decode, 'hi3520dv200')
     test_vpss_3520(args)
     test_vpss_cv200(args)

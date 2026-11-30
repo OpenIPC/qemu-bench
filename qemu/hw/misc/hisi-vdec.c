@@ -237,6 +237,13 @@ typedef struct VdecRing {
     uint32_t first, last, wptr;
     uint32_t used;
     uint32_t zeros;             /* 00 bytes the last job ended with */
+    /*
+     * the NAL unit the last job ended in, after its start code, as far as
+     * a parameter set goes (open_len counts on past PS_MAX: too long)
+     */
+    uint8_t open[PS_MAX];
+    uint32_t open_len;
+    bool open_on;
     VdecPs ps[PS_KINDS];
     VdecNal nal[NAL_LOG];
     uint32_t nal_head;          /* the next entry */
@@ -445,6 +452,25 @@ static void hisi_vdec_note_ps(VdecRing *r, const uint8_t *nal, uint32_t len)
     r->ps[kind].len = len + 3;
 }
 
+/* more of the unit the last job ended in */
+static void hisi_vdec_open_add(VdecRing *r, const uint8_t *p, uint32_t len)
+{
+    if (r->open_len < PS_MAX) {
+        memcpy(r->open + r->open_len, p, MIN(len, PS_MAX - r->open_len));
+    }
+    r->open_len = MIN(r->open_len + MIN(len, PS_MAX + 1), PS_MAX + 1);
+}
+
+/* that unit ends: a parameter set when it fits */
+static void hisi_vdec_open_close(VdecRing *r)
+{
+    if (r->open_on && r->open_len <= PS_MAX) {
+        hisi_vdec_note_ps(r, r->open, r->open_len);
+    }
+    r->open_on = false;
+    r->open_len = 0;
+}
+
 static void hisi_vdec_scd_run(HisiVdecState *s)
 {
     uint32_t node = *reg(s, SCD_LIST);
@@ -520,6 +546,11 @@ static void hisi_vdec_scd_run(HisiVdecState *s)
             hisi_vdec_log_nal(r, d);
             if (ps_at != UINT32_MAX) {
                 hisi_vdec_note_ps(r, src + ps_at, i - ps_at);
+            } else if (r->open_on) {
+                /* the last job's unit, to here (a cut start code's zeros
+                 * are its tail, which note_ps drops) */
+                hisi_vdec_open_add(r, src, cut ? 0 : i);
+                hisi_vdec_open_close(r);
             }
             ps_at = cut ? i + 1 : i + 3;    /* the unit's header byte */
         }
@@ -527,8 +558,18 @@ static void hisi_vdec_scd_run(HisiVdecState *s)
         zeros = b ? 0 : zeros + 1;
     }
     r->zeros = zeros;
-    if (ps_at != UINT32_MAX && ps_at < len) {
-        hisi_vdec_note_ps(r, src + ps_at, len - ps_at);
+    /*
+     * The unit the job ends in may go on in the next one: kept until a
+     * start code ends it, then taken if it is a parameter set
+     */
+    if (ps_at != UINT32_MAX) {
+        r->open_on = true;
+        r->open_len = 0;
+        if (ps_at < len) {
+            hisi_vdec_open_add(r, src + ps_at, len - ps_at);
+        }
+    } else if (r->open_on) {
+        hisi_vdec_open_add(r, src, len);
     }
     for (i = 0; i < o; ) {
         uint32_t chunk = MIN(o - i, last - wptr);
