@@ -4938,6 +4938,10 @@ static const HisiSoCConfig hi3536_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
+    /* Each block's second timer has its own SPI (INTNR_TIMER_1/3/5/7 =
+     * 73..76).  The vendor 3.10 kernel's clockevent is timer 1 (SPI 73)
+     * and CPU0's local timer is timer 4 (SPI 3). */
+    .timer_irqs_hi      = { 73, 74, 75, 76 },
     /* The APB: half the A17 AXI clock CRG12[1:0] selects, 250 MHz in the
      * SDK's DMEB tables (the U-Boot and kernel get_bus_clk()) */
     .timer_freq         = 125000000,
@@ -6083,6 +6087,15 @@ static const ARMCPRegInfo hisi_arm926_tcm_cp_reginfo[] = {
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
+/* An SP804 block whose two timers have separate SPIs (timer_irqs_hi) */
+static void hisi_timer_irq_fanout(void *opaque, int n, int level)
+{
+    qemu_irq *both = opaque;
+
+    qemu_set_irq(both[0], level);
+    qemu_set_irq(both[1], level);
+}
+
 /*
  * Hi3536 (V100): the vendor 3.10 kernel's hi3536_smp_init_cpus() counts the
  * A17 cores with "mrc p15, 1, rX, c9, c0, 4" and takes bits [1:0] + 1.
@@ -6738,7 +6751,18 @@ static void hisilicon_common_init(MachineState *machine,
                 timer_devs[n] = t;
                 sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
                 sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
-                sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, pic[c->timer_irqs[n]]);
+                if (c->timer_irqs_hi[n]) {
+                    qemu_irq *both = g_new(qemu_irq, 2);
+
+                    both[0] = pic[c->timer_irqs[n]];
+                    both[1] = pic[c->timer_irqs_hi[n]];
+                    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0,
+                                       qemu_allocate_irq(hisi_timer_irq_fanout,
+                                                         both, 0));
+                } else {
+                    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0,
+                                       pic[c->timer_irqs[n]]);
+                }
             } else {
                 sysbus_create_simple("sp804", c->timer_bases[n],
                                      pic[c->timer_irqs[n]]);
