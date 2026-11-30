@@ -22,6 +22,14 @@
  * In a ring, BUS_MODE's descriptor skip length (DSL, 6:2) puts that many
  * words between one descriptor and the next: 0 for xmmac, 2 for the Anyka
  * AK39 driver, whose descriptors carry two software words.
+ *
+ * Property "gmac" makes it the 10/100/1000 core (dwmac1000) with enhanced
+ * descriptors, as HiSilicon's TOE GMAC on the Hi3521V100/Hi3520AV100 (and
+ * Hi3535) uses them: TX control in des0 (IC 30, LS 29, FS 28, CIC 23:22,
+ * end of ring 21, chained 20), buffer sizes in des1 12:0 and 28:16; RX
+ * end of ring and chained in des1 15 and 14, sizes as TX's.  The RX status
+ * word is the same.  The frame filter's disable-broadcast bit is then
+ * bit 5, as in dwmac1000.h.
  */
 
 #include "qemu/osdep.h"
@@ -100,6 +108,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmDwmacState, XM_DWMAC)
 /* FRAME_FLT bits, as xmmac's dwmac100.h names them (MAC_CONTROL_*) */
 #define FLT_PR          (1u << 0)       /* promiscuous */
 #define FLT_DBF         (1u << 11)      /* disable broadcast frames */
+#define FLT_DBF_GMAC    (1u << 5)       /* the same, on dwmac1000 */
+
+/* enhanced descriptors (gmac) */
+#define ETDES0_IC       (1u << 30)
+#define ETDES0_LS       (1u << 29)
+#define ETDES0_FS       (1u << 28)
+#define ETDES0_CIC_SHIFT 22
+#define ETDES0_TER      (1u << 21)
+#define ETDES0_TCH      (1u << 20)
+#define ERDES1_RER      (1u << 15)
+#define ERDES1_RCH      (1u << 14)
 #define RX_START_DELAY_NS  (1000 * 1000)   /* 1 ms; see DMA_CONTROL */
 #define REGS_SIZE       0x10000
 
@@ -126,6 +145,7 @@ struct XmDwmacState {
     uint32_t phy_id;
     uint32_t phy_addr;
     bool rx_fcs;
+    bool gmac;              /* dwmac1000, enhanced descriptors */
 
     uint8_t frame[FRAME_MAX];
     uint32_t frame_len;
@@ -218,12 +238,24 @@ static void xm_dwmac_write_des0(hwaddr addr, uint32_t des0)
  * the next one in the ring, DSL words past this one's end.
  */
 static uint32_t xm_dwmac_next(XmDwmacState *s, uint32_t cur, const XmDesc *d,
-                              uint32_t base)
+                              uint32_t base, bool tx)
 {
-    if (d->des1 & DES1_TER) {
+    bool ter, tch;
+
+    if (!s->gmac) {
+        ter = d->des1 & DES1_TER;
+        tch = d->des1 & DES1_TCH;
+    } else if (tx) {
+        ter = d->des0 & ETDES0_TER;
+        tch = d->des0 & ETDES0_TCH;
+    } else {
+        ter = d->des1 & ERDES1_RER;
+        tch = d->des1 & ERDES1_RCH;
+    }
+    if (ter) {
         return base;
     }
-    if (d->des1 & DES1_TCH) {
+    if (tch) {
         return d->des3;
     }
     return cur + sizeof(XmDesc) + 4 * DMA_BUS_DSL(s->bus_mode);
@@ -245,13 +277,20 @@ static void xm_dwmac_tx(XmDwmacState *s)
             s->status |= ST_TU;
             break;
         }
-        if (d.des1 & DES1_TFS) {
+        const uint32_t ctl = s->gmac ? d.des0 : d.des1;
+        const bool fs = ctl & (s->gmac ? ETDES0_FS : DES1_TFS);
+        const bool ls = ctl & (s->gmac ? ETDES0_LS : DES1_TLS);
+        const bool ic = ctl & (s->gmac ? ETDES0_IC : DES1_TIC);
+        const bool tch = ctl & (s->gmac ? ETDES0_TCH : DES1_TCH);
+        if (fs) {
             s->frame_len = 0;
             s->frame_overflow = false;
-            s->frame_cic = (d.des1 >> DES1_CIC_SHIFT) & 3;
+            s->frame_cic = (ctl >> (s->gmac ? ETDES0_CIC_SHIFT
+                                            : DES1_CIC_SHIFT)) & 3;
         }
-        const uint32_t len1 = d.des1 & 0x7ff;
-        const uint32_t len2 = (d.des1 & DES1_TCH) ? 0 : (d.des1 >> 11) & 0x7ff;
+        const uint32_t len1 = s->gmac ? d.des1 & 0x1fff : d.des1 & 0x7ff;
+        const uint32_t len2 = tch ? 0 : s->gmac ? (d.des1 >> 16) & 0x1fff
+                                                : (d.des1 >> 11) & 0x7ff;
         /* Past FRAME_MAX the whole frame is dropped, never its prefix sent. */
         if (s->frame_len + len1 + len2 > FRAME_MAX) {
             s->frame_overflow = true;
@@ -269,7 +308,7 @@ static void xm_dwmac_tx(XmDwmacState *s)
             }
         }
         s->cur_tx_buf = d.des2;
-        if (d.des1 & DES1_TLS) {
+        if (ls) {
             if (s->frame_overflow) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "xm-dwmac: TX frame over %d bytes dropped\n",
@@ -288,12 +327,12 @@ static void xm_dwmac_tx(XmDwmacState *s)
             }
             s->frame_len = 0;
             s->frame_overflow = false;
-            if (d.des1 & DES1_TIC) {
+            if (ic) {
                 s->status |= ST_TI;
             }
         }
         xm_dwmac_write_des0(at, d.des0 & ~DES0_OWN);
-        s->cur_tx = xm_dwmac_next(s, at, &d, s->tx_base);
+        s->cur_tx = xm_dwmac_next(s, at, &d, s->tx_base, true);
     }
     xm_dwmac_update_irq(s);
 }
@@ -326,7 +365,7 @@ static bool xm_dwmac_accept(XmDwmacState *s, const uint8_t *da)
         return true;
     }
     if (!memcmp(da, bcast, ETH_ALEN)) {
-        return !(s->frame_flt & FLT_DBF);
+        return !(s->frame_flt & (s->gmac ? FLT_DBF_GMAC : FLT_DBF));
     }
     if (da[0] & 1) {
         return true;
@@ -381,7 +420,7 @@ static ssize_t xm_dwmac_receive(NetClientState *nc, const uint8_t *buf,
             xm_dwmac_update_irq(s);
             return size;
         }
-        const uint32_t room = d.des1 & 0x7ff;
+        const uint32_t room = d.des1 & (s->gmac ? 0x1fff : 0x7ff);
         const uint32_t n = MIN(room, total - done);
         const uint32_t from_buf = done < len ? MIN(n, len - done) : 0;
         if (from_buf) {
@@ -400,7 +439,7 @@ static ssize_t xm_dwmac_receive(NetClientState *nc, const uint8_t *buf,
             des0 |= RDES0_LS | ((uint32_t)total << RDES0_FL_SHIFT);
         }
         xm_dwmac_write_des0(at, des0);
-        s->cur_rx = xm_dwmac_next(s, at, &d, s->rx_base);
+        s->cur_rx = xm_dwmac_next(s, at, &d, s->rx_base, false);
     }
     if (done < total) {
         /* Ran out of guard before the frame did: like a ring with no free
@@ -659,6 +698,7 @@ static const Property xm_dwmac_props[] = {
      * has only the MAC and DMA pages before its VIC2. */
     DEFINE_PROP_UINT32("regs-size", XmDwmacState, regs_size, REGS_SIZE),
     DEFINE_PROP_BOOL("rx-fcs", XmDwmacState, rx_fcs, false),
+    DEFINE_PROP_BOOL("gmac", XmDwmacState, gmac, false),
     /* What the PHY's ID registers read: an SMSC LAN8710 by default;
      * Fullhan's driver only takes the parts on its list (IP101G...). */
     DEFINE_PROP_UINT32("phy-id", XmDwmacState, phy_id, 0x0007c0f1),
