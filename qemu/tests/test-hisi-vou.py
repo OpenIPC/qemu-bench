@@ -323,6 +323,18 @@ def test_machine(args, name, m, out):
         check('ARGB8888: alpha 0x80 white over blue',
               near(px(img, 620, 520), (0x80, 0x80, 0xe0), 4), True)
 
+        # Global alpha 0x80 on opaque red, straight and premultiplied: the
+        # same half red over the blue either way (premultiplied colour is
+        # scaled by the global alpha as its alpha is)
+        qt.write(FB + 0x100000, (0xffff0000).to_bytes(4, 'little') * 64 * 64)
+        for premult in (0, 1):
+            qt.writel(VOU + m['g'] + m['g_cbm'],
+                      1 << 12 | premult << 13 | 0x80)
+            img = screendump(qt, mon, os.path.join(tmp, 'galpha.ppm'))
+            check('global alpha 0x80, %s: half red over blue'
+                  % ('premultiplied' if premult else 'straight'),
+                  near(px(img, 620, 520), (0x80, 0, 0x60), 3), True)
+
         # back to the logo, and a video layer under it
         start_gx(qt, m, FB, W * 2, X, Y, W, H, 0x49, 0x00, 0xff)
         VW, VH, VX, VY = 320, 180, 200, 150

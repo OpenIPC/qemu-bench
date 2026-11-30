@@ -507,7 +507,14 @@ static void vou_draw_gfx(HisiVouState *s, int n, uint32_t *dst,
                 break;
             }
             a = a * galpha / 255;
-            if (a) {
+            if (premult && galpha != 255) {
+                /* the colour carries the pixel's alpha already; the
+                 * global one scales it as it scales that alpha */
+                r = r * galpha / 255;
+                g = g * galpha / 255;
+                bl = bl * galpha / 255;
+            }
+            if (a || (premult && (r | g | bl))) {
                 d[x] = blend(d[x], r << 16 | g << 8 | bl, a, premult);
             }
         }
