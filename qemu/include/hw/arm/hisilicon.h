@@ -167,6 +167,14 @@ typedef struct HisiSoCConfig {
     bool            v1_xip_boot;
 
     /*
+     * Flash boot through the boot ROM's remap, without the V1 DDR model:
+     * the stub jumps into the flash window, so start.S runs its reg_info
+     * table (PLLs, DDR controller, pin mux) and its DDR init as on silicon,
+     * where the copy-to-DDR stub would skip both.  Hi3536 V100.
+     */
+    bool            flash_xip_boot;
+
+    /*
      * CRG register that reports PLL lock, one bit per PLL, and the bits
      * that read as locked.  V1 reg_info tables poll CRG+0xe8 for 0xf
      * after programming the four PLLs.  0 = no such register.

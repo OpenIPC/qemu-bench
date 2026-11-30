@@ -4938,22 +4938,69 @@ static const HisiSoCConfig hi3536_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 12500000,         /* get_bus_clk()/2 ≈ 12.5 MHz */
+    /* The APB: half the A17 AXI clock CRG12[1:0] selects, 250 MHz in the
+     * SDK's DMEB tables (the U-Boot and kernel get_bus_clk()) */
+    .timer_freq         = 125000000,
 
     .num_spis           = 0,                /* no PL022 in mach amba_devs */
 
-    /* No FMC in mach-hi3536 platform list — kernel doesn't probe SPI NOR
-     * during boot.  Set to 0 to skip instantiating hisi-fmc. */
-    .fmc_ctrl_base      = 0,
+    /* HISFC350 SPI NOR controller and its memory window (SDK U-Boot
+     * arch-hi3536/platform.h SFC_REG_BASE / SFC_MEM_BASE).  A flash boot
+     * runs U-Boot's first stage in place from the window, as the boot ROM's
+     * remap does, so its reg_info table and DDR init run (flash_xip_boot). */
+    .fmc_ctrl_base      = 0x10010000,
+    .fmc_mem_base       = 0x15000000,
+    .fmc_type           = "hisi-sfc350",
+    .flash_xip_boot     = true,
+    /* The reg_info table polls the PLL lock bits at CRG+0xe8: [3:0],
+     * then [5], then [10:7] (the DMEB tables) */
+    .crg_pll_lock_offset = 0xe8,
+    .crg_pll_lock_bits  = 0x7af,
+    .num_crg_defaults   = 1,
+    .crg_defaults       = { { 0x30, 0x11255556 } },   /* CRG12, DMEB table */
+    /* CRG+0x324 reports the A17/AXI clock selection CRG12 (0x30) asked
+     * for once it has switched: the table waits for 0 there after writing
+     * 0, then for 0x04a55556 after writing 0x11255556.  Bit for bit, the
+     * low fields read as written and bits 24 / 28 come back as 23 / 26;
+     * fitted to the SDK's DMEB tables, no data sheet describes it. */
+    .crg_rst_sta_offset = 0x324,
+    .crg_rst_sta        = {
+        0x00300101,
+        0x00300202,
+        0x00300404,
+        0x00300606,
+        0x00300808,
+        0x00300a0a,
+        0x00300c0c,
+        0x00300e0e,
+        0x00301010,
+        0x00301212,
+        0x00301515,
+        0x00301817,
+        0x00301c1a,
+    },
+    /* HPM (efuse block): the first stage's get_hpm_value() polls bit 4 */
+    .reg_presets        = { { 0x12300010, 0x10 } },
 
     .num_i2c            = 0,                /* I2C loaded later as module */
 
     /* Stub regbanks for blocks the kernel touches before module-load.
      * The A17 MPCore SCU at 0x1fff0000 (size 0x1000) sits just below
      * the GIC dist; a regbank lets vendor SMP power-up writes succeed. */
-    .num_regbanks       = 1,
+    .num_regbanks       = 11,
     .regbanks           = {
         { "hisi-a17-scu",    0x1fff0000, 0x1000  },
+        { "hisi-pmc",        0x120e0000, 0x10000 },   /* PWM / voltages */
+        { "hisi-pinmux",     0x120f0000, 0x10000 },
+        { "hisi-ddrt",       0x12100000, 0x10000 },
+        { "hisi-ddr-axi",    0x12110000, 0x8000  },
+        { "hisi-ddrc",       0x12118000, 0x4000  },   /* DMC0, DMC1 */
+        /* DDR PHY0/1: hi3536_ddr_init() waits for INITCTRL bit 0 to clear */
+        { "hisi-ddrphy0",    0x1211c000, 0x2000, 0x4, 0x1 },
+        { "hisi-ddrphy1",    0x1211e000, 0x2000, 0x4, 0x1 },
+        { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-gpio",       0x12150000, 0x100000 },  /* GPIO0..15 */
+        { "hisi-efuse-hpm",  0x12300000, 0x10000 },
     },
 };
 
@@ -5425,7 +5472,7 @@ static void hisilicon_write_bootrom(MemoryRegion *sysmem,
      * only then copies itself to DDR.  Address 0 stays RAM: relocate
      * copies U-Boot's exception table there.
      */
-    if (c->v1_xip_boot) {
+    if (c->v1_xip_boot || c->flash_xip_boot) {
         uint32_t v1rom[] = {
             cpu_to_le32(0xea000006),    /* b reset_handler (word 8)    */
             cpu_to_le32(0xe1b0f00e),    /* movs pc, lr  (undef: skip)  */
@@ -7263,6 +7310,12 @@ static void hisilicon_common_init(MachineState *machine,
                         c->regbanks[n].base == c->xhci_base;
             qdev_prop_set_uint32(rb, "size", c->regbanks[n].size);
             qdev_prop_set_string(rb, "name", c->regbanks[n].name);
+            if (c->regbanks[n].autoclear_mask) {
+                qdev_prop_set_uint32(rb, "autoclear-offset",
+                                     c->regbanks[n].autoclear_offset);
+                qdev_prop_set_uint32(rb, "autoclear-mask",
+                                     c->regbanks[n].autoclear_mask);
+            }
             if (dwc3) {
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
@@ -7273,12 +7326,6 @@ static void hisilicon_common_init(MachineState *machine,
                                      c->regbanks[n].set_offset);
                 qdev_prop_set_uint32(rb, "set-bits",
                                      c->regbanks[n].set_bits);
-            }
-            if (c->regbanks[n].autoclear_mask) {
-                qdev_prop_set_uint32(rb, "autoclear-offset",
-                                     c->regbanks[n].autoclear_offset);
-                qdev_prop_set_uint32(rb, "autoclear-mask",
-                                     c->regbanks[n].autoclear_mask);
             }
 
             sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
