@@ -4519,95 +4519,123 @@ static const HisiSoCConfig hi3531dv100_soc = {
 };
 
 /*
- * Hi3535 (DVR/NVR family): 2013, dual Cortex-A9 SMP @ 1 GHz, H.264.
- * Pure NVR (no analog VI), 2× GbE TOE, USB 3.0 + integrated audio codec,
- * 1× PCIe 2.0/SATA 3.0 mux + 2× SATA 3.0.  Linux 3.4 vendor SDK (older
- * than Hi3531A).  Same Hi3531A-class peripheral scheme.
+ * Hi3535 (DVR/NVR family): 2013, Cortex-A9 NVR @ 1 GHz, H.264.  Pure NVR (no
+ * analog VI), GbE TOE, USB 2.0/3.0, SATA, PCIe, HDMI + VGA.  Its map is the
+ * older V1/V2 one, as Hi3520D: peripherals at 0x20xxxxxx, DDR at
+ * 0x80000000.  Every address below is from the Hi3535 SDK (V2.0.3.0): its
+ * U-Boot 2010.06 arch-hi3535/platform.h and include/configs/hi3535.h, and
+ * its Linux 3.4.35 mach-hi3535 (platform.h, irqs.h).
  *
- * Phase 5 boot-to-shell likely needs Linux 3.4 → 3.18 backport effort
- * similar to Hi3536 flagship; mark architecture-only for now.
+ * A flash boot runs the vendor first stage in place from the NOR window,
+ * as the silicon does (flash_xip_boot): start.S walks the reg_info table, then
+ * the SVB measurement (CRG HPM, PWM), the DDR PHY write-levelling and gate
+ * training (lowlevel_init_v300.c, ddrphy_training.c) and the data-eye
+ * training through the DDR test engine (ddr_dataeye_training.c), and only
+ * then copies itself to DDR.  The register presets below are what those
+ * steps wait for: the HPM "done" bits, each PHY lane's training response
+ * and the DDRT "done, passed" status.
  */
 static const HisiSoCConfig hi3535_soc = {
     .name               = "hi3535",
-    .desc               = "HiSilicon Hi3535 (Cortex-A9, dual-core, H.264 NVR)",
+    .desc               = "HiSilicon Hi3535 (Cortex-A9, H.264 NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a9"),
     .soc_id             = HISI_SOC_ID_3535,
     .max_cpus           = 1,
     .default_sensor     = NULL,             /* NVR-only, no analog */
-    .board_id           = 0,                /* Linux 3.4 boot may need ATAGs id */
+    /* MACH_TYPE_HI3535 = 8000 (the 3.4.35 kernel's mach-types), ATAGs */
+    .board_id           = 8000,
 
     .ram_size_default   = 1 * GiB,
     .kernel_mem_mb      = 0,
     .extra_cmdline      = NULL,
 
-    /* Vendor 3.4 uImage loads at 0x80008000 (DDR base 0x80000000), but
-     * that kernel hangs in QEMU.  Phase 4.5 uses a Hi3531A-built Linux
-     * 4.9 kernel (same A9 + a9mpcore_priv + identical peripherals) which
-     * was compiled with PHYS_OFFSET = 0x40000000.  Match the kernel. */
-    .ram_base           = 0x40000000,
-    .sram_base          = 0x04010000,
-    .sram_size          = 16 * KiB,         /* BDS says 10 KiB SRAM */
+    .ram_base           = 0x80000000,
+    .sram_base          = 0x04010000,       /* STACK_TRAINING 0x04010c00 */
+    .sram_size          = 16 * KiB,
+
+    .flash_xip_boot     = true,
 
     .use_gic            = true,
-    .gic_mpcore_base    = 0x10300000,
-    .gic_num_spi        = 128,
+    /* REG_BASE_A9_PERI: SCU +0, GIC cpu +0x100, GIC dist +0x1000 */
+    .gic_mpcore_base    = 0x20300000,
+    .gic_num_spi        = 96,               /* NR_IRQS = 32 + 96 */
 
-    .sysctl_base        = 0x12050000,
-    .crg_base           = 0x12040000,
+    .sysctl_base        = 0x20050000,
+    .crg_base           = 0x20030000,
+    .crg_pll_lock_offset = 0xe8,            /* reg_info polls 6 lock bits */
+    .crg_pll_lock_bits  = 0x3f,
 
-    .num_uarts          = 3,
-    .uart_bases         = { 0x12080000, 0x12090000, 0x120a0000 },
-    .uart_irqs          = { 6, 7, 8 },
+    .num_uarts          = 2,
+    .uart_bases         = { 0x20080000, 0x20090000 },
+    .uart_irqs          = { 8, 9 },
+    .uart_pre_enable    = true,
 
-    .num_timers         = 4,
-    .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
-    .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    .num_timers         = 2,
+    .timer_bases        = { 0x20000000, 0x20010000 },
+    .timer_irqs         = { 3, 4 },
+    .timer_freq         = 62500000,         /* AXI 250 MHz / 4 */
 
-    .num_spis           = 1,
-    .spi_bases          = { 0x120d0000 },
-    .spi_irqs           = { 14 },
+    .num_spis           = 0,
 
-    .fmc_ctrl_base      = 0x10000000,
-    .fmc_mem_base       = 0x14000000,
+    /* HISFC350: SFC_REG_BASE / SFC_MEM_BASE, two chip selects */
+    .fmc_ctrl_base      = 0x10010000,
+    .fmc_mem_base       = 0x58000000,
+    .fmc_type           = "hisi-sfc350",
 
-    .dma_base           = 0x10060000,
-    .dma_type           = "hisi-regbank",
+    .rtc_base           = 0x20060000,
+    .rtc_irq            = 0,
 
-    /* 2× GbE — fork only models one GMAC; stub the second as regbank */
-    .gmac_base          = 0x100a0000,
-    .gmac_irq           = 16,
+    .l2cache_base       = 0x20700000,
 
-    .num_i2c            = 2,
-    .i2c_bases          = { 0x120c0000, 0x122e0000 },
-    .i2c_type           = "hisi-i2c-dw",
+    /* USB 2.0 host (Kconfig.hiusb2_0): Linux IRQ 53 / 54 = SPI 21 / 22 */
+    .usb_ohci_base      = 0x10030000,
+    .usb_ohci_irq       = 21,
+    .usb_ehci_base      = 0x10040000,
+    .usb_ehci_irq       = 22,
 
-    .rtc_base           = 0x120b0000,
-    .rtc_irq            = 5,
+    /* SVB: CRG HPM "done" (core +0x130, cpu +0x140, bit 10) */
+    .num_crg_defaults   = 2,
+    .crg_defaults       = {
+        { 0x130, 0x00000400 },
+        { 0x140, 0x00000400 },
+    },
 
-    .sata_base          = 0x11010000,
-    .sata_irq           = 17,
-    .sata_num_ports     = 2,
+    /* DDR PHY lanes 0-3 answer write levelling and gate training
+     * (+0x208/+0x288/+0x308/+0x388 bit 0); the DDRT reports done and
+     * passed (STATUS bits 0 and 1). */
+    .reg_presets        = {
+        { 0x20118208, 0x00000001 },
+        { 0x20118288, 0x00000001 },
+        { 0x20118308, 0x00000001 },
+        { 0x20118388, 0x00000001 },
+        { 0x206d0004, 0x00000003 },
+    },
 
-    .usb_ehci_base      = 0x100c0000,
-    .usb_ehci_irq       = 19,
-    .usb_ohci_base      = 0x100b0000,
-    .usb_ohci_irq       = 18,
-
-    .xhci_base          = 0x11000000,
-    .xhci_irq           = 22,
-    .xhci_slots         = 4,
-    .xhci_intrs         = 1,
+    /* VOU at 0x205c0000 (the vendor vou_def.h VO_BASE_ADDR), the Hi3536
+     * VDP layout (VHD +0x800, G0 +0x6000, DHD +0xc000), hisi-vou layout 0;
+     * Linux IRQ 65 = SPI 33, hi3535_vou.ko's request_threaded_irq.  The
+     * HDMI TX is the Hi3520D's SiI9134 core at 0x20100000 ("HDMI register"
+     * in the data sheet's memory map; hi3535_hdmi.ko builds its addresses
+     * from 0x2010xxxx).  The vendor vou_hal.c's HDMI_REGS_ADDR, 0x201f0000,
+     * is the Hi3520D's, left over: on Hi3535 that is GPIO10. */
+    .vou_irq            = 33,
+    .vou_layout         = 0,
+    .hdmi_sii_base      = 0x20100000,
 
     .num_regbanks       = 7,
     .regbanks           = {
-        { "hisi-dmac",       0x10060000, 0x1000  },
-        { "hisi-cipher",     0x10070000, 0x2000  },
-        { "hisi-gmac1",      0x100b1000, 0x1000  },  /* 2nd GbE stub */
-        { "hisi-pcie0",      0x11020000, 0x10000 },
-        { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
-        { "hisi-misc",       0x12120000, 0x10000 },
+        /* DDRC: DMC +0x1000, PHY +0x8000; PHY INITCTRL (+0x8004) bits
+         * 18:0 start DRAM init and training and clear when done */
+        { "hisi-ddrc",       0x20110000, 0x10000, 0x8004, 0x7ffff },
+        /* MISC: DDRT enable, USB PHY, VO bus priorities */
+        { "hisi-misc",       0x20120000, 0x10000 },
+        { "hisi-ddrt",       0x206d0000, 0x1000  },
+        { "hisi-pwm-svb",    0x200e0000, 0x1000  },
+        { "hisi-pinmux",     0x200f0000, 0x1000  },
+        { "hisi-vou",        0x205c0000, 0x10000 },
+        /* GbE TOE (STMMAC_GMACADDR), no MAC model: DMA_BUS_MODE (+0x1000)
+         * software reset completes at once */
+        { "hisi-gmac",       0x12020000, 0x10000, 0x1000, 0x1 },
     },
 };
 

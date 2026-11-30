@@ -165,12 +165,11 @@ typedef struct HisiSoCConfig {
      * writes until the table has started the DDR PHY.
      */
     bool            v1_xip_boot;
-
     /*
      * Flash boot through the boot ROM's remap, without the V1 DDR model:
      * the stub jumps into the flash window, so start.S runs its reg_info
      * table (PLLs, DDR controller, pin mux) and its DDR init as on silicon,
-     * where the copy-to-DDR stub would skip both.  Hi3536 V100.
+     * where the copy-to-DDR stub would skip both.  Hi3536 V100, Hi3535.
      */
     bool            flash_xip_boot;
 
