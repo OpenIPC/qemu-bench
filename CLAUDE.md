@@ -885,6 +885,18 @@ in this order:
   FSTART / FEND (VI_CAP 0x200f0, SPI 43, shared with capture), and a
   port status (0x10f0) with error bits set makes it skip the frame.
   `-global hisi-vi.stats-trace=on` prints what AE / AWB see.
+- **NVR display (Hi3536CV100 / DV100)**: `hisi-vou` (`vou_irq`, over the
+  `hisi-vou` bank) composites one output channel -- the mixer's YCbCr
+  background, video layers (SP420 / SP422, 16 areas) and graphics layers
+  (ARGB1555 / 4444 / 8888, RGB565 / 555 / 444 / 888) in the mixer's
+  priority nibbles -- into a QEMU console sized from the channel's sync
+  registers, and raises its vertical timing bits each frame (regup bits
+  clear then). Layers are shown 1:1: no scaler, CSC or gamma. Physical
+  blocks, not the driver's names: the DV100 driver's only channel "DHD1"
+  is the second one (0xc400, CBM_MIX2), its framebuffer G4 at 0x8000.
+  `hisi-hdmitx` (`hdmi_base` / `hdmi_phy_base`) is the HDMI v2 TX with a
+  monitor attached: hot plug, PHY lock, an EDID and SCDC on both DDC
+  masters. `qemu/tests/test-hisi-vou.py` checks both through screendump.
 
 ## Adding a SoC or a device
 
