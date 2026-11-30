@@ -263,7 +263,7 @@ static XmSoCConfig xm53x_v2_base(const char *desc)
      * and the vendor kernels give the UART, SP804 and PL330 24 MHz and the
      * SP805 24 MHz / 256 (XM530V200 V5.04, XM535D2 V5.02, XM535W1 V5.00,
      * XM232 V5.03). An older XM535 image (U-Boot of April 2021) runs both
-     * at 12 MHz.
+     * at 12 MHz: -M xm535,timer-clock=12000000.
      */
     c.timer_freq = 24000000;
     c.wdt_freq = 93750;
@@ -709,6 +709,7 @@ typedef struct XmMachineState {
     bool ahd_chips_set;
     Object *ahd0;               /* the first AHD receiver, for the VI */
     uint32_t sensor_ext;        /* 0x801e, 0x1ff: the model's default */
+    uint32_t timer_clock;       /* SP804 Hz (SP805 / 256); 0: the SoC's */
 } XmMachineState;
 
 #define XM_MACHINE(obj) ((XmMachineState *)(obj))
@@ -816,6 +817,20 @@ static void xm_attach_ahd(const XmSoCConfig *c, XmMachineState *ms, int bus,
             ms->ahd0 = OBJECT(d);
         }
     }
+}
+
+static void xm_machine_get_timer_clock(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint32(v, name, &XM_MACHINE(obj)->timer_clock, errp);
+}
+
+static void xm_machine_set_timer_clock(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint32(v, name, &XM_MACHINE(obj)->timer_clock, errp);
 }
 
 static void xm_machine_get_ahd_chips(Object *obj, Visitor *v,
@@ -1068,7 +1083,9 @@ static const MemoryRegionOps xm_unassigned_ops = {
     .write = xm_unassigned_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 1,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,     /* wider ones are split and logged */
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 4,
 };
 
 /* Secondaries wait for REG_CPU1_SOFT_RST, never for boot.c's pen: at 0 it
@@ -1243,8 +1260,11 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 
     for (n = 0; n < c->num_timers; n++) {
         DeviceState *t = qdev_new("sp804");
-        qdev_prop_set_uint32(t, "freq0", c->timer_freq);
-        qdev_prop_set_uint32(t, "freq1", c->timer_freq);
+        const uint32_t freq = XM_MACHINE(machine)->timer_clock ?
+                              XM_MACHINE(machine)->timer_clock : c->timer_freq;
+
+        qdev_prop_set_uint32(t, "freq0", freq);
+        qdev_prop_set_uint32(t, "freq1", freq);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
         sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, pic[c->timer_irqs[n]]);
@@ -1549,7 +1569,9 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 
     if (c->wdt_base) {
         Clock *wdt_clk = clock_new(OBJECT(machine), "wdt-clk");
-        clock_set_hz(wdt_clk, c->wdt_freq);
+        clock_set_hz(wdt_clk, XM_MACHINE(machine)->timer_clock ?
+                              XM_MACHINE(machine)->timer_clock / 256 :
+                              c->wdt_freq);
         /* The SP805 identity, not the CMSDK one: Linux's sp805_wdt binds
          * on the AMBA ID, and that driver is what gives /dev/watchdog. */
         DeviceState *wdt = qdev_new("arm-sp805");
@@ -1712,6 +1734,13 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "ahd-chips", "NVP6158C AHD receivers on a DVR, 4 cameras " \
             "each (default: the board's)");                          \
+        object_class_property_add(OBJECT_CLASS(mc), "timer-clock",   \
+            "uint32", xm_machine_get_timer_clock,                    \
+            xm_machine_set_timer_clock, NULL, NULL);                 \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "timer-clock", "the SP804 timers' clock in Hz, the SP805 " \
+            "watchdog's that / 256 (default: the SoC's; 12000000 for " \
+            "an XM535 image of 2021)");                              \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, MACHINE, XmMachineState,        \
                             tag##_class_init, false,                  \
