@@ -287,6 +287,14 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-vou.py']
         run: python3 qemu/tests/test-hisi-vou.py
 
+      # The Hi3536CV100 / DV100 JPEG decoder as the U-Boot driver programs
+      # it: 4:2:0, 4:2:2, grey, optimised tables and restart intervals
+      # against Pillow / ffmpeg, 4:4:4 and broken streams refused, the CRG
+      # reset and the interrupt.
+      - name: HiSilicon NVR JPEG decoder (hisi-jpgd)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-jpgd.py']
+        run: python3 qemu/tests/test-hisi-jpgd.py
+
       # The ISP statistics hisi-vi writes (front-end and backend AE
       # histograms, AE / AWB zones, globals) in the driver's STT layouts,
       # and the front-end interrupt the ISP's per-frame work runs from.
