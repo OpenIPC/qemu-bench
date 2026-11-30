@@ -267,6 +267,24 @@ def test_wav_files(a, check):
               '%s: a recording longer than out-wav-max stops at it, the '
               'file whole and its start kept (%d bytes, %d frames)'
               % (mach, len(raw), n))
+
+        # An idle run: QEMU stops before anything plays, and the file is
+        # an empty WAV that readers take, not one with a rate of 0
+        path = os.path.join(tmp, 'idle.wav')
+        q = jt.QTest(a.qemu, mach, ('-global', 'hisi-aiao.out-wav=' + path))
+        try:
+            q.cmd('clock_step %d' % 100000000)
+        finally:
+            q.close()
+        with wave.open(path) as wf:
+            got = (wf.getframerate(), wf.getnchannels(), wf.getsampwidth(),
+                   wf.getnframes())
+        raw = open(path, 'rb').read()
+        rate, brate, align = struct.unpack('<IIH', raw[24:34])
+        check(got == (8000, 1, 2, 0) and len(raw) == 44 and
+              brate == rate * align,
+              '%s: out-wav with nothing played is an empty 8 kHz mono WAV '
+              '(%s, byte rate %d)' % (mach, got, brate))
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 

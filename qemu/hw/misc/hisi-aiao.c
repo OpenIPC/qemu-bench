@@ -159,6 +159,7 @@ struct HisiAiaoState {
     uint32_t wav_out_rate, wav_out_bytes, wav_out_told;
     uint32_t wav_out_max;       /* data bytes the file may hold */
     bool wav_out_full;          /* said so */
+    bool wav_out_shaped;        /* rate and channels from a playback */
     int wav_out_chans;
 };
 
@@ -796,8 +797,8 @@ static void hisi_aiao_voice_in(HisiAiaoState *s, uint32_t rate)
 
 /*
  * out-wav: a 44-byte canonical header, its sizes kept current so the file
- * is whole whenever QEMU stops.  It takes the rate and channels of the
- * first playback it hears; a later one at another rate is logged, and its
+ * is whole whenever QEMU stops (an empty 8 kHz mono WAV before anything
+ * plays).  It takes the rate and channels of the first playback it hears; a later one at another rate is logged, and its
  * samples go on in the file's shape.
  */
 static void hisi_aiao_wav_header(HisiAiaoState *s)
@@ -834,9 +835,10 @@ static void hisi_aiao_wav_out(HisiAiaoState *s, const int16_t *pcm,
     if (!s->wav_out || !frames) {
         return;
     }
-    if (!s->wav_out_rate) {
+    if (!s->wav_out_shaped) {
         s->wav_out_rate = rate;
         s->wav_out_chans = chans;
+        s->wav_out_shaped = true;
     } else if (rate != s->wav_out_rate && rate != s->wav_out_told) {
         qemu_log_mask(LOG_UNIMP, "hisi-aiao: out-wav is %u Hz, playback "
                       "now %u Hz: written as it comes\n", s->wav_out_rate,
@@ -939,9 +941,15 @@ static void hisi_aiao_realize(DeviceState *dev, Error **errp)
                              s->out_wav);
             return;
         }
+        /*
+         * Until something plays, an empty 8 kHz mono WAV, which readers
+         * take (a rate of 0 they refuse); the first playback gives the
+         * file its own rate and channels
+         */
+        s->wav_out_rate = 8000;
         s->wav_out_chans = 1;
-        hisi_aiao_wav_header(s);        /* until something plays */
-        s->wav_out_chans = 0;
+        hisi_aiao_wav_header(s);
+        fflush(s->wav_out);
     }
     if (!s->audio_be) {
         return;
