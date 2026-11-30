@@ -30,6 +30,16 @@
  * end of ring and chained in des1 15 and 14, sizes as TX's.  The RX status
  * word is the same.  The frame filter's disable-broadcast bit is then
  * bit 5, as in dwmac1000.h.
+ *
+ * Property "tnk" adds what HiSilicon put around that GMAC for its TOE
+ * (Hi3521V100/Hi3520AV100: the SDK kernel's stmmac+TNK and higmacv300
+ * drivers): the TOE engine's registers at +0x8000..+0xffff, kept as
+ * written, and in them the TOE's top-level interrupt status at +0x9000
+ * (TNK_REG_INTR_STAT, read-only) with its enable at +0x9004.  The kernel's
+ * interrupt handler reads only that status and services the GMAC's DMA
+ * when its bit 2 is set (bit 5: the GMAC's own MAC interrupts, which this
+ * model never raises), so without it the DMA interrupt is never cleared.
+ * The machine maps the device 0x20000 long (regs-size).
  */
 
 #include "qemu/osdep.h"
@@ -122,6 +132,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmDwmacState, XM_DWMAC)
 #define RX_START_DELAY_NS  (1000 * 1000)   /* 1 ms; see DMA_CONTROL */
 #define REGS_SIZE       0x10000
 
+#define TNK_BASE        0x8000          /* the TOE engine's registers */
+#define TNK_SIZE        0x8000
+#define TNK_INTR_STAT   0x9000
+#define TNK_INTR_EN     0x9004
+#define TNK_INTR_DMA0   (1u << 2)
+
 typedef struct {
     uint32_t des0, des1, des2, des3;
 } XmDesc;
@@ -146,6 +162,8 @@ struct XmDwmacState {
     uint32_t phy_addr;
     bool rx_fcs;
     bool gmac;              /* dwmac1000, enhanced descriptors */
+    bool tnk;               /* HiSilicon's TOE around it */
+    uint32_t tnk_regs[TNK_SIZE / 4];
 
     uint8_t frame[FRAME_MAX];
     uint32_t frame_len;
@@ -486,6 +504,18 @@ static uint64_t xm_dwmac_read(void *opaque, hwaddr off, unsigned size)
 {
     XmDwmacState *s = opaque;
 
+    if (s->tnk && off >= TNK_BASE && off < TNK_BASE + TNK_SIZE) {
+        if (off == TNK_INTR_STAT) {
+            uint32_t st = 0;
+
+            if (s->status & s->intr_ena & (ST_NORMAL | ST_ABNORMAL)) {
+                st |= TNK_INTR_DMA0;
+            }
+            return st & s->tnk_regs[(TNK_INTR_EN - TNK_BASE) / 4];
+        }
+        return s->tnk_regs[(off - TNK_BASE) / 4];
+    }
+
     switch (off) {
     case MAC_CONTROL:
         return s->mac_ctrl;
@@ -540,6 +570,13 @@ static void xm_dwmac_write(void *opaque, hwaddr off, uint64_t val,
                            unsigned size)
 {
     XmDwmacState *s = opaque;
+
+    if (s->tnk && off >= TNK_BASE && off < TNK_BASE + TNK_SIZE) {
+        if (off != TNK_INTR_STAT) {
+            s->tnk_regs[(off - TNK_BASE) / 4] = val;
+        }
+        return;
+    }
 
     switch (off) {
     case MAC_CONTROL:
@@ -699,6 +736,7 @@ static const Property xm_dwmac_props[] = {
     DEFINE_PROP_UINT32("regs-size", XmDwmacState, regs_size, REGS_SIZE),
     DEFINE_PROP_BOOL("rx-fcs", XmDwmacState, rx_fcs, false),
     DEFINE_PROP_BOOL("gmac", XmDwmacState, gmac, false),
+    DEFINE_PROP_BOOL("tnk", XmDwmacState, tnk, false),
     /* What the PHY's ID registers read: an SMSC LAN8710 by default;
      * Fullhan's driver only takes the parts on its list (IP101G...). */
     DEFINE_PROP_UINT32("phy-id", XmDwmacState, phy_id, 0x0007c0f1),

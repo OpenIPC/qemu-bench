@@ -6550,6 +6550,10 @@ static void hisilicon_common_init(MachineState *machine,
         DeviceState *gmac = qdev_new("xm-dwmac");
         qemu_configure_nic_device(gmac, true, NULL);
         qdev_prop_set_bit(gmac, "gmac", true);
+        /* the TOE around it: its engine registers and interrupt status
+         * (CONFIG_STMMAC_IOSIZE / HIGMACV300_IOSIZE 0x20000) */
+        qdev_prop_set_bit(gmac, "tnk", true);
+        qdev_prop_set_uint32(gmac, "regs-size", 0x20000);
         qdev_prop_set_uint32(gmac, "phy-addr",
                              c->gmac_phy_addr ? c->gmac_phy_addr : 1);
         SysBusDevice *busdev = SYS_BUS_DEVICE(gmac);
