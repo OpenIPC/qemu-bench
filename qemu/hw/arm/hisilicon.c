@@ -4400,7 +4400,9 @@ static const HisiSoCConfig hi3535_soc = {
     .rtc_base           = 0x20060000,
     .rtc_irq            = 0,
 
+    /* An ARM PL310: mach-hi3535 core.c l2x0_init(0x00430000, 0xFFB0FFFF) */
     .l2cache_base       = 0x20700000,
+    .l2cache_pl310      = true,
 
     /* USB 2.0 host (Kconfig.hiusb2_0): Linux IRQ 53 / 54 = SPI 21 / 22 */
     .usb_ohci_base      = 0x10030000,
@@ -6868,7 +6870,8 @@ static void hisilicon_common_init(MachineState *machine,
      * regbank stub returns 0 forever and the kernel hangs in
      * l2cache_driver_init.  See openhisilicon#66. */
     if (c->l2cache_base) {
-        DeviceState *l2 = qdev_new("hisi-l2cache");
+        DeviceState *l2 = qdev_new(c->l2cache_pl310 ? "l2x0"
+                                                    : "hisi-l2cache");
         SysBusDevice *busdev = SYS_BUS_DEVICE(l2);
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->l2cache_base);

@@ -426,7 +426,10 @@ typedef struct HisiSoCConfig {
      * polling REG_L2_RINT.AUTO_END after writing maintenance ops.  The
      * `hisi-l2cache` model latches AUTO_END on every maintenance write
      * so the spin-wait completes immediately. */
-    hwaddr          l2cache_base;   /* 0 = no L2 cache controller */
+    hwaddr          l2cache_base;
+    /* An ARM PL310 there instead (QEMU's "l2x0"): Hi3535, whose 3.4.35
+     * mach-hi3535 calls l2x0_init() and polls the PL310's way registers. */
+    bool            l2cache_pl310;   /* 0 = no L2 cache controller */
 
     /* PL011 UARTEN pre-enable — set true when the SoC ships vendor Linux
      * 3.0/3.4/3.10 kernels that rely on U-Boot to set UARTCR before
