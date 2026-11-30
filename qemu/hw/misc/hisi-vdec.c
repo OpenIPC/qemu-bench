@@ -407,11 +407,15 @@ static void hisi_vdec_note_ps(VdecRing *r, const uint8_t *nal, uint32_t len)
 {
     int kind = -1;
 
-    if (len < 4) {
+    /* nal is the unit after its start code; trailing zeros are not its */
+    while (len && !nal[len - 1]) {
+        len--;
+    }
+    if (len < 1) {
         return;
     }
-    if (len >= 5 && nal[4] == 0x01 && !(nal[3] & 0x81)) {
-        switch ((nal[3] >> 1) & 0x3f) {
+    if (len >= 2 && nal[1] == 0x01 && !(nal[0] & 0x81)) {
+        switch ((nal[0] >> 1) & 0x3f) {
         case 32:
             kind = PS_HEVC_VPS;
             break;
@@ -423,8 +427,8 @@ static void hisi_vdec_note_ps(VdecRing *r, const uint8_t *nal, uint32_t len)
             break;
         }
     }
-    if (kind < 0 && !(nal[3] & 0x80)) {
-        switch (nal[3] & 0x1f) {
+    if (kind < 0 && !(nal[0] & 0x80)) {
+        switch (nal[0] & 0x1f) {
         case 7:
             kind = PS_H264_SPS;
             break;
@@ -433,11 +437,12 @@ static void hisi_vdec_note_ps(VdecRing *r, const uint8_t *nal, uint32_t len)
             break;
         }
     }
-    if (kind < 0 || len > PS_MAX) {
+    if (kind < 0 || len + 3 > PS_MAX) {
         return;
     }
-    memcpy(r->ps[kind].data, nal, len);
-    r->ps[kind].len = len;
+    memcpy(r->ps[kind].data, "\0\0\1", 3);
+    memcpy(r->ps[kind].data + 3, nal, len);
+    r->ps[kind].len = len + 3;
 }
 
 static void hisi_vdec_scd_run(HisiVdecState *s)
@@ -488,36 +493,41 @@ static void hisi_vdec_scd_run(HisiVdecState *s)
 
     /*
      * into the ring without emulation prevention bytes, recording the
-     * start codes (in the source: 00 00 01 never occurs escaped)
+     * start codes (in the source: 00 00 01 never occurs escaped).  A
+     * start code the last job's end cut -- it ended in 00 00 or 00, this
+     * one begins with 01 or 00 01 -- is recorded where its first 00 went
+     * in the ring, the last job's bytes, at source offset 0: the zeros
+     * the ring's last job ended with are kept for that.
      */
     out = g_malloc(len + 1);
     zeros = r->zeros;
     for (i = 0; i < len; i++) {
         uint8_t b = src[i];
+        bool cut = b == 1 && i < 2 && zeros >= 2;
 
         if (b == 3 && zeros >= 2) {
             zeros = 0;
             continue;
         }
-        if (!b && i + 2 < len && !src[i + 1] && src[i + 2] == 1) {
-            uint32_t d = ring_add(r, wptr, o);
+        if (cut || (!b && i + 2 < len && !src[i + 1] && src[i + 2] == 1)) {
+            uint32_t d = ring_add(r, wptr, cut ? (int64_t)o - 2 : o);
 
             if (found < up_max) {
                 st32(up + found * 8, d);
-                st32(up + found * 8 + 4, i);
+                st32(up + found * 8 + 4, cut ? 0 : i);
             }
             found++;
             hisi_vdec_log_nal(r, d);
             if (ps_at != UINT32_MAX) {
                 hisi_vdec_note_ps(r, src + ps_at, i - ps_at);
             }
-            ps_at = i;
+            ps_at = cut ? i + 1 : i + 3;    /* the unit's header byte */
         }
         out[o++] = b;
         zeros = b ? 0 : zeros + 1;
     }
     r->zeros = zeros;
-    if (ps_at != UINT32_MAX) {
+    if (ps_at != UINT32_MAX && ps_at < len) {
         hisi_vdec_note_ps(r, src + ps_at, len - ps_at);
     }
     for (i = 0; i < o; ) {

@@ -597,6 +597,56 @@ def scd_chain(qt, ring, nodes):
     qt.writel(SCD + S_CLR, 1)
 
 
+def test_split_start_code(args, decode):
+    """two SCD jobs cutting a slice's start code, 00 00 | 01 and 00 | 00
+    01: recorded at its first 00 (in the first job's bytes), the picture
+    decoded from both jobs' slices"""
+    print('hi3536dv100: a start code cut between two SCD jobs')
+    use_machine('hi3536dv100')
+    tmp = tempfile.mkdtemp()
+    try:
+        stream, ref = encode(tmp, False)
+    except (subprocess.CalledProcessError, FileNotFoundError) as e:
+        print('  SKIP: ffmpeg cannot make the stream (%s)' % e)
+        return
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+    au, _ = access_units(stream, False)[0]
+    raw = unescape(au)
+    units = nal_units(au)
+    last = units[-1][0]                 # the last slice's 00 00 01
+    for zeros_before in (2, 1):
+        qt = QTest(args.qemu, 'hi3536dv100')
+        try:
+            ring = Ring(RING, 0x40000)
+            cut = last + zeros_before
+            recs = []
+            for part in (au[:cut], au[cut:]):
+                qt.write(SRC, part)
+                scd_chain(qt, ring, [(SRC, SRC + len(part) - 1)])
+                n = qt.readl(SCD + S_NUM)
+                recs += [(qt.readl(UP + 8 * k), qt.readl(UP + 8 * k + 4))
+                         for k in range(n)]
+                ring.wptr = qt.readl(SCD + S_NEXT)
+            want = [ring.add(RING, p) for p, _ in nal_units(raw)]
+            check('00 %s| %s01: every start code recorded, the cut one at '
+                  'its first 00, source offset 0' %
+                  ('00 ' if zeros_before == 2 else '',
+                   '' if zeros_before == 2 else '00 '),
+                  ([a for a, _ in recs], recs[-1][1]), (want, 0))
+            slices = [a for a, (_, nal) in zip(want, nal_units(raw))
+                      if is_slice(nal, False)]
+            qt.write(OUT, b'\x55' * 0x20000)
+            stride, rows = vdh_job(qt, ring, False, slices, len(raw), 1,
+                                   {'combined': 0})
+            if decode:
+                check('the picture equal to ffmpeg\'s decode',
+                      read_picture(qt, stride, rows) == ref[:W * H * 3 // 2],
+                      True)
+        finally:
+            qt.close()
+
+
 def test_malicious(args):
     """lengths and strides a guest may make up: refused, QEMU still up"""
     print('hi3536dv100: hostile SCD nodes and VGS strides')
@@ -656,6 +706,7 @@ def main():
         test_codec(args, hevc, decode)
     test_vgs(args)
     test_malicious(args)
+    test_split_start_code(args, decode)
     test_codec(args, False, decode, 'hi3520dv200')
     test_vpss_3520(args)
     test_vpss_cv200(args)
