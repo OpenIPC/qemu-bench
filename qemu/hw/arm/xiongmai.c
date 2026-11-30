@@ -1042,6 +1042,35 @@ static const MemoryRegionOps xm_sp804_latch_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * Beneath every model, the peripheral space (0x10000000-0x5fffffff): an
+ * access that no model takes reads 0 and drops writes, as QEMU's unassigned
+ * memory does, but is logged (-d unimp). On silicon most such addresses are
+ * an external abort, so a driver that reaches one is wrong even when it
+ * works here.
+ */
+static uint64_t xm_unassigned_read(void *opaque, hwaddr offset, unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "xm-unassigned: read%u 0x%08" HWADDR_PRIx "\n",
+                  size * 8, 0x10000000 + offset);
+    return 0;
+}
+
+static void xm_unassigned_write(void *opaque, hwaddr offset, uint64_t value,
+                                unsigned size)
+{
+    qemu_log_mask(LOG_UNIMP, "xm-unassigned: write%u 0x%08" HWADDR_PRIx
+                  " = 0x%" PRIx64 "\n", size * 8, 0x10000000 + offset, value);
+}
+
+static const MemoryRegionOps xm_unassigned_ops = {
+    .read = xm_unassigned_read,
+    .write = xm_unassigned_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 /* Secondaries wait for REG_CPU1_SOFT_RST, never for boot.c's pen: at 0 it
  * would overwrite the trampoline the kernel writes there itself. */
 static void xm_write_secondary_boot(ARMCPU *cpu,
@@ -1063,6 +1092,11 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
     ARMCPU *cpus[2] = { NULL };
     ARMCPU *cpu;
     int n;
+    MemoryRegion *unassigned = g_new(MemoryRegion, 1);
+
+    memory_region_init_io(unassigned, NULL, &xm_unassigned_ops, NULL,
+                          "xm-unassigned", 0x50000000);
+    memory_region_add_subregion_overlap(sysmem, 0x10000000, unassigned, -1000);
 
     for (n = 0; n < smp_cpus; n++) {
         Object *o = object_new(machine->cpu_type);
