@@ -903,6 +903,16 @@ in this order:
   (`hisi-hdmi-sii9134`, `hdmi_sii_base`: TX_STAT clock stable / hot plug,
   the master DDC, InfoFrame enables that clear without repeat).
   `qemu/tests/test-hisi-vou.py` checks all three through screendump.
+  Their JPEG decoder `hisi-jpgd` (`jpgd_irq`, `jpgd_crg_offset`: DV100
+  0x13110000 SPI 31 CRG 0xa0, CV100 0x13070000 SPI 34 CRG 0xd4) decodes
+  from what the driver programs, not from the file's headers: it rebuilds
+  the Huffman tables from the block's packed forms (codes kept to their low
+  byte; counts recovered from the per-length first codes) and decodes the
+  entropy data between STADD and ENDADD with `jpeg-dec.c`'s
+  `jpeg_dec_scan()`, writing 4:2:0 semi-planar with Cr first whatever the
+  source's subsampling. 4:4:4 is the block's error, a stream that ends
+  early bit 2. `qemu/tests/test-hisi-jpgd.py` packs the tables as the
+  U-Boot driver does and compares with Pillow / ffmpeg.
 
 ## Adding a SoC or a device
 
