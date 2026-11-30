@@ -33,6 +33,10 @@ typedef struct HisiRegbankEntry {
     const char *name;
     hwaddr      base;     /* 0 = skip */
     uint32_t    size;
+    /* bits of the word at autoclear_offset a write clears at once: a
+     * "start" a driver then polls until it is done (0 = none) */
+    uint32_t    autoclear_offset;
+    uint32_t    autoclear_mask;
 } HisiRegbankEntry;
 
 /*
@@ -302,6 +306,9 @@ typedef struct HisiSoCConfig {
     /* CRG reset handshakes: request registers whose bit 0 the next one
      * echoes (hisi-crg "rst-ack"); 0 ends the list */
     uint32_t        crg_rst_ack[4];
+    /* CRG clock-select registers whose next word reads back the selection
+     * (hisi-crg "sel-sta"; 0 ends the list) */
+    uint32_t        crg_sel_sta[2];
     uint32_t        crg_rst_sta_offset; /* see hisi-crg rst-sta */
     uint32_t        crg_rst_sta[16];
     /* V5 IVE: tasks on the SVP NPU's scheduler (hisi-ive-npu); its first

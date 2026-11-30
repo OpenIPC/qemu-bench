@@ -3944,14 +3944,30 @@ static const HisiSoCConfig hi3521dv100_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 6,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3521d):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,       /* PLL lock status, bits 7:0 */
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 7,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-vdec",       0x10080000, 0x4000  },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
     },
 };
 
@@ -4236,13 +4252,29 @@ static const HisiSoCConfig hi3520dv400_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 5,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3521d):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,       /* PLL lock status, bits 7:0 */
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 6,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
     },
 };
 
@@ -6319,6 +6351,15 @@ static void hisilicon_common_init(MachineState *machine,
             }
             qdev_prop_set_array(crg, "rst-ack", acks);
         }
+        if (c->crg_sel_sta[0]) {
+            QList *sel = qlist_new();
+
+            for (n = 0; n < ARRAY_SIZE(c->crg_sel_sta) && c->crg_sel_sta[n];
+                 n++) {
+                qlist_append_int(sel, c->crg_sel_sta[n]);
+            }
+            qdev_prop_set_array(crg, "sel-sta", sel);
+        }
         if (c->crg_rst_sta_offset) {
             QList *sta = qlist_new();
 
@@ -7018,6 +7059,12 @@ static void hisilicon_common_init(MachineState *machine,
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
                 qdev_prop_set_uint32(rb, "autoclear-mask", 1u << 30);
+            }
+            if (c->regbanks[n].autoclear_mask) {
+                qdev_prop_set_uint32(rb, "autoclear-offset",
+                                     c->regbanks[n].autoclear_offset);
+                qdev_prop_set_uint32(rb, "autoclear-mask",
+                                     c->regbanks[n].autoclear_mask);
             }
 
             sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
