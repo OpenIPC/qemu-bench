@@ -1,0 +1,146 @@
+arm_timer: SP804 clock select between a reference clock and freq0/freq1
+
+Some SoCs mux each SP804 timer's clock between a slow reference and the
+bus clock under software control.  HiSilicon parts do it in SC_CTRL
+(TIMERENxOV, bits 16/18/20/22): out of reset the timers count the 3 MHz
+reference, and the bootloader switches them to the bus clock.  A vendor
+3.0.8 kernel takes that switch for granted.  On a Hi3520DV200 whose
+U-Boot skipped it, the kernel calibrated 36259 BogoMIPS (1319 is right)
+and its time ran ~27x slow; boot stalled in udhcpc's `timeout 10 ntpd`.
+A fixed timer clock cannot show that.
+
+New "ref-freq" property and two "clk-sel" GPIO inputs, one per timer.
+With ref-freq at 0 (the default) nothing changes.  With it set, timer n
+counts at ref-freq while clk-sel[n] is low (also the power-on state) and
+at freq0/freq1 while high.  A change applies at once, through the
+prescaler the timer already has, and the selection is migrated in a
+subsection that only exists when ref-freq is set.
+
+--- a/hw/timer/arm_timer.c
++++ b/hw/timer/arm_timer.c
+@@ -211,10 +211,53 @@
+     MemoryRegion iomem;
+     arm_timer_state *timer[2];
+     uint32_t freq0, freq1;
++    /*
++     * Optional second clock per timer.  With ref-freq set, each timer
++     * counts at ref-freq until its "clk-sel" input goes high, then at
++     * freq0/freq1: an SoC that muxes the timer clock between a slow
++     * reference and the bus clock under software control (HiSilicon
++     * SC_CTRL TIMERENxOV).  Power-on is the reference clock.
++     */
++    uint32_t ref_freq;
++    int32_t clk_sel[2];
+     int level[2];
+     qemu_irq irq;
+ };
+ 
++/* Change a timer's input clock live, keeping its prescaler. */
++static void arm_timer_set_clock(arm_timer_state *s, uint32_t freq)
++{
++    int f = freq;
++
++    if (s->freq == f) {
++        return;
++    }
++    s->freq = f;
++    switch ((s->control >> 2) & 3) {
++    case 1: f >>= 4; break;
++    case 2: f >>= 8; break;
++    }
++    ptimer_transaction_begin(s->timer);
++    ptimer_set_freq(s->timer, f);
++    ptimer_transaction_commit(s->timer);
++}
++
++static void sp804_apply_clock(SP804State *s, int n)
++{
++    if (s->ref_freq) {
++        arm_timer_set_clock(s->timer[n], s->clk_sel[n]
++                            ? (n ? s->freq1 : s->freq0) : s->ref_freq);
++    }
++}
++
++static void sp804_clk_sel(void *opaque, int n, int level)
++{
++    SP804State *s = opaque;
++
++    s->clk_sel[n] = level != 0;
++    sp804_apply_clock(s, n);
++}
++
+ static const uint8_t sp804_ids[] = {
+     /* Timer ID */
+     0x04, 0x18, 0x14, 0,
+@@ -289,6 +332,34 @@
+     .endianness = DEVICE_NATIVE_ENDIAN,
+ };
+ 
++static bool sp804_clk_sel_needed(void *opaque)
++{
++    SP804State *s = opaque;
++
++    return s->ref_freq != 0;
++}
++
++static int sp804_clk_sel_post_load(void *opaque, int version_id)
++{
++    SP804State *s = opaque;
++
++    sp804_apply_clock(s, 0);
++    sp804_apply_clock(s, 1);
++    return 0;
++}
++
++static const VMStateDescription vmstate_sp804_clk_sel = {
++    .name = "sp804/clk-sel",
++    .version_id = 1,
++    .minimum_version_id = 1,
++    .needed = sp804_clk_sel_needed,
++    .post_load = sp804_clk_sel_post_load,
++    .fields = (const VMStateField[]) {
++        VMSTATE_INT32_ARRAY(clk_sel, SP804State, 2),
++        VMSTATE_END_OF_LIST()
++    }
++};
++
+ static const VMStateDescription vmstate_sp804 = {
+     .name = "sp804",
+     .version_id = 1,
+@@ -296,6 +367,10 @@
+     .fields = (const VMStateField[]) {
+         VMSTATE_INT32_ARRAY(level, SP804State, 2),
+         VMSTATE_END_OF_LIST()
++    },
++    .subsections = (const VMStateDescription * const []) {
++        &vmstate_sp804_clk_sel,
++        NULL
+     }
+ };
+ 
+@@ -308,14 +383,15 @@
+     memory_region_init_io(&s->iomem, obj, &sp804_ops, s,
+                           "sp804", 0x1000);
+     sysbus_init_mmio(sbd, &s->iomem);
++    qdev_init_gpio_in_named(DEVICE(obj), sp804_clk_sel, "clk-sel", 2);
+ }
+ 
+ static void sp804_realize(DeviceState *dev, Error **errp)
+ {
+     SP804State *s = SP804(dev);
+ 
+-    s->timer[0] = arm_timer_init(s->freq0);
+-    s->timer[1] = arm_timer_init(s->freq1);
++    s->timer[0] = arm_timer_init(s->ref_freq ? s->ref_freq : s->freq0);
++    s->timer[1] = arm_timer_init(s->ref_freq ? s->ref_freq : s->freq1);
+     s->timer[0]->irq = qemu_allocate_irq(sp804_set_irq, s, 0);
+     s->timer[1]->irq = qemu_allocate_irq(sp804_set_irq, s, 1);
+ }
+@@ -401,6 +477,7 @@
+ static const Property sp804_properties[] = {
+     DEFINE_PROP_UINT32("freq0", SP804State, freq0, 1000000),
+     DEFINE_PROP_UINT32("freq1", SP804State, freq1, 1000000),
++    DEFINE_PROP_UINT32("ref-freq", SP804State, ref_freq, 0),
+ };
+ 
+ static void sp804_class_init(ObjectClass *klass, const void *data)

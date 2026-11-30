@@ -4012,6 +4012,13 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .timer_bases        = { 0x20000000, 0x20010000 },
     .timer_irqs         = { 3, 4 },
     .timer_freq         = 99000000,
+    /*
+     * Out of reset the timers count the 3 MHz reference; U-Boot's
+     * timer_init() moves them to the bus clock (SC_CTRL bits 16/18/20).
+     * One that skips it leaves this 3.0.8 kernel at 36259 BogoMIPS and
+     * time ~27x slow, as on a real board (OpenIPC/u-boot#226).
+     */
+    .timer_ref_freq     = 3000000,
 
     .num_spis           = 0,
 
@@ -5822,6 +5829,8 @@ static void hisilicon_common_init(MachineState *machine,
     SysBusDevice *fmc_irq_dev = NULL; /* FMC, IRQ-connected after pic[] is built */
     DeviceState *crg_dev = NULL;      /* hisi-pwm takes its soft reset */
     bool flash_boot = false;  /* true when booting from SPI NOR flash dump */
+    DeviceState *sysctl_dev = NULL;
+    DeviceState *timer_devs[HISI_MAX_TIMERS] = { NULL };
     bool fmc_nand_boot = false; /* true when the FMC boot flash is SPI NAND */
     bool bios_boot = machine->firmware && machine->firmware[0];
     HisiMaskromReset *maskrom = NULL;
@@ -6183,6 +6192,8 @@ static void hisilicon_common_init(MachineState *machine,
      * doesn't implement, so leave sysctl_base = 0 to skip. */
     if (c->sysctl_base) {
         DeviceState *sysctl = qdev_new("hisi-sysctl");
+
+        sysctl_dev = sysctl;
         qdev_prop_set_uint32(sysctl, "soc-id", c->soc_id);
         qdev_prop_set_bit(sysctl, "byte-layout-id", c->chipid_byte_layout);
         qdev_prop_set_uint8(sysctl, "chip-variant", c->chip_variant);
@@ -6426,6 +6437,10 @@ static void hisilicon_common_init(MachineState *machine,
                 DeviceState *t = qdev_new("sp804");
                 qdev_prop_set_uint32(t, "freq0", c->timer_freq);
                 qdev_prop_set_uint32(t, "freq1", c->timer_freq);
+                if (c->timer_ref_freq) {
+                    qdev_prop_set_uint32(t, "ref-freq", c->timer_ref_freq);
+                }
+                timer_devs[n] = t;
                 sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
                 sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
                 sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, pic[c->timer_irqs[n]]);
@@ -6433,6 +6448,27 @@ static void hisilicon_common_init(MachineState *machine,
                 sysbus_create_simple("sp804", c->timer_bases[n],
                                      pic[c->timer_irqs[n]]);
             }
+        }
+    }
+
+    /*
+     * SC_CTRL TIMERENxOV -> SP804 clock select: sysctl line n is timer n,
+     * sub-timer n % 2 of the n / 2'th SP804.
+     */
+    if (c->timer_ref_freq && sysctl_dev) {
+        for (n = 0; n < 2 * c->num_timers && n < 4; n++) {
+            if (timer_devs[n / 2]) {
+                qdev_connect_gpio_out_named(sysctl_dev, "timer-clk-sel", n,
+                    qdev_get_gpio_in_named(timer_devs[n / 2], "clk-sel",
+                                           n % 2));
+            }
+        }
+        if (machine->kernel_filename) {
+            /* No bootloader on a -kernel boot: set what vendor U-Boot's
+             * timer_init() sets.  The first reset keeps it as power-on. */
+            address_space_stl(&address_space_memory, c->sysctl_base,
+                              (1u << 16) | (1u << 18) | (1u << 20),
+                              MEMTXATTRS_UNSPECIFIED, NULL);
         }
     }
 

@@ -40,6 +40,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiSysctlState, HISI_SYSCTL)
 #define SC_CTRL_REMAP_CLEAR     (1 << 8)
 
 /*
+ * SC_CTRL TIMERENxOV (bits 16/18/20/22, timers 0-3): 1 counts the bus
+ * clock, 0 the 3 MHz reference, which is the reset state.  Bootloaders
+ * set them (vendor U-Boot timer_init); 3.0.8-era kernels assume they are
+ * set.  Driven out on "timer-clk-sel" for an SP804 with a ref-freq.
+ */
+#define SC_CTRL_TIMEREN_OV(n)   (1u << (16 + 2 * (n)))
+#define HISI_SYSCTL_NTIMERS     4
+
+/*
  * SC_CTRL[2:0] requests a system clock mode (2 = slow, 4 = normal) and
  * SC_CTRL[6:3] reports the mode the clock tree is in.  There is no PLL to
  * wait for here, so the status follows the request at once.  The V1 3.0.8
@@ -88,7 +97,18 @@ struct HisiSysctlState {
     uint32_t por_regs[HISI_SYSCTL_NREGS];
     bool por_valid;
     qemu_irq remap_clear;       /* SC_CTRL bit 8 level */
+    qemu_irq timer_clk_sel[HISI_SYSCTL_NTIMERS];   /* SC_CTRL TIMERENxOV */
 };
+
+static void hisi_sysctl_update_timer_clk(HisiSysctlState *s)
+{
+    int n;
+
+    for (n = 0; n < HISI_SYSCTL_NTIMERS; n++) {
+        qemu_set_irq(s->timer_clk_sel[n],
+                     !!(s->regs[0] & SC_CTRL_TIMEREN_OV(n)));
+    }
+}
 
 static uint64_t hisi_sysctl_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -162,6 +182,7 @@ static void hisi_sysctl_write(void *opaque, hwaddr offset,
     case 0x00: /* SC_CTRL */
         s->regs[0] = (uint32_t)val;
         qemu_set_irq(s->remap_clear, !!(val & SC_CTRL_REMAP_CLEAR));
+        hisi_sysctl_update_timer_clk(s);
         break;
     case 0x88: /* V1 chip ID register — read-only, drop writes */
         break;
@@ -189,6 +210,8 @@ static void hisi_sysctl_init(Object *obj)
                           TYPE_HISI_SYSCTL, HISI_SYSCTL_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->remap_clear, "remap-clear", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), s->timer_clk_sel, "timer-clk-sel",
+                             HISI_SYSCTL_NTIMERS);
 }
 
 static void hisi_sysctl_reset(DeviceState *dev)
@@ -211,6 +234,8 @@ static void hisi_sysctl_reset(DeviceState *dev)
         memcpy(s->regs, s->por_regs, sizeof(s->regs));
     }
     s->regs[0] &= ~SC_CTRL_REMAP_CLEAR;
+    /* The timers keep no clock state of their own across a reset. */
+    hisi_sysctl_update_timer_clk(s);
 }
 
 static const Property hisi_sysctl_properties[] = {

@@ -177,6 +177,15 @@ typedef struct HisiSoCConfig {
     int             timer_irqs[HISI_MAX_TIMERS];
     uint32_t        timer_freq;     /* 0 = device default */
     /*
+     * Reference clock the SP804s count until SC_CTRL TIMERENxOV switches
+     * each one to timer_freq (hisi-sysctl "timer-clk-sel" -> sp804
+     * "clk-sel"); 0 = timers fixed at timer_freq.  A -kernel boot has no
+     * bootloader to make that switch, so machine init presets the bits
+     * the vendor U-Boot sets (timers 0-2); a flash boot leaves it to the
+     * U-Boot under test, as on silicon.
+     */
+    uint32_t        timer_ref_freq;
+    /*
      * ARM generic timer (CNTFRQ) rate.  QEMU's Cortex-A7 counter runs at
      * 62.5 MHz unless told otherwise, but vendor DTS arm,armv7-timer nodes
      * pin clock-frequency (50 MHz V4/V4A, 24 MHz V3A), and the kernel then
