@@ -11,8 +11,9 @@
  * hardware "start" bits that self-clear when a command completes).
  *
  * Optional status bits: reads of set_offset return set_bits as well,
- * whatever was written (a "done, passed" status a driver clears before
- * each command and then polls).
+ * whatever was written (a "done, passed" or "ready" status a driver
+ * clears before each command and then polls, or that its own writes to
+ * the register must not clear).
  *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
