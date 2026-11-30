@@ -28,6 +28,15 @@
  * every register write (-d unimp), for working out the rest of the plane
  * layout from a running firmware.
  *
+ * NA51068 (NT98321 / NT98323, 0xFDA00000, SPI 10) has the same block as
+ * "LCD310"; vtc=on models what its U-Boot boot logo (the SDK's
+ * common/cmd_bootlogo.c) relies on.  The picture is what the video timing
+ * controller sends: blank (black) while 0x800 bit 0 (the timing
+ * generator's enable) is clear, at the active size of 0x808 [15:0] by
+ * 0x810 [15:0] (CTRL2 / CTRL4: sync width << 16 | active).  0x004 is
+ * then only the background plane's size.  Format 2 is RGB888 in 32 bits
+ * (dev_get_color_format()), opaque, the top byte ignored.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -52,6 +61,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtLcd300State, NVT_LCD300)
 #define LCD_INT_STS         0x1A4
 #define LCD_INT_EN          0x1A8
 #define LCD_INT_CLR         0x1AC
+#define LCD_VTC_CTRL        0x800
+#define LCD_VTC_HTIMING     0x808
+#define LCD_VTC_VTIMING     0x810
+
+#define VTC_EN              (1u << 0)
 
 #define CTRL_UPDATE         (1u << 31)
 #define INT_FRAME_END       (1u << 5)
@@ -72,6 +86,7 @@ struct NvtLcd300State {
     uint32_t regs[LCD_SIZE / 4];
     uint32_t width, height;
     bool trace;
+    bool vtc;
 };
 
 static uint32_t *reg(NvtLcd300State *s, hwaddr off)
@@ -113,6 +128,7 @@ static void nvt_lcd300_vsync(void *opaque)
 
 #define CH_EN               (1u << 31)
 #define FMT_ARGB1555        1
+#define FMT_RGB888          2
 #define FMT_ARGB8888        5
 #define FMT_YUV420SP        9
 
@@ -141,6 +157,22 @@ static void nvt_lcd300_draw_yuv(hwaddr y_addr, hwaddr c_addr, uint32_t *dst,
                      clamp8((298 * c + 409 * v + 128) >> 8) << 16 |
                      clamp8((298 * c - 100 * u - 208 * v + 128) >> 8) << 8 |
                      clamp8((298 * c + 516 * u + 128) >> 8);
+        }
+    }
+}
+
+/* RGB888 in 32 bits: opaque, the top byte ignored. */
+static void nvt_lcd300_draw_rgb(hwaddr fb, uint32_t *dst, uint32_t w,
+                                uint32_t h, uint32_t stride)
+{
+    g_autofree uint8_t *line = g_malloc(w * 4);
+    uint32_t x, y;
+
+    for (y = 0; y < h; y++, dst += stride / 4) {
+        address_space_read(&address_space_memory, fb + (hwaddr)y * w * 4,
+                           MEMTXATTRS_UNSPECIFIED, line, w * 4);
+        for (x = 0; x < w; x++) {
+            dst[x] = 0xFF000000 | ldl_le_p(line + x * 4);
         }
     }
 }
@@ -185,6 +217,9 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
     for (n = 0; n < h; n++) {
         memset((uint8_t *)dst + n * stride, 0, w * 4);
     }
+    if (s->vtc && !(*reg(s, LCD_VTC_CTRL) & VTC_EN)) {
+        return;                             /* no timing: no picture */
+    }
     for (n = 0; n < LCD_CHANNELS; n++) {
         hwaddr base = LCD_CH_BASE(n);
         uint32_t ctrl = *reg(s, base + LCD_CH_CTRL);
@@ -202,6 +237,9 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
                 nvt_lcd300_draw_yuv(a0, *reg(s, base + LCD_CH_ADDR1), dst,
                                     cw & ~1, ch, stride);
             }
+            break;
+        case FMT_RGB888:
+            nvt_lcd300_draw_rgb(a0, dst, cw, ch, stride);
             break;
         case FMT_ARGB1555:
         case FMT_ARGB8888:
@@ -222,6 +260,11 @@ static void nvt_lcd300_gfx_update(void *opaque)
     DisplaySurface *surface;
     uint32_t sz = *reg(s, LCD_OUT_SIZE);
     uint32_t w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
+
+    if (s->vtc) {
+        w = *reg(s, LCD_VTC_HTIMING) & 0xFFFF;
+        h = *reg(s, LCD_VTC_VTIMING) & 0xFFFF;
+    }
 
     if (!w || !h || w > LCD_MAX_W || h > LCD_MAX_H) {
         w = LCD_DEFAULT_W;
@@ -317,6 +360,7 @@ static void nvt_lcd300_init(Object *obj)
 
 static const Property nvt_lcd300_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtLcd300State, trace, false),
+    DEFINE_PROP_BOOL("vtc", NvtLcd300State, vtc, false),
 };
 
 static const VMStateDescription vmstate_nvt_lcd300 = {
