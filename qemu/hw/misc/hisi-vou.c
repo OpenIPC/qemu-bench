@@ -295,9 +295,12 @@ static inline uint32_t vr(HisiVouState *s, uint32_t off)
     return s->regs[off / 4];
 }
 
+/* the frame rate the vblank timer runs at, "refresh-hz" (1 .. 1000) */
+#define VOU_MAX_REFRESH_HZ  1000
+
 static int64_t vou_period_ns(HisiVouState *s)
 {
-    return NANOSECONDS_PER_SECOND / (s->refresh_hz ? s->refresh_hz : 60);
+    return NANOSECONDS_PER_SECOND / s->refresh_hz;
 }
 
 static void vou_update_irq(HisiVouState *s)
@@ -785,6 +788,11 @@ static void vou_realize(DeviceState *dev, Error **errp)
     if (s->layout >= ARRAY_SIZE(vou_layouts)) {
         error_setg(errp, "hisi-vou: layout %u: 0 (Hi3536CV100 / DV100) "
                    "or 1 (Hi3520DV200)", s->layout);
+        return;
+    }
+    if (!s->refresh_hz || s->refresh_hz > VOU_MAX_REFRESH_HZ) {
+        error_setg(errp, "hisi-vou: refresh-hz %u: 1 to %u",
+                   s->refresh_hz, VOU_MAX_REFRESH_HZ);
         return;
     }
     s->l = &vou_layouts[s->layout];

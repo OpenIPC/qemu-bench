@@ -35,6 +35,7 @@ import argparse
 import os
 import shutil
 import socket
+import subprocess
 import sys
 import tempfile
 import time
@@ -399,6 +400,22 @@ def main():
     ap.add_argument('--out', help='keep the screendumps here')
     ap.add_argument('machines', nargs='*', default=sorted(MACHINES))
     args = ap.parse_args()
+
+    # refresh-hz outside 1..1000 is refused at realize, not run with a
+    # zero-length frame (which would spin the timer)
+    print('hisi-vou: refresh-hz bounds')
+    for hz, ok in (('0', False), ('2000000000', False), ('50', True)):
+        # the smoke test: devices realize, then /dev/null is no kernel
+        r = subprocess.run([args.qemu, '-M', 'hi3536cv100', '-m', '64M',
+                            '-display', 'none', '-nodefaults',
+                            '-kernel', '/dev/null', '-global',
+                            'hisi-vou.refresh-hz=' + hz],
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=20)
+        got = ('refused' if 'refresh-hz' in r.stderr else
+               'accepted' if 'could not load kernel' in r.stderr else
+               r.stderr.strip())
+        check('refresh-hz=%s' % hz, got, 'accepted' if ok else 'refused')
 
     out = args.out or tempfile.mkdtemp()
     os.makedirs(out, exist_ok=True)
