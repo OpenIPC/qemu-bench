@@ -23,8 +23,11 @@ import argparse
 import io
 import os
 import shutil
+import socket
 import subprocess
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qtest_harness import QTest     # noqa: E402
@@ -485,6 +488,56 @@ def test_machine(args, name, m):
         qt.close()
 
 
+def test_migration(args, name, m):
+    """Migrate with the block's CRG reset held: both sides come back"""
+    print('%s: migration with the reset held' % name)
+    tmp = tempfile.mkdtemp()
+    mon, mig = os.path.join(tmp, 'mon'), os.path.join(tmp, 'state.mig')
+    B, crg = m['jpgd'], CRG + m['crg']
+
+    def hmp(line, until, poll):
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(mon)
+        c.settimeout(0.2)
+        c.sendall(line.encode() + b'\n')
+        buf, end = b'', time.time() + 30
+        while time.time() < end and not until(buf):
+            try:
+                buf += c.recv(4096)
+            except socket.timeout:
+                c.sendall(poll + b'\n')
+        c.close()
+        return buf
+    try:
+        qt = QTest(args.qemu, name,
+                   ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+        qt.writel(crg, qt.readl(crg) | 3)               # clock, reset held
+        qt.writel(B + R_STRIDE, 0x1234)
+        check('held: writes ignored', qt.readl(B + R_STRIDE), 0)
+        out = hmp('migrate file:' + mig, lambda b: b'completed' in b,
+                  b'info migrate')
+        qt.close()
+        check('state saved', b'completed' in out, True)
+        os.unlink(mon)
+        qt = QTest(args.qemu, name, ['-incoming', 'file:' + mig, '-monitor',
+                                     'unix:%s,server=on,wait=off' % mon])
+        out = hmp('info status', lambda b: b'VM status: paused' in b and
+                  b'inmigrate' not in b.split(b'VM status')[-1],
+                  b'info status')
+        check('loaded', b'paused' in out, True)
+        check('loaded: the CRG still holds the reset',
+              qt.readl(crg) & 1, 1)
+        qt.writel(B + R_STRIDE, 0x1234)
+        check('and the block is still held', qt.readl(B + R_STRIDE), 0)
+        qt.writel(crg, qt.readl(crg) & ~1)
+        qt.writel(B + R_STRIDE, 0x1234)
+        check('releasing it in the CRG releases the block',
+              qt.readl(B + R_STRIDE), 0x1234)
+        qt.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -497,6 +550,7 @@ def main():
         os.makedirs(args.out, exist_ok=True)
     for name in args.machines:
         test_machine(args, name, MACHINES[name])
+        test_migration(args, name, MACHINES[name])
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 

@@ -24,6 +24,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
+#include "migration/vmstate.h"
 
 #define TYPE_HISI_CRG "hisi-crg"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiCrgState, HISI_CRG)
@@ -260,11 +261,28 @@ static const Property hisi_crg_properties[] = {
                       qdev_prop_uint32, uint32_t),
 };
 
+/*
+ * The register file is the whole state. The reset lines it drives
+ * (cpu1-reset, pwm-reset, jpgd-reset) follow edges of these bits, and the
+ * blocks on the other end migrate what the lines did to them, so with the
+ * bits restored the next write's edge is the right one again.
+ */
+static const VMStateDescription vmstate_hisi_crg = {
+    .name = TYPE_HISI_CRG,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, HisiCrgState, HISI_CRG_REG_COUNT),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hisi_crg_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     device_class_set_props(dc, hisi_crg_properties);
     device_class_set_legacy_reset(dc, hisi_crg_reset);
+    dc->vmsd = &vmstate_hisi_crg;
 }
 
 static const TypeInfo hisi_crg_info = {
