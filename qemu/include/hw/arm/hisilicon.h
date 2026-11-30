@@ -391,6 +391,10 @@ typedef struct HisiSoCConfig {
      * instead of a stub.  0 = stub. */
     uint32_t        vdec_irq;
     uint32_t        vdec_scd_irq;
+    /* hisi-vdec "variant" 1 (Hi3520DV200): the bank is the SCD's, the
+     * decoder is the VEDU at vdec_vedu_base, vdec_irq its interrupt */
+    uint32_t        vdec_variant;
+    hwaddr          vdec_vedu_base;
     /* CIPHER v1 (hisi-cipher, the CV200 family's hi_cipher.ko): 0 = none */
     hwaddr          cipher_base;
     int             cipher_irq;

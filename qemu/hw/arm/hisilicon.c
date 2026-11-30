@@ -4145,13 +4145,21 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .vou_irq            = 35,
     .vou_layout         = 1,
     .hdmi_sii_base      = 0x201f0000,
+    /* H.264 decode (hisi-vdec variant 1): hi3520D_vfmw.ko's SCD at
+     * 0x10150000 (request_threaded_irq(75): SPI 43), the pictures on the
+     * VEDU at 0x20620000 through hi3520D_chnl.ko ("VEDU_0", 72: SPI 40) */
+    .vdec_irq           = 40,
+    .vdec_scd_irq       = 43,
+    .vdec_variant       = 1,
+    .vdec_vedu_base     = 0x20620000,
 
-    .num_regbanks       = 2,
+    .num_regbanks       = 3,
     .regbanks           = {
         /* IOCONFIG_BASE: the VO driver sets the VGA / HDMI pins at
          * +0x0c / +0x78..0x84 */
         { "hisi-pinmux",     0x200F0000, 0x1000  },
         { "hisi-vou",        0x205c0000, 0x10000 },
+        { "hisi-vdec",       0x10150000, 0x10000 },
     },
 };
 
@@ -7111,10 +7119,14 @@ static void hisilicon_common_init(MachineState *machine,
             if (c->vdec_irq && !strcmp(c->regbanks[n].name, "hisi-vdec")) {
                 DeviceState *vdec = qdev_new("hisi-vdec");
                 SysBusDevice *busdev = SYS_BUS_DEVICE(vdec);
+                qdev_prop_set_uint32(vdec, "variant", c->vdec_variant);
                 object_property_add_child(OBJECT(machine), "vdec",
                                           OBJECT(vdec));
                 sysbus_realize_and_unref(busdev, &error_fatal);
                 sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                if (c->vdec_variant) {
+                    sysbus_mmio_map(busdev, 1, c->vdec_vedu_base);
+                }
                 sysbus_connect_irq(busdev, 0, pic[c->vdec_irq]);
                 sysbus_connect_irq(busdev, 1, pic[c->vdec_scd_irq]);
                 continue;

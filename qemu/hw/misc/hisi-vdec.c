@@ -82,6 +82,31 @@
  * (streams with B pictures would be written one picture late: cameras
  * send none).
  *
+ * variant=1 is the Hi3520DV200 (hi3520D_vfmw.ko, hi3520D_chnl.ko): no
+ * VDH there -- vfmw hands H.264 pictures to the chnl scheduler, which runs
+ * them on the VEDU (0x20620000, the H.264 encoder's block, VEDU_0 = SPI
+ * 40), and the SCD is a block of its own (0x10150000, SPI 43) with the
+ * registers above at + 0x000 instead of + 0x800, 0x044 its interrupt
+ * pending bit.  Two windows then: the SCD's, and the VEDU's
+ * (VDEC_DRV_ConfigReg / MakeSliceList / ChnlVeduIntHandler):
+ *   0x000 status       bit 8 a decoded picture (0 or 1 an encode's end;
+ *                      bit 9 an error, bit 30 a fault the driver panics on)
+ *   0x004 INTMASK      0x40000300 for a decode
+ *   0x00c INT_CLR      written 1s clear
+ *   0x010 START        1
+ *   0x020 MODE         bit 25 set with bit 0: a decode
+ *   0x050 the size     (w - 1) | (h - 1) << 16
+ *   0x110 / 0x114      the picture's Y / C (lines, V first)
+ *   0x134              the strides, Y | C << 16, bytes
+ *   0x140              the stream base (& ~0x3f)
+ *   0x158              the slice list: 64-byte entries, word 0 [23:0] the
+ *                      slice's bits and [30:24] its bit offset in its
+ *                      first 16 bytes, word 1 those 16 bytes' address
+ *                      minus the base, word 6 the next entry (0 ends); an
+ *                      entry of 0 bits stands for missing macroblocks
+ * A START without bit 25 is an encode (h264e through the same scheduler),
+ * not modelled: it ends at once with bit 0 and writes nothing.
+ *
  * Without libavcodec the protocol still runs and every picture is
  * reported decoded, its buffer untouched.  trace=on logs every job.
  *
@@ -134,6 +159,25 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVdecState, HISI_VDEC)
 #define VDH_CFG1_LINEAR     (1u << 29)
 
 #define CTRL_MODE           0xc00c          /* 2: H.265 picture */
+
+/* Hi3520DV200 (variant 1): the SCD's own window, the VEDU */
+#define SCD_V1_BASE         0xc800          /* its registers, here */
+#define SCD_V1_INT          0x044           /* pending, in its window */
+#define VEDU_SIZE           0x10000
+#define VEDU_STATUS         0x000
+#define VEDU_INTMASK        0x004
+#define VEDU_INT_CLR        0x00c
+#define VEDU_START          0x010
+#define VEDU_MODE           0x020
+#define VEDU_Y              0x110
+#define VEDU_C              0x114
+#define VEDU_STRIDE         0x134
+#define VEDU_BASE           0x140
+#define VEDU_SLICES         0x158
+#define VEDU_MODE_DEC       (1u << 25)
+#define VEDU_DEC_DONE       (1u << 8)
+#define VEDU_ENC_DONE       (1u << 0)
+#define VEDU_MAX_SLICES     137
 
 /* SCD */
 #define SCD_START           0xc800
@@ -206,6 +250,9 @@ struct HisiVdecState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    MemoryRegion vedu_iomem;            /* variant 1 */
+    uint32_t vedu[0x1000 / 4];
+    uint32_t variant;
     qemu_irq vdm_irq;
     qemu_irq scd_irq;
     QEMUTimer *vdh_timer;
@@ -246,8 +293,13 @@ static void st32(hwaddr a, uint32_t v)
 
 static void hisi_vdec_update_irq(HisiVdecState *s)
 {
-    qemu_set_irq(s->vdm_irq, (*reg(s, VDH_INT_STATE) &
-                              ~*reg(s, VDH_INT_MASK) & 1) != 0);
+    if (s->variant) {
+        qemu_set_irq(s->vdm_irq, (s->vedu[VEDU_STATUS / 4] &
+                                  s->vedu[VEDU_INTMASK / 4]) != 0);
+    } else {
+        qemu_set_irq(s->vdm_irq, (*reg(s, VDH_INT_STATE) &
+                                  ~*reg(s, VDH_INT_MASK) & 1) != 0);
+    }
     qemu_set_irq(s->scd_irq, s->scd_pending &&
                              !(*reg(s, SCD_INT_MASK) & 1));
 }
@@ -602,11 +654,9 @@ static bool hisi_vdec_put_nal(VdecRing *r, uint32_t a, AVPacket *pkt,
 }
 
 /* The picture to the frame store, as lines: Y, then V and U interleaved. */
-static void hisi_vdec_put_picture(HisiVdecState *s, AVFrame *f)
+static void hisi_vdec_put_picture(AVFrame *f, hwaddr y, hwaddr c,
+                                  uint32_t stride)
 {
-    hwaddr y = *reg(s, VDH_YSTADDR);
-    hwaddr c = y + *reg(s, VDH_UVOFFSET);
-    uint32_t stride = *reg(s, VDH_YSTRIDE) / 16;
     g_autofree uint8_t *line = NULL;
     int r, x, w = f->width, h = f->height;
 
@@ -630,6 +680,72 @@ static void hisi_vdec_put_picture(HisiVdecState *s, AVFrame *f)
     }
 }
 #endif
+
+/*
+ * The access unit of the n slices whose NAL units hold the stream
+ * addresses addr, after the ring's parameter sets, decoded into the
+ * picture at y / c (lines, stride bytes).
+ */
+static void hisi_vdec_decode(HisiVdecState *s, VdecRing *r, bool hevc,
+                             const uint32_t *addr, uint32_t n, hwaddr y,
+                             hwaddr c, uint32_t stride)
+{
+#ifdef HISI_VDEC_LIBAVCODEC
+    uint32_t i;
+    AVCodecContext *ctx = hisi_vdec_ctx(r, hevc);
+    uint32_t last_nal = UINT32_MAX, nal;
+    int k, k0 = hevc ? PS_HEVC_VPS : PS_H264_SPS;
+    int k1 = hevc ? PS_HEVC_PPS : PS_H264_PPS;
+    int ret;
+
+    if (!ctx) {
+        return;
+    }
+    av_packet_unref(s->pkt);
+    for (k = k0; k <= k1; k++) {
+        if (r->ps[k].len) {
+            pkt_put(s->pkt, r->ps[k].data, r->ps[k].len);
+        }
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t before = s->pkt->size;
+
+        if (!hisi_vdec_put_nal(r, addr[i], s->pkt, &nal)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "hisi-vdec: job %u: no "
+                          "NAL unit at %08x\n", s->vdh_jobs, addr[i]);
+            continue;
+        }
+        if (nal == last_nal) {          /* two messages, one NAL */
+            av_shrink_packet(s->pkt, before);
+        }
+        last_nal = nal;
+    }
+    ret = avcodec_send_packet(ctx, s->pkt);
+    if (s->trace) {
+        qemu_log("hisi-vdec: job %u: %d bytes to libavcodec: %d\n",
+                 s->vdh_jobs, s->pkt->size, ret);
+    }
+    if (ret >= 0) {
+        while (avcodec_receive_frame(ctx, s->frame) >= 0) {
+            if (s->frame->format == AV_PIX_FMT_YUV420P ||
+                s->frame->format == AV_PIX_FMT_YUVJ420P) {
+                hisi_vdec_put_picture(s->frame, y, c, stride);
+                s->pictures++;
+                if (s->trace) {
+                    qemu_log("hisi-vdec: job %u: picture %dx%d\n",
+                             s->vdh_jobs, s->frame->width,
+                             s->frame->height);
+                }
+            } else {
+                qemu_log_mask(LOG_UNIMP, "hisi-vdec: picture format %d "
+                              "not written\n", s->frame->format);
+            }
+            av_frame_unref(s->frame);
+        }
+    }
+    av_packet_unref(s->pkt);
+#endif
+}
 
 /*
  * One picture: walk its slice messages, report each slice decoded over
@@ -711,68 +827,22 @@ static void hisi_vdec_vdh_run(HisiVdecState *s)
         return;
     }
 
-#ifdef HISI_VDEC_LIBAVCODEC
-    {
-        AVCodecContext *ctx = hisi_vdec_ctx(r, hevc);
-        uint32_t last_nal = UINT32_MAX, nal;
-        int k, k0 = hevc ? PS_HEVC_VPS : PS_H264_SPS;
-        int k1 = hevc ? PS_HEVC_PPS : PS_H264_PPS;
-        int ret;
-
-        if (!ctx) {
-            return;
-        }
-        av_packet_unref(s->pkt);
-        for (k = k0; k <= k1; k++) {
-            if (r->ps[k].len) {
-                pkt_put(s->pkt, r->ps[k].data, r->ps[k].len);
-            }
-        }
-        for (i = 0; i < n; i++) {
-            uint32_t before = s->pkt->size;
-
-            if (!hisi_vdec_put_nal(r, addr[i], s->pkt, &nal)) {
-                qemu_log_mask(LOG_GUEST_ERROR, "hisi-vdec: VDH job %u: no "
-                              "NAL unit at %08x\n", s->vdh_jobs, addr[i]);
-                continue;
-            }
-            if (nal == last_nal) {          /* two messages, one NAL */
-                av_shrink_packet(s->pkt, before);
-            }
-            last_nal = nal;
-        }
-        ret = avcodec_send_packet(ctx, s->pkt);
-        if (s->trace) {
-            qemu_log("hisi-vdec: VDH job %u: %d bytes to libavcodec: %d\n",
-                     s->vdh_jobs, s->pkt->size, ret);
-        }
-        if (ret >= 0) {
-            while (avcodec_receive_frame(ctx, s->frame) >= 0) {
-                if (s->frame->format == AV_PIX_FMT_YUV420P ||
-                    s->frame->format == AV_PIX_FMT_YUVJ420P) {
-                    hisi_vdec_put_picture(s, s->frame);
-                    s->pictures++;
-                    if (s->trace) {
-                        qemu_log("hisi-vdec: VDH job %u: picture %dx%d\n",
-                                 s->vdh_jobs, s->frame->width,
-                                 s->frame->height);
-                    }
-                } else {
-                    qemu_log_mask(LOG_UNIMP, "hisi-vdec: picture format %d "
-                                  "not written\n", s->frame->format);
-                }
-                av_frame_unref(s->frame);
-            }
-        }
-        av_packet_unref(s->pkt);
-    }
-#endif
+    hisi_vdec_decode(s, r, hevc, addr, n, *reg(s, VDH_YSTADDR),
+                     *reg(s, VDH_YSTADDR) + *reg(s, VDH_UVOFFSET),
+                     *reg(s, VDH_YSTRIDE) / 16);
 }
+
+static void hisi_vdec_vedu_done(HisiVdecState *s);
 
 static void hisi_vdec_vdh_done(void *opaque)
 {
     HisiVdecState *s = opaque;
 
+    if (s->variant) {
+        hisi_vdec_vedu_done(s);
+        hisi_vdec_update_irq(s);
+        return;
+    }
     if (s->repair) {
         s->repair = false;
     } else {
@@ -783,10 +853,108 @@ static void hisi_vdec_vdh_done(void *opaque)
     hisi_vdec_update_irq(s);
 }
 
+/*
+ * A VEDU job (variant 1): a decode walks the slice list, finds the
+ * slices in the SCD's ring and decodes them into the picture.
+ */
+static void hisi_vdec_vedu_done(HisiVdecState *s)
+{
+    uint32_t *v = s->vedu;
+    uint32_t base = v[VEDU_BASE / 4] & ~0x3fu;
+    uint32_t e = v[VEDU_SLICES / 4] & ~15u;
+    uint32_t addr[VEDU_MAX_SLICES], n = 0, k;
+    VdecRing *r = NULL;
+
+    if (!(v[VEDU_MODE / 4] & VEDU_MODE_DEC)) {
+        qemu_log_mask(LOG_UNIMP, "hisi-vdec: VEDU encode job (mode %08x) "
+                      "not modelled\n", v[VEDU_MODE / 4]);
+        v[VEDU_STATUS / 4] |= VEDU_ENC_DONE;
+        return;
+    }
+    for (k = 0; e && k < VEDU_MAX_SLICES; k++) {
+        uint32_t w0 = ld32(e), w1 = ld32(e + 4);
+
+        if (w0 & 0xffffff) {
+            addr[n++] = base + (w1 & 0xffffff) + ((w0 >> 24) & 0x7f) / 8;
+        }
+        e = ld32(e + 6 * 4) & ~15u;
+    }
+    if (n) {
+        r = hisi_vdec_ring_at(s, &addr[0]);
+        for (k = 1; r && k < n; k++) {
+            hisi_vdec_ring_at(s, &addr[k]);
+        }
+    }
+    if (s->trace) {
+        qemu_log("hisi-vdec: VEDU job %u: H.264, %u slices, first at %08x "
+                 "(%s), out %08x / %08x stride %u\n", s->vdh_jobs, n,
+                 n ? addr[0] : 0, r ? "ring" : "no ring", v[VEDU_Y / 4],
+                 v[VEDU_C / 4], v[VEDU_STRIDE / 4] & 0xffff);
+    }
+    if (r) {
+        hisi_vdec_decode(s, r, false, addr, n, v[VEDU_Y / 4],
+                         v[VEDU_C / 4], v[VEDU_STRIDE / 4] & 0xffff);
+    } else if (n) {
+        qemu_log_mask(LOG_GUEST_ERROR, "hisi-vdec: VEDU job %u: slice at "
+                      "%08x, in no ring the SCD filled\n", s->vdh_jobs,
+                      addr[0]);
+    }
+    v[VEDU_STATUS / 4] |= VEDU_DEC_DONE;
+}
+
+static uint64_t hisi_vdec_vedu_read(void *opaque, hwaddr off, unsigned size)
+{
+    HisiVdecState *s = opaque;
+
+    return off < sizeof(s->vedu) ? s->vedu[off / 4] : 0;
+}
+
+static void hisi_vdec_vedu_write(void *opaque, hwaddr off, uint64_t val,
+                                 unsigned size)
+{
+    HisiVdecState *s = opaque;
+
+    if (off >= sizeof(s->vedu)) {
+        return;
+    }
+    switch (off) {
+    case VEDU_STATUS:
+        return;
+    case VEDU_INT_CLR:
+        s->vedu[VEDU_STATUS / 4] &= ~val;
+        break;
+    case VEDU_START:
+        if (val & 1) {
+            s->vdh_jobs++;
+            timer_mod(s->vdh_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + VDH_JOB_NS);
+        }
+        return;
+    default:
+        s->vedu[off / 4] = val;
+        break;
+    }
+    hisi_vdec_update_irq(s);
+}
+
+static const MemoryRegionOps hisi_vdec_vedu_ops = {
+    .read = hisi_vdec_vedu_read,
+    .write = hisi_vdec_vedu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static uint64_t hisi_vdec_read(void *opaque, hwaddr off, unsigned size)
 {
     HisiVdecState *s = opaque;
 
+    if (s->variant) {
+        if ((off & ~3) == SCD_V1_INT) {
+            return s->scd_pending;
+        }
+        off = off < VDEC_SIZE - SCD_V1_BASE ? off + SCD_V1_BASE : 0;
+    }
     return *reg(s, off & ~3);
 }
 
@@ -797,6 +965,12 @@ static void hisi_vdec_write(void *opaque, hwaddr off, uint64_t val,
     uint32_t old;
 
     off &= ~3;
+    if (s->variant) {
+        if (off >= VDEC_SIZE - SCD_V1_BASE || off == SCD_V1_INT) {
+            return;
+        }
+        off += SCD_V1_BASE;
+    }
     old = *reg(s, off);
     switch (off) {
     case VDH_START:
@@ -870,6 +1044,7 @@ static void hisi_vdec_reset(DeviceState *dev)
     timer_del(s->vdh_timer);
     timer_del(s->scd_timer);
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->vedu, 0, sizeof(s->vedu));
     *reg(s, VDH_VCTRL_STATE) = 1;
     *reg(s, VDH_INT_MASK) = ~0u;
     *reg(s, SCD_INT_MASK) = 1;
@@ -889,9 +1064,6 @@ static void hisi_vdec_init(Object *obj)
 {
     HisiVdecState *s = HISI_VDEC(obj);
 
-    memory_region_init_io(&s->iomem, obj, &hisi_vdec_ops, s,
-                          TYPE_HISI_VDEC, VDEC_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->vdm_irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->scd_irq);
     s->vdh_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, hisi_vdec_vdh_done, s);
@@ -902,8 +1074,26 @@ static void hisi_vdec_init(Object *obj)
 #endif
 }
 
+/* MMIO 0: the VDH and SCD (variant 1: the SCD); variant 1's MMIO 1: VEDU */
+static void hisi_vdec_realize(DeviceState *dev, Error **errp)
+{
+    HisiVdecState *s = HISI_VDEC(dev);
+
+    memory_region_init_io(&s->iomem, OBJECT(dev), &hisi_vdec_ops, s,
+                          TYPE_HISI_VDEC, s->variant ? VDEC_SIZE - SCD_V1_BASE
+                                                     : VDEC_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    if (s->variant) {
+        memory_region_init_io(&s->vedu_iomem, OBJECT(dev),
+                              &hisi_vdec_vedu_ops, s, "hisi-vdec.vedu",
+                              VEDU_SIZE);
+        sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->vedu_iomem);
+    }
+}
+
 static const Property hisi_vdec_properties[] = {
     DEFINE_PROP_BOOL("trace", HisiVdecState, trace, false),
+    DEFINE_PROP_UINT32("variant", HisiVdecState, variant, 0),
 };
 
 /*
@@ -917,6 +1107,7 @@ static const VMStateDescription vmstate_hisi_vdec = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, HisiVdecState, VDEC_SIZE / 4),
+        VMSTATE_UINT32_ARRAY(vedu, HisiVdecState, 0x1000 / 4),
         VMSTATE_BOOL(scd_pending, HisiVdecState),
         VMSTATE_BOOL(repair, HisiVdecState),
         VMSTATE_UINT32(vdh_jobs, HisiVdecState),
@@ -971,6 +1162,7 @@ static void hisi_vdec_class_init(ObjectClass *klass, const void *data)
                               hisi_vdec_get_u32, NULL, NULL, NULL);
 
     device_class_set_legacy_reset(dc, hisi_vdec_reset);
+    dc->realize = hisi_vdec_realize;
     device_class_set_props(dc, hisi_vdec_properties);
     dc->vmsd = &vmstate_hisi_vdec;
 }
