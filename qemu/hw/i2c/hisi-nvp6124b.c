@@ -10,9 +10,11 @@
  *   2. Read reg 0xf4 → expect 0x84 (NVP6124), 0x85 (NVP6114A), or 0x86 (NVP6124B)
  *   3. Read reg 0xf5 → revision byte (0x00 = R0)
  *
- * On a real board there are up to four dies sharing the same SPI/I2C
- * bus at 7-bit slave addresses 0x60 / 0x62 / 0x64 / 0x66 (one per die).
- * For boot-to-shell we emulate one die at 0x60: the driver finds the
+ * On a real board there are up to four dies sharing the same I2C bus at
+ * slave addresses 0x60 / 0x62 / 0x64 / 0x66 (one per die) in Nextchip's
+ * 8-bit notation, 0x30..0x33 on the bus; the vendor I2C drivers shift
+ * the driver's 0x60 right by one into the controller's target register.
+ * For boot-to-shell we emulate one die at 0x30: the driver finds the
  * single chip, logs "AHD2.0 Device (0x60) ID OK... 86", and proceeds
  * with channel-config writes that we accept and discard.
  *

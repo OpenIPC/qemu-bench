@@ -3688,7 +3688,7 @@ static const HisiSoCConfig hi3521a_soc = {
      * registers at 0xEE0..0xEEC (data sheet 3.5, mach-hi3521a platform.h) */
     .soc_id             = HISI_SOC_ID_3521AV100,
     .chipid_byte_layout = true,
-    /* External NVP6124B AHD decoder on I2C0 @ 7-bit addr 0x60. */
+    /* External NVP6124B AHD decoder on I2C0 (0x60 8-bit, 0x30 on the bus). */
     .default_sensor     = "nvp6124b",
 
     .ram_size_default   = 512 * MiB,
