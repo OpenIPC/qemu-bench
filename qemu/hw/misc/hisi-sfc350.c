@@ -155,6 +155,12 @@ struct HisiSfc350State {
 static void hisi_sfc350_flush_to_file(HisiSfc350State *s, uint32_t offset,
                                        uint32_t len)
 {
+    /* The window is a ROM device over s->flash: code translated from what
+     * changed is stale now (an image that runs in place, rewritten). */
+    if (offset < s->flash_size) {
+        memory_region_flush_rom_device(&s->mem_iomem, offset,
+                                       MIN(len, s->flash_size - offset));
+    }
     if (!s->flash_file || !s->flash_file[0]) {
         return;
     }
@@ -513,9 +519,6 @@ static void hisi_sfc350_init(Object *obj)
                           "hisi-sfc350-ctrl", CTRL_REG_SIZE);
     sysbus_init_mmio(sbd, &s->ctrl_iomem);
 
-    memory_region_init_io(&s->mem_iomem, obj, &hisi_sfc350_mem_ops, s,
-                          "hisi-sfc350-mem", MEM_WINDOW_SIZE);
-    sysbus_init_mmio(sbd, &s->mem_iomem);
 }
 
 static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
@@ -529,10 +532,26 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * The memory window reads the array as it is, so it is a ROM device
+     * over it: reads and instruction fetches go straight to the bytes,
+     * where an I/O region ran a first stage that executes in place (the
+     * Hi3536 V100's reg_info table and DDR training) one instruction at a
+     * time.  Writes still reach the ops, which ignore them.  Beyond the
+     * part it reads erased, as before.
+     */
+    if (!memory_region_init_rom_device(&s->mem_iomem, OBJECT(dev),
+                                       &hisi_sfc350_mem_ops, s,
+                                       "hisi-sfc350-mem", MEM_WINDOW_SIZE,
+                                       errp)) {
+        return;
+    }
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mem_iomem);
+    s->flash = memory_region_get_ram_ptr(&s->mem_iomem);
+    memset(s->flash, 0xFF, MEM_WINDOW_SIZE);
+
     s->flash_size = NOR_FLASH_SIZE;
     s->jedec_cap = 0x17;
-    s->flash = g_malloc(s->flash_size);
-    memset(s->flash, 0xFF, s->flash_size);
 
     /* SFC_BUS_FLASH_SIZE: bits [1:0] = CS0 flash size
      * 0=16MiB, 1=8MiB, 2=4MiB, 3=2MiB.
@@ -562,10 +581,7 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
          * a trailer) gets the chip that holds it, the rest erased, so what
          * RDID says and what can be read are the same size. */
         if (file_size > s->flash_size) {
-            g_free(s->flash);
             s->flash_size = pow2ceil(file_size);
-            s->flash = g_malloc(s->flash_size);
-            memset(s->flash, 0xFF, s->flash_size);
         }
         FILE *f = fopen(s->flash_file, "rb");
         if (!f) {
@@ -594,11 +610,6 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
     }
 }
 
-static void hisi_sfc350_finalize(Object *obj)
-{
-    HisiSfc350State *s = HISI_SFC350(obj);
-    g_free(s->flash);
-}
 
 static const Property hisi_sfc350_properties[] = {
     DEFINE_PROP_STRING("flash-file", HisiSfc350State, flash_file),
@@ -618,7 +629,6 @@ static const TypeInfo hisi_sfc350_info = {
     .parent            = TYPE_SYS_BUS_DEVICE,
     .instance_size     = sizeof(HisiSfc350State),
     .instance_init     = hisi_sfc350_init,
-    .instance_finalize = hisi_sfc350_finalize,
     .class_init        = hisi_sfc350_class_init,
 };
 
