@@ -33,6 +33,10 @@ typedef struct HisiRegbankEntry {
     const char *name;
     hwaddr      base;     /* 0 = skip */
     uint32_t    size;
+    /* hisi-regbank autoclear: bits of one register that clear as soon as
+     * they are written (a start bit the firmware polls), 0 = none */
+    uint32_t    autoclear_offset;
+    uint32_t    autoclear_mask;
 } HisiRegbankEntry;
 
 /*
@@ -157,6 +161,14 @@ typedef struct HisiSoCConfig {
      * writes until the table has started the DDR PHY.
      */
     bool            v1_xip_boot;
+
+    /*
+     * Flash boot through the boot ROM's remap, without the V1 DDR model:
+     * the stub jumps into the flash window, so start.S runs its reg_info
+     * table (PLLs, DDR controller, pin mux) and its DDR init as on silicon,
+     * where the copy-to-DDR stub would skip both.  Hi3536 V100.
+     */
+    bool            flash_xip_boot;
 
     /*
      * CRG register that reports PLL lock, one bit per PLL, and the bits
