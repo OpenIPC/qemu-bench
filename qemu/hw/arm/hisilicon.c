@@ -4152,14 +4152,19 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .vdec_scd_irq       = 43,
     .vdec_variant       = 1,
     .vdec_vedu_base     = 0x20620000,
+    /* VPSS: hi3520D_vpss.ko's node engine at 0x20600000 ("VPSS0", 69:
+     * SPI 37), hisi-vpss-v2 layout 1 */
+    .vpss_v2_irq        = 37,
+    .vpss_v2_layout     = 1,
 
-    .num_regbanks       = 3,
+    .num_regbanks       = 4,
     .regbanks           = {
         /* IOCONFIG_BASE: the VO driver sets the VGA / HDMI pins at
          * +0x0c / +0x78..0x84 */
         { "hisi-pinmux",     0x200F0000, 0x1000  },
         { "hisi-vou",        0x205c0000, 0x10000 },
         { "hisi-vdec",       0x10150000, 0x10000 },
+        { "hisi-vpss",       0x20600000, 0x10000 },
     },
 };
 
@@ -7056,6 +7061,7 @@ static void hisilicon_common_init(MachineState *machine,
             if (c->vpss_v2_irq && !strcmp(c->regbanks[n].name,
                                           "hisi-vpss")) {
                 DeviceState *v2 = qdev_new("hisi-vpss-v2");
+                qdev_prop_set_uint32(v2, "layout", c->vpss_v2_layout);
                 object_property_add_child(OBJECT(machine), "vpss",
                                           OBJECT(v2));
                 if (viu) {      /* online: VIU's frames drive it */
