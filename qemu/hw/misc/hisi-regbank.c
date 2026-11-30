@@ -10,6 +10,10 @@
  * offset have autoclear_mask bits cleared immediately (simulates
  * hardware "start" bits that self-clear when a command completes).
  *
+ * Optional set bits: if setbits_mask is set, those bits of the register
+ * at setbits_offset always read as 1 (a status "ready" bit that a driver's
+ * own writes to the register must not clear).
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -34,12 +38,19 @@ struct HisiRegbankState {
     uint32_t autoclear_offset;  /* register offset with auto-clear bits */
     uint32_t autoclear_mask;    /* bits to clear on write (e.g. START bit) */
     bool sub_word;              /* accept 8/16-bit accesses too */
+    uint32_t setbits_offset;    /* register offset with always-set bits */
+    uint32_t setbits_mask;      /* bits that always read as 1 */
 };
 
 static uint64_t hisi_regbank_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiRegbankState *s = HISI_REGBANK(opaque);
-    return s->regs[offset / 4];
+    uint32_t v = s->regs[offset / 4];
+
+    if (s->setbits_mask && offset == s->setbits_offset) {
+        v |= s->setbits_mask;
+    }
+    return v;
 }
 
 static void hisi_regbank_write(void *opaque, hwaddr offset,
@@ -122,6 +133,9 @@ static const Property hisi_regbank_properties[] = {
     DEFINE_PROP_UINT32("autoclear-mask", HisiRegbankState,
                        autoclear_mask, 0),
     DEFINE_PROP_BOOL("sub-word", HisiRegbankState, sub_word, false),
+    DEFINE_PROP_UINT32("setbits-offset", HisiRegbankState,
+                       setbits_offset, 0),
+    DEFINE_PROP_UINT32("setbits-mask", HisiRegbankState, setbits_mask, 0),
 };
 
 static void hisi_regbank_class_init(ObjectClass *klass, const void *data)

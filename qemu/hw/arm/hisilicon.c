@@ -4169,8 +4169,10 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .gmac_base          = 0x101c0000,                                       \
     .gmac_irq           = 87,                                               \
     .gmac_type          = "xm-dwmac",                                       \
-    .num_regbanks       = 2,                                                \
+    .num_regbanks       = 3,                                                \
     .regbanks           = {                                                 \
+        /* HINFC301 (godarm kernels build MTD_NAND_HINFC301 in): no chip */ \
+        { "hisi-nandc",      0x10000000, 0x10000 },                         \
         { "hisi-pinmux",     0x200F0000, 0x1000  },                         \
         { "hisi-vou",        0x205c0000, 0x10000 },                         \
     }
@@ -7152,6 +7154,16 @@ static void hisilicon_common_init(MachineState *machine,
                         c->regbanks[n].base == c->xhci_base;
             qdev_prop_set_uint32(rb, "size", c->regbanks[n].size);
             qdev_prop_set_string(rb, "name", c->regbanks[n].name);
+            /*
+             * HINFC301 STATUS (0x20) bit 0, ready: a controller with no chip
+             * behind it is always ready. The 0x01 written there below is
+             * otherwise cleared by the driver's own writes, and the godarm
+             * kernel's hinfc301_cmd_ctrl() then spins on it at NAND reset.
+             */
+            if (!strcmp(c->regbanks[n].name, "hisi-nandc")) {
+                qdev_prop_set_uint32(rb, "setbits-offset", 0x20);
+                qdev_prop_set_uint32(rb, "setbits-mask", 0x01);
+            }
             if (dwc3) {
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
