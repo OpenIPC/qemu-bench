@@ -4145,6 +4145,9 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .timer_bases        = { 0x20000000, 0x20010000 },                       \
     .timer_irqs         = { 3, 4 },                                         \
     .timer_freq         = 155000000,                                        \
+    /* 3 MHz out of reset until SC_CTRL TIMERENxOV, as on the Hi3520D: */  \
+    /* godarm's U-Boot timer_init() sets bits 16/18/20 too */               \
+    .timer_ref_freq     = 3000000,                                          \
     .fmc_ctrl_base      = 0x10010000,                                       \
     .fmc_mem_base       = 0x58000000,                                       \
     .fmc_type           = "hisi-sfc350",                                    \
