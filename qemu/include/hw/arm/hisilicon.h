@@ -368,6 +368,7 @@ typedef struct HisiSoCConfig {
     /* VGS interrupt (GIC SPI): instantiate hisi-vgs for the "hisi-vgs"
      * register bank instead of a stub.  0 = stub. */
     uint32_t        vgs_irq;
+    uint32_t        vgs_layout;     /* hisi-vgs "layout": 1 = Hi3536DV100 */
     /* VOU interrupt (GIC SPI): instantiate hisi-vou, the display engine
      * with its console, for the "hisi-vou" register bank instead of a
      * stub (Hi3536CV100 / DV100, Hi3520DV200).  0 = stub. */
@@ -385,6 +386,15 @@ typedef struct HisiSoCConfig {
      * soft reset at CRG + jpgd_crg_offset bit 0.  0 = stub. */
     uint32_t        jpgd_irq;
     uint32_t        jpgd_crg_offset;
+    /* Video decoder interrupts (GIC SPI): instantiate hisi-vdec, the VDH
+     * ("vdm") and SCD ("scd") of vfmw, for the "hisi-vdec" register bank
+     * instead of a stub.  0 = stub. */
+    uint32_t        vdec_irq;
+    uint32_t        vdec_scd_irq;
+    /* hisi-vdec "variant" 1 (Hi3520DV200): the bank is the SCD's, the
+     * decoder is the VEDU at vdec_vedu_base, vdec_irq its interrupt */
+    uint32_t        vdec_variant;
+    hwaddr          vdec_vedu_base;
     /* CIPHER v1 (hisi-cipher, the CV200 family's hi_cipher.ko): 0 = none */
     hwaddr          cipher_base;
     int             cipher_irq;
@@ -394,6 +404,7 @@ typedef struct HisiSoCConfig {
     /* CV200 VPSS node engine (hisi-vpss-v2) over the "hisi-vpss" bank:
      * its VIC line, 0 = the bank stays a stub */
     int             vpss_v2_irq;
+    uint32_t        vpss_v2_layout; /* hisi-vpss-v2 "layout": 1 = Hi3520DV200 */
     /* CV200 VGS: the same node front end (a second hisi-vpss-v2), which
      * VPSS's extended channels go through; 0 = absent */
     hwaddr          vgs_v2_base;

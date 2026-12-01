@@ -297,6 +297,7 @@ cp qemu/hw/misc/hisi-vpss-v2.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vou.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-hdmitx.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-jpgd.c         "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-vdec.c         "$QEMU_DIR/hw/misc/"
 # XMedia lotus SPC030 media (GK7206 xmorca): VI, VPSS, VGS
 cp qemu/hw/misc/lotus-vi.c qemu/hw/misc/lotus-vpss.c qemu/hw/misc/lotus-vgs.c \
                                     "$QEMU_DIR/hw/misc/"
@@ -1242,6 +1243,23 @@ if ! grep -q "'tlv320aic31.c'" "$QEMU_DIR/hw/audio/meson.build"; then
     echo "system_ss.add(when: ['CONFIG_HISI_MISC', 'CONFIG_I2C'], if_true: files('tlv320aic31.c'))" \
         >> "$QEMU_DIR/hw/audio/meson.build"
     echo "  hw/audio/meson.build: added tlv320aic31.c for HISI_MISC with I2C"
+fi
+
+# hisi-vdec, the Hi3536DV100 VDH / SCD: pictures decode with libavcodec when
+# pkg-config finds it, and complete with nothing written when it does not
+if ! grep -q "'hisi-vdec.c'" "$QEMU_DIR/hw/misc/meson.build"; then
+    cat >> "$QEMU_DIR/hw/misc/meson.build" <<'MESON'
+hisi_vdec_avcodec = dependency('libavcodec', version: '>=58', required: false)
+hisi_vdec_avutil = dependency('libavutil', version: '>=56', required: false)
+if hisi_vdec_avcodec.found() and hisi_vdec_avutil.found()
+  system_ss.add(when: 'CONFIG_HISI_MISC', if_true: [files('hisi-vdec.c'),
+    hisi_vdec_avcodec, hisi_vdec_avutil,
+    declare_dependency(compile_args: '-DHISI_VDEC_LIBAVCODEC')])
+else
+  system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('hisi-vdec.c'))
+endif
+MESON
+    echo "  hw/misc/meson.build: added hisi-vdec.c"
 fi
 
 # hw/misc/meson.build

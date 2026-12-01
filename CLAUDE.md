@@ -91,6 +91,7 @@ python3 qemu/tests/test-hisi-sensor.py     # sensor timing: frame latching, grou
 python3 qemu/tests/test-hisi-aiao.py       # audio DMA: V4 rings, rates; hi3536dv100 HDMI AO, AI, TLV320AIC31
 python3 qemu/tests/test-hisi-pwm.py        # PWM on every family: clock gate, rate, latch, V5 layout
 python3 qemu/tests/test-hisi-timer-clk-sel.py  # Hi3520D SP804 clock: 3 MHz until SC_CTRL TIMERENxOV
+python3 qemu/tests/test-hisi-vdec.py       # NVR decoders: DV100 VDH / SCD / VGS, 3520DV200 VEDU / VPSS
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
                                            # 8290 encoder; test-ak-isp.py, the ISP2 and the EV300's
@@ -926,6 +927,32 @@ in this order:
   source's subsampling. 4:4:4 is the block's error, a stream that ends
   early bit 2. `qemu/tests/test-hisi-jpgd.py` packs the tables as the
   U-Boot driver does and compares with Pillow / ffmpeg.
+  The DV100's video decoder `hisi-vdec` (`vdec_irq` 21 "vdm", `vdec_scd_irq`
+  23 "scd", over the `hisi-vdec` bank at 0x13200000) runs vfmw's contract
+  unchanged (VDMHAL / H264HAL / HEVCHAL_V400R001, the SCD driver): the SCD
+  (+0xc800) copies the source node list into the channel's ring *without
+  emulation prevention bytes* (vfmw's BsGet has no EPB handling; an H.265
+  VPS does not parse otherwise) and records each 00 00 01; the VDH takes a
+  picture message (AVM, H.264 word 9 / H.265 word 63 the first slice
+  message, word 63 the next), finds each slice's NAL unit in the ring the
+  SCD logged (a unit cut by the ring's end is copied by vfmw to just
+  before the ring: mapped back), escapes it again and decodes the access
+  unit with libavcodec (optional, like `sstar-vpu`) into YSTADDR as lines,
+  NV21, line stride YSTRIDE / 16 (CFG1 bit 29 = VDEC's LINEAR; tiles not
+  modelled). The report is four words a slice at VAM, VDH_STATE bit 17 plus
+  the slice count. The CRG acks the VDH resets in 0xf4 (`crg_rst_sta`).
+  VPSS on this chip has no hardware: its channels are VGS online tasks,
+  `hisi-vgs` `layout` 1 (`vgs_irq` 28, `vgs_layout`): 0x670-byte nodes,
+  next 0x2fc, START 0x300, status 0x304 (1 done), clear 0x308, id 0xf4.
+  Hi3520DV200 (`vdec_variant` 1): no VDH -- hi3520D_chnl.ko runs vfmw's
+  H.264 pictures on the VEDU (`vdec_vedu_base` 0x20620000, SPI 40; slice
+  list at +0x158, picture at +0x110 / +0x114 / +0x134, done = status bit
+  8), its SCD a block of its own (0x10150000, SPI 43, regs at +0x000,
+  0x044 pending); the same decode core. Its VPSS is `hisi-vpss-v2`
+  `layout` 1 (`vpss_v2_layout`, 0x20600000, SPI 37: next 0x3f0, START
+  0x400, status 0x404, id 0x0e0, channel 0 at 0x0a0, enable CTRL bit 2).
+  `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o / chnl / vpss.ko on
+  both (pictures equal to ffmpeg's decode when built with libavcodec).
 
 ## Adding a SoC or a device
 

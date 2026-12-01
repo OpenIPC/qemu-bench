@@ -3650,6 +3650,19 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .aiao_base          = 0x13040000,
     .aiao_irq           = 32,
     .aiao_clk_hz        = 786432000,
+    /* VDEC: hi3536dv100.dtsi vdec@13200000, interrupts "vdm" <0 21 4>,
+     * "scd" <0 23 4>.  vfmw resets the VDH through PERI_CRG41 (0xa4:
+     * bit 4 the decoder, 5 the SCD, 6 both) and waits for the acks in
+     * 0xf4 (bit 1, 0, 2; VDMHAL_V400R001_ResetVdm / ResetGlb, ResetSCD). */
+    .vdec_irq           = 21,
+    .vdec_scd_irq       = 23,
+    /* VGS: hi3536dv100.dtsi vgs@13100000, interrupts <0 28 4>; the
+     * engine behind every VPSS channel picture (hisi-vgs layout 1) */
+    .vgs_irq            = 28,
+    .vgs_layout         = 1,
+    .crg_rst_sta_offset = 0xf4,
+    .crg_rst_sta        = { 0xa4 << 16 | 5 << 8 | 0, 0xa4 << 16 | 4 << 8 | 1,
+                            0xa4 << 16 | 6 << 8 | 2 },
 
     .num_regbanks       = 12,
     .regbanks           = {
@@ -4132,13 +4145,26 @@ static const HisiSoCConfig hi3520dv200_soc = {
     .vou_irq            = 35,
     .vou_layout         = 1,
     .hdmi_sii_base      = 0x201f0000,
+    /* H.264 decode (hisi-vdec variant 1): hi3520D_vfmw.ko's SCD at
+     * 0x10150000 (request_threaded_irq(75): SPI 43), the pictures on the
+     * VEDU at 0x20620000 through hi3520D_chnl.ko ("VEDU_0", 72: SPI 40) */
+    .vdec_irq           = 40,
+    .vdec_scd_irq       = 43,
+    .vdec_variant       = 1,
+    .vdec_vedu_base     = 0x20620000,
+    /* VPSS: hi3520D_vpss.ko's node engine at 0x20600000 ("VPSS0", 69:
+     * SPI 37), hisi-vpss-v2 layout 1 */
+    .vpss_v2_irq        = 37,
+    .vpss_v2_layout     = 1,
 
-    .num_regbanks       = 2,
+    .num_regbanks       = 4,
     .regbanks           = {
         /* IOCONFIG_BASE: the VO driver sets the VGA / HDMI pins at
          * +0x0c / +0x78..0x84 */
         { "hisi-pinmux",     0x200F0000, 0x1000  },
         { "hisi-vou",        0x205c0000, 0x10000 },
+        { "hisi-vdec",       0x10150000, 0x10000 },
+        { "hisi-vpss",       0x20600000, 0x10000 },
     },
 };
 
@@ -7035,6 +7061,7 @@ static void hisilicon_common_init(MachineState *machine,
             if (c->vpss_v2_irq && !strcmp(c->regbanks[n].name,
                                           "hisi-vpss")) {
                 DeviceState *v2 = qdev_new("hisi-vpss-v2");
+                qdev_prop_set_uint32(v2, "layout", c->vpss_v2_layout);
                 object_property_add_child(OBJECT(machine), "vpss",
                                           OBJECT(v2));
                 if (viu) {      /* online: VIU's frames drive it */
@@ -7093,9 +7120,28 @@ static void hisilicon_common_init(MachineState *machine,
                 continue;
             }
 
+            /* VDEC: the VDH and its SCD (hisi-vdec), decoding what vfmw
+             * hands them */
+            if (c->vdec_irq && !strcmp(c->regbanks[n].name, "hisi-vdec")) {
+                DeviceState *vdec = qdev_new("hisi-vdec");
+                SysBusDevice *busdev = SYS_BUS_DEVICE(vdec);
+                qdev_prop_set_uint32(vdec, "variant", c->vdec_variant);
+                object_property_add_child(OBJECT(machine), "vdec",
+                                          OBJECT(vdec));
+                sysbus_realize_and_unref(busdev, &error_fatal);
+                sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                if (c->vdec_variant) {
+                    sysbus_mmio_map(busdev, 1, c->vdec_vedu_base);
+                }
+                sysbus_connect_irq(busdev, 0, pic[c->vdec_irq]);
+                sysbus_connect_irq(busdev, 1, pic[c->vdec_scd_irq]);
+                continue;
+            }
+
             if (c->vgs_irq && !strcmp(c->regbanks[n].name, "hisi-vgs")) {
                 DeviceState *vgs = qdev_new("hisi-vgs");
                 SysBusDevice *busdev = SYS_BUS_DEVICE(vgs);
+                qdev_prop_set_uint32(vgs, "layout", c->vgs_layout);
                 sysbus_realize_and_unref(busdev, &error_fatal);
                 sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
                 sysbus_connect_irq(busdev, 0, pic[c->vgs_irq]);

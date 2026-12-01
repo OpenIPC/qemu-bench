@@ -49,6 +49,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "hw/sysbus.h"
@@ -84,16 +85,50 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVpssV2State, HISI_VPSS_V2)
 #define V2_INT_EOF          (1u << 0)   /* and the last one ended */
 #define V2_JOB_NS           2000000     /* a 1080p node, about 2 ms */
 
-/* the HAL's jump tables do not take the channels in order */
-static const struct {
+typedef struct V2Chn {
     hwaddr size, y, c, stride;
     int en;
-} v2_chn[4] = {
-    { 0x070, 0x198, 0x19c, 0x1a0, 0 },
-    { 0x064, 0x150, 0x154, 0x158, 3 },
-    { 0x068, 0x168, 0x16c, 0x170, 2 },
-    { 0x06c, 0x180, 0x184, 0x188, 1 },
+} V2Chn;
+
+/* Where a layout keeps things: MMIO and node share the offsets */
+typedef struct V2Layout {
+    hwaddr id, mask, next, start, status, clr, raw;
+    hwaddr src_size, src_y, src_c, src_stride, en;
+    V2Chn chn[4];
+} V2Layout;
+
+static const V2Layout v2_layouts[] = {
+    /* CV200: the HAL's jump tables do not take the channels in order */
+    [0] = { V2_NODE_ID, V2_NODE_MASK, V2_NEXT, V2_START, V2_INT_STATUS,
+            V2_INT_CLR, V2_INT_RAW, 0x020, 0x10c, 0x110, 0x114, 0x008, {
+        { 0x070, 0x198, 0x19c, 0x1a0, 0 },
+        { 0x064, 0x150, 0x154, 0x158, 3 },
+        { 0x068, 0x168, 0x16c, 0x170, 2 },
+        { 0x06c, 0x180, 0x184, 0x188, 1 },
+    } },
+    /*
+     * Hi3520DV200 (hi3520D_vpss.ko's VPSS_HAL_*, 0x20600000, SPI 37):
+     * 0x3f0 the first node (read back), 0x400 START, 0x404 the status
+     * (VPSS_DRV_IsWrongInt: [3:0] 1 done, 2 / 4 errors), 0x408 written 1s
+     * clear, 0x0e0 the node's id, 0x0ec its mask; the source's size at
+     * 0x004, its Y / C / strides at 0x060..0x068; channel n's size at
+     * 0x008 + 4n, its Y / C / strides at 0x0a0 + 12n (the last
+     * channel's strides at 0x0d0) (VPSS_HAL_SetChnPicAddr / SetChnImgSize).
+     * CTRL (0x000, VPSS_HAL_SetCtrl) has channel 0's enable at bit 2 (a
+     * vigil node: 0x0e00c004, the 960x540 output in channel 0); which of
+     * bits 0, 1, 3 the others take was not seen: they run when their
+     * picture has an address (en -1).
+     */
+    [1] = { 0x0e0, 0x0ec, 0x3f0, 0x400, 0x404, 0x408, 0x404,
+            0x004, 0x060, 0x064, 0x068, 0x000, {
+        { 0x008, 0x0a0, 0x0a4, 0x0a8, 2 },
+        { 0x00c, 0x0ac, 0x0b0, 0x0b4, -1 },
+        { 0x010, 0x0b8, 0x0bc, 0x0c0, -1 },
+        { 0x014, 0x0c4, 0x0c8, 0x0d0, -1 },
+    } },
 };
+
+#define v2_chn (s->lay->chn)
 
 struct HisiVpssV2State {
     SysBusDevice parent_obj;
@@ -108,6 +143,8 @@ struct HisiVpssV2State {
     uint32_t done_id;
     uint32_t nodes;
     bool trace;
+    uint32_t layout;
+    const V2Layout *lay;
 
     /* online: the registers the frame in progress took, and VIU */
     uint32_t act[V2_NODE_SIZE / 4];
@@ -117,8 +154,8 @@ struct HisiVpssV2State {
 
 static void v2_update_irq(HisiVpssV2State *s)
 {
-    s->regs[V2_INT_STATUS / 4] = s->regs[V2_INT_RAW / 4];
-    qemu_set_irq(s->irq, s->regs[V2_INT_STATUS / 4] != 0);
+    s->regs[s->lay->status / 4] = s->regs[s->lay->raw / 4];
+    qemu_set_irq(s->irq, s->regs[s->lay->status / 4] != 0);
 }
 
 static void v2_size(uint32_t v, int *w, int *h)
@@ -156,11 +193,21 @@ static void v2_scale(uint32_t src, int ss, int sw, int sh, uint32_t dst,
 static void v2_run_node(HisiVpssV2State *s, const uint32_t *n)
 {
     int sw, sh, sys, scs;
-    uint32_t sy = n[0x10c / 4], sc = n[0x110 / 4];
+    uint32_t sy = n[s->lay->src_y / 4], sc = n[s->lay->src_c / 4];
 
-    v2_size(n[0x020 / 4], &sw, &sh);
-    sys = n[0x114 / 4] & 0xffff;
-    scs = n[0x114 / 4] >> 16;
+    v2_size(n[s->lay->src_size / 4], &sw, &sh);
+    sys = n[s->lay->src_stride / 4] & 0xffff;
+    scs = n[s->lay->src_stride / 4] >> 16;
+    if (s->trace) {
+        fprintf(stderr, "hisi-vpss-v2: node ctrl %08x en %08x source %dx%d "
+                "y %08x c %08x; channels' y / size:", n[0], n[s->lay->en / 4],
+                sw, sh, sy, sc);
+        for (int c = 0; c < 4; c++) {
+            fprintf(stderr, " %08x/%08x", n[v2_chn[c].y / 4],
+                    n[v2_chn[c].size / 4]);
+        }
+        fprintf(stderr, "\n");
+    }
     if (!sy || sw < 2 || sh < 2 || sw > V2_PIC_MAX || sh > V2_PIC_MAX) {
         qemu_log_mask(LOG_GUEST_ERROR, "hisi-vpss-v2: node source %dx%d at "
                       "0x%08x not processed\n", sw, sh, sy);
@@ -171,7 +218,8 @@ static void v2_run_node(HisiVpssV2State *s, const uint32_t *n)
         uint32_t dy = n[v2_chn[c].y / 4], dc = n[v2_chn[c].c / 4];
         uint32_t st = n[v2_chn[c].stride / 4];
 
-        if (!(n[0x008 / 4] & (1u << v2_chn[c].en)) || !dy) {
+        if ((v2_chn[c].en >= 0 &&
+             !(n[s->lay->en / 4] & (1u << v2_chn[c].en))) || !dy) {
             continue;
         }
         v2_size(n[v2_chn[c].size / 4], &dw, &dh);
@@ -212,10 +260,10 @@ static void v2_run(HisiVpssV2State *s, uint32_t a)
             break;
         }
         v2_run_node(s, node);
-        bits |= node[V2_NODE_MASK / 4] & 1;
-        s->done_id = node[V2_NODE_ID / 4];
+        bits |= node[s->lay->mask / 4] & 1;
+        s->done_id = node[s->lay->id / 4];
         s->nodes++;
-        a = node[V2_NEXT / 4];
+        a = node[s->lay->next / 4];
     }
     s->pending = bits ? bits : 1;
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + V2_JOB_NS);
@@ -272,19 +320,19 @@ static void v2_online_frame(void *opaque)
 static void v2_start(HisiVpssV2State *s)
 {
     if (timer_pending(s->timer)) {
-        s->queued = s->regs[V2_NEXT / 4];
+        s->queued = s->regs[s->lay->next / 4];
         s->has_queued = true;
         return;
     }
-    v2_run(s, s->regs[V2_NEXT / 4]);
+    v2_run(s, s->regs[s->lay->next / 4]);
 }
 
 static void v2_done(void *opaque)
 {
     HisiVpssV2State *s = opaque;
 
-    s->regs[V2_NODE_ID / 4] = s->done_id;
-    s->regs[V2_INT_RAW / 4] |= s->pending;
+    s->regs[s->lay->id / 4] = s->done_id;
+    s->regs[s->lay->raw / 4] |= s->pending;
     s->pending = 0;
     v2_update_irq(s);
     if (s->has_queued) {
@@ -309,18 +357,18 @@ static void hisi_vpss_v2_write(void *opaque, hwaddr offset, uint64_t val64,
     if (offset >= V2_SIZE) {
         return;
     }
-    switch (offset) {
-    case V2_START:
+    if (offset == s->lay->start) {
         if (val & 1) {
             v2_start(s);
         }
         return;
-    case V2_INT_CLR:
-        s->regs[V2_INT_RAW / 4] &= ~val;
+    }
+    if (offset == s->lay->clr) {
+        s->regs[s->lay->raw / 4] &= ~val;
         v2_update_irq(s);
         return;
-    case V2_INT_STATUS:
-    case V2_INT_RAW:
+    }
+    if (offset == s->lay->status || offset == s->lay->raw) {
         return;
     }
     s->regs[offset / 4] = val;
@@ -352,6 +400,11 @@ static void hisi_vpss_v2_realize(DeviceState *dev, Error **errp)
 {
     HisiVpssV2State *s = HISI_VPSS_V2(dev);
 
+    if (s->layout >= ARRAY_SIZE(v2_layouts)) {
+        error_setg(errp, "hisi-vpss-v2: no layout %u", s->layout);
+        return;
+    }
+    s->lay = &v2_layouts[s->layout];
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, v2_done, s);
     if (s->viu) {
         hisi_viu_set_frame_hook(s->viu, v2_online_frame, s);
@@ -362,6 +415,7 @@ static void hisi_vpss_v2_init(Object *obj)
 {
     HisiVpssV2State *s = HISI_VPSS_V2(obj);
 
+    s->lay = &v2_layouts[0];
     memory_region_init_io(&s->iomem, obj, &hisi_vpss_v2_ops, s,
                           TYPE_HISI_VPSS_V2, V2_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
@@ -394,6 +448,7 @@ static const VMStateDescription vmstate_hisi_vpss_v2 = {
 
 static const Property hisi_vpss_v2_properties[] = {
     DEFINE_PROP_BOOL("trace", HisiVpssV2State, trace, false),
+    DEFINE_PROP_UINT32("layout", HisiVpssV2State, layout, 0),
 };
 
 static void hisi_vpss_v2_class_init(ObjectClass *klass, const void *data)
