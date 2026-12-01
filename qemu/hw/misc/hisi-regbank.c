@@ -25,6 +25,7 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
+#include "migration/vmstate.h"
 
 #define TYPE_HISI_REGBANK "hisi-regbank"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiRegbankState, HISI_REGBANK)
@@ -33,6 +34,7 @@ struct HisiRegbankState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     uint32_t *regs;
+    uint32_t nregs;             /* size / 4, for the migration state */
     uint32_t size;
     char *name;
     uint32_t autoclear_offset;  /* register offset with auto-clear bits */
@@ -115,7 +117,8 @@ static void hisi_regbank_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    s->regs = g_new0(uint32_t, s->size / 4);
+    s->nregs = s->size / 4;
+    s->regs = g_new0(uint32_t, s->nregs);
 
     memory_region_init_io(&s->iomem, OBJECT(dev),
                           s->sub_word ? &hisi_regbank_subword_ops
@@ -136,10 +139,28 @@ static const Property hisi_regbank_properties[] = {
     DEFINE_PROP_UINT32("set-bits", HisiRegbankState, set_bits, 0),
 };
 
+/*
+ * The registers are what firmware wrote (a first stage's DDR, PLL and pin
+ * mux setup, a driver's mode bits) and is not going to write again: a
+ * migrated guest needs them as they were.
+ */
+static const VMStateDescription vmstate_hisi_regbank = {
+    .name = TYPE_HISI_REGBANK,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(nregs, HisiRegbankState, NULL),
+        VMSTATE_VARRAY_UINT32(regs, HisiRegbankState, nregs, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hisi_regbank_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     device_class_set_props(dc, hisi_regbank_properties);
+    dc->vmsd = &vmstate_hisi_regbank;
     dc->realize = hisi_regbank_realize;
 }
 
