@@ -3651,13 +3651,38 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .aiao_irq           = 32,
     .aiao_clk_hz        = 786432000,
 
-    .num_regbanks       = 12,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3536dv100):
+     * the table waits for the PLLs to lock (CRG 0xd0 bits 5:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC to leave self-refresh
+     * (DDRC +0x294 bit 0 clear, as it reads at reset: this die's
+     * ddr_set_sref() waits for the bit to equal the request's bit 0, where
+     * the Hi3536CV100's waits for it to be set).
+     */
+    .crg_pll_lock_offset = 0xd0,
+    .crg_pll_lock_bits  = 0x3f,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+
+    .num_regbanks       = 14,
     .regbanks           = {
         { "hisi-dmac",       0x11020000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        /* the PHY's write leveling result (PHY +0xa8, SWTRLT bits 3:0):
+         * every byte lane sees DQS high at the first delay tried */
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff,
+          0xc0a8, 0xf },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
+        /* DDRT, the DDR test engine of the first stage's software training
+         * (its table enables it: SYSCTRL 0x90 = 0x0fdeffee); each test reads
+         * back done and passed (DDRT_STATUS bits 0, 1) with no DQ errors, as
+         * a good DRAM would at any delay the training tries */
+        { "hisi-ddrt",       0x12100000, 0x1000, 0, 0, 0x4, 0x3 },
         { "hisi-pinmux",     0x120F0000, 0x1000  },
         { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-aiao",       0x13040000, 0x10000 },
@@ -4610,7 +4635,22 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .jpgd_irq           = 34,
     .jpgd_crg_offset    = 0xd4,
 
-    .num_regbanks       = 8,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3536c):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 10,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
@@ -4628,7 +4668,9 @@ static const HisiSoCConfig hi3536cv100_soc = {
                                                        PHY at addr 1 links
                                                        UP). */
         { "hisi-ir",         0x12140000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
     },
 };
 
@@ -7148,6 +7190,12 @@ static void hisilicon_common_init(MachineState *machine,
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
                 qdev_prop_set_uint32(rb, "autoclear-mask", 1u << 30);
+            }
+            if (c->regbanks[n].set_bits) {
+                qdev_prop_set_uint32(rb, "set-offset",
+                                     c->regbanks[n].set_offset);
+                qdev_prop_set_uint32(rb, "set-bits",
+                                     c->regbanks[n].set_bits);
             }
             if (c->regbanks[n].autoclear_mask) {
                 qdev_prop_set_uint32(rb, "autoclear-offset",
