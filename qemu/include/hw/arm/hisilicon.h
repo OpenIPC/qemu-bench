@@ -33,6 +33,10 @@ typedef struct HisiRegbankEntry {
     const char *name;
     hwaddr      base;     /* 0 = skip */
     uint32_t    size;
+    /* bits of the word at autoclear_offset a write clears at once: a
+     * "start" a driver then polls until it is done (0 = none) */
+    uint32_t    autoclear_offset;
+    uint32_t    autoclear_mask;
 } HisiRegbankEntry;
 
 /*
@@ -312,6 +316,9 @@ typedef struct HisiSoCConfig {
     /* CRG reset handshakes: request registers whose bit 0 the next one
      * echoes (hisi-crg "rst-ack"); 0 ends the list */
     uint32_t        crg_rst_ack[4];
+    /* CRG clock-select registers whose next word reads back the selection
+     * (hisi-crg "sel-sta"; 0 ends the list) */
+    uint32_t        crg_sel_sta[2];
     uint32_t        crg_rst_sta_offset; /* see hisi-crg rst-sta */
     uint32_t        crg_rst_sta[16];
     /* V5 IVE: tasks on the SVP NPU's scheduler (hisi-ive-npu); its first
@@ -552,9 +559,12 @@ typedef struct HisiSoCConfig {
 #define HISI_SOC_ID_3521V100    0x35210100
 #define HISI_SOC_ID_3531A       0x35310100  /* placeholder; verify on hardware */
 #define HISI_SOC_ID_3536        0x35360100  /* Hi3536 flagship; placeholder */
-#define HISI_SOC_ID_3521DV100   0x3521D100  /* placeholder; H.265 dual A7 sibling of Hi3521A */
+/* Hi3521DV100, Hi3536CV100 and Hi3520DV400 share one family ID, byte-wise in
+ * SCSYSID3..1 (0xBD, 0xA9, 0xD1), told apart by SCSYSID0[31:24]: 0/1, 2, 3
+ * (OpenIPC ipctool, src/hal/hisi/hal_hisi.c) */
+#define HISI_SOC_ID_3521DV100   0xBDA9D100
 #define HISI_SOC_ID_3520DV300   0x3520D300  /* placeholder; A7 sibling of Hi3521A */
-#define HISI_SOC_ID_3520DV400   0x3520D400  /* placeholder; A7 1.3GHz H.265 single */
+#define HISI_SOC_ID_3520DV400   0xBDA9D100  /* SCSYSID0[31:24] = 3 */
 #define HISI_SOC_ID_3531DV100   0x3531D100  /* placeholder; A9 H.265 sibling of Hi3531A */
 #define HISI_SOC_ID_3535        0x35350100  /* placeholder; A9 dual NVR-only */
 #define HISI_SOC_ID_3798CV200   0x3798C200  /* Hi3798CV200 STB; placeholder */

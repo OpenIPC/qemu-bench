@@ -71,6 +71,15 @@ struct HisiCrgState {
     uint32_t num_rst_ack;
     uint32_t *rst_ack;
     /*
+     * Clock-select status: a write to one of these is reported, whole, by
+     * the register after it once the mux has switched, at once here.
+     * Hi3521DV100/Hi3520DV400 select the bus and peripheral clocks in
+     * CRG20 (0x50) and their U-Boot reg_info table waits for CRG21 (0x54)
+     * to read back what it wrote.
+     */
+    uint32_t num_sel_sta;
+    uint32_t *sel_sta;
+    /*
      * One reset status register that reports each block's reset request
      * back (xmorca: CRG+0x1e4).  Each rst-sta entry is
      * request offset << 16 | request bit << 8 | status bit.
@@ -184,6 +193,11 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
                                       (val & 1);
         }
     }
+    for (i = 0; i < s->num_sel_sta; i++) {
+        if (offset == s->sel_sta[i] && offset + 4 < HISI_CRG_REG_SIZE) {
+            s->regs[offset / 4 + 1] = (uint32_t)val;
+        }
+    }
 
     /*
      * CPU soft-reset register: the vendor kernel's SMP bringup
@@ -255,6 +269,8 @@ static const Property hisi_crg_properties[] = {
     DEFINE_PROP_UINT32("jpgd-rst-mask", HisiCrgState, jpgd_rst_mask, 0),
     DEFINE_PROP_UINT32("pll-lock-bits", HisiCrgState, pll_lock_bits, 0),
     DEFINE_PROP_ARRAY("rst-ack", HisiCrgState, num_rst_ack, rst_ack,
+                      qdev_prop_uint32, uint32_t),
+    DEFINE_PROP_ARRAY("sel-sta", HisiCrgState, num_sel_sta, sel_sta,
                       qdev_prop_uint32, uint32_t),
     DEFINE_PROP_UINT32("rst-sta-offset", HisiCrgState, rst_sta_offset, 0),
     DEFINE_PROP_ARRAY("rst-sta", HisiCrgState, num_rst_sta, rst_sta,

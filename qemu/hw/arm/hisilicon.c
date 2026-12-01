@@ -3896,6 +3896,7 @@ static const HisiSoCConfig hi3521dv100_soc = {
     .desc               = "HiSilicon Hi3521DV100 (Cortex-A7, dual-core, H.265 DVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
     .soc_id             = HISI_SOC_ID_3521DV100,
+    .chipid_byte_layout = true,            /* SCSYSID0[31:24] = 0: 3521DV100 */
     .max_cpus           = 1,
     .default_sensor     = "nvp6124b",       /* analog AHD/TVI/CVI decoder */
 
@@ -3953,14 +3954,46 @@ static const HisiSoCConfig hi3521dv100_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 6,
+    /* VOU: hi3521d.dtsi (SDK linux 3.18 patch) vou@13020000, interrupts
+     * <0 30 4>, jpgd@13070000 <0 34 4>.  The display is Hi3536CV100's: the
+     * vendor's U-Boot vo/hi3521d and hdmi_v2 product/hi3521d are its
+     * hi3536c ones (HDMI TX 0x13000000, PHY 0x13030000; JPGD soft reset
+     * CRG 0xd4 bit 0). */
+    .vou_irq            = 30,
+    .hdmi_base          = 0x13000000,
+    .hdmi_phy_base      = 0x13030000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0xd4,
+
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3521d):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,       /* PLL lock status, bits 7:0 */
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 10,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-vdec",       0x10080000, 0x4000  },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
+        /* IO_CONFIG (pmux@120F0000): the VO driver selects the VGA / HDMI
+         * pins at +0x98 / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 
@@ -4196,6 +4229,8 @@ static const HisiSoCConfig hi3520dv400_soc = {
     .desc               = "HiSilicon Hi3520DV400 (Cortex-A7, single, H.265 DVR/encoder)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
     .soc_id             = HISI_SOC_ID_3520DV400,
+    .chipid_byte_layout = true,
+    .chip_variant       = 3,                    /* SCSYSID0[31:24] = 3: 3520DV400 */
     .default_sensor     = NULL,
 
     .ram_size_default   = 512 * MiB,
@@ -4252,13 +4287,45 @@ static const HisiSoCConfig hi3520dv400_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 5,
+    /* VOU: hi3521d.dtsi (SDK linux 3.18 patch) vou@13020000, interrupts
+     * <0 30 4>, jpgd@13070000 <0 34 4>.  The display is Hi3536CV100's: the
+     * vendor's U-Boot vo/hi3521d and hdmi_v2 product/hi3521d are its
+     * hi3536c ones (HDMI TX 0x13000000, PHY 0x13030000; JPGD soft reset
+     * CRG 0xd4 bit 0). */
+    .vou_irq            = 30,
+    .hdmi_base          = 0x13000000,
+    .hdmi_phy_base      = 0x13030000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0xd4,
+
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3521d):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,       /* PLL lock status, bits 7:0 */
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 9,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
+        /* IO_CONFIG (pmux@120F0000): the VO driver selects the VGA / HDMI
+         * pins at +0x98 / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 
@@ -6340,6 +6407,15 @@ static void hisilicon_common_init(MachineState *machine,
             }
             qdev_prop_set_array(crg, "rst-ack", acks);
         }
+        if (c->crg_sel_sta[0]) {
+            QList *sel = qlist_new();
+
+            for (n = 0; n < ARRAY_SIZE(c->crg_sel_sta) && c->crg_sel_sta[n];
+                 n++) {
+                qlist_append_int(sel, c->crg_sel_sta[n]);
+            }
+            qdev_prop_set_array(crg, "sel-sta", sel);
+        }
         if (c->crg_rst_sta_offset) {
             QList *sta = qlist_new();
 
@@ -7067,6 +7143,12 @@ static void hisilicon_common_init(MachineState *machine,
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
                 qdev_prop_set_uint32(rb, "autoclear-mask", 1u << 30);
+            }
+            if (c->regbanks[n].autoclear_mask) {
+                qdev_prop_set_uint32(rb, "autoclear-offset",
+                                     c->regbanks[n].autoclear_offset);
+                qdev_prop_set_uint32(rb, "autoclear-mask",
+                                     c->regbanks[n].autoclear_mask);
             }
 
             sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
