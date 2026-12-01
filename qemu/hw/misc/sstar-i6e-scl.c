@@ -74,6 +74,7 @@ struct SstarI6eSclState {
     SstarRiuState *riu;
     uint32_t frames;
     bool ring;
+    bool fresh;             /* the ISP's picture is this frame's */
     bool trace;
     int row_w;
     uint8_t *row;
@@ -140,8 +141,29 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
      * Not s->ring: the table can look whole between two frames with the
      * reader still on the ring, and for a real buffer this is the same frame.
      */
-    if (!s || ya != scl_addr(s, R_Y_LO)) {
+    /* 0 is no buffer, not a ring: a realtime reader's source is left at 0 */
+    if (!s || !ya || ya != scl_addr(s, R_Y_LO)) {
         return false;
+    }
+    scl_draw(s, w, h, y, uv, 0, 0);
+    return true;
+}
+
+bool sstar_i6e_scl_picture(int w, int h, uint8_t *y, uint8_t *uv)
+{
+    SstarI6eSclState *s = scl_state;
+
+    if (!s || w < 2 || h < 2 || w > SCL_MAX_DIM || h > SCL_MAX_DIM) {
+        return false;
+    }
+    /*
+     * A frame with no buffer programmed did not advance the picture: the
+     * reader the scaler feeds directly is what this frame is for.  Once a
+     * frame, however many readers.
+     */
+    if (!s->fresh) {
+        sstar_iford_isp_frame(s->isp);
+        s->fresh = true;
     }
     scl_draw(s, w, h, y, uv, 0, 0);
     return true;
@@ -192,11 +214,13 @@ static void scl_frame(SstarI6eSclState *s)
     int w = sstar_riu_get(s->riu, BANK_STRIDE, R_Y_STRIDE);
     int h, i;
 
+    s->fresh = false;
     if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM) {
         s->ring = false;
     } else {
         h = MIN((ca - ya) / w, SCL_MAX_DIM);
         sstar_iford_isp_frame(s->isp);
+        s->fresh = true;
         s->ring = scl_is_ring(ya, ca + (uint64_t)(h / 2) * w);
         if (!s->ring) {
             scl_draw(s, w, h, NULL, NULL, ya, ca);
@@ -301,6 +325,7 @@ static void scl_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->regs + R_IRQ_MASK, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
     s->ring = false;
+    s->fresh = false;
     s->frames = 0;
     qemu_set_irq(s->irq, 0);
 }

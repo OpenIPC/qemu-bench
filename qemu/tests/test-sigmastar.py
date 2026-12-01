@@ -3588,11 +3588,75 @@ def test_i6e_ring(qemu, tmp):
         scene = jpe_size(ya, ca)
         check('the scene, not the ring\'s flat memory (%d > %d)' % (scene, flat),
               scene > flat * 3 / 2, True)
+        # a realtime bind (majestic's snapshot channel): 0x5F bit 14, the
+        # scaler feeding the engine with the source left at 0, which is DRAM
+        zero = jpe_size(0, 0)
+        qt.writew(jpe + 0x5F * 4, 0x4000)
+        rt = jpe_size(0, 0)
+        check('a realtime bind takes the scaler\'s picture (%d)' % rt,
+              rt, scene)
+        check('not DRAM at 0 (%d)' % zero, rt != zero, True)
+        # packed 4:2:2, as the driver starts it on this path
+        qt.writew(jpe + 0x1D * 4, 0xFF)
+        qt.writew(jpe + 0x00 * 4, 0x0B)
+        qt.step(300 * 1000000)
+        check('and as 4:2:2', qt.readw(jpe + 0x1E * 4) & 3, 1)
+        qt.writew(jpe + 0x5F * 4, 0)
         qt.writew(jpe + 0x01 * 4, 1)
         qt.writew(jpe + 0x1D * 4, 0xFF)
         qt.writew(jpe + 0x00 * 4, 3)
         qt.step(300 * 1000000)
         check('a picture one pixel wide', qt.proc.poll() is None, True)
+        # one row from the ring: no chroma row to convert
+        qt.writew(jpe + 0x01 * 4, 1280)
+        qt.writew(jpe + 0x02 * 4, 1)
+        jpe_size(ya, ca)
+        check('a ring picture one row high', qt.proc.poll() is None, True)
+    finally:
+        qt.close()
+    # A realtime bind with no scaler buffer programmed anywhere: each
+    # snapshot is the scaler's picture of its frame, not the first one's.
+    mon = os.path.join(tmp, 'rt-mon.sock')
+    qt = QTest(qemu, 'ssc338q,flash-file=' + path,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    try:
+        jpe = 0x1F2C4000
+
+        def light(level):
+            m = socket.socket(socket.AF_UNIX)
+            m.connect(mon)
+            m.settimeout(5)
+            m.recv(4096)
+            m.sendall(b'qom-set /machine/isp light %d\n' % level)
+            time.sleep(0.3)
+            m.close()
+
+        def realtime_snapshot():
+            isp = riu(0x1302, 0)
+            qt.writew(isp + 0x28 * 4, 0)
+            qt.writew(isp, 1)
+            qt.step(200 * 1000000)
+            qt.writew(jpe + 0x1D * 4, 0xFF)
+            qt.writew(jpe + 0x00 * 4, 3)
+            qt.step(300 * 1000000)
+            check('a realtime picture', qt.readw(jpe + 0x1E * 4) & 1, 1)
+            return (qt.readw(jpe + 0x44 * 4) |
+                    qt.readw(jpe + 0x45 * 4) << 16) - out
+        qt.writew(jpe + 0x01 * 4, 1280)
+        qt.writew(jpe + 0x02 * 4, 720)
+        qt.writew(jpe + 0x5E * 4, 0x5050)
+        qt.writew(jpe + 0x5F * 4, 0x4000)
+        out, end = 0x2000000 >> 2, 0x20FFFFF >> 2
+        for addr, name in ((out, 0), (end, 1)):
+            qt.writew(jpe + 0x3C * 4, addr & 0xFFFF)
+            qt.writew(jpe + 0x3D * 4, addr >> 16 | name << 14)
+            qt.writew(jpe + 0x3E * 4, 1)
+        qt.writew(jpe + 0x22 * 4, 0xFE)
+        lit = realtime_snapshot()
+        light(1)
+        dark = realtime_snapshot()
+        check('the next snapshot is the next frame\'s (%d, then %d in the '
+              'dark)' % (lit, dark), dark < lit, True)
     finally:
         qt.close()
     qt = QTest(qemu, 'ssc338q,flash-file=' + path, [])

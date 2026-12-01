@@ -564,6 +564,14 @@ from a record the engine writes to memory (regs `0x52`/`0x53`), and the JPEG
 channel shares scaler port 0's ring with H.265, so the JPE takes that frame from
 the scaler. No register marks a ring; the MMU table does, with pages missing or
 wrapping onto pages already used.
+A channel bound realtime to a scaler port of its own, as the OpenIPC
+`ssc338q` ultimate image's snapshot channel is (3840x2160, port 1, no buffer
+programmed), is fed by the scaler directly: the driver sets `0x5F` bit 14 and
+leaves the source address at 0, and the JPE takes the scaler's picture
+(`sstar_i6e_scl_picture()`). Read as DRAM at 0 instead, the scan overran its
+buffer, and `mi_venc` met that with `BUG_ON(!pstInBuf || !pstEncResult)` in
+`_MI_VENC_ProcessTaskDone`; now 2080 pictures of about 185 KB in ten minutes,
+none full.
 `ssc325` streams MJPEG through the vendor driver on a `mitest` pipeline: 1017
 frames, with `0x1C` still its interrupt mask (`mask-1c`) and rate mode 6 for
 fixed-QP JPEG on that SDK. Without 3A running the picture is dark. One early
