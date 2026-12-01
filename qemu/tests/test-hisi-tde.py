@@ -17,14 +17,23 @@ here in Python:
   - two-source blend (source over), foreground colour key, inside clip;
   - a two-node list whose second node updates only some registers;
   - STA busy until the list ends, AQ_ADDR the last node, INT list / node
-    done write-1-to-clear, the GIC line, RST.
+    done write-1-to-clear, the GIC line, RST;
+  - a list bigger than one batch (4 Mpixels) stays busy across batches;
+  - a surface nobody answers ends the list with the bus error (bit 31),
+    which interrupts with no enable;
+  - migrated with list done pending: the line is up on the other side,
+    and drops when INT is cleared there.
 
     python3 qemu/tests/test-hisi-tde.py [--qemu PATH]
 """
 import argparse
 import os
+import shutil
+import socket
 import struct
 import sys
+import tempfile
+import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qtest_harness import QTest     # noqa: E402
@@ -336,6 +345,53 @@ def test(qt):
     check(out == exp, 'two-node list, partial update of the second')
     check(qt.readl(TDE + AQ_ADDR) == n2, 'AQ_ADDR: the second node')
 
+    # rows moved down by 2 within one surface: bottom-up scan
+    rows = [next(rnd) & 0xffff for _ in range(W * H)]
+    put(qt, DST, P, W, H, 2, rows)
+    one(qt, {R_INS: ins(S_QCOPY, S_OFF), R_S1_ADDR: DST,
+             R_S1_TYPE: stype(P, F_ARGB1555, vrev=True),
+             R_S1_XY: xy(0, H - 3),
+             R_TAR_ADDR: DST, R_TAR_TYPE: stype(P, F_ARGB1555, vrev=True),
+             R_TAR_XY: xy(0, H - 1), R_TS_SIZE: xy(W, H - 2)})
+    exp = [rows[(y - 2 if y >= 2 else y) * W + x]
+           for y in range(H) for x in range(W)]
+    check(get(qt, DST, P, W, H, 2) == exp,
+          'overlapping copy downwards, bottom-up scan')
+
+    # three 2048 x 1024 fills, 2 Mpixels each: two batches, busy between
+    BW, BH, BP = 2048, 1024, 2048 * 2
+    big = DRAM + 0x1000000
+    for k in range(3):
+        qt.write(NODES + k * 0x400, node_bytes({
+            R_INS: ins(S_QFILL, S_OFF), R_S1_FILL: 0x1111 * (k + 1),
+            R_TAR_ADDR: big, R_TAR_TYPE: stype(BP, F_ARGB1555),
+            R_TAR_XY: 0, R_TS_SIZE: xy(BW, BH)},
+            FULL, NODES + (k + 1) * 0x400 if k < 2 else 0,
+            FULL if k < 2 else 0))
+    run(qt, NODES, FULL, wait=False)
+    qt.cmd('clock_step 30000')
+    busy = qt.readl(TDE + STA) & 1
+    qt.cmd('clock_step 1000000')
+    check(busy == 1 and qt.readl(TDE + STA) & 1 == 0 and
+          qt.readl(TDE + AQ_ADDR) == NODES + 0x800,
+          'a list over one batch: busy after the first, done after')
+    check(get(qt, big + (BH - 2) * BP, BP, 4, 1, 2) == [0x3333] * 4,
+          'its last node ran')
+
+    # a target at an address nobody answers: bus error, interrupt
+    qt.writel(GICD + 0x280 + (SPI + 32) // 32 * 4, 1 << ((SPI + 32) % 32))
+    qt.write(NODES, node_bytes({
+        R_INS: ins(S_OFF, S_FILL), R_ALU: alu(ALU_SRC2),
+        R_S2_TYPE: stype(0, F_ARGB8888), R_S2_FILL: 0x12345678,
+        R_TAR_ADDR: 0x3f000000, R_TAR_TYPE: stype(P, F_ARGB8888),
+        R_TS_SIZE: xy(4, 2)}, FULL))
+    run(qt, NODES, FULL)
+    i = qt.readl(TDE + INT)
+    check(i & 0x80000000 and qt.readl(TDE + STA) & 1 == 0,
+          'unanswered surface: bus error (INT 0x%08x), idle' % i)
+    check(gic_pending(qt), 'the bus error interrupts')
+    qt.writel(TDE + INT, i)
+
     # RST stops a list that has not run yet
     qt.write(DST, bytes(16))
     qt.write(NODES, node_bytes({
@@ -349,6 +405,54 @@ def test(qt):
           'RST: idle, the list not run')
 
 
+def test_migration(args):
+    tmp = tempfile.mkdtemp()
+    mon, mig = os.path.join(tmp, 'mon'), os.path.join(tmp, 'state.mig')
+
+    def hmp(line, until, poll):
+        c = socket.socket(socket.AF_UNIX)
+        c.connect(mon)
+        c.settimeout(0.2)
+        c.sendall(line.encode() + b'\n')
+        buf, end = b'', time.time() + 30
+        while time.time() < end and not until(buf):
+            try:
+                buf += c.recv(4096)
+            except socket.timeout:
+                c.sendall(poll + b'\n')
+        c.close()
+        return buf
+    try:
+        qt = QTest(args.qemu, 'hi3536cv100',
+                   ['-m', '256M', '-monitor',
+                    'unix:%s,server=on,wait=off' % mon])
+        qt.write(NODES, node_bytes({
+            R_INS: ins(S_QFILL, S_OFF), R_S1_FILL: 0x5555,
+            R_TAR_ADDR: DST, R_TAR_TYPE: stype(128, F_ARGB1555),
+            R_TS_SIZE: xy(4, 1)}, FULL))
+        qt.writel(GICD + 0x100 + (SPI + 32) // 32 * 4, 1 << ((SPI + 32) % 32))
+        run(qt, NODES, FULL)
+        out = hmp('migrate file:' + mig, lambda b: b'completed' in b,
+                  b'info migrate')
+        qt.close()
+        check(b'completed' in out, 'migration: state saved with done pending')
+        os.unlink(mon)
+        qt = QTest(args.qemu, 'hi3536cv100',
+                   ['-m', '256M', '-incoming', 'file:' + mig, '-monitor',
+                    'unix:%s,server=on,wait=off' % mon])
+        hmp('info status', lambda b: b'VM status: paused' in b and
+            b'inmigrate' not in b.split(b'VM status')[-1], b'info status')
+        i = qt.readl(TDE + INT)
+        check(i & 0x30000 == 0x30000 and gic_pending(qt),
+              'migration: INT 0x%x and the line restored' % i)
+        qt.writel(TDE + INT, i)
+        qt.writel(GICD + 0x280 + (SPI + 32) // 32 * 4, 1 << ((SPI + 32) % 32))
+        check(not gic_pending(qt), 'migration: cleared, the line drops')
+        qt.close()
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
 def main():
     here = os.path.dirname(os.path.abspath(__file__))
     ap = argparse.ArgumentParser()
@@ -360,6 +464,7 @@ def main():
         test(qt)
     finally:
         qt.close()
+    test_migration(args)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 

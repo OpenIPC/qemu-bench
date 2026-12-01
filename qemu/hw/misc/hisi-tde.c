@@ -47,7 +47,11 @@
  * HAL stores the same fields at the same offsets; base 0x13050000, SPI 32.
  *
  * CTRL makes the block busy; 20 us of virtual time later it walks the
- * list, runs every node and raises list and node done. Not modelled: the
+ * list, runs every node and raises list and node done. It runs a node row
+ * by row in the target's scan order (bottom up when reversed), and a list
+ * in batches of about 4 Mpixels, 20 us apart, busy all along. A node or a
+ * surface the bus does not answer ends the list with the bus error (INT
+ * bit 31), which no enable masks. Not modelled: the
  * resize filters (nearest sampling), deflicker, colour space matrices,
  * colourize, macroblock YCbCr sources and sub-byte formats (logged).
  *
@@ -91,7 +95,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiTdeState, HISI_TDE)
 
 #define TDE_RUN_NS          20000
 #define TDE_MAX_NODES       4096
-#define TDE_MAX_DIM         4096
+/* pixels run per timer callback: a longer list goes on in the next one,
+ * the block busy meanwhile, so a guest's list cannot hold the main loop */
+#define TDE_BUDGET_PX       (1 << 22)
 
 /* node register indices */
 enum {
@@ -136,6 +142,12 @@ struct HisiTdeState {
 
     uint32_t ctl[TDE_CTL_NREGS];
     uint32_t node[TDE_NODE_REGS];
+    /* the list being run: the next node, its update mask, how many have
+     * run and the status the list ends with */
+    uint32_t next_addr;
+    uint64_t next_update;
+    uint32_t nodes_done;
+    uint32_t status;
     bool trace;
 };
 
@@ -155,13 +167,16 @@ static uint32_t *ctlreg(HisiTdeState *s, hwaddr addr)
     return &s->ctl[(addr - TDE_CTL_BASE) / 4];
 }
 
+/*
+ * Status bit n + 16 interrupts when enable bit n is set.  The bus error
+ * (bit 31) cannot be masked: the driver never sets an enable for it
+ * (it writes 0x800f001f), yet its interrupt handler acts on it.
+ */
 static void tde_update_irq(HisiTdeState *s)
 {
     uint32_t v = *ctlreg(s, TDE_INT);
-    bool level = (((v >> 16) & v & 0x7fff) != 0) ||
-                 ((v & TDE_INT_ERROR) && (v & 0x8000));
 
-    qemu_set_irq(s->irq, level || (v & TDE_INT_ERROR));
+    qemu_set_irq(s->irq, ((v >> 16) & v & 0x7fff) || (v & TDE_INT_ERROR));
 }
 
 static int fmt_bits(uint32_t fmt)
@@ -406,31 +421,32 @@ static void surf_from(HisiTdeState *s, TdeSurf *sf, int addr_reg,
     }
 }
 
-/* the rectangle w x h of a surface, rows of packed pixels */
-static uint8_t *surf_read(const TdeSurf *sf, int w, int h, int bytes)
+/* one row of a surface's operation rectangle; false on a bus error */
+static bool row_read(const TdeSurf *sf, int row, int w, int bytes,
+                     uint8_t *buf)
 {
-    uint8_t *buf = g_malloc0((size_t)w * h * bytes);
-
-    for (int j = 0; j < h; j++) {
-        dma_memory_read(&address_space_memory,
-                        sf->addr + (uint64_t)(sf->y + j) * sf->pitch +
-                        (uint64_t)sf->x * bytes,
-                        buf + (size_t)j * w * bytes, (size_t)w * bytes,
-                        MEMTXATTRS_UNSPECIFIED);
-    }
-    return buf;
+    return dma_memory_read(&address_space_memory,
+                           sf->addr + (uint64_t)(sf->y + row) * sf->pitch +
+                           (uint64_t)sf->x * bytes,
+                           buf, (size_t)w * bytes,
+                           MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
 }
 
-static void surf_write(const TdeSurf *sf, int w, int h, int bytes,
-                       const uint8_t *buf)
+static bool row_write(const TdeSurf *sf, int row, int w, int bytes,
+                      const uint8_t *buf)
 {
-    for (int j = 0; j < h; j++) {
-        dma_memory_write(&address_space_memory,
-                         sf->addr + (uint64_t)(sf->y + j) * sf->pitch +
-                         (uint64_t)sf->x * bytes,
-                         buf + (size_t)j * w * bytes, (size_t)w * bytes,
-                         MEMTXATTRS_UNSPECIFIED);
-    }
+    return dma_memory_write(&address_space_memory,
+                            sf->addr + (uint64_t)(sf->y + row) * sf->pitch +
+                            (uint64_t)sf->x * bytes,
+                            buf, (size_t)w * bytes,
+                            MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
+}
+
+/* the target's rows in its scan order (bottom up when reversed), which is
+ * what keeps an overlapping copy within one surface right */
+static int scan_row(HisiTdeState *s, int k, int h)
+{
+    return (s->node[R_TAR_TYPE] & (1u << 25)) ? h - 1 - k : k;
 }
 
 static int rop(int code, int d, int p)
@@ -532,34 +548,44 @@ static bool keyed(HisiTdeState *s, TdePix p)
     return true;
 }
 
-static void tde_quick(HisiTdeState *s, int w, int h)
+/* quick fill / copy: raw pixels; false on a bus error */
+static bool tde_quick(HisiTdeState *s, int w, int h)
 {
     uint32_t ins = s->node[R_INS];
+    bool fill = (ins & 7) == SRC_QFILL;
     TdeSurf dst, src;
     int bytes;
     uint8_t *buf;
+    bool ok = true;
 
     surf_from(s, &dst, R_TAR_ADDR, R_TAR_TYPE, R_TAR_XY, 16, w, h);
     bytes = fmt_bits(dst.fmt) / 8;
     if (!bytes) {
         qemu_log_mask(LOG_UNIMP, "hisi-tde: quick op on format %u\n",
                       dst.fmt);
-        return;
+        return true;
     }
-    if ((ins & 7) == SRC_QFILL) {
-        buf = g_malloc((size_t)w * h * bytes);
-        for (size_t i = 0; i < (size_t)w * h; i++) {
-            store_raw(buf + i * bytes, bytes, s->node[R_S1_FILL]);
+    buf = g_malloc((size_t)w * bytes);
+    if (fill) {
+        for (int i = 0; i < w; i++) {
+            store_raw(buf + (size_t)i * bytes, bytes, s->node[R_S1_FILL]);
         }
     } else {
         surf_from(s, &src, R_S1_ADDR, R_S1_TYPE, R_S1_XY, 0, w, h);
-        buf = surf_read(&src, w, h, bytes);
     }
-    surf_write(&dst, w, h, bytes, buf);
+    for (int k = 0; k < h && ok; k++) {
+        int j = scan_row(s, k, h);
+
+        ok = (fill || row_read(&src, j, w, bytes, buf)) &&
+             row_write(&dst, j, w, bytes, buf);
+    }
     g_free(buf);
+    return ok;
 }
 
-static void tde_run_node(HisiTdeState *s)
+/* one node; false on a bus error.  Row by row, so the buffers are a row
+ * of each surface whatever the size. */
+static bool tde_run_node(HisiTdeState *s)
 {
     uint32_t ins = s->node[R_INS];
     uint32_t alu = s->node[R_ALU];
@@ -570,13 +596,14 @@ static void tde_run_node(HisiTdeState *s)
     int alpha_from = (s->node[R_TAR_TYPE] >> 22) & 3;
     int ga = (alu >> 13) & 0xff;
     TdeSurf dst, s1 = { 0 }, s2 = { 0 };
-    int db, b1 = 0, b2 = 0, s2w = 0, s2h = 0;
+    int db, b1 = 0, b2 = 0, s2w = 0, s2h = 0, b2row = -1;
     uint8_t *dbuf, *b1buf = NULL, *b2buf = NULL;
     int64_t hstep = 4096, vstep = 4096, xofs = 0, yofs = 0;
     bool resize = ins & (1u << 6);
+    bool ok = true;
 
     if (!w || !h) {
-        return;
+        return true;
     }
     if (s->trace) {
         qemu_log("hisi-tde: ins 0x%08x alu 0x%08x %dx%d tar 0x%08x "
@@ -588,22 +615,21 @@ static void tde_run_node(HisiTdeState *s)
                  s->node[R_S2_SIZE]);
     }
     if (s1mod == SRC_QFILL || s1mod == SRC_QCOPY) {
-        tde_quick(s, w, h);
-        return;
+        return tde_quick(s, w, h);
     }
 
     surf_from(s, &dst, R_TAR_ADDR, R_TAR_TYPE, R_TAR_XY, 16, w, h);
     db = fmt_bits(dst.fmt) / 8;
     if (!db) {
         qemu_log_mask(LOG_UNIMP, "hisi-tde: target format %u\n", dst.fmt);
-        return;
+        return true;
     }
     if (s1mod == SRC_BMP) {
         surf_from(s, &s1, R_S1_ADDR, R_S1_TYPE, R_S1_XY, 0, w, h);
         b1 = fmt_bits(s1.fmt) / 8;
         if (!b1) {
             qemu_log_mask(LOG_UNIMP, "hisi-tde: src1 format %u\n", s1.fmt);
-            return;
+            return true;
         }
     }
     if (s2mod != SRC_OFF) {
@@ -621,7 +647,7 @@ static void tde_run_node(HisiTdeState *s)
             if (!b2) {
                 qemu_log_mask(LOG_UNIMP, "hisi-tde: src2 format %u\n",
                               s2.fmt);
-                return;
+                return true;
             }
         }
     }
@@ -636,17 +662,37 @@ static void tde_run_node(HisiTdeState *s)
         yofs = (yo & 0x10000) ? -(int64_t)(yo & 0xffff) : (yo & 0xffff);
     }
 
-    dbuf = surf_read(&dst, w, h, db);
+    dbuf = g_malloc((size_t)w * db);
     if (b1) {
-        b1buf = surf_read(&s1, w, h, b1);
+        b1buf = g_malloc((size_t)w * b1);
     }
     if (b2) {
-        b2buf = surf_read(&s2, s2w, s2h, b2);
+        b2buf = g_malloc((size_t)s2w * b2);
     }
 
-    for (int j = 0; j < h; j++) {
+    for (int k = 0; k < h && ok; k++) {
+        int j = scan_row(s, k, h);
+        int sy = 0;
+
+        if (!row_read(&dst, j, w, db, dbuf) ||
+            (b1buf && !row_read(&s1, j, w, b1, b1buf))) {
+            ok = false;
+            break;
+        }
+        if (b2buf) {
+            sy = s2mod == SRC_PATTERN ? j % s2h :
+                 resize ? (int)((yofs + j * vstep) >> 12) : j;
+            sy = sy < 0 ? 0 : sy >= s2h ? s2h - 1 : sy;
+            if (sy != b2row) {
+                if (!row_read(&s2, sy, s2w, b2, b2buf)) {
+                    ok = false;
+                    break;
+                }
+                b2row = sy;
+            }
+        }
         for (int i = 0; i < w; i++) {
-            uint8_t *dp = dbuf + ((size_t)j * w + i) * db;
+            uint8_t *dp = dbuf + (size_t)i * db;
             TdePix p1 = { 0, 0, 0, 0 }, p2 = { 0, 0, 0, 0 }, out;
             bool have1 = b1buf != NULL, have2 = s2mod != SRC_OFF;
             int x = dst.x + i, y = dst.y + j;
@@ -663,28 +709,17 @@ static void tde_run_node(HisiTdeState *s)
                 }
             }
             if (have1) {
-                p1 = decode_pix(s, &s1, load_raw(b1buf +
-                                ((size_t)j * w + i) * b1, b1));
+                p1 = decode_pix(s, &s1, load_raw(b1buf + (size_t)i * b1, b1));
             }
             if (s2mod == SRC_FILL) {
                 p2 = decode_pix(s, &s2, s->node[R_S2_FILL]);
             } else if (have2) {
-                int sx, sy;
+                int sx = s2mod == SRC_PATTERN ? i % s2w :
+                         resize ? (int)((xofs + i * hstep) >> 12) : i;
 
-                if (s2mod == SRC_PATTERN) {
-                    sx = i % s2w;
-                    sy = j % s2h;
-                } else if (resize) {
-                    sx = (xofs + i * hstep) >> 12;
-                    sy = (yofs + j * vstep) >> 12;
-                } else {
-                    sx = i;
-                    sy = j;
-                }
                 sx = sx < 0 ? 0 : sx >= s2w ? s2w - 1 : sx;
-                sy = sy < 0 ? 0 : sy >= s2h ? s2h - 1 : sy;
-                p2 = decode_pix(s, &s2, load_raw(b2buf +
-                                ((size_t)sy * s2w + sx) * b2, b2));
+                p2 = decode_pix(s, &s2, load_raw(b2buf + (size_t)sx * b2,
+                                                 b2));
             }
             if (!have1 && !have2) {
                 continue;
@@ -752,33 +787,50 @@ static void tde_run_node(HisiTdeState *s)
             }
             store_raw(dp, db, encode_pix(s, &dst, out));
         }
+        ok = row_write(&dst, j, w, db, dbuf);
     }
-    surf_write(&dst, w, h, db, dbuf);
     g_free(dbuf);
     g_free(b1buf);
     g_free(b2buf);
+    return ok;
 }
 
-/* the list from AQ_NADDR: load, run, follow the links */
+static void tde_finish(HisiTdeState *s)
+{
+    s->next_addr = 0;
+    *ctlreg(s, TDE_STA) &= ~1u;
+    *ctlreg(s, TDE_INT) |= s->status;
+    tde_update_irq(s);
+}
+
+/*
+ * The list from where it stands: load, run, follow the links, for at most
+ * TDE_BUDGET_PX pixels; the rest in the next callback.  A bus error (a
+ * node or a surface the bus does not answer) ends the list with bit 31.
+ */
 static void tde_run(void *opaque)
 {
     HisiTdeState *s = HISI_TDE(opaque);
-    uint32_t addr = *ctlreg(s, TDE_AQ_NADDR);
-    uint64_t update = *ctlreg(s, TDE_AQ_UPDATE) |
-                      (uint64_t)*ctlreg(s, TDE_AQ_UPDATE2) << 32;
-    uint32_t status = TDE_INT_LIST | TDE_INT_NODE;
-    int n;
+    uint64_t px = 0;
 
-    for (n = 0; addr && n < TDE_MAX_NODES; n++) {
+    while (s->next_addr && s->nodes_done < TDE_MAX_NODES) {
         uint32_t words[TDE_NODE_REGS + 3];
+        uint64_t update = s->next_update;
+        uint32_t addr = s->next_addr;
+        uint32_t ts;
         int cnt = 0;
 
+        if (px >= TDE_BUDGET_PX) {
+            timer_mod(s->run, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      TDE_RUN_NS);
+            return;
+        }
         for (int r = 0; r < TDE_NODE_REGS; r++) {
             cnt += (update >> r) & 1;
         }
         if (dma_memory_read(&address_space_memory, addr, words,
                             (cnt + 3) * 4, MEMTXATTRS_UNSPECIFIED)) {
-            status |= TDE_INT_ERROR;
+            s->status |= TDE_INT_ERROR;
             break;
         }
         for (int r = 0, k = 0; r < TDE_NODE_REGS; r++) {
@@ -787,18 +839,24 @@ static void tde_run(void *opaque)
             }
         }
         *ctlreg(s, TDE_AQ_ADDR) = addr;
-        tde_run_node(s);
-        addr = le32_to_cpu(words[cnt]);
-        update = le32_to_cpu(words[cnt + 1]) |
-                 (uint64_t)le32_to_cpu(words[cnt + 2]) << 32;
+        s->nodes_done++;
+        ts = s->node[R_TS_SIZE];
+        px += (uint64_t)(ts & 0xfff) * ((ts >> 16) & 0xfff) + 1;
+        if (!tde_run_node(s)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: bus error in the "
+                          "surfaces of node 0x%x\n", addr);
+            s->status |= TDE_INT_ERROR;
+            break;
+        }
+        s->next_addr = le32_to_cpu(words[cnt]);
+        s->next_update = le32_to_cpu(words[cnt + 1]) |
+                         (uint64_t)le32_to_cpu(words[cnt + 2]) << 32;
     }
-    if (n == TDE_MAX_NODES) {
+    if (s->next_addr && s->nodes_done >= TDE_MAX_NODES) {
         qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: list longer than %d "
                       "nodes, stopped\n", TDE_MAX_NODES);
     }
-    *ctlreg(s, TDE_STA) &= ~1u;
-    *ctlreg(s, TDE_INT) |= status;
-    tde_update_irq(s);
+    tde_finish(s);
 }
 
 static uint64_t tde_read(void *opaque, hwaddr addr, unsigned size)
@@ -832,6 +890,7 @@ static void tde_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     switch (addr) {
     case TDE_RST:
         timer_del(s->run);
+        s->next_addr = 0;
         *ctlreg(s, TDE_STA) = 0;
         return;
     case TDE_INT:
@@ -846,6 +905,11 @@ static void tde_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     case TDE_CTRL:
         if ((val & 1) && !(*ctlreg(s, TDE_STA) & 1)) {
             *ctlreg(s, TDE_STA) |= 1;
+            s->next_addr = *ctlreg(s, TDE_AQ_NADDR);
+            s->next_update = *ctlreg(s, TDE_AQ_UPDATE) |
+                             (uint64_t)*ctlreg(s, TDE_AQ_UPDATE2) << 32;
+            s->nodes_done = 0;
+            s->status = TDE_INT_LIST | TDE_INT_NODE;
             timer_mod(s->run, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       TDE_RUN_NS);
         }
@@ -869,6 +933,10 @@ static void tde_reset(DeviceState *dev)
     timer_del(s->run);
     memset(s->ctl, 0, sizeof(s->ctl));
     memset(s->node, 0, sizeof(s->node));
+    s->next_addr = 0;
+    s->next_update = 0;
+    s->nodes_done = 0;
+    s->status = 0;
     tde_update_irq(s);
 }
 
@@ -893,13 +961,25 @@ static const Property tde_properties[] = {
     DEFINE_PROP_BOOL("trace", HisiTdeState, trace, false),
 };
 
+/* the interrupt line follows the restored INT register */
+static int tde_post_load(void *opaque, int version_id)
+{
+    tde_update_irq(HISI_TDE(opaque));
+    return 0;
+}
+
 static const VMStateDescription vmstate_tde = {
     .name = TYPE_HISI_TDE,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = tde_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ctl, HisiTdeState, TDE_CTL_NREGS),
         VMSTATE_UINT32_ARRAY(node, HisiTdeState, TDE_NODE_REGS),
+        VMSTATE_UINT32(next_addr, HisiTdeState),
+        VMSTATE_UINT64(next_update, HisiTdeState),
+        VMSTATE_UINT32(nodes_done, HisiTdeState),
+        VMSTATE_UINT32(status, HisiTdeState),
         VMSTATE_TIMER_PTR(run, HisiTdeState),
         VMSTATE_END_OF_LIST()
     }

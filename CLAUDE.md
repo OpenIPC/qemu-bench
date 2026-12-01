@@ -996,8 +996,11 @@ in this order:
   conversion, nearest-neighbour resize from the 4.12 steps, pattern fill,
   ROP, alpha blend, colour key, clip, reverse scan -- and raises list and
   node done (INT, write 1 to clear; AQ_ADDR the last node, which the
-  driver maps back to its job). No filters, deflicker, CSC or macroblock
-  sources. Without it HiFB applications draw nothing.
+  driver maps back to its job). Rows run in the target's scan order
+  (bottom up when reversed, as overlapping copies need), a list in
+  batches of 4 Mpixels so a guest cannot hold the main loop; a surface the
+  bus does not answer ends the list with bit 31, which no enable masks.
+  No filters, deflicker, CSC or macroblock sources. Without it HiFB applications draw nothing.
   `qemu/tests/test-hisi-tde.py` checks each operation against Python.
   CV100 sound: `hisi-aiao` at 0x13140000 (SPI 40, NCOs over 500 MHz:
   aio.ko's 0x3254e7 for 12.288 MHz); `codec=nau88c10` for Dahua's boards.

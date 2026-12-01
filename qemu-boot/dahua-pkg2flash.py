@@ -98,6 +98,9 @@ def main():
     ap.add_argument('--no-env', action='store_true',
                     help='leave the env partition erased')
     args = ap.parse_args()
+    if not args.no_env and args.size < ENV_OFF + ENV_SIZE:
+        sys.exit('--size 0x%x leaves no room for the environment at 0x%x '
+                 '(or use --no-env)' % (args.size, ENV_OFF))
 
     data = bytearray(open(args.package, 'rb').read())
     if data[:2] == b'DH':

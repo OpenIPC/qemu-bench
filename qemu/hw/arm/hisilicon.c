@@ -5256,16 +5256,18 @@ typedef struct {
  * The machine's "gpio-high" option: more GPIO inputs read high, on top of
  * the SoC config's pull-ups -- a board's strapping, e.g. the board-ID pins
  * that tell one product of a family from another (Dahua's driverbox reads
- * GPIO0[7:0]: 0x38 is DHI-NVR2104-W-4KS2).  "BANK:MASK[,BANK:MASK...]".
+ * GPIO0[7:0]: 0x38 is DHI-NVR2104-W-4KS2).  "BANK:MASK[,BANK:MASK...]",
+ * a bank the SoC has and a mask of its 8 pins, or QEMU stops.
  */
-static uint32_t hisi_gpio_high_option(MachineState *machine, unsigned bank)
+static void hisi_gpio_high_option(MachineState *machine, unsigned nbanks,
+                                  uint8_t *masks)
 {
     HisiMachineState *hms = (HisiMachineState *)machine;
     g_auto(GStrv) items = NULL;
-    uint32_t mask = 0;
 
+    memset(masks, 0, nbanks);
     if (!hms->gpio_high || !hms->gpio_high[0]) {
-        return 0;
+        return;
     }
     items = g_strsplit(hms->gpio_high, ",", -1);
     for (int i = 0; items[i]; i++) {
@@ -5273,15 +5275,22 @@ static uint32_t hisi_gpio_high_option(MachineState *machine, unsigned bank)
         const char *end;
 
         if (qemu_strtoul(items[i], &end, 0, &b) || *end != ':' ||
-            qemu_strtoul(end + 1, NULL, 0, &m) || m > UINT32_MAX) {
+            qemu_strtoul(end + 1, NULL, 0, &m)) {
             error_report("gpio-high: '%s' is not BANK:MASK", items[i]);
             exit(1);
         }
-        if (b == bank) {
-            mask |= m;
+        if (b >= nbanks) {
+            error_report("gpio-high: '%s': this SoC has %u GPIO banks",
+                         items[i], nbanks);
+            exit(1);
         }
+        if (m > 0xff) {
+            error_report("gpio-high: '%s': a bank has 8 pins (mask 0xff)",
+                         items[i]);
+            exit(1);
+        }
+        masks[b] |= m;
     }
-    return mask;
 }
 
 /* ── Appended DTB fixup ────────────────────────────────────────────── */
@@ -7060,7 +7069,11 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(busdev, 0, pic[c->dma_irq]);
     }
 
-    /* GPIOs (PL061) */
+    /* GPIOs (PL061), with the board straps gpio-high= adds */
+    uint8_t gpio_high[32];
+
+    assert(c->gpio_count <= ARRAY_SIZE(gpio_high));
+    hisi_gpio_high_option(machine, c->gpio_count, gpio_high);
     for (n = 0; n < c->gpio_count; n++) {
         qemu_irq irq;
         hwaddr gpio_base = c->gpio_base + n * c->gpio_stride;
@@ -7081,7 +7094,7 @@ static void hisilicon_common_init(MachineState *machine,
         uint32_t pull = (n == 0 ? c->gpio0_input_high : 0) |
                         (n < ARRAY_SIZE(c->gpio_input_high) ?
                          c->gpio_input_high[n] : 0) |
-                        hisi_gpio_high_option(machine, n);
+                        gpio_high[n];
         if (pull) {
             HisiGpioPull *p = g_new0(HisiGpioPull, 1);
             p->dev = gp;
