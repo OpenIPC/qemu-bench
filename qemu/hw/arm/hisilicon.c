@@ -4632,7 +4632,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
 
-    .dma_base           = 0x11020000,
+    .dma_base           = 0x10060000,       /* hi3536c.dtsi hidmac */
     .dma_type           = "hisi-regbank",
 
     /* Vendor higmacv300 — DT `ethernet@100a0000` in OpenIPC kernel
@@ -4661,13 +4661,18 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .rtc_base           = 0x120b0000,
     .rtc_irq            = 5,
 
-    .sata_base          = 0x10030000,       /* same as Hi3536DV100 */
+    /* SATA, EHCI, OHCI and the DMAC where hi3536c.dtsi (OpenIPC linux
+     * hisilicon-hi3536cv100) and the vendor U-Boot's arch-hi3536c
+     * platform.h (HIUSB_OHCI_BASE) put them: the Hi3521DV100's map, not
+     * the Hi3536DV100's (SATA 0x10030000, USB 0x11000000/0x11010000, DMAC
+     * 0x11020000), which this machine had. */
+    .sata_base          = 0x11010000,
     .sata_irq           = 17,
     .sata_num_ports     = 2,                /* C-variant has 2 ports */
 
-    .usb_ehci_base      = 0x11010000,
+    .usb_ehci_base      = 0x10040000,
     .usb_ehci_irq       = 19,
-    .usb_ohci_base      = 0x11000000,
+    .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
     /* VOU: hi3536c.dtsi vou@13020000, interrupts <0 30 4> (OpenIPC
@@ -4684,7 +4689,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
 
     .num_regbanks       = 8,
     .regbanks           = {
-        { "hisi-dmac",       0x11020000, 0x1000  },
+        { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
         /* IO_CONFIG_REG_BASE (U-Boot arch-hi3536c platform.h): the VO
          * driver selects the VGA / HDMI pins at +0x98 / +0x174..0x180 */
