@@ -16,6 +16,13 @@
  */
 bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv);
 
+/*
+ * The picture the scaler is giving out now, as NV12 of @w x @h (stride @w),
+ * for a reader it feeds directly with no buffer between them (a realtime
+ * bind: JPE 0x5F bit 14).  False on a machine without this scaler.
+ */
+bool sstar_i6e_scl_picture(int w, int h, uint8_t *y, uint8_t *uv);
+
 /* The same from the Iford scaler, which infinity6c has */
 bool sstar_iford_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv);
 

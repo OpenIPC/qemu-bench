@@ -3588,6 +3588,20 @@ def test_i6e_ring(qemu, tmp):
         scene = jpe_size(ya, ca)
         check('the scene, not the ring\'s flat memory (%d > %d)' % (scene, flat),
               scene > flat * 3 / 2, True)
+        # a realtime bind (majestic's snapshot channel): 0x5F bit 14, the
+        # scaler feeding the engine with the source left at 0, which is DRAM
+        zero = jpe_size(0, 0)
+        qt.writew(jpe + 0x5F * 4, 0x4000)
+        rt = jpe_size(0, 0)
+        check('a realtime bind takes the scaler\'s picture (%d)' % rt,
+              rt, scene)
+        check('not DRAM at 0 (%d)' % zero, rt != zero, True)
+        # packed 4:2:2, as the driver starts it on this path
+        qt.writew(jpe + 0x1D * 4, 0xFF)
+        qt.writew(jpe + 0x00 * 4, 0x0B)
+        qt.step(300 * 1000000)
+        check('and as 4:2:2', qt.readw(jpe + 0x1E * 4) & 3, 1)
+        qt.writew(jpe + 0x5F * 4, 0)
         qt.writew(jpe + 0x01 * 4, 1)
         qt.writew(jpe + 0x1D * 4, 0xFF)
         qt.writew(jpe + 0x00 * 4, 3)

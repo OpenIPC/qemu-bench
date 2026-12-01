@@ -147,6 +147,17 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
     return true;
 }
 
+bool sstar_i6e_scl_picture(int w, int h, uint8_t *y, uint8_t *uv)
+{
+    SstarI6eSclState *s = scl_state;
+
+    if (!s || w < 2 || h < 2 || w > SCL_MAX_DIM || h > SCL_MAX_DIM) {
+        return false;
+    }
+    scl_draw(s, w, h, y, uv, 0, 0);
+    return true;
+}
+
 static void scl_update_irq(SstarI6eSclState *s)
 {
     bool level = false;

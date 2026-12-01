@@ -60,9 +60,11 @@
  * last byte's word, both in 4-byte units, and +7 [1:0] the byte index.
  *
  * The source is read from DRAM, or for a scaler's ring taken from the scaler
- * (sstar_i6e_scl_ring()), since a ring holds a few lines; when its MIU address is outside DRAM
- * (0x5F bit 14, the IMI path from the scaler) it is the test pattern of
- * sstar-pattern.h.
+ * (sstar_i6e_scl_ring()), since a ring holds a few lines.  With 0x5F bit 14
+ * (the IMI path: the scaler feeds the engine directly, infinity6e's realtime
+ * bind) the source address is left at 0 and the picture is the scaler's
+ * (sstar_i6e_scl_picture()); with no such scaler, or a MIU address outside
+ * DRAM, it is the test pattern of sstar-pattern.h.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -131,6 +133,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI3JpeState, SSTAR_I3_JPE)
 #define DUMP_EN             (1u << 15)
 #define DUMP_HI_MASK        0x7FF
 #define YUVLDR_SWAP         (1u << 15)
+#define YUVLDR_IMI          (1u << 14)
 #define IRQ_FRAME_DONE      (1u << 0)
 #define IRQ_OBUF0_FULL      (1u << 1)
 
@@ -214,6 +217,26 @@ typedef struct JpePic {
     uint8_t *p[3];
 } JpePic;
 
+/* @pic's planes from an NV12 picture of its size (4:2:2 repeats each row) */
+static void jpe_from_nv12(JpePic *pic, const uint8_t *ry, const uint8_t *ruv,
+                          bool swap)
+{
+    int w = pic->w, x, y;
+
+    memcpy(pic->p[0], ry, (size_t)w * pic->h);
+    for (y = 0; y < pic->ch; y++) {
+        const uint8_t *row = ruv + (size_t)MIN(y * (pic->h / 2) / pic->ch,
+                                               pic->h / 2 - 1) * w;
+
+        for (x = 0; x < pic->cw; x++) {
+            int o = 2 * MIN(x, w / 2 - 1);
+
+            pic->p[1][y * pic->cw + x] = row[o + (swap ? 1 : 0)];
+            pic->p[2][y * pic->cw + x] = row[o + (swap ? 0 : 1)];
+        }
+    }
+}
+
 static void jpe_load(SstarI3JpeState *s, JpePic *pic, int w, int h,
                      bool yuv422)
 {
@@ -246,19 +269,27 @@ static void jpe_load(SstarI3JpeState *s, JpePic *pic, int w, int h,
 
         if (sstar_i6e_scl_ring(ya, w, h, ry, ruv) ||
             sstar_iford_scl_ring(ya, w, h, ry, ruv)) {
-            memcpy(pic->p[0], ry, (size_t)w * h);
-            for (y = 0; y < h / 2; y++) {
-                for (x = 0; x < pic->cw; x++) {
-                    int o = y * w + 2 * MIN(x, w / 2 - 1);
-
-                    pic->p[1][y * pic->cw + x] = ruv[o + (swap ? 1 : 0)];
-                    pic->p[2][y * pic->cw + x] = ruv[o + (swap ? 0 : 1)];
-                }
-            }
+            jpe_from_nv12(pic, ry, ruv, swap);
             return;
         }
     }
-    if (!jpe_in_dram(s, ya, (uint64_t)ypitch * h) ||
+    /*
+     * 0x5F bit 14: the scaler feeds the engine directly (infinity6e's
+     * realtime bind, a scaler port with no buffer), and the source address
+     * is left at 0, which is DRAM and holds nothing of the picture.  The
+     * picture is the scaler's, whatever the format bit says it is packed as.
+     */
+    if (s->i6_irq && (s->regs[R_YUVLDR] & YUVLDR_IMI) && w >= 2 && h >= 2) {
+        g_autofree uint8_t *ry = g_malloc((size_t)w * h);
+        g_autofree uint8_t *ruv = g_malloc((size_t)w * (h / 2));
+
+        if (sstar_i6e_scl_picture(w, h, ry, ruv)) {
+            jpe_from_nv12(pic, ry, ruv, swap);
+            return;
+        }
+    }
+    if ((s->regs[R_YUVLDR] & YUVLDR_IMI) ||
+        !jpe_in_dram(s, ya, (uint64_t)ypitch * h) ||
         (!yuv422 && !jpe_in_dram(s, ca, (uint64_t)cpitch * h / 2))) {
         /* fed through IMI by the scaler: the picture it would carry */
         uint8_t px[3];
