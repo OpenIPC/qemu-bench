@@ -372,6 +372,12 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-sp805.py']
         run: python3 qemu/tests/test-xm-sp805.py
 
+      # xmsfc status registers (sr1=, wps=, trace-status=) and the GMAC's
+      # self-clearing FTF that the stock XM530V200 U-Boot spins on.
+      - name: XM flash status and GMAC FTF (xm-sfc, xm-dwmac)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-sfc-status.py']
+        run: python3 qemu/tests/test-xm-sfc-status.py
+
       # sensor=/sensor-addr= and the generic xm-sensor, through xm-i2c.
       - name: XM sensor selection (xm-sensor)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-sensor.py']

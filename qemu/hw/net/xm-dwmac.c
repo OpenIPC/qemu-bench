@@ -75,6 +75,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmDwmacState, XM_DWMAC)
 #define DMA_BUS_DSL(v)  (((v) >> 2) & 0x1f)
 #define DMA_CONTROL_SR  (1u << 1)
 #define DMA_CONTROL_ST  (1u << 13)
+#define DMA_CONTROL_FTF (1u << 20)      /* flush TX FIFO, self-clearing */
 
 #define ST_TI           (1u << 0)
 #define ST_TU           (1u << 2)
@@ -589,7 +590,14 @@ static void xm_dwmac_write(void *opaque, hwaddr off, uint64_t val,
             timer_del(s->rx_start);
             s->rx_running = false;
         }
-        s->control = val;
+        /*
+         * FTF flushes the transmit FIFO and clears itself when that is
+         * done. The model has no FIFO, so it is done at once. The
+         * XM530V200 vendor U-Boot (2014.04, 2022-2023 builds) sets it in
+         * its eth init and spins until it reads back clear: without this
+         * its first tftp/ping never returned.
+         */
+        s->control = val & ~DMA_CONTROL_FTF;
         if (val & DMA_CONTROL_ST) {
             xm_dwmac_tx(s);
         }
