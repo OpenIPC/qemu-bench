@@ -267,7 +267,7 @@ def test_colorkey(qt, m, mon, out, name, video, bg):
     hole = (X + 170, Y + 110)                   # on the video, in the hole
     off = (X + NX, Y + 100)                     # the near-magenta column
     ui = (X + 120, Y + 120)                     # grey UI over the video
-    FB = DRAM + 0x1400000
+    FB = m.get('dram', DRAM) + 0x1400000
     for fmt, bits in ((0x68, (8, 8, 8)), (0x49, (5, 5, 5))):
         buf = bytearray()
         for yy in range(H):
