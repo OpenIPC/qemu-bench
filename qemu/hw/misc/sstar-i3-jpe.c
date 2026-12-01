@@ -224,6 +224,9 @@ static void jpe_from_nv12(JpePic *pic, const uint8_t *ry, const uint8_t *ruv,
     int w = pic->w, x, y;
 
     memcpy(pic->p[0], ry, (size_t)w * pic->h);
+    if (pic->h < 2) {
+        return;                 /* no chroma row: the planes stay zero */
+    }
     for (y = 0; y < pic->ch; y++) {
         const uint8_t *row = ruv + (size_t)MIN(y * (pic->h / 2) / pic->ch,
                                                pic->h / 2 - 1) * w;
