@@ -371,10 +371,27 @@ static const Property fh_pmu_props[] = {
     DEFINE_PROP_UINT32("arc-db-mask", FhPmuState, arc_db_mask, 3),
 };
 
+/*
+ * The doorbell to the ARM is a level the interrupt controller sees; the
+ * ARC's run line is not re-driven: fh-arc and fh-xbus carry whether they
+ * run in their own state.
+ */
+static int fh_pmu_post_load(void *opaque, int version_id)
+{
+    FhPmuState *s = opaque;
+
+    if (s->arc) {
+        qemu_set_irq(s->arc_irq,
+                     !!(s->regs[PMU_DB_TO_ARM >> 2] & s->arc_db_mask));
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_fh_pmu = {
     .name = TYPE_FH_PMU,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = fh_pmu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, FhPmuState, FH_PMU_SIZE / 4),
         VMSTATE_UINT64(pts_latch, FhPmuState),

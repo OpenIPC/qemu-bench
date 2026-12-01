@@ -148,7 +148,9 @@ static void jpeg_encode(void *opaque)
     size_t n;
     int r, x;
 
-    if (w < 2 || h < 2 || !ya || !out || !cap) {
+    /* the block codes at most 4096 x 4096 (its 12-bit macroblock fields) */
+    if (w < 2 || h < 2 || w > 4096 || h > 4096 || stride_in > 8192 ||
+        !ya || !out || !cap) {
         s->regs[J_STATUS / 4] |= 4;
         jpeg_update(s);
         return;
@@ -297,10 +299,17 @@ static void fh_v200_jpeg_init(Object *obj)
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, jpeg_encode, s);
 }
 
+static int fh_v200_jpeg_post_load(void *opaque, int version_id)
+{
+    jpeg_update(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_fh_v200_jpeg = {
     .name = TYPE_FH_V200_JPEG,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = fh_v200_jpeg_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, FhV200JpegState, JPEG_SIZE / 4),
         VMSTATE_TIMER(timer, FhV200JpegState),

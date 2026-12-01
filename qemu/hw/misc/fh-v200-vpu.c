@@ -469,12 +469,20 @@ static void fh_v200_vpu_realize(DeviceState *dev, Error **errp)
     timer_init_ns(&s->done_timer, QEMU_CLOCK_VIRTUAL, vpu_done, s);
 }
 
+static int fh_v200_vpu_post_load(void *opaque, int version_id)
+{
+    vpu_update(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_fh_v200_vpu = {
     .name = TYPE_FH_V200_VPU,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = fh_v200_vpu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, FhV200VpuState, VPU_SIZE / 4),
+        VMSTATE_UINT32_2DARRAY(loop, FhV200VpuState, 2, LOOP_SIZE / 4),
         VMSTATE_INT32(phase, FhV200VpuState),
         VMSTATE_UINT32(frames, FhV200VpuState),
         VMSTATE_TIMER(start_timer, FhV200VpuState),

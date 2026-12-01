@@ -812,13 +812,15 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
          * linked at 0xBFF80000 and the ARM reaches it there, through the
          * DDR repeating up to 0xBFFFFFFF, as it does on the die.
          */
-        for (hwaddr a = FH_DDR_BASE + machine->ram_size;
-             a + machine->ram_size <= 0xC0000000ULL;
+        for (hwaddr a = FH_DDR_BASE + machine->ram_size; a < 0xC0000000ULL;
              a += machine->ram_size) {
             MemoryRegion *alias = g_new(MemoryRegion, 1);
 
+            /* the last window as far as 0xBFFFFFFF, whatever -m divides */
             memory_region_init_alias(alias, NULL, "fullhan.ddr-alias",
-                                     machine->ram, 0, machine->ram_size);
+                                     machine->ram, 0,
+                                     MIN(machine->ram_size,
+                                         0xC0000000ULL - a));
             memory_region_add_subregion(sysmem, a, alias);
         }
         dev = qdev_new("fh-xbus");

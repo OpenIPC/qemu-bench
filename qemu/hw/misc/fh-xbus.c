@@ -80,6 +80,23 @@
 #define TYPE_FH_XBUS "fh-xbus"
 OBJECT_DECLARE_SIMPLE_TYPE(FhXbusState, FH_XBUS)
 
+/* one direction of the codec */
+typedef struct XbAc {
+    uint32_t state;                 /* 0 none, 1 initialised, 2 set, 3 on */
+    uint32_t rate;
+    uint32_t period;                /* samples */
+    uint32_t vol;
+} XbAc;
+
+/* a GetFrame / SendFrame waiting for its data or room */
+typedef struct XbWait {
+    uint8_t queue;
+    uint32_t svc, seq;
+    uint16_t len;
+    uint8_t pl[32];
+    int64_t deadline;
+} XbWait;
+
 #define XB_MAGIC            0x6B706278u     /* "xbpk" */
 #define XB_SYS_MAGIC        0x5B5BB5B5u
 #define XB_TYPE_REQ         0xAA
@@ -121,12 +138,7 @@ struct FhXbusState {
     char *out_wav;
 
     /* the codec: [0] the input, [1] the output */
-    struct {
-        uint32_t state;             /* 0 none, 1 initialised, 2 set, 3 on */
-        uint32_t rate;
-        uint32_t period;            /* samples */
-        uint32_t vol;
-    } ac[2];
+    XbAc ac[2];
     QEMUTimer ai_timer, ao_timer, wait_timer;
     uint32_t ai_slots, ai_wr, ai_have;
     uint64_t ai_pts[128];
@@ -134,14 +146,8 @@ struct FhXbusState {
     uint32_t ao_rd, ao_fill;
     int64_t ai_due, ao_due;         /* the periods' clocks, never re-based */
     /* GetFrame / SendFrame wait, in order, as the firmware's queue does */
-    struct {
-        uint8_t queue;
-        uint32_t svc, seq;
-        uint16_t len;
-        uint8_t pl[32];
-        int64_t deadline;
-    } wait[8];
-    unsigned nwait;
+    XbWait wait[8];
+    uint32_t nwait;
     FILE *wav;
     uint32_t wav_bytes, wav_rate;
     bool ac_timers_up;
@@ -794,7 +800,7 @@ static void xb_tx(FhXbusState *s)
         svc = ldl_le_p(hdr + 12);
         seq = ldl_le_p(hdr + 16);
         slot = (len + XB_HDR + 31) & ~31u;
-        if (magic != XB_MAGIC || len > XB_MAX_PAYLOAD) {
+        if (magic != XB_MAGIC || len > XB_MAX_PAYLOAD || slot >= size) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "fh-xbus: bad packet at %u (magic 0x%08x len %u)\n",
                           rd, magic, len);
@@ -972,6 +978,90 @@ static void fh_xbus_init(Object *obj)
     qdev_init_gpio_in_named(dev, xb_kick, "kick", 1);
 }
 
+static const VMStateDescription vmstate_xb_ac = {
+    .name = "fh-xbus/codec",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(state, XbAc),
+        VMSTATE_UINT32(rate, XbAc),
+        VMSTATE_UINT32(period, XbAc),
+        VMSTATE_UINT32(vol, XbAc),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_xb_wait = {
+    .name = "fh-xbus/wait",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(queue, XbWait),
+        VMSTATE_UINT32(svc, XbWait),
+        VMSTATE_UINT32(seq, XbWait),
+        VMSTATE_UINT16(len, XbWait),
+        VMSTATE_UINT8_ARRAY(pl, XbWait, 32),
+        VMSTATE_INT64(deadline, XbWait),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool xb_nwait_valid(void *opaque, int version_id)
+{
+    return ((FhXbusState *)opaque)->nwait <= ARRAY_SIZE(((FhXbusState *)
+                                                          opaque)->wait);
+}
+
+/* the guard compares against the firmware as the restored DDR holds it */
+static int fh_xbus_post_load(void *opaque, int version_id)
+{
+    FhXbusState *s = opaque;
+
+    g_free(s->fw_copy);
+    s->fw_copy = NULL;
+    if (s->booted && s->fw_guard) {
+        s->fw_copy = g_malloc(s->fw_guard);
+        xb_read(s->fw_addr, s->fw_copy, s->fw_guard);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_fh_xbus = {
+    .name = TYPE_FH_XBUS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = fh_xbus_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(running, FhXbusState),
+        VMSTATE_BOOL(booted, FhXbusState),
+        VMSTATE_BOOL(crashed, FhXbusState),
+        VMSTATE_UINT32(chan_open, FhXbusState),
+        VMSTATE_STRUCT_ARRAY(ac, FhXbusState, 2, 1, vmstate_xb_ac, XbAc),
+        VMSTATE_UINT32(ai_slots, FhXbusState),
+        VMSTATE_UINT32(ai_wr, FhXbusState),
+        VMSTATE_UINT32(ai_have, FhXbusState),
+        VMSTATE_UINT64_ARRAY(ai_pts, FhXbusState, 128),
+        VMSTATE_UINT64(ai_n, FhXbusState),
+        VMSTATE_UINT32(ao_rd, FhXbusState),
+        VMSTATE_UINT32(ao_fill, FhXbusState),
+        VMSTATE_INT64(ai_due, FhXbusState),
+        VMSTATE_INT64(ao_due, FhXbusState),
+        VMSTATE_UINT32(nwait, FhXbusState),
+        VMSTATE_VALIDATE("nwait in range", xb_nwait_valid),
+        VMSTATE_STRUCT_ARRAY(wait, FhXbusState, 8, 1, vmstate_xb_wait,
+                             XbWait),
+        VMSTATE_UINT32(wav_bytes, FhXbusState),
+        VMSTATE_UINT32(wav_rate, FhXbusState),
+        VMSTATE_TIMER(boot_timer, FhXbusState),
+        VMSTATE_TIMER(rx_timer, FhXbusState),
+        VMSTATE_TIMER(ai_timer, FhXbusState),
+        VMSTATE_TIMER(ao_timer, FhXbusState),
+        VMSTATE_TIMER(wait_timer, FhXbusState),
+        VMSTATE_TIMER(guard_timer, FhXbusState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property fh_xbus_props[] = {
     DEFINE_PROP_UINT32("fw-addr", FhXbusState, fw_addr, 0xBFF80000),
     DEFINE_PROP_UINT32("sysinfo-addr", FhXbusState, sysinfo_addr, 0xBFFFE000),
@@ -990,6 +1080,7 @@ static void fh_xbus_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = fh_xbus_realize;
+    dc->vmsd = &vmstate_fh_xbus;
     device_class_set_legacy_reset(dc, fh_xbus_reset);
     device_class_set_props(dc, fh_xbus_props);
 }

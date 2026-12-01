@@ -20,7 +20,8 @@
  *     VPU's tiles, hw/misc/fh-v200-tile.h, bits 3:2 and 6:4 which; else
  *     NV12), F+0x360 (H.264) or F+0x1DC (H.265) the stream buffer, whose
  *     first F+0x250 16-byte units hold the parameter sets the driver writes
- *     before an IDR and which may take F+0x254 units in all;
+ *     before an IDR; F+0x254 is the room after them, in 16-byte units
+ *     (enc.ko: the buffer's size / 16 - F+0x250);
  *   - the result: after the parameter sets, each NAL a 16-byte prefix
  *     ending in its start code and header, then the payload, padded to 16;
  *     F+0x260 the units written, F+0x27C the padding, F+0x290 the NAL count,
@@ -40,6 +41,7 @@
 
 #include "qemu/osdep.h"
 #include "qemu/log.h"
+#include "qemu/units.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
@@ -77,6 +79,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200VeuState, FH_V200_VEU)
 #define BOOT_NS         (100 * SCALE_US)
 #define JOB_NS          (1 * SCALE_MS)
 #define NCHAN           8
+#define VEU_MAX_UNITS       (16 * MiB / 16)
+#define VEU_MAX_HDR_UNITS   (64 * KiB / 16)
 
 typedef struct VeuChan {
     uint32_t key;
@@ -251,9 +255,14 @@ static void veu_job(void *opaque)
     VeuChan *c;
 
     s->mb[MB_AXI / 4] = base_kb;
-    if (w < 16 || h < 16 || cap16 < 2) {
-        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-veu: job %dx%d, %u units\n",
-                      w, h, cap16);
+    /* the room after the parameter sets (F+0x254), and those (F+0x250):
+     * a stream buffer is at most a few MiB, so anything else is a job the
+     * firmware would refuse too */
+    if (w < 16 || h < 16 || cap16 < 2 || cap16 > VEU_MAX_UNITS ||
+        hdr16 > VEU_MAX_HDR_UNITS) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "fh-v200-veu: job %dx%d, %u + %u units\n",
+                      w, h, hdr16, cap16);
         stl_le_p(F + 0x264, 1);
         stl_le_p(F + 0x260, 0);
         F[0x290] = 0;
@@ -273,8 +282,9 @@ static void veu_job(void *opaque)
             h264_enc_parse_headers(&c->h264, hb, (size_t)hdr16 * 16);
         }
     }
-    y = g_malloc((size_t)w * h);
-    uv = g_malloc((size_t)w * h / 2);
+    /* zeroed: an NV12 stride narrower than the picture leaves the rest */
+    y = g_malloc0((size_t)w * h);
+    uv = g_malloc0((size_t)w * h / 2);
     veu_input(s, F, w, h, y, uv);
     cap = (size_t)(cap16 - 1) * 16;
     out = g_malloc(cap + 64);
@@ -311,7 +321,10 @@ static void veu_job(void *opaque)
                       "fh-v200-veu: %s %dx%d %s: %zu bytes of %zu%s\n",
                       h265 ? "H.265" : "H.264", w, h, idr ? "IDR" : "P", n,
                       cap, n ? "" : " (no parameter sets yet)");
-        stl_le_p(F + 0x264, n > cap ? 1 : 0);
+        /* overflow -- also for a P picture with no parameter sets yet
+         * (before the first IDR, or after a restore): the driver then
+         * drops the frame and makes the next an IDR */
+        stl_le_p(F + 0x264, 1);
         stl_le_p(F + 0x260, 0);
         stl_le_p(F + 0x27C, 0);
         F[0x290] = 0;
@@ -530,6 +543,38 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
     timer_init_ns(&s->job_timer, QEMU_CLOCK_VIRTUAL, veu_job, s);
 }
 
+/*
+ * The channels' parameter sets and reconstructions are not migrated: the
+ * first P picture after a restore finds none and overflows, and the
+ * driver's IDR that follows sets them up again.
+ */
+static int fh_v200_veu_post_load(void *opaque, int version_id)
+{
+    FhV200VeuState *s = opaque;
+    int i;
+
+    for (i = 0; i < NCHAN; i++) {
+        veu_chan_free(&s->chan[i]);
+    }
+    veu_update(s);
+    return 0;
+}
+
+static const VMStateDescription vmstate_fh_v200_veu = {
+    .name = TYPE_FH_V200_VEU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = fh_v200_veu_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(mb, FhV200VeuState, 0x40 / 4),
+        VMSTATE_UINT32_ARRAY(topr, FhV200VeuState, 0x100 / 4),
+        VMSTATE_UINT32_ARRAY(lam, FhV200VeuState, 0x100 / 4),
+        VMSTATE_TIMER(boot_timer, FhV200VeuState),
+        VMSTATE_TIMER(job_timer, FhV200VeuState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const Property fh_v200_veu_props[] = {
     /* DIR/veu-<channel>.h264 / .h265: each channel's stream as coded */
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
@@ -540,6 +585,7 @@ static void fh_v200_veu_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = fh_v200_veu_realize;
+    dc->vmsd = &vmstate_fh_v200_veu;
     device_class_set_legacy_reset(dc, fh_v200_veu_reset);
     device_class_set_props(dc, fh_v200_veu_props);
 }

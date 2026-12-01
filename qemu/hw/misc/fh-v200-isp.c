@@ -423,14 +423,22 @@ static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_UINT32("fps", FhV200IspState, fps, 25),
 };
 
+static int fh_v200_isp_post_load(void *opaque, int version_id)
+{
+    isp_update(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ispp, FhV200IspState, ISPP_REGS / 4),
         VMSTATE_UINT32_ARRAY(ispf, FhV200IspState, ISPF_REGS / 4),
         VMSTATE_BOOL(running, FhV200IspState),
+        VMSTATE_INT64(frame_due, FhV200IspState),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),
