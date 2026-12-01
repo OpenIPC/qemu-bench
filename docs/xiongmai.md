@@ -993,8 +993,9 @@ Interrupt blocks follow XM530's shape, enable at +0 and status at +0xC:
   - Off by default, so existing images behave as before.
   - `-global xm-sfc.sr1=0x1c` powers SR1 up with BP0-2 set, as a vendor
     image may leave it.
-  - `-global xm-sfc.trace-status=on` logs every status write and 0x98
-    (`xm-sfc: status write 0x11 = 0x00`). The stock XM530V200 U-Boot writes
+  - `-global xm-sfc.trace-status=on` logs every status write, 0x98, and on
+    SPI NAND every 0x1F feature write (`xm-sfc: status write 0x11 = 0x00`,
+    `xm-sfc: NAND feature write 0xa0 = 0x00`). The stock XM530V200 U-Boot writes
     SR3 = 0 at every boot, before its prompt; anything after that is the
     guest's. That is how a backup run is checked to have changed nothing
     (OpenIPC U-Boot's RAM build, chainloaded from the stock one: no status

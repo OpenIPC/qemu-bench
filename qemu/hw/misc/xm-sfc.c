@@ -57,8 +57,9 @@
  * Two limits: the BP bits in SR1 are stored but never enforced, so with WPS
  * clear nothing is protected; and SR1 and SR3 survive a machine reset but not
  * a QEMU restart -- flash-file holds the array only, and "wps" and "sr1" set
- * the power-up state of every run. "trace-status" logs each status write and
- * 0x98, to check that a guest which must leave the chip alone does.
+ * the power-up state of every run. "trace-status" logs each status write,
+ * 0x98 and (NAND) each 0x1F feature write, to check that a guest which must
+ * leave the chip alone does.
  *
  * SPI NAND (v2, "nand-file"): the controller in NAND mode, as the vendor
  * U-Boot's xmsfc_v2_nand.c drives it. Raw pages of 2048 data + 64 spare
@@ -315,7 +316,8 @@ static bool xm_sfc_is_status_write(uint32_t cmd)
 
 static void xm_sfc_write_reg(XmSfcState *s)
 {
-    if (s->trace_status) {
+    /* Only what does write a status register: v1 brings every OP4 here */
+    if (s->trace_status && xm_sfc_is_status_write(s->cmd)) {
         qemu_log("xm-sfc: status write 0x%02x = 0x%0*x\n", s->cmd,
                  s->bsel >= 1 ? 4 : 2, s->srw & (s->bsel >= 1 ? 0xffff : 0xff));
     }
@@ -620,6 +622,10 @@ static void xm_sfc_nand_op(XmSfcState *s, uint32_t op)
         case 0x1F:
             f = xm_sfc_nand_feature(s);
             if (f) {
+                if (s->trace_status) {
+                    qemu_log("xm-sfc: NAND feature write 0x%02x = 0x%02x\n",
+                             s->addr & 0xff, s->srw & 0xff);
+                }
                 *f = s->srw & 0xff;
             }
             break;

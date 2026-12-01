@@ -3,8 +3,10 @@
 
 - sr1= sets SR1 at power-up (BP bits), read back with 0x05; wps=on sets
   SR3.WPS.
-- trace-status=on logs every status write and the global unlock (0x98), so
-  a run that must leave the chip alone (a backup) can be checked to.
+- trace-status=on logs every status write, the global unlock (0x98) and a
+  SPI NAND feature write (0x1F), so a run that must leave the chip alone (a
+  backup) can be checked to; an OP4 that writes no status register (v1
+  brings every OP4 there) is not logged.
 - DMA_CONTROL bit 20 (flush TX FIFO) reads back clear: the stock XM530V200
   U-Boot spins on it in its Ethernet init.
 
@@ -12,7 +14,7 @@ No guest: QEMU runs under qtest and this script writes the registers.
 
     python3 qemu/tests/test-xm-sfc-status.py [--qemu PATH]
 """
-import argparse, os, sys
+import argparse, os, sys, tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -22,6 +24,10 @@ SFC = 0x100F4000
 ADDR, OP, CMD, SRW, RW_NUM, R_SR_ID = 0x0C, 0x10, 0x14, 0x18, 0x1C, 0x30
 GMAC_DMA_CONTROL = 0x10010000 + 0x1018
 FTF, ST = 1 << 20, 1 << 13
+
+
+V1_SFC = 0x100F0000                      # XM510
+V1_OP, V1_CMD, V1_SRW, V1_BSEL = 0x08, 0x0C, 0x10, 0x18
 
 
 def rdsr(q, opcode):
@@ -84,6 +90,42 @@ def main():
               'defaults: SR1 and SR3 clear')
     finally:
         q.close()
+
+    # v1 (XM510): every OP4 reaches the status-write path; only real status
+    # write opcodes are logged.
+    q = QTest(a.qemu, 'xm510', ('-global', 'xm-sfc.trace-status=on',))
+    log = os.path.join(q.dir, 'qemu.err')
+    try:
+        for opcode in (0x02, 0x01):
+            q.writel(V1_SFC + V1_CMD, opcode)
+            q.writel(V1_SFC + V1_SRW, 0)
+            q.writel(V1_SFC + V1_BSEL, 0)
+            q.writel(V1_SFC + V1_OP, 4)
+        q.readl(V1_SFC + V1_OP)
+        text = open(log).read()
+        check('status write 0x02' not in text, 'v1: OP4 0x02 is not logged as a status write')
+        check('xm-sfc: status write 0x01 = 0x00' in text, 'v1: OP4 0x01 is')
+    finally:
+        q.close()
+
+    # SPI NAND: a feature write (0x1F) to A0, the protection register.
+    with tempfile.NamedTemporaryFile(suffix='.nand') as nand:
+        nand.write(b'\xff' * (64 * 2112))
+        nand.flush()
+        q = QTest(a.qemu, 'xm530v200', ('-global', 'xm-sfc.nand-file=' + nand.name,
+                                        '-global', 'xm-sfc.trace-status=on'))
+        log = os.path.join(q.dir, 'qemu.err')
+        try:
+            q.writel(SFC + CMD, 0x1F)
+            q.writel(SFC + ADDR, 0xA0)
+            q.writel(SFC + SRW, 0x00)
+            q.writel(SFC + RW_NUM, 0)
+            q.writel(SFC + OP, 4)
+            q.readl(SFC + OP)
+            check('xm-sfc: NAND feature write 0xa0 = 0x00' in open(log).read(),
+                  'NAND: feature write to A0 logged')
+        finally:
+            q.close()
 
     print('%d failure(s)' % fails if fails else 'all passed')
     sys.exit(1 if fails else 0)
