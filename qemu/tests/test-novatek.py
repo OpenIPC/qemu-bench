@@ -4657,6 +4657,58 @@ def ftiic_byte(qt, data=None, start=False, stop=False, nak=False):
     return sr
 
 
+NA51068_LCD = 0xFDA00000
+NA51068_HDMI = 0xFD900000
+
+
+def screendump_ppm(mon, ppm, size):
+    """The HMP monitor's screendump; the header and the pixels"""
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(mon)
+    c.sendall(('screendump %s\n' % ppm).encode())
+    for i in range(50):
+        if os.path.exists(ppm) and os.path.getsize(ppm) >= size:
+            break
+        time.sleep(0.1)
+    c.close()
+    hdr = open(ppm, 'rb').read().split(b'\n', 3)
+    return hdr[1], hdr[3]
+
+
+def test_nt98323_display(qemu, tmp):
+    print('nt98323: LCD310 (vtc=on) and the HDMI transmitter')
+    mon = os.path.join(tmp, 'nt98323-lcd.mon')
+    qt = QTest(qemu, 'nt98323',
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    try:
+        check('HDMI: pixel clock stable, a sink plugged in and powered',
+              qt.readl(NA51068_HDMI) >> 12 & 7, 7)
+        # 320x240 RGB888 in 32 bits, as the boot logo's plane 0: the left
+        # half red, the right half blue, the top byte zero (ignored)
+        fb = 0x1000000
+        qt.write(fb, b''.join(struct.pack('<I', 0xFF0000 if x < 160
+                                          else 0x0000FF)
+                              for y in range(240) for x in range(320)))
+        qt.writel(NA51068_LCD + 0x010, fb)
+        qt.writel(NA51068_LCD + 0x018, 240 << 16 | 320)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 2)
+        qt.writel(NA51068_LCD + 0x808, 40 << 16 | 320)      # sync, active
+        qt.writel(NA51068_LCD + 0x810, 5 << 16 | 240)
+        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-off.ppm'),
+                                  320 * 240 * 3)
+        check('timing generator off: the VTC size, black',
+              (size, px[:3], px[-3:]), (b'320 240', b'\0\0\0', b'\0\0\0'))
+        qt.writel(NA51068_LCD + 0x800, 0x00090083)          # VTC enable
+        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-on.ppm'),
+                                  320 * 240 * 3)
+        def pixel(x, y):
+            return tuple(px[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
+        check('timing generator on: plane 0 RGB888, red left, blue right',
+              (pixel(40, 120), pixel(280, 120)), ((255, 0, 0), (0, 0, 255)))
+    finally:
+        qt.close()
+
+
 def test_nt98323_periph(qemu, tmp):
     print('nt98323: GPIO, I2C, DMA, SD, USB, RTC, PWM, IR, thermal, '
           'security engines')
@@ -5779,6 +5831,7 @@ def run(args, tmp):
     test_nand_stand_in(args.qemu, args.qemu_aarch64, tmp)
     test_nt98323(args.qemu, tmp)
     test_nt98323_periph(args.qemu, tmp)
+    test_nt98323_display(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
     test_spi_migration(args.qemu, tmp)

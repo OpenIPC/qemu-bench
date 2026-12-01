@@ -50,6 +50,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
@@ -84,6 +85,7 @@ struct NvtCgState {
     qemu_irq clk_en[CG_CLK_EN_LINES];
     uint8_t layout;
     uint32_t sleep_reg;
+    bool trace;
 };
 
 /* PLL ratio registers (RATE0; RATE1 / RATE2 follow) and the ratios the
@@ -265,6 +267,11 @@ static void nvt_cg_write(void *opaque, hwaddr offset, uint64_t val,
     uint32_t changed = s->regs[offset / 4] ^ val;
     int bit, line;
 
+    if (s->trace) {
+        qemu_log_mask(LOG_UNIMP, "nvt-cg: 0x%05x <- 0x%08x\n",
+                      (unsigned)offset, (uint32_t)val);
+    }
+
     /*
      * U-Boot's clock.c sets PLL16 to the tree's cpu freq (1400 MHz on the
      * EVB boards) before booting Linux, which would then take periph_clk as
@@ -397,6 +404,7 @@ static const VMStateDescription vmstate_nvt_cg = {
 static const Property nvt_cg_properties[] = {
     DEFINE_PROP_UINT8("layout", NvtCgState, layout, 0),
     DEFINE_PROP_UINT32("sleep-reg", NvtCgState, sleep_reg, CG_SLEEP_MODE),
+    DEFINE_PROP_BOOL("trace", NvtCgState, trace, false),
 };
 
 static void nvt_cg_class_init(ObjectClass *klass, const void *data)
