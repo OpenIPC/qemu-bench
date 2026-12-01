@@ -427,6 +427,7 @@ config HISILICON
     select HISI_FEMAC
     select HISI_GMAC
     select HISI_HIETH_SF
+    select XM_DWMAC
     select I2C
     select HISI_I2C
     select CMSDK_APB_WATCHDOG
