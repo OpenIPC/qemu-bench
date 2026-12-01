@@ -26,7 +26,6 @@ the serial console; --set changes any key.
 Boot it (on a copy: the guest writes back to the file):
 
     qemu-system-arm -M hi3536cv100,flash-file=flash.bin,gpio-high=0:0x38,codec=nau88c10 \\
-        -global hisi-fmc.nand-jedec=0xEFAA21 -global hisi-fmc.nand-oob-size=64 \\
         -global hisi-gmac.phy-id=0x1cc915 -global hisi-gmac.phy-bcast=on \\
         -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.108:80 \\
         -serial mon:stdio

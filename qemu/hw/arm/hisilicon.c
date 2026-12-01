@@ -4881,6 +4881,13 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * only bits 6 / 10 set, a 128 MiB NAND dump probed as SPI NOR,
      * found nothing, and `nand read` had no device. */
     .sysstat_nand_strap = 1u << 8,
+    /* Its NVRs' SPI NAND: a Winbond W25N01GV (64 spare bytes a page).  The
+     * vendor U-Boots' tables have no GigaDevice GD5F (the hisi-fmc
+     * default): Dahua's NVR2XXX-W-4KS2 and another vendor's 2018 U-Boot
+     * found no NAND and called through an empty mtd op.  Both list the
+     * W25N01GV, as the SDK's does. */
+    .fmc_nand_jedec     = 0xEFAA21,
+    .fmc_nand_oob_size  = 64,
 
     .dma_base           = 0x10060000,       /* hi3536c.dtsi hidmac */
     .dma_type           = "hisi-regbank",
@@ -6455,6 +6462,14 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->fmc_flash_cs && fmc_type && !strcmp(fmc_type, "hisi-sfc350") &&
             object_property_get_uint(OBJECT(fmc), "flash-cs", NULL) == 0xff) {
             qdev_prop_set_uint8(fmc, "flash-cs", c->fmc_flash_cs);
+        }
+        /* The SoC's boards' SPI NAND, unless -global hisi-fmc.nand-jedec
+         * chose one. */
+        if (c->fmc_nand_jedec &&
+            (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc")) &&
+            object_property_get_uint(OBJECT(fmc), "nand-jedec", NULL) == 0) {
+            qdev_prop_set_uint32(fmc, "nand-jedec", c->fmc_nand_jedec);
+            qdev_prop_set_uint32(fmc, "nand-oob-size", c->fmc_nand_oob_size);
         }
 
         /*

@@ -197,13 +197,11 @@ and its protocol on 37777:
 ```bash
 python3 qemu-boot/dahua-pkg2flash.py DH_NVR2XXX-W-4KS2_MultiLang_V3.216.0000000.0.R.180705.bin dahua.bin
 qemu-system-arm -M hi3536cv100,flash-file=dahua.bin,gpio-high=0:0x38,codec=nau88c10 \
-    -global hisi-fmc.nand-jedec=0xEFAA21 -global hisi-fmc.nand-oob-size=64 \
     -global hisi-gmac.phy-id=0x1cc915 -global hisi-gmac.phy-bcast=on \
     -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.108:80
 ```
 
-Each option is the board, not a workaround. Its U-Boot knows no GD5F NAND
-(the W25N01GV ID). Its kernel accepts only PHY IDs it knows, and with no
+Each option is the board, not a workaround. Its kernel accepts only PHY IDs it knows, and with no
 `reg` in the DT PHY node it scans the bus and keeps an RTL8211 only at the
 broadcast address 0: the board's RTL8211EG is `phy-id=0x1cc915`,
 `phy-bcast=on`. `gpio-high=BANK:MASK` (any HiSilicon machine) straps GPIO
@@ -213,7 +211,27 @@ DHI-NVR2104-W-4KS2; all low is a DH-NVR2204-HDS3 and the application shows
 NAU88C10 at 0x1a (`nau88c10`, the NAU8810 register map). GPIO13_5 is the
 reset button (pulled up in the machine: held low, U-Boot erases the
 configuration and resets), SYSSTAT bit 8 the SPI NAND strap. The environment
-keeps `dh_keyboard=0`; at 1 the kernel turns its console off.
+keeps `dh_keyboard=0`; at 1 the kernel turns its console off. The machine's
+SPI NAND is a W25N01GV (`fmc_nand_jedec`): the vendor U-Boots' tables have
+no GD5F, the `hisi-fmc` default.
+
+**Xiongmai NVR (Hi3536C).** A NBD8025R-PL NOR dump (V4.03.R11.7601) boots
+the same machine to Sofia's GUI, web on 80 and DVRIP on 34567. Its U-Boot
+is a `u-boot-z` (LZMA at 0x4a00); a dump's environment (0x40000, 64 KiB) may
+be erased, and the kernel keeps its console off unless the XMINFO block
+U-Boot passes says `xmuart=0`; `xmauto=1` starts Sofia. Its DT straps the PHY
+at MDIO address 2:
+
+```bash
+python3 qemu-boot/uboot-env.py --offset 0x40000 --size 0x10000 --uboot-at 0x4a00 \
+    nor.bin xmuart=0 xmauto=1
+qemu-system-arm -M hi3536cv100,flash-file=nor.bin -m 512M -global hisi-gmac.phy-addr=2 \
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.9:80
+```
+
+Its codec (an ES8310) and AT24C16 EEPROM sit on a GPIO-bit-banged I2C and
+are not modelled (they read 0xff). A third vendor's NAND NVR, an owner's
+dump, boots as is to its setup wizard.
 
 `test-vtund-tunnel.sh` boots the image twice on a QEMU socket network and
 runs each guest's script as PID 1 from the kernel command line
