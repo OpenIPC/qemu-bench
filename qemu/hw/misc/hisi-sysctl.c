@@ -15,6 +15,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "system/runstate.h"
 
@@ -38,6 +39,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiSysctlState, HISI_SYSCTL)
  * bootrom/hi3516av300/re/start.S, clear_remap_start).  Cleared by reset.
  */
 #define SC_CTRL_REMAP_CLEAR     (1 << 8)
+
+/*
+ * SC_CTRL TIMERENxOV (bits 16/18/20/22, timers 0-3): 1 counts the bus
+ * clock, 0 the 3 MHz reference, which is the reset state.  Bootloaders
+ * set them (vendor U-Boot timer_init); 3.0.8-era kernels assume they are
+ * set.  Driven out on "timer-clk-sel" for an SP804 with a ref-freq.
+ */
+#define SC_CTRL_TIMEREN_OV(n)   (1u << (16 + 2 * (n)))
+#define HISI_SYSCTL_NTIMERS     4
 
 /*
  * SC_CTRL[2:0] requests a system clock mode (2 = slow, 4 = normal) and
@@ -88,7 +98,18 @@ struct HisiSysctlState {
     uint32_t por_regs[HISI_SYSCTL_NREGS];
     bool por_valid;
     qemu_irq remap_clear;       /* SC_CTRL bit 8 level */
+    qemu_irq timer_clk_sel[HISI_SYSCTL_NTIMERS];   /* SC_CTRL TIMERENxOV */
 };
+
+static void hisi_sysctl_update_timer_clk(HisiSysctlState *s)
+{
+    int n;
+
+    for (n = 0; n < HISI_SYSCTL_NTIMERS; n++) {
+        qemu_set_irq(s->timer_clk_sel[n],
+                     !!(s->regs[0] & SC_CTRL_TIMEREN_OV(n)));
+    }
+}
 
 static uint64_t hisi_sysctl_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -162,6 +183,7 @@ static void hisi_sysctl_write(void *opaque, hwaddr offset,
     case 0x00: /* SC_CTRL */
         s->regs[0] = (uint32_t)val;
         qemu_set_irq(s->remap_clear, !!(val & SC_CTRL_REMAP_CLEAR));
+        hisi_sysctl_update_timer_clk(s);
         break;
     case 0x88: /* V1 chip ID register — read-only, drop writes */
         break;
@@ -189,6 +211,8 @@ static void hisi_sysctl_init(Object *obj)
                           TYPE_HISI_SYSCTL, HISI_SYSCTL_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->remap_clear, "remap-clear", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), s->timer_clk_sel, "timer-clk-sel",
+                             HISI_SYSCTL_NTIMERS);
 }
 
 static void hisi_sysctl_reset(DeviceState *dev)
@@ -211,6 +235,8 @@ static void hisi_sysctl_reset(DeviceState *dev)
         memcpy(s->regs, s->por_regs, sizeof(s->regs));
     }
     s->regs[0] &= ~SC_CTRL_REMAP_CLEAR;
+    /* The timers keep no clock state of their own across a reset. */
+    hisi_sysctl_update_timer_clk(s);
 }
 
 static const Property hisi_sysctl_properties[] = {
@@ -222,10 +248,28 @@ static const Property hisi_sysctl_properties[] = {
     DEFINE_PROP_UINT32("sysres-offset", HisiSysctlState, sysres_offset, 0x04),
 };
 
+/*
+ * The registers, so SC_CTRL survives a snapshot or migration.  Its outputs
+ * are not re-driven on load: each consumer migrates the level it holds
+ * (sp804 clk_sel), so both sides arrive in agreement.
+ */
+static const VMStateDescription vmstate_hisi_sysctl = {
+    .name = TYPE_HISI_SYSCTL,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, HisiSysctlState, HISI_SYSCTL_NREGS),
+        VMSTATE_UINT32_ARRAY(por_regs, HisiSysctlState, HISI_SYSCTL_NREGS),
+        VMSTATE_BOOL(por_valid, HisiSysctlState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static void hisi_sysctl_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     device_class_set_props(dc, hisi_sysctl_properties);
+    dc->vmsd = &vmstate_hisi_sysctl;
     device_class_set_legacy_reset(dc, hisi_sysctl_reset);
 }
 
