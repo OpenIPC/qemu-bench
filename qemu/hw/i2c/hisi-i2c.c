@@ -35,9 +35,9 @@
  *
  * Execution model: when the guest sets CTRL1.START, the program runs
  * synchronously until it either terminates (EXIT / end of slots) or
- * stalls at a TX_FIFO opcode with an empty TX FIFO.  A subsequent
- * write to TXF resumes execution.  RX_FIFO opcodes push bytes the
- * guest later drains via RXF reads.
+ * stalls at a TX_FIFO opcode with an empty TX FIFO, raising the TX
+ * interrupt.  A subsequent write to TXF resumes execution.  RX_FIFO
+ * opcodes push bytes the guest later drains via RXF reads.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -272,7 +272,15 @@ static void hisi_i2c_run(HisiI2cState *s)
 
         case CMD_TX_FIFO:
             if (s->txf_len == 0) {
-                /* Stall until guest refills TXF. */
+                /*
+                 * Stall until guest refills TXF.  The FIFO is below its
+                 * water mark, which raises the TX interrupt: the 4.9
+                 * i2c-hibvt driver in interrupt mode (a DT interrupt, as
+                 * on the Hi3536DV100) starts the program with the FIFO
+                 * empty and fills it from that interrupt.
+                 */
+                s->intr_raw |= INTR_TX_MASK;
+                hisi_i2c_update_irq(s);
                 return;
             }
             if (s->active && !s->is_read) {

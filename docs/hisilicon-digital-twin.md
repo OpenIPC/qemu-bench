@@ -401,6 +401,51 @@ The twin's frame times match the board's to 1 %.
 `qemu/tests/test-hisi-aiao.py` checks the rings, rates and interrupts under
 qtest (CI).
 
+### WAV files and the playback heard
+
+- `-global hisi-aiao.out-wav=FILE` writes what the heard playback channel
+  sends, sample for sample at the programmed rate in guest time (16-bit,
+  the channel's first two slots), whatever the host's audio does. The
+  header is kept current, so the file is whole whenever QEMU stops.
+- `-global hisi-aiao.in-wav=FILE` is what capture channel 0 records: a
+  16-bit PCM WAV, its first channel, at the file's own rate against the
+  channel's, looped.
+- The heard playback channel, for the audiodev and `out-wav`, is the one
+  started last, mono or stereo as programmed.
+
+### Hi3536DV100
+
+The NVR's AIAO is the same block at 0x13040000, SPI 32
+(`hi3536dv100.dtsi` audio@13040000). Its `aio.ko` HAL has the same
+channel blocks, pointers, interrupt bits and divider codes. Its NCOs
+divide 786.432 MHz, not 1800 MHz: `AIAOGetMclkCfg` gives 0x200000 for a
+12.288 MHz MCLK, 0x155555 for 8.192 MHz, 0x1d6666 for 11.2896 MHz
+(`hisi-aiao.clk-hz`, set from the SoC table's `aiao_clk_hz`). It has
+one capture channel (AI device 0, I2S) and two playback channels (AO
+device 0, I2S; AO device 1, the HDMI transmitter's input).
+
+Boards that take sound in have a TI TLV320AIC31 on I2C 0 at 0x18. `-M
+hi3536dv100,codec=tlv320aic31` adds it (`tlv320aic31`: the datasheet's
+two register pages, page select, auto-increment, soft reset to the reset
+values, the power status registers). The SDK's `tlv_320aic31.ko` writes
+0xaa to its register 2 and reads it back, and refuses to load without
+it, so `/dev/tlv320aic31` says the board has an input. The I2C
+controller has its interrupt (SPI 10): the kernel's i2c-hibvt sees one in
+the device tree and then feeds the TX FIFO from it.
+
+What vigil (an NVR application) does with it, as measured:
+
+| | Programmed | Result |
+|---|---|---|
+| HDMI sound | AO 1, 48 kHz stereo, 4 KiB transfers | a camera's 1 kHz G.711A tone in `out-wav` at 1000 Hz, 48 kHz stereo |
+| Talk | AI 0, 16 kHz, two I2S slots, 1280-byte transfers | `in-wav`'s 440 Hz reaches the camera as G.711A (with the AI channel's user frame depth set; `ai.ko`'s `HI_MPI_AI_GetFrame` returns nothing without it) |
+
+```sh
+qemu-system-arm -M hi3536dv100,flash-file=flash.bin,codec=tlv320aic31 -m 512M \
+    -kernel uImage -append "mem=160M console=ttyAMA0,115200 rootfstype=squashfs init=/init" \
+    -global hisi-aiao.out-wav=hdmi.wav -global hisi-aiao.in-wav=mic.wav ...
+```
+
 ## Open questions
 
 - **Which camera to twin and validate first:** an EV300 or GK7205V200

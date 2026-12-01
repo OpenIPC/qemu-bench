@@ -3601,6 +3601,9 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .num_i2c            = 1,
     .i2c_bases          = { 0x120c0000 },
     .i2c_type           = "hisi-i2c",        /* HiBVT IP */
+    /* hi3536dv100.dtsi i2c@120c0000 interrupts <0 10 4>: i2c-hibvt waits
+     * for it ("tx timeout" on every transfer when it goes nowhere) */
+    .i2c_irqs           = { 10 },
 
     .rtc_base           = 0x120b0000,
     .rtc_irq            = 5,
@@ -3641,6 +3644,12 @@ static const HisiSoCConfig hi3536dv100_soc = {
      * hi_drv_jpeg_reg.h JPGD_CRG_REG_PHYADDR 0x120400a0). */
     .jpgd_irq           = 31,
     .jpgd_crg_offset    = 0xa0,
+    /* AIAO: hi3536dv100.dtsi audio@13040000, interrupts <0 32 4>; the
+     * V4 block, its NCOs over 786.432 MHz (aio.ko's AIAOGetMclkCfg:
+     * 0x200000 for a 12.288 MHz MCLK) */
+    .aiao_base          = 0x13040000,
+    .aiao_irq           = 32,
+    .aiao_clk_hz        = 786432000,
 
     .num_regbanks       = 12,
     .regbanks           = {
@@ -4764,6 +4773,7 @@ typedef struct {
     MachineState parent_obj;
     char *sensor;
     char *flash_file;
+    char *codec;
 } HisiMachineState;
 
 /* ── Appended DTB fixup ────────────────────────────────────────────── */
@@ -6628,6 +6638,9 @@ static void hisilicon_common_init(MachineState *machine,
         DeviceState *aiao = qdev_new(c->aiao_type ? c->aiao_type
                                                    : "hisi-aiao");
         SysBusDevice *busdev = SYS_BUS_DEVICE(aiao);
+        if (c->aiao_clk_hz) {
+            qdev_prop_set_uint32(aiao, "clk-hz", c->aiao_clk_hz);
+        }
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->aiao_base);
         sysbus_connect_irq(busdev, 0, pic[c->aiao_irq]);
@@ -7181,6 +7194,29 @@ static void hisilicon_common_init(MachineState *machine,
         }
     }
 
+    /*
+     * The board's audio codec on I2C 0, where it has one: codec=tlv320aic31
+     * (the NVR boards' sound input, 7-bit address 0x18)
+     */
+    {
+        HisiMachineState *hms = (HisiMachineState *)machine;
+
+        if (hms->codec && strcmp(hms->codec, "none")) {
+            if (strcmp(hms->codec, "tlv320aic31")) {
+                error_report("codec '%s': tlv320aic31 or none", hms->codec);
+                exit(1);
+            }
+            if (c->num_i2c < 1 || !i2c_devs[0]) {
+                error_report("codec '%s' requested but this SoC has no I2C",
+                             hms->codec);
+                exit(1);
+            }
+            i2c_slave_create_simple(
+                I2C_BUS(qdev_get_child_bus(i2c_devs[0], "i2c")),
+                "tlv320aic31", 0x18);
+        }
+    }
+
     if (viu) {
         sysbus_realize(SYS_BUS_DEVICE(viu), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(viu), 0, viu_base);
@@ -7367,6 +7403,20 @@ static void hisi_machine_set_sensor(Object *obj, const char *value,
     s->sensor = g_strdup(value);
 }
 
+static char *hisi_machine_get_codec(Object *obj, Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    return g_strdup(s->codec);
+}
+
+static void hisi_machine_set_codec(Object *obj, const char *value,
+                                   Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    g_free(s->codec);
+    s->codec = g_strdup(value);
+}
+
 static char *hisi_machine_get_flash_file(Object *obj, Error **errp)
 {
     HisiMachineState *s = (HisiMachineState *)obj;
@@ -7413,6 +7463,10 @@ static void hisi_machine_set_flash_file(Object *obj, const char *value,
             "SPI NOR flash image to attach to the SoC's flash "      \
             "controller (forwards to whichever device the machine "  \
             "instantiates: hisi-fmc or hisi-sfc350).");              \
+        object_class_property_add_str(oc, "codec",                   \
+            hisi_machine_get_codec, hisi_machine_set_codec);         \
+        object_class_property_set_description(oc, "codec",           \
+            "Audio codec on I2C 0: tlv320aic31 or none (default)");  \
         if (config.max_cpus > 0) {                                   \
             mc->max_cpus = config.max_cpus;                          \
         }                                                            \

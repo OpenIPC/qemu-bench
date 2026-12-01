@@ -15,6 +15,11 @@ the monitor's screendump:
   - the same layer in ARGB8888 with half alpha, blended over it;
   - a video layer in YCbCr 4:2:0 semi-planar (NV21) under the graphics,
     in the mixer's priority order;
+  - the graphics layer's colour key: a magenta hole in an opaque UI shows
+    the video beneath it, with the key range and mask HiFB's
+    FBIOPUT_COLORKEY programs (HIFB_DRV_ColorConvert) in ARGB8888 and in
+    ARGB1555; a colour one step off the key stays; mode 1 keys the
+    colours outside the range instead;
   - the vertical timing interrupt: latched each frame, masked status,
     write 1 to clear, the GIC line; regup cleared by the next frame;
   - HDMI TX: hot plug, and the sink's EDID read through the DDC master
@@ -49,14 +54,16 @@ DRAM = 0x80000000
 V400 = dict(vou=0x13020000, sta=0x04, msksta=0x08, msk=0x0c,
             iop=1 << 4, regup=1, bkg_bits=10, full=True,
             g_addr=0x10, g_stride=0x1c, g_shift=4, g_ireso=0x20,
-            g_cbm=0x30, g_kmax=0x34, g_kmin=0x38, g_df=0x80, g_dl=0x84,
+            g_cbm=0x30, g_kmax=0x34, g_kmin=0x38, g_cmask=0x3c,
+            g_df=0x80, g_dl=0x84,
             v_cbm=0x38, v_area=0x200, v_area_en=None,
             hdmi='v2', gicd=0x10301000)
 # Hi3520DV200 (vou_reg.h of hi3520d, offsets compiled from VOU_REGS_S)
 V300 = dict(vou=0x205c0000, sta=0xce04, msksta=0xce08, msk=0xce0c,
             iop=1 << 7, regup=0, bkg_bits=8, full=False,
             g_addr=0x08, g_stride=0x0c, g_shift=0, g_ireso=0x20,
-            g_cbm=0x10, g_kmax=0x14, g_kmin=0x18, g_df=0x2c, g_dl=0x30,
+            g_cbm=0x10, g_kmax=0x14, g_kmin=0x18, g_cmask=0x1c,
+            g_df=0x2c, g_dl=0x30,
             v_cbm=0x34, v_area=0x400, v_area_en=0xc04,
             hdmi='sii', gicd=None)     # a9mpcore: secure GIC, see below
 
@@ -208,6 +215,82 @@ def argb1555(a, r, g, b):
         2, 'little')
 
 
+def hifb_colorkey(qt, m, key, bits, va0, va1, mode=0):
+    """HIFB_DRV_ColorConvert + HAL_GRAPHIC_SetColorKey*: key is the pixel
+    value in the layer's format, bits its R / G / B widths (offsets from
+    the top down); the range is the key widened to 8 bits, up to the
+    bits the blue lacks, and the mask is each component's own bits"""
+    g = m['vou'] + m['g']
+    rl, gl, bl = bits
+    r = (key >> (gl + bl)) << (8 - rl) & 0xff
+    gr = (key >> bl) << (8 - gl) & 0xff
+    b = key << (8 - bl) & 0xff
+    low = 0xff >> bl
+    kmin = r << 16 | gr << 8 | b
+    kmax = (r | low) << 16 | (gr | low) << 8 | (b | low)
+    msk = (~(0xff >> rl) & 0xff) << 16 | (~(0xff >> gl) & 0xff) << 8 | \
+        (~(0xff >> bl) & 0xff)
+    qt.writel(g + m['g_kmax'], va0 << 24 | kmax)
+    qt.writel(g + m['g_kmin'], va1 << 24 | kmin)
+    qt.writel(g + m['g_cmask'], msk)
+    qt.writel(g + m['g_cbm'], 1 << 14 | mode << 15 | 1 << 12 | 0xff)
+
+
+def test_colorkey(qt, m, mon, out, name, video, bg):
+    """An opaque grey UI over the video with a magenta hole keyed out"""
+    VX, VY, VW, VH = video
+    W, H, X, Y = 320, 180, 100, 80
+    HX0, HY0, HX1, HY1 = 150, 90, 250, 150      # the hole, layer coords
+    NX = 200                                    # a column one step off
+    grey = (0x60, 0x60, 0x60)
+    orange = (0xff, 0x80, 0)
+    hole = (X + 170, Y + 110)                   # on the video, in the hole
+    off = (X + NX, Y + 100)                     # the near-magenta column
+    ui = (X + 120, Y + 120)                     # grey UI over the video
+    FB = DRAM + 0x1400000
+    for fmt, bits in ((0x68, (8, 8, 8)), (0x49, (5, 5, 5))):
+        buf = bytearray()
+        for yy in range(H):
+            for xx in range(W):
+                inside = HX0 <= xx < HX1 and HY0 <= yy < HY1
+                c = (0xff, 0, 0xff) if inside else grey
+                if inside and xx == NX:
+                    c = (0xf7, 0, 0xff)         # off in ARGB1555 too
+                if fmt == 0x68:
+                    buf += (0xff000000 | c[0] << 16 | c[1] << 8 |
+                            c[2]).to_bytes(4, 'little')
+                else:
+                    buf += argb1555(1, *c)
+        qt.write(FB, bytes(buf))
+        bpp = 4 if fmt == 0x68 else 2
+        tag = 'ARGB8888' if fmt == 0x68 else 'ARGB1555'
+        start_gx(qt, m, FB, W * bpp, X, Y, W, H, fmt, 0x00, 0xff)
+        img = screendump(qt, mon, os.path.join(out, name + '-nokey.ppm'))
+        check('%s, no key: the hole is magenta' % tag,
+              px(img, *hole), (0xff, 0, 0xff))
+        key = 0xff00ff if fmt == 0x68 else 0x7c1f
+        hifb_colorkey(qt, m, key, bits, 0x00, 0xff)
+        img = screendump(qt, mon, os.path.join(
+            out, '%s-colorkey-%s.ppm' % (name, tag.lower())))
+        check('%s keyed: the video shows in the hole' % tag,
+              near(px(img, *hole), orange, 8), True)
+        check('%s keyed: the UI round it stays grey' % tag,
+              near(px(img, *ui), grey, 8), True)
+        check('%s keyed: a colour off the key is not keyed' % tag,
+              near(px(img, *off), (0xff, 0, 0xff), 8), True)
+        check('%s keyed: the UI off the video stays grey' % tag,
+              near(px(img, X + 10, Y + 10), grey, 8), True)
+    hifb_colorkey(qt, m, 0x7c1f, (5, 5, 5), 0x00, 0xff, mode=1)
+    img = screendump(qt, mon, os.path.join(out, name + '-colorkey-out.ppm'))
+    check('key mode 1: the colours outside the range are keyed',
+          (near(px(img, *ui), orange, 8), near(px(img, X + 10, Y + 10),
+                                                bg, 8),
+           px(img, *hole)), (True, True, (0xff, 0, 0xff)))
+    qt.writel(m['vou'] + m['g'] + m['g_cbm'], 1 << 12 | 0xff)
+    img = screendump(qt, mon, os.path.join(out, name + '-keyoff.ppm'))
+    check('key off again: magenta', px(img, *hole), (0xff, 0, 0xff))
+
+
 def check_edid(edid):
     check('EDID: 256 bytes, header, two good checksums',
           (len(edid), edid[:8].hex(), sum(edid[:128]) & 0xff,
@@ -351,6 +434,8 @@ def test_machine(args, name, m, out):
               px(img, X + 300, Y + 170), (0xff, 0xff, 0))
         check('video shows through the logo\'s transparent band',
               near(px(img, VX + 100, Y + 90), (0xff, 0x80, 0), 8), True)
+
+        test_colorkey(qt, m, mon, out, name, (VX, VY, VW, VH), bg)
 
         # vsync
         qt.writel(VOU + m['msksta'], 0xffffffff)

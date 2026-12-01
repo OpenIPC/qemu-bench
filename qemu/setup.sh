@@ -284,6 +284,7 @@ cp qemu/hw/misc/hisi-himci.c        "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-regbank.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-pwm.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-aiao.c         "$QEMU_DIR/hw/misc/"
+cp qemu/hw/audio/tlv320aic31.c      "$QEMU_DIR/hw/audio/"
 cp qemu/hw/misc/xm-aiao.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-sfc350.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc "$QEMU_DIR/hw/misc/"
@@ -1234,6 +1235,14 @@ for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c l
         echo "  hw/misc/meson.build: added $b for HISI_MISC"
     fi
 done
+
+# tlv320aic31, the TI codec on the NVR boards' I2C (hisilicon.c codec=):
+# one line, the same for a fresh tree and an existing one
+if ! grep -q "'tlv320aic31.c'" "$QEMU_DIR/hw/audio/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISI_MISC', 'CONFIG_I2C'], if_true: files('tlv320aic31.c'))" \
+        >> "$QEMU_DIR/hw/audio/meson.build"
+    echo "  hw/audio/meson.build: added tlv320aic31.c for HISI_MISC with I2C"
+fi
 
 # hw/misc/meson.build
 if ! grep -q hisi-sysctl "$QEMU_DIR/hw/misc/meson.build"; then
