@@ -3664,13 +3664,38 @@ static const HisiSoCConfig hi3536dv100_soc = {
     .crg_rst_sta        = { 0xa4 << 16 | 5 << 8 | 0, 0xa4 << 16 | 4 << 8 | 1,
                             0xa4 << 16 | 6 << 8 | 2 },
 
-    .num_regbanks       = 12,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3536dv100):
+     * the table waits for the PLLs to lock (CRG 0xd0 bits 5:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC to leave self-refresh
+     * (DDRC +0x294 bit 0 clear, as it reads at reset: this die's
+     * ddr_set_sref() waits for the bit to equal the request's bit 0, where
+     * the Hi3536CV100's waits for it to be set).
+     */
+    .crg_pll_lock_offset = 0xd0,
+    .crg_pll_lock_bits  = 0x3f,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+
+    .num_regbanks       = 14,
     .regbanks           = {
         { "hisi-dmac",       0x11020000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
         { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
+        /* the PHY's write leveling result (PHY +0xa8, SWTRLT bits 3:0):
+         * every byte lane sees DQS high at the first delay tried */
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff,
+          0xc0a8, 0xf },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
+        /* DDRT, the DDR test engine of the first stage's software training
+         * (its table enables it: SYSCTRL 0x90 = 0x0fdeffee); each test reads
+         * back done and passed (DDRT_STATUS bits 0, 1) with no DQ errors, as
+         * a good DRAM would at any delay the training tries */
+        { "hisi-ddrt",       0x12100000, 0x1000, 0, 0, 0x4, 0x3 },
         { "hisi-pinmux",     0x120F0000, 0x1000  },
         { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-aiao",       0x13040000, 0x10000 },
@@ -3696,8 +3721,12 @@ static const HisiSoCConfig hi3521a_soc = {
     .name               = "hi3521a",
     .desc               = "HiSilicon Hi3521A (Cortex-A7, hybrid DVR/NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
-    .soc_id             = HISI_SOC_ID_3521V100,
-    /* External NVP6124B AHD decoder on I2C0 @ 7-bit addr 0x60. */
+    .board_id           = 8000,     /* MACH_HI3521A (3.10 MACHINE_START) */
+    /* SC_SYSID 0x3521A100 for both packages of the die, in four byte
+     * registers at 0xEE0..0xEEC (data sheet 3.5, mach-hi3521a platform.h) */
+    .soc_id             = HISI_SOC_ID_3521AV100,
+    .chipid_byte_layout = true,
+    /* External NVP6124B AHD decoder on I2C0 (0x60 8-bit, 0x30 on the bus). */
     .default_sensor     = "nvp6124b",
 
     .ram_size_default   = 512 * MiB,
@@ -3711,7 +3740,10 @@ static const HisiSoCConfig hi3521a_soc = {
     .use_gic            = true,
     .gic_dist_base      = 0x10301000,
     .gic_cpu_base       = 0x10302000,
-    .gic_num_spi        = 128,
+    /* The vendor 3.10 kernel's NR_IRQS is 32 + 96 (mach-hi3521a irqs.h):
+     * a larger GIC leaves it without irq_descs for the SPIs, no timer
+     * interrupt, and calibrate_delay waits forever. */
+    .gic_num_spi        = 96,
 
     .sysctl_base        = 0x12050000,
     .crg_base           = 0x12040000,
@@ -3723,7 +3755,11 @@ static const HisiSoCConfig hi3521a_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    /* The vendor 3.10 kernel (mach-hi3521a core.c) clocks its SP804s at
+     * get_bus_clk() / 4, and OpenIPC U-Boot sets SC_CTRL timeren0ov..7ov
+     * so they run from the bus clock: 250 MHz SYS AXI (CRG default below)
+     * / 4. */
+    .timer_freq         = 62500000,
 
     /* PL022 SPI controller — DEMB DTS attaches two `rohm,dh2228fv` slaves */
     .num_spis           = 1,
@@ -3741,6 +3777,8 @@ static const HisiSoCConfig hi3521a_soc = {
     /* Gigabit Ethernet — `higmac` driver, MDIO at +0x3c0 */
     .gmac_base          = 0x100a0000,
     .gmac_irq           = 16,
+    /* Vendor hi3521a.h sets CONFIG_HIGMAC_DESC_4_WORD: 16-byte descriptors */
+    .gmac_desc_size     = 16,
 
     /* I2C0 — DesignWare register layout (vendor i2c-hisilicon.c driver),
      * matches the fork's hisi-i2c-dw model. */
@@ -3762,13 +3800,32 @@ static const HisiSoCConfig hi3521a_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_crg_defaults   = 0,
+    /* PERI_CRG13 bus_cksel[13:12] = 01, SYS AXI 250 MHz, as the SDK's
+     * reg_info tables (BUS250M) leave it: vendor get_bus_clk() reads it,
+     * and a 0 there gives the kernel's SP804 a rate of 0. */
+    .num_crg_defaults   = 1,
+    .crg_defaults       = {
+        { 0x34, 0x00001605 },
+    },
 
-    /* Stubs for blocks the kernel touches before module-load:
-     * USB-PHY/misc, DDR controller, DMAC (regbank-substituted), cipher,
-     * VDEC, IR.  Media subsystem (VIU/VOU/VPSS/JPEG/VEDU/AIO/HDMI) is
-     * loaded via vendor MPP modules from rootfs and added later if needed. */
-    .num_regbanks       = 6,
+    /* Display.  VOU ("VDP" 0x13020000 in the data sheet's address map, the
+     * Hi3536CV100's register layout: the vendor U-Boot vo/hi3521a and
+     * vo/hi3536c vou_reg.h differ in a few fields only); hi3521a_vou.ko
+     * requests Linux IRQ 62 = SPI 30.  HDMI TX at 0x13010000 (address
+     * map) is a Silicon Image core like the Hi3520D's (the SDK ships the
+     * same SiI driver for both): hi3521a_hdmi.ko reaches its PHY at
+     * 0x13011800..0x13011818, the Hi3520D's +0x1800.  JPGD at 0x13070000,
+     * Linux IRQ 66 = SPI 34 (hi3521a_jpegd.ko), soft reset PERI_CRG21
+     * (0x54) bit 0 (U-Boot dec/hi_drv_jpeg_reg.h CONFIG_HI3521A). */
+    .vou_irq            = 30,
+    .hdmi_sii_base      = 0x13010000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0x54,
+
+    /* Stubs for blocks the kernel touches before module-load: USB-PHY/
+     * misc, DDR controller, DMAC (regbank-substituted), cipher, VDEC, IR;
+     * and the display's pin mux and the two blocks above. */
+    .num_regbanks       = 9,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
@@ -3776,6 +3833,11 @@ static const HisiSoCConfig hi3521a_soc = {
         { "hisi-ir",         0x12140000, 0x10000 },
         { "hisi-ddrc",       0x12110000, 0x10000 },
         { "hisi-misc",       0x12120000, 0x10000 },
+        /* IO_CONFIG_REG_BASE: the VO driver selects the VGA / HDMI pins
+         * at +0x98..0x9c / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 
@@ -4169,6 +4231,100 @@ static const HisiSoCConfig hi3520dv200_soc = {
 };
 
 /*
+ * Hi3521V100 / Hi3520AV100 (DVR/NVR family, legacy): 2012, single
+ * Cortex-A9 @ 930 MHz, H.264, one die (the vendor's "godarm"; its SDK
+ * builds one U-Boot for both, godarm_config / godcare_config, and only the
+ * DDR table differs).  The Hi3520D was derived from it: the same V1-era
+ * 0x20xxxxxx map (Hi3521 SDK V1.0.8.1 kernel 3.0.y mach-godarm platform.h,
+ * U-Boot arch-godarm platform.h), the A9 mpcore at 0x20300000, the
+ * HIL2V200 at 0x20700000, the VDP at 0x205c0000.  What differs:
+ *
+ *  - clocks: busclk = APLL / 6 (godarm.h get_bus_clk(), no A9 AXI scale
+ *    term), timers and UARTs at busclk / 2.  Both SDK tables program the
+ *    APLL to 1860 MHz (CRG1 = 0x006c209b), so busclk = 310 MHz and the
+ *    timers run at 155 MHz;
+ *  - SPI flash: the controller before HISFC350 (hisfc300new), VERSION
+ *    0x300, no DMA: hisi-sfc350 with version 0x300.  NOR on CS0;
+ *  - Ethernet: a Synopsys GMAC behind the TOE at 0x101c0000 (not the
+ *    Hi3520D's hieth-sf), RGMII PHY at MDIO 1;
+ *  - HDMI: the SiI9134-class core at 0x205d0000 (HDMI_REG_BASE in the
+ *    kernel's platform.h, HDMI_REGS_ADDR in U-Boot's godarm vou_hal.c),
+ *    not 0x201f0000.
+ *
+ * IRQs per mach-godarm irqs.h: TIMER01 SPI 3, TIMER23 SPI 4, UART0/1
+ * SPI 8/9; MACH_TYPE_GODARM = 8000, the same number as Hi3520D.
+ */
+#define HISI_GODARM_COMMON                                                  \
+    .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a9"),                   \
+    .max_cpus           = 1,                                                \
+    .default_sensor     = NULL,                                             \
+    .board_id           = 8000,                                             \
+    .ram_size_default   = 256 * MiB,                                        \
+    .ram_base           = 0x80000000,                                       \
+    .sram_base          = 0x04010000,                                       \
+    .sram_size          = 16 * KiB,                                         \
+    .use_gic            = true,                                             \
+    .gic_mpcore_base    = 0x20300000,                                       \
+    .gic_num_spi        = 96,                                               \
+    .sysctl_base        = 0x20050000,                                       \
+    .crg_base           = 0x20030000,                                       \
+    .num_uarts          = 2,                                                \
+    .uart_bases         = { 0x20080000, 0x20090000 },                       \
+    .uart_irqs          = { 8, 9 },                                         \
+    .num_timers         = 2,                                                \
+    .timer_bases        = { 0x20000000, 0x20010000 },                       \
+    .timer_irqs         = { 3, 4 },                                         \
+    .timer_freq         = 155000000,                                        \
+    /* 3 MHz out of reset until SC_CTRL TIMERENxOV, as on the Hi3520D: */  \
+    /* godarm's U-Boot timer_init() sets bits 16/18/20 too */               \
+    .timer_ref_freq     = 3000000,                                          \
+    .fmc_ctrl_base      = 0x10010000,                                       \
+    .fmc_mem_base       = 0x58000000,                                       \
+    .fmc_type           = "hisi-sfc350",                                    \
+    .fmc_version        = 0x300,                                            \
+    .num_i2c            = 1,                                                \
+    .i2c_bases          = { 0x200d0000 },                                   \
+    .i2c_type           = "hisi-i2c",                                       \
+    .rtc_base           = 0x20060000,                                       \
+    .l2cache_base       = 0x20700000,                                       \
+    .uart_pre_enable    = true,                                             \
+    .uart_window_size   = 0x10000,                                          \
+    /* the SDK tables' APLL: refdiv 2, fbdiv 155, postdivs 1 */             \
+    .num_crg_defaults   = 2,                                                \
+    .crg_defaults       = {                                                 \
+        { 0x00, 0x09000000 },                                               \
+        { 0x04, 0x006c209b },                                               \
+    },                                                                      \
+    .vou_irq            = 35,                                               \
+    .vou_layout         = 1,                                                \
+    .hdmi_sii_base      = 0x205d0000,                                       \
+    /* STMMAC_IRQNUM 119 (Linux) = SPI 87, PHY at 1 (drivers/net/stmmac) */ \
+    .gmac_base          = 0x101c0000,                                       \
+    .gmac_irq           = 87,                                               \
+    .gmac_type          = "xm-dwmac",                                       \
+    .num_regbanks       = 3,                                                \
+    .regbanks           = {                                                 \
+        /* HINFC301 (godarm kernels build MTD_NAND_HINFC301 in): no chip */ \
+        { "hisi-nandc",      0x10000000, 0x10000 },                         \
+        { "hisi-pinmux",     0x200F0000, 0x1000  },                         \
+        { "hisi-vou",        0x205c0000, 0x10000 },                         \
+    }
+
+static const HisiSoCConfig hi3521v100_soc = {
+    .name               = "hi3521v100",
+    .desc               = "HiSilicon Hi3521V100 (Cortex-A9, single, H.264 DVR)",
+    .soc_id             = HISI_SOC_ID_3521V100,
+    HISI_GODARM_COMMON,
+};
+
+static const HisiSoCConfig hi3520av100_soc = {
+    .name               = "hi3520av100",
+    .desc               = "HiSilicon Hi3520AV100 (Cortex-A9, single, H.264 DVR)",
+    .soc_id             = HISI_SOC_ID_3520AV100,
+    HISI_GODARM_COMMON,
+};
+
+/*
  * Hi3520DV300 (DVR/NVR family): 2016, single Cortex-A7 @ 800 MHz, H.264.
  * Per LKML hint, shares ARCH_HI3521A in the kernel — peripheral layout is
  * the same as Hi3521A, just lower clock.  Treat as Hi3521A clone with
@@ -4178,7 +4334,11 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .name               = "hi3520dv300",
     .desc               = "HiSilicon Hi3520DV300 (Cortex-A7, single, H.264 DVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
-    .soc_id             = HISI_SOC_ID_3520DV300,
+    .board_id           = 8000,     /* MACH_HI3521A (3.10 MACHINE_START) */
+    /* SC_SYSID 0x3521A100 for both packages of the die, in four byte
+     * registers at 0xEE0..0xEEC (data sheet 3.5, mach-hi3521a platform.h) */
+    .soc_id             = HISI_SOC_ID_3521AV100,
+    .chipid_byte_layout = true,
     .default_sensor     = "nvp6124b",
 
     .ram_size_default   = 512 * MiB,
@@ -4192,7 +4352,10 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .use_gic            = true,
     .gic_dist_base      = 0x10301000,
     .gic_cpu_base       = 0x10302000,
-    .gic_num_spi        = 128,
+    /* The vendor 3.10 kernel's NR_IRQS is 32 + 96 (mach-hi3521a irqs.h):
+     * a larger GIC leaves it without irq_descs for the SPIs, no timer
+     * interrupt, and calibrate_delay waits forever. */
+    .gic_num_spi        = 96,
 
     .sysctl_base        = 0x12050000,
     .crg_base           = 0x12040000,
@@ -4204,7 +4367,11 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    /* The vendor 3.10 kernel (mach-hi3521a core.c) clocks its SP804s at
+     * get_bus_clk() / 4, and OpenIPC U-Boot sets SC_CTRL timeren0ov..7ov
+     * so they run from the bus clock: 250 MHz SYS AXI (CRG default below)
+     * / 4. */
+    .timer_freq         = 62500000,
 
     .num_spis           = 1,
     .spi_bases          = { 0x120d0000 },
@@ -4218,6 +4385,8 @@ static const HisiSoCConfig hi3520dv300_soc = {
 
     .gmac_base          = 0x100a0000,
     .gmac_irq           = 16,
+    /* Vendor hi3521a.h sets CONFIG_HIGMAC_DESC_4_WORD: 16-byte descriptors */
+    .gmac_desc_size     = 16,
 
     .num_i2c            = 1,
     .i2c_bases          = { 0x120c0000 },
@@ -4235,13 +4404,40 @@ static const HisiSoCConfig hi3520dv300_soc = {
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
-    .num_regbanks       = 5,
+    /* PERI_CRG13 bus_cksel[13:12] = 01, SYS AXI 250 MHz, as the SDK's
+     * reg_info tables (BUS250M) leave it: vendor get_bus_clk() reads it,
+     * and a 0 there gives the kernel's SP804 a rate of 0. */
+    .num_crg_defaults   = 1,
+    .crg_defaults       = {
+        { 0x34, 0x00001605 },
+    },
+
+    /* Display.  VOU ("VDP" 0x13020000 in the data sheet's address map, the
+     * Hi3536CV100's register layout: the vendor U-Boot vo/hi3521a and
+     * vo/hi3536c vou_reg.h differ in a few fields only); hi3521a_vou.ko
+     * requests Linux IRQ 62 = SPI 30.  HDMI TX at 0x13010000 (address
+     * map) is a Silicon Image core like the Hi3520D's (the SDK ships the
+     * same SiI driver for both): hi3521a_hdmi.ko reaches its PHY at
+     * 0x13011800..0x13011818, the Hi3520D's +0x1800.  JPGD at 0x13070000,
+     * Linux IRQ 66 = SPI 34 (hi3521a_jpegd.ko), soft reset PERI_CRG21
+     * (0x54) bit 0 (U-Boot dec/hi_drv_jpeg_reg.h CONFIG_HI3521A). */
+    .vou_irq            = 30,
+    .hdmi_sii_base      = 0x13010000,
+    .jpgd_irq           = 34,
+    .jpgd_crg_offset    = 0x54,
+
+    .num_regbanks       = 8,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x10070000, 0x2000  },
         { "hisi-ir",         0x12140000, 0x10000 },
         { "hisi-ddrc",       0x12110000, 0x10000 },
         { "hisi-misc",       0x12120000, 0x10000 },
+        /* IO_CONFIG_REG_BASE: the VO driver selects the VGA / HDMI pins
+         * at +0x98..0x9c / +0x174..0x180 */
+        { "hisi-pinmux",     0x120F0000, 0x1000  },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13070000, 0x10000 },
     },
 };
 
@@ -4443,95 +4639,133 @@ static const HisiSoCConfig hi3531dv100_soc = {
 };
 
 /*
- * Hi3535 (DVR/NVR family): 2013, dual Cortex-A9 SMP @ 1 GHz, H.264.
- * Pure NVR (no analog VI), 2× GbE TOE, USB 3.0 + integrated audio codec,
- * 1× PCIe 2.0/SATA 3.0 mux + 2× SATA 3.0.  Linux 3.4 vendor SDK (older
- * than Hi3531A).  Same Hi3531A-class peripheral scheme.
+ * Hi3535 (DVR/NVR family): 2013, Cortex-A9 NVR @ 1 GHz, H.264.  Pure NVR (no
+ * analog VI), GbE TOE, USB 2.0/3.0, SATA, PCIe, HDMI + VGA.  Its map is the
+ * older V1/V2 one, as Hi3520D: peripherals at 0x20xxxxxx, DDR at
+ * 0x80000000.  Every address below is from the Hi3535 SDK (V2.0.3.0): its
+ * U-Boot 2010.06 arch-hi3535/platform.h and include/configs/hi3535.h, and
+ * its Linux 3.4.35 mach-hi3535 (platform.h, irqs.h).
  *
- * Phase 5 boot-to-shell likely needs Linux 3.4 → 3.18 backport effort
- * similar to Hi3536 flagship; mark architecture-only for now.
+ * A flash boot runs the vendor first stage in place from the NOR window,
+ * as the silicon does (flash_xip_boot): start.S walks the reg_info table, then
+ * the SVB measurement (CRG HPM, PWM), the DDR PHY write-levelling and gate
+ * training (lowlevel_init_v300.c, ddrphy_training.c) and the data-eye
+ * training through the DDR test engine (ddr_dataeye_training.c), and only
+ * then copies itself to DDR.  The register presets below are what those
+ * steps wait for: the HPM "done" bits, each PHY lane's training response
+ * and the DDRT "done, passed" status.
  */
 static const HisiSoCConfig hi3535_soc = {
     .name               = "hi3535",
-    .desc               = "HiSilicon Hi3535 (Cortex-A9, dual-core, H.264 NVR)",
+    .desc               = "HiSilicon Hi3535 (Cortex-A9, H.264 NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a9"),
     .soc_id             = HISI_SOC_ID_3535,
     .max_cpus           = 1,
     .default_sensor     = NULL,             /* NVR-only, no analog */
-    .board_id           = 0,                /* Linux 3.4 boot may need ATAGs id */
+    /* MACH_TYPE_HI3535 = 8000 (the 3.4.35 kernel's mach-types), ATAGs */
+    .board_id           = 8000,
 
     .ram_size_default   = 1 * GiB,
     .kernel_mem_mb      = 0,
     .extra_cmdline      = NULL,
 
-    /* Vendor 3.4 uImage loads at 0x80008000 (DDR base 0x80000000), but
-     * that kernel hangs in QEMU.  Phase 4.5 uses a Hi3531A-built Linux
-     * 4.9 kernel (same A9 + a9mpcore_priv + identical peripherals) which
-     * was compiled with PHYS_OFFSET = 0x40000000.  Match the kernel. */
-    .ram_base           = 0x40000000,
-    .sram_base          = 0x04010000,
-    .sram_size          = 16 * KiB,         /* BDS says 10 KiB SRAM */
+    .ram_base           = 0x80000000,
+    .sram_base          = 0x04010000,       /* STACK_TRAINING 0x04010c00 */
+    .sram_size          = 16 * KiB,
+
+    .flash_xip_boot     = true,
 
     .use_gic            = true,
-    .gic_mpcore_base    = 0x10300000,
-    .gic_num_spi        = 128,
+    /* REG_BASE_A9_PERI: SCU +0, GIC cpu +0x100, GIC dist +0x1000 */
+    .gic_mpcore_base    = 0x20300000,
+    .gic_num_spi        = 96,               /* NR_IRQS = 32 + 96 */
 
-    .sysctl_base        = 0x12050000,
-    .crg_base           = 0x12040000,
+    .sysctl_base        = 0x20050000,
+    .crg_base           = 0x20030000,
+    .crg_pll_lock_offset = 0xe8,            /* reg_info polls 6 lock bits */
+    .crg_pll_lock_bits  = 0x3f,
 
-    .num_uarts          = 3,
-    .uart_bases         = { 0x12080000, 0x12090000, 0x120a0000 },
-    .uart_irqs          = { 6, 7, 8 },
+    .num_uarts          = 2,
+    .uart_bases         = { 0x20080000, 0x20090000 },
+    .uart_irqs          = { 8, 9 },
+    .uart_pre_enable    = true,
 
-    .num_timers         = 4,
-    .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
-    .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    .num_timers         = 2,
+    .timer_bases        = { 0x20000000, 0x20010000 },
+    .timer_irqs         = { 3, 4 },
+    .timer_freq         = 62500000,         /* AXI 250 MHz / 4 */
 
-    .num_spis           = 1,
-    .spi_bases          = { 0x120d0000 },
-    .spi_irqs           = { 14 },
+    .num_spis           = 0,
 
-    .fmc_ctrl_base      = 0x10000000,
-    .fmc_mem_base       = 0x14000000,
+    /* HISFC350: SFC_REG_BASE / SFC_MEM_BASE, two chip selects */
+    .fmc_ctrl_base      = 0x10010000,
+    .fmc_mem_base       = 0x58000000,
+    .fmc_type           = "hisi-sfc350",
 
-    .dma_base           = 0x10060000,
-    .dma_type           = "hisi-regbank",
+    .rtc_base           = 0x20060000,
+    .rtc_irq            = 0,
 
-    /* 2× GbE — fork only models one GMAC; stub the second as regbank */
-    .gmac_base          = 0x100a0000,
-    .gmac_irq           = 16,
+    /* An ARM PL310: mach-hi3535 core.c l2x0_init(0x00430000, 0xFFB0FFFF) */
+    .l2cache_base       = 0x20700000,
+    .l2cache_pl310      = true,
 
-    .num_i2c            = 2,
-    .i2c_bases          = { 0x120c0000, 0x122e0000 },
-    .i2c_type           = "hisi-i2c-dw",
+    /* USB 2.0 host (Kconfig.hiusb2_0): Linux IRQ 53 / 54 = SPI 21 / 22 */
+    .usb_ohci_base      = 0x10030000,
+    .usb_ohci_irq       = 21,
+    .usb_ehci_base      = 0x10040000,
+    .usb_ehci_irq       = 22,
 
-    .rtc_base           = 0x120b0000,
-    .rtc_irq            = 5,
+    /* SVB: CRG HPM "done" (core +0x130, cpu +0x140, bit 10) */
+    .num_crg_defaults   = 2,
+    .crg_defaults       = {
+        { 0x130, 0x00000400 },
+        { 0x140, 0x00000400 },
+    },
 
-    .sata_base          = 0x11010000,
-    .sata_irq           = 17,
-    .sata_num_ports     = 2,
+    /* DDR PHY lanes 0-3 answer write levelling and gate training
+     * (+0x208/+0x288/+0x308/+0x388 bit 0); the DDRT reports done and
+     * passed (STATUS bits 0 and 1). */
+    .reg_presets        = {
+        { 0x20118208, 0x00000001 },
+        { 0x20118288, 0x00000001 },
+        { 0x20118308, 0x00000001 },
+        { 0x20118388, 0x00000001 },
+        { 0x206d0004, 0x00000003 },
+    },
 
-    .usb_ehci_base      = 0x100c0000,
-    .usb_ehci_irq       = 19,
-    .usb_ohci_base      = 0x100b0000,
-    .usb_ohci_irq       = 18,
+    /* VOU at 0x205c0000 (the vendor vou_def.h VO_BASE_ADDR), the Hi3536
+     * VDP layout (VHD +0x800, G0 +0x6000, DHD +0xc000), hisi-vou layout 0;
+     * Linux IRQ 65 = SPI 33, hi3535_vou.ko's request_threaded_irq.  The
+     * HDMI TX is the Hi3520D's SiI9134 core at 0x20100000 ("HDMI register"
+     * in the data sheet's memory map; hi3535_hdmi.ko builds its addresses
+     * from 0x2010xxxx).  The vendor vou_hal.c's HDMI_REGS_ADDR, 0x201f0000,
+     * is the Hi3520D's, left over: on Hi3535 that is GPIO10. */
+    .vou_irq            = 33,
+    .vou_layout         = 0,
+    .hdmi_sii_base      = 0x20100000,
 
-    .xhci_base          = 0x11000000,
-    .xhci_irq           = 22,
-    .xhci_slots         = 4,
-    .xhci_intrs         = 1,
+    /* GbE: the TOE's Synopsys GMAC (drivers/net/ethernet/stmmac Kconfig:
+     * STMMAC_IOADDR 0x12020000, IOSIZE 0x20000, IRQNUM 59 = SPI 27), PHY at
+     * 1. The kernel's second MAC (+0x4000, PHY 2) reads 0: never busy. */
+    .gmac_base          = 0x12020000,
+    .gmac_irq           = 27,
+    .gmac_type          = "xm-dwmac",
+    .gmac_phy_addr      = 1,
 
     .num_regbanks       = 7,
     .regbanks           = {
-        { "hisi-dmac",       0x10060000, 0x1000  },
-        { "hisi-cipher",     0x10070000, 0x2000  },
-        { "hisi-gmac1",      0x100b1000, 0x1000  },  /* 2nd GbE stub */
-        { "hisi-pcie0",      0x11020000, 0x10000 },
-        { "hisi-ir",         0x12140000, 0x10000 },
-        { "hisi-ddrc",       0x12110000, 0x10000 },
-        { "hisi-misc",       0x12120000, 0x10000 },
+        /* HINFC504 (NANDC_REG_BASE; the 3.4.35 kernel builds it in): no
+         * chip, STATUS (0x20) bit 0 ready */
+        { "hisi-nandc",      0x10000000, 0x10000 },
+        /* DDRC: DMC +0x1000, PHY +0x8000; PHY INITCTRL (+0x8004) bits
+         * 18:0 start DRAM init and training and clear when done */
+        { "hisi-ddrc",       0x20110000, 0x10000, 0x8004, 0x7ffff },
+        /* MISC: DDRT enable, USB PHY, VO bus priorities */
+        { "hisi-misc",       0x20120000, 0x10000 },
+        { "hisi-ddrt",       0x206d0000, 0x1000  },
+        { "hisi-pwm-svb",    0x200e0000, 0x1000  },
+        { "hisi-pinmux",     0x200f0000, 0x1000  },
+        { "hisi-vou",        0x205c0000, 0x10000 },
     },
 };
 
@@ -4581,7 +4815,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
 
-    .dma_base           = 0x11020000,
+    .dma_base           = 0x10060000,       /* hi3536c.dtsi hidmac */
     .dma_type           = "hisi-regbank",
 
     /* Vendor higmacv300 — DT `ethernet@100a0000` in OpenIPC kernel
@@ -4610,13 +4844,18 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .rtc_base           = 0x120b0000,
     .rtc_irq            = 5,
 
-    .sata_base          = 0x10030000,       /* same as Hi3536DV100 */
+    /* SATA, EHCI, OHCI and the DMAC where hi3536c.dtsi (OpenIPC linux
+     * hisilicon-hi3536cv100) and the vendor U-Boot's arch-hi3536c
+     * platform.h (HIUSB_OHCI_BASE) put them: the Hi3521DV100's map, not
+     * the Hi3536DV100's (SATA 0x10030000, USB 0x11000000/0x11010000, DMAC
+     * 0x11020000), which this machine had. */
+    .sata_base          = 0x11010000,
     .sata_irq           = 17,
     .sata_num_ports     = 2,                /* C-variant has 2 ports */
 
-    .usb_ehci_base      = 0x11010000,
+    .usb_ehci_base      = 0x10040000,
     .usb_ehci_irq       = 19,
-    .usb_ohci_base      = 0x11000000,
+    .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
 
     /* VOU: hi3536c.dtsi vou@13020000, interrupts <0 30 4> (OpenIPC
@@ -4631,9 +4870,24 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .jpgd_irq           = 34,
     .jpgd_crg_offset    = 0xd4,
 
-    .num_regbanks       = 8,
+    /*
+     * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
+     * and reg_info table, in OpenIPC U-Boot's arch/arm/cpu/armv7/hi3536c):
+     * the table waits for the PLLs to lock (CRG 0x158 bits 7:0) and for the
+     * clock switch it asks of CRG20 to show in CRG21; then
+     * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
+     * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
+     * clears when it is done) and waits for the DMC's self-refresh status
+     * (DDRC +0x294 bit 0).
+     */
+    .crg_pll_lock_offset = 0x158,
+    .crg_pll_lock_bits  = 0xff,
+    .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
+    .reg_presets        = { { 0x12118294, 0x00000001 } },
+
+    .num_regbanks       = 10,
     .regbanks           = {
-        { "hisi-dmac",       0x11020000, 0x1000  },
+        { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
         /* IO_CONFIG_REG_BASE (U-Boot arch-hi3536c platform.h): the VO
          * driver selects the VGA / HDMI pins at +0x98 / +0x174..0x180 */
@@ -4649,7 +4903,9 @@ static const HisiSoCConfig hi3536cv100_soc = {
                                                        PHY at addr 1 links
                                                        UP). */
         { "hisi-ir",         0x12140000, 0x10000 },
+        { "hisi-ddrc",       0x12110000, 0x10000, 0xc004, 0x7ffff },
         { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-pwm",        0x120e0000, 0x1000  },  /* SVB voltages */
     },
 };
 
@@ -4840,22 +5096,93 @@ static const HisiSoCConfig hi3536_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 12500000,         /* get_bus_clk()/2 ≈ 12.5 MHz */
+    /* Each block's second timer has its own SPI (INTNR_TIMER_1/3/5/7 =
+     * 73..76).  The vendor 3.10 kernel's clockevent is timer 1 (SPI 73)
+     * and CPU0's local timer is timer 4 (SPI 3). */
+    .timer_irqs_hi      = { 73, 74, 75, 76 },
+    /* The APB: half the A17 AXI clock CRG12[1:0] selects, 250 MHz in the
+     * SDK's DMEB tables (the U-Boot and kernel get_bus_clk()) */
+    .timer_freq         = 125000000,
 
     .num_spis           = 0,                /* no PL022 in mach amba_devs */
 
-    /* No FMC in mach-hi3536 platform list — kernel doesn't probe SPI NOR
-     * during boot.  Set to 0 to skip instantiating hisi-fmc. */
-    .fmc_ctrl_base      = 0,
+    /* HISFC350 SPI NOR controller and its memory window (SDK U-Boot
+     * arch-hi3536/platform.h SFC_REG_BASE / SFC_MEM_BASE).  A flash boot
+     * runs U-Boot's first stage in place from the window, as the boot ROM's
+     * remap does, so its reg_info table and DDR init run (flash_xip_boot). */
+    .fmc_ctrl_base      = 0x10010000,
+    .fmc_mem_base       = 0x15000000,
+    .fmc_type           = "hisi-sfc350",
+    .flash_xip_boot     = true,
+    /* The reg_info table polls the PLL lock bits at CRG+0xe8: [3:0],
+     * then [5], then [10:7] (the DMEB tables) */
+    .crg_pll_lock_offset = 0xe8,
+    .crg_pll_lock_bits  = 0x7af,
+    .num_crg_defaults   = 1,
+    .crg_defaults       = { { 0x30, 0x11255556 } },   /* CRG12, DMEB table */
+    /* CRG+0x324 reports the A17/AXI clock selection CRG12 (0x30) asked
+     * for once it has switched: the table waits for 0 there after writing
+     * 0, then for 0x04a55556 after writing 0x11255556.  Bit for bit, the
+     * low fields read as written and bits 24 / 28 come back as 23 / 26;
+     * fitted to the SDK's DMEB tables, no data sheet describes it. */
+    .crg_rst_sta_offset = 0x324,
+    .crg_rst_sta        = {
+        0x00300101,
+        0x00300202,
+        0x00300404,
+        0x00300606,
+        0x00300808,
+        0x00300a0a,
+        0x00300c0c,
+        0x00300e0e,
+        0x00301010,
+        0x00301212,
+        0x00301515,
+        0x00301817,
+        0x00301c1a,
+    },
+    /* HPM (efuse block): the first stage's get_hpm_value() polls bit 4 */
+    .reg_presets        = { { 0x12300010, 0x10 } },
 
     .num_i2c            = 0,                /* I2C loaded later as module */
 
     /* Stub regbanks for blocks the kernel touches before module-load.
      * The A17 MPCore SCU at 0x1fff0000 (size 0x1000) sits just below
      * the GIC dist; a regbank lets vendor SMP power-up writes succeed. */
-    .num_regbanks       = 1,
+    /* VOU at 0x13020000: the SDK U-Boot's product/hiosd/vo/hi3536 (the
+     * Hi3536CV100's register layout for every block the model reads);
+     * IRQ 62 (SPI 30) is what hi3536_vou.ko (mpp_single) requests.  No
+     * HDMI TX: this die's is a Silicon Image core, unmodelled. */
+    .vou_irq            = 30,
+    /* JPGD at 0x13060000, its soft reset at CRG 0x64 bit 0 (U-Boot
+     * hiosd/dec hi_drv_jpeg_reg.h, CONFIG_HI3536: IRQ 71 = SPI 39) */
+    .jpgd_irq           = 39,
+    .jpgd_crg_offset    = 0x64,
+
+    /* USB 3.0: a DWC3 xHCI at 0x11040000, IRQ 60 = SPI 28 (the SDK kernel's
+     * hi3536 defconfigs: HIUSB_XHCI_IOBASE / HIUSB_XHCI_IRQNUM); U-Boot's
+     * PHY bring-up writes the DWC3 global registers past the xHCI window */
+    .xhci_base          = 0x11040000,
+    .xhci_irq           = 28,
+    .xhci_dwc3_core     = true,
+
+    .num_regbanks       = 14,
     .regbanks           = {
+        { "hisi-usb3",       0x11040000, 0x10000 },
+        { "hisi-vou",        0x13020000, 0x10000 },
+        { "hisi-jpgd",       0x13060000, 0x10000 },
         { "hisi-a17-scu",    0x1fff0000, 0x1000  },
+        { "hisi-pmc",        0x120e0000, 0x10000 },   /* PWM / voltages */
+        { "hisi-pinmux",     0x120f0000, 0x10000 },
+        { "hisi-ddrt",       0x12100000, 0x10000 },
+        { "hisi-ddr-axi",    0x12110000, 0x8000  },
+        { "hisi-ddrc",       0x12118000, 0x4000  },   /* DMC0, DMC1 */
+        /* DDR PHY0/1: hi3536_ddr_init() waits for INITCTRL bit 0 to clear */
+        { "hisi-ddrphy0",    0x1211c000, 0x2000, 0x4, 0x1 },
+        { "hisi-ddrphy1",    0x1211e000, 0x2000, 0x4, 0x1 },
+        { "hisi-misc",       0x12120000, 0x10000 },
+        { "hisi-gpio",       0x12150000, 0x100000 },  /* GPIO0..15 */
+        { "hisi-efuse-hpm",  0x12300000, 0x10000 },
     },
 };
 
@@ -5327,7 +5654,7 @@ static void hisilicon_write_bootrom(MemoryRegion *sysmem,
      * only then copies itself to DDR.  Address 0 stays RAM: relocate
      * copies U-Boot's exception table there.
      */
-    if (c->v1_xip_boot) {
+    if (c->v1_xip_boot || c->flash_xip_boot) {
         uint32_t v1rom[] = {
             cpu_to_le32(0xea000006),    /* b reset_handler (word 8)    */
             cpu_to_le32(0xe1b0f00e),    /* movs pc, lr  (undef: skip)  */
@@ -5918,6 +6245,18 @@ static const ARMCPRegInfo hisi_arm926_tcm_cp_reginfo[] = {
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
+/*
+ * Hi3536 (V100): the vendor 3.10 kernel's hi3536_smp_init_cpus() counts the
+ * A17 cores with "mrc p15, 1, rX, c9, c0, 4" and takes bits [1:0] + 1.
+ * QEMU's cortex-a15 has nothing at that encoding, so the read is an
+ * Undefined Instruction in setup_arch(), before the console is up.  Read
+ * as the number of CPUs given to the machine, minus one; writes ignored.
+ */
+static const ARMCPRegInfo hisi_hi3536_ncores_cp_reginfo = {
+    .name = "HI3536_NCORES", .cp = 15, .opc1 = 1, .crn = 9, .crm = 0,
+    .opc2 = 4, .access = PL1_RW, .type = ARM_CP_CONST,
+};
+
 static void hisilicon_common_init(MachineState *machine,
                                   const HisiSoCConfig *c)
 {
@@ -5957,6 +6296,9 @@ static void hisilicon_common_init(MachineState *machine,
          * Goke xmorca / GK7206).  Only the hisi-fmc model has this property. */
         if (c->fmc_variant && (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc"))) {
             qdev_prop_set_uint32(fmc, "variant", c->fmc_variant);
+        }
+        if (c->fmc_version && fmc_type && !strcmp(fmc_type, "hisi-sfc350")) {
+            qdev_prop_set_uint32(fmc, "version", c->fmc_version);
         }
         /* The SoC's select, unless `-global hisi-sfc350.flash-cs=` chose one. */
         if (c->fmc_flash_cs && fmc_type && !strcmp(fmc_type, "hisi-sfc350") &&
@@ -6170,6 +6512,12 @@ static void hisilicon_common_init(MachineState *machine,
         cpu[n] = ARM_CPU(cpuobj[n]);
         if (!strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("arm926"))) {
             define_arm_cp_regs(cpu[n], hisi_arm926_tcm_cp_reginfo);
+        }
+        if (c->soc_id == HISI_SOC_ID_3536) {
+            ARMCPRegInfo ncores = hisi_hi3536_ncores_cp_reginfo;
+
+            ncores.resetvalue = (smp_cpus - 1) & 3;
+            define_one_arm_cp_reg(cpu[n], &ncores);
         }
     }
 
@@ -6555,7 +6903,17 @@ static void hisilicon_common_init(MachineState *machine,
                 timer_devs[n] = t;
                 sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
                 sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
-                sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, pic[c->timer_irqs[n]]);
+                if (c->timer_irqs_hi[n]) {
+                    /* each timer of the block on its own line
+                     * (patches/0032-arm-sp804-per-timer-irq.patch) */
+                    qdev_connect_gpio_out_named(t, "timer-irq", 0,
+                                                pic[c->timer_irqs[n]]);
+                    qdev_connect_gpio_out_named(t, "timer-irq", 1,
+                                                pic[c->timer_irqs_hi[n]]);
+                } else {
+                    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0,
+                                       pic[c->timer_irqs[n]]);
+                }
             } else {
                 sysbus_create_simple("sp804", c->timer_bases[n],
                                      pic[c->timer_irqs[n]]);
@@ -6661,7 +7019,21 @@ static void hisilicon_common_init(MachineState *machine,
     }
 
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101, hi3536cv100… */
-    if (c->gmac_base) {
+    if (c->gmac_base && c->gmac_type && !strcmp(c->gmac_type, "xm-dwmac")) {
+        DeviceState *gmac = qdev_new("xm-dwmac");
+        qemu_configure_nic_device(gmac, true, NULL);
+        qdev_prop_set_bit(gmac, "gmac", true);
+        /* the TOE around it: its engine registers and interrupt status
+         * (CONFIG_STMMAC_IOSIZE / HIGMACV300_IOSIZE 0x20000) */
+        qdev_prop_set_bit(gmac, "tnk", true);
+        qdev_prop_set_uint32(gmac, "regs-size", 0x20000);
+        qdev_prop_set_uint32(gmac, "phy-addr",
+                             c->gmac_phy_addr ? c->gmac_phy_addr : 1);
+        SysBusDevice *busdev = SYS_BUS_DEVICE(gmac);
+        sysbus_realize_and_unref(busdev, &error_fatal);
+        sysbus_mmio_map(busdev, 0, c->gmac_base);
+        sysbus_connect_irq(busdev, 0, pic[c->gmac_irq]);
+    } else if (c->gmac_base) {
         DeviceState *gmac = qdev_new("hisi-gmac");
         qemu_configure_nic_device(gmac, true, NULL);
         if (c->gmac_desc_size) {
@@ -6991,7 +7363,8 @@ static void hisilicon_common_init(MachineState *machine,
      * regbank stub returns 0 forever and the kernel hangs in
      * l2cache_driver_init.  See openhisilicon#66. */
     if (c->l2cache_base) {
-        DeviceState *l2 = qdev_new("hisi-l2cache");
+        DeviceState *l2 = qdev_new(c->l2cache_pl310 ? "l2x0"
+                                                    : "hisi-l2cache");
         SysBusDevice *busdev = SYS_BUS_DEVICE(l2);
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->l2cache_base);
@@ -7185,16 +7558,31 @@ static void hisilicon_common_init(MachineState *machine,
                         c->regbanks[n].base == c->xhci_base;
             qdev_prop_set_uint32(rb, "size", c->regbanks[n].size);
             qdev_prop_set_string(rb, "name", c->regbanks[n].name);
+            /*
+             * HINFC301 STATUS (0x20) bit 0, ready: a controller with no chip
+             * behind it is always ready. The 0x01 written there below is
+             * otherwise cleared by the driver's own writes, and the godarm
+             * kernel's hinfc301_cmd_ctrl() then spins on it at NAND reset.
+             */
+            if (!strcmp(c->regbanks[n].name, "hisi-nandc")) {
+                qdev_prop_set_uint32(rb, "set-offset", 0x20);
+                qdev_prop_set_uint32(rb, "set-bits", 0x01);
+            }
             if (dwc3) {
                 /* DCTL.CSFTRST: dwc3_soft_reset() waits for it to clear */
                 qdev_prop_set_uint32(rb, "autoclear-offset", 0xc704);
                 qdev_prop_set_uint32(rb, "autoclear-mask", 1u << 30);
-            }
-            if (c->regbanks[n].autoclear_mask) {
+            } else if (c->regbanks[n].autoclear_mask) {
                 qdev_prop_set_uint32(rb, "autoclear-offset",
                                      c->regbanks[n].autoclear_offset);
                 qdev_prop_set_uint32(rb, "autoclear-mask",
                                      c->regbanks[n].autoclear_mask);
+            }
+            if (c->regbanks[n].set_bits) {
+                qdev_prop_set_uint32(rb, "set-offset",
+                                     c->regbanks[n].set_offset);
+                qdev_prop_set_uint32(rb, "set-bits",
+                                     c->regbanks[n].set_bits);
             }
 
             sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
@@ -7649,6 +8037,8 @@ DEFINE_HISI_MACHINE("hi3531a",     hi3531a,     hi3531a_soc)
 DEFINE_HISI_MACHINE("hi3536",      hi3536,      hi3536_soc)
 DEFINE_HISI_MACHINE("hi3521dv100", hi3521dv100, hi3521dv100_soc)
 DEFINE_HISI_MACHINE("hi3520dv200", hi3520dv200, hi3520dv200_soc)
+DEFINE_HISI_MACHINE("hi3521v100",  hi3521v100,  hi3521v100_soc)
+DEFINE_HISI_MACHINE("hi3520av100", hi3520av100, hi3520av100_soc)
 DEFINE_HISI_MACHINE("hi3520dv300", hi3520dv300, hi3520dv300_soc)
 DEFINE_HISI_MACHINE("hi3520dv400", hi3520dv400, hi3520dv400_soc)
 DEFINE_HISI_MACHINE("hi3531dv100", hi3531dv100, hi3531dv100_soc)

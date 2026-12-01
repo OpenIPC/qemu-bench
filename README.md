@@ -119,13 +119,14 @@ modelled yet.
 | Machine | CPU | Kernel | Boot tested | Notes |
 |---------|-----|--------|-------------|-------|
 | `hi3520dv200` | Cortex-A9 | 4.9.37 backported from vendor 3.0 | yes | V1-era 0x20xxxxxx layout, 2013 legacy DVR |
+| `hi3521v100`, `hi3520av100` | Cortex-A9 | U-Boot only so far | U-Boot | the Hi3520D's parent die ("godarm"): same map, SFC v300 without DMA, TOE GMAC (`xm-dwmac`, `gmac`), VO + SiI HDMI at 0x205d0000 |
 | `hi3520dv300` | Cortex-A7 | 4.9.37 (Hi3521A artifact reuse) | yes | shares Hi3521A SDK base per LKML |
 | `hi3520dv400` | Cortex-A7 | 3.18.20 vendor | yes | H.265 single, mobile DVR |
 | `hi3521a` | Cortex-A7 | 4.9.37 from RichStrong | yes | hybrid DVR/NVR + NVP6124B I2C-stub |
 | `hi3521dv100` | Cortex-A7 | 3.18.20 vendor | yes | H.265 dual-A7 sibling of Hi3521A |
 | `hi3531a` | Cortex-A9 | 4.9.37 from RichStrong | yes | first A9 SMP-class (a9mpcore_priv) + XHCI |
 | `hi3531dv100` | Cortex-A9 | 3.18.20 vendor | yes | H.265 sibling of Hi3531A |
-| `hi3535` | Cortex-A9 | 4.9.37 (Hi3531A artifact reuse) | yes | A9 dual NVR-only, 2× GbE stub |
+| `hi3535` | Cortex-A9 | U-Boot only (OpenIPC `hi3535` NOR image, `flash-file=`) | U-Boot | real Hi3535 map (0x20xxxxxx, DDR 0x80000000): first stage + DDR training in place, VO (hisi-vou) + SiI HDMI, TOE GMAC (xm-dwmac) |
 | `hi3536` | Cortex-A17 (a15) | 4.9.37 backported from vendor 3.10 | yes | flagship — quad A17 + A7 video coproc |
 | `hi3536cv100` | Cortex-A7 | 3.18.20 vendor | yes | A7 dual entry-4K NVR |
 | `hi3536dv100` | Cortex-A7 | 4.9.37 from RichStrong | yes | first DVR/NVR-class machine added |
@@ -761,7 +762,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 143 machines build and register. Every machine marked "yes" above boots
+All 145 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.
@@ -825,12 +826,12 @@ arithmetic fitted against a CV608 board (`docs/ive-registers.md`, "V5").
 
 ```
 qemu/
-├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (50)
+├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (52)
 ├── hw/misc/hisi-sysctl.c        # SysCtrl (SoC ID, reset, general registers)
 ├── hw/misc/hisi-crg.c           # CRG clock/reset stub
 ├── hw/misc/hisi-fmc.c           # HiFMC V100 flash controller (CV200+, flash-file for dumps)
 ├── hw/misc/hisi-gzip.c          # Hardware GZIP decompressor (U-Boot hw_compressed)
-├── hw/misc/hisi-sfc350.c        # HISFC350 flash controller (CV100, AV100)
+├── hw/misc/hisi-sfc350.c        # HISFC350 flash controller (CV100, AV100; v300 on Hi3521V100)
 ├── hw/misc/hisi-ddrc-v1.c       # V1 DDR controller/PHY: DDR dead until reg_info runs
 ├── hw/misc/hisi-himci.c         # DW MMC (himciv200) SD/MMC controller
 ├── hw/misc/hisi-regbank.c       # Generic RAM-backed register bank

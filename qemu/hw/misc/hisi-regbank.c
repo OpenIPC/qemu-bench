@@ -10,6 +10,11 @@
  * offset have autoclear_mask bits cleared immediately (simulates
  * hardware "start" bits that self-clear when a command completes).
  *
+ * Optional status bits: reads of set_offset return set_bits as well,
+ * whatever was written (a "done, passed" or "ready" status a driver
+ * clears before each command and then polls, or that its own writes to
+ * the register must not clear).
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -21,6 +26,7 @@
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
+#include "migration/vmstate.h"
 
 #define TYPE_HISI_REGBANK "hisi-regbank"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiRegbankState, HISI_REGBANK)
@@ -29,16 +35,23 @@ struct HisiRegbankState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     uint32_t *regs;
+    uint32_t nregs;             /* size / 4, for the migration state */
     uint32_t size;
     char *name;
     uint32_t autoclear_offset;  /* register offset with auto-clear bits */
     uint32_t autoclear_mask;    /* bits to clear on write (e.g. START bit) */
     bool sub_word;              /* accept 8/16-bit accesses too */
+    uint32_t set_offset;        /* register offset whose reads ... */
+    uint32_t set_bits;          /* ... always have these bits set */
 };
 
 static uint64_t hisi_regbank_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiRegbankState *s = HISI_REGBANK(opaque);
+
+    if (s->set_bits && offset == s->set_offset) {
+        return s->regs[offset / 4] | s->set_bits;
+    }
     return s->regs[offset / 4];
 }
 
@@ -105,7 +118,8 @@ static void hisi_regbank_realize(DeviceState *dev, Error **errp)
         return;
     }
 
-    s->regs = g_new0(uint32_t, s->size / 4);
+    s->nregs = s->size / 4;
+    s->regs = g_new0(uint32_t, s->nregs);
 
     memory_region_init_io(&s->iomem, OBJECT(dev),
                           s->sub_word ? &hisi_regbank_subword_ops
@@ -122,12 +136,32 @@ static const Property hisi_regbank_properties[] = {
     DEFINE_PROP_UINT32("autoclear-mask", HisiRegbankState,
                        autoclear_mask, 0),
     DEFINE_PROP_BOOL("sub-word", HisiRegbankState, sub_word, false),
+    DEFINE_PROP_UINT32("set-offset", HisiRegbankState, set_offset, 0),
+    DEFINE_PROP_UINT32("set-bits", HisiRegbankState, set_bits, 0),
+};
+
+/*
+ * The registers are what firmware wrote (a first stage's DDR, PLL and pin
+ * mux setup, a driver's mode bits) and is not going to write again: a
+ * migrated guest needs them as they were.
+ */
+static const VMStateDescription vmstate_hisi_regbank = {
+    .name = TYPE_HISI_REGBANK,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_EQUAL(nregs, HisiRegbankState, NULL),
+        VMSTATE_VARRAY_UINT32(regs, HisiRegbankState, nregs, 0,
+                              vmstate_info_uint32, uint32_t),
+        VMSTATE_END_OF_LIST()
+    }
 };
 
 static void hisi_regbank_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     device_class_set_props(dc, hisi_regbank_properties);
+    dc->vmsd = &vmstate_hisi_regbank;
     dc->realize = hisi_regbank_realize;
 }
 

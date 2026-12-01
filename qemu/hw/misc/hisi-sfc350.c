@@ -6,6 +6,13 @@
  * access modes: register-mode (command + 64-byte data buffer),
  * DMA-mode (bulk transfers), and bus-mode (memory-mapped reads).
  *
+ * The Hi3521V100/Hi3520AV100 ("godarm") carry an earlier revision of the
+ * same controller, which its SDK calls hisfc300new: VERSION reads 0x300,
+ * the v350 register set is selected by writing 1 to VERSION_SEL (0x1FC),
+ * and there is no DMA engine (BUS_DMA_* do not exist). The vendor U-Boot
+ * writes through the command data buffer and reads through the memory
+ * window. Property "version" = 0x300 models it.
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -30,6 +37,7 @@
 #define SFC_INT_MASK            0x0128
 #define SFC_INT_CLEAR           0x012C
 #define SFC_VERSION             0x01F8
+#define SFC_VERSION_SEL         0x01FC
 
 #define SFC_BUS_CONFIG1         0x0200
 #define SFC_BUS_CONFIG2         0x0204
@@ -142,6 +150,8 @@ struct HisiSfc350State {
     /* Configuration properties */
     char    *flash_file;
     uint8_t  flash_cs;      /* chip select the NOR answers on; the other is empty */
+    uint32_t version;       /* 0x350, or 0x300: godarm, no DMA */
+    uint32_t version_sel;
 
     /* SPI flash state */
     uint8_t  sr;
@@ -155,6 +165,12 @@ struct HisiSfc350State {
 static void hisi_sfc350_flush_to_file(HisiSfc350State *s, uint32_t offset,
                                        uint32_t len)
 {
+    /* The window is a ROM device over s->flash: code translated from what
+     * changed is stale now (an image that runs in place, rewritten). */
+    if (offset < s->flash_size) {
+        memory_region_flush_rom_device(&s->mem_iomem, offset,
+                                       MIN(len, s->flash_size - offset));
+    }
     if (!s->flash_file || !s->flash_file[0]) {
         return;
     }
@@ -174,6 +190,13 @@ static void hisi_sfc350_flush_to_file(HisiSfc350State *s, uint32_t offset,
 
 static void hisi_sfc350_exec_cmd(HisiSfc350State *s)
 {
+    if (s->version != SFC350_VERSION_ID && !s->version_sel) {
+        /* the v300's own register layout (VERSION_SEL = 0) is not
+         * modelled: every guest seen selects the v350 one first */
+        qemu_log_mask(LOG_UNIMP, "hisi-sfc350: v%x command with "
+                      "VERSION_SEL = 0, run with the v350 layout\n",
+                      s->version);
+    }
     uint8_t opcode = s->cmd_ins & 0xFF;
     uint32_t addr = s->cmd_addr;
     bool data_en = s->cmd_config & CMD_CONFIG_DATA_EN;
@@ -382,13 +405,19 @@ static uint64_t hisi_sfc350_ctrl_read(void *opaque, hwaddr offset,
 {
     HisiSfc350State *s = HISI_SFC350(opaque);
 
+    if (s->version != SFC350_VERSION_ID &&
+        offset >= SFC_BUS_DMA_CTRL && offset <= SFC_BUS_DMA_AHB_CTRL) {
+        return 0;               /* no DMA engine before v350 */
+    }
+
     switch (offset) {
     case SFC_GLOBAL_CONFIG:     return s->global_config;
     case SFC_TIMING:            return s->timing;
     case SFC_INT_RAW_STATUS:    return s->int_raw_status;
     case SFC_INT_STATUS:        return s->int_raw_status & s->int_mask;
     case SFC_INT_MASK:          return s->int_mask;
-    case SFC_VERSION:           return SFC350_VERSION_ID;
+    case SFC_VERSION:           return s->version;
+    case SFC_VERSION_SEL:       return s->version_sel;
 
     case SFC_BUS_CONFIG1:       return s->bus_config1;
     case SFC_BUS_CONFIG2:       return s->bus_config2;
@@ -420,8 +449,16 @@ static void hisi_sfc350_ctrl_write(void *opaque, hwaddr offset,
 {
     HisiSfc350State *s = HISI_SFC350(opaque);
 
+    if (s->version != SFC350_VERSION_ID &&
+        offset >= SFC_BUS_DMA_CTRL && offset <= SFC_BUS_DMA_AHB_CTRL) {
+        qemu_log_mask(LOG_GUEST_ERROR, "hisi-sfc350: v%x has no DMA "
+                      "(write 0x%" HWADDR_PRIx ")\n", s->version, offset);
+        return;
+    }
+
     switch (offset) {
     case SFC_GLOBAL_CONFIG:     s->global_config = val; break;
+    case SFC_VERSION_SEL:       s->version_sel = val & 1; break;
     case SFC_TIMING:            s->timing = val; break;
     case SFC_INT_MASK:          s->int_mask = val; break;
     case SFC_INT_CLEAR:
@@ -513,9 +550,13 @@ static void hisi_sfc350_init(Object *obj)
                           "hisi-sfc350-ctrl", CTRL_REG_SIZE);
     sysbus_init_mmio(sbd, &s->ctrl_iomem);
 
-    memory_region_init_io(&s->mem_iomem, obj, &hisi_sfc350_mem_ops, s,
-                          "hisi-sfc350-mem", MEM_WINDOW_SIZE);
-    sysbus_init_mmio(sbd, &s->mem_iomem);
+}
+
+static void hisi_sfc350_reset(DeviceState *dev)
+{
+    HisiSfc350State *s = HISI_SFC350(dev);
+
+    s->version_sel = 0;
 }
 
 static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
@@ -529,10 +570,26 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
         return;
     }
 
+    /*
+     * The memory window reads the array as it is, so it is a ROM device
+     * over it: reads and instruction fetches go straight to the bytes,
+     * where an I/O region ran a first stage that executes in place (the
+     * Hi3536 V100's reg_info table and DDR training) one instruction at a
+     * time.  Writes still reach the ops, which ignore them.  Beyond the
+     * part it reads erased, as before.
+     */
+    if (!memory_region_init_rom_device(&s->mem_iomem, OBJECT(dev),
+                                       &hisi_sfc350_mem_ops, s,
+                                       "hisi-sfc350-mem", MEM_WINDOW_SIZE,
+                                       errp)) {
+        return;
+    }
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mem_iomem);
+    s->flash = memory_region_get_ram_ptr(&s->mem_iomem);
+    memset(s->flash, 0xFF, MEM_WINDOW_SIZE);
+
     s->flash_size = NOR_FLASH_SIZE;
     s->jedec_cap = 0x17;
-    s->flash = g_malloc(s->flash_size);
-    memset(s->flash, 0xFF, s->flash_size);
 
     /* SFC_BUS_FLASH_SIZE: bits [1:0] = CS0 flash size
      * 0=16MiB, 1=8MiB, 2=4MiB, 3=2MiB.
@@ -562,10 +619,7 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
          * a trailer) gets the chip that holds it, the rest erased, so what
          * RDID says and what can be read are the same size. */
         if (file_size > s->flash_size) {
-            g_free(s->flash);
             s->flash_size = pow2ceil(file_size);
-            s->flash = g_malloc(s->flash_size);
-            memset(s->flash, 0xFF, s->flash_size);
         }
         FILE *f = fopen(s->flash_file, "rb");
         if (!f) {
@@ -594,22 +648,19 @@ static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
     }
 }
 
-static void hisi_sfc350_finalize(Object *obj)
-{
-    HisiSfc350State *s = HISI_SFC350(obj);
-    g_free(s->flash);
-}
 
 static const Property hisi_sfc350_properties[] = {
     DEFINE_PROP_STRING("flash-file", HisiSfc350State, flash_file),
     /* 0xff = unset: the machine fills in its SoC's select, else CS0 */
     DEFINE_PROP_UINT8("flash-cs", HisiSfc350State, flash_cs, 0xff),
+    DEFINE_PROP_UINT32("version", HisiSfc350State, version, SFC350_VERSION_ID),
 };
 
 static void hisi_sfc350_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->realize = hisi_sfc350_realize;
+    device_class_set_legacy_reset(dc, hisi_sfc350_reset);
     device_class_set_props(dc, hisi_sfc350_properties);
 }
 
@@ -618,7 +669,6 @@ static const TypeInfo hisi_sfc350_info = {
     .parent            = TYPE_SYS_BUS_DEVICE,
     .instance_size     = sizeof(HisiSfc350State),
     .instance_init     = hisi_sfc350_init,
-    .instance_finalize = hisi_sfc350_finalize,
     .class_init        = hisi_sfc350_class_init,
 };
 

@@ -694,7 +694,11 @@ in this order:
    place: its reg_info table at image offset 0x40 is what brings DDR up, and
    `hisi-ddrc-v1` keeps DDR reading zero until that table starts the DDR PHY,
    so an image built without the table fails as on silicon
-   (OpenIPC/firmware#2593). On aarch64 V5 the
+   (OpenIPC/firmware#2593). The Hi3536 V100 (`hi3536`, `flash_xip_boot`) runs
+   in place the same way without the V1 DDR model: its table and DDR
+   training need CRG PLL-lock / clock-switch status, the HPM and self-
+   clearing DDR PHY bits. `hisi-sfc350`'s window is a ROM device, so code
+   runs from it at RAM speed. On aarch64 V5 the
    gzip self-extracting `u-boot-z.bin` payload is located inside the image (by
    scanning for the reset branch + `0xdeadbeef` self-descriptor run, so a
    GSL-signed full NOR image works too), loaded at `uboot_load_addr`, and CPU0
@@ -887,7 +891,7 @@ in this order:
   FSTART / FEND (VI_CAP 0x200f0, SPI 43, shared with capture), and a
   port status (0x10f0) with error bits set makes it skip the frame.
   `-global hisi-vi.stats-trace=on` prints what AE / AWB see.
-- **NVR display (Hi3536CV100 / DV100, Hi3520DV200)**: `hisi-vou` (`vou_irq`, over the
+- **NVR display (Hi3536CV100 / DV100, Hi3536 V100, Hi3520DV200)**: `hisi-vou` (`vou_irq`, over the
   `hisi-vou` bank) composites one output channel -- the mixer's YCbCr
   background, video layers (SP420 / SP422, 16 areas) and graphics layers
   (ARGB1555 / 4444 / 8888, RGB565 / 555 / 444 / 888) in the mixer's
@@ -896,6 +900,7 @@ in this order:
   clear then). Layers are shown 1:1: no scaler, CSC or gamma. Physical
   blocks, not the driver's names: the DV100 driver's only channel "DHD1"
   is the second one (0xc400, CBM_MIX2), its framebuffer G4 at 0x8000.
+  The Hi3536 V100 (`hi3536`) uses the CV100's layout, with no HDMI model.
   `hisi-hdmitx` (`hdmi_base` / `hdmi_phy_base`) is the HDMI v2 TX with a
   monitor attached: hot plug, PHY lock, an EDID and SCDC on both DDC
   masters. Hi3520DV200 (`vou_layout` 1, VOU at 0x205c0000, SPI 35) is the

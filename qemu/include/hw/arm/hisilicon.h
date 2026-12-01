@@ -37,6 +37,10 @@ typedef struct HisiRegbankEntry {
      * "start" a driver then polls until it is done (0 = none) */
     uint32_t    autoclear_offset;
     uint32_t    autoclear_mask;
+    /* bits the word at set_offset always reads as set: a status a driver
+     * polls for "done" or "passed" (0 = none) */
+    uint32_t    set_offset;
+    uint32_t    set_bits;
 } HisiRegbankEntry;
 
 /*
@@ -161,6 +165,13 @@ typedef struct HisiSoCConfig {
      * writes until the table has started the DDR PHY.
      */
     bool            v1_xip_boot;
+    /*
+     * Flash boot through the boot ROM's remap, without the V1 DDR model:
+     * the stub jumps into the flash window, so start.S runs its reg_info
+     * table (PLLs, DDR controller, pin mux) and its DDR init as on silicon,
+     * where the copy-to-DDR stub would skip both.  Hi3536 V100, Hi3535.
+     */
+    bool            flash_xip_boot;
 
     /*
      * CRG register that reports PLL lock, one bit per PLL, and the bits
@@ -179,6 +190,14 @@ typedef struct HisiSoCConfig {
     int             num_timers;
     hwaddr          timer_bases[HISI_MAX_TIMERS];
     int             timer_irqs[HISI_MAX_TIMERS];
+    /*
+     * GIC SPI of each block's second timer, where it has its own line
+     * (Hi3536: timer 1 -> 73, timer 5 -> 75, ...).  Set, each timer
+     * raises only its own SPI, through the sp804's "timer-irq" outputs
+     * (patches/0032-arm-sp804-per-timer-irq.patch).  0 = none: the ORed
+     * output on timer_irqs[].
+     */
+    int             timer_irqs_hi[HISI_MAX_TIMERS];
     uint32_t        timer_freq;     /* 0 = device default */
     /*
      * Reference clock the SP804s count until SC_CTRL TIMERENxOV switches
@@ -216,6 +235,7 @@ typedef struct HisiSoCConfig {
      * ("lotus,fmc" on Goke xmorca / GK7206 — same IP, shuffled offsets). */
     uint32_t        fmc_variant;
     uint8_t         fmc_flash_cs;   /* hisi-sfc350: chip select with the NOR (default 0) */
+    uint32_t        fmc_version;    /* hisi-sfc350: 0 = 0x350; 0x300 = godarm, no DMA */
     /* FMC op/DMA-done IRQ (GIC SPI).  0 = unconnected (V100 users poll);
      * the fmc100 driver waits on an interrupt for DMA completion. */
     int             fmc_irq;
@@ -254,6 +274,10 @@ typedef struct HisiSoCConfig {
     /* GMAC (Gigabit Ethernet MAC) — for AV100, 3519V101 */
     hwaddr          gmac_base;      /* 0 = no GMAC */
     int             gmac_irq;
+    /* NULL = "hisi-gmac" (higmac); "xm-dwmac" = a Synopsys GMAC with
+     * enhanced descriptors (its "gmac" property), the TOE GMAC of the
+     * Hi3521V100/Hi3520AV100 ("stmmac" in their SDK) */
+    const char     *gmac_type;
     /* Descriptor stride in bytes (0 = device default of 32).  Set to 16
      * for SoCs whose vendor higmacv300 driver defines
      * CONFIG_HIGMAC_DESC_4_WORD — currently hi3536cv100. */
@@ -444,7 +468,10 @@ typedef struct HisiSoCConfig {
      * polling REG_L2_RINT.AUTO_END after writing maintenance ops.  The
      * `hisi-l2cache` model latches AUTO_END on every maintenance write
      * so the spin-wait completes immediately. */
-    hwaddr          l2cache_base;   /* 0 = no L2 cache controller */
+    hwaddr          l2cache_base;
+    /* An ARM PL310 there instead (QEMU's "l2x0"): Hi3535, whose 3.4.35
+     * mach-hi3535 calls l2x0_init() and polls the PL310's way registers. */
+    bool            l2cache_pl310;   /* 0 = no L2 cache controller */
 
     /* PL011 UARTEN pre-enable — set true when the SoC ships vendor Linux
      * 3.0/3.4/3.10 kernels that rely on U-Boot to set UARTCR before
@@ -568,13 +595,16 @@ typedef struct HisiSoCConfig {
 #define HISI_SOC_ID_3536CV100   0x3536C100
 #define HISI_SOC_ID_3520DV200   0x3520D100  /* yes, V200 reports 0x3520D100 */
 #define HISI_SOC_ID_3521V100    0x35210100
+#define HISI_SOC_ID_3520AV100   0x3520A100  /* placeholder; Hi3521V100 die, own DDR table */
 #define HISI_SOC_ID_3531A       0x35310100  /* placeholder; verify on hardware */
 #define HISI_SOC_ID_3536        0x35360100  /* Hi3536 flagship; placeholder */
 /* Hi3521DV100, Hi3536CV100 and Hi3520DV400 share one family ID, byte-wise in
  * SCSYSID3..1 (0xBD, 0xA9, 0xD1), told apart by SCSYSID0[31:24]: 0/1, 2, 3
  * (OpenIPC ipctool, src/hal/hisi/hal_hisi.c) */
 #define HISI_SOC_ID_3521DV100   0xBDA9D100
-#define HISI_SOC_ID_3520DV300   0x3520D300  /* placeholder; A7 sibling of Hi3521A */
+/* Hi3521A and Hi3520DV300, one die: SC_SYSID 0x3521A100 (byte registers,
+ * Hi3521A/Hi3520D V300 data sheet 3.5) */
+#define HISI_SOC_ID_3521AV100   0x3521A100
 #define HISI_SOC_ID_3520DV400   0xBDA9D100  /* SCSYSID0[31:24] = 3 */
 #define HISI_SOC_ID_3531DV100   0x3531D100  /* placeholder; A9 H.265 sibling of Hi3531A */
 #define HISI_SOC_ID_3535        0x35350100  /* placeholder; A9 dual NVR-only */

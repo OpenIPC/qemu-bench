@@ -65,7 +65,8 @@ V300 = dict(vou=0x205c0000, sta=0xce04, msksta=0xce08, msk=0xce0c,
             g_cbm=0x10, g_kmax=0x14, g_kmin=0x18, g_cmask=0x1c,
             g_df=0x2c, g_dl=0x30,
             v_cbm=0x34, v_area=0x400, v_area_en=0xc04,
-            hdmi='sii', gicd=None)     # a9mpcore: secure GIC, see below
+            hdmi='sii', tx=0x201f0000,
+            gicd=None)     # a9mpcore: secure GIC, see below
 
 MACHINES = {
     # channel, mixer bkg / mix and its codes (video, graphics), the layers,
@@ -79,6 +80,20 @@ MACHINES = {
                         gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30),
     'hi3536dv100': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
                         gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=34),
+    # Hi3521A / Hi3520DV300 (one die): the Hi3536 VO block, driven like the
+    # DV100's (vou/hi3521a: "DHD1", G4, VHD1), with the Hi3520D's SiI9134
+    # HDMI TX at 0x13010000
+    'hi3521a': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
+                    gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=30,
+                    hdmi='sii', tx=0x13010000),
+    'hi3520dv300': dict(V400, dhd=0xc400, bkg=0xb420, mix=0xb428, vcode=3,
+                        gcode=4, g=0x8000, v=0x3800, bit=0x10, spi=30,
+                        hdmi='sii', tx=0x13010000),
+    # Hi3536 V100: the CV100's layout and channel; DRAM at 0x40000000, the
+    # A17 MPCore's GIC, no HDMI TX model (a Silicon Image core)
+    'hi3536': dict(V400, dhd=0xc000, bkg=0xb400, mix=0xb408, vcode=1,
+                   gcode=2, g=0x6000, v=0x0800, bit=0x1, spi=30,
+                   dram=0x40000000, gicd=0x1fff1000, hdmi=None),
     'hi3520dv200': dict(V300, dhd=0xa000, bkg=0x9e00, mix=0x9e14, vcode=1,
                         gcode=9, g=0x9000, v=0x0000, bit=0x10, spi=35),
 }
@@ -252,7 +267,7 @@ def test_colorkey(qt, m, mon, out, name, video, bg):
     hole = (X + 170, Y + 110)                   # on the video, in the hole
     off = (X + NX, Y + 100)                     # the near-magenta column
     ui = (X + 120, Y + 120)                     # grey UI over the video
-    FB = DRAM + 0x1400000
+    FB = m.get('dram', DRAM) + 0x1400000
     for fmt, bits in ((0x68, (8, 8, 8)), (0x49, (5, 5, 5))):
         buf = bytearray()
         for yy in range(H):
@@ -328,9 +343,8 @@ def test_hdmi_v2(qt):
     check('the grant follows the request down', qt.readl(HDMI + 0x6c), 0)
 
 
-def test_hdmi_sii(qt):
-    """SiI9134 TX (0x201f0000): status, master DDC in 16-byte reads, AVI"""
-    TX = 0x201f0000
+def test_hdmi_sii(qt, TX):
+    """SiI9134 TX (0x201f0000, 0x13010000): status, master DDC, AVI"""
     check('SiI9134 device ID', (qt.readl(TX + 0x8), qt.readl(TX + 0xc)),
           (0x34, 0x91))
     check('TX_STAT: TMDS clock stable, hot plug, rx sense',
@@ -354,8 +368,9 @@ def test_hdmi_sii(qt):
 
 
 def test_machine(args, name, m, out):
-    print('%s: hisi-vou + %s' % (name, 'hisi-hdmi-sii9134' if m['hdmi'] ==
-                                 'sii' else 'hisi-hdmitx'))
+    print('%s: hisi-vou + %s' % (name, {'sii': 'hisi-hdmi-sii9134',
+                                        'v2': 'hisi-hdmitx'}.get(m['hdmi'],
+                                                                 'no HDMI')))
     tmp = tempfile.mkdtemp()        # short: a socket path has 108 bytes
     mon = os.path.join(tmp, 'mon.sock')
     qt = VouTest(args.qemu, name,
@@ -386,7 +401,7 @@ def test_machine(args, name, m, out):
                        [(0xff, 0xff, 0xff), (0xff, 0xff, 0)]][yy >= 90][
                            xx >= W // 2]
                 buf += argb1555(1, *col)
-        FB = DRAM + 0x1000000
+        FB = m.get('dram', DRAM) + 0x1000000
         qt.write(FB, bytes(buf))
         start_gx(qt, m, FB, W * 2, X, Y, W, H, 0x49, 0x00, 0xff)
         img = screendump(qt, mon, os.path.join(out, name + '-argb1555.ppm'))
@@ -427,7 +442,7 @@ def test_machine(args, name, m, out):
         # back to the logo, and a video layer under it
         start_gx(qt, m, FB, W * 2, X, Y, W, H, 0x49, 0x00, 0xff)
         VW, VH, VX, VY = 320, 180, 200, 150
-        YA = DRAM + 0x2000000
+        YA = m.get('dram', DRAM) + 0x2000000
         ys, cb, cr = rgb2yuv(m, 0xff, 0x80, 0)              # orange
         qt.write(YA, bytes([ys]) * (VW * VH))
         ca = start_vl(qt, m, YA, VW, VX, VY, VW, VH)
@@ -473,8 +488,10 @@ def test_machine(args, name, m, out):
               qt.readl(VOU + m['msksta']) & m['bit'], m['bit'])
         qt.writel(VOU + m['msk'], 0)
 
-        if m['hdmi'] == 'sii':
-            test_hdmi_sii(qt)
+        if m['hdmi'] is None:
+            pass
+        elif m['hdmi'] == 'sii':
+            test_hdmi_sii(qt, m["tx"])
         else:
             test_hdmi_v2(qt)
     finally:
