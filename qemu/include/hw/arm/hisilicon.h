@@ -37,6 +37,10 @@ typedef struct HisiRegbankEntry {
      * "start" a driver then polls until it is done (0 = none) */
     uint32_t    autoclear_offset;
     uint32_t    autoclear_mask;
+    /* bits the word at set_offset always reads as set: a status a driver
+     * polls for "done" or "passed" (0 = none) */
+    uint32_t    set_offset;
+    uint32_t    set_bits;
 } HisiRegbankEntry;
 
 /*
