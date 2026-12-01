@@ -32,6 +32,11 @@ jobs:
     name: Select jobs
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    # A master push reads its PR's runs and their ci-tested artifact.
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
     outputs:
       build: ${{ steps.pick.outputs.build }}
       jobs: ${{ steps.pick.outputs.jobs }}
@@ -54,7 +59,27 @@ jobs:
 
       - name: Pick the jobs this change reaches
         id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: python3 .github/scripts/ci-select.py
+
+      # What this PR run tests: the base it merges into and the merged tree.
+      # The master push that merges the PR skips what a green run of it has
+      # already passed on that same tree -- see tested_on_pr() in ci-select.py.
+      - name: Record the tree this run tests
+        if: github.event_name == 'pull_request'
+        run: |
+          printf '{"base":"%s","tree":"%s"}\n' \
+            "$(git rev-parse HEAD^1)" "$(git rev-parse 'HEAD^{tree}')" > ci-tested.json
+          cat ci-tested.json
+
+      - name: Upload the tested tree
+        if: github.event_name == 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: ci-tested
+          path: ci-tested.json
+          retention-days: 90
 
   build:
     name: Build QEMU
