@@ -55,9 +55,10 @@
  * per-block mode, which is what the OpenIPC U-Boot does at probe.
  *
  * Two limits: the BP bits in SR1 are stored but never enforced, so with WPS
- * clear nothing is protected; and SR3 survives a machine reset but not a
- * QEMU restart -- flash-file holds the array only, and "wps" sets the
- * power-up state of every run.
+ * clear nothing is protected; and SR1 and SR3 survive a machine reset but not
+ * a QEMU restart -- flash-file holds the array only, and "wps" and "sr1" set
+ * the power-up state of every run. "trace-status" logs each status write and
+ * 0x98, to check that a guest which must leave the chip alone does.
  *
  * SPI NAND (v2, "nand-file"): the controller in NAND mode, as the vendor
  * U-Boot's xmsfc_v2_nand.c drives it. Raw pages of 2048 data + 64 spare
@@ -151,6 +152,8 @@ struct XmSfcState {
     uint32_t jedec;
     uint32_t version;
     bool wps;                 /* power up with SR3.WPS set */
+    bool trace_status;        /* log status writes and the global unlock */
+    uint8_t sr1_powerup;      /* SR1 at power-up, BP bits included */
 
     /* SPI NAND */
     char *nand_file;
@@ -210,6 +213,9 @@ static void xm_sfc_erase(XmSfcState *s)
         len = 64 * KiB;
         break;
     case 0x98:                /* global block unlock: no address, no data */
+        if (s->trace_status) {
+            qemu_log("xm-sfc: global block unlock (0x98)\n");
+        }
         s->blocks_locked = false;
         return;
     case 0x06:                /* write enable / disable: nothing to model */
@@ -309,6 +315,10 @@ static bool xm_sfc_is_status_write(uint32_t cmd)
 
 static void xm_sfc_write_reg(XmSfcState *s)
 {
+    if (s->trace_status) {
+        qemu_log("xm-sfc: status write 0x%02x = 0x%0*x\n", s->cmd,
+                 s->bsel >= 1 ? 4 : 2, s->srw & (s->bsel >= 1 ? 0xffff : 0xff));
+    }
     switch (s->cmd) {
     case 0x01:
         if (s->bsel >= 1) {
@@ -856,6 +866,7 @@ static void xm_sfc_realize(DeviceState *dev, Error **errp)
     }
     sysbus_init_mmio(sbd, &s->window);
     s->sr3 = s->wps ? SR3_WPS : 0;
+    s->sr1 = s->sr1_powerup & 0xfc;
 }
 
 static void xm_sfc_reset(DeviceState *dev)
@@ -864,9 +875,10 @@ static void xm_sfc_reset(DeviceState *dev)
 
     s->mode = s->addr = s->cmd = s->srw = s->wrnum = 0;
     s->bsel = s->st = s->srr = s->cache_cmd = 0;
-    s->sr1 = s->sr2 = 0;
-    /* SR3 is non-volatile: what the guest wrote stays. The per-block locks
-     * are set again at every power-up while WPS is on. */
+    s->sr2 = 0;
+    /* SR1 (its BP bits) and SR3 are non-volatile: what the guest wrote
+     * stays. The per-block locks are set again at every power-up while WPS
+     * is on. */
     s->blocks_locked = s->sr3 & SR3_WPS;
     memset(s->v2_regs, 0, sizeof(s->v2_regs));
     memset(s->v2_ram, 0, sizeof(s->v2_ram));
@@ -883,6 +895,11 @@ static const Property xm_sfc_props[] = {
     /* Power up as a Xiongmai bootloader leaves the part: SR3.WPS set, every
      * block locked, erases and programs dropped until 0x98 or WPS cleared. */
     DEFINE_PROP_BOOL("wps", XmSfcState, wps, false),
+    /* Log every status register write and 0x98: checks that a guest which
+     * must leave the chip alone (a backup) does */
+    DEFINE_PROP_BOOL("trace-status", XmSfcState, trace_status, false),
+    /* SR1 at power-up, e.g. 0x1c for BP0-2 set; stored, not enforced */
+    DEFINE_PROP_UINT8("sr1", XmSfcState, sr1_powerup, 0),
     /* SPI NAND instead of NOR (v2): raw pages, 2048 + 64 bytes each */
     DEFINE_PROP_STRING("nand-file", XmSfcState, nand_file),
     /* 0: W25N01GV (EF AA 21) */

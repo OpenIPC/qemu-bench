@@ -991,10 +991,18 @@ Interrupt blocks follow XM530's shape, enable at +0 and status at +0xC:
   - 0x98 (v2 OP1 with no address) unlocks every block until the next reset;
     clearing WPS with 0x11 ends the per-block mode.
   - Off by default, so existing images behave as before.
+  - `-global xm-sfc.sr1=0x1c` powers SR1 up with BP0-2 set, as a vendor
+    image may leave it.
+  - `-global xm-sfc.trace-status=on` logs every status write and 0x98
+    (`xm-sfc: status write 0x11 = 0x00`). The stock XM530V200 U-Boot writes
+    SR3 = 0 at every boot, before its prompt; anything after that is the
+    guest's. That is how a backup run is checked to have changed nothing
+    (OpenIPC U-Boot's RAM build, chainloaded from the stock one: no status
+    write; with unprotect-on-probe, `status write 0x01 = 0x0000`).
   - Not modelled: the BP bits in SR1 are stored but never enforced, so once
-    WPS is clear nothing is protected. SR3 survives a machine reset but not a
-    QEMU restart: `flash-file` holds the array only, and `wps` sets the
-    power-up state of every run.
+    WPS is clear nothing is protected. SR1 and SR3 survive a machine reset
+    but not a QEMU restart: `flash-file` holds the array only, and `wps` and
+    `sr1` set the power-up state of every run.
 
 - **xmsfc SPI NAND (`-global xm-sfc.nand-file=<raw image>`, v2 only):**
   the controller in NAND mode, as the vendor U-Boot's `xmsfc_v2_nand.c`
@@ -1029,6 +1037,11 @@ Interrupt blocks follow XM530's shape, enable at +0 and status at +0xC:
     result was RX packets: 0 and no DHCP lease.
   - On silicon the same race exists, but only for a frame arriving within
     microseconds of `ifconfig up`.
+- **xm-dwmac FTF:** DMA_CONTROL bit 20 (flush transmit FIFO) clears itself
+  once the FIFO is flushed; the model has no FIFO and clears it at once. The
+  stock XM530V200 U-Boot (2014.04, 2022 and 2023 builds) sets it in its
+  Ethernet init and spins until it reads back clear, so its first `tftp` or
+  `ping` never returned.
 - **Pad GPIO (`xm-gpio`), XM530/XM550:** 0x10020000, one register per pad,
   its mux and its GPIO. The bits are:
   - MUX1-3: bits 1-3;
