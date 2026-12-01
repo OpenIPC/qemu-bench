@@ -5886,15 +5886,6 @@ static const ARMCPRegInfo hisi_arm926_tcm_cp_reginfo[] = {
       .access = PL1_RW, .type = ARM_CP_CONST, .resetvalue = 0 },
 };
 
-/* An SP804 block whose two timers have separate SPIs (timer_irqs_hi) */
-static void hisi_timer_irq_fanout(void *opaque, int n, int level)
-{
-    qemu_irq *both = opaque;
-
-    qemu_set_irq(both[0], level);
-    qemu_set_irq(both[1], level);
-}
-
 /*
  * Hi3536 (V100): the vendor 3.10 kernel's hi3536_smp_init_cpus() counts the
  * A17 cores with "mrc p15, 1, rX, c9, c0, 4" and takes bits [1:0] + 1.
@@ -6542,13 +6533,12 @@ static void hisilicon_common_init(MachineState *machine,
                 sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
                 sysbus_mmio_map(SYS_BUS_DEVICE(t), 0, c->timer_bases[n]);
                 if (c->timer_irqs_hi[n]) {
-                    qemu_irq *both = g_new(qemu_irq, 2);
-
-                    both[0] = pic[c->timer_irqs[n]];
-                    both[1] = pic[c->timer_irqs_hi[n]];
-                    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0,
-                                       qemu_allocate_irq(hisi_timer_irq_fanout,
-                                                         both, 0));
+                    /* each timer of the block on its own line
+                     * (patches/0032-arm-sp804-per-timer-irq.patch) */
+                    qdev_connect_gpio_out_named(t, "timer-irq", 0,
+                                                pic[c->timer_irqs[n]]);
+                    qdev_connect_gpio_out_named(t, "timer-irq", 1,
+                                                pic[c->timer_irqs_hi[n]]);
                 } else {
                     sysbus_connect_irq(SYS_BUS_DEVICE(t), 0,
                                        pic[c->timer_irqs[n]]);
