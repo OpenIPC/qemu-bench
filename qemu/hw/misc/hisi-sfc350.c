@@ -190,6 +190,13 @@ static void hisi_sfc350_flush_to_file(HisiSfc350State *s, uint32_t offset,
 
 static void hisi_sfc350_exec_cmd(HisiSfc350State *s)
 {
+    if (s->version != SFC350_VERSION_ID && !s->version_sel) {
+        /* the v300's own register layout (VERSION_SEL = 0) is not
+         * modelled: every guest seen selects the v350 one first */
+        qemu_log_mask(LOG_UNIMP, "hisi-sfc350: v%x command with "
+                      "VERSION_SEL = 0, run with the v350 layout\n",
+                      s->version);
+    }
     uint8_t opcode = s->cmd_ins & 0xFF;
     uint32_t addr = s->cmd_addr;
     bool data_en = s->cmd_config & CMD_CONFIG_DATA_EN;
@@ -545,6 +552,13 @@ static void hisi_sfc350_init(Object *obj)
 
 }
 
+static void hisi_sfc350_reset(DeviceState *dev)
+{
+    HisiSfc350State *s = HISI_SFC350(dev);
+
+    s->version_sel = 0;
+}
+
 static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
 {
     HisiSfc350State *s = HISI_SFC350(dev);
@@ -646,6 +660,7 @@ static void hisi_sfc350_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
     dc->realize = hisi_sfc350_realize;
+    device_class_set_legacy_reset(dc, hisi_sfc350_reset);
     device_class_set_props(dc, hisi_sfc350_properties);
 }
 
