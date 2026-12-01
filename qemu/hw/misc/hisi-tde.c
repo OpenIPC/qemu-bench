@@ -149,6 +149,16 @@ struct HisiTdeState {
     uint32_t nodes_done;
     uint32_t status;
     bool trace;
+
+    /* decoded 16-bit pixels (A << 24 | R << 16 | G << 8 | B) for recent
+     * format / order / alpha settings: a full-screen blit then costs a
+     * lookup a pixel.  Derived state, rebuilt as needed, not migrated. */
+    struct {
+        bool valid;
+        uint32_t key;
+        uint32_t tab[65536];
+    } lut[3];
+    unsigned lut_next;
 };
 
 /* a surface as one node describes it */
@@ -156,6 +166,7 @@ typedef struct TdeSurf {
     uint32_t addr, pitch, fmt, order;
     int x, y;               /* the operation's first (top left) pixel */
     bool alpha_exp;         /* 1-bit alpha from COLOR_CONV */
+    const uint32_t *lut;    /* 16-bit RGB formats: the decoded pixels */
 } TdeSurf;
 
 typedef struct TdePix {
@@ -284,6 +295,13 @@ static void store_raw(uint8_t *p, int bytes, uint32_t v)
 static TdePix decode_pix(HisiTdeState *s, const TdeSurf *sf, uint32_t v)
 {
     TdePix p = { 255, 0, 0, 0 };
+
+    if (sf->lut) {
+        uint32_t e = sf->lut[v & 0xffff];
+
+        return (TdePix){ e >> 24, (e >> 16) & 0xff, (e >> 8) & 0xff,
+                         e & 0xff };
+    }
 
     if (sf->fmt <= F_ARGB8888) {
         const uint8_t *w = rgb_widths[sf->fmt];
@@ -419,6 +437,35 @@ static void surf_from(HisiTdeState *s, TdeSurf *sf, int addr_reg,
     if (type & (1u << 25)) {
         sf->y -= h - 1;
     }
+}
+
+/* a 16-bit RGB surface's decode table, from the cache or built now */
+static void surf_lut(HisiTdeState *s, TdeSurf *sf)
+{
+    uint32_t key;
+    unsigned k;
+
+    sf->lut = NULL;
+    if (sf->fmt > F_ARGB8888 || fmt_bits(sf->fmt) != 16) {
+        return;
+    }
+    key = sf->fmt | sf->order << 5 | sf->alpha_exp << 10 |
+          (sf->alpha_exp ? (s->node[R_COLOR_CONV] >> 16) << 11 : 0);
+    for (k = 0; k < ARRAY_SIZE(s->lut); k++) {
+        if (s->lut[k].valid && s->lut[k].key == key) {
+            sf->lut = s->lut[k].tab;
+            return;
+        }
+    }
+    k = s->lut_next++ % ARRAY_SIZE(s->lut);
+    for (uint32_t v = 0; v < 65536; v++) {
+        TdePix p = decode_pix(s, sf, v);
+
+        s->lut[k].tab[v] = (uint32_t)p.a << 24 | p.r << 16 | p.g << 8 | p.b;
+    }
+    s->lut[k].key = key;
+    s->lut[k].valid = true;
+    sf->lut = s->lut[k].tab;
 }
 
 /* one row of a surface's operation rectangle; false on a bus error */
@@ -619,6 +666,7 @@ static bool tde_run_node(HisiTdeState *s)
     }
 
     surf_from(s, &dst, R_TAR_ADDR, R_TAR_TYPE, R_TAR_XY, 16, w, h);
+    surf_lut(s, &dst);
     db = fmt_bits(dst.fmt) / 8;
     if (!db) {
         qemu_log_mask(LOG_UNIMP, "hisi-tde: target format %u\n", dst.fmt);
@@ -626,6 +674,7 @@ static bool tde_run_node(HisiTdeState *s)
     }
     if (s1mod == SRC_BMP) {
         surf_from(s, &s1, R_S1_ADDR, R_S1_TYPE, R_S1_XY, 0, w, h);
+        surf_lut(s, &s1);
         b1 = fmt_bits(s1.fmt) / 8;
         if (!b1) {
             qemu_log_mask(LOG_UNIMP, "hisi-tde: src1 format %u\n", s1.fmt);
@@ -642,6 +691,7 @@ static bool tde_run_node(HisiTdeState *s)
             s2h = h;
         }
         surf_from(s, &s2, R_S2_ADDR, R_S2_TYPE, R_S2_XY, 8, s2w, s2h);
+        surf_lut(s, &s2);
         if (s2mod != SRC_FILL) {
             b2 = fmt_bits(s2.fmt) / 8;
             if (!b2) {
@@ -660,6 +710,24 @@ static bool tde_run_node(HisiTdeState *s)
                 (int64_t)s2h * 4096 / h;
         xofs = (xo & 0x10000) ? -(int64_t)(xo & 0xffff) : (xo & 0xffff);
         yofs = (yo & 0x10000) ? -(int64_t)(yo & 0xffff) : (yo & 0xffff);
+    }
+
+    /* source 2 straight through in the target's own format: the rows as
+     * they are (what decoding and encoding each pixel would give) */
+    if (s1mod == SRC_OFF && s2mod == SRC_BMP && !resize &&
+        alumode == ALU_SRC2 && !(ins & (1u << 12 | 1u << 14)) &&
+        !alpha_from && s2.fmt == dst.fmt && s2.order == dst.order &&
+        s2w >= w && s2h >= h &&
+        !(s2.alpha_exp && s2.fmt == F_ARGB1555)) {
+        dbuf = g_malloc((size_t)w * db);
+        for (int k = 0; k < h && ok; k++) {
+            int j = scan_row(s, k, h);
+
+            ok = row_read(&s2, j, w, db, dbuf) &&
+                 row_write(&dst, j, w, db, dbuf);
+        }
+        g_free(dbuf);
+        return ok;
     }
 
     dbuf = g_malloc((size_t)w * db);

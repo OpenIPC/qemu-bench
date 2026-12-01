@@ -233,6 +233,18 @@ def test(qt):
     check(get(qt, DST, P, W, H, 2) == [enc1555(dec8888(v)) for v in s32],
           'blit ARGB8888 -> ARGB1555')
 
+    # ARGB1555 -> ARGB1555, from inside a wider surface: straight through
+    put(qt, SRC, P, W, H, 2, src)
+    one(qt, {R_INS: ins(S_OFF, S_BMP), R_ALU: alu(ALU_SRC2),
+             R_S2_ADDR: SRC, R_S2_TYPE: stype(P, F_ARGB1555),
+             R_S2_XY: xy(3, 2), R_S2_SIZE: xy(W - 3, H - 2),
+             R_TAR_ADDR: DST, R_TAR_TYPE: stype(P, F_ARGB1555),
+             R_TAR_XY: 0, R_TS_SIZE: xy(W - 3, H - 2)})
+    exp = [src[(y + 2) * W + x + 3]
+           for y in range(H - 2) for x in range(W - 3)]
+    check(get(qt, DST, P, W - 3, H - 2, 2) == exp,
+          'blit ARGB1555 -> ARGB1555 (same format, offset source)')
+
     # RGB565 -> ARGB8888 (alpha 255), and ARGB1555 -> ARGB8888 through
     # alpha0 / alpha1
     s16 = [next(rnd) & 0xffff for _ in range(W * H)]
