@@ -19,6 +19,7 @@
 #include "qemu/units.h"
 #include "qemu/log.h"
 #include "qemu/error-report.h"
+#include "qemu/cutils.h"
 #include "cpu.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
@@ -4780,7 +4781,16 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .desc               = "HiSilicon Hi3536CV100 (Cortex-A7, dual-core, 4K NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
     .soc_id             = HISI_SOC_ID_3536CV100,
-    .max_cpus           = 1,
+    /* Both A7s.  The 3.18 kernel (enable-method "hisilicon,hi3536c-smp",
+     * hi3536c_boot_secondary) writes "ldr pc, [pc, #-4]" + the startup
+     * address at physical 0, then clears bit 2 of CRG 0x80 to let CPU1
+     * out of reset; with one CPU it timed out, "CPU1: failed to boot: -38"
+     * (Dahua NVR2XXX-W-4KS2 V3.216).  Two CPU interfaces also give the
+     * GIC a non-zero ITARGETSR, which the kernel's gic_get_cpumask()
+     * wants. */
+    .max_cpus           = 2,
+    .default_cpus       = 2,
+    .cpu_srst_offset    = 0x80,
     .default_sensor     = NULL,
 
     .ram_size_default   = 512 * MiB,
@@ -4814,6 +4824,12 @@ static const HisiSoCConfig hi3536cv100_soc = {
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
+    /* SYSSTAT bit 8 is the SPI device type (1 = SPI NAND): hi3536c
+     * U-Boot's hifmc_dev_type_switch(DEFAULT) takes the FMC's flash
+     * select from it (Dahua NVR2XXX-W-4KS2 V3.216, 0x808402f4).  With
+     * only bits 6 / 10 set, a 128 MiB NAND dump probed as SPI NOR,
+     * found nothing, and `nand read` had no device. */
+    .sysstat_nand_strap = 1u << 8,
 
     .dma_base           = 0x10060000,       /* hi3536c.dtsi hidmac */
     .dma_type           = "hisi-regbank",
@@ -4830,6 +4846,10 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .gmac_base          = 0x100a0000,
     .gmac_irq           = 16,
     .gmac_desc_size     = 16,
+    /* port_reset: CRG 0x14c bit 0 (hi3536c DT ethernet@100a0000 resets =
+     * <&crg 0x14c 0>, both OpenIPC's and Dahua's NVR2XXX-W-4KS2). */
+    .gmac_crg_rst_offset = 0x14c,
+    .gmac_crg_rst_mask  = 1u << 0,
     /* The HiGMAC PHY MDIO address is left at the "phy-addr" property default
      * (1), which is what the OpenIPC hi3536cv100 firmware straps and what the
      * CI boot/ping gate expects.  Xiongmai NVR DTs
@@ -4837,18 +4857,27 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * instead; boot such a dump with -global hisi-gmac.phy-addr=2
      * (qemu-boot/nvr-camera-lab.sh sets this for an hi3536cv100 NVR). */
 
+    /* hi3536c.dtsi i2c@0x120C0000 "hisilicon,hisi-i2c-v110": the 3.18
+     * kernel's i2c-hisi-v110.c, the DesignWare-derived controller in AUTO
+     * mode (CR1 0xb0 / DATA 0xb4), not the HiBVT command queue.  With
+     * hisi-i2c every transfer timed out ("wait last i2c fifo is empty
+     * timeout! auto_status: 0xf000000") and the audio codec never
+     * answered. */
     .num_i2c            = 1,
     .i2c_bases          = { 0x120c0000 },
-    .i2c_type           = "hisi-i2c",
+    .i2c_type           = "hisi-i2c-dw",
 
     .rtc_base           = 0x120b0000,
     .rtc_irq            = 5,
 
     /* SATA, EHCI, OHCI and the DMAC where hi3536c.dtsi (OpenIPC linux
-     * hisilicon-hi3536cv100) and the vendor U-Boot's arch-hi3536c
-     * platform.h (HIUSB_OHCI_BASE) put them: the Hi3521DV100's map, not
-     * the Hi3536DV100's (SATA 0x10030000, USB 0x11000000/0x11010000, DMAC
-     * 0x11020000), which this machine had. */
+     * hisilicon-hi3536cv100, and Dahua's: sata@11010000 <0 17 4>, ehci
+     * 0x10040000 <0 19 4>, ohci 0x10030000 <0 18 4>) and the vendor
+     * U-Boot's arch-hi3536c platform.h (HIUSB_OHCI_BASE) put them: the
+     * Hi3521DV100's map, not the Hi3536DV100's (SATA 0x10030000, USB
+     * 0x11000000/0x11010000, DMAC 0x11020000), which this machine had.
+     * With that one Dahua's kernel had EHCI time out ("can't setup: -110")
+     * and OHCI probe the AHCI. */
     .sata_base          = 0x11010000,
     .sata_irq           = 17,
     .sata_num_ports     = 2,                /* C-variant has 2 ports */
@@ -4857,6 +4886,20 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .usb_ehci_irq       = 19,
     .usb_ohci_base      = 0x10030000,
     .usb_ohci_irq       = 18,
+
+    /* GPIO0..13: 14 PL061 banks at 0x12150000, 64 KiB apart -- the base
+     * table in Dahua's hi3536c U-Boot (NVR2XXX-W-4KS2 V3.216, dh_gpio).
+     * Neither the vendor nor the OpenIPC hi3536c.dtsi has GPIO nodes, so
+     * the shared interrupt is not from a source: SPI 31 is one this
+     * machine leaves free.  GPIO13_5 is the reset button on Dahua's
+     * NVR2X-4KS3 board, active low: read as 0 for the whole autoboot
+     * countdown, U-Boot erases the config partitions and resets, again
+     * and again.  Pulled high, as the board's pull-up has it. */
+    .gpio_base          = 0x12150000,
+    .gpio_stride        = 0x10000,
+    .gpio_count         = 14,
+    .gpio_irq           = 31,
+    .gpio_input_high    = { [13] = 1u << 5 },
 
     /* VOU: hi3536c.dtsi vou@13020000, interrupts <0 30 4> (OpenIPC
      * linux hisilicon-hi3536cv100).  HDMI TX at 0x13000000 and its PHY at
@@ -4869,6 +4912,17 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * 0x120400d4). */
     .jpgd_irq           = 34,
     .jpgd_crg_offset    = 0xd4,
+    /* TDE: hi3536c.dtsi tde@13050000, interrupts <0 32 4>; Dahua's
+     * hi3536c_tde.ko maps 0x13050000 and requests Linux IRQ 64 (SPI 32). */
+    .tde_irq            = 32,
+    /* AIAO: hi3536c.dtsi audio@13140000, interrupts <0 40 4> (aio.ko
+     * requests Linux IRQ 72); the V4 block, its NCOs over 500 MHz
+     * (hi3536c_aio.ko's AIAOGetMclkCfg: 0x3254e7 for a 12.288 MHz MCLK,
+     * 0x218def for 8.192 MHz).  The codec on Dahua's boards is a
+     * NAU88C10 (codec=nau88c10). */
+    .aiao_base          = 0x13140000,
+    .aiao_irq           = 40,
+    .aiao_clk_hz        = 500000000,
 
     /*
      * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
@@ -4885,7 +4939,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
     .reg_presets        = { { 0x12118294, 0x00000001 } },
 
-    .num_regbanks       = 10,
+    .num_regbanks       = 11,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
@@ -4894,6 +4948,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
         { "hisi-pinmux",     0x120F0000, 0x1000  },
         { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-jpgd",       0x13070000, 0x10000 },
+        { "hisi-tde",        0x13050000, 0x10000 },
         { "hisi-gmac1",      0x100a1000, 0x1000  },  /* HIGMAC1 stub
                                                        — DT ethernet@100a1000,
                                                        responds 0 so the
@@ -5194,7 +5249,40 @@ typedef struct {
     char *sensor;
     char *flash_file;
     char *codec;
+    char *gpio_high;    /* "BANK:MASK[,BANK:MASK...]": board straps */
 } HisiMachineState;
+
+/*
+ * The machine's "gpio-high" option: more GPIO inputs read high, on top of
+ * the SoC config's pull-ups -- a board's strapping, e.g. the board-ID pins
+ * that tell one product of a family from another (Dahua's driverbox reads
+ * GPIO0[7:0]: 0x38 is DHI-NVR2104-W-4KS2).  "BANK:MASK[,BANK:MASK...]".
+ */
+static uint32_t hisi_gpio_high_option(MachineState *machine, unsigned bank)
+{
+    HisiMachineState *hms = (HisiMachineState *)machine;
+    g_auto(GStrv) items = NULL;
+    uint32_t mask = 0;
+
+    if (!hms->gpio_high || !hms->gpio_high[0]) {
+        return 0;
+    }
+    items = g_strsplit(hms->gpio_high, ",", -1);
+    for (int i = 0; items[i]; i++) {
+        unsigned long b, m;
+        const char *end;
+
+        if (qemu_strtoul(items[i], &end, 0, &b) || *end != ':' ||
+            qemu_strtoul(end + 1, NULL, 0, &m) || m > UINT32_MAX) {
+            error_report("gpio-high: '%s' is not BANK:MASK", items[i]);
+            exit(1);
+        }
+        if (b == bank) {
+            mask |= m;
+        }
+    }
+    return mask;
+}
 
 /* ── Appended DTB fixup ────────────────────────────────────────────── */
 
@@ -6709,7 +6797,7 @@ static void hisilicon_common_init(MachineState *machine,
             sysstat |= 0x20;
         }
         if (fmc_nand_boot) {
-            sysstat |= 0x40 | 0x400;
+            sysstat |= 0x40 | 0x400 | c->sysstat_nand_strap;
         }
         /* xmorca: a two-bit boot device field; U-Boot's get_boot_media()
          * keys the env and the flash scan on it (SPI NOR reads as 01). */
@@ -6760,6 +6848,11 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->jpgd_irq) {
             qdev_prop_set_uint32(crg, "jpgd-rst-offset", c->jpgd_crg_offset);
             qdev_prop_set_uint32(crg, "jpgd-rst-mask", 1);
+        }
+        if (c->gmac_crg_rst_mask) {
+            qdev_prop_set_uint32(crg, "gmac-rst-offset",
+                                 c->gmac_crg_rst_offset);
+            qdev_prop_set_uint32(crg, "gmac-rst-mask", c->gmac_crg_rst_mask);
         }
         if (c->cpu_srst_offset) {
             qdev_prop_set_uint32(crg, "cpu-srst-offset", c->cpu_srst_offset);
@@ -6987,7 +7080,8 @@ static void hisilicon_common_init(MachineState *machine,
          * booting.  GPIO0_0 has a pull-up on real boards (high = not pressed). */
         uint32_t pull = (n == 0 ? c->gpio0_input_high : 0) |
                         (n < ARRAY_SIZE(c->gpio_input_high) ?
-                         c->gpio_input_high[n] : 0);
+                         c->gpio_input_high[n] : 0) |
+                        hisi_gpio_high_option(machine, n);
         if (pull) {
             HisiGpioPull *p = g_new0(HisiGpioPull, 1);
             p->dev = gp;
@@ -7049,6 +7143,10 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->gmac_base);
         sysbus_connect_irq(busdev, 0, pic[c->gmac_irq]);
+        if (crg_dev && c->gmac_crg_rst_mask) {
+            qdev_connect_gpio_out_named(crg_dev, "gmac-reset", 0,
+                qdev_get_gpio_in_named(gmac, "reset", 0));
+        }
     }
 
     /* SD/MMC — himciv200 */
@@ -7493,6 +7591,17 @@ static void hisilicon_common_init(MachineState *machine,
                 continue;
             }
 
+            if (c->tde_irq && !strcmp(c->regbanks[n].name, "hisi-tde")) {
+                DeviceState *tde = qdev_new("hisi-tde");
+                SysBusDevice *busdev = SYS_BUS_DEVICE(tde);
+                object_property_add_child(OBJECT(machine), "tde",
+                                          OBJECT(tde));
+                sysbus_realize_and_unref(busdev, &error_fatal);
+                sysbus_mmio_map(busdev, 0, c->regbanks[n].base);
+                sysbus_connect_irq(busdev, 0, pic[c->tde_irq]);
+                continue;
+            }
+
             /* VDEC: the VDH and its SCD (hisi-vdec), decoding what vfmw
              * hands them */
             if (c->vdec_irq && !strcmp(c->regbanks[n].name, "hisi-vdec")) {
@@ -7712,14 +7821,18 @@ static void hisilicon_common_init(MachineState *machine,
 
     /*
      * The board's audio codec on I2C 0, where it has one: codec=tlv320aic31
-     * (the NVR boards' sound input, 7-bit address 0x18)
+     * (the NVR boards' sound input, 7-bit address 0x18) or codec=nau88c10
+     * (Dahua's Hi3536C NVRs, 0x1a)
      */
     {
         HisiMachineState *hms = (HisiMachineState *)machine;
 
         if (hms->codec && strcmp(hms->codec, "none")) {
-            if (strcmp(hms->codec, "tlv320aic31")) {
-                error_report("codec '%s': tlv320aic31 or none", hms->codec);
+            bool nau = !strcmp(hms->codec, "nau88c10");
+
+            if (strcmp(hms->codec, "tlv320aic31") && !nau) {
+                error_report("codec '%s': tlv320aic31, nau88c10 or none",
+                             hms->codec);
                 exit(1);
             }
             if (c->num_i2c < 1 || !i2c_devs[0]) {
@@ -7729,7 +7842,7 @@ static void hisilicon_common_init(MachineState *machine,
             }
             i2c_slave_create_simple(
                 I2C_BUS(qdev_get_child_bus(i2c_devs[0], "i2c")),
-                "tlv320aic31", 0x18);
+                nau ? "nau88c10" : "tlv320aic31", nau ? 0x1a : 0x18);
         }
     }
 
@@ -7933,6 +8046,20 @@ static void hisi_machine_set_codec(Object *obj, const char *value,
     s->codec = g_strdup(value);
 }
 
+static char *hisi_machine_get_gpio_high(Object *obj, Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    return g_strdup(s->gpio_high);
+}
+
+static void hisi_machine_set_gpio_high(Object *obj, const char *value,
+                                       Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    g_free(s->gpio_high);
+    s->gpio_high = g_strdup(value);
+}
+
 static char *hisi_machine_get_flash_file(Object *obj, Error **errp)
 {
     HisiMachineState *s = (HisiMachineState *)obj;
@@ -7982,7 +8109,13 @@ static void hisi_machine_set_flash_file(Object *obj, const char *value,
         object_class_property_add_str(oc, "codec",                   \
             hisi_machine_get_codec, hisi_machine_set_codec);         \
         object_class_property_set_description(oc, "codec",           \
-            "Audio codec on I2C 0: tlv320aic31 or none (default)");  \
+            "Audio codec on I2C 0: tlv320aic31, nau88c10 or none "   \
+            "(default)");                                            \
+        object_class_property_add_str(oc, "gpio-high",               \
+            hisi_machine_get_gpio_high, hisi_machine_set_gpio_high); \
+        object_class_property_set_description(oc, "gpio-high",       \
+            "GPIO inputs strapped high, BANK:MASK[,BANK:MASK...] "   \
+            "(board-ID pins; added to the SoC's pull-ups)");         \
         if (config.max_cpus > 0) {                                   \
             mc->max_cpus = config.max_cpus;                          \
         }                                                            \

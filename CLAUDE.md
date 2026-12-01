@@ -89,6 +89,7 @@ python3 qemu/tests/test-hisi-vpss.py       # V4 VI offline + VPSS node list (wid
 python3 qemu/tests/test-hisi-isp.py        # V4 ISP statistics (FE / BE STT, AE / AWB)
 python3 qemu/tests/test-hisi-sensor.py     # sensor timing: frame latching, group hold, fps, violations
 python3 qemu/tests/test-hisi-aiao.py       # audio DMA: V4 rings, rates; hi3536dv100 HDMI AO, AI, TLV320AIC31
+python3 qemu/tests/test-hisi-tde.py        # hi3536cv100 TDE node lists: fill, copy, blit, resize, blend, key, clip
 python3 qemu/tests/test-hisi-pwm.py        # PWM on every family: clock gate, rate, latch, V5 layout
 python3 qemu/tests/test-hisi-timer-clk-sel.py  # Hi3520D SP804 clock: 3 MHz until SC_CTRL TIMERENxOV
 python3 qemu/tests/test-hisi-vdec.py       # NVR decoders: DV100 VDH / SCD / VGS, 3520DV200 VEDU / VPSS
@@ -183,6 +184,34 @@ A/B-tested. An `hi3536cv100` Xiongmai NVR dump needs `hisi-gmac` `phy-addr` = 2
 OpenIPC default is 1; `nvr-camera-lab.sh` passes `-global hisi-gmac.phy-addr=2`
 for an `hi3536cv100` NVR, and the `phy-addr` property can set it for any other
 firmware whose DT straps the PHY elsewhere.
+
+**Dahua NVR (Hi3536C).** Dahua's public NVR2XXX-W-4KS2 V3.216 package
+(R.180705, the last one not encrypted) becomes a 128 MiB SPI NAND image with
+`qemu-boot/dahua-pkg2flash.py`, U-Boot environment included, and boots on
+`hi3536cv100` through U-Boot, Linux 3.18 on both cores and the vendor
+application to its GUI (the device initialisation wizard), its web UI on 80
+and its protocol on 37777:
+
+```bash
+python3 qemu-boot/dahua-pkg2flash.py DH_NVR2XXX-W-4KS2_MultiLang_V3.216.0000000.0.R.180705.bin dahua.bin
+qemu-system-arm -M hi3536cv100,flash-file=dahua.bin,gpio-high=0:0x38,codec=nau88c10 \
+    -global hisi-fmc.nand-jedec=0xEFAA21 -global hisi-fmc.nand-oob-size=64 \
+    -global hisi-gmac.phy-id=0x1cc915 -global hisi-gmac.phy-bcast=on \
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.108:80
+```
+
+Each option is the board, not a workaround. Its U-Boot knows no GD5F NAND
+(the W25N01GV ID). Its kernel accepts only PHY IDs it knows, and with no
+`reg` in the DT PHY node it scans the bus and keeps an RTL8211 only at the
+broadcast address 0: the board's RTL8211EG is `phy-id=0x1cc915`,
+`phy-bcast=on`. `gpio-high=BANK:MASK` (any HiSilicon machine) straps GPIO
+inputs high: the driverbox reads the board ID from GPIO0[7:0], 0x38 a
+DHI-NVR2104-W-4KS2; all low is a DH-NVR2204-HDS3 and the application shows
+"Illegal Firmware" and starts no network service. The codec is a Nuvoton
+NAU88C10 at 0x1a (`nau88c10`, the NAU8810 register map). GPIO13_5 is the
+reset button (pulled up in the machine: held low, U-Boot erases the
+configuration and resets), SYSSTAT bit 8 the SPI NAND strap. The environment
+keeps `dh_keyboard=0`; at 1 the kernel turns its console off.
 
 `test-vtund-tunnel.sh` boots the image twice on a QEMU socket network and
 runs each guest's script as PID 1 from the kernel command line
@@ -958,6 +987,26 @@ in this order:
   0x400, status 0x404, id 0x0e0, channel 0 at 0x0a0, enable CTRL bit 2).
   `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o / chnl / vpss.ko on
   both (pictures equal to ffmpeg's decode when built with libavcodec).
+  The CV100's 2D engine `hisi-tde` (`tde_irq`, 0x13050000, SPI 32) is the
+  node-list generation HiSTB calls tde_v1_0 (hi3536c_tde.ko's HAL stores
+  the same fields): a node is the 42 operation registers its 64-bit update
+  mask selects, packed in order, then the next node's address and mask.
+  START (CTRL) makes it busy; 20 us later it walks the list, runs each
+  node -- quick fill / copy, one- or two-source blits with format
+  conversion, nearest-neighbour resize from the 4.12 steps, pattern fill,
+  ROP, alpha blend, colour key, clip, reverse scan -- and raises list and
+  node done (INT, write 1 to clear; AQ_ADDR the last node, which the
+  driver maps back to its job). No filters, deflicker, CSC or macroblock
+  sources. Without it HiFB applications draw nothing.
+  `qemu/tests/test-hisi-tde.py` checks each operation against Python.
+  CV100 sound: `hisi-aiao` at 0x13140000 (SPI 40, NCOs over 500 MHz:
+  aio.ko's 0x3254e7 for 12.288 MHz); `codec=nau88c10` for Dahua's boards.
+  Its I2C is the DesignWare-derived `hisi-i2c-dw` (DT `hisi-i2c-v110`),
+  not hibvt. Its HiGMAC port reset (CRG 0x14c bit 0, `gmac_crg_rst_*`)
+  empties the model's queues: U-Boot's ring pointers kept across it left
+  the kernel with no receive buffers. Its EHCI / OHCI are at 0x10040000 /
+  0x10030000 and SATA at 0x11010000 (the DV100's map was used before), and
+  CPU1 starts from CRG 0x80 bit 2 (`cpu_srst_offset`).
 
 ## Adding a SoC or a device
 

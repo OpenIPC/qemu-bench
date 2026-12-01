@@ -305,6 +305,14 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-vdec.py']
         run: python3 qemu/tests/test-hisi-vdec.py
 
+      # The Hi3536CV100 2D engine as the tde_v1_0 driver drives it: node
+      # lists with partial updates, quick fill / copy, blits with format
+      # conversion, resize, pattern, ROP, blend, colour key, clip, reverse
+      # scan; busy, INT, AQ_ADDR, the interrupt and RST.
+      - name: HiSilicon NVR 2D engine (hisi-tde)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-tde.py']
+        run: python3 qemu/tests/test-hisi-tde.py
+
       # The ISP statistics hisi-vi writes (front-end and backend AE
       # histograms, AE / AWB zones, globals) in the driver's STT layouts,
       # and the front-end interrupt the ISP's per-frame work runs from.

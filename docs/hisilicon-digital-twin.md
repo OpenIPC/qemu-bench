@@ -446,6 +446,18 @@ qemu-system-arm -M hi3536dv100,flash-file=flash.bin,codec=tlv320aic31 -m 512M \
     -global hisi-aiao.out-wav=hdmi.wav -global hisi-aiao.in-wav=mic.wav ...
 ```
 
+### Hi3536CV100
+
+The same block at 0x13140000, SPI 40 (`hi3536c.dtsi` audio@13140000;
+Dahua's `hi3536c_aio.ko` requests Linux IRQ 72). Its NCOs divide 500 MHz:
+`AIAOGetMclkCfg` gives 0x3254e7 for a 12.288 MHz MCLK and 0x218def for
+8.192 MHz. Dahua's NVR2XXX-W-4KS2 boards carry a Nuvoton NAU88C10 on I2C 0
+at 0x1a (`codec=nau88c10`: the NAU8810's 7-bit register / 9-bit value map,
+a write the register shifted left with value bit 8, then bits 7..0;
+register 0 the reset; ID 0x1a at 0x3f). The application's libadda resets
+and initialises it, then plays AO 0 at 8 kHz (the codec) and AO 1 at
+48 kHz (HDMI).
+
 ## Open questions
 
 - **Which camera to twin and validate first:** an EV300 or GK7205V200
