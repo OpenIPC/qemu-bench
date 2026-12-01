@@ -230,8 +230,17 @@ qemu-system-arm -M hi3536cv100,flash-file=nor.bin -m 512M -global hisi-gmac.phy-
 ```
 
 Its codec (an ES8310) and AT24C16 EEPROM sit on a GPIO-bit-banged I2C and
-are not modelled (they read 0xff). A third vendor's NAND NVR, an owner's
-dump, boots as is to its setup wizard.
+are not modelled (they read 0xff). Its digital channels are gated by the
+board's burned HWID (Sofia `--burnHWID`, kept off the SPI NOR): without it
+the NVR is product 0x0 with no digital channel, and NetWork.RemoteDevice
+writes fail (DVRIP 606). A third vendor's NAND NVR, an owner's dump, boots as
+is to its setup wizard.
+
+A disk goes on the AHCI with `-drive if=none,id=hd0,file=hdd.img,format=raw
+-device ide-hd,drive=hd0,bus=ide.0` (port 0; `ide.1` is port 1). Make it
+large and sparse (`truncate -s 500G`): Dahua's DHFS refuses one with too few
+clusters for its reserved area (a 2 GiB disk: "no enough space for
+rev_area"); a big one it formats, mounts and logs to, and "No HDD" goes.
 
 `test-vtund-tunnel.sh` boots the image twice on a QEMU socket network and
 runs each guest's script as PID 1 from the kernel command line
