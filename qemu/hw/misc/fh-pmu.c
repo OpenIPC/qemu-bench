@@ -31,6 +31,12 @@
  * "arc-kick"), 0x1F0 bits 1:0 the one to the ARM ("arc-irq" while set):
  * plain registers both sides read-modify-write.
  *
+ * FH885xV200's and FH865x's ARC625 ("arc-rst-reg" 0x078, "arc-rst-bit" 22,
+ * mach-fh/pmu.c fh_pmu_arxc_reset(): SWRSTN_NSR) is served by hw/misc/
+ * fh-xbus.c on the same run and kick lines; there 0x1F0 is a whole word,
+ * the address of the firmware's sysinfo first and its doorbell after
+ * ("arc-db-mask" 0xFFFFFFFF), and the ARM's IRQ is up while it is non-zero.
+ *
  * The clock tree the kernels compute (mach-fh/clock.c).  On FH8632 and
  * FH8626V100 ("pll-scheme" 2) the timers run from PLL1 = 24 MHz * M / N /
  * 2^OD (M 7:0, N 11:8, OD 17:16), resetting to 600 MHz, / 10 / (CLK_DIV5
@@ -84,7 +90,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPmuState, FH_PMU)
 #define PMU_PLL2_CTRL       0x068
 #define PMU_WDT_CTRL        0x1FC
 #define PMU_ARC_RST         0x1C4
-#define PMU_ARC_RST_N       (1u << 18)
 #define PMU_DB_TO_ARC       0x1E4
 #define PMU_DB_TO_ARM       0x1F0
 #define PMU_ARC_CTRL        0x2010
@@ -104,6 +109,9 @@ struct FhPmuState {
     qemu_irq arc_kick;
     qemu_irq arc_irq;
     bool arc;
+    uint32_t arc_rst_reg;
+    uint32_t arc_rst_bit;
+    uint32_t arc_db_mask;
     qemu_irq tmr_reset;
     Clock *tmr_clk;
     uint32_t regs[FH_PMU_SIZE / 4];
@@ -189,9 +197,9 @@ static void fh_pmu_update_arc(FhPmuState *s)
         return;
     }
     qemu_set_irq(s->arc_run,
-                 (s->regs[PMU_ARC_RST >> 2] & PMU_ARC_RST_N) &&
+                 (s->regs[s->arc_rst_reg >> 2] & (1u << s->arc_rst_bit)) &&
                  (s->regs[PMU_ARC_CTRL >> 2] & PMU_ARC_CTRL_RUN));
-    qemu_set_irq(s->arc_irq, s->regs[PMU_DB_TO_ARM >> 2] & 3);
+    qemu_set_irq(s->arc_irq, !!(s->regs[PMU_DB_TO_ARM >> 2] & s->arc_db_mask));
 }
 
 static bool fh_pmu_is_swrst(FhPmuState *s, hwaddr off)
@@ -266,10 +274,14 @@ static void fh_pmu_write(void *opaque, hwaddr off, uint64_t val,
                 qemu_irq_pulse(s->arc_kick);
             }
             break;
-        case PMU_ARC_RST:
         case PMU_ARC_CTRL:
         case PMU_DB_TO_ARM:
             fh_pmu_update_arc(s);
+            break;
+        default:
+            if (off == s->arc_rst_reg) {
+                fh_pmu_update_arc(s);
+            }
             break;
         }
     }
@@ -353,6 +365,10 @@ static const Property fh_pmu_props[] = {
     /* FH8632: its variant in bits 5:0 (fh_chipid.c) */
     DEFINE_PROP_UINT32("spc-io-status", FhPmuState, spc_io_status, 0),
     DEFINE_PROP_BOOL("arc", FhPmuState, arc, false),
+    /* where the ARC's reset is (1: running) and which 0x1F0 bits ring */
+    DEFINE_PROP_UINT32("arc-rst-reg", FhPmuState, arc_rst_reg, PMU_ARC_RST),
+    DEFINE_PROP_UINT32("arc-rst-bit", FhPmuState, arc_rst_bit, 18),
+    DEFINE_PROP_UINT32("arc-db-mask", FhPmuState, arc_db_mask, 3),
 };
 
 static const VMStateDescription vmstate_fh_pmu = {

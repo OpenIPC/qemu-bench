@@ -1,0 +1,559 @@
+/*
+ * Fullhan FH885xV200 video encoder (the VEU, "HHE": H.264 and H.265,
+ * 0xE7000000, IRQ 4), at the interface the vendor's enc.ko sees.
+ *
+ * The VEU has an ARC of its own: enc.ko copies its firmware into the
+ * block's RAM (0xE70C0000, 32 KiB), writes the boot words (0xE7080020..2C)
+ * and pulses 0xE7080030 bit 4, then waits 100 ms for the firmware to say it
+ * runs -- status 0xE7080000 bit 1, IRQ 4 -- or /dev/enc does not open.  The
+ * firmware is not run here; what it shows the driver is:
+ *   - 0xE7080000 status, write 1 to clear: bit 1 booted, bit 0 a frame
+ *     done, bit 31 a ping's answer; 0xE7080018 the enable (~0 at boot);
+ *     0xE7080014 the doorbell into 0xE7080010: bit 0 encode the job, bit 3
+ *     halt, bit 4 ping; 0xE7080034 the job's DMA base in KiB;
+ *   - 0xE7000030 / 0xE7000034 an idle handshake (34 follows 30's bit 1);
+ *   - the job: a 0x3C0-byte struct ("F") the driver copies to 0xE70C7500
+ *     before every doorbell, addresses in it 22-bit KiB offsets from the
+ *     base F+0x170.  F+0x40/42 the coded size - 1, F+0x50 bit 1 H.264 (else
+ *     H.265) and bits 5:4 2 = IDR, F+0x51 the QP, F+0x174/178 the input's
+ *     Y and C, F+0x1E8 its stride / 16, F+0x100 its format (bit 0 the
+ *     VPU's tiles, hw/misc/fh-v200-tile.h, bits 3:2 and 6:4 which; else
+ *     NV12), F+0x360 (H.264) or F+0x1DC (H.265) the stream buffer, whose
+ *     first F+0x250 16-byte units hold the parameter sets the driver writes
+ *     before an IDR and which may take F+0x254 units in all;
+ *   - the result: after the parameter sets, each NAL a 16-byte prefix
+ *     ending in its start code and header, then the payload, padded to 16;
+ *     F+0x260 the units written, F+0x27C the padding, F+0x290 the NAL count,
+ *     F+0x291 the QP, F+0x264 non-zero on overflow; the NAL table at
+ *     0xE70C7B00, {offset of the start code from the base, size}.
+ * The slices are coded by hantro-h264.c / hevc-enc.c with slice headers for
+ * the parameter sets the driver wrote, which only come with an IDR: they,
+ * and the reconstruction a P picture refers to, are kept per channel, keyed
+ * by the channel's own buffer at F+0x1D0.  The driver starts each frame
+ * through the ARC625's softcore ("HEVC_CB" from hw/misc/fh-xbus.c) for
+ * H.264 too.
+ *
+ * Copyright (c) 2026 OpenIPC.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#include "hw/sysbus.h"
+#include "migration/vmstate.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "system/address-spaces.h"
+#include "system/dma.h"
+#include "hantro-h264.h"
+#include "hevc-enc.h"
+#include "fh-v200-tile.h"
+
+#define TYPE_FH_V200_VEU "fh-v200-veu"
+OBJECT_DECLARE_SIMPLE_TYPE(FhV200VeuState, FH_V200_VEU)
+
+#define FW_SIZE         0x8000
+#define F_OFF           0x7500
+#define F_SIZE          0x3C0
+#define NALTAB_OFF      0x7B00
+
+#define MB_STATUS       0x00
+#define MB_SET          0x04
+#define MB_PENDING      0x10
+#define MB_DOORBELL     0x14
+#define MB_ENABLE       0x18
+#define MB_RUN          0x30
+#define MB_AXI          0x34
+
+#define ST_DONE         (1u << 0)
+#define ST_RUN          (1u << 1)
+#define ST_PING         (1u << 31)
+
+#define BOOT_NS         (100 * SCALE_US)
+#define JOB_NS          (1 * SCALE_MS)
+#define NCHAN           8
+
+typedef struct VeuChan {
+    uint32_t key;
+    bool h265;
+    int w, h;
+    H264Enc h264;
+    HevcEncHdr hevc;
+    bool have_hevc;
+    int poc;
+    uint8_t *ry, *ruv;
+    HevcEncRef *ref;
+    bool have_ref;
+} VeuChan;
+
+struct FhV200VeuState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion fw, mbox, top, lambda;
+    qemu_irq irq;
+    QEMUTimer boot_timer, job_timer;
+    uint32_t mb[0x40 / 4];
+    uint32_t topr[0x100 / 4];
+    uint32_t lam[0x100 / 4];
+    VeuChan chan[NCHAN];
+    unsigned next_slot;
+    char *dump_dir;
+};
+
+static void veu_update(FhV200VeuState *s)
+{
+    qemu_set_irq(s->irq, !!(s->mb[MB_STATUS / 4] & s->mb[MB_ENABLE / 4]));
+}
+
+static void veu_raise(FhV200VeuState *s, uint32_t bits)
+{
+    s->mb[MB_STATUS / 4] |= bits;
+    veu_update(s);
+}
+
+static uint8_t *veu_f(FhV200VeuState *s)
+{
+    return (uint8_t *)memory_region_get_ram_ptr(&s->fw) + F_OFF;
+}
+
+static void veu_chan_free(VeuChan *c)
+{
+    g_free(c->ry);
+    g_free(c->ruv);
+    if (c->ref) {
+        hevc_enc_ref_free(c->ref);
+    }
+    memset(c, 0, sizeof(*c));
+}
+
+static VeuChan *veu_chan(FhV200VeuState *s, uint32_t key, bool h265, int w,
+                         int h)
+{
+    VeuChan *c;
+    int i;
+
+    for (i = 0; i < NCHAN; i++) {
+        c = &s->chan[i];
+        if (c->key == key && c->key) {
+            if (c->h265 != h265 || c->w != w || c->h != h) {
+                veu_chan_free(c);
+                break;
+            }
+            return c;
+        }
+    }
+    c = &s->chan[s->next_slot++ % NCHAN];
+    veu_chan_free(c);
+    c->key = key;
+    c->h265 = h265;
+    c->w = w;
+    c->h = h;
+    return c;
+}
+
+/* the job's input as NV12 at the coded size, edges repeated */
+static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
+                      uint8_t *y, uint8_t *uv)
+{
+    const hwaddr base = (hwaddr)(ldl_le_p(F + 0x170) & 0x3FFFFF) << 10;
+    const hwaddr ya = base + ((hwaddr)(ldl_le_p(F + 0x174) & 0x3FFFFF) << 10);
+    const hwaddr ca = base + ((hwaddr)(ldl_le_p(F + 0x178) & 0x3FFFFF) << 10);
+    const uint32_t fmt = ldl_le_p(F + 0x100);
+    const int sw = MAX(lduw_le_p(F + 0x1E8) * 16, 16);
+    int r, x;
+
+    if (fmt & 1) {
+        const unsigned t2 = extract32(fmt, 2, 2), t3 = extract32(fmt, 4, 3);
+        const unsigned unit = t3 == 2 ? 256 : t2 ? 224 : 192;
+        const int aw = ROUND_UP(sw, 64), ah = ROUND_UP(h, 4);
+        const unsigned stride = fh_tile_stride(unit, sw);
+        g_autofree uint8_t *ty = g_malloc((size_t)aw * ah);
+        g_autofree uint8_t *tb = g_malloc((size_t)aw / 2 * ah / 2);
+        g_autofree uint8_t *tr = g_malloc((size_t)aw / 2 * ah / 2);
+        g_autofree uint8_t *row = g_malloc(stride);
+        int tx;
+
+        for (r = 0; r < ah / 4; r++) {
+            dma_memory_read(&address_space_memory, ya + (hwaddr)r * stride,
+                            row, stride, MEMTXATTRS_UNSPECIFIED);
+            for (tx = 0; tx < aw / 64; tx++) {
+                fh_tile_unpack(row + tx * unit, unit,
+                               ty + (size_t)r * 4 * aw + tx * 64, aw,
+                               tb + (size_t)r * 2 * (aw / 2) + tx * 32,
+                               tr + (size_t)r * 2 * (aw / 2) + tx * 32,
+                               aw / 2);
+            }
+        }
+        for (r = 0; r < h; r++) {
+            const uint8_t *src = ty + (size_t)MIN(r, ah - 1) * aw;
+
+            for (x = 0; x < w; x++) {
+                y[(size_t)r * w + x] = src[MIN(x, aw - 1)];
+            }
+        }
+        for (r = 0; r < h / 2; r++) {
+            const size_t sr = (size_t)MIN(r, ah / 2 - 1) * (aw / 2);
+
+            for (x = 0; x < w / 2; x++) {
+                const int sx = MIN(x, aw / 2 - 1);
+
+                uv[(size_t)r * w + 2 * x] = tb[sr + sx];
+                uv[(size_t)r * w + 2 * x + 1] = tr[sr + sx];
+            }
+        }
+    } else {
+        for (r = 0; r < h; r++) {
+            dma_memory_read(&address_space_memory, ya + (hwaddr)r * sw,
+                            y + (size_t)r * w, MIN(w, sw),
+                            MEMTXATTRS_UNSPECIFIED);
+        }
+        for (r = 0; r < h / 2; r++) {
+            dma_memory_read(&address_space_memory, ca + (hwaddr)r * sw,
+                            uv + (size_t)r * w, MIN(w, sw),
+                            MEMTXATTRS_UNSPECIFIED);
+        }
+    }
+}
+
+/* the length of the start code and NAL header leading an encoder's output */
+static size_t veu_nal_lead(const uint8_t *p, size_t n, bool h265)
+{
+    size_t sc = n >= 4 && !p[0] && !p[1] && !p[2] && p[3] == 1 ? 4 :
+                n >= 3 && !p[0] && !p[1] && p[2] == 1 ? 3 : 0;
+
+    return sc ? sc + (h265 ? 2 : 1) : 0;
+}
+
+static void veu_job(void *opaque)
+{
+    FhV200VeuState *s = opaque;
+    uint8_t *F = veu_f(s);
+    uint8_t *tab = (uint8_t *)memory_region_get_ram_ptr(&s->fw) + NALTAB_OFF;
+    const bool h265 = !(F[0x50] & 2), idr = extract32(F[0x50], 4, 2) == 2;
+    const int qp = F[0x51] & 0x3F;
+    const int w = ((lduw_le_p(F + 0x40) & 0xFFF) + 1) & ~15;
+    const int h = ((lduw_le_p(F + 0x42) & 0xFFF) + 1) & ~15;
+    const uint32_t base_kb = ldl_le_p(F + 0x170) & 0x3FFFFF;
+    const hwaddr base = (hwaddr)base_kb << 10;
+    const hwaddr S = base +
+        ((hwaddr)(ldl_le_p(F + (h265 ? 0x1DC : 0x360)) & 0x3FFFFF) << 10);
+    const uint32_t hdr16 = ldl_le_p(F + 0x250), cap16 = ldl_le_p(F + 0x254);
+    const uint32_t key = (base_kb + (ldl_le_p(F + 0x1D0) & 0x3FFFFF)) << 10;
+    const hwaddr P = S + (hwaddr)hdr16 * 16;
+    g_autofree uint8_t *y = NULL, *uv = NULL, *out = NULL;
+    size_t cap, n = 0, lead, payload;
+    uint32_t units, pad;
+    VeuChan *c;
+
+    s->mb[MB_AXI / 4] = base_kb;
+    if (w < 16 || h < 16 || cap16 < 2) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-veu: job %dx%d, %u units\n",
+                      w, h, cap16);
+        stl_le_p(F + 0x264, 1);
+        stl_le_p(F + 0x260, 0);
+        F[0x290] = 0;
+        veu_raise(s, ST_DONE);
+        return;
+    }
+    c = veu_chan(s, key, h265, w, h);
+    if (idr && hdr16) {
+        g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
+
+        dma_memory_read(&address_space_memory, S, hb, (size_t)hdr16 * 16,
+                        MEMTXATTRS_UNSPECIFIED);
+        if (h265) {
+            c->have_hevc = hevc_enc_parse_headers(&c->hevc, hb,
+                                                  (size_t)hdr16 * 16);
+        } else {
+            h264_enc_parse_headers(&c->h264, hb, (size_t)hdr16 * 16);
+        }
+    }
+    y = g_malloc((size_t)w * h);
+    uv = g_malloc((size_t)w * h / 2);
+    veu_input(s, F, w, h, y, uv);
+    cap = (size_t)(cap16 - 1) * 16;
+    out = g_malloc(cap + 64);
+    if (h265) {
+        HevcEncRef *recon = hevc_enc_ref_new();
+
+        if (idr) {
+            c->poc = 0;
+        } else {
+            c->poc++;
+        }
+        if (c->have_hevc) {
+            n = hevc_enc_hdr_frame(&c->hevc, qp, !idr && c->have_ref, c->poc,
+                                   c->have_ref ? c->ref : NULL, recon,
+                                   y, w, h, w, uv, w, out, cap);
+        }
+        if (c->ref) {
+            hevc_enc_ref_free(c->ref);
+        }
+        c->ref = recon;
+        c->have_ref = n > 0;
+    } else {
+        if (!c->ry) {
+            c->ry = g_malloc0((size_t)w * h);
+            c->ruv = g_malloc0((size_t)w * h / 2);
+        }
+        n = h264_enc_frame_ref(&c->h264, idr, !idr, qp, w / 16, h / 16,
+                               y, w, uv, w, c->ry, c->ruv, c->ry, c->ruv,
+                               out, cap);
+    }
+    lead = veu_nal_lead(out, n, h265);
+    if (!n || n > cap || !lead) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "fh-v200-veu: %s %dx%d %s: %zu bytes of %zu%s\n",
+                      h265 ? "H.265" : "H.264", w, h, idr ? "IDR" : "P", n,
+                      cap, n ? "" : " (no parameter sets yet)");
+        stl_le_p(F + 0x264, n > cap ? 1 : 0);
+        stl_le_p(F + 0x260, 0);
+        stl_le_p(F + 0x27C, 0);
+        F[0x290] = 0;
+        F[0x291] = qp;
+        veu_raise(s, ST_DONE);
+        return;
+    }
+    payload = n - lead;
+    /* the 16-byte prefix ends in the start code and header */
+    {
+        uint8_t prefix[16] = { 0 };
+        const size_t sc = lead - (h265 ? 2 : 1);
+
+        memcpy(prefix + 16 - lead, out, lead);
+        if (sc == 3) {
+            prefix[16 - lead - 1] = 0;
+        }
+        dma_memory_write(&address_space_memory, P, prefix, 16,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    dma_memory_write(&address_space_memory, P + 16, out + lead, payload,
+                     MEMTXATTRS_UNSPECIFIED);
+    pad = (16 - payload % 16) % 16;
+    if (pad) {
+        static const uint8_t zero[16];
+
+        dma_memory_write(&address_space_memory, P + 16 + payload, zero, pad,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    units = 1 + (payload + 15) / 16;
+    stl_le_p(F + 0x260, units);
+    stl_le_p(F + 0x264, 0);
+    stl_le_p(F + 0x27C, pad);
+    stl_le_p(F + 0x284, 0);
+    stq_le_p(F + 0x288, (uint64_t)w * h * 4);
+    F[0x290] = 1;
+    F[0x291] = qp;
+    stl_le_p(F + 0x294, 1000000);
+    stl_le_p(F + 0x2EC, 0);
+    /* the start code's offset from the base: 11 (H.264) / 10 (H.265) in */
+    stl_le_p(tab, P - base + (h265 ? 10 : 11));
+    stl_le_p(tab + 4, (h265 ? 6 : 5) + payload);
+    if (s->dump_dir) {
+        g_autofree char *f = g_strdup_printf("%s/veu-%08x.%s", s->dump_dir,
+                                             key, h265 ? "h265" : "h264");
+        FILE *fp = fopen(f, "ab");
+
+        if (fp) {
+            if (idr && hdr16) {
+                g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
+
+                dma_memory_read(&address_space_memory, S, hb,
+                                (size_t)hdr16 * 16, MEMTXATTRS_UNSPECIFIED);
+                fwrite(hb, 1, (size_t)hdr16 * 16, fp);
+            }
+            fwrite(out, 1, n, fp);
+            fclose(fp);
+        }
+    }
+    veu_raise(s, ST_DONE);
+}
+
+static void veu_boot(void *opaque)
+{
+    FhV200VeuState *s = opaque;
+
+    s->mb[MB_AXI / 4] = 0x280000;
+    veu_raise(s, ST_RUN);
+}
+
+static uint64_t mbox_read(void *opaque, hwaddr off, unsigned size)
+{
+    FhV200VeuState *s = opaque;
+
+    return off < sizeof(s->mb) ? s->mb[off / 4] : 0;
+}
+
+static void mbox_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    FhV200VeuState *s = opaque;
+    uint32_t old;
+
+    if (off >= sizeof(s->mb)) {
+        return;
+    }
+    switch (off) {
+    case MB_STATUS:
+        s->mb[off / 4] &= ~val;
+        veu_update(s);
+        return;
+    case MB_SET:
+        veu_raise(s, val);
+        return;
+    case MB_PENDING:
+        s->mb[off / 4] &= ~val;
+        return;
+    case MB_DOORBELL:
+        if (val & 1) {
+            timer_mod(&s->job_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + JOB_NS);
+        }
+        if (val & 8) {
+            timer_del(&s->job_timer);
+        }
+        if (val & 0x10) {
+            veu_raise(s, ST_PING);
+        }
+        return;
+    case MB_ENABLE:
+        s->mb[off / 4] = val;
+        veu_update(s);
+        return;
+    case MB_RUN:
+        old = s->mb[off / 4];
+        s->mb[off / 4] = val;
+        if ((old & 0x10) && !(val & 0x10)) {
+            /* the ARC out of reset: it runs the firmware and says so */
+            timer_del(&s->job_timer);
+            timer_mod(&s->boot_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + BOOT_NS);
+        }
+        return;
+    }
+    s->mb[off / 4] = val;
+}
+
+static const MemoryRegionOps mbox_ops = {
+    .read = mbox_read,
+    .write = mbox_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t top_read(void *opaque, hwaddr off, unsigned size)
+{
+    FhV200VeuState *s = opaque;
+
+    if (off == 0x34) {
+        return !!(s->topr[0x30 / 4] & 2);
+    }
+    return s->topr[off / 4];
+}
+
+static void top_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    FhV200VeuState *s = opaque;
+
+    s->topr[off / 4] = val;
+}
+
+static const MemoryRegionOps top_ops = {
+    .read = top_read,
+    .write = top_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static uint64_t lam_read(void *opaque, hwaddr off, unsigned size)
+{
+    return ((uint32_t *)opaque)[off / 4];
+}
+
+static void lam_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    ((uint32_t *)opaque)[off / 4] = val;
+}
+
+static const MemoryRegionOps lam_ops = {
+    .read = lam_read,
+    .write = lam_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static void fh_v200_veu_reset(DeviceState *dev)
+{
+    FhV200VeuState *s = FH_V200_VEU(dev);
+    int i;
+
+    timer_del(&s->boot_timer);
+    timer_del(&s->job_timer);
+    memset(s->mb, 0, sizeof(s->mb));
+    memset(s->topr, 0, sizeof(s->topr));
+    memset(s->lam, 0, sizeof(s->lam));
+    for (i = 0; i < NCHAN; i++) {
+        veu_chan_free(&s->chan[i]);
+    }
+    s->next_slot = 0;
+    veu_update(s);
+}
+
+static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
+{
+    FhV200VeuState *s = FH_V200_VEU(dev);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+    if (!memory_region_init_ram(&s->fw, OBJECT(dev), "fh-v200-veu.fw",
+                                FW_SIZE, errp)) {
+        return;
+    }
+    memory_region_init_io(&s->mbox, OBJECT(dev), &mbox_ops, s,
+                          "fh-v200-veu.mailbox", 0x40);
+    memory_region_init_io(&s->top, OBJECT(dev), &top_ops, s,
+                          "fh-v200-veu.top", 0x100);
+    memory_region_init_io(&s->lambda, OBJECT(dev), &lam_ops, s->lam,
+                          "fh-v200-veu.lambda", 0x100);
+    sysbus_init_mmio(sbd, &s->fw);
+    sysbus_init_mmio(sbd, &s->mbox);
+    sysbus_init_mmio(sbd, &s->top);
+    sysbus_init_mmio(sbd, &s->lambda);
+    sysbus_init_irq(sbd, &s->irq);
+    timer_init_ns(&s->boot_timer, QEMU_CLOCK_VIRTUAL, veu_boot, s);
+    timer_init_ns(&s->job_timer, QEMU_CLOCK_VIRTUAL, veu_job, s);
+}
+
+static const Property fh_v200_veu_props[] = {
+    /* DIR/veu-<channel>.h264 / .h265: each channel's stream as coded */
+    DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
+};
+
+static void fh_v200_veu_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = fh_v200_veu_realize;
+    device_class_set_legacy_reset(dc, fh_v200_veu_reset);
+    device_class_set_props(dc, fh_v200_veu_props);
+}
+
+static const TypeInfo fh_v200_veu_info = {
+    .name           = TYPE_FH_V200_VEU,
+    .parent         = TYPE_SYS_BUS_DEVICE,
+    .instance_size  = sizeof(FhV200VeuState),
+    .class_init     = fh_v200_veu_class_init,
+};
+
+static void fh_v200_veu_register_types(void)
+{
+    type_register_static(&fh_v200_veu_info);
+}
+
+type_init(fh_v200_veu_register_types)

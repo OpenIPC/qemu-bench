@@ -1,0 +1,373 @@
+#!/bin/bash
+# majestic on the FH8852V200 twin: OpenIPC's lite release booted the way a
+# camera boots it -- its own load_fullhan, the vendor's media modules and
+# SDK libraries, its majestic or one given with --majestic -- and checked
+# from outside, the way an owner would see it.
+#
+# OpenIPC publishes no Fullhan U-Boot, so the kernel is booted with -kernel
+# and its root is the SquashFS on a synthetic 8 MiB NOR laid out the OpenIPC
+# way (test-fullhan-boot.sh): 256k(boot),64k(env),2048k(kernel),
+# 5120k(rootfs),-(rootfs_data).  mem=32M is what U-Boot gives FH885xV200
+# (the firmware's load_fullhan sizes the media pool from it).
+#
+# What changes in the root: /etc/majestic.yaml, root's password (an
+# unclaimed camera streams nothing), a creditable seedrng seed (the machine
+# gathers no entropy, and getrandom() would hold majestic), and rc.local
+# copying majestic's own lines from syslog to the console.
+#
+# The checks, from outside:
+#   - majestic starts its SDK (no "Cannot start SDK");
+#   - both RTSP streams decode 50 pictures with no error-level output, and
+#     /image.jpg is a JPEG of the main stream's size;
+#   - --night-adc: majestic reads the light from the SADC (channel 0, the
+#     wiring in OpenIPC/majestic#411: higher is brighter, in mV, thresholds
+#     320 / 1400) -- /metrics night_adc_raw follows what qom-set puts on
+#     /machine/sadc ch0, the camera goes to night in the dark, holds in the
+#     dead band either way and comes back in the light;
+#   - --audio: /audio.pcm carries fh-xbus's 1 kHz tone, a 2 s 440 Hz clip
+#     POSTed to /play_audio comes out in the speaker's wav, and the
+#     amplifier's pin (audio.speakerPin 4, OpenIPC/majestic#410) is driven
+#     high while it plays and dropped after speakerPinHoldMs.
+#
+#   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
+#       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
+#       [--night-adc] [--overlay DIR] [--rclocal CMD]
+#
+# --overlay copies DIR over the root before it is packed; --rclocal adds a
+# command to rc.local, its output on the console (a probe run by hand).
+#
+# --shell leaves the twin running after boot, with the console on a unix
+# socket ($WORK/console.sock) and the monitor on $WORK/mon.sock, for work
+# by hand; nothing is checked.
+set -euo pipefail
+
+HERE=$(cd "$(dirname "$0")" && pwd)
+QEMU=$HERE/../qemu-src/build/qemu-system-arm
+SOC=fh8852v200
+BIN=
+WORK=
+TIMEOUT=300
+KEEP=
+SHELL_MODE=
+AUDIO=false
+NIGHT_ADC=
+OVERLAY=
+RCLOCAL=
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --majestic) BIN=$(realpath "$2"); shift 2 ;;
+        --work) WORK=$2; shift 2 ;;
+        --qemu) QEMU=$2; shift 2 ;;
+        --timeout) TIMEOUT=$2; shift 2 ;;
+        --keep) KEEP=1; shift ;;
+        --shell) SHELL_MODE=1; shift ;;
+        --audio) AUDIO=true; shift ;;
+        --night-adc) NIGHT_ADC=1; shift ;;
+        --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
+        --rclocal) RCLOCAL=$2; shift 2 ;;
+        *) echo "unknown option $1" >&2; exit 2 ;;
+    esac
+done
+
+WORK=${WORK:-$(mktemp -d)}
+mkdir -p "$WORK"
+WORK=$(cd "$WORK" && pwd)
+if [ ! -f "$WORK/uImage.$SOC" ] || [ ! -f "$WORK/rootfs.squashfs.$SOC" ]; then
+    bash "$HERE/fetch-openipc-lite.sh" $SOC "$WORK"
+fi
+
+RFS=$WORK/rfs
+rm -rf "${RFS:?}"
+unsquashfs -q -d "$RFS" "$WORK/rootfs.squashfs.$SOC" >/dev/null
+if [ -n "$BIN" ]; then
+    cp "$BIN" "$RFS/usr/bin/majestic"
+    chmod 755 "$RFS/usr/bin/majestic"
+fi
+NIGHT=
+if [ -n "$NIGHT_ADC" ]; then
+    NIGHT="nightMode:
+  lightMonitor: true
+  monitorDelay: 1
+  adcReadout: true
+  adcInvert: true
+  adcChannel: 0
+  minThreshold: 320
+  maxThreshold: 1400"
+fi
+cat > "$RFS/etc/majestic.yaml" <<YAML
+system:
+  logLevel: debug
+video0:
+  enabled: true
+  codec: h264
+video1:
+  enabled: true
+  codec: h264
+  size: 640x360
+jpeg:
+  enabled: true
+audio:
+  enabled: $AUDIO
+  outputEnabled: $AUDIO
+  srate: 8000
+  speakerPin: 4
+  speakerPinHoldMs: 2000
+$NIGHT
+YAML
+# claimed: an unclaimed camera streams nothing
+sed -i "s|^root:[^:]*:|root:$(openssl passwd -1 12345):|" "$RFS/etc/shadow"
+# a creditable seed: the machine gathers no entropy of its own
+head -c 512 /dev/urandom > "$RFS/etc/twin-seed"
+cat > "$RFS/etc/init.d/S00twin" <<'INIT'
+#!/bin/sh
+[ "$1" = start ] || exit 0
+mkdir -p /var/lib/seedrng
+cp /etc/twin-seed /var/lib/seedrng/seed.credit
+INIT
+chmod 755 "$RFS/etc/init.d/S00twin"
+sed -i 's#^exit 0$#logread -f | grep -E "majestic" > /dev/console 2>\&1 \&\nexit 0#' "$RFS/etc/rc.local"
+grep -q '^logread -f' "$RFS/etc/rc.local" || { echo "rc.local: no exit 0 to insert before" >&2; exit 1; }
+[ -z "$OVERLAY" ] || cp -a "$OVERLAY"/. "$RFS"/
+if [ -n "$RCLOCAL" ]; then
+    printf '%s\n' "$RCLOCAL > /dev/console 2>&1" > "$WORK/rclocal.line"
+    sed -i "/^exit 0$/e cat $WORK/rclocal.line" "$RFS/etc/rc.local"
+fi
+mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
+[ -n "$KEEP" ] || rm -rf "${RFS:?}"
+
+python3 - "$WORK/nor.bin" "$WORK/uImage.$SOC" "$WORK/root.sq" <<'PY'
+import struct, sys, zlib
+nor, kernel, root = sys.argv[1:4]
+img = bytearray(b'\xff' * (8 << 20))
+for path, off, room in ((kernel, 0x50000, 2048 << 10),
+                        (root, 0x250000, 5120 << 10)):
+    data = open(path, 'rb').read()
+    assert len(data) <= room, path + ' does not fit'
+    img[off:off + len(data)] = data
+env = b'\0' * (0x10000 - 4)
+img[0x40000:0x50000] = struct.pack('<I', zlib.crc32(env)) + env
+open(nor, 'wb').write(img)
+PY
+
+read -r RTSP HTTP <<< "$(python3 -c '
+import socket
+s = [socket.socket() for _ in range(2)]
+for x in s: x.bind(("127.0.0.1", 0))
+print(*(x.getsockname()[1] for x in s))')"
+echo "$RTSP $HTTP" > "$WORK/ports"
+CON=$WORK/console.log
+MON=$WORK/mon.sock
+: > "$CON"
+rm -f "$WORK/speaker.wav"
+mkdir -p "$WORK/dump"
+SERIAL=(-serial "file:$CON")
+[ -n "$SHELL_MODE" ] && SERIAL=(-serial "unix:$WORK/console.sock,server,nowait,logfile=$CON")
+"$QEMU" -M "$SOC,flash-file=$WORK/nor.bin" \
+    -global fh-xbus.out-wav="$WORK/speaker.wav" \
+    -global fh-v200-veu.dump-dir="$WORK/dump" \
+    -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
+    -display none "${SERIAL[@]}" \
+    -monitor unix:"$MON",server,nowait \
+    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
+    -kernel "$WORK/uImage.$SOC" \
+    -append "mem=32M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)" \
+    </dev/null &
+QPID=$!
+echo $QPID > "$WORK/qemu.pid"
+if [ -n "$SHELL_MODE" ]; then
+    echo "twin running (pid $QPID): console $WORK/console.sock, monitor $MON, rtsp $RTSP, http $HTTP"
+    exit 0
+fi
+trap 'kill $QPID 2>/dev/null' EXIT
+
+# mon COMMAND: one HMP command; its answer on stdout
+mon() {
+    python3 - "$MON" "$1" <<'PY'
+import socket, sys, time
+s = socket.socket(socket.AF_UNIX)
+for _ in range(100):        # QEMU may not have made the socket yet
+    try:
+        s.connect(sys.argv[1])
+        break
+    except OSError:
+        time.sleep(0.1)
+time.sleep(0.2)
+s.recv(65536)
+s.sendall(sys.argv[2].encode() + b'\n')
+time.sleep(0.5)
+print(s.recv(65536).decode(errors='replace'))
+PY
+}
+waitfor() {     # waitfor PATTERN SECONDS
+    for _ in $(seq "$2"); do
+        grep -aq -E "$1" "$CON" 2>/dev/null && return 0
+        kill -0 $QPID 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
+}
+pollfor() {     # pollfor SECONDS COMMAND...
+    local t=$1
+    shift
+    for _ in $(seq "$t"); do
+        "$@" && return 0
+        kill -0 $QPID 2>/dev/null || return 1
+        sleep 1
+    done
+    return 1
+}
+fail=0
+check() {       # check DESCRIPTION COMMAND...
+    local what=$1
+    shift
+    if "$@"; then echo "  PASS: $what"; else echo "  FAIL: $what"; fail=1; fi
+}
+URL=rtsp://root:12345@127.0.0.1:$RTSP
+metric() {      # metric NAME: its value on /metrics
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/metrics" |
+        sed -n "s/^$1 //p" | head -1
+}
+# decodes STREAM: 50 pictures by ffmpeg's own count, ffmpeg exiting 0 and
+# saying nothing at error level (bar the RTP timestamps it complains about
+# on any live stream); the video track only
+decodes() {
+    local out rc=0 n err
+    out=$(timeout -k 10 180 ffmpeg -nostdin -v error -progress pipe:1 \
+        -rtsp_transport tcp -allowed_media_types video -i "$URL/$1" \
+        -frames:v 50 -f null - \
+        2>"$WORK/ffmpeg.err") || rc=$?
+    n=$(printf '%s\n' "$out" | sed -n 's/^frame=//p' | tail -1)
+    err=$(grep -v 'non monotonically increasing dts' "$WORK/ffmpeg.err" || true)
+    [ -z "$err" ] || echo "$err" | head -3
+    if [ "$rc" != 0 ] || [ -n "$err" ] || [ "${n:-0}" -lt 50 ]; then
+        echo "    ($1: ffmpeg exit $rc, ${n:-0} pictures)"
+        return 1
+    fi
+}
+# /image.jpg: a JPEG, and the main stream's size
+snapshot() {
+    local want got
+    want=$(timeout -k 10 60 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/stream=0")
+    curl -s -m 60 -u root:12345 -o "$WORK/snap.jpg" \
+        "http://127.0.0.1:$HTTP/image.jpg" || return 1
+    got=$(file "$WORK/snap.jpg" | grep -o 'JPEG image data.*' |
+        grep -oE '[0-9]+x[0-9]+' | tail -1)
+    [ -n "$got" ] && [ "$got" = "$want" ] ||
+        { echo "    (/image.jpg: '${got:-not a JPEG}', main stream '$want')"; return 1; }
+}
+# sadc MV: the photocell's level on SADC channel 0, in the kernel's mV
+# (fh_sadc_v3: 1800 * raw / 4095, rounded the other way here)
+sadc() { mon "qom-set /machine/sadc ch0 $((($1 * 4095 + 1799) / 1800))" >/dev/null; }
+adc_near() {    # adc_near MV: night_adc_raw within 2% of it
+    local v
+    v=$(metric night_adc_raw)
+    [ -n "$v" ] && [ $((v > $1 ? v - $1 : $1 - v)) -le $(($1 / 50 + 2)) ]
+}
+night_is() { [ "$(metric night_enabled)" = "$1" ]; }
+night_held() {  # night_held 0|1 SECONDS: stays there
+    for _ in $(seq "$2"); do night_is "$1" || return 1; sleep 1; done
+}
+# mic: /audio.pcm carries fh-xbus's 1 kHz tone, all four seconds of it
+mic() {
+    curl -s -m 4 -u root:12345 -o "$WORK/mic.pcm" \
+        "http://127.0.0.1:$HTTP/audio.pcm" || [ $? = 28 ] || return 1
+    python3 - "$WORK/mic.pcm" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+x = struct.unpack('<%dh' % (len(d) // 2), d[:len(d) // 2 * 2])
+r = 8000
+if len(x) < 3.5 * r:
+    print('    (mic: %.2f s of 4, stalled)' % (len(x) / r))
+    sys.exit(1)
+s = x[r // 4:]
+w = r // 2
+for o in range(0, len(s) - w + 1, w):
+    v = s[o:o + w]
+    z = sum(1 for i in range(1, w) if (v[i - 1] < 0) != (v[i] < 0))
+    hz = z / 2 / (w / r)
+    if max(abs(k) for k in v) < 200 or not 950 < hz < 1050:
+        print('    (mic: %.0f Hz at %.2f s)' % (hz, (r // 4 + o) / r))
+        sys.exit(1)
+print('    (mic: %.2f s at 1 kHz)' % (len(x) / r))
+PY
+}
+# amp 0|1: GPIO 4 (port 0 bit 4) an output and at that level; the monitor
+# reads fh-gpio's DR and DDR through the device
+amp() {
+    local dr ddr
+    dr=$(mon "xp /1wx 0xF0300000" | grep -oE ': 0x[0-9a-f]+' | tail -1 | cut -c3-)
+    ddr=$(mon "xp /1wx 0xF0300004" | grep -oE ': 0x[0-9a-f]+' | tail -1 | cut -c3-)
+    [ -n "$dr" ] && [ -n "$ddr" ] && [ $((ddr & 0x10)) != 0 ] &&
+        [ $(((dr >> 4) & 1)) = "$1" ]
+}
+# speaker: a 2 s 440 Hz clip POSTed to /play_audio comes out of fh-xbus's
+# output, all of it, with the amplifier up while it plays
+speaker() {
+    python3 -c 'import math, struct, sys
+sys.stdout.buffer.write(b"".join(struct.pack("<h", int(6000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000)))' \
+        > "$WORK/tone.pcm"
+    local from cpid
+    from=$(stat -c %s "$WORK/speaker.wav")
+    curl -sf -m 60 -u root:12345 -o /dev/null --data-binary @"$WORK/tone.pcm" \
+        "http://127.0.0.1:$HTTP/play_audio" &
+    cpid=$!
+    pollfor 10 amp 1 || { echo '    (amp: never raised while playing)'; wait $cpid; return 1; }
+    wait $cpid || return 1
+    sleep 3
+    python3 - "$WORK/speaker.wav" "$from" <<'PY'
+import struct, sys
+d = open(sys.argv[1], 'rb').read()
+off = max(44, int(sys.argv[2]))
+off -= (off - 44) % 2
+x = struct.unpack('<%dh' % ((len(d) - off) // 2),
+                  d[off:off + (len(d) - off) // 2 * 2])
+r = 8000
+idx = [i for i, v in enumerate(x) if abs(v) > 200]
+if not idx:
+    print('    (speaker: silent)')
+    sys.exit(1)
+a, b = idx[0], idx[-1]
+s = x[a:b]
+z = sum(1 for i in range(1, len(s)) if (s[i - 1] < 0) != (s[i] < 0))
+hz = z / 2 / (len(s) / r)
+print('    (speaker: %.2f s at %.0f Hz)' % ((b - a) / r, hz))
+sys.exit(0 if (b - a) / r > 1.8 and 420 < hz < 460 else 1)
+PY
+}
+
+[ -z "$NIGHT_ADC" ] || sadc 1800
+waitfor "login:" "$TIMEOUT" || { echo "FAIL: no login prompt"; tail -30 "$CON"; exit 1; }
+waitfor "Cannot start SDK|HTTP server started" 120 || true
+sleep 15
+if grep -aq "Cannot start SDK" "$CON"; then
+    echo "  FAIL: majestic starts its SDK"
+    grep -a "majestic\[" "$CON" | tail -15
+    exit 1
+fi
+echo "  PASS: majestic starts its SDK"
+check "stream=0 decodes" decodes stream=0
+check "stream=1 decodes" decodes stream=1
+check "/image.jpg is the main stream's size" snapshot
+if [ -n "$NIGHT_ADC" ]; then
+    check "light: night_adc_raw ~1800" pollfor 20 adc_near 1800
+    check "light: day" pollfor 10 night_is 0
+    sadc 17
+    check "covered: night_adc_raw ~17" pollfor 20 adc_near 17
+    check "covered: night" pollfor 20 night_is 1
+    sadc 800
+    check "dead band: night_adc_raw ~800" pollfor 20 adc_near 800
+    check "dead band: night holds" night_held 1 5
+    sadc 1800
+    check "light again: day" pollfor 20 night_is 0
+    sadc 800
+    check "dead band: day holds" night_held 0 5
+fi
+if [ "$AUDIO" = true ]; then
+    check "mic: /audio.pcm carries the 1 kHz tone" mic
+    check "speaker: amplifier down while silent" amp 0
+    check "speaker: /play_audio comes out, amplifier up while it plays" speaker
+    check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
+fi
+if [ $fail = 0 ]; then echo "PASS"; else echo "FAIL"; tail -40 "$CON"; fi
+exit $fail

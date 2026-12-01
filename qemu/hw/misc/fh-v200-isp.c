@@ -1,0 +1,467 @@
+/*
+ * Fullhan FH885xV200 ISP, at the interface the vendor's isp.ko and
+ * libispcore program: the front end ISPP (0xE8400000, IRQ 7) and the
+ * pipeline ISPF with its back end ISPB (0xE8500000, IRQ 8).
+ *
+ * No pixel is processed: what the drivers see is the frame clock.
+ *   - ISPP runs at the sensor's rate while ISPP+0x10 bit 0 and ISPP+0x48
+ *     bit 0 are set (Isp_PkgEnable): frame start ISPP+0x08 bit 0 -- the VD
+ *     the waitVD ioctl API_ISP_Run blocks in sleeps on -- then, half a frame
+ *     later and well before the next start, frame end bit 11.  isp.ko resets
+ *     the whole ISP on a start without the end before it, or an end that
+ *     finds the next start already pending.  The measured input
+ *     DetectPicSize reads -- ISPP+0x92C width, +0x930 width x height,
+ *     +0x934 / +0x938 line and frame periods - 1 -- follow the picture size
+ *     in ISPP+0x8C.
+ *   - The ISPF and ISPB passes run when the kernel kicks them, writing
+ *     bits 1:0 = 01 to ISPF+0x08 (front end) or ISPF+0x704 (back end).  A
+ *     kick applies the pass's register list in DDR -- chunks of {bit 31 more
+ *     follow, bits 30:24 a count, bits 23:0 a word index} and their words;
+ *     the first rewrites the list pointer, ISPF+0x50 for the front end and
+ *     ISPF+0x720 for the back end, which is how isp.ko tells the blocks of a
+ *     frame apart -- then raises the pass's start (ISPF+0x0C / +0x708 bit
+ *     0) and its end (bit 6).  With ISPF+0x4C = 1 the two are fused and a
+ *     front-end kick runs both.  With ISPF+0x48 = 1 instead ("direct", a
+ *     picture the VPU takes in one block: 2560 wide does) the front end is
+ *     fed by the ISPP and is never kicked: its start and end follow each
+ *     ISPP frame, and the kernel kicks the back end at its end.  The ISPB's start is the VPU's frame
+ *     ("vpu-frame" to hw/misc/fh-v200-vpu.c): the back end streams the
+ *     picture into it.
+ *   - Statistics windows read zero; the frame handed to the scene is a
+ *     fixed mid level with the light's tint balanced out, as a settled AE
+ *     and AWB would leave it.
+ * Status registers are write-1-to-clear; each IRQ is up while its status
+ * is non-zero.  The reset handshakes (ISPP+0x130 bit 28, ISPF+0x94 bit 0)
+ * always read done.
+ *
+ * Copyright (c) 2026 OpenIPC.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#include "hw/sysbus.h"
+#include "hw/misc/hisi-scene.h"
+#include "migration/vmstate.h"
+#include "qapi/error.h"
+#include "qom/object.h"
+#include "system/address-spaces.h"
+
+#define TYPE_FH_V200_ISP "fh-v200-isp"
+OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
+
+#define WIN_SIZE        0x100000
+#define ISPP_REGS       0x4000
+#define ISPF_REGS       0xA000
+
+#define P_STATUS        0x008
+#define P_RUN           0x010
+#define P_INPUT         0x048
+#define P_PICSIZE       0x08C
+#define P_RST_ACK       0x130
+#define P_MEAS_W        0x92C
+#define P_MEAS_WH       0x930
+#define P_MEAS_HTS      0x934
+#define P_MEAS_FRM      0x938
+
+#define F_KICK          0x008
+#define F_STATUS        0x00C
+#define F_ENABLE        0x014
+#define F_DIRECT        0x048
+#define F_FUSED         0x04C
+#define F_LIST_A        0x050
+#define F_RST_ACK       0x094
+#define B_KICK          0x704
+#define B_STATUS        0x708
+#define B_ENABLE        0x710
+#define B_LIST          0x720
+
+#define ST_START        (1u << 0)
+#define P_ST_END        (1u << 11)
+#define F_ST_END        (1u << 6)
+
+#define PASS_START_NS   (100 * SCALE_US)
+#define PASS_NS         (4 * SCALE_MS)
+
+struct FhV200IspState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion ispp_mr, ispf_mr;
+    qemu_irq irq_p, irq_f, vpu_frame;
+    QEMUTimer frame_timer, end_timer;
+    QEMUTimer f_start, f_end, b_start, b_end;
+    uint32_t ispp[ISPP_REGS / 4];
+    uint32_t ispf[ISPF_REGS / 4];
+    bool running;
+    int64_t frame_due;          /* the sensor's clock, never re-based */
+    HisiSceneState *scene;
+
+    uint32_t fps;
+};
+
+static void isp_update(FhV200IspState *s)
+{
+    qemu_set_irq(s->irq_p, !!s->ispp[P_STATUS / 4]);
+    qemu_set_irq(s->irq_f,
+                 !!(s->ispf[F_STATUS / 4] | s->ispf[B_STATUS / 4]));
+}
+
+static int64_t isp_now(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static int64_t isp_period(FhV200IspState *s)
+{
+    return NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+}
+
+static bool isp_on(FhV200IspState *s)
+{
+    return (s->ispp[P_RUN / 4] & 1) && (s->ispp[P_INPUT / 4] & 1);
+}
+
+/* the picture the sensor delivers: ISPP+0x8C, (W - 1) | (H - 1) << 16 */
+static void isp_size(FhV200IspState *s, uint32_t *w, uint32_t *h)
+{
+    uint32_t v = s->ispp[P_PICSIZE / 4];
+
+    *w = v ? extract32(v, 0, 16) + 1 : 2560;
+    *h = v ? extract32(v, 16, 16) + 1 : 1440;
+}
+
+static void isp_measure(FhV200IspState *s)
+{
+    uint32_t w, h, hts, vts;
+
+    isp_size(s, &w, &h);
+    hts = w + w / 8;
+    vts = h + 16;
+    s->ispp[P_MEAS_W / 4] = w;
+    s->ispp[P_MEAS_WH / 4] = w * h;
+    s->ispp[P_MEAS_HTS / 4] = hts - 1;
+    s->ispp[P_MEAS_FRM / 4] = hts * vts - 1;
+}
+
+static void isp_frame(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    if (!isp_on(s)) {
+        s->running = false;
+        return;
+    }
+    if (s->scene) {
+        double tint[3];
+
+        /* the light's own tint, balanced out as a settled AWB would */
+        hisi_scene_frame_begin(s->scene);
+        hisi_scene_light(s->scene, tint);
+        hisi_scene_set_frame(s->scene, 32768, tint,
+                             tint[0] > 0 ? tint[1] / tint[0] : 1,
+                             tint[2] > 0 ? tint[1] / tint[2] : 1);
+    }
+    isp_measure(s);
+    s->ispp[P_STATUS / 4] |= ST_START;
+    isp_update(s);
+    if ((s->ispf[F_DIRECT / 4] & 1) && s->ispf[F_FUSED / 4] != 1 &&
+        (s->ispf[F_ENABLE / 4] & 1)) {
+        /* direct: the front end runs on the ISPP's picture */
+        timer_mod(&s->f_start, isp_now() + SCALE_MS);
+        timer_mod(&s->f_end, isp_now() + isp_period(s) / 3);
+    }
+    timer_mod(&s->end_timer, isp_now() + isp_period(s) / 2);
+    s->frame_due += isp_period(s);
+    if (s->frame_due < isp_now()) {
+        s->frame_due = isp_now() + isp_period(s);   /* far behind: resync */
+    }
+    timer_mod(&s->frame_timer, s->frame_due);
+}
+
+static void isp_frame_end(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    s->ispp[P_STATUS / 4] |= P_ST_END;
+    isp_update(s);
+}
+
+static void isp_maybe_run(FhV200IspState *s)
+{
+    if (isp_on(s) && !s->running) {
+        s->running = true;
+        s->frame_due = isp_now() + isp_period(s);
+        timer_mod(&s->frame_timer, s->frame_due);
+    }
+}
+
+/* a pass's register list in DDR, applied into the ISPF registers */
+static void isp_apply_list(FhV200IspState *s, hwaddr p)
+{
+    hwaddr end = p + 0x1000;
+    int chunks = 0;
+
+    while (p && p < end && chunks++ < 128) {
+        uint32_t hdr = address_space_ldl_le(&address_space_memory, p,
+                                            MEMTXATTRS_UNSPECIFIED, NULL);
+        uint32_t n = extract32(hdr, 24, 7), idx = extract32(hdr, 0, 24);
+        uint32_t i;
+
+        for (i = 0; i < n; i++) {
+            uint32_t v = address_space_ldl_le(&address_space_memory,
+                                              p + 4 + 4 * i,
+                                              MEMTXATTRS_UNSPECIFIED, NULL);
+            if (idx + i < ISPF_REGS / 4) {
+                s->ispf[idx + i] = v;
+            }
+        }
+        if (!(hdr & (1u << 31))) {
+            break;
+        }
+        p = ROUND_UP(p + 4 + 4 * n, 8);
+    }
+}
+
+static void isp_f_start(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    s->ispf[F_STATUS / 4] |= ST_START;
+    isp_update(s);
+    if (!timer_pending(&s->f_end)) {
+        timer_mod(&s->f_end, isp_now() + PASS_NS);
+    }
+}
+
+static void isp_f_end(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    s->ispf[F_STATUS / 4] |= F_ST_END;
+    isp_update(s);
+}
+
+static void isp_b_start(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    s->ispf[B_STATUS / 4] |= ST_START;
+    isp_update(s);
+    qemu_irq_pulse(s->vpu_frame);
+    timer_mod(&s->b_end, isp_now() + PASS_NS);
+}
+
+static void isp_b_end(void *opaque)
+{
+    FhV200IspState *s = opaque;
+
+    s->ispf[B_STATUS / 4] |= F_ST_END;
+    isp_update(s);
+}
+
+static void isp_kick_front(FhV200IspState *s)
+{
+    bool fused = s->ispf[F_FUSED / 4] == 1;
+
+    isp_apply_list(s, s->ispf[F_LIST_A / 4]);
+    timer_mod(&s->f_start, isp_now() + PASS_START_NS);
+    if (fused) {
+        isp_apply_list(s, s->ispf[B_LIST / 4]);
+        timer_mod(&s->b_start, isp_now() + 2 * PASS_START_NS);
+    }
+}
+
+static void isp_kick_back(FhV200IspState *s)
+{
+    isp_apply_list(s, s->ispf[B_LIST / 4]);
+    timer_mod(&s->b_start, isp_now() + PASS_START_NS);
+}
+
+static uint64_t ispp_read(void *opaque, hwaddr off, unsigned size)
+{
+    FhV200IspState *s = opaque;
+
+    if (off >= ISPP_REGS) {
+        return 0;
+    }
+    if (off == P_RST_ACK) {
+        return s->ispp[off / 4] | (1u << 28);
+    }
+    return s->ispp[off / 4];
+}
+
+static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    FhV200IspState *s = opaque;
+
+    if (off >= ISPP_REGS) {
+        return;
+    }
+    switch (off) {
+    case P_STATUS:
+        s->ispp[off / 4] &= ~val;
+        isp_update(s);
+        return;
+    case P_MEAS_W:
+    case P_MEAS_WH:
+    case P_MEAS_HTS:
+    case P_MEAS_FRM:
+        return;
+    }
+    s->ispp[off / 4] = val;
+    if (off == P_RUN || off == P_INPUT) {
+        isp_maybe_run(s);
+    }
+}
+
+static uint64_t ispf_read(void *opaque, hwaddr off, unsigned size)
+{
+    FhV200IspState *s = opaque;
+
+    if (off >= ISPF_REGS) {
+        return 0;
+    }
+    if (off == F_RST_ACK) {
+        return s->ispf[off / 4] | 1;
+    }
+    return s->ispf[off / 4];
+}
+
+static void ispf_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    FhV200IspState *s = opaque;
+
+    if (off >= ISPF_REGS) {
+        return;
+    }
+    switch (off) {
+    case F_STATUS:
+    case B_STATUS:
+        s->ispf[off / 4] &= ~val;
+        isp_update(s);
+        return;
+    }
+    s->ispf[off / 4] = val;
+    if (off == F_KICK && (val & 3) == 1 && (s->ispf[F_ENABLE / 4] & 1)) {
+        isp_kick_front(s);
+    } else if (off == B_KICK && (val & 3) == 1 &&
+               (s->ispf[B_ENABLE / 4] & 1)) {
+        isp_kick_back(s);
+    }
+}
+
+static const MemoryRegionOps ispp_ops = {
+    .read = ispp_read,
+    .write = ispp_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static const MemoryRegionOps ispf_ops = {
+    .read = ispf_read,
+    .write = ispf_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static void fh_v200_isp_reset(DeviceState *dev)
+{
+    FhV200IspState *s = FH_V200_ISP(dev);
+
+    timer_del(&s->frame_timer);
+    timer_del(&s->end_timer);
+    timer_del(&s->f_start);
+    timer_del(&s->f_end);
+    timer_del(&s->b_start);
+    timer_del(&s->b_end);
+    memset(s->ispp, 0, sizeof(s->ispp));
+    memset(s->ispf, 0, sizeof(s->ispf));
+    s->running = false;
+    isp_update(s);
+}
+
+static void fh_v200_isp_init(Object *obj)
+{
+    FhV200IspState *s = FH_V200_ISP(obj);
+    SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+
+    memory_region_init_io(&s->ispp_mr, obj, &ispp_ops, s, "fh-v200-isp.ispp",
+                          WIN_SIZE);
+    memory_region_init_io(&s->ispf_mr, obj, &ispf_ops, s, "fh-v200-isp.ispf",
+                          WIN_SIZE);
+    sysbus_init_mmio(sbd, &s->ispp_mr);
+    sysbus_init_mmio(sbd, &s->ispf_mr);
+    sysbus_init_irq(sbd, &s->irq_p);
+    sysbus_init_irq(sbd, &s->irq_f);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->vpu_frame, "vpu-frame", 1);
+    object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
+                             (Object **)&s->scene,
+                             qdev_prop_allow_set_link_before_realize,
+                             OBJ_PROP_LINK_STRONG);
+}
+
+static void fh_v200_isp_realize(DeviceState *dev, Error **errp)
+{
+    FhV200IspState *s = FH_V200_ISP(dev);
+
+    timer_init_ns(&s->frame_timer, QEMU_CLOCK_VIRTUAL, isp_frame, s);
+    timer_init_ns(&s->end_timer, QEMU_CLOCK_VIRTUAL, isp_frame_end, s);
+    timer_init_ns(&s->f_start, QEMU_CLOCK_VIRTUAL, isp_f_start, s);
+    timer_init_ns(&s->f_end, QEMU_CLOCK_VIRTUAL, isp_f_end, s);
+    timer_init_ns(&s->b_start, QEMU_CLOCK_VIRTUAL, isp_b_start, s);
+    timer_init_ns(&s->b_end, QEMU_CLOCK_VIRTUAL, isp_b_end, s);
+}
+
+static const Property fh_v200_isp_props[] = {
+    DEFINE_PROP_UINT32("fps", FhV200IspState, fps, 25),
+};
+
+static const VMStateDescription vmstate_fh_v200_isp = {
+    .name = TYPE_FH_V200_ISP,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(ispp, FhV200IspState, ISPP_REGS / 4),
+        VMSTATE_UINT32_ARRAY(ispf, FhV200IspState, ISPF_REGS / 4),
+        VMSTATE_BOOL(running, FhV200IspState),
+        VMSTATE_TIMER(frame_timer, FhV200IspState),
+        VMSTATE_TIMER(end_timer, FhV200IspState),
+        VMSTATE_TIMER(f_start, FhV200IspState),
+        VMSTATE_TIMER(f_end, FhV200IspState),
+        VMSTATE_TIMER(b_start, FhV200IspState),
+        VMSTATE_TIMER(b_end, FhV200IspState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void fh_v200_isp_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = fh_v200_isp_realize;
+    dc->vmsd = &vmstate_fh_v200_isp;
+    device_class_set_legacy_reset(dc, fh_v200_isp_reset);
+    device_class_set_props(dc, fh_v200_isp_props);
+}
+
+static const TypeInfo fh_v200_isp_info = {
+    .name           = TYPE_FH_V200_ISP,
+    .parent         = TYPE_SYS_BUS_DEVICE,
+    .instance_size  = sizeof(FhV200IspState),
+    .instance_init  = fh_v200_isp_init,
+    .class_init     = fh_v200_isp_class_init,
+};
+
+static void fh_v200_isp_register_types(void)
+{
+    type_register_static(&fh_v200_isp_info);
+}
+
+type_init(fh_v200_isp_register_types)

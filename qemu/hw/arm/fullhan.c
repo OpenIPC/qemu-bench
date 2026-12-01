@@ -109,6 +109,8 @@ typedef struct FhSoCConfig {
     uint32_t tmr_prediv;        /* fh-pmu: scheme 2's PLL1 prediv, 0: 10 */
     bool tmr_div_low;           /* fh-pmu: the divider in CLK_DIV5[7:0] */
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
+    int xbus_irq;               /* fh-xbus, the V200 ARC625's; 0: none */
+    bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
     int isp_irq;                /* fh-isp + fh-csi, FH8626V100's; 0: none */
     int pae_irq;                /* fh-pae, FH8626V100's H.264; 0: none */
     int jpeg_irq;               /* fh-jpeg, FH8626V100's; 0: none */
@@ -152,7 +154,7 @@ typedef struct FhSoCConfig {
  * map and resources).
  */
 #define FH_V200_MAP                                                     \
-    .sram_size          = 136 * KiB,                                    \
+    .sram_size          = 256 * KiB,    /* enc.ko maps all of it */     \
     .timer_irq          = 3,                                            \
     .wdt_irq            = 2,                                            \
     .rtc_irq            = 33,                                           \
@@ -179,6 +181,8 @@ typedef struct FhSoCConfig {
 
 #define FH885XV200_COMMON                                               \
     FH_V200_MAP,                                                        \
+    .xbus_irq           = 32,                                           \
+    .v200_media         = true,                                         \
     .cpu                = ARM_CPU_TYPE_NAME("arm1176"),                 \
     .sensor             = "gc4653",                                     \
     .chip_id            = 0x19112201
@@ -780,7 +784,12 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         qdev_prop_set_uint32(pmu, "swrst-base", c->swrst_base);
     }
     qdev_prop_set_uint32(pmu, "spc-io-status", c->spc_io_status);
-    qdev_prop_set_bit(pmu, "arc", c->arc_irq != 0);
+    qdev_prop_set_bit(pmu, "arc", c->arc_irq || c->xbus_irq);
+    if (c->xbus_irq) {
+        qdev_prop_set_uint32(pmu, "arc-rst-reg", 0x078);
+        qdev_prop_set_uint32(pmu, "arc-rst-bit", 22);
+        qdev_prop_set_uint32(pmu, "arc-db-mask", 0xFFFFFFFF);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(pmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(pmu), 0, FH_PMU_BASE);
 
@@ -795,6 +804,79 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                     qdev_get_gpio_in_named(dev, "kick", 0));
         qdev_connect_gpio_out_named(pmu, "arc-irq", 0,
                                     fh_irq(fms, c->arc_irq));
+    }
+
+    if (c->xbus_irq) {
+        /*
+         * /machine/xbus, the ARC625 firmware's services.  The firmware is
+         * linked at 0xBFF80000 and the ARM reaches it there, through the
+         * DDR repeating up to 0xBFFFFFFF, as it does on the die.
+         */
+        for (hwaddr a = FH_DDR_BASE + machine->ram_size;
+             a + machine->ram_size <= 0xC0000000ULL;
+             a += machine->ram_size) {
+            MemoryRegion *alias = g_new(MemoryRegion, 1);
+
+            memory_region_init_alias(alias, NULL, "fullhan.ddr-alias",
+                                     machine->ram, 0, machine->ram_size);
+            memory_region_add_subregion(sysmem, a, alias);
+        }
+        dev = qdev_new("fh-xbus");
+        object_property_add_child(OBJECT(machine), "xbus", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        qdev_connect_gpio_out_named(pmu, "arc-run", 0,
+                                    qdev_get_gpio_in_named(dev, "run", 0));
+        qdev_connect_gpio_out_named(pmu, "arc-kick", 0,
+                                    qdev_get_gpio_in_named(dev, "kick", 0));
+        qdev_connect_gpio_out_named(pmu, "arc-irq", 0,
+                                    fh_irq(fms, c->xbus_irq));
+    }
+
+    if (c->v200_media) {
+        /*
+         * The V200 media blocks at the vendor drivers' interfaces, in front
+         * of /machine/scene, what the camera looks at: the ISP (ISPP
+         * 0xE8400000 IRQ 7, ISPF/ISPB 0xE8500000 IRQ 8) starts the VPU
+         * (0xEC000000 IRQ 9; its loop blocks 0xE7400000, 0xE8700000).
+         */
+        DeviceState *scene = qdev_new("hisi-scene"), *vpu;
+
+        object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
+        qdev_realize_and_unref(scene, NULL, &error_fatal);
+        vpu = qdev_new("fh-v200-vpu");
+        object_property_add_child(OBJECT(machine), "vpu", OBJECT(vpu));
+        object_property_set_link(OBJECT(vpu), "scene", OBJECT(scene),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(vpu), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 0, 0xEC000000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 1, 0xE7400000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 2, 0xE8700000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0, fh_irq(fms, 9));
+        dev = qdev_new("fh-v200-isp");
+        object_property_add_child(OBJECT(machine), "isp", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8400000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0xE8500000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 7));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, fh_irq(fms, 8));
+        qdev_connect_gpio_out_named(dev, "vpu-frame", 0,
+                                    qdev_get_gpio_in_named(vpu, "frame", 0));
+        /* the encoders: the VEU (its RAM, mailbox, top, lambda table) */
+        dev = qdev_new("fh-v200-veu");
+        object_property_add_child(OBJECT(machine), "veu", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE70C0000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0xE7080000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, 0xE7000000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, 0xE7046000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 4));
+        dev = qdev_new("fh-v200-jpeg");
+        object_property_add_child(OBJECT(machine), "jpeg", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8300000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 13));
     }
 
     dev = qdev_new("fh-wdt");

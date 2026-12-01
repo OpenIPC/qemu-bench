@@ -557,24 +557,105 @@ a done bit per operation in STATUS0; blank fuses. FH865x's ramboot reads it.
   silent NAK retries, interrupt channels run in the frames their FrameList
   entry names) -- what `fh_otg` needs.
 
+## FH885xV200: the media stack and majestic
+
+On the FH885xV200 machines (`fh8852v200`, `fh8856v200`, `fh8858v200`) the
+OpenIPC image runs as on a camera: its own `load_fullhan` loads `vmm`,
+`xbus_rpc` with the ARC625 firmware, the softcore `media_process`, `isp`,
+`vpu`, `enc` and `jpeg`, and majestic streams, snapshots, follows the SADC
+light sensor and records and plays sound through the vendor's SDK
+libraries. The blocks are modelled at the interfaces those drivers program;
+none of the vendors' firmware runs.
+
+**ARC625** (`fh-xbus`, `/machine/xbus`, IRQ 32). The firmware
+(`rtthread_arc_FH885xV200.bin`) is not interpreted -- `fh-arc` has no 16-bit
+ARCompact, delay slots, zero-overhead loops, XMAC or interrupts -- its
+services are answered in C. Started through PMU 0x078 bit 22 and 0x2010
+bit 4 (`arc-rst-reg`, `arc-rst-bit`), it lays out its xbus sysinfo at
+0xBFFFE000 (magic 0x5B5BB5B5, four rings: rshell out / in, TX, RX) and posts
+its address in PMU 0x1F0, which is then the doorbell to the ARM ("xbpk"
+packets: header, sum checksum, sequence-matched replies). DDR repeats up to
+0xBFFFFFFF, as on the die, so the firmware's 0xBFF80000 is the top 512 KiB.
+Services:
+
+- vbus "v_score" / "v_venc" for `media_process.ko`: the softcore version
+  (0x091C70B3), and the VEU CTU table -- answered at once and followed by
+  "HEVC_CB", which is the only thing that kicks the VEU, for H.264 too;
+- the internal audio codec for `libacw_mpi` (module 1): Init hands out the
+  codec memory at 0xBFFF9000 (AI and AO rings, the 2 KiB swap buffer),
+  Set_Config per direction (8-48 kHz, 16-bit LPCM, periods of 32-2048
+  samples), AI / AO enable, the levels. GetFrame returns a period of a
+  `tone` Hz sine (1 kHz) with the PMU's PTS; SendFrame's samples drain at
+  their rate into `out-wav`. Both wait, as the firmware's queue does, up to
+  290 ms for data or room: the back-pressure that paces a player.
+
+The firmware's code stays where the ARM loaded it and nothing guards it:
+`fw-guard` keeps it as loaded and, should the ARM write over it, says where
+and stops answering. That is a real hazard: `load_fullhan` gives the vmm
+pool the end of a 64 MB chip (`mem=32M` → `0xA2000000,32M`), the ARC's
+512 KiB included, and the last block majestic allocates there, the JPEG
+channel's 1.76 MB output buffer, ends 128 KiB into the firmware's code --
+a snapshot over 1.63 MB would overwrite it.
+
+**ISP** (`fh-v200-isp`: ISPP 0xE8400000 IRQ 7, ISPF / ISPB 0xE8500000
+IRQ 8). The frame clock, no pixels: ISPP start and end (ISPP+0x08 bits 0
+and 11) at the sensor rate (`fps`, 25) while ISPP+0x10 and +0x48 bit 0 are
+set, the measured input `DetectPicSize` reads (ISPP+0x92C..0x938); the ISPF
+and ISPB passes as the kernel kicks them (ISPF+0x08 / +0x704 bits 1:0 = 01),
+each applying its register list from DDR (ISPF+0x50 / +0x720) and raising
+start and end; in direct mode (ISPF+0x48 = 1, a picture the VPU takes in one
+block) the front end follows the ISPP without a kick. The ISPB's start
+starts the VPU. The light's tint is balanced out for the scene, as a
+settled AWB would.
+
+**VPU** (`fh-v200-vpu`, 0xEC000000, IRQ 9). Programmed through "packages",
+command lists in DDR the block applies at each frame start and the driver
+reads back (0xEC must name the package that ran, the enables and sizes what
+it configured, or it drops the frame); start (status bit 8) before done
+(bit 0), the done only after the driver has taken the start. Each enabled
+channel is painted from `/machine/scene` through the VI window and the
+scale, the frame number as 16 squares along the top, as NV12 or in the tile
+modes majestic asks for (TILE224). The silicon's tile compression is not
+documented; `fh-v200-tile.h` is the twin's: 64 x 4 luma at 4 / 5 / 6 bits
+and 32 x 2 Cb and Cr at 4 bits fill a 192 / 224 / 256-byte unit exactly,
+and the VEU and JPEG models read it back.
+
+**VEU** (`fh-v200-veu`: RAM 0xE70C0000, mailbox 0xE7080000, top 0xE7000000,
+lambda 0xE7046000; IRQ 4). Its own ARC's firmware is not run either: after
+the boot pulse (0xE7080030 bit 4) the model says it runs (status bit 1);
+each doorbell (0xE7080014 bit 0) takes the job struct at 0xE70C7500 --
+codec, IDR or P, QP, input, stream buffer -- codes the picture with
+`hantro-h264.c` / `hevc-enc.c` under the parameter sets the driver wrote
+before the last IDR (kept per channel with the reconstruction), writes the
+NAL with its 16-byte prefix after them and the results and NAL table back.
+`dump-dir` writes each channel's stream.
+
+**JPEG** (`fh-v200-jpeg`, 0xE8300000, IRQ 13). The block writes the whole
+file -- SOI, the two DQTs, SOF0 at 0x8C, the DHT from the payload the driver
+loads at 0x400, SOS, the scan, EOI -- from NV12 or the VPU's tiles.
+
+`qemu-boot/test-fullhan-majestic.sh` runs it all from outside:
+
+```
+bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] --night-adc --audio
+```
+
+Both RTSP streams decode 50 pictures and `/image.jpg` is the main stream's
+size; with `--night-adc` the SADC's channel 0 (`qom-set /machine/sadc ch0`)
+moves `night_adc_raw` and day / night through a 320 / 1400 mV dead band
+(OpenIPC/majestic#411's wiring); with `--audio` `/audio.pcm` carries the
+tone and a clip POSTed to `/play_audio` comes out in the wav, with
+`speakerPin` 4 up while it plays (OpenIPC/majestic#410). `--shell` leaves
+the twin running for work by hand. The image's majestic from before those
+two issues fails exactly the ADC and audio checks.
+
 ## Not modelled
 
-The ARC625 coprocessor (Synopsys ARC600 family, ARCompact) and the media
-blocks it serves. The ARM boots it through PMU 0x2000-0x2010 and the two
-interrupt each other through PMU 0x1E0-0x1F4 (`mach-fh/pmu.c`); everything
-past that -- the xbus (V200) / rtvbus (V100) protocols, the firmware's
-services, the ISP / VPU / encoder / JPEG register interfaces -- ships only
-as binaries (`make_drivers/*.o`, `rtthread_arc_*.bin`, the media `.ko`s),
-with no source or register documentation in the SDKs. RT-Thread's
-open-source vbus describes the generic ring protocol but not Fullhan's
-glue (ring placement, notification, ready flag, block size). So
-`xbus_rpc.ko` fails ("XBUS: firmware not ready!") and on V100 / FH8626V100
-`media_process.ko` does; `media_process_no_sc.ko`, shipped alongside, loads
-without the ARC. Video and audio (the internal codec is the ARC
-firmware's) need that material from the vendor.
-
-That is the vendors' ARC firmware. OpenIPC's FH8626V100 ARC runs its own,
-and that is modelled (**ARC**, above).
+The FH885xV200's ARC625 firmware and VEU firmware themselves (their
+services are answered, above), and on V100 / FH8626V100 the vendor ARC's
+rtvbus: there `media_process.ko` fails and `media_process_no_sc.ko`,
+shipped alongside, loads without it. OpenIPC's FH8626V100 ARC runs its own
+firmware, and that is modelled (**ARC**, above).
 
 Also: PWM (registers read as zero; the drivers only program it), the IR
 receiver, the internal Ethernet PHY's training. The V100 U-Boot reads the
