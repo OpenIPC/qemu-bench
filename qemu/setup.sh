@@ -1243,6 +1243,8 @@ if ! grep -q "'tlv320aic31.c'" "$QEMU_DIR/hw/audio/meson.build"; then
     echo "system_ss.add(when: ['CONFIG_HISI_MISC', 'CONFIG_I2C'], if_true: files('tlv320aic31.c'))" \
         >> "$QEMU_DIR/hw/audio/meson.build"
     echo "  hw/audio/meson.build: added tlv320aic31.c for HISI_MISC with I2C"
+fi
+
 # hisi-vdec, the Hi3536DV100 VDH / SCD: pictures decode with libavcodec when
 # pkg-config finds it, and complete with nothing written when it does not
 if ! grep -q "'hisi-vdec.c'" "$QEMU_DIR/hw/misc/meson.build"; then
