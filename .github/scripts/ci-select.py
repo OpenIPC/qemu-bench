@@ -1225,10 +1225,6 @@ def changed_from_event():
 # master moved in between -- returns None, and the push runs as before.
 
 TESTED_ARTIFACT = "ci-tested"
-# The ccache key's inputs (ci.yml, "Restore ccache").  Only master saves the
-# cache, so when they change the build still runs on the push, or every PR
-# after it would build QEMU cold until the next master run.
-CACHE_KEY_PATHS = ("qemu/setup.sh", "qemu/patches/")
 
 
 def gh_api(path, binary=False):
@@ -1273,16 +1269,21 @@ def tested_on_pr(before):
     return None
 
 
-def already_tested(d, paths, proof):
-    """Turn a push's selection into the one its PR run already passed."""
+def already_tested(d, proof):
+    """Drop the tests from a push selection its PR run already passed.
+
+    The build stays whenever the selection had it: only master saves the
+    ccache (ci.yml, "Save ccache"), and setup.sh copies the repository's
+    models into the QEMU tree, so a merged model change skipped here would
+    be compiled again by every PR after it.  One build is a few minutes; the
+    tests it no longer feeds are the bulk of the run.
+    """
     d.all = False
     d.families = set()
     d.jobs = set()
     d.qtests = set()
     d.boot_rows = []
     d.venc_rows = []
-    d.build = any(p == CACHE_KEY_PATHS[0] or p.startswith(CACHE_KEY_PATHS[1])
-                  for p in paths)
     d.why = [("-", "tested green by %s on this tree; %s"
               % (proof, "build only, to save the ccache" if d.build
                  else "nothing left to run"))]
@@ -1561,9 +1562,9 @@ DEFINE_HISI_MACHINE("mc", mc, c_soc)
     if "name: %s" % TESTED_ARTIFACT not in wf.job_text("select"):
         errors.append("the select job no longer uploads the %s artifact "
                       "tested_on_pr() reads" % TESTED_ARTIFACT)
-    for paths, build in ((["README.md"], False), (["qemu/hw/misc/hisi-crg.c"], False),
-                         (["qemu/setup.sh"], True), (["qemu/patches/x.patch"], True)):
-        d = already_tested(classify(paths, files), paths, "PR #0 run 0")
+    for paths, build in ((["README.md"], False), (["qemu/hw/misc/hisi-crg.c"], True),
+                         (["qemu/setup.sh"], True)):
+        d = already_tested(classify(paths, files), "PR #0 run 0")
         if d.build != build or d.jobs or d.qtests or d.boot_rows or d.venc_rows:
             errors.append("already_tested(%s): build=%s jobs=%s"
                           % (paths, d.build, sorted(d.jobs)))
@@ -1625,7 +1626,7 @@ def main():
     if os.environ.get("GITHUB_EVENT_NAME") == "push":
         proof = tested_on_pr(got[1])
         if proof:
-            d = already_tested(d, got[0], proof)
+            d = already_tested(d, proof)
     emit(d)
     return 0
 
