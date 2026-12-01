@@ -762,7 +762,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 143 machines build and register. Every machine marked "yes" above boots
+All 145 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.
@@ -826,12 +826,12 @@ arithmetic fitted against a CV608 board (`docs/ive-registers.md`, "V5").
 
 ```
 qemu/
-├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (50)
+├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (52)
 ├── hw/misc/hisi-sysctl.c        # SysCtrl (SoC ID, reset, general registers)
 ├── hw/misc/hisi-crg.c           # CRG clock/reset stub
 ├── hw/misc/hisi-fmc.c           # HiFMC V100 flash controller (CV200+, flash-file for dumps)
 ├── hw/misc/hisi-gzip.c          # Hardware GZIP decompressor (U-Boot hw_compressed)
-├── hw/misc/hisi-sfc350.c        # HISFC350 flash controller (CV100, AV100)
+├── hw/misc/hisi-sfc350.c        # HISFC350 flash controller (CV100, AV100; v300 on Hi3521V100)
 ├── hw/misc/hisi-ddrc-v1.c       # V1 DDR controller/PHY: DDR dead until reg_info runs
 ├── hw/misc/hisi-himci.c         # DW MMC (himciv200) SD/MMC controller
 ├── hw/misc/hisi-regbank.c       # Generic RAM-backed register bank
