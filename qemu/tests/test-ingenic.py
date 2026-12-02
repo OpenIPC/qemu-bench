@@ -1890,6 +1890,96 @@ def test_motor_ms32006(qt, chip='/machine/motor-chip', i2c1=I2C0 + 0x1000,
     qt.writel(i2c1 + 0x6C, 0)
 
 
+def _ms32006_v1_stream(src, dst):
+    """src, a stream taken during a run of motor A, with its
+    ingenic-ms32006 section as the model before version 2 wrote it: the
+    same fields up to the run timer, the run bits kept in register 9.
+    Returns the section's version in src, 0 if it has none."""
+    data = bytearray(open(src, 'rb').read())
+    name = b'ingenic-ms32006'
+    at = data.find(bytes([len(name)]) + name)
+    if at < 0:
+        return 0
+    # QEMU_VM_SECTION_FULL, section id, name, instance id, version
+    sid = data[at - 4:at]
+    ver_at = at + 1 + len(name) + 4
+    version = struct.unpack('>I', data[ver_at:ver_at + 4])[0]
+    body = ver_at + 4
+    end = data.find(b'\x7e' + sid, body + 69)     # QEMU_VM_SECTION_FOOTER
+    # I2CSlave, regs[16], ptr, nbytes, ptr_only, stopped,
+    # m[2] { pos, left, dir, last_ns }, the run timer
+    v1 = data[body:body + 69]
+    v1[1 + 9] |= 0x80                           # motor A was running
+    data[ver_at:ver_at + 4] = struct.pack('>I', 1)
+    data[body:end] = v1
+    open(dst, 'wb').write(data)
+    return version
+
+
+def test_motor_ms32006_migration(qemu, tmp):
+    """a run of motor A across a migration, and a stream in the layout
+    the model had as ingenic-ms32006 before it served Novatek too"""
+    print('ingenic-ms32006 migration (version 2, and a version 1 stream)')
+    i2c1 = I2C0 + 0x1000
+    out = os.path.join(tmp, 'mig-ms32006')
+    old = os.path.join(tmp, 'mig-ms32006-v1')
+    machine = 't23,motor=ms32006'
+
+    def bus(qt):
+        qt.writel(i2c1 + 0x6C, 0)
+        qt.writel(i2c1 + 0x04, 0x10)
+        qt.writel(i2c1 + 0x6C, 1)
+
+    def wr(qt, r, v):
+        qt.writel(i2c1 + 0x10, r)
+        qt.writel(i2c1 + 0x10, v | (1 << 10) | (1 << 9))
+
+    rd = lambda qt, r: i2c_read_reg(qt, i2c1, 0x10, r)[0]
+    pos = lambda qt: qt.qom_get('/machine/motor-chip', 'pos-a')
+
+    qt = QTest(qemu, machine)
+    bus(qt)
+    wr(qt, 0x00, 0x01)
+    wr(qt, 0x01, 1875 & 0xff)                   # 100 pps at 24 MHz
+    wr(qt, 0x02, 1875 >> 8)
+    wr(qt, 0x03, 50)
+    wr(qt, 0x04, 0x80)
+    wr(qt, 0x09, 0x80)
+    now = int(qt.cmd('clock_step %d' % (250 * 1000 * 1000)).split()[1])
+    check('the source: 25 of 50 steps', pos(qt), 25)
+    qt.qmp('migrate', uri='exec:cat > %s' % out)
+    for _ in range(100):
+        if qt.qmp('query-migrate').get('status') in ('completed', 'failed'):
+            break
+        time.sleep(0.1)
+    qt.close()
+    version = _ms32006_v1_stream(out, old)
+    check('the stream carries ingenic-ms32006 at version 2', version, 2)
+    if version != 2:
+        return
+
+    for what, path in (('version 2', out), ('version 1', old)):
+        qt = QTest(qemu, machine, ['-incoming', 'exec:cat %s' % path])
+        try:
+            for _ in range(100):
+                if qt.qmp('query-status').get('status') != 'inmigrate':
+                    break
+                time.sleep(0.1)
+            qt.cmd('clock_set %d' % now)
+            bus(qt)
+            check('%s: loaded, mid-run at 25' % what,
+                  (qt.qmp('query-status').get('status'), pos(qt),
+                   rd(qt, 0x09)), ('running', 25, 0x80))
+            qt.step(250 * 1000 * 1000)
+            check('%s: the run ends at 50 on time' % what,
+                  (pos(qt), rd(qt, 0x09), rd(qt, 0x0B) & 0x80),
+                  (50, 0, 0x80))
+        finally:
+            qt.close()
+    os.unlink(out)
+    os.unlink(old)
+
+
 def test_motor_ingenic_ms32006(qemu):
     """-device ingenic-ms32006, the name the chip had on its own"""
     out = subprocess.run([qemu, '-M', 'none', '-device',
@@ -5122,6 +5212,7 @@ def main():
         test_motor_ms32006(qt)
         qt.close()
         test_motor_ingenic_ms32006(a.qemu)
+        test_motor_ms32006_migration(a.qemu, tmp)
         qt = QTest(a.qemu, 't20')
         test_aes(qt)
         test_tcu_pwm(qt)

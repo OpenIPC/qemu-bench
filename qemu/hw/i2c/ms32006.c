@@ -742,12 +742,118 @@ static const TypeInfo ms32006_info = {
 
 /*
  * ingenic-ms32006: the name the Ingenic machines gave this chip before
- * the model was shared, kept so that -device lines that use it still
- * work.  Its reference clock is 24 MHz, the rate sample_motor_i2c
- * computes its speeds for, unless the clock input is connected.
+ * the model was shared, kept so that -device lines and migration streams
+ * that use it still work.  Its reference clock is 24 MHz, the rate
+ * sample_motor_i2c computes its speeds for, unless the clock input is
+ * connected.  Its vmstate starts with the layout of the earlier model at
+ * version 1, and version 2 adds this model's state after it.
  */
 #define TYPE_INGENIC_MS32006 "ingenic-ms32006"
 #define INGENIC_MS32006_HZ 24000000
+
+static const VMStateDescription vmstate_ingenic_ms32006_motor_v1 = {
+    .name = "ingenic-ms32006-motor",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(pos, Ms32006Motor),
+        VMSTATE_INT32(left, Ms32006Motor),
+        VMSTATE_INT32(dir, Ms32006Motor),
+        VMSTATE_INT64(last_ns, Ms32006Motor),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_ingenic_ms32006_motor_v2 = {
+    .name = "ingenic-ms32006-motor-v2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT32(done, Ms32006Motor),
+        VMSTATE_UINT32(period, Ms32006Motor),
+        VMSTATE_UINT8(queued, Ms32006Motor),
+        VMSTATE_INT32(next_left, Ms32006Motor),
+        VMSTATE_INT32(next_dir, Ms32006Motor),
+        VMSTATE_UINT32(next_period, Ms32006Motor),
+        VMSTATE_UINT32(lost, Ms32006Motor),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/*
+ * A version 1 stream carries the registers as the earlier model kept
+ * them, with the run bits of register 9 stored, and the motors' runs
+ * without their period.  That model ran at a fixed 24 MHz and moved its
+ * register pointer on every byte.
+ */
+static int ingenic_ms32006_post_load(void *opaque, int version_id)
+{
+    Ms32006State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint8_t coil = s->regs[REG_RUN] & IRCUT_MASK;
+    int i;
+
+    if (version_id >= 2) {
+        return 0;
+    }
+    s->clk_hz = clock_get_hz(s->clk);
+    s->ready = ms_running(s);
+    if (s->ptr < NREGS) {
+        s->ptr |= ADDR_INC;     /* a transfer in flight still increments */
+    }
+    s->regs[REG_RUN] = coil;
+    for (i = 0; i < 2; i++) {
+        Ms32006Motor *m = &s->m[i];
+
+        /* the earlier model timed a period below 32 as 32 */
+        m->period = MAX((s->regs[1 + 4 * i] | (s->regs[2 + 4 * i] << 8)) &
+                        0x3fff, 32);
+        m->done = 0;
+        m->queued = 0;
+        m->lost = 0;
+    }
+    if (coil) {
+        if (coil != IRCUT_MASK) {
+            s->ircut_pos = coil;
+        }
+        s->ircut_since_ns = now;
+        s->ircut_pulses = 1;
+        if (s->ircut_max_ms) {
+            timer_mod(s->ircut_timer, now + s->ircut_max_ms * SCALE_MS);
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_ingenic_ms32006 = {
+    .name = TYPE_INGENIC_MS32006,
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .post_load = ingenic_ms32006_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_I2C_SLAVE(parent_obj, Ms32006State),
+        VMSTATE_UINT8_ARRAY(regs, Ms32006State, NREGS),
+        VMSTATE_UINT8(ptr, Ms32006State),
+        VMSTATE_UINT8(nbytes, Ms32006State),
+        VMSTATE_UINT8(ptr_only, Ms32006State),
+        VMSTATE_UINT8(stopped, Ms32006State),
+        VMSTATE_STRUCT_ARRAY(m, Ms32006State, 2, 1,
+                             vmstate_ingenic_ms32006_motor_v1, Ms32006Motor),
+        VMSTATE_TIMER_PTR(timer, Ms32006State),
+        VMSTATE_CLOCK_V(clk, Ms32006State, 2),
+        VMSTATE_UINT32_V(clk_hz, Ms32006State, 2),
+        VMSTATE_UINT8_V(ready, Ms32006State, 2),
+        VMSTATE_STRUCT_ARRAY(m, Ms32006State, 2, 2,
+                             vmstate_ingenic_ms32006_motor_v2, Ms32006Motor),
+        VMSTATE_UINT8_V(ircut_pos, Ms32006State, 2),
+        VMSTATE_UINT8_V(ircut_warned, Ms32006State, 2),
+        VMSTATE_INT64_V(ircut_since_ns, Ms32006State, 2),
+        VMSTATE_INT64_V(ircut_last_ns, Ms32006State, 2),
+        VMSTATE_UINT32_V(ircut_pulses, Ms32006State, 2),
+        VMSTATE_TIMER_PTR_V(ircut_timer, Ms32006State, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static void ingenic_ms32006_realize(DeviceState *dev, Error **errp)
 {
@@ -764,6 +870,7 @@ static void ingenic_ms32006_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = ingenic_ms32006_realize;
+    dc->vmsd = &vmstate_ingenic_ms32006;
 }
 
 static const TypeInfo ingenic_ms32006_info = {
