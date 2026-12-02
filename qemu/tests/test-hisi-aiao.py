@@ -342,7 +342,7 @@ def main():
     test_hi3536dv100(a, check)
     test_wav_files(a, check)
 
-    for mach in ('hi3516ev200', 'gk7201v200'):
+    for mach in ('hi3516ev200', 'gk7201v200', 'gk7201v300'):
         q = jt.QTest(a.qemu, mach)
         r = lambda off: q.readl(AIAO + off)
         w = lambda off, v: q.writel(AIAO + off, v)

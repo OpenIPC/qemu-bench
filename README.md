@@ -56,6 +56,7 @@ Builds three QEMU targets:
 | `hi3516dv200` | V4 | Cortex-A7 | GIC | — | — |
 | `gk7205v200` | V4/Goke | Cortex-A7 | GIC | — | — |
 | `gk7201v200` | V4/Goke | Cortex-A7 | GIC | — | — |
+| `gk7201v300` | V4/Goke | Cortex-A7 | GIC | — | — |
 | `gk7205v300` | V4/Goke | Cortex-A7 | GIC | — | — |
 | `gk7202v300` | V4/Goke | Cortex-A7 | GIC | — | — |
 | `gk7605v100` | V4/Goke | Cortex-A7 | GIC | — | — |
@@ -762,7 +763,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 145 machines build and register. Every machine marked "yes" above boots
+All 146 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.
@@ -826,7 +827,7 @@ arithmetic fitted against a CV608 board (`docs/ive-registers.md`, "V5").
 
 ```
 qemu/
-├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (52)
+├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (53)
 ├── hw/misc/hisi-sysctl.c        # SysCtrl (SoC ID, reset, general registers)
 ├── hw/misc/hisi-crg.c           # CRG clock/reset stub
 ├── hw/misc/hisi-fmc.c           # HiFMC V100 flash controller (CV200+, flash-file for dumps)
