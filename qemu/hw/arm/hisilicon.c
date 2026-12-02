@@ -3848,18 +3848,32 @@ static const HisiSoCConfig hi3521a_soc = {
  * PCIe 2.0 / USB 3.0).  Memory map and IRQs from vendor kernel
  * arch/arm/boot/dts/hi3531a.dtsi (RichStrong Linux 4.9.37).
  *
- * Phase-3 boot-to-shell scope: single-CPU boot (max_cpus=1).  Vendor SMP
- * bringup uses CRG bit 4 (REG_CRG32 / 0x80) which the fork's hisi-crg
- * model doesn't yet detect — that's a Phase-3.5 follow-up if vendor MPP
- * modules need both CPUs online.  PCIe controllers stubbed via regbank
- * (the kernel pcie driver fails enumeration cleanly).
+ * The vendor 3.10 kernel (OpenIPC hisilicon-hi3521a, mach-hi3531a, board
+ * 8000 "bigfish") is what hi3531a_lite runs, and Xiongmai's AHB7016T-MH-V2
+ * too.  It wants, from the model (mach-hi3531a/{core,platsmp,hotplug}.c):
+ * - both A9s: hi3531a_boot_secondary() puts "ldr pc, [pc, #-4]" + its
+ *   entry at physical 0 and clears CPU1_SRST_REQ, bit 4 of CRG32 (0x80);
+ *   two CPU interfaces also give the GIC the non-zero ITARGETSR that
+ *   gic_get_cpumask() wants ("GIC CPU mask not found" with one);
+ * - CRG20 (0x50) peri_axi_cksel = 1, 250 MHz: get_bus_clk() reads it and
+ *   the SP804s are clocked at a quarter of it, 0 there divides by zero;
+ * - the UARTs' AMBA resources 64 KiB long (HIL_AMBA_DEVICE): the bus
+ *   probe reads the PrimeCell ID at +0xffe0.
+ * PCIe controllers stubbed via regbank (the kernel pcie driver fails
+ * enumeration cleanly).
  */
 static const HisiSoCConfig hi3531a_soc = {
     .name               = "hi3531a",
     .desc               = "HiSilicon Hi3531A (Cortex-A9, dual-core, DVR/NVR)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a9"),
+    .board_id           = 8000,     /* MACH_HI3531A (3.10 mach-types) */
     .soc_id             = HISI_SOC_ID_3531A,
-    .max_cpus           = 1,                /* SMP deferred to Phase 3.5 */
+    .chipid_byte_layout = true,     /* SC_SYSID0..3 at 0xEE0..0xEEC */
+    .max_cpus           = 2,
+    .default_cpus       = 2,
+    .cpu_srst_offset    = 0x80,     /* CRG32 */
+    .cpu_srst_mask      = 1 << 4,   /* CPU1_SRST_REQ */
+    .cpu_srst_reset     = 1 << 4,
     .default_sensor     = NULL,             /* multi-channel — no single sensor */
 
     /* DDR3 32-bit, max 3 GiB.  DEMB board ships 3 GiB at 0x40000000. */
@@ -3885,6 +3899,7 @@ static const HisiSoCConfig hi3531a_soc = {
     .num_uarts          = 4,
     .uart_bases         = { 0x12080000, 0x12090000, 0x120a0000, 0x12130000 },
     .uart_irqs          = { 6, 7, 8, 20 },
+    .uart_window_size   = 0x10000,      /* HIL_AMBA_DEVICE's 64 KiB */
 
     /* 4× SP804 dual-timer.  Vendor kernel binds the first three under the
      * "hisilicon,hisp804" wrapper (clocksource + per-CPU local timer);
@@ -3895,7 +3910,8 @@ static const HisiSoCConfig hi3531a_soc = {
     .num_timers         = 4,
     .timer_bases        = { 0x12000000, 0x12010000, 0x12020000, 0x12030000 },
     .timer_irqs         = { 1, 2, 3, 4 },
-    .timer_freq         = 3000000,
+    /* core.c: sp804_clk.rate = get_bus_clk() / 4, the bus at 250 MHz */
+    .timer_freq         = 62500000,
 
     /* PL022 SPI controller — DEMB attaches 4× rohm,dh2228fv slaves */
     .num_spis           = 1,
@@ -3938,7 +3954,13 @@ static const HisiSoCConfig hi3531a_soc = {
     .xhci_slots         = 4,
     .xhci_intrs         = 1,
 
-    .num_crg_defaults   = 0,
+    /* CRG20: peri_axi_cksel [1:0] = 1 (250 MHz), sys bus [3:2] = 2
+     * (250 MHz), as U-Boot's reg_info leaves them; get_bus_clk() reads
+     * it and the kernel divides by it. */
+    .num_crg_defaults   = 1,
+    .crg_defaults       = {
+        { 0x50, 0x00000009 },
+    },
 
     /* Stub regbanks for blocks the kernel touches before module-load.
      * PCIe controllers, parallel NAND, L2 cache (PL310 at 0x10700000),
@@ -4085,6 +4107,11 @@ static const HisiSoCConfig hi3521dv100_soc = {
  * platform.h`).  A9 mpcore at ARM_INTNL_BASE = 0x20300000 (SCU @+0x000,
  * GIC cpu @+0x100, GIC dist @+0x1000) — same overlap pattern as Hi3531A,
  * a9mpcore_priv handles it.
+ *
+ * No Hi3520D V100 machine of its own: nothing tells the two apart.  The
+ * chip ID is 0x3520D100 (ipctool names it 3520DV200), the OpenIPC kernel's
+ * mach-hi3520d has no V100 / V200 case, and Xiongmai's AHB7004T-EL (vendor
+ * 3.0.8 "HISI3520D" kernel, U-Boot svn1041) boots to its application here.
  */
 static const HisiSoCConfig hi3520dv200_soc = {
     .name               = "hi3520dv200",

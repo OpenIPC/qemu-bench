@@ -611,7 +611,7 @@ typedef struct HisiSoCConfig {
 #define HISI_SOC_ID_3520DV200   0x3520D100  /* yes, V200 reports 0x3520D100 */
 #define HISI_SOC_ID_3521V100    0x35210100
 #define HISI_SOC_ID_3520AV100   0x3520A100  /* placeholder; Hi3521V100 die, own DDR table */
-#define HISI_SOC_ID_3531A       0x35310100  /* placeholder; verify on hardware */
+#define HISI_SOC_ID_3531A       0x3531A100  /* SC_SYSID0..3 bytes (ipctool #304) */
 #define HISI_SOC_ID_3536        0x35360100  /* Hi3536 flagship; placeholder */
 /* Hi3521DV100, Hi3536CV100 and Hi3520DV400 share one family ID, byte-wise in
  * SCSYSID3..1 (0xBD, 0xA9, 0xD1), told apart by SCSYSID0[31:24]: 0/1, 2, 3

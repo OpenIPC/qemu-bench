@@ -124,7 +124,7 @@ modelled yet.
 | `hi3520dv400` | Cortex-A7 | 3.18.20 vendor | yes | H.265 single, mobile DVR |
 | `hi3521a` | Cortex-A7 | 4.9.37 from RichStrong | yes | hybrid DVR/NVR + NVP6124B I2C-stub |
 | `hi3521dv100` | Cortex-A7 | 3.18.20 vendor | yes | H.265 dual-A7 sibling of Hi3521A |
-| `hi3531a` | Cortex-A9 | 4.9.37 from RichStrong | yes | first A9 SMP-class (a9mpcore_priv) + XHCI |
+| `hi3531a` | 2x Cortex-A9 | 3.10.0 vendor (OpenIPC hi3531a_lite, Xiongmai AHB7016T-MH-V2), 4.9.37 from RichStrong | yes | a9mpcore_priv, CPU1 from CRG32 bit 4, XHCI |
 | `hi3531dv100` | Cortex-A9 | 3.18.20 vendor | yes | H.265 sibling of Hi3531A |
 | `hi3535` | Cortex-A9 | U-Boot only (OpenIPC `hi3535` NOR image, `flash-file=`) | U-Boot | real Hi3535 map (0x20xxxxxx, DDR 0x80000000): first stage + DDR training in place, VO (hisi-vou) + SiI HDMI, TOE GMAC (xm-dwmac) |
 | `hi3536` | Cortex-A17 (a15) | 4.9.37 backported from vendor 3.10 | yes | flagship — quad A17 + A7 video coproc |
