@@ -58,6 +58,13 @@ vendor drivers (docs/fullhan.md):
     a P picture predicted from the IDR's reconstruction, a small ring;
   - fh8632: its chip and variant IDs, the PTS counter at 0xE7000040, and
     the RTC v1's direct counter, sync bits and set-up magic;
+  - FH885xV200's media (docs/fullhan.md): the ARC625's services (fh-xbus)
+    booted through PMU 0x078 / 0x2010, its sysinfo posted in PMU 0x1F0 on
+    IRQ 32 through the DDR's top alias, a vbus channel opened by name, the
+    softcore version and a CTU table answered, "HEVC_CB" pushed after it;
+    the VEU's boot answer (fh-v200-veu) and its idle handshake; a VPU
+    package (fh-v200-vpu) applied at a frame start, its start before its
+    done; the JPEG engine's ID (fh-v200-jpeg);
   - outside qtest: machine state migrates to a file and back.
 
     python3 qemu/tests/test-fullhan.py [--qemu PATH]
@@ -491,6 +498,127 @@ def test_sadc(qt):
     check('interrupt 20', qt.readl(INTC + 0x18) & (1 << 20), 1 << 20)
     qt.writel(SADC + 0x44, ~(1 << 3) & 0xFFFFFFFF)
     check('cleared by the complement', qt.readl(INTC + 0x18) & (1 << 20), 0)
+
+XB_SYS = 0xBFFFE000
+XB_N = 0x2000
+
+
+def xb_sum(b):
+    tail = len(b) & 3
+    s = 0
+    for i in range(tail, 0, -1):
+        s = (s << 8) | b[len(b) - tail + i - 1]
+    for i in range(0, len(b) - tail, 4):
+        s += struct.unpack_from('<I', b, i)[0]
+    return s & 0xFFFFFFFF
+
+
+def xb_send(qt, svc, seq, pl):
+    """xbus_rpc.ko's xbus_send(): a packet into the TX ring, the doorbell"""
+    reg = XB_SYS + XB_N // 2
+    data, size = reg + 0x40, XB_N // 4 - 0x40
+    wr = qt.readl(reg + 0x20)
+    hdr = bytearray(struct.pack('<IHBBIII', 0x6B706278, len(pl), 0xAA, 0,
+                                0, svc, seq))
+    struct.pack_into('<I', hdr, 8, (xb_sum(bytes(hdr)) + xb_sum(pl)) &
+                     0xFFFFFFFF)
+    qt.write(data + wr, bytes(hdr) + pl)
+    qt.writel(reg + 0x20, (wr + ((len(pl) + 51) & ~31)) % size)
+    qt.writel(PMU + 0x1E4, 1)
+
+
+def xb_recv(qt):
+    """xbus_rx_proc(): the packets the ARC put in the RX ring"""
+    reg = XB_SYS + XB_N // 4 * 3
+    data, size = reg + 0x40, XB_N // 4 - 0x40
+    rd, wr = qt.readl(reg + 0x04), qt.readl(reg + 0x20)
+    out = []
+    while rd != wr:
+        hdr = qt.read(data + rd, 20)
+        magic, n, typ, q, cs, svc, seq = struct.unpack('<IHBBIII', hdr)
+        pl = qt.read(data + rd + 20, n)
+        zero = hdr[:8] + b'\0\0\0\0' + hdr[12:]
+        check('RX packet %d checksum' % seq, (xb_sum(zero) + xb_sum(pl)) &
+              0xFFFFFFFF, cs)
+        out.append((typ, seq, pl))
+        rd = (rd + ((n + 51) & ~31)) % size
+    qt.writel(reg + 0x04, rd)
+    qt.writel(PMU + 0x1F0, 0)
+    return out
+
+
+def test_v200_media(qt):
+    print('fh-xbus: the ARC625 firmware\'s services')
+    qt.writel(PMU + 0x078, ~(1 << 22) & 0xFFFFFFFF)  # fh_pmu_arxc_reset()
+    qt.writel(PMU + 0x2010, 0)
+    qt.writel(PMU + 0x078, 0xFFFFFFFF)
+    qt.writel(PMU + 0x2010, 0x10)                     # kickoff
+    check('no sysinfo before it boots', qt.readl(PMU + 0x1F0), 0)
+    qt.step(3000000)
+    check('sysinfo posted in 0x1F0', qt.readl(PMU + 0x1F0), XB_SYS)
+    check('IRQ 32', qt.readl(INTC + 0x1C) & 1, 1)
+    check('its magic, through the DDR alias', qt.readl(XB_SYS), 0x5B5BB5B5)
+    check('the RX ring\'s magic', qt.readl(XB_SYS + XB_N // 4 * 3),
+          0x5B5BB5B9)
+    qt.writel(PMU + 0x1F0, 0)
+    xb_send(qt, 0x10000000, 1,
+            struct.pack('<II', 0, 1) + b'v_venc'.ljust(20, b'\0'))
+    qt.step(100000)
+    r = xb_recv(qt)
+    check('vbus init answered', str([(t, q) for t, q, _ in r]), str([(0x2B, 1)]))
+    ch = struct.unpack_from('<I', r[0][2], 4)[0]
+    check('"v_venc" has a channel', 1 <= ch <= 3, True)
+    xb_send(qt, 0x10000000, 2, struct.pack('<IIII', ch, 4, 0x0004430A, 0))
+    qt.step(100000)
+    r = xb_recv(qt)
+    check('softcore version', str(struct.unpack('<IIII', r[0][2])[1:4:2]),
+          str((0, 0x091C70B3)))
+    xb_send(qt, 0x10000000, 3,
+            struct.pack('<III', ch, 4, 0x017C4305) + bytes(0x17C))
+    qt.step(100000)
+    r = xb_recv(qt)
+    check('CTU table answered, then HEVC_CB', str([t for t, _, _ in r]),
+          str([0x2B, 0x2A]))
+    check('HEVC_CB', r[1][2][:8], b'HEVC_CB\0')
+
+    print('fh-v200-veu: boot and idle handshakes')
+    VEU = 0xE7080000
+    qt.writel(VEU + 0x18, 0xFFFFFFFF)
+    qt.writel(VEU + 0x30, 0x10)
+    qt.writel(VEU + 0x30, 0)
+    check('not running at once', qt.readl(VEU + 0x00) & 2, 0)
+    qt.step(200000)
+    check('"HHE RUN"', qt.readl(VEU + 0x00) & 2, 2)
+    check('IRQ 4', qt.readl(INTC + 0x18) & (1 << 4), 1 << 4)
+    qt.writel(VEU + 0x00, 2)
+    check('cleared by writing it back', qt.readl(INTC + 0x18) & (1 << 4), 0)
+    qt.writel(0xE7000030, 2)
+    check('idle acknowledged', qt.readl(0xE7000034), 1)
+    qt.writel(0xE7000030, 0x10000)
+    check('and released', qt.readl(0xE7000034), 0)
+
+    print('fh-v200-vpu: a package at a frame start')
+    VPU, PKG = 0xEC000000, 0xA1000000
+    qt.write(PKG, struct.pack('<IIIIII', 0x8100003C, PKG,     # 0xF0: itself
+                              0x82000022, 1, 0,               # 0x88, 0x8C
+                              0x01000025) + struct.pack('<I', (35 << 16) | 63))
+    qt.writel(VPU + 0x0C, 0x101)
+    qt.writel(VPU + 0x0F0, PKG)
+    qt.writel(VPU + 0x04, 0x01010019)                         # one from memory
+    qt.step(100000)
+    check('started', qt.readl(VPU + 0x08), 0x100)
+    check('0xEC names the package', qt.readl(VPU + 0xEC), PKG)
+    check('its writes applied', qt.readl(VPU + 0x88), 1)
+    check('IRQ 9', qt.readl(INTC + 0x18) & (1 << 9), 1 << 9)
+    qt.step(2000000)
+    check('no done before the start is taken', qt.readl(VPU + 0x08), 0x100)
+    qt.writel(VPU + 0x08, 0x100)
+    qt.step(2000000)
+    check('then done', qt.readl(VPU + 0x08), 1)
+    check('reset done reads 1', qt.readl(VPU + 0x404) & 2, 2)
+
+    print('fh-v200-jpeg')
+    check('its ID', qt.readl(0xE8300000), 0x00038401)
 
 
 rtc_busy = 0
@@ -1591,6 +1719,7 @@ def main():
                     0x4653)
         test_aes(qt)
         test_sadc(qt)
+        test_v200_media(qt)
         test_rtc(qt)
         test_wdt(qt)
         test_gmac_sd(qt)

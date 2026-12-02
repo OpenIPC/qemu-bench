@@ -1,0 +1,1101 @@
+/*
+ * Fullhan FH885xV200 / FH865x ARC625: the services its RT-Thread firmware
+ * (rtthread_arc_FH885xV200.bin) gives the ARM over xbus, answered here in C.
+ *
+ * The vendor's xbus_rpc.ko copies the firmware to fa= (0xBFF80000, which
+ * the DDR aliases to its top 512 KiB), resets the ARC through PMU 0x078
+ * bit 22 / boot words 0x2000-0x200C and starts it with START_CTRL 0x2010
+ * bit 4, then polls PMU 0x1F0 for about 600 ms for the address of the
+ * firmware's sysinfo block.  Nothing of the firmware runs here: hw/misc/
+ * fh-arc.c interprets too little ARCompact for it (no 16-bit forms, delay
+ * slots, zero-overhead loops, XMAC or interrupts), and what the ARM can see
+ * of it is this protocol, taken from xbus_rpc.ko and the firmware's own
+ * code:
+ *
+ * sysinfo, at 0xBFFFE000, 8 KiB (firmware 0xdf7c):
+ *   +0x00 0x5B5BB5B5, +0x04/+0x08 a vmm range (0), +0x0C..+0x12 four u16
+ *   region sizes, +0x14 the firmware version (its +0x104), +0x20 the
+ *   "fast interrupt" word (0: none), then the regions: rshell out (+0x80,
+ *   0x80), rshell in (+0x100, N/2 - 0x100), TX ARM->ARC (+N/2, N/4) and RX
+ *   ARC->ARM (+3N/4, N/4), with magics 0x5B5BB5B6..B9.  A region is a 0x40
+ *   header -- +0x04 the reader's index, +0x20 the writer's -- and a ring of
+ *   size - 0x40 bytes after it.  Once it is laid out the firmware writes
+ *   its address to its own +0x118 and to PMU 0x1F0 (the doorbell to the
+ *   ARM, IRQ 32), and 0x55555555 over the clock rate the ARM left at +0x11C.
+ *
+ * A packet is a 20-byte header -- "xbpk", u16 payload length, u8 type
+ * (0xAA a request, 0x2B its reply, 0x2A a command from the ARC), u8 queue,
+ * u32 checksum, u32 service word (top four bits; 0 for the RPCs user space
+ * sends through /dev/rtxbus, 1 vbus), u32 sequence -- and the payload, in a
+ * slot of (len + 20 + 31) & ~31 bytes.  The header never wraps; the payload
+ * may.  The checksum is the 32-bit sum of the header's words (checksum 0)
+ * and the payload's, a ragged tail taken little-endian.  The ARM rings the
+ * ARC by writing 1 to PMU 0x1E4; the ARC clears it and rings back by
+ * writing PMU 0x1F0, which the ARM clears.  A reply carries the request's
+ * sequence and its payload back, the result in its second word.
+ *
+ * vbus (service 1): {0, 1, name} opens a channel by name and gets its
+ * number back in word 1; {ch, 2 | 3} enables or disables it; {ch, 4, cmd,
+ * data[cmd >> 16]} is a call.  media_process.ko opens "v_score" and
+ * "v_venc" (its softcore) and calls four commands on them: 0x0004430A the
+ * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table,
+ * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.  The
+ * last three compute tables in DDR for blocks modelled here at their own
+ * interfaces, which read no such tables; they answer 0, and the CTU table
+ * then sends "HEVC_CB" back, as the firmware's does when it finishes one.
+ * A command from the ARC is {name[11], u8 len, data[8]}.
+ *
+ * The firmware's code and constants stay where the ARM loaded them, at
+ * fw-addr and in the DDR's top 512 KiB, and nothing guards them there: a
+ * media pool laid over that DDR (OpenIPC's load_fullhan gives the vmm pool
+ * the end of a 64 MB chip) can hand it out, and on a camera the ARC then
+ * runs whatever was written.  The first "fw-guard" bytes are kept as
+ * loaded and compared every second; once they change the twin says where
+ * and answers nothing more, as the crashed ARC would.
+ *
+ * The RPCs (service 0): the payload is {cmd, ret, args}, cmd's top byte
+ * the module.  Module 1 is the audio codec (libacw_mpi), answered by the
+ * audio part below; anything else gets its payload back with ret 0.
+ *
+ * Copyright (c) 2026 OpenIPC.
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later
+ */
+
+#include "qemu/osdep.h"
+#include "qapi/error.h"
+#include "qemu/cutils.h"
+#include "qemu/error-report.h"
+#include "qemu/log.h"
+#include "qemu/module.h"
+#include "qemu/timer.h"
+#include <math.h>
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
+#include "hw/sysbus.h"
+#include "migration/vmstate.h"
+#include "qom/object.h"
+#include "system/address-spaces.h"
+
+#define TYPE_FH_XBUS "fh-xbus"
+OBJECT_DECLARE_SIMPLE_TYPE(FhXbusState, FH_XBUS)
+
+/* one direction of the codec */
+typedef struct XbAc {
+    uint32_t state;                 /* 0 none, 1 initialised, 2 set, 3 on */
+    uint32_t rate;
+    uint32_t period;                /* samples */
+    uint32_t vol;
+} XbAc;
+
+/* a GetFrame / SendFrame waiting for its data or room */
+typedef struct XbWait {
+    uint8_t queue;
+    uint32_t svc, seq;
+    uint16_t len;
+    uint8_t pl[32];
+    int64_t deadline;
+} XbWait;
+
+#define XB_MAGIC            0x6B706278u     /* "xbpk" */
+#define XB_SYS_MAGIC        0x5B5BB5B5u
+#define XB_TYPE_REQ         0xAA
+#define XB_TYPE_REPLY       0x2B
+#define XB_TYPE_CMD         0x2A
+#define XB_HDR              20
+#define XB_REGION_HDR       0x40
+#define XB_RD               0x04
+#define XB_WR               0x20
+
+#define PMU_BASE            0xF0000000u
+#define PMU_DB_TO_ARC       0x1E4
+#define PMU_DB_TO_ARM       0x1F0
+
+#define FW_VERSION          0x7A9372EDu     /* the firmware's +0x104 */
+#define SC_VERSION          0x091C70B3u
+
+/* how long the ARC takes to answer, in virtual time */
+#define XB_LATENCY_NS       (20 * SCALE_US)
+#define XB_BOOT_NS          (2 * SCALE_MS)
+
+#define XB_MAX_PAYLOAD      0x800
+
+struct FhXbusState {
+    SysBusDevice parent_obj;
+
+    QEMUTimer boot_timer;
+    QEMUTimer rx_timer;
+    bool running;
+    bool booted;
+    uint32_t chan_open;             /* bit n: vbus channel n */
+
+    /* properties */
+    uint32_t fw_addr;
+    uint32_t sysinfo_addr;
+    uint32_t sysinfo_size;
+    uint32_t audio_addr;
+    uint32_t tone;
+    char *out_wav;
+
+    /* the codec: [0] the input, [1] the output */
+    XbAc ac[2];
+    QEMUTimer ai_timer, ao_timer, wait_timer;
+    uint32_t ai_slots, ai_wr, ai_have;
+    uint64_t ai_pts[128];
+    uint64_t ai_n;                  /* samples made, for the tone's phase */
+    uint32_t ao_rd, ao_fill;
+    int64_t ai_due, ao_due;         /* the periods' clocks, never re-based */
+    /* GetFrame / SendFrame wait, in order, as the firmware's queue does */
+    XbWait wait[8];
+    uint32_t nwait;
+    FILE *wav;
+    uint32_t wav_bytes, wav_rate;
+    bool ac_timers_up;
+    /* the firmware as loaded, to tell when the ARM writes over it */
+    uint32_t fw_guard;
+    uint8_t *fw_copy;
+    QEMUTimer guard_timer;
+    bool crashed;
+
+};
+
+static uint32_t xb_ld(hwaddr a)
+{
+    return address_space_ldl_le(&address_space_memory, a,
+                                MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void xb_st(hwaddr a, uint32_t v)
+{
+    address_space_stl_le(&address_space_memory, a, v,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void xb_read(hwaddr a, void *buf, size_t len)
+{
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                       buf, len);
+}
+
+static void xb_write(hwaddr a, const void *buf, size_t len)
+{
+    address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                        buf, len);
+}
+
+/* xbus_rpc.ko's calc_checksum(): words, then a ragged tail little-endian */
+static uint32_t xb_sum(const uint8_t *p, size_t len)
+{
+    uint32_t s = 0, tail = 0;
+    size_t i, n = len & ~(size_t)3;
+
+    for (i = len & 3; i > 0; i--) {
+        tail = (tail << 8) | p[n + i - 1];
+    }
+    s = tail;
+    for (i = 0; i < n; i += 4) {
+        s += ldl_le_p(p + i);
+    }
+    return s;
+}
+
+static hwaddr xb_region(FhXbusState *s, int n)
+{
+    uint32_t sz = s->sysinfo_size;
+
+    switch (n) {
+    case 2:  return s->sysinfo_addr + sz / 2;
+    default: return s->sysinfo_addr + sz / 4 * 3;
+    }
+}
+
+static uint32_t xb_ring_size(FhXbusState *s)
+{
+    return s->sysinfo_size / 4 - XB_REGION_HDR;
+}
+
+static void xb_ring_arm(void)
+{
+    /* any non-zero value raises IRQ 32; the firmware writes 0x100 */
+    xb_st(PMU_BASE + PMU_DB_TO_ARM, 0x100);
+}
+
+/*
+ * Put one packet in the RX ring.  Returns false when it has no room: the
+ * ARM empties it every 40 ms even without an interrupt.
+ */
+static bool xb_post(FhXbusState *s, uint8_t type, uint8_t queue,
+                    uint32_t svc, uint32_t seq, const uint8_t *pl,
+                    uint16_t len)
+{
+    hwaddr reg = xb_region(s, 3), data = reg + XB_REGION_HDR;
+    uint32_t size = xb_ring_size(s);
+    uint32_t rd = xb_ld(reg + XB_RD), wr = xb_ld(reg + XB_WR);
+    uint32_t slot = (len + XB_HDR + 31) & ~31u, free_, first;
+    uint8_t hdr[XB_HDR];
+
+    if (rd >= size || wr >= size) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: RX ring indices %u/%u\n",
+                      rd, wr);
+        return false;
+    }
+    free_ = wr >= rd ? size - 1 + rd - wr : rd - 1 - wr;
+    if (slot > free_) {
+        return false;
+    }
+    stl_le_p(hdr, XB_MAGIC);
+    stw_le_p(hdr + 4, len);
+    hdr[6] = type;
+    hdr[7] = queue;
+    stl_le_p(hdr + 8, 0);
+    stl_le_p(hdr + 12, svc);
+    stl_le_p(hdr + 16, seq);
+    stl_le_p(hdr + 8, xb_sum(hdr, XB_HDR) + xb_sum(pl, len));
+    xb_write(data + wr, hdr, XB_HDR);
+    first = MIN((uint32_t)len, size - wr - XB_HDR);
+    xb_write(data + wr + XB_HDR, pl, first);
+    if (first < len) {
+        xb_write(data, pl + first, len - first);
+    }
+    wr += slot;
+    if (wr >= size) {
+        wr -= size;
+    }
+    xb_st(reg + XB_WR, wr);
+    xb_ring_arm();
+    return true;
+}
+
+static void xb_reply(FhXbusState *s, uint8_t queue, uint32_t svc,
+                     uint32_t seq, const uint8_t *pl, uint16_t len)
+{
+    if (!xb_post(s, XB_TYPE_REPLY, queue, svc, seq, pl, len)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "fh-xbus: RX ring full, reply %u dropped\n", seq);
+    }
+}
+
+/* the firmware's 0xd570: {name[11], u8 len, data[8]} */
+static void xb_vbus_send(FhXbusState *s, const char *name)
+{
+    uint8_t pl[20] = { 0 };
+
+    pstrcpy((char *)pl, 11, name);
+    pl[11] = 0;
+    if (!xb_post(s, XB_TYPE_CMD, 0, 0x10000000, 0, pl, sizeof(pl))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: %s dropped\n", name);
+    }
+}
+
+static void xb_audio_drain(FhXbusState *s);
+static void xb_audio_stop(FhXbusState *s);
+
+static const char *const xb_vbus_names[] = { NULL, "v_score", "v_venc" };
+
+static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
+                    uint8_t *pl, uint16_t len)
+{
+    uint32_t ch = len >= 8 ? ldl_le_p(pl) : 0;
+    uint32_t op = len >= 8 ? ldl_le_p(pl + 4) : 0;
+    int32_t ret = 0;
+    bool hevc_cb = false;
+    int i;
+
+    if (ch == 0 && op == 1 && len >= 9) {
+        char name[17] = { 0 };
+
+        memcpy(name, pl + 8, MIN(len - 8, 16));
+        ret = -1;
+        for (i = 1; i < ARRAY_SIZE(xb_vbus_names); i++) {
+            if (!strcmp(name, xb_vbus_names[i])) {
+                ret = i;
+            }
+        }
+        if (ret < 0) {
+            qemu_log_mask(LOG_UNIMP, "fh-xbus: no vbus service \"%s\"\n",
+                          name);
+        }
+    } else if (op == 2 || op == 3) {
+        if (ch < 32) {
+            s->chan_open = op == 2 ? s->chan_open | (1u << ch)
+                                   : s->chan_open & ~(1u << ch);
+        }
+    } else if (op == 4 && len >= 12) {
+        uint32_t cmd = ldl_le_p(pl + 8);
+
+        switch (cmd) {
+        case 0x0004430A:
+            if (len >= 16) {
+                stl_le_p(pl + 12, SC_VERSION);
+            }
+            break;
+        case 0x017C4305:
+            hevc_cb = true;
+            break;
+        case 0x00A04302:
+        case 0x00304301:
+            break;
+        default:
+            qemu_log_mask(LOG_UNIMP, "fh-xbus: softcore command 0x%08x\n",
+                          cmd);
+            ret = -1;
+        }
+    } else {
+        qemu_log_mask(LOG_UNIMP, "fh-xbus: vbus ch %u op %u\n", ch, op);
+        ret = -1;
+    }
+    if (len >= 8) {
+        stl_le_p(pl + 4, ret);
+    }
+    xb_reply(s, queue, 0x10000000, seq, pl, len);
+    if (hevc_cb) {
+        xb_vbus_send(s, "HEVC_CB");
+    }
+}
+
+/* ---- audio (module 1) ----
+ *
+ * libacw_mpi's RPCs, as the firmware answers them (its handler table at
+ * +0x2f634, indexed by cmd[8:0] for group cmd[13:9] = 0):
+ *   4 Init: {phys, size, swap} of its codec memory -- AI ring 8 KiB, AO ring
+ *     8 KiB, then the 2 KiB swap buffer SendFrame takes samples from; the
+ *     library mmaps it through /dev/rtxbus.  3 DeInit.
+ *   5 Set_Config {io_type, rate, bits, enc, channels, period, volume}: an
+ *     input type sets the microphone, an output type the speaker; rate
+ *     8000-48000, 16 bits, LPCM, period 32-2048 samples and even, else
+ *     0x80130004; refused while that side runs (0x80130007) or before Init
+ *     (0x80130006).  The reply is 8 bytes.
+ *   6 / 7 AI on / off, 8 / 10 AO on / off, 33 both on.  15-17 the levels.
+ *   0 GetFrame: one period of the AI ring, {len, phys, pts64}, waiting up
+ *     to 29 ticks of the firmware's (290 ms) for one; 0x8013000F with AI
+ *     off, 0x80130014 when none came.
+ *   2 SendFrame {len, phys}: the samples copied into the AO ring, waiting
+ *     for room the same way -- the back-pressure that paces a player.
+ * Both data calls ride one of the firmware's queues and are answered in
+ * order: a GetFrame waiting for a period holds the SendFrame behind it.
+ *
+ * The input is a sine at "tone" Hz (1 kHz) stamped with the PMU's PTS; the
+ * output drains at its rate into "out-wav" (16-bit mono, its header kept
+ * current), when that is set.
+ */
+#define AC_AI_OFF       0x0000
+#define AC_AI_SIZE      0x2000
+#define AC_AO_OFF       0x2000
+#define AC_AO_SIZE      0x2000
+#define AC_SWAP_OFF     0x4000
+#define AC_SWAP_SIZE    0x0800
+#define AC_SIZE         0x4800
+#define AC_WAIT_NS      (290 * SCALE_MS)
+
+#define AC_EPARAM       0x80130004u
+#define AC_ENOINIT      0x80130006u
+#define AC_EBUSY        0x80130007u
+#define AC_EOFF         0x8013000Fu
+#define AC_ETIMEOUT     0x80130014u
+
+static int64_t xb_now(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+}
+
+static int64_t ac_period_ns(FhXbusState *s, int d)
+{
+    return (int64_t)s->ac[d].period * NANOSECONDS_PER_SECOND / s->ac[d].rate;
+}
+
+static uint32_t ac_period_bytes(FhXbusState *s, int d)
+{
+    return s->ac[d].period * 2;
+}
+
+static void ac_wav_header(FhXbusState *s)
+{
+    uint8_t h[44];
+
+    memcpy(h, "RIFF", 4);
+    stl_le_p(h + 4, 36 + s->wav_bytes);
+    memcpy(h + 8, "WAVEfmt ", 8);
+    stl_le_p(h + 16, 16);
+    stw_le_p(h + 20, 1);
+    stw_le_p(h + 22, 1);
+    stl_le_p(h + 24, s->wav_rate);
+    stl_le_p(h + 28, s->wav_rate * 2);
+    stw_le_p(h + 32, 2);
+    stw_le_p(h + 34, 16);
+    memcpy(h + 36, "data", 4);
+    stl_le_p(h + 40, s->wav_bytes);
+    if (fseek(s->wav, 0, SEEK_SET) == 0) {
+        fwrite(h, 1, sizeof(h), s->wav);
+    }
+}
+
+static void ac_wav_write(FhXbusState *s, const uint8_t *pcm, uint32_t n)
+{
+    if (!s->wav || !n) {
+        return;
+    }
+    if (!s->wav_rate) {
+        s->wav_rate = s->ac[1].rate;
+    }
+    if (fseeko(s->wav, 44 + (off_t)s->wav_bytes, SEEK_SET) == 0 &&
+        fwrite(pcm, 1, n, s->wav) == n) {
+        s->wav_bytes += n;
+        ac_wav_header(s);
+        fflush(s->wav);
+    }
+}
+
+/* one period of the microphone */
+static void ac_ai_tick(void *opaque)
+{
+    FhXbusState *s = opaque;
+    uint32_t pb = ac_period_bytes(s, 0), i;
+    g_autofree uint8_t *pcm = g_malloc(pb);
+
+    if (s->ac[0].state != 3) {
+        return;
+    }
+    for (i = 0; i < s->ac[0].period; i++, s->ai_n++) {
+        double v = s->tone ?
+            8000 * sin(2 * M_PI * s->tone * (double)s->ai_n / s->ac[0].rate) :
+            0;
+        stw_le_p(pcm + 2 * i, (int16_t)lrint(v));
+    }
+    xb_write(s->audio_addr + AC_AI_OFF + s->ai_wr * pb, pcm, pb);
+    s->ai_pts[s->ai_wr] = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    s->ai_wr = (s->ai_wr + 1) % s->ai_slots;
+    if (s->ai_have < s->ai_slots) {
+        s->ai_have++;
+    }
+    s->ai_due += ac_period_ns(s, 0);
+    timer_mod(&s->ai_timer, s->ai_due);
+    xb_audio_drain(s);
+}
+
+/* one period of the speaker */
+static void ac_ao_tick(void *opaque)
+{
+    FhXbusState *s = opaque;
+    uint32_t n = MIN(ac_period_bytes(s, 1), s->ao_fill);
+    uint8_t pcm[AC_AO_SIZE];
+    uint32_t first;
+
+    if (s->ac[1].state != 3) {
+        return;
+    }
+    first = MIN(n, AC_AO_SIZE - s->ao_rd);
+    xb_read(s->audio_addr + AC_AO_OFF + s->ao_rd, pcm, first);
+    xb_read(s->audio_addr + AC_AO_OFF, pcm + first, n - first);
+    s->ao_rd = (s->ao_rd + n) % AC_AO_SIZE;
+    s->ao_fill -= n;
+    ac_wav_write(s, pcm, n);
+    s->ao_due += ac_period_ns(s, 1);
+    timer_mod(&s->ao_timer, s->ao_due);
+    xb_audio_drain(s);
+}
+
+/* Try the waiting call at the head; true when it was answered. */
+static bool ac_try(FhXbusState *s, uint8_t *pl, bool timed_out)
+{
+    uint32_t op = ldl_le_p(pl) & 0x1FF;
+
+    if (op == 0) {
+        uint32_t pb = ac_period_bytes(s, 0), slot;
+        uint64_t pts;
+
+        if (s->ac[0].state != 3) {
+            stl_le_p(pl + 4, AC_EOFF);
+            stl_le_p(pl + 8, 0);
+            return true;
+        }
+        if (!s->ai_have) {
+            if (!timed_out) {
+                return false;
+            }
+            stl_le_p(pl + 4, AC_ETIMEOUT);
+            stl_le_p(pl + 8, 0);
+            return true;
+        }
+        slot = (s->ai_wr + s->ai_slots - s->ai_have) % s->ai_slots;
+        s->ai_have--;
+        pts = s->ai_pts[slot];
+        stl_le_p(pl + 4, 0);
+        stl_le_p(pl + 8, pb);
+        stl_le_p(pl + 12, s->audio_addr + AC_AI_OFF + slot * pb);
+        stl_le_p(pl + 16, (uint32_t)pts);
+        stl_le_p(pl + 20, pts >> 32);
+        return true;
+    } else {
+        uint32_t len = ldl_le_p(pl + 8), src = ldl_le_p(pl + 12);
+        uint8_t pcm[AC_SWAP_SIZE];
+        uint32_t wr, first;
+
+        if (s->ac[1].state != 3 || !len || (len & 1) || len > AC_SWAP_SIZE) {
+            stl_le_p(pl + 4, AC_EOFF);
+            return true;
+        }
+        if (AC_AO_SIZE - s->ao_fill < len) {
+            if (!timed_out) {
+                return false;
+            }
+            stl_le_p(pl + 4, AC_ETIMEOUT);
+            return true;
+        }
+        xb_read(src, pcm, len);
+        wr = (s->ao_rd + s->ao_fill) % AC_AO_SIZE;
+        first = MIN(len, AC_AO_SIZE - wr);
+        xb_write(s->audio_addr + AC_AO_OFF + wr, pcm, first);
+        xb_write(s->audio_addr + AC_AO_OFF, pcm + first, len - first);
+        s->ao_fill += len;
+        stl_le_p(pl + 4, 0);
+        return true;
+    }
+}
+
+static uint16_t ac_data_len(uint8_t *pl)
+{
+    return (ldl_le_p(pl) & 0x1FF) == 0 ? 0x18 : 0x10;
+}
+
+/* Answer the waiting calls that can be, in order. */
+static void xb_audio_drain(FhXbusState *s)
+{
+    int64_t now = xb_now();
+
+    while (s->nwait) {
+        bool late = now >= s->wait[0].deadline;
+
+        if (!ac_try(s, s->wait[0].pl, late)) {
+            break;
+        }
+        xb_reply(s, s->wait[0].queue, s->wait[0].svc, s->wait[0].seq,
+                 s->wait[0].pl, ac_data_len(s->wait[0].pl));
+        s->nwait--;
+        memmove(&s->wait[0], &s->wait[1], s->nwait * sizeof(s->wait[0]));
+    }
+    if (s->nwait) {
+        timer_mod(&s->wait_timer, s->wait[0].deadline);
+    } else {
+        timer_del(&s->wait_timer);
+    }
+}
+
+static void ac_wait_timer(void *opaque)
+{
+    xb_audio_drain(opaque);
+}
+
+static void ac_start(FhXbusState *s, int d)
+{
+    if (s->ac[d].state != 2) {
+        return;
+    }
+    s->ac[d].state = 3;
+    if (d == 0) {
+        s->ai_slots = MIN(AC_AI_SIZE / ac_period_bytes(s, 0),
+                          (uint32_t)ARRAY_SIZE(s->ai_pts));
+        s->ai_wr = s->ai_have = 0;
+        s->ai_due = xb_now() + ac_period_ns(s, 0);
+        timer_mod(&s->ai_timer, s->ai_due);
+    } else {
+        s->ao_rd = s->ao_fill = 0;
+        s->ao_due = xb_now() + ac_period_ns(s, 1);
+        timer_mod(&s->ao_timer, s->ao_due);
+    }
+}
+
+static void ac_stop(FhXbusState *s, int d)
+{
+    if (s->ac[d].state == 3) {
+        s->ac[d].state = 2;
+    }
+    timer_del(d ? &s->ao_timer : &s->ai_timer);
+}
+
+static uint32_t ac_config(FhXbusState *s, const uint8_t *cfg)
+{
+    uint32_t io = ldl_le_p(cfg), rate = ldl_le_p(cfg + 4);
+    uint32_t bits = ldl_le_p(cfg + 8), enc = ldl_le_p(cfg + 12);
+    uint32_t period = ldl_le_p(cfg + 20), vol = ldl_le_p(cfg + 24);
+    int d = io >= 2;
+
+    if (io >= 4 || rate < 8000 || rate > 48000 || bits != 16 || enc ||
+        period < 32 || period > 2048 || (period & 1)) {
+        return AC_EPARAM;
+    }
+    if (!s->ac[d].state) {
+        return AC_ENOINIT;
+    }
+    if (s->ac[d].state >= 3) {
+        return AC_EBUSY;
+    }
+    s->ac[d].rate = rate;
+    s->ac[d].period = period;
+    s->ac[d].vol = vol;
+    s->ac[d].state = 2;
+    return 0;
+}
+
+static uint16_t xb_audio_rpc(FhXbusState *s, uint8_t queue, uint32_t svc,
+                             uint32_t seq, uint8_t *pl, uint16_t len)
+{
+    uint32_t cmd = ldl_le_p(pl), group = (cmd >> 9) & 0x1F, op = cmd & 0x1FF;
+    uint32_t ret = 0;
+    int d;
+
+    if (group == 0 && (op == 0 || op == 2)) {
+        if (len < (op ? 16 : 8) || s->nwait == ARRAY_SIZE(s->wait)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: audio call dropped\n");
+            return 0;
+        }
+        s->wait[s->nwait].queue = queue;
+        s->wait[s->nwait].svc = svc;
+        s->wait[s->nwait].seq = seq;
+        s->wait[s->nwait].len = len;
+        memset(s->wait[s->nwait].pl, 0, sizeof(s->wait[0].pl));
+        memcpy(s->wait[s->nwait].pl, pl, MIN(len, 16));
+        s->wait[s->nwait].deadline = xb_now() + AC_WAIT_NS;
+        s->nwait++;
+        xb_audio_drain(s);
+        return 0;                   /* answered from the queue */
+    }
+    if (group != 0) {
+        /* AEC / NR / AGC and the like (group 1), the release (group 3) */
+        stl_le_p(pl + 4, 0);
+        return len;
+    }
+    switch (op) {
+    case 3:                         /* DeInit */
+        for (d = 0; d < 2; d++) {
+            ac_stop(s, d);
+            s->ac[d].state = 0;
+        }
+        break;
+    case 4:                         /* Init */
+        for (d = 0; d < 2; d++) {
+            if (!s->ac[d].state) {
+                s->ac[d].state = 1;
+            }
+        }
+        stl_le_p(pl + 4, 0);
+        stl_le_p(pl + 12, s->audio_addr);
+        stl_le_p(pl + 16, AC_SIZE);
+        stl_le_p(pl + 20, AC_SWAP_SIZE);
+        return 0x18;
+    case 5:                         /* Set_Config */
+        stl_le_p(pl + 4, len >= 36 ? ac_config(s, pl + 8) : AC_EPARAM);
+        return 8;
+    case 6:
+        ac_start(s, 0);
+        break;
+    case 7:
+        ac_stop(s, 0);
+        break;
+    case 8:
+        ac_start(s, 1);
+        break;
+    case 10:
+        ac_stop(s, 1);
+        s->ao_fill = 0;
+        break;
+    case 15:
+        s->ac[0].vol = ldl_le_p(pl + 8);
+        break;
+    case 17:
+        s->ac[1].vol = ldl_le_p(pl + 8);
+        break;
+    case 33:                        /* AI_AO_SYNC_Enable */
+        ac_start(s, 0);
+        ac_start(s, 1);
+        break;
+    default:
+        break;
+    }
+    stl_le_p(pl + 4, ret);
+    return op == 1 ? 0x10 : MIN(len, 0xC);
+}
+
+static void xb_audio_reset(FhXbusState *s)
+{
+    xb_audio_stop(s);
+}
+
+static void xb_audio_stop(FhXbusState *s)
+{
+    int d;
+
+    for (d = 0; d < 2; d++) {
+        if (s->ac_timers_up) {
+            ac_stop(s, d);
+        }
+        s->ac[d].state = 0;
+    }
+    s->nwait = 0;
+    if (s->ac_timers_up) {
+        timer_del(&s->wait_timer);
+    }
+}
+
+static void xb_audio_realize(FhXbusState *s, Error **errp)
+{
+    timer_init_ns(&s->ai_timer, QEMU_CLOCK_VIRTUAL, ac_ai_tick, s);
+    timer_init_ns(&s->ao_timer, QEMU_CLOCK_VIRTUAL, ac_ao_tick, s);
+    timer_init_ns(&s->wait_timer, QEMU_CLOCK_VIRTUAL, ac_wait_timer, s);
+    s->ac_timers_up = true;
+    if (s->out_wav) {
+        s->wav = fopen(s->out_wav, "w+b");
+        if (!s->wav) {
+            error_setg_errno(errp, errno, "fh-xbus: cannot open %s",
+                             s->out_wav);
+            return;
+        }
+        ac_wav_header(s);
+    }
+}
+
+static void xb_rpc(FhXbusState *s, uint8_t queue, uint32_t svc,
+                   uint32_t seq, uint8_t *pl, uint16_t len)
+{
+    uint32_t cmd = len >= 8 ? ldl_le_p(pl) : 0;
+    uint16_t rlen = len;
+
+
+    if (len >= 8 && (cmd >> 24) == 1) {
+        rlen = xb_audio_rpc(s, queue, svc, seq, pl, len);
+        if (!rlen) {
+            return;                 /* waits for its data */
+        }
+    } else if (len >= 8) {
+        qemu_log_mask(LOG_UNIMP, "fh-xbus: RPC 0x%08x\n", cmd);
+        stl_le_p(pl + 4, 0);
+    }
+    xb_reply(s, queue, svc, seq, pl, rlen);
+}
+
+/* The ARM rang: take every packet in the TX ring. */
+static void xb_tx(FhXbusState *s)
+{
+    hwaddr reg = xb_region(s, 2), data = reg + XB_REGION_HDR;
+    uint32_t size = xb_ring_size(s);
+    uint32_t rd = xb_ld(reg + XB_RD), wr = xb_ld(reg + XB_WR);
+    uint8_t hdr[XB_HDR];
+    uint8_t pl[XB_MAX_PAYLOAD + 64];
+
+    while (rd != wr) {
+        uint32_t magic, sum, svc, seq, first, slot;
+        uint16_t len;
+        uint8_t type, queue;
+
+        if (rd >= size || wr >= size || (rd | wr) & 31) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "fh-xbus: TX ring indices %u/%u\n", rd, wr);
+            return;
+        }
+        xb_read(data + rd, hdr, XB_HDR);
+        magic = ldl_le_p(hdr);
+        len = lduw_le_p(hdr + 4);
+        type = hdr[6];
+        queue = hdr[7];
+        sum = ldl_le_p(hdr + 8);
+        svc = ldl_le_p(hdr + 12);
+        seq = ldl_le_p(hdr + 16);
+        slot = (len + XB_HDR + 31) & ~31u;
+        if (magic != XB_MAGIC || len > XB_MAX_PAYLOAD || slot >= size) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "fh-xbus: bad packet at %u (magic 0x%08x len %u)\n",
+                          rd, magic, len);
+            xb_st(reg + XB_RD, wr);
+            return;
+        }
+        first = MIN((uint32_t)len, size - rd - XB_HDR);
+        xb_read(data + rd + XB_HDR, pl, first);
+        if (first < len) {
+            xb_read(data, pl + first, len - first);
+        }
+        memset(pl + len, 0, sizeof(pl) - len);
+        rd += slot;
+        if (rd >= size) {
+            rd -= size;
+        }
+        xb_st(reg + XB_RD, rd);
+
+        stl_le_p(hdr + 8, 0);
+        if (xb_sum(hdr, XB_HDR) + xb_sum(pl, len) != sum) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "fh-xbus: checksum mismatch on seq %u\n", seq);
+            continue;
+        }
+        if ((type & 0xBF) != XB_TYPE_REQ) {
+            qemu_log_mask(LOG_UNIMP, "fh-xbus: packet type 0x%02x\n", type);
+            continue;
+        }
+        switch (svc >> 28) {
+        case 1:
+            xb_vbus(s, queue, seq, pl, len);
+            break;
+        default:
+            xb_rpc(s, queue, svc, seq, pl, len);
+            break;
+        }
+    }
+}
+
+static void xb_guard(void *opaque)
+{
+    FhXbusState *s = opaque;
+    g_autofree uint8_t *now = NULL;
+    uint32_t i;
+
+    if (!s->booted || !s->fw_copy || s->crashed) {
+        return;
+    }
+    now = g_malloc(s->fw_guard);
+    xb_read(s->fw_addr, now, s->fw_guard);
+    for (i = 0; i < s->fw_guard && now[i] == s->fw_copy[i]; i++) {
+    }
+    if (i < s->fw_guard) {
+        error_report("fh-xbus: the ARM wrote over the ARC625's firmware at "
+                     "0x%08x (0x%02x, was 0x%02x): its memory is in a pool "
+                     "the ARM hands out; the ARC stops", s->fw_addr + i,
+                     now[i], s->fw_copy[i]);
+        s->crashed = true;
+        return;
+    }
+    timer_mod(&s->guard_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + NANOSECONDS_PER_SECOND);
+}
+
+static void xb_kick(void *opaque, int n, int level)
+{
+    FhXbusState *s = opaque;
+
+    if (level && s->booted && !s->crashed) {
+        timer_mod(&s->rx_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + XB_LATENCY_NS);
+    }
+}
+
+static void xb_rx_timer(void *opaque)
+{
+    FhXbusState *s = opaque;
+
+    /* the firmware's 0xd604: take the doorbell down, then read */
+    xb_st(PMU_BASE + PMU_DB_TO_ARC, 0);
+    xb_tx(s);
+}
+
+/* the firmware's 0xdf7c and 0xe084 */
+static void xb_boot(void *opaque)
+{
+    FhXbusState *s = opaque;
+    hwaddr b = s->sysinfo_addr;
+    uint32_t n = s->sysinfo_size;
+    g_autofree uint8_t *zero = g_malloc0(n);
+
+    if (!s->running) {
+        return;
+    }
+    xb_write(b, zero, n);
+    xb_st(b + 0x80, 0x5B5BB5B6);
+    xb_st(b + 0x100, 0x5B5BB5B7);
+    xb_st(b + n / 2, 0x5B5BB5B8);
+    xb_st(b + n / 4 * 3, 0x5B5BB5B9);
+    address_space_stw_le(&address_space_memory, b + 0x0C, 0x80,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stw_le(&address_space_memory, b + 0x0E, n / 2 - 0x100,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stw_le(&address_space_memory, b + 0x10, n / 4,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+    address_space_stw_le(&address_space_memory, b + 0x12, n / 4,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+    xb_st(b + 0x14, xb_ld(s->fw_addr + 0x104));
+    xb_st(b, XB_SYS_MAGIC);
+    xb_st(s->fw_addr + 0x118, b);
+    xb_st(s->fw_addr + 0x11C, 0x55555555);
+    s->chan_open = 0;
+    xb_audio_reset(s);
+    s->booted = true;
+    s->crashed = false;
+    if (s->fw_guard) {
+        g_free(s->fw_copy);
+        s->fw_copy = g_malloc(s->fw_guard);
+        xb_read(s->fw_addr, s->fw_copy, s->fw_guard);
+        timer_mod(&s->guard_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                   NANOSECONDS_PER_SECOND);
+    }
+    xb_st(PMU_BASE + PMU_DB_TO_ARM, b);
+}
+
+static void xb_run(void *opaque, int n, int level)
+{
+    FhXbusState *s = opaque;
+
+    if (level && !s->running) {
+        s->running = true;
+        s->booted = false;
+        timer_mod(&s->boot_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + XB_BOOT_NS);
+    } else if (!level && s->running) {
+        s->running = false;
+        s->booted = false;
+        timer_del(&s->boot_timer);
+        timer_del(&s->rx_timer);
+        xb_audio_stop(s);
+    }
+}
+
+static void fh_xbus_reset(DeviceState *dev)
+{
+    FhXbusState *s = FH_XBUS(dev);
+
+    s->running = false;
+    s->booted = false;
+    s->chan_open = 0;
+    timer_del(&s->boot_timer);
+    timer_del(&s->rx_timer);
+    xb_audio_stop(s);
+}
+
+static void fh_xbus_realize(DeviceState *dev, Error **errp)
+{
+    FhXbusState *s = FH_XBUS(dev);
+
+    if (s->sysinfo_size < 0x1000 || s->sysinfo_size & 0x7F) {
+        error_setg(errp, "fh-xbus: sysinfo-size 0x%x", s->sysinfo_size);
+        return;
+    }
+    timer_init_ns(&s->boot_timer, QEMU_CLOCK_VIRTUAL, xb_boot, s);
+    timer_init_ns(&s->rx_timer, QEMU_CLOCK_VIRTUAL, xb_rx_timer, s);
+    timer_init_ns(&s->guard_timer, QEMU_CLOCK_VIRTUAL, xb_guard, s);
+    xb_audio_realize(s, errp);
+}
+
+static void fh_xbus_init(Object *obj)
+{
+    DeviceState *dev = DEVICE(obj);
+
+    qdev_init_gpio_in_named(dev, xb_run, "run", 1);
+    qdev_init_gpio_in_named(dev, xb_kick, "kick", 1);
+}
+
+static const VMStateDescription vmstate_xb_ac = {
+    .name = "fh-xbus/codec",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(state, XbAc),
+        VMSTATE_UINT32(rate, XbAc),
+        VMSTATE_UINT32(period, XbAc),
+        VMSTATE_UINT32(vol, XbAc),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_xb_wait = {
+    .name = "fh-xbus/wait",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8(queue, XbWait),
+        VMSTATE_UINT32(svc, XbWait),
+        VMSTATE_UINT32(seq, XbWait),
+        VMSTATE_UINT16(len, XbWait),
+        VMSTATE_UINT8_ARRAY(pl, XbWait, 32),
+        VMSTATE_INT64(deadline, XbWait),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool xb_nwait_valid(void *opaque, int version_id)
+{
+    return ((FhXbusState *)opaque)->nwait <= ARRAY_SIZE(((FhXbusState *)
+                                                          opaque)->wait);
+}
+
+/* the guard compares against the firmware as the restored DDR holds it */
+static int fh_xbus_post_load(void *opaque, int version_id)
+{
+    FhXbusState *s = opaque;
+
+    g_free(s->fw_copy);
+    s->fw_copy = NULL;
+    if (s->booted && s->fw_guard) {
+        s->fw_copy = g_malloc(s->fw_guard);
+        xb_read(s->fw_addr, s->fw_copy, s->fw_guard);
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_fh_xbus = {
+    .name = TYPE_FH_XBUS,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = fh_xbus_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(running, FhXbusState),
+        VMSTATE_BOOL(booted, FhXbusState),
+        VMSTATE_BOOL(crashed, FhXbusState),
+        VMSTATE_UINT32(chan_open, FhXbusState),
+        VMSTATE_STRUCT_ARRAY(ac, FhXbusState, 2, 1, vmstate_xb_ac, XbAc),
+        VMSTATE_UINT32(ai_slots, FhXbusState),
+        VMSTATE_UINT32(ai_wr, FhXbusState),
+        VMSTATE_UINT32(ai_have, FhXbusState),
+        VMSTATE_UINT64_ARRAY(ai_pts, FhXbusState, 128),
+        VMSTATE_UINT64(ai_n, FhXbusState),
+        VMSTATE_UINT32(ao_rd, FhXbusState),
+        VMSTATE_UINT32(ao_fill, FhXbusState),
+        VMSTATE_INT64(ai_due, FhXbusState),
+        VMSTATE_INT64(ao_due, FhXbusState),
+        VMSTATE_UINT32(nwait, FhXbusState),
+        VMSTATE_VALIDATE("nwait in range", xb_nwait_valid),
+        VMSTATE_STRUCT_ARRAY(wait, FhXbusState, 8, 1, vmstate_xb_wait,
+                             XbWait),
+        VMSTATE_UINT32(wav_bytes, FhXbusState),
+        VMSTATE_UINT32(wav_rate, FhXbusState),
+        VMSTATE_TIMER(boot_timer, FhXbusState),
+        VMSTATE_TIMER(rx_timer, FhXbusState),
+        VMSTATE_TIMER(ai_timer, FhXbusState),
+        VMSTATE_TIMER(ao_timer, FhXbusState),
+        VMSTATE_TIMER(wait_timer, FhXbusState),
+        VMSTATE_TIMER(guard_timer, FhXbusState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const Property fh_xbus_props[] = {
+    DEFINE_PROP_UINT32("fw-addr", FhXbusState, fw_addr, 0xBFF80000),
+    DEFINE_PROP_UINT32("sysinfo-addr", FhXbusState, sysinfo_addr, 0xBFFFE000),
+    DEFINE_PROP_UINT32("sysinfo-size", FhXbusState, sysinfo_size, 0x2000),
+    /* the firmware's code and constants (rtthread_arc_FH885xV200.bin's
+     * .data starts past 0x2E000; its +0x118..0x11F the firmware writes) */
+    DEFINE_PROP_UINT32("fw-guard", FhXbusState, fw_guard, 0x2E000),
+    /* the firmware's codec memory, what Init hands the library */
+    DEFINE_PROP_UINT32("audio-addr", FhXbusState, audio_addr, 0xBFFF9000),
+    DEFINE_PROP_UINT32("tone", FhXbusState, tone, 1000),
+    DEFINE_PROP_STRING("out-wav", FhXbusState, out_wav),
+};
+
+static void fh_xbus_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->realize = fh_xbus_realize;
+    dc->vmsd = &vmstate_fh_xbus;
+    device_class_set_legacy_reset(dc, fh_xbus_reset);
+    device_class_set_props(dc, fh_xbus_props);
+}
+
+static const TypeInfo fh_xbus_info = {
+    .name           = TYPE_FH_XBUS,
+    .parent         = TYPE_SYS_BUS_DEVICE,
+    .instance_size  = sizeof(FhXbusState),
+    .instance_init  = fh_xbus_init,
+    .class_init     = fh_xbus_class_init,
+};
+
+static void fh_xbus_register_types(void)
+{
+    type_register_static(&fh_xbus_info);
+}
+
+type_init(fh_xbus_register_types)
