@@ -5206,9 +5206,12 @@ static const HisiSoCConfig hi3536_soc = {
      * the GIC dist; a regbank lets vendor SMP power-up writes succeed. */
     /* VOU at 0x13020000: the SDK U-Boot's product/hiosd/vo/hi3536 (the
      * Hi3536CV100's register layout for every block the model reads);
-     * IRQ 62 (SPI 30) is what hi3536_vou.ko (mpp_single) requests.  No
-     * HDMI TX: this die's is a Silicon Image core, unmodelled. */
+     * IRQ 62 (SPI 30) is what hi3536_vou.ko (mpp_single) requests. */
     .vou_irq            = 30,
+    /* HDMI TX: a Silicon Image "imagev200" core, the data sheet's
+     * HDMI_TX block (0x13010000, 64 KiB; U-Boot hiosd/hdmi/hi3536
+     * platform.c HDMI_CTRL_BASE_ADDR) */
+    .hdmi_iv200_base    = 0x13010000,
     /* JPGD at 0x13060000, its soft reset at CRG 0x64 bit 0 (U-Boot
      * hiosd/dec hi_drv_jpeg_reg.h, CONFIG_HI3536: IRQ 71 = SPI 39) */
     .jpgd_irq           = 39,
@@ -7511,6 +7514,14 @@ static void hisilicon_common_init(MachineState *machine,
         object_property_add_child(OBJECT(machine), "hdmi", OBJECT(hdmi));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(hdmi), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(hdmi), 0, c->hdmi_sii_base);
+    }
+
+    /* HDMI TX: the Hi3536 V100's SiI "imagev200" core */
+    if (c->hdmi_iv200_base) {
+        DeviceState *hdmi = qdev_new("hisi-hdmi-imagev200");
+        object_property_add_child(OBJECT(machine), "hdmi", OBJECT(hdmi));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(hdmi), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(hdmi), 0, c->hdmi_iv200_base);
     }
 
     /* Generic register banks (pin mux, DDR PHY, PWM, etc.) */

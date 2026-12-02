@@ -929,7 +929,12 @@ in this order:
   clear then). Layers are shown 1:1: no scaler, CSC or gamma. Physical
   blocks, not the driver's names: the DV100 driver's only channel "DHD1"
   is the second one (0xc400, CBM_MIX2), its framebuffer G4 at 0x8000.
-  The Hi3536 V100 (`hi3536`) uses the CV100's layout, with no HDMI model.
+  The Hi3536 V100 (`hi3536`) uses the CV100's layout. Its HDMI TX is a
+  Silicon Image "imagev200" core, `hisi-hdmi-imagev200` (`hdmi_iv200_base`,
+  0x13010000): byte registers on a 4-byte stride from SiI address 0x3000;
+  storage, `trace=on` logs every access by SiI address, and QOM `tmds`,
+  `phy-power`, `hdmi-mode`, `av-mute`, `tx-zone` decode what the vendor's
+  U-Boot boot path writes (it polls nothing).
   `hisi-hdmitx` (`hdmi_base` / `hdmi_phy_base`) is the HDMI v2 TX with a
   monitor attached: hot plug, PHY lock, an EDID and SCDC on both DDC
   masters. Hi3520DV200 (`vou_layout` 1, VOU at 0x205c0000, SPI 35) is the
