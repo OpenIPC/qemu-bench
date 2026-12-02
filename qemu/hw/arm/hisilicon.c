@@ -2463,6 +2463,30 @@ static const HisiSoCConfig gk7201v200_soc = {
     .xhci_dwc3_core     = true,
 };
 
+/*
+ * GK7201V300 -- the GK7201V200 die under another version code: the vendor
+ * kernel's machine, device tree and sdhci driver are the 72010200 ones with
+ * the name changed. XM's IPC_GK7201V300_G2-WR-V robot camera (8 MB NOR,
+ * 64 MB DDR2, JX-H63P, SSV6020 on SDIO, SPI TFT).
+ */
+static const HisiSoCConfig gk7201v300_soc = {
+    .name               = "gk7201v300",
+    HISI_V4_VIDEO_PIPE,
+    .desc               = "Goke GK7201V300 (Cortex-A7, re-ID of GK7201V200)",
+    .soc_id             = GOKE_SOC_ID_7201V300,
+    .gpio_count         = 8,
+    HISI_V4_DDR_64M,                /* 512Mb DDR2 */
+    HISI_V4_COMMON_PERIPH,
+    /* USB 2.0 host (xm72050200.dtsi): a DWC3 at 0x10030000, GIC_SPI 39,
+     * dr_mode "host", probed by dwc3/core.c, which hands the xHCI at the
+     * start of its window to xhci-plat.  The board's only USB port is
+     * where the Wi-Fi dongle of a Wi-Fi-only camera sits (G3-WQ-G:
+     * ATBM6012B-X, `-device atbm-wifi,pid=0x888b,chip-version=0x4a`). */
+    .xhci_base          = 0x10030000,
+    .xhci_irq           = 39,
+    .xhci_dwc3_core     = true,
+};
+
 static const HisiSoCConfig gk7205v300_soc = {
     .name               = "gk7205v300",
     HISI_V4_VIDEO_PIPE,
@@ -8172,6 +8196,7 @@ DEFINE_HISI_MACHINE("hi3518ev300", hi3518ev300, hi3518ev300_soc)
 DEFINE_HISI_MACHINE("hi3516dv200", hi3516dv200, hi3516dv200_soc)
 DEFINE_HISI_MACHINE("gk7205v200", gk7205v200, gk7205v200_soc)
 DEFINE_HISI_MACHINE("gk7201v200", gk7201v200, gk7201v200_soc)
+DEFINE_HISI_MACHINE("gk7201v300", gk7201v300, gk7201v300_soc)
 DEFINE_HISI_MACHINE("gk7205v300", gk7205v300, gk7205v300_soc)
 DEFINE_HISI_MACHINE("gk7202v300", gk7202v300, gk7202v300_soc)
 DEFINE_HISI_MACHINE("gk7605v100", gk7605v100, gk7605v100_soc)
