@@ -95,6 +95,13 @@ plays the vendor drivers (docs/novatek.md):
     frame / job / list end and SPI 6; the graphics engine's list end (no
     DMA idle), single job and reset; ISE's list; H.26x flags, reset and a
     picture (BS_LEN, a filler NAL); a JPEG of four grey MCUs;
+  - nvt-media's registers by byte and half-word, as kdrv_ipp's "by cpu"
+    setup stores them; direct mode, the way ctl_ipp's direct flow runs
+    it: the engines started, frame start and end from the SIE's frames,
+    the single-output enables taken at the start, IME's DRAM-end status,
+    path 2 holding the sensor's frame, a frame without a buffer, stop;
+    a list-driven chain left started beside a running SIE untouched; an
+    engine put in direct mode during a frame waiting for the next;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it;
@@ -2967,6 +2974,161 @@ def test_pixels(qt):
     qt.writel(JPG + 0x1C, 1)
 
 
+IFE, DCE, IPE = 0xF0C70000, 0xF0C20000, 0xF0C30000
+
+
+def test_media_narrow(qt):
+    print('nvt-media byte and half-word access')
+    # ipe_eng_set_vertical_stripe_buf_reg(): a strh on the register
+    qt.writel(IPE + 0x18, 0x11223344)
+    qt.cmd('writew 0x%x 0x%x' % (IPE + 0x18, 0x0780))
+    check('a half-word store sets its half of the register',
+          qt.readl(IPE + 0x18), 0x11220780)
+    qt.cmd('writeb 0x%x 0x%x' % (IPE + 0x1B, 0x55))
+    check('a byte store its byte', qt.readl(IPE + 0x18), 0x55220780)
+    check('and they read back narrow',
+          (int(qt.cmd('readw 0x%x' % (IPE + 0x1A)).split()[1], 16),
+           int(qt.cmd('readb 0x%x' % (IPE + 0x19)).split()[1], 16)),
+          (0x5522, 0x07))
+    qt.writel(IPE + 0x18, 0)
+    # a write-one-to-clear status register: only the written lanes clear
+    qt.writel(H26X + 0x004, 0xFFFFFFFF)
+    qt.writel(H26X + 0x000, 0x10)                   # reset: finish (bit 28)
+    qt.writel(H26X + 0x07C, 0)
+    qt.writel(H26X + 0x000, 0x100)                  # buffer full (bit 12)
+    qt.step(1000 * 1000)
+    before = qt.readl(H26X + 0x004)
+    qt.cmd('writeb 0x%x 0x%x' % (H26X + 0x005, 0x10))
+    check('a byte write of 1s to a status register clears its own bits and '
+          'no others', (before, qt.readl(H26X + 0x004)),
+          (0x10001000, 0x10000000))
+    qt.writel(H26X + 0x004, 0xFFFFFFFF)
+    # a narrow write to another byte of a control word while a single job
+    # runs (its bit is set until the job ends) does not start the job again
+    qt.writel(ISE + 0x0C, 0xFFFFFFFF)
+    qt.writel(ISE + 0x00, 1 << 1)
+    qt.step(500 * 1000)
+    qt.cmd('writeb 0x%x 0x%x' % (ISE + 0x01, 0x00))
+    qt.step(600 * 1000)
+    check('a byte write beside a running job leaves its end where it was',
+          qt.readl(ISE + 0x0C) & (1 << 31), 1 << 31)
+    qt.writel(ISE + 0x0C, 0xFFFFFFFF)
+    qt.writel(ISE + 0x00, 0)
+
+
+def test_ipp_direct(qt):
+    print('nvt-media direct mode (SIE to IME without DRAM)')
+    w, h = 64, 48
+    gic_enable(qt, 6)
+    qt.writel(IFE + 0x20, h << 16 | w)
+    qt.writel(IFE + 0x04, 2)                        # SIE direct
+    qt.writel(DCE + 0x04, 2)
+    qt.writel(IPE + 0x04, 2)
+    qt.writel(DCE + 0x08, 0x3)
+    qt.writel(IPE + 0x50, 0xA)
+    qt.writel(IME + 0x18, 0xA0000000)
+    # IME: path 2 at the input size
+    qt.writel(IME + 0x04, 1 << 3)
+    qt.writel(IME + 0x10C, h << 16 | w)
+    qt.writel(IME + 0x114, w)
+    qt.writel(IME + 0x118, w)
+    qt.writel(IME + 0x11C, PX_YUV)
+    qt.writel(IME + 0x120, PX_YUV + 0x1000)
+    qt.write(PX_YUV, bytes([0xAA]) * 0x2000)
+    qt.writel(IME + 0x58, 3 << 4 | 1)               # this frame: WBIT 3
+    qt.writel(IME + 0x0C, 1 << 31 | 1 << 7 | 1 << 1)    # single: path 2, ref
+    qt.writel(DCE + 0x18, 1 << 4 | 1)
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0x22)                # global load, START
+    check('START stays set, as kdrv_ipp leaves it', qt.readl(IME + 0x00),
+          0x22)
+    qt.step(FRAME_NS)
+    check('no SIE frame, no IPP frame',
+          (qt.readl(IME + 0x1C), qt.readl(DCE + 0x0C)), (0, 0))
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(FRAME_NS // 3 + 1000)
+    check('SIE frame start: DCE, IPE and IME frame start, SPI 6',
+          (qt.readl(DCE + 0x0C), qt.readl(IPE + 0x54), qt.readl(IME + 0x1C),
+           qt.readl(IFE + 0x0C), gic_pending(qt, 6)),
+          (0x1, 0x8, 1 << 29, 0, True))
+    check('the single enables are taken: ctl_ipp_direct_get_single_out() '
+          'wants them clear', (qt.readl(IME + 0x0C), qt.readl(DCE + 0x18)),
+          (1 << 31, 1 << 4))
+    check('nothing in DRAM yet, no DRAM end',
+          (qt.read(PX_YUV, 1)[0], qt.readl(IME + 0x5C)), (0xAA, 0))
+    for base, off in ((DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.step(2 * (FRAME_NS // 3))
+    check("SIE frame end: all four engines' frame end",
+          (qt.readl(IFE + 0x0C), qt.readl(DCE + 0x0C), qt.readl(IPE + 0x54),
+           qt.readl(IME + 0x1C)), (0x1, 0x2, 0x2, 1 << 31))
+    check("DRAM end status: the frame's WBIT", qt.readl(IME + 0x5C), 1 << 3)
+    qt.writel(IME + 0x5C, 1 << 3)
+    check('written back, it clears', qt.readl(IME + 0x5C), 0)
+    y = qt.read(PX_YUV, w * h)
+    check("path 2 has the sensor's frame: Y of the bars, white to black",
+          [y[4], y[12], y[60]], [180, 161, 16])
+    # the next frame was given no buffer
+    qt.write(PX_YUV, bytes([0xAA]) * 64)
+    for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.step(FRAME_NS)
+    check('a frame without single enables ends, writes nothing and '
+          'reports no DRAM end',
+          (qt.readl(IME + 0x1C) >> 31, qt.read(PX_YUV, 1)[0],
+           qt.readl(IME + 0x5C)), (1, 0xAA, 0))
+    qt.writel(IME + 0x00, 0)
+    qt.writel(IME + 0x1C, 0xFFFFFFFF)
+    qt.step(FRAME_NS)
+    check('IME stopped: its frames stop', qt.readl(IME + 0x1C), 0)
+    qt.writel(SIE + 0x00, 0)
+
+
+def test_ipp_direct_mid_frame(qt):
+    print('nvt-media: an engine put in direct mode during a frame waits for the next')
+    w, h = 64, 48
+    for base in (DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)                   # only IFE runs at first
+    qt.writel(IFE + 0x20, h << 16 | w)
+    qt.writel(IFE + 0x04, 2)
+    qt.writel(IFE + 0x00, 0x22)
+    qt.writel(IPE + 0x04, 2)
+    qt.writel(IPE + 0x54, 0xFFFFFFFF)
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(FRAME_NS // 3 + 1000)                   # the frame has started
+    qt.writel(IPE + 0x00, 0x22)                     # IPE joins now
+    qt.step(2 * (FRAME_NS // 3))
+    check('no frame end for the frame it joined during',
+          qt.readl(IPE + 0x54), 0)
+    qt.step(FRAME_NS)
+    check('frame start and end from the next frame on',
+          qt.readl(IPE + 0x54) & 0xA, 0xA)
+    for base in (SIE, IPE, IFE):
+        qt.writel(base + 0x00, 0)
+    qt.writel(IPE + 0x54, 0xFFFFFFFF)
+
+
+def test_ipp_list_mode_beside_the_sie(qt):
+    print('nvt-media: a list-driven chain is not direct while the SIE runs')
+    # lists can leave IME started with its source bit clear; IFE is not
+    # in direct mode, so the SIE's frames must not reach IME
+    qt.writel(IFE + 0x04, 0)
+    qt.writel(IFE + 0x00, 0x2)
+    qt.writel(IME + 0x04, 1 << 3)
+    qt.writel(IME + 0x0C, 1 << 31 | 1 << 7)
+    qt.writel(IME + 0x1C, 0xFFFFFFFF)
+    qt.write(PX_YUV, bytes([0xAA]) * 64)
+    qt.writel(IME + 0x00, 0x2)
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(2 * FRAME_NS)
+    check('IME reports no frame and writes nothing, the single enables '
+          'stay', (qt.readl(IME + 0x1C), qt.read(PX_YUV, 1)[0],
+                   qt.readl(IME + 0x0C)), (0, 0xAA, 1 << 31 | 1 << 7))
+    for base in (SIE, IME, IFE):
+        qt.writel(base + 0x00, 0)
+    qt.writel(IME + 0x0C, 0)
+
+
 def jpeg_std_dht():
     """The Annex K Huffman tables, as the driver's JPEG header has them."""
     return bytes.fromhex(
@@ -5727,6 +5889,15 @@ def run(args, tmp):
     qt = QTest(args.qemu, 'nt98566')
     try:
         test_pixels(qt)
+    finally:
+        qt.close()
+
+    qt = QTest(args.qemu, 'nt98566')
+    try:
+        test_media_narrow(qt)
+        test_ipp_direct(qt)
+        test_ipp_list_mode_beside_the_sie(qt)
+        test_ipp_direct_mid_frame(qt)
     finally:
         qt.close()
 
