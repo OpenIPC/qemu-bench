@@ -740,9 +740,42 @@ static const TypeInfo ms32006_info = {
     .class_init = ms32006_class_init,
 };
 
+/*
+ * ingenic-ms32006: the name the Ingenic machines gave this chip before
+ * the model was shared, kept so that -device lines that use it still
+ * work.  Its reference clock is 24 MHz, the rate sample_motor_i2c
+ * computes its speeds for, unless the clock input is connected.
+ */
+#define TYPE_INGENIC_MS32006 "ingenic-ms32006"
+#define INGENIC_MS32006_HZ 24000000
+
+static void ingenic_ms32006_realize(DeviceState *dev, Error **errp)
+{
+    Ms32006State *s = MS32006(dev);
+
+    if (!clock_has_source(s->clk)) {
+        clock_set_hz(s->clk, INGENIC_MS32006_HZ);
+    }
+    ms32006_realize(dev, errp);
+}
+
+static void ingenic_ms32006_class_init(ObjectClass *klass, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(klass);
+
+    dc->realize = ingenic_ms32006_realize;
+}
+
+static const TypeInfo ingenic_ms32006_info = {
+    .name = TYPE_INGENIC_MS32006,
+    .parent = TYPE_MS32006,
+    .class_init = ingenic_ms32006_class_init,
+};
+
 static void ms32006_register_types(void)
 {
     type_register_static(&ms32006_info);
+    type_register_static(&ingenic_ms32006_info);
 }
 
 type_init(ms32006_register_types)

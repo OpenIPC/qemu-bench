@@ -1850,9 +1850,9 @@ def test_motor_ms41929(qt):
     qt.writel(SSI0 + 0x04, 0)
 
 
-def test_motor_ms32006(qt):
-    print('ms32006 (sample_motor_i2c on I2C1)')
-    i2c1 = I2C0 + 0x1000
+def test_motor_ms32006(qt, chip='/machine/motor-chip', i2c1=I2C0 + 0x1000,
+                       what='ms32006 (sample_motor_i2c on I2C1)'):
+    print(what)
     qt.writel(i2c1 + 0x6C, 0)
     qt.writel(i2c1 + 0x04, 0x10)
     qt.writel(i2c1 + 0x6C, 1)
@@ -1863,7 +1863,7 @@ def test_motor_ms32006(qt):
         qt.writel(i2c1 + 0x10, v | (1 << 10) | (1 << 9))
 
     rd = lambda r: i2c_read_reg(qt, i2c1, 0x10, r)[0]
-    pos = lambda m: qt.qom_get('/machine/motor-chip', 'pos-' + m)
+    pos = lambda m: qt.qom_get(chip, 'pos-' + m)
     wr(0x00, 0x01)
     # motor A: 100 pps (24 MHz / 100 / 128 = 1875), 50 steps clockwise
     wr(0x01, 1875 & 0xff)
@@ -1886,8 +1886,27 @@ def test_motor_ms32006(qt):
     wr(0x09, 0x40 | 0x04)
     qt.step(1000 * 1000 * 1000)
     check('motor B -20, IR-cut one way', (pos('b'),
-          qt.qom_get('/machine/motor-chip', 'ircut')), (-20, 'cw'))
+          qt.qom_get(chip, 'ircut')), (-20, 'cw'))
     qt.writel(i2c1 + 0x6C, 0)
+
+
+def test_motor_ingenic_ms32006(qemu):
+    """-device ingenic-ms32006, the name the chip had on its own"""
+    out = subprocess.run([qemu, '-M', 'none', '-device',
+                          'ingenic-ms32006,help'],
+                         capture_output=True, text=True, timeout=30)
+    known = 'ingenic-ms32006 options' in out.stdout
+    check('-device ingenic-ms32006 is a known device', known, True)
+    if not known:
+        return
+    # it lands on the last I2C bus created, I2C2 on the T23
+    qt = QTest(qemu, 't23', ['-device', 'ingenic-ms32006,address=0x10,id=old'])
+    try:
+        test_motor_ms32006(qt, '/machine/peripheral/old', I2C0 + 0x2000,
+                           'ingenic-ms32006 from -device, without a clock '
+                           'input: 24 MHz')
+    finally:
+        qt.close()
 
 
 def test_uart_dma(qt):
@@ -5102,6 +5121,7 @@ def main():
         qt = QTest(a.qemu, 't23,motor=ms32006')
         test_motor_ms32006(qt)
         qt.close()
+        test_motor_ingenic_ms32006(a.qemu)
         qt = QTest(a.qemu, 't20')
         test_aes(qt)
         test_tcu_pwm(qt)
