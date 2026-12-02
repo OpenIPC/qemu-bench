@@ -639,9 +639,12 @@ static void ime_write_yuv(NvtMediaState *s, NvtMediaState *sie)
  * IME's source bit clear) and sets START (control bit 1), which stays
  * set; from then on each SIE frame is a frame of theirs, and they
  * report it: DCE, IPE and IME a frame start, all four a frame end, where
- * IME has written its outputs.  The load bits (2..5) are done as they
- * are written: the registers have no shadow here, so a setup written
- * during one frame is the next frame end's.
+ * IME has written its outputs.  The chain is direct only while IFE is:
+ * a list-driven chain can leave IME started with its source bit clear,
+ * and the SIE's frames must not reach it then.  The load bits (2..5)
+ * take effect as they are written and read back as written: the
+ * registers have no shadow here, so a setup written during one frame is
+ * the next frame end's.
  *
  * The DRAM outputs are in single mode (the single-output register's mode
  * bit): kdrv_ipp sets an output's single-enable bit when it has a buffer
@@ -674,6 +677,19 @@ static const NvtIppDirect ipp_direct[] = {
     { "ime", 0x04, 1, 0, 1u << 29, 1u << 31, 0x0C, 0x7FF, 1u << 31 },
 };
 
+/* The engine d names when it is started and in direct mode, else NULL. */
+static NvtMediaState *ipp_direct_engine(Object *board, const NvtIppDirect *d)
+{
+    Object *obj = object_resolve_path_component(board, d->name);
+    NvtMediaState *e = obj ? NVT_MEDIA(obj) : NULL;
+
+    if (!e || !(*reg(e, IPP_CTRL) & IPP_CTRL_START) ||
+        (*reg(e, d->mode) & d->mode_mask) != d->mode_direct) {
+        return NULL;
+    }
+    return e;
+}
+
 static void ipp_direct_frame(NvtMediaState *sie, bool end)
 {
     Object *board = OBJECT(sie)->parent;
@@ -682,14 +698,15 @@ static void ipp_direct_frame(NvtMediaState *sie, bool end)
     if (strcmp(sie->engine_name, "sie")) {
         return;                 /* SIE 1 feeds the chain */
     }
+    if (!ipp_direct_engine(board, &ipp_direct[0])) {
+        return;                 /* IFE is not in direct mode */
+    }
     for (i = 0; i < ARRAY_SIZE(ipp_direct); i++) {
         const NvtIppDirect *d = &ipp_direct[i];
-        Object *obj = object_resolve_path_component(board, d->name);
-        NvtMediaState *e = obj ? NVT_MEDIA(obj) : NULL;
+        NvtMediaState *e = ipp_direct_engine(board, d);
         const NvtIppParams *p;
 
-        if (!e || !(*reg(e, IPP_CTRL) & IPP_CTRL_START) ||
-            (*reg(e, d->mode) & d->mode_mask) != d->mode_direct) {
+        if (!e) {
             continue;
         }
         p = e->engine->opaque;

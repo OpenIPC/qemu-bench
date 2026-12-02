@@ -100,6 +100,7 @@ plays the vendor drivers (docs/novatek.md):
     it: the engines started, frame start and end from the SIE's frames,
     the single-output enables taken at the start, IME's DRAM-end status,
     path 2 holding the sensor's frame, a frame without a buffer, stop;
+    a list-driven chain left started beside a running SIE untouched;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it;
@@ -3071,6 +3072,27 @@ def test_ipp_direct(qt):
     qt.writel(SIE + 0x00, 0)
 
 
+def test_ipp_list_mode_beside_the_sie(qt):
+    print('nvt-media: a list-driven chain is not direct while the SIE runs')
+    # lists can leave IME started with its source bit clear; IFE is not
+    # in direct mode, so the SIE's frames must not reach IME
+    qt.writel(IFE + 0x04, 0)
+    qt.writel(IFE + 0x00, 0x2)
+    qt.writel(IME + 0x04, 1 << 3)
+    qt.writel(IME + 0x0C, 1 << 31 | 1 << 7)
+    qt.writel(IME + 0x1C, 0xFFFFFFFF)
+    qt.write(PX_YUV, bytes([0xAA]) * 64)
+    qt.writel(IME + 0x00, 0x2)
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(2 * FRAME_NS)
+    check('IME reports no frame and writes nothing, the single enables '
+          'stay', (qt.readl(IME + 0x1C), qt.read(PX_YUV, 1)[0],
+                   qt.readl(IME + 0x0C)), (0, 0xAA, 1 << 31 | 1 << 7))
+    for base in (SIE, IME, IFE):
+        qt.writel(base + 0x00, 0)
+    qt.writel(IME + 0x0C, 0)
+
+
 def jpeg_std_dht():
     """The Annex K Huffman tables, as the driver's JPEG header has them."""
     return bytes.fromhex(
@@ -5838,6 +5860,7 @@ def run(args, tmp):
     try:
         test_media_narrow(qt)
         test_ipp_direct(qt)
+        test_ipp_list_mode_beside_the_sie(qt)
     finally:
         qt.close()
 
