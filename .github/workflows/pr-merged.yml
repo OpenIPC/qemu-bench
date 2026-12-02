@@ -1,0 +1,46 @@
+# Cancel the CI a pull request is still running once it has merged.
+#
+# Merging stops nothing a PR started, and a PR here is often merged while its
+# run is still queued: OpenIPC's hosted runners are one pool of 20 shared by
+# every repository in the org, and a leftover run holds slots ahead of every
+# open PR in all of them.
+#
+# ci.yml keeps one run per PR in the concurrency group CI-<PR number>.  A job
+# joining that group with cancel-in-progress cancels the run holding it, and
+# GitHub does so when the job is QUEUED, not when it reaches a runner --
+# verified with the runners saturated, the target run cancelled while this
+# job was still waiting for one.  So the cancel cuts straight through a full
+# queue; the job itself only echoes once a runner frees.
+#
+# pull_request_target, not pull_request: a fork PR's pull_request run can wait
+# for a maintainer's approval, and its job joins no group until approved.
+# This is safe as a target run: nothing is checked out, the token has no
+# permissions, and the only value interpolated is the PR number.
+#
+# Merged only.  A closed PR can be reopened, and its new runs would then sit
+# on the head commit beside the ones cancelled here.
+#
+# The group name follows ci.yml's `name:`; rename one and the other silently
+# cancels nothing.
+name: pr-merged
+on:
+  pull_request_target:
+    branches: [master]
+    types: [closed]
+
+permissions: {}
+
+jobs:
+  cancel:
+    name: Cancel CI
+    if: github.event.pull_request.merged && github.repository == 'OpenIPC/qemu-bench'
+    concurrency:
+      group: CI-${{ github.event.pull_request.number }}
+      cancel-in-progress: true
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Report
+        env:
+          PR: ${{ github.event.pull_request.number }}
+        run: echo "any CI run left on merged PR $PR was cancelled"

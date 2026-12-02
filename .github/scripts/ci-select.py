@@ -37,11 +37,13 @@ Usage:
 import argparse
 import collections
 import fnmatch
+import io
 import json
 import os
 import re
 import subprocess
 import sys
+import zipfile
 
 import yaml
 
@@ -1210,6 +1212,85 @@ def changed_from_event():
     return None
 
 
+# ── A master push its PR already tested ─────────────────────────────────
+#
+# Every squash merge ran its selection twice: on the PR, then again on the
+# master push, which publishes nothing.  The second run proves something only
+# when master moved after the PR's last green run, because then the merged
+# tree is one nothing has tested.  So each PR run records the base it merged
+# into and the tree it tested (the ci-tested artifact, written by the select
+# job), and a push whose `before` is that base and whose tree is that tree
+# would select exactly the jobs the PR ran, on the same tree, and they passed.
+#
+# Any doubt -- no token, an API error, an expired artifact, a PR merged red,
+# master moved in between -- returns None, and the push runs as before.
+
+TESTED_ARTIFACT = "ci-tested"
+
+
+def gh_api(path, binary=False):
+    r = subprocess.run(["gh", "api", path], cwd=ROOT, capture_output=True)
+    if r.returncode != 0:
+        raise RuntimeError("gh api %s: %s"
+                           % (path, r.stderr.decode(errors="replace").strip()))
+    return r.stdout if binary else json.loads(r.stdout)
+
+
+def tested_on_pr(before):
+    """Name the green PR run that tested this push's tree on its `before`."""
+    repo = os.environ.get("GITHUB_REPOSITORY")
+    sha = os.environ.get("GITHUB_SHA")
+    if not (repo and sha and os.environ.get("GH_TOKEN")):
+        return None
+    tree = sh("git", "rev-parse", "HEAD^{tree}").strip()
+    wf = os.path.basename(WORKFLOW)
+    try:
+        for pr in gh_api("repos/%s/commits/%s/pulls" % (repo, sha)):
+            if pr.get("merge_commit_sha") != sha:
+                continue
+            runs = gh_api("repos/%s/actions/workflows/%s/runs?event=pull_request"
+                          "&status=success&head_sha=%s&per_page=100"
+                          % (repo, wf, pr["head"]["sha"]))["workflow_runs"]
+            for run in runs:
+                arts = gh_api("repos/%s/actions/runs/%d/artifacts?name=%s"
+                              % (repo, run["id"], TESTED_ARTIFACT))["artifacts"]
+                for a in arts:
+                    if a.get("expired"):
+                        continue
+                    blob = gh_api("repos/%s/actions/artifacts/%d/zip"
+                                  % (repo, a["id"]), binary=True)
+                    with zipfile.ZipFile(io.BytesIO(blob)) as z:
+                        rec = json.loads(z.read(TESTED_ARTIFACT + ".json"))
+                    print("PR #%d run %d tested tree %s on %s"
+                          % (pr["number"], run["id"], rec.get("tree"), rec.get("base")))
+                    if rec.get("base") == before and rec.get("tree") == tree:
+                        return "PR #%d run %d" % (pr["number"], run["id"])
+    except (RuntimeError, KeyError, ValueError, zipfile.BadZipFile) as e:
+        print("cannot tell whether a PR tested this tree: %s" % e)
+    return None
+
+
+def already_tested(d, proof):
+    """Drop the tests from a push selection its PR run already passed.
+
+    The build stays whenever the selection had it: only master saves the
+    ccache (ci.yml, "Save ccache"), and setup.sh copies the repository's
+    models into the QEMU tree, so a merged model change skipped here would
+    be compiled again by every PR after it.  One build is a few minutes; the
+    tests it no longer feeds are the bulk of the run.
+    """
+    d.all = False
+    d.families = set()
+    d.jobs = set()
+    d.qtests = set()
+    d.boot_rows = []
+    d.venc_rows = []
+    d.why = [("-", "tested green by %s on this tree; %s"
+              % (proof, "build only, to save the ccache" if d.build
+                 else "nothing left to run"))]
+    return d
+
+
 def emit(d):
     out = d.outputs()
     text = d.report()
@@ -1478,6 +1559,17 @@ DEFINE_HISI_MACHINE("mc", mc, c_soc)
     if not sensor_catalogue(read(SENSOR_CATALOGUE)):
         errors.append("no entries found in %s's catalogue" % SENSOR_CATALOGUE)
 
+    # The master push can only skip what a PR run recorded.
+    if "name: %s" % TESTED_ARTIFACT not in wf.job_text("select"):
+        errors.append("the select job no longer uploads the %s artifact "
+                      "tested_on_pr() reads" % TESTED_ARTIFACT)
+    for paths, build in ((["README.md"], False), (["qemu/hw/misc/hisi-crg.c"], True),
+                         (["qemu/setup.sh"], True)):
+        d = already_tested(classify(paths, files), "PR #0 run 0")
+        if d.build != build or d.jobs or d.qtests or d.boot_rows or d.venc_rows:
+            errors.append("already_tested(%s): build=%s jobs=%s"
+                          % (paths, d.build, sorted(d.jobs)))
+
     for e in errors:
         print("self-test: " + e, file=sys.stderr)
     if errors:
@@ -1528,7 +1620,15 @@ def main():
         emit(classify(paths, base=a.base))
         return 0
     got = changed_from_event()
-    emit(classify_all() if got is None else classify(got[0], base=got[1]))
+    if got is None:
+        emit(classify_all())
+        return 0
+    d = classify(got[0], base=got[1])
+    if os.environ.get("GITHUB_EVENT_NAME") == "push":
+        proof = tested_on_pr(got[1])
+        if proof:
+            d = already_tested(d, proof)
+    emit(d)
     return 0
 
 
