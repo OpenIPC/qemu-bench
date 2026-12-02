@@ -669,7 +669,8 @@ U-Boot (writing the missing `ModelConfig.mk`, LZ-packing with the SDK's
 `bfc`), the 4.9.118 kernel, the tree and a 32 MiB `nor.bin`; `--nand` the NT98321 NAND EVB and
 a 128 MiB `nand.bin`; `--test-drivers` the drivers the SDK leaves off. NA51068-only models:
 `hw/gpio/nvt-ftgpio010.c`, `hw/i2c/nvt-ftiic010.c`, `hw/dma/nvt-ftdmac030.c`,
-`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
+`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal; 24C02s on I2C 0 and 2, `eeprom-buses=`,
+bus 2 for Xiongmai's firmware); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
 `nvt-hash` (with `iv-reversed`, which NA51055 needs too), `nvt-rsa`, `generic-sdhci`.
 `nt98533` (NS02501, `docs/novatek.md#nt98533-ns02501`) is NA51089's
 peripherals at the same addresses around two Cortex-A32s (a Cortex-A7
@@ -690,6 +691,11 @@ Xiongmai's AArch32 loader on an extra Cortex-A7 boot core in its own CPU
 cluster (IO also at 0xF0000000); its RMR write (`na51103_rmr_write`) stops
 it and starts the A53s at EL3 in AArch64 at 0, into the firmware's BL31
 (EL2 on, no QEMU PSCI). `loader=off` / `-smp 2` / `-kernel`: the stand-in.
+`aarch32=` (auto: the flash tree's `/nvt_info` names an `_a32` U-Boot) runs
+the AArch32 boards (Xiongmai's V3 NVRs; `nt98331` is an alias) on two
+Cortex-A7s instead, loader, ARMv7 U-Boot and kernel, IO at 0xF0000000, no
+boot core apart; their loader keeps the tree LZMA-packed behind `BCL1`
+inside its own 64 KiB, which the stand-in also finds.
 `nt98633` (NA51090, 4 A53s) is the same init with `na51090_map`
 (`NvtA64Map`: the blocks that moved); its default `-smp 5` runs its loader
 through BL31 (nvt-ddrc `na51090`: psdk, the PHY command 11 pattern echo,

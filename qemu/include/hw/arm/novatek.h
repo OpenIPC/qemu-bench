@@ -39,6 +39,7 @@ typedef struct NvtSoCConfig {
     bool        na51055;
     unsigned    num_cpus;
     const NvtA64Map *a64;       /* novatek_a64_init() only */
+    const char *alias;          /* another part number of the same die */
 } NvtSoCConfig;
 
 typedef struct NvtFlashState NvtFlashState;

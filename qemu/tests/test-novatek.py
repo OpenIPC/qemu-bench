@@ -3390,6 +3390,70 @@ def test_nt98332_boot(qemu, tmp):
     os.unlink(path)
 
 
+def test_nt98331_a32(qemu, tmp):
+    """NA51103 in AArch32 (nt98331, an alias of nt98332), as Xiongmai's
+    AHB80N04R-MH-V3 / NBD80N32RA-KL-V3 lay their NOR out: the tree
+    LZMA-packed behind "BCL1" inside the loader's 64 KiB (at +0xD904 on
+    the boards), its /nvt_info naming an _a32 U-Boot; U-Boot LZMA-packed
+    at 0x10000.  aarch32=auto takes the tree's word for it."""
+    print('nt98331: NA51103 in AArch32 (the loader-packed tree)')
+    path = os.path.join(tmp, 'nt98331.bin')
+    ub = 0xE000000
+    tree = {
+        '#address-cells': cells(2), '#size-cells': cells(2),
+        'nvt_info': {
+            'NVT_CFG_UBOOT_CFG': b'nvt-na51103_a32_nor_defconfig\0',
+        },
+        'nvt_memory_cfg': {
+            '#address-cells': cells(1), '#size-cells': cells(1),
+            'fdt': {'reg': cells(0x100000, 0x100000)},
+            'shmem': {'reg': cells(0xA00000, 0x100000)},
+            'uboot': {'reg': cells(ub, 0x1F80000)},
+        },
+        'nor@f0180000': {
+            'compatible': b'nvt,nvt_spinor\0',
+            '#address-cells': cells(2), '#size-cells': cells(2),
+            'partition_boot': {'reg': cells(0, 0x10000, 0, 0x40000)},
+        },
+    }
+    dtb = fdt_blob(tree)
+    rng = random.Random(331)
+    # an ARMv7 U-Boot's head: b reset, then ldr pc vectors
+    payload = struct.pack('<II', 0xEA0003FE, 0xE59FF014) + \
+        bytes(rng.randrange(256) for _ in range(4096)) * 4
+    img = bytearray(b'\xff' * (16 << 20))
+    img[0:0x10000] = bytes(0x10000)         # no loader header: the stand-in
+    packed = lzma.compress(dtb, format=lzma.FORMAT_ALONE)
+    img[0xD904:0xD908] = b'BCL1'
+    img[0xD908:0xD908 + len(packed)] = packed
+    part = lzma.compress(payload, format=lzma.FORMAT_ALONE)
+    img[0x10000:0x10000 + len(part)] = part
+    open(path, 'wb').write(img)
+
+    qt = QTest(qemu, 'nt98331,flash-file=' + path)
+    try:
+        check('the tree found LZMA-packed in the loader, at fdt',
+              qt.read(0x100000, len(dtb)), dtb)
+        check('U-Boot unpacked to /nvt_memory_cfg/uboot',
+              qt.read(ub, len(payload)), payload)
+        check('an AArch32 branch to U-Boot at 0 (ldr pc)',
+              struct.unpack('<II', qt.read(0, 8)), (0xE51FF004, ub))
+        typer = qt.readl(0xFFF01004)
+        check('the GIC at 0xFFF01000 (the 32-bit view): two CPUs',
+              (typer >> 5) & 7, 1)
+        check('UART 0 at 0xF0280000 (16550 LSR: THR empty)',
+              qt.readl(0xF0280014) & 0x60, 0x60)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98332,aarch32=off,flash-file=' + path)
+    try:
+        check('aarch32=off: the AArch64 stand-in (ldr x1; br x1)',
+              struct.unpack('<II', qt.read(0, 8)), (0x58000041, 0xD61F0020))
+    finally:
+        qt.close()
+    os.unlink(path)
+
+
 def test_nt98633(qemu, tmp):
     """NA51090 (nt98633): NA51103's machine with the blocks moved, and a
     U-Boot packed as its SDK packs it: BCL1 algorithm 11, LZMA "alone"
@@ -4644,17 +4708,59 @@ NA51068_I2C0 = 0xFE300000
 NA51068_DMAC = 0xFCA00000
 
 
-def ftiic_byte(qt, data=None, start=False, stop=False, nak=False):
+def ftiic_byte(qt, data=None, start=False, stop=False, nak=False,
+               base=NA51068_I2C0):
     """One FTIIC010 TB_EN: returns SR, then clears it."""
     if data is not None:
-        qt.writel(NA51068_I2C0 + 0x0C, data)
+        qt.writel(base + 0x0C, data)
     cr = 0x2 | 0x4 | 0x80 | (1 << 9) | (1 << 10)
     cr |= (0x10 if start else 0) | (0x20 if stop else 0) | \
         (0x40 if nak else 0)
-    qt.writel(NA51068_I2C0, cr)
-    sr = qt.readl(NA51068_I2C0 + 0x04)
-    qt.writel(NA51068_I2C0 + 0x04, sr)
+    qt.writel(base, cr)
+    sr = qt.readl(base + 0x04)
+    qt.writel(base + 0x04, sr)
     return sr
+
+
+def eeprom_rw(qt, base, offset, value=None):
+    """A 24C02 at 0x50: write value at offset (if given), read it back;
+    the read byte, or None when nobody answers the address (BERR)."""
+    if value is not None:
+        if ftiic_byte(qt, 0xA0, start=True, base=base) & 0x40:
+            return None
+        ftiic_byte(qt, offset, base=base)
+        ftiic_byte(qt, value, stop=True, base=base)
+    if ftiic_byte(qt, 0xA0, start=True, base=base) & 0x40:
+        return None
+    ftiic_byte(qt, offset, base=base)
+    ftiic_byte(qt, 0xA1, start=True, base=base)
+    ftiic_byte(qt, nak=True, stop=True, base=base)
+    return qt.readl(base + 0x0C)
+
+
+def test_nt98323_eeprom_buses(qemu):
+    # Xiongmai's NT9832x DVRs read their EEPROM at I2C 2 / 0x50, the SDK's
+    # tests at I2C 0: a 24C02 on each by default, eeprom-buses= picks.
+    print('nt98323: 24C02s on I2C 0 and 2 (eeprom-buses)')
+    i2c2 = NA51068_I2C0 + 2 * 0x20000
+    qt = QTest(qemu, 'nt98323', [])
+    try:
+        check('EEPROM: bus 0 keeps a byte',
+              eeprom_rw(qt, NA51068_I2C0, 0x20, 0x11), 0x11)
+        check('EEPROM: bus 2 keeps another',
+              eeprom_rw(qt, i2c2, 0x20, 0x22), 0x22)
+        check('EEPROM: two chips, bus 0 unchanged',
+              eeprom_rw(qt, NA51068_I2C0, 0x20), 0x11)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98323,eeprom-buses=0x1', [])
+    try:
+        check('EEPROM: eeprom-buses=0x1, bus 0 still answers',
+              eeprom_rw(qt, NA51068_I2C0, 0x20, 0x33), 0x33)
+        check('EEPROM: and bus 2 does not (BERR)',
+              eeprom_rw(qt, i2c2, 0x20) is None, True)
+    finally:
+        qt.close()
 
 
 NA51068_LCD = 0xFDA00000
@@ -5810,6 +5916,7 @@ def run(args, tmp):
 
     if os.path.exists(args.qemu_aarch64):
         test_nt98332_boot(args.qemu_aarch64, tmp)
+        test_nt98331_a32(args.qemu_aarch64, tmp)
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
@@ -5831,6 +5938,7 @@ def run(args, tmp):
     test_nand_stand_in(args.qemu, args.qemu_aarch64, tmp)
     test_nt98323(args.qemu, tmp)
     test_nt98323_periph(args.qemu, tmp)
+    test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)

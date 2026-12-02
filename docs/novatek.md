@@ -2506,7 +2506,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | SATA 0 / 1 (AHCI) | `0xF9E00000` / `0xF9F00000`, PHY `0xFDC00000` / `0xFDD00000` | 15 / 16 | `sysbus-ahci`, PHY storage |
 | Ethernet MAC 0 / 1 | `0xFCC00000` / `0xFCD00000` | 59 / 60 | `nvt-eqos` |
 | FTGPIO010 0..3 (pins 0 / 32 / 64 / 96) | `0xFE400000` / `0xFE420000` / `0xFE440000` / `0xFE640000` | 31 / 54 / 55 / 87 | `nvt-ftgpio010`, `/machine/gpio0..3` |
-| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; a 24C02 at `0x50` on bus 0 |
+| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; 24C02s at `0x50` on buses 0 and 2 (`eeprom-buses`) |
 | FTDMAC030 | `0xFCA00000` | 14 | `nvt-ftdmac030`, 8 channels |
 | SDHCI (SD 3.0) | `0xFA600000`, vendor registers from `+0x100` | 64 | `generic-sdhci`, vendor storage; `-drive if=sd` |
 | USB 2.0 host 0 / 1 | `0xF9100000` / `0xF9200000`, PHY `0xFCF00000` / `0xFD000000` | 61 / 62 | `nvt-usb` (FOTG200), PHY storage |
@@ -2657,7 +2657,10 @@ sleeps on the interrupt:
 
 The EVB's buses are empty, so a 24C02 (QEMU's `at24c-eeprom`) sits at
 `0x50` on bus 0. `echo 24c02 0x50 > /sys/bus/i2c/devices/i2c-0/new_device`
-binds the kernel's at24 to it.
+binds the kernel's at24 to it. Xiongmai's NT9832x DVR firmware looks for its
+EEPROM at `0x50` on bus 2, so a second, separate 24C02 sits there.
+`eeprom-buses=` is the mask of buses that have one (default `0x5`, buses 0
+and 2; `0x1` is the EVB's bus 0 alone).
 
 The **FTDMAC030** (`ftdmac030.c`) runs a channel to the end of its chain
 when `CTRL` bit 16 is set. Each block is the channel registers, or a
@@ -3246,6 +3249,52 @@ the driver does not survive (above): set both to 0 in
 `src/encoder_state-bitstream.c` and drop the sub-layer flags and
 `reserved_zero_2bits` that `encoder_state_write_bitstream_PTL()` writes
 for them.
+
+### NA51103 in AArch32: NT98331 and the V3 NVRs
+
+Xiongmai's newer NA51103 boards never leave AArch32: the General
+AHB80N04R-MH-V3 (NT98331; loader `FW98331A`, "331_DRAM1_800_2048Mb",
+256 MB of DDR3 on one 16-bit controller) and the NBD80N32RA-KL-V3
+(NT98332, `FW98332A`, DDR3 1066). Their loader (LD_VER 03.00.03) unpacks
+an ARMv7 U-Boot (`nvt-na51103_a32_nor_defconfig`, at `0xE000000`) and
+jumps to it in secure SVC; there is no BL31 and no PSCI, and the kernel is
+an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
+`0xFFF01000`.
+
+- **`aarch32=`** (`auto`, the default; `on`, `off`): the machine runs the
+  firmware on Cortex-A7s in the A53s' places -- QEMU cannot run an A53 in
+  AArch32 under TCG -- the first from reset at 0 in secure SVC, the second
+  off. The peripherals are also at `0xF0000000`, and the mask ROM model
+  runs the loader on the first core; there is no boot core apart and no
+  warm reset. `auto` turns it on when the flash's tree names an `_a32`
+  U-Boot (`/nvt_info/NVT_CFG_UBOOT_CFG`). The cores keep the A53's
+  CPUECTLR and friends (the firmware sets SMPEN), and L2CTLR counts the
+  two.
+- **`nt98331`** is an alias of `nt98332`: the same die, the board's tree
+  sizes the DRAM.
+- **The tree in the loader.** These loaders carry the board's tree
+  LZMA-packed, a `BCL1` tag and then a bare `.lzma` stream at loader
+  `+0xD904` (the loader unpacks it with the ROM's `lzma_inflate`, "tmp_size
+  ..., require: 0xF6C0" in its log is that call). The stand-in
+  (`loader=off`) looks for it there after the SDK's `0x10000`, the
+  `XMFDT32G` tag and a plain tree in the loader.
+- **Through the real loader** an intact U-Boot (OpenIPC's ARMv7 nt98331
+  build, put in the dump's first 256 KiB) reaches its prompt: the loader's
+  own LZMA decoder takes about 30 s under TCG to unpack it.
+- **The two dumps' own U-Boot does not unpack.** Their LZMA stream at
+  `0x10000` runs 152 KiB, past `0x2FC00`, where the dumps hold Xiongmai's
+  1 KiB HWID block (`d2d4…`, `a5` fill; at the same address on the
+  HiSilicon DVR dumps). The stream is good up to that point (U-Boot's
+  first `0x4A370` bytes of `0x669E8`) and garbage after it, in Python's
+  decoder as in the loader, which then decodes garbage until its 256 KiB
+  are used up. Whether the boards keep the block there and their loader
+  copes, or the dumps were stamped with it, cannot be told from the dumps.
+- **The vendor kernel** boots with `-kernel` (the uImage's zImage from the
+  romfs), the loader's tree as `-dtb` with `xm_bootargs`' `XmUart:0`, and
+  the U-Boot's bootargs: root on `mtdblock2`, the XM application starts.
+  QEMU's secondary pen sits on the tree's `cpu-release-addr` (TOP+0x1200),
+  but the kernel says "CPU1: failed to boot: -38": how its SMP operations
+  release the second core is not known yet, so it runs on one.
 
 ### Not modelled on NT98332
 

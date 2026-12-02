@@ -664,7 +664,7 @@ Notes in [docs/novatek.md](docs/novatek.md#nt98323-na51068).
 
 | Machine | CPU | IRQ | Kernel | Boot tested |
 |---------|-----|-----|--------|-------------|
-| `nt98332` | 2x Cortex-A53, 1 GB | GIC-400 | 4.19.148 vendor (its own DT) | yes² |
+| `nt98332` (alias `nt98331`) | 2x Cortex-A53, 1 GB; 2x Cortex-A7 with `aarch32=on` | GIC-400 | 4.19.148 vendor, AArch64 or ARMv7 (its own DT) | yes² |
 
 Novatek's NA51103 NVR die (NT98331/NT98332/NT98631/NT98632), also in
 `hw/arm/novatek.c`: Novatek's blocks above 4 GiB at `0x2_F0000000`, most of
@@ -683,7 +683,9 @@ emulated XM530 camera on the same QEMU network
 behind the vendor decoder driver) and shows it in its preview window and its
 single-channel view, records it and plays it back. With
 `qemu-boot/fake-ipcam.py` serving H.265 files (`LAN=fake`) both views show
-H.265 too. Notes in
+H.265 too. The V3 boards (AHB80N04R-MH-V3, NT98331; NBD80N32RA-KL-V3) run
+NA51103 in AArch32 -- loader, ARMv7 U-Boot and kernel, no BL31 -- which
+`aarch32=` (auto from the flash's tree) runs on Cortex-A7s. Notes in
 [docs/novatek.md](docs/novatek.md#nt98332-na51103).
 
 ² A Xiongmai NBD80N36RA-KL NVR dump (not distributable, so not in CI).
