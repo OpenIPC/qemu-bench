@@ -400,6 +400,13 @@ static void ipp_update_irq(NvtMediaState *s)
 static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
 {
     const NvtIppParams *p = s->engine->opaque;
+    /*
+     * The control bits a write sets, from the bytes it wrote only. A narrow
+     * write carries the register's other bytes along as they read, and a
+     * trigger bit some engines keep set after a job would otherwise start
+     * that job again.
+     */
+    uint32_t set = val & s->wmask;
 
     if (p == &ipp_md && (off == 0x060 || off == 0x074 || off == 0x078)) {
         /* read-only: LUM_DIFF, FRM_ID [19:12], RND [30:16] */
@@ -408,14 +415,14 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
 
         return (val & ~ro) | (*reg(s, off) & ro);
     }
-    if (off == IPP_CTRL && p == &ipp_ive && (val & 1)) {
+    if (off == IPP_CTRL && p == &ipp_ive && (set & 1)) {
         /* reset: the jobs' frame ends still to come and the status go */
         timer_del(s->timer);
         s->ive_done = 0;
         *reg(s, p->ints) = 0;
         return val & ~(1u | p->trig | IPP_LL_FIRE);
     }
-    if (off == IPP_CTRL && p == &ipp_ive && (val & p->trig)) {
+    if (off == IPP_CTRL && p == &ipp_ive && (set & p->trig)) {
         nvt_ive_run(s->regs);
         if (!s->ive_done++) {
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -426,19 +433,19 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
     if (p == &ipp_ive && (off == 0x054 || off == 0x058)) {
         return *reg(s, off);                /* the IRV counters */
     }
-    if (off == IPP_CTRL && p == &ipp_md && (val & 1)) {
+    if (off == IPP_CTRL && p == &ipp_md && (set & 1)) {
         /* MDBC reset: the job and its status go, the enables stay */
         timer_del(s->timer);
         *reg(s, p->ints) = 0;
         return val & ~(1u | p->trig | IPP_LL_FIRE);
     }
     if (off == IPP_CTRL) {
-        if (val & IPP_LL_FIRE) {
+        if (set & IPP_LL_FIRE) {
             s->ll_addr = *reg(s, p->ll_addr);
             s->phase = 0;
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       IPP_JOB_NS);
-        } else if (val & p->trig) {
+        } else if (set & p->trig) {
             s->phase = 1;
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       IPP_JOB_NS);

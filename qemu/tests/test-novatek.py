@@ -3002,6 +3002,17 @@ def test_media_narrow(qt):
           'no others', (before, qt.readl(H26X + 0x004)),
           (0x10001000, 0x10000000))
     qt.writel(H26X + 0x004, 0xFFFFFFFF)
+    # a narrow write to another byte of a control word while a single job
+    # runs (its bit is set until the job ends) does not start the job again
+    qt.writel(ISE + 0x0C, 0xFFFFFFFF)
+    qt.writel(ISE + 0x00, 1 << 1)
+    qt.step(500 * 1000)
+    qt.cmd('writeb 0x%x 0x%x' % (ISE + 0x01, 0x00))
+    qt.step(600 * 1000)
+    check('a byte write beside a running job leaves its end where it was',
+          qt.readl(ISE + 0x0C) & (1 << 31), 1 << 31)
+    qt.writel(ISE + 0x0C, 0xFFFFFFFF)
+    qt.writel(ISE + 0x00, 0)
 
 
 def test_ipp_direct(qt):
