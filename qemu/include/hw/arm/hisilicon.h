@@ -288,6 +288,11 @@ typedef struct HisiSoCConfig {
     /* MDIO address of the emulated PHY (0 = device default of 1).  Set to 2
      * for hi3536cv100, whose NVR device trees place the PHY there. */
     int             gmac_phy_addr;
+    /* HiGMAC port soft reset: CRG offset and bit (0 = not wired).  The
+     * driver pulses it before programming the queues, which then start
+     * empty (hisi-crg "gmac-reset" -> hisi-gmac "reset"). */
+    uint32_t        gmac_crg_rst_offset;
+    uint32_t        gmac_crg_rst_mask;
 
     /* SD/MMC — himciv200 (older SoCs) */
     int             num_himci;
@@ -375,6 +380,9 @@ typedef struct HisiSoCConfig {
     /* SYSSTAT[1:0] is the boot device strap (00 eMMC 4-bit, 01 SPI NOR,
      * 10 eMMC 8-bit, 11 SPI NAND), as on Goke xmorca / GK7206. */
     bool            sysstat_boot_dev;
+    /* Extra SYSSTAT bits that read "SPI NAND" on a NAND flash-file boot,
+     * where the SoC's strap is neither bit 6 nor bit 10 (set for all). */
+    uint32_t        sysstat_nand_strap;
     /* Boot ROM UART-download protocol used in fastboot mode (no -kernel,
      * no flash).  false = the classic HiSilicon protocol (ROM sends 0x20,
      * host uploads DDR/SPL/U-Boot).  true = the HiSilicon V500 protocol
@@ -419,6 +427,10 @@ typedef struct HisiSoCConfig {
      * decoder is the VEDU at vdec_vedu_base, vdec_irq its interrupt */
     uint32_t        vdec_variant;
     hwaddr          vdec_vedu_base;
+    /* TDE interrupt (GIC SPI): instantiate hisi-tde, the node-list 2D
+     * engine (HiSTB tde_v1_0), for the "hisi-tde" register bank instead
+     * of a stub.  0 = stub. */
+    uint32_t        tde_irq;
     /* CIPHER v1 (hisi-cipher, the CV200 family's hi_cipher.ko): 0 = none */
     hwaddr          cipher_base;
     int             cipher_irq;

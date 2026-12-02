@@ -138,8 +138,7 @@
 /* ── PHY stub ───────────────────────────────────────────────────────── */
 
 #define PHY_ADDR                1
-#define PHY_ID1                 0x0044
-#define PHY_ID2                 0x6161
+#define PHY_ID                  0x00446161
 
 /* ── Device state ───────────────────────────────────────────────────── */
 
@@ -208,6 +207,16 @@ struct HisiGmacState {
      * comes up.  Configurable via "phy-addr". */
     uint8_t phy_addr;
 
+    /* PHYSID1:PHYSID2 of the emulated PHY ("phy-id").  Dahua's hi3536c
+     * kernel (NVR2XXX-W-4KS2 V3.216, get_phy_device) only takes a PHY whose
+     * ID it knows -- its board has a Realtek RTL8211EG, 0x001cc915. */
+    uint32_t phy_id;
+
+    /* Also answer at MDIO address 0 ("phy-bcast"), as an RTL8211E does:
+     * address 0 is its broadcast address.  That Dahua kernel scans the bus
+     * (its DT phy node has no reg) and keeps an RTL8211 only at address 0. */
+    bool phy_bcast;
+
     /* Offset into each RX buffer at which the MAC DMAs the frame.  The newer
      * "gmac-v5" vendor driver (Hi3519DV500) allocates buffers at offset 0 and
      * skb_reserve(NET_IP_ALIGN) on RX, so it expects the frame 2 bytes in; the
@@ -225,8 +234,8 @@ static void hisi_gmac_phy_init(HisiGmacState *s)
 {
     s->phy_regs[0]  = 0x3100;  /* BMCR: auto-neg, 100M, full-duplex */
     s->phy_regs[1]  = 0x786D;  /* BMSR: link up, auto-neg complete */
-    s->phy_regs[2]  = PHY_ID1;
-    s->phy_regs[3]  = PHY_ID2;
+    s->phy_regs[2]  = s->phy_id >> 16;
+    s->phy_regs[3]  = s->phy_id & 0xFFFF;
     s->phy_regs[4]  = 0x01E1;  /* ANAR */
     s->phy_regs[5]  = 0x45E1;  /* ANLPAR: partner 100M FD */
     s->phy_regs[6]  = 0x0001;  /* ANER */
@@ -263,7 +272,7 @@ static void hisi_gmac_mdio_exec(HisiGmacState *s)
     int phy_addr = (cmd >> BIT_PHY_ADDR_OFFSET) & 0x1F;
     int reg = cmd & 0x1F;
 
-    if (phy_addr != s->phy_addr) {
+    if (phy_addr != s->phy_addr && !(s->phy_bcast && phy_addr == 0)) {
         /* No chip at this address */
         s->mdio_data = 0xFFFF << 16;
         s->mdio_cmd &= ~MDIO_START;
@@ -693,6 +702,33 @@ static NetClientInfo hisi_gmac_net_info = {
     .link_status_changed = hisi_gmac_set_link,
 };
 
+/* ── Port soft reset ────────────────────────────────────────────────── */
+
+/* The CRG's port reset line ("reset"; hisi-crg "gmac-reset").  A reset MAC
+ * has empty queues: the higmac driver pulses it (higmac_mac_core_reset) at
+ * probe and open, programs the queue bases and then counts free buffers
+ * from read/write pointers it expects at 0.  Kept from U-Boot -- Dahua's
+ * hi3536c U-Boot leaves RX_FQ's read pointer one descriptor on -- the
+ * driver refilled nothing, every frame met a zeroed descriptor and was
+ * dropped, and the kernel never received.  The PHY has its own reset. */
+static void hisi_gmac_port_reset(void *opaque, int n, int level)
+{
+    HisiGmacState *s = opaque;
+
+    if (!level) {
+        return;
+    }
+    s->port_en = 0;
+    s->desc_wr_rd_ena = 0;
+    s->rx_fq_start = s->rx_fq_depth = s->rx_fq_wr = s->rx_fq_rd = 0;
+    s->rx_bq_start = s->rx_bq_depth = s->rx_bq_wr = s->rx_bq_rd = 0;
+    s->tx_bq_start = s->tx_bq_depth = s->tx_bq_wr = s->tx_bq_rd = 0;
+    s->tx_rq_start = s->tx_rq_depth = s->tx_rq_wr = s->tx_rq_rd = 0;
+    s->raw_pmu_int = 0;
+    s->ena_pmu_int = 0;
+    hisi_gmac_update_irq(s);
+}
+
 /* ── Device lifecycle ───────────────────────────────────────────────── */
 
 static void hisi_gmac_init(Object *obj)
@@ -704,6 +740,7 @@ static void hisi_gmac_init(Object *obj)
                           "hisi-gmac", MMIO_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_gmac_port_reset, "reset", 1);
 }
 
 static void hisi_gmac_realize(DeviceState *dev, Error **errp)
@@ -733,6 +770,10 @@ static const Property hisi_gmac_properties[] = {
     /* MDIO address of the emulated PHY; strapped at 1 on most dies, 2 on the
      * hi3536cv100 NVR device trees. */
     DEFINE_PROP_UINT8("phy-addr", HisiGmacState, phy_addr, PHY_ADDR),
+    /* PHY ID and address-0 broadcast; RTL8211E is phy-id=0x1cc915,
+     * phy-bcast=on (Dahua's hi3536c NVR kernel accepts nothing else). */
+    DEFINE_PROP_UINT32("phy-id", HisiGmacState, phy_id, PHY_ID),
+    DEFINE_PROP_BOOL("phy-bcast", HisiGmacState, phy_bcast, false),
 };
 
 static void hisi_gmac_class_init(ObjectClass *klass, const void *data)

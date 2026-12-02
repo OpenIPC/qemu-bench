@@ -285,6 +285,7 @@ cp qemu/hw/misc/hisi-regbank.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-pwm.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-aiao.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/audio/tlv320aic31.c      "$QEMU_DIR/hw/audio/"
+cp qemu/hw/audio/nau88c10.c         "$QEMU_DIR/hw/audio/"
 cp qemu/hw/misc/xm-aiao.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-sfc350.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc "$QEMU_DIR/hw/misc/"
@@ -298,6 +299,7 @@ cp qemu/hw/misc/hisi-vou.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-hdmitx.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-jpgd.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vdec.c         "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-tde.c          "$QEMU_DIR/hw/misc/"
 # XMedia lotus SPC030 media (GK7206 xmorca): VI, VPSS, VGS
 cp qemu/hw/misc/lotus-vi.c qemu/hw/misc/lotus-vpss.c qemu/hw/misc/lotus-vgs.c \
                                     "$QEMU_DIR/hw/misc/"
@@ -1229,8 +1231,9 @@ fi
 # lotus-rtc/lotus-wdt, GK7206 (xmorca) RTC and 3-core SP805 watchdog block;
 # hisi-pwm, the PWM controller every HiSilicon IPC part carries;
 # hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 and Hi3520DV200 display
-# and HDMI TX; hisi-jpgd, their JPEG decoder, on the shared jpeg-dec.c
-for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c; do
+# and HDMI TX; hisi-jpgd, their JPEG decoder, on the shared jpeg-dec.c;
+# hisi-tde, the Hi3536CV100's node-list 2D engine
+for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c hisi-tde.c; do
     if ! grep -q "CONFIG_HISI_MISC', if_true: files('$b')" \
             "$QEMU_DIR/hw/misc/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('$b'))" \
@@ -1245,6 +1248,12 @@ if ! grep -q "'tlv320aic31.c'" "$QEMU_DIR/hw/audio/meson.build"; then
     echo "system_ss.add(when: ['CONFIG_HISI_MISC', 'CONFIG_I2C'], if_true: files('tlv320aic31.c'))" \
         >> "$QEMU_DIR/hw/audio/meson.build"
     echo "  hw/audio/meson.build: added tlv320aic31.c for HISI_MISC with I2C"
+fi
+# nau88c10, the Nuvoton codec on Dahua's Hi3536C NVR boards (codec=)
+if ! grep -q "'nau88c10.c'" "$QEMU_DIR/hw/audio/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISI_MISC', 'CONFIG_I2C'], if_true: files('nau88c10.c'))" \
+        >> "$QEMU_DIR/hw/audio/meson.build"
+    echo "  hw/audio/meson.build: added nau88c10.c for HISI_MISC with I2C"
 fi
 
 # hisi-vdec, the Hi3536DV100 VDH / SCD: pictures decode with libavcodec when

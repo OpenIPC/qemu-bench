@@ -105,6 +105,15 @@ struct HisiCrgState {
     uint32_t jpgd_rst_offset;
     uint32_t jpgd_rst_mask;
     qemu_irq jpgd_reset;
+    /*
+     * HiGMAC port soft reset ("gmac-rst-offset" / "gmac-rst-mask"),
+     * forwarded as the "gmac-reset" level: hisi-gmac drops its queue
+     * pointers while it is held (the higmac driver resets the port at
+     * probe and on open, after U-Boot has used the rings).
+     */
+    uint32_t gmac_rst_offset;
+    uint32_t gmac_rst_mask;
+    qemu_irq gmac_reset;
 };
 
 static bool is_pll_status_reg(hwaddr offset)
@@ -220,6 +229,10 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
         !(old & s->jpgd_rst_mask) != !(val & s->jpgd_rst_mask)) {
         qemu_set_irq(s->jpgd_reset, !!(val & s->jpgd_rst_mask));
     }
+    if (s->gmac_rst_mask && offset == s->gmac_rst_offset &&
+        !(old & s->gmac_rst_mask) != !(val & s->gmac_rst_mask)) {
+        qemu_set_irq(s->gmac_reset, !!(val & s->gmac_rst_mask));
+    }
 }
 
 static const MemoryRegionOps hisi_crg_ops = {
@@ -240,6 +253,7 @@ static void hisi_crg_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->cpu1_reset, "cpu1-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->pwm_reset, "pwm-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->jpgd_reset, "jpgd-reset", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->gmac_reset, "gmac-reset", 1);
 }
 
 static void hisi_crg_reset(DeviceState *dev)
@@ -267,6 +281,8 @@ static const Property hisi_crg_properties[] = {
     DEFINE_PROP_UINT32("pwm-rst-mask", HisiCrgState, pwm_rst_mask, 0),
     DEFINE_PROP_UINT32("jpgd-rst-offset", HisiCrgState, jpgd_rst_offset, 0),
     DEFINE_PROP_UINT32("jpgd-rst-mask", HisiCrgState, jpgd_rst_mask, 0),
+    DEFINE_PROP_UINT32("gmac-rst-offset", HisiCrgState, gmac_rst_offset, 0),
+    DEFINE_PROP_UINT32("gmac-rst-mask", HisiCrgState, gmac_rst_mask, 0),
     DEFINE_PROP_UINT32("pll-lock-bits", HisiCrgState, pll_lock_bits, 0),
     DEFINE_PROP_ARRAY("rst-ack", HisiCrgState, num_rst_ack, rst_ack,
                       qdev_prop_uint32, uint32_t),
@@ -279,7 +295,7 @@ static const Property hisi_crg_properties[] = {
 
 /*
  * The register file is the whole state. The reset lines it drives
- * (cpu1-reset, pwm-reset, jpgd-reset) follow edges of these bits, and the
+ * (cpu1-reset, pwm-reset, jpgd-reset, gmac-reset) follow edges of these bits, and the
  * blocks on the other end migrate what the lines did to them, so with the
  * bits restored the next write's edge is the right one again.
  */
