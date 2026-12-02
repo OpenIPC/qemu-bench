@@ -225,6 +225,11 @@ Three tests cover the timer:
   QOM lines `in`/`out` are numbered by pin, at `/machine/nvt-gpio`. An
   `out` line is the pad driver: the latch while the pin is an output, low
   while it is an input or after a reset.
+  NA51103 (`layout` 1) has twelve words per array, so DIR/SET/CLR sit at
+  `0x30`/`0x60`/`0x90`; its pins are C, J, P, E, D, S at `0x00`–`0xA0`,
+  and 99 of them interrupt (its own `nvt_gpio_irq_table`), with status
+  and enable words per CPU (`0xC0`/`0xD0`, `0x100`/`0x110`) and the
+  type, polarity and edge words at `0x120`/`0x130`/`0x140`.
 - **UARTs.** 16550 registers at a stride of 4. `nvt_serial.c` adds DMA
   registers at `+0x80`, which read zero here, so the driver stays in PIO.
 
@@ -2902,7 +2907,7 @@ The map is that firmware's own device tree; the machine builds none.
 | Block | Base | IRQ | Model |
 |---|---|---|---|
 | DDR | `0x0` | | RAM, 1 GB |
-| TOP / CG / PAD / GPIO | `0x2_F0010000` / `…20000` / `…30000` / `…40000` | 24 | `nvt-top`, `nvt-cg`, storage, `nvt-gpio` |
+| TOP / CG / PAD / GPIO | `0x2_F0010000` / `…20000` / `…30000` / `…40000` | 24 | `nvt-top`, `nvt-cg`, storage, `nvt-gpio` (`layout` 1) |
 | WDT | `0x2_F0060000` | 57 | `nvt-wdt` |
 | Novatek timer | `0x2_F0100000` | 0 | `nvt-timer` |
 | PWM | `0x2_F0120000` | 26 | `nvt-pwm` |
