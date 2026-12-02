@@ -608,11 +608,14 @@ Services:
 
 The firmware's code stays where the ARM loaded it and nothing guards it:
 `fw-guard` keeps it as loaded and, should the ARM write over it, says where
-and stops answering. That is a real hazard: `load_fullhan` gives the vmm
+and stops answering. That is a real hazard: `load_fullhan` gave the vmm
 pool the end of a 64 MB chip (`mem=32M` → `0xA2000000,32M`), the ARC's
 512 KiB included, and the last block majestic allocates there, the JPEG
-channel's 1.76 MB output buffer, ends 128 KiB into the firmware's code --
-a snapshot over 1.63 MB would overwrite it.
+channel's 1.76 MB output buffer, ended 128 KiB into the firmware's code --
+a snapshot over 1.63 MB would overwrite it. The firmware now ends the pool
+a megabyte short of the DDR, and on a 64 MB chip lowers `mem=` in the
+bootargs to 31M, once, so that pool is still the 32M majestic needs
+(`0xA1F00000,32M`; a 31M pool cannot hold the JPEG channel).
 
 **ISP** (`fh-v200-isp`: ISPP 0xE8400000 IRQ 7, ISPF / ISPB 0xE8500000
 IRQ 8). The frame clock, no pixels: ISPP start and end (ISPP+0x08 bits 0
@@ -654,7 +657,8 @@ loads at 0x400, SOS, the scan, EOI -- from NV12 or the VPU's tiles.
 `qemu-boot/test-fullhan-majestic.sh` runs it all from outside:
 
 ```
-bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] --night-adc --audio
+bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] --night-adc --audio \
+    [--mem MB] [--overlay DIR] [--shell]
 ```
 
 Both RTSP streams decode 50 pictures and `/image.jpg` is the main stream's
@@ -665,6 +669,16 @@ tone and a clip POSTed to `/play_audio` comes out in the wav, with
 `speakerPin` 4 up while it plays (OpenIPC/majestic#410). `--shell` leaves
 the twin running for work by hand. The image's majestic from before those
 two issues fails exactly the ADC and audio checks.
+
+There is no Fullhan U-Boot to run, so the harness stands in for it: the
+NOR's env partition holds `bootargs` (`mem=` from `--mem`, 32 by default),
+every boot takes its command line from there, and a reboot the guest asks
+for boots it again with what the guest left in the environment -- which is
+how `load_fullhan`'s own `mem=` change is checked. The photocell's level
+survives the reboot, and a twin that reboots three times fails as a reboot
+loop. A unix socket's path is limited to 107 bytes, so under a deeper work
+directory the console and monitor sockets go in a short one of their own,
+named in `$WORK/sockets`.
 
 ## Not modelled
 

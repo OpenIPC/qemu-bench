@@ -31,14 +31,26 @@
 #
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
-#       [--night-adc] [--overlay DIR] [--rclocal CMD]
+#       [--night-adc] [--overlay DIR] [--rclocal CMD] [--mem MB]
+#
+# --mem gives the kernel MB of the 64 MB (mem=MB), 32 by default, as
+# OpenIPC's U-Boot does; load_fullhan sizes the media pool from it.
+#
+# The harness stands in for U-Boot: the NOR's env partition holds bootargs
+# (with that mem=), each boot takes its command line from there, and a
+# reboot from the guest boots again with whatever the guest left in it
+# (fw_setenv) -- the way load_fullhan's own mem= change takes effect on a
+# camera. A twin that reboots three times is a reboot loop, and fails.
 #
 # --overlay copies DIR over the root before it is packed; --rclocal adds a
 # command to rc.local, its output on the console (a probe run by hand).
 #
 # --shell leaves the twin running after boot, with the console on a unix
 # socket ($WORK/console.sock) and the monitor on $WORK/mon.sock, for work
-# by hand; nothing is checked.
+# by hand; nothing is checked.  A unix socket's path is limited to 107
+# bytes, and QEMU refuses a longer one, so under a deeper $WORK both go in a
+# short directory of their own instead; the harness says where, and writes
+# it to $WORK/sockets.
 set -euo pipefail
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -53,6 +65,7 @@ AUDIO=false
 NIGHT_ADC=
 OVERLAY=
 RCLOCAL=
+MEM=32
 while [ $# -gt 0 ]; do
     case "$1" in
         --majestic) BIN=$(realpath "$2"); shift 2 ;;
@@ -65,6 +78,7 @@ while [ $# -gt 0 ]; do
         --night-adc) NIGHT_ADC=1; shift ;;
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
+        --mem) MEM=$2; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -135,16 +149,18 @@ fi
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "${RFS:?}"
 
-python3 - "$WORK/nor.bin" "$WORK/uImage.$SOC" "$WORK/root.sq" <<'PY'
+BOOTARGS="mem=${MEM}M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)"
+python3 - "$WORK/nor.bin" "$WORK/uImage.$SOC" "$WORK/root.sq" "$BOOTARGS" <<'PY'
 import struct, sys, zlib
-nor, kernel, root = sys.argv[1:4]
+nor, kernel, root, bootargs = sys.argv[1:5]
 img = bytearray(b'\xff' * (8 << 20))
 for path, off, room in ((kernel, 0x50000, 2048 << 10),
                         (root, 0x250000, 5120 << 10)):
     data = open(path, 'rb').read()
     assert len(data) <= room, path + ' does not fit'
     img[off:off + len(data)] = data
-env = b'\0' * (0x10000 - 4)
+env = ('bootargs=' + bootargs).encode() + b'\0'
+env += b'\0' * (0x10000 - 4 - len(env))
 img[0x40000:0x50000] = struct.pack('<I', zlib.crc32(env)) + env
 open(nor, 'wb').write(img)
 PY
@@ -156,29 +172,35 @@ for x in s: x.bind(("127.0.0.1", 0))
 print(*(x.getsockname()[1] for x in s))')"
 echo "$RTSP $HTTP" > "$WORK/ports"
 CON=$WORK/console.log
-MON=$WORK/mon.sock
+SOCKS=$WORK
+if [ ${#WORK} -gt 90 ]; then
+    SOCKS=$(mktemp -d /tmp/fhtwin.XXXXXX)
+    [ -n "$SHELL_MODE" ] || trap 'rm -f "${SOCKS:?}"/*.sock; rmdir "${SOCKS:?}"' EXIT
+fi
+echo "$SOCKS" > "$WORK/sockets"
+MON=$SOCKS/mon.sock
 : > "$CON"
 rm -f "$WORK/speaker.wav"
 mkdir -p "$WORK/dump"
-SERIAL=(-serial "file:$CON")
-[ -n "$SHELL_MODE" ] && SERIAL=(-serial "unix:$WORK/console.sock,server,nowait,logfile=$CON")
-"$QEMU" -M "$SOC,flash-file=$WORK/nor.bin" \
-    -global fh-xbus.out-wav="$WORK/speaker.wav" \
-    -global fh-v200-veu.dump-dir="$WORK/dump" \
-    -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
-    -display none "${SERIAL[@]}" \
-    -monitor unix:"$MON",server,nowait \
-    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
-    -kernel "$WORK/uImage.$SOC" \
-    -append "mem=32M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)" \
-    </dev/null &
-QPID=$!
-echo $QPID > "$WORK/qemu.pid"
-if [ -n "$SHELL_MODE" ]; then
-    echo "twin running (pid $QPID): console $WORK/console.sock, monitor $MON, rtsp $RTSP, http $HTTP"
-    exit 0
-fi
-trap 'kill $QPID 2>/dev/null' EXIT
+# Every boot appends to the one console log.
+SERIAL=(-chardev "file,id=con,path=$CON,append=on" -serial chardev:con)
+[ -n "$SHELL_MODE" ] && SERIAL=(-chardev "socket,id=con,path=$SOCKS/console.sock,server=on,wait=off,logfile=$CON,logappend=on" -serial chardev:con)
+
+# uboot_bootargs: the bootargs in the NOR's env partition, as U-Boot reads
+# them; the default ones when the CRC does not hold.
+uboot_bootargs() {
+    python3 - "$WORK/nor.bin" "$BOOTARGS" <<'PY'
+import struct, sys, zlib
+img = open(sys.argv[1], 'rb').read()[0x40000:0x50000]
+crc, env = struct.unpack('<I', img[:4])[0], img[4:]
+args = sys.argv[2]
+if zlib.crc32(env) == crc:
+    for kv in env.split(b'\0'):
+        if kv.startswith(b'bootargs='):
+            args = kv[9:].decode()
+print(args)
+PY
+}
 
 # mon COMMAND: one HMP command; its answer on stdout
 mon() {
@@ -198,6 +220,51 @@ time.sleep(0.5)
 print(s.recv(65536).decode(errors='replace'))
 PY
 }
+# boot: QEMU, booted again on every reboot the guest asks for, until it is
+# stopped or has rebooted three times. -no-reboot makes a reboot an exit,
+# but so is a SIGTERM, with the same status; a reboot is the exit whose boot
+# ended with the kernel restarting on the console.
+boot() {
+    local n=0 qpid from
+    trap 'kill $qpid 2>/dev/null; exit 0' TERM INT
+    while :; do
+        from=$(($(stat -c %s "$CON") + 1))
+        "$QEMU" -M "$SOC,flash-file=$WORK/nor.bin" -no-reboot \
+            -global fh-xbus.out-wav="$WORK/speaker.wav" \
+            -global fh-v200-veu.dump-dir="$WORK/dump" \
+            -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
+            -display none "${SERIAL[@]}" \
+            -monitor unix:"$MON",server,nowait \
+            -nic user,restrict=on,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
+            -kernel "$WORK/uImage.$SOC" \
+            -append "$(uboot_bootargs)" \
+            </dev/null &
+        qpid=$!
+        echo "$qpid" > "$WORK/qemu.pid"
+        # the light on the photocell does not change across a reboot
+        if [ -s "$WORK/sadc.level" ]; then
+            mon "qom-set /machine/sadc ch0 $(cat "$WORK/sadc.level")" >/dev/null
+        fi
+        wait "$qpid" || break
+        tail -c +"$from" "$CON" | grep -aqE "Restarting system|Rebooting in" || break
+        n=$((n + 1))
+        echo "$n" > "$WORK/reboots"
+        if [ "$n" -ge 3 ]; then
+            echo "twin: the guest rebooted $n times -- a reboot loop" >> "$CON"
+            break
+        fi
+    done
+}
+rm -f "$WORK/reboots" "$WORK/qemu.pid" "$WORK/sadc.level"
+boot &
+QPID=$!
+for _ in $(seq 50); do [ -s "$WORK/qemu.pid" ] && break; sleep 0.1; done
+if [ -n "$SHELL_MODE" ]; then
+    echo "twin running (pid $QPID): console $SOCKS/console.sock, monitor $MON, rtsp $RTSP, http $HTTP"
+    exit 0
+fi
+trap 'kill $QPID $(cat "$WORK/qemu.pid") 2>/dev/null; [ "$SOCKS" = "$WORK" ] || { rm -f "${SOCKS:?}"/*.sock; rmdir "${SOCKS:?}"; }' EXIT
+
 waitfor() {     # waitfor PATTERN SECONDS
     for _ in $(seq "$2"); do
         grep -aq -E "$1" "$CON" 2>/dev/null && return 0
@@ -258,7 +325,10 @@ snapshot() {
 }
 # sadc MV: the photocell's level on SADC channel 0, in the kernel's mV
 # (fh_sadc_v3: 1800 * raw / 4095, rounded the other way here)
-sadc() { mon "qom-set /machine/sadc ch0 $((($1 * 4095 + 1799) / 1800))" >/dev/null; }
+sadc() {
+    echo $((($1 * 4095 + 1799) / 1800)) > "$WORK/sadc.level"
+    mon "qom-set /machine/sadc ch0 $(cat "$WORK/sadc.level")" >/dev/null
+}
 adc_near() {    # adc_near MV: night_adc_raw within 2% of it
     local v
     v=$(metric night_adc_raw)
@@ -369,5 +439,9 @@ if [ "$AUDIO" = true ]; then
     check "speaker: /play_audio comes out, amplifier up while it plays" speaker
     check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
 fi
+reboots=$(cat "$WORK/reboots" 2>/dev/null || echo 0)
+[ "$reboots" = 0 ] || echo "    (the guest rebooted $reboots time(s); bootargs now: $(uboot_bootargs | cut -d' ' -f1))"
+no_loop() { [ "$reboots" -lt 3 ]; }
+check "no reboot loop" no_loop
 if [ $fail = 0 ]; then echo "PASS"; else echo "FAIL"; tail -40 "$CON"; fi
 exit $fail
