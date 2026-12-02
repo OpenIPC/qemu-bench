@@ -3254,14 +3254,16 @@ def test_otp(qt):
 
 
 RNG = 0xF0680000
+RNG_DONE = 0x600DD00E
 
 
-def rng_words(qemu, tmp, seed):
+def rng_words(qemu, tmp, seed, timeout=30):
     """Four data words read by a guest program under -seed.
 
     The reads come from the vCPU, whose thread -seed seeds.  qtest's
     accesses run in the main loop, which on macOS is a thread -seed
-    does not reach.
+    does not reach.  The program writes RNG_DONE after the words; until
+    it shows, the words may still be the RAM's zeros.
     """
     prog = [0xE300000C, 0xE34F0068,     # movw/movt r0, #0xF068000C
             0xE3001000, 0xE3401010,     # movw/movt r1, #0x00100000
@@ -3270,18 +3272,41 @@ def rng_words(qemu, tmp, seed):
             0xE4813004,                 #    str r3, [r1], #4
             0xE2522001,                 #    subs r2, r2, #1
             0x1AFFFFFB,                 #    bne 1b
+            0xE30D300E, 0xE346300D,     # movw/movt r3, #RNG_DONE
+            0xE5813000,                 # str r3, [r1]
             0xEAFFFFFE]                 # b .
     kernel = os.path.join(tmp, 'rng.bin')
     open(kernel, 'wb').write(struct.pack('<%dI' % len(prog), *prog))
+    mon = os.path.join(tmp, 'rng-mon-%d.sock' % seed)
+    if os.path.exists(mon):
+        os.unlink(mon)
     p = subprocess.Popen([qemu, '-M', 'nt98566', '-kernel', kernel,
                           '-seed', str(seed), '-display', 'none',
-                          '-nodefaults', '-monitor', 'stdio'],
-                         stdin=subprocess.PIPE, stdout=subprocess.PIPE,
-                         stderr=subprocess.STDOUT, text=True)
-    time.sleep(1)
-    out, _ = p.communicate('xp /4wx 0x100000\nquit\n', timeout=30)
-    m = re.search(r'0*100000: (.*)', out)
-    return m.group(1).split() if m else None
+                          '-nodefaults',
+                          '-monitor', 'unix:%s,server=on,wait=off' % mon],
+                         stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL)
+    words = None
+    try:
+        end = time.time() + timeout
+        done = False
+        while not done and time.time() < end and p.poll() is None:
+            if not os.path.exists(mon):
+                time.sleep(0.1)
+                continue
+            done = re.search(r'0*100010: 0x%08x' % RNG_DONE,
+                             monitor(mon, 'xp /1wx 0x100010')) is not None
+            if not done:
+                time.sleep(0.1)
+        check('-seed %d: the guest finishes its reads within %d s'
+              % (seed, timeout), done, True)
+        if done:
+            m = re.search(r'0*100000: (.*)', monitor(mon, 'xp /4wx 0x100000'))
+            words = m.group(1).split() if m else None
+    finally:
+        p.kill()
+        p.wait()
+    return words
 
 
 def test_rng(qemu, tmp):
