@@ -3536,7 +3536,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     DeviceState *gic, *dev;
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
-    Object *clusters[1];
+    Object *clusters[1] = { NULL };
     bool rom, a32;
     int n, i;
 
