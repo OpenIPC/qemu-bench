@@ -1422,15 +1422,54 @@ static bool nvt_flash_is_a32(NvtFlashState *flash)
     g_autofree uint8_t *fdt = NULL;
     const char *cfg;
     uint32_t len;
-    int node;
+    int node, plen;
 
+    /* a tree whose header claims more than was read is not looked into */
     fdt = nvt_flash_board_fdt(flash, &len);
-    if (!fdt || fdt_check_header(fdt)) {
+    if (!fdt || len < sizeof(struct fdt_header) || fdt_check_header(fdt) ||
+        fdt_totalsize(fdt) > len) {
         return false;
     }
     node = fdt_path_offset(fdt, "/nvt_info");
-    cfg = node < 0 ? NULL : fdt_getprop(fdt, node, "NVT_CFG_UBOOT_CFG", NULL);
-    return cfg && strstr(cfg, "_a32");
+    cfg = node < 0 ? NULL : fdt_getprop(fdt, node, "NVT_CFG_UBOOT_CFG",
+                                        &plen);
+    /* the flash's bytes: no NUL is promised, so the property's length */
+    return cfg && plen > 0 && memmem(cfg, plen, "_a32", 4);
+}
+
+/*
+ * Which NA51103 MAC the board's tree has: the AHB80N04R-MH-V3 names only
+ * eth1@f0450000 (the embedded PHY on the second MAC), so a single -nic
+ * goes there; otherwise MAC 0 takes the first.
+ */
+static bool nvt_flash_mac1_only(NvtFlashState *flash)
+{
+    g_autofree uint8_t *fdt = NULL;
+    bool mac0 = false, mac1 = false;
+    uint32_t len;
+    int node;
+
+    fdt = nvt_flash_board_fdt(flash, &len);
+    if (!fdt || len < sizeof(struct fdt_header) || fdt_check_header(fdt) ||
+        fdt_totalsize(fdt) > len) {
+        return false;
+    }
+    for (node = fdt_node_offset_by_compatible(fdt, -1, "nvt,synopsys_eth");
+         node >= 0;
+         node = fdt_node_offset_by_compatible(fdt, node, "nvt,synopsys_eth")) {
+        int rlen;
+        const fdt32_t *reg = fdt_getprop(fdt, node, "reg", &rlen);
+        uint32_t base;
+
+        if (!reg || rlen < 4) {
+            continue;
+        }
+        /* one cell (the AArch32 trees) or the low cell of two */
+        base = fdt32_to_cpu(reg[rlen >= 16 ? 1 : 0]) & 0x0FFFFFFF;
+        mac0 |= base == 0x00440000;
+        mac1 |= base == 0x00450000;
+    }
+    return mac1 && !mac0;
 }
 
 /* The storage node: NA51089's names, or NA51068's SPI020 ones. */
@@ -2851,6 +2890,8 @@ struct NvtA64Map {
     unsigned a53s;
     /* the default -smp has the boot core, so the real loader runs */
     bool loader_default;
+    /* boards that run the die in AArch32 exist: the aarch32= property */
+    bool aarch32;
     hwaddr wdt, rtc, otp, thermal;
     int irq_wdt, irq_rtc;
     const NvtA64Crypto *crypto;         /* crypto, hash, RSA */
@@ -3068,13 +3109,21 @@ static const hwaddr na51103_ddrc[] = {
     NA51103_IO(0x000E0000), NA51103_IO(0x000F0000),
 };
 
+/*
+ * Two MACs: the NBD80N36RA / NBD80N32RA-KL-V3 trees use the first (RGMII,
+ * an external PHY), the AHB80N04R-MH-V3's the second (eth1@f0450000,
+ * SPI 11, with the embedded PHY whose analog part is phy@f0443800, in the
+ * first MAC's window).  nvt-eqos serves both, its MII PHY at address 1.
+ */
 static const NvtA64Blk na51103_eth[] = {
     { NA51103_ETH_BASE, NA51103_IRQ_ETH },
+    { NA51103_IO(0x00450000), 11 },
 };
 
 static const NvtA64Map na51103_map = {
     .a53s = 2,
     .loader_default = true,
+    .aarch32 = true,
     .wdt = NA51103_WDT_BASE, .irq_wdt = NA51103_IRQ_WDT,
     .rtc = NA51103_RTC_BASE, .irq_rtc = NA51103_IRQ_RTC,
     .otp = NA51103_OTP_BASE, .thermal = NA51103_THERMAL_BASE,
@@ -3413,6 +3462,27 @@ static void na51103_boot_core(MachineState *machine)
 }
 
 /*
+ * aarch32=auto with -kernel: what the image is.  An ARM zImage (its magic
+ * 0x016F2818 at +0x24) or a uImage for IH_ARCH_ARM (2) is AArch32; an
+ * arm64 Image ("ARM\x64" at +0x38), a uImage for arm64 (22) or anything
+ * else is not.
+ */
+static bool nvt_kernel_is_a32(const char *path)
+{
+    g_autofree uint8_t *hdr = NULL;
+    gsize len;
+
+    if (!g_file_get_contents(path, (gchar **)&hdr, &len, NULL) ||
+        len < 0x40) {
+        return false;
+    }
+    if (ldl_be_p(hdr) == 0x27051956) {          /* IH_MAGIC */
+        return hdr[29] == 2;                    /* ih_arch: IH_ARCH_ARM */
+    }
+    return ldl_le_p(hdr + 0x24) == 0x016F2818;
+}
+
+/*
  * NA51103 in AArch32 (aarch32=on): Cortex-A7s in the A53s' places, the
  * first from reset at 0 in secure SVC, the others off until the kernel
  * releases them.  They keep the A53's IMPLEMENTATION DEFINED registers the
@@ -3430,7 +3500,15 @@ static void novatek_na51103_a32_cpus(MachineState *machine,
         Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
         ARMCPRegInfo l2ctlr = na51103_l2ctlr_reginfo;
 
-        object_property_set_bool(cpuobj, "start-powered-off", n > 0,
+        /*
+         * -kernel: the second core waits in QEMU's pen for the tree's
+         * cpu-release-addr, as the vendor kernel expects of the loader's
+         * parking code (it writes its entry there in smp_prepare_cpus,
+         * then raises pen_release and an IPI).  From flash it stays off:
+         * how the loader starts it ("bl_core2_reset") is not modelled.
+         */
+        object_property_set_bool(cpuobj, "start-powered-off",
+                                 n > 0 && !machine->kernel_filename,
                                  &error_fatal);
         object_property_set_uint(cpuobj, "cntfrq", NA51103_CNTFRQ,
                                  &error_fatal);
@@ -3486,9 +3564,12 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
      * cores the mask ROM starts -- here Cortex-A7s, as QEMU cannot run an
      * A53 in AArch32 -- so there is no boot core apart and no warm reset.
      */
-    a32 = nms->aarch32 == ON_OFF_AUTO_ON ||
-          (nms->aarch32 == ON_OFF_AUTO_AUTO && nms->flash_file &&
-           !machine->kernel_filename && nvt_flash_is_a32(nms->flash));
+    a32 = m->aarch32 &&
+          (nms->aarch32 == ON_OFF_AUTO_ON ||
+           (nms->aarch32 == ON_OFF_AUTO_AUTO &&
+            (machine->kernel_filename
+             ? nvt_kernel_is_a32(machine->kernel_filename)
+             : nms->flash_file && nvt_flash_is_a32(nms->flash))));
     rom = nms->real_loader && nms->flash_file &&
           !machine->kernel_filename &&
           (a32 || machine->smp.cpus > smp_cpus) &&
@@ -3709,13 +3790,23 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         }
     }
 
-    /* -nic: the first MAC; a second -nic (NA51090) the second */
-    for (n = 0; n < m->n_eth; n++) {
-        dev = qdev_new("nvt-eqos");
-        qemu_configure_nic_device(dev, n == 0, NULL);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->eth[n].base, 1);
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[m->eth[n].irq]);
+    /*
+     * -nic: the first MAC, a second -nic the second; but the first goes
+     * to MAC 1 when the board's tree has that one alone (AHB80N04R-MH-V3).
+     */
+    {
+        unsigned first = m->n_eth > 1 && nms->flash_file &&
+                         nvt_flash_mac1_only(nms->flash);
+
+        for (i = 0; i < m->n_eth; i++) {
+            n = (first + i) % m->n_eth;
+            dev = qdev_new("nvt-eqos");
+            qemu_configure_nic_device(dev, i == 0, NULL);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->eth[n].base,
+                                    1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[m->eth[n].irq]);
+        }
     }
 
     sysbus_connect_irq(SYS_BUS_DEVICE(nms->flash), 0,
@@ -3897,6 +3988,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
          */
         binfo.smp_loader_start = 0x100;
         binfo.smp_bootreg_addr = NA51103_A32_IO + 0x11200;
+        /* the pen enables its GIC CPU interface to wake on the IPI */
+        binfo.gic_cpu_if_addr = NA51103_A32_IO +
+                                (NA51103_GICC_BASE - NA51103_IO(0));
     }
     arm_load_kernel(cpu[0], machine, &binfo);
 
@@ -3950,7 +4044,9 @@ static void nvt_a64_class_props(ObjectClass *oc)
         mc->default_cpus = config.a64->a53s +                        \
                            config.a64->loader_default;               \
         mc->alias = config.alias;                                    \
-        nvt_a64_class_props(OBJECT_CLASS(mc));                       \
+        if (config.a64->aarch32) {                                   \
+            nvt_a64_class_props(OBJECT_CLASS(mc));                   \
+        }                                                            \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \
                             tag##_class_init, false,                  \

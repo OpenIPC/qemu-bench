@@ -695,7 +695,9 @@ it and starts the A53s at EL3 in AArch64 at 0, into the firmware's BL31
 the AArch32 boards (Xiongmai's V3 NVRs; `nt98331` is an alias) on two
 Cortex-A7s instead, loader, ARMv7 U-Boot and kernel, IO at 0xF0000000, no
 boot core apart; their loader keeps the tree LZMA-packed behind `BCL1`
-inside its own 64 KiB, which the stand-in also finds.
+inside its own 64 KiB, which the stand-in also finds. NA51103 has a second MAC
+at 0x2_F0450000 (SPI 11); the first `-nic` goes to it when the tree has it
+alone. `-kernel` in AArch32 holds CPU1 in QEMU's pen on TOP+0x1200.
 `nt98633` (NA51090, 4 A53s) is the same init with `na51090_map`
 (`NvtA64Map`: the blocks that moved); its default `-smp 5` runs its loader
 through BL31 (nvt-ddrc `na51090`: psdk, the PHY command 11 pattern echo,

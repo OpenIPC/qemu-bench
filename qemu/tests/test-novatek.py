@@ -3390,6 +3390,13 @@ def test_nt98332_boot(qemu, tmp):
     os.unlink(path)
 
 
+def dtb_path(tmp, dtb):
+    path = os.path.join(tmp, 'board.dtb')
+    with open(path, 'wb') as f:
+        f.write(dtb)
+    return path
+
+
 def test_nt98331_a32(qemu, tmp):
     """NA51103 in AArch32 (nt98331, an alias of nt98332), as Xiongmai's
     AHB80N04R-MH-V3 / NBD80N32RA-KL-V3 lay their NOR out: the tree
@@ -3451,7 +3458,44 @@ def test_nt98331_a32(qemu, tmp):
               struct.unpack('<II', qt.read(0, 8)), (0x58000041, 0xD61F0020))
     finally:
         qt.close()
+
+    # the tree's property is the flash's bytes: no NUL promised
+    tree['nvt_info']['NVT_CFG_UBOOT_CFG'] = b'nvt-na51103_a32'
+    dtb = fdt_blob(tree)
+    packed = lzma.compress(dtb, format=lzma.FORMAT_ALONE)
+    img[0xD908:0xD908 + len(packed)] = packed
+    open(path, 'wb').write(img)
+    qt = QTest(qemu, 'nt98331,flash-file=' + path)
+    try:
+        check('an _a32 config with no NUL after it is still AArch32',
+              struct.unpack('<II', qt.read(0, 8)), (0xE51FF004, ub))
+        check('MAC 1 at 0xF0450000 (the AHB80N04R-MH-V3\'s eth1)',
+              qt.readl(0xF0450110) == qt.readl(0xF0440110) != 0, True)
+    finally:
+        qt.close()
     os.unlink(path)
+
+    # -kernel: the image says which; an ARM zImage is AArch32
+    zimg = os.path.join(tmp, 'zImage')
+    with open(zimg, 'wb') as f:
+        f.write(struct.pack('<9I', *([0xE1A00000] * 8 + [0xEA000002])) +
+                struct.pack('<III', 0x016F2818, 0, 0x1000) +
+                bytes(0x1000 - 48))
+    qt = QTest(qemu, 'nt98331', ['-kernel', zimg, '-dtb', dtb_path(tmp, dtb)])
+    try:
+        typer = qt.readl(0xFFF01004)
+        check('-kernel with a zImage: AArch32, the GIC in the 32-bit view, '
+              'two CPUs', (typer >> 5) & 7, 1)
+        check('  the second core in QEMU\'s pen on cpu-release-addr',
+              qt.readl(0xF0011200), 0)
+    finally:
+        qt.close()
+    os.unlink(zimg)
+    out = subprocess.run([qemu, '-M', 'nt98633,aarch32=on', '-display', 'none',
+                          '-nodefaults'], capture_output=True, text=True,
+                         timeout=30)
+    check('nt98633 has no aarch32= (NA51103 only)',
+          out.returncode != 0 and 'aarch32' in out.stderr, True)
 
 
 def test_nt98633(qemu, tmp):

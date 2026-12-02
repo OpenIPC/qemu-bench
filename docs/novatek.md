@@ -3267,9 +3267,17 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
   off. The peripherals are also at `0xF0000000`, and the mask ROM model
   runs the loader on the first core; there is no boot core apart and no
   warm reset. `auto` turns it on when the flash's tree names an `_a32`
-  U-Boot (`/nvt_info/NVT_CFG_UBOOT_CFG`). The cores keep the A53's
-  CPUECTLR and friends (the firmware sets SMPEN), and L2CTLR counts the
-  two.
+  U-Boot (`/nvt_info/NVT_CFG_UBOOT_CFG`), or with `-kernel` when the image
+  is an ARM zImage or an ARM uImage. The cores keep the A53's CPUECTLR
+  and friends (the firmware sets SMPEN), and L2CTLR counts the two. Only
+  the NA51103 machines have the property (`nt98633` does not).
+- **Two MACs.** The second, `eth1@f0450000` (SPI 11), is the
+  AHB80N04R-MH-V3's, with the embedded PHY (its analog block,
+  `phy@f0443800`, is in the first MAC's window); both are `nvt-eqos`,
+  their MII PHY at MDIO address 1. `-nic` goes to MAC 0 and a second one
+  to MAC 1, except when the board's tree has MAC 1 alone: then the first
+  `-nic` is MAC 1's. OpenIPC's nt98331 U-Boot (u-boot#262) gets a `dhcp`
+  lease and `ping`s the host through it.
 - **`nt98331`** is an alias of `nt98332`: the same die, the board's tree
   sizes the DRAM.
 - **The tree in the loader.** These loaders carry the board's tree
@@ -3291,10 +3299,14 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
   copes, or the dumps were stamped with it, cannot be told from the dumps.
 - **The vendor kernel** boots with `-kernel` (the uImage's zImage from the
   romfs), the loader's tree as `-dtb` with `xm_bootargs`' `XmUart:0`, and
-  the U-Boot's bootargs: root on `mtdblock2`, the XM application starts.
-  QEMU's secondary pen sits on the tree's `cpu-release-addr` (TOP+0x1200),
-  but the kernel says "CPU1: failed to boot: -38": how its SMP operations
-  release the second core is not known yet, so it runs on one.
+  the U-Boot's bootargs: root on `mtdblock2`, both CPUs come up ("smp:
+  Brought up 1 node, 2 CPUs") and the XM application starts. Its SMP code
+  writes the secondary entry to each core's `cpu-release-addr`
+  (TOP+0x1200) and then raises `pen_release`, an IPI and SEV; with
+  `-kernel` the second core waits in QEMU's pen on that address, its GIC
+  CPU interface on. From flash it stays off: the loader starts it
+  ("bl_core2_reset", after writing `0xFF80000` to TOP+0x1204) through a
+  register that is not known yet.
 
 ### Not modelled on NT98332
 
