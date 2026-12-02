@@ -2184,6 +2184,16 @@ static void nvt_machine_set_ptz(Object *obj, const char *value, Error **errp)
     s->ptz = g_strdup(value);
 }
 
+/* ptz= is read by novatek_common_init() alone, so only its machines have it */
+static void nvt_machine_add_ptz(ObjectClass *oc)
+{
+    object_class_property_add_str(oc, "ptz",
+        nvt_machine_get_ptz, nvt_machine_set_ptz);
+    object_class_property_set_description(oc, "ptz",
+        "Pan / tilt head (none, ms32006: the stepper driver on I2C 2 with "
+        "its head and IR-cut filter, as on the Reolink E340); default none");
+}
+
 static void nvt_machine_get_flash_jedec(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -2318,11 +2328,6 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
         nvt_machine_get_sensor, nvt_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "Image sensor on I2C 0 (none, sc401ai, sc501ai, imx415); default none");
-    object_class_property_add_str(oc, "ptz",
-        nvt_machine_get_ptz, nvt_machine_set_ptz);
-    object_class_property_set_description(oc, "ptz",
-        "Pan / tilt head (none, ms32006: the stepper driver on I2C 2 with "
-        "its head and IR-cut filter, as on the Reolink E340); default none");
     object_class_property_add_bool(oc, "rtc-crystal",
         nvt_machine_get_rtc_crystal, nvt_machine_set_rtc_crystal);
     object_class_property_set_description(oc, "rtc-crystal",
@@ -2360,6 +2365,7 @@ type_init(nvt_machine_register_types)
         mc->default_ram_size = config.ram_size_default;              \
         mc->max_cpus = nvt_num_cpus(&config);                        \
         mc->default_cpus = nvt_num_cpus(&config);                    \
+        nvt_machine_add_ptz(OBJECT_CLASS(mc));                       \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \
                             tag##_class_init, false,                  \

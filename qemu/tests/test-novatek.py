@@ -5511,6 +5511,23 @@ def test_ptz(qemu, tmp):
     os.unlink(mig)
 
 
+def test_ptz_option(qemu, qemu_aarch64):
+    """ptz= on the machines that cannot attach the head"""
+    print('ptz= outside the NT9856x machines')
+    for q, m in ((qemu, 'nt98533'), (qemu, 'nt98528'),
+                 (qemu_aarch64, 'nt98332')):
+        if not os.path.exists(q):
+            continue
+        try:
+            out = subprocess.run([q, '-M', m + ',ptz=ms32006', '-display',
+                                  'none', '-nodefaults'],
+                                 capture_output=True, text=True, timeout=10)
+            refused = out.returncode == 1 and 'ptz' in out.stderr
+        except subprocess.TimeoutExpired:
+            refused = False                     # it started without one
+        check('%s,ptz=ms32006 is refused' % m, refused, True)
+
+
 def imx415_answers(qt):
     """ipcinfo's probe: the sensor's 7-bit 0x1A, an empty write."""
     sts = i2c_chunk(qt, 2, 0x1A << 1, start=True, stop=True)
@@ -6268,6 +6285,7 @@ def run(args, tmp):
     test_spi_migration(args.qemu, tmp)
     test_imx415_power(args.qemu, tmp)
     test_ptz(args.qemu, tmp)
+    test_ptz_option(args.qemu, args.qemu_aarch64)
     test_rtc_no_crystal(args.qemu, args.qemu_aarch64)
 
     print('%d failure(s)' % failures)
