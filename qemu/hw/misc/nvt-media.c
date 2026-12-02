@@ -66,6 +66,7 @@ struct NvtMediaState {
     uint32_t ll_addr;           /* IPP: the linked list being worked through */
     uint32_t frames;            /* SIE: frames captured, for the pattern */
     uint32_t direct_out;        /* direct mode: outputs this frame goes to */
+    bool direct_frame;          /* direct mode: had this frame's start */
     NvtMediaState *ipp_src;     /* IME: the IFE whose input it finishes */
     uint8_t jpg_q[128];         /* JPEG: luma / chroma quantisation, zig-zag */
     uint32_t jpg_lut;           /* JPEG: the LUT port's select / address */
@@ -713,8 +714,23 @@ static void ipp_direct_frame(NvtMediaState *sie, bool end)
         NvtMediaState *e = ipp_direct_engine(board, d);
         const NvtIppParams *p;
 
-        if (!e) {
+        if (!end) {
+            /*
+             * Whether an engine takes part is settled at the frame's start:
+             * one switched into direct mode during a frame gets no end for
+             * it, nor IME's outputs from a latch set for an earlier frame.
+             */
+            Object *obj = object_resolve_path_component(board, d->name);
+
+            if (obj) {
+                NVT_MEDIA(obj)->direct_frame = e != NULL;
+            }
+        }
+        if (!e || (end && !e->direct_frame)) {
             continue;
+        }
+        if (end) {
+            e->direct_frame = false;
         }
         p = e->engine->opaque;
         if (!end && d->single) {
@@ -1520,6 +1536,7 @@ static void nvt_media_reset(DeviceState *dev)
     s->ive_done = 0;
     s->frames = 0;
     s->direct_out = 0;
+    s->direct_frame = false;
     s->jpg_lut = 0;
     memset(s->jpg_q, 0, sizeof(s->jpg_q));
     if (s->engine->reset) {
@@ -1596,7 +1613,7 @@ static int nvt_media_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -1618,6 +1635,7 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT32_V(venc_bslen, NvtMediaState, 4),
         VMSTATE_BOOL_V(venc_coding, NvtMediaState, 4),
         VMSTATE_UINT32_V(direct_out, NvtMediaState, 5),
+        VMSTATE_BOOL_V(direct_frame, NvtMediaState, 6),
         VMSTATE_END_OF_LIST()
     }
 };

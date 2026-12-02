@@ -100,7 +100,8 @@ plays the vendor drivers (docs/novatek.md):
     it: the engines started, frame start and end from the SIE's frames,
     the single-output enables taken at the start, IME's DRAM-end status,
     path 2 holding the sensor's frame, a frame without a buffer, stop;
-    a list-driven chain left started beside a running SIE untouched;
+    a list-driven chain left started beside a running SIE untouched; an
+    engine put in direct mode during a frame waiting for the next;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it;
@@ -3083,6 +3084,30 @@ def test_ipp_direct(qt):
     qt.writel(SIE + 0x00, 0)
 
 
+def test_ipp_direct_mid_frame(qt):
+    print('nvt-media: an engine put in direct mode during a frame waits for the next')
+    w, h = 64, 48
+    for base in (DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)                   # only IFE runs at first
+    qt.writel(IFE + 0x20, h << 16 | w)
+    qt.writel(IFE + 0x04, 2)
+    qt.writel(IFE + 0x00, 0x22)
+    qt.writel(IPE + 0x04, 2)
+    qt.writel(IPE + 0x54, 0xFFFFFFFF)
+    qt.writel(SIE + 0x00, 0x4)
+    qt.step(FRAME_NS // 3 + 1000)                   # the frame has started
+    qt.writel(IPE + 0x00, 0x22)                     # IPE joins now
+    qt.step(2 * (FRAME_NS // 3))
+    check('no frame end for the frame it joined during',
+          qt.readl(IPE + 0x54), 0)
+    qt.step(FRAME_NS)
+    check('frame start and end from the next frame on',
+          qt.readl(IPE + 0x54) & 0xA, 0xA)
+    for base in (SIE, IPE, IFE):
+        qt.writel(base + 0x00, 0)
+    qt.writel(IPE + 0x54, 0xFFFFFFFF)
+
+
 def test_ipp_list_mode_beside_the_sie(qt):
     print('nvt-media: a list-driven chain is not direct while the SIE runs')
     # lists can leave IME started with its source bit clear; IFE is not
@@ -5872,6 +5897,7 @@ def run(args, tmp):
         test_media_narrow(qt)
         test_ipp_direct(qt)
         test_ipp_list_mode_beside_the_sie(qt)
+        test_ipp_direct_mid_frame(qt)
     finally:
         qt.close()
 
