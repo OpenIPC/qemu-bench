@@ -1,7 +1,8 @@
 /*
  * HiSilicon HDMI TX of the NVR SoCs: the "hisiv100" controller + PHY of
- * the Hi3536CV100 / Hi3536DV100 (and Hi3521DV100 / Hi3531DV100), and the
- * Hi3520DV200's SiI9134 core
+ * the Hi3536CV100 / Hi3536DV100 (and Hi3521DV100 / Hi3531DV100), the
+ * Hi3520DV200's SiI9134 core, and the Hi3536 V100's SiI "imagev200" core
+ * (hisi-hdmi-imagev200, described with its code below)
  *
  * Enough of the transmitter that the vendor HDMI v2 driver (U-Boot's
  * product/hiosd/hdmi/hdmi_v2, the SDK's hi_hdmi.ko) brings it up as on a
@@ -66,6 +67,8 @@
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
+#include "qapi/visitor.h"
+#include "qemu/log.h"
 
 #define TYPE_HISI_HDMITX "hisi-hdmitx"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiHdmiTxState, HISI_HDMITX)
@@ -701,6 +704,169 @@ static void sii_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_sii;
 }
 
+/* ------------------------------------------------------------------ */
+/* hisi-hdmi-imagev200: the Hi3536 V100 transmitter                    */
+/* ------------------------------------------------------------------ */
+
+/*
+ * The Hi3536 V100's HDMI TX is another Silicon Image core (HiSTB's
+ * "imagev200", an HDMI 2.0 TX with MHL): byte registers on a 4-byte
+ * stride over the 64 KiB HDMI_TX block at 0x13010000 (Hi3536 data sheet
+ * memory map). The vendor's U-Boot boot path (product/hiosd/hdmi/hi3536,
+ * platform.c) reaches SiI address A at 0x13010000 + (A - 0x3000) * 4,
+ * pages of 0x100 from 0x3000. What it writes, by SiI address
+ * (si_drv_tx_regs.h):
+ *   0x361a TPI_SC: [0] HDMI (not DVI) output, [3] AV mute
+ *   0x37ba TXPHY_PLL_CTL2: 0x30 PHY powered, 0 off (sPhyPowerSet)
+ *   0x37f8 TXPHY_TMDS_CTL: [4] TMDS output enable (sPutTMDSOnOff)
+ *   0x3222 tx_reg_zone: the PHY's TMDS clock zone (sPhyConfig), 3 for
+ *          up to 74.25 MHz (720p, 1080i), 2 up to 165 MHz (1080p60)
+ * The boot path polls nothing, so storage is enough for it to finish;
+ * the model decodes those registers for a test to read (QOM "tmds",
+ * "phy-power", "hdmi-mode", "av-mute", "tx-zone") and, with trace=on,
+ * logs every access by SiI address. Nothing is transmitted: what a
+ * monitor would show is hisi-vou's console.
+ */
+#define TYPE_HISI_HDMI_IV200 "hisi-hdmi-imagev200"
+OBJECT_DECLARE_SIMPLE_TYPE(HisiHdmiIv200State, HISI_HDMI_IV200)
+
+#define IV200_SIZE          0x10000
+#define IV200_SII_BASE      0x3000
+#define IV200_OFF(a)        (((a) - IV200_SII_BASE) * 4)
+#define IV200_TPI_SC        IV200_OFF(0x361a)
+#define IV200_PLL_CTL2      IV200_OFF(0x37ba)
+#define IV200_TMDS_CTL      IV200_OFF(0x37f8)
+#define IV200_TX_ZONE       IV200_OFF(0x3222)
+
+struct HisiHdmiIv200State {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    bool trace;
+    uint32_t regs[IV200_SIZE / 4];
+};
+
+static bool iv200_tmds(HisiHdmiIv200State *s)
+{
+    return s->regs[IV200_TMDS_CTL / 4] & 0x10;
+}
+
+static uint64_t iv200_read(void *opaque, hwaddr addr, unsigned size)
+{
+    HisiHdmiIv200State *s = HISI_HDMI_IV200(opaque);
+    uint32_t val = s->regs[(addr & ~3) / 4] & 0xff;
+
+    if (s->trace) {
+        qemu_log("hisi-hdmi-imagev200: rd 0x%04x -> 0x%02x\n",
+                 (unsigned)(IV200_SII_BASE + addr / 4), val);
+    }
+    return val;
+}
+
+static void iv200_write(void *opaque, hwaddr addr, uint64_t val,
+                        unsigned size)
+{
+    HisiHdmiIv200State *s = HISI_HDMI_IV200(opaque);
+    bool tmds = iv200_tmds(s);
+
+    addr &= ~3;
+    s->regs[addr / 4] = val & 0xff;
+    if (s->trace) {
+        qemu_log("hisi-hdmi-imagev200: wr 0x%04x <- 0x%02x\n",
+                 (unsigned)(IV200_SII_BASE + addr / 4), (unsigned)val & 0xff);
+    }
+    if (tmds != iv200_tmds(s)) {
+        qemu_log_mask(LOG_UNIMP, "hisi-hdmi-imagev200: TMDS %s (%s, "
+                      "PHY %s, zone %u)\n", iv200_tmds(s) ? "on" : "off",
+                      s->regs[IV200_TPI_SC / 4] & 1 ? "HDMI" : "DVI",
+                      s->regs[IV200_PLL_CTL2 / 4] == 0x30 ? "on" : "off",
+                      s->regs[IV200_TX_ZONE / 4]);
+    }
+}
+
+static const MemoryRegionOps iv200_ops = {
+    .read = iv200_read,
+    .write = iv200_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void iv200_reset(DeviceState *dev)
+{
+    HisiHdmiIv200State *s = HISI_HDMI_IV200(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+}
+
+static bool iv200_get_tmds(Object *obj, Error **errp)
+{
+    return iv200_tmds(HISI_HDMI_IV200(obj));
+}
+
+static bool iv200_get_phy(Object *obj, Error **errp)
+{
+    return HISI_HDMI_IV200(obj)->regs[IV200_PLL_CTL2 / 4] == 0x30;
+}
+
+static bool iv200_get_hdmi(Object *obj, Error **errp)
+{
+    return HISI_HDMI_IV200(obj)->regs[IV200_TPI_SC / 4] & 1;
+}
+
+static bool iv200_get_mute(Object *obj, Error **errp)
+{
+    return HISI_HDMI_IV200(obj)->regs[IV200_TPI_SC / 4] & 8;
+}
+
+static void iv200_get_zone(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    uint32_t zone = HISI_HDMI_IV200(obj)->regs[IV200_TX_ZONE / 4];
+
+    visit_type_uint32(v, name, &zone, errp);
+}
+
+static void iv200_init(Object *obj)
+{
+    HisiHdmiIv200State *s = HISI_HDMI_IV200(obj);
+
+    memory_region_init_io(&s->iomem, obj, &iv200_ops, s,
+                          TYPE_HISI_HDMI_IV200, IV200_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    object_property_add_bool(obj, "tmds", iv200_get_tmds, NULL);
+    object_property_add_bool(obj, "phy-power", iv200_get_phy, NULL);
+    object_property_add_bool(obj, "hdmi-mode", iv200_get_hdmi, NULL);
+    object_property_add_bool(obj, "av-mute", iv200_get_mute, NULL);
+    object_property_add(obj, "tx-zone", "uint32", iv200_get_zone, NULL,
+                        NULL, NULL);
+}
+
+static const Property iv200_properties[] = {
+    DEFINE_PROP_BOOL("trace", HisiHdmiIv200State, trace, false),
+};
+
+static const VMStateDescription vmstate_iv200 = {
+    .name = TYPE_HISI_HDMI_IV200,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(regs, HisiHdmiIv200State, IV200_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void iv200_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    device_class_set_legacy_reset(dc, iv200_reset);
+    device_class_set_props(dc, iv200_properties);
+    dc->vmsd = &vmstate_iv200;
+}
+
 static const TypeInfo hdmi_types[] = {
     {
         .name           = TYPE_HISI_HDMITX,
@@ -715,6 +881,13 @@ static const TypeInfo hdmi_types[] = {
         .instance_size  = sizeof(HisiHdmiSiiState),
         .instance_init  = sii_init,
         .class_init     = sii_class_init,
+    },
+    {
+        .name           = TYPE_HISI_HDMI_IV200,
+        .parent         = TYPE_SYS_BUS_DEVICE,
+        .instance_size  = sizeof(HisiHdmiIv200State),
+        .instance_init  = iv200_init,
+        .class_init     = iv200_class_init,
     },
 };
 

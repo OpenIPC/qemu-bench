@@ -413,6 +413,9 @@ typedef struct HisiSoCConfig {
     /* HDMI TX, the Hi3520DV200's SiI9134 core (hisi-hdmi-sii9134).
      * 0 = none. */
     hwaddr          hdmi_sii_base;
+    /* HDMI TX, the Hi3536 V100's SiI "imagev200" core (hisi-hdmi-imagev200).
+     * 0 = none. */
+    hwaddr          hdmi_iv200_base;
     /* JPGD interrupt (GIC SPI): instantiate hisi-jpgd, the hardware JPEG
      * decoder, for the "hisi-jpgd" register bank instead of a stub, its
      * soft reset at CRG + jpgd_crg_offset bit 0.  0 = stub. */
