@@ -320,6 +320,13 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-jpgd.py']
         run: python3 qemu/tests/test-hisi-jpgd.py
 
+      # The Hi3531A as its vendor 3.10 kernel (mach-hi3531a) needs it: the
+      # CRG20 bus clock, both A9s (GIC targets, CPU1 held by CRG32 bit 4),
+      # the chip ID bytes and the UARTs' PrimeCell IDs at +0xffe0.
+      - name: HiSilicon Hi3531A machine (vendor 3.10 kernel's view)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-hi3531a.py']
+        run: python3 qemu/tests/test-hisi-hi3531a.py
+
       # The Hi3536DV100 video decoder as vfmw drives it: SCD jobs into a
       # wrapping ring (start codes, RBSP), H.264 and H.265 pictures from
       # slice messages (a NAL unit copied in front of the ring included),

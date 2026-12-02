@@ -125,7 +125,7 @@ modelled yet.
 | `hi3520dv400` | Cortex-A7 | 3.18.20 vendor | yes | H.265 single, mobile DVR |
 | `hi3521a` | Cortex-A7 | 4.9.37 from RichStrong | yes | hybrid DVR/NVR + NVP6124B I2C-stub |
 | `hi3521dv100` | Cortex-A7 | 3.18.20 vendor | yes | H.265 dual-A7 sibling of Hi3521A |
-| `hi3531a` | Cortex-A9 | 4.9.37 from RichStrong | yes | first A9 SMP-class (a9mpcore_priv) + XHCI |
+| `hi3531a` | 2x Cortex-A9 | 3.10.0 vendor (OpenIPC hi3531a_lite, Xiongmai AHB7016T-MH-V2), 4.9.37 from RichStrong | yes | a9mpcore_priv, CPU1 from CRG32 bit 4, XHCI |
 | `hi3531dv100` | Cortex-A9 | 3.18.20 vendor | yes | H.265 sibling of Hi3531A |
 | `hi3535` | Cortex-A9 | U-Boot only (OpenIPC `hi3535` NOR image, `flash-file=`) | U-Boot | real Hi3535 map (0x20xxxxxx, DDR 0x80000000): first stage + DDR training in place, VO (hisi-vou) + SiI HDMI, TOE GMAC (xm-dwmac) |
 | `hi3536` | Cortex-A17 (a15) | 4.9.37 backported from vendor 3.10 | yes | flagship — quad A17 + A7 video coproc |
@@ -665,7 +665,7 @@ Notes in [docs/novatek.md](docs/novatek.md#nt98323-na51068).
 
 | Machine | CPU | IRQ | Kernel | Boot tested |
 |---------|-----|-----|--------|-------------|
-| `nt98332` | 2x Cortex-A53, 1 GB | GIC-400 | 4.19.148 vendor (its own DT) | yes² |
+| `nt98332` (alias `nt98331`) | 2x Cortex-A53, 1 GB; 2x Cortex-A7 with `aarch32=on` | GIC-400 | 4.19.148 vendor, AArch64 or ARMv7 (its own DT) | yes² |
 
 Novatek's NA51103 NVR die (NT98331/NT98332/NT98631/NT98632), also in
 `hw/arm/novatek.c`: Novatek's blocks above 4 GiB at `0x2_F0000000`, most of
@@ -684,7 +684,9 @@ emulated XM530 camera on the same QEMU network
 behind the vendor decoder driver) and shows it in its preview window and its
 single-channel view, records it and plays it back. With
 `qemu-boot/fake-ipcam.py` serving H.265 files (`LAN=fake`) both views show
-H.265 too. Notes in
+H.265 too. The V3 boards (AHB80N04R-MH-V3, NT98331; NBD80N32RA-KL-V3) run
+NA51103 in AArch32 -- loader, ARMv7 U-Boot and kernel, no BL31 -- which
+`aarch32=` (auto from the flash's tree) runs on Cortex-A7s. Notes in
 [docs/novatek.md](docs/novatek.md#nt98332-na51103).
 
 ² A Xiongmai NBD80N36RA-KL NVR dump (not distributable, so not in CI).

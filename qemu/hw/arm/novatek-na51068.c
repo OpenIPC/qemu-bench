@@ -211,7 +211,13 @@ static const struct {
 #define NA51068_IRQ_LCD300      10
 #define NA51068_HDMI_BASE       0xFD900000
 #define NA51068_IRQ_HDMI        8
-#define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 */
+#define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
+/*
+ * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
+ * tests and its at24 binding, bus 2 where Xiongmai's NT9832x DVR firmware
+ * looks for its EEPROM (I2C 2, 0x50).  Each is a chip of its own.
+ */
+#define NA51068_EEPROM_BUSES    ((1 << 0) | (1 << 2))
 
 /*
  * The two MACs ("nvt,synopsys_eth", drivers/net/ethernet/novatek/na51068):
@@ -234,6 +240,31 @@ static char *na51068_flash_file;
 
 static char *na51068_boot_file;
 static uint32_t na51068_boot_strap;
+static uint32_t na51068_eeprom_buses = NA51068_EEPROM_BUSES;
+
+static void na51068_get_eeprom_buses(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    visit_type_uint32(v, name, &na51068_eeprom_buses, errp);
+}
+
+static void na51068_set_eeprom_buses(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    uint32_t mask;
+
+    if (!visit_type_uint32(v, name, &mask, errp)) {
+        return;
+    }
+    if (mask >> ARRAY_SIZE(na51068_i2c)) {
+        error_setg(errp, "eeprom-buses 0x%x: the I2C buses are 0..%zu",
+                   mask, ARRAY_SIZE(na51068_i2c) - 1);
+        return;
+    }
+    na51068_eeprom_buses = mask;
+}
 
 static void na51068_get_boot_strap(Object *obj, Visitor *v, const char *name,
                                    void *opaque, Error **errp)
@@ -503,8 +534,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, na51068_i2c[n].base,
                                 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[na51068_i2c[n].irq]);
-        if (n == 0) {
-            /* A 24C02 to talk to: the EVB's buses are empty. */
+        if (na51068_eeprom_buses & (1u << n)) {
             I2CSlave *ee = i2c_slave_new("at24c-eeprom",
                                          NA51068_EEPROM_ADDR);
 
@@ -715,6 +745,13 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "flash-file", "SPI NOR image on the SPI020 (or a 128 / "  \
             "256 MiB SPI NAND image); writes go back to it");        \
+        object_class_property_add(OBJECT_CLASS(mc), "eeprom-buses",  \
+            "uint32", na51068_get_eeprom_buses,                      \
+            na51068_set_eeprom_buses, NULL, NULL);                   \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "eeprom-buses", "I2C buses with a 24C02 at 0x50, a mask "\
+            "(default 0x5: bus 0, the SDK's, and bus 2, where "      \
+            "Xiongmai's firmware looks)");                           \
     }                                                                \
     DEFINE_MACHINE_ARM(namestr, tag##_machine_init)
 
