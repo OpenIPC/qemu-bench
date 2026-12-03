@@ -11,11 +11,10 @@
  * Reply frame (McuServer dvr/bin/McuServer, sub_BF58): a 0xFC 0xA0 0xAF
  * 0xD8 sync, a length byte, then that many bytes: a command byte and its
  * payload, no checksum.  Command 5 is the profile; its 16-byte payload is
- * matched against McuServer's table (sub_BCEC) to a model string.  This
- * chip answers the profile request (command byte 0x05) with the payload
- * for "16CH-480-iCatch-ALPU", a 16-channel unit -- the four NVP1104
- * decoders this board carries.  (The exact 16 bytes are the table key in
- * McuServer for that model.)
+ * matched against McuServer's table (sub_BCEC) to a model string, which
+ * dvr_box then maps to the platform the app checks.  This chip answers
+ * with McuServer's table key for "16CH-480A", a 16-channel unit (the four
+ * NVP1104 decoders this board carries), which dvr_box maps to Hi3520_1.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -104,7 +103,12 @@ static int hisi_mcu_chr_write(Chardev *chr, const uint8_t *buf, int len)
          * model promptly and keeps McuServer from falling back to its
          * hardcoded default profile.
          */
-        if (buf[i] == 1 || buf[i] == 3 || buf[i] == MCU_REQ_PROFILE) {
+        /*
+         * Every reply is the same profile frame, so one still waiting for
+         * the UART is enough: polls while it drains add nothing.
+         */
+        if ((buf[i] == 1 || buf[i] == 3 || buf[i] == MCU_REQ_PROFILE) &&
+            fifo8_is_empty(&m->outbuf)) {
             hisi_mcu_reply(m, MCU_REQ_PROFILE,
                            mcu_profile_16ch, sizeof(mcu_profile_16ch));
         }

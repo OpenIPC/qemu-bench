@@ -233,6 +233,18 @@ static uint8_t alpu_recv(I2CSlave *i2c)
     return s->resp_pos < sizeof(s->resp) ? s->resp[s->resp_pos++] : 0;
 }
 
+static void alpu_reset(DeviceState *dev)
+{
+    NeowineAlpuState *s = NEOWINE_ALPU(dev);
+
+    s->got_reg = false;
+    s->reg = 0;
+    s->data_len = 0;
+    s->resp_pos = 0;
+    memset(s->data, 0, sizeof(s->data));
+    memset(s->resp, 0, sizeof(s->resp));
+}
+
 static const VMStateDescription vmstate_neowine_alpu = {
     .name = TYPE_NEOWINE_ALPU,
     .version_id = 1,
@@ -258,6 +270,7 @@ static void alpu_class_init(ObjectClass *klass, const void *data)
     k->send = alpu_send;
     k->recv = alpu_recv;
     dc->vmsd = &vmstate_neowine_alpu;
+    device_class_set_legacy_reset(dc, alpu_reset);
 }
 
 static const TypeInfo alpu_info = {

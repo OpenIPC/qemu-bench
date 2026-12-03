@@ -10,11 +10,15 @@
  *     ending the transfer, because the vendor driver drives the ACK bit
  *     high after every byte it reads yet keeps going (the NeoWine ALPU
  *     copy-protection chip is read eight bytes at a time this way).
- *   - While a slave is clocking out read data, it ignores SDA going
- *     high: the driver turns its SDA pin into an input every read bit to
- *     sample the line, and the PL061's pull-up reports that release as a
- *     rising edge, which must not be mistaken for a STOP.  A real
- *     START/STOP arrives as a falling edge and still resynchronises.
+ *   - It ignores one rising SDA edge per read byte: the driver pulls SDA
+ *     low between bytes, raises SCL for the byte's first bit and only
+ *     then turns its SDA pin into an input to sample, and the PL061's
+ *     pull-up reports that release as SDA rising while SCL is high.  That
+ *     is not a STOP.  A STOP (SDA rising while SCL is high at any other
+ *     time) still ends the transfer; the driver's own STOP, an SCL pulse
+ *     and then SDA low, SCL high, SDA high, lands in a later SCL-high
+ *     phase.  Its leading SCL pulse clocks one byte more out of the
+ *     slave, which the driver discards.
  *
  * The slave's own open-drain level is driven back to the controller's
  * input; the controller supplies the pull-up that makes a released line
@@ -57,6 +61,7 @@ struct HisiGpioI2CState {
     int device_out;
     int current_addr;
     uint8_t buffer;
+    bool byte_start;        /* SCL high since a read byte's first clock */
 };
 
 static int gi2c_ret(HisiGpioI2CState *s, int level)
@@ -84,8 +89,8 @@ static void gi2c_set(HisiGpioI2CState *s, int line, int level)
             s->state = SENDING_BIT7;
             s->current_addr = -1;
             gi2c_ret(s, 1);
-        } else if (s->state >= RECEIVING_BIT7 && s->state <= SENDING_ACK) {
-            /* release-to-sample during a read: not a STOP, ignore */
+        } else if (s->byte_start) {
+            /* release-to-sample of a read byte's first bit: not a STOP */
         } else {                        /* STOP */
             if (s->current_addr >= 0) {
                 i2c_end_transfer(s->bus);
@@ -102,6 +107,7 @@ static void gi2c_set(HisiGpioI2CState *s, int line, int level)
         return;
     }
     s->last_clock = level;
+    s->byte_start = false;
     if (level == 0) {
         gi2c_ret(s, 1);                 /* release at clock low */
         return;
@@ -136,6 +142,7 @@ static void gi2c_set(HisiGpioI2CState *s, int line, int level)
 
     case RECEIVING_BIT7:
         s->buffer = i2c_recv(s->bus);
+        s->byte_start = true;
         /* fall through */
     case RECEIVING_BIT6 ... RECEIVING_BIT0:
         data = s->buffer >> 7;
@@ -177,6 +184,7 @@ static void gi2c_reset(DeviceState *dev)
     s->device_out = 1;
     s->current_addr = -1;
     s->buffer = 0;
+    s->byte_start = false;
 }
 
 static void gi2c_realize(DeviceState *dev, Error **errp)
@@ -200,6 +208,7 @@ static const VMStateDescription vmstate_hisi_gpio_i2c = {
         VMSTATE_INT32(device_out, HisiGpioI2CState),
         VMSTATE_INT32(current_addr, HisiGpioI2CState),
         VMSTATE_UINT8(buffer, HisiGpioI2CState),
+        VMSTATE_BOOL(byte_start, HisiGpioI2CState),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -65,6 +65,15 @@ static uint8_t nvp1104_recv(I2CSlave *i2c)
     return reg == NVP1104_ID_REG ? s->id : s->regs[reg];
 }
 
+static void nvp1104_reset(DeviceState *dev)
+{
+    Nvp1104State *s = NEXTCHIP_NVP1104(dev);
+
+    memset(s->regs, 0, sizeof(s->regs));
+    s->reg = 0;
+    s->got_reg = false;
+}
+
 static const Property nvp1104_properties[] = {
     DEFINE_PROP_UINT8("id", Nvp1104State, id, 0x73),
 };
@@ -91,6 +100,7 @@ static void nvp1104_class_init(ObjectClass *klass, const void *data)
     k->send = nvp1104_send;
     k->recv = nvp1104_recv;
     device_class_set_props(dc, nvp1104_properties);
+    device_class_set_legacy_reset(dc, nvp1104_reset);
     dc->vmsd = &vmstate_nvp1104;
 }
 

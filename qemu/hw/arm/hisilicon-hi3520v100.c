@@ -88,6 +88,7 @@
 #include "hw/core/split-irq.h"
 #include "hw/i2c/i2c.h"
 #include "chardev/char.h"
+#include "migration/vmstate.h"
 #include "hw/irq.h"
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
@@ -132,6 +133,7 @@ struct Hi3520v100MachineState {
     DeviceState *sysctl;
     ARMCPU *slave;          /* NULL when the ARM926 is the only core */
     bool slave_run;
+    bool remapped;          /* SC_CTRL bit 8 has dropped the boot alias */
 };
 
 /*
@@ -189,6 +191,7 @@ static void hi3520v100_remap_clear(void *opaque, int n, int level)
     Hi3520v100MachineState *s = opaque;
 
     if (level) {
+        s->remapped = true;
         memory_region_set_enabled(&s->boot_alias, false);
     }
 }
@@ -218,9 +221,41 @@ static void hi3520v100_reset(void *opaque)
 {
     Hi3520v100MachineState *s = opaque;
 
+    /*
+     * The CPUs' own reset powers the ARM926 off again (start-powered-off)
+     * and the sysctl run bit returns to its reset value, so only the
+     * machine's view of both needs resetting here.
+     */
+    s->remapped = false;
     memory_region_set_enabled(&s->boot_alias, true);
     s->slave_run = false;
 }
+
+static int hi3520v100_post_load(void *opaque, int version_id)
+{
+    Hi3520v100MachineState *s = opaque;
+
+    memory_region_set_enabled(&s->boot_alias, !s->remapped);
+    return 0;
+}
+
+/*
+ * State the machine keeps outside its devices: whether the boot alias
+ * is gone (the sysctl does not redrive its outputs on load) and whether
+ * the slave was released (the run-bit callback compares against it; the
+ * ARM926's power state itself migrates with the CPU).
+ */
+static const VMStateDescription vmstate_hi3520v100 = {
+    .name = "hi3520v100",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .post_load = hi3520v100_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(remapped, Hi3520v100MachineState),
+        VMSTATE_BOOL(slave_run, Hi3520v100MachineState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 /* -kernel on the master: the slave stays parked until a release */
 static void hi3520v100_write_secondary(ARMCPU *cpu,
@@ -297,6 +332,18 @@ static void hi3520v100_init(MachineState *machine)
         error_report("hi3520v100: kernel-core=slave needs -kernel");
         exit(1);
     }
+    /* DDR1 sits at 0xE0000000: at most 512 MiB below 4 GiB */
+    if (machine->ram_size > 4 * GiB - HI3520V100_DDR1) {
+        error_report("hi3520v100: -m must be at most 512M (DDR1 at 0x%x)",
+                     HI3520V100_DDR1);
+        exit(1);
+    }
+    /* the slave's 32 MiB come first; the master needs RAM above them */
+    if (!slave_only &&
+        machine->ram_size <= HI3520V100_MASTER_RAM - HI3520V100_DDR1) {
+        error_report("hi3520v100: -m must exceed 32M (the slave's share)");
+        exit(1);
+    }
     if (slave_only) {
         master = arm926 = hi3520v100_cpu(ARM_CPU_TYPE_NAME("arm926"), false);
     } else {
@@ -327,6 +374,7 @@ static void hi3520v100_init(MachineState *machine)
                              0, nor_len);
     memory_region_add_subregion_overlap(sysmem, 0, &s->boot_alias, 1);
     qemu_register_reset(hi3520v100_reset, s);
+    vmstate_register_any(NULL, &vmstate_hi3520v100, s);
 
     /* kernel-core=slave: no master, its VIC interrupts nothing */
     vic[0] = sysbus_create_simple("pl190", HI3520V100_VIC_MASTER, NULL);

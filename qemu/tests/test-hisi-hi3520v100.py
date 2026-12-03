@@ -27,7 +27,10 @@ What the vendor U-Boot 2008.10 and the 2.6.24 kernel rely on
     python3 qemu/tests/test-hisi-hi3520v100.py [--qemu PATH]
 """
 import argparse
+import json
 import os
+import shutil
+import socket
 import struct
 import subprocess
 import sys
@@ -62,10 +65,14 @@ def _alpu_start(q):
 
 
 def _alpu_stop(q):
+    # gpioi2c.ko's i2c_stop_bit: a clock pulse, then SDA low, SCL high,
+    # and SDA rising while SCL is high
     q.writel(GDIR, q.readl(GDIR) | 3)
+    _scl(q, 1)
+    _scl(q, 0)
     _sda(q, 0)
     _scl(q, 1)
-    _sda(q, 1)                          # SDA rises while SCL high = STOP
+    _sda(q, 1)
 
 
 def _alpu_send(q, byte):
@@ -139,6 +146,65 @@ def check(cond, what):
     print(('ok   ' if cond else 'FAIL ') + what)
     if not cond:
         fails += 1
+
+
+def nvp_reg(q, addr, reg, val=None):
+    """Write (val) or read one NVP1104 register over the bit-banged bus."""
+    _alpu_start(q)
+    _alpu_send(q, addr << 1)
+    _alpu_send(q, reg)
+    if val is not None:
+        _alpu_send(q, val)
+        _alpu_stop(q)
+        return None
+    _alpu_start(q)
+    _alpu_send(q, (addr << 1) | 1)
+    v = _alpu_recv(q)
+    _alpu_stop(q)
+    return v
+
+
+def reset_test(qemu, img_path):
+    """A system reset restores the boot alias and the decoders' registers."""
+    tmp = tempfile.mkdtemp()
+    qmp_path = os.path.join(tmp, 'qmp.sock')
+    q = QTest(qemu, 'hi3520v100,flash-file=' + img_path,
+              ('-qmp', 'unix:%s,server=on,wait=off' % qmp_path))
+    try:
+        nvp_reg(q, 0x38, 0x40, 0x5a)
+        before = nvp_reg(q, 0x38, 0x40)
+        q.writel(SYSCTL, q.readl(SYSCTL) | 0x100)     # drop the boot alias
+        alias_off = q.readl(0) != q.readl(NOR)
+        qmp = socket.socket(socket.AF_UNIX)
+        qmp.connect(qmp_path)
+        f = qmp.makefile('rw', buffering=1)
+        f.readline()                                # greeting
+        for c in ('qmp_capabilities', 'system_reset'):
+            f.write(json.dumps({'execute': c}) + '\n')
+            f.flush()
+            while 'return' not in json.loads(f.readline()):
+                pass
+        qmp.close()
+        q.cmd('clock_step 1000000')                 # let the reset run
+        check(before == 0x5a and nvp_reg(q, 0x38, 0x40) == 0,
+              'reset: NVP1104 registers back to 0 (0x%x before)' % before)
+        check(alias_off and q.readl(0) == q.readl(NOR),
+              'reset: the NOR boot alias is back at 0')
+    finally:
+        q.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+def ram_size_test(qemu, img_path):
+    """-m outside 32M..512M is refused instead of building a broken map."""
+    for size, why in (('1G', 'over 512M'), ('32M', 'no master RAM')):
+        r = subprocess.run(
+            [qemu, '-M', 'hi3520v100,flash-file=' + img_path, '-m', size,
+             '-display', 'none', '-nodefaults', '-S'],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            timeout=30)
+        check(r.returncode != 0 and '-m must' in r.stderr,
+              '-m %s refused (%s)' % (size, why))
 
 
 def release_test(qemu, img_path):
@@ -296,6 +362,8 @@ def main():
     data = open(img_path, 'rb').read()
     check(data[0x40000:0x40002] == b'\xa5\x5a',
           'the programmed word is written back to the image')
+    reset_test(args.qemu, img_path)
+    ram_size_test(args.qemu, img_path)
     release_test(args.qemu, img_path)
     os.unlink(img_path)
     os.rmdir(tmp)
