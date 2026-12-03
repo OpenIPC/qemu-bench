@@ -2550,10 +2550,23 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | PWM (3 channels) | `0xFE6C0000` | 43 | `nvt-na51068-pwm`, `/machine/pwm` |
 | IR receiver | `0xFE540000` | 65 | `nvt-na51068-ir`, `/machine/ir` |
 | Thermal | `0xFE2C0000` | | `nvt-thermal`, `/machine/thermal` |
+| Video capture (VCAP316) | `0xF9D00000` | 5 | `nvt-vcap316`, `na51068=on`, `/machine/vcap` |
 | PAD, AHBC, DDR arbiters | `0xFE040000`, `0xFE840000`, `0xFC400000` / `0xFD600000` | | storage |
 
+The capture block is NA51103's VCAP316 model (see the NT98332 section)
+in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
+OpenIPC's `drivers/na51068` `open_vcap316_common` use: channels `0x280`
+apart; 16 mask windows (`+0x28`..`+0xA7`) move the source crop, scaler,
+MD region, target crop, DMA, MD DMA and border blocks up by `0x40`
+(`+0xA8`, `+0xC8`, `+0x178`, `+0x1D0`, `+0x1F0`, `+0x230`, `+0x240`);
+LL_CUR / LL_NEXT are at `+0x260` / `+0x268`; the window and its LLI SRAM
+end at `0x18000`; the capability reads 16 mask windows. Frames are the
+model's test pattern, motion detection its moving square.
+`qemu/tests/test-nvt-vcap316.py` runs its link-list and MD checks on
+`nt98323` and `nt98321` too.
+
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VCAP, VPE, DEI, OSG, the codecs, the displays, audio, the DSP, CNN,
+(VPE, DEI, OSG, the codecs, the displays, audio, the DSP, CNN,
 GM2D and TSE). A boot of the SDK kernel with every driver below enabled
 logs no unimplemented access outside them.
 
@@ -2865,7 +2878,7 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 ### Not modelled on NT98323
 
-- The media engines: VCAP, VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
+- The media engines: VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
   TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
   scaler filters, blending and colour conversions (planes are scaled by
   nearest pixel, placed and stacked in mixer order, alpha is on/off).
