@@ -31,9 +31,9 @@
  * on the two nvt-ftdmac020s and the FTDMAC030), and the HDAL media
  * engines the open video-process drivers use (nvt-engine): the VPE321
  * scaler (work=vpe321), the OSG, the DEI321 deinterlacer, and the GM2D
- * 2D engine with the SSCA scaler.  What is left is the other media
- * blocks (LCD210, TVE100, DSP, CNN, TSE): their windows read as zero
- * and are logged under -d unimp.
+ * 2D engine with the SSCA scaler, and the CVBS path: LCD210 and the
+ * TVE100 (nvt-lcd210.c).  What is left is the other media blocks (DSP,
+ * CNN, TSE): their windows read as zero and are logged under -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -98,8 +98,8 @@ static const struct {
 } na51068_windows[] = {
     { "na51068-periph1", 0xFA000000, 0x00A00000 },
     { "na51068-periph2", 0xFC000000, 0x01000000 },
-    { "na51068-periph3", 0xFD000000, 0x01000000 },  /* LCD210, ... */
-    { "na51068-tve",     0xFAD00000, 0x00100000 },  /* TVE100, the DACs */
+    { "na51068-periph3", 0xFD000000, 0x01000000 },
+    { "na51068-tve",     0xFAD00000, 0x00100000 },  /* around TVE100 */
     { "na51068-periph",  0xFE000000, 0x00D00000 },
     { "na51068-media",   0xF8000000, 0x01C00000 },  /* DSP, VCAP, SATA, USB */
 };
@@ -230,6 +230,10 @@ static const struct {
 #define NA51068_IRQ_OSG         23
 #define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
 #define NA51068_IRQ_LCD300      10
+#define NA51068_LCD210_BASE     0xFDB00000  /* lcd200@fdb00000, SPI 12 */
+#define NA51068_IRQ_LCD210      12
+#define NA51068_TVE_BASE        0xFAD00000  /* tve100@0, SPI 33 */
+#define NA51068_IRQ_TVE         33
 /* the codecs: h26xenc@fc600000 (its codec 0x3000 in), jpg@fac00000 */
 #define NA51068_VENC_BASE       0xFC603000
 #define NA51068_IRQ_VENC        7
@@ -1060,8 +1064,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
 
     /*
      * The display path: LCD310 (the SDK's "lcd300") scans out over the
-     * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210 and
-     * the TVE100 (CVBS) stay in the unimplemented windows.
+     * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210
+     * and the TVE100 (CVBS) come after it: theirs is the second console.
      */
     dev = qdev_new("nvt-lcd300");
     qdev_prop_set_bit(dev, "vtc", true);
@@ -1076,6 +1080,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_HDMI_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_HDMI]);
+    nvt_cvbs_create(machine, NA51068_LCD210_BASE, pic[NA51068_IRQ_LCD210],
+                    NA51068_TVE_BASE, pic[NA51068_IRQ_TVE]);
 
     /*
      * The video capture block (vcap316_common.ko): NA51103's VCAP316

@@ -1498,6 +1498,25 @@ static int nvt_flash_node(const void *fdt, bool nand)
     return node;
 }
 
+void nvt_cvbs_create(MachineState *machine, hwaddr lcd, qemu_irq lcd_irq,
+                     hwaddr tve, qemu_irq tve_irq)
+{
+    DeviceState *t = qdev_new("nvt-tve100");
+    DeviceState *l = qdev_new("nvt-lcd210");
+
+    object_property_add_child(OBJECT(machine), "tve100", OBJECT(t));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(t), 0, tve, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, tve_irq);
+
+    l->id = g_strdup("lcd210");         /* screendump file lcd210 */
+    object_property_set_link(OBJECT(l), "tve", OBJECT(t), &error_fatal);
+    object_property_add_child(OBJECT(machine), "lcd210", OBJECT(l));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(l), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(l), 0, lcd, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(l), 0, lcd_irq);
+}
+
 void nvt_flash_boot(NvtFlashState *flash, uint64_t ram_size, bool a64)
 {
     g_autofree uint8_t *fdt = NULL;
@@ -2954,6 +2973,7 @@ struct NvtA64Map {
     bool media_na51090;                 /* the decoder, VPE: NA51090 layouts */
     bool vcap;                          /* the capture block (nvt-vcap316) */
     bool xm_board_chips;                /* Xiongmai's (nvt_xm_chips()) */
+    bool lcd210;                        /* LCD210 + TVE100 (nvt-lcd210.c) */
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -3055,7 +3075,6 @@ static const hwaddr na51103_testers[] = {
 static const NvtA64Bank na51103_regbanks[] = {
     { "nvt-ddrc",   NA51103_IO(0x00000000), 0x10000 },
     { "nvt-pad",    NA51103_PAD_BASE,       0x10000 },
-    { "nvt-lcd200", NA51103_IO(0x00820000), 0x10000 },
     { "nvt-usb-phy", NA51103_IO(0x004E0000), 0x1000 },
     { "nvt-usb-phy2", NA51103_IO(0x004F0000), 0x1000 },
 };
@@ -3181,6 +3200,7 @@ static const NvtA64Map na51103_map = {
     .banks = NVT_A64_LIST(na51103_regbanks),
     .vcap = true,
     .xm_board_chips = true,
+    .lcd210 = true,
 };
 
 /*
@@ -4412,6 +4432,10 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
 
     dev = sysbus_create_simple("nvt-lcd300", NA51103_IO(0x00800000), pic[18]);
     sysbus_create_simple("nvt-hdmi", NA51103_IO(0x00880000), pic[52]);
+    if (m->lcd210) {
+        nvt_cvbs_create(machine, NA51103_IO(0x00820000), pic[20],
+                        NA51103_IO(0x00840000), pic[51]);
+    }
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51090", m->media_na51090);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));

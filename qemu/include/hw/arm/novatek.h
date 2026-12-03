@@ -21,6 +21,8 @@
 #define HW_ARM_NOVATEK_H
 
 #include "exec/hwaddr.h"
+#include "hw/boards.h"
+#include "hw/irq.h"
 
 /* The A64 dies' block map (novatek.c): NA51103's or NA51090's */
 typedef struct NvtA64Map NvtA64Map;
@@ -50,6 +52,16 @@ typedef struct NvtFlashState NvtFlashState;
  * a branch to U-Boot at 0 (novatek.c).
  */
 void nvt_flash_boot(NvtFlashState *flash, uint64_t ram_size, bool a64);
+
+/*
+ * The CVBS / VGA display path: LCD210 and the TVE100 behind it
+ * (hw/display/nvt-lcd210.c), /machine/lcd210 and /machine/tve100.
+ * LCD210's picture is a console of its own, QOM id "lcd210"
+ * ("screendump file lcd210"): create it after LCD310's, which stays
+ * the first (novatek.c).
+ */
+void nvt_cvbs_create(MachineState *machine, hwaddr lcd, qemu_irq lcd_irq,
+                     hwaddr tve, qemu_irq tve_irq);
 
 /* The mask ROM model's per-chip setting (nvt-bootrom.c) */
 typedef struct NvtRomConfig {

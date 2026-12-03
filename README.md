@@ -987,6 +987,7 @@ qemu/
 ├── hw/misc/nvt-engine.c         # HDAL media engines: link lists, job done
 ├── hw/misc/nvt-hdmi.c           # NA51103 HDMI TX status (clock stable, mute)
 ├── hw/display/nvt-lcd300.c      # NA51103 LCD300: vsync, channel scan-out
+├── hw/display/nvt-lcd210.c      # NA51103 / NA51068 LCD210 + TVE100: the CVBS / VGA console
 ├── hw/misc/nvt-h26xdec.c        # NA51103 H.26x decoder: link lists, libavcodec
 ├── hw/misc/nvt-top.c            # TOP: pinmux storage, chip ID
 ├── hw/misc/nvt-cg.c             # Clock generator: PLL ratios, gates, resets

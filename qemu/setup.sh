@@ -254,6 +254,7 @@ cp qemu/hw/misc/nvt-gm2d.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-hdmi.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-h26xdec.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/display/nvt-lcd300.c     "$QEMU_DIR/hw/display/"
+cp qemu/hw/display/nvt-lcd210.c     "$QEMU_DIR/hw/display/"
 cp qemu/hw/display/nvt-ide.c        "$QEMU_DIR/hw/display/"
 cp qemu/hw/display/nvt-dsi.c        "$QEMU_DIR/hw/display/"
 cp qemu/hw/timer/nvt-timer.c        "$QEMU_DIR/hw/timer/"
@@ -977,7 +978,7 @@ else
         fi
     done
 fi
-for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c misc/poe-pse misc/lt8619c misc/ds18b20 misc/at24c-blocks; do
+for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-lcd210 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c misc/poe-pse misc/lt8619c misc/ds18b20 misc/at24c-blocks; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"

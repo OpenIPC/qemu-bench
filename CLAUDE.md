@@ -728,7 +728,9 @@ Do not edit the vendor device tree from machine code; board settings go in
 the U-Boot environment in the image (`qemu-boot/uboot-env.py`). Its media
 blocks are `nvt-engine` instances (fire, run the link list, report done; no
 pixels), `nvt-dai`, `nvt-lcd300` (CTRL bit 31 is an update request the
-frame clears; the driver writes nothing while it is set) and `nvt-hdmi`.
+frame clears; the driver writes nothing while it is set) and `nvt-hdmi`;
+the CVBS path, LCD210 and TVE100, is `nvt-lcd210` / `nvt-tve100` (also on
+NA51068), the second console (`screendump f.ppm lcd210`).
 Its decoder (`nvt-h26xdec`) runs h26xdec.ko's link lists and decodes H.264
 and H.265 with libavcodec when pkg-config finds it (H.265 has its own
 banks at 0x2000/0x2800, and 0x211C is an error register, not a done

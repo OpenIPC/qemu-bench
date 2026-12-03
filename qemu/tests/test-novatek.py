@@ -6029,6 +6029,218 @@ def test_nt98323_display(qemu, tmp):
         qt.close()
 
 
+def screendump_head(mon, ppm, device):
+    """A screendump of one display device's console: (w, h, pixel(x, y))"""
+    if os.path.exists(ppm):
+        os.unlink(ppm)
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(mon)
+    c.sendall(('screendump %s %s\n' % (ppm, device)).encode())
+    data = b''
+    for i in range(100):
+        if os.path.exists(ppm):
+            data = open(ppm, 'rb').read()
+            hdr = data.split(b'\n', 3)
+            if len(hdr) == 4:
+                w, h = map(int, hdr[1].split())
+                if len(hdr[3]) >= w * h * 3:
+                    break
+        time.sleep(0.05)
+    c.close()
+    hdr = data.split(b'\n', 3)
+    w, h = map(int, hdr[1].split())
+    px = hdr[3]
+
+    def pixel(x, y):
+        return tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3])
+    return w, h, pixel
+
+
+def cvbs_mode(qt, lcd, pal):
+    """LCD210 in BT.656 as open_flcd200-drv's lcd200_hw_set_mode() sets it
+    (lcd200_logic.h): the CCIR words, the size in the RGB timing words,
+    BT.656 and enable in FEATURE"""
+    xres, yres = 720, 576 if pal else 480
+    f0, f1, hblk, vb = (1, 313, 140, (22, 25, 2)) if pal else \
+        (4, 266, 134, (22, 23, 0))
+    lines = yres + sum(vb)
+    qt.writel(lcd + 0x000, qt.readl(lcd) & ~1)
+    qt.writel(lcd + 0x204, 2)
+    qt.writel(lcd + 0x208, lines << 12 | (hblk + xres) * 2 + 8)
+    qt.writel(lcd + 0x20C, f1 << 12 | f0)
+    qt.writel(lcd + 0x210, vb[1] << 12 | vb[0])
+    qt.writel(lcd + 0x214, vb[2])
+    qt.writel(lcd + 0x218, (yres // 2) << 12 | yres // 2)
+    qt.writel(lcd + 0x21C, hblk * 2)
+    qt.writel(lcd + 0x224, xres * 2)
+    qt.writel(lcd + 0x004, 0x400)
+    qt.writel(lcd + 0x100, 0xFFFFFF00 | (xres // 16 - 1))
+    qt.writel(lcd + 0x104, 0x3F0000 | (yres - 1))
+    qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 1)) | 1 << 13 | 1)
+
+
+def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
+    """LCD210 (nvt-lcd210) and the TVE100 behind it: the second console,
+    QOM id lcd210, programmed as open_flcd200-drv / open_nvt_tve100 do"""
+    print('%s: LCD210 + TVE100 (CVBS)' % machine)
+    mon = os.path.join(tmp, machine + '-cvbs.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    ppm = os.path.join(tmp, machine + '-cvbs.ppm')
+    try:
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('off: the TV encoder\'s NTSC, 720x480, black',
+              (w, h, pix(360, 240)), (720, 480, (0, 0, 0)))
+        size, _ = screendump_ppm(mon, os.path.join(tmp, machine + '-0.ppm'),
+                                 1280 * 720 * 3)
+        check('the first console is still LCD310\'s (1280x720)', size,
+              b'1280 720')
+        # image 0: RGB565, red left half, blue right half, a white line 8
+        fb = ram + 0x1000000
+        line = struct.pack('<H', 0xF800) * 360 + struct.pack('<H', 0x1F) * 360
+        qt.write(fb, line * 576)
+        qt.write(fb + 8 * 1440, struct.pack('<H', 0xFFFF) * 720)
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x318, 4)                       # image 0 RGB565
+        cvbs_mode(qt, lcd, False)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('NTSC: 720x480, image 0 red | blue, line 8 white',
+              (w, h, pix(100, 240), pix(600, 240), pix(360, 8)),
+              (720, 480, (255, 0, 0), (0, 0, 255), (255, 255, 255)))
+        # the vendor U-Boot (NBD80N32RA-KL): no 0x318, PANEL_PARAM 0x84
+        # ([2:0] 4: 16 bits a pixel), FEATURE 0x26001: the pattern
+        # generator's bars; without bit 14, image 0 as RGB565
+        qt.writel(lcd + 0x318, 0)
+        qt.writel(lcd + 0x004, 0x84)
+        qt.writel(lcd + 0x000, 0x26001)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('the vendor U-Boot\'s FEATURE 0x26001: colour bars',
+              (pix(45, 240), pix(135, 240), pix(675, 240)),
+              ((255, 255, 255), (255, 255, 0), (0, 0, 0)))
+        qt.writel(lcd + 0x000, 0x22001)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('no 0x318: image 0 RGB565 by PANEL_PARAM [2:0]',
+              (pix(100, 240), pix(600, 240)), ((255, 0, 0), (0, 0, 255)))
+        qt.writel(lcd + 0x318, 4)
+        qt.writel(lcd + 0x004, 0x400)
+        qt.writel(lcd + 0x000, 1 << 13 | 1)
+        # the frame interrupt: bit 2, at 30 Hz, write 1 to clear
+        qt.cmd('irq_intercept_out /machine/lcd210 sysbus-irq')
+        qt.writel(lcd + 0x00C, 0xF)
+        qt.writel(lcd + 0x008, 4)
+        qt.step(34 * 1000 * 1000)
+        check('frame done (status bit 2) and the interrupt',
+              (qt.readl(lcd + 0x010) & 4, qt.irqs.get(0)), (4, True))
+        qt.writel(lcd + 0x00C, 4)
+        check('cleared', (qt.readl(lcd + 0x010) & 4, qt.irqs.get(0)),
+              (0, False))
+        # the TV encoder: PAL against 525-line frames: no picture
+        qt.writel(tve + 0x00, 2)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('TVE PAL, LCD210 NTSC frames: 720x576, black',
+              (w, h, pix(100, 240)), (720, 576, (0, 0, 0)))
+        cvbs_mode(qt, lcd, True)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('both PAL: 720x576, line 575 of image 0 shown',
+              (w, h, pix(100, 575), pix(700, 300)),
+              (720, 576, (255, 0, 0), (0, 0, 255)))
+        qt.writel(tve + 0x44, 3)                        # CVBS DAC down
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('CVBS DAC powered down (TV_DEV_SET_EN 0): black',
+              pix(100, 100), (0, 0, 0))
+        qt.writel(tve + 0x44, 0)
+        qt.writel(tve + 0x08, 1 << 5)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('TVE OUTPUT_CTRL blue', pix(100, 100), (0, 0, 255))
+        qt.writel(tve + 0x08, 0)
+        # sub picture 1: ARGB1555 128x64 at (64, 32), its lines 128 apart:
+        # green, the left 16 columns alpha 0; blending on, sub picture 1's
+        # weight ([7:0]) 255: opaque
+        fb1 = ram + 0x1200000
+        qt.write(fb1, (struct.pack('<H', 0x03E0) * 16 +
+                       struct.pack('<H', 0x83E0) * 112) * 64)
+        qt.writel(lcd + 0x024, fb1)
+        qt.writel(lcd + 0x318, 7 << 4 | 1 << 26 | 4)
+        qt.writel(lcd + 0x304, 64 << 16 | 32)
+        qt.writel(lcd + 0x308, 128 << 16 | 64)
+        qt.writel(lcd + 0x300, 0x00FF)
+        qt.writel(lcd + 0x314, 2 << 4 | 1 << 2 | 0)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 10 | 1 << 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('sub picture 1 at x << 16 | y, w << 16 | h: green at (100, 40)',
+              (pix(100, 40), pix(100, 31), pix(100, 96), pix(192, 40)),
+              ((0, 255, 0), (255, 0, 0), (255, 0, 0), (255, 0, 0)))
+        check('alpha 0 shows image 0 below', pix(70, 40), (255, 0, 0))
+        qt.writel(lcd + 0x300, 0xFF80)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('weight 128: half green over half red',
+              pix(100, 40), (127, 128, 0))
+        qt.writel(lcd + 0x300, 0xFF00)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('weight 0 (0xFF00, the open driver\'s old default): gone',
+              pix(100, 40), (255, 0, 0))
+        qt.writel(lcd + 0x300, 0x00FF)
+        qt.writel(lcd + 0x314, 0 << 4 | 0 << 2 | 2)     # image 0 on top
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('priority: image 0 over sub picture 1', pix(100, 40),
+              (255, 0, 0))
+        qt.writel(lcd + 0x314, 2 << 4 | 1 << 2 | 0)
+        qt.writel(lcd + 0x320, 1 << 24 | 0x00FF00)      # key: green
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('colour key green: sub picture 1 transparent', pix(100, 40),
+              (255, 0, 0))
+        qt.writel(lcd + 0x320, 0)
+        # sub picture 2: 8 bits a pixel through the palette at (400, 200),
+        # 8x2: indexes 0..7, palette 1 = yellow, 5 = magenta, 0 transparent
+        # (image 0 is blue there)
+        fb2 = ram + 0x1300000
+        qt.write(fb2, bytes(range(8)) * 2)
+        qt.writel(lcd + 0xA00, 0xFFE0 << 16 | 0x1234)   # entries 0, 1
+        qt.writel(lcd + 0xA08, 0xF81F << 16)            # entry 5
+        qt.writel(lcd + 0x030, fb2)
+        qt.writel(lcd + 0x318, qt.readl(lcd + 0x318) | 3 << 8)
+        qt.writel(lcd + 0x30C, 400 << 16 | 200)
+        qt.writel(lcd + 0x310, 8 << 16 | 2)
+        qt.writel(lcd + 0x300, 0xFFFF)                  # as Sofia sets it
+        qt.writel(lcd + 0x324, 1 << 24 | 0xFFFF00)      # key 2: yellow
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(0xF << 8)) |
+                  2 << 10 | 2 << 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('sub picture 2, 8 bpp palette: 0 transparent, 1 yellow '
+              'keyed out by 0x324, 5 magenta',
+              (pix(400, 200), pix(401, 201), pix(405, 200)),
+              ((0, 0, 255), (0, 0, 255), (255, 0, 255)))
+        qt.writel(lcd + 0x324, 0)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('0x324 off: palette 1 yellow', pix(401, 201), (255, 255, 0))
+        # UYVY on image 0: grey Y 128, then the pattern generator
+        qt.write(fb, bytes([128, 126, 128, 126]) * 360 * 4)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF) | 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        p = pix(300, 1)
+        check('image 0 YUV422 UYVY: grey', max(p) - min(p) <= 2 and
+              120 <= p[0] <= 135, True)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 14)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('pattern generator: eight bars, white .. black',
+              [pix(45 + 90 * i, 300) for i in (0, 1, 5, 7)],
+              [(255, 255, 255), (255, 255, 0), (255, 0, 0), (0, 0, 0)])
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 14))
+        # RGB to the VGA DAC: 1280x720 desk, the console at its size;
+        # DAC_TOP_CTRL source LCD310 (1) takes it away
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 13)) | 1 << 1)
+        qt.writel(lcd + 0x100, 1280 // 16 - 1)
+        qt.writel(lcd + 0x104, 719)
+        qt.writel(lcd + 0x318, 4 | 3 << 8 | 7 << 4 | 1 << 26)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('RGB (VGA from LCD210): 1280x720', (w, h), (1280, 720))
+        qt.writel(tve + 0x68, 1)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('VGA DAC from LCD310: black', pix(100, 100), (0, 0, 0))
+    finally:
+        qt.close()
+
+
 NA51068_DEC = 0xFCB00000
 
 
@@ -7844,6 +8056,8 @@ def run(args, tmp):
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
+        test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
+                  0, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:
             test_na51103_gpio(qt)
@@ -7868,6 +8082,7 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
     test_nt98323_dec(args.qemu)
     test_nt98323_audio(args.qemu, tmp)
     test_nt98323_dma_bounds(args.qemu, tmp)

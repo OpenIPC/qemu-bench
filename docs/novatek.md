@@ -2627,7 +2627,7 @@ or 4:2:0 raster; no motion detection or TMNR): the open drivers'
 `docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
 
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(LCD210, TVE100, the DSP, CNN and TSE). A boot of the SDK kernel with
+(the DSP, CNN and TSE). A boot of the SDK kernel with
 every driver below enabled
 logs no unimplemented access outside them.
 
@@ -3109,15 +3109,14 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
   `nvt-cg.trace=on` and `nvt-lcd300.trace=on` do; with them the SDK's
   boot logo's HDMI PHY writes were recorded for OpenIPC's own HDMI start
   (OpenIPC/u-boot `openipc-novatek`, `drivers/video/novatek/nvt_hdmi.c`).
-- LCD210 (`0xFDB00000`) and the TVE100 / DAC block (`0xFAD00000`) are
-  unimplemented windows (reads zero, `-d unimp`); before, nothing was
-  mapped at `0xFD000000`-`0xFDFFFFFF` or `0xFAD00000`, and accesses there
-  were not even logged.
+- LCD210 (`0xFDB00000`, SPI 12) and the TVE100 / DAC block
+  (`0xFAD00000`, SPI 33): `nvt-lcd210` / `nvt-tve100`, the CVBS path
+  (see "CVBS: LCD210 and TVE100" below); its picture is the second
+  console.
 
 ### Not modelled on NT98323
 
-- The media engines: TSE, LCD210 and the TV encoder (CVBS), the DSP and
-  CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
+- The media engines: TSE, the DSP and CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
   nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
@@ -3183,7 +3182,8 @@ The map is that firmware's own device tree; the machine builds none.
 | OTP | `0x2_F0630000` | | `nvt-otp` |
 | SATA (AHCI) ×2 | `0x2_F0680000` / `…690000` (glue `…6C0000` / `…6D0000`, PHY `…6E0000` / `…6F0000`) | 13 / 14 | `sysbus-ahci`, storage |
 | LCD300 | `0x2_F0800000` | 18 | `nvt-lcd300` |
-| LCD200 (CVBS) | `0x2_F0820000` | | storage |
+| LCD210 (CVBS, VGA) | `0x2_F0820000` | 20 | `nvt-lcd210` |
+| TVE100 (TV encoder, DACs) | `0x2_F0840000` | 51 | `nvt-tve100` |
 | HDMI TX | `0x2_F0880000` | 52 | `nvt-hdmi` |
 | DAI (audio) ×5 | `0x2_F0850000`, `…860000`, `…220000`, `…230000`, `…870000` | 15, 34..37 | `nvt-dai` |
 | GIC-400 | `0x2_FFF01000` (dist), `0x2_FFF02000` (CPU) | | `arm_gic`, security extensions |
@@ -3612,6 +3612,57 @@ composes the enabled channels on the QEMU console;
 the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). Hotplug reads
 0, so the drivers skip EDID; the output shows regardless.
 
+### CVBS: LCD210 and TVE100
+
+NA51103 and NA51068 have a second display path: LCD210 (the SDK's
+"lcd200", a Faraday FTLCDC210; NA51103 `0x2_F0820000` SPI 20, NA51068
+`0xFDB00000` SPI 12) sends BT.656 to the TV encoder or parallel RGB to the
+VGA DAC; TVE100 (NA51103 `0x2_F0840000` SPI 51, NA51068 `0xFAD00000` SPI
+33) is the encoder and both video DACs. `hw/display/nvt-lcd210.c` has
+both (`/machine/lcd210`, `/machine/tve100`), with the registers as the
+vendor's `flcd200-*` / `nvt_tve100` modules and opennovatek's
+`open_flcd200-*` / `open_nvt_tve100` program them (the file's header has
+the map).
+
+LCD210's picture is a console of its own, after LCD310's (which stays the
+default): `screendump file.ppm lcd210` (QOM id `lcd210`), or the second
+display in a `-display` that shows several. In BT.656 it is what the TV
+shows: 720×480 or 720×576 by TVE100's standard (`0x00` [1:0]: 0 NTSC, 2
+PAL), black while LCD210 is off, the CVBS DAC is powered down (`0x44`
+bits 0-1, `/dev/tve100`'s `TV_DEV_SET_EN 0`), the encoder is in reset or
+sends black, or LCD210's frames (`0x208` [23:12]: 525 or 625 lines) are
+the other standard's; `OUTPUT_CTRL` bit 5 sends blue, `TEST_CTRL` mode 2
+the plug detection's flat level. In RGB it is the VGA DAC's picture from
+LCD210 (`DAC_TOP_CTRL` source 0, the four VGA DAC parts on) at the desk
+size. Reset leaves the DACs powered: the boards load `nvt_tve100` with
+plug detection off, and then neither NA51103's vendor module nor any
+App powers the CVBS DAC.
+
+The desk is image 0 (`0x100` [7:0] + 1 sixteen-pixel units by `0x104`
+[11:0] + 1 lines), with sub pictures 1 and 2 (`FEATURE` [11:10]) placed
+by `0x304`/`0x30C` (x << 16 | y) and sized by `0x308`/`0x310` (w << 16 |
+h), their lines their width apart; stacked by the priorities in `0x314`
+(two bits an image, higher on top). Formats (`0x318`, four bits an
+image): 1/2/4/8 bits a pixel through the palette (`0xA00`, RGB565 two a
+word; index 0 transparent), RGB565, RGB888 in 32 bits, ARGB8888,
+RGB555 / ARGB1555 / RGB444 (code 7 and the variant in [25+2n:24+2n]),
+YUV422 UYVY; image 0 is YUV422 while `FEATURE` bit 3 is set, and takes
+`PANEL_PARAM` [2:0]'s bits a pixel while its field in `0x318` is 0 (the
+vendor U-Boot sets only that). Alpha is on/off; the colour key (`0x320`,
+bit 24) keys both sub pictures, `0x324` sub picture 2 again; a blended
+sub picture (`FEATURE` [9:8] at least its number) is mixed with what is
+below by its weight, `0x300` [7:0] for sub picture 1 and [15:8] for 2
+(255 opaque; the vendor's flcd200-pip writes `0x00FF` at load, Sofia
+`0xFFFF`). `FEATURE` bit 14 shows the pattern generator's eight colour
+bars -- what the NBD80N32RA-KL U-Boot puts on CVBS (`FEATURE` 0x26001). The frame interrupt
+(`0x010` bit 2, mask `0x008`, write-1 clear `0x00C`) comes at 30 / 25 Hz
+in BT.656 and 60 in RGB.
+
+Not modelled: the scaler, POP, the hardware cursor, gamma, colour
+management (brightness, hue, saturation, contrast), YUV420, frame-base
+latching and TVE100's plug detection. `trace=on` on either logs its
+register writes.
+
 ### USB and SATA
 
 Both USB hosts are `nvt-usb`; `-device usb-mouse` drives the GUI.
@@ -3970,8 +4021,8 @@ do (bit-banged through the GPIO registers, the 1-Wire slots on
   qtest's list jobs and its coded pictures (the open driver's headers,
   decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
-- Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID, the
-  CVBS output (LCD200, TVE100), the LCD300's cursor and colour pipeline.
+- Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID,
+  the LCD300's cursor and colour pipeline; LCD210's (below).
 - DDR training's real results (the read-gate window and the DRAM
   testers always pass) and secure-world memory protection: nothing
   blocks the normal world from secure memory.
