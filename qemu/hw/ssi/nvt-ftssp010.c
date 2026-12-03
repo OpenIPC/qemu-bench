@@ -307,6 +307,7 @@ static uint64_t ssp_read(void *opaque, hwaddr offset, unsigned size)
 
     if (k >= 0) {
         if (!s->rx_count[k]) {
+            ssp_update_mmio(s);     /* a request still up falls now */
             return 0;
         }
         v = (uint16_t)s->rx[k][s->rx_head[k]];
@@ -412,6 +413,8 @@ static void ssp_reset(DeviceState *dev)
     ssp_clear(s, true, true);
     s->frames = 0;
     s->tx_consumed = s->rx_dropped = 0;
+    qemu_bh_cancel(s->drq_bh);
+    ssp_update(s);                  /* the requests fall with CR2 */
 }
 
 static void ssp_realize(DeviceState *dev, Error **errp)

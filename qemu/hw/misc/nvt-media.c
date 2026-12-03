@@ -1441,7 +1441,8 @@ static void jpg_done(NvtMediaState *s)
  *   0x20434            the source's Y row offset
  *   0x200A4            MCU columns - 1 [12:0], rows - 1 [25:13], format,
  *                      rotation [31:30] (3: 90 counter-clockwise, 2: 90
- *                      clockwise; the columns and rows are the coded ones)
+ *                      clockwise, 1: never set, coded unrotated; the
+ *                      columns and rows are the coded ones)
  *   0x200A8            restart interval [15:0]
  *   0x200A0            bit 1 starts the frame
  *   0x200AC            bytes coded after the header (0 at the start)
@@ -1541,7 +1542,8 @@ static bool jpg68_source(NvtMediaState *s, uint32_t w, uint32_t h, int rot,
 {
     hwaddr ya = *reg(s, J68_LDMA_Y) & 0x7FFFFFFF;
     hwaddr ca = *reg(s, J68_LDMA_C) & 0x7FFFFFFF;
-    uint32_t sw = rot ? h : w, sh = rot ? w : h;    /* the source's size */
+    bool turn = rot == 2 || rot == 3;               /* 90 degrees */
+    uint32_t sw = turn ? h : w, sh = turn ? w : h;  /* the source's size */
     uint32_t lofs = *reg(s, J68_FI4), r, x;
     g_autofree uint8_t *sy = NULL, *suv = NULL;
 
@@ -1594,6 +1596,10 @@ static void jpg68_done(NvtMediaState *s)
     if (!(*reg(s, 0x2001C) & (1u << 24))) {    /* MCCTL: not encoding */
         jpg68_decode(s);
         return;
+    }
+    if (rot == 1) {             /* the driver never sets it: coded unrotated */
+        qemu_log_mask(LOG_UNIMP, "nvt-media jpg68: rotation 1\n");
+        rot = 0;
     }
     /* the tables, column by column (row by row rotated), to zig-zag */
     for (i = 0; i < 64; i++) {

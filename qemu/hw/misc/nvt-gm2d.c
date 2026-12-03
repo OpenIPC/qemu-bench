@@ -49,6 +49,9 @@
  *           5 ARGB1555, 6 RGBA4444, 13 UYVY (BT.601 limited range, the
  *           chroma of a pair from its first pixel; UYVY to UYVY copies
  *           the bytes).  Others are logged and the operation skipped.
+ *   strides: a target's or source's must hold a row (an odd UYVY row
+ *           ends in a whole pair), else the operation is skipped; so is
+ *           the rest of a blit whose source read fails.
  *
  * The GM813x's think2d (hw/display/gm-2d.c) is the same engine family;
  * this model differs where NA51068's library says otherwise: DSTADDR is
@@ -146,6 +149,12 @@ static int fmt_bpp(uint32_t fmt)
     }
 }
 
+/* a row's bytes: UYVY pixels come in pairs, an odd row ends in a whole one */
+static uint64_t row_bytes(uint32_t fmt, uint32_t w)
+{
+    return (uint64_t)(fmt == FMT_UYVY ? ROUND_UP(w, 2) : w) * fmt_bpp(fmt);
+}
+
 static uint8_t clamp8(int v)
 {
     return v < 0 ? 0 : v > 255 ? 255 : v;
@@ -170,10 +179,10 @@ static void yuv_to_rgb(const uint8_t *yuv, uint8_t *argb)
     argb[3] = clamp8((298 * c + 516 * d + 128) >> 8);
 }
 
-static void mem_rd(hwaddr a, void *buf, int len)
+static bool mem_rd(hwaddr a, void *buf, int len)
 {
-    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
-                       buf, len);
+    return address_space_read(&address_space_memory, a,
+                              MEMTXATTRS_UNSPECIFIED, buf, len) == MEMTX_OK;
 }
 
 static void mem_wr(hwaddr a, const void *buf, int len)
@@ -182,8 +191,8 @@ static void mem_wr(hwaddr a, const void *buf, int len)
                         buf, len);
 }
 
-/* a pixel as A, R, G, B; UYVY also gives its Y, U, V */
-static void px_get(const Gm2dSurf *f, uint32_t x, uint32_t y, uint8_t *argb,
+/* a pixel as A, R, G, B; UYVY also gives its Y, U, V.  False: a bus error */
+static bool px_get(const Gm2dSurf *f, uint32_t x, uint32_t y, uint8_t *argb,
                    uint8_t *yuv)
 {
     hwaddr a = f->addr + (hwaddr)y * f->stride;
@@ -192,14 +201,18 @@ static void px_get(const Gm2dSurf *f, uint32_t x, uint32_t y, uint8_t *argb,
 
     switch (f->fmt) {
     case FMT_UYVY:
-        mem_rd(a + (x & ~1u) * 2, b, 4);
+        if (!mem_rd(a + (x & ~1u) * 2, b, 4)) {
+            return false;
+        }
         yuv[0] = b[x & 1 ? 3 : 1];
         yuv[1] = b[0];
         yuv[2] = b[2];
         yuv_to_rgb(yuv, argb);
-        return;
+        return true;
     case 4: case 5: case 6:
-        mem_rd(a + x * 2, b, 2);
+        if (!mem_rd(a + x * 2, b, 2)) {
+            return false;
+        }
         v = b[0] | b[1] << 8;
         if (f->fmt == 4) {
             argb[0] = 255;
@@ -219,7 +232,9 @@ static void px_get(const Gm2dSurf *f, uint32_t x, uint32_t y, uint8_t *argb,
         }
         break;
     default:
-        mem_rd(a + x * 4, b, 4);
+        if (!mem_rd(a + x * 4, b, 4)) {
+            return false;
+        }
         v = ldl_le_p(b);
         if (f->fmt >= 2) {                      /* XRGB / ARGB */
             argb[0] = f->fmt == 3 ? v >> 24 : 255;
@@ -235,6 +250,7 @@ static void px_get(const Gm2dSurf *f, uint32_t x, uint32_t y, uint8_t *argb,
         break;
     }
     rgb_to_yuv(argb, yuv);
+    return true;
 }
 
 static void px_put(const Gm2dSurf *f, uint32_t x, uint32_t y,
@@ -326,7 +342,11 @@ static void plot(NvtGm2dState *s, const Gm2dSurf *t, int x, int y,
         px_put(t, x, y, argb, yuv);
         return;
     }
-    px_get(t, x, y, d, dy);
+    if (!px_get(t, x, y, d, dy)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-gm2d: target read failed at "
+                      "(%d, %d)\n", x, y);
+        return;
+    }
     for (k = 0; k < 4; k++) {
         o[k] = MIN((argb[k] * factor(fs, k, argb, d) +
                     d[k] * factor(fd, k, argb, d) + 127) / 255, 255);
@@ -346,7 +366,7 @@ static bool target(NvtGm2dState *s, Gm2dSurf *t)
         qemu_log_mask(LOG_UNIMP, "nvt-gm2d: target format %u\n", t->fmt);
         return false;
     }
-    return t->addr && t->w && t->h && t->stride >= t->w * fmt_bpp(t->fmt);
+    return t->addr && t->w && t->h && t->stride >= row_bytes(t->fmt, t->w);
 }
 
 static void gm2d_draw(NvtGm2dState *s)
@@ -384,13 +404,21 @@ static void gm2d_draw(NvtGm2dState *s)
         }
         break;
     }
-    case 2:
-        for (y = MIN(y0, y1); y <= MAX(y0, y1); y++) {
-            for (x = MIN(x0, x1); x <= MAX(x0, x1); x++) {
+    case 2: {
+        /* only what the target and the clip window can take */
+        uint32_t mn = r32(s, R_CLIPMIN), mx = r32(s, R_CLIPMAX);
+        int xa = MAX(MIN(x0, x1), (int)(mn & 0xFFFF));
+        int ya = MAX(MIN(y0, y1), (int)(mn >> 16));
+        int xb = MIN(MIN(MAX(x0, x1), (int)(mx & 0xFFFF) - 1), (int)t.w - 1);
+        int yb = MIN(MIN(MAX(y0, y1), (int)(mx >> 16) - 1), (int)t.h - 1);
+
+        for (y = ya; y <= yb; y++) {
+            for (x = xa; x <= xb; x++) {
                 plot(s, &t, x, y, argb, yuv);
             }
         }
         break;
+    }
     case 3:
         plot(s, &t, x0, y0, argb, yuv);
         break;
@@ -422,6 +450,11 @@ static void gm2d_blit(NvtGm2dState *s)
         return;
     }
     if (!f.addr || !f.w || !f.h) {
+        return;
+    }
+    if (f.stride < row_bytes(f.fmt, f.w)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-gm2d: source stride %u < a %u "
+                      "pixel row\n", f.stride, f.w);
         return;
     }
     w = f.w;
@@ -458,7 +491,11 @@ static void gm2d_blit(NvtGm2dState *s)
                 dx = ax + i, dy = ay + j;
                 break;
             }
-            px_get(&f, sx, sy, argb, yuv);
+            if (!px_get(&f, sx, sy, argb, yuv)) {
+                qemu_log_mask(LOG_GUEST_ERROR, "nvt-gm2d: source read failed "
+                              "at (%u, %u)\n", sx, sy);
+                return;
+            }
             plot(s, &t, dx, dy, argb, yuv);
         }
     }

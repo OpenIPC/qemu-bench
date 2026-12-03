@@ -27,7 +27,9 @@
  * With one it moves a unit (one source-width read, the same bytes
  * written) at a time while its "drq" input is up, so a peripheral that
  * lowers its request when its FIFO runs dry paces it; SRC, DST and SIZE
- * follow the transfer.  A chain whose last LLP points back runs for ever.
+ * follow the transfer.  A chain whose last LLP points back runs for ever:
+ * past D20_MAX_UNITS units and descriptor loads in one go the rest waits
+ * for a timer, so the guest keeps running.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -35,6 +37,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -62,7 +65,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDmac020State, NVT_FTDMAC020)
 #define D20_CH_STRIDE   0x20
 #define D20_CHANNELS    8
 #define D20_DRQS        16
-#define D20_MAX_UNITS   (1u << 20)     /* per non-handshake run */
+#define D20_MAX_UNITS   (1u << 20)     /* units + descriptors in one go */
+#define D20_PAUSE_NS    100000         /* before the rest of it */
 
 enum { C_CSR, C_CFG, C_SRC, C_DST, C_LLP, C_SIZE, C_REGS };
 
@@ -90,6 +94,8 @@ struct NvtDmac020State {
     uint32_t tc_raw, err_raw;
     uint32_t drq;               /* request lines up */
     bool busy;                  /* moving data (requests may change) */
+    uint32_t steps;             /* units and descriptors in this go */
+    QEMUTimer *timer;           /* the rest of a go that ran out of steps */
 };
 
 static void d20_update(NvtDmac020State *s)
@@ -138,6 +144,7 @@ static bool d20_next(NvtDmac020State *s, int n)
     uint32_t *c = s->ch[n];
     uint32_t lld[5], ctrl, csr;
 
+    s->steps++;
     if (!(c[C_CSR] & CSR_TC_MSK)) {
         s->tc_raw |= 1u << n;
     }
@@ -179,12 +186,16 @@ static bool d20_unit(NvtDmac020State *s, int n)
     uint8_t buf[4];
 
     while (!c[C_SIZE]) {
+        if (s->steps >= D20_MAX_UNITS) {
+            return true;            /* empty descriptors: the rest later */
+        }
         if (!d20_next(s, n)) {
             return false;
         }
         csr = c[C_CSR];
         sw = CSR_SRCW(csr);
     }
+    s->steps++;
     if (dma_memory_read(s->as, c[C_SRC], buf, sw, MEMTXATTRS_UNSPECIFIED) ||
         dma_memory_write(s->as, c[C_DST], buf, sw, MEMTXATTRS_UNSPECIFIED)) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-ftdmac020: channel %d bus error "
@@ -207,13 +218,18 @@ static void d20_run(NvtDmac020State *s)
 {
     bool more = true;
     int n;
-    uint32_t units;
 
     if (s->busy || !(s->regs[D20_CSR / 4] & 1)) {
         return;
     }
     s->busy = true;
+    s->steps = 0;
     while (more) {
+        if (s->steps >= D20_MAX_UNITS) {
+            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      D20_PAUSE_NS);
+            break;
+        }
         more = false;
         for (n = 0; n < D20_CHANNELS; n++) {
             int line;
@@ -223,11 +239,12 @@ static void d20_run(NvtDmac020State *s)
             }
             line = d20_drq_of(s, n);
             if (line < 0) {
-                for (units = 0; units < D20_MAX_UNITS; units++) {
-                    if (!d20_unit(s, n)) {
-                        break;
-                    }
+                bool on = true;
+
+                while (on && s->steps < D20_MAX_UNITS) {
+                    on = d20_unit(s, n);
                 }
+                more |= on;
                 continue;
             }
             if ((s->drq >> line) & 1) {
@@ -238,6 +255,11 @@ static void d20_run(NvtDmac020State *s)
     }
     s->busy = false;
     d20_update(s);
+}
+
+static void d20_timer(void *opaque)
+{
+    d20_run(opaque);
 }
 
 static void d20_drq(void *opaque, int line, int level)
@@ -365,7 +387,9 @@ static void d20_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->ch, 0, sizeof(s->ch));
     s->tc_raw = s->err_raw = 0;
+    s->drq = 0;                 /* the peripherals' requests fall with them */
     s->busy = false;
+    timer_del(s->timer);
     qemu_irq_lower(s->irq);
 }
 
@@ -378,7 +402,13 @@ static void d20_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->as = &address_space_memory;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, d20_timer, s);
     qdev_init_gpio_in_named(DEVICE(obj), d20_drq, "drq", D20_DRQS);
+}
+
+static void d20_finalize(Object *obj)
+{
+    timer_free(NVT_FTDMAC020(obj)->timer);
 }
 
 static const VMStateDescription vmstate_d20 = {
@@ -391,6 +421,7 @@ static const VMStateDescription vmstate_d20 = {
         VMSTATE_UINT32(tc_raw, NvtDmac020State),
         VMSTATE_UINT32(err_raw, NvtDmac020State),
         VMSTATE_UINT32(drq, NvtDmac020State),
+        VMSTATE_TIMER_PTR(timer, NvtDmac020State),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -408,6 +439,7 @@ static const TypeInfo d20_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(NvtDmac020State),
     .instance_init = d20_init,
+    .instance_finalize = d20_finalize,
     .class_init    = d20_class_init,
 };
 

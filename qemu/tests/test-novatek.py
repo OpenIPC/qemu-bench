@@ -5635,6 +5635,17 @@ def na51068_codecs(qt):
           (qt.readl(J + 0x20098) >> 25 & 1, qt.read(BS + qt.readl(J + 0x200AC) - 2, 2).hex()),
           (1, 'ffd9'))
     qt.writel(J + 0x20098, 1 << 25)
+    # rotation 1, which the driver never sets, on a frame taller than wide
+    # (16 x 32): coded unrotated, the source read as 16 wide (was: sized
+    # transposed but indexed straight, past the host's source copy)
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (1 << 30))
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: rotation 1 on a 16 x 32 frame codes it unrotated',
+          (qt.readl(J + 0x20098) >> 25 & 1, qt.read(BS + qt.readl(J + 0x200AC) - 2, 2).hex()),
+          (1, 'ffd9'))
+    qt.writel(J + 0x20098, 1 << 25)
     # a buffer too small: "sys buffer full" (bit 27), no frame done
     qt.writel(J + 0x20094, (1 << 9) | (1 << 11))
     qt.writel(J + 0x20078, BS | 1)
@@ -6155,6 +6166,94 @@ def test_nt98323_audio(qemu, tmp):
           (got[:m] == tuple(pcm), set(got[m:]) <= {0}), (True, True))
 
 
+def test_nt98323_dma_bounds(qemu, tmp):
+    """The DMA controllers bound what one request or start moves, and a
+    reset drops the SSPs' requests."""
+    print('nt98323: DMA chains that never end, requests across a reset')
+    qt = QTest(qemu, 'nt98323')
+    try:
+        # FTDMAC020, no handshake: a descriptor of 0 units linked to itself
+        d20, desc = NA51068_DMA201, 0x1030000
+        c = d20 + 0x100 + 0x20 * 2
+        qt.write(desc, struct.pack('<5I', 0, 0, desc, 0, 0))
+        qt.writel(d20 + 0x24, 1)
+        qt.writel(c + 0x04, 0)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 0)
+        ok = responsive(qt, lambda: qt.writel(c + 0x00, 1))
+        check('FTDMAC020: an empty chain looping on itself leaves QEMU '
+              'running, the channel on', (ok, ok and qt.readl(d20 + 0x1C) & 4),
+              (True, 4))
+        if ok:
+            qt.step(300 * 1000)
+            qt.writel(c + 0x00, 1 << 15)            # abort
+            check('FTDMAC020: and the guest can abort it',
+                  qt.readl(d20 + 0x1C) & 4, 0)
+    finally:
+        qt.close()
+
+    qt = QTest(qemu, 'nt98323')
+    try:
+        # FTDMAC030 under SSP6's TX request, which stays up while its FIFO
+        # has room: a 0-cycle descriptor linked to itself
+        d30, desc = NA51068_DMA030, 0x1031000
+        c = d30 + 0x100 + 0x20 * 1
+        qt.write(desc, struct.pack('<6I', 0x1020000, NA51068_SSP6 + 0x18,
+                                   desc, 0, 0, 0))
+        qt.writel(NA51068_SSP6 + 0x00, 0x3128)
+        qt.writel(NA51068_SSP6 + 0x04, 0x100F0001)
+        qt.writel(NA51068_SSP6 + 0x10, 0xC020)      # TX DMA
+        qt.writel(NA51068_SSP6 + 0x08, 0x103)       # TX on: request up
+        qt.writel(c + 0x04, 1 << 13 | 6 << 9)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 0)
+        ok = responsive(qt, lambda: qt.writel(
+            c + 0x00, 1 << 25 | 1 << 22 | 2 << 18 | 1 << 16))
+        check('FTDMAC030: a held request on an empty looping chain leaves '
+              'QEMU running', (ok, ok and qt.readl(d30 + 0x1C) & 2), (True, 2))
+        if ok:
+            qt.step(300 * 1000)
+            qt.writel(d30 + 0x1C, 0)                # nvt_audio.ko's stop
+            check('FTDMAC030: and the guest can stop it',
+                  qt.readl(d30 + 0x1C) & 2, 0)
+    finally:
+        qt.close()
+
+    mon = os.path.join(tmp, 'dma-mon.sock')
+    qt = QTest(qemu, 'nt98323', ['-monitor', 'unix:%s,server,nowait' % mon])
+    try:
+        d20 = NA51068_DMA201
+        # SSP1 records with its requests up and nothing serving them, then
+        # the machine resets (the watchdog's reboot): after it a looping
+        # record chain on the same request must wait for fresh samples
+        qt.writel(NA51068_SSP1 + 0x00, 0x3124)
+        qt.writel(NA51068_SSP1 + 0x04, 0x007F0000)
+        qt.writel(NA51068_SSP1 + 0xB0, 0x00018F00)
+        qt.writel(NA51068_SSP1 + 0x10, 0x090)       # RX DMA, threshold 1
+        qt.writel(NA51068_SSP1 + 0x08, 0x81)
+        qt.step(2 * 1000 * 1000)
+        monitor(mon, 'system_reset')
+        check('reset: SSP1 is off', qt.readl(NA51068_SSP1 + 0x08), 0)
+        buf, desc = 0x1040000, 0x1032000
+        qt.write(buf, b'\x77' * 8)
+        qt.write(desc, struct.pack('<5I', NA51068_SSP1 + 0x18, buf, desc,
+                                   1 << 25 | 1 << 22 | 2 << 20, 4))
+        c = d20 + 0x100
+        qt.writel(d20 + 0x24, 1)
+        qt.writel(c + 0x04, 1 << 7 | 8 << 3)        # source handshake 8
+        qt.writel(c + 0x08, NA51068_SSP1 + 0x18)
+        qt.writel(c + 0x0C, buf)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 4)
+        ok = responsive(qt, lambda: qt.writel(
+            c + 0x00, 1 << 11 | 1 << 8 | 1 << 7 | 2 << 5 | 1))
+        check('reset: no request survives it, nothing moves',
+              (ok, ok and qt.read(buf, 8)), (True, b'\x77' * 8))
+    finally:
+        qt.close()
+    os.unlink(mon)
+
+
 NA51068_GM2D = 0xFAA00000
 NA51068_SSCA = 0xFD500000
 
@@ -6229,8 +6328,69 @@ def test_nt98323_gm2d(qemu, tmp):
         uv = qt.read(tgt + 32 * 16, 32 * 8)
         check('SSCA via the list: Y (4,4), UV rows 0 and 4',
               (y[4 * 32 + 4], uv[0], uv[1], uv[4 * 32]), (24, 0x40, 0xC0, 0x48))
+
+        def fill(w, h, fmt, stride, x0, y0, x1, y1, clip=None):
+            run([(0x80000080, 0), (0x08, tgt), (0x0C, stride),
+                 (0x10, h << 16 | w), (0x00, 0x80000000 | fmt),
+                 (0x18, 0), (0x1C, clip if clip is not None else h << 16 | w),
+                 (0x2C, 0xFFFFFFFF), (0x04, 0x00010002),
+                 (0x24, y0 << 16 | x0), (0x28, y1 << 16 | x1),
+                 (0x80000020, 2), (0xC0000080, 0)])
+            qt.writel(NA51068_GM2D + 0xF8, 2)
+
+        # a one-pixel UYVY row: its pixel is the first of a pair, so the
+        # row needs 4 bytes; with a stride of 2 nothing is drawn (was: 3
+        # bytes written, one into the next row)
+        qt.write(tgt, b'\x55' * 8)
+        fill(1, 2, 13, 2, 0, 0, 0, 1)
+        check('GM2D: a 1-wide UYVY target with stride 2 is refused',
+              qt.read(tgt, 8), b'\x55' * 8)
+        qt.write(tgt, b'\x55' * 8)
+        fill(1, 2, 13, 4, 0, 0, 0, 1)
+        check('GM2D: stride 4: U Y V per row, the pair\'s Y1 untouched',
+              qt.read(tgt, 8).hex(), '80eb805580eb8055')
+
+        # a source stride shorter than its row: the blit is skipped
+        qt.write(tgt, b'\xaa' * (64 * 4))
+        run(target(64, 1, 3, 4) +
+            [(0x3C, 8), (0x04, 0x00010002), (0x34, src),
+             (0x38, 1 << 16 | 16), (0x48, 0), (0x80000030, 3),
+             (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        check('GM2D: a blit whose source stride is short of a row is '
+              'skipped', qt.read(tgt, 64 * 4), b'\xaa' * (64 * 4))
+        # a source with nothing behind it (a hole in the map): no pixels
+        run(target(64, 1, 3, 4) +
+            [(0x3C, 64), (0x04, 0x00010002), (0x34, 0xE0000000),
+             (0x38, 1 << 16 | 16), (0x48, 0), (0x80000030, 3),
+             (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        check('GM2D: a blit whose source read fails writes nothing',
+              qt.read(tgt, 64 * 4), b'\xaa' * (64 * 4))
+
+        # a fill of the whole 16-bit plane: only the 64 x 32 target's
+        # clip window is walked (was: 2^32 pixels rejected one by one)
+        qt.write(tgt, bytes(64 * 32 * 2))
+        ok = responsive(qt, lambda: fill(64, 32, 5, 128, 0, 0, 0xFFFF,
+                                         0xFFFF, clip=0xFFFF << 16 | 0xFFFF))
+        px = struct.unpack('<2048H', qt.read(tgt, 64 * 32 * 2)) if ok else ()
+        check('GM2D: a 65536 x 65536 fill returns at once, fills the target',
+              (ok, set(px)), (True, {0xFFFF}))
     finally:
         qt.close()
+
+
+def responsive(qt, fn, secs=20):
+    """fn() over the qtest socket, False if QEMU stops answering."""
+    qt.sock.settimeout(secs)
+    try:
+        fn()
+        qt.readl(0)
+        return True
+    except (socket.timeout, OSError):
+        return False
+    finally:
+        qt.sock.settimeout(None)
 
 
 def test_nt98323_periph(qemu, tmp):
@@ -7391,6 +7551,7 @@ def run(args, tmp):
     test_nt98323_display(args.qemu, tmp)
     test_nt98323_dec(args.qemu)
     test_nt98323_audio(args.qemu, tmp)
+    test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
     test_nt98323_dei321(args.qemu)
     test_nt98323_gm2d(args.qemu, tmp)

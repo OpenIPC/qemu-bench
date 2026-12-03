@@ -1409,7 +1409,6 @@ static void nvt_vpe321_job(NvtEngineState *s)
     v321_pic_free(&sp);
 }
 
-/* the job a list or a single fire has programmed */
 /* ---- DEI321 (NA51068's kdrv_dei321 layout, work=dei) ---- */
 
 /*
@@ -1481,6 +1480,7 @@ static void nvt_dei_job(NvtEngineState *s)
     }
 }
 
+/* the job a list or a single fire has programmed */
 static void nvt_engine_job(NvtEngineState *s)
 {
     switch (s->work_kind) {

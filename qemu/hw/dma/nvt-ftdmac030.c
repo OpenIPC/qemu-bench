@@ -33,7 +33,10 @@
  * room and so paces a chain that loops for ever.  SRC, DST and CYC follow
  * the transfer, and CFG [19:16] counts the descriptors loaded (wrapping
  * at 16: the HDAL's audio driver polls it).  A bus error ends the chain
- * with the channel's error bit.
+ * with the channel's error bit.  Handshake work is bounded: past
+ * FTDMAC_HS_STEPS units and descriptor loads in one go (a looping or
+ * empty chain under a held request) the rest waits for a timer, so the
+ * guest keeps running.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -41,6 +44,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -93,6 +97,8 @@ enum { CH_CTRL, CH_CFG, CH_SRC, CH_DST, CH_LLP, CH_CYC, CH_STRIDE, CH_REGS };
 #define FTDMAC_REV          0x00010300
 #define FTDMAC_FEAT         0x00008108  /* 8 channels */
 #define FTDMAC_MAX_BLOCKS   65536       /* a looping chain stops here */
+#define FTDMAC_HS_STEPS     (1u << 20)  /* handshake work in one go */
+#define FTDMAC_HS_PAUSE_NS  100000      /* before the rest of it */
 
 struct NvtFtdmacState {
     SysBusDevice parent_obj;
@@ -106,6 +112,8 @@ struct NvtFtdmacState {
     uint32_t ea_raw;
     uint32_t drq;       /* request lines up */
     bool busy;          /* moving handshake data */
+    uint32_t steps;     /* units and descriptors moved in this go */
+    QEMUTimer *timer;   /* the rest of a go that ran out of steps */
 };
 
 static uint32_t nvt_ftdmac_tcisr(NvtFtdmacState *s)
@@ -243,6 +251,7 @@ static bool nvt_ftdmac_next(NvtFtdmacState *s, int n)
     if (!(c[CH_CTRL] & CTRL_MASK_TC)) {
         s->tc_raw |= 1u << n;
     }
+    s->steps++;
     if (!c[CH_LLP] || dma_memory_read(s->as, c[CH_LLP], lld, sizeof(lld),
                                       MEMTXATTRS_UNSPECIFIED)) {
         if (c[CH_LLP]) {
@@ -270,10 +279,14 @@ static bool nvt_ftdmac_unit(NvtFtdmacState *s, int n)
     uint8_t buf[16];
 
     while (!CYC_TOTAL(c[CH_CYC])) {
+        if (s->steps >= FTDMAC_HS_STEPS) {
+            return true;            /* empty descriptors: the rest later */
+        }
         if (!nvt_ftdmac_next(s, n)) {
             return false;
         }
     }
+    s->steps++;
     sw = CTRL_SRC_WIDTH(c[CH_CTRL]);
     if (dma_memory_read(s->as, c[CH_SRC], buf, sw, MEMTXATTRS_UNSPECIFIED) ||
         dma_memory_write(s->as, c[CH_DST], buf, sw, MEMTXATTRS_UNSPECIFIED)) {
@@ -308,22 +321,23 @@ static int nvt_ftdmac_drq_of(NvtFtdmacState *s, int n)
     return -1;
 }
 
-static void nvt_ftdmac_drq(void *opaque, int line, int level)
+/* Serve the requests that are up, FTDMAC_HS_STEPS at most */
+static void nvt_ftdmac_pump(NvtFtdmacState *s)
 {
-    NvtFtdmacState *s = opaque;
     bool more = true;
     int n;
 
-    if (!level) {
-        s->drq &= ~(1u << line);
-        return;
-    }
-    s->drq |= 1u << line;
     if (s->busy) {
         return;             /* the loop below sees it */
     }
     s->busy = true;
+    s->steps = 0;
     while (more) {
+        if (s->steps >= FTDMAC_HS_STEPS) {
+            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      FTDMAC_HS_PAUSE_NS);
+            break;
+        }
         more = false;
         for (n = 0; n < FTDMAC_CHANNELS; n++) {
             int l = nvt_ftdmac_drq_of(s, n);
@@ -341,6 +355,23 @@ static void nvt_ftdmac_drq(void *opaque, int line, int level)
     }
     s->busy = false;
     nvt_ftdmac_update(s);
+}
+
+static void nvt_ftdmac_timer(void *opaque)
+{
+    nvt_ftdmac_pump(opaque);
+}
+
+static void nvt_ftdmac_drq(void *opaque, int line, int level)
+{
+    NvtFtdmacState *s = opaque;
+
+    if (!level) {
+        s->drq &= ~(1u << line);
+        return;
+    }
+    s->drq |= 1u << line;
+    nvt_ftdmac_pump(s);
 }
 
 static uint64_t nvt_ftdmac_read(void *opaque, hwaddr offset, unsigned size)
@@ -474,7 +505,9 @@ static void nvt_ftdmac_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->ch, 0, sizeof(s->ch));
     s->tc_raw = s->ea_raw = 0;
+    s->drq = 0;             /* the peripherals' requests fall with them */
     s->busy = false;
+    timer_del(s->timer);
     qemu_irq_lower(s->irq);
 }
 
@@ -487,12 +520,20 @@ static void nvt_ftdmac_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->as = &address_space_memory;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_ftdmac_timer, s);
     qdev_init_gpio_in_named(DEVICE(obj), nvt_ftdmac_drq, "drq", FTDMAC_DRQS);
+}
+
+static void nvt_ftdmac_finalize(Object *obj)
+{
+    timer_free(NVT_FTDMAC030(obj)->timer);
 }
 
 static bool nvt_ftdmac_drq_needed(void *opaque)
 {
-    return ((NvtFtdmacState *)opaque)->drq != 0;
+    NvtFtdmacState *s = opaque;
+
+    return s->drq != 0 || timer_pending(s->timer);
 }
 
 static const VMStateDescription vmstate_nvt_ftdmac_drq = {
@@ -502,6 +543,7 @@ static const VMStateDescription vmstate_nvt_ftdmac_drq = {
     .needed = nvt_ftdmac_drq_needed,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(drq, NvtFtdmacState),
+        VMSTATE_TIMER_PTR(timer, NvtFtdmacState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -536,6 +578,7 @@ static const TypeInfo nvt_ftdmac_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(NvtFtdmacState),
     .instance_init = nvt_ftdmac_init,
+    .instance_finalize = nvt_ftdmac_finalize,
     .class_init    = nvt_ftdmac_class_init,
 };
 
