@@ -359,25 +359,40 @@ night_held() {  # night_held 0|1 SECONDS: stays there
 # cycles -- a torn or doubled chunk -- shows as a break in it.
 mic() {
     python3 - "http://127.0.0.1:$HTTP/audio.pcm" "$WORK/mic.pcm" <<'PY'
-import base64, struct, sys, time, urllib.request
-r, want = 8000, 4 * 8000 * 2
+import base64, signal, struct, sys, time, urllib.request
+r, want, limit = 8000, 4 * 8000 * 2, 15
+
+
+class Late(Exception):
+    pass
+
+
+def late(*_):
+    raise Late()
+
+
 req = urllib.request.Request(sys.argv[1], headers={
     'Authorization': 'Basic ' + base64.b64encode(b'root:12345').decode()})
 d, t0 = b'', time.monotonic()
+# the whole capture within the limit: the alarm ends a read still blocked
+signal.signal(signal.SIGALRM, late)
+signal.setitimer(signal.ITIMER_REAL, limit)
 try:
-    with urllib.request.urlopen(req, timeout=15) as f:
-        while len(d) < want and time.monotonic() - t0 < 15:
+    with urllib.request.urlopen(req, timeout=limit) as f:
+        while len(d) < want:
             b = f.read1(want - len(d))
             if not b:
                 break
             d += b
-except OSError as e:
-    print('    (mic: %s)' % e)
+except (Late, OSError) as e:
+    print('    (mic: %s)' % (e if not isinstance(e, Late) else 'deadline'))
+finally:
+    signal.setitimer(signal.ITIMER_REAL, 0)
+took = time.monotonic() - t0
 open(sys.argv[2], 'wb').write(d)
 x = struct.unpack('<%dh' % (len(d) // 2), d[:len(d) // 2 * 2])
-if len(x) < 4 * r:
-    print('    (mic: %.2f s of 4 in %.1f s, stalled)'
-          % (len(x) / r, time.monotonic() - t0))
+if len(x) < 4 * r or took > limit:
+    print('    (mic: %.2f s of 4 in %.1f s, stalled)' % (len(x) / r, took))
     sys.exit(1)
 s = x[r // 4:]              # the stream's first quarter second aside
 w = r // 2
