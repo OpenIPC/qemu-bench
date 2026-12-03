@@ -680,6 +680,43 @@ loop. A unix socket's path is limited to 107 bytes, so under a deeper work
 directory the console and monitor sockets go in a short one of their own,
 named in `$WORK/sockets`.
 
+## FH865x: the same media blocks
+
+`fh8652` / `fh8656` / `fh8658` get the same ARC625 (`fh-xbus`, GIC SPI 32)
+and V200 media blocks. The FH8652 dump's `load_modules_FH8652.sh` loads
+`xbus_rpc.ko fn=rtthread_arc_FH865X.bin fa=0xbff80000`, the same address
+as V200, and its module maps hardware interrupt 64 (SPI 32 on the GIC).
+`media_process.ko` names the V200's VEU, VPU and JPEG bases. Without the ARC,
+`xbus_rpc.ko` failed with `Operation not permitted`, every media module
+after it on unknown symbols, and the vendor application rebooted the camera
+(OpenIPC/qemu-bench#427: a Wyze Window Cam's stock kernel stops at the same
+place). With it, that dump's Longse application loads every module, initialises the ISP on
+the GC2063, starts both encoder channels and stays up.
+
+The FH865x `enc.ko` writes an SPS with `scaling_list_enabled_flag` set and
+no list data (the default matrices); the V200 build does not. `hevc-enc`
+accepts that SPS: the 8x8 defaults are 16 at DC and 4x4 is flat, so its
+DC-only intra blocks scale as before, and `scale_m()` applies the defaults
+to AC and inter residuals.
+
+The application asks the VPU for `VPU_VOMODE_BLK` (0), the macroblock
+format. Its line registers then hold the pitch of a row of macroblocks:
+O+0x04 = width × 16 for luma, O+0x0C = width × 8 for chroma (`0x5000` /
+`0x2800` at 1280x720). The VEU reads the same buffer, with F+0x1E8 being
+the number of macroblocks per row. The twin paints BLK as NV12 with those
+pitches divided by 16 and 8. The buffer is the same size and the strides
+are what its VEU and JPEG models read, so the 1280x720 stream carries the
+scene: 2931 pictures, I and P, all decodable, in a 160 s run.
+
+Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
+gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the
+channel at a window from 0xA0000000 (loop +0x14 / +0x18) that the loop block
+(0xE7400000) maps onto a ring of macroblock rows in DDR (+0x1C / +0x20,
+36 rows), enabled by +0x40 bit 0. The VEU then consumes rows as the
+"last block" interrupts (15 / 22) hand them over. That handshake is not
+modelled: the VPU leaves such a channel unpainted (0xA0000000 is the
+kernel's memory), and the channel submits no jobs.
+
 ## Not modelled
 
 The FH885xV200's ARC625 firmware and VEU firmware themselves (their

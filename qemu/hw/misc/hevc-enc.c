@@ -1761,8 +1761,17 @@ static bool parse_sps(HevcEncHdr *h, BitReader *r)
         return false;
     }
     h->prm.log2_ctb = log2_ctb;
-    if (br_u(r, 1)) {                           /* scaling lists */
-        return false;
+    /*
+     * Scaling lists: the defaults only (FH865x's enc.ko sets the flag, its
+     * FH885xV200 build does not).  Table 7-6's 8x8 lists are 16 at DC and
+     * 4x4 is flat, so a DC-only block scales as without them; scale_m()
+     * applies the rest to AC and inter residuals.
+     */
+    if (br_u(r, 1)) {
+        if (br_u(r, 1)) {                       /* sps_scaling_list_data */
+            return false;
+        }
+        h->prm.scaling_list = true;
     }
     br_u(r, 1);                                 /* amp: CUs at MinCb */
     h->prm.sao = br_u(r, 1);
