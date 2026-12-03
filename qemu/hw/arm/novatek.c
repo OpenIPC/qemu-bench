@@ -3688,8 +3688,10 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_CG_BASE, 1);
 
+    /* Twelve words per GPIO array, so DIR/SET/CLR at 0x30/0x60/0x90 */
     dev = qdev_new("nvt-gpio");
     object_property_add_child(OBJECT(machine), "nvt-gpio", OBJECT(dev));
+    qdev_prop_set_uint8(dev, "layout", 1);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_GPIO_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51103_IRQ_GPIO]);

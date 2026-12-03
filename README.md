@@ -1004,7 +1004,7 @@ qemu/
 ├── hw/misc/nvt-pwm.c            # PWM: enable/disable, cycle-count runs, stop interrupts
 ├── hw/timer/nvt-timer.c         # Novatek timers: one-shot / free run, timer 0 at 1 MHz
 ├── hw/rtc/nvt-rtc.c             # RTC (CSET handshake) + power button, reboot
-├── hw/gpio/nvt-gpio.c           # GPIO, 40 interrupt-capable pins
+├── hw/gpio/nvt-gpio.c           # GPIO: NA51089 (40 interrupt pins), NA51103 layouts
 ├── hw/ssi/nvt-flash.c           # SPI NOR controller (operation sequencer, flash-file)
 ├── hw/sd/nvt-sdio.c             # Novatek SD hosts (descriptor / plain DMA, PIO)
 ├── hw/net/nvt-eqos.c            # DWC Ethernet QoS (GMAC 4.x) + embedded PHY

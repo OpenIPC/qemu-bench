@@ -15,6 +15,9 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-gpio: SET / CLR / DIR / DATA, input pads, a rising-edge interrupt
     on C_GPIO 3 and a level-low one on D_GPIO 0 through SPI 24; the "out"
     lines follow the pad drivers through direction changes and a reset;
+  - nvt-gpio with NA51103's layout on nt98332: DIR / SET / CLR at 0x30 /
+    0x60 / 0x90, both CPUs' status words, interrupts 0 and 94 of its
+    table;
   - nvt-rtc: a kept-alive RTC (key, oscillator) reading the host's year;
     a CSET commits the time and raises SPI 56; the daily alarm and the
     driver's wake alarm (PWRALM, committed by CSET) go off; powering off with the
@@ -3913,6 +3916,65 @@ def na51103_pending(qt, spi):
                 (1 << (n % 32)))
 
 
+def test_na51103_gpio(qt):
+    """nvt-gpio with NA51103's layout (plat-na51103_a32/nvt-gpio.h): twelve
+    words per array, DIR / SET / CLR at 0x30 / 0x60 / 0x90, the interrupt
+    words from 0xC0, and its own pin-to-interrupt table."""
+    print('nt98332: GPIO (NA51103 layout)')
+    gpio = 0x2F0040000
+    qt.cmd('irq_intercept_out /machine/nvt-gpio out')
+    p5 = 0x40 + 5                       # P_GPIO 5: word 2, bit 5
+    qt.writel(gpio + 0x30 + 8, 1 << 5)
+    qt.writel(gpio + 0x60 + 8, 1 << 5)
+    check('SET at 0x68 drives P_GPIO 5 high',
+          qt.readl(gpio + 0x08) & (1 << 5), 1 << 5)
+    check('its out line follows', qt.irqs.get(p5), True)
+    qt.writel(gpio + 0x90 + 8, 1 << 5)
+    check('CLR at 0x98 drives it low', qt.readl(gpio + 0x08) & (1 << 5), 0)
+    check('DIR reads back at 0x38', qt.readl(gpio + 0x38), 1 << 5)
+    qt.writel(gpio + 0x24, 0xFFFFFFFF)  # NA51089's DIR word 1: no pins here
+    check('0x24 is a DATA word with no pins', qt.readl(gpio + 0x34), 0)
+    s35 = 0xA0 + 35                     # S_GPIO 35, the last pin: word 6
+    qt.pin(s35, 1)
+    check('S_GPIO 35 reads its pad', qt.readl(gpio + 0x18) & (1 << 3), 1 << 3)
+    qt.pin(s35, 0)
+
+    # Interrupt 12 is P_GPIO 5, whose rising edge above latched it
+    check('P_GPIO 5\'s rising edge latched interrupt 12',
+          qt.readl(gpio + 0xC0), 1 << 12)
+    for w in range(4):
+        qt.writel(gpio + 0xC0 + 4 * w, 0xFFFFFFFF)
+        qt.writel(gpio + 0xD0 + 4 * w, 0xFFFFFFFF)
+
+    # Interrupt 0 is C_GPIO 3, rising edge; both CPUs' status latch it
+    qt.writel(gpio + 0x100, 1)
+    qt.pin(3, 1)
+    check('rising edge on C_GPIO 3: STS_CPU1 bit 0', qt.readl(gpio + 0xC0), 1)
+    check('and STS_CPU2 bit 0', qt.readl(gpio + 0xD0), 1)
+    check('SPI 24 pending', na51103_pending(qt, 24), True)
+    qt.writel(gpio + 0xC0, 1)
+    check('write-1-to-clear', qt.readl(gpio + 0xC0), 0)
+    check('SPI 24 released (CPU2 not enabled)', na51103_pending(qt, 24),
+          False)
+    qt.writel(gpio + 0xD0, 1)
+    qt.pin(3, 0)
+    qt.writel(gpio + 0x100, 0)
+
+    # Interrupt 94 is P_GPIO 27 (word 2, bit 30): level low
+    bit = 1 << 30
+    qt.writel(gpio + 0x128, bit)
+    qt.writel(gpio + 0x138, bit)
+    qt.writel(gpio + 0x108, bit)
+    check('level-low P_GPIO 27 latches STS_CPU1 word 2 bit 30',
+          qt.readl(gpio + 0xC8) & bit, bit)
+    check('SPI 24 pending again', na51103_pending(qt, 24), True)
+    qt.pin(0x40 + 27, 1)
+    qt.writel(gpio + 0xC8, bit)
+    qt.writel(gpio + 0xD8, bit)
+    check('cleared once the pad goes high', qt.readl(gpio + 0xC8) & bit, 0)
+    check('SPI 24 idle', na51103_pending(qt, 24), False)
+
+
 def test_nt98332_dec(qt):
     """The H.26x decoder's link-list protocol, as h26xdec.ko drives it."""
     print('nt98332: H.26x decoder link list')
@@ -6137,6 +6199,7 @@ def run(args, tmp):
         test_nt98633(args.qemu_aarch64, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:
+            test_na51103_gpio(qt)
             test_nt98332_dec(qt)
             test_nt98332_vpe(qt)
             test_na51103_loader_models(qt)
