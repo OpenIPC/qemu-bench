@@ -587,24 +587,27 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
 /* ---- privacy masks (0xA00..0xB24) ---- */
 
 /*
- * Pixel (x, y) is inside window k's quadrilateral: for each of its four
- * lines a*x + b*y + c (+0x04 + 8 j: [15:0] a, [31:16] b signed, +0x08
- * [29:0] c signed), taken at the pixel's centre, is not negative.  The
- * open kflow's lines go clockwise on the screen, so this is the inside
- * and an axis-aligned rectangle from (x0, y0) to (x1, y1) covers
+ * Pixel (x, y) is inside window k's quadrilateral: its four lines
+ * a*x + b*y + c (+0x04 + 8 j: [15:0] a, [31:16] b signed, +0x08 [29:0] c
+ * signed), taken at the pixel's centre, all have the same sign (zero
+ * counting as either).  NA51103's kflow orders the corners clockwise on
+ * the screen, NA51068's vendor kflow counter-clockwise: either way an
+ * axis-aligned rectangle from (x0, y0) to (x1, y1) covers
  * [x0, x1) x [y0, y1).
  */
 static bool vpe_mask_in(const int32_t ln[4][3], int64_t x, int64_t y)
 {
+    bool neg = false, pos = false;
     int j;
 
     for (j = 0; j < 4; j++) {
-        if (2 * (ln[j][0] * x + ln[j][1] * y + ln[j][2]) +
-            ln[j][0] + ln[j][1] < 0) {
-            return false;
-        }
+        int64_t v = 2 * (ln[j][0] * x + ln[j][1] * y + ln[j][2]) +
+                    ln[j][0] + ln[j][1];
+
+        neg |= v < 0;
+        pos |= v > 0;
     }
-    return true;
+    return !(neg && pos);
 }
 
 /*
@@ -612,8 +615,8 @@ static bool vpe_mask_in(const int32_t ln[4][3], int64_t x, int64_t y)
  * mosaic (NA51103; VPE321's mask_did, taken the same), [6:4] its palette
  * entry, [9:8] the area -- 0 inside the quadrilateral, 1 outside it, 2
  * its outline (the inside pixels next to an outside one) -- and [24:16]
- * the alpha: 256 minus it on NA51103 (kdrv_vpe writes 256 - alpha),
- * itself on VPE321 (vpe321_drv writes mask_alpha), 256 opaque.  A masked
+ * 256 minus the alpha (kdrv_vpe writes 256 - alpha; NA51068's vendor
+ * kflow_vpe gives vpe321_drv 256 - alpha too), 0 opaque.  A masked
  * pixel takes the palette colour, or with mosaic the mean of its block
  * (0xA00 [23:16] x [31:24], on a grid from the picture's origin, the
  * block's pixels within this job), blended over the pixel by alpha / 256.
@@ -705,7 +708,7 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
                     continue;
                 }
                 al = (ctl[k] >> 16) & 0x1FF;
-                al = v321 ? MIN(al, 256) : 256 - MIN(al, 256);
+                al = 256 - MIN(al, 256);
                 pal = rd(s, 0x260 + 4 * ((ctl[k] >> 4) & 7));
                 for (c = 0; c < 3; c++) {
                     int o = VB(b, c, i, j);

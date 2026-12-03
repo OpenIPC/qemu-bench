@@ -6189,8 +6189,8 @@ def from422(px, w, h):
 def test_nt98323_vpe321_pixels(qemu):
     """NA51068's VPE321 pre-scaler work (nvt-engine work=vpe321,
     nvt-vpe-pix.c.inc): the source turned and flipped with the processed
-    part in that picture (exact), masks (exact; VPE321's alpha is the
-    alpha), TMNR toward the reference, the pipe order and its null mode,
+    part in that picture (exact), masks (exact; [24:16] is 256 - alpha,
+    as the vendor's kflow_vpe writes it), TMNR toward the reference, the pipe order and its null mode,
     sharpening, edge smoothing, MRNR."""
     print('nt98323: VPE321 rotation, flips, masks, TMNR, pipe, filters')
     vpe, ll, src, dst, ref = 0xFE2A0000, 0x01100000, 0x01200000, \
@@ -6252,7 +6252,8 @@ def test_nt98323_vpe321_pixels(qemu):
                   ('H' if hf else 'V'), got,
                   from422(turned(0, hf, vf, 4, 2), 8, 4))
 
-        # masks (VPE321: [24:16] is the alpha)
+        # masks: [24:16] is 256 - alpha; the lines counter-clockwise, as
+        # NA51068's vendor kflow_vpe orders them
         rect = [(2, 2), (10, 2), (10, 6), (2, 6)]
         pal1 = (0xA0, 0xF0, 0x30)
 
@@ -6262,11 +6263,11 @@ def test_nt98323_vpe321_pixels(qemu):
         def inside(x, y):
             return 2 <= x < 10 and 2 <= y < 6
         got = job(sw, sh, en=1 | 1 << 8,
-                  extra=mask_regs(0, rect, 1 << 4 | 256 << 16))
+                  extra=mask_regs(0, rect[::-1], 1 << 4))
         check('VPE321 mask: the rectangle in palette entry 1, alpha 256',
               got, masked(lambda x, y, p: pal1 if inside(x, y) else p))
         got = job(sw, sh, en=1 | 1 << 8,
-                  extra=mask_regs(0, rect, 1 << 4 | 64 << 16))
+                  extra=mask_regs(0, rect[::-1], 1 << 4 | (256 - 64) << 16))
         check('VPE321 mask: alpha 64 blends a quarter of the palette in',
               got, masked(lambda x, y, p: tuple(
                   (m * 64 + o * 192 + 128) >> 8 for m, o in zip(pal1, p))
@@ -6280,7 +6281,7 @@ def test_nt98323_vpe321_pixels(qemu):
                    for j in range(2) for i in range(2)]
             return tuple((sum(c) + 2) // 4 for c in zip(*blk))
         got = job(sw, sh, en=1 | 1 << 8,
-                  extra=mask_regs(0, rect, 1 | 256 << 16) +
+                  extra=mask_regs(0, rect[::-1], 1) +
                   [(0xA00, 2 << 16 | 2 << 24)])
         check('VPE321 mask: mosaic ([1:0] mask_did), 2x2 blocks, opaque',
               got, masked(mosaic))
