@@ -5805,6 +5805,64 @@ def test_nt98323_display(qemu, tmp):
         qt.close()
 
 
+NA51068_DEC = 0xFCB00000
+
+
+def test_nt98323_dec(qemu):
+    """NA51068's H.26x decoder (h26xdec.ko 0x00102b00): NA51103's block in a
+    16 KiB window at 0xFCB00000, SPI 27.  An H.264 job's interrupt follows
+    the core's flags (0x103C & 0x1038), not 0x184C; an H.265 job's, the BIN
+    stage's 0x28DC."""
+    print('nt98323: H.26x decoder')
+    qt = QTest(qemu, 'nt98323', [])
+    try:
+        ll = 0x01000000
+
+        def cmd(op, off, val):
+            return struct.pack('<II', (op << 28) | off, val)
+        check('the window ends at 16 KiB', qt.readl(NA51068_DEC + 0x4000), 0)
+        lst = (cmd(0xC, 0, ll + 8) +
+               cmd(0, 0x1800, 2) +                   # H.264
+               cmd(0, 0x103C, 0x1F) +                # clear the flags
+               cmd(0, 0x1038, 7) +                   # interrupt enable
+               cmd(0, 0x1040, 0x02000000) +          # picture Y
+               cmd(0, 0x1000, 2) +                   # decode
+               cmd(0xC, 0, 0xFFFFFFF0))
+        qt.write(ll, lst)
+        qt.writel(NA51068_DEC + 0x1848, 1)           # the driver clears it first
+        qt.writel(NA51068_DEC + 0x3004, ll)
+        qt.writel(NA51068_DEC + 0x3000, 2)
+        check('not raised before the job is done', na51068_pending(qt, 27),
+              False)
+        qt.step(5 * 1000 * 1000)
+        check('the list ran to its end', qt.readl(NA51068_DEC + 0x301C),
+              0xFFFFFFF0)
+        check('decode done in 0x103C', qt.readl(NA51068_DEC + 0x103C), 1)
+        check('SPI 27 raised', na51068_pending(qt, 27), True)
+        qt.writel(NA51068_DEC + 0x103C, 1)
+        check('taken by clearing 0x103C (0x184C not acknowledged)',
+              (na51068_pending(qt, 27), qt.readl(NA51068_DEC + 0x184C) & 1),
+              (False, 1))
+        # H.265, the FIFO flow: AD's interrupt off, BIN's on
+        lst = (cmd(0xC, 0, ll + 8) +
+               cmd(0, 0x1800, 0) +
+               cmd(0, 0x20DC, 0) +
+               cmd(0, 0x28DC, 1) +
+               cmd(0, 0x28B8, 0x02000000) +
+               cmd(0, 0x2000, 0xE) +
+               cmd(0, 0x2800, 6) +
+               cmd(0xC, 0, 0xFFFFFFF0))
+        qt.write(ll, lst)
+        qt.writel(NA51068_DEC + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        check('H.265: SPI 27 raised through 0x28DC', na51068_pending(qt, 27),
+              True)
+        qt.writel(NA51068_DEC + 0x28DC, 0)
+        check('and dropped with it', na51068_pending(qt, 27), False)
+    finally:
+        qt.close()
+
+
 def test_nt98323_periph(qemu, tmp):
     print('nt98323: GPIO, I2C, DMA, SD, USB, RTC, PWM, IR, thermal, '
           'security engines')
@@ -6961,6 +7019,7 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_nt98323_dec(args.qemu)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
     test_spi_migration(args.qemu, tmp)

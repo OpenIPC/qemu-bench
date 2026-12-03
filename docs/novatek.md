@@ -2554,6 +2554,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | PAD, AHBC, DDR arbiters | `0xFE040000`, `0xFE840000`, `0xFC400000` / `0xFD600000` | | storage |
 | H.26x encoder's codec | `0xFC603000` (the tree's `h26xenc@fc600000` + `0x3000`) | 7 | `nvt-media` `venc` |
 | JPEG codec (FTMCP100) | `0xFAC00000`, 1 MiB | 26 | `nvt-media` `jpg68` |
+| H.264 / H.265 decoder | `0xFCB00000`, 16 KiB | 27 | `nvt-h26xdec`, `na51068=on`, `hevc-16x2=on`, `/machine/h26xdec` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2567,8 +2568,17 @@ model's test pattern, motion detection its moving square.
 `qemu/tests/test-nvt-vcap316.py` runs its link-list and MD checks on
 `nt98323` and `nt98321` too.
 
+The decoder is NA51103's `nvt-h26xdec` (see the NT98331 section);
+`na51068=on` models what `h26xdec.ko` 0x00102b00 relies on: the H.264
+job's interrupt follows the core's flags (`0x103C` & `0x1038`) rather
+than `0x184C`; H.265 interrupts through the BIN stage's `0x28DC`; the
+H.265 bitstream block covers the access unit from its start in 512 KiB
+pieces, bounded by `0x20EC`; the reduced copies are `0x1894` bits 1/2
+(H.264) and `0x29D0` bits 16/17 (H.265) with explicit UV and line
+offset. H.265 goes out as the hardware's 16x2 tiles.
+
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VPE, DEI, OSG, the decoder, the displays, audio, the DSP, CNN,
+(VPE, DEI, OSG, the displays, audio, the DSP, CNN,
 GM2D and TSE). A boot of the SDK kernel with every driver below enabled
 logs no unimplemented access outside them.
 

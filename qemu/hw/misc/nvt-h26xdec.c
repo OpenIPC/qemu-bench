@@ -73,6 +73,20 @@
  * the strides x4, 0x6840 / 0x6844 the picture.  The reduced copy is the
  * "extra write" at 0x8040, for both codecs (nvt_h26xdec_put_extw()).
  *
+ * na51068=on is NA51068's (NT98321 / NT98323, h26xdec.ko 0x00102b00 at
+ * 0xFCB00000, SPI 27): the same blocks in a 16 KiB window.  Its handler
+ * takes an H.264 job from the core's flags, so 0x103C & 0x1038 drive the
+ * line once the job is done (0x184C is still set but not on the line:
+ * the driver clears it before each job, never after).  Its reduced copy
+ * is 0x1894 bit 0 on, bit 1 a quarter of the height (else half), bit 2 a
+ * quarter of the width (else half), Y at 0x1898, UV at 0x189C, both at
+ * the line offset in 0x18A0 [15:0].  Its H.265 list starts AD and BIN
+ * together (no tiles): the job's bitstream block covers the access unit
+ * from its start in 512 KiB pieces, its length in 0x20EC; the BIN stage's
+ * 0x28DC enables the interrupt (0x20DC stays 0); the reduced copy is
+ * 0x29D0 bit 0 on, bit 16 a quarter of the width, bit 17 of the height,
+ * UV at 0x29D8, the line offset in 0x29DC [15:0].
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -127,10 +141,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtH26xDecState, NVT_H26XDEC)
 #define H264_OUT_UV         0x1044
 #define SUB_CTRL            0x1894
 #define SUB_Y               0x1898
+#define SUB_UV              0x189C
+#define SUB_STRIDE          0x18A0
+#define H264_INT_EN         0x1038
+#define H264_INT_MASK       0x1F
+#define D68_SIZE            0x4000
 
 #define HEVC_AD_CTRL        0x2000
 #define HEVC_BS_DESC        0x2094
 #define HEVC_INT_EN         0x20DC
+#define HEVC_AU_LEN         0x20EC
+#define HEVC_BIN_INT_EN     0x28DC
+#define HEVC_SUB_UV         0x29D8
+#define HEVC_SUB_STRIDE     0x29DC
 #define HEVC_BIN_CTRL       0x2800
 #define HEVC_SIZE           0x2804
 #define HEVC_OUT_Y          0x28B8
@@ -263,8 +286,10 @@ struct NvtH26xDecState {
     bool hevc_irq;                      /* its done, not yet taken */
     bool ll_ok;                         /* the list ran to its end */
     bool h264_job;                      /* NA51090: an H.264 job ran */
+    bool h264_irq;                      /* NA51068: its done, not yet taken */
     bool trace;
     bool na51090;
+    bool na51068;
     bool hevc_16x2;                     /* H.265 output as 16x2 tiles */
     uint32_t ll_base;
 };
@@ -276,14 +301,17 @@ static uint32_t *reg(NvtH26xDecState *s, hwaddr off)
 
 static void nvt_h26xdec_update_irq(NvtH26xDecState *s)
 {
-    bool aux = (*reg(s, AUX_INT_STS) & 1) != 0;
+    bool aux = !s->na51068 && (*reg(s, AUX_INT_STS) & 1) != 0;
+    bool flg = s->na51068 && s->h264_irq &&
+        (*reg(s, H264_INT_FLG) & *reg(s, H264_INT_EN) & H264_INT_MASK);
     bool core = (*reg(s, CORE_INT_STS) & *reg(s, CORE_INT_MASK) & 0x707) != 0;
-    bool hevc = s->hevc_irq && *reg(s, HEVC_INT_EN);
+    bool hevc = s->hevc_irq && (*reg(s, HEVC_INT_EN) ||
+                                (s->na51068 && *reg(s, HEVC_BIN_INT_EN)));
     bool h264 = s->na51090 &&
         ((*reg(s, D90_H264_INT_FLG) & *reg(s, D90_H264_INT_EN)) ||
          (*reg(s, D90_BIN_INT_FLG) & *reg(s, D90_BIN_INT_EN)));
 
-    qemu_set_irq(s->irq, aux || core || hevc || h264);
+    qemu_set_irq(s->irq, aux || flg || core || hevc || h264);
 }
 
 static void nvt_h26xdec_dump(NvtH26xDecState *s, const char *what, hwaddr a)
@@ -499,6 +527,20 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
     g_autofree uint8_t *line = NULL;
     int r, x;
 
+    hwaddr ystride = sw, cstride = sw;
+
+    if (s->na51068) {
+        bool hq = rs->hevc ? (ctrl >> 16) & 1 : (ctrl >> 2) & 1;
+        bool vq = rs->hevc ? (ctrl >> 17) & 1 : (ctrl >> 1) & 1;
+
+        sw = f->width >> (hq ? 2 : 1);
+        sh = f->height >> (vq ? 2 : 1);
+        uv = *reg(s, rs->hevc ? HEVC_SUB_UV : SUB_UV);
+        ystride = cstride = *reg(s, rs->hevc ? HEVC_SUB_STRIDE : SUB_STRIDE) & 0xFFFF;
+        if (ystride < (hwaddr)sw) {
+            return;
+        }
+    }
     if (!(ctrl & 1) || sw < 2 || sh < 2 || !y) {
         return;
     }
@@ -509,7 +551,7 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
         for (x = 0; x < sw; x++) {
             line[x] = src[x * f->width / sw];
         }
-        dma_memory_write(&address_space_memory, y + (hwaddr)r * sw, line, sw,
+        dma_memory_write(&address_space_memory, y + r * ystride, line, sw,
                          MEMTXATTRS_UNSPECIFIED);
     }
     for (r = 0; r < sh / 2; r++) {
@@ -521,7 +563,7 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
             line[2 * x] = f->data[1][sr * f->linesize[1] + sx];
             line[2 * x + 1] = f->data[2][sr * f->linesize[2] + sx];
         }
-        dma_memory_write(&address_space_memory, uv + (hwaddr)r * sw, line,
+        dma_memory_write(&address_space_memory, uv + r * cstride, line,
                          sw & ~1, MEMTXATTRS_UNSPECIFIED);
     }
 }
@@ -641,9 +683,17 @@ static hwaddr nvt_hevc_prefix(hwaddr slice)
  */
 static size_t nvt_hevc_au_len(const uint8_t *p, size_t len)
 {
-    size_t i;
+    size_t i, first = 0;
 
-    for (i = 3; i + 5 < len; i++) {
+    /* past the parameter sets and SEI an access unit may start with */
+    for (i = 0; i + 4 < len; i++) {
+        if (!p[i] && !p[i + 1] && p[i + 2] == 1 &&
+            nvt_hevc_nal_type(p + i + 3) < 32) {
+            first = i;
+            break;
+        }
+    }
+    for (i = first + 3; i + 5 < len; i++) {
         int t;
 
         if (p[i] || p[i + 1] || p[i + 2] != 1) {
@@ -810,13 +860,26 @@ static void nvt_h26xdec_decode(NvtH26xDecState *s, const NvtDecRegs *rs)
     if (!n) {
         return;
     }
+    /* NA51068's H.265 pieces are 512 KiB each: the access unit's own length */
+    if (rs->hevc && s->na51068 && *reg(s, HEVC_AU_LEN) &&
+        *reg(s, HEVC_AU_LEN) != UINT32_MAX && *reg(s, HEVC_AU_LEN) < len) {
+        size_t left = *reg(s, HEVC_AU_LEN);
+
+        for (i = 0; i < n && left; i++) {
+            desc[2 + 2 * i] = MIN(desc[2 + 2 * i], left);
+            left -= desc[2 + 2 * i];
+        }
+        n = i;
+        len = *reg(s, HEVC_AU_LEN);
+    }
     d = nvt_h26xdec_ctx(s, *reg(s, rs->size), *reg(s, rs->bs_desc),
                         rs->hevc);
     if (!d) {
         return;
     }
     first = desc[1];
-    start = rs->hevc ? nvt_hevc_prefix(first) : first;
+    /* NA51068's block starts at the access unit: nothing before it */
+    start = rs->hevc && !s->na51068 ? nvt_hevc_prefix(first) : first;
     pre = first - start;
     if (av_new_packet(s->pkt, len + pre) < 0) {
         return;
@@ -1044,6 +1107,7 @@ static void nvt_h26xdec_done(void *opaque)
         s->hevc_irq = true;
     } else if (!s->na51090) {
         *reg(s, AUX_INT_STS) |= 1;
+        s->h264_irq = true;
     } else if (s->h264_job) {
         /* both stages done; H264Dec_Isr() takes bit 0 of each */
         *reg(s, D90_H264_INT_FLG) |= H264_INT_DONE;
@@ -1100,6 +1164,7 @@ static void nvt_h26xdec_write(void *opaque, hwaddr offset, uint64_t value,
             s->hevc_job = false;
             s->hevc_irq = false;
             s->h264_job = false;
+            s->h264_irq = false;
             s->ll_ok = nvt_h26xdec_run_ll(s);
             s->jobs++;
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -1151,7 +1216,8 @@ static void nvt_h26xdec_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
     *reg(s, offset) = val;
-    if (offset == CORE_INT_MASK || offset == HEVC_INT_EN) {
+    if (offset == CORE_INT_MASK || offset == HEVC_INT_EN ||
+        offset == H264_INT_EN || offset == HEVC_BIN_INT_EN) {
         nvt_h26xdec_update_irq(s);
     }
 }
@@ -1177,6 +1243,7 @@ static void nvt_h26xdec_reset(DeviceState *dev)
     s->hevc_irq = false;
     s->ll_ok = false;
     s->h264_job = false;
+    s->h264_irq = false;
     qemu_irq_lower(s->irq);
 }
 
@@ -1184,9 +1251,6 @@ static void nvt_h26xdec_init(Object *obj)
 {
     NvtH26xDecState *s = NVT_H26XDEC(obj);
 
-    memory_region_init_io(&s->iomem, obj, &nvt_h26xdec_ops, s,
-                          TYPE_NVT_H26XDEC, DEC_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_h26xdec_done, s);
 #ifdef NVT_H26XDEC_LIBAVCODEC
@@ -1200,11 +1264,15 @@ static void nvt_h26xdec_realize(DeviceState *dev, Error **errp)
     NvtH26xDecState *s = NVT_H26XDEC(dev);
 
     s->ll_base = s->na51090 ? D90_LL_BASE : LL_BASE;
+    memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_h26xdec_ops, s,
+                          TYPE_NVT_H26XDEC, s->na51068 ? D68_SIZE : DEC_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
 }
 
 static const Property nvt_h26xdec_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtH26xDecState, trace, false),
     DEFINE_PROP_BOOL("na51090", NvtH26xDecState, na51090, false),
+    DEFINE_PROP_BOOL("na51068", NvtH26xDecState, na51068, false),
     /* off: H.265 pictures raster, which the VPE model reads */
     DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, false),
 };
@@ -1216,7 +1284,7 @@ static const Property nvt_h26xdec_properties[] = {
  */
 static const VMStateDescription vmstate_nvt_h26xdec = {
     .name = TYPE_NVT_H26XDEC,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtH26xDecState, DEC_SIZE / 4),
@@ -1225,6 +1293,7 @@ static const VMStateDescription vmstate_nvt_h26xdec = {
         VMSTATE_BOOL(hevc_irq, NvtH26xDecState),
         VMSTATE_BOOL(ll_ok, NvtH26xDecState),
         VMSTATE_BOOL_V(h264_job, NvtH26xDecState, 2),
+        VMSTATE_BOOL_V(h264_irq, NvtH26xDecState, 3),
         VMSTATE_TIMER_PTR(done, NvtH26xDecState),
         VMSTATE_END_OF_LIST()
     },

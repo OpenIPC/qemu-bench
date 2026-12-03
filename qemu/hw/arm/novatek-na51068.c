@@ -23,12 +23,13 @@
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
  * plugged in), the video capture block (nvt-vcap316, na51068=on: a
- * test pattern a frame, motion detection), and the encoders: the H.26x
+ * test pattern a frame, motion detection), the encoders: the H.26x
  * encoder's codec (nvt-media "venc", NA51103's engine generation) and
- * the FTMCP100 JPEG codec (nvt-media "jpg68", encode and decode).  What
- * is left is the media blocks (VPE, DEI, OSG, the decoder, LCD210,
- * TVE100, audio, DSP, CNN, GM2D,
- * TSE): their windows read as zero and are logged under -d unimp.
+ * the FTMCP100 JPEG codec (nvt-media "jpg68", encode and decode), and
+ * the H.264 / H.265 decoder (nvt-h26xdec, na51068=on).  What is left is
+ * the other media blocks (VPE, DEI, OSG, LCD210, TVE100, audio, DSP,
+ * CNN, GM2D, TSE): their windows read as zero and are logged under
+ * -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -222,6 +223,8 @@ static const struct {
 #define NA51068_IRQ_HDMI        8
 #define NA51068_VCAP_BASE       0xF9D00000  /* "nvt,vcap316", reg 0x18000 */
 #define NA51068_IRQ_VCAP        5
+#define NA51068_H26XDEC_BASE    0xFCB00000  /* "nvt,h26xdec" */
+#define NA51068_IRQ_H26XDEC     27
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
 /*
  * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
@@ -698,6 +701,19 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_JPG_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_JPG]);
+
+    /*
+     * The H.264 / H.265 decoder (h26xdec.ko): NA51103's block in a 16 KiB
+     * window (nvt-h26xdec.c, na51068=on); H.265 out as the hardware's
+     * 16x2 tiles, as nothing here reads it back raster.
+     */
+    dev = qdev_new("nvt-h26xdec");
+    qdev_prop_set_bit(dev, "na51068", true);
+    qdev_prop_set_bit(dev, "hevc-16x2", true);
+    object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_H26XDEC_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_H26XDEC]);
 
     /*
      * The two DDR controllers with their arbiters (the tree's nvt_arb
