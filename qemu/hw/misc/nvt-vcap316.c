@@ -73,7 +73,8 @@
  * machines set them).  VI v (channels 4v .. 4v + 3) takes the BT.656 pad
  * XCAP x its input mux selects; channel ch is then the camera that the
  * receiver port wired to XCAP x sends in time slot ch % 4, as the
- * receiver's driver programmed its port (nvp6158: bank 1 0xC0 + 2 * port).
+ * receiver's driver programmed its port (nvp6158: bank 1 0xC0 + 2 * port;
+ * tp2830: 0xF6 + port, 0x50 + port).
  * The pattern's Cb is 0x40 + (chip * 4 + camera) * 8 + p * 2.  A channel
  * whose slot carries no camera, or whose VI has no pad, captures black
  * (Y 0x10, Cb / Cr 0x80) -- the frames still complete, so the driver's job

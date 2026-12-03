@@ -3300,8 +3300,11 @@ camera), which libfvideo's `nvp6158_AutoDetection` polls.
 
 The capture follows it (`nvt-vcap316`'s `ahd` link): VCAP channel *ch*
 is what the receiver's port *ch* / 4 sends in time slot *ch* % 4 (bank 1
-`0xC0 + 2 * port`, as the driver programs it), the camera's pattern, or
-black when that slot carries no camera. Which receiver port the board
+`0xC0 + 2 * port`, as the driver programs it; a TP2830's `0xF6 + port`
+for slots 0 / 1 and `0x50 + port` for slots 2 / 3, a nibble each, as the
+App's Techpoint output setup writes them: 1-mux `0x00 0x11 0x22 0x33`,
+2-mux `0x10 0x10 0x23 0x23`, 4-mux `0x10` each and `0xB2`), the camera's
+pattern, or black when that slot carries no camera. Which receiver port the board
 wires to which VI port is not known; port *n* is taken to feed VI *n*
 (`nvt-vcap316`'s `xcap` default). `ahd=auto` goes by `board=` (auto: the
 tree, see "Xiongmai's board chips"). NA51068's AHB boards: "AHD capture"

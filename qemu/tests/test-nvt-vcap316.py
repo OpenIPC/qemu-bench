@@ -23,7 +23,8 @@
     at 0x30 and the absent Techpoint at 0x44; ahd=tp2830), the no-video
     mask and format codes of ahd-cameras, banked read-back, and the
     capture of a channel following the receiver's port time slots: the
-    camera's pattern, black for a slot with no camera.
+    camera's pattern, black for a slot with no camera; the same through
+    a TP2830's port mux (0xF6 + port, 0x50 + port) on both chips.
 
 The same on NA51068 (nt98323 / nt98321, na51068=on: 0xF9D00000, SPI 5,
 channels 0x280 apart, the blocks from the source crop on 0x40 higher,
@@ -781,6 +782,51 @@ def test_ahd68(qemu_arm):
     na51068(False)
 
 
+def tp2830_app_4mux(wr):
+    """The App's Techpoint output setup in 4-mux: 0xF6..0xF9 = 0x10 (slots
+    0 / 1: channels 0 / 1), 0x50..0x53 = 0xB2 (slots 2 / 3: 2 / 3)."""
+    for p in range(4):
+        wr([0xF6 + p, 0x10])
+        wr([0x50 + p, 0xB2])
+
+
+def test_tp2830_capture(qemu, qemu_arm):
+    print('ahd=tp2830 -> capture: the port mux 0xF6 + port / 0x50 + port')
+    qt = QTest(qemu, 'nt98331,ahd=tp2830,ahd-cameras=0xB')
+    try:
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        tp2830_app_4mux(lambda b: i2c_wr(qt, 0x44, b))
+        v = Vcap(qt)
+        f = capture68(v, [0, 1, 2, 3])
+        check('nt98331 4-mux port 0: ch 0, 1, 3 cameras 0, 1, 3; ch 2 '
+              '(no camera) black',
+              (px(f[0]), px(f[1]), f[2], px(f[3])),
+              (cam_px(0), cam_px(1), BLACK, cam_px(3)))
+        i2c_wr(qt, 0x44, [0xF6, 0x01])          # slots 0 / 1 swapped
+        f = capture68(v, [0, 1])
+        check('0xF6 = 0x01: ch 0 camera 1, ch 1 camera 0',
+              (px(f[0]), px(f[1])), (cam_px(1), cam_px(0)))
+    finally:
+        qt.close()
+    na51068(True)
+    qt = QTest(qemu_arm, 'nt98323,ahd=tp2830,ahd-cameras=0x7')
+    try:
+        i2c = N68_I2C[0]
+        tp2830_app_4mux(lambda b: ft_wr(qt, i2c, 0x44, b))
+        ft_wr(qt, i2c, 0x44, [0x51, 0x23])      # port 1 slots 2 / 3: 3, 2
+        v = Vcap(qt)
+        f = capture68(v, [0, 1, 2, 3, 4])
+        check('nt98323 XCAP 0 = port 1: ch 0, 1 cameras 0, 1; ch 2 (slot 2: '
+              'channel 3, no camera) black; ch 3 camera 2; ch 4 (XCAP 1, '
+              'no second chip) black',
+              (px(f[0]), px(f[1]), f[2], px(f[3]), f[4]),
+              (cam_px(0), cam_px(1), BLACK, cam_px(2), BLACK))
+    finally:
+        qt.close()
+    na51068(False)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default='./qemu-src/build/qemu-system-aarch64')
@@ -818,6 +864,7 @@ def main():
     test_ahd_ids(args.qemu)
     test_ahd_capture(args.qemu)
     test_ahd68(args.qemu_arm)
+    test_tp2830_capture(args.qemu, args.qemu_arm)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 
