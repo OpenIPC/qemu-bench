@@ -93,6 +93,10 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      # libx264-dev / libx265-dev: the Novatek H.26x encoder models code
+      # real pictures (hw/misc/nvt-h26x.c) instead of filler slices, so
+      # test-novatek.py decodes what they code.  qemu-system-arm then needs
+      # libx264-164 / libx265-199 wherever it runs (the jobs below).
       - name: Install build dependencies
         run: |
           sudo apt-get update
@@ -100,7 +104,8 @@ jobs:
             build-essential ninja-build meson pkg-config \
             libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev libslirp-dev \
             python3 python3-venv git gcc-arm-linux-gnueabi libc6-dev-armel-cross \
-            python3-pil ffmpeg ccache
+            python3-pil ffmpeg ccache \
+            libx264-dev libx265-dev
 
       # The QEMU tree is the same v10.2.0 every run, so most objects come
       # back from the cache.  Only master saves it: PR runs restore the
@@ -606,7 +611,7 @@ jobs:
       - name: Install runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 dnsmasq-base
+          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -674,7 +679,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends libfdt1 \
-            libglib2.0-0 libpixman-1-0 libslirp0 squashfs-tools cpio
+            libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools cpio
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -793,7 +798,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 dnsmasq-base curl
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base curl
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -843,7 +848,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 \
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
             gcc-arm-none-eabi make
 
       - name: Download QEMU binary
@@ -1055,7 +1060,7 @@ jobs:
       - name: Install runtime dependencies
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 dnsmasq-base
+          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1549,7 +1554,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 squashfs-tools cpio
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools cpio
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1622,7 +1627,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1675,7 +1680,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 squashfs-tools
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1718,7 +1723,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1756,7 +1761,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 \
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
             gcc-arm-none-eabi make
 
       - name: Download QEMU binary
@@ -1867,7 +1872,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
           # fh8626v100 also runs its ARC and encoders: the test builds its
           # clients, and ffmpeg decodes the H.264 and JPEG they bring back
           if [ "${{ matrix.soc }}" = fh8626v100 ]; then
@@ -1907,7 +1912,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2056,7 +2061,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 curl squashfs-tools
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2124,7 +2129,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 curl squashfs-tools
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2181,7 +2186,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 u-boot-tools
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 u-boot-tools
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2311,7 +2316,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2413,7 +2418,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 curl
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
