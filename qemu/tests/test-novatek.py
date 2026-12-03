@@ -5764,6 +5764,11 @@ def test_nt98323_display(qemu, tmp):
     try:
         check('HDMI: pixel clock stable, a sink plugged in and powered',
               qt.readl(NA51068_HDMI) >> 12 & 7, 7)
+        # the monitor's EDID on I2C 3 at 0x50 (nvt_hdmi20.ko's DDC bus):
+        # the header's first two bytes, 00 FF
+        ddc = NA51068_I2C0 + 3 * 0x20000
+        check('HDMI DDC: EDID header on I2C 3',
+              (eeprom_rw(qt, ddc, 0), eeprom_rw(qt, ddc, 1)), (0x00, 0xFF))
         # 320x240 RGB888 in 32 bits, as the boot logo's plane 0: the left
         # half red, the right half blue, the top byte zero (ignored)
         fb = 0x1000000
@@ -5861,6 +5866,87 @@ def test_nt98323_dec(qemu):
         check('and dropped with it', na51068_pending(qt, 27), False)
     finally:
         qt.close()
+
+
+NA51068_SSP1 = 0xFA320000
+NA51068_SSP6 = 0xFE4C0000
+NA51068_DMA201 = 0xFA200000
+NA51068_DMA030 = 0xFCA00000
+
+
+def test_nt98323_audio(qemu, tmp):
+    # The audio path nvt_audio.ko sets up (registers as it writes them):
+    # SSP1 records the boards' 16-slot TDM, each slot a channel with its
+    # own data register and FTDMAC020 request; SSP6 (HDMI) plays from the
+    # FTDMAC030 at 48 kHz.  The model's tone: channel k at 250 (k + 1) Hz.
+    print('nt98323: SSP1 TDM capture through the FTDMAC020, SSP6 playback '
+          'through the FTDMAC030')
+    prefix = os.path.join(tmp, 'nt98323-audio')
+    qt = QTest(qemu, 'nt98323,audio-out=' + prefix, [])
+    try:
+        bufs = (0x1000000, 0x1010000)   # channel 0 and channel 5
+        n = 400                         # samples each, 50 ms
+        qt.writel(NA51068_DMA201 + 0x24, 1)         # controller on
+        for ch, (buf, req, reg) in enumerate(((bufs[0], 8, 0x18),
+                                              (bufs[1], 13, 0x80))):
+            c = NA51068_DMA201 + 0x100 + 0x20 * ch
+            qt.writel(c + 0x04, 1 << 7 | req << 3)  # source handshake
+            qt.writel(c + 0x08, NA51068_SSP1 + reg)
+            qt.writel(c + 0x0C, buf)
+            qt.writel(c + 0x10, 0)
+            qt.writel(c + 0x14, n)                  # 16-bit units
+            # handshake, source fixed, 16-bit both sides, enable
+            qt.writel(c + 0x00, 1 << 11 | 1 << 8 | 1 << 7 | 2 << 5 | 1)
+        qt.writel(NA51068_SSP1 + 0x00, 0x3124)      # I2S, slave, stereo
+        qt.writel(NA51068_SSP1 + 0x04, 0x007F0000)  # 128-bit halves
+        qt.writel(NA51068_SSP1 + 0xB0, 0x00018F00)  # 16-bit slots, expand
+        qt.writel(NA51068_SSP1 + 0x10, 0x210)       # RX DMA, threshold 4
+        qt.writel(NA51068_SSP1 + 0x08, 0x81)        # RX on
+        qt.step(60 * 1000 * 1000)
+
+        def tone(k, i):
+            return int(0x2000 * math.sin(2 * math.pi * 250 * (k + 1) * i /
+                                         8000.0))
+
+        for k, buf in ((0, bufs[0]), (5, bufs[1])):
+            got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+            check('capture: TDM channel %d is its %d Hz tone' %
+                  (k, 250 * (k + 1)),
+                  got == tuple(tone(k, i) for i in range(n)), True)
+        check('capture: both DMA channels ran to the end',
+              qt.readl(NA51068_DMA201 + 0x1C) & 3, 0)
+        check('capture: the other 14 channels overran, theirs did not',
+              qt.readl(NA51068_SSP1 + 0xF4) > 0, True)
+
+        # playback: 480 samples (10 ms) of a ramp on SSP6
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        c = NA51068_DMA030 + 0x100 + 0x20 * 1
+        qt.writel(c + 0x04, 1 << 13 | 6 << 9)       # destination handshake 6
+        qt.writel(c + 0x08, buf)
+        qt.writel(c + 0x0C, NA51068_SSP6 + 0x18)
+        qt.writel(c + 0x10, 0)
+        qt.writel(c + 0x14, m)
+        qt.writel(NA51068_SSP6 + 0x00, 0x3128)      # I2S, master, mono
+        qt.writel(NA51068_SSP6 + 0x04, 0x100F0001)
+        qt.writel(NA51068_SSP6 + 0xB0, 0x00018F00)
+        qt.writel(NA51068_SSP6 + 0x10, 0xC020)      # TX DMA
+        # 16-bit both sides, destination fixed, enable
+        qt.writel(c + 0x00, 1 << 25 | 1 << 22 | 2 << 18 | 1 << 16)
+        qt.writel(NA51068_SSP6 + 0x08, 0x103)       # TX on
+        qt.step(20 * 1000 * 1000)
+        check('playback: the FTDMAC030 channel finished',
+              qt.readl(NA51068_DMA030 + 0x1C) & 2, 0)
+        played = qt.readl(NA51068_SSP6 + 0xF0)
+        check('playback: 20 ms at 48 kHz went out', 950 <= played <= 970,
+              True)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-ssp6.raw', 'rb').read()
+    got = struct.unpack('<%dh' % (len(out) // 2), out)
+    check('playback: the samples reach the SSP in order, then silence',
+          (got[:m] == tuple(pcm), set(got[m:]) <= {0}), (True, True))
 
 
 def test_nt98323_periph(qemu, tmp):
@@ -7020,6 +7106,7 @@ def run(args, tmp):
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
     test_nt98323_dec(args.qemu)
+    test_nt98323_audio(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
     test_spi_migration(args.qemu, tmp)

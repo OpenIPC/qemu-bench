@@ -22,12 +22,14 @@
  * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
- * plugged in), the video capture block (nvt-vcap316, na51068=on: a
- * test pattern a frame, motion detection), the encoders: the H.26x
- * encoder's codec (nvt-media "venc", NA51103's engine generation) and
- * the FTMCP100 JPEG codec (nvt-media "jpg68", encode and decode), and
- * the H.264 / H.265 decoder (nvt-h26xdec, na51068=on).  What is left is
- * the other media blocks (VPE, DEI, OSG, LCD210, TVE100, audio, DSP,
+ * plugged in, its EDID on I2C 3 as QEMU's i2c-ddc), the video capture
+ * block (nvt-vcap316, na51068=on: a test pattern a frame, motion
+ * detection), the encoders: the H.26x encoder's codec (nvt-media
+ * "venc", NA51103's engine generation) and the FTMCP100 JPEG codec
+ * (nvt-media "jpg68", encode and decode), the H.264 / H.265 decoder
+ * (nvt-h26xdec, na51068=on), and the audio ports (nvt-ftssp010
+ * SSP0/1/2/6 on the two nvt-ftdmac020s and the FTDMAC030).  What is
+ * left is the other media blocks (VPE, DEI, OSG, LCD210, TVE100, DSP,
  * CNN, GM2D, TSE): their windows read as zero and are logged under
  * -d unimp.
  */
@@ -42,6 +44,7 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
+#include "hw/display/i2c-ddc.h"
 #include "hw/i2c/i2c.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
@@ -225,6 +228,78 @@ static const struct {
 #define NA51068_IRQ_VCAP        5
 #define NA51068_H26XDEC_BASE    0xFCB00000  /* "nvt,h26xdec" */
 #define NA51068_IRQ_H26XDEC     27
+#define NA51068_HDMI_DDC_BUS    3   /* nvt_hdmi20.ko: i2c_get_adapter(3) */
+
+static char *na51068_audio_out;     /* audio-out= */
+
+/*
+ * Audio: FTSSP010 I2S/TDM ports, recorded through the two FTDMAC020s (one
+ * DMA channel per TDM channel) and played through the FTDMAC030 -- the
+ * request wiring nvt_audio.ko's route tables (dma_route_reqsel) give:
+ * FTDMAC020 #0 requests 0..7 SSP0 RX channels 0..7, 8..15 SSP1 RX 8..15;
+ * #1 requests 0..7 SSP0 RX 8..15, 8..15 SSP1 RX 0..7; FTDMAC030 request
+ * 2 SSP0 TX, 3 SSP1 TX, 4 SSP2 TX, 5 SSP2 RX channel 0, 6 SSP6 TX.
+ */
+static const struct {
+    hwaddr base;
+    int id;
+    uint32_t rate;
+} na51068_ssp[] = {
+    { 0xFA300000, 0, 8000 },
+    { 0xFA320000, 1, 8000 },
+    { 0xFE500000, 2, 8000 },
+    { 0xFE4C0000, 6, 48000 },   /* HDMI audio */
+};
+
+static void na51068_audio(MachineState *machine, qemu_irq *pic,
+                          DeviceState *dmac030)
+{
+    DeviceState *d20[2], *ssp[ARRAY_SIZE(na51068_ssp)];
+    static const hwaddr d20_base[2] = { 0xFA100000, 0xFA200000 };
+    static const int tx_req[] = { 2, 3, 4, 6 };
+    char name[32];
+    int n, k;
+
+    for (n = 0; n < 2; n++) {
+        d20[n] = qdev_new("nvt-ftdmac020");
+        snprintf(name, sizeof(name), "dma20%d", n);
+        object_property_add_child(OBJECT(machine), name, OBJECT(d20[n]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d20[n]), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d20[n]), 0, d20_base[n], 1);
+    }
+    for (n = 0; n < ARRAY_SIZE(na51068_ssp); n++) {
+        ssp[n] = qdev_new("nvt-ftssp010");
+        qdev_prop_set_uint32(ssp[n], "frame-rate", na51068_ssp[n].rate);
+        if (na51068_audio_out && *na51068_audio_out) {
+            g_autofree char *f = g_strdup_printf("%s-ssp%d.raw",
+                                                 na51068_audio_out,
+                                                 na51068_ssp[n].id);
+
+            qdev_prop_set_string(ssp[n], "tx-file", f);
+        }
+        snprintf(name, sizeof(name), "ssp%d", na51068_ssp[n].id);
+        object_property_add_child(OBJECT(machine), name, OBJECT(ssp[n]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(ssp[n]), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ssp[n]), 0,
+                                na51068_ssp[n].base, 1);
+        qdev_connect_gpio_out_named(ssp[n], "tx-drq", 0,
+            qdev_get_gpio_in_named(dmac030, "drq", tx_req[n]));
+    }
+    for (k = 0; k < 8; k++) {
+        /* SSP0 */
+        qdev_connect_gpio_out_named(ssp[0], "rx-drq", k,
+            qdev_get_gpio_in_named(d20[0], "drq", k));
+        qdev_connect_gpio_out_named(ssp[0], "rx-drq", k + 8,
+            qdev_get_gpio_in_named(d20[1], "drq", k));
+        /* SSP1 */
+        qdev_connect_gpio_out_named(ssp[1], "rx-drq", k,
+            qdev_get_gpio_in_named(d20[1], "drq", k + 8));
+        qdev_connect_gpio_out_named(ssp[1], "rx-drq", k + 8,
+            qdev_get_gpio_in_named(d20[0], "drq", k + 8));
+    }
+    qdev_connect_gpio_out_named(ssp[2], "rx-drq", 0,
+        qdev_get_gpio_in_named(dmac030, "drq", 5));
+}
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
 /*
  * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
@@ -302,6 +377,18 @@ static void na51068_set_boot_file(Object *obj, const char *value,
 {
     g_free(na51068_boot_file);
     na51068_boot_file = g_strdup(value);
+}
+
+static char *na51068_get_audio_out(Object *obj, Error **errp)
+{
+    return g_strdup(na51068_audio_out);
+}
+
+static void na51068_set_audio_out(Object *obj, const char *value,
+                                  Error **errp)
+{
+    g_free(na51068_audio_out);
+    na51068_audio_out = g_strdup(value);
 }
 
 static char *na51068_get_flash_file(Object *obj, Error **errp)
@@ -556,6 +643,11 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             i2c_slave_realize_and_unref(ee, (I2CBus *)qdev_get_child_bus(
                                         dev, "i2c"), &error_fatal);
         }
+        if (n == NA51068_HDMI_DDC_BUS) {
+            /* the monitor behind HDMI answers EDID reads (QEMU's default) */
+            i2c_slave_create_simple((I2CBus *)qdev_get_child_bus(dev, "i2c"),
+                                    TYPE_I2CDDC, 0x50);
+        }
     }
 
     dev = qdev_new("nvt-ftdmac030");
@@ -565,6 +657,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     /* the SPI020's DMA request is handshake 0 (the loader's NAND driver) */
     qdev_connect_gpio_out_named(flash, "drq", 0,
                                 qdev_get_gpio_in_named(dev, "drq", 0));
+    na51068_audio(machine, pic, dev);
 
     /* The SD host: a standard SDHCI 3.0, its vendor registers storage. */
     {
@@ -807,6 +900,11 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "flash-file", "SPI NOR image on the SPI020 (or a 128 / "  \
             "256 MiB SPI NAND image); writes go back to it");        \
+        object_class_property_add_str(OBJECT_CLASS(mc), "audio-out", \
+            na51068_get_audio_out, na51068_set_audio_out);           \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "audio-out", "prefix of the files the SSPs' playback "   \
+            "goes to (<prefix>-ssp<n>.raw, s16le)");                 \
         object_class_property_add(OBJECT_CLASS(mc), "eeprom-buses",  \
             "uint32", na51068_get_eeprom_buses,                      \
             na51068_set_eeprom_buses, NULL, NULL);                   \

@@ -2555,6 +2555,9 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | H.26x encoder's codec | `0xFC603000` (the tree's `h26xenc@fc600000` + `0x3000`) | 7 | `nvt-media` `venc` |
 | JPEG codec (FTMCP100) | `0xFAC00000`, 1 MiB | 26 | `nvt-media` `jpg68` |
 | H.264 / H.265 decoder | `0xFCB00000`, 16 KiB | 27 | `nvt-h26xdec`, `na51068=on`, `hevc-16x2=on`, `/machine/h26xdec` |
+| Audio SSP0 / SSP1 / SSP2 / SSP6 (FTSSP010, I2S/TDM) | `0xFA300000` / `0xFA320000` / `0xFE500000` / `0xFE4C0000` | | `nvt-ftssp010`, `/machine/ssp0..6`; `audio-out=<prefix>` writes `<prefix>-ssp<n>.raw` |
+| FTDMAC020 0 / 1 (audio record) | `0xFA100000` / `0xFA200000` | | `nvt-ftdmac020`, `/machine/dma200`, `dma201` |
+| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | QEMU's `i2c-ddc` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2577,8 +2580,20 @@ pieces, bounded by `0x20EC`; the reduced copies are `0x1894` bits 1/2
 (H.264) and `0x29D0` bits 16/17 (H.265) with explicit UV and line
 offset. H.265 goes out as the hardware's 16x2 tiles.
 
+The audio path is what `nvt_audio.ko` drives: an FTSSP010 frames at
+its rate while enabled; with channel expand (CR3 bit 15) each TDM slot
+is a channel with its own FIFO, data register and DMA request (SSP1
+records the boards' 16 slots this way). Record channel k hears a sine
+at `tone-hz` x (k + 1); playback samples go to the `tx-file` (s16le).
+The two FTDMAC020s record one channel per TDM channel through looping
+descriptor chains; the FTDMAC030 plays, a unit at a time while the
+request is up. The request wiring is `nvt_audio.ko`'s route tables:
+FTDMAC020 #0 requests 0..7 SSP0 RX 0..7, 8..15 SSP1 RX 8..15; #1
+requests 0..7 SSP0 RX 8..15, 8..15 SSP1 RX 0..7; FTDMAC030 requests 2
+SSP0 TX, 3 SSP1 TX, 4 SSP2 TX, 5 SSP2 RX 0, 6 SSP6 TX.
+
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VPE, DEI, OSG, the displays, audio, the DSP, CNN,
+(VPE, DEI, OSG, LCD210, TVE100, the DSP, CNN,
 GM2D and TSE). A boot of the SDK kernel with every driver below enabled
 logs no unimplemented access outside them.
 
