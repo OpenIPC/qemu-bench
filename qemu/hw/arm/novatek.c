@@ -2883,7 +2883,8 @@ typedef struct {
     bool scaler;
     uint32_t ll_hi_reg, ll_off_mask;
     uint32_t ll_hi_shift, ll_format, ll_active_reg;
-    bool sts_read_clear;
+    const char *work;                   /* nvt-engine's work=, or NULL */
+    uint32_t single_reg, single_mask;   /* a single job's fire bit */
 } NvtA64Engine;
 
 struct NvtA64Map {
@@ -2917,6 +2918,7 @@ struct NvtA64Map {
     NvtA64Blk xhci;                     /* the USB 3 host, or base 0 */
     NvtA64Blk venc2;                    /* a second H.26x encoder, or 0 */
     bool media_na51090;                 /* the decoder, VPE: NA51090 layouts */
+    bool vcap;                          /* the capture block (nvt-vcap316) */
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -2953,40 +2955,47 @@ static const struct {
  */
 static const NvtA64Engine na51103_engines[] = {
     /* kdrv_vpe: CTRL bit 31 fires the link list at 0x300, bit 30 a single
-     * job; 0x400/0x404 status/enable, bit 0 frame end, bit 2 list end. */
+     * job; 0x400/0x404 status/enable, bit 0 frame end, bit 2 list end.
+     * Each "next" / end of its lists runs a job (a column), with the
+     * scaling / filling (scaler). */
     { "nvt-vpe", NA51103_IO(0x00410000), 0x1040, 3,
       0x000, 0xC0000000, 0x400, 0x404, 0x5, 0x300, 0x80000000, true, 0,
       0x1FFC },
     /* kdrv_osg (osg_drv_eng_ll_fire / _isr_all): writing the list's
      * address to 0x30 fires it, bits 35:32 at 0x340; 0x70 the status,
-     * bit 0 done, written back to clear.  Its lists are the VPE's command
-     * format, but the byte enables in hi[15:12] (osg_drv_ll_write_reg:
-     * 0x8000F000 | offset). */
+     * bit 0 done, written back to clear.  Its lists (ll-format 2) are
+     * jobs back to back, each its writes, a 0x2 "run it" (0x3 first for
+     * a rotation pass), then an end; the byte enables in hi[15:12]
+     * (osg_drv_ll_write_reg: 0x8000F000 | offset).  GLB (0x00) bit 3
+     * runs a single job.  Masks are drawn. */
     { "nvt-osg", NA51103_IO(0x00300000), 0x1000, 10,
       0x030, 0xFFFFFFF8, 0x070, 0x000, 0x1, 0x030, 0xFFFFFFF8, false,
-      0x340, 0xFFC },
+      0x340, 0xFFC, 0, 2, 0, "osg", 0x000, 0x8 },
     /* kdrv_dei (dei_eng_trig_ll_hw_reg / _isr_hw_reg): the list's address
      * at 0x180, bits 35:32 at 0x200, then CTRL bit 31 (bit 30 a single
      * job); 0x1C the status, bit 0 frame done, bit 2 list done, written
-     * back to clear.  The OSG's command format.  No pixel work. */
+     * back to clear.  The VPE's command format.  No interrupt enable
+     * (neither driver writes one), no pixel work. */
     { "nvt-dei", NA51103_IO(0x00610000), 0x1000, 6,
       0x000, 0xC0000000, 0x01C, 0x000, 0x5, 0x180, 0x80000000, false,
       0x200, 0xFFC },
     /* kdrv_ssca (ssca_eng_trig_ll_hw_reg / _isr_hw_reg): the list's
      * address at 0xAC, bits 35:32 in 0xA8 [31:28], CTRL bit 8 fires it
      * (bit 1 a single job); 0x0C the status, bits 31 / 30 the list and
-     * the frame done, written back.  Its writes: 0x8F000000 | offset. */
+     * the frame done, written back.  Its writes: 0x8F000000 | offset;
+     * each "next" / end runs a stripe, scaled. */
     { "nvt-ssca", NA51103_IO(0x00310000), 0x1000, 74,
       0x000, 0x102, 0x00C, 0x000, 0xC0000000, 0x0AC, 0x100, false,
-      0x0A8, 0x1FFC, 28 },
+      0x0A8, 0x1FFC, 28, 0, 0, "ssca" },
     /* kdrv_age (age_eng_trig_ll_hw_reg / _isr_hw_reg): the list at 0x418,
      * bits 35:32 at 0x420, fired by 0x30101 to 0x41C (0x1000 before it);
-     * its own list format (age_drv_ll_*); 0x410 set marks list mode, and
-     * 0x404 bits 1:0 report it done -- the handler never clears them, so
-     * they clear when read. */
+     * its own list format (age_drv_ll_*); 0x410 set marks list mode.
+     * The handler reads 0x404 (list) / 0x004 (single, CTRL bit 0) and
+     * never writes them back: work=age reads 0 there at the end of a job
+     * (done, no op code error) and the read lowers the line. */
     { "nvt-age", NA51103_IO(0x003A0000), 0x1000, 16,
       0x41C, 0x1, 0x404, 0x000, 0x3, 0x418, 0x1, false,
-      0x420, 0x1FFC, 0, 1, 0x410, true },
+      0x420, 0x1FFC, 0, 1, 0x410, "age", 0x000, 0x1 },
 };
 
 /*
@@ -3135,6 +3144,7 @@ static const NvtA64Map na51103_map = {
     .testers = NVT_A64_LIST(na51103_testers),
     .ddrc = NVT_A64_LIST(na51103_ddrc),
     .banks = NVT_A64_LIST(na51103_regbanks),
+    .vcap = true,
 };
 
 /*
@@ -3483,6 +3493,40 @@ static bool nvt_kernel_is_a32(const char *path)
 }
 
 /*
+ * The A53's AArch32 personality on the Cortex-A7 model: ARMv8-A AArch32
+ * with its ID registers (cpu64.c's aarch64_a53_initfn), so that the v8
+ * instructions the firmware's user space is built for (Xiongmai's App and
+ * tools are -march=armv8-a: VRINT/VCVTA/VMAXNM, CRC32, AES/SHA, LDA/STL)
+ * decode instead of raising Undefined Instruction.  QEMU cannot run the
+ * A53 model itself in AArch32 under TCG (its 'aarch64' property needs KVM).
+ */
+static void na51103_a53_aarch32(ARMCPU *cpu)
+{
+    ARMISARegisters *isar = &cpu->isar;
+
+    set_feature(&cpu->env, ARM_FEATURE_V8);
+    cpu->midr = 0x410fd034;
+    cpu->reset_fpsid = 0x41034070;
+    cpu->isar.mvfr0 = 0x10110222;
+    cpu->isar.mvfr1 = 0x12111111;
+    cpu->isar.mvfr2 = 0x00000043;
+    SET_IDREG(isar, ID_PFR0, 0x00000131);
+    SET_IDREG(isar, ID_PFR1, 0x00011011);
+    SET_IDREG(isar, ID_DFR0, 0x03010066);
+    SET_IDREG(isar, ID_MMFR0, 0x10101105);
+    SET_IDREG(isar, ID_MMFR1, 0x40000000);
+    SET_IDREG(isar, ID_MMFR2, 0x01260000);
+    SET_IDREG(isar, ID_MMFR3, 0x02102211);
+    SET_IDREG(isar, ID_ISAR0, 0x02101110);
+    SET_IDREG(isar, ID_ISAR1, 0x13112111);
+    SET_IDREG(isar, ID_ISAR2, 0x21232042);
+    SET_IDREG(isar, ID_ISAR3, 0x01112131);
+    SET_IDREG(isar, ID_ISAR4, 0x00011142);
+    SET_IDREG(isar, ID_ISAR5, 0x00011121);	/* AES+PMULL, SHA1, SHA2, CRC32 */
+    SET_IDREG(isar, ID_ISAR6, 0);
+}
+
+/*
  * NA51103 in AArch32 (aarch32=on): Cortex-A7s in the A53s' places, the
  * first from reset at 0 in secure SVC, the others off until the kernel
  * releases them.  They keep the A53's IMPLEMENTATION DEFINED registers the
@@ -3499,6 +3543,8 @@ static void novatek_na51103_a32_cpus(MachineState *machine,
     for (n = 0; n < smp_cpus; n++) {
         Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
         ARMCPRegInfo l2ctlr = na51103_l2ctlr_reginfo;
+
+        na51103_a53_aarch32(ARM_CPU(cpuobj));
 
         /*
          * -kernel: the second core waits in QEMU's pen for the tree's
@@ -3522,6 +3568,49 @@ static void novatek_na51103_a32_cpus(MachineState *machine,
     if (rom) {
         na51103_bootrom(machine, NULL);
     }
+}
+
+/*
+ * The size of the RAM the device tree gives Linux (its first memory node,
+ * starting at 0), or 0.  NA51103's trees size it per board -- NT98332's
+ * 150 MB, the AHB80N04R-MH-V3 NT98331's 108 MB -- and put the HDAL pool
+ * (/hdal-memory) right after it; arm_load_kernel() writes binfo.ram_size
+ * into /memory, so a larger one would hand the pool's pages to the
+ * kernel's allocator while user space maps them through nvtmem.
+ */
+static uint64_t nvt_dtb_linux_mem(const char *dtb)
+{
+    g_autofree void *fdt = NULL;
+    const fdt32_t *cells, *reg;
+    uint32_t ac = 2, sc = 1;
+    uint64_t base = 0, size = 0;
+    int fdt_size, off, len, i;
+
+    fdt = load_device_tree(dtb, &fdt_size);
+    if (!fdt) {
+        return 0;
+    }
+    cells = fdt_getprop(fdt, 0, "#address-cells", &len);
+    if (cells && len == 4) {
+        ac = fdt32_to_cpu(*cells);
+    }
+    cells = fdt_getprop(fdt, 0, "#size-cells", &len);
+    if (cells && len == 4) {
+        sc = fdt32_to_cpu(*cells);
+    }
+    off = fdt_node_offset_by_prop_value(fdt, -1, "device_type", "memory",
+                                        sizeof("memory"));
+    reg = off >= 0 ? fdt_getprop(fdt, off, "reg", &len) : NULL;
+    if (!reg || ac > 2 || sc > 2 || len < (int)((ac + sc) * 4)) {
+        return 0;
+    }
+    for (i = 0; i < ac; i++) {
+        base = base << 32 | fdt32_to_cpu(reg[i]);
+    }
+    for (i = 0; i < sc; i++) {
+        size = size << 32 | fdt32_to_cpu(reg[ac + i]);
+    }
+    return base ? 0 : size;
 }
 
 static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
@@ -3836,7 +3925,11 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_uint32(dev, "ll-hi-shift", e->ll_hi_shift);
         qdev_prop_set_uint32(dev, "ll-format", e->ll_format);
         qdev_prop_set_uint32(dev, "ll-active-reg", e->ll_active_reg);
-        qdev_prop_set_bit(dev, "sts-read-clear", e->sts_read_clear);
+        if (e->work) {
+            qdev_prop_set_string(dev, "work", e->work);
+        }
+        qdev_prop_set_uint32(dev, "single-reg", e->single_reg);
+        qdev_prop_set_uint32(dev, "single-mask", e->single_mask);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e->base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e->irq]);
@@ -3856,6 +3949,21 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00320000), 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[17]);
     sysbus_create_simple("nvt-hwcopy", NA51103_IO(0x00330000), pic[70]);
+
+    /*
+     * The video capture block ("nvt,vcap316", vcap316_common.ko): its
+     * registers, the sync-timer tick on SPI 4 and the link-list engine,
+     * which writes a test pattern for each frame (nvt-vcap316.c).  The
+     * NT98332's eFuse turns it off; the model is there on both NA51103s.
+     */
+    if (m->vcap) {
+        dev = qdev_new("nvt-vcap316");
+        object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00700000),
+                                1);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[4]);
+    }
 
     /* The IR remote receiver (nvt_ir_fr.c): frames by qom-set
      * /machine/ir frame=<64-bit word> */
@@ -3979,6 +4087,14 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         exit(1);
     }
     binfo.ram_size = MIN(c->linux_mem, machine->ram_size);
+    if (machine->dtb) {
+        /* the board's tree sizes Linux's part, the HDAL pool follows it */
+        uint64_t tree_mem = nvt_dtb_linux_mem(machine->dtb);
+
+        if (tree_mem) {
+            binfo.ram_size = MIN(tree_mem, machine->ram_size);
+        }
+    }
     binfo.loader_start = 0;
     binfo.psci_conduit = a32 ? QEMU_PSCI_CONDUIT_DISABLED
                              : QEMU_PSCI_CONDUIT_SMC;

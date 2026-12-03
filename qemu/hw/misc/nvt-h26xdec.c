@@ -40,11 +40,22 @@
  *           jobs and 0 for H.265.
  *
  * A decode reads the job's bitstream -- a whole Annex-B access unit, from
- * the {count, address, length} block 0x102C points at (for H.265, 0x2094's
- * block points at the first slice and gives the buffer's size; see
- * nvt_hevc_prefix()) -- and, built with
+ * the {count, {address, length}...} block 0x102C points at, every piece in
+ * order (a bitstream that wrapped its ring buffer comes in two); for
+ * H.265, 0x2094's block points at the first slice and gives the buffer's
+ * size (see nvt_hevc_prefix()) -- and, built with
  * libavcodec, decodes it and writes the picture to 0x1040 (Y) and 0x1044
- * (UV interleaved), at the strides in 0x1008 ([15:0] Y, [31:16] UV).  With
+ * (UV interleaved), at the strides in 0x1008 ([15:0] Y, [31:16] UV).
+ * Each picture goes to the buffers of the job whose packet coded it (the
+ * job's registers are kept until then): libavcodec returns pictures in
+ * display order, held back for reordering, while the hardware writes a
+ * job's own picture when the job ends, so a picture libavcodec holds is
+ * made by replaying the packets since the last IRAP into a fresh decoder
+ * and draining it. With hevc-16x2=on, H.265 with a line offset in 0x28C0
+ * is written as the NA51103 hardware's 16x2 tiles
+ * (nvt_h26xdec_put_tiled()); off (the default), raster, which is what the
+ * VPE model (nvt-engine scaler=on) reads back for the vendor firmware's
+ * single-channel view.  With
  * 0x1894 bit 0 set it also writes the reduced copy the preview windows
  * scale from: 1 / 2^[11:8] of the width and 1 / 2^[15:12] of the height
  * (half each way as the NVR sets it), to 0x1898, its width the stride and
@@ -124,6 +135,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtH26xDecState, NVT_H26XDEC)
 #define HEVC_SIZE           0x2804
 #define HEVC_OUT_Y          0x28B8
 #define HEVC_OUT_UV         0x28BC
+#define HEVC_LINE_OFS       0x28C0
 #define HEVC_SUB_CTRL       0x29D0
 #define HEVC_SUB_Y          0x29D4
 
@@ -191,12 +203,44 @@ static const NvtDecRegs nvt_hevc_regs_90 = {
     true,
 };
 
+/*
+ * A job whose picture libavcodec has not returned yet: the registers it
+ * was started with (where its picture goes), until the picture comes.
+ */
+#define DEC_PENDING         16
+/*
+ * The packets since the last IRAP kept for replays.  The cap bounds a
+ * replay's cost; past it, until the next IRAP, a held picture still goes
+ * to its own job's buffers, when libavcodec releases it (a job or more
+ * late).  Streams without reordering are never held, never replayed.
+ */
+#define DEC_HIST_MAX        64
+#define DEC_HIST_BYTES      (16 * MiB)
+
+typedef struct NvtDecPending {
+    int64_t pts;
+    uint32_t *regs;                     /* snapshot, DEC_SIZE bytes */
+    bool written;
+} NvtDecPending;
+
+typedef struct NvtDecPkt {
+    int64_t pts;
+    uint8_t *data;
+    size_t len;
+} NvtDecPkt;
+
 typedef struct NvtDecCtx {
     AVCodecContext *ctx;
     uint32_t key;                       /* the job's 0x1004 or 0x2804 */
     uint32_t chan;                      /* and its bitstream block */
     bool hevc;
     uint32_t used;
+    int64_t seq;                        /* pts of the next packet */
+    NvtDecPending pend[DEC_PENDING];
+    NvtDecPkt hist[DEC_HIST_MAX];       /* for replays, from an IRAP */
+    int nhist;
+    size_t hist_bytes;
+    bool hist_ok;                       /* hist starts at an IRAP */
 } NvtDecCtx;
 #endif
 
@@ -221,6 +265,7 @@ struct NvtH26xDecState {
     bool h264_job;                      /* NA51090: an H.264 job ran */
     bool trace;
     bool na51090;
+    bool hevc_16x2;                     /* H.265 output as 16x2 tiles */
     uint32_t ll_base;
 };
 
@@ -262,7 +307,50 @@ static void nvt_h26xdec_dump(NvtH26xDecState *s, const char *what, hwaddr a)
  * channel's: the driver keeps a bitstream block per channel (0x102C /
  * 0x2094 point at it), so two cameras of one size get a decoder each.
  */
-static AVCodecContext *nvt_h26xdec_ctx(NvtH26xDecState *s, uint32_t key,
+static AVCodecContext *nvt_h26xdec_open(bool hevc)
+{
+    const AVCodec *codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC :
+                                                AV_CODEC_ID_H264);
+    AVCodecContext *c;
+
+    if (!codec) {
+        return NULL;
+    }
+    c = avcodec_alloc_context3(codec);
+    c->flags |= AV_CODEC_FLAG_LOW_DELAY;
+    c->thread_count = 1;
+    if (avcodec_open2(c, codec, NULL) < 0) {
+        avcodec_free_context(&c);
+        return NULL;
+    }
+    return c;
+}
+
+static void nvt_h26xdec_hist_clear(NvtDecCtx *d)
+{
+    int i;
+
+    for (i = 0; i < d->nhist; i++) {
+        g_free(d->hist[i].data);
+    }
+    d->nhist = 0;
+    d->hist_bytes = 0;
+    d->hist_ok = false;
+}
+
+static void nvt_h26xdec_ctx_clear(NvtDecCtx *d)
+{
+    int i;
+
+    for (i = 0; i < DEC_PENDING; i++) {
+        g_free(d->pend[i].regs);
+        d->pend[i].regs = NULL;
+    }
+    nvt_h26xdec_hist_clear(d);
+    d->seq = 0;
+}
+
+static NvtDecCtx *nvt_h26xdec_ctx(NvtH26xDecState *s, uint32_t key,
                                        uint32_t chan, bool hevc)
 {
     NvtDecCtx *d = NULL;
@@ -281,24 +369,84 @@ static AVCodecContext *nvt_h26xdec_ctx(NvtH26xDecState *s, uint32_t key,
     }
     d->used = ++s->tick;
     if (d->ctx && d->key == key && d->chan == chan && d->hevc == hevc) {
-        return d->ctx;
+        return d;
     }
     avcodec_free_context(&d->ctx);
+    nvt_h26xdec_ctx_clear(d);
     codec = avcodec_find_decoder(hevc ? AV_CODEC_ID_HEVC : AV_CODEC_ID_H264);
     if (!codec) {
         return NULL;
     }
-    d->ctx = avcodec_alloc_context3(codec);
-    d->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
-    d->ctx->thread_count = 1;
-    if (avcodec_open2(d->ctx, codec, NULL) < 0) {
-        avcodec_free_context(&d->ctx);
+    d->ctx = nvt_h26xdec_open(hevc);
+    if (!d->ctx) {
         return NULL;
     }
     d->key = key;
     d->chan = chan;
     d->hevc = hevc;
-    return d->ctx;
+    return d;
+}
+
+/*
+ * H.265 on NA51103 writes 16x2 tiles: a "line" (the line offset in 0x28C0,
+ * [15:0] Y, [31:16] UV) holds two picture rows, as 32-byte tiles of 16
+ * bytes of the upper row then 16 of the lower, left to right; UV the same
+ * with Cb/Cr pairs. The byte order inside a tile is this model's (the
+ * vendor driver never converts the format); open_h26xdec's tests read it
+ * back the same way.
+ */
+static void nvt_h26xdec_put_tiled(hwaddr base, uint32_t line_ofs,
+                                  const uint8_t *const *rows, int nrows,
+                                  int bytes)
+{
+    int tiles = (bytes + 15) / 16;
+    g_autofree uint8_t *buf = g_malloc0((size_t)tiles * 32);
+    int r, t;
+
+    for (r = 0; r < nrows; r += 2) {
+        for (t = 0; t < tiles; t++) {
+            int n = MIN(16, bytes - 16 * t);
+
+            memset(buf + 32 * t, 0, 32);
+            memcpy(buf + 32 * t, rows[r] + 16 * t, n);
+            if (r + 1 < nrows) {
+                memcpy(buf + 32 * t + 16, rows[r + 1] + 16 * t, n);
+            }
+        }
+        dma_memory_write(&address_space_memory,
+                         base + (hwaddr)(r / 2) * line_ofs, buf, tiles * 32,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
+static void nvt_h26xdec_put_picture_tiled(NvtH26xDecState *s, AVFrame *f,
+                                          uint32_t ofs)
+{
+    hwaddr y = *reg(s, HEVC_OUT_Y), uv = *reg(s, HEVC_OUT_UV);
+    int w = f->width & ~1, h = f->height & ~1, r, x;
+    g_autofree const uint8_t **rows = g_new(const uint8_t *, h);
+    g_autofree uint8_t *c = g_malloc((size_t)w * (h / 2));
+
+    if (s->trace) {
+        qemu_log("nvt-h26xdec: job %u picture %dx%d 16x2 -> y %08" HWADDR_PRIx
+                 " uv %08" HWADDR_PRIx " line %u/%u\n", s->jobs, w, h, y, uv,
+                 ofs & 0xFFFF, ofs >> 16);
+    }
+    for (r = 0; r < h; r++) {
+        rows[r] = f->data[0] + r * f->linesize[0];
+    }
+    nvt_h26xdec_put_tiled(y, ofs & 0xFFFF, rows, h, w);
+    for (r = 0; r < h / 2; r++) {
+        uint8_t *l = c + (size_t)r * w;
+
+        for (x = 0; x < w / 2; x++) {
+            l[2 * x] = f->data[1][r * f->linesize[1] + x];
+            l[2 * x + 1] = f->data[2][r * f->linesize[2] + x];
+        }
+        rows[r] = l;
+    }
+    nvt_h26xdec_put_tiled(uv, (ofs >> 16) ? (ofs >> 16) : (ofs & 0xFFFF),
+                          rows, h / 2, w);
 }
 
 /* The picture to the job's buffers: Y, then U and V interleaved. */
@@ -312,6 +460,10 @@ static void nvt_h26xdec_put_picture(NvtH26xDecState *s,
     g_autofree uint8_t *line = NULL;
     int r, x, w = f->width, h = f->height;
 
+    if (rs->hevc && s->hevc_16x2 && !s->na51090 && *reg(s, HEVC_LINE_OFS)) {
+        nvt_h26xdec_put_picture_tiled(s, f, *reg(s, HEVC_LINE_OFS));
+        return;
+    }
     ys = ys ? ys : w;
     cs = cs ? cs : ys;
     if (s->trace) {
@@ -505,58 +657,232 @@ static size_t nvt_hevc_au_len(const uint8_t *p, size_t len)
     return len;
 }
 
+/* Whether the access unit starts a new sequence (IDR, or an H.265 IRAP). */
+static bool nvt_h26xdec_is_irap(const uint8_t *p, size_t len, bool hevc)
+{
+    size_t i;
+
+    for (i = 0; i + 4 < len; i++) {
+        int t;
+
+        if (p[i] || p[i + 1] || p[i + 2] != 1) {
+            continue;
+        }
+        if (!hevc) {
+            t = p[i + 3] & 0x1F;
+            if (t == 5) {
+                return true;
+            }
+            if (t == 1) {
+                return false;
+            }
+        } else {
+            t = nvt_hevc_nal_type(p + i + 3);
+            if (t < 32) {
+                return t >= 16 && t <= 23;
+            }
+        }
+    }
+    return false;
+}
+
+/* Write a picture to where the job that coded it was told to put it. */
+static void nvt_h26xdec_put_job(NvtH26xDecState *s, const NvtDecRegs *rs,
+                                const uint32_t *snap, AVFrame *f)
+{
+    g_autofree uint32_t *now = g_memdup2(s->regs, DEC_SIZE);
+
+    /* both writers take 8-bit planar 4:2:0, as the NVR's streams */
+    if (f->format != AV_PIX_FMT_YUV420P && f->format != AV_PIX_FMT_YUVJ420P) {
+        return;
+    }
+    memcpy(s->regs, snap, DEC_SIZE);
+    nvt_h26xdec_put_picture(s, rs, f);
+    if (rs->extw) {
+        nvt_h26xdec_put_extw(s, f);
+    } else {
+        nvt_h26xdec_put_sub(s, rs, f);
+    }
+    memcpy(s->regs, now, DEC_SIZE);
+}
+
+static NvtDecPending *nvt_h26xdec_pending(NvtDecCtx *d, int64_t pts)
+{
+    int i;
+
+    for (i = 0; i < DEC_PENDING; i++) {
+        if (d->pend[i].regs && d->pend[i].pts == pts) {
+            return &d->pend[i];
+        }
+    }
+    return NULL;
+}
+
+/* A frame out of libavcodec: to its job's buffers, unless already there. */
+static void nvt_h26xdec_deliver(NvtH26xDecState *s, const NvtDecRegs *rs,
+                                NvtDecCtx *d, AVFrame *f)
+{
+    int64_t pts = f->pts != AV_NOPTS_VALUE ? f->pts : f->best_effort_timestamp;
+    NvtDecPending *p = nvt_h26xdec_pending(d, pts);
+
+    if (!p) {
+        return;                         /* its job is gone (recycled) */
+    }
+    if (!p->written) {
+        nvt_h26xdec_put_job(s, rs, p->regs, f);
+    }
+    g_free(p->regs);
+    p->regs = NULL;
+}
+
+/*
+ * libavcodec holds pictures back for reordering; the hardware writes each
+ * job's picture when the job ends. A held picture is produced by replaying
+ * the packets since the last IRAP into a fresh decoder and draining it.
+ */
+static void nvt_h26xdec_replay(NvtH26xDecState *s, const NvtDecRegs *rs,
+                               NvtDecCtx *d, NvtDecPending *own)
+{
+    AVCodecContext *c = nvt_h26xdec_open(d->hevc);
+    AVPacket *pkt = av_packet_alloc();
+    AVFrame *f = av_frame_alloc();
+    int i, ret;
+
+    for (i = 0; c && pkt && f && i <= d->nhist && !own->written; i++) {
+        if (i < d->nhist) {
+            if (av_new_packet(pkt, d->hist[i].len) < 0) {
+                break;
+            }
+            memcpy(pkt->data, d->hist[i].data, d->hist[i].len);
+            pkt->pts = d->hist[i].pts;
+            ret = avcodec_send_packet(c, pkt);
+            av_packet_unref(pkt);
+        } else {
+            ret = avcodec_send_packet(c, NULL);     /* drain */
+        }
+        if (ret < 0) {
+            continue;
+        }
+        while (avcodec_receive_frame(c, f) >= 0) {
+            int64_t pts = f->pts != AV_NOPTS_VALUE ? f->pts :
+                          f->best_effort_timestamp;
+
+            if (pts == own->pts && !own->written) {
+                nvt_h26xdec_put_job(s, rs, own->regs, f);
+                own->written = true;
+            }
+            av_frame_unref(f);
+        }
+    }
+    av_frame_free(&f);
+    av_packet_free(&pkt);
+    avcodec_free_context(&c);
+}
+
 static void nvt_h26xdec_decode(NvtH26xDecState *s, const NvtDecRegs *rs)
 {
-    uint32_t bs[3];
-    AVCodecContext *ctx;
-    hwaddr start;
-    size_t len;
+    uint32_t desc[1 + 2 * 64];
+    NvtDecCtx *d;
+    NvtDecPending *own = NULL;
+    hwaddr start, first;
+    size_t len = 0, pre = 0, off;
+    uint32_t n, i;
+    int64_t pts;
 
+    /*
+     * The bitstream block: {count, {address, length}[count]}. The pieces
+     * are read in order (a bitstream that wrapped its ring buffer comes in
+     * two); contiguous pieces read as one range.
+     */
     address_space_read(&address_space_memory, *reg(s, rs->bs_desc),
-                       MEMTXATTRS_UNSPECIFIED, bs, sizeof(bs));
-    bs[1] = le32_to_cpu(bs[1]);
-    bs[2] = le32_to_cpu(bs[2]);
-    if (!bs[2] || bs[2] > BS_MAX) {
+                       MEMTXATTRS_UNSPECIFIED, desc, sizeof(desc));
+    n = le32_to_cpu(desc[0]);
+    n = MIN(MAX(n, 1), 64);
+    for (i = 0; i < n; i++) {
+        desc[1 + 2 * i] = le32_to_cpu(desc[1 + 2 * i]);
+        desc[2 + 2 * i] = le32_to_cpu(desc[2 + 2 * i]);
+        if (!desc[2 + 2 * i] || len + desc[2 + 2 * i] > BS_MAX) {
+            break;
+        }
+        len += desc[2 + 2 * i];
+    }
+    n = i;
+    if (!n) {
         return;
     }
-    ctx = nvt_h26xdec_ctx(s, *reg(s, rs->size), *reg(s, rs->bs_desc),
-                          rs->hevc);
-    if (!ctx) {
+    d = nvt_h26xdec_ctx(s, *reg(s, rs->size), *reg(s, rs->bs_desc),
+                        rs->hevc);
+    if (!d) {
         return;
     }
-    start = rs->hevc ? nvt_hevc_prefix(bs[1]) : bs[1];
-    len = bs[2] + (bs[1] - start);
-    if (av_new_packet(s->pkt, len) < 0) {
+    first = desc[1];
+    start = rs->hevc ? nvt_hevc_prefix(first) : first;
+    pre = first - start;
+    if (av_new_packet(s->pkt, len + pre) < 0) {
         return;
     }
     address_space_read(&address_space_memory, start, MEMTXATTRS_UNSPECIFIED,
-                       s->pkt->data, len);
+                       s->pkt->data, pre);
+    for (off = pre, i = 0; i < n; i++) {
+        address_space_read(&address_space_memory, desc[1 + 2 * i],
+                           MEMTXATTRS_UNSPECIFIED, s->pkt->data + off,
+                           desc[2 + 2 * i]);
+        off += desc[2 + 2 * i];
+    }
+    len += pre;
     if (rs->hevc) {
-        size_t pre = bs[1] - start;
-
         len = pre + nvt_hevc_au_len(s->pkt->data + pre, len - pre);
         av_shrink_packet(s->pkt, len);
     }
     if (s->trace) {
-        qemu_log("nvt-h26xdec: job %u %s %u bytes at %08" HWADDR_PRIx "\n",
-                 s->jobs, rs->hevc ? "H.265" : "H.264", (unsigned)len, start);
+        qemu_log("nvt-h26xdec: job %u %s %u bytes at %08" HWADDR_PRIx
+                 " (%u pieces)\n", s->jobs, rs->hevc ? "H.265" : "H.264",
+                 (unsigned)len, start, n);
     }
-    if (avcodec_send_packet(ctx, s->pkt) >= 0) {
-        while (avcodec_receive_frame(ctx, s->frame) >= 0) {
-            /* both writers take 8-bit planar 4:2:0, as the NVR's streams */
-            if (s->frame->format == AV_PIX_FMT_YUV420P ||
-                s->frame->format == AV_PIX_FMT_YUVJ420P) {
-                nvt_h26xdec_put_picture(s, rs, s->frame);
-                if (rs->extw) {
-                    nvt_h26xdec_put_extw(s, s->frame);
-                } else {
-                    nvt_h26xdec_put_sub(s, rs, s->frame);
-                }
-            }
+
+    /* the packets since the last IRAP, for replays */
+    if (nvt_h26xdec_is_irap(s->pkt->data, len, rs->hevc)) {
+        nvt_h26xdec_hist_clear(d);
+        d->hist_ok = true;
+    }
+    pts = d->seq++;
+    if (d->hist_ok) {
+        if (d->nhist == DEC_HIST_MAX || d->hist_bytes + len > DEC_HIST_BYTES) {
+            nvt_h26xdec_hist_clear(d);
+        } else {
+            d->hist[d->nhist].data = g_memdup2(s->pkt->data, len);
+            d->hist[d->nhist].len = len;
+            d->hist[d->nhist].pts = pts;
+            d->nhist++;
+            d->hist_bytes += len;
+        }
+    }
+    /* this job's target: a free slot, or the oldest */
+    for (i = 0; i < DEC_PENDING; i++) {
+        if (!d->pend[i].regs) {
+            own = &d->pend[i];
+            break;
+        }
+        if (!own || d->pend[i].pts < own->pts) {
+            own = &d->pend[i];
+        }
+    }
+    g_free(own->regs);
+    own->regs = g_memdup2(s->regs, DEC_SIZE);
+    own->pts = pts;
+    own->written = false;
+
+    s->pkt->pts = pts;
+    if (avcodec_send_packet(d->ctx, s->pkt) >= 0) {
+        while (avcodec_receive_frame(d->ctx, s->frame) >= 0) {
+            nvt_h26xdec_deliver(s, rs, d, s->frame);
             av_frame_unref(s->frame);
         }
     }
     av_packet_unref(s->pkt);
+    if (own->regs && own->pts == pts && !own->written && d->hist_ok) {
+        nvt_h26xdec_replay(s, rs, d, own);
+    }
 }
 #endif
 
@@ -879,6 +1205,8 @@ static void nvt_h26xdec_realize(DeviceState *dev, Error **errp)
 static const Property nvt_h26xdec_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtH26xDecState, trace, false),
     DEFINE_PROP_BOOL("na51090", NvtH26xDecState, na51090, false),
+    /* off: H.265 pictures raster, which the VPE model reads */
+    DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, false),
 };
 
 /*

@@ -4109,6 +4109,486 @@ def test_nt98332_vpe(qt):
           b'\x40\x80')
 
 
+def test_na51103_vp_engines(qt):
+    """The VPE as kdrv_vpe programs it (columns, crops, 14-bit sizes,
+    outputs), the OSG's job lists, single fire and masks, the SSCA's
+    scaling: nvt-engine's pixel work on NA51103."""
+    print('nt98332: VPE columns and crops, OSG masks, SSCA scaling')
+    ll, src, dst, dst2 = 0x01100000, 0x01200000, 0x01400000, 0x01500000
+    vpe, gic = NA51103_VPE, NA51103_GICD
+    fw, fh = 64, 32
+
+    def w(off, v):
+        return struct.pack('<II', v, 0x8F000000 | off)
+
+    def nxt(addr, jid):
+        return struct.pack('<II', (addr << 8) & 0xFFFFFFFF | jid,
+                           0x20000000 | (addr >> 24))
+
+    def end(jid=0):
+        return struct.pack('<II', jid, 0)
+
+    def run(base, lst, ll_reg=0x300, fire=(0x000, 0x80000000)):
+        qt.write(ll, lst)
+        qt.writel(base + ll_reg, ll)
+        qt.writel(base + fire[0], fire[1])
+        qt.step(5 * 1000 * 1000)
+
+    def clear(addr, n=fw * fh * 3 // 2, v=0):
+        qt.write(addr, bytes([v]) * n)
+
+    def regs(pairs):
+        return b''.join(w(o, v) for o, v in pairs)
+
+    out0 = [(0x500, 0xD | 2 << 11), (0x50C, fh << 16 | fw), (0x360, dst),
+            (0x364, 0), (0x510, 0), (0x51C, 0), (0x560, 0), (0x514, 0),
+            (0x558, 0), (0x518, 0), (0x55C, 0)]
+    off = [(0x580, 0), (0x600, 0), (0x680, 0)]
+
+    # a source 4160 pixels wide (14 bits; 12 would read 64): a column of
+    # it from x 4100 ([28:16] of 0x800), rows 2..3 (0x020, 0x01C)
+    sw, sh = 4160, 4
+    pic = bytearray(sw * sh)
+    for y in range(sh):
+        for x in range(8):
+            pic[y * sw + 4100 + x] = (y * 16 + x) & 0xFF
+    qt.write(src, bytes(pic))
+    qt.write(src + sw * sh, b'\x55\x66' * (sw * sh // 4))
+    qt.write(src + sw * sh + sw + 4100, b'\x77\x88' * 4)
+    clear(dst)
+    run(vpe, regs(out0 + off + [
+        (0x008, 4 << 10), (0x010, sh << 16 | sw), (0x01C, 8 << 16 | 2),
+        (0x020, 2), (0x308, src), (0x30C, 0), (0x800, 4100 << 16 | 8),
+        (0x818, 8), (0x550, 8), (0x554, 8 << 16 | 4), (0x508, 2),
+        (0x260, 0x808010)]) + end())
+    check('VPE: a 14-bit-wide source cropped by the column (0x800 '
+          '[28:16] x 4100, [11:0] 8) and 0x020 / 0x01C (rows 2..3), Y',
+          (qt.read(dst + 4, 8), qt.read(dst + fw + 4, 8)),
+          (bytes(range(32, 40)), bytes(range(48, 56))))
+    check('its UV from the crop\'s chroma row (UV follows Y at 0x010\'s '
+          'width x height)', qt.read(dst + fw * fh + 4, 4),
+          b'\x77\x88\x77\x88')
+
+    # 0x30C is bits 35:32 of the source address, not a UV address
+    qt.write(src, bytes(range(32)))
+    qt.write(src + 32, b'\x11\x22' * 8)
+    qt.write(dst2, b'\xEE' * 64)
+    clear(dst)
+    run(vpe, regs(out0 + off + [
+        (0x008, 4 << 10), (0x010, 4 << 16 | 8), (0x01C, 8 << 16 | 4),
+        (0x020, 0), (0x308, src), (0x30C, dst2 & 0xFFFFFFF0),
+        (0x800, 8), (0x550, 4), (0x554, 4 << 16), (0x508, 2)]) + end())
+    check('VPE: 0x30C [3:0] is the address\'s bits 35:32: the UV still '
+          'follows Y', (qt.read(dst, 4), qt.read(dst + fw * fh, 4)),
+          (bytes([0, 2, 4, 6]), b'\x11\x22\x11\x22'))
+
+    # two columns, each a list segment with its own column registers,
+    # then the end: the left and right halves of an 8-wide picture into
+    # the two halves of an 8-wide window at x 8
+    col = [(0x008, 4 << 10), (0x010, 4 << 16 | 8), (0x01C, 8 << 16 | 4),
+           (0x020, 0), (0x308, src)]
+    clear(dst)
+    first = regs(out0 + off + col + [(0x800, 0 << 16 | 4), (0x550, 4),
+                                     (0x554, 4 << 16 | 8), (0x508, 4)])
+    second = regs([(0x800, 4 << 16 | 4), (0x554, 4 << 16 | 12)])
+    lst = first + nxt(ll + 0x400, 0)
+    lst += b'\0' * (0x400 - len(lst)) + second + end(1)
+    run(vpe, lst)
+    check('VPE: a two-column list (a "next" after the first column): '
+          'both halves of the window', qt.read(dst + 8, 8),
+          bytes(range(8)))
+    check('and their UV', qt.read(dst + fw * fh + 8, 8),
+          b'\x11\x22' * 4)
+
+    # outputs: only those with 0x500 + 0x80 r bit 0; a fill takes the
+    # palette entry in [18:16]
+    clear(dst)
+    clear(dst2)
+    run(vpe, regs(out0 + off + [
+        (0x500, 0), (0x580, 0xD | 2 << 11 | 2 << 16),
+        (0x58C, fh << 16 | fw), (0x368, dst2), (0x36C, 0), (0x590, 2),
+        (0x5D0, 4), (0x5D4, 4 << 16 | 6), (0x588, 2), (0x59C, 0),
+        (0x5E0, 0), (0x594, 0), (0x5D8, 0), (0x598, 0), (0x5DC, 0),
+        (0x008, 0), (0x268, 0x302010)]) + end())
+    check('VPE: a fill to output 1 only, palette entry 2 (0x268), at '
+          'its window (6, 2)',
+          (qt.read(dst2 + 2 * fw + 4, 6), qt.read(dst + 2 * fw + 6, 4),
+           qt.read(dst2 + fw * fh + fw + 6, 4)),
+          (b'\0\0' + b'\x10' * 4, bytes(4), b'\x20\x30\x20\x30'))
+
+    # the result region and the hole: written only inside the one and
+    # outside the other
+    clear(dst)
+    run(vpe, regs(out0 + off + [
+        (0x008, 0), (0x260, 0x808040), (0x550, 8), (0x554, 8 << 16),
+        (0x508, 4), (0x514, 4 << 16), (0x558, 6 << 16 | 1),
+        (0x518, 2 << 16 | 2), (0x55C, 2 << 16 | 2)]) + end())
+    check('VPE: result region x 1..6, a hole at (2..3, 2..3)',
+          (qt.read(dst, 8), qt.read(dst + 2 * fw, 8)),
+          (b'\0' + b'\x40' * 6 + b'\0', b'\0\x40\0\0' + b'\x40' * 3 + b'\0'))
+    qt.writel(vpe + 0x400, 5)
+
+    # ---- OSG: a list of two mask jobs, a rotation-pass command, an end
+    osg = 0x2F0300000
+    tw, th = 32, 16
+
+    def ow(o, v):
+        return struct.pack('<II', v, 0x8000F000 | o)
+
+    def mask(x, y, mw, mh, msk, dsp1, glb=0x50003 | 1 << 7 | 1 << 13):
+        return (ow(0x000, glb) + ow(0x010, dst) + ow(0x00C, th) +
+                ow(0x014, tw) + ow(0x01C, mh << 16 | mw) +
+                ow(0x020, y << 16 | x) + ow(0x028, msk) + ow(0x024, dsp1) +
+                ow(0x344, 0))
+    fire = struct.pack('<II', 0, 0x20000000)
+    rot = struct.pack('<II', 0, 0x30000000)
+    clear(dst, tw * th * 3 // 2)
+    qt.writel(osg + 0x340, 0)
+    run(osg, mask(2, 2, 4, 2, 0x50A060B0, 7 << 4) + fire +
+        mask(10, 4, 4, 4, 0xC0C0C0C0, 4 << 4) + rot + fire +
+        struct.pack('<II', 3, 0), ll_reg=0x030, fire=(0x070, 0))
+    check('OSG: every job of a list runs (0x2 runs one and goes on): the '
+          'first mask, Y0 / Y1 by column',
+          qt.read(dst + 2 * tw + 2, 4), b'\x60\x50\x60\x50')
+    check('the second (after a 0x3 rotation pass), alpha 4/8 over 0',
+          qt.read(dst + 5 * tw + 10, 4), b'\x60' * 4)
+    check('the first mask\'s chroma (4:2:0, Cb first)',
+          qt.read(dst + tw * th + tw + 2, 4), b'\xb0\xa0\xb0\xa0')
+    check('OSG: done (0x70 bit 0), the jobs\' registers are the last\'s',
+          (qt.readl(osg + 0x70) & 1, qt.readl(osg + 0x020)), (1, 4 << 16 | 10))
+    qt.writel(osg + 0x70, 1)
+
+    # single fire: GLB bit 3, a hollow 4:2:2 mask with a 2-pixel border
+    clear(dst, tw * th * 2)
+    for o, v in [(0x010, dst), (0x00C, th), (0x014, tw),
+                 (0x01C, 6 << 16 | 6), (0x020, 0), (0x028, 0x90807060),
+                 (0x024, 7 << 4 | 1 << 16), (0x344, 0)]:
+        qt.writel(osg + o, v)
+    qt.writel(osg + 0x000, 0x60001 | 1 << 7 | 1 << 3)
+    qt.step(5 * 1000 * 1000)
+    check('OSG single fire (GLB FIRE): done, FIRE clear',
+          (qt.readl(osg + 0x70) & 1, qt.readl(osg + 0x000) >> 3 & 1), (1, 0))
+    check('a hollow mask on a 4:2:2 target (Cb Y0 Cr Y1): its top border',
+          qt.read(dst, 4 * 2), b'\x60\x70\x80\x90' * 2)
+    check('row 2: the left border, not inside it',
+          (qt.read(dst + 2 * tw * 2, 4), qt.read(dst + 2 * tw * 2 + 4, 4)),
+          (b'\x60\x70\x80\x90', bytes(4)))
+    qt.writel(osg + 0x70, 1)
+
+    # an odd 4:2:2 target width (5): a mask on the last column takes the
+    # last pair's Cb and Y0, and nothing past the line
+    clear(dst, 5 * 4 * 2)
+    for o, v in [(0x010, dst), (0x00C, 4), (0x014, 5),
+                 (0x01C, 1 << 16 | 1), (0x020, 1 << 16 | 4),
+                 (0x028, 0x90807060), (0x024, 7 << 4), (0x344, 0)]:
+        qt.writel(osg + o, v)
+    qt.writel(osg + 0x000, 0x60001 | 1 << 7 | 1 << 3)
+    qt.step(5 * 1000 * 1000)
+    check('OSG: an odd 4:2:2 width, the mask on its last column',
+          qt.read(dst + 10, 12), bytes(8) + b'\x60\x70' + bytes(2))
+    qt.writel(osg + 0x70, 1)
+
+    # ---- SSCA: 8x4 4:2:0 (UV) to 4x2, then YUYV to UYVY, as list and
+    # single job
+    sc = 0x2F0310000
+    qt.write(src, bytes(range(32)))
+    qt.write(src + 0x100, bytes(range(0x80, 0x90)))
+    clear(dst, 0x200)
+    sca = [(0x004, 5 | 5 << 4), (0x020, 4 << 16 | 8), (0x028, 8),
+           (0x02C, src), (0x09C, src + 0x100), (0x098, 0), (0x030, 0),
+           (0x034, 1 << 2 | 2 << 7), (0x038, 0x5555), (0x064, 2 << 16 | 4),
+           (0x070, 16), (0x074, dst), (0x0A4, dst + 0x100), (0x0A0, 0),
+           (0x008, 0xC0000000)]
+    qt.writel(sc + 0x0A8, 0)
+    run(sc, regs(sca) + end(), ll_reg=0x0AC, fire=(0x000, 0x100))
+    check('SSCA: 8x4 -> 4x2 (steps 2.33 and 3, from 0x034 / 0x038), Y',
+          (qt.read(dst, 4), qt.read(dst + 16, 4)),
+          (bytes([0, 2, 4, 6]), bytes([24, 26, 28, 30])))
+    check('its UV row, a pair per two pixels',
+          qt.read(dst + 0x100, 4), bytes([0x80, 0x81, 0x84, 0x85]))
+    check('done: 0x0C list and frame', qt.readl(sc + 0x0C) >> 30, 3)
+    qt.writel(sc + 0x0C, 0xC0000000)
+    qt.write(src, b'\x10\x20\x30\x40\x50\x60\x70\x80')
+    for o, v in [(0x004, 3 | 2 << 4), (0x020, 1 << 16 | 4), (0x028, 8),
+                 (0x02C, src), (0x030, 0), (0x034, 0), (0x038, 0),
+                 (0x064, 1 << 16 | 4), (0x070, 8), (0x074, dst)]:
+        qt.writel(sc + o, v)
+    qt.writel(sc + 0x000, 2)
+    qt.step(5 * 1000 * 1000)
+    check('SSCA single job (CTRL bit 1): YUYV to UYVY, 1:1',
+          qt.read(dst, 8), b'\x20\x10\x40\x30\x60\x50\x80\x70')
+    qt.writel(sc + 0x0C, 0xC0000000)
+
+    # odd widths at tight line offsets: YUYV 3x2 (the last pair cut), then
+    # 4:2:0 3x2; w * bpp bytes a line, nothing past them
+    qt.write(src, bytes(range(0x10, 0x1C)))
+    qt.write(src + 0x100, bytes(range(0x80, 0x86)))
+    clear(dst, 0x200, 0xEE)
+    for o, v in [(0x004, 3 | 3 << 4), (0x020, 2 << 16 | 3), (0x028, 6),
+                 (0x02C, src), (0x030, 0), (0x034, 0), (0x038, 0),
+                 (0x064, 2 << 16 | 3), (0x070, 6), (0x074, dst)]:
+        qt.writel(sc + o, v)
+    qt.writel(sc + 0x000, 2)
+    qt.step(5 * 1000 * 1000)
+    check('SSCA: YUYV, width 3, line offset 6: 1:1',
+          qt.read(dst, 13), bytes(range(0x10, 0x1C)) + b'\xee')
+    qt.writel(sc + 0x0C, 0xC0000000)
+    clear(dst, 0x200, 0xEE)
+    for o, v in [(0x004, 5 | 5 << 4), (0x028, 3), (0x09C, src + 0x100),
+                 (0x098, 0), (0x070, 3), (0x0A4, dst + 0x100), (0x0A0, 0)]:
+        qt.writel(sc + o, v)
+    qt.writel(sc + 0x000, 2)
+    qt.step(5 * 1000 * 1000)
+    check('SSCA: 4:2:0, width 3, line offset 3: Y, the UV row\'s pair',
+          (qt.read(dst, 7), qt.read(dst + 0x100, 3)),
+          (bytes(range(0x10, 0x16)) + b'\xee', b'\x80\x81\xee'))
+    qt.writel(sc + 0x0C, 0xC0000000)
+
+
+# The AGE's formats as kdrv_age programs them (the open drivers'
+# docs/gfx2d.md, "AGE"): class (RGB 1), raw order, unpack, pack words
+AGE_FMT = {
+    'ARGB8888': (1, (0, 1, 2), (0x30000301, 0x77770000, 0x000000FF),
+                 (0x00000000, 0x00081018, 0x00000301, 0)),
+    'ARGB1555': (1, (0, 1, 2), (0x10000301, 0x04440A00, 0x000040FF),
+                 (0x00033370, 0x00050A0F, 0x00000101, 0)),
+    'RGBA5551': (1, (0, 1, 2), (0x10000301, 0x04440A00, 0x000043FF),
+                 (0x00073333, 0x0001060B, 0x00000101, 0)),
+    'BGR': (1, (0, 1, 2), (0x20000301, 0x07770F00, 0x00FF20FF),
+            (0xFF100000, 0x00081018, 0x00000201, 0)),
+    'RGB': (1, (2, 1, 0), (0x20000301, 0x07770F00, 0x00FF20FF),
+            (0xFF100000, 0x00081018, 0x00000201, 0)),
+    'YUV': (0, (2, 1, 0), (0x20000301, 0x07770F00, 0x00FF20FF),
+            (0xFF100000, 0x00081018, 0x00000201, 0)),
+    'NV12': (0, (2, 1, 0), (0x00012233, 0x07770D01, 0x00FF20FF),
+             (0xFF100000, 0x00081018, 0x00101003, 0x3001)),
+    'NV21': (0, (1, 2, 0), (0x00012233, 0x07770D01, 0x00FF20FF),
+             (0xFF100000, 0x00081018, 0x00101003, 0x3001)),
+    'Y8': (0, (0, 1, 2), (0x00000301, 0x00070500, 0x00FF20FF),
+           (0xFF100000, 0x00080808, 0x00000001, 0)),
+    'UYVY': (0, (0, 1, 2), (0x10000311, 0x077700C0, 0x00FF20FF), None),
+}
+AGE_Y2R = [((0x100, 0, 0x167), (0x100, 0x058, 0x0B7), (0x100, 0x1C6, 0)),
+           ((0x12A, 0, 0x199), (0x12A, 0x064, 0x0D0), (0x12A, 0x204, 0)),
+           ((0x12A, 0, 0x1CC), (0x12A, 0x037, 0x089), (0x12A, 0x21D, 0))]
+AGE_R2Y = [((0x04D, 0x096, 0x01D), (0x02B, 0x055, 0x080), (0x080, 0x06B, 0x015)),
+           ((0x042, 0x081, 0x019), (0x026, 0x04A, 0x070), (0x070, 0x05E, 0x012)),
+           ((0x02F, 0x09D, 0x010), (0x01A, 0x057, 0x070), (0x070, 0x066, 0x00A))]
+
+
+AGE_Y2R_OFF = [(0x59BA1400, 0x716843BB), (0x709E1400, 0x8B94429F),
+               (0x7C521400, 0x907F2685)]
+AGE_R2Y_OFF = [(0x40000000, 0x00004000), (0x40000000, 0x08004000),
+               (0x40000000, 0x08004000)]
+
+
+def age_csc(rows, sign, off=(0, 0)):
+    return ([c[0] | c[1] << 10 | c[2] << 20 for c in rows] +
+            [off[0] | sign, off[1]])
+
+
+def age_in_csc(f, conv, t):
+    raw, rows, sign = AGE_FMT[f][1], [], 0
+    for r in range(3):
+        if conv:
+            rows.append([AGE_Y2R[t][r][raw[j]] for j in range(3)])
+            sign |= sum(1 << (3 * r + j) for j in range(3)
+                        if r == 1 and raw[j])
+        else:
+            rows.append([0x100 if raw[j] == r else 0 for j in range(3)])
+    return age_csc(rows, sign, AGE_Y2R_OFF[t] if conv else (0, 0))
+
+
+def age_out_csc(f, conv, y8sel, t):
+    raw, rows, sign = AGE_FMT[f][1], [], 0
+    for i in range(3):
+        if y8sel:
+            rows.append([0, 0, 0x100])
+        elif conv:
+            rows.append(list(AGE_R2Y[t][raw[i]]))
+            sign |= sum(1 << (3 * i + k) for k in range(3)
+                        if (raw[i] == 1 and k < 2) or (raw[i] == 2 and k > 0))
+        else:
+            rows.append([0x100 if raw[i] == k else 0 for k in range(3)])
+    return age_csc(rows, sign, AGE_R2Y_OFF[t] if conv else (0, 0))
+
+
+def age_regs(dst, dfmt, dlofs, w, h, src1=None, src2=None, pat=None,
+             rot=None, blend=None, t=1):
+    """The register writes of an AGE job; src1 / src2 / dst are
+    (format, [addresses], [line offsets])."""
+    regs = []
+    rgb1 = AGE_FMT[src1[0]][0] if src1 else 1
+    drgb = AGE_FMT[dfmt][0]
+    if src1:
+        f, a, lo = src1
+        regs += list(zip((0x018, 0x01C, 0x020), AGE_FMT[f][2]))
+        regs += list(zip(range(0x024, 0x038, 4),
+                         age_in_csc(f, not rgb1 and drgb, t)))
+        regs += [(0x038 + 4 * i, (a + [0, 0])[i]) for i in range(3)]
+        regs += [(0x054, lo[0] | ((lo + [0])[1] << 16))]
+    if src2:
+        f, a, lo = src2
+        regs += [(0x058, lo[0] << 16)]
+        regs += [(0x044 + 4 * i, (a + [0, 0])[i]) for i in range(3)]
+        regs += [(0x05C, (lo + [0])[1])]
+        regs += list(zip((0x060, 0x064, 0x068), AGE_FMT[f][2]))
+        regs += list(zip(range(0x06C, 0x080, 4), age_in_csc(f, 0, t)))
+    else:
+        regs += [(0x060, 0)]
+    flow = 0
+    if src1:
+        flow = (1 | 1 << 21 | rot << 16) if rot is not None else 1 << 19
+    if src2:
+        flow |= 1 << 20
+    sw, sh = (h, w) if rot is not None and rot & 1 else (w, h)
+    regs += [(0x080, flow), (0x0A4, (sw - 1) | (sh - 1) << 16),
+             (0x0A8, (sw - 1) | (sh - 1) << 16), (0x0C0, 4 if pat else 0)]
+    if pat is not None:
+        regs += [(0x0D0, 0xFFFFFFFF),
+                 (0x0E0, int.from_bytes(pat.to_bytes(4, 'little'), 'big'))]
+    regs += [(0x0FC, 0x1000), (0x100, blend[0] if blend else 2),
+             (0x104, blend[1] if blend else
+              (0x10001000 if src1 else 0x01000100))]
+    y8sel = rgb1 and dfmt == 'Y8'
+    regs += list(zip(range(0x120, 0x134, 4),
+                     age_out_csc(dfmt, rgb1 and not drgb and not y8sel,
+                                 y8sel, t)))
+    regs += list(zip(range(0x134, 0x144, 4), AGE_FMT[dfmt][3]))
+    regs += [(0x14C + 4 * i, (dst + [0, 0])[i]) for i in range(3)]
+    regs += [(0x158, dlofs[0] | ((dlofs + [0])[1] << 16)), (0x15C, 0),
+             (0x160, 0)]
+    return regs
+
+
+def test_na51103_age(qt):
+    """The AGE's copy, conversion, rotation, fill and blending, from the
+    registers kdrv_age writes (nvt-engine work=age)."""
+    print('nt98332: AGE pixel work')
+    ag, ll = 0x2F03A0000, 0x01100000
+    s1, s2, d = 0x01200000, 0x01300000, 0x01400000
+
+    def run(regs):
+        lst = b''.join(struct.pack('<II', v, 0x01000000 | o >> 2)
+                       for o, v in regs)
+        lst += struct.pack('<IIIIII', 1, 0x01000000, 0x200, 0x07010001, 0, 0)
+        qt.write(ll, lst)
+        qt.writel(ag + 0x418, ll)
+        qt.writel(ag + 0x420, 0)
+        qt.writel(ag + 0x41C, 0x1000)
+        qt.writel(ag + 0x41C, 0x30101)
+        qt.step(2000000)
+        return qt.readl(ag + 0x404)
+
+    def argb(*px):
+        return b''.join(struct.pack('<I', p) for p in px)
+
+    qt.write(d, bytes(64))
+    qt.write(s1, argb(0xFF102030, 0x80405060, 0x00708090, 0xFFA0B0C0))
+    sts = run(age_regs([d], 'ARGB8888', [8], 2, 2,
+                       src1=('ARGB8888', [s1], [8])))
+    check('AGE copy ARGB8888 -> ARGB8888: the pixels and their alpha, '
+          '0x404 0', (qt.read(d, 16), sts),
+          (argb(0xFF102030, 0x80405060, 0x00708090, 0xFFA0B0C0), 0))
+    run(age_regs([d], 'RGB', [6], 2, 2, src1=('ARGB8888', [s1], [8])))
+    check('ARGB8888 -> RGB (raw order 2 1 0): R, G, B in memory',
+          qt.read(d, 6), bytes([0x10, 0x20, 0x30, 0x40, 0x50, 0x60]))
+    run(age_regs([d], 'BGR', [6], 2, 2, src1=('ARGB8888', [s1], [8])))
+    check('ARGB8888 -> BGR: B, G, R', qt.read(d, 3),
+          bytes([0x30, 0x20, 0x10]))
+    run(age_regs([d], 'ARGB1555', [4], 2, 2, src1=('ARGB8888', [s1], [8])))
+    check('ARGB8888 -> ARGB1555: 5 bits a channel, alpha bit from >= 0x80',
+          qt.read(d, 4), struct.pack('<HH', 0x8000 | 2 << 10 | 4 << 5 | 6,
+                                     0x8000 | 8 << 10 | 10 << 5 | 12))
+
+    # colour conversion, BT.601 limited (the destination's type 1)
+    qt.write(s1, argb(0xFFFFFFFF, 0xFFFF0000, 0xFF000000, 0xFF0000FF))
+    qt.write(d, bytes(16))
+    run(age_regs([d, d + 0x100], 'NV12', [2, 2], 2, 2,
+                 src1=('ARGB8888', [s1], [8])))
+    y = qt.read(d, 4)
+    uv = qt.read(d + 0x100, 2)
+    check('ARGB8888 -> NV12 (BT.601): white Y 235, red 82, black 16, '
+          'blue 41; chroma of the top-left pixel (white: 128, 128)',
+          (all(abs(a - b) <= 2 for a, b in zip(y, (235, 82, 16, 41))),
+           all(abs(a - 128) <= 2 for a in uv)), (True, True))
+    qt.write(s2, bytes([235, 16, 82, 41]) + bytes(12))
+    qt.write(s2 + 0x100, bytes([128, 128]))
+    run(age_regs([d], 'ARGB8888', [8], 2, 2,
+                 src1=('NV12', [s2, s2 + 0x100], [2, 2])))
+    px = struct.unpack('<4I', qt.read(d, 16))
+    check('NV12 -> ARGB8888 (BT.601): Y 235 white, Y 16 black, opaque',
+          (px[0] >> 24, all(abs((px[0] >> k & 0xFF) - 255) <= 2
+                            for k in (0, 8, 16)),
+           all((px[1] >> k & 0xFF) <= 2 for k in (0, 8, 16))),
+          (0xFF, True, True))
+    qt.write(s2 + 0x100, bytes([90, 240]))
+    run(age_regs([d], 'ARGB8888', [8], 2, 2,
+                 src1=('NV21', [s2, s2 + 0x100], [2, 2])))
+    p0 = struct.unpack('<I', qt.read(d, 4))[0]
+    check('NV21 (V first): U 240, V 90 reads as a blue-ish pixel',
+          (p0 & 0xFF) > (p0 >> 16 & 0xFF), True)
+    qt.write(s2, bytes([0x80, 0x10, 0x90, 0x20]))
+    run(age_regs([d], 'Y8', [2], 2, 1, src1=('UYVY', [s2], [4])))
+    check('UYVY -> Y8: the two Ys of the pair', qt.read(d, 2),
+          b'\x10\x20')
+
+    # rotation: a 3x2 picture
+    qt.write(s1, argb(1, 2, 3, 4, 5, 6))
+    for mode, want in ((1, (4, 1, 5, 2, 6, 3)), (2, (6, 5, 4, 3, 2, 1)),
+                       (3, (3, 6, 2, 5, 1, 4)), (4, (4, 5, 6, 1, 2, 3)),
+                       (5, (6, 3, 5, 2, 4, 1)), (6, (3, 2, 1, 6, 5, 4)),
+                       (7, (1, 4, 2, 5, 3, 6)), (0, (1, 2, 3, 4, 5, 6))):
+        w, h = (2, 3) if mode & 1 else (3, 2)
+        qt.write(d, bytes(24))
+        run(age_regs([d], 'ARGB8888', [4 * w], w, h, rot=mode,
+                     src1=('ARGB8888', [s1], [12])))
+        check('rotation mode %d (90 / 180 / 270 clockwise, 4..7 then '
+              'mirrored top to bottom): %dx%d' % (mode, w, h),
+              struct.unpack('<6I', qt.read(d, 24)), want)
+
+    # a fill: no source 1, source 2 the pattern colour (0x104 "dst")
+    qt.write(d, bytes(32))
+    run(age_regs([d], 'ARGB8888', [8], 2, 2, pat=0x80102030))
+    check('fill: the pattern colour (ARGB, 0x0E0 bytes reversed)',
+          qt.read(d, 16), argb(*[0x80102030] * 4))
+    run(age_regs([d, d + 0x100], 'NV12', [2, 2], 2, 2, pat=0xFFFFFFFF))
+    check('a white fill into NV12: Y 235', qt.read(d, 4), bytes([235] * 4))
+
+    # blending: source 1 over a source 2 picture, src_over and xor
+    qt.write(s1, argb(0x80FF0000, 0xFF00FF00))
+    qt.write(s2, argb(0xFF0000FF, 0xFF0000FF))
+    run(age_regs([d], 'ARGB8888', [8], 2, 1, src1=('ARGB8888', [s1], [8]),
+                 src2=('ARGB8888', [s2], [8]), blend=(0, 0x45002300)))
+    p = struct.unpack('<2I', qt.read(d, 8))
+    check('"none" (0x104 0x45002300, source 1 by its alpha): half red over '
+          'blue; opaque green covers',
+          (abs((p[0] >> 16 & 0xFF) - 0x80) <= 1,
+           abs((p[0] & 0xFF) - 0x7F) <= 1, p[1] & 0xFFFFFF),
+          (True, True, 0x00FF00))
+    run(age_regs([d], 'ARGB8888', [8], 2, 1, src1=('ARGB8888', [s1], [8]),
+                 src2=('ARGB8888', [s2], [8]), blend=(0, 0x15001300)))
+    p = struct.unpack('<I', qt.read(d, 4))[0]
+    check('src_over (0x15001300: one, one minus source 1\'s alpha): '
+          'source 1 taken as premultiplied', (p >> 16 & 0xFF,
+                                              abs((p & 0xFF) - 0x7F) <= 1),
+          (0xFF, True))
+    run(age_regs([d], 'ARGB8888', [8], 2, 1, src1=('ARGB8888', [s1], [8]),
+                 src2=('ARGB8888', [s2], [8]), blend=(0, 0x01000100)))
+    check('dst (0x01000100): source 2 as it is', qt.read(d, 8),
+          argb(0xFF0000FF, 0xFF0000FF))
+
+    # ARGB1555's 1-bit alpha takes 0x020 [31:24] / [23:16]
+    qt.write(s1, struct.pack('<HH', 0x7C00, 0x801F))
+    regs = age_regs([d], 'ARGB8888', [8], 2, 1,
+                    src1=('ARGB1555', [s1], [4]))
+    regs = [(o, v | 0x11220000 if o == 0x020 else v) for o, v in regs]
+    run(regs)
+    check('ARGB1555 -> ARGB8888: 5 bits widened, alpha bit 0 / 1 = '
+          '0x020 [31:24] / [23:16]', qt.read(d, 8),
+          argb(0x11FF0000, 0x220000FF))
+
+
 # ---- nvt-eqos ----------------------------------------------------------
 
 def mdio_read(qt, phy, reg):
@@ -5079,6 +5559,21 @@ def test_nt98323_display(qemu, tmp):
             return tuple(px[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
         check('timing generator on: plane 0 RGB888, red left, blue right',
               (pixel(40, 120), pixel(280, 120)), ((255, 0, 0), (0, 0, 255)))
+        # NV12 3 pixels wide: a CbCr row is 4 bytes (the last pair whole),
+        # so row 1 (lines 2, 3) starts 4 bytes in: red / green, then blue
+        red, green, blue = (90, 240), (54, 34), (240, 110)
+        qt.write(fb, bytes([128] * 12))
+        qt.write(fb + 0x100, bytes(red + green + blue + blue))
+        qt.writel(NA51068_LCD + 0x014, fb + 0x100)
+        qt.writel(NA51068_LCD + 0x018, 4 << 16 | 3)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 9)
+        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-nv12.ppm'),
+                                  320 * 240 * 3)
+        def hue(p):
+            return max(range(3), key=lambda i: p[i])
+        check('NV12, odd width: CbCr rows a rounded-up width apart',
+              [hue(pixel(x, y)) for y in (0, 2) for x in (0, 2)],
+              [0, 1, 2, 2])
     finally:
         qt.close()
 
@@ -5837,15 +6332,34 @@ def test_na51103_hwcopy(qt):
     ag = 0x2F03A0000
     qt.write(ll, struct.pack('<8I', 0xF00D, 0x01000000 | (0x100 >> 2),
                              1, 0x01000000, 0x200, 0x07010001, 0, 0))
+    qt.writel(gic + 0x100 + (32 + 16) // 32 * 4, 1 << (32 + 16) % 32)
     qt.writel(ag + 0x418, ll)
     qt.writel(ag + 0x420, 0)
     qt.writel(ag + 0x41C, 0x1000)
     qt.writel(ag + 0x41C, 0x30101)
+    n = 32 + 16
+    busy = qt.readl(ag + 0x404)
     qt.step(2000000)
-    check('AGE: the list\'s write lands, 0x410 list mode, 0x404 done, '
-          'cleared by the read', (qt.readl(ag + 0x100), qt.readl(ag + 0x410),
-                                  qt.readl(ag + 0x404), qt.readl(ag + 0x404)),
-          (0xF00D, 1, 3, 0))
+    up = bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32)
+    # age_eng_isr_hw_reg(): 0x404 bit 0 is "cmd mode busy" (the handler
+    # then does nothing), bit 1 "op code error"; 0 is a list done cleanly
+    check('AGE: busy while the list runs; then its write landed, 0x410 '
+          'list mode, SPI 16, 0x404 done with no error',
+          (busy & 1, qt.readl(ag + 0x100), qt.readl(ag + 0x410), up,
+           qt.readl(ag + 0x404)), (1, 0xF00D, 1, True, 0))
+    check('AGE: reading 0x404 took the interrupt (nothing is written back)',
+          bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32), False)
+    # single mode: CTRL bit 0; the handler reads 0x004, bit 9 busy
+    qt.writel(ag + 0x000, 1)
+    busy = qt.readl(ag + 0x004)
+    qt.step(2000000)
+    check('AGE single job (CTRL bit 0): 0x004 [9] busy, then 0, 0x410 '
+          'clear, SPI 16 until 0x004 is read',
+          (busy >> 9 & 1, qt.readl(ag + 0x410),
+           bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32),
+           qt.readl(ag + 0x004), qt.readl(ag + 0x000) & 1,
+           bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32)),
+          (1, 0, True, 0, 0, False))
 
 
 def test_na51103_venc(qt):
@@ -6202,6 +6716,8 @@ def run(args, tmp):
             test_na51103_gpio(qt)
             test_nt98332_dec(qt)
             test_nt98332_vpe(qt)
+            test_na51103_vp_engines(qt)
+            test_na51103_age(qt)
             test_na51103_loader_models(qt)
             test_na51103_hwcopy(qt)
             test_na51103_venc(qt)

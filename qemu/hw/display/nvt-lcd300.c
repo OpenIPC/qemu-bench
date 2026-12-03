@@ -24,7 +24,7 @@
  * plane's new framebuffer address from its handler, so without it the
  * GUI never reaches the registers.  Frames run at 60 Hz.
  *
- * Scanout composes the enabled channels in order.  trace=on logs
+ * Scanout scales, places and stacks the channels (see below).  trace=on logs
  * every register write (-d unimp), for working out the rest of the plane
  * layout from a running firmware.
  *
@@ -73,8 +73,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtLcd300State, NVT_LCD300)
 #define LCD_REFRESH_NS      (NANOSECONDS_PER_SECOND / 60)
 #define LCD_DEFAULT_W       1280
 #define LCD_DEFAULT_H       720
-#define LCD_MAX_W           1920
-#define LCD_MAX_H           1088
+#define LCD_MAX_W           3840
+#define LCD_MAX_H           2160
 
 struct NvtLcd300State {
     SysBusDevice parent_obj;
@@ -85,6 +85,8 @@ struct NvtLcd300State {
     QEMUTimer *vsync;
     uint32_t regs[LCD_SIZE / 4];
     uint32_t width, height;
+    uint32_t *desk;                     /* the desktop, kept between frames */
+    uint32_t desk_w, desk_h;
     bool trace;
     bool vtc;
 };
@@ -112,24 +114,44 @@ static void nvt_lcd300_vsync(void *opaque)
 
 /*
  * The three input channels, 0x28 apart from 0x010 (dev_channel_cfg()):
- * +0x00 / +0x04 the buffer (luma / chroma for YUV), +0x08 the source size
- * ([27:16] height, [11:0] width), +0x1C the size shown, +0x24 control:
- * bit 31 enable, [3:0] the format.  As the NVR firmware sets them:
- * channel 0 is video, YUV 4:2:0 with chroma in its own plane (format 9);
- * channel 1 the GUI framebuffer, ARGB1555 (format 1); channel 2 the
- * mouse cursor, 64x64 (format 5).
+ * +0x00 / +0x04 the buffer (luma / chroma for YUV), +0x08 the part shown
+ * ([27:16] height, [11:0] width), +0x0C / +0x10 its byte offset in the
+ * luma / chroma buffer, +0x14 / +0x18 the bytes skipped at each line end,
+ * +0x1C the size after the channel's input scaler, +0x24 control: bit 31
+ * enable, [3:0] the format.  0x1E4 + 4n: the channel's position on the
+ * desktop, [27:16] y, [11:0] x.  0x190: the mixer, layer l (bottom first)
+ * shows channel [2l+1:2l].  As the NVR firmware sets them: channel 0 is
+ * video, YUV 4:2:0 with chroma in its own plane (format 9); channel 1 the
+ * GUI framebuffer, ARGB1555 (format 1); channel 2 the mouse cursor
+ * (format 5).
+ *
+ * The channels are scaled (nearest pixel) to their size on the desktop
+ * (0x004), placed and stacked in mixer order; the desktop is then scaled
+ * to the screen (the output scaler) when the timing generator's active
+ * size differs.  Blending is on/off: ARGB pixels with alpha clear are
+ * transparent, the rest opaque.
  */
 #define LCD_CH_BASE(n)      (0x010 + 0x28 * (n))
 #define LCD_CH_ADDR0        0x00
 #define LCD_CH_ADDR1        0x04
 #define LCD_CH_SIZE         0x08
+#define LCD_CH_Y_XY         0x0C
+#define LCD_CH_CBR_XY       0x10
+#define LCD_CH_Y_OFS        0x14
+#define LCD_CH_CBR_OFS      0x18
+#define LCD_CH_SC_SIZE      0x1C
 #define LCD_CH_CTRL         0x24
+#define LCD_CH_XY(n)        (0x1E4 + 4 * (n))
+#define LCD_MIXER           0x190
 #define LCD_CHANNELS        3
+#define LCD_DESK_MAX        4096
 
 #define CH_EN               (1u << 31)
 #define FMT_ARGB1555        1
 #define FMT_RGB888          2
+#define FMT_RGB565          3
 #define FMT_ARGB8888        5
+#define FMT_YUV422          8
 #define FMT_YUV420SP        9
 
 static uint8_t clamp8(int v)
@@ -137,73 +159,152 @@ static uint8_t clamp8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-static void nvt_lcd300_draw_yuv(hwaddr y_addr, hwaddr c_addr, uint32_t *dst,
-                                uint32_t w, uint32_t h, uint32_t stride)
+static uint32_t yuv2rgb(int y, int u, int v)
 {
-    g_autofree uint8_t *yl = g_malloc(w);
-    g_autofree uint8_t *cl = g_malloc(w);
-    uint32_t x, y;
+    int c = y - 16;
 
-    for (y = 0; y < h; y++, dst += stride / 4) {
-        address_space_read(&address_space_memory, y_addr + (hwaddr)y * w,
-                           MEMTXATTRS_UNSPECIFIED, yl, w);
+    u -= 128;
+    v -= 128;
+    return 0xFF000000 |
+           clamp8((298 * c + 409 * v + 128) >> 8) << 16 |
+           clamp8((298 * c - 100 * u - 208 * v + 128) >> 8) << 8 |
+           clamp8((298 * c + 516 * u + 128) >> 8);
+}
+
+static uint32_t expand5(uint32_t v)
+{
+    return v << 3 | v >> 2;
+}
+
+/*
+ * One source line of a channel as 32-bit ARGB (alpha 0: transparent), w
+ * pixels, line sy of the part shown.
+ */
+static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
+                             uint32_t w, uint32_t sy, uint8_t *tmp,
+                             uint8_t *ctmp, uint32_t *out)
+{
+    hwaddr base = LCD_CH_BASE(n);
+    hwaddr a0 = *reg(s, base + LCD_CH_ADDR0) + *reg(s, base + LCD_CH_Y_XY);
+    uint32_t x;
+
+    switch (fmt) {
+    case FMT_YUV420SP: {
+        uint32_t ystride = w + *reg(s, base + LCD_CH_Y_OFS);
+        /* a CbCr pair per two pixels, the last one whole for an odd w */
+        uint32_t cstride = ROUND_UP(w, 2) + *reg(s, base + LCD_CH_CBR_OFS);
+        hwaddr a1 = *reg(s, base + LCD_CH_ADDR1) +
+                    *reg(s, base + LCD_CH_CBR_XY);
+
+        address_space_read(&address_space_memory, a0 + (hwaddr)sy * ystride,
+                           MEMTXATTRS_UNSPECIFIED, tmp, w);
         address_space_read(&address_space_memory,
-                           c_addr + (hwaddr)(y / 2) * w,
-                           MEMTXATTRS_UNSPECIFIED, cl, w);
+                           a1 + (hwaddr)(sy / 2) * cstride,
+                           MEMTXATTRS_UNSPECIFIED, ctmp, ROUND_UP(w, 2));
         for (x = 0; x < w; x++) {
-            int c = yl[x] - 16, u = cl[x & ~1] - 128, v = cl[x | 1] - 128;
-
-            dst[x] = 0xFF000000 |
-                     clamp8((298 * c + 409 * v + 128) >> 8) << 16 |
-                     clamp8((298 * c - 100 * u - 208 * v + 128) >> 8) << 8 |
-                     clamp8((298 * c + 516 * u + 128) >> 8);
+            out[x] = yuv2rgb(tmp[x], ctmp[x & ~1], ctmp[x | 1]);
         }
+        break;
     }
-}
+    case FMT_YUV422: {                      /* packed, Y0 U Y1 V */
+        uint32_t stride = w * 2 + *reg(s, base + LCD_CH_Y_OFS);
 
-/* RGB888 in 32 bits: opaque, the top byte ignored. */
-static void nvt_lcd300_draw_rgb(hwaddr fb, uint32_t *dst, uint32_t w,
-                                uint32_t h, uint32_t stride)
-{
-    g_autofree uint8_t *line = g_malloc(w * 4);
-    uint32_t x, y;
-
-    for (y = 0; y < h; y++, dst += stride / 4) {
-        address_space_read(&address_space_memory, fb + (hwaddr)y * w * 4,
-                           MEMTXATTRS_UNSPECIFIED, line, w * 4);
+        address_space_read(&address_space_memory, a0 + (hwaddr)sy * stride,
+                           MEMTXATTRS_UNSPECIFIED, tmp, w * 2 + 2);
         for (x = 0; x < w; x++) {
-            dst[x] = 0xFF000000 | ldl_le_p(line + x * 4);
+            uint8_t *p = tmp + (x & ~1) * 2;
+
+            out[x] = yuv2rgb(p[(x & 1) * 2], p[1], p[3]);
         }
+        break;
     }
-}
+    case FMT_RGB888:
+    case FMT_ARGB8888: {
+        uint32_t stride = w * 4 + *reg(s, base + LCD_CH_Y_OFS);
 
-/* Over what is already there: pixels with alpha clear are transparent. */
-static void nvt_lcd300_draw_argb(hwaddr fb, bool argb8888, uint32_t *dst,
-                                 uint32_t w, uint32_t h, uint32_t stride)
-{
-    uint32_t bpp = argb8888 ? 4 : 2;
-    g_autofree uint8_t *line = g_malloc(w * bpp);
-    uint32_t x, y;
-
-    for (y = 0; y < h; y++, dst += stride / 4) {
-        address_space_read(&address_space_memory, fb + (hwaddr)y * w * bpp,
-                           MEMTXATTRS_UNSPECIFIED, line, w * bpp);
+        address_space_read(&address_space_memory, a0 + (hwaddr)sy * stride,
+                           MEMTXATTRS_UNSPECIFIED, tmp, w * 4);
         for (x = 0; x < w; x++) {
-            if (argb8888) {
-                uint32_t p = ldl_le_p(line + x * 4);
+            uint32_t p = ldl_le_p(tmp + x * 4);
 
-                if (p >> 24) {
-                    dst[x] = 0xFF000000 | p;
-                }
+            out[x] = fmt == FMT_RGB888 ? 0xFF000000 | p :
+                     (p >> 24) ? 0xFF000000 | p : 0;
+        }
+        break;
+    }
+    case FMT_ARGB1555:
+    case FMT_RGB565: {
+        uint32_t stride = w * 2 + *reg(s, base + LCD_CH_Y_OFS);
+
+        address_space_read(&address_space_memory, a0 + (hwaddr)sy * stride,
+                           MEMTXATTRS_UNSPECIFIED, tmp, w * 2);
+        for (x = 0; x < w; x++) {
+            uint16_t p = lduw_le_p(tmp + x * 2);
+
+            if (fmt == FMT_RGB565) {
+                uint32_t g = (p >> 5) & 0x3F;
+
+                out[x] = 0xFF000000 | expand5(p >> 11) << 16 |
+                         (g << 2 | g >> 4) << 8 | expand5(p & 0x1F);
             } else {
-                uint16_t p = lduw_le_p(line + x * 2);
-                uint32_t r = (p >> 10) & 0x1F, g = (p >> 5) & 0x1F;
-                uint32_t b = p & 0x1F;
+                out[x] = !(p & 0x8000) ? 0 :
+                         0xFF000000 | expand5((p >> 10) & 0x1F) << 16 |
+                         expand5((p >> 5) & 0x1F) << 8 | expand5(p & 0x1F);
+            }
+        }
+        break;
+    }
+    default:
+        memset(out, 0, w * 4);
+        break;
+    }
+}
 
-                if (p & 0x8000) {
-                    dst[x] = 0xFF000000 | (r << 3 | r >> 2) << 16 |
-                             (g << 3 | g >> 2) << 8 | (b << 3 | b >> 2);
-                }
+/* One channel onto the desktop: scaled to its size there, at its place. */
+static void nvt_lcd300_draw_channel(NvtLcd300State *s, int n, uint32_t *desk,
+                                    uint32_t dw, uint32_t dh)
+{
+    hwaddr base = LCD_CH_BASE(n);
+    uint32_t ctrl = *reg(s, base + LCD_CH_CTRL);
+    uint32_t sz = *reg(s, base + LCD_CH_SIZE);
+    uint32_t sc = *reg(s, base + LCD_CH_SC_SIZE);
+    uint32_t xy = *reg(s, LCD_CH_XY(n));
+    uint32_t w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
+    uint32_t ow = sc & 0xFFF, oh = (sc >> 16) & 0xFFF;
+    uint32_t px = xy & 0xFFF, py = (xy >> 16) & 0xFFF;
+    uint32_t fmt = ctrl & 0xF, x, y, last = UINT32_MAX;
+    g_autofree uint8_t *tmp = NULL, *ctmp = NULL;
+    g_autofree uint32_t *line = NULL;
+
+    if (!(ctrl & CH_EN) || !*reg(s, base + LCD_CH_ADDR0) || !w || !h) {
+        return;
+    }
+    if (!ow || !oh) {
+        ow = w;
+        oh = h;
+    }
+    if (fmt != FMT_YUV420SP && fmt != FMT_YUV422 && fmt != FMT_RGB888 &&
+        fmt != FMT_ARGB8888 && fmt != FMT_ARGB1555 && fmt != FMT_RGB565) {
+        qemu_log_mask(LOG_UNIMP, "nvt-lcd300: channel %d format %u\n",
+                      n, fmt);
+        return;
+    }
+    tmp = g_malloc(w * 4 + 4);
+    ctmp = g_malloc(w + 2);
+    line = g_malloc(w * 4);
+    for (y = 0; y < oh && py + y < dh; y++) {
+        uint32_t sy = (uint64_t)y * h / oh;
+        uint32_t *d = desk + (py + y) * dw;
+
+        if (sy != last) {
+            nvt_lcd300_fetch(s, n, fmt, w, sy, tmp, ctmp, line);
+            last = sy;
+        }
+        for (x = 0; x < ow && px + x < dw; x++) {
+            uint32_t p = line[(uint64_t)x * w / ow];
+
+            if (p) {
+                d[px + x] = p;
             }
         }
     }
@@ -212,44 +313,46 @@ static void nvt_lcd300_draw_argb(hwaddr fb, bool argb8888, uint32_t *dst,
 static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
                                uint32_t w, uint32_t h, uint32_t stride)
 {
-    int n;
+    uint32_t bg = *reg(s, LCD_OUT_SIZE), mix = *reg(s, LCD_MIXER);
+    uint32_t dw = bg & 0xFFF, dh = (bg >> 16) & 0xFFF, x, y;
+    uint32_t *desk;
+    int l;
 
-    for (n = 0; n < h; n++) {
-        memset((uint8_t *)dst + n * stride, 0, w * 4);
+    for (y = 0; y < h; y++) {
+        memset((uint8_t *)dst + y * stride, 0, w * 4);
     }
     if (s->vtc && !(*reg(s, LCD_VTC_CTRL) & VTC_EN)) {
         return;                             /* no timing: no picture */
     }
-    for (n = 0; n < LCD_CHANNELS; n++) {
-        hwaddr base = LCD_CH_BASE(n);
-        uint32_t ctrl = *reg(s, base + LCD_CH_CTRL);
-        uint32_t sz = *reg(s, base + LCD_CH_SIZE);
-        uint32_t cw = MIN(sz & 0xFFF, w), ch = MIN((sz >> 16) & 0xFFF, h);
-        hwaddr a0 = *reg(s, base + LCD_CH_ADDR0);
+    if (!dw || !dh || dw > LCD_DESK_MAX || dh > LCD_DESK_MAX) {
+        dw = w;
+        dh = h;
+    }
+    if (dw != s->desk_w || dh != s->desk_h) {
+        g_free(s->desk);
+        s->desk = g_new(uint32_t, (size_t)dw * dh);
+        s->desk_w = dw;
+        s->desk_h = dh;
+    }
+    desk = s->desk;
+    memset(desk, 0, (size_t)dw * dh * 4);
+    if ((mix & 0x3F) == 0) {
+        mix = 0x24;                         /* never set: in channel order */
+    }
+    for (l = 0; l < LCD_CHANNELS; l++) {
+        int n = (mix >> (2 * l)) & 3;
 
-        if (!(ctrl & CH_EN) || !a0 || !cw || !ch) {
-            continue;
+        if (n < LCD_CHANNELS) {
+            nvt_lcd300_draw_channel(s, n, desk, dw, dh);
         }
-        switch (ctrl & 0xF) {
-        case FMT_YUV420SP:
-            /* Chroma comes in U/V pairs: an even number of pixels. */
-            if (cw & ~1) {
-                nvt_lcd300_draw_yuv(a0, *reg(s, base + LCD_CH_ADDR1), dst,
-                                    cw & ~1, ch, stride);
-            }
-            break;
-        case FMT_RGB888:
-            nvt_lcd300_draw_rgb(a0, dst, cw, ch, stride);
-            break;
-        case FMT_ARGB1555:
-        case FMT_ARGB8888:
-            nvt_lcd300_draw_argb(a0, (ctrl & 0xF) == FMT_ARGB8888, dst, cw,
-                                 ch, stride);
-            break;
-        default:
-            qemu_log_mask(LOG_UNIMP, "nvt-lcd300: channel %d format %u\n",
-                          n, ctrl & 0xF);
-            break;
+    }
+    /* the output scaler: desktop to screen */
+    for (y = 0; y < h; y++) {
+        uint32_t *d = (uint32_t *)((uint8_t *)dst + y * stride);
+        uint32_t *src = desk + (uint64_t)y * dh / h * dw;
+
+        for (x = 0; x < w; x++) {
+            d[x] = 0xFF000000 | src[(uint64_t)x * dw / w];
         }
     }
 }
@@ -261,9 +364,15 @@ static void nvt_lcd300_gfx_update(void *opaque)
     uint32_t sz = *reg(s, LCD_OUT_SIZE);
     uint32_t w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
 
-    if (s->vtc) {
-        w = *reg(s, LCD_VTC_HTIMING) & 0xFFFF;
-        h = *reg(s, LCD_VTC_VTIMING) & 0xFFFF;
+    /* the screen: the timing generator's active size when it has one */
+    if (s->vtc || (*reg(s, LCD_VTC_CTRL) & VTC_EN)) {
+        uint32_t vw = *reg(s, LCD_VTC_HTIMING) & 0xFFFF;
+        uint32_t vh = *reg(s, LCD_VTC_VTIMING) & 0xFFFF;
+
+        if (vw && vh) {
+            w = vw;
+            h = vh;
+        }
     }
 
     if (!w || !h || w > LCD_MAX_W || h > LCD_MAX_H) {
@@ -348,6 +457,13 @@ static void nvt_lcd300_realize(DeviceState *dev, Error **errp)
               LCD_REFRESH_NS);
 }
 
+static void nvt_lcd300_finalize(Object *obj)
+{
+    NvtLcd300State *s = NVT_LCD300(obj);
+
+    g_free(s->desk);
+}
+
 static void nvt_lcd300_init(Object *obj)
 {
     NvtLcd300State *s = NVT_LCD300(obj);
@@ -389,6 +505,7 @@ static const TypeInfo nvt_lcd300_info = {
     .parent         = TYPE_SYS_BUS_DEVICE,
     .instance_size  = sizeof(NvtLcd300State),
     .instance_init  = nvt_lcd300_init,
+    .instance_finalize = nvt_lcd300_finalize,
     .class_init     = nvt_lcd300_class_init,
 };
 

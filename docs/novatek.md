@@ -2867,7 +2867,8 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 - The media engines: VCAP, VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
   TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
-  scalers, mixer and colour conversions (the planes are drawn 1:1).
+  scaler filters, blending and colour conversions (planes are scaled by
+  nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
   timing (frames arrive decoded), and the PWM's pattern and repeat modes
@@ -2915,16 +2916,17 @@ The map is that firmware's own device tree; the machine builds none.
 | I2C 1..4 | `0x2_F01C0000` / `…1D0000` / `…1E0000` / `…1F0000` | 41 / 42 / 60 / 50 | `nvt-i2c`, empty buses |
 | Crypto / hash / RSA | `0x2_F0640000` / `…650000` / `…660000` | 79 / 46 / 48 | `nvt-crypto`, `nvt-hash`, `nvt-rsa` |
 | Thermal | `0x2_F0890000` | | `nvt-thermal`: trim 231 (`default_trim`), step 1319 |
-| OSG | `0x2_F0300000` | 10 | `nvt-engine`: link lists complete |
+| OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks drawn |
 | JPEG codec | `0x2_F0320000` | 17 | `nvt-media` `jpg`, NA51089's |
 | Hardware copy | `0x2_F0330000` | 70 | `nvt-hwcopy` |
+| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, test-pattern frames |
 | H.26x encoder | `0x2_F0500000` | 7 | `nvt-media` `venc` (NA51090: and `…A00000`, 8) |
 | DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine`: link lists complete (NA51090: and `…620000`, 21) |
-| SSCA / AGE (2D) | `0x2_F0310000` / `…3A0000` | 74 / 16 | `nvt-engine`: link lists complete |
+| SSCA / AGE (2D) | `0x2_F0310000` / `…3A0000` | 74 / 16 | `nvt-engine`: SSCA scales (`work=ssca`); AGE copies, converts, rotates, fills, blends (`work=age`) |
 | IR remote | `0x2_F0130000` | 25 | `nvt-ir`; `qom-set /machine/ir frame=…` |
 | SPI NOR controller | `0x2_F0180000` | 29 | `nvt-flash` |
 | UART 0..3 | `0x2_F0280000` / `…290000` / `…2A0000` / `…2B0000` | 43 / 44 / 45 / 38 | 16550, reg-shift 2, 48 MHz |
-| VPE (scaler) | `0x2_F0410000` | 3 | `nvt-engine` |
+| VPE (scaler) | `0x2_F0410000` | 3 | `nvt-engine` `scaler`: fill and scale, per column |
 | Ethernet (DWC EQoS) | `0x2_F0440000` | 12 | `nvt-eqos` |
 | USB 2.0 host ×2 | `0x2_F0480000` / `…490000` (PHY `…4E0000` / `…4F0000`) | 27 / 78 | `nvt-usb`, PHY storage |
 | RTC | `0x2_F0620000` | 56 | `nvt-rtc` |
@@ -2996,14 +2998,19 @@ status (`+0xC4` [19:0]) for a second; when it timed out, the HDAL's own
 watchdog (`gs`) took the media stack down. The model takes the queued
 buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 16-bit, RX buffers filled with silence. Registers are in the file header.
+The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
+numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 
 ### HDAL engines (`nvt-engine`)
 
 The HDAL's engines are fired the same way: a job, often a link list of
 register writes in DDR, a fire bit, a done interrupt. `nvt-engine` is a
 register file that runs the link list (`hi[31:28]` 8 write, 2 next, 0 end)
-and reports the job done; it does no pixel work. The list carries the
-engine's interrupt enable, so it has to be run. VPE: CTRL bit 31 fires the
+and reports the job done. The list carries the engine's interrupt enable,
+so it has to be run. A list is a run of jobs: every "next" and the end
+run the job programmed so far (below), which is how the VPE's columns and
+the SSCA's stripes are each a job of their own; the VPE, SSCA and OSG do
+pixel work there. VPE: CTRL bit 31 fires the
 list at `+0x300`, status `+0x400`, enable `+0x404`. Without a completion the
 job manager's `em_putjob` timed out ("Scaler putjob not response!") and the
 HDAL panicked.
@@ -3037,35 +3044,162 @@ read with Ghidra.
 
   The driver's own self-test (`emu_hwcopy_auto`) fixes these semantics,
   and the qtest repeats it.
-- **OSG** (`kdrv_osg`, `nvt-engine`). Writing a link list's address to
-  `0x30` fires it, with bits 35:32 at `0x340`. The list's commands are the
-  VPE's format, with byte enables in `hi` [15:12]. `0x70` bit 0 reports
-  the list done, and is written back to clear. The model applies the
-  list's register writes and completes it, but blends nothing.
+- **Video capture** (`vcap316_common.ko`, OpenIPC's `open_vcap316`;
+  `nvt-vcap316`). No video input: the model is the register file, the
+  timers and the link-list engine, enough for the driver to capture.
+  - The interrupt is the sync tick: `0x664C` bit 16 every
+    (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
+    SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
+    `0x6718` clear when written with 1.
+  - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
+    (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
+    0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
+  - Frames: every 1/25 s (property `fps`), for each channel enabled in
+    `0x6408` (with `0x6404` bit 24) and each path, the frame loaded at the
+    previous boundary completes and the next loads. Loading runs the
+    commands of the 8-byte slots at `0x10000` from `LL_NEXT`
+    (`ch*0x240 + 0x238 + path*2`, the slot's offset): UPDATE is a write
+    with byte enables, NEXT_CMD jumps, STATUS0/1 are remembered,
+    NEXT_LLI becomes `LL_NEXT` and ends the frame's list, NULL (its
+    masked write clears the path's SUBCH halfword) parks the path.
+  - A completed frame writes a test pattern at the DMA addresses (YUV422
+    UYVY, or YUV420 with CbCr at `UVOFS`; the width from `DMA_W`, the
+    lines from the target crop, `DMA_SKIP` after each line, two fields
+    at `ADDR0` / `ADDR1` for interlaced input): Y = (x + y) & 0xFF,
+    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter. It overwrites
+    the STATUS0 slot (ready, frame mode, the counter; ch/path, measured
+    width) and STATUS1 (the timestamp; ch/path, DMA done, height) and
+    sets `0x663C` bit ch. A path stop bit (`0x6410`) drops a frame in
+    flight.
+  - Border extension (SUBCH bit 14): `EXT_V` / `EXT_H` (`+0x200` /
+    `+0x204` a path) put palette colour (`0x6300`) lines and pixels around
+    the pattern; `DMA_W` is then the whole width. Interlaced YUV420 writes
+    each field's Y and CbCr from `ADDR0` / `ADDR1`.
+  - Motion detection (`0x6438` bit ch): the channel's frames carry a 32x32
+    square of inverted luma moving 32 pixels right a frame; each frame end
+    writes the EVT map (`+0x1F8`, 64-byte rows, 2 bits a MB of the
+    `+0x138` / `+0x13C` region) with 3 for the MBs the square covers now or
+    covered in the previous frame, the GAU trailer word (frame count),
+    STATUS1 bits 13 / 16 / 21 and `0x6630` / `0x6634`; `0x643C` restarts
+    it. Property `tamper=on` adds STATUS1 bit 18 and `0x662C`.
+  - Not modelled: the MD algorithm itself, the scaler and mask pixel work
+    (the pattern comes at the output size), the pattern generator's
+    output, measure, VI errors.
 
-- **DEI** (`kdrv_dei`, `nvt-engine`). The OSG's interface at other
+  `qemu/tests/test-nvt-vcap316.py` drives it the way the driver does.
+- **OSG** (`kdrv_osg`, `nvt-engine` `work=osg`, `ll-format` 2).
+  Writing a link list's address to `0x30` fires it, with bits 35:32 at
+  `0x340`. Register writes are `0x8000F000 | offset` (byte enables in
+  `hi` [15:12]), but the rest is the OSG's own, from the open driver's
+  `docs/osg.md` and `kdrv_osg` (`osg_drv_ll_fire_cmd`,
+  `osg_drv_ll_fire_rot_cmd`, `osg_drv_ll_fire_null_cmd`): the jobs follow
+  each other in the list, each its writes and a `0x2…` that runs it
+  (lo 0, no address: the next job is the next command); a rotated graphic
+  has a `0x3…` rotation pass before it; `0` ends the list (lo the table
+  index). The model read `0x2…` as "continue at address" until now, so it
+  stopped at the first job's fire (an unreadable address) and applied only
+  that job. GLB (`0x00`) bit 3, FIRE, runs one job from the registers
+  (the driver's `fire_mode=0`) and clears at its end; until now nothing
+  completed it. `0x70` bit 0 reports the list or job done, and is written
+  back to clear. Masks (GLB [8:7] = 1) are drawn on raster targets:
+  4:2:0 semi-planar (GLB [13]) or 4:2:2 packed Cb Y0 Cr Y1, the window
+  `0x1C` at `0x20`, the colour `0x28`, `0x24` [6:4] the alpha in eighths
+  (7 opaque), [16] hollow with a [18:17] 2..8-pixel border. Graphics,
+  mosaics and MB / SCE targets only complete.
+
+- **DEI** (`kdrv_dei`, `nvt-engine`). The VPE's interface at other
   offsets:
   - the list's address goes to `0x180`, bits 35:32 to `0x200`, and
-    `CTRL` bit 31 fires it (bit 30 a single job);
+    `CTRL` bit 31 fires it (bit 30 a single job); its "next" carries an
+    address, as the VPE's;
   - `0x1C` is the status, bit 0 frame done and bit 2 list done, written
     back to clear.
-- **SSCA** (`kdrv_ssca`, `nvt-engine`).
+  - There is no interrupt enable: neither the vendor's `kdrv_dei` nor the
+    open one writes one (the vendor writes `0x000`, `0x01C`, `0x180` and
+    `0x200` directly and the rest through the list; nothing at
+    `0x00C`..`0x018`; the open driver's `docs/dei.md`), so the line
+    follows the status alone.
+- **SSCA** (`kdrv_ssca`, `nvt-engine` `work=ssca`).
   - The list's address is at `0xAC`, bits 35:32 in `0xA8` [31:28]
     (`ll-hi-shift` 28), and `CTRL` bit 8 fires it (bit 1 a single job).
   - `0x0C` is the status, bits 31 / 30 list and frame done, written back
     to clear.
-  - Its writes are `0x8F000000 | offset`.
-- **AGE** (`kdrv_age`, `nvt-engine` `ll-format` 1). The list's address is
-  at `0x418`, bits 35:32 at `0x420`. `0x41C` takes `0x1000`, then
-  `0x30101` to fire it. Its own list format, `hi` [31:24] the operation:
+  - Its writes are `0x8F000000 | offset`. A picture wider than the
+    11-bit input width is scaled in stripes, each a register set and a
+    "next" (`ssca_drv_ll_*`), so each stripe is a job.
+  - A job scales, nearest neighbour, from the registers of the open
+    driver's `docs/gfx2d.md` (NA51068's `ssca_reg.h` up to `0x94`): input
+    `0x20` size (11-bit width), `0x28` line offset, `0x2C` / `0x9C` Y / UV;
+    output `0x64`, `0x70`, `0x74` / `0xA4`; `0x04` [3:0] / [7:4] the
+    formats (Y8, the four 4:2:2 packed orders, 4:2:0 UV / VU, and ARGB8888
+    / ARGB1555 to themselves); the step from `0x034` / `0x038`, factor /
+    65536 pixels up, (rate + 1) + factor / 65536 down, from the first
+    sample at `0x030`. No filters, clamps or integral images.
+- **AGE** (`kdrv_age`, `nvt-engine` `ll-format` 1, `work=age`). The
+  list's address is at `0x418`, bits 35:32 at `0x420`. `0x41C` takes
+  `0x1000`, then `0x30101` to fire it. Its own list format, `hi` [31:24]
+  the operation:
   - 1 writes: `hi` [15:0] the word offset, `lo` the value;
   - 6 continues at `lo`;
   - 7 is an event to wait for;
   - 0 / 0 ends the list.
 
   `0x410` reads 1 once a list has run, which the handler takes as list
-  mode. `0x404` bits 1:0 report the list done. The handler never writes
-  them back, so the model clears them when read (an assumption).
+  mode. The vendor's handler (`age_eng_isr_hw_reg`) then reads `0x404`:
+  bit 1 is "op code error", bit 0 "cmd mode busy". With bit 0 set it does
+  nothing more (`age_drv_ctl_isr_cb_ll` returns before completing any
+  job); with it clear the list is over. The model used to report `0x404`
+  = 3, busy and an error, so the vendor driver never finished a list
+  (the open one did). Now `0x404` bit 0 reads 1 while the list runs and
+  `0x404` reads 0 at its end: done, no error, what the handler completes.
+  Nothing is ever written back, so the line is raised at the end and
+  dropped when `0x404` is read; that the hardware clears it that way is
+  an assumption. `CTRL` (`0x000`) bit 0 starts a single job: `0x410`
+  reads 0, and the handler reads `0x004`, whose bit 9 set is "eng busy";
+  it reads `0x200` while the job runs and 0 at its end (also read to
+  drop the line).
+
+  A job (the list's `CTRL` = 1, or a single fire) draws, from the
+  registers in the open driver's `docs/gfx2d.md` ("AGE", recorded from
+  the vendor's stack running in this model with `trace=on`):
+  - source 1 when `0x080` [19] (as it is) or [21] and [0] (flip /
+    rotation [18:16]: 0, 90, 180, 270 degrees clockwise, 4..7 the same
+    then mirrored top to bottom; the stock App's ROTATE_90 / 180 / 270
+    are 1 / 2 / 3, MIRRORY 4, MIRRORX 6) is set, its size `0x0A4` (minus 1); the output
+    is h × w for 90 / 270. Source 2 is a picture with `0x080` [20], or
+    the pattern colour `0x0E0` (ARGB, bytes reversed) with `0x0C0` [2];
+    without source 1 the size is `0x0A8`.
+  - A picture's layout is told by its unpack words (`0x018` / `0x01C` /
+    `0x020` [15:0], source 2's at `0x060`) and the destination's by its
+    pack words (`0x134`..`0x140`), as the driver writes them per format:
+    ARGB8888, ARGB1555 and RGBA5551 (the 1-bit alpha's values in `0x020`
+    [31:24] for bit 0, [23:16] for bit 1), 24-bit (BGR, RGB, YUV: the
+    same layout), YUV with an alpha plane, Y + UV 4:2:0 (NV12, NV21),
+    Y8, UYVY (source only) and three planes (R_G_B). Planes at
+    `0x038`.. / `0x044`.. / `0x14C`.., line offsets `0x054`..`0x05C`,
+    `0x158` / `0x15C`, bits 19:16 of those in `0x15C` [31:16] and
+    `0x160`.
+  - Colour: a source's raw channels go through its input block
+    (`0x024`.., source 2's `0x06C`..), the blended result through the
+    output block (`0x120`..) into the destination's raw channels. Each
+    block is three rows of three 10-bit magnitudes in 1/256 and their
+    signs (bit 3 × row + column of the fourth word): a permutation, or
+    YUV → RGB / RGB → YUV. Each row also has a 9-bit offset added after
+    the matrix: row 0 in the fourth word's [31:23], rows 1 and 2 in the
+    fifth's [15:7] and [31:23] (YUV → RGB 179 / 135 / 226, 225 / 133 /
+    279, 248 / 77 / 288 by type; RGB → YUV 128, 128, and 0 or 16 on Y).
+    The YUV → RGB offsets of R and B are subtracted; the model takes bits
+    10..12 of the fourth word (`0x1400` in every such block) as those
+    rows' signs.
+  - Blending, `0x104`: [31:24] the colour factors, [15:8] the alpha's,
+    source 1's in the high nibble, source 2's in the low; colour codes
+    0 / 1 zero / one, 4 / 5 source 1's alpha / one minus it, 6 / 7
+    source 2's; alpha codes the same with 2 / 3 and 4 / 5 (the driver's
+    table of the 14 blend types). Without blending the driver writes
+    "src" (`0x10001000`), or "dst" (`0x01000100`) for a fill. `0x100`,
+    `0x108`..`0x114` (blend options, constants) and the low bits of each
+    factor byte are ignored. A 4:2:0 destination takes the chroma of
+    each 2 × 2 block's top-left pixel.
 - **IR remote** (`nvt-ir`; `nvt_ir_fr.c` in the NS02501 SDK kernel, which
   the NVRs' kernels carry):
   - `CTRL` at `0x00` (bit 0 enable, bit 7 repeat detect, [22:16] length);
@@ -3220,26 +3354,72 @@ Built with libavcodec (pkg-config, as `sstar-vpu`), the model decodes each
 access unit and writes the picture and the reduced copy, one decoder per
 stream size. Without it, jobs complete with nothing written.
 
+Each picture goes to the buffers of the job whose access unit coded it,
+as the hardware does: the model keeps a job's registers until libavcodec
+returns its picture (pictures carry the job as their pts). libavcodec
+holds pictures back for reordering (B-frames, and H.265's
+`sps_max_num_reorder_pics`) where the hardware writes a job's picture
+when the job ends, so for a picture still held the model replays the
+access units since the last IRAP into a fresh decoder and drains it.
+That history is capped (64 access units or 16 MiB): past the cap, until
+the next IRAP, a held picture is written to its own job's buffers when
+libavcodec releases it, a job or more after that job ended. Streams
+without reordering (`sps_max_num_reorder_pics` 0, no B-frames, as the
+cameras send) are never held and never replayed.
+The bitstream block is read whole, `{count, {address, length}...}`, its
+pieces in order: open_h26xdec gives a bitstream that wrapped its ring
+buffer as two.
+
+NA51103's H.265 output is 16x2 tiles at a line offset of twice the
+width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). With `hevc-16x2=on`
+(`-global nvt-h26xdec.hevc-16x2=on`) the model writes that: each line two
+picture rows, as 32-byte tiles of 16 bytes of the upper row then 16 of the
+lower (the byte order inside a tile is the model's; the vendor driver
+never converts the format), UV the same with Cb/Cr pairs. Off, the
+default, H.265 stays raster, which the VPE model reads back for the
+single-channel view.
+
 The reduced copy's layout is this model's choice: its stride is its width
 and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
 for a half-size copy at that stride. Only the VPE model reads the copy, so
 the two agree.
 
 The VPE (`nvt-engine` with `scaler=on`) does the window work from its
-list's registers:
+list's registers, at every "next" and at the end of the list (a job, or
+one column of one):
 
-- the source at `0x308` (size `0x010`, stride `0x800`, its UV right
-  after Y), of which `0x01C` is the part shown: 1920×1080 of the
-  decoder's 1088-line buffer;
-- the destination frame at `0x360` (`0x50C` its size, its UV after its
-  Y), and the window in it: `0x550` × `0x508` at x `0x554` `[15:0]`, y
-  `0x510` `[15:0]`;
+- the source at `0x308` (bits 35:32 in `0x30C` [3:0]; size `0x010`,
+  14-bit width and height, the width also the line offset, its UV right
+  after Y), of which the column `0x800` ([28:16] x, [11:0] width) and
+  the processed part's rows (`0x020` [12:0] from, `0x01C` [13:0] high)
+  are read: 1920×1080 of the decoder's 1088-line buffer;
+- per output r (`0x500 + 0x80 r`, those with bit 0 set; output 0 when
+  none is, as in the NVR's lists), the frame at `0x360 + 8 r` (`+0x0C`
+  its size, its UV after its Y), the window in it: `+0x50` × `+0x08` at x
+  `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
+  column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
+  a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
+  entry;
 - `0x008` says which: `0xC00` scales a reduced copy into a preview
   window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
   stream). With bits 12:10 clear, the job fills the window with the
   background colour `0x260` instead. That is how the NVR clears empty
   tiles to black; without it the frames read as all-zero YUV, i.e. green.
+  (A 4:2:2 source is format 0 too; the model does not tell it from a
+  fill.) `0x008` [27] / [28] flip it.
+
+Until now the model read `0x800` [15:0] as the source stride, `0x30C` /
+`0x364` as UV addresses ("0: after Y"), masked sizes to 12 bits and did
+only output 0, from the list's last registers. The open driver's
+`docs/vpe.md` (from `kdrv_vpe`'s `vpe_eng_set_*_buf_reg`) has the layout
+above: `0x800` is the column, the line offset is `0x010`'s width, and
+`0x30C` / `0x364` are address bits 35:32 that the driver writes 0. The
+vendor puts each column of a picture wider than one column in a list
+segment of its own, with its column registers and a "next" after it
+(`vpe_drv_flow_proc`, `vpe_drv_ll_add_next_cmd`), and links jobs with
+"next" too (`vpe_drv_ll_link_blk`). For a single-column job from x 0 —
+all the NVR makes — both readings give the same picture.
 
 The destinations are the LCD300's triple-buffered 1280×1024 video frames.
 
@@ -3298,7 +3478,10 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 
 - **`aarch32=`** (`auto`, the default; `on`, `off`): the machine runs the
   firmware on Cortex-A7s in the A53s' places -- QEMU cannot run an A53 in
-  AArch32 under TCG -- the first from reset at 0 in secure SVC, the second
+  AArch32 under TCG -- given the A53's ARMv8-A AArch32 ID registers and
+  instructions (Xiongmai's user space is built `-march=armv8-a`: on a plain
+  A7 its App and tools died with SIGILL), the first from reset at 0 in
+  secure SVC, the second
   off. The peripherals are also at `0xF0000000`, and the mask ROM model
   runs the loader on the first core; there is no boot core apart and no
   warm reset. `auto` turns it on when the flash's tree names an `_a32`
@@ -3345,11 +3528,15 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 
 ### Not modelled on NT98332
 
-- VCAP (capture) has no model and reads as zero. Neither NVR has a capture
-  input: NT98332 loads no VCAP driver, and NT98633's never reaches the
-  hardware. The VPE does only the fill and the plain scale (with its crop)
-  the NVR uses. The OSG, DEI, SSCA and AGE only complete their lists:
-  there is no blending, deinterlacing or 2D work. Their drivers only set
+- VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
+  every NA51103 map instantiates it), but neither NVR has a capture
+  input: NT98332's firmware loads no VCAP driver, and NT98633's never
+  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
+  outputs, flips), not rotation, sharpening or noise reduction. The OSG
+  draws masks only, the SSCA scales without filters, the AGE copies,
+  converts, rotates, fills and blends (no gradients, colour keys or
+  dithering), and the DEI only completes its jobs: there is no
+  deinterlacing. Their drivers only set
   them up at boot, and live view, the single-channel view, recording and
   playback use none of them.
 - The encoder's coding is NA51089's (`nvt-h26x.c`; with x264 / x265 built
@@ -3530,10 +3717,11 @@ window:
   and its y `0x510` [12:0] (NT98332: `0x550`, `0x554`, `0x510` [15:0]);
 - the sizes are 14 bits wide;
 - `0x30C` and `0x364` hold bits 35:32 of the source and destination
-  addresses (NT98332 keeps UV addresses there), so both UVs follow their
+  addresses (as on NT98332, see the VPE above), so both UVs follow their
   Ys.
 
-The VPE model takes `na51090=on` for this.
+The VPE model takes `na51090=on` for this, and keeps doing NA51090's
+jobs from the list's last registers, as before.
 
 **The VPEL.** The VPE's second instance ("nvt,vpel", `0x2_F0420000`, SPI
 1) gets the same lists, `kdrv_vpe` sharing the preview's jobs between the
