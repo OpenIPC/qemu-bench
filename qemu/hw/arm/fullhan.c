@@ -557,6 +557,17 @@ static qemu_irq fh_irq(FhMachineState *fms, int n)
  * (FH8856V200) lists ten parameter records and puts "ram" and "uboot" at
  * 0x380 and 0x3C0 of a 0x400-byte header -- so the walk goes to whichever
  * is larger, the declared size or 0x300, and no further than the image.
+ *
+ * Images made for secure boot (mkflashimgv4 with EnableCrypto, in the
+ * FH8856 SDK's encrypted-boot document) carry an RSA-2048 signature with
+ * each code record: record +0x38 is the payload's length, +0x3C the
+ * signature's (0x100), the size their sum rounded up to 0x80.  Unsigned
+ * images leave both 0 in code records (parameter records keep the SDK's
+ * BistSize at +0x38).  With Encrypt as well, the payload is AES ciphertext
+ * under a key and IV in the SoC's eFuse, which the ROM (and the ramboot,
+ * for U-Boot) decrypts; the flash does not hold them, so such a record
+ * cannot run here.  The header does not say whether a signed record is
+ * encrypted, so the stand-in says what it found and loads it anyway.
  */
 #define FH_HDR_MAGIC        "2BL*OABD"
 #define FH_HDR_RECORDS      0x100
@@ -565,6 +576,8 @@ static qemu_irq fh_irq(FhMachineState *fms, int n)
 #define FH_HDR_MAX          0x10000
 #define FH_HDR_REC          0x40
 #define FH_HDR_TYPE_ROM     0x10
+#define FH_HDR_PAYLOAD      0x38
+#define FH_HDR_SIGNATURE    0x3C
 
 /*
  *     ldr  pc, [pc, #-4]
@@ -628,6 +641,15 @@ static void fh_boot_rom_setup(const uint8_t *img, gsize len,
         error_report("fullhan: %s: the boot image (0x%x bytes from flash "
                      "0x%x to 0x%08x) does not fit", path, size, off, load);
         exit(1);
+    }
+    if (ldl_le_p(img + rec + FH_HDR_SIGNATURE)) {
+        warn_report("fullhan: %s: boot record \"%.16s\" is signed for "
+                    "secure boot (0x%x-byte payload, 0x%x-byte signature); "
+                    "if it is also AES-encrypted with the SoC's eFuse key, "
+                    "the CPU will run ciphertext from its entry 0x%08x", path,
+                    (const char *)img + rec,
+                    ldl_le_p(img + rec + FH_HDR_PAYLOAD),
+                    ldl_le_p(img + rec + FH_HDR_SIGNATURE), entry);
     }
     rom_add_blob_fixed("fullhan.boot", img + off, size, load);
     /*

@@ -126,6 +126,23 @@ loads and enters the image of type 0x10:
   record (type 0x11 or 0x12). QEMU's RAM has no aliases, so the stand-in
   loads that U-Boot itself.
 
+Images built for secure boot (the SDK's `mkflashimgv4` with
+`EnableCrypto=Yes`, described in the FH8856 SDK's encrypted-boot document)
+sign each code record with RSA-2048. The record's +0x38 is the payload's
+length, +0x3C the signature's (0x100), and its size is their sum rounded up
+to 0x80. Unsigned images leave both 0 in code records; parameter records keep
+`BistSize` at +0x38. With `Encrypt=Yes` the payload is also AES ciphertext,
+under a key and IV burned into the SoC's eFuse (entries 0-15 and 16-31,
+mode in the control bits at entry 48, locked by entry 63). The ROM decrypts
+the ramboot and the ramboot decrypts U-Boot. The flash holds neither key nor
+IV, so an encrypted record cannot run under QEMU: the CPU executes ciphertext
+from its entry (an Undefined Instruction on the first word of the Wyze image
+below) and the UARTs stay silent. The header does not say whether a signed record
+is encrypted, so the stand-in warns when the record it loads is signed and
+loads it anyway. The kernel and rootfs of such an image may still be plain,
+and boot with `-kernel` (OpenIPC/qemu-bench#427, a Wyze Window Cam on an
+FH865x marked FT-C203W).
+
 The stand-in puts a `ldr pc, [pc, #-4]` and the entry at 0 and fills the
 rest of the ROM with ones: FH8632's U-Boot prints before `serial_init()` has
 set its UART pointer, so through a NULL one, polling "USR" at 0x7C.
