@@ -35,22 +35,31 @@
  * runs, and each completion takes what is queued.  Here a DMA enable takes
  * the queued buffers at once (load done), and the buffers complete on a
  * timer at a nominal 8 kHz 16-bit mono per channel, the rate the vendor
- * boards record at; RX buffers fill with silence.  There is no codec
- * behind it and no host audio.
+ * boards record at.  There is no codec behind it and no host audio:
+ *
+ *   "tone-hz"  RX buffers are a tone, s16le, multi-channel buffer k at
+ *              tone-hz x (k + 1) Hz (the single RX buffer at tone-hz),
+ *              sampled at the nominal 8 kHz and amplitude 0x2000; the
+ *              phase runs on across buffers.  0 (the default): silence
+ *   "tx-file"  every TX ch 0 buffer that completes is appended to this
+ *              file as the guest laid it out (the machines' audio-out=)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include <math.h>
 
 #define TYPE_NVT_DAI "nvt-dai"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
@@ -99,6 +108,11 @@ struct NvtDaiState {
     QEMUTimer *tx_timer;
     QEMUTimer *rx_timer;
     uint32_t regs[DAI_REGS_SIZE / 4];
+    uint64_t rx_phase[DAI_RXM_CHANNELS]; /* tone samples written per channel */
+
+    uint32_t tone_hz;
+    char *tx_file;
+    FILE *tx_fp;
 };
 
 static uint32_t *reg(NvtDaiState *s, hwaddr off)
@@ -184,17 +198,49 @@ static void nvt_dai_tx_load(NvtDaiState *s)
     }
 }
 
-static void silence(hwaddr addr, uint32_t len)
+/* Fill an RX buffer of channel k: the tone, or silence without one. */
+static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
 {
-    static const uint8_t zero[4096];
+    int16_t buf[2048];
 
     while (len) {
-        uint32_t n = MIN(len, sizeof(zero));
+        uint32_t n = MIN(len, sizeof(buf)), i;
 
-        dma_memory_write(&address_space_memory, addr, zero, n,
+        for (i = 0; i < n / 2; i++) {
+            double t = (double)s->rx_phase[k]++ / (DAI_BYTES_PER_SEC / 2);
+
+            buf[i] = s->tone_hz ?
+                cpu_to_le16((int16_t)(0x2000 * sin(2 * M_PI * s->tone_hz *
+                                                   (k + 1) * t))) : 0;
+        }
+        if (n & 1) {
+            ((uint8_t *)buf)[n - 1] = 0;
+        }
+        dma_memory_write(&address_space_memory, addr, buf, n,
                          MEMTXATTRS_UNSPECIFIED);
         addr += n;
         len -= n;
+    }
+}
+
+/* A TX ch 0 buffer finished: what it held goes to tx-file. */
+static void tx_out(NvtDaiState *s, hwaddr addr, uint32_t len)
+{
+    uint8_t buf[4096];
+
+    while (s->tx_fp && len) {
+        uint32_t n = MIN(len, sizeof(buf));
+
+        dma_memory_read(&address_space_memory, addr, buf, n,
+                        MEMTXATTRS_UNSPECIFIED);
+        if (fwrite(buf, 1, n, s->tx_fp) != n) {
+            qemu_log_mask(LOG_UNIMP, "nvt-dai: tx-file write failed\n");
+        }
+        addr += n;
+        len -= n;
+    }
+    if (s->tx_fp) {
+        fflush(s->tx_fp);
     }
 }
 
@@ -246,12 +292,12 @@ static void nvt_dai_rx_tick(void *opaque)
     }
     for (k = 0; k < DAI_RXM_CHANNELS; k++) {
         if (mask & (1u << k)) {
-            silence(*reg(s, DAI_RXM_ADDR(k)),
+            rx_fill(s, k, *reg(s, DAI_RXM_ADDR(k)),
                     buf_bytes(s, DAI_RXM_SIZE(k)));
         }
     }
     if (mask == 1 && !buf_bytes(s, DAI_RXM_SIZE(0))) {
-        silence(*reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)));
+        rx_fill(s, 0, *reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)));
     }
     *reg(s, DAI_STS0) |= STS0_RX_DONE;
     *reg(s, DAI_CH_STS_DONE) |= mask << 1;
@@ -279,6 +325,8 @@ static void nvt_dai_tx_tick(void *opaque)
     }
     *reg(s, DAI_STS0) |= mask;
     if (mask & STS0_TX_DONE(0)) {
+        /* the buffer that was in use is the one that finished */
+        tx_out(s, *reg(s, DAI_TX_CUR(0)), buf_bytes(s, DAI_TX_SIZE(0)));
         *reg(s, DAI_CH_STS_DONE) |= 1;
     }
     nvt_dai_tx_load(s);
@@ -408,6 +456,7 @@ static void nvt_dai_reset(DeviceState *dev)
     timer_del(s->rx_timer);
     timer_del(s->tx_timer);
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->rx_phase, 0, sizeof(s->rx_phase));
     qemu_irq_lower(s->irq);
 }
 
@@ -423,12 +472,40 @@ static void nvt_dai_init(Object *obj)
     s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_dai_tx_tick, s);
 }
 
+static void nvt_dai_realize(DeviceState *dev, Error **errp)
+{
+    NvtDaiState *s = NVT_DAI(dev);
+
+    if (s->tx_file && *s->tx_file) {
+        s->tx_fp = fopen(s->tx_file, "wb");
+        if (!s->tx_fp) {
+            error_setg_errno(errp, errno, "nvt-dai: %s", s->tx_file);
+        }
+    }
+}
+
+static void nvt_dai_unrealize(DeviceState *dev)
+{
+    NvtDaiState *s = NVT_DAI(dev);
+
+    if (s->tx_fp) {
+        fclose(s->tx_fp);
+        s->tx_fp = NULL;
+    }
+}
+
+static const Property nvt_dai_properties[] = {
+    DEFINE_PROP_UINT32("tone-hz", NvtDaiState, tone_hz, 0),
+    DEFINE_PROP_STRING("tx-file", NvtDaiState, tx_file),
+};
+
 static const VMStateDescription vmstate_nvt_dai = {
     .name = TYPE_NVT_DAI,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtDaiState, DAI_REGS_SIZE / 4),
+        VMSTATE_UINT64_ARRAY(rx_phase, NvtDaiState, DAI_RXM_CHANNELS),
         VMSTATE_TIMER_PTR(rx_timer, NvtDaiState),
         VMSTATE_TIMER_PTR(tx_timer, NvtDaiState),
         VMSTATE_END_OF_LIST()
@@ -440,6 +517,9 @@ static void nvt_dai_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, nvt_dai_reset);
+    dc->realize = nvt_dai_realize;
+    dc->unrealize = nvt_dai_unrealize;
+    device_class_set_props(dc, nvt_dai_properties);
     dc->vmsd = &vmstate_nvt_dai;
 }
 

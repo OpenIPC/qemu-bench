@@ -504,6 +504,7 @@ struct NvtMachineState {
     MachineState parent_obj;
 
     char *flash_file;
+    char *audio_out;            /* NA51103: prefix of the DAIs' TX files */
     bool real_loader;
     bool rom_fallback;
     bool rom_fast;
@@ -2227,6 +2228,20 @@ static void nvt_machine_set_flash_file(Object *obj, const char *value,
     s->flash_file = g_strdup(value);
 }
 
+static char *nvt_machine_get_audio_out(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->audio_out);
+}
+
+static void nvt_machine_set_audio_out(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NvtMachineState *s = NVT_MACHINE(obj);
+
+    g_free(s->audio_out);
+    s->audio_out = g_strdup(value);
+}
+
 static char *nvt_machine_get_sensor(Object *obj, Error **errp)
 {
     return g_strdup(NVT_MACHINE(obj)->sensor);
@@ -2373,6 +2388,13 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "flash-jedec",
         "JEDEC ID the flash answers with; default a Winbond W25Q (NOR) or "
         "W25N (NAND) of the image's size");
+    object_class_property_add_str(oc, "audio-out",
+        nvt_machine_get_audio_out, nvt_machine_set_audio_out);
+    object_class_property_set_description(oc, "audio-out",
+        "NA51103: prefix of the files the DAIs' playback goes to "
+        "(<prefix>-dai<n>.raw, n = 0..4, the kdrv engine 0x700n; as the "
+        "guest laid it out); "
+        "-global nvt-dai.tone-hz=F makes their recording a tone");
     object_class_property_add_str(oc, "sensor",
         nvt_machine_get_sensor, nvt_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
@@ -4456,8 +4478,17 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
 
     for (n = 0; n < ARRAY_SIZE(na51103_dais); n++) {
-        sysbus_create_simple("nvt-dai", na51103_dais[n].base,
-                             pic[na51103_dais[n].irq]);
+        DeviceState *dai = qdev_new("nvt-dai");
+
+        if (nms->audio_out && *nms->audio_out) {
+            g_autofree char *f = g_strdup_printf("%s-dai%d.raw",
+                                                 nms->audio_out, n);
+
+            qdev_prop_set_string(dai, "tx-file", f);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dai), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dai), 0, na51103_dais[n].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dai), 0, pic[na51103_dais[n].irq]);
     }
 
     for (n = 0; n < m->n_uarts; n++) {

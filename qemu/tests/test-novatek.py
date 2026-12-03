@@ -18,6 +18,10 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-gpio with NA51103's layout on nt98332: DIR / SET / CLR at 0x30 /
     0x60 / 0x90, both CPUs' status words, interrupts 0 and 94 of its
     table;
+  - nvt-dai (NA51103): RX multi-channel buffers filled with the
+    tone-hz tone per TDM slot, its phase running on across buffers;
+    a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw once per
+    completion, nothing from the other DAIs;
   - nvt-rtc: a kept-alive RTC (key, oscillator) reading the host's year;
     a CSET commits the time and raises SPI 56; the daily alarm and the
     driver's wake alarm (PWRALM, committed by CSET) go off; powering off with the
@@ -3916,6 +3920,75 @@ def na51103_pending(qt, spi):
                 (1 << (n % 32)))
 
 
+NA51103_DAI0 = 0x2F0850000
+
+
+def test_na51103_dai(qemu, tmp):
+    """nvt-dai's samples, the way nvt_audio.ko sets a DAI up: two RX
+    multi-channel buffers (TDM slots 0 and 1) filled with the tone-hz
+    tone, slot k at tone-hz x (k + 1), its phase running on into the
+    next buffer; a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw
+    as it was laid out, once per completion."""
+    print('nt98332: nvt-dai recording tone and playback file (audio-out)')
+    prefix = os.path.join(tmp, 'nt98332-audio')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=250'])
+    dai = NA51103_DAI0
+    try:
+        n = 400                                 # samples a buffer, 50 ms
+        bufs = (0x1000000, 0x1010000)
+        for k, buf in enumerate(bufs):
+            qt.writel(dai + 0x200 + 0x20 * k, buf)
+            qt.writel(dai + 0x210 + 0x20 * k, n // 2)   # words
+        qt.writel(dai + 0x20, 0x4)              # RX done interrupt
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        qt.step(60 * 1000 * 1000)
+
+        def tone(k, i):
+            return int(0x2000 * math.sin(2 * math.pi * 250 * (k + 1) *
+                                         (i / 8000.0)))
+
+        for k, buf in enumerate(bufs):
+            got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+            check('RX slot %d: its %d Hz tone' % (k, 250 * (k + 1)),
+                  got == tuple(tone(k, i) for i in range(n)), True)
+        check('RX done, slots 0 and 1 in the per-DMA status, SPI 15',
+              (qt.readl(dai + 0x28) & 4, qt.readl(dai + 0xC0) & 6,
+               na51103_pending(qt, 15)), (4, 6, True))
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        qt.step(50 * 1000 * 1000)               # the next buffer
+        got = struct.unpack('<%dh' % n, qt.read(bufs[0], 2 * n))
+        check('RX slot 0: the tone runs on into the next buffer',
+              got == tuple(tone(0, n + i) for i in range(n)), True)
+        qt.writel(dai + 0x00, 0)
+
+        # playback: 480 samples (60 ms) of a ramp from TX ch 0
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x100, buf)
+        qt.writel(dai + 0x110, m // 2)          # words
+        qt.writel(dai + 0x20, 0x1)
+        qt.writel(dai + 0x00, 0x1010)           # TX ch 0 DMA, TX ch 0 on
+        check('TX: the buffer taken (in use, load done)',
+              (qt.readl(dai + 0x108), qt.readl(dai + 0xC4) & 1), (buf, 1))
+        qt.step(50 * 1000 * 1000)
+        check('TX: not done before its 60 ms', qt.readl(dai + 0x28) & 1, 0)
+        qt.step(20 * 1000 * 1000)
+        check('TX: done after them', qt.readl(dai + 0x28) & 1, 1)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    check('TX: the buffer reached <prefix>-dai0.raw once, as played',
+          out, struct.pack('<%dh' % m, *pcm))
+    check('the other DAIs played nothing',
+          [os.path.getsize('%s-dai%d.raw' % (prefix, d))
+           for d in (1, 2, 3, 4)],
+          [0, 0, 0, 0])
+
+
 def test_na51103_gpio(qt):
     """nvt-gpio with NA51103's layout (plat-na51103_a32/nvt-gpio.h): twelve
     words per array, DIR / SET / CLR at 0x30 / 0x60 / 0x90, the interrupt
@@ -7525,6 +7598,7 @@ def run(args, tmp):
         test_nt98331_a32(args.qemu_aarch64, tmp)
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
+        test_na51103_dai(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:

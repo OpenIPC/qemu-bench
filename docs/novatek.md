@@ -3231,6 +3231,18 @@ buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
 numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 
+There is no codec and no host audio; the samples go to and come from
+files and a tone, as on NA51068's FTSSP010s:
+
+- `-M nt98331,audio-out=PREFIX`: each TX ch 0 buffer that completes is
+  appended to `PREFIX-dai<n>.raw` (*n* = 0..4 in the tree's order, the
+  HDAL's playback engine 0x700*n*; 4 is HDMI), as the guest laid it out (16-bit little-endian, the device's
+  channels interleaved);
+- `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
+  TDM slot *k* (multi-channel buffer *k*) at F × (*k* + 1) Hz, amplitude
+  0x2000, sampled at the nominal 8 kHz with its phase running on across
+  buffers.
+
 ### AHD receiver (AHB80N04R-MH-V3)
 
 Xiongmai's NT98331 DVR (AHB80N04R-MH-V3) takes its four analog cameras
