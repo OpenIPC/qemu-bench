@@ -2817,10 +2817,57 @@ sleeps on the interrupt:
 
 The EVB's buses are empty, so a 24C02 (QEMU's `at24c-eeprom`) sits at
 `0x50` on bus 0. `echo 24c02 0x50 > /sys/bus/i2c/devices/i2c-0/new_device`
-binds the kernel's at24 to it. Xiongmai's NT9832x DVR firmware looks for its
-EEPROM at `0x50` on bus 2, so a second, separate 24C02 sits there.
+binds the kernel's at24 to it. Xiongmai's NT9832x boards keep their
+AT24C08 at `0x50` on bus 2 (see "Xiongmai's board chips" below).
 `eeprom-buses=` is the mask of buses that have one (default `0x5`, buses 0
 and 2; `0x1` is the EVB's bus 0 alone).
+
+### Xiongmai's board chips
+
+What the four Xiongmai boards on this die carry, from the driver lines in
+their firmware (`usr/lib/modules.tar.lzma`: `insmod extdrv/at24c.ko`,
+`rtc_BM.ko`, `fvideo.ko`; `es8310.ko` in place of `fvideo.ko`, commented
+out, on the NVR) and the buses the vendor's per-chip builds use
+(opennovatek `include/xm/xm68_plan.h`):
+
+| | NT98321: AHB80N04R-MH, AHB88N04R-LM | NT98323: AHB80N16T-LM-V2 | NT98323: NBD80N32RA-KL |
+|---|---|---|---|
+| AT24C08 (`at24c08`) | I2C 2, 0x50..0x53 | same | same |
+| BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
+| AHD decoders (`nvp6158`, NVP6158C) | I2C 1, 0x30, 0x31 | I2C 0, 0x30..0x33 | none |
+| ES8310 codec (`es8310`) | none | none | GPIO 20 / 21, 0x10 |
+
+The decoder addresses are those the vendor `fvideo` builds reserve; the
+boards' Sofia probes NVP6158 / 6168 and TP28xx parts. The AHB80N16T-LM-V2
+and NBD80N32RA-KL trees are identical, so the board is a machine option:
+
+| Option | Values | Default |
+|---|---|---|
+| `board=` | nt98321: `ahb80n04r-mh`, `ahb88n04r-lm`; nt98323: `ahb80n16t-lm-v2`, `nbd80n32ra-kl`; `none` | the first |
+| `ext-rtc=` | `bm8563`, `rsm4337` (QEMU's `ds1338` at 0x68: the DS1337's time registers, a status that reads 0), `none` | `bm8563` |
+| `es8310=` | `on`, `off` | on for `nbd80n32ra-kl` |
+| `ahd=` | `nvp6158c`, `nvp6158`, `nvp6168c`, `nvp6168` (one per address), `tp2830` (one, 0x44), `none` | `nvp6158c` on the AHB boards |
+| `eeprom-file=` | a 1 KiB image for the AT24C08 | a synthetic licence block |
+
+The ES8310's I2C is bit-banged: QEMU's bitbang I2C bridge (`gpio_i2c`) on
+FTGPIO010 bank 0 lines 20 / 21, whose `pull-up` property makes them open
+drain (released, an input pin's output line is high; the drivers drive a
+line low as an output 0 and release it as an input). `es8310` is the
+register file of `hw/audio/rk-es8311.c` without the ES8311's ID
+registers. `at24c08` (`hw/misc/at24c-blocks.c`) is one chip on four
+addresses whose sequential read runs across its 256-byte blocks (QEMU's
+`at24c-eeprom` is one address). Its default contents are a synthetic
+block in the layout Xiongmai's `libXMcrypto` checks
+(`CryptoDecryptFlashData`): `d2 d4` (the vendor driver's probe
+signature); four 64-byte blocks at 24, 312, 600 and 888, each followed by
+8 check bytes (the first 8 of its MD5, or its CRC-32, over the block with
+one byte less one) and, 128 bytes on, a copy as `~(b ^ 0x5A)`; bytes
+28..33 swapped with 889, 891, .. 899; and the CRC-32 of bytes 0..1019 at
+1020. It passes those checks and unpacks to 128 bytes of placeholder text
+(the first 32 of each block): no real board's hardware ID, MAC or licence,
+so Sofia's licence logic still finds nothing it knows. Filler is a fixed
+pseudo-random stream. Writes are not saved; `eeprom-file=` loads a 1 KiB
+image instead.
 
 The **FTDMAC030** (`ftdmac030.c`) runs a channel to the end of its chain
 when `CTRL` bit 16 is set. Each block is the channel registers, or a
@@ -3655,6 +3702,82 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
   CPU interface on. From flash it stays off: the loader starts it
   ("bl_core2_reset", after writing `0xFF80000` to TOP+0x1204) through a
   register that is not known yet.
+
+### Xiongmai's board chips
+
+The chips the open Xiongmai drivers (opennovatek `drivers/na51103`:
+`XmE2prom`, `XmPse`, `XmLT8612C`, `XmEs8310`, `XmRtc`, `XmDs18b20`;
+`docs/board-peripherals.md` there) talk to. Most sit on GPIO-bit-banged
+I2C (`XmGpioI2c`, the ES8310's i2c-algo-bit): QEMU's bitbang I2C bridge on
+two `nvt-gpio` pins listed in its `pull-up` property. Those pins are open
+drain: released (an input), the pin's `out` line is high and its pad reads
+high until the bus pulls it low; driven, it is an output 0.
+
+| Pins / bus | Chip | QOM type |
+|---|---|---|
+| P_GPIO20 / 21 | AT24C08, 0x50..0x53 | `at24c08` |
+| P_GPIO8 / 9 | ES8310, 0x10 | `es8310` |
+| P_GPIO8 / 9 | LT8619C 0x32 + NVP6201 0x33 | `lt8619c`, `nvp6201` |
+| P_GPIO8 / 9 | IP808AR / TME7628R, 0x74 | `ip808ar`, `tme7628r` |
+| E_GPIO13 | DS18B20 (1-Wire) | `ds18b20` |
+| nvt-i2c `ext-rtc-bus` (2) | BM8563 0x51 / RSM4337 0x68 | `pcf8563` / `ds1338` |
+
+Which board has which, from its firmware: both load `XmE2prom.ko
+g_aSCL=2,20 g_aSDA=2,21` (`/usr/etc/loadpublic`); the NVR loads
+`XmEs8310.ko`, the DVR ships it unloaded; `XmPse.ko` is only in the DVR's
+firmware (and the open drivers' README calls the board a PoE DVR);
+`XmLT8612C.ko` and `XmDs18b20.ko` ship on both and nothing loads them;
+`XmRtc.ko g_I2C=2` is commented out on both. So:
+
+| Option | Values | AHB80N04R-MH-V3 | NBD80N32RA-KL-V3 |
+|---|---|---|---|
+| `board=` | `ahb80n04r-mh-v3`, `nbd80n32ra-kl-v3`, `none`, `auto` | | |
+| `eeprom=` | `on`, `off` | on | on |
+| `es8310=` | `on`, `off` | off | on |
+| `pse=` | `ip808ar`, `tme7628r`, `none` | `ip808ar` | none |
+| `hdmi-rx=` | `on`, `off` | off | off |
+| `ds18b20=` | `on`, `off` | off | off |
+| `ext-rtc=` | `bm8563`, `rsm4337`, `none` (bus `ext-rtc-bus=`, default 2) | none | none |
+| `eeprom-file=` | a 1 KiB image | synthetic | synthetic |
+
+`board=auto` (the default) goes by the tree (`-dtb`, or the flash's): the
+DVR's routes the 27 MHz extclk out for its AHD receiver
+(`/top@f0010000/extclk` pinmux non-zero), the NVR's does not. Without a
+tree there is no board and no chip unless an option asks for it.
+
+- `at24c08`: as on NT98323 above (the synthetic licence block passes
+  libXMcrypto's checks).
+- `ip808ar`: register 0x00 bit 6 pages; page 1 0x01 system mode (property
+  `mode`, default 1 manual), 0x03-04 revision 0x808A, 0x90+p state (0 off,
+  4 detecting, 15 powered), 0x98+p control; page 0 current / voltage drop
+  / temperature per port and the 52 V supply. A port is powered when on
+  (auto mode: always) and `pd-ports` (default port 0) has a powered device
+  on it, drawing `pd-ma` (120 mA). `tme7628r`: revision 0xD0 at 0x2C,
+  modes at 0x1F, detection / class per port, power good, measurements in
+  its units.
+- `lt8619c`: banks by 0xFF; chip ID 0x16 0x04 at bank 0x60; the EDID port
+  at bank 0x80 0x90 does not advance; 0xA3 = 0x77 loads the HDCP keys at
+  once (0xC0 bit 3). `-global lt8619c.input=on` puts a 1080p60 HDMI
+  source on it (TMDS clock, PLL lock, AVI, measured timing); otherwise no
+  clock. `nvp6201`: banked storage.
+- `ds18b20`: times the master's low pulses on the virtual clock (reset >=
+  480 us, write 0 >= 30 us), answers presence (up to 400 us) and read-0
+  slots (until max(24 us, 3 x the master's pulse) after the master lets
+  go: a host-loaded guest is slow at both) by pulling the line, a hold
+  ending early at the master's next falling edge; Skip
+  / Read / Match ROM, Convert T (at once), Read / Write Scratchpad with
+  CRC; +85 degC until the first conversion, then `millicelsius` (25000).
+  The slots are timed on the host's clock: on a heavily loaded host a
+  descheduled vCPU stretches a pulse and a read can fail its CRC (the
+  driver retries); `-icount` makes it exact, as qtest's `clock_step` is.
+- `es8310`, `pcf8563`: the RV11xx boards' models (`hw/audio/rk-es8311.c`,
+  `hw/rtc/rk-pcf8563.c`), built for NOVATEK too.
+
+Reset lines (the PSE's J_GPIO3, the LT8619C's P_GPIO2 and the NVP6201's
+E_GPIO12) are not wired: the chips never sit in reset.
+`qemu/tests/test-nvt-board-chips.py` drives every chip the way the drivers
+do (bit-banged through the GPIO registers, the 1-Wire slots on
+`clock_step`), and NT98323's.
 
 ### Not modelled on NT98332
 

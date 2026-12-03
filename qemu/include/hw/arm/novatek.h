@@ -73,4 +73,19 @@ void nvt_rom_set_loader_file(const char *path);
 void nvt_rom_set_fallback(bool on, uint32_t strap, bool fast);
 bool nvt_rom_strap_is_flash(uint32_t strap);
 
+/*
+ * Xiongmai's board chips (novatek.c), shared with novatek-na51068.c: a
+ * bit-banged I2C bus on two GPIO pins with pull-ups ("out"/"in": the
+ * GPIO controller's line names, NULL for unnamed ones), the AT24C08
+ * licence EEPROM (eeprom-file, or a synthetic block), and the parsing of
+ * the chip options.
+ */
+I2CBus *nvt_gpio_i2c_create(Object *parent, const char *name,
+                            DeviceState *gpio, const char *out,
+                            const char *in, int scl, int sda);
+void nvt_xm_eeprom_create(I2CBus *bus, const char *file);
+bool nvt_xm_onoff(const char *name, const char *v, bool board);
+const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr);
+void nvt_need_type(const char *opt, const char *type);
+
 #endif /* HW_ARM_NOVATEK_H */

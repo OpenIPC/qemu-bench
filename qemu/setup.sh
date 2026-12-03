@@ -273,6 +273,10 @@ cp qemu/hw/misc/nvt-vcap316.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-ir.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/gpio/nvt-gpio.c          "$QEMU_DIR/hw/gpio/"
 cp qemu/hw/rtc/nvt-rtc.c            "$QEMU_DIR/hw/rtc/"
+# Xiongmai's NA51103 / NA51068 board chips: PoE PSE, HDMI receiver, 1-Wire
+cp qemu/hw/misc/poe-pse.c qemu/hw/misc/lt8619c.c qemu/hw/misc/ds18b20.c \
+   qemu/hw/misc/at24c-blocks.c \
+                                    "$QEMU_DIR/hw/misc/"
 cp qemu/hw/ssi/nvt-flash.c          "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/ssi/nvt-spi.c            "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/sd/nvt-sdio.c            "$QEMU_DIR/hw/sd/"
@@ -959,10 +963,12 @@ config NOVATEK
     select USB_XHCI_SYSBUS
     select SSI
     select DDC
+    select BITBANG_I2C
+    select DS1338
 KCONFIG
     echo "  hw/arm/Kconfig: added NOVATEK"
 else
-    for sym in A9MPCORE ARM_GIC PL310 PTIMER SERIAL_MM UNIMP HISI_MISC SD USB_EHCI_SYSBUS HISI_I2C AHCI_SYSBUS SDHCI AT24C USB_XHCI_SYSBUS SSI DDC; do
+    for sym in A9MPCORE ARM_GIC PL310 PTIMER SERIAL_MM UNIMP HISI_MISC SD USB_EHCI_SYSBUS HISI_I2C AHCI_SYSBUS SDHCI AT24C USB_XHCI_SYSBUS SSI DDC BITBANG_I2C DS1338; do
         if ! sed -n '/^config NOVATEK$/,/^$/p' "$QEMU_DIR/hw/arm/Kconfig" | \
                 grep -q "select $sym\$"; then
             sed -i "/^config NOVATEK\$/,/^\$/{/depends on TCG \&\& ARM\$/a\\    select $sym
@@ -971,11 +977,22 @@ else
         fi
     done
 fi
-for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c; do
+for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c misc/poe-pse misc/lt8619c misc/ds18b20 misc/at24c-blocks; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"
         echo "  hw/${f%/*}/meson.build: added ${f#*/}.c"
+    fi
+done
+# The board chips Xiongmai's Novatek boards share with other families: the
+# BM8563 (pcf8563) and ES8310 (es8311.c) of the RV11xx boards, built for
+# NOVATEK as well (a source set takes a file once, whichever symbol adds it)
+for f in rtc/rk-pcf8563 audio/rk-es8311; do
+    if ! grep -q "CONFIG_NOVATEK', if_true: files('${f#*/}.c')" \
+            "$QEMU_DIR/hw/${f%/*}/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
+            >> "$QEMU_DIR/hw/${f%/*}/meson.build"
+        echo "  hw/${f%/*}/meson.build: ${f#*/}.c for NOVATEK too"
     fi
 done
 # NA51068's GM2D

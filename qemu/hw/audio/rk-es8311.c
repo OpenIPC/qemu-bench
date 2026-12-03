@@ -8,6 +8,12 @@
  * the serial port and the analogue path; here those are storage.  No
  * audio passes through: the I2S model supplies silence.
  *
+ * "es8310": its sibling the ES8310, as on Xiongmai's NA51103 / NA51068
+ * NVRs (XmEs8310.ko, es8310.ko: 7-bit 0x10, or 0x11 on the other board
+ * variant).  The drivers only write their start-up sequence and test the
+ * part by writing register 0x00 and reading it back; no chip ID is known
+ * for it, so all 256 registers are storage, 0 out of reset.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -22,6 +28,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(Es8311State, ES8311)
 
 struct Es8311State {
     I2CSlave parent_obj;
+    bool has_id;                /* ES8311: 0xFD / 0xFE are its chip ID */
 
     uint8_t regs[256];
     uint8_t ptr;
@@ -52,7 +59,7 @@ static int es8311_send(I2CSlave *i2c, uint8_t data)
     if (s->addr_phase) {
         s->ptr = data;
         s->addr_phase = false;
-    } else if (s->ptr < 0xfd) {         /* the ID registers are read-only */
+    } else if (s->ptr < 0xfd || !s->has_id) {   /* the ID is read-only */
         s->regs[s->ptr++] = data;
     } else {
         s->ptr++;
@@ -65,8 +72,10 @@ static void es8311_reset(DeviceState *dev)
     Es8311State *s = ES8311(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
-    s->regs[0xfd] = 0x83;               /* CHIP ID1 */
-    s->regs[0xfe] = 0x11;               /* CHIP ID2 */
+    if (s->has_id) {
+        s->regs[0xfd] = 0x83;           /* CHIP ID1 */
+        s->regs[0xfe] = 0x11;           /* CHIP ID2 */
+    }
     s->ptr = 0;
     s->addr_phase = false;
 }
@@ -96,16 +105,28 @@ static void es8311_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &es8311_vmstate;
 }
 
-static const TypeInfo es8311_info = {
-    .name = TYPE_ES8311,
-    .parent = TYPE_I2C_SLAVE,
-    .instance_size = sizeof(Es8311State),
-    .class_init = es8311_class_init,
-};
-
-static void es8311_register_types(void)
+static void es8311_init(Object *obj)
 {
-    type_register_static(&es8311_info);
+    ES8311(obj)->has_id = true;
 }
 
-type_init(es8311_register_types)
+static void es8310_init(Object *obj)
+{
+    ES8311(obj)->has_id = false;
+}
+
+static const TypeInfo es8311_types[] = {
+    {
+        .name = TYPE_ES8311,
+        .parent = TYPE_I2C_SLAVE,
+        .instance_size = sizeof(Es8311State),
+        .instance_init = es8311_init,
+        .class_init = es8311_class_init,
+    }, {
+        .name = "es8310",
+        .parent = TYPE_ES8311,
+        .instance_init = es8310_init,
+    },
+};
+
+DEFINE_TYPES(es8311_types)
