@@ -173,10 +173,17 @@ print(*(x.getsockname()[1] for x in s))')"
 echo "$RTSP $HTTP" > "$WORK/ports"
 CON=$WORK/console.log
 SOCKS=$WORK
-if [ ${#WORK} -gt 90 ]; then
+# sun_path holds 107 bytes and a NUL; bytes, not characters, so a path in a
+# multibyte locale is measured as the kernel will measure it
+if [ "$(printf %s "$WORK/console.sock" | LC_ALL=C wc -c)" -gt 107 ]; then
     SOCKS=$(mktemp -d /tmp/fhtwin.XXXXXX)
-    [ -n "$SHELL_MODE" ] || trap 'rm -f "${SOCKS:?}"/*.sock; rmdir "${SOCKS:?}"' EXIT
 fi
+# drop_socks: the short directory, once nothing is listening there
+drop_socks() {
+    [ "$SOCKS" = "$WORK" ] && return
+    rm -f "${SOCKS:?}"/console.sock "${SOCKS:?}"/mon.sock
+    rmdir "${SOCKS:?}" 2>/dev/null || true
+}
 echo "$SOCKS" > "$WORK/sockets"
 MON=$SOCKS/mon.sock
 : > "$CON"
@@ -226,9 +233,10 @@ PY
 # ended with the kernel restarting on the console.
 boot() {
     local n=0 qpid from
-    trap 'kill $qpid 2>/dev/null; exit 0' TERM INT
+    trap 'kill $qpid 2>/dev/null; drop_socks; exit 0' TERM INT
     while :; do
         from=$(($(stat -c %s "$CON") + 1))
+        echo "$from" > "$WORK/boot.from"
         "$QEMU" -M "$SOC,flash-file=$WORK/nor.bin" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
@@ -254,8 +262,9 @@ boot() {
             break
         fi
     done
+    drop_socks
 }
-rm -f "$WORK/reboots" "$WORK/qemu.pid" "$WORK/sadc.level"
+rm -f "$WORK/reboots" "$WORK/qemu.pid" "$WORK/sadc.level" "$WORK/boot.from"
 boot &
 QPID=$!
 for _ in $(seq 50); do [ -s "$WORK/qemu.pid" ] && break; sleep 0.1; done
@@ -263,11 +272,14 @@ if [ -n "$SHELL_MODE" ]; then
     echo "twin running (pid $QPID): console $SOCKS/console.sock, monitor $MON, rtsp $RTSP, http $HTTP"
     exit 0
 fi
-trap 'kill $QPID $(cat "$WORK/qemu.pid") 2>/dev/null; [ "$SOCKS" = "$WORK" ] || { rm -f "${SOCKS:?}"/*.sock; rmdir "${SOCKS:?}"; }' EXIT
+trap 'kill $QPID $(cat "$WORK/qemu.pid") 2>/dev/null; drop_socks' EXIT
 
+# thisboot: the console of the boot running now -- every boot appends to the
+# one log, and a reboot's predecessor must neither pass nor fail a check
+thisboot() { tail -c +"$(cat "$WORK/boot.from" 2>/dev/null || echo 1)" "$CON"; }
 waitfor() {     # waitfor PATTERN SECONDS
     for _ in $(seq "$2"); do
-        grep -aq -E "$1" "$CON" 2>/dev/null && return 0
+        grep -aq -E "$1" <(thisboot) && return 0
         kill -0 $QPID 2>/dev/null || return 1
         sleep 1
     done
@@ -410,9 +422,9 @@ PY
 waitfor "login:" "$TIMEOUT" || { echo "FAIL: no login prompt"; tail -30 "$CON"; exit 1; }
 waitfor "Cannot start SDK|HTTP server started" 120 || true
 sleep 15
-if grep -aq "Cannot start SDK" "$CON"; then
+if grep -aq "Cannot start SDK" <(thisboot); then
     echo "  FAIL: majestic starts its SDK"
-    grep -a "majestic\[" "$CON" | tail -15
+    thisboot | grep -a "majestic\[" | tail -15
     exit 1
 fi
 echo "  PASS: majestic starts its SDK"
