@@ -2917,6 +2917,7 @@ struct NvtA64Map {
     NvtA64Blk xhci;                     /* the USB 3 host, or base 0 */
     NvtA64Blk venc2;                    /* a second H.26x encoder, or 0 */
     bool media_na51090;                 /* the decoder, VPE: NA51090 layouts */
+    bool vcap;                          /* the capture block (nvt-vcap316) */
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -3135,6 +3136,7 @@ static const NvtA64Map na51103_map = {
     .testers = NVT_A64_LIST(na51103_testers),
     .ddrc = NVT_A64_LIST(na51103_ddrc),
     .banks = NVT_A64_LIST(na51103_regbanks),
+    .vcap = true,
 };
 
 /*
@@ -3856,6 +3858,21 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00320000), 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[17]);
     sysbus_create_simple("nvt-hwcopy", NA51103_IO(0x00330000), pic[70]);
+
+    /*
+     * The video capture block ("nvt,vcap316", vcap316_common.ko): its
+     * registers, the sync-timer tick on SPI 4 and the link-list engine,
+     * which writes a test pattern for each frame (nvt-vcap316.c).  The
+     * NT98332's eFuse turns it off; the model is there on both NA51103s.
+     */
+    if (m->vcap) {
+        dev = qdev_new("nvt-vcap316");
+        object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00700000),
+                                1);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[4]);
+    }
 
     /* The IR remote receiver (nvt_ir_fr.c): frames by qom-set
      * /machine/ir frame=<64-bit word> */

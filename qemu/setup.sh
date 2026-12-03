@@ -266,6 +266,7 @@ cp qemu/hw/misc/nvt-adc.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-ddrc.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-gzip.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-hwcopy.c        "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/nvt-vcap316.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-ir.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/gpio/nvt-gpio.c          "$QEMU_DIR/hw/gpio/"
 cp qemu/hw/rtc/nvt-rtc.c            "$QEMU_DIR/hw/rtc/"
@@ -966,7 +967,7 @@ else
         fi
     done
 fi
-for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c; do
+for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"

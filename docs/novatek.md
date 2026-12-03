@@ -2918,6 +2918,7 @@ The map is that firmware's own device tree; the machine builds none.
 | OSG | `0x2_F0300000` | 10 | `nvt-engine`: link lists complete |
 | JPEG codec | `0x2_F0320000` | 17 | `nvt-media` `jpg`, NA51089's |
 | Hardware copy | `0x2_F0330000` | 70 | `nvt-hwcopy` |
+| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, test-pattern frames |
 | H.26x encoder | `0x2_F0500000` | 7 | `nvt-media` `venc` (NA51090: and `…A00000`, 8) |
 | DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine`: link lists complete (NA51090: and `…620000`, 21) |
 | SSCA / AGE (2D) | `0x2_F0310000` / `…3A0000` | 74 / 16 | `nvt-engine`: link lists complete |
@@ -3037,6 +3038,49 @@ read with Ghidra.
 
   The driver's own self-test (`emu_hwcopy_auto`) fixes these semantics,
   and the qtest repeats it.
+- **Video capture** (`vcap316_common.ko`, OpenIPC's `open_vcap316`;
+  `nvt-vcap316`). No video input: the model is the register file, the
+  timers and the link-list engine, enough for the driver to capture.
+  - The interrupt is the sync tick: `0x664C` bit 16 every
+    (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
+    SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
+    `0x6718` clear when written with 1.
+  - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
+    (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
+    0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
+  - Frames: every 1/25 s (property `fps`), for each channel enabled in
+    `0x6408` (with `0x6404` bit 24) and each path, the frame loaded at the
+    previous boundary completes and the next loads. Loading runs the
+    commands of the 8-byte slots at `0x10000` from `LL_NEXT`
+    (`ch*0x240 + 0x238 + path*2`, the slot's offset): UPDATE is a write
+    with byte enables, NEXT_CMD jumps, STATUS0/1 are remembered,
+    NEXT_LLI becomes `LL_NEXT` and ends the frame's list, NULL (its
+    masked write clears the path's SUBCH halfword) parks the path.
+  - A completed frame writes a test pattern at the DMA addresses (YUV422
+    UYVY, or YUV420 with CbCr at `UVOFS`; the width from `DMA_W`, the
+    lines from the target crop, `DMA_SKIP` after each line, two fields
+    at `ADDR0` / `ADDR1` for interlaced input): Y = (x + y) & 0xFF,
+    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter. It overwrites
+    the STATUS0 slot (ready, frame mode, the counter; ch/path, measured
+    width) and STATUS1 (the timestamp; ch/path, DMA done, height) and
+    sets `0x663C` bit ch. A path stop bit (`0x6410`) drops a frame in
+    flight.
+  - Border extension (SUBCH bit 14): `EXT_V` / `EXT_H` (`+0x200` /
+    `+0x204` a path) put palette colour (`0x6300`) lines and pixels around
+    the pattern; `DMA_W` is then the whole width. Interlaced YUV420 writes
+    each field's Y and CbCr from `ADDR0` / `ADDR1`.
+  - Motion detection (`0x6438` bit ch): the channel's frames carry a 32x32
+    square of inverted luma moving 32 pixels right a frame; each frame end
+    writes the EVT map (`+0x1F8`, 64-byte rows, 2 bits a MB of the
+    `+0x138` / `+0x13C` region) with 3 for the MBs the square covers now or
+    covered in the previous frame, the GAU trailer word (frame count),
+    STATUS1 bits 13 / 16 / 21 and `0x6630` / `0x6634`; `0x643C` restarts
+    it. Property `tamper=on` adds STATUS1 bit 18 and `0x662C`.
+  - Not modelled: the MD algorithm itself, the scaler and mask pixel work
+    (the pattern comes at the output size), the pattern generator's
+    output, measure, VI errors.
+
+  `qemu/tests/test-nvt-vcap316.py` drives it the way the driver does.
 - **OSG** (`kdrv_osg`, `nvt-engine`). Writing a link list's address to
   `0x30` fires it, with bits 35:32 at `0x340`. The list's commands are the
   VPE's format, with byte enables in `hi` [15:12]. `0x70` bit 0 reports
