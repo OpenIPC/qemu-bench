@@ -866,6 +866,63 @@ def test_fh8652(qemu):
         qt.close()
 
 
+def test_sd_late_cmd_done(qemu):
+    """A command's CD / DTO come after its response time, not inside the
+    CMD write: the Wyze Window Cam's ft_mci (FH865x, #427) issues ACMD51
+    with only the data events unmasked (INTMASK 0xA088), clears RINTSTS in
+    its data interrupt, then unmasks CD and waits -- a CD raised inside the
+    write was cleared before the wait and the card init timed out."""
+    print('fh8652: SD completion after the response')
+    tmp = tempfile.mkdtemp()
+    img = os.path.join(tmp, 'sd.img')
+    with open(img, 'wb') as f:
+        f.truncate(8 << 20)
+    qt = QTest(qemu, 'fh8652',
+               ('-drive', 'if=sd,index=0,format=raw,file=' + img))
+    M, R = SDC0, 1 << 6
+    try:
+        def cmd(idx, arg=0, flags=R):
+            qt.writel(M + 0x44, 0xFFFFFFFF)
+            qt.writel(M + 0x28, arg)
+            qt.writel(M + 0x2C, 1 << 31 | flags | idx)
+            qt.step(100000)
+            return qt.readl(M + 0x30)
+
+        qt.writel(M + 0x04, 1)                      # PWREN
+        cmd(0, 0, 0)
+        cmd(8, 0x1AA)
+        for _ in range(10):
+            cmd(55)
+            if cmd(41, 0x40FF8000) & 1 << 31:
+                break
+        cmd(2, 0, R | 1 << 7)
+        rca = cmd(3) & 0xFFFF0000
+        cmd(7, rca)
+        buf, desc = 0xA1000000, 0xA1100000
+        qt.write(buf, bytes(8))
+        qt.write(desc, struct.pack('<4I', 1 << 31 | 1 << 2 | 1 << 3,
+                                   8, buf, 0))  # OWN, LD, FS
+        qt.writel(M + 0x00, 1 << 25 | 1 << 4)       # CTRL: IDMAC, INT_EN
+        qt.writel(M + 0x80, 1 << 7 | 1 << 1)        # BMOD: DE, FB
+        qt.writel(M + 0x88, desc)
+        qt.writel(M + 0x1C, 8)                      # BLKSIZ
+        qt.writel(M + 0x20, 8)                      # BYTCNT
+        cmd(55, rca)
+        qt.writel(M + 0x44, 0xFFFFFFFF)
+        qt.writel(M + 0x24, 0xA088)                 # INTMASK: data only
+        qt.writel(M + 0x2C, 1 << 31 | R | 1 << 9 | 51)
+        at_write = qt.readl(M + 0x44)
+        qt.step(100000)
+        later = qt.readl(M + 0x44)
+        scr = qt.read(buf, 8)
+    finally:
+        qt.close()
+        shutil.rmtree(tmp, ignore_errors=True)
+    check('ACMD51: no CD / DTO inside the CMD write', at_write & 0xC, 0)
+    check('ACMD51: CD and DTO after the response time', later & 0xC, 0xC)
+    check('ACMD51: the SCR in DDR (SD spec 2.0)', scr[0] & 0xF, 2)
+
+
 def test_fh8626(qemu, path):
     print('fh8626v100: resets, SPI0, timer clock')
     qt = QTest(qemu, 'fh8626v100,flash-file=%s' % path)
@@ -1731,6 +1788,7 @@ def main():
     test_gmac_rx_start(args.qemu)
     test_long_header(args.qemu, os.path.join(tmp, 'flash-long.bin'))
     test_fh8652(args.qemu)
+    test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)
     test_fh8626_arc(args.qemu)
     test_fh8626_isp(args.qemu)
