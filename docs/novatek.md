@@ -3314,13 +3314,10 @@ these boards: "CryptoCreate Open Crypto Failed"), then reads the HWID
 from the SPI NOR: the `/proc/mtd` partition named `boot`, at offset
 (`/sbin/envext`, 0x60000) / 2 - 0x400 = 0x2FC00, a block starting
 `0xD2 0xD4` that it decrypts. It reads no flash ID or OTP. So boot with
-a copy of the dump as `flash-file=` and an `mtdparts=` on the command
-line. With U-Boot's default layout (`0x10000(loader),0x40000(boot),...`)
-that offset is flash 0x3FC00, zero in the AHB80N04R-MH-V3 dump; the
-dump's HWID is at flash 0x2FC00, which the library finds when `boot`
-starts at flash 0 (`mtdparts=spi_nor.0:0x50000(boot),0x400000(romfs),...`;
-whether a real unit's kernel gets that layout is not yet confirmed;
-XmServices_Mgr also writes the U-Boot environment at `boot` + 0x40000).
+a copy of the dump as `flash-file=` and the board's own layout on the
+command line, as U-Boot passes it (`/sbin/env_mtdparts`:
+`mtdparts=spi_nor.0:0x10000(loader),0x40000(boot),0x400000(romfs),0x850000(usr),0x2C0000(custom),0x20000(logo),0x80000(mtd)`):
+`boot` starts at flash 0x10000 and the HWID block is at flash 0x3FC00.
 The App then reports four VI channels. Its capture layer (libXmCap)
 takes its chip type and channel counts from
 `/var/xmdvr_json_product_parameters`, which XmServices_Mgr writes, so run
@@ -3329,7 +3326,7 @@ the App as the board does, through `XmServices_Mgr /usr/sbin/AppRun.sh
 64 KiB of `boot` (flash 0x40000), which the dump carries zeroed: unless
 its `bootargs` equals `/sbin/env_mtdparts`, the service rewrites it and
 reboots, every boot. Seed it (`bootargs` from `/sbin/env_mtdparts`,
-`osmem=0x7300000`) in the scratch copy. With four channels the HDAL
+`osmem=0x7300000`, CRC32 first) in the scratch copy. With four channels the HDAL
 pool the App lays out runs to about 0xF200000, past the tree's
 `hdal-memory` (0x1200000 at 0x6E00000), which U-Boot resizes from
 `osmem` on the board; with `-kernel` give the tree a pool to the end of
@@ -3911,14 +3908,14 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 - **Through the real loader** an intact U-Boot (OpenIPC's ARMv7 nt98331
   build, put in the dump's first 256 KiB) reaches its prompt: the loader's
   own LZMA decoder takes about 30 s under TCG to unpack it.
-- **The two dumps' own U-Boot does not unpack.** Their LZMA stream at
-  `0x10000` runs 152 KiB, past `0x2FC00`, where the dumps hold Xiongmai's
-  1 KiB HWID block (`d2d4…`, `a5` fill; at the same address on the
-  HiSilicon DVR dumps). The stream is good up to that point (U-Boot's
-  first `0x4A370` bytes of `0x669E8`) and garbage after it, in Python's
-  decoder as in the loader, which then decodes garbage until its 256 KiB
-  are used up. Whether the boards keep the block there and their loader
-  copes, or the dumps were stamped with it, cannot be told from the dumps.
+- **The AHB80N04R-MH-V3's U-Boot is whole.** Its LZMA stream at
+  `0x10000` runs 152 KiB and decodes to all `0x669E8` bytes; Xiongmai's
+  1 KiB HWID block (`d2d4…`, `a5` fill) is past it, at flash `0x3FC00`
+  (`boot` + `0x2FC00`). A first copy of that dump had the block at flash
+  `0x2FC00`, over U-Boot (whose stream then went bad after `0x4A370`
+  bytes): a bad dump, replaced. The NBD80N32RA-KL-V3 dump still has the
+  block at `0x2FC00` and its stream does not decode past it, which points
+  to the same fault in that dump.
 - **The vendor kernel** boots with `-kernel` (the uImage's zImage from the
   romfs), the loader's tree as `-dtb` with `xm_bootargs`' `XmUart:0`, and
   the U-Boot's bootargs: root on `mtdblock2`, both CPUs come up ("smp:
