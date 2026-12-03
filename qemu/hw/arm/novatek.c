@@ -3641,7 +3641,9 @@ static uint64_t nvt_dtb_linux_mem(const char *dtb)
  * the 27 MHz extclk out for its AHD receiver, the NVR's does not):
  *
  *   chip       AHB80N04R-MH-V3            NBD80N32RA-KL-V3
- *   EEPROM     yes (loadpublic)           yes (loadpublic)
+ *   EEPROM     no (loadpublic loads       no
+ *              XmE2prom, which finds
+ *              none: the HWID is in NOR)
  *   ES8310     no (shipped, not loaded)   yes (loadpublic loads it)
  *   PSE        IP808AR (XmPse.ko is in    no (not shipped)
  *              its firmware only)
@@ -3783,8 +3785,8 @@ static void nvt_xm_chips(MachineState *machine, NvtXmChips *xc)
     NvtXmBoard b = nvt_xm_board(machine);
 
     memset(xc, 0, sizeof(*xc));
-    xc->eeprom = nvt_xm_onoff("eeprom", nms->xm_eeprom,
-                              b != NVT_XM_BOARD_NONE);
+    /* no board has one: the hardware ID is the crypto HWID in the NOR */
+    xc->eeprom = nvt_xm_onoff("eeprom", nms->xm_eeprom, false);
     xc->es8310 = nvt_xm_onoff("es8310", nms->xm_es8310,
                               b == NVT_XM_BOARD_NBD);
     xc->hdmi_rx = nvt_xm_onoff("hdmi-rx", nms->xm_hdmi_rx, false);
@@ -4513,8 +4515,9 @@ static void nvt_xm_class_props(ObjectClass *oc)
           "DVR), nbd80n32ra-kl-v3 (NT98332 NVR), none; auto (default): "
           "from the tree (-dtb or the flash's), the DVR's routes extclk out" },
         { "eeprom", nvt_machine_get_xm_eeprom, nvt_machine_set_xm_eeprom,
-          "AT24C08 licence EEPROM on GPIO-I2C P_GPIO20/21 (on, off; auto: "
-          "both boards)" },
+          "AT24C08 EEPROM on GPIO-I2C P_GPIO20/21, for experiments (on, "
+          "off; auto: off -- the boards have none, their HWID is in the "
+          "SPI NOR)" },
         { "es8310", nvt_machine_get_xm_es8310, nvt_machine_set_xm_es8310,
           "ES8310 codec at 0x10 on GPIO-I2C P_GPIO8/9 (on, off; auto: the "
           "NVR); -global es8310.address=0x11 for the other variant" },

@@ -314,11 +314,14 @@ static void na51068_audio(MachineState *machine, qemu_irq *pic,
 }
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
 /*
- * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
- * tests and its at24 binding, bus 2 where Xiongmai's NT9832x DVR firmware
- * looks for its EEPROM (I2C 2, 0x50).  Each is a chip of its own.
+ * The buses an EEPROM sits on, a mask (eeprom-buses=): bus 0 a 24C02 for
+ * the SDK's tests and its at24 binding; bus 2, where Xiongmai's firmware
+ * looks (at24c.ko), an AT24C08 for experiments only.  The Xiongmai boards
+ * fit none -- their hardware ID is the crypto HWID in the SPI NOR, and
+ * Sofia misreads the board when an EEPROM answers --, so bus 0 alone by
+ * default.
  */
-#define NA51068_EEPROM_BUSES    ((1 << 0) | (1 << 2))
+#define NA51068_EEPROM_BUSES    (1 << 0)
 
 /*
  * The two MACs ("nvt,synopsys_eth", drivers/net/ethernet/novatek/na51068):
@@ -425,7 +428,9 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  *
  *                     NT98321 (AHB80N04R-MH,  NT98323 (AHB80N16T-LM-V2,
  *                              AHB88N04R-LM)           NBD80N32RA-KL)
- *   AT24C08 licence   I2C 2, 0x50             I2C 2, 0x50
+ *   EEPROM            none: at24c.ko looks at I2C 2, 0x50 and finds
+ *                     nothing (the HWID is in the SPI NOR); eeprom-buses=
+ *                     bit 2 puts an AT24C08 there for experiments
  *   BM8563 RTC        I2C 0, 0x51             I2C 1, 0x51
  *   AHD decoders      I2C 1, 0x30 0x31        I2C 0, 0x30..0x33 (AHB)
  *   ES8310 codec      -                       NBD: GPIO 20 / 21, 0x10
@@ -880,7 +885,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         i2c[n] = dev;
         if (n == NA51068_XM_EEPROM_BUS &&
             (na51068_eeprom_buses & (1u << n))) {
-            /* the boards' AT24C08 with Xiongmai's licence block */
+            /* an AT24C08 where at24c.ko looks (not on the boards) */
             nvt_xm_eeprom_create((I2CBus *)qdev_get_child_bus(dev, "i2c"),
                                  na51068_eeprom_file);
         } else if (na51068_eeprom_buses & (1u << n)) {
@@ -1271,8 +1276,9 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             na51068_set_eeprom_buses, NULL, NULL);                   \
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "eeprom-buses", "I2C buses with an EEPROM at 0x50, a "  \
-            "mask (default 0x5): bus 0 a 24C02, the SDK's; bus 2 the "\
-            "Xiongmai boards' AT24C08 (0x50..0x53, eeprom-file)");   \
+            "mask (default 0x1): bus 0 a 24C02, the SDK's; bus 2 an " \
+            "AT24C08 where Xiongmai's at24c.ko looks (0x50..0x53, "  \
+            "eeprom-file), which the boards do not fit");            \
         na51068_board_props(OBJECT_CLASS(mc), config.board_names);   \
     }                                                                \
     DEFINE_MACHINE_ARM(namestr, tag##_machine_init)

@@ -20,8 +20,10 @@ drivers/na51103, drivers/na51068) put on the wires:
     virtual clock (presence, Skip ROM, Read ROM with its CRC, Convert T,
     the scratchpad with CRC and +85 degC before / the set temperature
     after);
-  - the board= / chip defaults: which chips answer on each board;
-  - nt98323 / nt98321 (NA51068): the AT24C08 on FTIIC010 2, the BM8563 on
+  - the board= / chip defaults: which chips answer on each board (no
+    EEPROM on any: the boards keep their HWID in the SPI NOR; eeprom=on /
+    eeprom-buses bit 2 add one for experiments);
+  - nt98323 / nt98321 (NA51068): the AT24C08 on FTIIC010 2 (asked for), the BM8563 on
     FTIIC010 1 / 0, the ES8310 on FTGPIO010 GPIO 20/21 (nbd80n32ra-kl
     only), the NVP6158Cs at 0x30.. on FTIIC010 0 / 1 (AHB boards only).
 
@@ -594,9 +596,10 @@ def answers(bus, addr):
 
 def test_n3_boards(qemu, tmp):
     print('nt98331 / nt98332: the boards\' chips (board=)')
-    for board, want in (('ahb80n04r-mh-v3', {0x50: True, 0x10: False,
+    # no EEPROM on either board (their HWID is in the SPI NOR)
+    for board, want in (('ahb80n04r-mh-v3', {0x50: False, 0x10: False,
                                               0x74: True, 0x32: False}),
-                        ('nbd80n32ra-kl-v3', {0x50: True, 0x10: True,
+                        ('nbd80n32ra-kl-v3', {0x50: False, 0x10: True,
                                                0x74: False, 0x32: False})):
         qt = QTest(qemu, 'nt98332,board=' + board)
         try:
@@ -608,12 +611,12 @@ def test_n3_boards(qemu, tmp):
             check(board + ': EEPROM, ES8310, PSE, LT8619C', got, want)
         finally:
             qt.close()
-    qt = QTest(qemu, 'nt98332,board=ahb80n04r-mh-v3,pse=none,eeprom=off')
+    qt = QTest(qemu, 'nt98332,board=ahb80n04r-mh-v3,pse=none,eeprom=on')
     try:
         pins = N3Pins(qt)
-        check('pse=none, eeprom=off override the board',
+        check('pse=none, eeprom=on override the board',
               (answers(BitI2C(pins, P(20), P(21)), 0x50),
-               answers(BitI2C(pins, P(8), P(9)), 0x74)), (False, False))
+               answers(BitI2C(pins, P(8), P(9)), 0x74)), (True, False))
     finally:
         qt.close()
     qt = QTest(qemu, 'nt98332')
@@ -629,7 +632,7 @@ def test_n3_boards(qemu, tmp):
 
 def test_n68(qemu):
     print('nt98323 / nt98321: AT24C08, BM8563, ES8310, AHD decoders')
-    qt = QTest(qemu, 'nt98323,board=nbd80n32ra-kl', [])
+    qt = QTest(qemu, 'nt98323,board=nbd80n32ra-kl,eeprom-buses=0x5', [])
     try:
         i2c2 = N68_I2C[2]
         eeprom_checks('nt98323 I2C 2 AT24C08',
@@ -661,6 +664,8 @@ def test_n68(qemu):
               ids, [b'\xa0'] * 4 + [None])
         check('no ES8310', BitI2C(N68Pins(qt), 20, 21).read(0x10, 0, 1),
               None)
+        check('no EEPROM on I2C 2 (the boards fit none)',
+              ft_read(qt, N68_I2C[2], 0x50, 0, 1), None)
     finally:
         qt.close()
     qt = QTest(qemu, 'nt98321,ext-rtc=rsm4337', [])

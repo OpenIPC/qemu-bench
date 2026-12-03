@@ -5747,26 +5747,26 @@ def eeprom_rw(qt, base, offset, value=None):
 
 
 def test_nt98323_eeprom_buses(qemu):
-    # Xiongmai's NT9832x DVRs read their EEPROM at I2C 2 / 0x50, the SDK's
-    # tests at I2C 0: a 24C02 on each by default, eeprom-buses= picks.
-    print('nt98323: 24C02s on I2C 0 and 2 (eeprom-buses)')
+    # The SDK's tests use a 24C02 at I2C 0 / 0x50 (the default); Xiongmai's
+    # at24c.ko looks at I2C 2, where the boards fit nothing (their HWID is
+    # in the SPI NOR): eeprom-buses bit 2 adds an AT24C08 there.
+    print('nt98323: the 24C02 on I2C 0, none on I2C 2 (eeprom-buses)')
     i2c2 = NA51068_I2C0 + 2 * 0x20000
     qt = QTest(qemu, 'nt98323', [])
     try:
         check('EEPROM: bus 0 keeps a byte',
               eeprom_rw(qt, NA51068_I2C0, 0x20, 0x11), 0x11)
-        check('EEPROM: bus 2 keeps another',
-              eeprom_rw(qt, i2c2, 0x20, 0x22), 0x22)
-        check('EEPROM: two chips, bus 0 unchanged',
-              eeprom_rw(qt, NA51068_I2C0, 0x20), 0x11)
+        check('EEPROM: bus 2 has none by default (BERR)',
+              eeprom_rw(qt, i2c2, 0x20) is None, True)
     finally:
         qt.close()
-    qt = QTest(qemu, 'nt98323,eeprom-buses=0x1', [])
+    qt = QTest(qemu, 'nt98323,eeprom-buses=0x5', [])
     try:
-        check('EEPROM: eeprom-buses=0x1, bus 0 still answers',
+        check('EEPROM: eeprom-buses=0x5, bus 2 keeps a byte',
+              eeprom_rw(qt, i2c2, 0x20, 0x22), 0x22)
+        check('EEPROM: two chips, bus 0 its own',
               eeprom_rw(qt, NA51068_I2C0, 0x20, 0x33), 0x33)
-        check('EEPROM: and bus 2 does not (BERR)',
-              eeprom_rw(qt, i2c2, 0x20) is None, True)
+        check('EEPROM: bus 2 unchanged', eeprom_rw(qt, i2c2, 0x20), 0x22)
     finally:
         qt.close()
 

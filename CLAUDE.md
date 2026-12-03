@@ -671,9 +671,10 @@ U-Boot (writing the missing `ModelConfig.mk`, LZ-packing with the SDK's
 `bfc`), the 4.9.118 kernel, the tree and a 32 MiB `nor.bin`; `--nand` the NT98321 NAND EVB and
 a 128 MiB `nand.bin`; `--test-drivers` the drivers the SDK leaves off. NA51068-only models:
 `hw/gpio/nvt-ftgpio010.c`, `hw/i2c/nvt-ftiic010.c`, `hw/dma/nvt-ftdmac030.c`,
-`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal; EEPROMs on I2C 0 and 2, `eeprom-buses=`);
-Xiongmai's board chips per `board=` (AT24C08 `at24c08` on I2C 2 with a synthetic
-licence block, BM8563 `pcf8563`, NVP6158C decoders, the NVR's ES8310 on
+`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal; a 24C02 on I2C 0, `eeprom-buses=`);
+Xiongmai's board chips per `board=` (no EEPROM: the boards fit none, their HWID is
+in the SPI NOR, and Sofia misreads the board if one answers; `eeprom-buses=` bit 2
+adds an AT24C08 for experiments; BM8563 `pcf8563`, NVP6158C decoders, the NVR's ES8310 on
 bit-banged GPIO 20/21: `docs/novatek.md`, "Xiongmai's board chips"); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
 `nvt-hash` (with `iv-reversed`, which NA51055 needs too), `nvt-rsa`, `generic-sdhci`.
 `nt98533` (NS02501, `docs/novatek.md#nt98533-ns02501`) is NA51089's
@@ -711,10 +712,12 @@ The ROM's table stubs live at 0x7C00 (loaders scribble on 0x10 / 0x100),
 and its lzma_inflate returns the unpacked length.
 Xiongmai's V3 board chips (`board=`, auto from the tree: the DVR routes
 extclk out) sit on QEMU's bitbang I2C bridge over `nvt-gpio` pins with
-`pull-up` (open drain): AT24C08 (`at24c08`, P_GPIO20/21), ES8310 /
+`pull-up` (open drain): ES8310 /
 LT8619C + NVP6201 / IP808AR or TME7628R (P_GPIO8/9), DS18B20 (E_GPIO13),
 BM8563 / RSM4337 on nvt-i2c (`eeprom=`, `es8310=`, `hdmi-rx=`, `pse=`,
-`ds18b20=`, `ext-rtc=`; `docs/novatek.md`, "Xiongmai's board chips").
+`ds18b20=`, `ext-rtc=`; `docs/novatek.md`, "Xiongmai's board chips"). The
+boards fit no EEPROM (HWID in the SPI NOR): `eeprom=` (AT24C08 on
+P_GPIO20/21) is off by default, for experiments.
 Do not edit the vendor device tree from machine code; board settings go in
 the U-Boot environment in the image (`qemu-boot/uboot-env.py`). Its media
 blocks are `nvt-engine` instances (fire, run the link list, report done; no

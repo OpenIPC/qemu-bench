@@ -2541,7 +2541,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | SATA 0 / 1 (AHCI) | `0xF9E00000` / `0xF9F00000`, PHY `0xFDC00000` / `0xFDD00000` | 15 / 16 | `sysbus-ahci`, PHY storage |
 | Ethernet MAC 0 / 1 | `0xFCC00000` / `0xFCD00000` | 59 / 60 | `nvt-eqos` |
 | FTGPIO010 0..3 (pins 0 / 32 / 64 / 96) | `0xFE400000` / `0xFE420000` / `0xFE440000` / `0xFE640000` | 31 / 54 / 55 / 87 | `nvt-ftgpio010`, `/machine/gpio0..3` |
-| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; 24C02s at `0x50` on buses 0 and 2 (`eeprom-buses`) |
+| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; a 24C02 at `0x50` on bus 0 (`eeprom-buses`) |
 | FTDMAC030 | `0xFCA00000` | 14 | `nvt-ftdmac030`, 8 channels |
 | SDHCI (SD 3.0) | `0xFA600000`, vendor registers from `+0x100` | 64 | `generic-sdhci`, vendor storage; `-drive if=sd` |
 | USB 2.0 host 0 / 1 | `0xF9100000` / `0xF9200000`, PHY `0xFCF00000` / `0xFD000000` | 61 / 62 | `nvt-usb` (FOTG200), PHY storage |
@@ -2817,10 +2817,10 @@ sleeps on the interrupt:
 
 The EVB's buses are empty, so a 24C02 (QEMU's `at24c-eeprom`) sits at
 `0x50` on bus 0. `echo 24c02 0x50 > /sys/bus/i2c/devices/i2c-0/new_device`
-binds the kernel's at24 to it. Xiongmai's NT9832x boards keep their
-AT24C08 at `0x50` on bus 2 (see "Xiongmai's board chips" below).
-`eeprom-buses=` is the mask of buses that have one (default `0x5`, buses 0
-and 2; `0x1` is the EVB's bus 0 alone).
+binds the kernel's at24 to it. `eeprom-buses=` is the mask of buses that
+have one (default `0x1`); bit 2 puts an AT24C08 on bus 2, where Xiongmai's
+`at24c.ko` looks -- for experiments: the boards fit none (see "Xiongmai's
+board chips" below).
 
 ### Xiongmai's board chips
 
@@ -2832,7 +2832,7 @@ out, on the NVR) and the buses the vendor's per-chip builds use
 
 | | NT98321: AHB80N04R-MH, AHB88N04R-LM | NT98323: AHB80N16T-LM-V2 | NT98323: NBD80N32RA-KL |
 |---|---|---|---|
-| AT24C08 (`at24c08`) | I2C 2, 0x50..0x53 | same | same |
+| EEPROM | none (`at24c.ko` probes I2C 2, 0x50 and fails) | same | same |
 | BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
 | AHD decoders (`nvp6158`, NVP6158C) | I2C 1, 0x30, 0x31 | I2C 0, 0x30..0x33 | none |
 | ES8310 codec (`es8310`) | none | none | GPIO 20 / 21, 0x10 |
@@ -2847,14 +2847,23 @@ and NBD80N32RA-KL trees are identical, so the board is a machine option:
 | `ext-rtc=` | `bm8563`, `rsm4337` (QEMU's `ds1338` at 0x68: the DS1337's time registers, a status that reads 0), `none` | `bm8563` |
 | `es8310=` | `on`, `off` | on for `nbd80n32ra-kl` |
 | `ahd=` | `nvp6158c`, `nvp6158`, `nvp6168c`, `nvp6168` (one per address), `tp2830` (one, 0x44), `none` | `nvp6158c` on the AHB boards |
-| `eeprom-file=` | a 1 KiB image for the AT24C08 | a synthetic licence block |
+| `eeprom-buses=` bit 2 | an AT24C08 on I2C 2 (experiments) | off |
+| `eeprom-file=` | a 1 KiB image for that AT24C08 | a synthetic licence block |
+
+**No EEPROM.** The firmware loads `at24c.ko` (NA51103: `XmE2prom.ko`) on
+every board, but the boards fit no EEPROM: the driver finds no chip and
+does not load, and Sofia's `libXMcrypto` takes the hardware information
+from the crypto HWID in the SPI NOR flash. With an EEPROM present the
+NA51068 Sofia took the CPU for a HI3520DV400 with 240 video inputs; with
+none it falls back to the flash HWID and works. So the EEPROM is off by
+default and only there for experiments with the drivers.
 
 The ES8310's I2C is bit-banged: QEMU's bitbang I2C bridge (`gpio_i2c`) on
 FTGPIO010 bank 0 lines 20 / 21, whose `pull-up` property makes them open
 drain (released, an input pin's output line is high; the drivers drive a
 line low as an output 0 and release it as an input). `es8310` is the
 register file of `hw/audio/rk-es8311.c` without the ES8311's ID
-registers. `at24c08` (`hw/misc/at24c-blocks.c`) is one chip on four
+registers. When asked for, `at24c08` (`hw/misc/at24c-blocks.c`) is one chip on four
 addresses whose sequential read runs across its 256-byte blocks (QEMU's
 `at24c-eeprom` is one address). Its default contents are a synthetic
 block in the layout Xiongmai's `libXMcrypto` checks
@@ -3722,8 +3731,10 @@ high until the bus pulls it low; driven, it is an output 0.
 | E_GPIO13 | DS18B20 (1-Wire) | `ds18b20` |
 | nvt-i2c `ext-rtc-bus` (2) | BM8563 0x51 / RSM4337 0x68 | `pcf8563` / `ds1338` |
 
-Which board has which, from its firmware: both load `XmE2prom.ko
-g_aSCL=2,20 g_aSDA=2,21` (`/usr/etc/loadpublic`); the NVR loads
+Which board has which, from its firmware and its owner: both load
+`XmE2prom.ko g_aSCL=2,20 g_aSDA=2,21` (`/usr/etc/loadpublic`), but neither
+fits an EEPROM (the module finds none; the HWID is in the SPI NOR, as on
+NT98323 above); the NVR loads
 `XmEs8310.ko`, the DVR ships it unloaded; `XmPse.ko` is only in the DVR's
 firmware (and the open drivers' README calls the board a PoE DVR);
 `XmLT8612C.ko` and `XmDs18b20.ko` ship on both and nothing loads them;
@@ -3732,7 +3743,7 @@ firmware (and the open drivers' README calls the board a PoE DVR);
 | Option | Values | AHB80N04R-MH-V3 | NBD80N32RA-KL-V3 |
 |---|---|---|---|
 | `board=` | `ahb80n04r-mh-v3`, `nbd80n32ra-kl-v3`, `none`, `auto` | | |
-| `eeprom=` | `on`, `off` | on | on |
+| `eeprom=` | `on`, `off` (experiments) | off | off |
 | `es8310=` | `on`, `off` | off | on |
 | `pse=` | `ip808ar`, `tme7628r`, `none` | `ip808ar` | none |
 | `hdmi-rx=` | `on`, `off` | off | off |
