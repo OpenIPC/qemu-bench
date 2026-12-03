@@ -1004,10 +1004,28 @@ fi
 # The H.26x engine codes its pictures with x264 / x265 when pkg-config
 # finds them, and writes filler slices when it does not (nvt-h26x.c).
 # (The defines reach every system_ss file; only nvt-h26x.c looks.)
+# Two meson features, auto by default: configure -Dx264=disabled builds
+# without one even when it is installed, -Dx264=enabled insists on it.
+if ! grep -q "^option('x264'" "$QEMU_DIR/meson_options.txt"; then
+    cat >> "$QEMU_DIR/meson_options.txt" <<'MESON'
+option('x264', type : 'feature', value : 'auto',
+       description: 'libx264: Novatek H.264 encoder pictures (nvt-h26x)')
+option('x265', type : 'feature', value : 'auto',
+       description: 'libx265: Novatek H.265 encoder pictures (nvt-h26x)')
+MESON
+    echo "  meson_options.txt: added x264, x265"
+fi
+# A tree from before the options looks the libraries up unconditionally.
+if grep -q "^nvt_x26\([45]\) = dependency('x26[45]', required: false)$" \
+        "$QEMU_DIR/hw/misc/meson.build"; then
+    sed -i "s/^nvt_x26\([45]\) = dependency('x26\([45]\)', required: false)$/nvt_x26\1 = dependency('x26\2', required: get_option('x26\2'))/" \
+        "$QEMU_DIR/hw/misc/meson.build"
+    echo "  hw/misc/meson.build: x264 / x265 follow their options"
+fi
 if ! grep -q "'nvt-h26x.c'" "$QEMU_DIR/hw/misc/meson.build"; then
     cat >> "$QEMU_DIR/hw/misc/meson.build" <<'MESON'
-nvt_x264 = dependency('x264', required: false)
-nvt_x265 = dependency('x265', required: false)
+nvt_x264 = dependency('x264', required: get_option('x264'))
+nvt_x265 = dependency('x265', required: get_option('x265'))
 nvt_h26x = [files('nvt-h26x.c')]
 if nvt_x264.found()
   nvt_h26x += [nvt_x264, declare_dependency(compile_args: '-DNVT_H26X_X264')]
