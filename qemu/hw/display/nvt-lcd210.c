@@ -354,8 +354,9 @@ static uint32_t nvt_lcd210_line_bytes(uint32_t fmt, uint32_t w)
         return DIV_ROUND_UP(w << fmt, 8);
     case 4:
     case 7:
-    case 8:
         return w * 2;
+    case 8:                         /* UYVY: four bytes a pixel pair */
+        return DIV_ROUND_UP(w, 2) * 4;
     case 5:
     case 6:
         return w * 4;
@@ -437,7 +438,9 @@ static void nvt_lcd210_draw_image(NvtLcd210State *s, int n, uint32_t *desk,
     uint32_t key = *lreg(s, LCD_COLOR_KEY);
     uint32_t key2 = n == 2 ? *lreg(s, LCD_COLOR_KEY2) : 0;
     bool blended = n && ((feat >> FEAT_BLEND_SHIFT) & 3) >= n;
-    uint32_t a = (*lreg(s, LCD_PIP_BLEND) >> (8 * (n - 1))) & 0xFF;
+    /* sub picture n's weight, PIP_BLEND [8n-1:8n-8]; image 0 has none */
+    uint32_t a = blended ? (*lreg(s, LCD_PIP_BLEND) >> (8 * (n - 1))) & 0xFF
+                         : 255;
     g_autofree uint8_t *tmp = NULL;
     g_autofree uint32_t *line = NULL;
 

@@ -6727,6 +6727,21 @@ def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
         p = pix(300, 1)
         check('image 0 YUV422 UYVY: grey', max(p) - min(p) <= 2 and
               120 <= p[0] <= 135, True)
+        # sub picture 1 in UYVY, 3x2 (odd: a line is two pixel pairs, 8
+        # bytes): line 0 red, line 1 blue, opaque over image 0
+        red, blue = bytes([90, 82, 240, 82]), bytes([240, 41, 110, 41])
+        qt.write(fb1, red * 2 + blue * 2)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF0) | 8 << 4)
+        qt.writel(lcd + 0x308, 3 << 16 | 2)
+        qt.writel(lcd + 0x320, 0)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        shown = [pix(64 + x, 32 + y) for y in (0, 1) for x in (0, 2)]
+        check('odd-width UYVY sub picture 1: line 0 red to its last pixel, '
+              'line 1 blue (8 bytes a line)',
+              [max(range(3), key=lambda c: p[c]) for p in shown],
+              [0, 0, 2, 2])
+        qt.writel(lcd + 0x308, 128 << 16 | 64)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF0) | 7 << 4)
         qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 14)
         w, h, pix = screendump_head(mon, ppm, 'lcd210')
         check('pattern generator: eight bars, white .. black',
