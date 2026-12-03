@@ -5888,6 +5888,59 @@ def test_nt98323_display(qemu, tmp):
         check('NV12, odd width: CbCr rows a rounded-up width apart',
               [hue(pixel(x, y)) for y in (0, 2) for x in (0, 2)],
               [0, 1, 2, 2])
+        # palette formats (as both chips' vendor flcd300 programs them):
+        # 4 bits a pixel (format 6, Sofia's cursor), the low nibble first,
+        # through the reset palette white yellow cyan green magenta red blue
+        # black; then entry 5 rewritten and white keyed out
+        qt.write(fb, bytes([0x10, 0x32, 0x54, 0x76]) * 2)
+        qt.writel(NA51068_LCD + 0x01C, 0)                   # Y_XY
+        qt.writel(NA51068_LCD + 0x024, 0)                   # Y_OFS
+        qt.writel(NA51068_LCD + 0x018, 2 << 16 | 8)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 6)
+
+        nonlocal_px = [None]
+
+        def shot(name):
+            nonlocal_px[0] = screendump_ppm(mon, os.path.join(tmp, name),
+                                            320 * 240 * 3)[1]
+
+        def pix(x, y):
+            q = nonlocal_px[0]
+            return tuple(q[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
+        shot('lcd-pal4.ppm')
+        check('4 bpp through the reset palette: white yellow ... black',
+              [pix(x, 1) for x in range(8)],
+              [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
+               (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)])
+        qt.writel(NA51068_LCD + 0xF008,
+                  (qt.readl(NA51068_LCD + 0xF008) & 0xFFFF) | 0x07E0 << 16)
+        qt.writel(NA51068_LCD + 0x150, 0xFF << 16 | 0xFF)  # key: white
+        qt.writel(NA51068_LCD + 0x154, 1 << 31 | 0xFF)
+        shot('lcd-pal4b.ppm')
+        check('palette entry 5 (0xF008 [31:16]) now green; white keyed out',
+              (pix(5, 0), pix(0, 0), pix(1, 0)),
+              ((0, 255, 0), (0, 0, 0), (255, 255, 0)))
+        qt.writel(NA51068_LCD + 0x154, 0)
+        # 2 bits a pixel (format 5, the NA51103 App's cursor): 0b11100100
+        qt.write(fb, bytes([0xE4, 0xE4]))
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 5)
+        shot('lcd-pal2.ppm')
+        check('2 bpp: indexes 0 1 2 3 from the low bits up',
+              [pix(x, 0) for x in range(4)],
+              [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0)])
+        # the vendor's codes for the direct formats: 0 RGB565, 3 ARGB8888
+        qt.write(fb, struct.pack('<4H', 0xF800, 0x07E0, 0x001F, 0xFFFF) * 2)
+        qt.writel(NA51068_LCD + 0x018, 2 << 16 | 4)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 0)
+        shot('lcd-565.ppm')
+        check('format 0 is RGB565', [pix(x, 0) for x in range(3)],
+              [(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+        qt.write(fb, struct.pack('<4I', 0xFF00FF00, 0, 0xFF0000FF, 0) * 2)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 3)
+        shot('lcd-8888.ppm')
+        check('format 3 is ARGB8888 (alpha 0 transparent)',
+              [pix(x, 0) for x in range(3)],
+              [(0, 255, 0), (0, 0, 0), (0, 0, 255)])
     finally:
         qt.close()
 

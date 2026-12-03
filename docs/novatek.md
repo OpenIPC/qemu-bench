@@ -2975,8 +2975,13 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 - LCD310 (the SDK's "lcd300", `0xFDA00000`, SPI 10): NA51103's
   `nvt-lcd300` model with `vtc=on`. The picture is the timing generator's:
   black while `0x800` bit 0 is clear, at the active size of `0x808` /
-  `0x810` [15:0]; plane formats ARGB1555 (1), RGB888 in 32 bits (2),
-  ARGB8888 (5), NV12 (9). `-display` / `screendump` show it.
+  `0x810` [15:0]; plane formats as both chips' vendor flcd300 codes
+  them: RGB565 (0), ARGB1555 (1), RGB888 in 32 bits (2), ARGB8888 (3),
+  1/2/4/8 bits a pixel through the palette (4..7; the palette RAM is 256
+  RGB565 entries two a word from `0xF000`, reset to white, yellow, cyan,
+  green, magenta, red, blue, black), YUV422 (8), NV12 (9); the colour
+  key (`0x150` + 8n) makes a channel's pixels of one colour transparent.
+  `-display` / `screendump` show it.
 - The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
   `hotplug=on`, a monitor plugged in (status bits 12-14 set), the PHY's
   registers storage. `trace=on` logs each write under `-d unimp`, as
@@ -3378,7 +3383,8 @@ LCD300 scans out with the video. Two things the vendor driver depends on:
   its handler.
 
 Three input channels, `0x28` apart from `+0x10`: video (YUV 4:2:0, chroma
-plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor;
+plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor
+(2 bits a pixel through the palette, keyed with the colour key);
 control at `+0x24` (bit 31 enable, [3:0] format), sizes at `+0x08`/`+0x1C`.
 The output size is `+0x04`; the application picks 1280×1024. The model
 composes the enabled channels on the QEMU console;
