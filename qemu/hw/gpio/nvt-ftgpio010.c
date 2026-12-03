@@ -23,6 +23,12 @@
  * follow DATAOUT on output pins.  A level interrupt follows the pin; an
  * edge one latches until INTRCLEAR.
  *
+ * "pull-up" (a mask) marks the open-drain lines with a pull-up on the
+ * board, whose drivers release a line by making the pin an input (a
+ * bit-banged I2C): such a pin's output follows DATAOUT while it is an
+ * output and is high while it is an input, so it carries what the SoC
+ * puts on the wire, not what comes back in.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -72,6 +78,8 @@ struct NvtFtgpioState {
     uint32_t in;            /* the pins as driven from outside */
     uint32_t latched;       /* edge-triggered status */
     uint32_t last;          /* pin levels at the last update */
+    uint32_t pull_up;       /* open-drain pins with a board pull-up */
+    uint32_t od_out;        /* what their outputs carry */
 };
 
 static uint32_t nvt_ftgpio_pins(NvtFtgpioState *s)
@@ -102,11 +110,18 @@ static void nvt_ftgpio_update(NvtFtgpioState *s)
     uint32_t rose = changed & pins, fell = changed & ~pins;
     uint32_t hit = (rose & (both | ~neg)) | (fell & (both | neg));
     uint32_t dir = s->regs[FTGPIO_PINDIR / 4];
+    uint32_t od = (s->regs[FTGPIO_DATAOUT / 4] & dir) | ~dir;
+    uint32_t od_changed = (od ^ s->od_out) & s->pull_up;
     int n;
 
     s->latched |= hit & edge & s->regs[FTGPIO_INTRENABLE / 4];
+    s->od_out = od & s->pull_up;
     for (n = 0; n < FTGPIO_LINES; n++) {
-        if ((changed & dir) & (1u << n)) {
+        if (s->pull_up & (1u << n)) {
+            if (od_changed & (1u << n)) {
+                qemu_set_irq(s->out[n], (od >> n) & 1);
+            }
+        } else if ((changed & dir) & (1u << n)) {
             qemu_set_irq(s->out[n], (pins >> n) & 1);
         }
     }
@@ -198,11 +213,19 @@ static const MemoryRegionOps nvt_ftgpio_ops = {
 static void nvt_ftgpio_reset(DeviceState *dev)
 {
     NvtFtgpioState *s = NVT_FTGPIO010(dev);
+    int n;
 
     memset(s->regs, 0, sizeof(s->regs));
     s->latched = 0;
     s->last = nvt_ftgpio_pins(s);
     qemu_irq_lower(s->irq);
+    /* the open-drain pins are inputs again: released */
+    for (n = 0; n < FTGPIO_LINES; n++) {
+        if ((s->pull_up & ~s->od_out) & (1u << n)) {
+            qemu_irq_raise(s->out[n]);
+        }
+    }
+    s->od_out = s->pull_up;
 }
 
 static void nvt_ftgpio_init(Object *obj)
@@ -218,10 +241,20 @@ static void nvt_ftgpio_init(Object *obj)
     s->in = 0xFFFFFFFF;     /* pulled up until driven */
 }
 
+static int nvt_ftgpio_post_load(void *opaque, int version_id)
+{
+    NvtFtgpioState *s = opaque;
+    uint32_t dir = s->regs[FTGPIO_PINDIR / 4];
+
+    s->od_out = ((s->regs[FTGPIO_DATAOUT / 4] & dir) | ~dir) & s->pull_up;
+    return 0;
+}
+
 static const VMStateDescription vmstate_nvt_ftgpio = {
     .name = TYPE_NVT_FTGPIO010,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = nvt_ftgpio_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtFtgpioState, FTGPIO_NREGS),
         VMSTATE_UINT32(in, NvtFtgpioState),
@@ -231,10 +264,15 @@ static const VMStateDescription vmstate_nvt_ftgpio = {
     }
 };
 
+static const Property nvt_ftgpio_properties[] = {
+    DEFINE_PROP_UINT32("pull-up", NvtFtgpioState, pull_up, 0),
+};
+
 static void nvt_ftgpio_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, nvt_ftgpio_properties);
     device_class_set_legacy_reset(dc, nvt_ftgpio_reset);
     dc->vmsd = &vmstate_nvt_ftgpio;
 }
