@@ -70,15 +70,17 @@ static void hisi_mcu_accept_input(Chardev *chr)
     }
 }
 
-/* Queue a reply frame: FC A0 AF D8, length, command, payload. */
+/*
+ * Queue a reply frame: FC A0 AF D8, length, command, payload.  Only called
+ * with the FIFO empty (one reply pending at most), so a frame always fits
+ * and none is ever dropped.
+ */
 static void hisi_mcu_reply(HisiMcuChardev *m, uint8_t cmd,
                            const uint8_t *payload, uint8_t plen)
 {
     uint8_t frame[6];
 
-    if (fifo8_num_free(&m->outbuf) < 6u + plen) {
-        return;
-    }
+    assert(fifo8_num_free(&m->outbuf) >= sizeof(frame) + plen);
     frame[0] = 0xfc;
     frame[1] = 0xa0;
     frame[2] = 0xaf;
