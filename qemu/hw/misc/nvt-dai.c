@@ -499,17 +499,49 @@ static const Property nvt_dai_properties[] = {
     DEFINE_PROP_STRING("tx-file", NvtDaiState, tx_file),
 };
 
+/*
+ * The tone's phase, in a subsection sent only once a tone has been
+ * written, so a stream from before tone-hz (version 1) still loads (its
+ * phase then starts at 0) and one without a tone loads into such a QEMU.
+ */
+static bool nvt_dai_rx_phase_needed(void *opaque)
+{
+    NvtDaiState *s = opaque;
+    int k;
+
+    for (k = 0; k < DAI_RXM_CHANNELS; k++) {
+        if (s->rx_phase[k]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static const VMStateDescription vmstate_nvt_dai_rx_phase = {
+    .name = TYPE_NVT_DAI "/rx-phase",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_dai_rx_phase_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(rx_phase, NvtDaiState, DAI_RXM_CHANNELS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_dai = {
     .name = TYPE_NVT_DAI,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 1,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtDaiState, DAI_REGS_SIZE / 4),
-        VMSTATE_UINT64_ARRAY(rx_phase, NvtDaiState, DAI_RXM_CHANNELS),
         VMSTATE_TIMER_PTR(rx_timer, NvtDaiState),
         VMSTATE_TIMER_PTR(tx_timer, NvtDaiState),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_dai_rx_phase,
+        NULL
+    }
 };
 
 static void nvt_dai_class_init(ObjectClass *klass, const void *data)

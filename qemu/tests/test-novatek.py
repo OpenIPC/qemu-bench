@@ -21,7 +21,8 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-dai (NA51103): RX multi-channel buffers filled with the
     tone-hz tone per TDM slot, its phase running on across buffers;
     a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw once per
-    completion, nothing from the other DAIs;
+    completion, nothing from the other DAIs; its migration stream still
+    version 1, the tone's phase in a subsection only once it runs;
   - nvt-rtc: a kept-alive RTC (key, oscillator) reading the host's year;
     a CSET commits the time and raises SPI 56; the daily alarm and the
     driver's wake alarm (PWRALM, committed by CSET) go off; powering off with the
@@ -3987,6 +3988,77 @@ def test_na51103_dai(qemu, tmp):
           [os.path.getsize('%s-dai%d.raw' % (prefix, d))
            for d in (1, 2, 3, 4)],
           [0, 0, 0, 0])
+
+
+def dai_sections(mig):
+    """The nvt-dai sections of a migration stream: their version_ids, and
+    whether the rx-phase subsection is in it."""
+    data = open(mig, 'rb').read()
+    vers = [struct.unpack('>I', data[m.end() + 4:m.end() + 8])[0]
+            for m in re.finditer(rb'\x07nvt-dai', data)]
+    return vers, b'nvt-dai/rx-phase' in data
+
+
+def test_na51103_dai_migration(qemu, tmp):
+    """nvt-dai's stream stays at version 1, which loads the streams from
+    before tone-hz: the tone's phase is a subsection, sent once a tone has
+    been written, and it carries the phase on into the next buffer."""
+    print('nt98332: nvt-dai migration (version 1, rx-phase subsection)')
+    mig = os.path.join(tmp, 'nt98332-dai-idle.mig')
+    out = hmp(qemu, ['-M', 'nt98332', '-S'],
+              ['migrate file:' + mig, 'info migrate'])
+    check('idle: saved', 'completed' in out, True)
+    check('idle: five nvt-dai sections, version 1, no rx-phase subsection '
+          '(the version 1 layout)', dai_sections(mig), ([1] * 5, False))
+    out = hmp(qemu, ['-M', 'nt98332', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('idle: loaded back', 'error' not in out.lower() and
+          'Assertion' not in out, True)
+
+    mon = os.path.join(tmp, 'nt98332-dai-mon.sock')
+    mig = os.path.join(tmp, 'nt98332-dai-tone.mig')
+    args = ['-global', 'nvt-dai.tone-hz=250',
+            '-monitor', 'unix:%s,server,nowait' % mon]
+    dai, n, buf = NA51103_DAI0, 400, 0x1000000
+
+    def tone(i):
+        return int(0x2000 * math.sin(2 * math.pi * 250 * (i / 8000.0)))
+
+    qt = QTest(qemu, 'nt98332', args)
+    try:
+        qt.writel(dai + 0x200, buf)
+        qt.writel(dai + 0x210, n // 2)
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        qt.step(60 * 1000 * 1000)
+        got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+        check('before: the first buffer\'s tone',
+              got == tuple(tone(i) for i in range(n)), True)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    check('a tone written: version 1 and the rx-phase subsection',
+          dai_sections(mig), ([1] * 5, True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98332', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        # qtest's clock starts again at 0, the RX timer's deadline (about
+        # 100 ms, the second buffer's end) came with the stream
+        qt.step(110 * 1000 * 1000)
+        got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+        check('after the load: the tone runs on into the next buffer',
+              got == tuple(tone(n + i) for i in range(n)), True)
+    finally:
+        qt.close()
 
 
 def test_na51103_gpio(qt):
@@ -8490,6 +8562,7 @@ def run(args, tmp):
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
+        test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
