@@ -43,7 +43,9 @@
  * channel and path) and 0x663C bit ch is set -- and then every path loads
  * its next frame: the commands run from LL_NEXT (LL_CUR set to it) up to a
  * NEXT_LLI, which becomes LL_NEXT, or a NULL, which parks the path (its
- * masked write of 0 to the SUBCH halfword stops it).
+ * masked write of 0 to the SUBCH halfword stops it).  SUBCH bit 8
+ * (compressed, SCE) changes nothing: the picture is written plain, and
+ * nvt-engine's VPE321 reads an SCE source so.
  *
  * The camera: Y = (x + y) & 0xFF at camera pixel x, frame line y (field f
  * of an interlaced input is lines 2r + f).  On a channel with motion

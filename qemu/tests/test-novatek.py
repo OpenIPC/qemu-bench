@@ -6433,6 +6433,19 @@ def test_nt98323_vpe321(qemu):
         uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
         check('VPE321: NV12 chroma of the result and the background',
               (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
+        # SCE (the DVRs' live view: capture SCE output -> VPE -> SCE copy
+        # for the LCD): the same picture, read and written plain
+        qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
+        sce = [(o, v | (1 << 8 if o == 0x008 else 0)) for o, v in regs]
+        sce.insert(-2, (0x504, 1))                      # copy 0 SCE
+        qt.write(ll, b''.join(w(o, v) for o, v in sce) +
+                 struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+        check('VPE321: SCE source and SCE copy: the same result, plain',
+              qt.read(dst, fw * fh * 3 // 2), out)
     finally:
         qt.close()
 

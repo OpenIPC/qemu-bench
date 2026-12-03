@@ -2765,9 +2765,12 @@ outputs, the window around the result in the background palette entry,
 the hole left alone. Before the scale each column's part of the source
 goes through rotation and flips, range conversion, edge smoothing, MRNR,
 TMNR, sharpening and the privacy masks: see
-[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). Not modelled: the
-compressed (SCE), 16x16-tile and HEVC formats, bitmap masks and motion
-detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
+[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). SCE (the
+compressed format the AHB DVRs' live view uses from capture to VPE to LCD)
+is the plain picture on both sides: `nvt-vcap316` writes its SCE outputs
+uncompressed, the VPE reads an SCE source and writes an SCE copy so, and
+the LCD shows it. Not modelled: the 16x16-tile and HEVC formats, bitmap
+masks and motion detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
 column seams can be a pixel off.
 
 ### Clocks and timers
@@ -2997,7 +3000,12 @@ The stock Sofia reads its hardware ID (CPU type, channel counts) from
 2) and its synthetic block it takes the CPU for a HI3520DV400 with 240 VI
 channels and programs the decoders for that. With no EEPROM (the default)
 it falls back to the HWID in the flash dump (0x9FC00) and drives them as
-above.
+above. These boards carry no EEPROM (their owner confirmed it).
+
+With the AHB80N16T-LM-V2's stock Sofia (HDAL of Nov 2021) on the open
+modules (OpenIPC/opennovatek `na51068-ahd-fixes`) the decoders' camera
+reaches the LCD's video plane: capture channel 0 (path 0, SCE) -> VPE321
+-> the 16-way split on LCD channel 0.
 
 The ES8310's I2C is bit-banged: QEMU's bitbang I2C bridge (`gpio_i2c`) on
 FTGPIO010 bank 0 lines 20 / 21, whose `pull-up` property makes them open

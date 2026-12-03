@@ -214,9 +214,11 @@
  * privacy masks) and 0x008 [21:20]'s range conversion; its crop is then
  * scaled to the scaled width and height by nearest neighbour; the kept
  * scaled columns go to the result region, the rest of the window takes
- * the background entry, the hole is not written.  SCE, tiles, bitmap
- * masks and motion detection are not modelled; the phase (+0x00
- * [30:16]) is ignored.
+ * the background entry, the hole is not written.  SCE is the plain
+ * picture on both sides: an SCE source is read so (nvt-vcap316 writes its
+ * SCE outputs uncompressed) and an SCE copy written so (the LCD300 and the
+ * encoders read them plain).  Tiles, bitmap masks and motion detection are
+ * not modelled; the phase (+0x00 [30:16]) is ignored.
  *
  * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
  * registers: the window's width in 0x604 [28:16]
@@ -1307,10 +1309,15 @@ static void nvt_vpe321_job(NvtEngineState *s)
     bool any = false;
     int r;
 
-    if (sced || (fmt != V321_FMT_422 && fmt != V321_FMT_420 &&
-                 fmt != V321_FMT_HEVC)) {
-        qemu_log_mask(LOG_UNIMP, "%s: source format %u, SCE %u not "
-                      "modelled\n", s->name, fmt, sced);
+    /*
+     * SCE (the capture's compressed output, SUBCH bit 8) is read as the
+     * plain picture: nvt-vcap316 writes it uncompressed, so the pair is
+     * consistent (the DVRs' live view takes the capture's SCE path).
+     */
+    (void)sced;
+    if (fmt != V321_FMT_422 && fmt != V321_FMT_420 && fmt != V321_FMT_HEVC) {
+        qemu_log_mask(LOG_UNIMP, "%s: source format %u not modelled\n",
+                      s->name, fmt);
         return;
     }
     if (rot == 1) {
@@ -1384,9 +1391,10 @@ static void nvt_vpe321_job(NvtEngineState *s)
                 hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
                 V321Pic dp = { .base = dst, .w = dw, .h = dh, .nv12 = nv12 };
 
-                if ((dfmt & (1u << d)) || (dfmt & (1u << (8 + 2 * d)))) {
-                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u SCE / tiles "
-                                  "not modelled\n", s->name, r, d);
+                /* an SCE copy (dfmt bit d) is written plain, as read */
+                if (dfmt & (1u << (8 + 2 * d))) {
+                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u tiles not "
+                                  "modelled\n", s->name, r, d);
                     continue;
                 }
                 if (!dst || !dw || !dh) {
