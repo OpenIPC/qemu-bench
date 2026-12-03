@@ -644,10 +644,11 @@ static void fh_boot_rom_setup(const uint8_t *img, gsize len,
     }
     if (ldl_le_p(img + rec + FH_HDR_SIGNATURE)) {
         warn_report("fullhan: %s: boot record \"%.16s\" is signed for "
-                    "secure boot (0x%x-byte payload, 0x%x-byte signature); "
+                    "secure boot (loading 0x%x bytes: its header gives a "
+                    "0x%x-byte payload and a 0x%x-byte signature); "
                     "if it is also AES-encrypted with the SoC's eFuse key, "
                     "the CPU will run ciphertext from its entry 0x%08x", path,
-                    (const char *)img + rec,
+                    (const char *)img + rec, size,
                     ldl_le_p(img + rec + FH_HDR_PAYLOAD),
                     ldl_le_p(img + rec + FH_HDR_SIGNATURE), entry);
     }
