@@ -57,7 +57,16 @@
  * set.  A 0x643C bit restarts it (no previous frame).  With the property
  * tamper=on every MD frame also reports tamper: STATUS1 bit 18, 0x662C.
  *
- * Register behaviour: OpenIPC opennovatek drivers/na51103/docs/vcap316-hw.md.
+ * NA51068 (NT98321/NT98323, "nvt,vcap316" at 0xF9D00000, SPI 5) has the
+ * same block with another per-channel layout; the property na51068=on
+ * selects it: channels 0x280 apart, 16 mask windows (0x28..0xA7) moving
+ * every block from the source crop on up by 0x40 (TC C+0x1D0, DMA
+ * C+0x1F0, MD region C+0x178, MD DMA C+0x230, EXT C+0x240), LL_CUR /
+ * LL_NEXT at C+0x260 / C+0x268, a 0x18000 window and the LLI SRAM to its
+ * end.  Offsets below and in the code are NA51103's; ch_off() maps them.
+ *
+ * Register behaviour: OpenIPC opennovatek drivers/na51103/docs/vcap316-hw.md
+ * (NA51068: drivers/na51068/docs/vcap316-68.md).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -79,10 +88,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 
 #define VCAP_SIZE           0x1A000
 #define VCAP_REGS           0x17000     /* what the driver maps */
+#define VCAP_REGS_68        0x18000     /* NA51068: the DT window */
 #define VCAP_CHS            16
 #define VCAP_PATHS          4
 #define CH_STRIDE           0x240
-#define CH(ch, off)         ((ch) * CH_STRIDE + (off))
+#define CH_STRIDE_68        0x280
+#define CH(ch, off)         ch_off(s, ch, off)
 
 #define VI_CH_CFG(ch)       (0x6000 + ((ch) / 4) * 0x28 + 0x08 + ((ch) % 4) * 8)
 #define VI_CH_SIZE(ch)      (VI_CH_CFG(ch) + 4)
@@ -117,7 +128,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 #define FLAG_MD_DMA_DONE    0x6634
 #define MD_SQ               32
 #define LLI_BASE            0x10000
-#define LLI_END             0x17000
 
 #define OP_NULL             0
 #define OP_STATUS0          1
@@ -143,6 +153,8 @@ struct NvtVcap316State {
     QEMUTimer *frame;           /* frame boundaries */
     uint32_t fps;
     bool tamper;
+    bool na51068;               /* NA51068's per-channel layout */
+    uint32_t regs_size;         /* the window: registers, LLI SRAM to its end */
     uint32_t md_prev[VCAP_CHS];     /* the square's previous frame + 1, 0 none */
     uint32_t regs[VCAP_SIZE / 4];
     uint32_t ts_base;           /* 0x6704 at ts_base_ns */
@@ -159,6 +171,20 @@ struct NvtVcap316State {
     uint32_t ext_t[VCAP_CHS * VCAP_PATHS], ext_b[VCAP_CHS * VCAP_PATHS];
     uint32_t ext_c[VCAP_CHS * VCAP_PATHS];
 };
+
+/* a channel register, given by its NA51103 offset, in this chip's layout */
+static hwaddr ch_off(NvtVcap316State *s, int ch, hwaddr off)
+{
+    if (!s->na51068) {
+        return ch * CH_STRIDE + off;
+    }
+    if (off >= 0x230 && off < 0x240) {
+        off += 0x30;            /* LL_CUR / LL_NEXT */
+    } else if (off >= 0x68) {
+        off += 0x40;            /* after the 8 more mask windows */
+    }
+    return ch * CH_STRIDE_68 + off;
+}
 
 static uint32_t *reg(NvtVcap316State *s, hwaddr off)
 {
@@ -232,7 +258,7 @@ static void masked_write(NvtVcap316State *s, uint32_t off, uint32_t be,
     int i;
 
     off &= ~3;
-    if (off >= VCAP_REGS) {
+    if (off >= s->regs_size) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-vcap316: LLI write to 0x%x\n",
                       off);
         return;
@@ -411,7 +437,7 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
 static void lli_slot_write(NvtVcap316State *s, uint32_t addr, uint32_t data,
                            uint32_t ctrl)
 {
-    if (addr >= LLI_BASE && addr + 8 <= LLI_END) {
+    if (addr >= LLI_BASE && addr + 8 <= s->regs_size) {
         *reg(s, addr) = data;
         *reg(s, addr + 4) = ctrl;
     }
@@ -454,7 +480,7 @@ static void vcap_load(NvtVcap316State *s, int ch, int p)
     for (n = 0; n < MAX_CMDS; n++) {
         uint32_t data, ctrl, op;
 
-        if (addr < LLI_BASE || addr + 8 > LLI_END) {
+        if (addr < LLI_BASE || addr + 8 > s->regs_size) {
             qemu_log_mask(LOG_GUEST_ERROR,
                           "nvt-vcap316: ch%d p%d: LLI at 0x%x\n", ch, p, addr);
             return;
@@ -564,7 +590,7 @@ static uint64_t nvt_vcap316_read(void *opaque, hwaddr off, unsigned size)
     NvtVcap316State *s = opaque;
     uint32_t v;
 
-    if (off >= VCAP_REGS) {
+    if (off >= s->regs_size) {
         return 0;
     }
     switch (off & ~3) {
@@ -581,7 +607,8 @@ static uint64_t nvt_vcap316_read(void *opaque, hwaddr off, unsigned size)
         v = 0;
         break;
     case HW_CAPABILITY:
-        v = 0x00400844;     /* 4 VIs, 8 mask windows, 4 scalers */
+        /* 4 VIs, 8 (NA51068: 16) mask windows, 4 scalers */
+        v = s->na51068 ? 0x00401044 : 0x00400844;
         break;
     default:
         v = *reg(s, off & ~3);
@@ -604,7 +631,7 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
     uint32_t v = (uint32_t)val << sh, old, ts;
     int ch, p;
 
-    if (off >= VCAP_REGS) {
+    if (off >= s->regs_size) {
         return;
     }
     /* the timestamp so far, by the hold and divider before this write */
@@ -688,17 +715,27 @@ static void nvt_vcap316_init(Object *obj)
 {
     NvtVcap316State *s = NVT_VCAP316(obj);
 
-    memory_region_init_io(&s->iomem, obj, &nvt_vcap316_ops, s,
-                          TYPE_NVT_VCAP316, VCAP_SIZE);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vcap_tick, s);
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, vcap_frame, s);
 }
 
+static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
+{
+    NvtVcap316State *s = NVT_VCAP316(dev);
+
+    /* NA51103 decodes the 0x1A000 DT window and uses 0x17000 of it */
+    s->regs_size = s->na51068 ? VCAP_REGS_68 : VCAP_REGS;
+    memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_vcap316_ops, s,
+                          TYPE_NVT_VCAP316,
+                          s->na51068 ? VCAP_REGS_68 : VCAP_SIZE);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+}
+
 static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_UINT32("fps", NvtVcap316State, fps, 25),
     DEFINE_PROP_BOOL("tamper", NvtVcap316State, tamper, false),
+    DEFINE_PROP_BOOL("na51068", NvtVcap316State, na51068, false),
 };
 
 #define VCAP_PATH_ARRAY(f) \
@@ -741,6 +778,7 @@ static void nvt_vcap316_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_legacy_reset(dc, nvt_vcap316_reset);
     device_class_set_props(dc, nvt_vcap316_props);
+    dc->realize = nvt_vcap316_realize;
     dc->vmsd = &vmstate_nvt_vcap316;
 }
 

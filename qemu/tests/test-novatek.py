@@ -5408,9 +5408,269 @@ def test_nt98323(qemu, tmp):
             check('MAC %d: MDIO read of the PHY BMSR completes, link up' % n,
                   (qt.readl(base + 0x200) & 1,
                    bool(qt.readl(base + 0x204) & (1 << 2))), (0, True))
+
+        na51068_codecs(qt)
+        # OSG (kdrv_osg 1.02.2): a one-job link list drawing an opaque
+        # mask into a 64x32 4:2:0 picture; done in 0x70 bit 0 and SPI 23
+        osg, ll, pic = 0xFD100000, 0x100000, 0x200000
+        qt.write(pic, b'\x10' * (64 * 32) + b'\x80' * (64 * 16))
+        cmds = [(0x000, 0x00052083), (0x010, pic), (0x00C, 32), (0x014, 64),
+                (0x01C, 8 | (4 << 16)), (0x020, 0),
+                (0x028, 0x90 | (0x55 << 8) | (0xA0 << 16) | (0x66 << 24)),
+                (0x024, 7 << 4)]
+        lst = b''.join(struct.pack('<II', v, 0x8000F000 | o) for o, v in cmds)
+        lst += struct.pack('<II', 0, 0x20000000) + struct.pack('<II', 0, 0)
+        qt.write(ll, lst)
+        qt.writel(osg + 0x30, ll)
+        qt.step(10 * 1000 * 1000)
+        check('OSG: the list ran, done in 0x70, SPI 23 pending',
+              (qt.readl(osg + 0x70) & 1, na51068_pending(qt, 23)), (1, True))
+        check('OSG: the mask is in the picture (Y0 / Y1, Cb / Cr)',
+              (qt.read(pic, 2), qt.read(pic + 8, 1), qt.read(pic + 64 * 4, 1),
+               qt.read(pic + 64 * 32, 2)),
+              (b'\x55\x66', b'\x10', b'\x10', b'\x90\xa0'))
+        qt.writel(osg + 0x70, 1)
+        check('OSG: status written back clears it and the line',
+              (qt.readl(osg + 0x70) & 1, na51068_pending(qt, 23)), (0, False))
     finally:
         qt.close()
     os.unlink(nor)
+
+
+def jpg68_tables(bits, vals, root, size):
+    """FTMCP100 multi-level decode table entries (open_kdrv_jpg's j68_dec_huff,
+    which reproduces the vendor's): returns (root bits, entries)."""
+    codes, code, k = [], 0, 0
+    for ln in range(1, 17):
+        for _ in range(bits[ln - 1]):
+            codes.append((ln, code, vals[k]))
+            code += 1
+            k += 1
+        code <<= 1
+    mx = max(c[0] for c in codes)
+    root = min(max(root, min(c[0] for c in codes)), mx)
+    left = [0] * 18
+    for c in codes:
+        left[c[0]] += 1
+    ent, nxt = [0] * size, [1 << root]
+
+    def fill(off, tb, w, grp):
+        i = 0
+        while i < len(grp):
+            ln, c, sym = grp[i]
+            if ln <= w + tb:
+                rem = ln - w
+                base = (c & ((1 << rem) - 1)) << (tb - rem)
+                for e in range(1 << (tb - rem)):
+                    ent[off + base + e] = 0x4000 | (rem - 1) << 11 | sym
+                left[ln] -= 1
+                i += 1
+                continue
+            mask = (1 << tb) - 1
+            p = (c >> (ln - w - tb)) & mask
+            sub = [x for x in grp[i:] if x[0] > w + tb and
+                   (x[1] >> (x[0] - w - tb)) & mask == p]
+            ww = w + tb
+            j, z, f, kk = ln - ww, min(mx - ww, root), 1 << (ln - ww), ln
+            if f > left[ln]:
+                f -= left[ln]
+                while True:
+                    j += 1
+                    if j >= z:
+                        break
+                    f <<= 1
+                    kk += 1
+                    if f <= left[kk]:
+                        break
+                    f -= left[kk]
+            j = min(j, z)
+            n = (nxt[0] + (1 << j) - 1) & ~((1 << j) - 1)
+            nxt[0] = n + (1 << j)
+            ent[off + p] = 0xC000 | (j - 1) << 11 | n
+            fill(n, j, ww, sub)
+            i += len(sub)
+    fill(0, root, 0, codes)
+    return root, ent
+
+
+def jpg68_decode(qt):
+    """The jpg68 model's decode, programmed as open_kdrv_jpg does, against PIL."""
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('  SKIP: jpg68 decode (no Python PIL)')
+        return
+    J, SRC, OUT = 0xFAC00000, 0x01200000, 0x01300000
+    im = Image.new('YCbCr', (32, 16))
+    im.putdata([((x * 7) & 0xFF, 128 + (y & 7) * 4, 128 - x) for y in range(16)
+                for x in range(32)])
+    b = io.BytesIO()
+    im.save(b, 'JPEG', quality=80, subsampling=2)
+    jpg = b.getvalue()
+    # the header: DQT (zig-zag), DHT, where the scan starts
+    q, dht, pos, hdr_len = {}, {}, 2, 0
+    while pos < len(jpg):
+        m, ln = jpg[pos + 1], int.from_bytes(jpg[pos + 2:pos + 4], 'big')
+        seg = jpg[pos + 4:pos + 2 + ln]
+        if m == 0xDB:
+            o = 0
+            while o < len(seg):
+                q[seg[o] & 3] = seg[o + 1:o + 65]
+                o += 65
+        elif m == 0xC4:
+            o = 0
+            while o < len(seg):
+                n = sum(seg[o + 1:o + 17])
+                dht[seg[o]] = (list(seg[o + 1:o + 17]),
+                               list(seg[o + 17:o + 17 + n]))
+                o += 17 + n
+        elif m == 0xDA:
+            hdr_len = pos + 2 + ln
+            break
+        pos += 2 + ln
+    qt.write(SRC, jpg + bytes(8))
+    zz = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26,
+          33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56,
+          57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38,
+          31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+    qt.writel(J + 0x2001C, 0x202)                   # decode
+    qt.writel(J + 0x20078, SRC)
+    for _ in range(hdr_len):
+        qt.writel(J + 0x20050, 8)                   # skip the header
+    lut = 0
+    for t in range(2):
+        for cls, base, size, rb, sh in ((0x10, 0x18000, 1024, 8, 4),
+                                        (0x00, 0x19000, 128, 6, 0)):
+            root, ent = jpg68_tables(*dht[cls | t], rb, size)
+            for i in range(size // 2):
+                qt.writel(J + base + (0x800 if cls else 0x100) * t + 4 * i,
+                          ent[2 * i] << 16 | ent[2 * i + 1])
+            lut |= (root - 1) << (8 * t + sh)
+        for i in range(64):
+            n = zz[i]
+            qt.writel(J + 0x17C00 + 0x100 * t + 4 * ((n % 8) * 8 + n // 8),
+                      q[t][i])
+    qt.writel(J + 0x20068, lut)
+    qt.writel(J + 0x20008, 6)
+    qt.writel(J + 0x2002C, 0xDD000900)
+    qt.writel(J + 0x200A8, 0)
+    qt.writel(J + 0x10500, OUT | 2)
+    qt.writel(J + 0x10510, (OUT + 32 * 16) | 2)
+    qt.writel(J + 0x20094, 0x3F << 9)
+    qt.writel(J + 0x200A4, 1)                       # 2 x 1 MCUs
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68 decode: frame done, SPI 26',
+          (qt.readl(J + 0x20098) >> 25, na51068_pending(qt, 26)), (1, True))
+    y = qt.read(OUT, 32 * 16)
+    uv = qt.read(OUT + 32 * 16, 32 * 8)
+    ry, rcb, _ = Image.open(io.BytesIO(jpg)).convert('YCbCr').split()
+    worst = max(abs(y[r * 32 + x] - ry.getpixel((x, r)))
+                for r in range(16) for x in range(32))
+    worst_c = max(abs(uv[r * 32 + 2 * x] - rcb.getpixel((2 * x, 2 * r)))
+                  for r in range(8) for x in range(16))
+    mean = sum(abs(y[r * 32 + x] - ry.getpixel((x, r)))
+               for r in range(16) for x in range(32)) / 512
+    # PIL's IDCT and fancy upsampling round differently from the model's
+    check('jpg68 decode: Y as PIL decodes it (mean < 1, worst <= 6)',
+          (mean < 1, worst <= 6), (True, True))
+    check('jpg68 decode: Cb (NV12) within 12 of PIL\'s upsampled', worst_c <= 12,
+          True)
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    # a broken table: a VLD error (bit 29), nothing decoded
+    qt.writel(J + 0x18000, 0x80008000)              # pointers, not valid
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68 decode: a broken table is a VLD error',
+          qt.readl(J + 0x20098) >> 25, 0x10)
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    qt.writel(J + 0x2001C, 0x01000202)              # back to encode
+
+
+def na51068_codecs(qt):
+    """NA51068's encoders as open_h26xenc / open_kdrv_jpg program them."""
+    J = 0xFAC00000                      # jpg@fac00000, FTMCP100
+    V = 0xFC603000                      # h26xenc@fc600000's codec
+    SRC, BS = 0x01000000, 0x01100000
+    # JPEG: a 32x16 ramp, Q all ones (column by column), the header put
+    # through the VLC, then the sequencer
+    pic = bytes((x * 8) & 0xFF for y in range(16) for x in range(32))
+    qt.write(SRC, pic)
+    qt.write(SRC + 0x1000, bytes([128]) * 256)
+    for t in range(2):
+        for i in range(64):
+            qt.writel(J + 0x17C00 + 0x100 * t + 4 * i, (65537 << 8) & 0x1FFFF00 | 1)
+    qt.writel(J + 0x2001C, 0x01000202)  # encode
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x20430, 0x1000)
+    hdr = b'\xff\xd8\xff\xfe\x00\x04hi'
+    for b in hdr:
+        qt.writel(J + 0x2004C, b)
+        qt.writel(J + 0x20050, 8)
+    qt.writel(J + 0x10500, SRC)
+    qt.writel(J + 0x10510, SRC + 0x1000)
+    qt.writel(J + 0x20434, 32)
+    qt.writel(J + 0x200A4, 1 | (0 << 13) | 0x38000000)  # 2 x 1 MCUs
+    qt.writel(J + 0x200AC, 0)
+    qt.writel(J + 0x20094, 1 << 9)      # frame done
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    n = qt.readl(J + 0x200AC)
+    out = qt.read(BS, len(hdr) + n)
+    check('jpg68: frame done (INTSTS bit 25), SPI 26 pending',
+          (qt.readl(J + 0x20098) >> 25 & 1, na51068_pending(qt, 26)), (1, True))
+    check('jpg68: the header put through the VLC leads the stream',
+          out[:len(hdr)], hdr)
+    check('jpg68: the scan ends in EOI', out[-2:].hex(), 'ffd9')
+    qt.writel(J + 0x20098, 1 << 25)
+    check('jpg68: INTSTS write-1-clears, SPI 26 drops',
+          (qt.readl(J + 0x20098), na51068_pending(qt, 26)), (0, False))
+    # rotated 90 clockwise: one MCU column, two rows
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (2 << 30))
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: a rotated frame completes',
+          (qt.readl(J + 0x20098) >> 25 & 1, qt.read(BS + qt.readl(J + 0x200AC) - 2, 2).hex()),
+          (1, 'ffd9'))
+    qt.writel(J + 0x20098, 1 << 25)
+    # rotation 1, which the driver never sets, on a frame taller than wide
+    # (16 x 32): coded unrotated, the source read as 16 wide (was: sized
+    # transposed but indexed straight, past the host's source copy)
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (1 << 30))
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: rotation 1 on a 16 x 32 frame codes it unrotated',
+          (qt.readl(J + 0x20098) >> 25 & 1, qt.read(BS + qt.readl(J + 0x200AC) - 2, 2).hex()),
+          (1, 'ffd9'))
+    qt.writel(J + 0x20098, 1 << 25)
+    # a buffer too small: "sys buffer full" (bit 27), no frame done
+    qt.writel(J + 0x20094, (1 << 9) | (1 << 11))
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x20430, 16)
+    qt.writel(J + 0x200A4, 1 | 0x38000000)
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: a 16-byte buffer overflows (bit 27), SPI 26',
+          (qt.readl(J + 0x20098) >> 25, na51068_pending(qt, 26)), (4, True))
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    qt.writel(J + 0x2040C, 1 << 27)
+    check('jpg68: the DMA reset bit clears itself', qt.readl(J + 0x2040C), 0)
+    check('jpg68: the VLD reports ready (decode init polls it)',
+          qt.readl(J + 0x20074) & 0x801, 0x801)
+    jpg68_decode(qt)
+    # H.26x: the codec 0x3000 into the window -- a software reset raises INT
+    # bit 28 and SPI 7
+    qt.writel(V + 0x020, 1 << 28)
+    qt.writel(V + 0x000, 1 << 4)
+    qt.step(10 * 1000)
+    check('h26xenc: software reset done (INT bit 28), SPI 7 pending',
+          (qt.readl(V + 0x004) >> 28 & 1, na51068_pending(qt, 7)), (1, True))
+    qt.writel(V + 0x004, 1 << 28)
+    check('h26xenc: INT write-1-clears, SPI 7 drops',
+          (qt.readl(V + 0x004), na51068_pending(qt, 7)), (0, False))
 
 
 def qmp(sock_path, cmd, **args):
@@ -5529,6 +5789,66 @@ def screendump_ppm(mon, ppm, size):
     return hdr[1], hdr[3]
 
 
+def test_nt98323_vpe321(qemu):
+    """NA51068's VPE321 (nvt-engine work=vpe321) as open_vpe321_drv and
+    the stock vpe321_drv program it: a list of register writes ending in
+    the end command, fired by GLOCTL bit 31; a 4:2:2 source scaled 2:1
+    into a window of an NV12 frame, the rest of the window the background
+    palette entry, a hole left alone, list end in 0x400 bit 2 and SPI 4."""
+    print('nt98323: VPE321 scaling')
+    vpe, ll, src, dst = 0xFE2A0000, 0x01100000, 0x01200000, 0x01400000
+    sw, sh, fw, fh = 32, 8, 32, 8
+
+    def w(off, v):
+        return struct.pack('<II', v, 0x8F000000 | off)
+
+    qt = QTest(qemu, 'nt98323')
+    try:
+        pic = bytearray(sw * sh * 2)            # Cb Y0 Cr Y1
+        for y in range(sh):
+            for x in range(sw):
+                pic[(y * sw + x) * 2 + 1] = x * 4 + y
+                pic[(y * sw + (x & ~1)) * 2 + (2 if x & 1 else 0)] = \
+                    0x80 if x & 1 else 0x40 + y
+        qt.write(src, bytes(pic))
+        qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
+        regs = [(0x004, 1), (0x008, 0), (0x010, sh << 16 | sw),
+                (0x01C, sh), (0x020, 0), (0x800, sw),
+                (0x264, 0x00305070),                    # palette 1
+                (0x500, 1 | 1 << 11 | 1 << 12 | 1 << 16),   # NV12, bg 1
+                (0x508, 4), (0x50C, fh << 16 | fw),
+                (0x510, 4 << 16 | 2),                   # window rows 2..5
+                (0x514, 4 << 16 | 0),                   # result: all rows
+                (0x518, 0), (0x51C, 0),
+                (0x600, 16), (0x604, 24 << 16 | 4),     # window x 4..27
+                (0x608, 16 << 16 | 4),                  # result x 4..19
+                (0x60C, 4 << 16 | 2),                   # hole x 6..9
+                (0x518, 2 << 16 | 0),                   # hole rows 0..1
+                (0x610, 0), (0x614, 16 << 16),
+                (0x304, src), (0x340, dst)]
+        qt.write(ll, b''.join(w(o, v) for o, v in regs) +
+                 struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x404, 4)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+        check('VPE321: the list ends (0x400 bit 2) and raises SPI 4',
+              (qt.readl(vpe + 0x400) & 4, na51068_pending(qt, 4)), (4, True))
+        out = qt.read(dst, fw * fh * 3 // 2)
+        row = [out[4 * fw + x] for x in range(fw)]
+        check('VPE321: window row 2 of the result, scaled 2:1 from source row 4',
+              row[10:20], [x for x in [(2 * (x - 8)) * 4 + 4 for x in range(10, 20)]])
+        check('VPE321: background around the result, hole and outside alone',
+              (row[4], row[27], row[28], out[3 * fw + 7], out[2 * fw + 7],
+               out[0]), (0x70, 0x70, 0x11, 0x11, 0x11, 0x11))
+        uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
+        check('VPE321: NV12 chroma of the result and the background',
+              (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
+    finally:
+        qt.close()
+
+
 def test_nt98323_display(qemu, tmp):
     print('nt98323: LCD310 (vtc=on) and the HDMI transmitter')
     mon = os.path.join(tmp, 'nt98323-lcd.mon')
@@ -5537,6 +5857,11 @@ def test_nt98323_display(qemu, tmp):
     try:
         check('HDMI: pixel clock stable, a sink plugged in and powered',
               qt.readl(NA51068_HDMI) >> 12 & 7, 7)
+        # the monitor's EDID on I2C 3 at 0x50 (nvt_hdmi20.ko's DDC bus):
+        # the header's first two bytes, 00 FF
+        ddc = NA51068_I2C0 + 3 * 0x20000
+        check('HDMI DDC: EDID header on I2C 3',
+              (eeprom_rw(qt, ddc, 0), eeprom_rw(qt, ddc, 1)), (0x00, 0xFF))
         # 320x240 RGB888 in 32 bits, as the boot logo's plane 0: the left
         # half red, the right half blue, the top byte zero (ignored)
         fb = 0x1000000
@@ -5574,8 +5899,498 @@ def test_nt98323_display(qemu, tmp):
         check('NV12, odd width: CbCr rows a rounded-up width apart',
               [hue(pixel(x, y)) for y in (0, 2) for x in (0, 2)],
               [0, 1, 2, 2])
+        # palette formats (as both chips' vendor flcd300 programs them):
+        # 4 bits a pixel (format 6, Sofia's cursor), the low nibble first,
+        # through the reset palette white yellow cyan green magenta red blue
+        # black; then entry 5 rewritten and white keyed out
+        qt.write(fb, bytes([0x10, 0x32, 0x54, 0x76]) * 2)
+        qt.writel(NA51068_LCD + 0x01C, 0)                   # Y_XY
+        qt.writel(NA51068_LCD + 0x024, 0)                   # Y_OFS
+        qt.writel(NA51068_LCD + 0x018, 2 << 16 | 8)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 6)
+
+        nonlocal_px = [None]
+
+        def shot(name):
+            nonlocal_px[0] = screendump_ppm(mon, os.path.join(tmp, name),
+                                            320 * 240 * 3)[1]
+
+        def pix(x, y):
+            q = nonlocal_px[0]
+            return tuple(q[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
+        shot('lcd-pal4.ppm')
+        check('4 bpp through the reset palette: white yellow ... black',
+              [pix(x, 1) for x in range(8)],
+              [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0),
+               (255, 0, 255), (255, 0, 0), (0, 0, 255), (0, 0, 0)])
+        qt.writel(NA51068_LCD + 0xF008,
+                  (qt.readl(NA51068_LCD + 0xF008) & 0xFFFF) | 0x07E0 << 16)
+        qt.writel(NA51068_LCD + 0x150, 0xFF << 16 | 0xFF)  # key: white
+        qt.writel(NA51068_LCD + 0x154, 1 << 31 | 0xFF)
+        shot('lcd-pal4b.ppm')
+        check('palette entry 5 (0xF008 [31:16]) now green; white keyed out',
+              (pix(5, 0), pix(0, 0), pix(1, 0)),
+              ((0, 255, 0), (0, 0, 0), (255, 255, 0)))
+        qt.writel(NA51068_LCD + 0x154, 0)
+        # 2 bits a pixel (format 5, the NA51103 App's cursor): 0b11100100
+        qt.write(fb, bytes([0xE4, 0xE4]))
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 5)
+        shot('lcd-pal2.ppm')
+        check('2 bpp: indexes 0 1 2 3 from the low bits up',
+              [pix(x, 0) for x in range(4)],
+              [(255, 255, 255), (255, 255, 0), (0, 255, 255), (0, 255, 0)])
+        # the vendor's codes for the direct formats: 0 RGB565, 3 ARGB8888
+        qt.write(fb, struct.pack('<4H', 0xF800, 0x07E0, 0x001F, 0xFFFF) * 2)
+        qt.writel(NA51068_LCD + 0x018, 2 << 16 | 4)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 0)
+        shot('lcd-565.ppm')
+        check('format 0 is RGB565', [pix(x, 0) for x in range(3)],
+              [(255, 0, 0), (0, 255, 0), (0, 0, 255)])
+        qt.write(fb, struct.pack('<4I', 0xFF00FF00, 0, 0xFF0000FF, 0) * 2)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 3)
+        shot('lcd-8888.ppm')
+        check('format 3 is ARGB8888 (alpha 0 transparent)',
+              [pix(x, 0) for x in range(3)],
+              [(0, 255, 0), (0, 0, 0), (0, 0, 255)])
     finally:
         qt.close()
+
+
+NA51068_DEC = 0xFCB00000
+
+
+def test_nt98323_dec(qemu):
+    """NA51068's H.26x decoder (h26xdec.ko 0x00102b00): NA51103's block in a
+    16 KiB window at 0xFCB00000, SPI 27.  An H.264 job's interrupt follows
+    the core's flags (0x103C & 0x1038), not 0x184C; an H.265 job's, the BIN
+    stage's 0x28DC."""
+    print('nt98323: H.26x decoder')
+    qt = QTest(qemu, 'nt98323', [])
+    try:
+        ll = 0x01000000
+
+        def cmd(op, off, val):
+            return struct.pack('<II', (op << 28) | off, val)
+        check('the window ends at 16 KiB', qt.readl(NA51068_DEC + 0x4000), 0)
+        lst = (cmd(0xC, 0, ll + 8) +
+               cmd(0, 0x1800, 2) +                   # H.264
+               cmd(0, 0x103C, 0x1F) +                # clear the flags
+               cmd(0, 0x1038, 7) +                   # interrupt enable
+               cmd(0, 0x1040, 0x02000000) +          # picture Y
+               cmd(0, 0x1000, 2) +                   # decode
+               cmd(0xC, 0, 0xFFFFFFF0))
+        qt.write(ll, lst)
+        qt.writel(NA51068_DEC + 0x1848, 1)           # the driver clears it first
+        qt.writel(NA51068_DEC + 0x3004, ll)
+        qt.writel(NA51068_DEC + 0x3000, 2)
+        check('not raised before the job is done', na51068_pending(qt, 27),
+              False)
+        qt.step(5 * 1000 * 1000)
+        check('the list ran to its end', qt.readl(NA51068_DEC + 0x301C),
+              0xFFFFFFF0)
+        check('decode done in 0x103C', qt.readl(NA51068_DEC + 0x103C), 1)
+        check('SPI 27 raised', na51068_pending(qt, 27), True)
+        qt.writel(NA51068_DEC + 0x103C, 1)
+        check('taken by clearing 0x103C (0x184C not acknowledged)',
+              (na51068_pending(qt, 27), qt.readl(NA51068_DEC + 0x184C) & 1),
+              (False, 1))
+        # H.265, the FIFO flow: AD's interrupt off, BIN's on
+        lst = (cmd(0xC, 0, ll + 8) +
+               cmd(0, 0x1800, 0) +
+               cmd(0, 0x20DC, 0) +
+               cmd(0, 0x28DC, 1) +
+               cmd(0, 0x28B8, 0x02000000) +
+               cmd(0, 0x2000, 0xE) +
+               cmd(0, 0x2800, 6) +
+               cmd(0xC, 0, 0xFFFFFFF0))
+        qt.write(ll, lst)
+        qt.writel(NA51068_DEC + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        check('H.265: SPI 27 raised through 0x28DC', na51068_pending(qt, 27),
+              True)
+        qt.writel(NA51068_DEC + 0x28DC, 0)
+        check('and dropped with it', na51068_pending(qt, 27), False)
+    finally:
+        qt.close()
+
+
+NA51068_DEI321 = 0xFD800000
+
+
+def dei321_cmds(regs, nxt=None):
+    """dei321_drv's commands: register writes, then "next" or the end."""
+    out = b''.join(struct.pack('<II', v, 0x8000F000 | r) for r, v in regs)
+    if nxt is None:
+        return out + struct.pack('<II', 1, 0)
+    return out + struct.pack('<II', (nxt & 0xFFFFFF) << 8,
+                             0x20000000 | nxt >> 24)
+
+
+def test_nt98323_dei321(qemu):
+    print('nt98323: DEI321 (dei321_drv / kflow_di), fields woven')
+    qt = QTest(qemu, 'nt98323', [])
+    d = NA51068_DEI321
+    try:
+        qt.cmd('irq_intercept_out /machine/dei321 sysbus-irq')
+        w, fh = 64, 8                   # 64 x 8 fields, a 64 x 16 frame
+
+        def px(x, y, f):
+            return (x * 7 + y * 13 + f * 101) & 0xFF
+        top, bot, dst, dst2, ll = (0x1000000, 0x1100000, 0x1200000,
+                                   0x1300000, 0x1400000)
+        for f, a in ((0, top), (1, bot)):
+            qt.write(a, bytes(px(x, y, f) for y in range(fh)
+                              for x in range(w * 2)))
+        # D1-like: fields in two planes, 4:2:2 out (kflow_di's progressive
+        # job; the model weaves whatever the source type)
+        job1 = [(0x004, 0x0A), (0x008, 0x00), (0x110, fh << 16 | w),
+                (0x114, fh << 16 | w), (0x118, 0), (0x134, 2 * fh << 16 | w),
+                (0x138, 2 * fh << 16 | w), (0x13C, 0), (0x150, top),
+                (0x154, bot), (0x178, dst), (0x17C, 0), (0x190, 0)]
+        # the same fields interleaved in one frame, 4:2:0 out at dst2
+        frame = 0x1500000
+        qt.write(frame, b''.join(qt.read(a + y * w * 2, w * 2)
+                                 for y in range(fh) for a in (top, bot)))
+        job2 = [(0x004, 0x0A), (0x008, 0x114), (0x110, 2 * fh << 16 | w),
+                (0x114, 2 * fh << 16 | w), (0x118, 0),
+                (0x134, 2 * fh << 16 | w), (0x138, 2 * fh << 16 | w),
+                (0x13C, 0), (0x150, frame), (0x154, frame + w * 2),
+                (0x178, dst2)]
+        qt.write(ll, dei321_cmds(job1, ll + 0x200))
+        qt.write(ll + 0x200, dei321_cmds(job2))
+        qt.writel(d + 0x01C, 5)         # the driver's clear before a fire
+        qt.writel(d + 0x180, ll)
+        qt.writel(d + 0x000, 0x80000000)
+        check('DEI321: busy until the list is done, line low',
+              (qt.readl(d + 0x000) >> 31, qt.irqs.get(0, False)), (1, False))
+        qt.step(2000000)
+        check('DEI321: STATUS 5 (frame and list done), SPI 18 raised, '
+              'fire bit clear',
+              (qt.readl(d + 0x01C), qt.irqs.get(0), qt.readl(d) >> 31),
+              (5, True, 0))
+        want = b''.join(qt.read((top, bot)[y & 1] + (y // 2) * w * 2, w * 2)
+                        for y in range(2 * fh))
+        check('DEI321: 4:2:2 destination, lines alternate top / bottom',
+              qt.read(dst, len(want)) == want, True)
+        ys = bytes(want[i] for i in range(1, len(want), 2))
+        uv = b''.join(want[y * w * 2:(y + 1) * w * 2][0::2]
+                      for y in range(0, 2 * fh, 2))     # Cb Cr of even lines
+        check('DEI321: 4:2:0 destination of the interleaved frame, Y then CbCr',
+              (qt.read(dst2, len(ys)) == ys,
+               qt.read(dst2 + w * 2 * fh, len(uv)) == uv), (True, True))
+        qt.writel(d + 0x01C, 5)         # the ISR's write-back
+        check('DEI321: status written back, line low',
+              (qt.readl(d + 0x01C), qt.irqs.get(0)), (0, False))
+    finally:
+        qt.close()
+
+
+NA51068_SSP1 = 0xFA320000
+NA51068_SSP6 = 0xFE4C0000
+NA51068_DMA201 = 0xFA200000
+NA51068_DMA030 = 0xFCA00000
+
+
+def test_nt98323_audio(qemu, tmp):
+    # The audio path nvt_audio.ko sets up (registers as it writes them):
+    # SSP1 records the boards' 16-slot TDM, each slot a channel with its
+    # own data register and FTDMAC020 request; SSP6 (HDMI) plays from the
+    # FTDMAC030 at 48 kHz.  The model's tone: channel k at 250 (k + 1) Hz.
+    print('nt98323: SSP1 TDM capture through the FTDMAC020, SSP6 playback '
+          'through the FTDMAC030')
+    prefix = os.path.join(tmp, 'nt98323-audio')
+    qt = QTest(qemu, 'nt98323,audio-out=' + prefix, [])
+    try:
+        bufs = (0x1000000, 0x1010000)   # channel 0 and channel 5
+        n = 400                         # samples each, 50 ms
+        qt.writel(NA51068_DMA201 + 0x24, 1)         # controller on
+        for ch, (buf, req, reg) in enumerate(((bufs[0], 8, 0x18),
+                                              (bufs[1], 13, 0x80))):
+            c = NA51068_DMA201 + 0x100 + 0x20 * ch
+            qt.writel(c + 0x04, 1 << 7 | req << 3)  # source handshake
+            qt.writel(c + 0x08, NA51068_SSP1 + reg)
+            qt.writel(c + 0x0C, buf)
+            qt.writel(c + 0x10, 0)
+            qt.writel(c + 0x14, n)                  # 16-bit units
+            # handshake, source fixed, 16-bit both sides, enable
+            qt.writel(c + 0x00, 1 << 11 | 1 << 8 | 1 << 7 | 2 << 5 | 1)
+        qt.writel(NA51068_SSP1 + 0x00, 0x3124)      # I2S, slave, stereo
+        qt.writel(NA51068_SSP1 + 0x04, 0x007F0000)  # 128-bit halves
+        qt.writel(NA51068_SSP1 + 0xB0, 0x00018F00)  # 16-bit slots, expand
+        qt.writel(NA51068_SSP1 + 0x10, 0x210)       # RX DMA, threshold 4
+        qt.writel(NA51068_SSP1 + 0x08, 0x81)        # RX on
+        qt.step(60 * 1000 * 1000)
+
+        def tone(k, i):
+            return int(0x2000 * math.sin(2 * math.pi * 250 * (k + 1) * i /
+                                         8000.0))
+
+        for k, buf in ((0, bufs[0]), (5, bufs[1])):
+            got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+            check('capture: TDM channel %d is its %d Hz tone' %
+                  (k, 250 * (k + 1)),
+                  got == tuple(tone(k, i) for i in range(n)), True)
+        check('capture: both DMA channels ran to the end',
+              qt.readl(NA51068_DMA201 + 0x1C) & 3, 0)
+        check('capture: the other 14 channels overran, theirs did not',
+              qt.readl(NA51068_SSP1 + 0xF4) > 0, True)
+
+        # playback: 480 samples (10 ms) of a ramp on SSP6
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        c = NA51068_DMA030 + 0x100 + 0x20 * 1
+        qt.writel(c + 0x04, 1 << 13 | 6 << 9)       # destination handshake 6
+        qt.writel(c + 0x08, buf)
+        qt.writel(c + 0x0C, NA51068_SSP6 + 0x18)
+        qt.writel(c + 0x10, 0)
+        qt.writel(c + 0x14, m)
+        qt.writel(NA51068_SSP6 + 0x00, 0x3128)      # I2S, master, mono
+        qt.writel(NA51068_SSP6 + 0x04, 0x100F0001)
+        qt.writel(NA51068_SSP6 + 0xB0, 0x00018F00)
+        qt.writel(NA51068_SSP6 + 0x10, 0xC020)      # TX DMA
+        # 16-bit both sides, destination fixed, enable
+        qt.writel(c + 0x00, 1 << 25 | 1 << 22 | 2 << 18 | 1 << 16)
+        qt.writel(NA51068_SSP6 + 0x08, 0x103)       # TX on
+        qt.step(20 * 1000 * 1000)
+        check('playback: the FTDMAC030 channel finished',
+              qt.readl(NA51068_DMA030 + 0x1C) & 2, 0)
+        played = qt.readl(NA51068_SSP6 + 0xF0)
+        check('playback: 20 ms at 48 kHz went out', 950 <= played <= 970,
+              True)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-ssp6.raw', 'rb').read()
+    got = struct.unpack('<%dh' % (len(out) // 2), out)
+    check('playback: the samples reach the SSP in order, then silence',
+          (got[:m] == tuple(pcm), set(got[m:]) <= {0}), (True, True))
+
+
+def test_nt98323_dma_bounds(qemu, tmp):
+    """The DMA controllers bound what one request or start moves, and a
+    reset drops the SSPs' requests."""
+    print('nt98323: DMA chains that never end, requests across a reset')
+    qt = QTest(qemu, 'nt98323')
+    try:
+        # FTDMAC020, no handshake: a descriptor of 0 units linked to itself
+        d20, desc = NA51068_DMA201, 0x1030000
+        c = d20 + 0x100 + 0x20 * 2
+        qt.write(desc, struct.pack('<5I', 0, 0, desc, 0, 0))
+        qt.writel(d20 + 0x24, 1)
+        qt.writel(c + 0x04, 0)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 0)
+        ok = responsive(qt, lambda: qt.writel(c + 0x00, 1))
+        check('FTDMAC020: an empty chain looping on itself leaves QEMU '
+              'running, the channel on', (ok, ok and qt.readl(d20 + 0x1C) & 4),
+              (True, 4))
+        if ok:
+            qt.step(300 * 1000)
+            qt.writel(c + 0x00, 1 << 15)            # abort
+            check('FTDMAC020: and the guest can abort it',
+                  qt.readl(d20 + 0x1C) & 4, 0)
+    finally:
+        qt.close()
+
+    qt = QTest(qemu, 'nt98323')
+    try:
+        # FTDMAC030 under SSP6's TX request, which stays up while its FIFO
+        # has room: a 0-cycle descriptor linked to itself
+        d30, desc = NA51068_DMA030, 0x1031000
+        c = d30 + 0x100 + 0x20 * 1
+        qt.write(desc, struct.pack('<6I', 0x1020000, NA51068_SSP6 + 0x18,
+                                   desc, 0, 0, 0))
+        qt.writel(NA51068_SSP6 + 0x00, 0x3128)
+        qt.writel(NA51068_SSP6 + 0x04, 0x100F0001)
+        qt.writel(NA51068_SSP6 + 0x10, 0xC020)      # TX DMA
+        qt.writel(NA51068_SSP6 + 0x08, 0x103)       # TX on: request up
+        qt.writel(c + 0x04, 1 << 13 | 6 << 9)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 0)
+        ok = responsive(qt, lambda: qt.writel(
+            c + 0x00, 1 << 25 | 1 << 22 | 2 << 18 | 1 << 16))
+        check('FTDMAC030: a held request on an empty looping chain leaves '
+              'QEMU running', (ok, ok and qt.readl(d30 + 0x1C) & 2), (True, 2))
+        if ok:
+            qt.step(300 * 1000)
+            qt.writel(d30 + 0x1C, 0)                # nvt_audio.ko's stop
+            check('FTDMAC030: and the guest can stop it',
+                  qt.readl(d30 + 0x1C) & 2, 0)
+    finally:
+        qt.close()
+
+    mon = os.path.join(tmp, 'dma-mon.sock')
+    qt = QTest(qemu, 'nt98323', ['-monitor', 'unix:%s,server,nowait' % mon])
+    try:
+        d20 = NA51068_DMA201
+        # SSP1 records with its requests up and nothing serving them, then
+        # the machine resets (the watchdog's reboot): after it a looping
+        # record chain on the same request must wait for fresh samples
+        qt.writel(NA51068_SSP1 + 0x00, 0x3124)
+        qt.writel(NA51068_SSP1 + 0x04, 0x007F0000)
+        qt.writel(NA51068_SSP1 + 0xB0, 0x00018F00)
+        qt.writel(NA51068_SSP1 + 0x10, 0x090)       # RX DMA, threshold 1
+        qt.writel(NA51068_SSP1 + 0x08, 0x81)
+        qt.step(2 * 1000 * 1000)
+        monitor(mon, 'system_reset')
+        check('reset: SSP1 is off', qt.readl(NA51068_SSP1 + 0x08), 0)
+        buf, desc = 0x1040000, 0x1032000
+        qt.write(buf, b'\x77' * 8)
+        qt.write(desc, struct.pack('<5I', NA51068_SSP1 + 0x18, buf, desc,
+                                   1 << 25 | 1 << 22 | 2 << 20, 4))
+        c = d20 + 0x100
+        qt.writel(d20 + 0x24, 1)
+        qt.writel(c + 0x04, 1 << 7 | 8 << 3)        # source handshake 8
+        qt.writel(c + 0x08, NA51068_SSP1 + 0x18)
+        qt.writel(c + 0x0C, buf)
+        qt.writel(c + 0x10, desc)
+        qt.writel(c + 0x14, 4)
+        ok = responsive(qt, lambda: qt.writel(
+            c + 0x00, 1 << 11 | 1 << 8 | 1 << 7 | 2 << 5 | 1))
+        check('reset: no request survives it, nothing moves',
+              (ok, ok and qt.read(buf, 8)), (True, b'\x77' * 8))
+    finally:
+        qt.close()
+    os.unlink(mon)
+
+
+NA51068_GM2D = 0xFAA00000
+NA51068_SSCA = 0xFD500000
+
+
+def test_nt98323_gm2d(qemu, tmp):
+    print('nt98323: GM2D command lists and the SSCA behind them')
+    qt = QTest(qemu, 'nt98323')
+    try:
+        check('GM2D: ID register', qt.readl(NA51068_GM2D + 0xEC), 0x20190903)
+        lst, tgt, src = 0x1000000, 0x1100000, 0x1200000
+
+        def run(cmds):
+            words = b''.join(struct.pack('<II', r, v) for r, v in cmds)
+            qt.write(lst, words)
+            qt.writel(NA51068_GM2D + 0xF8, 2)
+            qt.writel(NA51068_GM2D + 0xF0, lst)
+            qt.writel(NA51068_GM2D + 0xF4, len(words) // 4)
+            qt.step(100000)
+
+        def target(w, h, fmt, bpp):
+            return [(0x80000080, 0), (0x08, tgt), (0x0C, w * bpp),
+                    (0x10, h << 16 | w), (0x00, 0x80000000 | fmt),
+                    (0x18, 0), (0x1C, h << 16 | w)]
+
+        # libgm2d's fill: ARGB1555 64x32, (4,2)-(19,9) inclusive
+        qt.write(tgt, bytes(64 * 32 * 2))
+        gic_on = 32 + 22
+        qt.writel(NA51068_GICD + 0x100 + (gic_on // 32) * 4,
+                  1 << (gic_on % 32))
+        run(target(64, 32, 5, 2) +
+            [(0x2C, 0xFF345678), (0x04, 0x00010002), (0x24, 2 << 16 | 4),
+             (0x28, 9 << 16 | 19), (0x80000020, 2), (0xC0000080, 0)])
+        px = struct.unpack('<2048H', qt.read(tgt, 64 * 32 * 2))
+        check('GM2D fill: corners in, neighbours out',
+              (px[2 * 64 + 4], px[9 * 64 + 19], px[9 * 64 + 20],
+               px[1 * 64 + 4]), (0x994F, 0x994F, 0, 0))
+        check('GM2D: list end raises SPI 22', na51068_pending(qt, 22), True)
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        check('GM2D: INTERRUPT = 2 acknowledges', na51068_pending(qt, 22),
+              False)
+        check('GM2D: STATUS idle', qt.readl(NA51068_GM2D + 0xFC), 0)
+
+        # ARGB8888 16x8 source, rotation 1 with (0,0) at the bottom left
+        qt.write(src, b''.join(struct.pack('<I', 0xFF000000 | y << 8 | x)
+                               for y in range(8) for x in range(16)))
+        qt.write(tgt, bytes(64 * 64 * 4))
+        run(target(64, 64, 3, 4) +
+            [(0x3C, 64), (0x144, 0), (0x04, 0x00010002), (0x34, src),
+             (0x38, 8 << 16 | 16), (0x48, 19 << 16 | 2),
+             (0x80000030, 1 << 20 | 3), (0xC0000080, 0)])
+
+        def p32(x, y):
+            return struct.unpack('<I', qt.read(tgt + (y * 64 + x) * 4, 4))[0]
+        check('GM2D blit, rotation 1: (0,0), (15,0), (0,7) of the source',
+              (p32(2, 19), p32(2, 4), p32(9, 19)),
+              (0xFF000000, 0xFF00000F, 0xFF000700))
+
+        # SSCA through the list: NV12 64x32 -> 32x16, UV after the Ys
+        qt.write(src, bytes((x + 2 * y) & 0xFF for y in range(32)
+                            for x in range(64)) +
+                 bytes((0x40 + y) if x % 2 == 0 else (0xC0 - y)
+                       for y in range(16) for x in range(64)))
+        qt.write(tgt, bytes(32 * 16 * 3 // 2))
+        ssca = [(0x1004, 0x3FF01055), (0x1008, 0), (0x101C, 64),
+                (0x1020, 32 << 16 | 64), (0x1024, 0), (0x1028, 64),
+                (0x102C, src), (0x1030, 0),
+                (0x1034, 1 << 7 | 1 << 2), (0x1038, 0x1110 << 16 | 0x0842),
+                (0x1064, 16 << 16 | 32), (0x1070, 32), (0x1074, tgt),
+                (0x1000, 2)]
+        run([(0x40000080, 0)] + ssca + [(0x40000080, 0)])
+        y = qt.read(tgt, 32 * 16)
+        uv = qt.read(tgt + 32 * 16, 32 * 8)
+        check('SSCA via the list: Y (4,4), UV rows 0 and 4',
+              (y[4 * 32 + 4], uv[0], uv[1], uv[4 * 32]), (24, 0x40, 0xC0, 0x48))
+
+        def fill(w, h, fmt, stride, x0, y0, x1, y1, clip=None):
+            run([(0x80000080, 0), (0x08, tgt), (0x0C, stride),
+                 (0x10, h << 16 | w), (0x00, 0x80000000 | fmt),
+                 (0x18, 0), (0x1C, clip if clip is not None else h << 16 | w),
+                 (0x2C, 0xFFFFFFFF), (0x04, 0x00010002),
+                 (0x24, y0 << 16 | x0), (0x28, y1 << 16 | x1),
+                 (0x80000020, 2), (0xC0000080, 0)])
+            qt.writel(NA51068_GM2D + 0xF8, 2)
+
+        # a one-pixel UYVY row: its pixel is the first of a pair, so the
+        # row needs 4 bytes; with a stride of 2 nothing is drawn (was: 3
+        # bytes written, one into the next row)
+        qt.write(tgt, b'\x55' * 8)
+        fill(1, 2, 13, 2, 0, 0, 0, 1)
+        check('GM2D: a 1-wide UYVY target with stride 2 is refused',
+              qt.read(tgt, 8), b'\x55' * 8)
+        qt.write(tgt, b'\x55' * 8)
+        fill(1, 2, 13, 4, 0, 0, 0, 1)
+        check('GM2D: stride 4: U Y V per row, the pair\'s Y1 untouched',
+              qt.read(tgt, 8).hex(), '80eb805580eb8055')
+
+        # a source stride shorter than its row: the blit is skipped
+        qt.write(tgt, b'\xaa' * (64 * 4))
+        run(target(64, 1, 3, 4) +
+            [(0x3C, 8), (0x04, 0x00010002), (0x34, src),
+             (0x38, 1 << 16 | 16), (0x48, 0), (0x80000030, 3),
+             (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        check('GM2D: a blit whose source stride is short of a row is '
+              'skipped', qt.read(tgt, 64 * 4), b'\xaa' * (64 * 4))
+        # a source with nothing behind it (a hole in the map): no pixels
+        run(target(64, 1, 3, 4) +
+            [(0x3C, 64), (0x04, 0x00010002), (0x34, 0xE0000000),
+             (0x38, 1 << 16 | 16), (0x48, 0), (0x80000030, 3),
+             (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        check('GM2D: a blit whose source read fails writes nothing',
+              qt.read(tgt, 64 * 4), b'\xaa' * (64 * 4))
+
+        # a fill of the whole 16-bit plane: only the 64 x 32 target's
+        # clip window is walked (was: 2^32 pixels rejected one by one)
+        qt.write(tgt, bytes(64 * 32 * 2))
+        ok = responsive(qt, lambda: fill(64, 32, 5, 128, 0, 0, 0xFFFF,
+                                         0xFFFF, clip=0xFFFF << 16 | 0xFFFF))
+        px = struct.unpack('<2048H', qt.read(tgt, 64 * 32 * 2)) if ok else ()
+        check('GM2D: a 65536 x 65536 fill returns at once, fills the target',
+              (ok, set(px)), (True, {0xFFFF}))
+    finally:
+        qt.close()
+
+
+def responsive(qt, fn, secs=20):
+    """fn() over the qtest socket, False if QEMU stops answering."""
+    qt.sock.settimeout(secs)
+    try:
+        fn()
+        qt.readl(0)
+        return True
+    except (socket.timeout, OSError):
+        return False
+    finally:
+        qt.sock.settimeout(None)
 
 
 def test_nt98323_periph(qemu, tmp):
@@ -6734,6 +7549,12 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_nt98323_dec(args.qemu)
+    test_nt98323_audio(args.qemu, tmp)
+    test_nt98323_dma_bounds(args.qemu, tmp)
+    test_nt98323_vpe321(args.qemu)
+    test_nt98323_dei321(args.qemu)
+    test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
     test_spi_migration(args.qemu, tmp)

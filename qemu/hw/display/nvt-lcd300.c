@@ -123,7 +123,16 @@ static void nvt_lcd300_vsync(void *opaque)
  * shows channel [2l+1:2l].  As the NVR firmware sets them: channel 0 is
  * video, YUV 4:2:0 with chroma in its own plane (format 9); channel 1 the
  * GUI framebuffer, ARGB1555 (format 1); channel 2 the mouse cursor
- * (format 5).
+ * (format 5: 2 bits a pixel through the palette; Sofia on NA51068 uses
+ * format 6, 4 bits).  The formats, as both chips' vendor flcd300 maps the
+ * HDAL's: 0 RGB565, 1 ARGB1555, 2 RGB888, 3 ARGB8888, 4..7 1/2/4/8 bits
+ * a pixel through the palette (the lowest bits of a byte first), 8
+ * YUV422 packed, 9 YUV420 with chroma in its own plane.  The palette RAM:
+ * 256 RGB565 entries, two a word from 0xF000 (even in [15:0]); reset
+ * leaves entries 0..7 white, yellow, cyan, green, magenta, red, blue,
+ * black.  Colour key, 0x150 + 8n: [23:16] G, [7:0] B, and at +4 bit 31
+ * on, [7:0] R; a channel's pixels of that colour (to RGB565 precision)
+ * are transparent.
  *
  * The channels are scaled (nearest pixel) to their size on the desktop
  * (0x004), placed and stacked in mixer order; the desktop is then scaled
@@ -147,12 +156,20 @@ static void nvt_lcd300_vsync(void *opaque)
 #define LCD_DESK_MAX        4096
 
 #define CH_EN               (1u << 31)
+#define FMT_RGB565          0
 #define FMT_ARGB1555        1
 #define FMT_RGB888          2
-#define FMT_RGB565          3
-#define FMT_ARGB8888        5
+#define FMT_ARGB8888        3
+#define FMT_PAL1            4
+#define FMT_PAL8            7
 #define FMT_YUV422          8
 #define FMT_YUV420SP        9
+#define LCD_CKEY(n)         (0x150 + 8 * (n))
+#define LCD_PALETTE         0xF000
+
+static const uint16_t nvt_lcd300_pal_reset[8] = {
+    0xFFFF, 0xFFE0, 0x07FF, 0x07E0, 0xF81F, 0xF800, 0x001F, 0x0000,
+};
 
 static uint8_t clamp8(int v)
 {
@@ -174,6 +191,14 @@ static uint32_t yuv2rgb(int y, int u, int v)
 static uint32_t expand5(uint32_t v)
 {
     return v << 3 | v >> 2;
+}
+
+static uint32_t rgb565_to_argb(uint16_t p)
+{
+    uint32_t g = (p >> 5) & 0x3F;
+
+    return 0xFF000000 | expand5(p >> 11) << 16 | (g << 2 | g >> 4) << 8 |
+           expand5(p & 0x1F);
 }
 
 /*
@@ -232,6 +257,22 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
         }
         break;
     }
+    case FMT_PAL1 ... FMT_PAL8: {             /* palette indexes, LSBs first */
+        uint32_t bits = 1u << (fmt - FMT_PAL1), per = 8 / bits;
+        uint32_t stride = DIV_ROUND_UP(w * bits, 8) +
+                          *reg(s, base + LCD_CH_Y_OFS);
+
+        address_space_read(&address_space_memory, a0 + (hwaddr)sy * stride,
+                           MEMTXATTRS_UNSPECIFIED, tmp,
+                           DIV_ROUND_UP(w * bits, 8));
+        for (x = 0; x < w; x++) {
+            uint32_t i = (tmp[x / per] >> (x % per * bits)) & ((1u << bits) - 1);
+            uint32_t word = *reg(s, LCD_PALETTE + (i >> 1) * 4);
+
+            out[x] = rgb565_to_argb(i & 1 ? word >> 16 : word & 0xFFFF);
+        }
+        break;
+    }
     case FMT_ARGB1555:
     case FMT_RGB565: {
         uint32_t stride = w * 2 + *reg(s, base + LCD_CH_Y_OFS);
@@ -242,10 +283,7 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
             uint16_t p = lduw_le_p(tmp + x * 2);
 
             if (fmt == FMT_RGB565) {
-                uint32_t g = (p >> 5) & 0x3F;
-
-                out[x] = 0xFF000000 | expand5(p >> 11) << 16 |
-                         (g << 2 | g >> 4) << 8 | expand5(p & 0x1F);
+                out[x] = rgb565_to_argb(p);
             } else {
                 out[x] = !(p & 0x8000) ? 0 :
                          0xFF000000 | expand5((p >> 10) & 0x1F) << 16 |
@@ -257,6 +295,18 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
     default:
         memset(out, 0, w * 4);
         break;
+    }
+    /* the colour key: those pixels transparent */
+    if (*reg(s, LCD_CKEY(n) + 4) & (1u << 31)) {
+        uint32_t key = (*reg(s, LCD_CKEY(n) + 4) & 0xFF) << 16 |
+                       (*reg(s, LCD_CKEY(n)) & 0xFF0000) >> 8 |
+                       (*reg(s, LCD_CKEY(n)) & 0xFF);
+
+        for (x = 0; x < w; x++) {
+            if (out[x] && ((out[x] ^ key) & 0xF8FCF8) == 0) {
+                out[x] = 0;
+            }
+        }
     }
 }
 
@@ -283,8 +333,7 @@ static void nvt_lcd300_draw_channel(NvtLcd300State *s, int n, uint32_t *desk,
         ow = w;
         oh = h;
     }
-    if (fmt != FMT_YUV420SP && fmt != FMT_YUV422 && fmt != FMT_RGB888 &&
-        fmt != FMT_ARGB8888 && fmt != FMT_ARGB1555 && fmt != FMT_RGB565) {
+    if (fmt > FMT_YUV420SP) {
         qemu_log_mask(LOG_UNIMP, "nvt-lcd300: channel %d format %u\n",
                       n, fmt);
         return;
@@ -439,8 +488,13 @@ static const MemoryRegionOps nvt_lcd300_ops = {
 static void nvt_lcd300_reset(DeviceState *dev)
 {
     NvtLcd300State *s = NVT_LCD300(dev);
+    int i;
 
     memset(s->regs, 0, sizeof(s->regs));
+    for (i = 0; i < ARRAY_SIZE(nvt_lcd300_pal_reset); i += 2) {
+        *reg(s, LCD_PALETTE + i * 2) = nvt_lcd300_pal_reset[i] |
+                                       nvt_lcd300_pal_reset[i + 1] << 16;
+    }
     qemu_irq_lower(s->irq);
 }
 

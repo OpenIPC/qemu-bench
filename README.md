@@ -645,7 +645,7 @@ NAND for the NT98321 NAND board (`flash-file=`, the machine standing in for
 the closed loader). It starts the kernel and RAMDisk from their
 partitions. Alternatively, `-kernel` with the SDK's board tree (`-dtb`)
 boots the kernel directly. Either way it comes up on both cores to a
-shell. Everything but the media blocks is modelled:
+shell. Everything but the media blocks (capture aside) is modelled:
 - the FTTMR010 timer (`hw/timer/nvt-fttmr010.c`);
 - the FTGPIO010s, FTIIC010s and FTDMAC030 (`hw/gpio/nvt-ftgpio010.c`,
   `hw/i2c/nvt-ftiic010.c`, `hw/dma/nvt-ftdmac030.c`);
@@ -655,7 +655,9 @@ shell. Everything but the media blocks is modelled:
 - the RTC, the watchdog (reboot), and the crypto / hash / RSA engines (all
   22 kernel self-tests pass);
 - the PWM, IR receiver and thermal sensor (`hw/misc/nvt-na51068-misc.c`);
-- the clock generator, the OTP and the UARTs.
+- the clock generator, the OTP and the UARTs;
+- the video capture block (`nvt-vcap316`, `na51068=on`: test-pattern
+  frames and motion detection in NA51068's register layout).
 
 `qemu-boot/build-na51068-sdk.sh` builds U-Boot, the kernel, the tree and
 the NOR or NAND image from the SDK.

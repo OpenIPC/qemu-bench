@@ -730,7 +730,7 @@ bash qemu-boot/build-na51068-sdk.sh --sdk … --toolchain … --out na51068 \
 qemu-system-arm -M nt98323,flash-file=na51068/nor.bin -nographic -serial mon:stdio
 ```
 
-### NT98332 (NA51103): through BL31
+## NT98332 (NA51103): through BL31
 
 NA51103's mask ROM starts core 0 in AArch32 at EL3. The loader runs from
 SRAM: a stub, then its main part, LZ-packed (BCL1 algorithm 9) and
@@ -2550,16 +2550,141 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | PWM (3 channels) | `0xFE6C0000` | 43 | `nvt-na51068-pwm`, `/machine/pwm` |
 | IR receiver | `0xFE540000` | 65 | `nvt-na51068-ir`, `/machine/ir` |
 | Thermal | `0xFE2C0000` | | `nvt-thermal`, `/machine/thermal` |
+| Video capture (VCAP316) | `0xF9D00000` | 5 | `nvt-vcap316`, `na51068=on`, `/machine/vcap` |
 | PAD, AHBC, DDR arbiters | `0xFE040000`, `0xFE840000`, `0xFC400000` / `0xFD600000` | | storage |
+| H.26x encoder's codec | `0xFC603000` (the tree's `h26xenc@fc600000` + `0x3000`) | 7 | `nvt-media` `venc` |
+| JPEG codec (FTMCP100) | `0xFAC00000`, 1 MiB | 26 | `nvt-media` `jpg68` |
+| H.264 / H.265 decoder | `0xFCB00000`, 16 KiB | 27 | `nvt-h26xdec`, `na51068=on`, `hevc-16x2=on`, `/machine/h26xdec` |
+| Audio SSP0 / SSP1 / SSP2 / SSP6 (FTSSP010, I2S/TDM) | `0xFA300000` / `0xFA320000` / `0xFE500000` / `0xFE4C0000` | | `nvt-ftssp010`, `/machine/ssp0..6`; `audio-out=<prefix>` writes `<prefix>-ssp<n>.raw` |
+| FTDMAC020 0 / 1 (audio record) | `0xFA100000` / `0xFA200000` | | `nvt-ftdmac020`, `/machine/dma200`, `dma201` |
+| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | QEMU's `i2c-ddc` |
+| VPE321 (scaler) | `0xFE2A0000` | 4 | `nvt-engine` `work=vpe321`, `/machine/vpe321` |
+| OSG | `0xFD100000` | 23 | `nvt-engine` `work=osg` (NA51103's engine), `/machine/osg` |
+| DEI321 (deinterlacer) | `0xFD800000` | 18 | `nvt-engine` (list format 0, `work=dei`), `/machine/dei321` |
+
+The capture block is NA51103's VCAP316 model (see the NT98332 section)
+in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
+OpenIPC's `drivers/na51068` `open_vcap316_common` use: channels `0x280`
+apart; 16 mask windows (`+0x28`..`+0xA7`) move the source crop, scaler,
+MD region, target crop, DMA, MD DMA and border blocks up by `0x40`
+(`+0xA8`, `+0xC8`, `+0x178`, `+0x1D0`, `+0x1F0`, `+0x230`, `+0x240`);
+LL_CUR / LL_NEXT are at `+0x260` / `+0x268`; the window and its LLI SRAM
+end at `0x18000`; the capability reads 16 mask windows. Frames are the
+model's test pattern, motion detection its moving square.
+`qemu/tests/test-nvt-vcap316.py` runs its link-list and MD checks on
+`nt98323` and `nt98321` too.
+
+The decoder is NA51103's `nvt-h26xdec` (see the NT98331 section);
+`na51068=on` models what `h26xdec.ko` 0x00102b00 relies on: the H.264
+job's interrupt follows the core's flags (`0x103C` & `0x1038`) rather
+than `0x184C`; H.265 interrupts through the BIN stage's `0x28DC`; the
+H.265 bitstream block covers the access unit from its start in 512 KiB
+pieces, bounded by `0x20EC`; the reduced copies are `0x1894` bits 1/2
+(H.264) and `0x29D0` bits 16/17 (H.265) with explicit UV and line
+offset. H.265 goes out as the hardware's 16x2 tiles.
+
+The audio path is what `nvt_audio.ko` drives: an FTSSP010 frames at
+its rate while enabled; with channel expand (CR3 bit 15) each TDM slot
+is a channel with its own FIFO, data register and DMA request (SSP1
+records the boards' 16 slots this way). Record channel k hears a sine
+at `tone-hz` x (k + 1); playback samples go to the `tx-file` (s16le).
+The two FTDMAC020s record one channel per TDM channel through looping
+descriptor chains; the FTDMAC030 plays, a unit at a time while the
+request is up. The request wiring is `nvt_audio.ko`'s route tables:
+FTDMAC020 #0 requests 0..7 SSP0 RX 0..7, 8..15 SSP1 RX 8..15; #1
+requests 0..7 SSP0 RX 8..15, 8..15 SSP1 RX 0..7; FTDMAC030 requests 2
+SSP0 TX, 3 SSP1 TX, 4 SSP2 TX, 5 SSP2 RX 0, 6 SSP6 TX.
+
+
+The 2D engines: GM2D (`0xFAA00000`, SPI 22, `nvt-gm2d`, `/machine/gm2d`)
+runs libgm2d's command lists -- fills, lines, pixels, blits with
+rotation, scaling and format conversion -- and writes the SSCA's
+registers from them; the SSCA (`0xFD500000`, SPI 28, `nvt-engine`
+work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
+`docs/gm2d.md`).
+
+The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
+`0x1C` bits 0 and 2 set at the end, written back to clear, the line high
+while they are) and weaves each job's two fields into its destination (4:2:2
+or 4:2:0 raster; no motion detection or TMNR): the open drivers'
+`docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
 
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VCAP, VPE, DEI, OSG, the codecs, the displays, audio, the DSP, CNN,
-GM2D and TSE). A boot of the SDK kernel with every driver below enabled
+(LCD210, TVE100, the DSP, CNN and TSE). A boot of the SDK kernel with
+every driver below enabled
 logs no unimplemented access outside them.
 
 The chip ID (TOP `0xF0` [31:16]) is in none of the SDK's sources, and no
 NA51068 code compares it. The machine leaves it 0 until someone reads it
 off a part.
+
+### The encoders
+
+The H.26x encoder (vendor `h26xenc.ko` 0.2.76) is NA51103's engine
+generation behind a wrapper: `h26x_initWrap` writes the wrapper at the
+tree's base (`0x000` 0x1000, `0x014` 0x1F, `0x020` 0x1000) and the codec
+registers sit `0x3000` in. Its link lists are NA51103's command format with
+other parts of the register image (`0x020` 146 words, `0x400` 81, `0x550`
+32, `0x600` 252, `0x9F0` 57, `0x1000` 138, then an 87-word report dump),
+which nvt-media's `venc` walks as it does NA51103's: the window maps only
+the codec, the wrapper stays unimplemented.
+
+The JPEG codec is a Faraday FTMCP100 in sequencer mode (vendor
+`kdrv_jpg.ko` 1.00.022, register names from the SDK's `jpeg_reg.h`):
+SRAM at `0x10000` (the local DMA's command chain at `0x500`, quantisation
+at `0x7C00` / `0x7D00`, Huffman at `0x8000`..), the codec at `0x20000`,
+its DMA at `0x20400`. The driver writes the JPEG header through the VLC
+("put bits": `0x2004C` the bits, a write of the count to `0x20050`), then
+starts the sequencer (`0x200A0` bit 1); the engine appends the scan, and
+`0x200AC` says how many bytes. nvt-media's `jpg68` keeps the put bits and
+codes the picture from the local DMA's Y / CbCr addresses (`0x10500` /
+`0x10510`), the Y row offset (`0x20434`), the MCU counts and rotation
+(`0x200A4`), the restart interval (`0x200A8`) and the quantisation the
+driver loaded (column by column, row by row when rotating), with the
+standard Huffman tables -- which are all the vendor loads. Frame done is
+`0x20098` bit 25 (bit 27 when the buffer at `0x20078` / size `0x20430`
+is too small), enabled by `0x20094` bit 9 / 11.
+
+Decode (MCCTL `0x2001C` without its encode bit 24) takes the JPEG at
+`0x20078`, past the header bytes the driver skipped through the VLC (one
+length-8 write each), and decodes 4:2:0 in 16x16 MCUs (`0x20008` 6,
+MCUTIR `0x2002C` 0xDD000900: Y on tables 0, Cb / Cr on tables 1) with the
+quantisation at `0x17C00` / `0x17D00` (plain Q, column by column) and the
+Huffman tables the driver stored as FTMCP100 multi-level lookup tables:
+AC at `0x18000` / `0x18800` (1024 entries), DC at `0x19000` / `0x19100`
+(128), root bits - 1 in VLDLUTR `0x20068` ([2:0] DC0, [6:4] AC0, [10:8]
+DC1, [14:12] AC1). An entry is 16 bits, two a word with the even one in
+[31:16]: bit 15 pointer, bit 14 valid, [13:11] n - 1, [9:0] the symbol
+(a leaf taking n more bits of the code) or the subtable's first entry (a
+pointer to an n-bit subtable). The model walks those tables back into
+code lengths, checks the code is the canonical one, and decodes the scan
+with the shared `jpeg-dec.c`; the picture goes out NV12 to the local
+DMA's addresses (`0x10500` Y, `0x10510` CbCr), a row the picture's width.
+Frame done (bit 25), or a VLD error (bit 29) for tables or data that do
+not decode. The vendor's kdrv_jpg.ko, run on the machine, decodes through
+it to the same pixels as open_kdrv_jpg.
+[opennovatek](https://github.com/OpenIPC/opennovatek)'s `open_h26xenc` and
+`open_kdrv_jpg` (NA51068) run their selftests and the encode path end to
+end (usr_proc, em, kflow_videoenc) on both machines.
+
+### VPE321, the scaler
+
+vpe321_drv.ko (and the open open_vpe321_drv) program it with a link list
+in NA51103's VPE command format: `0x8F000000 | offset` writes, a "next"
+(`1 << 29`) between the jobs of a list, `0` at the end. The list's
+address goes to 0x300, GLOCTL (0x000) bit 31 fires it; 0x400 bit 2
+(list done) and bit 0 are set at the end and SPI 4 raised (0x404 = 4,
+written back to clear). `-global nvt-engine.trace=on` logs every
+command. Each job is also scaled (`work=vpe321`, nvt-engine.c's header
+has the register layout, from the vendor module's register-definition
+tables): every enabled output (0x500 + 0x80 r, r >= 2 at 0xC00), column
+by column (0x800 + 0x20 k; the output's at 0x600 + 0x100 r), nearest
+neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and NV12 (UV after Y) sources and
+outputs, the window around the result in the background palette entry,
+the hole left alone. Not modelled: rotation, the compressed (SCE),
+16x16-tile and HEVC formats, the noise filters, sharpening, masks and
+motion detection; the multi-column phase (`sca_hstep_oft`) is ignored,
+so column seams can be a pixel off.
 
 ### Clocks and timers
 
@@ -2850,8 +2975,13 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 - LCD310 (the SDK's "lcd300", `0xFDA00000`, SPI 10): NA51103's
   `nvt-lcd300` model with `vtc=on`. The picture is the timing generator's:
   black while `0x800` bit 0 is clear, at the active size of `0x808` /
-  `0x810` [15:0]; plane formats ARGB1555 (1), RGB888 in 32 bits (2),
-  ARGB8888 (5), NV12 (9). `-display` / `screendump` show it.
+  `0x810` [15:0]; plane formats as both chips' vendor flcd300 codes
+  them: RGB565 (0), ARGB1555 (1), RGB888 in 32 bits (2), ARGB8888 (3),
+  1/2/4/8 bits a pixel through the palette (4..7; the palette RAM is 256
+  RGB565 entries two a word from `0xF000`, reset to white, yellow, cyan,
+  green, magenta, red, blue, black), YUV422 (8), NV12 (9); the colour
+  key (`0x150` + 8n) makes a channel's pixels of one colour transparent.
+  `-display` / `screendump` show it.
 - The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
   `hotplug=on`, a monitor plugged in (status bits 12-14 set), the PHY's
   registers storage. `trace=on` logs each write under `-d unimp`, as
@@ -2865,9 +2995,8 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 ### Not modelled on NT98323
 
-- The media engines: VCAP, VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
-  TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
-  scaler filters, blending and colour conversions (planes are scaled by
+- The media engines: TSE, LCD210 and the TV encoder (CVBS), the DSP and
+  CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
   nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
@@ -3254,7 +3383,8 @@ LCD300 scans out with the video. Two things the vendor driver depends on:
   its handler.
 
 Three input channels, `0x28` apart from `+0x10`: video (YUV 4:2:0, chroma
-plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor;
+plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor
+(2 bits a pixel through the palette, keyed with the colour key);
 control at `+0x24` (bit 31 enable, [3:0] format), sizes at `+0x08`/`+0x1C`.
 The output size is `+0x04`; the application picks 1280×1024. The model
 composes the enabled channels on the QEMU console;

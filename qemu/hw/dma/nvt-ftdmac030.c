@@ -9,7 +9,8 @@
  *   0x0C EAISR     error / abort ([7:0] error, [23:16] abort)
  *   0x10 EAICR     write 1 to clear
  *   0x14 TCRAW     0x18 EARAW      before the channels' masks
- *   0x1C CH_ENABLED   the channels running
+ *   0x1C CH_ENABLED   the channels running; writing a 0 bit stops that
+ *                    channel (nvt_audio.ko's way, with an abort)
  *   0x34 REVISION  0x38 FEATURE    0x50 WO_VALUE  the memset word
  *   0x100 + 0x20 n  channel n: CTRL, CFG, SRC, DST, LLP, CYC, STRIDE
  *
@@ -25,10 +26,17 @@
  *
  * A channel runs to the end of its chain as soon as it is started, unless
  * its CFG enables a handshake (bit 7 source, number [6:3]; bit 13
- * destination, number [12:9]): then it waits for that "drq" input to rise
- * -- the peripheral's request, e.g. the SPI020's once its command has data
- * -- and moves the whole chain then.  A bus error ends the chain with the
- * channel's error bit.
+ * destination, number [12:9]): then it moves a unit (one source-width
+ * read, the same bytes written) at a time while that "drq" input is up --
+ * the peripheral's request: the SPI020 pulses it once its command has data
+ * and so gets the whole chain; an audio SSP holds it while its FIFO has
+ * room and so paces a chain that loops for ever.  SRC, DST and CYC follow
+ * the transfer, and CFG [19:16] counts the descriptors loaded (wrapping
+ * at 16: the HDAL's audio driver polls it).  A bus error ends the chain
+ * with the channel's error bit.  Handshake work is bounded: past
+ * FTDMAC_HS_STEPS units and descriptor loads in one go (a looping or
+ * empty chain under a held request) the rest waits for a timer, so the
+ * guest keeps running.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -36,6 +44,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -79,6 +88,7 @@ enum { CH_CTRL, CH_CFG, CH_SRC, CH_DST, CH_LLP, CH_CYC, CH_STRIDE, CH_REGS };
 #define CFG_SRC_HS_EN       (1u << 7)
 #define CFG_DST_HS_EN       (1u << 13)
 #define FTDMAC_DRQS         16
+#define CFG_LLP_CNT         (0xFu << 16)
 
 #define CYC_TOTAL(x)        ((x) & 0x3FFFFF)
 #define EA_ERR(n)           (1u << (n))
@@ -87,6 +97,8 @@ enum { CH_CTRL, CH_CFG, CH_SRC, CH_DST, CH_LLP, CH_CYC, CH_STRIDE, CH_REGS };
 #define FTDMAC_REV          0x00010300
 #define FTDMAC_FEAT         0x00008108  /* 8 channels */
 #define FTDMAC_MAX_BLOCKS   65536       /* a looping chain stops here */
+#define FTDMAC_HS_STEPS     (1u << 20)  /* handshake work in one go */
+#define FTDMAC_HS_PAUSE_NS  100000      /* before the rest of it */
 
 struct NvtFtdmacState {
     SysBusDevice parent_obj;
@@ -98,6 +110,10 @@ struct NvtFtdmacState {
     uint32_t ch[FTDMAC_CHANNELS][CH_REGS];
     uint32_t tc_raw;
     uint32_t ea_raw;
+    uint32_t drq;       /* request lines up */
+    bool busy;          /* moving handshake data */
+    uint32_t steps;     /* units and descriptors moved in this go */
+    QEMUTimer *timer;   /* the rest of a go that ran out of steps */
 };
 
 static uint32_t nvt_ftdmac_tcisr(NvtFtdmacState *s)
@@ -220,8 +236,75 @@ static void nvt_ftdmac_run(NvtFtdmacState *s, int n)
         c[CH_CTRL] = le32_to_cpu(lld[3]) | CTRL_ENABLE;
         c[CH_CYC] = le32_to_cpu(lld[4]);
         c[CH_STRIDE] = le32_to_cpu(lld[5]);
+        c[CH_CFG] = (c[CH_CFG] & ~CFG_LLP_CNT) |
+                    ((c[CH_CFG] + (1u << 16)) & CFG_LLP_CNT);
     }
     c[CH_CTRL] &= ~CTRL_ENABLE;
+}
+
+/* The next descriptor of a handshake channel: false when it stops. */
+static bool nvt_ftdmac_next(NvtFtdmacState *s, int n)
+{
+    uint32_t *c = s->ch[n];
+    uint32_t lld[6];
+
+    if (!(c[CH_CTRL] & CTRL_MASK_TC)) {
+        s->tc_raw |= 1u << n;
+    }
+    s->steps++;
+    if (!c[CH_LLP] || dma_memory_read(s->as, c[CH_LLP], lld, sizeof(lld),
+                                      MEMTXATTRS_UNSPECIFIED)) {
+        if (c[CH_LLP]) {
+            s->ea_raw |= EA_ERR(n);
+        }
+        c[CH_CTRL] &= ~CTRL_ENABLE;
+        return false;
+    }
+    c[CH_SRC] = le32_to_cpu(lld[0]);
+    c[CH_DST] = le32_to_cpu(lld[1]);
+    c[CH_LLP] = le32_to_cpu(lld[2]);
+    c[CH_CTRL] = le32_to_cpu(lld[3]) | CTRL_ENABLE;
+    c[CH_CYC] = le32_to_cpu(lld[4]);
+    c[CH_STRIDE] = le32_to_cpu(lld[5]);
+    c[CH_CFG] = (c[CH_CFG] & ~CFG_LLP_CNT) |
+                ((c[CH_CFG] + (1u << 16)) & CFG_LLP_CNT);
+    return true;
+}
+
+/* One unit of a handshake channel: false when it stopped. */
+static bool nvt_ftdmac_unit(NvtFtdmacState *s, int n)
+{
+    uint32_t *c = s->ch[n];
+    uint32_t sw;
+    uint8_t buf[16];
+
+    while (!CYC_TOTAL(c[CH_CYC])) {
+        if (s->steps >= FTDMAC_HS_STEPS) {
+            return true;            /* empty descriptors: the rest later */
+        }
+        if (!nvt_ftdmac_next(s, n)) {
+            return false;
+        }
+    }
+    s->steps++;
+    sw = CTRL_SRC_WIDTH(c[CH_CTRL]);
+    if (dma_memory_read(s->as, c[CH_SRC], buf, sw, MEMTXATTRS_UNSPECIFIED) ||
+        dma_memory_write(s->as, c[CH_DST], buf, sw, MEMTXATTRS_UNSPECIFIED)) {
+        s->ea_raw |= EA_ERR(n);
+        c[CH_CTRL] &= ~CTRL_ENABLE;
+        return false;
+    }
+    if (!CTRL_SRC_FIXED(c[CH_CTRL])) {
+        c[CH_SRC] += sw;
+    }
+    if (!CTRL_DST_FIXED(c[CH_CTRL])) {
+        c[CH_DST] += sw;
+    }
+    c[CH_CYC] = (c[CH_CYC] & ~0x3FFFFFu) | (CYC_TOTAL(c[CH_CYC]) - 1);
+    if (!CYC_TOTAL(c[CH_CYC])) {
+        return nvt_ftdmac_next(s, n);
+    }
+    return true;
 }
 
 /* The handshake a channel waits on, or -1 */
@@ -238,21 +321,57 @@ static int nvt_ftdmac_drq_of(NvtFtdmacState *s, int n)
     return -1;
 }
 
+/* Serve the requests that are up, FTDMAC_HS_STEPS at most */
+static void nvt_ftdmac_pump(NvtFtdmacState *s)
+{
+    bool more = true;
+    int n;
+
+    if (s->busy) {
+        return;             /* the loop below sees it */
+    }
+    s->busy = true;
+    s->steps = 0;
+    while (more) {
+        if (s->steps >= FTDMAC_HS_STEPS) {
+            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      FTDMAC_HS_PAUSE_NS);
+            break;
+        }
+        more = false;
+        for (n = 0; n < FTDMAC_CHANNELS; n++) {
+            int l = nvt_ftdmac_drq_of(s, n);
+
+            if (!(s->ch[n][CH_CTRL] & CTRL_ENABLE) || l < 0 ||
+                !((s->drq >> l) & 1)) {
+                continue;
+            }
+            if (s->ch[n][CH_CTRL] & CTRL_2D) {
+                nvt_ftdmac_run(s, n);   /* 2D: the whole chain at once */
+                continue;
+            }
+            more |= nvt_ftdmac_unit(s, n);
+        }
+    }
+    s->busy = false;
+    nvt_ftdmac_update(s);
+}
+
+static void nvt_ftdmac_timer(void *opaque)
+{
+    nvt_ftdmac_pump(opaque);
+}
+
 static void nvt_ftdmac_drq(void *opaque, int line, int level)
 {
     NvtFtdmacState *s = opaque;
-    int n;
 
     if (!level) {
+        s->drq &= ~(1u << line);
         return;
     }
-    for (n = 0; n < FTDMAC_CHANNELS; n++) {
-        if ((s->ch[n][CH_CTRL] & CTRL_ENABLE) &&
-            nvt_ftdmac_drq_of(s, n) == line) {
-            nvt_ftdmac_run(s, n);
-        }
-    }
-    nvt_ftdmac_update(s);
+    s->drq |= 1u << line;
+    nvt_ftdmac_pump(s);
 }
 
 static uint64_t nvt_ftdmac_read(void *opaque, hwaddr offset, unsigned size)
@@ -323,6 +442,9 @@ static void nvt_ftdmac_write(void *opaque, hwaddr offset, uint64_t val,
         if (r == CH_CTRL && (val & CTRL_ENABLE) && !was &&
             nvt_ftdmac_drq_of(s, n) < 0) {
             nvt_ftdmac_run(s, n);   /* else it waits for its request */
+        } else if (r == CH_CTRL && (val & CTRL_ENABLE) && !was &&
+                   ((s->drq >> nvt_ftdmac_drq_of(s, n)) & 1)) {
+            nvt_ftdmac_drq(s, nvt_ftdmac_drq_of(s, n), 1);
         } else if (r == CH_CTRL && was && !(val & CTRL_ENABLE)) {
             s->ea_raw |= EA_ABT(n);     /* stopped while running */
         }
@@ -336,12 +458,23 @@ static void nvt_ftdmac_write(void *opaque, hwaddr offset, uint64_t val,
     case FTDMAC_EAICR:
         s->ea_raw &= ~val;
         break;
+    case FTDMAC_CH_ENABLED: {
+        /* nvt_audio.ko stops a channel by clearing its bit here */
+        int n;
+
+        for (n = 0; n < FTDMAC_CHANNELS; n++) {
+            if (!(val & (1u << n)) && (s->ch[n][CH_CTRL] & CTRL_ENABLE)) {
+                s->ch[n][CH_CTRL] &= ~CTRL_ENABLE;
+                s->ea_raw |= EA_ABT(n);
+            }
+        }
+        break;
+    }
     case FTDMAC_ISR:
     case FTDMAC_TCISR:
     case FTDMAC_EAISR:
     case FTDMAC_TCRAW:
     case FTDMAC_EARAW:
-    case FTDMAC_CH_ENABLED:
     case FTDMAC_REVISION:
     case FTDMAC_FEATURE:
         return;
@@ -372,6 +505,9 @@ static void nvt_ftdmac_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->ch, 0, sizeof(s->ch));
     s->tc_raw = s->ea_raw = 0;
+    s->drq = 0;             /* the peripherals' requests fall with them */
+    s->busy = false;
+    timer_del(s->timer);
     qemu_irq_lower(s->irq);
 }
 
@@ -384,8 +520,33 @@ static void nvt_ftdmac_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->as = &address_space_memory;
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_ftdmac_timer, s);
     qdev_init_gpio_in_named(DEVICE(obj), nvt_ftdmac_drq, "drq", FTDMAC_DRQS);
 }
+
+static void nvt_ftdmac_finalize(Object *obj)
+{
+    timer_free(NVT_FTDMAC030(obj)->timer);
+}
+
+static bool nvt_ftdmac_drq_needed(void *opaque)
+{
+    NvtFtdmacState *s = opaque;
+
+    return s->drq != 0 || timer_pending(s->timer);
+}
+
+static const VMStateDescription vmstate_nvt_ftdmac_drq = {
+    .name = TYPE_NVT_FTDMAC030 "/drq",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_ftdmac_drq_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(drq, NvtFtdmacState),
+        VMSTATE_TIMER_PTR(timer, NvtFtdmacState),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_nvt_ftdmac = {
     .name = TYPE_NVT_FTDMAC030,
@@ -397,6 +558,10 @@ static const VMStateDescription vmstate_nvt_ftdmac = {
         VMSTATE_UINT32(tc_raw, NvtFtdmacState),
         VMSTATE_UINT32(ea_raw, NvtFtdmacState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_ftdmac_drq,
+        NULL
     }
 };
 
@@ -413,6 +578,7 @@ static const TypeInfo nvt_ftdmac_info = {
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(NvtFtdmacState),
     .instance_init = nvt_ftdmac_init,
+    .instance_finalize = nvt_ftdmac_finalize,
     .class_init    = nvt_ftdmac_class_init,
 };
 

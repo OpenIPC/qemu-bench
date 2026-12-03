@@ -22,9 +22,18 @@
  * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
- * plugged in).  What is left is the media blocks (VCAP, VPE, DEI, OSG,
- * codecs, LCD210, TVE100, audio, DSP, CNN, GM2D, TSE): their windows read
- * as zero and are logged under -d unimp.
+ * plugged in, its EDID on I2C 3 as QEMU's i2c-ddc), the video capture
+ * block (nvt-vcap316, na51068=on: a test pattern a frame, motion
+ * detection), the encoders: the H.26x encoder's codec (nvt-media
+ * "venc", NA51103's engine generation) and the FTMCP100 JPEG codec
+ * (nvt-media "jpg68", encode and decode), the H.264 / H.265 decoder
+ * (nvt-h26xdec, na51068=on), the audio ports (nvt-ftssp010 SSP0/1/2/6
+ * on the two nvt-ftdmac020s and the FTDMAC030), and the HDAL media
+ * engines the open video-process drivers use (nvt-engine): the VPE321
+ * scaler (work=vpe321), the OSG, the DEI321 deinterlacer, and the GM2D
+ * 2D engine with the SSCA scaler.  What is left is the other media
+ * blocks (LCD210, TVE100, DSP, CNN, TSE): their windows read as zero
+ * and are logged under -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -37,6 +46,7 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
+#include "hw/display/i2c-ddc.h"
 #include "hw/i2c/i2c.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
@@ -69,6 +79,14 @@
 #define NA51068_SRAM_SIZE       0x80000
 
 #define NA51068_IRQ_TIMER       35
+#define NA51068_VPE321_BASE     0xFE2A0000
+#define NA51068_IRQ_VPE321      4
+#define NA51068_DEI321_BASE     0xFD800000  /* dei321@fd800000 */
+#define NA51068_IRQ_DEI321      18
+#define NA51068_GM2D_BASE       0xFAA00000  /* gm2d@faa00000, SPI 22 */
+#define NA51068_IRQ_GM2D        22
+#define NA51068_SSCA_BASE       0xFD500000  /* ssca@fd500000, SPI 28 */
+#define NA51068_IRQ_SSCA        28
 #define NA51068_NUM_IRQ         256
 
 /* The kernel's static windows, read as zero where nothing is modelled. */
@@ -207,10 +225,93 @@ static const struct {
 #define NA51068_IR_BASE         0xFE540000
 #define NA51068_IRQ_IR          65
 #define NA51068_THERMAL_BASE    0xFE2C0000
+#define NA51068_OSG_BASE        0xFD100000
+#define NA51068_IRQ_OSG         23
 #define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
 #define NA51068_IRQ_LCD300      10
+/* the codecs: h26xenc@fc600000 (its codec 0x3000 in), jpg@fac00000 */
+#define NA51068_VENC_BASE       0xFC603000
+#define NA51068_IRQ_VENC        7
+#define NA51068_JPG_BASE        0xFAC00000
+#define NA51068_IRQ_JPG         26
 #define NA51068_HDMI_BASE       0xFD900000
 #define NA51068_IRQ_HDMI        8
+#define NA51068_VCAP_BASE       0xF9D00000  /* "nvt,vcap316", reg 0x18000 */
+#define NA51068_IRQ_VCAP        5
+#define NA51068_H26XDEC_BASE    0xFCB00000  /* "nvt,h26xdec" */
+#define NA51068_IRQ_H26XDEC     27
+#define NA51068_HDMI_DDC_BUS    3   /* nvt_hdmi20.ko: i2c_get_adapter(3) */
+
+static char *na51068_audio_out;     /* audio-out= */
+
+/*
+ * Audio: FTSSP010 I2S/TDM ports, recorded through the two FTDMAC020s (one
+ * DMA channel per TDM channel) and played through the FTDMAC030 -- the
+ * request wiring nvt_audio.ko's route tables (dma_route_reqsel) give:
+ * FTDMAC020 #0 requests 0..7 SSP0 RX channels 0..7, 8..15 SSP1 RX 8..15;
+ * #1 requests 0..7 SSP0 RX 8..15, 8..15 SSP1 RX 0..7; FTDMAC030 request
+ * 2 SSP0 TX, 3 SSP1 TX, 4 SSP2 TX, 5 SSP2 RX channel 0, 6 SSP6 TX.
+ */
+static const struct {
+    hwaddr base;
+    int id;
+    uint32_t rate;
+} na51068_ssp[] = {
+    { 0xFA300000, 0, 8000 },
+    { 0xFA320000, 1, 8000 },
+    { 0xFE500000, 2, 8000 },
+    { 0xFE4C0000, 6, 48000 },   /* HDMI audio */
+};
+
+static void na51068_audio(MachineState *machine, qemu_irq *pic,
+                          DeviceState *dmac030)
+{
+    DeviceState *d20[2], *ssp[ARRAY_SIZE(na51068_ssp)];
+    static const hwaddr d20_base[2] = { 0xFA100000, 0xFA200000 };
+    static const int tx_req[] = { 2, 3, 4, 6 };
+    char name[32];
+    int n, k;
+
+    for (n = 0; n < 2; n++) {
+        d20[n] = qdev_new("nvt-ftdmac020");
+        snprintf(name, sizeof(name), "dma20%d", n);
+        object_property_add_child(OBJECT(machine), name, OBJECT(d20[n]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(d20[n]), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(d20[n]), 0, d20_base[n], 1);
+    }
+    for (n = 0; n < ARRAY_SIZE(na51068_ssp); n++) {
+        ssp[n] = qdev_new("nvt-ftssp010");
+        qdev_prop_set_uint32(ssp[n], "frame-rate", na51068_ssp[n].rate);
+        if (na51068_audio_out && *na51068_audio_out) {
+            g_autofree char *f = g_strdup_printf("%s-ssp%d.raw",
+                                                 na51068_audio_out,
+                                                 na51068_ssp[n].id);
+
+            qdev_prop_set_string(ssp[n], "tx-file", f);
+        }
+        snprintf(name, sizeof(name), "ssp%d", na51068_ssp[n].id);
+        object_property_add_child(OBJECT(machine), name, OBJECT(ssp[n]));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(ssp[n]), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(ssp[n]), 0,
+                                na51068_ssp[n].base, 1);
+        qdev_connect_gpio_out_named(ssp[n], "tx-drq", 0,
+            qdev_get_gpio_in_named(dmac030, "drq", tx_req[n]));
+    }
+    for (k = 0; k < 8; k++) {
+        /* SSP0 */
+        qdev_connect_gpio_out_named(ssp[0], "rx-drq", k,
+            qdev_get_gpio_in_named(d20[0], "drq", k));
+        qdev_connect_gpio_out_named(ssp[0], "rx-drq", k + 8,
+            qdev_get_gpio_in_named(d20[1], "drq", k));
+        /* SSP1 */
+        qdev_connect_gpio_out_named(ssp[1], "rx-drq", k,
+            qdev_get_gpio_in_named(d20[1], "drq", k + 8));
+        qdev_connect_gpio_out_named(ssp[1], "rx-drq", k + 8,
+            qdev_get_gpio_in_named(d20[0], "drq", k + 8));
+    }
+    qdev_connect_gpio_out_named(ssp[2], "rx-drq", 0,
+        qdev_get_gpio_in_named(dmac030, "drq", 5));
+}
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
 /*
  * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
@@ -288,6 +389,18 @@ static void na51068_set_boot_file(Object *obj, const char *value,
 {
     g_free(na51068_boot_file);
     na51068_boot_file = g_strdup(value);
+}
+
+static char *na51068_get_audio_out(Object *obj, Error **errp)
+{
+    return g_strdup(na51068_audio_out);
+}
+
+static void na51068_set_audio_out(Object *obj, const char *value,
+                                  Error **errp)
+{
+    g_free(na51068_audio_out);
+    na51068_audio_out = g_strdup(value);
 }
 
 static char *na51068_get_flash_file(Object *obj, Error **errp)
@@ -542,6 +655,11 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             i2c_slave_realize_and_unref(ee, (I2CBus *)qdev_get_child_bus(
                                         dev, "i2c"), &error_fatal);
         }
+        if (n == NA51068_HDMI_DDC_BUS) {
+            /* the monitor behind HDMI answers EDID reads (QEMU's default) */
+            i2c_slave_create_simple((I2CBus *)qdev_get_child_bus(dev, "i2c"),
+                                    TYPE_I2CDDC, 0x50);
+        }
     }
 
     dev = qdev_new("nvt-ftdmac030");
@@ -551,6 +669,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     /* the SPI020's DMA request is handshake 0 (the loader's NAND driver) */
     qdev_connect_gpio_out_named(flash, "drq", 0,
                                 qdev_get_gpio_in_named(dev, "drq", 0));
+    na51068_audio(machine, pic, dev);
 
     /* The SD host: a standard SDHCI 3.0, its vendor registers storage. */
     {
@@ -635,6 +754,61 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_THERMAL_BASE, 1);
 
     /*
+     * VPE321, the scaler ("nvt,vpe321", vpe321_drv.ko; the SDK's GPL
+     * vpe321_drv_hw.h / _ll.h): GLOCTL bit 31 fires the link list at
+     * 0x300 (bit 30 a single job), 0x400 the status, bit 0 frame done,
+     * bit 2 list done, written back to clear; no enable register.  The
+     * list is NA51103's VPE format (VPE321_LLCMD_*: 0x8F000000 | offset
+     * writes, 1 << 29 "next", 0 the end); every job of a list ("next",
+     * end) is scaled (work=vpe321, see nvt-engine.c).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-vpe321");
+    qdev_prop_set_uint32(dev, "size", 0x2000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0xC0000000);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x400);
+    qdev_prop_set_uint32(dev, "done-bits", 0x5);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x300);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0x1FFC); /* 32-bit: none */
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0x1FFC);
+    qdev_prop_set_string(dev, "work", "vpe321");
+    object_property_add_child(OBJECT(machine), "vpe321", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VPE321_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VPE321]);
+
+    /*
+     * The OSG ("nvt,nvt_osg", kdrv_osg.ko 1.02.2): NA51103's engine
+     * (the SDK's GPL osg_drv_reg_int.h is the same map) without the
+     * address bits 35:32 at 0x340.  Writing the list address to 0x30
+     * starts it; 0x70 the status, bit 0 done, written back; the lists
+     * are NA51103's (ll-format 2: writes 0x8000F000 | offset, 0x2 "run
+     * the job", 0x3 first for a rotation pass, 0 the end); GLB bit 3
+     * fires a single job.  Masks are drawn (work=osg).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-osg");
+    qdev_prop_set_uint32(dev, "size", 0x1000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x030);
+    qdev_prop_set_uint32(dev, "fire-mask", 0xFFFFFFF8);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x070);
+    qdev_prop_set_uint32(dev, "done-bits", 0x1);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x030);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0xFFFFFFF8);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0xFFC);  /* 32-bit: none */
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
+    qdev_prop_set_uint32(dev, "ll-format", 2);
+    qdev_prop_set_string(dev, "work", "osg");
+    qdev_prop_set_uint32(dev, "single-reg", 0x000);
+    qdev_prop_set_uint32(dev, "single-mask", 0x8);
+    object_property_add_child(OBJECT(machine), "osg", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_OSG_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_OSG]);
+
+    /*
      * The display path: LCD310 (the SDK's "lcd300") scans out over the
      * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210 and
      * the TVE100 (CVBS) stay in the unimplemented windows.
@@ -652,6 +826,111 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_HDMI_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_HDMI]);
+
+    /*
+     * The video capture block (vcap316_common.ko): NA51103's VCAP316
+     * model in NA51068's per-channel layout; its sync tick is SPI 5 and
+     * each frame is a test pattern (hw/misc/nvt-vcap316.c).
+     */
+    dev = qdev_new("nvt-vcap316");
+    qdev_prop_set_bit(dev, "na51068", true);
+    object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VCAP_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VCAP]);
+
+    /*
+     * The H.26x encoder (h26xenc.ko) is NA51103's engine generation with a
+     * wrapper in front: its codec registers sit 0x3000 into the tree's
+     * window, which nvt-media's "venc" models (link lists, the report,
+     * nvt-h26x.c's pictures); the wrapper stays unimplemented.  The JPEG
+     * codec is a Faraday FTMCP100: nvt-media's "jpg68".
+     */
+    dev = qdev_new("nvt-media");
+    qdev_prop_set_string(dev, "engine", "venc");
+    qdev_prop_set_uint32(dev, "size", 0x2000);
+    object_property_add_child(OBJECT(machine), "venc", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VENC_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VENC]);
+
+    dev = qdev_new("nvt-media");
+    qdev_prop_set_string(dev, "engine", "jpg68");
+    qdev_prop_set_uint32(dev, "size", 0x100000);
+    object_property_add_child(OBJECT(machine), "jpg", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_JPG_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_JPG]);
+
+    /*
+     * The H.264 / H.265 decoder (h26xdec.ko): NA51103's block in a 16 KiB
+     * window (nvt-h26xdec.c, na51068=on); H.265 out as the hardware's
+     * 16x2 tiles, as nothing here reads it back raster.
+     */
+    dev = qdev_new("nvt-h26xdec");
+    qdev_prop_set_bit(dev, "na51068", true);
+    qdev_prop_set_bit(dev, "hevc-16x2", true);
+    object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_H26XDEC_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_H26XDEC]);
+
+    /*
+     * DEI321, the deinterlacer (dei321_drv.ko, "nvt,dei321", SPI 18): the
+     * list's address at 0x180, CTRL (0x000) bit 31 fires it; 0x01C the
+     * status, which the driver writes 5 to before each fire and its ISR
+     * reads: bits 0 and 2 (frame and list done) complete the jobs, bits 1
+     * and 3 are errors; written back to clear.  No address bits above 31,
+     * no interrupt enable.  Commands: 0x8000F000 | offset writes, 0x2..
+     * "next" (address bits 31:24 in hi[7:0]), 0 the end -- nvt-engine's
+     * list format 0.  The fields are woven into the destination (work=dei).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-dei321");
+    qdev_prop_set_uint32(dev, "size", 0x1000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x01C);
+    qdev_prop_set_uint32(dev, "done-bits", 0x5);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x180);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0x184);
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
+    qdev_prop_set_string(dev, "work", "dei");
+    object_property_add_child(OBJECT(machine), "dei321", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_DEI321_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_DEI321]);
+
+    /*
+     * 2D graphics (the open driver's docs/gm2d.md): the GM2D, whose
+     * command lists also program the SSCA scaler beside it; the SSCA is
+     * NA51103's (nvt-engine work=ssca) without the UV address registers.
+     * gm2d.ko fires the SSCA with CTRL bit 1 from the GM2D's list, with
+     * its interrupt (INTEN 0x08 [31]) off.
+     */
+    dev = qdev_new("nvt-gm2d");
+    qdev_prop_set_uint64(dev, "ssca-base", NA51068_SSCA_BASE);
+    object_property_add_child(OBJECT(machine), "gm2d", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_GM2D_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_GM2D]);
+
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-ssca");
+    qdev_prop_set_string(dev, "work", "ssca");
+    qdev_prop_set_uint32(dev, "size", 0x100);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0x2);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x00C);
+    qdev_prop_set_uint32(dev, "en-reg", 0x008);
+    qdev_prop_set_uint32(dev, "done-bits", 0x80000000);
+    qdev_prop_set_uint32(dev, "delay-us", 10);
+    qdev_prop_set_bit(dev, "uv-follows", true);
+    object_property_add_child(OBJECT(machine), "ssca", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_SSCA_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_SSCA]);
 
     /*
      * The two DDR controllers with their arbiters (the tree's nvt_arb
@@ -745,6 +1024,11 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "flash-file", "SPI NOR image on the SPI020 (or a 128 / "  \
             "256 MiB SPI NAND image); writes go back to it");        \
+        object_class_property_add_str(OBJECT_CLASS(mc), "audio-out", \
+            na51068_get_audio_out, na51068_set_audio_out);           \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "audio-out", "prefix of the files the SSPs' playback "   \
+            "goes to (<prefix>-ssp<n>.raw, s16le)");                 \
         object_class_property_add(OBJECT_CLASS(mc), "eeprom-buses",  \
             "uint32", na51068_get_eeprom_buses,                      \
             na51068_set_eeprom_buses, NULL, NULL);                   \
