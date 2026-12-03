@@ -2072,10 +2072,33 @@ static const VMStateDescription vmstate_nvt_media = {
     }
 };
 
+static bool nvt_media_get_x264(Object *obj, Error **errp)
+{
+    return nvt_h26x_codes(true);
+}
+
+static bool nvt_media_get_x265(Object *obj, Error **errp)
+{
+    return nvt_h26x_codes(false);
+}
+
 static void nvt_media_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    /*
+     * Whether the H.26x engines code real pictures (x264 / x265 at build
+     * time) or write filler slices; the value in the text too, since
+     * -device help prints no getter's value.
+     */
+    object_class_property_add_bool(klass, "x264", nvt_media_get_x264, NULL);
+    object_class_property_set_description(klass, "x264",
+        nvt_h26x_codes(true) ? "read-only, on: H.264 pictures coded" :
+                               "read-only, off: H.264 filler slices");
+    object_class_property_add_bool(klass, "x265", nvt_media_get_x265, NULL);
+    object_class_property_set_description(klass, "x265",
+        nvt_h26x_codes(false) ? "read-only, on: H.265 pictures coded" :
+                                "read-only, off: H.265 filler slices");
     dc->realize = nvt_media_realize;
     dc->unrealize = nvt_media_unrealize;
     device_class_set_legacy_reset(dc, nvt_media_reset);

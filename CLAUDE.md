@@ -573,8 +573,11 @@ test pattern through IME's YUV to JPEG (`hw/misc/nvt-pixel.c`), and the
 graphics and ISE engines compute each job from their register file
 (`hw/misc/nvt-gfx.c`). The H.26x driver writes every parameter set
 and slice header itself; with x264 / x265 found by pkg-config at build
-time (CI has neither) `hw/misc/nvt-h26x.c` codes slices that fit them,
-and otherwise writes filler slices. Audio is `hw/misc/nvt-audio.c` (DAI +
+time (meson features `x264` / `x265`, auto; CI installs libx264-dev /
+libx265-dev, and every job running qemu-system-arm needs their runtime
+libraries) `hw/misc/nvt-h26x.c` codes slices that fit them, and
+otherwise writes filler slices. NA51103 / NA51068 (nvt-media `venc`)
+use the same code. Audio is `hw/misc/nvt-audio.c` (DAI +
 EAC). No register in either holds the sample rate; it comes from CG (PLL7
 and the 0x38 dividers, 256 x fs). The address / size registers queue the
 next buffer, and STOP follows the channel enable (CTRL bits 12..15),

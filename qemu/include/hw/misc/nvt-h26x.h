@@ -16,6 +16,9 @@ typedef struct {
     bool full;                  /* the buffer could not take the picture */
 } NvtH26xResult;
 
+/* whether pictures of the codec are coded (QEMU built with x264 / x265) */
+bool nvt_h26x_codes(bool h264);
+
 NvtH26x *nvt_h26x_new(void);
 void nvt_h26x_free(NvtH26x *h);
 

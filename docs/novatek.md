@@ -1327,13 +1327,23 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   them from its own copy. So a decoder always sees the driver's
   parameter sets, and real slices must fit them.
 
-  When pkg-config finds x264 / x265 at build time, each stream (keyed by
-  its BSDMA list) gets an encoder set up to match the driver's parameter
-  sets in everything the slice data depends on. The encoder's own headers
-  are parsed and checked against the driver's before it is used.
-  - **H.264:** the driver's slice header goes out unchanged. x264 is made
-    to code at its slice QP and deblocking. In CRF mode the forced QP is
-    exact; in CQP mode x264 would clamp it.
+  When pkg-config finds x264 / x265 at build time (meson features `x264`
+  / `x265`, auto: `configure -Dx264=disabled` builds without, `enabled`
+  insists; nvt-media's read-only `x264` / `x265` properties say which),
+  each stream (keyed by its BSDMA list) gets an encoder set up to match
+  the driver's parameter sets in everything the slice data depends on.
+  The encoder's own headers are parsed and checked against the driver's
+  before it is used.
+  - **H.264:** the driver's slice header goes out up to its deblocking
+    syntax, then x264's. x264 is made to code at its slice QP and
+    deblocking. In CRF mode the forced QP is exact; in CQP mode x264
+    would clamp it. x264 has no `disable_deblocking_filter_idc` 2 (no
+    filtering across slice edges), which a driver writes for a picture of
+    several slices; the decoder must filter as x264 did, or its reference
+    would drift from x264's.
+  - **Several H.264 slices** of whole MB rows (NA51103's slice split): x264
+    codes the picture in slices of the same MBs (`slice_max_mbs`), each
+    under the driver's slice of the same first MB.
   - **H.265:** the slice header is built from two sources.
     - From the driver's: NAL type, POC and reference set.
     - From x265's: slice type, QP, SAO, deblocking and merge candidates.
@@ -1341,7 +1351,14 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
       runs in CRF with a small AQ strength, the picture QP still forced.
 
   The source is NV12 at `0x024` / `0x028`, with the line offsets in words
-  at `0x084`, padded to the coded size.
+  at `0x084`, padded to the coded size. `FUNC_CFG` `[10:9]` 1 / 2 (NA51103's
+  rotation) turn it a quarter counter-clockwise / clockwise: the source is
+  the coded picture transposed. 3 is not modelled (filler).
+
+  The slice data is filler, not coded, where the encoders cannot follow
+  the driver: a P picture whose reference (`0x034`) is not the picture
+  before's reconstruction (temporal layers, a long-term reference), H.265
+  in several slices, other tile layouts, a compressed or direct source.
 
   **Tiled H.265.** At 2880x1620 the driver codes H.265 in tile columns:
   - one row of two columns, 1472 and 1408 pixels;
@@ -2665,7 +2682,10 @@ not decode. The vendor's kdrv_jpg.ko, run on the machine, decodes through
 it to the same pixels as open_kdrv_jpg.
 [opennovatek](https://github.com/OpenIPC/opennovatek)'s `open_h26xenc` and
 `open_kdrv_jpg` (NA51068) run their selftests and the encode path end to
-end (usr_proc, em, kflow_videoenc) on both machines.
+end (usr_proc, em, kflow_videoenc) on both machines. The pictures are
+NA51089's model's (`nvt-h26x.c`): real with x264 / x265 built in, which
+the selftests' logged streams show when decoded (`venc_psnr.py`, run by
+opennovatek's `qemu-boot.sh`).
 
 ### VPE321, the scaler
 
@@ -3548,6 +3568,19 @@ read with Ghidra.
 
     The model codes a picture at its job's op 2, and raises finish (`0x004`
     bit 0) after the last job, or buffer full (bit 12).
+  - **Pictures** are NA51089's (`nvt-h26x.c`): with x264 / x265 built in,
+    real slices under the driver's parameter sets and slice headers (its
+    BSDMA list, as on NA51089), else filler slices. The driver
+    (opennovatek's `open_kdrv_venc`) writes the whole access unit's
+    headers -- SPS / PPS (VPS) on an IDR, a slice header for each slice --
+    and the engine appends the slice data; the bitstream length goes to the
+    report (`0xD14` + `0x18`) and the NAL length list (`0x068`). The qtest
+    codes three pictures of a moving source each way under the open
+    driver's headers (H.264 in two slices) and decodes them with ffmpeg
+    (luma PSNR about 51 dB at QP 26). opennovatek's `venc_selftest` /
+    `venc_e2e` log their pictures (`dump_bs`), and its `venc_psnr.py`
+    decodes them against their source; temporal-layer / long-term
+    streams stay filler.
 
 The U-Boot boot logo ("load jpeg err." on the NBD80N36RA-KL dump) is a
 software decoder (`nvt_logo/jpg.c`), not this engine. That dump's logo
@@ -3933,8 +3966,9 @@ do (bit-banged through the GPIO registers, the 1-Wire slots on
   them up at boot, and live view, the single-channel view, recording and
   playback use none of them.
 - The encoder's coding is NA51089's (`nvt-h26x.c`; with x264 / x265 built
-  in, real pictures). The firmware never encodes on these boots, so only
-  the qtest's list jobs drive it.
+  in, real pictures). The firmware never encodes on these boots; the
+  qtest's list jobs and its coded pictures (the open driver's headers,
+  decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
 - Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID, the
   CVBS output (LCD200, TVE100), the LCD300's cursor and colour pipeline.
