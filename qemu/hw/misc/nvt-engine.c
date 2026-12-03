@@ -578,10 +578,15 @@ static void nvt_ssca_job(NvtEngineState *s)
         (ofmt >= 5 && ofmt <= 6 && !ouv)) {
         return;
     }
-    irow = g_malloc(ilofs);
-    iuvrow = g_malloc(ilofs);
-    orow = g_malloc(olofs);
-    ouvrow = g_malloc(olofs);
+    /*
+     * An odd width's last pixel still takes its whole 4:2:2 pair (up to
+     * 2 bytes past w * 2) or 4:2:0 CbCr pair (1 past w): room for them;
+     * only the line's w * bpp bytes come from and go to memory.
+     */
+    irow = g_malloc0(ilofs + 4);
+    iuvrow = g_malloc0(ilofs + 4);
+    orow = g_malloc0(olofs + 4);
+    ouvrow = g_malloc0(olofs + 4);
     for (y = 0; y < oh; y++) {
         uint32_t sy = MIN((uint64_t)y * vstep >> 16, ih - 1);
         bool uvline = ofmt >= 5 && ofmt <= 6 && !(y & 1);
@@ -646,7 +651,8 @@ static void nvt_osg_job(NvtEngineState *s)
     }
     mw = MIN(mw, tw - mx);
     mh = MIN(mh, th - my);
-    line = g_malloc(stride);
+    /* an odd tw's last 4:2:2 pair reaches 2 bytes past the stride */
+    line = g_malloc0(stride + 4);
     for (y = my; y < my + mh; y++) {
         bool edge_row = y < my + border || y >= my + mh - border;
 

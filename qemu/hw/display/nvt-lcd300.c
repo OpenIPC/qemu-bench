@@ -85,6 +85,8 @@ struct NvtLcd300State {
     QEMUTimer *vsync;
     uint32_t regs[LCD_SIZE / 4];
     uint32_t width, height;
+    uint32_t *desk;                     /* the desktop, kept between frames */
+    uint32_t desk_w, desk_h;
     bool trace;
     bool vtc;
 };
@@ -189,7 +191,8 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
     switch (fmt) {
     case FMT_YUV420SP: {
         uint32_t ystride = w + *reg(s, base + LCD_CH_Y_OFS);
-        uint32_t cstride = (w & ~1) + *reg(s, base + LCD_CH_CBR_OFS);
+        /* a CbCr pair per two pixels, the last one whole for an odd w */
+        uint32_t cstride = ROUND_UP(w, 2) + *reg(s, base + LCD_CH_CBR_OFS);
         hwaddr a1 = *reg(s, base + LCD_CH_ADDR1) +
                     *reg(s, base + LCD_CH_CBR_XY);
 
@@ -197,7 +200,7 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                            MEMTXATTRS_UNSPECIFIED, tmp, w);
         address_space_read(&address_space_memory,
                            a1 + (hwaddr)(sy / 2) * cstride,
-                           MEMTXATTRS_UNSPECIFIED, ctmp, w + 1);
+                           MEMTXATTRS_UNSPECIFIED, ctmp, ROUND_UP(w, 2));
         for (x = 0; x < w; x++) {
             out[x] = yuv2rgb(tmp[x], ctmp[x & ~1], ctmp[x | 1]);
         }
@@ -312,7 +315,7 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
 {
     uint32_t bg = *reg(s, LCD_OUT_SIZE), mix = *reg(s, LCD_MIXER);
     uint32_t dw = bg & 0xFFF, dh = (bg >> 16) & 0xFFF, x, y;
-    g_autofree uint32_t *desk = NULL;
+    uint32_t *desk;
     int l;
 
     for (y = 0; y < h; y++) {
@@ -325,7 +328,14 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
         dw = w;
         dh = h;
     }
-    desk = g_malloc0((size_t)dw * dh * 4);
+    if (dw != s->desk_w || dh != s->desk_h) {
+        g_free(s->desk);
+        s->desk = g_new(uint32_t, (size_t)dw * dh);
+        s->desk_w = dw;
+        s->desk_h = dh;
+    }
+    desk = s->desk;
+    memset(desk, 0, (size_t)dw * dh * 4);
     if ((mix & 0x3F) == 0) {
         mix = 0x24;                         /* never set: in channel order */
     }
@@ -447,6 +457,13 @@ static void nvt_lcd300_realize(DeviceState *dev, Error **errp)
               LCD_REFRESH_NS);
 }
 
+static void nvt_lcd300_finalize(Object *obj)
+{
+    NvtLcd300State *s = NVT_LCD300(obj);
+
+    g_free(s->desk);
+}
+
 static void nvt_lcd300_init(Object *obj)
 {
     NvtLcd300State *s = NVT_LCD300(obj);
@@ -488,6 +505,7 @@ static const TypeInfo nvt_lcd300_info = {
     .parent         = TYPE_SYS_BUS_DEVICE,
     .instance_size  = sizeof(NvtLcd300State),
     .instance_init  = nvt_lcd300_init,
+    .instance_finalize = nvt_lcd300_finalize,
     .class_init     = nvt_lcd300_class_init,
 };
 

@@ -208,7 +208,13 @@ static const NvtDecRegs nvt_hevc_regs_90 = {
  * was started with (where its picture goes), until the picture comes.
  */
 #define DEC_PENDING         16
-#define DEC_HIST_MAX        64          /* packets since the last IRAP kept */
+/*
+ * The packets since the last IRAP kept for replays.  The cap bounds a
+ * replay's cost; past it, until the next IRAP, a held picture still goes
+ * to its own job's buffers, when libavcodec releases it (a job or more
+ * late).  Streams without reordering are never held, never replayed.
+ */
+#define DEC_HIST_MAX        64
 #define DEC_HIST_BYTES      (16 * MiB)
 
 typedef struct NvtDecPending {

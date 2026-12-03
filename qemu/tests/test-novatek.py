@@ -4275,6 +4275,19 @@ def test_na51103_vp_engines(qt):
           (b'\x60\x70\x80\x90', bytes(4)))
     qt.writel(osg + 0x70, 1)
 
+    # an odd 4:2:2 target width (5): a mask on the last column takes the
+    # last pair's Cb and Y0, and nothing past the line
+    clear(dst, 5 * 4 * 2)
+    for o, v in [(0x010, dst), (0x00C, 4), (0x014, 5),
+                 (0x01C, 1 << 16 | 1), (0x020, 1 << 16 | 4),
+                 (0x028, 0x90807060), (0x024, 7 << 4), (0x344, 0)]:
+        qt.writel(osg + o, v)
+    qt.writel(osg + 0x000, 0x60001 | 1 << 7 | 1 << 3)
+    qt.step(5 * 1000 * 1000)
+    check('OSG: an odd 4:2:2 width, the mask on its last column',
+          qt.read(dst + 10, 12), bytes(8) + b'\x60\x70' + bytes(2))
+    qt.writel(osg + 0x70, 1)
+
     # ---- SSCA: 8x4 4:2:0 (UV) to 4x2, then YUYV to UYVY, as list and
     # single job
     sc = 0x2F0310000
@@ -4304,6 +4317,31 @@ def test_na51103_vp_engines(qt):
     qt.step(5 * 1000 * 1000)
     check('SSCA single job (CTRL bit 1): YUYV to UYVY, 1:1',
           qt.read(dst, 8), b'\x20\x10\x40\x30\x60\x50\x80\x70')
+    qt.writel(sc + 0x0C, 0xC0000000)
+
+    # odd widths at tight line offsets: YUYV 3x2 (the last pair cut), then
+    # 4:2:0 3x2; w * bpp bytes a line, nothing past them
+    qt.write(src, bytes(range(0x10, 0x1C)))
+    qt.write(src + 0x100, bytes(range(0x80, 0x86)))
+    clear(dst, 0x200, 0xEE)
+    for o, v in [(0x004, 3 | 3 << 4), (0x020, 2 << 16 | 3), (0x028, 6),
+                 (0x02C, src), (0x030, 0), (0x034, 0), (0x038, 0),
+                 (0x064, 2 << 16 | 3), (0x070, 6), (0x074, dst)]:
+        qt.writel(sc + o, v)
+    qt.writel(sc + 0x000, 2)
+    qt.step(5 * 1000 * 1000)
+    check('SSCA: YUYV, width 3, line offset 6: 1:1',
+          qt.read(dst, 13), bytes(range(0x10, 0x1C)) + b'\xee')
+    qt.writel(sc + 0x0C, 0xC0000000)
+    clear(dst, 0x200, 0xEE)
+    for o, v in [(0x004, 5 | 5 << 4), (0x028, 3), (0x09C, src + 0x100),
+                 (0x098, 0), (0x070, 3), (0x0A4, dst + 0x100), (0x0A0, 0)]:
+        qt.writel(sc + o, v)
+    qt.writel(sc + 0x000, 2)
+    qt.step(5 * 1000 * 1000)
+    check('SSCA: 4:2:0, width 3, line offset 3: Y, the UV row\'s pair',
+          (qt.read(dst, 7), qt.read(dst + 0x100, 3)),
+          (bytes(range(0x10, 0x16)) + b'\xee', b'\x80\x81\xee'))
     qt.writel(sc + 0x0C, 0xC0000000)
 
 
@@ -5521,6 +5559,21 @@ def test_nt98323_display(qemu, tmp):
             return tuple(px[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
         check('timing generator on: plane 0 RGB888, red left, blue right',
               (pixel(40, 120), pixel(280, 120)), ((255, 0, 0), (0, 0, 255)))
+        # NV12 3 pixels wide: a CbCr row is 4 bytes (the last pair whole),
+        # so row 1 (lines 2, 3) starts 4 bytes in: red / green, then blue
+        red, green, blue = (90, 240), (54, 34), (240, 110)
+        qt.write(fb, bytes([128] * 12))
+        qt.write(fb + 0x100, bytes(red + green + blue + blue))
+        qt.writel(NA51068_LCD + 0x014, fb + 0x100)
+        qt.writel(NA51068_LCD + 0x018, 4 << 16 | 3)
+        qt.writel(NA51068_LCD + 0x034, 1 << 31 | 9)
+        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-nv12.ppm'),
+                                  320 * 240 * 3)
+        def hue(p):
+            return max(range(3), key=lambda i: p[i])
+        check('NV12, odd width: CbCr rows a rounded-up width apart',
+              [hue(pixel(x, y)) for y in (0, 2) for x in (0, 2)],
+              [0, 1, 2, 2])
     finally:
         qt.close()
 

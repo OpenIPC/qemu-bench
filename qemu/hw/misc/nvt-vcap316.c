@@ -358,7 +358,8 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
         return;
     }
     s->ext_t[i] = et * fields;      /* frame lines for vcap_pixel */
-    buf = g_malloc(w * 2);
+    /* an odd width: the last 4:2:2 pair is built whole, w * 2 bytes go out */
+    buf = g_malloc((w + 1) * 2);
     for (f = 0; f < fields; f++) {
         hwaddr a = f ? s->addr1[i] : s->addr0[i];
 
@@ -391,7 +392,8 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
         hwaddr a = (f ? s->addr1[i] : s->addr0[i]) + s->uvofs[i];
 
         for (y = 0; y < h / 2; y++) {
-            uint32_t py = (fields == 2 ? y * 2 + f : y) * 2;
+            /* the field's luma lines 2y and 2y+1, as frame lines */
+            uint32_t py = fields == 2 ? y * 4 + f : y * 2;
             uint8_t yv;
 
             for (x = 0; x < w; x += 2) {
@@ -599,12 +601,14 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
     NvtVcap316State *s = opaque;
     hwaddr w = off & ~3;
     uint32_t sh = (off & 3) * 8, m = size == 4 ? ~0u : ((1u << (size * 8)) - 1) << sh;
-    uint32_t v = (uint32_t)val << sh, old;
+    uint32_t v = (uint32_t)val << sh, old, ts;
     int ch, p;
 
     if (off >= VCAP_REGS) {
         return;
     }
+    /* the timestamp so far, by the hold and divider before this write */
+    ts = ts_now(s);
     old = *reg(s, w);
     if (is_w1c(w)) {
         *reg(s, w) &= ~(v & m);
@@ -617,7 +621,7 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
     case SYNC_DIV:
         if (w == GCTRL0 && ((old ^ *reg(s, w)) & GCTRL0_TIMER_HOLD)) {
             /* the timestamp timer stops and restarts with the hold */
-            s->ts_base = ts_now(s);
+            s->ts_base = ts;
             s->ts_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         }
         vcap_tick_arm(s);
@@ -633,7 +637,7 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
         s->ts_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         break;
     case TS_DIV:
-        s->ts_base = ts_now(s);
+        s->ts_base = ts;
         s->ts_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         break;
     case PATH_STOP0:

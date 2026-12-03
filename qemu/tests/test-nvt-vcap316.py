@@ -117,6 +117,22 @@ def test_tick_and_timers(v):
     v.w(0x654C, 0xFFFFFFFF)
     t = v.r(0x6704)
     check('timestamp counts ms from the preset', 1010 <= t <= 1014, True)
+    # a divider or hold change keeps the count it has reached
+    v.w(0x645C, 0)
+    v.step(10000000)                       # 10 ms at 1 kHz
+    v.w(0x6458, 5999)                      # 2 kHz from here
+    check('divider change: the count goes on from where it was',
+          v.r(0x6704), 10)
+    v.step(10000000)
+    check('then at the new rate', v.r(0x6704), 30)
+    v.w(0x6400, 0x8)
+    check('hold: the count stays where it got to', v.r(0x6704), 30)
+    v.step(10000000)
+    check('held for 10 ms', v.r(0x6704), 30)
+    v.w(0x6400, 0)
+    v.step(5000000)
+    check('released: on from it', v.r(0x6704), 40)
+    v.w(0x6458, 11999)
     v.w(0x6404, 1 << 28 | 1 << 24)
     check('single fire reads 0', v.r(0x6404), 1 << 24)
     v.w(0x6618, 0xFFFFFFFF)
@@ -128,7 +144,7 @@ def test_tick_and_timers(v):
 
 
 def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
-               w, h):
+               w, h, addr1=None):
     """The driver's shape: normal table -> update table -> NEXT_LLI."""
     b = ch * 0x240
     be = 0xC if p & 1 else 0x3
@@ -137,7 +153,8 @@ def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
     v.slot(normal + 0, 0, ctrl_ptr(1, ch, p, 0))
     v.slot(normal + 1, 0, ctrl_ptr(3, ch, p, 0))
     v.slot(normal + 2, addr, ctrl_reg(2, ch, 0xF, b + 0x1B0 + p * 0x10))
-    v.slot(normal + 3, addr, ctrl_reg(2, ch, 0xF, b + 0x1B4 + p * 0x10))
+    v.slot(normal + 3, addr if addr1 is None else addr1,
+           ctrl_reg(2, ch, 0xF, b + 0x1B4 + p * 0x10))
     v.slot(normal + 4, skip, ctrl_reg(2, ch, 0xF, b + 0x1B8 + p * 0x10))
     v.slot(normal + 5, uvofs, ctrl_reg(2, ch, 0xF, b + 0x1BC + p * 0x10))
     v.slot(normal + 6, half(subch), ctrl_reg(2, ch, be, b + p // 2 * 4))
@@ -253,6 +270,74 @@ def test_lli(v):
     check('stopped: no frame written, no frame end',
           (v.qt.read(BUF, 4), v.r(0x663C) & 1 << ch, v.rslot(0x10)[0] & 1),
           (b'\xee' * 4, 0, 0))
+
+    # an odd width (5): two whole pairs, then the last pixel's Cb and Y;
+    # 2 * w bytes a line, nothing past them
+    ODD = BUF + 0x7000
+    v.qt.write(ODD, b'\xee' * 0x100)
+    frame_list(v, ch, 0, 0x28, 0xD0, 0x44, 0x45, ODD, 6, 0, 0x0002, 5, 3)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + 0x238) == 0x45 * 8)
+    v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+    cr = (v.rslot(0x28)[0] >> 16) & 0xFF
+    cb = 0x40 + ch * 8
+    want = b''.join(bytes([cb, y, cr, 1 + y, cb, 2 + y, cr, 3 + y, cb, 4 + y]) +
+                    b'\xee' * 6 for y in range(3))
+    check('odd width YUV422: w * 2 bytes a line, the last pair cut',
+          v.qt.read(ODD, len(want) + 4), want + b'\xee' * 4)
+
+    # interlaced YUV420 with a top border: field f's CbCr row y is its luma
+    # rows 2y and 2y + 1, frame lines 4y + f, so field 1's first CbCr row
+    # is border, like its first luma row (frame line 1)
+    v.w(0x6010, 1)                          # VI0 ch1 interlaced
+    v.w(b + 0x200 + 3 * 8, 3 | 1 << 16)     # palette 3, a line on top
+    v.w(b + 0x204 + 3 * 8, 0)
+    F0, F1 = BUF + 0x7400, BUF + 0x7800
+    v.qt.write(F0, b'\xee' * 0x800)
+    v.slot(0x62, 0, ctrl_reg(0, ch, 0xC, b + 4))
+    v.ww16(b + 0x238 + 6, 0x62 * 8)
+    frame_list(v, ch, 3, 0x30, 0xE0, 0x62, 0x63, F0, 0, 0x80,
+               0x0802 | 1 << 14, 8, 4, addr1=F1)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + 0x23E) == 0x63 * 8)
+    v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+    v.w(0x6010, 1 << 4 | 1)
+    cr = (v.rslot(0x30)[0] >> 16) & 0xFF
+    cb = 0x40 + ch * 8 + 6
+    for f, a in ((0, F0), (1, F1)):
+        check('interlaced field %d: luma rows 0, 1 (frame lines %d, %d)'
+              % (f, f, 2 + f),
+              v.qt.read(a, 16), b'\x1f' * 8 + bytes(x + f for x in range(8)))
+        check('interlaced field %d: CbCr row 0 the border, row 1 the picture'
+              % f, v.qt.read(a + 0x80, 16),
+              b'\x20\x30' * 4 + bytes([cb, cr]) * 4)
+
+    # 0x6414 stops channels 8..15: ch 12's frame dropped, ch 4's not
+    A = {4: BUF + 0x8000, 12: BUF + 0x9000}
+    for n, c in enumerate((4, 12)):
+        cfg = 0x6000 + c // 4 * 0x28 + 8 + c % 4 * 8
+        v.w(cfg, 1 << 4 | 1)
+        v.w(cfg + 4, 240 << 16 | 320)
+        v.slot(0x120 + 2 * n, 0, ctrl_reg(0, c, 0x3, c * 0x240))
+        v.ww16(c * 0x240 + 0x238, (0x120 + 2 * n) * 8)
+        v.ww16(c * 0x240 + 0x230, (0x120 + 2 * n) * 8)
+        v.qt.write(A[c], b'\xee' * 0x100)
+    v.w(0x6408, 1 << ch | 1 << 4 | 1 << 12)
+    for n, c in enumerate((4, 12)):
+        frame_list(v, c, 0, 0x100 + 8 * n, 0x110 + 8 * n, 0x120 + 2 * n,
+                   0x121 + 2 * n, A[c], 0, 0, 0x0002, 16, 2)
+    v.step_until(lambda: v.rw16(12 * 0x240 + 0x238) == 0x123 * 8)
+    check('ch 4 and ch 12 both in flight',
+          (v.rw16(4 * 0x240) & 2, v.rw16(12 * 0x240) & 2), (2, 2))
+    v.w(0x6414, 1 << 16)                    # ch 12 = 8 + 4: bits 19:16
+    v.w(0x6414, 0)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step(2 * FRAME_NS)
+    check('0x6414 bit 16: ch 12 dropped, ch 4 written',
+          (v.qt.read(A[12], 4), v.r(0x663C) >> 12 & 1,
+           v.qt.read(A[4], 1) != b'\xee', v.r(0x663C) >> 4 & 1),
+          (b'\xee' * 4, 0, True, 1))
+    v.w(0x6408, 1 << ch)
 
 
 def sq_mbs(n, xn, yn, sz):

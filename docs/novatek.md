@@ -3361,6 +3361,11 @@ holds pictures back for reordering (B-frames, and H.265's
 `sps_max_num_reorder_pics`) where the hardware writes a job's picture
 when the job ends, so for a picture still held the model replays the
 access units since the last IRAP into a fresh decoder and drains it.
+That history is capped (64 access units or 16 MiB): past the cap, until
+the next IRAP, a held picture is written to its own job's buffers when
+libavcodec releases it, a job or more after that job ended. Streams
+without reordering (`sps_max_num_reorder_pics` 0, no B-frames, as the
+cameras send) are never held and never replayed.
 The bitstream block is read whole, `{count, {address, length}...}`, its
 pieces in order: open_h26xdec gives a bitstream that wrapped its ring
 buffer as two.
@@ -3523,9 +3528,10 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 
 ### Not modelled on NT98332
 
-- VCAP (capture) has no model and reads as zero. Neither NVR has a capture
-  input: NT98332 loads no VCAP driver, and NT98633's never reaches the
-  hardware. The VPE does the fill and the NV12 scale (crops, columns,
+- VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
+  every NA51103 map instantiates it), but neither NVR has a capture
+  input: NT98332's firmware loads no VCAP driver, and NT98633's never
+  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
   outputs, flips), not rotation, sharpening or noise reduction. The OSG
   draws masks only, the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
