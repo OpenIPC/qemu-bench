@@ -22,9 +22,15 @@
  * the top; bit 0 follows once the driver has taken bit 8 (its done path
  * checks against what its start path read back).  The channels' formats:
  * NV12 (SCAN), and the tile modes majestic asks for, in the packing
- * hw/misc/fh-v200-tile.h shares with the VEU and JPEG models.  The loop
+ * hw/misc/fh-v200-tile.h shares with the VEU and JPEG models.  BLK, the
+ * macroblock format (VO mode 0: FH865x's Longse application asks for it),
+ * gives each line register the pitch of a row of macroblocks -- 16 luma
+ * lines, 8 chroma -- and the VEU reads the buffer with F+0x1E8 the
+ * macroblocks per row; the twin paints it as NV12 with those pitches over
+ * 16 and 8, which is what its VEU and JPEG models read.  The loop
  * buffers to the VEU and JPEG (0xE7400000 / 0xE8700000, IRQ 15 / 22) are
- * for a mode the drivers leave off: plain registers here.
+ * plain registers here: a channel the driver points at the loop window
+ * (FH865x's "cirbuf_on" main stream) is not painted.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -261,6 +267,24 @@ static void vpu_write_tile(hwaddr ya, unsigned unit, int w, int h,
     }
 }
 
+/*
+ * Whether a channel's output is the loop buffer's window: vpu.ko's
+ * vpu_loopbuf_init_cfg() points the channel at addresses from 0xA0000000
+ * (loop +0x14 / +0x18) that the loop block maps onto a ring of macroblock
+ * rows in DDR (+0x1C / +0x20, sizes at +0x24), enabled by +0x40 bit 0.
+ */
+static bool vpu_in_loop(FhV200VpuState *s, uint32_t ya)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        if ((s->loop[i][0x40 / 4] & 1) && ya == s->loop[i][0x14 / 4]) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void vpu_paint(FhV200VpuState *s)
 {
     int c;
@@ -274,6 +298,11 @@ static void vpu_paint(FhV200VpuState *s)
         g_autofree uint8_t *y = NULL, *cb = NULL, *cr = NULL;
 
         if (!(s->regs[R_EN / 4] & (1u << vpu_en_bit[c])) || !O[0]) {
+            continue;
+        }
+        if (vpu_in_loop(s, O[0])) {
+            qemu_log_mask(LOG_UNIMP, "fh-v200-vpu: channel %d writes the "
+                          "loop buffer, not painted\n", c);
             continue;
         }
         w &= ~1;
@@ -291,6 +320,10 @@ static void vpu_paint(FhV200VpuState *s)
         } else if (mode == 1) {
             vpu_write_nv12(O[0], extract32(O[1], 0, 17), O[2],
                            extract32(O[3], 0, 17), w, h, y, cb, cr);
+        } else if (mode == 0) {
+            /* BLK: the twin's raster stand-in, pitches per line */
+            vpu_write_nv12(O[0], extract32(O[1], 0, 17) / 16, O[2],
+                           extract32(O[3], 0, 17) / 8, w, h, y, cb, cr);
         } else {
             qemu_log_mask(LOG_UNIMP, "fh-v200-vpu: channel %d VO mode %u\n",
                           c, mode);

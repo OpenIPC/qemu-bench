@@ -699,12 +699,23 @@ accepts that SPS: the 8x8 defaults are 16 at DC and 4x4 is flat, so its
 DC-only intra blocks scale as before, and `scale_m()` applies the defaults
 to AC and inter residuals.
 
-Open on FH865x:
-- The application asks the VPU for `VPU_VOMODE_BLK` (0), the macroblock
-  output format, which is not modelled. The VPU paints nothing in that mode,
-  so the encoded pictures are flat (decodable H.265, an all-zero source).
-- Only the 1280x720 channel submits jobs. The 1920x1080 channel (VPU
-  capture 2304x1296) does not.
+The application asks the VPU for `VPU_VOMODE_BLK` (0), the macroblock
+format. Its line registers then hold the pitch of a row of macroblocks:
+O+0x04 = width × 16 for luma, O+0x0C = width × 8 for chroma (`0x5000` /
+`0x2800` at 1280x720). The VEU reads the same buffer, with F+0x1E8 being
+the number of macroblocks per row. The twin paints BLK as NV12 with those
+pitches divided by 16 and 8. The buffer is the same size and the strides
+are what its VEU and JPEG models read, so the 1280x720 stream carries the
+scene: 2931 pictures, I and P, all decodable, in a 160 s run.
+
+Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
+gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the
+channel at a window from 0xA0000000 (loop +0x14 / +0x18) that the loop block
+(0xE7400000) maps onto a ring of macroblock rows in DDR (+0x1C / +0x20,
+36 rows), enabled by +0x40 bit 0. The VEU then consumes rows as the
+"last block" interrupts (15 / 22) hand them over. That handshake is not
+modelled: the VPU leaves such a channel unpainted (0xA0000000 is the
+kernel's memory), and the channel submits no jobs.
 
 ## Not modelled
 
