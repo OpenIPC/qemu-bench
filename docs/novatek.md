@@ -2558,6 +2558,9 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | Audio SSP0 / SSP1 / SSP2 / SSP6 (FTSSP010, I2S/TDM) | `0xFA300000` / `0xFA320000` / `0xFE500000` / `0xFE4C0000` | | `nvt-ftssp010`, `/machine/ssp0..6`; `audio-out=<prefix>` writes `<prefix>-ssp<n>.raw` |
 | FTDMAC020 0 / 1 (audio record) | `0xFA100000` / `0xFA200000` | | `nvt-ftdmac020`, `/machine/dma200`, `dma201` |
 | HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | QEMU's `i2c-ddc` |
+| VPE321 (scaler) | `0xFE2A0000` | 4 | `nvt-engine` `work=vpe321`, `/machine/vpe321` |
+| OSG | `0xFD100000` | 23 | `nvt-engine` `work=osg` (NA51103's engine), `/machine/osg` |
+| DEI321 (deinterlacer) | `0xFD800000` | 18 | `nvt-engine` (list format 0, `work=dei`), `/machine/dei321` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2592,9 +2595,23 @@ FTDMAC020 #0 requests 0..7 SSP0 RX 0..7, 8..15 SSP1 RX 8..15; #1
 requests 0..7 SSP0 RX 8..15, 8..15 SSP1 RX 0..7; FTDMAC030 requests 2
 SSP0 TX, 3 SSP1 TX, 4 SSP2 TX, 5 SSP2 RX 0, 6 SSP6 TX.
 
+
+The 2D engines: GM2D (`0xFAA00000`, SPI 22, `nvt-gm2d`, `/machine/gm2d`)
+runs libgm2d's command lists -- fills, lines, pixels, blits with
+rotation, scaling and format conversion -- and writes the SSCA's
+registers from them; the SSCA (`0xFD500000`, SPI 28, `nvt-engine`
+work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
+`docs/gm2d.md`).
+
+The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
+`0x1C` bits 0 and 2 set at the end, written back to clear, the line high
+while they are) and weaves each job's two fields into its destination (4:2:2
+or 4:2:0 raster; no motion detection or TMNR): the open drivers'
+`docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
+
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VPE, DEI, OSG, LCD210, TVE100, the DSP, CNN,
-GM2D and TSE). A boot of the SDK kernel with every driver below enabled
+(LCD210, TVE100, the DSP, CNN and TSE). A boot of the SDK kernel with
+every driver below enabled
 logs no unimplemented access outside them.
 
 The chip ID (TOP `0xF0` [31:16]) is in none of the SDK's sources, and no
@@ -2649,6 +2666,25 @@ it to the same pixels as open_kdrv_jpg.
 [opennovatek](https://github.com/OpenIPC/opennovatek)'s `open_h26xenc` and
 `open_kdrv_jpg` (NA51068) run their selftests and the encode path end to
 end (usr_proc, em, kflow_videoenc) on both machines.
+
+### VPE321, the scaler
+
+vpe321_drv.ko (and the open open_vpe321_drv) program it with a link list
+in NA51103's VPE command format: `0x8F000000 | offset` writes, a "next"
+(`1 << 29`) between the jobs of a list, `0` at the end. The list's
+address goes to 0x300, GLOCTL (0x000) bit 31 fires it; 0x400 bit 2
+(list done) and bit 0 are set at the end and SPI 4 raised (0x404 = 4,
+written back to clear). `-global nvt-engine.trace=on` logs every
+command. Each job is also scaled (`work=vpe321`, nvt-engine.c's header
+has the register layout, from the vendor module's register-definition
+tables): every enabled output (0x500 + 0x80 r, r >= 2 at 0xC00), column
+by column (0x800 + 0x20 k; the output's at 0x600 + 0x100 r), nearest
+neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and NV12 (UV after Y) sources and
+outputs, the window around the result in the background palette entry,
+the hole left alone. Not modelled: rotation, the compressed (SCE),
+16x16-tile and HEVC formats, the noise filters, sharpening, masks and
+motion detection; the multi-column phase (`sca_hstep_oft`) is ignored,
+so column seams can be a pixel off.
 
 ### Clocks and timers
 
@@ -2954,9 +2990,8 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 ### Not modelled on NT98323
 
-- The media engines: VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
-  TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
-  scaler filters, blending and colour conversions (planes are scaled by
+- The media engines: TSE, LCD210 and the TV encoder (CVBS), the DSP and
+  CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
   nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw

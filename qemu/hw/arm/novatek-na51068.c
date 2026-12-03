@@ -27,11 +27,13 @@
  * detection), the encoders: the H.26x encoder's codec (nvt-media
  * "venc", NA51103's engine generation) and the FTMCP100 JPEG codec
  * (nvt-media "jpg68", encode and decode), the H.264 / H.265 decoder
- * (nvt-h26xdec, na51068=on), and the audio ports (nvt-ftssp010
- * SSP0/1/2/6 on the two nvt-ftdmac020s and the FTDMAC030).  What is
- * left is the other media blocks (VPE, DEI, OSG, LCD210, TVE100, DSP,
- * CNN, GM2D, TSE): their windows read as zero and are logged under
- * -d unimp.
+ * (nvt-h26xdec, na51068=on), the audio ports (nvt-ftssp010 SSP0/1/2/6
+ * on the two nvt-ftdmac020s and the FTDMAC030), and the HDAL media
+ * engines the open video-process drivers use (nvt-engine): the VPE321
+ * scaler (work=vpe321), the OSG, the DEI321 deinterlacer, and the GM2D
+ * 2D engine with the SSCA scaler.  What is left is the other media
+ * blocks (LCD210, TVE100, DSP, CNN, TSE): their windows read as zero
+ * and are logged under -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -77,6 +79,14 @@
 #define NA51068_SRAM_SIZE       0x80000
 
 #define NA51068_IRQ_TIMER       35
+#define NA51068_VPE321_BASE     0xFE2A0000
+#define NA51068_IRQ_VPE321      4
+#define NA51068_DEI321_BASE     0xFD800000  /* dei321@fd800000 */
+#define NA51068_IRQ_DEI321      18
+#define NA51068_GM2D_BASE       0xFAA00000  /* gm2d@faa00000, SPI 22 */
+#define NA51068_IRQ_GM2D        22
+#define NA51068_SSCA_BASE       0xFD500000  /* ssca@fd500000, SPI 28 */
+#define NA51068_IRQ_SSCA        28
 #define NA51068_NUM_IRQ         256
 
 /* The kernel's static windows, read as zero where nothing is modelled. */
@@ -215,6 +225,8 @@ static const struct {
 #define NA51068_IR_BASE         0xFE540000
 #define NA51068_IRQ_IR          65
 #define NA51068_THERMAL_BASE    0xFE2C0000
+#define NA51068_OSG_BASE        0xFD100000
+#define NA51068_IRQ_OSG         23
 #define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
 #define NA51068_IRQ_LCD300      10
 /* the codecs: h26xenc@fc600000 (its codec 0x3000 in), jpg@fac00000 */
@@ -742,6 +754,61 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_THERMAL_BASE, 1);
 
     /*
+     * VPE321, the scaler ("nvt,vpe321", vpe321_drv.ko; the SDK's GPL
+     * vpe321_drv_hw.h / _ll.h): GLOCTL bit 31 fires the link list at
+     * 0x300 (bit 30 a single job), 0x400 the status, bit 0 frame done,
+     * bit 2 list done, written back to clear; no enable register.  The
+     * list is NA51103's VPE format (VPE321_LLCMD_*: 0x8F000000 | offset
+     * writes, 1 << 29 "next", 0 the end); every job of a list ("next",
+     * end) is scaled (work=vpe321, see nvt-engine.c).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-vpe321");
+    qdev_prop_set_uint32(dev, "size", 0x2000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0xC0000000);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x400);
+    qdev_prop_set_uint32(dev, "done-bits", 0x5);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x300);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0x1FFC); /* 32-bit: none */
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0x1FFC);
+    qdev_prop_set_string(dev, "work", "vpe321");
+    object_property_add_child(OBJECT(machine), "vpe321", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VPE321_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VPE321]);
+
+    /*
+     * The OSG ("nvt,nvt_osg", kdrv_osg.ko 1.02.2): NA51103's engine
+     * (the SDK's GPL osg_drv_reg_int.h is the same map) without the
+     * address bits 35:32 at 0x340.  Writing the list address to 0x30
+     * starts it; 0x70 the status, bit 0 done, written back; the lists
+     * are NA51103's (ll-format 2: writes 0x8000F000 | offset, 0x2 "run
+     * the job", 0x3 first for a rotation pass, 0 the end); GLB bit 3
+     * fires a single job.  Masks are drawn (work=osg).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-osg");
+    qdev_prop_set_uint32(dev, "size", 0x1000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x030);
+    qdev_prop_set_uint32(dev, "fire-mask", 0xFFFFFFF8);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x070);
+    qdev_prop_set_uint32(dev, "done-bits", 0x1);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x030);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0xFFFFFFF8);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0xFFC);  /* 32-bit: none */
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
+    qdev_prop_set_uint32(dev, "ll-format", 2);
+    qdev_prop_set_string(dev, "work", "osg");
+    qdev_prop_set_uint32(dev, "single-reg", 0x000);
+    qdev_prop_set_uint32(dev, "single-mask", 0x8);
+    object_property_add_child(OBJECT(machine), "osg", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_OSG_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_OSG]);
+
+    /*
      * The display path: LCD310 (the SDK's "lcd300") scans out over the
      * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210 and
      * the TVE100 (CVBS) stay in the unimplemented windows.
@@ -807,6 +874,63 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_H26XDEC_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_H26XDEC]);
+
+    /*
+     * DEI321, the deinterlacer (dei321_drv.ko, "nvt,dei321", SPI 18): the
+     * list's address at 0x180, CTRL (0x000) bit 31 fires it; 0x01C the
+     * status, which the driver writes 5 to before each fire and its ISR
+     * reads: bits 0 and 2 (frame and list done) complete the jobs, bits 1
+     * and 3 are errors; written back to clear.  No address bits above 31,
+     * no interrupt enable.  Commands: 0x8000F000 | offset writes, 0x2..
+     * "next" (address bits 31:24 in hi[7:0]), 0 the end -- nvt-engine's
+     * list format 0.  The fields are woven into the destination (work=dei).
+     */
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-dei321");
+    qdev_prop_set_uint32(dev, "size", 0x1000);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x01C);
+    qdev_prop_set_uint32(dev, "done-bits", 0x5);
+    qdev_prop_set_uint32(dev, "ll-reg", 0x180);
+    qdev_prop_set_uint32(dev, "ll-fire-mask", 0x80000000);
+    qdev_prop_set_uint32(dev, "ll-hi-reg", 0x184);
+    qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
+    qdev_prop_set_string(dev, "work", "dei");
+    object_property_add_child(OBJECT(machine), "dei321", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_DEI321_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_DEI321]);
+
+    /*
+     * 2D graphics (the open driver's docs/gm2d.md): the GM2D, whose
+     * command lists also program the SSCA scaler beside it; the SSCA is
+     * NA51103's (nvt-engine work=ssca) without the UV address registers.
+     * gm2d.ko fires the SSCA with CTRL bit 1 from the GM2D's list, with
+     * its interrupt (INTEN 0x08 [31]) off.
+     */
+    dev = qdev_new("nvt-gm2d");
+    qdev_prop_set_uint64(dev, "ssca-base", NA51068_SSCA_BASE);
+    object_property_add_child(OBJECT(machine), "gm2d", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_GM2D_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_GM2D]);
+
+    dev = qdev_new("nvt-engine");
+    qdev_prop_set_string(dev, "name", "nvt-ssca");
+    qdev_prop_set_string(dev, "work", "ssca");
+    qdev_prop_set_uint32(dev, "size", 0x100);
+    qdev_prop_set_uint32(dev, "fire-reg", 0x000);
+    qdev_prop_set_uint32(dev, "fire-mask", 0x2);
+    qdev_prop_set_uint32(dev, "sts-reg", 0x00C);
+    qdev_prop_set_uint32(dev, "en-reg", 0x008);
+    qdev_prop_set_uint32(dev, "done-bits", 0x80000000);
+    qdev_prop_set_uint32(dev, "delay-us", 10);
+    qdev_prop_set_bit(dev, "uv-follows", true);
+    object_property_add_child(OBJECT(machine), "ssca", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_SSCA_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_SSCA]);
 
     /*
      * The two DDR controllers with their arbiters (the tree's nvt_arb
