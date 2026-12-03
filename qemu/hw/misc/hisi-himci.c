@@ -18,6 +18,7 @@
 #include "system/dma.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 
 #define TYPE_HISI_HIMCI     "hisi-himci"
 #define TYPE_HISI_HIMCI_BUS "hisi-himci-bus"
@@ -137,6 +138,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiHimciState, HISI_HIMCI)
 #define ADMA3_RDPTR_MOD  (1u << 3)
 #define ADMA3_BLOCKING   (1u << 29)
 
+/*
+ * A command's completion is posted after the CMD write, not inside it,
+ * and in the silicon's order: the response phase (CD and the command
+ * errors) HIMCI_CMD_NS after the write, the data phase (DTO and the
+ * IDMAC's IDSTS) HIMCI_DATA_NS after that.  A driver may unmask CD only
+ * once it has started the command, and its data interrupt clears CD with
+ * the rest: the Wyze Window Cam's 4.9 ft_mci (FH865x) issues ACMD51 with
+ * INTMASK 0xA088 (data events only) and then waits for CD.  With CD and
+ * DTO raised inside the write, the data interrupt came first and cleared
+ * CD -- "mmc0: error -110 whilst initialising SD card".
+ */
+#define HIMCI_CMD_NS    (20 * SCALE_US)
+#define HIMCI_DATA_NS   (20 * SCALE_US)
+
 /* Fixed register values */
 #define VERID_VALUE  0x5342270A
 #define HCON_VALUE   (1u << 7)   /* H_DATA_WIDTH: a 32-bit FIFO */
@@ -170,6 +185,12 @@ struct HisiHimciState {
      * via MCI_FIFO_DATA_BASE; STATUS bits 17..29 expose FIFO_COUNT
      * in 32-bit words, which the av300 mask-ROM polls before each
      * 4-byte FIFO read. */
+    QEMUTimer done_timer;
+    /* the running command's completion, still to be posted */
+    uint32_t pend_cmd;       /* RINTSTS: CD and the response's errors */
+    uint32_t pend_data;      /* RINTSTS: DTO */
+    uint32_t pend_idsts;     /* IDSTS: the IDMAC's, with the data */
+
     uint8_t  fifo_buf[MCI_FIFO_SIZE];
     uint32_t fifo_len;       /* bytes currently in FIFO */
     uint32_t fifo_rd_off;    /* read cursor (bytes) */
@@ -408,9 +429,40 @@ static void hisi_himci_exec_cmd(HisiHimciState *s, uint32_t cmd_val,
     s->rintsts |= INT_CD;
 }
 
+/* the next phase of the running command: the response, then the data */
+static void hisi_himci_done(void *opaque)
+{
+    HisiHimciState *s = opaque;
+
+    if (s->pend_cmd) {
+        s->rintsts |= s->pend_cmd;
+        s->pend_cmd = 0;
+        if (s->pend_data || s->pend_idsts) {
+            timer_mod(&s->done_timer,
+                      qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + HIMCI_DATA_NS);
+            hisi_himci_update_irq(s);
+            return;
+        }
+    }
+    s->rintsts |= s->pend_data;
+    s->idsts |= s->pend_idsts;
+    s->pend_data = s->pend_idsts = 0;
+    hisi_himci_update_irq(s);
+}
+
+/* both phases now: a new command, or a reset, does not wait for them */
+static void hisi_himci_flush(HisiHimciState *s)
+{
+    timer_del(&s->done_timer);
+    s->rintsts |= s->pend_cmd | s->pend_data;
+    s->idsts |= s->pend_idsts;
+    s->pend_cmd = s->pend_data = s->pend_idsts = 0;
+}
+
 static void hisi_himci_process_cmd(HisiHimciState *s)
 {
     uint32_t cmd_val = s->cmd;
+    uint32_t rint0, idsts0;
 
     if (!(cmd_val & CMD_START_CMD)) {
         return;
@@ -423,7 +475,26 @@ static void hisi_himci_process_cmd(HisiHimciState *s)
         return;
     }
 
+    /* a command started before the last one completed: that one first */
+    hisi_himci_flush(s);
+    /*
+     * The transfer happens now, against status of its own: what it raises
+     * is this command's whatever the guest has not yet cleared (and an RTO
+     * left from an earlier command does not skip its data).  That is held
+     * back for the timer; TXDR, a PIO write's request for data, is not a
+     * completion and shows at once.
+     */
+    rint0 = s->rintsts;
+    idsts0 = s->idsts;
+    s->rintsts = s->idsts = 0;
     hisi_himci_exec_cmd(s, cmd_val, s->cmdarg);
+    s->pend_data = s->rintsts & INT_DTO;
+    s->pend_cmd = s->rintsts & ~(INT_DTO | INT_TXDR);
+    s->pend_idsts = s->idsts;
+    s->rintsts = rint0 | (s->rintsts & INT_TXDR);
+    s->idsts = idsts0;
+    timer_mod(&s->done_timer,
+              qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + HIMCI_CMD_NS);
     hisi_himci_update_irq(s);
 }
 
@@ -688,6 +759,7 @@ static void hisi_himci_init(Object *obj)
                           TYPE_HISI_HIMCI, HIMCI_REG_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    timer_init_ns(&s->done_timer, QEMU_CLOCK_VIRTUAL, hisi_himci_done, s);
 
     qbus_init(&s->sdbus, sizeof(s->sdbus), TYPE_HISI_HIMCI_BUS,
               DEVICE(obj), "sd-bus");
@@ -737,6 +809,9 @@ static void hisi_himci_reset(DeviceState *dev)
     s->fifo_len = 0;
     s->fifo_rd_off = 0;
     s->pio_wr_want = 0;
+
+    timer_del(&s->done_timer);
+    s->pend_cmd = s->pend_data = s->pend_idsts = 0;
 
     qemu_set_irq(s->irq, 0);
 }
