@@ -163,10 +163,14 @@
  *
  * So a crop is the column's x and width, the processed part's y and
  * height, and the outputs' input crops; a column job writes its part of
- * the window.  The model scales NV12 to NV12 by nearest neighbour and
- * does no rotation, range conversion, sharpening, noise reduction or
- * privacy masks; a 4:2:2 source (also format 0) is not distinguished from
- * a fill job.
+ * the window.  The model scales NV12 to NV12 by nearest neighbour.  The
+ * column's part of the source first goes through the blocks 0x004
+ * enables (nvt-vpe-pix.c.inc: [3] sharpening, [4] MRNR, [5] TMNR,
+ * [15:8] the privacy masks, in the source's coordinates) and the range
+ * conversion of 0x008 [21:20]; each output's crop of it is then turned
+ * (0x008 [5:4]: 2 clockwise, 3 counter-clockwise) and flipped, scaled,
+ * and range-converted by the output's control [9:8].  A 4:2:2 source
+ * (also format 0) is not distinguished from a fill job.
  *
  * The NVR's preview windows read the decoder's reduced copies, and its
  * single-channel view the decoder's full pictures (nvt-h26xdec); both
@@ -199,11 +203,17 @@
  *          [31] none
  *   0x340 + 0xC r + 4 d  copy d of output r
  *
- * Column k's source part (or the crop of it) is scaled to the scaled
- * width and height by nearest neighbour; the kept scaled columns go to
- * the result region, the rest of the window takes the background entry,
- * the hole is not written.  Rotation, SCE, tiles and the filters are
- * logged as unimplemented; the phase (+0x00 [30:16]) is ignored.
+ * The engine sees the source turned (0x008 [5:4]) and flipped, and the
+ * processed rows, the columns and the crops are in that picture (as
+ * vpe321_drv computes them).  Column k's part of it goes through the
+ * blocks 0x004 enables (nvt-vpe-pix.c.inc: [1] edge smoothing, [2]
+ * sharpening, [3] MRNR, [4] TMNR in their pipe order 0x3C0, [15:8] the
+ * privacy masks) and 0x008 [21:20]'s range conversion; its crop is then
+ * scaled to the scaled width and height by nearest neighbour; the kept
+ * scaled columns go to the result region, the rest of the window takes
+ * the background entry, the hole is not written.  SCE, tiles, bitmap
+ * masks and motion detection are not modelled; the phase (+0x00
+ * [30:16]) is ignored.
  *
  * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
  * registers: the window's width in 0x604 [28:16]
@@ -352,6 +362,8 @@ static void mem_write(hwaddr a, const void *buf, size_t len)
                         buf, len);
 }
 
+#include "nvt-vpe-pix.c.inc"
+
 /* ---- VPE (NA51103's kdrv_vpe layout) ---- */
 
 /* a rectangle within [0, w) x [0, h), or all of it when empty or outside */
@@ -372,13 +384,12 @@ static bool in_rect(uint32_t x, uint32_t y, uint32_t rx, uint32_t ry,
 }
 
 /*
- * Output r of one VPE job (one column): the column's part of the source,
- * (cx, cy, cw, ch) in a sw-wide NV12 picture, into the column's part of
- * the window.
+ * Output r of one VPE job (one column): the column's processed part of
+ * the source, b (NULL for a fill job), cropped by the output's scaler
+ * crop, turned and flipped (0x008 [5:4], [27], [28]), scaled into the
+ * column's part of the window.
  */
-static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
-                        uint32_t sh, uint32_t cx, uint32_t cy, uint32_t cw,
-                        uint32_t ch)
+static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b)
 {
     hwaddr o = 0x500 + 0x80 * r;
     uint32_t ctrl = rd(s, o), src_ctrl = rd(s, 0x008);
@@ -398,12 +409,13 @@ static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
     uint32_t kh = (rd(s, o + 0x1C) >> 16) & 0x3FFF;
     hwaddr dy = rd(s, 0x360 + 8 * r) |
                 ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32);
-    bool fill = !(src_ctrl & 0x1C00);
+    int rot = (src_ctrl >> 4) & 3;
     bool vflip = src_ctrl & (1u << 27), hflip = src_ctrl & (1u << 28);
     uint32_t bg = rd(s, 0x260 + 4 * ((ctrl >> 16) & 7));
-    g_autofree uint8_t *srow = NULL, *line = NULL;
+    uint32_t tw = 0, th = 0, x, y, u, v;
+    g_autofree uint8_t *line = NULL;
+    uint8_t lut[2][256];
     hwaddr duv;
-    uint32_t x, y;
 
     if (!dw) {
         dw = (rd(s, o + 0x54) >> 16) & 0xFFF;
@@ -415,18 +427,13 @@ static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
     if (!pw || !ph) {
         px = py = pw = ph = 0;
     }
-    if (!fill) {
-        if (!sw || !sh || !sy || !cw || !ch) {
-            return;
-        }
+    if (b) {
         /* the scaler's input crop, within the column's part */
-        sub_rect(&kx, &ky, &kw, &kh, cw, ch);
-        cx += kx;
-        cy += ky;
-        cw = kw;
-        ch = kh;
-        srow = g_malloc(cw + 2);
+        sub_rect(&kx, &ky, &kw, &kh, b->w, b->h);
+        tw = rot >= 2 ? kh : kw;
+        th = rot >= 2 ? kw : kh;
     }
+    vpe_drt_lut((ctrl >> 8) & 3, lut);
     duv = dy + (hwaddr)fw * fh;
     line = g_malloc(dw + 2);
 
@@ -435,25 +442,18 @@ static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
         hwaddr a = dy + (hwaddr)(wy + y) * fw + wx;
 
         mem_read(a, line, dw);
-        if (!fill) {
-            uint32_t yy = y * ch / dh;
-
-            yy = vflip ? ch - 1 - yy : yy;
-            mem_read(sy + (hwaddr)(cy + yy) * sw + cx, srow, cw);
-        }
         for (x = 0; x < dw; x++) {
-            uint32_t xx;
-
             if (!in_rect(x, y, rx, ry, rw, rh) ||
                 in_rect(x, y, px, py, pw, ph)) {
                 continue;
             }
-            if (fill) {
+            if (!b) {
                 line[x] = bg & 0xFF;
                 continue;
             }
-            xx = x * cw / dw;
-            line[x] = srow[hflip ? cw - 1 - xx : xx];
+            vpe_unmap(rot, hflip, vflip, kw, kh, x * tw / dw, y * th / dh,
+                      &u, &v);
+            line[x] = lut[0][VB(b, 0, kx + u, ky + v)];
         }
         mem_write(a, line, dw);
     }
@@ -462,46 +462,41 @@ static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
         hwaddr a = duv + (hwaddr)(wy / 2 + y) * fw + wx;
 
         mem_read(a, line, dw & ~1u);
-        if (!fill) {
-            uint32_t yy = y * (ch / 2 ? ch / 2 : 1) / (dh / 2);
-
-            yy = vflip ? (ch / 2 ? ch / 2 - 1 : 0) - yy : yy;
-            mem_read(sy + (hwaddr)sw * sh + (hwaddr)(cy / 2 + yy) * sw +
-                     (cx & ~1u), srow, cw & ~1u);
-        }
         for (x = 0; x + 1 < dw; x += 2) {
-            uint32_t pairs = cw / 2, xx;
-
             if (!in_rect(x, 2 * y, rx, ry, rw, rh) ||
                 in_rect(x, 2 * y, px, py, pw, ph)) {
                 continue;
             }
-            if (fill) {
+            if (!b) {
                 line[x] = (bg >> 8) & 0xFF;
                 line[x + 1] = (bg >> 16) & 0xFF;
                 continue;
             }
-            if (!pairs) {
-                continue;
-            }
-            xx = (x / 2) * pairs / (dw / 2);
-            xx = (hflip ? pairs - 1 - xx : xx) * 2;
-            line[x] = srow[xx];
-            line[x + 1] = srow[xx + 1];
+            vpe_unmap(rot, hflip, vflip, kw, kh, x * tw / dw,
+                      2 * y * th / dh, &u, &v);
+            line[x] = lut[1][VB(b, 1, kx + u, ky + v)];
+            line[x + 1] = lut[1][VB(b, 2, kx + u, ky + v)];
         }
         mem_write(a, line, dw & ~1u);
     }
 }
 
-/* one VPE job, or one column of it: every output it has on */
+/*
+ * One VPE job, or one column of it: the column's part of the source
+ * (UV after Y), through the pre-scaler blocks, then every output it has
+ * on.
+ */
 static void nvt_vpe_job(NvtEngineState *s)
 {
     uint32_t sw = rd(s, 0x010) & 0x3FFF, sh = (rd(s, 0x010) >> 16) & 0x3FFF;
     uint32_t cw = rd(s, 0x800) & 0xFFF, cx = (rd(s, 0x800) >> 16) & 0x1FFF;
     uint32_t ch = rd(s, 0x01C) & 0x3FFF, cy = rd(s, 0x020) & 0x1FFF;
     hwaddr sy = rd(s, 0x308) | ((hwaddr)(rd(s, 0x30C) & 0xF) << 32);
-    uint32_t x0 = cx, w0 = cw, y0 = 0, h0 = sh;
-    bool any = false;
+    uint32_t x0 = cx, w0 = cw, y0 = 0, h0 = sh, g8 = rd(s, 0x008);
+    VpePic src = { .base = sy, .stride = sw, .h = sh, .nv12 = true,
+                   .uvswap = g8 & (1u << 24) };
+    VpeBuf b = { 0 };
+    bool any = false, fill = !(g8 & 0x1C00);
     int r;
 
     /* the column across, the processed part down: inside the picture */
@@ -513,12 +508,24 @@ static void nvt_vpe_job(NvtEngineState *s)
     for (r = 0; r < 4; r++) {
         any |= rd(s, 0x500 + 0x80 * r) & 1;
     }
+    if (!fill) {
+        if (!sw || !sh || !sy || !vpe_buf_alloc(&b, w0, h0)) {
+            return;
+        }
+        if (((g8 >> 4) & 3) == 1) {
+            qemu_log_mask(LOG_UNIMP, "%s: rotation 1 not modelled\n",
+                          s->name);
+        }
+        vpe_pic_read(&src, x0, y0, &b);
+        vpe_prescale(s, &b, &src, x0, y0, false, 0);
+    }
     for (r = 0; r < 4; r++) {
         if (any ? !(rd(s, 0x500 + 0x80 * r) & 1) : r != 0) {
             continue;
         }
-        nvt_vpe_out(s, r, sy, sw, sh, x0, y0, w0, h0);
+        nvt_vpe_out(s, r, fill ? NULL : &b);
     }
+    vpe_buf_free(&b);
 }
 
 /* ---- SSCA ---- */
@@ -1143,55 +1150,12 @@ static void nvt_age_job(NvtEngineState *s)
 #define V321_FMT_422        0       /* packed Cb Y0 Cr Y1 */
 #define V321_FMT_420        4       /* Y, then UV interleaved */
 
-/* one picture in guest memory, read a row at a time */
+/* a destination picture: the line offset is w */
 typedef struct V321Pic {
     hwaddr base;
-    uint32_t w, h;                  /* the line offset is w */
+    uint32_t w, h;
     bool nv12;
-    int row;                        /* cached row, -1: none */
-    uint8_t *y, *c;                 /* Y and the row's chroma (Cb Cr pairs) */
 } V321Pic;
-
-static void v321_pic_init(V321Pic *p, hwaddr base, uint32_t w, uint32_t h,
-                          bool nv12)
-{
-    p->base = base;
-    p->w = w;
-    p->h = h;
-    p->nv12 = nv12;
-    p->row = -1;
-    p->y = g_malloc0(w + 2);
-    p->c = g_malloc0(w + 2);
-}
-
-static void v321_pic_free(V321Pic *p)
-{
-    g_free(p->y);
-    g_free(p->c);
-}
-
-static void v321_load_row(V321Pic *p, uint32_t row)
-{
-    uint32_t x;
-
-    if (p->row == (int)row) {
-        return;
-    }
-    p->row = row;
-    if (p->nv12) {
-        mem_read(p->base + (hwaddr)row * p->w, p->y, p->w);
-        mem_read(p->base + (hwaddr)p->w * p->h + (hwaddr)(row / 2) * p->w,
-                 p->c, p->w & ~1u);
-    } else {
-        g_autofree uint8_t *line = g_malloc(p->w * 2);
-
-        mem_read(p->base + (hwaddr)row * p->w * 2, line, p->w * 2);
-        for (x = 0; x + 1 < p->w + 1 && x < p->w; x++) {
-            p->y[x] = line[x * 2 + 1];
-            p->c[x] = line[(x & ~1u) * 2 + ((x & 1) ? 2 : 0)];
-        }
-    }
-}
 
 /* field f of a register: lsb, width */
 static uint32_t fld(NvtEngineState *s, hwaddr off, int lsb, int width)
@@ -1264,98 +1228,153 @@ static void v321_put_row(V321Pic *d, uint32_t y, uint32_t x0, uint32_t x1,
 }
 
 /*
- * One job: every enabled output, column by column. Column k reads the
- * source columns [proc_x, proc_x + proc_width) (0x800 + 0x20 k) of the
- * processed rows (0x020, 0x01C), or the output's crop of them, scales them
- * to the column's scaled width (+0x00 of the output's column block) and the
- * output's scaled height (+0x08), and writes the scaled columns
- * [tc_x, tc_x + tc_width) (+0x14) at the window's x + the result x
- * (+0x04, +0x08), rows of the result region (+0x10, +0x14). The rest of
+ * Column k's processed part of the source as the engine sees it: the
+ * source turned (0x008 [5:4]: 2 clockwise, 3 counter-clockwise) and
+ * flipped (0x008 [27] / [28]) -- vpe321_drv gives the processed rows,
+ * the columns and the crops in that picture -- rows [py, py + b->h),
+ * columns [px, px + b->w).
+ */
+static void v321_read_part(const VpePic *sp, int rot, bool hf, bool vf,
+                           uint32_t px, uint32_t py, VpeBuf *b)
+{
+    uint32_t x0, y0, x1, y1, i, j, x, y;
+    VpeBuf t;
+
+    if (!rot && !hf && !vf) {
+        vpe_pic_read(sp, px, py, b);
+        return;
+    }
+    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px, py, &x0, &y0);
+    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + b->w - 1, py + b->h - 1,
+              &x1, &y1);
+    if (x0 > x1) {
+        x = x0, x0 = x1, x1 = x;
+    }
+    if (y0 > y1) {
+        y = y0, y0 = y1, y1 = y;
+    }
+    if (!vpe_buf_alloc(&t, x1 - x0 + 1, y1 - y0 + 1)) {
+        return;
+    }
+    vpe_pic_read(sp, x0, y0, &t);
+    for (j = 0; j < b->h; j++) {
+        for (i = 0; i < b->w; i++) {
+            vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + i, py + j, &x, &y);
+            VB(b, 0, i, j) = VB(&t, 0, x - x0, y - y0);
+            VB(b, 1, i, j) = VB(&t, 1, x - x0, y - y0);
+            VB(b, 2, i, j) = VB(&t, 2, x - x0, y - y0);
+        }
+    }
+    vpe_buf_free(&t);
+}
+
+/*
+ * One job, column by column: column k reads the processed part of the
+ * (turned and flipped) source -- columns [proc_x, proc_x + proc_width)
+ * (0x800 + 0x20 k), rows from 0x020 (0x01C high) -- runs the pre-scaler
+ * blocks on it, then for every enabled output scales it (or the output's
+ * crop of it) to the column's scaled width (+0x00 of the output's column
+ * block) and the output's scaled height (+0x08), and writes the scaled
+ * columns [tc_x, tc_x + tc_width) (+0x14) at the window's x + the result
+ * x (+0x04, +0x08), rows of the result region (+0x10, +0x14). The rest of
  * the window part takes the background palette entry; the hole (+0x18,
- * +0x0C) is not written.
+ * +0x0C) is not written.  An output's range conversion ([9:8]) applies
+ * to the scaled pixels.
  */
 static void nvt_vpe321_job(NvtEngineState *s)
 {
     uint32_t g8 = rd(s, 0x008);
     uint32_t fmt = (g8 >> 10) & 7, sced = (g8 >> 8) & 1, rot = (g8 >> 4) & 3;
-    bool uvswap = g8 & (1u << 24), vflip = g8 & (1u << 27);
-    bool hflip = g8 & (1u << 28);
+    bool vflip = g8 & (1u << 27), hflip = g8 & (1u << 28);
     uint32_t sw = fld(s, 0x010, 0, 13), sh = fld(s, 0x010, 16, 13);
     uint32_t ph = fld(s, 0x01C, 0, 13), py = fld(s, 0x020, 0, 13);
-    uint32_t ncol = fld(s, 0x004, 24, 3) + 1;
-    hwaddr src = rd(s, 0x304);
-    V321Pic sp;
+    uint32_t ncol = fld(s, 0x004, 24, 3) + 1, k;
+    uint32_t vw = rot >= 2 ? sh : sw, vh = rot >= 2 ? sw : sh;
+    VpePic sp = { .base = rd(s, 0x304), .stride = sw, .h = sh,
+                  .nv12 = fmt == V321_FMT_420, .uvswap = g8 & (1u << 24) };
+    bool any = false;
     int r;
 
-    if (rot || sced || (fmt != V321_FMT_422 && fmt != V321_FMT_420)) {
-        qemu_log_mask(LOG_UNIMP, "%s: source format %u, SCE %u, rotation %u"
-                      " not modelled\n", s->name, fmt, sced, rot);
+    if (sced || (fmt != V321_FMT_422 && fmt != V321_FMT_420)) {
+        qemu_log_mask(LOG_UNIMP, "%s: source format %u, SCE %u not "
+                      "modelled\n", s->name, fmt, sced);
         return;
     }
-    v321_pic_init(&sp, src, sw, sh, fmt == V321_FMT_420);
+    if (rot == 1) {
+        qemu_log_mask(LOG_UNIMP, "%s: rotation 1 not modelled\n", s->name);
+        rot = 0;
+    }
     for (r = 0; r < 4; r++) {
-        hwaddr rb = v321_res_base(r);
-        uint32_t ctl = rd(s, rb), dfmt = rd(s, rb + 4);
-        uint32_t dw = fld(s, rb + 0x0C, 0, 13), dh = fld(s, rb + 0x0C, 16, 13);
-        uint32_t oy = fld(s, rb + 0x10, 0, 13), oh = fld(s, rb + 0x10, 16, 13);
-        uint32_t ry = fld(s, rb + 0x14, 0, 13), rh = fld(s, rb + 0x14, 16, 13);
-        uint32_t hy = fld(s, rb + 0x18, 0, 13), hh = fld(s, rb + 0x18, 16, 13);
-        uint32_t cy = fld(s, rb + 0x1C, 0, 12), chh = fld(s, rb + 0x1C, 16, 13);
-        uint32_t sca_h = fld(s, rb + 0x08, 0, 13);
-        bool crop = ctl & 4, nv12 = ctl & (1u << 11);
-        uint32_t pal = rd(s, 0x260 + 4 * ((ctl >> 16) & 7));
-        uint32_t ndup = (ctl >> 12) & 3, d, k;
+        any |= rd(s, v321_res_base(r)) & 1;
+    }
+    for (k = 0; any && k < ncol; k++) {
+        uint32_t pw = fld(s, 0x800 + 0x20 * k, 0, 13);
+        uint32_t px = fld(s, 0x800 + 0x20 * k, 16, 13);
+        VpeBuf b;
 
-        if (!(ctl & 1)) {
+        if (!sp.base || !pw || !ph || px + pw > vw || py + ph > vh) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: column %u (%u, %u) %ux%u "
+                          "outside the %ux%u source\n", s->name, k, px, py,
+                          pw, ph, vw, vh);
             continue;
         }
-        if (!ndup) {
-            ndup = 1;
+        if (!vpe_buf_alloc(&b, pw, ph)) {
+            continue;
         }
-        for (d = 0; d < ndup && d < 3; d++) {
-            hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
-            V321Pic dp;
+        v321_read_part(&sp, rot, hflip, vflip, px, py, &b);
+        vpe_prescale(s, &b, &sp, px, py, true, k);
+        for (r = 0; r < 4; r++) {
+            hwaddr rb = v321_res_base(r), cb = v321_rcol_base(r, k);
+            uint32_t ctl = rd(s, rb), dfmt = rd(s, rb + 4);
+            uint32_t dw = fld(s, rb + 0x0C, 0, 13), dh = fld(s, rb + 0x0C, 16, 13);
+            uint32_t oy = fld(s, rb + 0x10, 0, 13), oh = fld(s, rb + 0x10, 16, 13);
+            uint32_t ry = fld(s, rb + 0x14, 0, 13), rh = fld(s, rb + 0x14, 16, 13);
+            uint32_t hy = fld(s, rb + 0x18, 0, 13), hh = fld(s, rb + 0x18, 16, 13);
+            uint32_t cy = fld(s, rb + 0x1C, 0, 12), chh = fld(s, rb + 0x1C, 16, 13);
+            uint32_t sca_h = fld(s, rb + 0x08, 0, 13);
+            uint32_t scw = fld(s, cb, 0, 13);
+            uint32_t ox = fld(s, cb + 4, 0, 13), ow = fld(s, cb + 4, 16, 13);
+            uint32_t rx = fld(s, cb + 8, 0, 13), rw = fld(s, cb + 8, 16, 13);
+            uint32_t hx = fld(s, cb + 0x0C, 0, 13), hw = fld(s, cb + 0x0C, 16, 13);
+            uint32_t cx = fld(s, cb + 0x10, 0, 12), cw = fld(s, cb + 0x10, 16, 13);
+            uint32_t tx = fld(s, cb + 0x14, 0, 13), tw = fld(s, cb + 0x14, 16, 13);
+            bool skip = rd(s, cb + 0x14) & (1u << 31);
+            bool crop = ctl & 4, nv12 = ctl & (1u << 11);
+            uint32_t pal = rd(s, 0x260 + 4 * ((ctl >> 16) & 7));
+            uint32_t ndup = (ctl >> 12) & 3, d, y;
+            uint32_t x0 = 0, w0 = pw, y0 = 0, h0 = ph;
+            uint8_t lut[2][256];
+            g_autofree uint8_t *yv = NULL, *cv = NULL;
+            g_autofree bool *keep = NULL;
 
-            if ((dfmt & (1u << d)) || (dfmt & (1u << (8 + 2 * d)))) {
-                qemu_log_mask(LOG_UNIMP, "%s: output %d.%u SCE / tiles not "
-                              "modelled\n", s->name, r, d);
+            if (!(ctl & 1) || !ow || !scw || !sca_h) {
                 continue;
             }
-            if (!dst || !dw || !dh) {
+            if (crop && cw && chh) {
+                x0 = cx;
+                w0 = cw;
+                y0 = cy;
+                h0 = chh;
+            }
+            if (!w0 || !h0 || x0 + w0 > pw || y0 + h0 > ph) {
+                qemu_log_mask(LOG_GUEST_ERROR, "%s: output %d column %u "
+                              "reads outside the source\n", s->name, r, k);
                 continue;
             }
-            dp.w = dw;
-            dp.h = dh;
-            dp.base = dst;
-            dp.nv12 = nv12;
-            for (k = 0; k < ncol; k++) {
-                hwaddr cb = v321_rcol_base(r, k);
-                uint32_t pw = fld(s, 0x800 + 0x20 * k, 0, 13);
-                uint32_t px = fld(s, 0x800 + 0x20 * k, 16, 13);
-                uint32_t scw = fld(s, cb, 0, 13);
-                uint32_t ox = fld(s, cb + 4, 0, 13), ow = fld(s, cb + 4, 16, 13);
-                uint32_t rx = fld(s, cb + 8, 0, 13), rw = fld(s, cb + 8, 16, 13);
-                uint32_t hx = fld(s, cb + 0x0C, 0, 13), hw = fld(s, cb + 0x0C, 16, 13);
-                uint32_t cx = fld(s, cb + 0x10, 0, 12), cw = fld(s, cb + 0x10, 16, 13);
-                uint32_t tx = fld(s, cb + 0x14, 0, 13), tw = fld(s, cb + 0x14, 16, 13);
-                bool skip = rd(s, cb + 0x14) & (1u << 31);
-                uint32_t x0 = px, w0 = pw, y0 = py, h0 = ph, y;
-                g_autofree uint8_t *yv = g_malloc(ow + 2);
-                g_autofree uint8_t *cv = g_malloc(ow + 2);
-                g_autofree bool *keep = g_malloc0(ow + 2);
+            vpe_drt_lut((ctl >> 8) & 3, lut);
+            yv = g_malloc(ow + 2);
+            cv = g_malloc(ow + 2);
+            keep = g_malloc0(ow + 2);
+            for (d = 0; d < MAX(ndup, 1) && d < 3; d++) {
+                hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
+                V321Pic dp = { .base = dst, .w = dw, .h = dh, .nv12 = nv12 };
 
-                if (!ow || !scw || !sca_h) {
+                if ((dfmt & (1u << d)) || (dfmt & (1u << (8 + 2 * d)))) {
+                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u SCE / tiles "
+                                  "not modelled\n", s->name, r, d);
                     continue;
                 }
-                if (crop && cw && chh) {
-                    x0 = px + cx;
-                    w0 = cw;
-                    y0 = py + cy;
-                    h0 = chh;
-                }
-                if (!w0 || !h0 || x0 + w0 > sw || y0 + h0 > sh) {
-                    qemu_log_mask(LOG_GUEST_ERROR, "%s: output %d column %u "
-                                  "reads outside the source\n", s->name, r, k);
+                if (!dst || !dw || !dh) {
                     continue;
                 }
                 for (y = 0; y < oh && oy + y < dh; y++) {
@@ -1363,27 +1382,19 @@ static void nvt_vpe321_job(NvtEngineState *s)
                     uint32_t x, sy = 0;
 
                     if (in_r) {
-                        uint32_t v = y - ry;
-
-                        sy = y0 + (uint64_t)v * h0 / sca_h;
-                        if (sy >= y0 + h0) {
-                            sy = y0 + h0 - 1;
-                        }
-                        if (vflip) {
-                            sy = y0 + h0 - 1 - (sy - y0);
-                        }
-                        v321_load_row(&sp, sy);
+                        sy = y0 + (uint64_t)(y - ry) * h0 / sca_h;
+                        sy = MIN(sy, y0 + h0 - 1);
                     }
                     for (x = 0; x < ow; x++) {
                         bool in_x = x >= rx && x < rx + rw;
+                        bool odd = (ox + x) & 1;
                         uint32_t u, sx;
 
                         keep[x] = hw && hh && x >= hx && x < hx + hw &&
                                   y >= hy && y < hy + hh;
                         if (!in_r || !in_x) {
                             yv[x] = pal & 0xFF;
-                            cv[x] = (ox + x) & 1 ? (pal >> 16) & 0xFF
-                                                 : (pal >> 8) & 0xFF;
+                            cv[x] = (pal >> (odd ? 16 : 8)) & 0xFF;
                             continue;
                         }
                         u = tx + (x - rx);
@@ -1391,22 +1402,17 @@ static void nvt_vpe321_job(NvtEngineState *s)
                             u = tx + tw - 1;
                         }
                         sx = x0 + (uint64_t)u * w0 / scw;
-                        if (sx >= x0 + w0) {
-                            sx = x0 + w0 - 1;
-                        }
-                        if (hflip) {
-                            sx = x0 + w0 - 1 - (sx - x0);
-                        }
-                        yv[x] = sp.y[sx];
-                        /* the pair's chroma, Cb or Cr by the output's x */
-                        cv[x] = sp.c[(sx & ~1u) + (((ox + x) & 1) ^ uvswap)];
+                        sx = MIN(sx, x0 + w0 - 1);
+                        yv[x] = lut[0][VB(&b, 0, sx, sy)];
+                        /* Cb or Cr by the output's x */
+                        cv[x] = lut[1][VB(&b, odd ? 2 : 1, sx, sy)];
                     }
                     v321_put_row(&dp, oy + y, ox, ox + ow, yv, cv, keep);
                 }
             }
         }
+        vpe_buf_free(&b);
     }
-    v321_pic_free(&sp);
 }
 
 /* ---- DEI321 (NA51068's kdrv_dei321 layout, work=dei) ---- */

@@ -4418,6 +4418,251 @@ def test_na51103_vp_engines(qt):
     qt.writel(sc + 0x0C, 0xC0000000)
 
 
+def vpe_unmap(rot, hf, vf, w, h, u, v):
+    """Pixel (u, v) of a w x h picture turned (2 clockwise, 3 counter-
+    clockwise) then flipped: the pixel of the picture it comes from."""
+    tw, th = (h, w) if rot in (2, 3) else (w, h)
+    u = tw - 1 - u if hf else u
+    v = th - 1 - v if vf else v
+    if rot == 2:
+        return v, h - 1 - u
+    if rot == 3:
+        return w - 1 - v, u
+    return u, v
+
+
+def nv12_planes(w, h, seed):
+    """A random NV12 picture: Y, then the Cb Cr pairs"""
+    rnd = random.Random(seed)
+    return bytes(rnd.randrange(256) for _ in range(w * h * 3 // 2))
+
+
+def nv12_px(pic, w, h, x, y):
+    """(Y, Cb, Cr) of pixel (x, y) of an NV12 picture"""
+    uv = w * h + (y // 2) * w + (x & ~1)
+    return pic[y * w + x], pic[uv], pic[uv + 1]
+
+
+def nv12_from(px, w, h):
+    """An NV12 picture from px(x, y) -> (Y, Cb, Cr): the chroma of a pair
+    from its even pixel of an even row"""
+    out = bytearray(w * h * 3 // 2)
+    for y in range(h):
+        for x in range(w):
+            p = px(x, y)
+            out[y * w + x] = p[0]
+            if not (x & 1) and not (y & 1):
+                out[w * h + (y // 2) * w + x] = p[1]
+                out[w * h + (y // 2) * w + x + 1] = p[2]
+    return bytes(out)
+
+
+def mask_lines(pts):
+    """kflow_vpe's four lines of a clockwise quadrilateral: a, b, c"""
+    out = []
+    for i in range(4):
+        (x0, y0), (x1, y1) = pts[i], pts[(i + 1) & 3]
+        out.append((y0 - y1, x1 - x0, x0 * y1 - y0 * x1))
+    return out
+
+
+def mask_regs(k, pts, ctl):
+    """window k: its control word and its four lines"""
+    regs = [(0xA08 + 0x24 * k, ctl)]
+    for j, (a, b, c) in enumerate(mask_lines(pts)):
+        regs += [(0xA0C + 0x24 * k + 8 * j, (a & 0xFFFF) | (b & 0xFFFF) << 16),
+                 (0xA10 + 0x24 * k + 8 * j, c & 0x3FFFFFFF)]
+    return regs
+
+
+def test_na51103_vpe_pixels(qt):
+    """NA51103's VPE pre-scaler work (nvt-engine scaler=on,
+    nvt-vpe-pix.c.inc): rotation and flips (exact), privacy masks with
+    palette, alpha, outside / line areas and mosaic (exact), TMNR's
+    reference read and write, sharpening, MRNR and range conversion."""
+    print('nt98332: VPE rotation, flips, masks, TMNR, sharpening, MRNR')
+    vpe, ll, src, dst = NA51103_VPE, 0x01100000, 0x01200000, 0x01400000
+    ref, refw = 0x01600000, 0x01700000
+
+    def run(regs):
+        lst = b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+        qt.write(ll, lst + struct.pack('<II', 0, 0))
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(vpe + 0x400, 5)
+
+    def job(sw, sh, dw, dh, g8=4 << 10, en=0, extra=(), crop=None,
+            octl=0):
+        """an NV12 sw x sh source (or its crop x, y, w, h) 1:1 into a
+        dw x dh frame (the window all of it)"""
+        cx, cy, cw, ch = crop or (0, 0, sw, sh)
+        qt.write(dst, b'\xEE' * (dw * dh * 3 // 2))
+        run([(0x004, en), (0x008, g8), (0x010, sh << 16 | sw),
+             (0x01C, cw << 16 | ch), (0x020, cy), (0x308, src), (0x30C, 0),
+             (0x800, cx << 16 | cw), (0x818, cw),
+             (0x500, 0xD | 2 << 11 | octl), (0x50C, dh << 16 | dw),
+             (0x360, dst), (0x364, 0), (0x510, dh << 16), (0x51C, 0),
+             (0x560, 0), (0x514, 0), (0x558, 0), (0x518, 0), (0x55C, 0),
+             (0x550, dw), (0x554, dw << 16), (0x508, dh), (0x580, 0),
+             (0x600, 0), (0x680, 0), (0x260, 0x804010), (0x264, 0x30F0A0),
+             (0xA00, 0)] + list(extra))
+        return qt.read(dst, dw * dh * 3 // 2)
+
+    # ---- rotation and flips: a host-side turn of the picture, exactly
+    sw, sh = 16, 8
+    pic = nv12_planes(sw, sh, 1)
+    qt.write(src, pic)
+    for rot, name in ((2, 'clockwise'), (3, 'counter-clockwise')):
+        got = job(sw, sh, sh, sw, g8=4 << 10 | rot << 4)
+        want = nv12_from(lambda x, y: nv12_px(
+            pic, sw, sh, *vpe_unmap(rot, False, False, sw, sh, x, y)), sh, sw)
+        check('VPE: rotation %d (%s, 0x008 [5:4]) is the host\'s turn of '
+              'the picture, Y and UV' % (rot, name), got, want)
+    # a flipped crop (NA51103: the crop is in the source, flipped in it)
+    crop = (4, 2, 8, 4)
+    for g8, hf, vf in ((1 << 27, False, True), (1 << 28, True, False),
+                       (3 << 27, True, True)):
+        got = job(sw, sh, 8, 4, g8=4 << 10 | g8, crop=crop)
+        want = nv12_from(lambda x, y: nv12_px(pic, sw, sh, *(
+            a + b for a, b in zip(crop, vpe_unmap(0, hf, vf, 8, 4, x, y)))),
+            8, 4)
+        check('VPE: %s flip of a crop (0x008 [27] / [28]) is exact' %
+              ('both' if hf and vf else 'H' if hf else 'V'), got, want)
+
+    # ---- masks
+    sw, sh = 16, 8
+    pic = nv12_planes(sw, sh, 2)
+    qt.write(src, pic)
+    rect = [(2, 2), (10, 2), (10, 6), (2, 6)]      # [2, 10) x [2, 6)
+
+    def inside(x, y):
+        return 2 <= x < 10 and 2 <= y < 6
+
+    def masked(f):
+        return nv12_from(lambda x, y: f(x, y, nv12_px(pic, sw, sh, x, y)),
+                         sw, sh)
+    pal1 = (0xA0, 0xF0, 0x30)
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 0 << 16))
+    check('VPE mask: a rectangle (four lines a*x + b*y + c) filled with '
+          'its palette entry, opaque (alpha 256: [24:16] 0)',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) else p))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 1 << 8))
+    check('VPE mask: area 1, everything outside it',
+          got, masked(lambda x, y, p: p if inside(x, y) else pal1))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 2 << 8))
+    check('VPE mask: area 2, its outline',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) and (
+              x in (2, 9) or y in (2, 5)) else p))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | (256 - 64) << 16))
+    check('VPE mask: alpha 64 (kdrv_vpe writes 256 - 64), the palette '
+          'blended over the picture',
+          got, masked(lambda x, y, p: tuple(
+              (m * 64 + o * 192 + 128) >> 8 for m, o in zip(pal1, p))
+              if inside(x, y) else p))
+    tri = [(0, 0), (8, 0), (8, 8), (0, 8)]
+    got = job(sw, sh, sw, sh, en=3 << 8,
+              extra=mask_regs(0, rect, 1 << 4) + mask_regs(1, tri, 0))
+    check('VPE masks: window 0 over window 1 where both hit',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) else
+                      (0x10, 0x40, 0x80) if x < 8 else p))
+
+    # mosaic: 4x2 blocks from the picture's origin, each its mean
+    def mosaic(x, y, p):
+        if not inside(x, y):
+            return p
+        bx, by = x // 4 * 4, y // 2 * 2
+        blk = [nv12_px(pic, sw, sh, bx + i, by + j)
+               for j in range(2) for i in range(4)]
+        return tuple((sum(c) + 4) // 8 for c in zip(*blk))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1) + [(0xA00, 4 << 16 | 2 << 24)])
+    check('VPE mask: mosaic ([1:0]), 4x2 blocks (0xA00), each its mean',
+          got, masked(mosaic))
+
+    # ---- TMNR: toward the reference, by the strength, not where it moved
+    sw, sh = 16, 8
+    cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    pre = bytes([100] * (sw * sh // 2) + [200] * (sw * sh // 2)) + \
+        bytes([0x80] * (sw * sh // 2))
+    qt.write(src, cur)
+    qt.write(ref, pre)
+    tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+          (0x310, ref), (0x314, 0), (0x318, refw), (0x31C, 0),
+          (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+          (0x808, 1 << 31 | sw << 16)]
+    res = []
+    for s3 in (8, 16, 48):
+        got = job(sw, sh, sw, sh, g8=4 << 10 | 4, en=1 << 5,
+                  extra=tm + [(0x17C, s3)])
+        res.append((got[0], got[sw * sh - 1]))
+    check('VPE TMNR: luma moves toward the reference (100) by its 3D '
+          'strength, 8 / 16 / 48 (0x17C), and stays where it moved '
+          '(difference 90 > k2 30)', res,
+          [(110 - 10 * (8 * 256 // 24) // 256, 110),
+           (110 - 10 * (16 * 256 // 32) // 256, 110),
+           (110 - 10 * (48 * 256 // 64) // 256, 110)])
+    got = job(sw, sh, sw, sh, g8=4 << 10 | 4, en=1 << 5,
+              extra=tm + [(0x17C, 16), (0x238, 1)])
+    check('VPE TMNR: 0x238 [0] (the source its own reference): unchanged',
+          got[0], 110)
+    qt.write(refw, bytes(sw * sh * 3 // 2))
+    got = job(sw, sh, sw, sh, g8=4 << 10 | 4 | 1, en=1 << 5,
+              extra=tm + [(0x17C, 16)])
+    check('VPE TMNR: 0x008 [0] writes the filtered picture to the '
+          'reference-write buffer (0x318, 0x018 its size)',
+          qt.read(refw, sw * sh * 3 // 2), got)
+
+    # ---- sharpening: an edge's overshoot grows with the strength
+    sw, sh = 16, 8
+    edge = bytes(([60] * 8 + [160] * 8) * sh) + bytes([0x80] * (sw * sh // 2))
+    qt.write(src, edge)
+    over = []
+    for st in (0, 4, 16, 64):
+        got = job(sw, sh, sw, sh, en=1 << 3,
+                  extra=[(0x240, 2 << 8 | 175 << 16), (0x244, st | st << 8 |
+                                                       st << 16),
+                         (0x248, 255 << 16 | 255 << 24)] +
+                  [(0x24C + i, 0) for i in range(0, 20, 4)])
+        row = got[4 * sw:5 * sw]
+        over.append((row[7], row[8], row[0], row[15]))
+    steps = [b - a for a, b, c, d in over]
+    check('VPE sharpening: the step across a 60 / 160 edge grows with '
+          'the strength (0, 4, 16, 64: 0x244), dark side darker, bright '
+          'side brighter', (steps == sorted(steps), steps[0] == 100,
+                            steps[3] > steps[1] > 100), (True, True, True))
+    check('VPE sharpening: flat parts stay', [(c, d) for a, b, c, d in over],
+          [(60, 160)] * 4)
+
+    # ---- MRNR: noise smoothed, an edge above the threshold kept
+    noisy = bytearray(sw * sh)
+    for y in range(sh):
+        for x in range(sw):
+            noisy[y * sw + x] = (100 if x < 8 else 200) + \
+                (4 if (x + y) & 1 else -4)
+    qt.write(src, bytes(noisy) + bytes([0x80] * (sw * sh // 2)))
+    got = job(sw, sh, sw, sh, en=1 << 4,
+              extra=[(0x168, 15), (0x140, 0x40404040), (0x144, 0x40404040),
+                     (0x130, 0), (0x138, 0)])
+    row = got[3 * sw:4 * sw]
+    check('VPE MRNR: luma noise of +-4 smoothed (strength 15, threshold '
+          '16), the 100 / 200 edge kept',
+          (max(row[1:7]) - min(row[1:7]) < 8, row[2] < 110, row[12] > 190),
+          (True, True, True))
+
+    # ---- range conversion of an output ([9:8] 2: full to limited)
+    qt.write(src, bytes([0, 255] * (sw * sh // 2)) +
+             bytes([0, 255] * (sw * sh // 4)))
+    got = job(sw, sh, sw, sh, octl=2 << 8)
+    check('VPE: an output\'s range conversion 2 (PC to TV): Y 0 / 255 -> '
+          '16 / 235, Cb 0 -> 16, Cr 255 -> 240',
+          (got[0], got[1], got[sw * sh], got[sw * sh + 1]), (16, 235, 16, 240))
+
+
 # The AGE's formats as kdrv_age programs them (the open drivers'
 # docs/gfx2d.md, "AGE"): class (RGB 1), raw order, unpack, pack words
 AGE_FMT = {
@@ -5918,6 +6163,195 @@ def test_nt98323_vpe321(qemu):
         uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
         check('VPE321: NV12 chroma of the result and the background',
               (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
+    finally:
+        qt.close()
+
+
+def px422(pic, w, x, y):
+    """(Y, Cb, Cr) of pixel (x, y) of a packed 4:2:2 (Cb Y0 Cr Y1) picture"""
+    p = (y * w + (x & ~1)) * 2
+    return pic[(y * w + x) * 2 + 1], pic[p], pic[p + 2]
+
+
+def from422(px, w, h):
+    """A packed 4:2:2 picture from px(x, y): Cb from the pair's even pixel,
+    Cr from its odd one (VPE321 samples the chroma per output pixel)"""
+    out = bytearray(w * h * 2)
+    for y in range(h):
+        for x in range(w):
+            p = px(x, y)
+            out[(y * w + x) * 2 + 1] = p[0]
+            out[(y * w + (x & ~1)) * 2 + (2 if x & 1 else 0)] = \
+                p[2] if x & 1 else p[1]
+    return bytes(out)
+
+
+def test_nt98323_vpe321_pixels(qemu):
+    """NA51068's VPE321 pre-scaler work (nvt-engine work=vpe321,
+    nvt-vpe-pix.c.inc): the source turned and flipped with the processed
+    part in that picture (exact), masks (exact; VPE321's alpha is the
+    alpha), TMNR toward the reference, the pipe order and its null mode,
+    sharpening, edge smoothing, MRNR."""
+    print('nt98323: VPE321 rotation, flips, masks, TMNR, pipe, filters')
+    vpe, ll, src, dst, ref = 0xFE2A0000, 0x01100000, 0x01200000, \
+        0x01400000, 0x01600000
+
+    qt = QTest(qemu, 'nt98323')
+
+    def run(regs):
+        qt.write(ll, b''.join(struct.pack('<II', v, 0x8F000000 | o)
+                              for o, v in regs) + struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x404, 4)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+
+    def job(sw, sh, g8=0, en=1, extra=(), part=None, nv12=False):
+        """a sw x sh source; the part (x, y, w, h) of the turned picture
+        1:1 into a frame of its size, 4:2:2 (or NV12)"""
+        rot = g8 >> 4 & 3
+        vw, vh = (sh, sw) if rot >= 2 else (sw, sh)
+        px, py, pw, ph = part or (0, 0, vw, vh)
+        n = pw * ph * 3 // 2 if nv12 else pw * ph * 2
+        qt.write(dst, b'\xEE' * n)
+        run([(0x004, en), (0x008, g8), (0x010, sh << 16 | sw),
+             (0x01C, ph), (0x020, py), (0x800, px << 16 | pw),
+             (0x260, 0x804010), (0x264, 0x30F0A0),
+             (0x500, 1 | (nv12 << 11) | 1 << 12), (0x504, 0), (0x508, ph),
+             (0x50C, ph << 16 | pw), (0x510, ph << 16), (0x514, ph << 16),
+             (0x518, 0), (0x51C, 0), (0x600, pw), (0x604, pw << 16),
+             (0x608, pw << 16), (0x60C, 0), (0x610, 0), (0x614, pw << 16),
+             (0x580, 0), (0xC00, 0), (0xC80, 0), (0xA00, 0),
+             (0x3C0, 0), (0x3C4, 0), (0x304, src), (0x340, dst)] +
+            list(extra))
+        return qt.read(dst, n)
+
+    try:
+        sw, sh = 16, 8
+        rnd = random.Random(7)
+        pic = bytes(rnd.randrange(256) for _ in range(sw * sh * 2))
+        qt.write(src, pic)
+
+        def turned(rot, hf, vf, px=0, py=0):
+            return lambda x, y: px422(pic, sw, *vpe_unmap(
+                rot, hf, vf, sw, sh, px + x, py + y))
+        for rot in (2, 3):
+            got = job(sw, sh, g8=rot << 4)
+            check('VPE321: rotation %d (0x008 [5:4]) is the host\'s turn '
+                  'of the 4:2:2 picture' % rot, got,
+                  from422(turned(rot, False, False), sh, sw))
+        got = job(sw, sh, g8=2 << 4, part=(2, 4, 4, 8))
+        check('VPE321: rotated, the processed part (0x800, 0x020 / 0x01C) '
+              'is in the turned picture', got,
+              from422(turned(2, False, False, 2, 4), 4, 8))
+        for g8, hf, vf in ((1 << 27, False, True), (1 << 28, True, False)):
+            got = job(sw, sh, g8=g8, part=(4, 2, 8, 4))
+            check('VPE321: %s flip, the processed part in the flipped '
+                  'picture (vpe321_drv mirrors its rows and columns)' %
+                  ('H' if hf else 'V'), got,
+                  from422(turned(0, hf, vf, 4, 2), 8, 4))
+
+        # masks (VPE321: [24:16] is the alpha)
+        rect = [(2, 2), (10, 2), (10, 6), (2, 6)]
+        pal1 = (0xA0, 0xF0, 0x30)
+
+        def masked(f):
+            return from422(lambda x, y: f(x, y, px422(pic, sw, x, y)), sw, sh)
+
+        def inside(x, y):
+            return 2 <= x < 10 and 2 <= y < 6
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect, 1 << 4 | 256 << 16))
+        check('VPE321 mask: the rectangle in palette entry 1, alpha 256',
+              got, masked(lambda x, y, p: pal1 if inside(x, y) else p))
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect, 1 << 4 | 64 << 16))
+        check('VPE321 mask: alpha 64 blends a quarter of the palette in',
+              got, masked(lambda x, y, p: tuple(
+                  (m * 64 + o * 192 + 128) >> 8 for m, o in zip(pal1, p))
+                  if inside(x, y) else p))
+
+        def mosaic(x, y, p):
+            if not inside(x, y):
+                return p
+            bx, by = x // 2 * 2, y // 2 * 2
+            blk = [px422(pic, sw, bx + i, by + j)
+                   for j in range(2) for i in range(2)]
+            return tuple((sum(c) + 2) // 4 for c in zip(*blk))
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect, 1 | 256 << 16) +
+                  [(0xA00, 2 << 16 | 2 << 24)])
+        check('VPE321 mask: mosaic ([1:0] mask_did), 2x2 blocks, opaque',
+              got, masked(mosaic))
+
+        # TMNR toward an NV12 reference (0x308, 0x014, 0x008 [15:13] 4)
+        cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+        pre = bytes([100] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+              (0x308, ref), (0x014, sh << 16 | sw), (0x804, 0)]
+        res = []
+        for s3, pipe in ((8, 0x10000), (48, 0x10000), (48, 0xF0000)):
+            got = job(sw, sh, g8=4 << 10 | 4 << 13 | 4, en=1 | 1 << 4,
+                      nv12=True, extra=tm + [(0x17C, s3), (0x3C0, pipe)])
+            res.append(got[0])
+        check('VPE321 TMNR: toward the reference by the strength (8, 48); '
+              'not at all out of the pipe (0x3C0 [19:16] 15)', res,
+              [110 - 10 * (8 * 256 // 24) // 256,
+               110 - 10 * (48 * 256 // 64) // 256, 110])
+
+        # sharpening in the pipe, off with the pipe null
+        edge = bytes(([60] * 8 + [160] * 8) * sh) + \
+            bytes([0x80] * (sw * sh // 2))
+        qt.write(src, edge)
+        shp = [(0x240, 2 << 8 | 175 << 16), (0x244, 0x101010),
+               (0x248, 255 << 16 | 255 << 24)]
+        steps = []
+        for pipe in (0x2, 0xF):
+            got = job(sw, sh, g8=4 << 10, en=1 | 1 << 2, nv12=True,
+                      extra=shp + [(0x3C0, pipe | 0xF0F00)])
+            steps.append(got[4 * sw + 8] - got[4 * sw + 7])
+        check('VPE321 sharpening (0x004 [2]) steepens the edge in the pipe, '
+              'not with the pipe null (0x3C0 [3:0] 15)',
+              (steps[0] > 100, steps[1]), (True, 100))
+
+        # edge smoothing: a staircase smoothed, a straight edge and flat
+        # parts left
+        stair = bytearray([40] * (sw * sh))
+        for y in range(sh):
+            for x in range(sw):
+                if x >= 8:
+                    stair[y * sw + x] = 200         # straight edge at 8
+                elif x >= (y // 2) * 2:
+                    stair[y * sw + x] = 140         # a 2-step staircase
+        qt.write(src, bytes(stair) + bytes([0x80] * (sw * sh // 2)))
+        es = [(0x3D0, 10 | 70 << 8 | 2 << 16 | 32 << 24),
+              (0x3D4, 3 | 0 << 16 | 9 << 24), (0x3D8, 1 | 4 << 8 | 6 << 16)]
+        got = job(sw, sh, g8=4 << 10, en=1 | 1 << 1, nv12=True, extra=es)
+        ys = got[:sw * sh]
+        changed = [(x, y) for y in range(sh) for x in range(sw)
+                   if ys[y * sw + x] != stair[y * sw + x]]
+        check('VPE321 edge smoothing (0x004 [1], 0x3D0..0x3D8): the '
+              'staircase\'s steps change',
+              any(x < 8 for x, y in changed), True)
+        check('and the straight vertical edge at x 8 and the flat right '
+              'side do not', [p for p in changed if p[0] >= 9], [])
+        got = job(sw, sh, g8=4 << 10, en=1, nv12=True, extra=es)
+        check('VPE321: without 0x004 [1] the picture is copied',
+              got[:sw * sh], bytes(stair))
+
+        # MRNR (0x004 [3]) smooths noise below its threshold
+        noisy = bytes((100 + (4 if (x + y) & 1 else -4))
+                      for y in range(sh) for x in range(sw))
+        qt.write(src, noisy + bytes([0x80] * (sw * sh // 2)))
+        got = job(sw, sh, g8=4 << 10, en=1 | 1 << 3, nv12=True,
+                  extra=[(0x168, 15), (0x140, 0x40404040),
+                         (0x144, 0x40404040), (0x3C0, 0xF01FF)])
+        row = got[3 * sw:4 * sw]
+        check('VPE321 MRNR: +-4 noise flattened (strength 15)',
+              max(row[1:15]) - min(row[1:15]) < 8, True)
     finally:
         qt.close()
 
@@ -8064,6 +8498,7 @@ def run(args, tmp):
             test_nt98332_dec(qt)
             test_nt98332_vpe(qt)
             test_na51103_vp_engines(qt)
+            test_na51103_vpe_pixels(qt)
             test_na51103_age(qt)
             test_na51103_loader_models(qt)
             test_na51103_hwcopy(qt)
@@ -8087,6 +8522,7 @@ def run(args, tmp):
     test_nt98323_audio(args.qemu, tmp)
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
+    test_nt98323_vpe321_pixels(args.qemu)
     test_nt98323_dei321(args.qemu)
     test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
