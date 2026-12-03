@@ -867,11 +867,13 @@ def test_fh8652(qemu):
 
 
 def test_sd_late_cmd_done(qemu):
-    """A command's CD / DTO come after its response time, not inside the
-    CMD write: the Wyze Window Cam's ft_mci (FH865x, #427) issues ACMD51
-    with only the data events unmasked (INTMASK 0xA088), clears RINTSTS in
-    its data interrupt, then unmasks CD and waits -- a CD raised inside the
-    write was cleared before the wait and the card init timed out."""
+    """A command completes after the CMD write, in the silicon's order: the
+    response (CD) first, the data (DTO) after it.  The Wyze Window Cam's
+    ft_mci (FH865x, #427) issues ACMD51 with only the data events unmasked
+    (INTMASK 0xA088), unmasks CD once the command is started and waits for
+    it, and its data interrupt clears RINTSTS whole: CD and DTO raised
+    inside the write -- or together -- had the data interrupt clear CD
+    first, and the card init timed out."""
     print('fh8652: SD completion after the response')
     tmp = tempfile.mkdtemp()
     img = os.path.join(tmp, 'sd.img')
@@ -879,13 +881,13 @@ def test_sd_late_cmd_done(qemu):
         f.truncate(8 << 20)
     qt = QTest(qemu, 'fh8652',
                ('-drive', 'if=sd,index=0,format=raw,file=' + img))
-    M, R = SDC0, 1 << 6
+    M, R, US = SDC0, 1 << 6, 1000
     try:
         def cmd(idx, arg=0, flags=R):
             qt.writel(M + 0x44, 0xFFFFFFFF)
             qt.writel(M + 0x28, arg)
             qt.writel(M + 0x2C, 1 << 31 | flags | idx)
-            qt.step(100000)
+            qt.step(100 * US)
             return qt.readl(M + 0x30)
 
         qt.writel(M + 0x04, 1)                      # PWREN
@@ -909,18 +911,42 @@ def test_sd_late_cmd_done(qemu):
         qt.writel(M + 0x20, 8)                      # BYTCNT
         cmd(55, rca)
         qt.writel(M + 0x44, 0xFFFFFFFF)
+        qt.writel(M + 0x8C, 0xFFFFFFFF)             # IDSTS
         qt.writel(M + 0x24, 0xA088)                 # INTMASK: data only
         qt.writel(M + 0x2C, 1 << 31 | R | 1 << 9 | 51)
         at_write = qt.readl(M + 0x44)
-        qt.step(100000)
-        later = qt.readl(M + 0x44)
+        qt.step(25 * US)
+        response = qt.readl(M + 0x44)
+        idsts_response = qt.readl(M + 0x8C)
+        qt.writel(M + 0x24, 0xA08C)                 # the driver: CD too
+        masked = qt.readl(M + 0x40)
+        qt.step(25 * US)
+        data = qt.readl(M + 0x44)
+        idsts_data = qt.readl(M + 0x8C)
         scr = qt.read(buf, 8)
+        # an older CD the guest has not cleared yet, cleared while the
+        # next command is in flight: that command's CD still comes
+        qt.writel(M + 0x24, 0)
+        qt.writel(M + 0x28, rca)
+        qt.writel(M + 0x2C, 1 << 31 | R | 13)       # CMD13, CD still set
+        qt.writel(M + 0x44, 0xFFFFFFFF)
+        cleared = qt.readl(M + 0x44)
+        qt.step(25 * US)
+        again = qt.readl(M + 0x44)
     finally:
         qt.close()
         shutil.rmtree(tmp, ignore_errors=True)
     check('ACMD51: no CD / DTO inside the CMD write', at_write & 0xC, 0)
-    check('ACMD51: CD and DTO after the response time', later & 0xC, 0xC)
+    check('ACMD51: the response first: CD, no DTO', response & 0xC, 0x4)
+    check('ACMD51: no IDMAC done with the response', idsts_response & 0x3,
+          0)
+    check('ACMD51: CD unmasked after the start reaches MINTSTS',
+          masked & 0x4, 0x4)
+    check('ACMD51: then the data: DTO', data & 0x8, 0x8)
+    check('ACMD51: and the IDMAC receive done', idsts_data & 0x2, 0x2)
     check('ACMD51: the SCR in DDR (SD spec 2.0)', scr[0] & 0xF, 2)
+    check('CMD13: an older CD cleared while it runs', cleared & 0x4, 0)
+    check('CMD13: its own CD still comes', again & 0x4, 0x4)
 
 
 def test_fh8626(qemu, path):
