@@ -2701,10 +2701,13 @@ tables): every enabled output (0x500 + 0x80 r, r >= 2 at 0xC00), column
 by column (0x800 + 0x20 k; the output's at 0x600 + 0x100 r), nearest
 neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and NV12 (UV after Y) sources and
 outputs, the window around the result in the background palette entry,
-the hole left alone. Not modelled: rotation, the compressed (SCE),
-16x16-tile and HEVC formats, the noise filters, sharpening, masks and
-motion detection; the multi-column phase (`sca_hstep_oft`) is ignored,
-so column seams can be a pixel off.
+the hole left alone. Before the scale each column's part of the source
+goes through rotation and flips, range conversion, edge smoothing, MRNR,
+TMNR, sharpening and the privacy masks: see
+[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). Not modelled: the
+compressed (SCE), 16x16-tile and HEVC formats, bitmap masks and motion
+detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
+column seams can be a pixel off.
 
 ### Clocks and timers
 
@@ -3806,7 +3809,9 @@ one column of one):
   background colour `0x260` instead. That is how the NVR clears empty
   tiles to black; without it the frames read as all-zero YUV, i.e. green.
   (A 4:2:2 source is format 0 too; the model does not tell it from a
-  fill.) `0x008` [27] / [28] flip it.
+  fill.) `0x008` [5:4] turns it, [27] / [28] flip it, and `0x004` turns
+  on sharpening, MRNR, TMNR and the privacy masks: see
+  [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323).
 
 Until now the model read `0x800` [15:0] as the source stride, `0x30C` /
 `0x364` as UV addresses ("0: after Y"), masked sizes to 12 bits and did
@@ -4003,13 +4008,56 @@ E_GPIO12) are not wired: the chips never sit in reset.
 do (bit-banged through the GPIO registers, the 1-Wire slots on
 `clock_step`), and NT98323's.
 
+### VPE pixel work (NT98332 and NT98323)
+
+NA51103's VPE (`scaler=on`) and NA51068's VPE321 (`work=vpe321`) share
+the register layout of their pre-scaler blocks (`0x130..0x27C`,
+`0xA00..`), and the model (`hw/misc/nvt-vpe-pix.c.inc`) does them the
+same way: each job (each column of one) reads the part of the source it
+processes into Y, Cb and Cr planes at full resolution (a pair's chroma
+repeated over its pixels), runs the blocks on it, and the scaler then
+samples it for every output, an output pair's chroma from its even
+pixel (VPE321: Cb from the even, Cr from the odd one).
+
+Novatek's algorithms are not documented. What the drivers program is
+modelled in two kinds:
+
+| Block | Registers | Kind | The model |
+|---|---|---|---|
+| Rotation, flips | `0x008` [5:4] (2 clockwise, 3 counter-clockwise), [27] V, [28] H | exact | NA51103: each output's crop of the source is turned, then flipped (kdrv_vpe's crops are in the source). VPE321: the engine sees the turned and flipped source, and the processed rows (`0x020`, `0x01C`), the columns (`0x800 + 0x20 k`) and the crops are in that picture, as vpe321_drv computes them. 1 is logged and ignored. |
+| Privacy masks | `0x004` [15:8], `0xA00` mosaic block w / h, `0xA08 + 0x24 k` window, four lines at `+4 + 8 j` ([15:0] a, [31:16] b, `+8` [29:0] c, signed) | exact | A pixel is inside when every line, taken at the pixel's centre, is not negative (2(ax + by + c) + a + b ≥ 0): kflow's clockwise lines, so a rectangle (x0, y0)..(x1, y1) covers [x0, x1) × [y0, y1). Area [9:8]: 0 inside, 1 outside, 2 the outline (inside pixels next to an outside one). [6:4] the palette entry, or with [1:0] (VPE321's `mask_did`) a mosaic: the mean of the block (grid from the picture's origin, the block's pixels within the job), rounded. Alpha [24:16]: 256 − alpha on NA51103 (kdrv_vpe writes `256 - alpha`), the alpha itself on VPE321; out = (m·α + p·(256 − α) + 128) / 256. Window 0 first; the first window that hits a pixel paints it. Coordinates: the source's on NA51103, the turned / flipped picture's on VPE321. The per-line "outside" bits are not used, VPE321's bitmap masks are not modelled. |
+| TMNR reference | `0x008` [2] read (unless `0x238` [0]), [0] write; NA51103 `0x310` / `0x318`, VPE321 `0x308` / `0x30C`; `0x018` write size; `0x804` reference x ([12:0] read, [28:16] write), `0x020` [28:16] / `0x024` read / write y; the write crop (NA51103 `0x808` with [31], VPE321 column `+8`) | exact | The reference picture is the source's size and format on NA51103 (the flow's reference is the previous source), `0x014`'s size in the format `0x008` [15:13] (4 NV12) on VPE321; the filtered part goes to the reference-write picture. |
+| TMNR filter | `0x170` [0] Y, [1] chroma; `0x174` k1 / k2 (Y, C); `0x17C` 3D / 2D strengths; `0x200` / `0x224` [7:0] | approximate | Each pixel moves toward the reference's by s / (s + 16) of the difference (s the 3D strength: 8 a third, 16 half) times the motion factor (1 up to k1, 0 from k2); then toward the mean of its 3×3 neighbours within the 2D LUT's first threshold by the 2D strength the same way. Noise models, the other LUT entries, dithering, false-colour suppression and the motion buffers are not modelled (the buffers are not touched). |
+| Sharpening | `0x240..0x25C` | approximate | Unsharp mask on Y: d = pixel − 3×3 binomial blur, cut by `coring_th` + noise curve(level) · `noise_level` / 256; edge weight w = (\|dx\| + \|dy\| − `edge_weight_th`) · `edge_weight_gain` / 64, clamped to 0..255; strength from `flat_sharp_str` (w 0) to the edge strengths (`str1` blending to `str2` as w grows); the pixel moves by d · strength / 8, at most `bright_halo_clip` up and `dark_halo_clip` down. `blend_inv_gamma`, the weight source and the tune-out output are not modelled. |
+| MRNR | `0x130` / `0x138` [25:16], `0x140..0x14F`, `0x168` | approximate | Y: each pixel moves toward the mean of itself and its 8 neighbours at distance 1 that differ by at most the threshold of its level (byte [pixel >> 5] of `0x140..0x147`, / 4) by `0x168` [3:0] / 15; then at distance 2 with `0x148..0x14F` and [7:4]. Cb / Cr: distance 1, the edge-detection thresholds / 4, [23:20]. The luma edge-detection tables are not used. |
+| Edge smoothing (VPE321) | `0x004` [1], `0x3D0..0x3D8` | approximate | Gradients across the four directions; the largest is the edge energy. Below `edeng_th_lo`, or with less than `edi_th` between the largest and smallest, the pixel stays; else it moves by ew / 32 (`ew_lo` + (energy − lo) · `ew_slope` / 8, at most `ew_hi`) toward the 5-tap [fa fb fc fb fa] / 16 along the smallest gradient, the edge. A straight horizontal, vertical or diagonal edge is left as it is, a staircase is smoothed. vpe321_drv (as the vendor's) writes these registers only with sharpening on. |
+| Pipe order (VPE321) | `0x3C0` [3:0] sharpening, [11:8] MRNR, [19:16] TMNR | exact | The blocks run in the order of their positions; 15 (`PIPE_NULL`) takes a block out. Edge smoothing runs first, the masks last. NA51103 always runs MRNR, TMNR, sharpening. |
+| Range conversion | `0x008` [21:20] the source, an output's control [9:8] | approximate | 2: full to limited range (Y 16 + 219/255, chroma 16 + 224/255, rounded), 3 back; the source's before the blocks, an output's on its scaled pixels (not the background). With MRNR on, vpe321_drv converts the source to TV range and every output back (the vendor's), which costs a bit of precision. |
+
+Not modelled: VPE321's motion detection (statistics, events, the
+tamper / scene-change status bits: their buffer formats are unknown and
+nothing reads them back) and bitmap masks, the compressed (SCE) and tile
+formats (NA51103's 16×2 H.265 source is read as raster), dithering.
+Pattern images (NA51103's `SET_PATTERN_IMAGE` / `_SEL`) are kflow's: it
+swaps the job's source, the engine sees an ordinary job. Holes (PIP) are
+the result region's hole, left unwritten, as before.
+
+Tests: `test-novatek.py` checks each block on both chips (rotations,
+flips and masks against host-side pictures; TMNR toward the reference
+by strength and not where the picture moved, its reference write;
+sharpening monotonic in strength with flat parts kept; MRNR; edge
+smoothing; the pipe's null mode; range conversion). In the guest,
+opennovatek's `vpe_selftest pixels=1` and `vpe321_selftest pixels=2`
+put the same through the open kdrv drivers.
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
   every NA51103 map instantiates it), but neither NVR has a capture
   input: NT98332's firmware loads no VCAP driver, and NT98633's never
   reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
-  outputs, flips), not rotation, sharpening or noise reduction. The OSG
+  outputs, flips, rotation) with approximations of its filters (see
+  [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
   draws masks only, the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
   dithering), and the DEI only completes its jobs: there is no
