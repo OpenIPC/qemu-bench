@@ -3354,6 +3354,26 @@ Built with libavcodec (pkg-config, as `sstar-vpu`), the model decodes each
 access unit and writes the picture and the reduced copy, one decoder per
 stream size. Without it, jobs complete with nothing written.
 
+Each picture goes to the buffers of the job whose access unit coded it,
+as the hardware does: the model keeps a job's registers until libavcodec
+returns its picture (pictures carry the job as their pts). libavcodec
+holds pictures back for reordering (B-frames, and H.265's
+`sps_max_num_reorder_pics`) where the hardware writes a job's picture
+when the job ends, so for a picture still held the model replays the
+access units since the last IRAP into a fresh decoder and drains it.
+The bitstream block is read whole, `{count, {address, length}...}`, its
+pieces in order: open_h26xdec gives a bitstream that wrapped its ring
+buffer as two.
+
+NA51103's H.265 output is 16x2 tiles at a line offset of twice the
+width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). With `hevc-16x2=on`
+(`-global nvt-h26xdec.hevc-16x2=on`) the model writes that: each line two
+picture rows, as 32-byte tiles of 16 bytes of the upper row then 16 of the
+lower (the byte order inside a tile is the model's; the vendor driver
+never converts the format), UV the same with Cb/Cr pairs. Off, the
+default, H.265 stays raster, which the VPE model reads back for the
+single-channel view.
+
 The reduced copy's layout is this model's choice: its stride is its width
 and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
 for a half-size copy at that stride. Only the VPE model reads the copy, so
