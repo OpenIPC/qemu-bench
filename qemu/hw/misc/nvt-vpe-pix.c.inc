@@ -649,33 +649,31 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
         }
         if ((en & (1u << k)) && (ctl[k] & 3) && !mos[0]) {
             /* the mosaic: each block's mean, over the job's pixels */
-            uint32_t gx0 = ox / bw, gy0 = oy / bh;
-            uint32_t gw = (ox + b->w - 1) / bw - gx0 + 1;
-            uint32_t gh = (oy + b->h - 1) / bh - gy0 + 1;
-            g_autofree uint32_t *sum = g_new0(uint32_t, (size_t)gw * gh * 4);
+            uint32_t x0, y0, x1, y1;
 
-            for (j = 0; j < b->h; j++) {
-                for (i = 0; i < b->w; i++) {
-                    size_t g = ((size_t)((oy + j) / bh - gy0) * gw +
-                                (ox + i) / bw - gx0) * 4;
-
-                    for (c = 0; c < 3; c++) {
-                        sum[g + c] += VB(b, c, i, j);
-                    }
-                    sum[g + 3]++;
-                }
-            }
             for (c = 0; c < 3; c++) {
                 mos[c] = g_malloc((size_t)b->w * b->h);
             }
-            for (j = 0; j < b->h; j++) {
-                for (i = 0; i < b->w; i++) {
-                    size_t g = ((size_t)((oy + j) / bh - gy0) * gw +
-                                (ox + i) / bw - gx0) * 4;
+            for (y0 = 0; y0 < b->h; y0 = y1) {
+                y1 = MIN(b->h, (oy + y0) / bh * bh + bh - oy);
+                for (x0 = 0; x0 < b->w; x0 = x1) {
+                    uint64_t sum[3] = { 0, 0, 0 }, n;
 
+                    x1 = MIN(b->w, (ox + x0) / bw * bw + bw - ox);
+                    n = (uint64_t)(x1 - x0) * (y1 - y0);
+                    for (j = y0; j < y1; j++) {
+                        for (i = x0; i < x1; i++) {
+                            for (c = 0; c < 3; c++) {
+                                sum[c] += VB(b, c, i, j);
+                            }
+                        }
+                    }
                     for (c = 0; c < 3; c++) {
-                        mos[c][(size_t)j * b->w + i] =
-                            (sum[g + c] + sum[g + 3] / 2) / sum[g + 3];
+                        uint8_t m = (sum[c] + n / 2) / n;
+
+                        for (j = y0; j < y1; j++) {
+                            memset(&mos[c][(size_t)j * b->w + x0], m, x1 - x0);
+                        }
                     }
                 }
             }

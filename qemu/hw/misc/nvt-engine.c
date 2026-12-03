@@ -509,7 +509,12 @@ static void nvt_vpe_job(NvtEngineState *s)
         any |= rd(s, 0x500 + 0x80 * r) & 1;
     }
     if (!fill) {
-        if (!sw || !sh || !sy || !vpe_buf_alloc(&b, w0, h0)) {
+        if (!sw || !sh || !sy) {
+            return;
+        }
+        if (!vpe_buf_alloc(&b, w0, h0)) {
+            qemu_log_mask(LOG_UNIMP, "%s: a %ux%u part of the source is "
+                          "more than the model takes\n", s->name, w0, h0);
             return;
         }
         if (((g8 >> 4) & 3) == 1) {
@@ -1319,6 +1324,8 @@ static void nvt_vpe321_job(NvtEngineState *s)
             continue;
         }
         if (!vpe_buf_alloc(&b, pw, ph)) {
+            qemu_log_mask(LOG_UNIMP, "%s: a %ux%u column is more than the "
+                          "model takes\n", s->name, pw, ph);
             continue;
         }
         v321_read_part(&sp, rot, hflip, vflip, px, py, &b);
