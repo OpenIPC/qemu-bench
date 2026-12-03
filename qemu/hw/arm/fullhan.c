@@ -109,7 +109,7 @@ typedef struct FhSoCConfig {
     uint32_t tmr_prediv;        /* fh-pmu: scheme 2's PLL1 prediv, 0: 10 */
     bool tmr_div_low;           /* fh-pmu: the divider in CLK_DIV5[7:0] */
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
-    int xbus_irq;               /* fh-xbus, the V200 ARC625's; 0: none */
+    int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
     int isp_irq;                /* fh-isp + fh-csi, FH8626V100's; 0: none */
     int pae_irq;                /* fh-pae, FH8626V100's H.264; 0: none */
@@ -217,9 +217,17 @@ static const FhSoCConfig fh8858v200_soc = {
  * with 0xC); the FH8652 dump's U-Boot is ARMv7 code (MOVW) and its kernel
  * a Cortex-A7 build.  DDR sizes are the FH885xV200 siblings', not seen on
  * a dump.
+ *
+ * The media side is the FH885xV200's.  The FH8652 dump's xbus_rpc.ko loads
+ * rtthread_arc_FH865X.bin at the same fa= (0xBFF80000), resets the ARC
+ * through the kernel's fh_pmu_arxc_reset() and maps hwirq 64, GIC SPI 32;
+ * media_process.ko names the same blocks (VEU 0xE7000000, VPU 0xEC000000
+ * and 0xE7400000 / 0xE8700000, JPEG 0xE8300000).
  */
 #define FH865X_COMMON                                                   \
     FH_V200_MAP,                                                        \
+    .xbus_irq           = 32,                                           \
+    .v200_media         = true,                                         \
     .cpu                = ARM_CPU_TYPE_NAME("cortex-a7"),               \
     .gic_base           = 0x30000000,                                   \
     .sensor             = "gc2063",                                     \

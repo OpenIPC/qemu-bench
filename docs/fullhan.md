@@ -680,6 +680,32 @@ loop. A unix socket's path is limited to 107 bytes, so under a deeper work
 directory the console and monitor sockets go in a short one of their own,
 named in `$WORK/sockets`.
 
+## FH865x: the same media blocks
+
+`fh8652` / `fh8656` / `fh8658` get the same ARC625 (`fh-xbus`, GIC SPI 32)
+and V200 media blocks. The FH8652 dump's `load_modules_FH8652.sh` loads
+`xbus_rpc.ko fn=rtthread_arc_FH865X.bin fa=0xbff80000`, the same address
+as V200, and its module maps hardware interrupt 64 (SPI 32 on the GIC).
+`media_process.ko` names the V200's VEU, VPU and JPEG bases. Without the ARC,
+`xbus_rpc.ko` failed with `Operation not permitted`, every media module
+after it on unknown symbols, and the vendor application rebooted the camera
+(OpenIPC/qemu-bench#427: a Wyze Window Cam's stock kernel stops at the same
+place). With it, that dump's Longse application loads every module, initialises the ISP on
+the GC2063, starts both encoder channels and stays up.
+
+The FH865x `enc.ko` writes an SPS with `scaling_list_enabled_flag` set and
+no list data (the default matrices); the V200 build does not. `hevc-enc`
+accepts that SPS: the 8x8 defaults are 16 at DC and 4x4 is flat, so its
+DC-only intra blocks scale as before, and `scale_m()` applies the defaults
+to AC and inter residuals.
+
+Open on FH865x:
+- The application asks the VPU for `VPU_VOMODE_BLK` (0), the macroblock
+  output format, which is not modelled. The VPU paints nothing in that mode,
+  so the encoded pictures are flat (decodable H.265, an all-zero source).
+- Only the 1280x720 channel submits jobs. The 1920x1080 channel (VPU
+  capture 2304x1296) does not.
+
 ## Not modelled
 
 The FH885xV200's ARC625 firmware and VEU firmware themselves (their
