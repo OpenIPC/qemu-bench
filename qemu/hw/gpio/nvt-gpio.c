@@ -385,18 +385,42 @@ static const Property nvt_gpio_properties[] = {
     DEFINE_PROP_UINT8("layout", NvtGpioState, layout, NVT_GPIO_LAYOUT_NA51089),
 };
 
+/* NA51103's interrupt words past 0x100, which NA51089 does not have */
+static bool nvt_gpio_hi_needed(void *opaque)
+{
+    NvtGpioState *s = opaque;
+
+    return s->l->end > 0x100;
+}
+
+static const VMStateDescription vmstate_nvt_gpio_hi = {
+    .name = TYPE_NVT_GPIO "/regs-hi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_gpio_hi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_SUB_ARRAY(regs, NvtGpioState, 0x100 / 4,
+                                 (GPIO_REGS_END - 0x100) / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_gpio = {
     .name = TYPE_NVT_GPIO,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 1,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(latch, NvtGpioState, NVT_GPIO_BANKS),
         VMSTATE_UINT32_ARRAY(dir, NvtGpioState, NVT_GPIO_BANKS),
         VMSTATE_UINT32_ARRAY(input, NvtGpioState, NVT_GPIO_BANKS),
         VMSTATE_UINT32_ARRAY(pad, NvtGpioState, NVT_GPIO_BANKS),
         VMSTATE_UINT32_ARRAY(driven, NvtGpioState, NVT_GPIO_BANKS),
-        VMSTATE_UINT32_ARRAY(regs, NvtGpioState, GPIO_REGS_END / 4),
+        VMSTATE_UINT32_SUB_ARRAY(regs, NvtGpioState, 0, 0x100 / 4),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_gpio_hi,
+        NULL
     }
 };
 
