@@ -3493,6 +3493,40 @@ static bool nvt_kernel_is_a32(const char *path)
 }
 
 /*
+ * The A53's AArch32 personality on the Cortex-A7 model: ARMv8-A AArch32
+ * with its ID registers (cpu64.c's aarch64_a53_initfn), so that the v8
+ * instructions the firmware's user space is built for (Xiongmai's App and
+ * tools are -march=armv8-a: VRINT/VCVTA/VMAXNM, CRC32, AES/SHA, LDA/STL)
+ * decode instead of raising Undefined Instruction.  QEMU cannot run the
+ * A53 model itself in AArch32 under TCG (its 'aarch64' property needs KVM).
+ */
+static void na51103_a53_aarch32(ARMCPU *cpu)
+{
+    ARMISARegisters *isar = &cpu->isar;
+
+    set_feature(&cpu->env, ARM_FEATURE_V8);
+    cpu->midr = 0x410fd034;
+    cpu->reset_fpsid = 0x41034070;
+    cpu->isar.mvfr0 = 0x10110222;
+    cpu->isar.mvfr1 = 0x12111111;
+    cpu->isar.mvfr2 = 0x00000043;
+    SET_IDREG(isar, ID_PFR0, 0x00000131);
+    SET_IDREG(isar, ID_PFR1, 0x00011011);
+    SET_IDREG(isar, ID_DFR0, 0x03010066);
+    SET_IDREG(isar, ID_MMFR0, 0x10101105);
+    SET_IDREG(isar, ID_MMFR1, 0x40000000);
+    SET_IDREG(isar, ID_MMFR2, 0x01260000);
+    SET_IDREG(isar, ID_MMFR3, 0x02102211);
+    SET_IDREG(isar, ID_ISAR0, 0x02101110);
+    SET_IDREG(isar, ID_ISAR1, 0x13112111);
+    SET_IDREG(isar, ID_ISAR2, 0x21232042);
+    SET_IDREG(isar, ID_ISAR3, 0x01112131);
+    SET_IDREG(isar, ID_ISAR4, 0x00011142);
+    SET_IDREG(isar, ID_ISAR5, 0x00011121);	/* AES+PMULL, SHA1, SHA2, CRC32 */
+    SET_IDREG(isar, ID_ISAR6, 0);
+}
+
+/*
  * NA51103 in AArch32 (aarch32=on): Cortex-A7s in the A53s' places, the
  * first from reset at 0 in secure SVC, the others off until the kernel
  * releases them.  They keep the A53's IMPLEMENTATION DEFINED registers the
@@ -3509,6 +3543,8 @@ static void novatek_na51103_a32_cpus(MachineState *machine,
     for (n = 0; n < smp_cpus; n++) {
         Object *cpuobj = object_new(ARM_CPU_TYPE_NAME("cortex-a7"));
         ARMCPRegInfo l2ctlr = na51103_l2ctlr_reginfo;
+
+        na51103_a53_aarch32(ARM_CPU(cpuobj));
 
         /*
          * -kernel: the second core waits in QEMU's pen for the tree's

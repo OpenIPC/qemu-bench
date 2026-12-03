@@ -2867,7 +2867,8 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 - The media engines: VCAP, VPE, DEI, OSG, the H.26x / JPEG codecs, GM2D,
   TSE, LCD210 and the TV encoder (CVBS), audio, the DSP and CNN; LCD310's
-  scalers, mixer and colour conversions (the planes are drawn 1:1).
+  scaler filters, blending and colour conversions (planes are scaled by
+  nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
   timing (frames arrive decoded), and the PWM's pattern and repeat modes
@@ -2997,6 +2998,8 @@ status (`+0xC4` [19:0]) for a second; when it timed out, the HDAL's own
 watchdog (`gs`) took the media stack down. The model takes the queued
 buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 16-bit, RX buffers filled with silence. Registers are in the file header.
+The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
+numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 
 ### HDAL engines (`nvt-engine`)
 
@@ -3450,7 +3453,10 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 
 - **`aarch32=`** (`auto`, the default; `on`, `off`): the machine runs the
   firmware on Cortex-A7s in the A53s' places -- QEMU cannot run an A53 in
-  AArch32 under TCG -- the first from reset at 0 in secure SVC, the second
+  AArch32 under TCG -- given the A53's ARMv8-A AArch32 ID registers and
+  instructions (Xiongmai's user space is built `-march=armv8-a`: on a plain
+  A7 its App and tools died with SIGILL), the first from reset at 0 in
+  secure SVC, the second
   off. The peripherals are also at `0xF0000000`, and the mask ROM model
   runs the loader on the first core; there is no boot core apart and no
   warm reset. `auto` turns it on when the flash's tree names an `_a32`

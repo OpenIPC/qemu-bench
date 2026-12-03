@@ -11,8 +11,11 @@
  *   0x20/0x28      interrupt enable / status 0: bit 0 TX ch 0 buffer done,
  *                  bit 1 TX ch 1, bit 2 RX buffer done
  *   0x24/0x2C      enable / status 1
- *   0x30/0xC0      per-channel enable / status: RX channel k buffer done
- *   0x34/0xC4      per-channel enable / status: DMA "load done" -- the
+ *   0x30/0xC0      per-DMA enable / status, buffer done: bit 0 TX ch 0,
+ *                  bit k + 1 RX multi-channel buffer k (dai_isr()'s
+ *                  numbering: it hands bit 0 to playback, bits 1..20 to
+ *                  record)
+ *   0x34/0xC4      per-DMA enable / status, the same bits: "load done" -- the
  *                  queued buffer was taken.  aud_record_rx() and the
  *                  playback path poll [19:0] after enabling the DMA, for
  *                  up to a second; that poll timing out is what took the
@@ -166,7 +169,7 @@ static void nvt_dai_rx_load(NvtDaiState *s)
 
     *reg(s, DAI_RX_CUR(0)) = *reg(s, DAI_RX_ADDR(0));
     *reg(s, DAI_RX_CUR(1)) = *reg(s, DAI_RX_ADDR(1));
-    *reg(s, DAI_CH_STS_LOAD) |= mask ? mask : 1;
+    *reg(s, DAI_CH_STS_LOAD) |= (mask ? mask : 1) << 1;
 }
 
 static void nvt_dai_tx_load(NvtDaiState *s)
@@ -175,7 +178,10 @@ static void nvt_dai_tx_load(NvtDaiState *s)
 
     *reg(s, DAI_TX_CUR(0)) = *reg(s, DAI_TX_ADDR(0));
     *reg(s, DAI_TX_CUR(1)) = *reg(s, DAI_TX_ADDR(1));
-    *reg(s, DAI_CH_STS_LOAD) |= mask << 1 ? mask << 1 : 2;
+    /* only TX ch 0 has a bit (0) in the per-DMA registers */
+    if (!mask || (mask & 1)) {
+        *reg(s, DAI_CH_STS_LOAD) |= 1;
+    }
 }
 
 static void silence(hwaddr addr, uint32_t len)
@@ -248,7 +254,7 @@ static void nvt_dai_rx_tick(void *opaque)
         silence(*reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)));
     }
     *reg(s, DAI_STS0) |= STS0_RX_DONE;
-    *reg(s, DAI_CH_STS_DONE) |= mask;
+    *reg(s, DAI_CH_STS_DONE) |= mask << 1;
     nvt_dai_rx_load(s);
     nvt_dai_update_irq(s);
     timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -272,6 +278,9 @@ static void nvt_dai_tx_tick(void *opaque)
         return;
     }
     *reg(s, DAI_STS0) |= mask;
+    if (mask & STS0_TX_DONE(0)) {
+        *reg(s, DAI_CH_STS_DONE) |= 1;
+    }
     nvt_dai_tx_load(s);
     nvt_dai_update_irq(s);
     timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
