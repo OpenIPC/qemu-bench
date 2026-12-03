@@ -29,7 +29,7 @@ Builds three QEMU targets:
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 2 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (143 total)
+## Supported Machines (144 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -119,6 +119,7 @@ modelled yet.
 
 | Machine | CPU | Kernel | Boot tested | Notes |
 |---------|-----|--------|-------------|-------|
+| `hi3520v100` | ARM1176 + ARM926EJ-S | 2.6.24-rt1 vendor (master and slave) | Full firmware: master to `login:`, IPCM handshake, ALPU check, NVP1104 probe and board-MCU profile all pass; the 16-ch DVR app initialises and accepts connections | 2008 DVR, two unlike cores: the ARM1176 master runs U-Boot and its kernel from parallel CFI NOR (`flash-file=`) and releases the ARM926 slave (sysctl +0x50 / +0x74, as `slavestart`), whose U-Boot boots the media kernel. A VIC per core; the cores' IPCM mailbox (`hisi-ipcm`, PL320 layout) on line 31 of each; GPIO0 (PL061) bit-banged I2C (`hisi-gpio-i2c`) with the NeoWine ALPU chip (`neowine-alpu`) and four NVP1104 video decoders (`nextchip-nvp1104`, 16 channels); the board MCU (`chardev-hisi-mcu`) on UART2 reporting the model. `kernel-core=slave` boots a slave kernel with `-kernel`. PCI, Ethernet and the video capture/encode pipeline (VIU/VENC) are not modelled |
 | `hi3520dv200` | Cortex-A9 | 4.9.37 backported from vendor 3.0 | yes | V1-era 0x20xxxxxx layout, 2013 legacy DVR |
 | `hi3521v100`, `hi3520av100` | Cortex-A9 | U-Boot only so far | U-Boot | the Hi3520D's parent die ("godarm"): same map, SFC v300 without DMA, TOE GMAC (`xm-dwmac`, `gmac`), VO + SiI HDMI at 0x205d0000 |
 | `hi3520dv300` | Cortex-A7 | 4.9.37 (Hi3521A artifact reuse) | yes | shares Hi3521A SDK base per LKML |
@@ -765,7 +766,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 146 machines build and register. Every machine marked "yes" above boots
+All 147 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.
@@ -830,6 +831,7 @@ arithmetic fitted against a CV608 board (`docs/ive-registers.md`, "V5").
 ```
 qemu/
 ├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (53)
+├── hw/arm/hisilicon-hi3520v100.c # Hi3520 V100: ARM1176 master + ARM926 slave, parallel NOR, IPCM
 ├── hw/misc/hisi-sysctl.c        # SysCtrl (SoC ID, reset, general registers)
 ├── hw/misc/hisi-crg.c           # CRG clock/reset stub
 ├── hw/misc/hisi-fmc.c           # HiFMC V100 flash controller (CV200+, flash-file for dumps)
@@ -838,6 +840,7 @@ qemu/
 ├── hw/misc/hisi-ddrc-v1.c       # V1 DDR controller/PHY: DDR dead until reg_info runs
 ├── hw/misc/hisi-himci.c         # DW MMC (himciv200) SD/MMC controller
 ├── hw/misc/hisi-regbank.c       # Generic RAM-backed register bank
+├── hw/misc/hisi-ipcm.c          # IPCM inter-core mailbox (Hi3520 V100, PL320 layout)
 ├── hw/misc/hisi-ive.c           # IVE: 18 ops (SAD, CCL, Sub, Thresh, Erode...)
 ├── hw/misc/hisi-ive-npu.c       # V5 IVE: ops as SVP NPU tasks (34 ops)
 ├── hw/misc/hisi-ive-ops.c       # IVE image ops on host buffers, shared by V4 and V5
@@ -851,6 +854,10 @@ qemu/
 ├── hw/misc/hisi-rtc.c           # SPI-bridge RTC device
 ├── hw/net/hisi-femac.c          # Fast Ethernet MAC + MDIO PHY stub
 ├── hw/i2c/hisi-i2c.c            # HiBVT I2C controller
+├── hw/i2c/neowine-alpu.c        # NeoWine ALPU copy-protection chip on bit-banged GPIO I2C (Hi3520 V100 DVR app)
+├── hw/i2c/nextchip-nvp1104.c    # NVP1104 4-channel analog video decoder (Hi3520 V100 DVR)
+├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
+├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
 ├── hw/i2c/hisi-imx335.c         # IMX335 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs
