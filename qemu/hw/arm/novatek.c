@@ -2883,7 +2883,8 @@ typedef struct {
     bool scaler;
     uint32_t ll_hi_reg, ll_off_mask;
     uint32_t ll_hi_shift, ll_format, ll_active_reg;
-    bool sts_read_clear;
+    const char *work;                   /* nvt-engine's work=, or NULL */
+    uint32_t single_reg, single_mask;   /* a single job's fire bit */
 } NvtA64Engine;
 
 struct NvtA64Map {
@@ -2954,40 +2955,47 @@ static const struct {
  */
 static const NvtA64Engine na51103_engines[] = {
     /* kdrv_vpe: CTRL bit 31 fires the link list at 0x300, bit 30 a single
-     * job; 0x400/0x404 status/enable, bit 0 frame end, bit 2 list end. */
+     * job; 0x400/0x404 status/enable, bit 0 frame end, bit 2 list end.
+     * Each "next" / end of its lists runs a job (a column), with the
+     * scaling / filling (scaler). */
     { "nvt-vpe", NA51103_IO(0x00410000), 0x1040, 3,
       0x000, 0xC0000000, 0x400, 0x404, 0x5, 0x300, 0x80000000, true, 0,
       0x1FFC },
     /* kdrv_osg (osg_drv_eng_ll_fire / _isr_all): writing the list's
      * address to 0x30 fires it, bits 35:32 at 0x340; 0x70 the status,
-     * bit 0 done, written back to clear.  Its lists are the VPE's command
-     * format, but the byte enables in hi[15:12] (osg_drv_ll_write_reg:
-     * 0x8000F000 | offset). */
+     * bit 0 done, written back to clear.  Its lists (ll-format 2) are
+     * jobs back to back, each its writes, a 0x2 "run it" (0x3 first for
+     * a rotation pass), then an end; the byte enables in hi[15:12]
+     * (osg_drv_ll_write_reg: 0x8000F000 | offset).  GLB (0x00) bit 3
+     * runs a single job.  Masks are drawn. */
     { "nvt-osg", NA51103_IO(0x00300000), 0x1000, 10,
       0x030, 0xFFFFFFF8, 0x070, 0x000, 0x1, 0x030, 0xFFFFFFF8, false,
-      0x340, 0xFFC },
+      0x340, 0xFFC, 0, 2, 0, "osg", 0x000, 0x8 },
     /* kdrv_dei (dei_eng_trig_ll_hw_reg / _isr_hw_reg): the list's address
      * at 0x180, bits 35:32 at 0x200, then CTRL bit 31 (bit 30 a single
      * job); 0x1C the status, bit 0 frame done, bit 2 list done, written
-     * back to clear.  The OSG's command format.  No pixel work. */
+     * back to clear.  The VPE's command format.  No interrupt enable
+     * (neither driver writes one), no pixel work. */
     { "nvt-dei", NA51103_IO(0x00610000), 0x1000, 6,
       0x000, 0xC0000000, 0x01C, 0x000, 0x5, 0x180, 0x80000000, false,
       0x200, 0xFFC },
     /* kdrv_ssca (ssca_eng_trig_ll_hw_reg / _isr_hw_reg): the list's
      * address at 0xAC, bits 35:32 in 0xA8 [31:28], CTRL bit 8 fires it
      * (bit 1 a single job); 0x0C the status, bits 31 / 30 the list and
-     * the frame done, written back.  Its writes: 0x8F000000 | offset. */
+     * the frame done, written back.  Its writes: 0x8F000000 | offset;
+     * each "next" / end runs a stripe, scaled. */
     { "nvt-ssca", NA51103_IO(0x00310000), 0x1000, 74,
       0x000, 0x102, 0x00C, 0x000, 0xC0000000, 0x0AC, 0x100, false,
-      0x0A8, 0x1FFC, 28 },
+      0x0A8, 0x1FFC, 28, 0, 0, "ssca" },
     /* kdrv_age (age_eng_trig_ll_hw_reg / _isr_hw_reg): the list at 0x418,
      * bits 35:32 at 0x420, fired by 0x30101 to 0x41C (0x1000 before it);
-     * its own list format (age_drv_ll_*); 0x410 set marks list mode, and
-     * 0x404 bits 1:0 report it done -- the handler never clears them, so
-     * they clear when read. */
+     * its own list format (age_drv_ll_*); 0x410 set marks list mode.
+     * The handler reads 0x404 (list) / 0x004 (single, CTRL bit 0) and
+     * never writes them back: work=age reads 0 there at the end of a job
+     * (done, no op code error) and the read lowers the line. */
     { "nvt-age", NA51103_IO(0x003A0000), 0x1000, 16,
       0x41C, 0x1, 0x404, 0x000, 0x3, 0x418, 0x1, false,
-      0x420, 0x1FFC, 0, 1, 0x410, true },
+      0x420, 0x1FFC, 0, 1, 0x410, "age", 0x000, 0x1 },
 };
 
 /*
@@ -3838,7 +3846,11 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_uint32(dev, "ll-hi-shift", e->ll_hi_shift);
         qdev_prop_set_uint32(dev, "ll-format", e->ll_format);
         qdev_prop_set_uint32(dev, "ll-active-reg", e->ll_active_reg);
-        qdev_prop_set_bit(dev, "sts-read-clear", e->sts_read_clear);
+        if (e->work) {
+            qdev_prop_set_string(dev, "work", e->work);
+        }
+        qdev_prop_set_uint32(dev, "single-reg", e->single_reg);
+        qdev_prop_set_uint32(dev, "single-mask", e->single_mask);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e->base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e->irq]);

@@ -10,12 +10,14 @@
  * completes stalls the HDAL's job manager (em_putjob times out after 3 s)
  * and it panics the whole media stack.
  *
- * This model does no pixel work.  It keeps every register as written and,
- * when a write to fire-reg sets a bit of fire-mask, clears those bits after
- * delay-us and sets done-bits in sts-reg, raising the line while
- * sts & en is non-zero (en-reg; all ones when en-reg is 0).  Output
- * buffers keep whatever was in them.  The engine's own registers, offsets
- * and bits come from the machine, per engine, from its kdrv module.
+ * The model keeps every register as written and, when a write to fire-reg
+ * sets a bit of fire-mask, clears those bits after delay-us and sets
+ * done-bits in sts-reg, raising the line while sts & en is non-zero
+ * (en-reg; all ones when en-reg is 0).  single-reg / single-mask is a
+ * second fire bit that starts one job from the registers (the OSG's GLB
+ * FIRE, the AGE's CTRL start), completed the same way.  The engine's own
+ * registers, offsets and bits come from the machine, per engine, from its
+ * kdrv module.
  *
  * With ll-reg set, a fire with a bit of ll-fire-mask first runs the link
  * list whose 40-bit address is at ll-reg (low word) and ll-hi-reg (bits
@@ -26,11 +28,31 @@
  *
  *   hi[31:28] = 8   register write: hi[12:0] offset (ll-off-mask; the
  *                   OSG's [11:0], its byte enables in [15:12]), lo the value
- *   hi[31:28] = 2   continue at hi[15:0]:lo[31:8], lo[3:0] the job id
- *   hi[31:28] = 0   end of the list, lo[3:0] the job id
+ *   hi[31:28] = 2   run the job programmed so far, then continue at
+ *                   hi[15:0]:lo[31:8], lo[3:0] the job id
+ *   hi[31:28] = 0   run the job programmed so far and end the list, lo[3:0]
+ *                   the job id
+ *
+ * A list is a run of jobs: the VPE puts each column of a picture wider
+ * than one column in a segment of its own, with its own column registers
+ * and a "next" after it (kdrv_vpe's vpe_drv_flow_proc() /
+ * vpe_drv_ll_add_next_cmd(), the next command 16-byte aligned), and links
+ * the jobs of a group with "next" too (vpe_drv_ll_link_blk()); the SSCA
+ * does the same with the stripes of a wide picture (ssca_drv_ll_*).  So
+ * an engine that does pixel work does it at every "next" and at the end.
  *
  * ll-hi-shift moves bits 39:32 within ll-hi-reg (SSCA keeps bits 35:32 in
  * 0xA8 [31:28], beside other settings: shift 28, four bits).
+ *
+ * ll-format 2 is the OSG's list (osg_drv_ll_write_reg(),
+ * osg_drv_ll_fire_cmd(), osg_drv_ll_fire_rot_cmd(),
+ * osg_drv_ll_fire_null_cmd()): its jobs follow each other in the list
+ * with no address in between, so
+ *
+ *   hi[31:28] = 8   register write, as above
+ *   hi[31:28] = 2   end of a job: run it, go on with the next command
+ *   hi[31:28] = 3   a rotated graphic's rotation pass (then a 2)
+ *   hi[31:28] = 0   end of the list, lo[3:0] the table index
  *
  * ll-format 1 is the AGE's list instead, hi[31:24] the operation:
  *
@@ -40,45 +62,127 @@
  *   hi = lo = 0     end of the list
  *
  * ll-active-reg, when set, reads 1 once a list has run (the AGE's 0x410,
- * which its interrupt handler takes as list mode).  sts-read-clear makes
- * the status clear when read (the AGE's handler never writes it back).
+ * which its interrupt handler takes as list mode) and 0 after a single
+ * fire.
  *
  * trace=on logs every list command (hi, lo), for working out an engine's
  * registers from a running firmware.
  *
- * scaler=on makes a job also do the VPE's pixel work, crop-free scaling of
- * one NV12 picture into a window of another, as the NVR's preview uses it
- * (kdrv_vpe's lists):
+ * work= picks the pixel work a job does, from the engine's registers:
  *
- *   0x010  source size, [27:16] height, [11:0] width
- *   0x01C  the part of it shown, [31:16] width, [15:0] height (a 1080-line
- *          picture in a 1088-line buffer); ignored unless inside 0x010,
- *          since the preview's jobs leave it as an earlier job set it
- *   0x308  source Y; 0x30C its UV, or right after Y when 0
- *   0x800  source stride, [15:0]
- *   0x360  destination frame's Y; 0x364 its UV, or right after Y when 0
- *          (the NVR leaves it 0)
- *   0x50C  destination frame, [27:16] height, [11:0] width (the stride)
- *   0x550  window width, 0x508 window height
- *   0x554  [15:0] the window's x, 0x510 [15:0] its y (a preview tile's
- *          place in the grid; the playback window is 24 rows down)
- *   0x008  any of bits 12:10 set: scale the source (0xC00 for the
- *          preview's reduced copies, 0x1000 for a full picture); clear:
- *          fill the window with the background colour 0x260 ([7:0] Y,
- *          [15:8] U, [23:16] V), the NVR's "clear window" jobs, which keep
- *          empty tiles black
+ * work=age: the AGE's status (kdrv_age's age_eng_isr_hw_reg()).  In list
+ * mode the handler reads 0x404: bit 0 "cmd mode busy" (then it does
+ * nothing), bit 1 "op code error"; with bit 0 clear the list is over and
+ * its jobs complete (age_drv_ctl_isr_cb_ll() returns early, the jobs left
+ * pending, when the value it is given has bit 0 set).  In single mode it
+ * reads 0x004, whose bit 9 set means the engine is still busy.  Nothing
+ * is ever written back, so the model raises the line at the end of a job
+ * with 0x404 / 0x004 reading 0 -- done, no error -- and lowers it when
+ * either is read.  0x404 bit 0 / 0x004 bit 9 read 1 while a job runs.
+ * A job (the CTRL = 1 in its list, or a single fire) draws (the open
+ * drivers' docs/gfx2d.md, "AGE", from the vendor's recorded lists):
+ *
+ *   0x080  source 1: [19] as it is, or [21] and [0] through the flip /
+ *          rotation [18:16]: 0, 90, 180, 270 degrees clockwise, 4..7
+ *          the same then mirrored top to bottom (the stock App's
+ *          ROTATE_90 / 180 / 270 are 1 / 2 / 3, MIRRORY 4, MIRRORX 6);
+ *          [20] source 2 is a picture; 0x0C0 [2] source 2 is the
+ *          pattern colour 0x0E0 (ARGB, bytes reversed)
+ *   0x0A4  source 1's size, 0x0A8 the destination's when there is no
+ *          source 1, [15:0] width - 1, [31:16] height - 1
+ *   0x018 / 0x01C / 0x020 [15:0]  source 1's unpack words, which tell
+ *          its layout: ARGB8888, ARGB1555, RGBA5551 (the 1-bit alpha's
+ *          values for bit 0 / 1 in 0x020 [31:24] / [23:16]), 24-bit
+ *          (BGR, RGB, YUV), YUV + an alpha plane, Y + UV 4:2:0, Y8,
+ *          UYVY, three planes; 0x060.. source 2's
+ *   0x134..0x140  the destination's pack words, the same layouts
+ *   0x038.. / 0x044.. / 0x14C..  the planes' addresses; line offsets
+ *          0x054 / 0x058 / 0x05C / 0x158 / 0x15C, bits 19:16 in 0x15C
+ *          [31:16] and 0x160
+ *   0x024.. / 0x06C.. / 0x120..  the colour blocks: source 1's and
+ *          source 2's raw channels to the working colours, and those to
+ *          the destination's raw channels (a permutation, or YUV <-> RGB)
+ *   0x104  the Porter-Duff factors of source 1 over source 2
+ *
+ * work=ssca: the SSCA's scaling (docs/gfx2d.md of the open drivers;
+ * ssca_eng_set_*_buf_reg(), NA51068's ssca_reg.h), nearest neighbour:
+ *
+ *   0x004  [3:0] input format, [7:4] output format: 0 Y8, 1 VYUY, 2 UYVY,
+ *          3 YUYV, 4 YVYU (4:2:2 packed), 5 / 6 4:2:0 semi-planar UV / VU,
+ *          7 ARGB8888, 8 ARGB1555 (ARGB only to the same format); [13]
+ *          integral image (not done)
+ *   0x020  input [10:0] width, [28:16] height; 0x028 [19:0] its line
+ *          offset, [31:28] address bits 35:32; 0x02C its address, 0x09C
+ *          its UV (0x098 [31:28] bits 35:32)
+ *   0x030  first sample, [8:0] integer and [31:16] fraction of a pixel
+ *   0x034  [0] / [1] horizontal / vertical up, [6:2] / [11:7] the down
+ *          rates; 0x038 [15:0] / [31:16] the factors: one output pixel is
+ *          factor / 65536 input pixels up, (rate + 1) + factor / 65536 down
+ *   0x064  output [12:0] width, [28:16] height; 0x070 [19:0] line offset,
+ *          [31:28] address bits 35:32; 0x074 its address, 0x0A4 its UV
+ *          (0x0A0 [31:28] bits 35:32)
+ *
+ * work=osg: the OSG's masks (docs/osg.md; osg_drv_eng_gen_*), raster
+ * targets only (GLB [15:14] 0, [11] 0): GLB [8:7] = 1 is a mask, GLB [13]
+ * a 4:2:0 semi-planar target (Cb first), else 4:2:2 packed Cb Y0 Cr Y1;
+ * TAR1 0x010 the target, TAR2 0x014 [12:0] its width, TAR0 0x00C [12:0]
+ * its height; GRA1 0x01C [12:0] / [28:16] the mask's width / height at
+ * DSP0 0x020 [12:0] / [28:16]; MSK 0x028 [7:0] Cb, [15:8] Y0, [23:16] Cr,
+ * [31:24] Y1; DSP1 0x024 [6:4] the alpha (0..6 eighths, 7 opaque),
+ * [16] hollow with a [18:17] 2 / 4 / 6 / 8-pixel border.  Graphics and
+ * mosaics only complete.
+ *
+ * scaler=on (work=vpe) makes a job also do the VPE's pixel work, kdrv_vpe's
+ * register layout (vpe_eng_set_*_buf_reg(); the open driver's
+ * docs/vpe.md):
+ *
+ *   0x008  [12:10] source format: 0 the job fills (the NVR's "clear
+ *          window" jobs; the open driver's fill jobs program 0 and no
+ *          source), else an NV12 picture is scaled; [27] / [28] V / H flip
+ *   0x010  source size, [13:0] width -- also the line offset -- and
+ *          [29:16] height; UV follows Y at width x height
+ *   0x01C  the processed part, [28:16] width, [13:0] height, from row
+ *          0x020 [12:0]; ignored unless inside 0x010, since the NVR's
+ *          preview jobs leave it as an earlier job set it
+ *   0x308  source Y; 0x30C [3:0] its bits 35:32
+ *   0x800  the column: [11:0] its width, [28:16] its x in the source
+ *   0x360 + 8 r   output r's frame (UV after Y), +4 [3:0] bits 35:32
+ *   0x500 + 0x80 r  output r: +0x00 [0] on (when no output has it set, as
+ *          in the NVR's lists, output 0 is used), [18:16] the background
+ *          palette entry (0x260 + 4 n: [7:0] Y, [15:8] Cb, [23:16] Cr);
+ *          +0x08 [13:0] the scaled height; +0x0C the frame, [13:0] width
+ *          (the line offset), [29:16] height; +0x10 [12:0] the window's y;
+ *          +0x14 / +0x58 the result region in the window (y, height /
+ *          [10:0] x, [27:16] width; 0: all of it); +0x18 / +0x5C a hole
+ *          not written (same layout); +0x1C / +0x60 the scaler's input
+ *          crop in the column's part (0: all of it); +0x50 [11:0] the
+ *          column's scaled width; +0x54 [12:0] its x in the frame
+ *
+ * So a crop is the column's x and width, the processed part's y and
+ * height, and the outputs' input crops; a column job writes its part of
+ * the window.  The model scales NV12 to NV12 by nearest neighbour and
+ * does no rotation, range conversion, sharpening, noise reduction or
+ * privacy masks; a 4:2:2 source (also format 0) is not distinguished from
+ * a fill job.
  *
  * The NVR's preview windows read the decoder's reduced copies, and its
  * single-channel view the decoder's full pictures (nvt-h26xdec); both
  * have their UV right after Y.  The destinations are the LCD300's video
  * frames.
  *
- * na51090=on is NA51090's kdrv_vpe: the window's width in 0x604 [28:16]
+ * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
+ * registers: the window's width in 0x604 [28:16]
  * and its x in 0x604 [11:0], its y in 0x510 [12:0], 14-bit sizes, and
- * 0x30C / 0x364 bits 35:32 of the addresses (both UVs follow their Ys).
+ * 0x30C / 0x364 bits 35:32 of the addresses (both UVs follow their Ys);
+ * 0x550 / 0x508 / 0x50C as NA51103, 0x800 [15:0] the source stride.
  * Source formats 3 and 6 are its compressed ones, the decoder's reduced
  * copies: nvt-h26xdec's stand-in, rows resampled to the stride the driver
  * sizes them to, ((width + 31) & ~31) * 3 / 4, 16-aligned.
+ *
+ * The DEI has no interrupt enable: neither its vendor driver nor the open
+ * one writes one (dei_eng_*: CTRL 0x000, STATUS 0x01C, 0x180 and 0x200
+ * directly, the rest through the list; nothing at 0x00C..0x018), so its
+ * line follows the status alone.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -98,6 +202,14 @@
 #define TYPE_NVT_ENGINE "nvt-engine"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtEngineState, NVT_ENGINE)
 
+enum {
+    WORK_NONE,
+    WORK_VPE,
+    WORK_SSCA,
+    WORK_OSG,
+    WORK_AGE,
+};
+
 struct NvtEngineState {
     SysBusDevice parent_obj;
 
@@ -105,12 +217,17 @@ struct NvtEngineState {
     qemu_irq irq;
     QEMUTimer *timer;
     uint8_t *regs;              /* size bytes, 32-bit registers */
+    int work_kind;
+    bool age_irq;               /* work=age: a job ended, not yet read */
 
     /* properties */
     char *name;
+    char *work;
     uint32_t size;
     uint32_t fire_reg;
     uint32_t fire_mask;
+    uint32_t single_reg;
+    uint32_t single_mask;
     uint32_t sts_reg;
     uint32_t en_reg;
     uint32_t done_bits;
@@ -121,7 +238,6 @@ struct NvtEngineState {
     uint32_t ll_hi_shift;
     uint32_t ll_format;
     uint32_t ll_active_reg;
-    bool sts_read_clear;
     uint32_t ll_fire_mask;
     bool trace;
     bool scaler;
@@ -131,18 +247,34 @@ struct NvtEngineState {
 
 #define LL_OP_END           0x0
 #define LL_OP_NEXT          0x2
+#define LL_OP_ROT           0x3
 #define LL_OP_WRITE         0x8
 #define LL_MAX_CMDS         65536
+
+/* the AGE's status registers (work=age) */
+#define AGE_STS             0x004       /* single mode: [9] busy */
+#define AGE_STS_BUSY        0x200
+#define AGE_LL_STS          0x404       /* list mode: [0] busy, [1] op error */
+#define AGE_LL_BUSY         0x1
 
 static uint32_t *reg(NvtEngineState *s, hwaddr off)
 {
     return (uint32_t *)(s->regs + off);
 }
 
+static uint32_t rd(NvtEngineState *s, hwaddr off)
+{
+    return off + 4 <= s->size ? *reg(s, off) : 0;
+}
+
 static void nvt_engine_update_irq(NvtEngineState *s)
 {
     uint32_t en = s->en_reg ? *reg(s, s->en_reg) : UINT32_MAX;
 
+    if (s->work_kind == WORK_AGE) {
+        qemu_set_irq(s->irq, s->age_irq);
+        return;
+    }
     qemu_set_irq(s->irq, (*reg(s, s->sts_reg) & en) != 0);
 }
 
@@ -151,8 +283,828 @@ static void nvt_engine_done(void *opaque)
     NvtEngineState *s = opaque;
 
     *reg(s, s->fire_reg) &= ~s->fire_mask;
-    *reg(s, s->sts_reg) |= s->done_bits;
+    if (s->single_mask) {
+        *reg(s, s->single_reg) &= ~s->single_mask;
+    }
+    if (s->work_kind == WORK_AGE) {
+        /* done, no op code error: what age_eng_isr_hw_reg() completes */
+        *reg(s, AGE_LL_STS) &= ~(AGE_LL_BUSY | 0x2);
+        *reg(s, AGE_STS) &= ~(AGE_STS_BUSY | 0x11);
+        s->age_irq = true;
+    } else {
+        *reg(s, s->sts_reg) |= s->done_bits;
+    }
     nvt_engine_update_irq(s);
+}
+
+/* ---- guest memory helpers ---- */
+
+static void mem_read(hwaddr a, void *buf, size_t len)
+{
+    address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                       buf, len);
+}
+
+static void mem_write(hwaddr a, const void *buf, size_t len)
+{
+    address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                        buf, len);
+}
+
+/* ---- VPE (NA51103's kdrv_vpe layout) ---- */
+
+/* a rectangle within [0, w) x [0, h), or all of it when empty or outside */
+static void sub_rect(uint32_t *x, uint32_t *y, uint32_t *w, uint32_t *h,
+                     uint32_t fw, uint32_t fh)
+{
+    if (!*w || !*h || *x + *w > fw || *y + *h > fh) {
+        *x = *y = 0;
+        *w = fw;
+        *h = fh;
+    }
+}
+
+static bool in_rect(uint32_t x, uint32_t y, uint32_t rx, uint32_t ry,
+                    uint32_t rw, uint32_t rh)
+{
+    return x >= rx && x < rx + rw && y >= ry && y < ry + rh;
+}
+
+/*
+ * Output r of one VPE job (one column): the column's part of the source,
+ * (cx, cy, cw, ch) in a sw-wide NV12 picture, into the column's part of
+ * the window.
+ */
+static void nvt_vpe_out(NvtEngineState *s, int r, hwaddr sy, uint32_t sw,
+                        uint32_t sh, uint32_t cx, uint32_t cy, uint32_t cw,
+                        uint32_t ch)
+{
+    hwaddr o = 0x500 + 0x80 * r;
+    uint32_t ctrl = rd(s, o), src_ctrl = rd(s, 0x008);
+    uint32_t fw = rd(s, o + 0x0C) & 0x3FFF;
+    uint32_t fh = (rd(s, o + 0x0C) >> 16) & 0x3FFF;
+    uint32_t dw = rd(s, o + 0x50) & 0xFFF, dh = rd(s, o + 0x08) & 0x3FFF;
+    uint32_t wx = (rd(s, o + 0x54) & 0x1FFF) & ~1u;
+    uint32_t wy = rd(s, o + 0x10) & 0x1FFF;
+    uint32_t rx = rd(s, o + 0x58) & 0x7FF, rw = (rd(s, o + 0x58) >> 16) & 0xFFF;
+    uint32_t ry = rd(s, o + 0x14) & 0x1FFF;
+    uint32_t rh = (rd(s, o + 0x14) >> 16) & 0x3FFF;
+    uint32_t px = rd(s, o + 0x5C) & 0x7FF, pw = (rd(s, o + 0x5C) >> 16) & 0xFFF;
+    uint32_t py = rd(s, o + 0x18) & 0x1FFF;
+    uint32_t ph = (rd(s, o + 0x18) >> 16) & 0x3FFF;
+    uint32_t kx = rd(s, o + 0x60) & 0x7FF, kw = (rd(s, o + 0x60) >> 16) & 0xFFF;
+    uint32_t ky = rd(s, o + 0x1C) & 0x1FFF;
+    uint32_t kh = (rd(s, o + 0x1C) >> 16) & 0x3FFF;
+    hwaddr dy = rd(s, 0x360 + 8 * r) |
+                ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32);
+    bool fill = !(src_ctrl & 0x1C00);
+    bool vflip = src_ctrl & (1u << 27), hflip = src_ctrl & (1u << 28);
+    uint32_t bg = rd(s, 0x260 + 4 * ((ctrl >> 16) & 7));
+    g_autofree uint8_t *srow = NULL, *line = NULL;
+    hwaddr duv;
+    uint32_t x, y;
+
+    if (!dw) {
+        dw = (rd(s, o + 0x54) >> 16) & 0xFFF;
+    }
+    if (!dw || !dh || !fw || !fh || !dy || wx + dw > fw || wy + dh > fh) {
+        return;
+    }
+    sub_rect(&rx, &ry, &rw, &rh, dw, dh);
+    if (!pw || !ph) {
+        px = py = pw = ph = 0;
+    }
+    if (!fill) {
+        if (!sw || !sh || !sy || !cw || !ch) {
+            return;
+        }
+        /* the scaler's input crop, within the column's part */
+        sub_rect(&kx, &ky, &kw, &kh, cw, ch);
+        cx += kx;
+        cy += ky;
+        cw = kw;
+        ch = kh;
+        srow = g_malloc(cw + 2);
+    }
+    duv = dy + (hwaddr)fw * fh;
+    line = g_malloc(dw + 2);
+
+    /* Y */
+    for (y = 0; y < dh; y++) {
+        hwaddr a = dy + (hwaddr)(wy + y) * fw + wx;
+
+        mem_read(a, line, dw);
+        if (!fill) {
+            uint32_t yy = y * ch / dh;
+
+            yy = vflip ? ch - 1 - yy : yy;
+            mem_read(sy + (hwaddr)(cy + yy) * sw + cx, srow, cw);
+        }
+        for (x = 0; x < dw; x++) {
+            uint32_t xx;
+
+            if (!in_rect(x, y, rx, ry, rw, rh) ||
+                in_rect(x, y, px, py, pw, ph)) {
+                continue;
+            }
+            if (fill) {
+                line[x] = bg & 0xFF;
+                continue;
+            }
+            xx = x * cw / dw;
+            line[x] = srow[hflip ? cw - 1 - xx : xx];
+        }
+        mem_write(a, line, dw);
+    }
+    /* UV, a pair per two pixels, a row per two lines */
+    for (y = 0; y < dh / 2; y++) {
+        hwaddr a = duv + (hwaddr)(wy / 2 + y) * fw + wx;
+
+        mem_read(a, line, dw & ~1u);
+        if (!fill) {
+            uint32_t yy = y * (ch / 2 ? ch / 2 : 1) / (dh / 2);
+
+            yy = vflip ? (ch / 2 ? ch / 2 - 1 : 0) - yy : yy;
+            mem_read(sy + (hwaddr)sw * sh + (hwaddr)(cy / 2 + yy) * sw +
+                     (cx & ~1u), srow, cw & ~1u);
+        }
+        for (x = 0; x + 1 < dw; x += 2) {
+            uint32_t pairs = cw / 2, xx;
+
+            if (!in_rect(x, 2 * y, rx, ry, rw, rh) ||
+                in_rect(x, 2 * y, px, py, pw, ph)) {
+                continue;
+            }
+            if (fill) {
+                line[x] = (bg >> 8) & 0xFF;
+                line[x + 1] = (bg >> 16) & 0xFF;
+                continue;
+            }
+            if (!pairs) {
+                continue;
+            }
+            xx = (x / 2) * pairs / (dw / 2);
+            xx = (hflip ? pairs - 1 - xx : xx) * 2;
+            line[x] = srow[xx];
+            line[x + 1] = srow[xx + 1];
+        }
+        mem_write(a, line, dw & ~1u);
+    }
+}
+
+/* one VPE job, or one column of it: every output it has on */
+static void nvt_vpe_job(NvtEngineState *s)
+{
+    uint32_t sw = rd(s, 0x010) & 0x3FFF, sh = (rd(s, 0x010) >> 16) & 0x3FFF;
+    uint32_t cw = rd(s, 0x800) & 0xFFF, cx = (rd(s, 0x800) >> 16) & 0x1FFF;
+    uint32_t ch = rd(s, 0x01C) & 0x3FFF, cy = rd(s, 0x020) & 0x1FFF;
+    hwaddr sy = rd(s, 0x308) | ((hwaddr)(rd(s, 0x30C) & 0xF) << 32);
+    uint32_t x0 = cx, w0 = cw, y0 = 0, h0 = sh;
+    bool any = false;
+    int r;
+
+    /* the column across, the processed part down: inside the picture */
+    sub_rect(&x0, &y0, &w0, &h0, sw, sh);
+    if (ch && cy + ch <= sh) {
+        y0 = cy;
+        h0 = ch;
+    }
+    for (r = 0; r < 4; r++) {
+        any |= rd(s, 0x500 + 0x80 * r) & 1;
+    }
+    for (r = 0; r < 4; r++) {
+        if (any ? !(rd(s, 0x500 + 0x80 * r) & 1) : r != 0) {
+            continue;
+        }
+        nvt_vpe_out(s, r, sy, sw, sh, x0, y0, w0, h0);
+    }
+}
+
+/* ---- SSCA ---- */
+
+/* bytes per pixel of the SSCA's formats; 0: two planes, 1 byte for Y */
+static int ssca_bpp(uint32_t fmt)
+{
+    static const int8_t bpp[] = { 1, 2, 2, 2, 2, 1, 1, 4, 2 };
+
+    return fmt < ARRAY_SIZE(bpp) ? bpp[fmt] : -1;
+}
+
+/* byte positions of Y0, U, Y1, V in a 4:2:2 packed pair */
+static const uint8_t ssca_422[5][4] = {
+    [1] = { 1, 2, 3, 0 },       /* VYUY */
+    [2] = { 1, 0, 3, 2 },       /* UYVY */
+    [3] = { 0, 1, 2, 3 },       /* YUYV */
+    [4] = { 0, 3, 2, 1 },       /* YVYU */
+};
+
+static void ssca_get(uint32_t fmt, const uint8_t *row, const uint8_t *uvrow,
+                     uint32_t x, uint8_t *yuv)
+{
+    if (fmt == 0) {
+        yuv[0] = row[x];
+        yuv[1] = yuv[2] = 0x80;
+    } else if (fmt <= 4) {
+        const uint8_t *p = row + (x & ~1u) * 2, *k = ssca_422[fmt];
+
+        yuv[0] = p[x & 1 ? k[2] : k[0]];
+        yuv[1] = p[k[1]];
+        yuv[2] = p[k[3]];
+    } else {
+        yuv[0] = row[x];
+        yuv[1] = uvrow[(x & ~1u) + (fmt == 6)];
+        yuv[2] = uvrow[(x & ~1u) + (fmt == 5)];
+    }
+}
+
+static void ssca_put(uint32_t fmt, uint8_t *row, uint8_t *uvrow, uint32_t x,
+                     const uint8_t *yuv)
+{
+    if (fmt == 0) {
+        row[x] = yuv[0];
+    } else if (fmt <= 4) {
+        uint8_t *p = row + (x & ~1u) * 2;
+        const uint8_t *k = ssca_422[fmt];
+
+        p[x & 1 ? k[2] : k[0]] = yuv[0];
+        if (!(x & 1)) {             /* a pair's chroma: its first pixel's */
+            p[k[1]] = yuv[1];
+            p[k[3]] = yuv[2];
+        }
+    } else {
+        row[x] = yuv[0];
+        if (uvrow && !(x & 1)) {
+            uvrow[(x & ~1u) + (fmt == 6)] = yuv[1];
+            uvrow[(x & ~1u) + (fmt == 5)] = yuv[2];
+        }
+    }
+}
+
+/* one SSCA job, or one stripe of it */
+static void nvt_ssca_job(NvtEngineState *s)
+{
+    uint32_t cfg = rd(s, 0x004), ifmt = cfg & 0xF, ofmt = (cfg >> 4) & 0xF;
+    uint32_t iw = rd(s, 0x020) & 0x7FF, ih = (rd(s, 0x020) >> 16) & 0x1FFF;
+    uint32_t ow = rd(s, 0x064) & 0x1FFF, oh = (rd(s, 0x064) >> 16) & 0x1FFF;
+    uint32_t ilofs = rd(s, 0x028) & 0xFFFFF, olofs = rd(s, 0x070) & 0xFFFFF;
+    hwaddr ia = rd(s, 0x02C) | ((hwaddr)(rd(s, 0x028) >> 28) << 32);
+    hwaddr iuv = rd(s, 0x09C) | ((hwaddr)(rd(s, 0x098) >> 28) << 32);
+    hwaddr oa = rd(s, 0x074) | ((hwaddr)(rd(s, 0x070) >> 28) << 32);
+    hwaddr ouv = rd(s, 0x0A4) | ((hwaddr)(rd(s, 0x0A0) >> 28) << 32);
+    uint32_t sc = rd(s, 0x034), sf = rd(s, 0x038), init = rd(s, 0x030);
+    uint64_t hstep = (sc & 1 ? 0 : (uint64_t)(((sc >> 2) & 0x1F) + 1) << 16) +
+                     (sf & 0xFFFF);
+    uint64_t vstep = (sc & 2 ? 0 : (uint64_t)(((sc >> 7) & 0x1F) + 1) << 16) +
+                     (sf >> 16);
+    uint64_t x0 = ((uint64_t)(init & 0x1FF) << 16) | (init >> 16);
+    int ib = ssca_bpp(ifmt), ob = ssca_bpp(ofmt);
+    bool argb = ifmt >= 7 || ofmt >= 7;
+    g_autofree uint8_t *irow = NULL, *iuvrow = NULL, *orow = NULL;
+    g_autofree uint8_t *ouvrow = NULL;
+    uint32_t x, y;
+
+    if (cfg & (1u << 13)) {
+        return;                 /* integral image: not done */
+    }
+    if (ib < 0 || ob < 0 || (argb && ifmt != ofmt) ||
+        (ifmt == 0 && ofmt != 0)) {
+        qemu_log_mask(LOG_UNIMP, "%s: formats %u -> %u\n", s->name, ifmt,
+                      ofmt);
+        return;
+    }
+    if (!iw || !ih || !ow || !oh || !ia || !oa ||
+        ilofs < iw * ib || olofs < ow * ob ||
+        (ifmt >= 5 && ifmt <= 6 && !iuv) ||
+        (ofmt >= 5 && ofmt <= 6 && !ouv)) {
+        return;
+    }
+    irow = g_malloc(ilofs);
+    iuvrow = g_malloc(ilofs);
+    orow = g_malloc(olofs);
+    ouvrow = g_malloc(olofs);
+    for (y = 0; y < oh; y++) {
+        uint32_t sy = MIN((uint64_t)y * vstep >> 16, ih - 1);
+        bool uvline = ofmt >= 5 && ofmt <= 6 && !(y & 1);
+
+        mem_read(ia + (hwaddr)sy * ilofs, irow, iw * ib);
+        if (ifmt >= 5 && ifmt <= 6) {
+            mem_read(iuv + (hwaddr)(sy / 2) * ilofs, iuvrow, iw & ~1u);
+        }
+        if (uvline) {
+            mem_read(ouv + (hwaddr)(y / 2) * olofs, ouvrow, ow & ~1u);
+        }
+        for (x = 0; x < ow; x++) {
+            uint32_t sx = MIN((x0 + x * hstep) >> 16, iw - 1);
+            uint8_t yuv[3];
+
+            if (argb) {
+                memcpy(orow + x * ob, irow + sx * ib, ob);
+                continue;
+            }
+            ssca_get(ifmt, irow, iuvrow, sx, yuv);
+            ssca_put(ofmt, orow, uvline ? ouvrow : NULL, x, yuv);
+        }
+        mem_write(oa + (hwaddr)y * olofs, orow, ow * ob);
+        if (uvline) {
+            mem_write(ouv + (hwaddr)(y / 2) * olofs, ouvrow, ow & ~1u);
+        }
+    }
+}
+
+/* ---- OSG ---- */
+
+static uint8_t osg_blend(uint8_t pix, uint8_t col, uint32_t alpha)
+{
+    uint32_t a = alpha >= 7 ? 8 : alpha;
+
+    return (col * a + pix * (8 - a)) / 8;
+}
+
+/* one OSG job: a mask on a raster target; graphics and mosaics complete */
+static void nvt_osg_job(NvtEngineState *s)
+{
+    uint32_t glb = rd(s, 0x000), dsp1 = rd(s, 0x024), msk = rd(s, 0x028);
+    uint32_t tw = rd(s, 0x014) & 0x1FFF, th = rd(s, 0x00C) & 0x1FFF;
+    uint32_t mw = rd(s, 0x01C) & 0x1FFF, mh = (rd(s, 0x01C) >> 16) & 0x1FFF;
+    uint32_t mx = rd(s, 0x020) & 0x1FFF, my = (rd(s, 0x020) >> 16) & 0x1FFF;
+    uint32_t alpha = (dsp1 >> 4) & 7, border = 2 * (((dsp1 >> 17) & 3) + 1);
+    bool hollow = dsp1 & (1u << 16), i420 = glb & (1u << 13);
+    hwaddr t = rd(s, 0x010) | ((hwaddr)(rd(s, 0x344) & 0xF) << 32);
+    uint8_t cb = msk, y0 = msk >> 8, cr = msk >> 16, y1 = msk >> 24;
+    uint32_t stride = i420 ? tw : 2 * tw, x, y;
+    g_autofree uint8_t *line = NULL;
+
+    if (((glb >> 7) & 3) != 1) {
+        return;
+    }
+    if (glb & ((3u << 14) | (1u << 11))) {
+        qemu_log_mask(LOG_UNIMP, "%s: mask on an MB / SCE target\n", s->name);
+        return;
+    }
+    if (!t || !tw || !th || !mw || !mh || mx >= tw || my >= th) {
+        return;
+    }
+    mw = MIN(mw, tw - mx);
+    mh = MIN(mh, th - my);
+    line = g_malloc(stride);
+    for (y = my; y < my + mh; y++) {
+        bool edge_row = y < my + border || y >= my + mh - border;
+
+        mem_read(t + (hwaddr)y * stride, line, stride);
+        for (x = mx; x < mx + mw; x++) {
+            uint8_t *p = i420 ? &line[x] : &line[(x & ~1u) * 2];
+
+            if (hollow && !edge_row && x >= mx + border &&
+                x < mx + mw - border) {
+                continue;
+            }
+            if (i420) {
+                *p = osg_blend(*p, x & 1 ? y1 : y0, alpha);
+                continue;
+            }
+            p[x & 1 ? 3 : 1] = osg_blend(p[x & 1 ? 3 : 1], x & 1 ? y1 : y0,
+                                         alpha);
+            if (!(x & 1) || x == mx) {
+                p[0] = osg_blend(p[0], cb, alpha);
+                p[2] = osg_blend(p[2], cr, alpha);
+            }
+        }
+        mem_write(t + (hwaddr)y * stride, line, stride);
+        if (i420 && !(y & 1)) {
+            hwaddr a = t + (hwaddr)tw * th + (hwaddr)(y / 2) * tw;
+
+            mem_read(a, line, tw);
+            for (x = mx & ~1u; x < mx + mw; x += 2) {
+                if (hollow && !edge_row && x >= mx + border &&
+                    x + 1 < mx + mw - border) {
+                    continue;
+                }
+                line[x] = osg_blend(line[x], cb, alpha);
+                if (x + 1 < tw) {
+                    line[x + 1] = osg_blend(line[x + 1], cr, alpha);
+                }
+            }
+            mem_write(a, line, tw);
+        }
+    }
+}
+
+/* ---- AGE ---- */
+
+/*
+ * The AGE's picture layouts, told apart by the unpack words (0x018 /
+ * 0x01C, source 2's 0x060 / 0x064) and the pack words (0x134..0x140) the
+ * driver writes for each format (the open drivers' docs/gfx2d.md, "AGE",
+ * from the vendor's recorded lists).  A layout says where the three raw
+ * channels and the alpha sit; which colour each raw channel is, the
+ * input and output colour blocks say.  RGB and BGR, and YUV, share a
+ * layout and differ only in those blocks.
+ */
+enum {
+    AGE_L_NONE,
+    AGE_L_ARGB8888,
+    AGE_L_ARGB1555,
+    AGE_L_RGBA5551,
+    AGE_L_P24,              /* BGR, RGB, YUV: 3 bytes */
+    AGE_L_R_G_B,            /* three planes */
+    AGE_L_P24_A,            /* YUV_A: 3 bytes, then an alpha plane */
+    AGE_L_SP420,            /* Y_UV_420, Y_VU_420 */
+    AGE_L_Y8,
+    AGE_L_UYVY,             /* source only */
+};
+
+static const struct {
+    uint32_t w0, w1, w2;    /* unpack 0x018, 0x01C, 0x020 [15:0] */
+    int layout;
+} age_unpack[] = {
+    { 0x30000301, 0x77770000, 0x00FF, AGE_L_ARGB8888 },
+    { 0x10000301, 0x04440A00, 0x40FF, AGE_L_ARGB1555 },
+    { 0x10000301, 0x04440A00, 0x43FF, AGE_L_RGBA5551 },
+    { 0x20000301, 0x07770F00, 0x20FF, AGE_L_P24 },
+    { 0x01211107, 0x07770900, 0x20FF, AGE_L_R_G_B },
+    { 0x20012203, 0x77770300, 0x00FF, AGE_L_P24_A },
+    { 0x00012233, 0x07770D01, 0x20FF, AGE_L_SP420 },
+    { 0x00000301, 0x00070500, 0x20FF, AGE_L_Y8 },
+    { 0x10000311, 0x077700C0, 0x20FF, AGE_L_UYVY },
+};
+
+static const struct {
+    uint32_t w0, w1, w2, w3;    /* pack 0x134..0x140 */
+    int layout;
+} age_pack[] = {
+    { 0x00000000, 0x00081018, 0x00000301, 0, AGE_L_ARGB8888 },
+    { 0x00033370, 0x00050A0F, 0x00000101, 0, AGE_L_ARGB1555 },
+    { 0x00073333, 0x0001060B, 0x00000101, 0, AGE_L_RGBA5551 },
+    { 0xFF100000, 0x00081018, 0x00000201, 0, AGE_L_P24 },
+    { 0xFF100000, 0x00081018, 0x02100007, 0x21, AGE_L_R_G_B },
+    { 0x00000000, 0x00081018, 0x00100203, 1, AGE_L_P24_A },
+    { 0xFF100000, 0x00081018, 0x00101003, 0x3001, AGE_L_SP420 },
+    { 0xFF100000, 0x00080808, 0x00000001, 0, AGE_L_Y8 },
+};
+
+static int age_in_layout(NvtEngineState *s, hwaddr base)
+{
+    uint32_t w2 = rd(s, base + 8) & 0xFFFF;
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(age_unpack); i++) {
+        if (rd(s, base) == age_unpack[i].w0 &&
+            rd(s, base + 4) == age_unpack[i].w1 && w2 == age_unpack[i].w2) {
+            return age_unpack[i].layout;
+        }
+    }
+    return AGE_L_NONE;
+}
+
+static int age_out_layout(NvtEngineState *s)
+{
+    unsigned i;
+
+    for (i = 0; i < ARRAY_SIZE(age_pack); i++) {
+        if (rd(s, 0x134) == age_pack[i].w0 && rd(s, 0x138) == age_pack[i].w1 &&
+            rd(s, 0x13C) == age_pack[i].w2 && rd(s, 0x140) == age_pack[i].w3) {
+            return age_pack[i].layout;
+        }
+    }
+    return AGE_L_NONE;
+}
+
+/*
+ * A colour block (5 words): three rows of three 10-bit magnitudes in
+ * 1/256, row r in word r, column c at [10c + 9:10c]; the sign of row r,
+ * column c is bit 3r + c of the fourth word.  Each row has a 9-bit offset
+ * magnitude, added after the matrix: row 0 in the fourth word's [31:23],
+ * rows 1 and 2 in the fifth's [15:7] and [31:23] (the open drivers'
+ * docs/gfx2d.md: the vendor's YUV -> RGB blocks carry 179 / 135 / 226,
+ * 225 / 133 / 279, 248 / 77 / 288 for its three types, R and B
+ * subtracted and G added; RGB -> YUV 128, 128 and 0 or 16 on Y, all
+ * added).  The offset of row r is subtracted when bit 10 + r of the
+ * fourth word is set -- the 0x1400 of every YUV -> RGB block, rows R and
+ * B; the model's reading of where those signs sit.
+ */
+typedef struct {
+    int32_t m[3][3];
+    int32_t off[3];
+} AgeCsc;
+
+static void age_csc(NvtEngineState *s, hwaddr base, AgeCsc *c)
+{
+    uint32_t w3 = rd(s, base + 12), w4 = rd(s, base + 16);
+    uint32_t mag[3] = { w3 >> 23, (w4 >> 7) & 0x1FF, w4 >> 23 };
+    int r, k;
+
+    for (r = 0; r < 3; r++) {
+        for (k = 0; k < 3; k++) {
+            int32_t v = (rd(s, base + 4 * r) >> (10 * k)) & 0x3FF;
+
+            c->m[r][k] = w3 & (1u << (3 * r + k)) ? -v : v;
+        }
+        c->off[r] = w3 & (1u << (10 + r)) ? -(int32_t)mag[r] : mag[r];
+    }
+}
+
+static uint8_t clamp8(int32_t v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+static void age_apply(const AgeCsc *c, const uint8_t *in, uint8_t *out)
+{
+    int r, k;
+
+    for (r = 0; r < 3; r++) {
+        int32_t sum = 0;
+
+        for (k = 0; k < 3; k++) {
+            sum += c->m[r][k] * in[k];
+        }
+        out[r] = clamp8(((sum + 128) >> 8) + c->off[r]);
+    }
+}
+
+typedef struct {
+    int layout;
+    hwaddr addr[3];
+    uint32_t lofs[3];
+    uint8_t a1[2];          /* the 1-bit alpha's values, for bit 0 / 1 */
+} AgePic;
+
+static uint8_t age_x5(uint32_t v)
+{
+    v &= 0x1F;
+    return v << 3 | v >> 2;
+}
+
+/* raw channels 0..2 and alpha of pixel (x, y) */
+static void age_get(const AgePic *p, uint32_t x, uint32_t y, uint8_t *px)
+{
+    uint8_t b[4] = { 0 };
+    uint32_t v;
+
+    px[3] = 0xFF;
+    switch (p->layout) {
+    case AGE_L_ARGB8888:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + 4 * x, b, 4);
+        px[0] = b[2], px[1] = b[1], px[2] = b[0], px[3] = b[3];
+        break;
+    case AGE_L_ARGB1555:
+    case AGE_L_RGBA5551:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + 2 * x, b, 2);
+        v = b[0] | b[1] << 8;
+        if (p->layout == AGE_L_ARGB1555) {
+            px[0] = age_x5(v >> 10), px[1] = age_x5(v >> 5), px[2] = age_x5(v);
+            px[3] = p->a1[v >> 15];
+        } else {
+            px[0] = age_x5(v >> 11), px[1] = age_x5(v >> 6);
+            px[2] = age_x5(v >> 1);
+            px[3] = p->a1[v & 1];
+        }
+        break;
+    case AGE_L_P24:
+    case AGE_L_P24_A:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + 3 * x, b, 3);
+        px[0] = b[2], px[1] = b[1], px[2] = b[0];
+        if (p->layout == AGE_L_P24_A) {
+            mem_read(p->addr[1] + (hwaddr)y * p->lofs[1] + x, &px[3], 1);
+        }
+        break;
+    case AGE_L_R_G_B:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[2], 1);
+        mem_read(p->addr[1] + (hwaddr)y * p->lofs[1] + x, &px[1], 1);
+        mem_read(p->addr[2] + (hwaddr)y * p->lofs[2] + x, &px[0], 1);
+        break;
+    case AGE_L_SP420:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[2], 1);
+        mem_read(p->addr[1] + (hwaddr)(y / 2) * p->lofs[1] + (x & ~1u), b, 2);
+        px[1] = b[0], px[0] = b[1];
+        break;
+    case AGE_L_Y8:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[0], 1);
+        px[1] = px[2] = 0x80;
+        break;
+    case AGE_L_UYVY:
+        mem_read(p->addr[0] + (hwaddr)y * p->lofs[0] + 2 * (x & ~1u), b, 4);
+        px[0] = b[x & 1 ? 3 : 1], px[1] = b[0], px[2] = b[2];
+        break;
+    }
+}
+
+/* store pixel (x, y); a 4:2:0 picture's chroma comes from even x, y */
+static void age_put(const AgePic *p, uint32_t x, uint32_t y,
+                    const uint8_t *px)
+{
+    uint8_t b[4];
+    uint32_t v;
+
+    switch (p->layout) {
+    case AGE_L_ARGB8888:
+        b[0] = px[2], b[1] = px[1], b[2] = px[0], b[3] = px[3];
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + 4 * x, b, 4);
+        break;
+    case AGE_L_ARGB1555:
+        v = (px[3] >= 0x80) << 15 | (px[0] >> 3) << 10 | (px[1] >> 3) << 5 |
+            px[2] >> 3;
+        b[0] = v, b[1] = v >> 8;
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + 2 * x, b, 2);
+        break;
+    case AGE_L_RGBA5551:
+        v = (px[0] >> 3) << 11 | (px[1] >> 3) << 6 | (px[2] >> 3) << 1 |
+            (px[3] >= 0x80);
+        b[0] = v, b[1] = v >> 8;
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + 2 * x, b, 2);
+        break;
+    case AGE_L_P24:
+    case AGE_L_P24_A:
+        b[0] = px[2], b[1] = px[1], b[2] = px[0];
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + 3 * x, b, 3);
+        if (p->layout == AGE_L_P24_A) {
+            mem_write(p->addr[1] + (hwaddr)y * p->lofs[1] + x, &px[3], 1);
+        }
+        break;
+    case AGE_L_R_G_B:
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[2], 1);
+        mem_write(p->addr[1] + (hwaddr)y * p->lofs[1] + x, &px[1], 1);
+        mem_write(p->addr[2] + (hwaddr)y * p->lofs[2] + x, &px[0], 1);
+        break;
+    case AGE_L_SP420:
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[2], 1);
+        if (!(x & 1) && !(y & 1)) {
+            b[0] = px[1], b[1] = px[0];
+            mem_write(p->addr[1] + (hwaddr)(y / 2) * p->lofs[1] + x, b, 2);
+        }
+        break;
+    case AGE_L_Y8:
+        mem_write(p->addr[0] + (hwaddr)y * p->lofs[0] + x, &px[0], 1);
+        break;
+    }
+}
+
+/*
+ * A Porter-Duff factor of 0x104, in 1/255: the colour codes ([31:24],
+ * source 1's factor in the high nibble, source 2's in the low) are
+ * 0 zero, 1 one, 4 / 5 source 1's alpha / one minus it, 6 / 7 source 2's;
+ * the alpha codes ([15:8]) the same with 2 / 3 and 4 / 5.
+ */
+static uint32_t age_factor(uint32_t code, bool alpha, uint32_t as, uint32_t ad)
+{
+    if (alpha && code >= 2) {
+        code += 2;
+    }
+    switch (code) {
+    case 1:
+        return 255;
+    case 4:
+        return as;
+    case 5:
+        return 255 - as;
+    case 6:
+        return ad;
+    case 7:
+        return 255 - ad;
+    default:
+        return 0;
+    }
+}
+
+static void age_pic(NvtEngineState *s, AgePic *p, int layout, hwaddr addr,
+                    const uint32_t *lofs, const uint32_t *hi)
+{
+    int i;
+
+    p->layout = layout;
+    for (i = 0; i < 3; i++) {
+        p->addr[i] = rd(s, addr + 4 * i);
+        p->lofs[i] = (lofs[i] & 0xFFFF) | (hi[i] & 0xF) << 16;
+    }
+}
+
+/*
+ * One AGE job (the open drivers' docs/gfx2d.md, "AGE"; kdrv_age's
+ * age_program()): source 1 (0x080 [19] as it is, [21] and [0] through
+ * the flip / rotation of [18:16]) and source 2 (a picture, 0x080 [20], or
+ * the pattern colour, 0x0C0 [2]) blended by 0x104 into the destination.
+ */
+static void nvt_age_job(NvtEngineState *s)
+{
+    uint32_t flow = rd(s, 0x080), bl = rd(s, 0x104);
+    bool src1 = flow & ((1u << 19) | (1u << 21));
+    bool rot = (flow & (1u << 21)) && (flow & 1);
+    bool pic2 = flow & (1u << 20), pat = rd(s, 0x0C0) & 4;
+    uint32_t mode = rot ? (flow >> 16) & 7 : 0;
+    uint32_t sw = (rd(s, 0x0A4) & 0xFFFF) + 1;
+    uint32_t sh = (rd(s, 0x0A4) >> 16) + 1;
+    uint32_t dw = (rd(s, 0x0A8) & 0xFFFF) + 1;
+    uint32_t dh = (rd(s, 0x0A8) >> 16) + 1;
+    uint32_t pc = bswap32(rd(s, 0x0E0));        /* 0xAARRGGBB */
+    uint32_t l1[3] = { rd(s, 0x054), rd(s, 0x054) >> 16, rd(s, 0x058) };
+    uint32_t l2[3] = { rd(s, 0x058) >> 16, rd(s, 0x05C), rd(s, 0x05C) >> 16 };
+    uint32_t ld[3] = { rd(s, 0x158), rd(s, 0x158) >> 16, rd(s, 0x15C) };
+    uint32_t h1[3] = { rd(s, 0x15C) >> 16, rd(s, 0x15C) >> 20,
+                       rd(s, 0x15C) >> 24 };
+    uint32_t h2[3] = { rd(s, 0x15C) >> 28, rd(s, 0x160), rd(s, 0x160) >> 4 };
+    uint32_t hd[3] = { rd(s, 0x160) >> 8, rd(s, 0x160) >> 12,
+                       rd(s, 0x160) >> 16 };
+    AgePic p1, p2, pd;
+    AgeCsc c1, c2, co;
+    uint32_t x, y, dx, dy;
+
+    age_pic(s, &p1, src1 ? age_in_layout(s, 0x018) : AGE_L_NONE, 0x038,
+            l1, h1);
+    p1.a1[0] = rd(s, 0x020) >> 24;
+    p1.a1[1] = rd(s, 0x020) >> 16;
+    age_pic(s, &p2, pic2 ? age_in_layout(s, 0x060) : AGE_L_NONE, 0x044,
+            l2, h2);
+    p2.a1[0] = rd(s, 0x068) >> 24;
+    p2.a1[1] = rd(s, 0x068) >> 16;
+    age_pic(s, &pd, age_out_layout(s), 0x14C, ld, hd);
+    if ((src1 && p1.layout == AGE_L_NONE) ||
+        (pic2 && p2.layout == AGE_L_NONE) || pd.layout == AGE_L_NONE) {
+        qemu_log_mask(LOG_UNIMP, "%s: a picture layout the model does not "
+                      "know (0x018 %08x, 0x060 %08x, 0x134 %08x)\n", s->name,
+                      rd(s, 0x018), rd(s, 0x060), rd(s, 0x134));
+        return;
+    }
+    if (src1) {
+        dw = mode & 1 ? sh : sw;        /* 90 / 270 degrees: h x w */
+        dh = mode & 1 ? sw : sh;
+    }
+    if (!pd.addr[0] || (uint64_t)dw * dh > 4096 * 4096) {
+        return;
+    }
+    age_csc(s, 0x024, &c1);
+    age_csc(s, 0x06C, &c2);
+    age_csc(s, 0x120, &co);
+    for (dy = 0; dy < dh; dy++) {
+        for (dx = 0; dx < dw; dx++) {
+            uint8_t raw[4] = { 0 }, cs[3] = { 0 }, cd[3] = { 0 }, out[4];
+            uint32_t as = 0, ad = 0, k, fs, fd;
+
+            if (src1) {
+                /* the source pixel landing at (dx, dy): modes 4..7
+                 * mirror the rotated picture top to bottom */
+                uint32_t ry = mode & 4 ? dh - 1 - dy : dy;
+
+                switch (mode & 3) {
+                case 0:
+                    x = dx, y = ry;
+                    break;
+                case 1:                         /* 90 degrees clockwise */
+                    x = ry, y = sh - 1 - dx;
+                    break;
+                case 2:
+                    x = sw - 1 - dx, y = sh - 1 - ry;
+                    break;
+                default:                        /* 270 */
+                    x = sw - 1 - ry, y = dx;
+                    break;
+                }
+                age_get(&p1, x, y, raw);
+                age_apply(&c1, raw, cs);
+                as = raw[3];
+            }
+            if (pic2) {
+                age_get(&p2, dx, dy, raw);
+                age_apply(&c2, raw, cd);
+                ad = raw[3];
+            } else if (pat) {
+                cd[0] = pc >> 16, cd[1] = pc >> 8, cd[2] = pc;
+                ad = pc >> 24;
+            }
+            for (k = 0; k < 4; k++) {
+                bool a = k == 3;
+                uint32_t f = a ? bl >> 8 : bl >> 24;
+                uint32_t vs = a ? as : cs[k], vd = a ? ad : cd[k];
+
+                fs = age_factor((f >> 4) & 0xF, a, as, ad);
+                fd = age_factor(f & 0xF, a, as, ad);
+                out[k] = MIN((vs * fs + vd * fd + 127) / 255, 255);
+            }
+            age_apply(&co, out, raw);
+            raw[3] = out[3];
+            age_put(&pd, dx, dy, raw);
+        }
+    }
+}
+
+/* the job a list or a single fire has programmed */
+static void nvt_engine_job(NvtEngineState *s)
+{
+    switch (s->work_kind) {
+    case WORK_VPE:
+        if (!s->na51090) {
+            nvt_vpe_job(s);
+        }
+        break;
+    case WORK_SSCA:
+        nvt_ssca_job(s);
+        break;
+    case WORK_OSG:
+        nvt_osg_job(s);
+        break;
+    case WORK_AGE:
+        nvt_age_job(s);
+        break;
+    }
 }
 
 /* Apply a list's register writes; a list that loops or faults just ends. */
@@ -184,6 +1136,9 @@ static void nvt_engine_run_ll(NvtEngineState *s)
                 if (off < s->size && off != s->fire_reg &&
                     off != s->sts_reg) {
                     *reg(s, off) = cmd[0];
+                    if (off == s->single_reg && (cmd[0] & s->single_mask)) {
+                        nvt_engine_job(s);          /* the AGE's CTRL = 1 */
+                    }
                 }
                 continue;
             case 0x06:
@@ -210,11 +1165,20 @@ static void nvt_engine_run_ll(NvtEngineState *s)
             }
             break;
         case LL_OP_NEXT:
-            addr = (((hwaddr)(cmd[1] & 0xFFFF) << 24) | (cmd[0] >> 8)) - 8;
+            nvt_engine_job(s);
+            if (s->ll_format != 2) {
+                addr = (((hwaddr)(cmd[1] & 0xFFFF) << 24) | (cmd[0] >> 8)) - 8;
+            }
             break;
         case LL_OP_END:
+            if (s->ll_format != 2) {
+                nvt_engine_job(s);
+            }
             return;
         default:
+            if (s->ll_format == 2 && cmd[1] >> 28 == LL_OP_ROT) {
+                break;          /* the OSG's rotation pass: nothing to do */
+            }
             qemu_log_mask(LOG_UNIMP, "%s: link list command 0x%08x%08x\n",
                           s->name, cmd[1], cmd[0]);
             break;
@@ -222,7 +1186,11 @@ static void nvt_engine_run_ll(NvtEngineState *s)
     }
 }
 
-static void nvt_engine_scale(NvtEngineState *s)
+/*
+ * NA51090's VPE (na51090=on), from the list's final registers, as the
+ * model did it before NA51103's layout was known (see the header).
+ */
+static void nvt_engine_scale_na51090(NvtEngineState *s)
 {
     uint32_t sw = *reg(s, 0x010) & 0xFFF, sh = (*reg(s, 0x010) >> 16) & 0xFFF;
     uint32_t cw = *reg(s, 0x01C) >> 16, ch = *reg(s, 0x01C) & 0xFFFF;
@@ -339,11 +1307,19 @@ static uint64_t nvt_engine_read(void *opaque, hwaddr offset, unsigned size)
     NvtEngineState *s = opaque;
     uint32_t v = *reg(s, offset & ~3);
 
-    if (s->sts_read_clear && (offset & ~3) == s->sts_reg && v) {
-        *reg(s, offset & ~3) = 0;
+    if (s->work_kind == WORK_AGE && s->age_irq &&
+        ((offset & ~3) == AGE_LL_STS || (offset & ~3) == AGE_STS)) {
+        s->age_irq = false;             /* the handler's read takes it */
         nvt_engine_update_irq(s);
     }
     return v;
+}
+
+static void nvt_engine_start(NvtEngineState *s)
+{
+    s->jobs++;
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (int64_t)s->delay_us * SCALE_US);
 }
 
 static void nvt_engine_write(void *opaque, hwaddr offset, uint64_t value,
@@ -351,27 +1327,43 @@ static void nvt_engine_write(void *opaque, hwaddr offset, uint64_t value,
 {
     NvtEngineState *s = opaque;
     uint32_t val = value;
+    bool list;
 
     offset &= ~3;
-    if (offset == s->sts_reg) {
+    if (offset == s->sts_reg && s->work_kind != WORK_AGE) {
         *reg(s, offset) &= ~val;
         nvt_engine_update_irq(s);
         return;
     }
     *reg(s, offset) = val;
     if (offset == s->fire_reg && (val & s->fire_mask)) {
-        if (s->ll_reg && (val & s->ll_fire_mask)) {
+        list = s->ll_reg && (val & s->ll_fire_mask);
+        if (s->work_kind == WORK_AGE) {
+            *reg(s, list ? AGE_LL_STS : AGE_STS) |=
+                list ? AGE_LL_BUSY : AGE_STS_BUSY;
+        }
+        if (list) {
             nvt_engine_run_ll(s);
             if (s->ll_active_reg) {
                 *reg(s, s->ll_active_reg) = 1;
             }
+        } else {
+            nvt_engine_job(s);          /* the VPE's CTRL bit 30 */
         }
-        if (s->scaler) {
-            nvt_engine_scale(s);
+        if (s->work_kind == WORK_VPE && s->na51090) {
+            nvt_engine_scale_na51090(s);
         }
-        s->jobs++;
-        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  (int64_t)s->delay_us * SCALE_US);
+        nvt_engine_start(s);
+    } else if (s->single_mask && offset == s->single_reg &&
+               (val & s->single_mask)) {
+        if (s->work_kind == WORK_AGE) {
+            *reg(s, AGE_STS) |= AGE_STS_BUSY;
+        }
+        if (s->ll_active_reg) {
+            *reg(s, s->ll_active_reg) = 0;
+        }
+        nvt_engine_job(s);
+        nvt_engine_start(s);
     } else if (offset == s->en_reg) {
         nvt_engine_update_irq(s);
     }
@@ -393,18 +1385,43 @@ static void nvt_engine_reset(DeviceState *dev)
 
     timer_del(s->timer);
     memset(s->regs, 0, s->size);
+    s->age_irq = false;
     qemu_irq_lower(s->irq);
 }
 
 static void nvt_engine_realize(DeviceState *dev, Error **errp)
 {
     NvtEngineState *s = NVT_ENGINE(dev);
+    static const char *const kinds[] = {
+        [WORK_VPE] = "vpe", [WORK_SSCA] = "ssca", [WORK_OSG] = "osg",
+        [WORK_AGE] = "age",
+    };
+    int k;
 
     if (!s->size || s->size & 3 || s->fire_reg >= s->size ||
         s->sts_reg >= s->size || s->en_reg >= s->size ||
+        s->single_reg >= s->size ||
         s->ll_reg + 8 > s->size || s->ll_hi_reg + 4 > s->size ||
         !s->fire_mask || !s->done_bits) {
         error_setg(errp, "nvt-engine: bad register layout");
+        return;
+    }
+    s->work_kind = s->scaler ? WORK_VPE : WORK_NONE;
+    if (s->work && *s->work) {
+        for (k = WORK_VPE; k < ARRAY_SIZE(kinds); k++) {
+            if (!strcmp(s->work, kinds[k])) {
+                s->work_kind = k;
+                break;
+            }
+        }
+        if (k == ARRAY_SIZE(kinds)) {
+            error_setg(errp, "nvt-engine: work=%s: vpe, ssca, osg or age",
+                       s->work);
+            return;
+        }
+    }
+    if (s->work_kind == WORK_AGE && s->size <= AGE_LL_STS) {
+        error_setg(errp, "nvt-engine: work=age needs 0x404");
         return;
     }
     s->regs = g_malloc0(s->size);
@@ -423,9 +1440,12 @@ static void nvt_engine_init(Object *obj)
 
 static const Property nvt_engine_properties[] = {
     DEFINE_PROP_STRING("name", NvtEngineState, name),
+    DEFINE_PROP_STRING("work", NvtEngineState, work),
     DEFINE_PROP_UINT32("size", NvtEngineState, size, 0x1000),
     DEFINE_PROP_UINT32("fire-reg", NvtEngineState, fire_reg, 0),
     DEFINE_PROP_UINT32("fire-mask", NvtEngineState, fire_mask, 0),
+    DEFINE_PROP_UINT32("single-reg", NvtEngineState, single_reg, 0),
+    DEFINE_PROP_UINT32("single-mask", NvtEngineState, single_mask, 0),
     DEFINE_PROP_UINT32("sts-reg", NvtEngineState, sts_reg, 0),
     DEFINE_PROP_UINT32("en-reg", NvtEngineState, en_reg, 0),
     DEFINE_PROP_UINT32("done-bits", NvtEngineState, done_bits, 0),
@@ -437,7 +1457,6 @@ static const Property nvt_engine_properties[] = {
     DEFINE_PROP_UINT32("ll-hi-shift", NvtEngineState, ll_hi_shift, 0),
     DEFINE_PROP_UINT32("ll-format", NvtEngineState, ll_format, 0),
     DEFINE_PROP_UINT32("ll-active-reg", NvtEngineState, ll_active_reg, 0),
-    DEFINE_PROP_BOOL("sts-read-clear", NvtEngineState, sts_read_clear, false),
     DEFINE_PROP_BOOL("trace", NvtEngineState, trace, false),
     DEFINE_PROP_BOOL("scaler", NvtEngineState, scaler, false),
     DEFINE_PROP_BOOL("na51090", NvtEngineState, na51090, false),
@@ -445,11 +1464,12 @@ static const Property nvt_engine_properties[] = {
 
 static const VMStateDescription vmstate_nvt_engine = {
     .name = TYPE_NVT_ENGINE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_VBUFFER_UINT32(regs, NvtEngineState, 1, NULL, size),
         VMSTATE_TIMER_PTR(timer, NvtEngineState),
+        VMSTATE_BOOL_V(age_irq, NvtEngineState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
