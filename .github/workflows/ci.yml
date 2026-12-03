@@ -2090,11 +2090,13 @@ jobs:
               -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
           fi
 
-      - name: majestic, streams, snapshot
-        timeout-minutes: 15
+      # --night-adc and --audio: the light sensor (OpenIPC/majestic#411) and
+      # the microphone and speaker (#410), in the nightly since 2 Dec 2026.
+      - name: majestic, streams, snapshot, light sensor, audio
+        timeout-minutes: 20
         run: >-
           bash qemu-boot/test-fullhan-majestic.sh
-          --work "$RUNNER_TEMP/majestic"
+          --work "$RUNNER_TEMP/majestic" --night-adc --audio
 
   majestic-anyka:
     name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }} (the Anyka nightly as released)
