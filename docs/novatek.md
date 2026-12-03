@@ -2847,6 +2847,8 @@ and NBD80N32RA-KL trees are identical, so the board is a machine option:
 | `ext-rtc=` | `bm8563`, `rsm4337` (QEMU's `ds1338` at 0x68: the DS1337's time registers, a status that reads 0), `none` | `bm8563` |
 | `es8310=` | `on`, `off` | on for `nbd80n32ra-kl` |
 | `ahd=` | `nvp6158c`, `nvp6158`, `nvp6168c`, `nvp6168` (one per address), `tp2830` (one, 0x44), `none` | `nvp6158c` on the AHB boards |
+| `ahd-cameras=` | the decoders' inputs with a camera, bit 4 * chip + input | 1: chip 0's input 0, VCAP channel 0 |
+| `ahd-xcap=` | which decoder port feeds each XCAP pad (below) | 0: the board's |
 | `eeprom-buses=` bit 2 | an AT24C08 on I2C 2 (experiments) | off |
 | `eeprom-file=` | a 1 KiB image for that AT24C08 | a synthetic licence block |
 
@@ -2857,6 +2859,49 @@ from the crypto HWID in the SPI NOR flash. With an EEPROM present the
 NA51068 Sofia took the CPU for a HI3520DV400 with 240 video inputs; with
 none it falls back to the flash HWID and works. So the EEPROM is off by
 default and only there for experiments with the drivers.
+
+#### AHD capture (AHB boards)
+
+The decoders feed the capture block: `nvt-vcap316`'s `ahd`, `ahd1` ..
+`ahd3` links are chips 0..3, and VCAP channel 4 *v* + *n* is what the
+decoder port wired to the pad VI *v* selects sends in time slot *n*. A
+camera's picture is the model's pattern with Cb `0x40 + (4 * chip +
+input) * 8 + path * 2`; a slot without a camera, a VI on a BT.1120 pair or
+on a pad without a decoder captures black (Y 0x10, Cb / Cr 0x80). How the
+pieces are set:
+
+- **Decoder ports.** The AHB80N16T-LM-V2's Sofia (its flash HWID: CPU
+  type NVT98323, 16 VI channels; libfvideo `NVP6158_OUTMODE` 15, "1080N or
+  720P MUX=4") programs all four NVP6158Cs alike: every port 4-mux with
+  slots 0..3 = inputs 0..3 (bank 1 `0xC0 + 2 * port` = `0x98`, `0xBA`:
+  the 1080N codes 8 + input), `0xC8` / `0xC9` `0x08` / `0x88`, clocks
+  `0xCC + port` = `0x57`, and `0xCA` = `0x22` after each: only port 1
+  (VPORT B) drives its pins. So chip *k*'s port 1 is taken to feed XCAP
+  *k* (`ahd-xcap`: a byte a pad, `chip << 4 | port`, `0xFF` none;
+  NT98323 AHB `0x31211101`, NT98321 boards `0xFFFF1101`: their two chips
+  on XCAP 0 / 1). The model follows the slot registers as written, so a
+  driver that maps other inputs to a slot moves the camera.
+- **Input mux.** Which pad a VI takes is TOP `0xC0` (`TOP_VCAP_MUX`, a
+  nibble a VI; the kernel's `pinmux_config_vcapint`, which the capture
+  driver sets from `HOST_INIT`'s `vi_src`): 0 the VI's own XCAP *v*, 1
+  XCAP 0 for VI 2 and XCAP 1 for VI 3, 2..4 the BT.1120 pairs. The VCAP
+  registers `0x6478` / `0x647C` are the VI's clock delay, clock invert,
+  port-1 clock / data source and data swap, pad timing that has no effect
+  on the picture here.
+- **Cameras.** `ahd-cameras` sets each chip's `cameras` (its no-video
+  mask `0xA8` and format codes, which libfvideo polls); the format is
+  `-global nvp6158.format=` (0x31 AHD 1080p25).
+
+`board=nbd80n32ra-kl` or `ahd=none` leaves the links out: every channel is
+then its own pattern, as before. Note that `board=` defaults to the AHB
+boards, so an NVR run on `nt98323` wants `board=nbd80n32ra-kl`.
+
+The stock Sofia reads its hardware ID (CPU type, channel counts) from
+`/dev/at24c16` first: with the experimental AT24C08 (`eeprom-buses=` bit
+2) and its synthetic block it takes the CPU for a HI3520DV400 with 240 VI
+channels and programs the decoders for that. With no EEPROM (the default)
+it falls back to the HWID in the flash dump (0x9FC00) and drives them as
+above.
 
 The ES8310's I2C is bit-banged: QEMU's bitbang I2C bridge (`gpio_i2c`) on
 FTGPIO010 bank 0 lines 20 / 21, whose `pull-up` property makes them open
@@ -3186,6 +3231,76 @@ buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
 numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 
+### AHD receiver (AHB80N04R-MH-V3)
+
+Xiongmai's NT98331 DVR (AHB80N04R-MH-V3) takes its four analog cameras
+(AHD / TVI / CVI / CVBS) through a decoder chip on the I2C controller at
+`0xF01D0000` (`/dev/i2c-1`): `XmVideo.ko g_I2C=1` gives user space
+`/dev/fvideodev`, and the App's statically linked AD driver (libfvideo,
+the same Nextchip / Techpoint code as the XM8520D Sofia's) probes it:
+
+| Order | 8-bit address | Probe | Answers |
+|---|---|---|---|
+| 1 | 0x88 | `0x40` = 0, read `0xFF`, `0xFD` | 0x3000 TP2830, 0x3100 TP2831, 0x3600 / 0x3601 TP2836(B), 0x3700 / 0x3701 TP2837(B) |
+| 2 | 0x60, 0x62 .. 0x6E | `0xFF` (bank) = 0, read `0xF4` | 0xA0 NVP6158C, 0xA1 NVP6158, 0xC0 NVP6168C, 0xC1 NVP6168 |
+
+Four channels a chip; nothing answering leaves the driver table empty and
+the App calls a NULL pointer after `Fvideo_Set_Register: Register
+operation to default error`. The firmware supports both families and
+names neither; the AHB80N04R-MH-V3 carries an NVP6158C (confirmed by the
+board's owner), which is what `ahd=auto` puts there.
+
+`ahd=` (the `nt98331` / `nt98332` machine) puts one there: `nvp6158c`,
+`nvp6158`, `nvp6168c`, `nvp6168` (the `nvp6158` model at 0x30 with that
+ID) or `tp2830` (at 0x44); `none`; `auto` (default) is an NVP6158C when
+the board's tree (`-dtb`, or the flash's) routes the 27 MHz reference
+clock out (`/top/extclk` pinmux non-zero; XmVideo sets `extclk` /
+`extclk2` to 27 MHz for the decoder): the AHB80N04R-MH-V3's does, the
+NVRs' do not. `ahd-cameras` (default 1) is the channels with a camera;
+their format is the model's `format` (`-global nvp6158.format=0x30`;
+default 0x31, AHD 1080p25). The model is `hw/i2c/nvp6158.c`: banked
+registers that read back, bank 0 `0xA8` the no-video mask, bank 0x13
+`0xF0 + ch` and bank `5 + ch` `0xF0` the format code (0xFF without a
+camera), which libfvideo's `nvp6158_AutoDetection` polls.
+
+The capture follows it (`nvt-vcap316`'s `ahd` link): VCAP channel *ch*
+is what the receiver's port *ch* / 4 sends in time slot *ch* % 4 (bank 1
+`0xC0 + 2 * port`, as the driver programs it), the camera's pattern, or
+black when that slot carries no camera. Which receiver port the board
+wires to which VI port is not known; port *n* is taken to feed VI *n*
+(`nvt-vcap316`'s `xcap` default). `ahd=auto` goes by `board=` (auto: the
+tree, see "Xiongmai's board chips"). NA51068's AHB boards: "AHD capture"
+in the NT98323 section.
+
+The App sizes its analog channels from Xiongmai's crypto HWID
+(libXMcrypto `get_dvr_hwinfo`: 129 / 130 `VI_CHN_NUM_HOST_CHIP`, 33
+`PRODUCTION_MODEL`). libXMcrypto tries `/dev/at24c16` first (absent on
+these boards: "CryptoCreate Open Crypto Failed"), then reads the HWID
+from the SPI NOR: the `/proc/mtd` partition named `boot`, at offset
+(`/sbin/envext`, 0x60000) / 2 - 0x400 = 0x2FC00, a block starting
+`0xD2 0xD4` that it decrypts. It reads no flash ID or OTP. So boot with
+a copy of the dump as `flash-file=` and an `mtdparts=` on the command
+line. With U-Boot's default layout (`0x10000(loader),0x40000(boot),...`)
+that offset is flash 0x3FC00, zero in the AHB80N04R-MH-V3 dump; the
+dump's HWID is at flash 0x2FC00, which the library finds when `boot`
+starts at flash 0 (`mtdparts=spi_nor.0:0x50000(boot),0x400000(romfs),...`;
+whether a real unit's kernel gets that layout is not yet confirmed;
+XmServices_Mgr also writes the U-Boot environment at `boot` + 0x40000).
+The App then reports four VI channels. Its capture layer (libXmCap)
+takes its chip type and channel counts from
+`/var/xmdvr_json_product_parameters`, which XmServices_Mgr writes, so run
+the App as the board does, through `XmServices_Mgr /usr/sbin/AppRun.sh
+/mnt/mtd/Config/`. That service keeps U-Boot's environment in the last
+64 KiB of `boot` (flash 0x40000), which the dump carries zeroed: unless
+its `bootargs` equals `/sbin/env_mtdparts`, the service rewrites it and
+reboots, every boot. Seed it (`bootargs` from `/sbin/env_mtdparts`,
+`osmem=0x7300000`) in the scratch copy. With four channels the HDAL
+pool the App lays out runs to about 0xF200000, past the tree's
+`hdal-memory` (0x1200000 at 0x6E00000), which U-Boot resizes from
+`osmem` on the board; with `-kernel` give the tree a pool to the end of
+DDR. The App also needs a kernel with `INITIAL_JIFFIES` 0 (OpenIPC
+opennovatek `drivers/na51103/README.md`).
+
 ### HDAL engines (`nvt-engine`)
 
 The HDAL's engines are fired the same way: a job, often a link list of
@@ -3251,7 +3366,9 @@ read with Ghidra.
     UYVY, or YUV420 with CbCr at `UVOFS`; the width from `DMA_W`, the
     lines from the target crop, `DMA_SKIP` after each line, two fields
     at `ADDR0` / `ADDR1` for interlaced input): Y = (x + y) & 0xFF,
-    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter. It overwrites
+    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter (with an AHD
+    receiver, `ahd=`: the camera its time slot carries in place of ch, or
+    black for none; see "AHD receiver"). It overwrites
     the STATUS0 slot (ready, frame mode, the counter; ch/path, measured
     width) and STATUS1 (the timestamp; ch/path, DMA done, height) and
     sets `0x663C` bit ch. A path stop bit (`0x6410`) drops a frame in

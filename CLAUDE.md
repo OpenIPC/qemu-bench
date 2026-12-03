@@ -675,7 +675,10 @@ a 128 MiB `nand.bin`; `--test-drivers` the drivers the SDK leaves off. NA51068-o
 Xiongmai's board chips per `board=` (no EEPROM: the boards fit none, their HWID is
 in the SPI NOR, and Sofia misreads the board if one answers; `eeprom-buses=` bit 2
 adds an AT24C08 for experiments; BM8563 `pcf8563`, NVP6158C decoders, the NVR's ES8310 on
-bit-banged GPIO 20/21: `docs/novatek.md`, "Xiongmai's board chips"); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
+bit-banged GPIO 20/21: `docs/novatek.md`, "Xiongmai's board chips"). The AHB
+boards' decoders feed `nvt-vcap316` (links `ahd`..`ahd3`; chip k's port 1 on
+XCAP k, `ahd-xcap=`; TOP 0xC0 picks a VI's pad; `ahd-cameras=` bit 4k+n:
+"AHD capture"); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
 `nvt-hash` (with `iv-reversed`, which NA51055 needs too), `nvt-rsa`, `generic-sdhci`.
 `nt98533` (NS02501, `docs/novatek.md#nt98533-ns02501`) is NA51089's
 peripherals at the same addresses around two Cortex-A32s (a Cortex-A7
@@ -730,7 +733,10 @@ flag); the VPE instance of `nvt-engine` has
 `scaler=on` and scales the decoder's reduced pictures into the preview
 windows, and its full ones into the single-channel view. An XM530 camera
 on a `-netdev socket,mcast=` LAN is the video source (`docs/novatek.md`,
-"Camera video").
+"Camera video"). The AHB80N04R-MH-V3 DVR's AHD receiver is
+`ahd=` (auto: an NVP6158C on I2C 1 on the AHB board: `board=`, or a tree that routes extclk out;
+`hw/i2c/nvp6158.c`, shared with the XM8520D), and `nvt-vcap316` captures
+the camera its port time slots carry (`docs/novatek.md`, "AHD receiver").
 
 ### Boot paths
 

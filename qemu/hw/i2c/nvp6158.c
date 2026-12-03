@@ -1,6 +1,8 @@
 /*
  * Nextchip NVP6158C four-channel AHD receiver, as the Xiongmai DVR Sofia
- * (nvp6158_* in its statically linked AD driver) finds and polls it.
+ * (nvp6158_* in its statically linked AD driver) finds and polls it; the
+ * NT98331 DVR's App (libfvideo, the same driver) does the same through
+ * /dev/fvideodev.
  *
  * A banked register file: register 0xFF selects the bank, every bank holds
  * 256 bytes that read back what was written, except the status registers
@@ -55,7 +57,9 @@ struct Nvp6158State {
 static void nvp6158_log(Nvp6158State *s, const char *op, uint8_t reg,
                         uint8_t v)
 {
-    if (s->logged < NVP_LOG_MAX) {
+    /* the video ports' set-up (bank 1 0xC0..0xCF) always: the capture's */
+    if (s->logged < NVP_LOG_MAX ||
+        (s->bank == 1 && reg >= 0xC0 && reg <= 0xCF && op[0] == 'w')) {
         s->logged++;
         qemu_log_mask(LOG_UNIMP, "nvp6158@0x%02x: %s bank 0x%02x reg 0x%02x "
                       "= 0x%02x\n", I2C_SLAVE(s)->address, op, s->bank, reg,

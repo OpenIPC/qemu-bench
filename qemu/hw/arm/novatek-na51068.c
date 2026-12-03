@@ -43,6 +43,7 @@
 #include "qemu/units.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/novatek.h"
+#include "hw/arm/xiongmai.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
@@ -452,20 +453,33 @@ static void na51068_set_flash_file(Object *obj, const char *value,
         var = g_strdup(value);                                              \
     }
 
+/*
+ * The decoders' video ports on the BT.656 pads (nvt-vcap316 "xcap", a byte
+ * a pad: chip << 4 | port).  The AHB80N16T-LM-V2's Sofia (libfvideo,
+ * NVP6158_OUTMODE 3: 4-mux 1080N) programs every NVP6158C alike: each port
+ * sends channels 0..3 in slots 0..3 (bank 1 0xC0 + 2 * port = 0x98, 0xBA),
+ * and enables port 1 (VPORT B) only (0xCA = 0x22); so chip k's port 1 feeds
+ * XCAP k, VI k's four channels (VCAP channel 4k + n is chip k's input n).
+ * The NT98321 boards get the same per chip on XCAP 0, 1.
+ */
+#define XCAP_321    0xFFFF1101
+#define XCAP_323    0x31211101
+
 typedef struct {
     const char *name;
     bool ahd;                   /* AHD decoders (fvideo) */
     bool es8310;                /* the codec (es8310) */
+    uint32_t xcap;              /* nvt-vcap316 "xcap": decoder ports on XCAP */
 } Na51068Board;
 
 static const Na51068Board na51068_boards_321[] = {
-    { "ahb80n04r-mh", true, false },
-    { "ahb88n04r-lm", true, false },
+    { "ahb80n04r-mh", true, false, XCAP_321 },
+    { "ahb88n04r-lm", true, false, XCAP_321 },
 };
 
 static const Na51068Board na51068_boards_323[] = {
-    { "ahb80n16t-lm-v2", true, false },
-    { "nbd80n32ra-kl", false, true },
+    { "ahb80n16t-lm-v2", true, false, XCAP_323 },
+    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF },
 };
 
 typedef struct {
@@ -486,6 +500,14 @@ typedef struct {
 
 static char *na51068_board, *na51068_eeprom_file, *na51068_rtc;
 static char *na51068_es8310, *na51068_ahd;
+static uint32_t na51068_ahd_cameras = 1;    /* chip k's camera n: bit 4k + n */
+static uint32_t na51068_ahd_xcap;           /* 0: the board's */
+
+static void na51068_u32_prop(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, opaque, errp);
+}
 
 NA51068_STR_PROP(na51068_board)
 NA51068_STR_PROP(na51068_rtc)
@@ -539,6 +561,19 @@ static void na51068_board_props(ObjectClass *oc, const char *boards)
         object_class_property_add_str(oc, p[n].name, p[n].get, p[n].set);
         object_class_property_set_description(oc, p[n].name, p[n].desc);
     }
+    object_class_property_add(oc, "ahd-cameras", "uint32",
+                              na51068_u32_prop, na51068_u32_prop, NULL,
+                              &na51068_ahd_cameras);
+    object_class_property_set_description(oc, "ahd-cameras",
+        "the AHD decoders' inputs with a camera: bit 4 * chip + channel "
+        "(default 1: chip 0's channel 0, VCAP channel 0); the format is "
+        "the model's (-global nvp6158.format=, 0x31 AHD 1080p25)");
+    object_class_property_add(oc, "ahd-xcap", "uint32", na51068_u32_prop,
+                              na51068_u32_prop, NULL, &na51068_ahd_xcap);
+    object_class_property_set_description(oc, "ahd-xcap",
+        "which decoder port feeds each BT.656 pad XCAP 0..3: a byte a pad, "
+        "chip << 4 | port, 0xFF none (default 0: the board's, chip k's "
+        "port 1 on XCAP k)");
 }
 
 static const Na51068Board *na51068_find_board(const Na51068SoCConfig *c)
@@ -561,30 +596,20 @@ static const Na51068Board *na51068_find_board(const Na51068SoCConfig *c)
     exit(1);
 }
 
-/* the NVP61xx / TP28xx models (nvp6158.c, tp2830.c): ahd= */
-static const struct {
-    const char *name, *type;
-    uint8_t addr;
-    int id;
-} na51068_ahd_chips[] = {
-    { "nvp6158c", "nvp6158", 0x30, 0xA0 },
-    { "nvp6158",  "nvp6158", 0x30, 0xA1 },
-    { "nvp6168c", "nvp6158", 0x30, 0xC0 },
-    { "nvp6168",  "nvp6158", 0x30, 0xC1 },
-    { "tp2830",   "tp2830",  0x44, -1 },
-};
-
-static void na51068_board_chips(MachineState *machine,
-                                const Na51068SoCConfig *c,
-                                DeviceState **gpio, DeviceState **i2c)
+static const Na51068Board *na51068_board_chips(MachineState *machine,
+                                               const Na51068SoCConfig *c,
+                                               DeviceState **gpio,
+                                               DeviceState **i2c,
+                                               Object **ahd_chips)
 {
     const Na51068Board *b = na51068_find_board(c);
     Object *mo = OBJECT(machine);
     I2CBus *bus;
     DeviceState *dev;
-    const char *rtc, *ahd;
+    const NvtAhdChip *ahd;
+    const char *rtc;
     uint8_t addr = 0;
-    int n, k;
+    int k;
 
     rtc = nvt_xm_rtc_type(na51068_rtc, b ? "bm8563" : NULL, &addr);
     if (rtc) {
@@ -603,37 +628,18 @@ static void na51068_board_chips(MachineState *machine,
         object_property_add_child(mo, "xm-es8310", OBJECT(dev));
         i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
     }
-    ahd = na51068_ahd;
-    if (!ahd || !strcmp(ahd, "auto")) {
-        ahd = b && b->ahd ? "nvp6158c" : "none";
+    ahd = nvt_ahd_chip(na51068_ahd, b && b->ahd);
+    if (!ahd) {
+        return b;
     }
-    if (!strcmp(ahd, "none")) {
-        return;
-    }
-    for (n = 0; n < ARRAY_SIZE(na51068_ahd_chips); n++) {
-        if (!strcmp(ahd, na51068_ahd_chips[n].name)) {
-            break;
-        }
-    }
-    if (n == ARRAY_SIZE(na51068_ahd_chips)) {
-        error_report("na51068: ahd=%s: auto, none, nvp6158c, nvp6158, "
-                     "nvp6168c, nvp6168 or tp2830", ahd);
-        exit(1);
-    }
-    nvt_need_type("ahd", na51068_ahd_chips[n].type);
     bus = (I2CBus *)qdev_get_child_bus(i2c[c->video_bus], "i2c");
-    for (k = 0; k < (na51068_ahd_chips[n].id < 0 ? 1 : c->video_chips);
-         k++) {
+    for (k = 0; k < (ahd->id < 0 ? 1 : c->video_chips); k++) {
         g_autofree char *name = g_strdup_printf("ahd-chip[%d]", k);
 
-        dev = DEVICE(i2c_slave_new(na51068_ahd_chips[n].type,
-                                   na51068_ahd_chips[n].addr + k));
-        if (na51068_ahd_chips[n].id >= 0) {
-            qdev_prop_set_uint8(dev, "id", na51068_ahd_chips[n].id);
-        }
-        object_property_add_child(mo, name, OBJECT(dev));
-        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        ahd_chips[k] = nvt_ahd_create(mo, name, bus, ahd, k,
+                                      na51068_ahd_cameras >> (k * 4) & 0xF);
     }
+    return b;
 }
 
 /*
@@ -721,6 +727,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     DeviceState *mp, *dev, *flash;
     DeviceState *gpio[ARRAY_SIZE(na51068_gpio)];
     DeviceState *i2c[ARRAY_SIZE(na51068_i2c)];
+    Object *ahd_chips[4] = { NULL };
+    const Na51068Board *board;
     SysBusDevice *mpbus;
     ARMCPU *cpu[2];
     int n;
@@ -902,7 +910,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
                                     TYPE_I2CDDC, 0x50);
         }
     }
-    na51068_board_chips(machine, c, gpio, i2c);
+    board = na51068_board_chips(machine, c, gpio, i2c, ahd_chips);
 
     dev = qdev_new("nvt-ftdmac030");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -1077,6 +1085,21 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-vcap316");
     qdev_prop_set_bit(dev, "na51068", true);
     object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+    /* the AHD decoders' ports on the XCAP pads; TOP 0xC0 picks a VI's pad */
+    qdev_prop_set_uint64(dev, "top-mux", NA51068_TOP_BASE + 0xC0);
+    if (na51068_ahd_xcap) {
+        qdev_prop_set_uint32(dev, "xcap", na51068_ahd_xcap);
+    } else if (board) {
+        qdev_prop_set_uint32(dev, "xcap", board->xcap);
+    }
+    for (n = 0; n < ARRAY_SIZE(ahd_chips); n++) {
+        static const char *const links[] = { "ahd", "ahd1", "ahd2", "ahd3" };
+
+        if (ahd_chips[n] && object_dynamic_cast(ahd_chips[n], TYPE_XM_AHD)) {
+            object_property_set_link(OBJECT(dev), links[n], ahd_chips[n],
+                                     &error_fatal);
+        }
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VCAP_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VCAP]);

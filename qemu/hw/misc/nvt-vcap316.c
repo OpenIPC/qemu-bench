@@ -68,6 +68,30 @@
  * Register behaviour: OpenIPC opennovatek drivers/na51103/docs/vcap316-hw.md
  * (NA51068: drivers/na51068/docs/vcap316-68.md).
  *
+ * Video source (the "ahd" links ahd, ahd1 .. ahd3: xm-ahd receivers such as
+ * nvp6158, chip 0 .. 3 of the board; the nt98331 and nt98321 / nt98323
+ * machines set them).  VI v (channels 4v .. 4v + 3) takes the BT.656 pad
+ * XCAP x its input mux selects; channel ch is then the camera that the
+ * receiver port wired to XCAP x sends in time slot ch % 4, as the
+ * receiver's driver programmed its port (nvp6158: bank 1 0xC0 + 2 * port).
+ * The pattern's Cb is 0x40 + (chip * 4 + camera) * 8 + p * 2.  A channel
+ * whose slot carries no camera, or whose VI has no pad, captures black
+ * (Y 0x10, Cb / Cr 0x80) -- the frames still complete, so the driver's job
+ * flow runs.  Without a link every channel is its own camera.
+ *
+ *   - The wiring is the "xcap" property, a byte a pad (x * 8): chip << 4 |
+ *     receiver port, 0xFF for a pad without one.  Default 0x03020100:
+ *     chip 0's port n on XCAP n.  The machines set their boards'.
+ *   - The input mux: NA51103 takes XCAP v for VI v (its 0x6208 words are
+ *     not modelled).  NA51068 selects it in TOP (the "top-mux" address,
+ *     TOP 0xC0, a nibble a VI: the kernel's pinmux_config_vcapint, which
+ *     the driver sets from HOST_INIT's vi_src): 0 the VI's own XCAP v, 1
+ *     XCAP 0 for VI 2 and XCAP 1 for VI 3; 2 .. 4 are the BT.1120 pairs,
+ *     which no decoder here drives (black).  VCAP 0x6478 / 0x647C (clock
+ *     delay, clock invert, port-1 clock / data source, data swap) are the
+ *     VI's pad timing and lane order: stored, no effect on the picture.
+ *     Without top-mux (and on NA51103) VI v reads XCAP v.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -82,6 +106,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "hw/arm/xiongmai.h"
 
 #define TYPE_NVT_VCAP316 "nvt-vcap316"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
@@ -91,6 +116,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 #define VCAP_REGS_68        0x18000     /* NA51068: the DT window */
 #define VCAP_CHS            16
 #define VCAP_PATHS          4
+#define VCAP_AHDS           4       /* receivers, 4 channels each */
+#define VCAP_XCAPS          4       /* BT.656 pads */
 #define CH_STRIDE           0x240
 #define CH_STRIDE_68        0x280
 #define CH(ch, off)         ch_off(s, ch, off)
@@ -155,6 +182,9 @@ struct NvtVcap316State {
     bool tamper;
     bool na51068;               /* NA51068's per-channel layout */
     uint32_t regs_size;         /* the window: registers, LLI SRAM to its end */
+    Object *ahd[VCAP_AHDS];     /* the video sources (chip 0 .. 3), or NULL */
+    uint32_t xcap;              /* XCAP x: chip << 4 | port (byte x), 0xFF */
+    uint64_t top_mux;           /* NA51068: TOP's VI source word, 0 none */
     uint32_t md_prev[VCAP_CHS];     /* the square's previous frame + 1, 0 none */
     uint32_t regs[VCAP_SIZE / 4];
     uint32_t ts_base;           /* 0x6704 at ts_base_ns */
@@ -347,7 +377,7 @@ static void vcap_md_frame(NvtVcap316State *s, int ch)
 /* one pixel of the extended picture: the border, or the pattern */
 static void vcap_pixel(NvtVcap316State *s, int i, bool md, uint32_t n,
                        uint32_t x, uint32_t py, uint32_t pic_h, uint8_t *yv,
-                       bool *border)
+                       bool *border, bool novid)
 {
     uint32_t px;
 
@@ -357,9 +387,59 @@ static void vcap_pixel(NvtVcap316State *s, int i, bool md, uint32_t n,
         *yv = *reg(s, 0x6300 + (s->ext_c[i] & 7) * 4);
         return;
     }
+    if (novid) {
+        *yv = 0x10;
+        return;
+    }
     px = x - s->ext_l[i];
     py -= s->ext_t[i];
     *yv = md && in_sq(n, px, py) ? 255 - (uint8_t)(px + py) : px + py;
+}
+
+/* the XCAP pad VI vi reads (see "Video source"), -1 none */
+static int vcap_vi_pad(NvtVcap316State *s, int vi)
+{
+    uint32_t sel;
+
+    if (!s->na51068 || !s->top_mux) {
+        return vi;
+    }
+    sel = address_space_ldl_le(&address_space_memory, s->top_mux,
+                               MEMTXATTRS_UNSPECIFIED, NULL) >> (vi * 4) & 0xF;
+    if (sel == 0) {
+        return vi;
+    }
+    if (sel == 1 && vi >= 2) {
+        return vi - 2;          /* VI 2 from XCAP 0, VI 3 from XCAP 1 */
+    }
+    return -1;                  /* a BT.1120 pair, or reserved */
+}
+
+/*
+ * The camera on channel ch (see "Video source"): chip * 4 + its camera,
+ * -1 none.
+ */
+static int vcap_camera(NvtVcap316State *s, int ch)
+{
+    int pad, chip, cam;
+    uint8_t w;
+    Object *ahd;
+
+    if (!s->ahd[0]) {
+        return ch;
+    }
+    pad = vcap_vi_pad(s, ch / 4);
+    if (pad < 0) {
+        return -1;
+    }
+    w = s->xcap >> (pad * 8);
+    chip = w >> 4;
+    ahd = w == 0xFF || chip >= VCAP_AHDS ? NULL : s->ahd[chip];
+    if (!ahd) {
+        return -1;
+    }
+    cam = XM_AHD_GET_CLASS(ahd)->camera(ahd, w & 0xF, ch % 4);
+    return cam < 0 ? -1 : chip * 4 + cam;
 }
 
 static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
@@ -367,7 +447,10 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
     uint32_t w = s->width[i], h = s->height[i], skip = s->skip[i];
     bool prog = *reg(s, VI_CH_CFG(ch)) & (1u << 4);
     bool yuv420 = s->subch[i] & SUBCH_YUV420;
-    uint8_t cb = 0x40 + ch * 8 + p * 2, cr = s->frame_cnt[ch];
+    int cam = vcap_camera(s, ch);
+    bool novid = cam < 0;
+    uint8_t cb = novid ? 0x80 : 0x40 + cam * 8 + p * 2;
+    uint8_t cr = novid ? 0x80 : s->frame_cnt[ch];
     int fields = prog ? 1 : 2;
     bool md = md_on(s, ch), bd;
     uint32_t n = s->frame_cnt[ch], pal = *reg(s, 0x6300 + (s->ext_c[i] & 7) * 4);
@@ -395,15 +478,15 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
 
             if (yuv420) {
                 for (x = 0; x < w; x++) {
-                    vcap_pixel(s, i, md, n, x, py, pic_h, &buf[x], &bd);
+                    vcap_pixel(s, i, md, n, x, py, pic_h, &buf[x], &bd, novid);
                 }
                 line = w;
             } else {
                 for (x = 0; x < w; x += 2) {
-                    vcap_pixel(s, i, md, n, x, py, pic_h, &y0, &bd);
+                    vcap_pixel(s, i, md, n, x, py, pic_h, &y0, &bd, novid);
                     buf[x * 2] = bd ? pal >> 8 : cb;
                     buf[x * 2 + 2] = bd ? pal >> 16 : cr;
-                    vcap_pixel(s, i, md, n, x + 1, py, pic_h, &y1, &bd);
+                    vcap_pixel(s, i, md, n, x + 1, py, pic_h, &y1, &bd, novid);
                     buf[x * 2 + 1] = y0;
                     buf[x * 2 + 3] = y1;
                 }
@@ -423,7 +506,7 @@ static void vcap_write_frame(NvtVcap316State *s, int ch, int p, int i)
             uint8_t yv;
 
             for (x = 0; x < w; x += 2) {
-                vcap_pixel(s, i, md, n, x, py, pic_h, &yv, &bd);
+                vcap_pixel(s, i, md, n, x, py, pic_h, &yv, &bd, novid);
                 buf[x] = bd ? pal >> 8 : cb;
                 buf[x + 1] = bd ? pal >> 16 : cr;
             }
@@ -736,6 +819,12 @@ static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_UINT32("fps", NvtVcap316State, fps, 25),
     DEFINE_PROP_BOOL("tamper", NvtVcap316State, tamper, false),
     DEFINE_PROP_BOOL("na51068", NvtVcap316State, na51068, false),
+    DEFINE_PROP_LINK("ahd", NvtVcap316State, ahd[0], TYPE_XM_AHD, Object *),
+    DEFINE_PROP_LINK("ahd1", NvtVcap316State, ahd[1], TYPE_XM_AHD, Object *),
+    DEFINE_PROP_LINK("ahd2", NvtVcap316State, ahd[2], TYPE_XM_AHD, Object *),
+    DEFINE_PROP_LINK("ahd3", NvtVcap316State, ahd[3], TYPE_XM_AHD, Object *),
+    DEFINE_PROP_UINT32("xcap", NvtVcap316State, xcap, 0x03020100),
+    DEFINE_PROP_UINT64("top-mux", NvtVcap316State, top_mux, 0),
 };
 
 #define VCAP_PATH_ARRAY(f) \

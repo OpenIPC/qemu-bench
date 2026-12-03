@@ -88,4 +88,14 @@ bool nvt_xm_onoff(const char *name, const char *v, bool board);
 const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr);
 void nvt_need_type(const char *opt, const char *type);
 
+/* the AHD receivers (ahd=): the part, its QOM type, address, nvp6158 "id" */
+typedef struct NvtAhdChip {
+    const char *name, *type;
+    uint8_t addr;               /* 7-bit, chip 0 */
+    int id;                     /* -1: none */
+} NvtAhdChip;
+const NvtAhdChip *nvt_ahd_chip(const char *v, bool board);
+Object *nvt_ahd_create(Object *parent, const char *name, I2CBus *bus,
+                       const NvtAhdChip *c, int k, uint8_t cameras);
+
 #endif /* HW_ARM_NOVATEK_H */

@@ -19,6 +19,11 @@
   - motion detection: the moving square in the frame, the EVT map of the
     MBs it covers now and covered before, the GAU trailer, STATUS1's MD
     bits, 0x6630 / 0x6634, a 0x643C restart; tamper=on.
+  - the AHD receiver on I2C 1 (ahd=): the IDs libfvideo probes (NVP6158C
+    at 0x30 and the absent Techpoint at 0x44; ahd=tp2830), the no-video
+    mask and format codes of ahd-cameras, banked read-back, and the
+    capture of a channel following the receiver's port time slots: the
+    camera's pattern, black for a slot with no camera.
 
 The same on NA51068 (nt98323 / nt98321, na51068=on: 0xF9D00000, SPI 5,
 channels 0x280 apart, the blocks from the source crop on 0x40 higher,
@@ -68,6 +73,10 @@ def check(name, got, want):
     if not ok:
         print('       got  %r\n       want %r' % (got, want))
         failures += 1
+
+
+def VI_CFG(ch):
+    return 0x6000 + ch // 4 * 0x28 + 0x08 + ch % 4 * 8
 
 
 def ctrl_reg(op, ch, be, off):
@@ -433,6 +442,345 @@ def test_md(v, tamper):
     v.w(0x6438, 0)
 
 
+# ---- the AHD receiver on I2C 1 (nvt-i2c at 0x2_F01D0000, SPI 42) ----------
+
+I2C1 = 0x2F01D0000
+I2C_DT, I2C_DR, I2C_BERR = 1 << 4, 1 << 5, 1 << 6
+
+
+def i2c_chunk(qt, n, data=None, start=False, stop=False, nack=False):
+    """nvtim_set_data / nvtim_set_rxconfig: one chunk of n bytes."""
+    cfg = n << 16
+    if start:
+        cfg |= 1 << 8
+    if stop:
+        cfg |= 1 << (12 + n - 1)
+    if nack:
+        cfg |= 1 << (4 + n - 1)
+    qt.writel(I2C1 + 0x04, 0xFFFFFFFF)
+    qt.writel(I2C1 + 0x08, cfg)
+    if data is not None:
+        qt.writel(I2C1 + 0x10, data)
+    qt.writel(I2C1 + 0x00, qt.readl(I2C1 + 0x00) | (1 << 3))
+    return qt.readl(I2C1 + 0x04)
+
+
+def i2c_wr(qt, addr, payload, stop=True):
+    """Address + payload in four-byte chunks; the last chunk's status."""
+    stream = bytes([addr << 1]) + bytes(payload)
+    for i in range(0, len(stream), 4):
+        part = stream[i:i + 4]
+        sts = i2c_chunk(qt, len(part), int.from_bytes(part, 'little'),
+                        start=i == 0, stop=i + 4 >= len(stream) and stop)
+        if sts & I2C_BERR:
+            break
+    return sts
+
+
+def i2c_rd1(qt, addr):
+    """XmVideo's read: the register number was just written (no STOP);
+    repeated START, the address, one byte."""
+    sts = i2c_chunk(qt, 2, addr << 1 | 1, start=True, stop=True, nack=True)
+    if sts & I2C_BERR:
+        return None
+    return (qt.readl(I2C1 + 0x10) >> 8) & 0xFF
+
+
+def ahd_reg(qt, addr, reg):
+    if i2c_wr(qt, addr, [reg], stop=False) & I2C_BERR:
+        return None
+    return i2c_rd1(qt, addr)
+
+
+def nvp_read(qt, bank, reg, addr=0x30):
+    i2c_wr(qt, addr, [0xFF, bank])
+    return ahd_reg(qt, addr, reg)
+
+
+def test_ahd_ids(qemu):
+    print('AHD receiver on I2C 1: ahd=nvp6158c (ahd-cameras default 1)')
+    qt = QTest(qemu, 'nt98331,ahd=nvp6158c')
+    try:
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        check('TP28xx at 0x44 (8-bit 0x88): no ACK',
+              bool(i2c_wr(qt, 0x44, [0x40, 0]) & I2C_BERR), True)
+        check('bank 0 0xF4: chip ID 0xA0 (NVP6158C)', nvp_read(qt, 0, 0xF4), 0xA0)
+        check('bank 0 0xA8: no video on channels 1..3',
+              nvp_read(qt, 0, 0xA8), 0x0E)
+        check('bank 0x13 0xF0..0xF3: format codes (0x31 AHD 1080p25)',
+              [nvp_read(qt, 0x13, 0xF0 + c) for c in range(4)],
+              [0x31, 0xFF, 0xFF, 0xFF])
+        check('bank 5+ch 0xF0: the format code again',
+              [nvp_read(qt, 5 + c, 0xF0) for c in range(4)],
+              [0x31, 0xFF, 0xFF, 0xFF])
+        i2c_wr(qt, 0x30, [0xFF, 0x01, ])
+        i2c_wr(qt, 0x30, [0xC0, 0x10, 0x32])
+        check('writes read back (bank 1 0xC0, 0xC1, auto-increment)',
+              (nvp_read(qt, 1, 0xC0), nvp_read(qt, 1, 0xC1)), (0x10, 0x32))
+        check('0xFF reads the bank', ahd_reg(qt, 0x30, 0xFF), 0x01)
+        check('nothing at 0x31 (the second chip address 0x62)',
+              bool(i2c_wr(qt, 0x31, [0xFF, 0]) & I2C_BERR), True)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98331,ahd=nvp6158,ahd-cameras=0x5',
+               ['-global', 'nvp6158.format=0x21'])
+    try:
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        check('ahd=nvp6158: ID 0xA1', nvp_read(qt, 0, 0xF4), 0xA1)
+        check('ahd-cameras=5: 0xA8 = 0x0A', nvp_read(qt, 0, 0xA8), 0x0A)
+        check('format=0x21 (720p25) on channels 0 and 2',
+              [nvp_read(qt, 0x13, 0xF0 + c) for c in range(4)],
+              [0x21, 0xFF, 0x21, 0xFF])
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98331,ahd=tp2830')
+    try:
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        i2c_wr(qt, 0x44, [0x40, 0])
+        check('ahd=tp2830: 0xFF, 0xFD at 0x44 = 0x30, 0x00 (TP2830)',
+              (ahd_reg(qt, 0x44, 0xFF), ahd_reg(qt, 0x44, 0xFD)), (0x30, 0x00))
+        check('no NVP61xx at 0x30',
+              bool(i2c_wr(qt, 0x30, [0xFF, 0]) & I2C_BERR), True)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98331')
+    try:
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        check('no board tree (ahd=auto): no receiver at 0x30',
+              bool(i2c_wr(qt, 0x30, [0xFF, 0]) & I2C_BERR), True)
+    finally:
+        qt.close()
+
+
+def test_ahd_capture(qemu):
+    print('AHD receiver -> capture: VI0 time slots 0 / 1')
+    qt = QTest(qemu, 'nt98331,ahd=nvp6158c')
+    try:
+        v = Vcap(qt)
+        qt.writel(I2C1 + 0x00, 2)
+        qt.writel(I2C1 + 0x00, 0x1473)
+        # port 0 sends channel 0 in slot 0, channel 1 in slot 1
+        i2c_wr(qt, 0x30, [0xFF, 0x01])
+        i2c_wr(qt, 0x30, [0xC0, 0x10])
+        W, H = 16, 2
+        v.w(0x645C, 0)
+        for ch, buf in ((0, BUF), (1, BUF + 0x1000)):
+            b = ch * 0x240
+            v.w(VI_CFG(ch), 1 << 4 | 1)
+            v.w(VI_CFG(ch) + 4, H << 16 | W)
+            v.slot(0x40 + ch * 4, 0, ctrl_reg(0, ch, 0x3, b))
+            v.ww16(b + 0x238, (0x40 + ch * 4) * 8)
+            v.ww16(b + 0x230, (0x40 + ch * 4) * 8)
+            frame_list(v, ch, 0, 0x100 + ch * 0x10, 0x180 + ch * 0x10,
+                       0x40 + ch * 4, 0x42 + ch * 4, buf, 0, 0, 0x0002, W, H)
+        v.w(0x6408, 3)
+        v.w(0x6404, 1 << 24)
+        v.w(0x663C, 0xFFFFFFFF)
+        v.step_until(lambda: v.r(0x663C) & 3 == 3)
+        f0, f1 = v.qt.read(BUF, 8), v.qt.read(BUF + 0x1000, 8)
+        check('channel 0 (camera 0): the pattern, Cb 0x40',
+              (f0[0], f0[1], f0[3]), (0x40, 0, 1))
+        check('channel 1 (slot 1: channel 1, no camera): black',
+              f1, bytes([0x80, 0x10] * 4))
+    finally:
+        qt.close()
+
+
+# ---- NA51068: the AHB boards' NVP6158Cs on FTIIC010 -> XCAP pads -> VIs ----
+
+N68_I2C = [0xFE300000 + 0x20000 * n for n in range(6)]
+N68_TOP_MUX = 0xFE0300C0        # TOP_VCAP_MUX: a nibble a VI
+
+
+def ft_byte(qt, base, data=None, start=False, stop=False, nak=False):
+    """One FTIIC010 transfer (TB_EN): SR, then cleared."""
+    if data is not None:
+        qt.writel(base + 0x0C, data)
+    cr = 0x2 | 0x4 | 0x80 | (1 << 9) | (1 << 10)
+    cr |= (0x10 if start else 0) | (0x20 if stop else 0) | \
+        (0x40 if nak else 0)
+    qt.writel(base, cr)
+    sr = qt.readl(base + 0x04)
+    qt.writel(base + 0x04, sr)
+    return sr
+
+
+def ft_wr(qt, base, addr, payload):
+    """fvideo's write (and a bank select): False when nobody answers."""
+    if ft_byte(qt, base, addr << 1, start=True) & 0x40:
+        return False
+    for i, b in enumerate(payload):
+        ft_byte(qt, base, b, stop=i == len(payload) - 1)
+    return True
+
+
+def ft_rd(qt, base, addr, reg):
+    if ft_byte(qt, base, addr << 1, start=True) & 0x40:
+        return None
+    ft_byte(qt, base, reg)
+    ft_byte(qt, base, addr << 1 | 1, start=True)
+    ft_byte(qt, base, nak=True, stop=True)
+    return qt.readl(base + 0x0C) & 0xFF
+
+
+def nvp68_read(qt, base, addr, bank, reg):
+    ft_wr(qt, base, addr, [0xFF, bank])
+    return ft_rd(qt, base, addr, reg)
+
+
+def nvp68_sofia_ports(qt, base, addr):
+    """What the AHB80N16T-LM-V2's Sofia (NVP6158_OUTMODE 3) writes to each
+    chip: every port 4-mux, slots 0..3 = channels 0..3 (0x98, 0xBA), mux
+    and clock words, port 1 (VPORT B) enabled."""
+    ft_wr(qt, base, addr, [0xFF, 0x01])
+    for port in range(4):
+        ft_wr(qt, base, addr, [0xC0 + 2 * port, 0x98])
+        ft_wr(qt, base, addr, [0xC1 + 2 * port, 0xBA])
+        ft_wr(qt, base, addr, [0xC8 + port // 2, 0x88 if port & 1 else 0x08])
+        ft_wr(qt, base, addr, [0xCC + port, 0x57])
+        ft_wr(qt, base, addr, [0xCA, 0x22])
+
+
+def capture68(v, chans, W=16, H=2):
+    """One YUV422 progressive frame on path 0 of each channel; its first
+    eight bytes (Cb Y Cr Y ...) by channel."""
+    for i, ch in enumerate(chans):
+        b = ch * STRIDE
+        park = 0x40 + ch * 4
+        v.w(VI_CFG(ch), 1 << 4 | 1)
+        v.w(VI_CFG(ch) + 4, H << 16 | W)
+        v.slot(park, 0, ctrl_reg(0, ch, 0x3, b))
+        v.ww16(b + L(0x238), park * 8)
+        v.ww16(b + L(0x230), park * 8)
+        frame_list(v, ch, 0, 0x200 + ch * 0x10, 0x300 + ch * 0x10, park,
+                   park + 2, BUF + i * 0x1000, 0, 0, 0x0002, W, H)
+    mask = sum(1 << ch for ch in chans)
+    v.w(0x645C, 0)
+    v.w(0x6408, mask)
+    v.w(0x6404, 1 << 24)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.r(0x663C) & mask == mask)
+    return {ch: v.qt.read(BUF + i * 0x1000, 8) for i, ch in enumerate(chans)}
+
+
+def cam_px(cam, n=None):
+    """The start of a camera's line 0: Cb, Y 0, (Cr = the frame), Y 1."""
+    return (0x40 + cam * 8, 0, 1)
+
+
+BLACK = bytes([0x80, 0x10] * 4)
+
+
+def px(f):
+    return (f[0], f[1], f[3])
+
+
+def test_ahd68(qemu_arm):
+    na51068(True)
+    print('nt98323 (AHB80N16T-LM-V2): four NVP6158Cs on FTIIC010 0')
+    qt = QTest(qemu_arm, 'nt98323,ahd-cameras=0x8421')
+    try:
+        i2c = N68_I2C[0]
+        check('0x30..0x33: chip ID 0xA0 each',
+              [nvp68_read(qt, i2c, 0x30 + k, 0, 0xF4) for k in range(4)],
+              [0xA0] * 4)
+        check('nothing at 0x34',
+              ft_wr(qt, i2c, 0x34, [0xFF, 0]), False)
+        check('ahd-cameras=0x8421: chip k has a camera on its input k '
+              '(bank 0 0xA8)',
+              [nvp68_read(qt, i2c, 0x30 + k, 0, 0xA8) for k in range(4)],
+              [0x0E, 0x0D, 0x0B, 0x07])
+        check('format codes of chip 1 (bank 0x13 0xF0..0xF3)',
+              [nvp68_read(qt, i2c, 0x31, 0x13, 0xF0 + c) for c in range(4)],
+              [0xFF, 0x31, 0xFF, 0xFF])
+        for k in range(4):
+            nvp68_sofia_ports(qt, i2c, 0x30 + k)
+        v = Vcap(qt)
+        f = capture68(v, [0, 1, 5, 10, 15])
+        check('VCAP ch 0 = chip 0 input 0 (XCAP 0, slot 0): Cb 0x40',
+              px(f[0]), cam_px(0))
+        check('ch 1 = chip 0 input 1, no camera: black', f[1], BLACK)
+        check('ch 5 = chip 1 input 1 (XCAP 1, slot 1): camera 5, Cb 0x68',
+              px(f[5]), cam_px(5))
+        check('ch 10 = chip 2 input 2 (XCAP 2): camera 10', px(f[10]),
+              cam_px(10))
+        check('ch 15 = chip 3 input 3 (XCAP 3): camera 15', px(f[15]),
+              cam_px(15))
+        # chip 1 sends its slots reversed: ch 6 is now chip 1's input 1
+        ft_wr(qt, i2c, 0x31, [0xFF, 0x01])
+        ft_wr(qt, i2c, 0x31, [0xC2, 0xAB])
+        ft_wr(qt, i2c, 0x31, [0xC3, 0x89])
+        f = capture68(v, [5, 6])
+        check('chip 1 port 1 slots 3..0: ch 5 black, ch 6 its camera 5',
+              (f[5], px(f[6])), (BLACK, cam_px(5)))
+        # the TOP mux: VI 2 from XCAP 0, VI 3 from XCAP 1; VI 0 a BT.1120 pair
+        qt.writel(N68_TOP_MUX, 0x1102)
+        f = capture68(v, [0, 8, 13])
+        check('TOP 0xC0 VI 0 = 2 (BT.1120 XCAP0_1): black', f[0], BLACK)
+        check('VI 2 = 1: ch 8 is XCAP 0 slot 0, camera 0', px(f[8]),
+              cam_px(0))
+        check('VI 3 = 1: ch 13 is XCAP 1 slot 1 (reversed: none)', f[13],
+              BLACK)
+        qt.writel(N68_TOP_MUX, 0)
+        f = capture68(v, [8])
+        check('TOP 0xC0 back to 0: ch 8 is chip 2 input 0 (no camera)',
+              f[8], BLACK)
+    finally:
+        qt.close()
+    print('nt98323: ahd-xcap, no decoder on a pad')
+    qt = QTest(qemu_arm, 'nt98323,ahd-cameras=0xFFFF,ahd-xcap=0xFFFF3101')
+    try:
+        for k in range(4):
+            nvp68_sofia_ports(qt, N68_I2C[0], 0x30 + k)
+        v = Vcap(qt)
+        f = capture68(v, [2, 7, 9, 12])
+        check('ahd-xcap=0xFFFF3101: ch 2 chip 0, ch 7 chip 3 input 3, '
+              'ch 9 / 12 no decoder on XCAP 2 / 3',
+              (px(f[2]), px(f[7]), f[9], f[12]),
+              (cam_px(2), cam_px(15), BLACK, BLACK))
+    finally:
+        qt.close()
+    print('nt98321 (AHB80N04R-MH): two NVP6158Cs on FTIIC010 1, XCAP 0 / 1')
+    qt = QTest(qemu_arm, 'nt98321')
+    try:
+        i2c = N68_I2C[1]
+        check('0x30, 0x31: NVP6158C; nothing at 0x32',
+              (nvp68_read(qt, i2c, 0x30, 0, 0xF4),
+               nvp68_read(qt, i2c, 0x31, 0, 0xF4),
+               ft_wr(qt, i2c, 0x32, [0xFF, 0])), (0xA0, 0xA0, False))
+        check('nothing on FTIIC010 0', ft_wr(qt, N68_I2C[0], 0x30,
+                                             [0xFF, 0]), False)
+        check('ahd-cameras default 1: chip 0 0xA8 = 0x0E, chip 1 0x0F',
+              (nvp68_read(qt, i2c, 0x30, 0, 0xA8),
+               nvp68_read(qt, i2c, 0x31, 0, 0xA8)), (0x0E, 0x0F))
+        for k in range(2):
+            nvp68_sofia_ports(qt, i2c, 0x30 + k)
+        v = Vcap(qt)
+        f = capture68(v, [0, 4, 8])
+        check('ch 0 camera 0; ch 4 (chip 1, no camera) and ch 8 (XCAP 2, '
+              'no decoder) black', (px(f[0]), f[4], f[8]),
+              (cam_px(0), BLACK, BLACK))
+    finally:
+        qt.close()
+    print('nt98323 board=nbd80n32ra-kl / ahd=none: no decoder, the pattern')
+    for opt in ('nt98323,board=nbd80n32ra-kl', 'nt98323,ahd=none'):
+        qt = QTest(qemu_arm, opt)
+        try:
+            check('%s: nothing at 0x30' % opt,
+                  ft_wr(qt, N68_I2C[0], 0x30, [0xFF, 0]), False)
+            v = Vcap(qt)
+            f = capture68(v, [0, 6])
+            check('%s: every channel its own camera' % opt,
+                  (px(f[0]), px(f[6])), (cam_px(0), cam_px(6)))
+        finally:
+            qt.close()
+    na51068(False)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default='./qemu-src/build/qemu-system-aarch64')
@@ -456,7 +804,8 @@ def main():
         qt.close()
     na51068(True)
     for machine in ('nt98323', 'nt98321'):
-        qt = QTest(args.qemu_arm, machine)
+        # the pattern of every channel: no AHD decoders (test_ahd68 has them)
+        qt = QTest(args.qemu_arm, machine + ',ahd=none')
         try:
             v = Vcap(qt)
             print('%s:' % machine)
@@ -466,6 +815,9 @@ def main():
         finally:
             qt.close()
     na51068(False)
+    test_ahd_ids(args.qemu)
+    test_ahd_capture(args.qemu)
+    test_ahd68(args.qemu_arm)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 

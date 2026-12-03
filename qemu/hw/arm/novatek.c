@@ -22,6 +22,7 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/arm/novatek.h"
 #include "hw/arm/nvt-bootrom.h"
+#include "hw/arm/xiongmai.h"
 #include "hw/boards.h"
 #include "hw/cpu/cluster.h"
 #include "hw/loader.h"
@@ -512,6 +513,8 @@ struct NvtMachineState {
     char *sensor;
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
+    char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
+    uint8_t ahd_cameras;        /* its channels with a camera, a bit each */
     NvtFlashState *flash;
     /* NA51103: Xiongmai's board chips (nvt_xm_chips()); NULL is auto */
     char *board;
@@ -2322,6 +2325,7 @@ static void nvt_machine_instance_init(Object *obj)
 {
     NVT_MACHINE(obj)->real_loader = true;
     NVT_MACHINE(obj)->xm_rtc_bus = 2;   /* loadpublic's XmRtc g_I2C=2 */
+    NVT_MACHINE(obj)->ahd_cameras = 1;
 }
 
 static void nvt_machine_class_init(ObjectClass *oc, const void *data)
@@ -3670,6 +3674,7 @@ typedef enum {
 
 typedef struct NvtXmChips {
     bool eeprom, es8310, hdmi_rx, ds18b20;
+    const NvtAhdChip *ahd;      /* the DVR's AHD receiver, or NULL */
     const char *pse;            /* QOM type or NULL */
     const char *rtc;            /* QOM type or NULL */
     uint8_t rtc_addr;
@@ -3790,6 +3795,7 @@ static void nvt_xm_chips(MachineState *machine, NvtXmChips *xc)
     xc->es8310 = nvt_xm_onoff("es8310", nms->xm_es8310,
                               b == NVT_XM_BOARD_NBD);
     xc->hdmi_rx = nvt_xm_onoff("hdmi-rx", nms->xm_hdmi_rx, false);
+    xc->ahd = nvt_ahd_chip(nms->ahd, b == NVT_XM_BOARD_AHB);
     xc->ds18b20 = nvt_xm_onoff("ds18b20", nms->xm_ds18b20, false);
     xc->pse = nvt_xm_pse_type(nms->xm_pse, b == NVT_XM_BOARD_AHB);
     xc->rtc = nvt_xm_rtc_type(nms->xm_rtc, NULL, &xc->rtc_addr);
@@ -3802,6 +3808,64 @@ void nvt_need_type(const char *opt, const char *type)
         error_report("novatek: %s: this QEMU has no %s model", opt, type);
         exit(1);
     }
+}
+
+/*
+ * The AHD receivers of Xiongmai's DVRs (ahd=), shared with
+ * novatek-na51068.c: the AHD/TVI/CVI/CVBS decoders whose BT.656 ports
+ * feed VCAP316.  The App's / Sofia's AD driver (libfvideo, the same
+ * Nextchip / Techpoint code as the XM8520D Sofia's) reaches them through
+ * /dev/fvideodev and probes Techpoint parts at 0x88 first (0x40 = 0; 0xFF,
+ * 0xFD: 0x3000 TP2830, 0x3100 TP2831, 0x3600 / 0x3601 TP2836(B), 0x3700 /
+ * 0x3701 TP2837(B)), then Nextchip ones at 0x60, 0x62, .. 0x6E (bank 0xFF
+ * = 0; 0xF4: 0xA0 NVP6158C, 0xA1 NVP6158, 0xC0 NVP6168C, 0xC1 NVP6168),
+ * four channels a chip.  The models are the Xiongmai DVR ones (nvp6158.c,
+ * tp2830.c).  Chip k of a board sits at the part's address + k; a
+ * Techpoint part is one chip.
+ */
+static const NvtAhdChip nvt_ahd_chips[] = {
+    { "nvp6158c", "nvp6158", 0x30, 0xA0 },
+    { "nvp6158",  "nvp6158", 0x30, 0xA1 },
+    { "nvp6168c", "nvp6158", 0x30, 0xC0 },
+    { "nvp6168",  "nvp6158", 0x30, 0xC1 },
+    { "tp2830",   "tp2830",  0x44, -1 },
+};
+
+/* ahd=: none (NULL), auto (board: "nvp6158c", or none) or a part */
+const NvtAhdChip *nvt_ahd_chip(const char *v, bool board)
+{
+    int n;
+
+    if (!v || !strcmp(v, "auto")) {
+        v = board ? "nvp6158c" : "none";
+    }
+    if (!strcmp(v, "none")) {
+        return NULL;
+    }
+    for (n = 0; n < ARRAY_SIZE(nvt_ahd_chips); n++) {
+        if (!strcmp(v, nvt_ahd_chips[n].name)) {
+            nvt_need_type("ahd", nvt_ahd_chips[n].type);
+            return &nvt_ahd_chips[n];
+        }
+    }
+    error_report("novatek: ahd=%s: auto, none, nvp6158c, nvp6158, nvp6168c, "
+                 "nvp6168 or tp2830", v);
+    exit(1);
+}
+
+/* chip k of part c on bus, the machine's child "name"; cameras: a bit each */
+Object *nvt_ahd_create(Object *parent, const char *name, I2CBus *bus,
+                       const NvtAhdChip *c, int k, uint8_t cameras)
+{
+    DeviceState *dev = DEVICE(i2c_slave_new(c->type, c->addr + k));
+
+    if (c->id >= 0) {
+        qdev_prop_set_uint8(dev, "id", c->id);
+    }
+    qdev_prop_set_uint8(dev, "cameras", cameras);
+    object_property_add_child(parent, name, OBJECT(dev));
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+    return OBJECT(dev);
 }
 
 /*
@@ -3937,6 +4001,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
     Object *clusters[1] = { NULL };
+    Object *ahd = NULL;
     bool rom, a32;
     int n, i;
 
@@ -4143,6 +4208,12 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
     if (m->xm_board_chips) {
         nvt_a64_xm_chips(machine, &xc, gpio, i2c);
+        if (xc.ahd && m->vcap) {
+            /* XmVideo.ko g_I2C=1 */
+            ahd = nvt_ahd_create(OBJECT(machine), "ahd-chip",
+                    (I2CBus *)qdev_get_child_bus(i2c[1], "i2c"), xc.ahd, 0,
+                    nms->ahd_cameras);
+        }
     }
     for (n = 0; n < 3; n++) {
         sysbus_create_simple(m->crypto[n].type, m->crypto[n].base,
@@ -4278,6 +4349,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     if (m->vcap) {
         dev = qdev_new("nvt-vcap316");
         object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+        if (ahd && object_dynamic_cast(ahd, TYPE_XM_AHD)) {
+            object_property_set_link(OBJECT(dev), "ahd", ahd, &error_fatal);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00700000),
                                 1);
@@ -4551,8 +4625,48 @@ static void nvt_xm_class_props(ObjectClass *oc)
         "nvt-i2c bus of ext-rtc (default 2: loadpublic's XmRtc g_I2C=2)");
 }
 
+static char *nvt_machine_get_ahd(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->ahd ? NVT_MACHINE(obj)->ahd : "auto");
+}
+
+static void nvt_machine_set_ahd(Object *obj, const char *value, Error **errp)
+{
+    g_free(NVT_MACHINE(obj)->ahd);
+    NVT_MACHINE(obj)->ahd = g_strdup(value);
+}
+
+static void nvt_machine_get_ahd_cameras(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->ahd_cameras, errp);
+}
+
+static void nvt_machine_set_ahd_cameras(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->ahd_cameras, errp);
+}
+
 static void nvt_a64_class_props(ObjectClass *oc)
 {
+    object_class_property_add_str(oc, "ahd", nvt_machine_get_ahd,
+                                  nvt_machine_set_ahd);
+    object_class_property_set_description(oc, "ahd",
+        "NA51103: the AHD receiver on I2C 1 (auto, none, nvp6158c, nvp6158, "
+        "nvp6168c, nvp6168, tp2830); auto (default): an NVP6158C on the "
+        "AHB80N04R-MH-V3 (board=, or a tree that routes the 27 MHz extclk "
+        "out)");
+    object_class_property_add(oc, "ahd-cameras", "uint8",
+                              nvt_machine_get_ahd_cameras,
+                              nvt_machine_set_ahd_cameras, NULL, NULL);
+    object_class_property_set_description(oc, "ahd-cameras",
+        "the AHD receiver's channels with a camera, a bit each (default 1: "
+        "channel 0); the format is the model's (-global nvp6158.format=, "
+        "0x31 AHD 1080p25)");
+
     object_class_property_add(oc, "aarch32", "OnOffAuto",
                               nvt_machine_get_aarch32,
                               nvt_machine_set_aarch32, NULL, NULL);
