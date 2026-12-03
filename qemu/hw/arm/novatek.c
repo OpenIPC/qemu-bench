@@ -3570,6 +3570,49 @@ static void novatek_na51103_a32_cpus(MachineState *machine,
     }
 }
 
+/*
+ * The size of the RAM the device tree gives Linux (its first memory node,
+ * starting at 0), or 0.  NA51103's trees size it per board -- NT98332's
+ * 150 MB, the AHB80N04R-MH-V3 NT98331's 108 MB -- and put the HDAL pool
+ * (/hdal-memory) right after it; arm_load_kernel() writes binfo.ram_size
+ * into /memory, so a larger one would hand the pool's pages to the
+ * kernel's allocator while user space maps them through nvtmem.
+ */
+static uint64_t nvt_dtb_linux_mem(const char *dtb)
+{
+    g_autofree void *fdt = NULL;
+    const fdt32_t *cells, *reg;
+    uint32_t ac = 2, sc = 1;
+    uint64_t base = 0, size = 0;
+    int fdt_size, off, len, i;
+
+    fdt = load_device_tree(dtb, &fdt_size);
+    if (!fdt) {
+        return 0;
+    }
+    cells = fdt_getprop(fdt, 0, "#address-cells", &len);
+    if (cells && len == 4) {
+        ac = fdt32_to_cpu(*cells);
+    }
+    cells = fdt_getprop(fdt, 0, "#size-cells", &len);
+    if (cells && len == 4) {
+        sc = fdt32_to_cpu(*cells);
+    }
+    off = fdt_node_offset_by_prop_value(fdt, -1, "device_type", "memory",
+                                        sizeof("memory"));
+    reg = off >= 0 ? fdt_getprop(fdt, off, "reg", &len) : NULL;
+    if (!reg || ac > 2 || sc > 2 || len < (int)((ac + sc) * 4)) {
+        return 0;
+    }
+    for (i = 0; i < ac; i++) {
+        base = base << 32 | fdt32_to_cpu(reg[i]);
+    }
+    for (i = 0; i < sc; i++) {
+        size = size << 32 | fdt32_to_cpu(reg[ac + i]);
+    }
+    return base ? 0 : size;
+}
+
 static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
 {
     NvtMachineState *nms = NVT_MACHINE(machine);
@@ -4044,6 +4087,14 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         exit(1);
     }
     binfo.ram_size = MIN(c->linux_mem, machine->ram_size);
+    if (machine->dtb) {
+        /* the board's tree sizes Linux's part, the HDAL pool follows it */
+        uint64_t tree_mem = nvt_dtb_linux_mem(machine->dtb);
+
+        if (tree_mem) {
+            binfo.ram_size = MIN(tree_mem, machine->ram_size);
+        }
+    }
     binfo.loader_start = 0;
     binfo.psci_conduit = a32 ? QEMU_PSCI_CONDUIT_DISABLED
                              : QEMU_PSCI_CONDUIT_SMC;
