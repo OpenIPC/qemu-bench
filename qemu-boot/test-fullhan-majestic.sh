@@ -350,19 +350,36 @@ night_is() { [ "$(metric night_enabled)" = "$1" ]; }
 night_held() {  # night_held 0|1 SECONDS: stays there
     for _ in $(seq "$2"); do night_is "$1" || return 1; sleep 1; done
 }
-# mic: /audio.pcm carries fh-xbus's 1 kHz tone, all four seconds of it
+# mic: /audio.pcm carries fh-xbus's 1 kHz tone, four seconds of it, whole.
+# The stream is real time, so a fixed wall-clock window would also count
+# majestic's start-up and what is still in flight when it closes (0.1-0.8 s
+# under TCG on a busy host): read until four seconds have come, and call it
+# stalled only when they have not within 15 s.  At 8 kHz the 1 kHz tone
+# repeats every 8 samples, so a splice that is not a whole number of its
+# cycles -- a torn or doubled chunk -- shows as a break in it.
 mic() {
-    curl -s -m 4 -u root:12345 -o "$WORK/mic.pcm" \
-        "http://127.0.0.1:$HTTP/audio.pcm" || [ $? = 28 ] || return 1
-    python3 - "$WORK/mic.pcm" <<'PY'
-import struct, sys
-d = open(sys.argv[1], 'rb').read()
+    python3 - "http://127.0.0.1:$HTTP/audio.pcm" "$WORK/mic.pcm" <<'PY'
+import base64, struct, sys, time, urllib.request
+r, want = 8000, 4 * 8000 * 2
+req = urllib.request.Request(sys.argv[1], headers={
+    'Authorization': 'Basic ' + base64.b64encode(b'root:12345').decode()})
+d, t0 = b'', time.monotonic()
+try:
+    with urllib.request.urlopen(req, timeout=15) as f:
+        while len(d) < want and time.monotonic() - t0 < 15:
+            b = f.read1(want - len(d))
+            if not b:
+                break
+            d += b
+except OSError as e:
+    print('    (mic: %s)' % e)
+open(sys.argv[2], 'wb').write(d)
 x = struct.unpack('<%dh' % (len(d) // 2), d[:len(d) // 2 * 2])
-r = 8000
-if len(x) < 3.5 * r:
-    print('    (mic: %.2f s of 4, stalled)' % (len(x) / r))
+if len(x) < 4 * r:
+    print('    (mic: %.2f s of 4 in %.1f s, stalled)'
+          % (len(x) / r, time.monotonic() - t0))
     sys.exit(1)
-s = x[r // 4:]
+s = x[r // 4:]              # the stream's first quarter second aside
 w = r // 2
 for o in range(0, len(s) - w + 1, w):
     v = s[o:o + w]
@@ -371,7 +388,12 @@ for o in range(0, len(s) - w + 1, w):
     if max(abs(k) for k in v) < 200 or not 950 < hz < 1050:
         print('    (mic: %.0f Hz at %.2f s)' % (hz, (r // 4 + o) / r))
         sys.exit(1)
-print('    (mic: %.2f s at 1 kHz)' % (len(x) / r))
+jumps = [i for i in range(len(s) - 8) if abs(s[i] - s[i + 8]) > 300]
+if jumps:
+    print('    (mic: %d breaks in the tone, the first at %.3f s)'
+          % (len(jumps), (r // 4 + jumps[0]) / r))
+    sys.exit(1)
+print('    (mic: 4 s at 1 kHz, unbroken, in %.1f s)' % (time.monotonic() - t0))
 PY
 }
 # amp 0|1: GPIO 4 (port 0 bit 4) an output and at that level; the monitor
