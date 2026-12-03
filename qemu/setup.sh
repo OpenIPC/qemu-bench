@@ -1227,6 +1227,14 @@ else
     echo "  hw/misc/Kconfig already patched"
 fi
 
+# NA51068's JPEG decode (nvt-media "jpg68") on the shared jpeg-dec.c
+if ! grep -q "CONFIG_NOVATEK', if_true: files('jpeg-dec.c')" \
+        "$QEMU_DIR/hw/misc/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('jpeg-dec.c'))" \
+        >> "$QEMU_DIR/hw/misc/meson.build"
+    echo "  hw/misc/meson.build: added jpeg-dec.c for NOVATEK"
+fi
+
 # shared coders for hisi-vedu: H.264 slices (H.265 slices, JPEG scans);
 # hisi-aiao, the V4 audio DMA; xm-aiao, XM's (GK7206V11A)
 # lotus-rtc/lotus-wdt, GK7206 (xmorca) RTC and 3-core SP805 watchdog block;

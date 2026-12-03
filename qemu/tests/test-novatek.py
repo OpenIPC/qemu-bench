@@ -5408,9 +5408,236 @@ def test_nt98323(qemu, tmp):
             check('MAC %d: MDIO read of the PHY BMSR completes, link up' % n,
                   (qt.readl(base + 0x200) & 1,
                    bool(qt.readl(base + 0x204) & (1 << 2))), (0, True))
+
+        na51068_codecs(qt)
     finally:
         qt.close()
     os.unlink(nor)
+
+
+def jpg68_tables(bits, vals, root, size):
+    """FTMCP100 multi-level decode table entries (open_kdrv_jpg's j68_dec_huff,
+    which reproduces the vendor's): returns (root bits, entries)."""
+    codes, code, k = [], 0, 0
+    for ln in range(1, 17):
+        for _ in range(bits[ln - 1]):
+            codes.append((ln, code, vals[k]))
+            code += 1
+            k += 1
+        code <<= 1
+    mx = max(c[0] for c in codes)
+    root = min(max(root, min(c[0] for c in codes)), mx)
+    left = [0] * 18
+    for c in codes:
+        left[c[0]] += 1
+    ent, nxt = [0] * size, [1 << root]
+
+    def fill(off, tb, w, grp):
+        i = 0
+        while i < len(grp):
+            ln, c, sym = grp[i]
+            if ln <= w + tb:
+                rem = ln - w
+                base = (c & ((1 << rem) - 1)) << (tb - rem)
+                for e in range(1 << (tb - rem)):
+                    ent[off + base + e] = 0x4000 | (rem - 1) << 11 | sym
+                left[ln] -= 1
+                i += 1
+                continue
+            mask = (1 << tb) - 1
+            p = (c >> (ln - w - tb)) & mask
+            sub = [x for x in grp[i:] if x[0] > w + tb and
+                   (x[1] >> (x[0] - w - tb)) & mask == p]
+            ww = w + tb
+            j, z, f, kk = ln - ww, min(mx - ww, root), 1 << (ln - ww), ln
+            if f > left[ln]:
+                f -= left[ln]
+                while True:
+                    j += 1
+                    if j >= z:
+                        break
+                    f <<= 1
+                    kk += 1
+                    if f <= left[kk]:
+                        break
+                    f -= left[kk]
+            j = min(j, z)
+            n = (nxt[0] + (1 << j) - 1) & ~((1 << j) - 1)
+            nxt[0] = n + (1 << j)
+            ent[off + p] = 0xC000 | (j - 1) << 11 | n
+            fill(n, j, ww, sub)
+            i += len(sub)
+    fill(0, root, 0, codes)
+    return root, ent
+
+
+def jpg68_decode(qt):
+    """The jpg68 model's decode, programmed as open_kdrv_jpg does, against PIL."""
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('  SKIP: jpg68 decode (no Python PIL)')
+        return
+    J, SRC, OUT = 0xFAC00000, 0x01200000, 0x01300000
+    im = Image.new('YCbCr', (32, 16))
+    im.putdata([((x * 7) & 0xFF, 128 + (y & 7) * 4, 128 - x) for y in range(16)
+                for x in range(32)])
+    b = io.BytesIO()
+    im.save(b, 'JPEG', quality=80, subsampling=2)
+    jpg = b.getvalue()
+    # the header: DQT (zig-zag), DHT, where the scan starts
+    q, dht, pos, hdr_len = {}, {}, 2, 0
+    while pos < len(jpg):
+        m, ln = jpg[pos + 1], int.from_bytes(jpg[pos + 2:pos + 4], 'big')
+        seg = jpg[pos + 4:pos + 2 + ln]
+        if m == 0xDB:
+            o = 0
+            while o < len(seg):
+                q[seg[o] & 3] = seg[o + 1:o + 65]
+                o += 65
+        elif m == 0xC4:
+            o = 0
+            while o < len(seg):
+                n = sum(seg[o + 1:o + 17])
+                dht[seg[o]] = (list(seg[o + 1:o + 17]),
+                               list(seg[o + 17:o + 17 + n]))
+                o += 17 + n
+        elif m == 0xDA:
+            hdr_len = pos + 2 + ln
+            break
+        pos += 2 + ln
+    qt.write(SRC, jpg + bytes(8))
+    zz = [0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5, 12, 19, 26,
+          33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28, 35, 42, 49, 56,
+          57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51, 58, 59, 52, 45, 38,
+          31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63]
+    qt.writel(J + 0x2001C, 0x202)                   # decode
+    qt.writel(J + 0x20078, SRC)
+    for _ in range(hdr_len):
+        qt.writel(J + 0x20050, 8)                   # skip the header
+    lut = 0
+    for t in range(2):
+        for cls, base, size, rb, sh in ((0x10, 0x18000, 1024, 8, 4),
+                                        (0x00, 0x19000, 128, 6, 0)):
+            root, ent = jpg68_tables(*dht[cls | t], rb, size)
+            for i in range(size // 2):
+                qt.writel(J + base + (0x800 if cls else 0x100) * t + 4 * i,
+                          ent[2 * i] << 16 | ent[2 * i + 1])
+            lut |= (root - 1) << (8 * t + sh)
+        for i in range(64):
+            n = zz[i]
+            qt.writel(J + 0x17C00 + 0x100 * t + 4 * ((n % 8) * 8 + n // 8),
+                      q[t][i])
+    qt.writel(J + 0x20068, lut)
+    qt.writel(J + 0x20008, 6)
+    qt.writel(J + 0x2002C, 0xDD000900)
+    qt.writel(J + 0x200A8, 0)
+    qt.writel(J + 0x10500, OUT | 2)
+    qt.writel(J + 0x10510, (OUT + 32 * 16) | 2)
+    qt.writel(J + 0x20094, 0x3F << 9)
+    qt.writel(J + 0x200A4, 1)                       # 2 x 1 MCUs
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68 decode: frame done, SPI 26',
+          (qt.readl(J + 0x20098) >> 25, na51068_pending(qt, 26)), (1, True))
+    y = qt.read(OUT, 32 * 16)
+    uv = qt.read(OUT + 32 * 16, 32 * 8)
+    ry, rcb, _ = Image.open(io.BytesIO(jpg)).convert('YCbCr').split()
+    worst = max(abs(y[r * 32 + x] - ry.getpixel((x, r)))
+                for r in range(16) for x in range(32))
+    worst_c = max(abs(uv[r * 32 + 2 * x] - rcb.getpixel((2 * x, 2 * r)))
+                  for r in range(8) for x in range(16))
+    mean = sum(abs(y[r * 32 + x] - ry.getpixel((x, r)))
+               for r in range(16) for x in range(32)) / 512
+    # PIL's IDCT and fancy upsampling round differently from the model's
+    check('jpg68 decode: Y as PIL decodes it (mean < 1, worst <= 6)',
+          (mean < 1, worst <= 6), (True, True))
+    check('jpg68 decode: Cb (NV12) within 12 of PIL\'s upsampled', worst_c <= 12,
+          True)
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    # a broken table: a VLD error (bit 29), nothing decoded
+    qt.writel(J + 0x18000, 0x80008000)              # pointers, not valid
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68 decode: a broken table is a VLD error',
+          qt.readl(J + 0x20098) >> 25, 0x10)
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    qt.writel(J + 0x2001C, 0x01000202)              # back to encode
+
+
+def na51068_codecs(qt):
+    """NA51068's encoders as open_h26xenc / open_kdrv_jpg program them."""
+    J = 0xFAC00000                      # jpg@fac00000, FTMCP100
+    V = 0xFC603000                      # h26xenc@fc600000's codec
+    SRC, BS = 0x01000000, 0x01100000
+    # JPEG: a 32x16 ramp, Q all ones (column by column), the header put
+    # through the VLC, then the sequencer
+    pic = bytes((x * 8) & 0xFF for y in range(16) for x in range(32))
+    qt.write(SRC, pic)
+    qt.write(SRC + 0x1000, bytes([128]) * 256)
+    for t in range(2):
+        for i in range(64):
+            qt.writel(J + 0x17C00 + 0x100 * t + 4 * i, (65537 << 8) & 0x1FFFF00 | 1)
+    qt.writel(J + 0x2001C, 0x01000202)  # encode
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x20430, 0x1000)
+    hdr = b'\xff\xd8\xff\xfe\x00\x04hi'
+    for b in hdr:
+        qt.writel(J + 0x2004C, b)
+        qt.writel(J + 0x20050, 8)
+    qt.writel(J + 0x10500, SRC)
+    qt.writel(J + 0x10510, SRC + 0x1000)
+    qt.writel(J + 0x20434, 32)
+    qt.writel(J + 0x200A4, 1 | (0 << 13) | 0x38000000)  # 2 x 1 MCUs
+    qt.writel(J + 0x200AC, 0)
+    qt.writel(J + 0x20094, 1 << 9)      # frame done
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    n = qt.readl(J + 0x200AC)
+    out = qt.read(BS, len(hdr) + n)
+    check('jpg68: frame done (INTSTS bit 25), SPI 26 pending',
+          (qt.readl(J + 0x20098) >> 25 & 1, na51068_pending(qt, 26)), (1, True))
+    check('jpg68: the header put through the VLC leads the stream',
+          out[:len(hdr)], hdr)
+    check('jpg68: the scan ends in EOI', out[-2:].hex(), 'ffd9')
+    qt.writel(J + 0x20098, 1 << 25)
+    check('jpg68: INTSTS write-1-clears, SPI 26 drops',
+          (qt.readl(J + 0x20098), na51068_pending(qt, 26)), (0, False))
+    # rotated 90 clockwise: one MCU column, two rows
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (2 << 30))
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: a rotated frame completes',
+          (qt.readl(J + 0x20098) >> 25 & 1, qt.read(BS + qt.readl(J + 0x200AC) - 2, 2).hex()),
+          (1, 'ffd9'))
+    qt.writel(J + 0x20098, 1 << 25)
+    # a buffer too small: "sys buffer full" (bit 27), no frame done
+    qt.writel(J + 0x20094, (1 << 9) | (1 << 11))
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x20430, 16)
+    qt.writel(J + 0x200A4, 1 | 0x38000000)
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    check('jpg68: a 16-byte buffer overflows (bit 27), SPI 26',
+          (qt.readl(J + 0x20098) >> 25, na51068_pending(qt, 26)), (4, True))
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    qt.writel(J + 0x2040C, 1 << 27)
+    check('jpg68: the DMA reset bit clears itself', qt.readl(J + 0x2040C), 0)
+    check('jpg68: the VLD reports ready (decode init polls it)',
+          qt.readl(J + 0x20074) & 0x801, 0x801)
+    jpg68_decode(qt)
+    # H.26x: the codec 0x3000 into the window -- a software reset raises INT
+    # bit 28 and SPI 7
+    qt.writel(V + 0x020, 1 << 28)
+    qt.writel(V + 0x000, 1 << 4)
+    qt.step(10 * 1000)
+    check('h26xenc: software reset done (INT bit 28), SPI 7 pending',
+          (qt.readl(V + 0x004) >> 28 & 1, na51068_pending(qt, 7)), (1, True))
+    qt.writel(V + 0x004, 1 << 28)
+    check('h26xenc: INT write-1-clears, SPI 7 drops',
+          (qt.readl(V + 0x004), na51068_pending(qt, 7)), (0, False))
 
 
 def qmp(sock_path, cmd, **args):

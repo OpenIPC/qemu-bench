@@ -22,9 +22,12 @@
  * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
- * plugged in), and the video capture block (nvt-vcap316, na51068=on: a
- * test pattern a frame, motion detection).  What is left is the media
- * blocks (VPE, DEI, OSG, codecs, LCD210, TVE100, audio, DSP, CNN, GM2D,
+ * plugged in), the video capture block (nvt-vcap316, na51068=on: a
+ * test pattern a frame, motion detection), and the encoders: the H.26x
+ * encoder's codec (nvt-media "venc", NA51103's engine generation) and
+ * the FTMCP100 JPEG codec (nvt-media "jpg68", encode and decode).  What
+ * is left is the media blocks (VPE, DEI, OSG, the decoder, LCD210,
+ * TVE100, audio, DSP, CNN, GM2D,
  * TSE): their windows read as zero and are logged under -d unimp.
  */
 
@@ -210,6 +213,11 @@ static const struct {
 #define NA51068_THERMAL_BASE    0xFE2C0000
 #define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
 #define NA51068_IRQ_LCD300      10
+/* the codecs: h26xenc@fc600000 (its codec 0x3000 in), jpg@fac00000 */
+#define NA51068_VENC_BASE       0xFC603000
+#define NA51068_IRQ_VENC        7
+#define NA51068_JPG_BASE        0xFAC00000
+#define NA51068_IRQ_JPG         26
 #define NA51068_HDMI_BASE       0xFD900000
 #define NA51068_IRQ_HDMI        8
 #define NA51068_VCAP_BASE       0xF9D00000  /* "nvt,vcap316", reg 0x18000 */
@@ -667,6 +675,29 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VCAP_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VCAP]);
+
+    /*
+     * The H.26x encoder (h26xenc.ko) is NA51103's engine generation with a
+     * wrapper in front: its codec registers sit 0x3000 into the tree's
+     * window, which nvt-media's "venc" models (link lists, the report,
+     * nvt-h26x.c's pictures); the wrapper stays unimplemented.  The JPEG
+     * codec is a Faraday FTMCP100: nvt-media's "jpg68".
+     */
+    dev = qdev_new("nvt-media");
+    qdev_prop_set_string(dev, "engine", "venc");
+    qdev_prop_set_uint32(dev, "size", 0x2000);
+    object_property_add_child(OBJECT(machine), "venc", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VENC_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VENC]);
+
+    dev = qdev_new("nvt-media");
+    qdev_prop_set_string(dev, "engine", "jpg68");
+    qdev_prop_set_uint32(dev, "size", 0x100000);
+    object_property_add_child(OBJECT(machine), "jpg", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_JPG_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_JPG]);
 
     /*
      * The two DDR controllers with their arbiters (the tree's nvt_arb

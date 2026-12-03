@@ -730,7 +730,7 @@ bash qemu-boot/build-na51068-sdk.sh --sdk … --toolchain … --out na51068 \
 qemu-system-arm -M nt98323,flash-file=na51068/nor.bin -nographic -serial mon:stdio
 ```
 
-### NT98332 (NA51103): through BL31
+## NT98332 (NA51103): through BL31
 
 NA51103's mask ROM starts core 0 in AArch32 at EL3. The loader runs from
 SRAM: a stub, then its main part, LZ-packed (BCL1 algorithm 9) and
@@ -2552,6 +2552,8 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | Thermal | `0xFE2C0000` | | `nvt-thermal`, `/machine/thermal` |
 | Video capture (VCAP316) | `0xF9D00000` | 5 | `nvt-vcap316`, `na51068=on`, `/machine/vcap` |
 | PAD, AHBC, DDR arbiters | `0xFE040000`, `0xFE840000`, `0xFC400000` / `0xFD600000` | | storage |
+| H.26x encoder's codec | `0xFC603000` (the tree's `h26xenc@fc600000` + `0x3000`) | 7 | `nvt-media` `venc` |
+| JPEG codec (FTMCP100) | `0xFAC00000`, 1 MiB | 26 | `nvt-media` `jpg68` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2566,13 +2568,62 @@ model's test pattern, motion detection its moving square.
 `nt98323` and `nt98321` too.
 
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(VPE, DEI, OSG, the codecs, the displays, audio, the DSP, CNN,
+(VPE, DEI, OSG, the decoder, the displays, audio, the DSP, CNN,
 GM2D and TSE). A boot of the SDK kernel with every driver below enabled
 logs no unimplemented access outside them.
 
 The chip ID (TOP `0xF0` [31:16]) is in none of the SDK's sources, and no
 NA51068 code compares it. The machine leaves it 0 until someone reads it
 off a part.
+
+### The encoders
+
+The H.26x encoder (vendor `h26xenc.ko` 0.2.76) is NA51103's engine
+generation behind a wrapper: `h26x_initWrap` writes the wrapper at the
+tree's base (`0x000` 0x1000, `0x014` 0x1F, `0x020` 0x1000) and the codec
+registers sit `0x3000` in. Its link lists are NA51103's command format with
+other parts of the register image (`0x020` 146 words, `0x400` 81, `0x550`
+32, `0x600` 252, `0x9F0` 57, `0x1000` 138, then an 87-word report dump),
+which nvt-media's `venc` walks as it does NA51103's: the window maps only
+the codec, the wrapper stays unimplemented.
+
+The JPEG codec is a Faraday FTMCP100 in sequencer mode (vendor
+`kdrv_jpg.ko` 1.00.022, register names from the SDK's `jpeg_reg.h`):
+SRAM at `0x10000` (the local DMA's command chain at `0x500`, quantisation
+at `0x7C00` / `0x7D00`, Huffman at `0x8000`..), the codec at `0x20000`,
+its DMA at `0x20400`. The driver writes the JPEG header through the VLC
+("put bits": `0x2004C` the bits, a write of the count to `0x20050`), then
+starts the sequencer (`0x200A0` bit 1); the engine appends the scan, and
+`0x200AC` says how many bytes. nvt-media's `jpg68` keeps the put bits and
+codes the picture from the local DMA's Y / CbCr addresses (`0x10500` /
+`0x10510`), the Y row offset (`0x20434`), the MCU counts and rotation
+(`0x200A4`), the restart interval (`0x200A8`) and the quantisation the
+driver loaded (column by column, row by row when rotating), with the
+standard Huffman tables -- which are all the vendor loads. Frame done is
+`0x20098` bit 25 (bit 27 when the buffer at `0x20078` / size `0x20430`
+is too small), enabled by `0x20094` bit 9 / 11.
+
+Decode (MCCTL `0x2001C` without its encode bit 24) takes the JPEG at
+`0x20078`, past the header bytes the driver skipped through the VLC (one
+length-8 write each), and decodes 4:2:0 in 16x16 MCUs (`0x20008` 6,
+MCUTIR `0x2002C` 0xDD000900: Y on tables 0, Cb / Cr on tables 1) with the
+quantisation at `0x17C00` / `0x17D00` (plain Q, column by column) and the
+Huffman tables the driver stored as FTMCP100 multi-level lookup tables:
+AC at `0x18000` / `0x18800` (1024 entries), DC at `0x19000` / `0x19100`
+(128), root bits - 1 in VLDLUTR `0x20068` ([2:0] DC0, [6:4] AC0, [10:8]
+DC1, [14:12] AC1). An entry is 16 bits, two a word with the even one in
+[31:16]: bit 15 pointer, bit 14 valid, [13:11] n - 1, [9:0] the symbol
+(a leaf taking n more bits of the code) or the subtable's first entry (a
+pointer to an n-bit subtable). The model walks those tables back into
+code lengths, checks the code is the canonical one, and decodes the scan
+with the shared `jpeg-dec.c`; the picture goes out NV12 to the local
+DMA's addresses (`0x10500` Y, `0x10510` CbCr), a row the picture's width.
+Frame done (bit 25), or a VLD error (bit 29) for tables or data that do
+not decode. The vendor's kdrv_jpg.ko, run on the machine, decodes through
+it to the same pixels as open_kdrv_jpg.
+[opennovatek](https://github.com/OpenIPC/opennovatek)'s `open_h26xenc` and
+`open_kdrv_jpg` (NA51068) run their selftests and the encode path end to
+end (usr_proc, em, kflow_videoenc) on both machines.
 
 ### Clocks and timers
 

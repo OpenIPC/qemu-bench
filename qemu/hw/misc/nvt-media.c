@@ -39,6 +39,7 @@
 #include "hw/misc/nvt-ive.h"
 #include "hw/misc/nvt-h26x.h"
 #include "hw/misc/nvt-pixel.h"
+#include "jpeg-dec.h"
 
 #define TYPE_NVT_MEDIA "nvt-media"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtMediaState, NVT_MEDIA)
@@ -93,6 +94,10 @@ struct NvtMediaState {
     uint32_t venc_dump_dst;
     uint32_t venc_bslen;
     bool venc_coding;
+    /* jpg68: the bits the driver put through the VLC before a frame */
+    uint8_t jpg68_hdr[1024];
+    uint32_t jpg68_hdr_bits;
+    uint32_t jpg68_skip;        /* decode: header bits skipped through the VLC */
 };
 
 /*
@@ -1421,6 +1426,422 @@ static void jpg_done(NvtMediaState *s)
     jpg_update_irq(s);
 }
 
+/*
+ * NA51068's JPEG codec (NT9832x kdrv_videojpeg/include/jpeg_reg.h, a
+ * Faraday FTMCP100 in sequencer mode; vendor kdrv_jpg.ko 1.00.022): a
+ * 1 MiB window, SRAM at 0x10000, registers at 0x20000, the DMA at
+ * 0x20400.  What an encode programs (jpeg_trigger):
+ *
+ *   0x10500 / 0x10510  the local DMA's source: Y / CbCr (NV12), physical
+ *   0x17C00 / 0x17D00  quantisation, 64 words each: Q in [7:0], column by
+ *                      column (row by row when rotating)
+ *   0x2004C / 0x20050  "put bits": a write of n to 0x20050 appends the low
+ *                      n bits of 0x2004C to the bitstream -- the header
+ *   0x20078            the bitstream (bit 0: write); 0x20430 its size
+ *   0x20434            the source's Y row offset
+ *   0x200A4            MCU columns - 1 [12:0], rows - 1 [25:13], format,
+ *                      rotation [31:30] (3: 90 counter-clockwise, 2: 90
+ *                      clockwise; the columns and rows are the coded ones)
+ *   0x200A8            restart interval [15:0]
+ *   0x200A0            bit 1 starts the frame
+ *   0x200AC            bytes coded after the header (0 at the start)
+ *   0x20094 / 0x20098  interrupt enables [14:9] / status [30:25] (frame
+ *                      done, FFD7, buffer full, buffer empty, VLD error,
+ *                      idle; write 1 to clear)
+ *   0x2040C            DMA control, bit 27 reset (clears itself)
+ *
+ * The frame is coded with the loaded quantisation and the standard
+ * (Annex K) Huffman tables, which is all the vendor loads.  With MCCTL's
+ * encode bit clear a start decodes instead (jpg68_decode, below).  The
+ * VLD always reports ready.
+ */
+#define J68_QTBL(t)         (0x17C00 + 0x100 * (t))
+#define J68_LDMA_Y          0x10500
+#define J68_LDMA_C          0x10510
+#define J68_VLC_VAL         0x2004C
+#define J68_VLC_LEN         0x20050
+#define J68_VLDSTS          0x20074
+#define J68_ABADR           0x20078
+#define J68_INTMASK         0x20094
+#define J68_INTSTS          0x20098
+#define J68_SEQCTL          0x200A0
+#define J68_FI1             0x200A4
+#define J68_FI2             0x200A8
+#define J68_FI3             0x200AC
+#define J68_DMA_CTRL        0x2040C
+#define J68_SYSBUFSIZE      0x20430
+#define J68_FI4             0x20434
+#define J68_ST_DONE         (1u << 25)
+#define J68_ST_FULL         (1u << 27)
+
+static void jpg68_update_irq(NvtMediaState *s)
+{
+    qemu_set_irq(s->irq[0], !!((*reg(s, J68_INTMASK) >> 9) &
+                               (*reg(s, J68_INTSTS) >> 25) & 0x3F));
+}
+
+static uint64_t jpg68_write(NvtMediaState *s, hwaddr off, uint64_t val)
+{
+    switch (off) {
+    case J68_VLC_LEN: {
+        uint32_t n = MIN(val & 0x3F, 32), v = *reg(s, J68_VLC_VAL);
+
+        /* decode: the header skipped; encode: a frame's header */
+        if (!(*reg(s, 0x2001C) & (1u << 24))) {
+            s->jpg68_skip += n;
+            break;
+        }
+        while (n--) {
+            uint32_t b = s->jpg68_hdr_bits;
+
+            if (b >= sizeof(s->jpg68_hdr) * 8) {
+                break;
+            }
+            if (!(b & 7)) {
+                s->jpg68_hdr[b / 8] = 0;
+            }
+            s->jpg68_hdr[b / 8] |= ((v >> n) & 1) << (7 - (b & 7));
+            s->jpg68_hdr_bits++;
+        }
+        break;
+    }
+    case J68_ABADR:
+        s->jpg68_hdr_bits = 0;
+        s->jpg68_skip = 0;
+        break;
+    case J68_INTSTS:
+        return *reg(s, off) & ~(val & s->wmask);
+    case J68_DMA_CTRL:
+        if (val & (1u << 27)) {
+            timer_del(s->timer);
+        }
+        return val & ~(1u << 27);
+    case J68_SEQCTL:
+        if (val & 2) {
+            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      IPP_JOB_NS);
+        }
+        return val & ~3u;
+    }
+    return val;
+}
+
+static bool jpg68_read(NvtMediaState *s, hwaddr off, uint64_t *val)
+{
+    if (off == J68_VLDSTS) {
+        *val |= 0x801;          /* VLD done, ABF ready */
+        return true;
+    }
+    return false;
+}
+
+/* the source, rotated as the frame says, into w x h luma + interleaved CbCr */
+static bool jpg68_source(NvtMediaState *s, uint32_t w, uint32_t h, int rot,
+                         uint8_t *y, uint8_t *uv)
+{
+    hwaddr ya = *reg(s, J68_LDMA_Y) & 0x7FFFFFFF;
+    hwaddr ca = *reg(s, J68_LDMA_C) & 0x7FFFFFFF;
+    uint32_t sw = rot ? h : w, sh = rot ? w : h;    /* the source's size */
+    uint32_t lofs = *reg(s, J68_FI4), r, x;
+    g_autofree uint8_t *sy = NULL, *suv = NULL;
+
+    if (!ya || !ca || lofs < sw) {
+        return false;
+    }
+    sy = g_malloc((size_t)sw * sh);
+    suv = g_malloc((size_t)sw * sh / 2);
+    for (r = 0; r < sh; r++) {
+        dma_memory_read(&address_space_memory, ya + (hwaddr)r * lofs,
+                        sy + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
+    }
+    for (r = 0; r < sh / 2; r++) {
+        dma_memory_read(&address_space_memory, ca + (hwaddr)r * lofs,
+                        suv + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
+    }
+    for (r = 0; r < h; r++) {
+        for (x = 0; x < w; x++) {
+            /* output (x, r) from source (sx, sy) */
+            uint32_t px = rot == 2 ? r : rot == 3 ? sw - 1 - r : x;
+            uint32_t py = rot == 2 ? sh - 1 - x : rot == 3 ? x : r;
+
+            y[(size_t)r * w + x] = sy[(size_t)py * sw + px];
+            if (!(r & 1) && !(x & 1)) {
+                size_t o = (size_t)(py / 2) * sw + (px & ~1u);
+
+                uv[(size_t)(r / 2) * w + x] = suv[o];
+                uv[(size_t)(r / 2) * w + x + 1] = suv[o + 1];
+            }
+        }
+    }
+    return true;
+}
+
+static void jpg68_decode(NvtMediaState *s);
+
+static void jpg68_done(NvtMediaState *s)
+{
+    uint32_t fi1 = *reg(s, J68_FI1);
+    uint32_t mw = (fi1 & 0x1FFF) + 1, mh = ((fi1 >> 13) & 0x1FFF) + 1;
+    int rot = fi1 >> 30;
+    uint32_t w = mw * 16, h = mh * 16, i;
+    uint32_t room = *reg(s, J68_SYSBUFSIZE);
+    uint32_t hdr = s->jpg68_hdr_bits / 8;
+    hwaddr bs = *reg(s, J68_ABADR) & 0x7FFFFFFC;
+    uint8_t qy[64], qc[64];
+    g_autofree uint8_t *y = NULL, *uv = NULL, *out = NULL;
+    size_t len = 0, cap;
+
+    if (!(*reg(s, 0x2001C) & (1u << 24))) {    /* MCCTL: not encoding */
+        jpg68_decode(s);
+        return;
+    }
+    /* the tables, column by column (row by row rotated), to zig-zag */
+    for (i = 0; i < 64; i++) {
+        static const uint8_t zz[64] = {
+            0, 1, 8, 16, 9, 2, 3, 10, 17, 24, 32, 25, 18, 11, 4, 5,
+            12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13, 6, 7, 14, 21, 28,
+            35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+            58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+        };
+        uint32_t n = zz[i], k = rot ? n : (n % 8) * 8 + n / 8;
+
+        qy[i] = MAX(*reg(s, J68_QTBL(0) + 4 * k) & 0xFF, 1);
+        qc[i] = MAX(*reg(s, J68_QTBL(1) + 4 * k) & 0xFF, 1);
+    }
+    if (mw > 512 || mh > 512 || room <= hdr) {
+        *reg(s, J68_INTSTS) |= J68_ST_FULL;
+        jpg68_update_irq(s);
+        return;
+    }
+    cap = MIN((uint64_t)room - hdr, (uint64_t)mw * mh * 6 * 512 + 2);
+    out = g_malloc(cap);
+    y = g_malloc((size_t)w * h);
+    uv = g_malloc((size_t)w * h / 2);
+    if (jpg68_source(s, w, h, rot, y, uv)) {
+        len = nvt_pixel_jpeg_scan_rst(out, cap, y, w, uv, uv + 1, w, 2,
+                                      mw, mh, qy, qc,
+                                      *reg(s, J68_FI2) & 0xFFFF);
+    } else {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-media jpg68: no source\n");
+    }
+    dma_memory_write(&address_space_memory, bs, s->jpg68_hdr, hdr,
+                     MEMTXATTRS_UNSPECIFIED);
+    if (!len) {
+        *reg(s, J68_FI3) = room - hdr;
+        *reg(s, J68_INTSTS) |= J68_ST_FULL;
+    } else {
+        dma_memory_write(&address_space_memory, bs + hdr, out, len,
+                         MEMTXATTRS_UNSPECIFIED);
+        *reg(s, J68_FI3) = len;
+        *reg(s, J68_INTSTS) |= J68_ST_DONE;
+    }
+    s->jpg68_hdr_bits = 0;
+    jpg68_update_irq(s);
+}
+
+/*
+ * Decode (jpeg_trigger's HW path): the scan at ABADR past the header the
+ * driver skipped (VLC length writes), 4:2:0 (MCUBR 6) in 16x16 MCUs of
+ * FRAMEINFO1, the restart interval of FRAMEINFO2, quantisation from
+ * 0x17C00 / 0x17D00 (column by column), the Huffman tables rebuilt from
+ * the FTMCP100 multi-level tables the driver stored -- AC at 0x18000 /
+ * 0x18800, DC at 0x19000 / 0x19100, root bits in VLDLUTR (0x20068) -- for
+ * Y (tables 0) and Cb / Cr (tables 1), as MCUTIR 0xDD000900 says.  An
+ * entry is 16 bits, two a word, the even one high: bit 15 pointer, bit 14
+ * valid, [13:11] n - 1, [9:0] the symbol or the subtable's first entry.
+ * The picture goes out NV12 to the local DMA's Y / CbCr addresses
+ * (0x10500 / 0x10510), a row the picture's width.  Frame done, or a VLD
+ * error (INTSTS bit 29) for tables or data that do not decode.
+ */
+#define J68_DEC_MAX_SCAN    (8 * MiB)
+
+typedef struct {
+    uint8_t len[256];           /* code length of each symbol, 0: none */
+    bool bad;
+} Jpg68Codes;
+
+static uint16_t jpg68_entry(NvtMediaState *s, hwaddr base, uint32_t idx)
+{
+    uint32_t w = *reg(s, base + 4 * (idx / 2));
+
+    return idx & 1 ? w & 0xFFFF : w >> 16;
+}
+
+static void jpg68_walk(NvtMediaState *s, hwaddr base, uint32_t entries,
+                       uint32_t off, uint32_t bits, uint32_t depth,
+                       uint32_t consumed, uint32_t prefix,
+                       uint32_t code_of[256], Jpg68Codes *c)
+{
+    uint32_t i;
+
+    if (depth > 3 || off + (1u << bits) > entries) {
+        c->bad = true;
+        return;
+    }
+    for (i = 0; i < 1u << bits; i++) {
+        uint16_t e = jpg68_entry(s, base, off + i);
+        uint32_t n = ((e >> 11) & 7) + 1;
+
+        if (!(e & 0x4000)) {
+            continue;
+        }
+        if (e & 0x8000) {
+            jpg68_walk(s, base, entries, e & 0x3FF, n, depth + 1,
+                       consumed + bits, prefix << bits | i, code_of, c);
+            continue;
+        }
+        if (n > bits) {
+            c->bad = true;
+            return;
+        }
+        if (i & ((1u << (bits - n)) - 1)) {
+            continue;           /* a replica */
+        }
+        {
+            uint32_t sym = e & 0xFF, len = consumed + n;
+            uint32_t code = prefix << n | i >> (bits - n);
+
+            if (c->len[sym] || len > 16) {
+                c->bad = true;
+                return;
+            }
+            c->len[sym] = len;
+            code_of[sym] = code;
+        }
+    }
+}
+
+/* a table's DHT form, checked to be the canonical code its entries hold */
+static bool jpg68_table(NvtMediaState *s, hwaddr base, uint32_t entries,
+                        uint32_t root, JpegDecTable *t)
+{
+    Jpg68Codes c = { };
+    uint32_t code_of[256] = { }, l, sym, n = 0, code = 0;
+
+    jpg68_walk(s, base, entries, 0, root, 0, 0, 0, code_of, &c);
+    if (c.bad) {
+        return false;
+    }
+    memset(t, 0, sizeof(*t));
+    for (l = 1; l <= 16; l++) {
+        /* in code order: symbols of length l sorted by their codes */
+        for (;;) {
+            uint32_t best = 256;
+
+            for (sym = 0; sym < 256; sym++) {
+                if (c.len[sym] == l && code_of[sym] >= code &&
+                    (best == 256 || code_of[sym] < code_of[best])) {
+                    best = sym;
+                }
+            }
+            if (best == 256) {
+                break;
+            }
+            if (code_of[best] != code) {
+                return false;   /* not canonical */
+            }
+            t->val[n++] = best;
+            t->bits[l]++;
+            code++;
+        }
+        code <<= 1;
+    }
+    return n > 0;
+}
+
+static void jpg68_dec_fail(NvtMediaState *s, const char *why)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "nvt-media jpg68: decode: %s\n", why);
+    *reg(s, J68_INTSTS) |= 1u << 29;        /* VLD error */
+    jpg68_update_irq(s);
+}
+
+static void jpg68_decode(NvtMediaState *s)
+{
+    uint32_t fi1 = *reg(s, J68_FI1), lut = *reg(s, 0x20068);
+    uint32_t mw = (fi1 & 0x1FFF) + 1, mh = ((fi1 >> 13) & 0x1FFF) + 1;
+    uint32_t w = mw * 16, h = mh * 16, i, r, len, skip = s->jpg68_skip / 8;
+    hwaddr bs = *reg(s, J68_ABADR) & 0x7FFFFFFC;
+    hwaddr ya = *reg(s, J68_LDMA_Y) & 0x7FFFFFF8;
+    hwaddr ca = *reg(s, J68_LDMA_C) & 0x7FFFFFF8;
+    static JpegDecTable dct[2], act[2];
+    const JpegDecTable *dc[3], *ac[3];
+    uint16_t q[2][64];
+    const uint16_t *qp[3];
+    JpegDecImage img = { .w = w, .h = h, .ncomp = 3,
+                         .hs = { 2, 1, 1 }, .vs = { 2, 1, 1 } };
+    g_autofree uint8_t *scan = NULL, *row = NULL;
+    const char *err = NULL;
+    bool short_stream = false;
+
+    if (*reg(s, 0x20008) != 6 || *reg(s, J68_FI2) & (1u << 18) ||
+        *reg(s, 0x2002C) != 0xDD000900u) {
+        jpg68_dec_fail(s, "not 4:2:0 with the standard table mapping");
+        return;
+    }
+    if (mw > 512 || mh > 512 || !ya || !ca) {
+        jpg68_dec_fail(s, "frame size or output");
+        return;
+    }
+    for (i = 0; i < 2; i++) {
+        uint32_t k;
+
+        if (!jpg68_table(s, 0x19000 + 0x100 * i, 128,
+                         ((lut >> (8 * i)) & 7) + 1, &dct[i]) ||
+            !jpg68_table(s, 0x18000 + 0x800 * i, 1024,
+                         ((lut >> (8 * i + 4)) & 7) + 1, &act[i])) {
+            jpg68_dec_fail(s, "Huffman tables");
+            return;
+        }
+        for (k = 0; k < 64; k++) {     /* column by column -> raster */
+            q[i][(k % 8) * 8 + k / 8] =
+                MAX(*reg(s, 0x17C00 + 0x100 * i + 4 * k) & 0xFF, 1);
+        }
+    }
+    dc[0] = &dct[0], dc[1] = dc[2] = &dct[1];
+    ac[0] = &act[0], ac[1] = ac[2] = &act[1];
+    qp[0] = q[0], qp[1] = qp[2] = q[1];
+    /* the entropy-coded data up to EOI, read a chunk at a time */
+    scan = g_malloc(J68_DEC_MAX_SCAN);
+    for (len = 0, r = 0; r < J68_DEC_MAX_SCAN; r += 64 * KiB) {
+        if (dma_memory_read(&address_space_memory, bs + skip + r, scan + r,
+                            64 * KiB, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            break;
+        }
+        for (len = r ? r - 1 : 0; len + 1 < r + 64 * KiB; len++) {
+            if (scan[len] == 0xFF && scan[len + 1] == 0xD9) {
+                break;
+            }
+        }
+        if (len + 1 < r + 64 * KiB) {
+            break;
+        }
+    }
+    if (!jpeg_dec_scan(scan, len, &img, qp, dc, ac, *reg(s, J68_FI2) & 0xFFFF,
+                       &short_stream, &err)) {
+        jpg68_dec_fail(s, err ? err : "scan");
+        return;
+    }
+    row = g_malloc(w);
+    for (r = 0; r < h; r++) {
+        dma_memory_write(&address_space_memory, ya + (hwaddr)r * w,
+                         img.plane[0] + (size_t)r * img.pw[0], w,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    for (r = 0; r < h / 2; r++) {
+        for (i = 0; i < w / 2; i++) {
+            row[2 * i] = img.plane[1][(size_t)r * img.pw[1] + i];
+            row[2 * i + 1] = img.plane[2][(size_t)r * img.pw[2] + i];
+        }
+        dma_memory_write(&address_space_memory, ca + (hwaddr)r * w, row, w,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    jpeg_dec_free(&img);
+    *reg(s, J68_FI3) = len;
+    *reg(s, J68_INTSTS) |= J68_ST_DONE;
+    jpg68_update_irq(s);
+}
+
 static const NvtMediaEngine nvt_media_engines[] = {
     { "generic" },
     { "sie", sie_write, sie_read, NULL, sie_frame, sie_update_irq },
@@ -1436,6 +1857,7 @@ static const NvtMediaEngine nvt_media_engines[] = {
     { "h26x", h26x_write, NULL, h26x_reset, h26x_done, h26x_update_irq },
     { "venc", venc_write, venc_read, h26x_reset, venc_done, venc_update_irq },
     { "jpg", jpg_write, jpg_read, NULL, jpg_done, jpg_update_irq },
+    { "jpg68", jpg68_write, jpg68_read, NULL, jpg68_done, jpg68_update_irq },
     { "ise", ipp_write, NULL, NULL, ipp_job_done, ipp_update_irq, &ipp_ise },
     { "graphic", ipp_write, NULL, NULL, ipp_job_done, ipp_update_irq,
       &ipp_grph },
@@ -1539,6 +1961,7 @@ static void nvt_media_reset(DeviceState *dev)
     s->direct_frame = false;
     s->jpg_lut = 0;
     memset(s->jpg_q, 0, sizeof(s->jpg_q));
+    s->jpg68_hdr_bits = 0;
     if (s->engine->reset) {
         s->engine->reset(s);
     }
@@ -1613,7 +2036,7 @@ static int nvt_media_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 6,
+    .version_id = 7,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -1636,6 +2059,9 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_BOOL_V(venc_coding, NvtMediaState, 4),
         VMSTATE_UINT32_V(direct_out, NvtMediaState, 5),
         VMSTATE_BOOL_V(direct_frame, NvtMediaState, 6),
+        VMSTATE_UINT8_ARRAY_V(jpg68_hdr, NvtMediaState, 1024, 7),
+        VMSTATE_UINT32_V(jpg68_hdr_bits, NvtMediaState, 7),
+        VMSTATE_UINT32_V(jpg68_skip, NvtMediaState, 7),
         VMSTATE_END_OF_LIST()
     }
 };
