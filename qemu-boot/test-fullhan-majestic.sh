@@ -254,7 +254,7 @@ boot() {
             mon "qom-set /machine/sadc ch0 $(cat "$WORK/sadc.level")" >/dev/null
         fi
         wait "$qpid" || break
-        tail -c +"$from" "$CON" | grep -aqE "Restarting system|Rebooting in" || break
+        grep -aqE "Restarting system|Rebooting in" <(tail -c +"$from" "$CON") || break
         n=$((n + 1))
         echo "$n" > "$WORK/reboots"
         if [ "$n" -ge 3 ]; then
