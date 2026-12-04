@@ -119,7 +119,11 @@
  *     camera's ramp has edges (16 + 16 a 16-pixel MB); a covered or
  *     fogged camera (the "cover" / "fog" properties, a bit a camera, set
  *     at any time: black, flat Y 0x80) has none.
- * The events go to EVT (C+0x1F8, 64-byte rows), the GAU trailer word
+ * The events go to EVT (C+0x1F8, 64-byte rows), active low: a 0 bit is
+ * the event, 1 none (the vendor's user-space reader, vendor_md_get_result()
+ * in libvendor_cv, the App's libhdal and Sofia, returns the inverted bit
+ * of the event type: bit 0 learning-based, bit 1 difference-based; MBs
+ * past the region read 1).  The GAU trailer word
  * (C+0x1F0 + MBs * 32) counts the MD frames; STATUS1 gets bits 13, 16 and
  * 21 (MD DMA done, MD done, MD ran) and 0x6630 / 0x6634 bit ch are set.  A
  * 0x643C bit restarts it (no previous frame, every model new).
@@ -921,7 +925,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
             dma_memory_read(&address_space_memory, evt + y * 64, row, 64,
                             MEMTXATTRS_UNSPECIFIED);
             for (i = 0; i < 64; i++) {
-                row[i] &= 0xAA;
+                row[i] = ~row[i] & 0xAA;    /* active low: events high */
             }
         }
         for (x = 0; x < xn; x++) {
@@ -954,6 +958,10 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
                     row[x / 4] |= 2 << ((x % 4) * 2);
                 }
             }
+        }
+        /* an event is a 0 bit (vendor_md_get_result() reads !bit) */
+        for (i = 0; i < 64; i++) {
+            row[i] = ~row[i];
         }
         dma_memory_write(&address_space_memory, evt + y * 64, row, 64,
                          MEMTXATTRS_UNSPECIFIED);

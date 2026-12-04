@@ -399,12 +399,13 @@ def sq_mbs(n, xn, yn, sz):
 
 
 def evt_map(v, addr, xn, yn):
-    """{(x, y): event bits} of the MBs with any."""
+    """{(x, y): event bits} of the MBs with any: EVT is active low (a 0 bit
+    the event, as the vendor's vendor_md_get_result() reads it)."""
     got = {}
     for y in range(yn):
         row = v.qt.read(addr + y * 64, 64)
         for x in range(xn):
-            e = (row[x // 4] >> (x % 4 * 2)) & 3
+            e = ~(row[x // 4] >> (x % 4 * 2)) & 3
             if e:
                 got[(x, y)] = e
     return got
@@ -480,6 +481,8 @@ def test_md(v):
     n0 = v.qt.readl(GAU + XN * YN * 32)
     check('restart: no previous frame, every model new: no events',
           evt_map(v, EVT, XN, YN), {})
+    check('EVT is active low: a row without events reads all ones',
+          v.qt.read(EVT + 5 * 64, 64), b'\xff' * 64)
     check('0x643C consumed, 0x6634 set', (v.r(0x643C) & 1 << ch, bool(v.r(0x6634) & 1 << ch)),
           (0, True))
     check('no tamper: the ramp has edges (each MB 16 + 16 from its '
