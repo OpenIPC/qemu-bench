@@ -13,29 +13,88 @@
  * Exact (pixel for pixel, the tests compare against a host-side
  * computation): flips and rotation, the masks' windows, outside / line
  * areas, palette fill, alpha and mosaic, the TMNR reference read and
- * write.  Approximate (Novatek's filters are not documented; the
- * structure follows the registers so a setting has the effect it names):
- * range conversion, edge smoothing, MRNR, TMNR's blend, sharpening.  See
- * docs/novatek.md, "VPE pixel work".
+ * write, the tile layouts.  Approximate (Novatek's filters are not
+ * documented; the structure follows the registers so a setting has the
+ * effect it names): range conversion, edge smoothing, MRNR, TMNR's blend,
+ * noise model, LUTs, dithering, false-colour suppression and motion
+ * buffers, sharpening, VPE321's bitmap format.  See docs/novatek.md, "VPE
+ * pixel work".
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
 /*
- * A picture in guest memory: UV (Cb Cr pairs) after Y, or 4:2:2; or
- * the H.265 decoder's 16x2 tiles (t16x2, the VPE's source format 7 /
- * VPE321's 6, "420HEVC"): Y and UV both as nvt-h26xdec writes them, a
- * line of 2 x stride bytes holding two rows (two chroma rows in UV) as
- * 32-byte tiles, 16 bytes of the upper row then 16 of the lower, UV at
- * stride x h after Y.
+ * A picture in guest memory: NV12 (Y, then Cb Cr pairs at stride * h) or
+ * packed 4:2:2 (Cb Y0 Cr Y1), either raster or in tiles:
+ *
+ *   PIC_MB     macroblock scan (YUV420 MB / YUV422 MB): 16x16 pixel tiles
+ *              in raster order, each tile's rows one after another.  NV12:
+ *              Y in tiles of 16x16 bytes (256), CbCr in tiles of 16 bytes
+ *              by 8 chroma rows (128), a row of tiles 16 / 8 times the line
+ *              offset (NA51068's JPEG source, nvt-media jpg68).  4:2:2:
+ *              tiles of 32 bytes by 16 rows (512), the packed pixels of
+ *              16x16 (this model's reading: the MB DMA applied to the
+ *              packed lines; no consumer of it reads it back otherwise).
+ *   PIC_T16X2  the H.265 decoder's 16x2 tiles (nvt-h26xdec hevc-16x2): a
+ *              "line" of 2 * stride bytes holds two rows as 32-byte tiles,
+ *              16 bytes of the upper row then 16 of the lower; CbCr the
+ *              same with chroma rows, after stride * h.
  */
+enum { PIC_RASTER, PIC_MB, PIC_T16X2 };
+
 typedef struct VpePic {
     hwaddr base;
     uint32_t stride, h;         /* line offset in pixels, rows */
     bool nv12;                  /* else packed 4:2:2 Cb Y0 Cr Y1 */
     bool uvswap;
-    bool t16x2;                 /* 4:2:0 in 16x2 tiles (read only) */
+    int tiles;                  /* PIC_RASTER, PIC_MB, PIC_T16X2 */
 } VpePic;
+
+/*
+ * The offset of byte xb of row `row` of a plane (0: Y, or the packed
+ * pixels; 1: NV12's CbCr, row a chroma row) from the picture's base.
+ */
+static hwaddr pic_off(const VpePic *p, int plane, uint32_t row, uint32_t xb)
+{
+    hwaddr lb = p->nv12 ? p->stride : 2 * (hwaddr)p->stride;
+    hwaddr o = plane ? (hwaddr)p->stride * p->h : 0;
+    uint32_t tw, th;
+
+    switch (p->tiles) {
+    case PIC_MB:
+        tw = p->nv12 ? 16 : 32;
+        th = plane ? 8 : 16;
+        return o + (row / th) * lb * th + (hwaddr)(xb / tw) * tw * th +
+               (row % th) * tw + xb % tw;
+    case PIC_T16X2:
+        return o + (row / 2) * lb * 2 + (hwaddr)(xb / 16) * 32 +
+               (row % 2) * 16 + xb % 16;
+    default:
+        return o + row * lb + xb;
+    }
+}
+
+/* bytes [xb, xb + n) of a row of a plane, to or from buf */
+static void pic_row_io(const VpePic *p, int plane, uint32_t row, uint32_t xb,
+                       uint32_t n, uint8_t *buf, bool write)
+{
+    uint32_t run = p->tiles == PIC_T16X2 ? 16 :
+                   p->tiles == PIC_MB ? (p->nv12 ? 16 : 32) : 0;
+
+    while (n) {
+        uint32_t c = run ? MIN(n, run - xb % run) : n;
+        hwaddr a = p->base + pic_off(p, plane, row, xb);
+
+        if (write) {
+            mem_write(a, buf, c);
+        } else {
+            mem_read(a, buf, c);
+        }
+        xb += c;
+        buf += c;
+        n -= c;
+    }
+}
 
 /* a picture region, Y Cb Cr per pixel (chroma repeated over its pixels) */
 typedef struct VpeBuf {
@@ -81,59 +140,18 @@ static void vpe_buf_free(VpeBuf *b)
 }
 
 /* rows [y, y + b->h) and columns [x, x + b->w) of a picture into b */
-/*
- * bytes [x, x + n) of row r of a 16x2-tiled plane at base, line offset
- * 2 x stride: the tiles they are in, read whole into t
- */
-static const uint8_t *t16x2_row(hwaddr base, uint32_t stride, uint32_t x,
-                                uint32_t n, uint32_t r, uint8_t *t,
-                                uint32_t *t0)
-{
-    uint32_t first = x / 16, last = (x + n + 15) / 16;
-
-    mem_read(base + (hwaddr)(r / 2) * stride * 2 + first * 32, t,
-             (last - first) * 32);
-    *t0 = first;
-    return t + (r & 1) * 16;
-}
-
-#define T16X2(t, t0, x) ((t)[((x) / 16 - (t0)) * 32 + (x) % 16])
-
 static void vpe_pic_read(const VpePic *p, uint32_t x, uint32_t y, VpeBuf *b)
 {
     uint32_t a = x & ~1u, n = ((x + b->w + 1) & ~1u) - a, i, j;
     g_autofree uint8_t *line = g_malloc(n * 2 + 2);
     int cb = p->uvswap ? 2 : 1, cr = p->uvswap ? 1 : 2;
 
-    if (p->t16x2) {
-        g_autofree uint8_t *t = g_malloc((n / 16 + 3) * 32);
-        hwaddr uv = p->base + (hwaddr)p->stride * p->h;
-        const uint8_t *row;
-        uint32_t t0;
-
-        for (j = 0; j < b->h; j++) {
-            row = t16x2_row(p->base, p->stride, x, b->w, y + j, t, &t0);
-            for (i = 0; i < b->w; i++) {
-                VB(b, 0, i, j) = T16X2(row, t0, x + i);
-            }
-            row = t16x2_row(uv, p->stride, a, n, (y + j) / 2, t, &t0);
-            for (i = 0; i < b->w; i++) {
-                uint32_t q = (x + i) & ~1u;
-
-                VB(b, cb, i, j) = T16X2(row, t0, q);
-                VB(b, cr, i, j) = T16X2(row, t0, q + 1);
-            }
-        }
-        return;
-    }
     for (j = 0; j < b->h; j++) {
         uint32_t row = y + j;
 
         if (p->nv12) {
-            mem_read(p->base + (hwaddr)row * p->stride + x, &VB(b, 0, 0, j),
-                     b->w);
-            mem_read(p->base + (hwaddr)p->stride * p->h +
-                     (hwaddr)(row / 2) * p->stride + a, line, n);
+            pic_row_io(p, 0, row, x, b->w, &VB(b, 0, 0, j), false);
+            pic_row_io(p, 1, row / 2, a, n, line, false);
             for (i = 0; i < b->w; i++) {
                 uint32_t q = ((x + i) & ~1u) - a;
 
@@ -141,8 +159,7 @@ static void vpe_pic_read(const VpePic *p, uint32_t x, uint32_t y, VpeBuf *b)
                 VB(b, cr, i, j) = line[q + 1];
             }
         } else {
-            mem_read(p->base + ((hwaddr)row * p->stride + a) * 2, line,
-                     n * 2);
+            pic_row_io(p, 0, row, a * 2, n * 2, line, false);
             for (i = 0; i < b->w; i++) {
                 uint32_t q = (((x + i) & ~1u) - a) * 2;
 
@@ -170,15 +187,11 @@ static void vpe_pic_write(const VpePic *p, uint32_t x, uint32_t y,
         uint32_t row = y + j;
 
         if (p->nv12) {
-            hwaddr uv = p->base + (hwaddr)p->stride * p->h +
-                        (hwaddr)(row / 2) * p->stride + a;
-
-            mem_write(p->base + (hwaddr)row * p->stride + x,
-                      &VB(b, 0, bx, j), bw);
+            pic_row_io(p, 0, row, x, bw, (uint8_t *)&VB(b, 0, bx, j), true);
             if (row & 1) {
                 continue;
             }
-            mem_read(uv, line, n);
+            pic_row_io(p, 1, row / 2, a, n, line, false);
             for (i = 0; i < bw; i++) {
                 uint32_t q = (x + i) - a;
 
@@ -187,11 +200,9 @@ static void vpe_pic_write(const VpePic *p, uint32_t x, uint32_t y,
                     line[q + 1] = VB(b, cr, bx + i, j);
                 }
             }
-            mem_write(uv, line, n);
+            pic_row_io(p, 1, row / 2, a, n, line, true);
         } else {
-            hwaddr r = p->base + ((hwaddr)row * p->stride + a) * 2;
-
-            mem_read(r, line, n * 2);
+            pic_row_io(p, 0, row, a * 2, n * 2, line, false);
             for (i = 0; i < bw; i++) {
                 uint32_t q = (x + i) - a;
 
@@ -201,8 +212,64 @@ static void vpe_pic_write(const VpePic *p, uint32_t x, uint32_t y,
                     line[q * 2 + 2] = VB(b, cr, bx + i, j);
                 }
             }
-            mem_write(r, line, n * 2);
+            pic_row_io(p, 0, row, a * 2, n * 2, line, true);
         }
+    }
+}
+
+/*
+ * Writes the pixels [x0, x1) of row y of a picture (x0 even for 4:2:2's
+ * pairs): Y from yv[], chroma from cv[] (Cb at even, Cr at odd x; for
+ * NV12 only on even rows); keep[] marks the pixels left as they are,
+ * ckeep[] (NULL: keep[]) the chroma bytes.
+ */
+static void vpe_put_row(const VpePic *d, uint32_t y, uint32_t x0, uint32_t x1,
+                        const uint8_t *yv, const uint8_t *cv,
+                        const bool *keep, const bool *ckeep)
+{
+    uint32_t x, a = x0 & ~1u, b = (x1 + 1) & ~1u;
+    g_autofree uint8_t *buf = NULL;
+
+    if (b > d->stride) {
+        b = d->stride & ~1u;
+    }
+    if (a >= b || y >= d->h) {
+        return;
+    }
+    if (!ckeep) {
+        ckeep = keep;
+    }
+    if (d->nv12) {
+        buf = g_malloc(b - a);
+        pic_row_io(d, 0, y, a, b - a, buf, false);
+        for (x = x0; x < x1 && x < b; x++) {
+            if (!keep[x - x0]) {
+                buf[x - a] = yv[x - x0];
+            }
+        }
+        pic_row_io(d, 0, y, a, b - a, buf, true);
+        if (y & 1) {
+            return;
+        }
+        pic_row_io(d, 1, y / 2, a, b - a, buf, false);
+        for (x = x0; x < x1 && x < b; x++) {
+            if (!ckeep[x - x0]) {
+                buf[x - a] = cv[x - x0];
+            }
+        }
+        pic_row_io(d, 1, y / 2, a, b - a, buf, true);
+    } else {
+        buf = g_malloc((b - a) * 2);
+        pic_row_io(d, 0, y, a * 2, (b - a) * 2, buf, false);
+        for (x = x0; x < x1 && x < b; x++) {
+            if (!keep[x - x0]) {
+                buf[(x - a) * 2 + 1] = yv[x - x0];
+            }
+            if (!ckeep[x - x0]) {
+                buf[((x & ~1u) - a) * 2 + ((x & 1) ? 2 : 0)] = cv[x - x0];
+            }
+        }
+        pic_row_io(d, 0, y, a * 2, (b - a) * 2, buf, true);
     }
 }
 
@@ -489,6 +556,8 @@ typedef struct VpeTmnrRegs {
     bool refr_own_size;         /* the reference's size is 0x014's */
     hwaddr col;                 /* the column block: +4 x, +8 crop */
     bool crop_flag;             /* the crop's [31] turns it on */
+    hwaddr motr, motw;          /* motion buffer read / write address regs */
+    uint32_t mot_off;           /* this column's place in them */
 } VpeTmnrRegs;
 
 /*
@@ -505,37 +574,143 @@ static int vpe_tmnr_w(int d, int k1, int k2, int str)
 }
 
 /*
+ * The noise model: the noise level of a channel at a pixel's band (its
+ * value >> 5), Y y_channel[b].std (0x180 + 8 b [31:16]), Cb / Cr
+ * cb_channel / cr_channel[b].std (0x1C0 / 0x1E0 + 4 b [31:16]); 0 when
+ * unset (no model: differences are taken as they are).
+ */
+static int vpe_tmnr_std(NvtEngineState *s, int k, int v)
+{
+    int b = (v >> 5) & 7;
+
+    return k == 0 ? rd(s, 0x180 + 8 * b) >> 16 :
+           rd(s, (k == 1 ? 0x1C0 : 0x1E0) + 4 * b) >> 16;
+}
+
+/* a difference in units of the noise model (64: one noise level) */
+static int vpe_tmnr_dn(int d, int std)
+{
+    return std ? d * 64 / std : d;
+}
+
+/*
+ * The 3D LUT: thresholds lut_y_3d1_th[4] (0x20C, bytes) on the
+ * normalised difference, weights lut_y_3d2_th[4] (0x218) for Y and
+ * lut_c_3d_th[4] (0x230) for chroma, linear between the points, the
+ * first weight 1 (256); 256 when the LUT is unset.
+ */
+static int vpe_tmnr_lut3(NvtEngineState *s, int k, int dn)
+{
+    uint32_t th = rd(s, 0x20C), wt = rd(s, k ? 0x230 : 0x218);
+    int t[4], w[4], i;
+
+    if (!th || !(wt & 0xFF)) {
+        return 256;
+    }
+    for (i = 0; i < 4; i++) {
+        t[i] = (th >> (8 * i)) & 0xFF;
+        w[i] = ((wt >> (8 * i)) & 0xFF) * 256 / (wt & 0xFF);
+    }
+    if (dn <= t[0]) {
+        return 256;
+    }
+    for (i = 1; i < 4; i++) {
+        if (dn <= t[i]) {
+            return t[i] > t[i - 1] ?
+                   w[i - 1] + (w[i] - w[i - 1]) * (dn - t[i - 1]) /
+                   (t[i] - t[i - 1]) : w[i];
+        }
+    }
+    return w[3];
+}
+
+/* a 32-bit xorshift: the dither's random numbers */
+static uint32_t vpe_rnd(uint32_t *x)
+{
+    uint32_t v = *x ? *x : 0x2545F491;
+
+    v ^= v << 13;
+    v ^= v >> 17;
+    v ^= v << 5;
+    *x = v;
+    return v;
+}
+
+/* the 3x3 mean of a plane at (x, y), edges repeated */
+static int vpe_mean3(const uint8_t *p, uint32_t w, uint32_t h, int x, int y)
+{
+    int sum = 0, dx, dy;
+
+    for (dy = -1; dy <= 1; dy++) {
+        for (dx = -1; dx <= 1; dx++) {
+            sum += px_at(p, w, h, x + dx, y + dy);
+        }
+    }
+    return (sum + 4) / 9;
+}
+
+/*
  * Temporal noise reduction against a reference picture, per channel (Y
- * when 0x170 [0], Cb / Cr when [1]): each pixel moves toward the
- * reference's by vpe_tmnr_w() of their difference, the motion thresholds
- * 0x174 ([7:0] / [15:8] Y k1 / k2, [23:16] / [31:24] chroma) and the 3D
- * strengths 0x17C [7:0] Y / [15:8] chroma; then toward the mean of its
- * 3x3 neighbours that differ from it by at most the 2D LUT's first
- * threshold (0x200 / 0x224 [7:0]), by the 2D strength ([23:16] / [31:24])
- * the same way.  The reference is read (0x008 [2], unless 0x238 [0]: the
- * source is its own reference) from its picture at the column's
- * reference x and 0x020 [28:16]; the result is written (0x008 [0]) to the
- * reference-write picture at the column's write x and 0x024 [12:0].
- * Noise models, LUTs beyond the first entry, dithering, false-colour
- * suppression and the motion buffers are not modelled.  The reference
+ * when 0x170 [0], Cb / Cr when [1]).
+ *
+ * 3D: each pixel moves toward the reference's by vpe_tmnr_w() of their
+ * difference -- the motion thresholds 0x174 ([7:0] / [15:8] Y k1 / k2,
+ * [23:16] / [31:24] chroma) and the 3D strengths 0x17C [7:0] Y / [15:8]
+ * chroma -- times the 3D LUT's weight (vpe_tmnr_lut3()).  The difference
+ * is taken in units of the noise model (vpe_tmnr_std(): d * 64 / std),
+ * Y's on 3x3 means with blur_str_y (0x170 [7:6]).  The motion buffers
+ * (VpeTmnrRegs motr / motw: per band of 8 rows 32 bytes, a bit per 8x8
+ * block of the column, LSB first, set when the block's mean normalised Y
+ * difference is above k1): a block that moved in the previous frame
+ * (read) takes half the 3D weight; this frame's are written.  With
+ * dithering (0x178 [4]; [7:5] / [10:8] / [13:11] the bits of Y / Cb /
+ * Cr) the blend is rounded with random fractions in its lowest bits --
+ * seeds 0x228 / 0x22C (Y odd / even rows) and 0x23C (chroma), a
+ * xorshift each -- else truncated.
+ *
+ * 2D: then each pixel moves toward the mean of its 3x3 neighbours that
+ * differ from it by at most the 2D LUT's first threshold (0x200 / 0x224
+ * [7:0]) plus its noise level / 8, by the 2D strength ([23:16] / [31:24])
+ * the same way; center_wzero_y_2d_en (0x170 [3]) leaves the centre out
+ * of Y's mean.
+ *
+ * False-colour suppression (0x234 [0], [7:4] strength, [15:8]
+ * threshold): where Y's edge (|dx| + |dy| of the centred differences) is
+ * above the threshold, Cb and Cr move toward 128 by strength / 16.
+ *
+ * The reference is read (0x008 [2], unless 0x238 [0]: the source is its
+ * own reference) from its picture at the column's reference x and 0x020
+ * [28:16]; the result is written (0x008 [0]) to the reference-write
+ * picture at the column's write x and 0x024 [12:0].  The reference
  * picture is the source's size and format on NA51103 (the flow's
  * reference is the previous source), 0x014's size in the format 0x008
- * [15:13] on VPE321; the written one 0x018's size.
+ * [15:13] on VPE321; the written one 0x018's size.  Both are in the
+ * engine's (turned, flipped) frame.  Not modelled: the noise model's
+ * base / coefficients and chroma means, small-vibration suppression,
+ * residue avoidance, the noise estimate and its info buffer (0x008 [1]),
+ * the status control.
  */
 static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
                      const VpePic *src)
 {
     uint32_t g8 = rd(s, 0x008), ctl = rd(s, 0x170), th = rd(s, 0x174);
     uint32_t str = rd(s, 0x17C), mask = (1u << t->size_bits) - 1;
+    uint32_t dith = rd(s, 0x178), fcs = rd(s, 0x234);
     bool v321 = !t->hi;
     VpePic rp = *src;
     VpeBuf ref = { 0 };
     bool use_ref = (g8 & 4) && !(rd(s, 0x238) & 1);
     uint32_t rx = rd(s, t->col + 4) & 0x1FFF, ry = (rd(s, 0x020) >> 16) & 0x1FFF;
+    uint32_t bx = DIV_ROUND_UP(b->w, 8), by = DIV_ROUND_UP(b->h, 8);
+    uint32_t seed[3] = { rd(s, 0x22C), rd(s, 0x228), rd(s, 0x23C) };
+    hwaddr motr = rd(s, t->motr), motw = rd(s, t->motw);
+    g_autofree uint8_t *mprev = NULL, *mnow = NULL;
+    g_autofree uint8_t *y0 = g_memdup2(b->c[0], (size_t)b->w * b->h);
     int k;
 
     if (v321) {
         rp.nv12 = ((g8 >> 13) & 7) == 4;
+        rp.tiles = PIC_RASTER;
     }
     rp.uvswap = g8 & (1u << 25);
     if (use_ref) {
@@ -555,47 +730,132 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
             vpe_pic_read(&rp, rx, ry, &ref);
         }
     }
+    /* the motion buffers: 32 bytes (256 blocks) per band of 8 rows */
+    mprev = g_malloc0((size_t)by * 32);
+    mnow = g_malloc0((size_t)by * 32);
+    if (use_ref && motr && bx <= 256) {
+        mem_read(motr + t->mot_off, mprev, (size_t)by * 32);
+    }
     for (k = 0; k < 3; k++) {
         int k1 = k ? (th >> 16) & 0xFF : th & 0xFF;
         int k2 = k ? th >> 24 : (th >> 8) & 0xFF;
         int s3 = k ? (str >> 8) & 0xFF : str & 0xFF;
         int s2 = k ? str >> 24 : (str >> 16) & 0xFF;
+        int dbits = (dith >> (5 + 3 * k)) & 7;
         uint8_t t2 = rd(s, k ? 0x224 : 0x200) & 0xFF;
         uint8_t *p = b->c[k];
-        size_t i, n = (size_t)b->w * b->h;
+        bool blur = !k && ((ctl >> 6) & 3);
+        uint32_t x, y;
 
         if (!(ctl & (k ? 2 : 1))) {
             continue;
         }
+        dbits = (dith & 0x10) ? MIN(dbits, 8) : 0;
         if (use_ref && s3) {
-            for (i = 0; i < n; i++) {
-                int c = p[i], r = ref.c[k][i];
+            for (y = 0; y < b->h; y++) {
+                uint32_t *rnd = &seed[k ? 2 : y & 1];
 
-                p[i] = clamp_u8(c + (r - c) * vpe_tmnr_w(abs(r - c), k1, k2,
-                                                         s3) / 256);
+                for (x = 0; x < b->w; x++) {
+                    size_t i = (size_t)y * b->w + x;
+                    int c = p[i], r = ref.c[k][i], d, dn, w;
+                    bool moved = (mprev[(y / 8) * 32 + x / 64] >>
+                                  (x / 8 % 8)) & 1;
+
+                    d = blur ? abs(vpe_mean3(ref.c[0], b->w, b->h, x, y) -
+                                   vpe_mean3(y0, b->w, b->h, x, y)) :
+                        abs(r - c);
+                    dn = vpe_tmnr_dn(d, vpe_tmnr_std(s, k, c));
+                    w = vpe_tmnr_w(dn, k1, k2, s3) * vpe_tmnr_lut3(s, k, dn) /
+                        256;
+                    if (moved) {
+                        w /= 2;
+                    }
+                    if (dbits) {
+                        uint32_t f = (vpe_rnd(rnd) & ((1u << dbits) - 1)) <<
+                                     (8 - dbits);
+                        int v = c * 256 + (r - c) * w + (int)f;
+
+                        p[i] = clamp_u8(v >> 8);
+                    } else {
+                        p[i] = clamp_u8(c + (r - c) * w / 256);
+                    }
+                }
             }
         }
         if (s2) {
-            g_autofree uint8_t *cur = g_memdup2(p, n);
-            uint32_t x, y;
+            g_autofree uint8_t *cur = g_memdup2(p, (size_t)b->w * b->h);
+            bool wzero = !k && (ctl & 8);
 
             for (y = 0; y < b->h; y++) {
                 for (x = 0; x < b->w; x++) {
-                    int c = cur[(size_t)y * b->w + x], sum = c, m = 1, dx, dy;
+                    int c = cur[(size_t)y * b->w + x], dx, dy;
+                    int lim = t2 + vpe_tmnr_std(s, k, c) / 8;
+                    int sum = wzero ? 0 : c, m = wzero ? 0 : 1;
 
                     for (dy = -1; dy <= 1; dy++) {
                         for (dx = -1; dx <= 1; dx++) {
                             int v = px_at(cur, b->w, b->h, x + dx, y + dy);
 
-                            if ((dx || dy) && abs(v - c) <= t2) {
+                            if ((dx || dy) && abs(v - c) <= lim) {
                                 sum += v;
                                 m++;
                             }
                         }
                     }
+                    if (!m) {
+                        continue;
+                    }
                     sum = (sum + m / 2) / m;
                     p[(size_t)y * b->w + x] =
                         clamp_u8(c + (sum - c) * s2 / (s2 + 16));
+                }
+            }
+        }
+    }
+    /* this frame's motion: blocks whose mean normalised Y difference > k1 */
+    if (use_ref && motw && bx <= 256) {
+        uint32_t i, j, x, y;
+
+        for (j = 0; j < by; j++) {
+            for (i = 0; i < bx; i++) {
+                uint32_t sum = 0, n = 0;
+
+                for (y = j * 8; y < MIN(j * 8 + 8, b->h); y++) {
+                    for (x = i * 8; x < MIN(i * 8 + 8, b->w); x++) {
+                        size_t q = (size_t)y * b->w + x;
+
+                        sum += vpe_tmnr_dn(abs(ref.c[0][q] - y0[q]),
+                                           vpe_tmnr_std(s, 0, y0[q]));
+                        n++;
+                    }
+                }
+                if (n && sum > (th & 0xFF) * n) {
+                    mnow[j * 32 + i / 8] |= 1u << (i % 8);
+                }
+            }
+        }
+        mem_write(motw + t->mot_off, mnow, (size_t)by * 32);
+    }
+    /* false-colour suppression: chroma toward grey on luma edges */
+    if ((fcs & 1) && (ctl & 2)) {
+        int fs = (fcs >> 4) & 15, fth = (fcs >> 8) & 0xFF;
+        g_autofree uint8_t *yl = g_memdup2(b->c[0], (size_t)b->w * b->h);
+        uint32_t x, y;
+
+        for (y = 0; y < b->h; y++) {
+            for (x = 0; x < b->w; x++) {
+                int e = abs(px_at(yl, b->w, b->h, x + 1, y) -
+                            px_at(yl, b->w, b->h, x - 1, y)) +
+                        abs(px_at(yl, b->w, b->h, x, y + 1) -
+                            px_at(yl, b->w, b->h, x, y - 1));
+
+                if (e > fth) {
+                    for (k = 1; k < 3; k++) {
+                        int c = VB(b, k, x, y);
+
+                        VB(b, k, x, y) = clamp_u8(128 + (c - 128) * (16 - fs) /
+                                                  16);
+                    }
                 }
             }
         }
@@ -658,6 +918,56 @@ static bool vpe_mask_in(const int32_t ln[4][3], int64_t x, int64_t y)
 }
 
 /*
+ * VPE321's bitmap (mask_map_addr 0x338; 0xA04 [12:0] / [28:16] its width
+ * and height in entries, 0xA00 [4:3] bitmap_step): an entry covers a
+ * square of 2^(1 + step) pixels of the masks' coordinates; 2 bits an
+ * entry, 16 to a little-endian 32-bit word, the lowest bits first, rows
+ * of width / 4 bytes (kflow_vpe wants the width a multiple of 16) -- the
+ * layout of the MD maps.  0: not hit, 1..3 hit (HIT_MAP: the palette
+ * entry).  The layout is this model's reading: the drivers only pass the
+ * address and the sizes.
+ */
+typedef struct VpeBitmap {
+    uint8_t *e;                 /* one entry a byte, bw x bh */
+    uint32_t bw, bh;
+    int shift;
+} VpeBitmap;
+
+static void vpe_bitmap_load(NvtEngineState *s, VpeBitmap *m)
+{
+    uint32_t w = rd(s, 0xA04) & 0x1FFF, h = (rd(s, 0xA04) >> 16) & 0x1FFF;
+    uint32_t stride = DIV_ROUND_UP(w, 16) * 4, x, y;
+    hwaddr a = rd(s, 0x338);
+    g_autofree uint8_t *row = NULL;
+
+    memset(m, 0, sizeof(*m));
+    if (!a || !w || !h || (uint64_t)w * h > VPE_BUF_MAX_PIXELS) {
+        return;
+    }
+    m->bw = w;
+    m->bh = h;
+    m->shift = 1 + ((rd(s, 0xA00) >> 3) & 3);
+    m->e = g_malloc((size_t)w * h);
+    row = g_malloc(stride);
+    for (y = 0; y < h; y++) {
+        mem_read(a + (hwaddr)y * stride, row, stride);
+        for (x = 0; x < w; x++) {
+            m->e[(size_t)y * w + x] = (row[x / 4] >> (2 * (x % 4))) & 3;
+        }
+    }
+}
+
+static uint8_t vpe_bitmap_at(const VpeBitmap *m, int64_t x, int64_t y)
+{
+    int64_t ex = x >> m->shift, ey = y >> m->shift;
+
+    if (!m->e || x < 0 || y < 0 || ex >= m->bw || ey >= m->bh) {
+        return 0;
+    }
+    return m->e[(size_t)ey * m->bw + ex];
+}
+
+/*
  * The masks: window k on in 0x004 [8 + k], at 0xA08 + 0x24 k: [1:0]
  * mosaic (NA51103; VPE321's mask_did, taken the same), [6:4] its palette
  * entry, [9:8] the area -- 0 inside the quadrilateral, 1 outside it, 2
@@ -671,19 +981,30 @@ static bool vpe_mask_in(const int32_t ln[4][3], int64_t x, int64_t y)
  * hits it.  (ox, oy): b's place in the mask coordinates (the source
  * picture's on NA51103, the turned and flipped picture's on VPE321).
  * The per-line "outside" bits ([31:30] of the c words) are not used (the
- * window's area says it), nor VPE321's bitmap masks.
+ * window's area says it).
+ *
+ * VPE321's bitmap masks (VpeBitmap): a window's [3:2] (mask_bitmap) 1
+ * (HIT_PAL) hits only where the bitmap's entry is not 0, in the window's
+ * colour; 2 (HIT_MAP) the same in the palette entry the bitmap gives.
+ * 0x004 [6] (mask_bitmap_en) is the default bitmap: a pixel no window
+ * took, whose entry is not 0, is de-identified by 0xA00 [2:1]
+ * (mask_bitmap_did): 0 the entry's palette colour, else mosaic; opaque.
  */
 static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
                       bool v321)
 {
     uint32_t en = (rd(s, 0x004) >> 8) & 0xFF, mz = rd(s, 0xA00);
     uint32_t bw = MAX((mz >> 16) & 0xFF, 1), bh = MAX(mz >> 24, 1);
+    bool bmp_en = v321 && (rd(s, 0x004) & 0x40);
+    bool bmp_mos = bmp_en && ((mz >> 1) & 3);
     int32_t ln[8][4][3];
     uint32_t ctl[8], i, j;
     uint8_t *mos[3] = { NULL, NULL, NULL };
+    VpeBitmap bm = { 0 };
+    bool need_bm = bmp_en, need_mos = bmp_mos;
     int k, l, c;
 
-    if (!en) {
+    if (!en && !bmp_en) {
         return;
     }
     for (k = 0; k < 8; k++) {
@@ -697,33 +1018,41 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
             ln[k][l][1] = (int16_t)(ab >> 16);
             ln[k][l][2] = (int32_t)(cc << 2) >> 2;
         }
-        if ((en & (1u << k)) && (ctl[k] & 3) && !mos[0]) {
-            /* the mosaic: each block's mean, over the job's pixels */
-            uint32_t x0, y0, x1, y1;
+        if (!(en & (1u << k))) {
+            continue;
+        }
+        need_mos |= ctl[k] & 3;
+        need_bm |= v321 && ((ctl[k] >> 2) & 3);
+    }
+    if (need_bm) {
+        vpe_bitmap_load(s, &bm);
+    }
+    if (need_mos) {
+        /* the mosaic: each block's mean, over the job's pixels */
+        uint32_t x0, y0, x1, y1;
 
-            for (c = 0; c < 3; c++) {
-                mos[c] = g_malloc((size_t)b->w * b->h);
-            }
-            for (y0 = 0; y0 < b->h; y0 = y1) {
-                y1 = MIN(b->h, (oy + y0) / bh * bh + bh - oy);
-                for (x0 = 0; x0 < b->w; x0 = x1) {
-                    uint64_t sum[3] = { 0, 0, 0 }, n;
+        for (c = 0; c < 3; c++) {
+            mos[c] = g_malloc((size_t)b->w * b->h);
+        }
+        for (y0 = 0; y0 < b->h; y0 = y1) {
+            y1 = MIN(b->h, (oy + y0) / bh * bh + bh - oy);
+            for (x0 = 0; x0 < b->w; x0 = x1) {
+                uint64_t sum[3] = { 0, 0, 0 }, n;
 
-                    x1 = MIN(b->w, (ox + x0) / bw * bw + bw - ox);
-                    n = (uint64_t)(x1 - x0) * (y1 - y0);
-                    for (j = y0; j < y1; j++) {
-                        for (i = x0; i < x1; i++) {
-                            for (c = 0; c < 3; c++) {
-                                sum[c] += VB(b, c, i, j);
-                            }
+                x1 = MIN(b->w, (ox + x0) / bw * bw + bw - ox);
+                n = (uint64_t)(x1 - x0) * (y1 - y0);
+                for (j = y0; j < y1; j++) {
+                    for (i = x0; i < x1; i++) {
+                        for (c = 0; c < 3; c++) {
+                            sum[c] += VB(b, c, i, j);
                         }
                     }
-                    for (c = 0; c < 3; c++) {
-                        uint8_t m = (sum[c] + n / 2) / n;
+                }
+                for (c = 0; c < 3; c++) {
+                    uint8_t m = (sum[c] + n / 2) / n;
 
-                        for (j = y0; j < y1; j++) {
-                            memset(&mos[c][(size_t)j * b->w + x0], m, x1 - x0);
-                        }
+                    for (j = y0; j < y1; j++) {
+                        memset(&mos[c][(size_t)j * b->w + x0], m, x1 - x0);
                     }
                 }
             }
@@ -732,9 +1061,11 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
     for (j = 0; j < b->h; j++) {
         for (i = 0; i < b->w; i++) {
             int64_t x = ox + i, y = oy + j;
+            uint8_t ent = need_bm ? vpe_bitmap_at(&bm, x, y) : 0;
+            bool done = false;
 
             for (k = 0; k < 8; k++) {
-                uint32_t area = (ctl[k] >> 8) & 3, al, pal;
+                uint32_t area = (ctl[k] >> 8) & 3, al, pal, bmode;
                 bool hit, in;
 
                 if (!(en & (1u << k))) {
@@ -751,12 +1082,14 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
                 } else {
                     hit = in;
                 }
-                if (!hit) {
+                bmode = v321 ? (ctl[k] >> 2) & 3 : 0;
+                if (!hit || (bmode && !ent)) {
                     continue;
                 }
                 al = (ctl[k] >> 16) & 0x1FF;
                 al = 256 - MIN(al, 256);
-                pal = rd(s, 0x260 + 4 * ((ctl[k] >> 4) & 7));
+                pal = rd(s, 0x260 + 4 * (bmode == 2 ? ent :
+                                         (ctl[k] >> 4) & 7));
                 for (c = 0; c < 3; c++) {
                     int o = VB(b, c, i, j);
                     int m = (ctl[k] & 3) ? mos[c][(size_t)j * b->w + i] :
@@ -764,13 +1097,23 @@ static void vpe_masks(NvtEngineState *s, VpeBuf *b, uint32_t ox, uint32_t oy,
 
                     VB(b, c, i, j) = (m * al + o * (256 - al) + 128) >> 8;
                 }
+                done = true;
                 break;
+            }
+            if (!done && bmp_en && ent) {
+                uint32_t pal = rd(s, 0x260 + 4 * ent);
+
+                for (c = 0; c < 3; c++) {
+                    VB(b, c, i, j) = bmp_mos ? mos[c][(size_t)j * b->w + i] :
+                                     (pal >> (8 * c)) & 0xFF;
+                }
             }
         }
     }
     for (c = 0; c < 3; c++) {
         g_free(mos[c]);
     }
+    g_free(bm.e);
 }
 
 /* ---- the job's pre-scaler work ---- */
@@ -808,7 +1151,9 @@ static void vpe_prescale(NvtEngineState *s, VpeBuf *b, const VpePic *src,
         }
         t = (VpeTmnrRegs) { .refr = 0x308, .refw = 0x30C, .hi = false,
                             .size_bits = 13, .refr_own_size = true,
-                            .col = 0x800 + 0x20 * col, .crop_flag = false };
+                            .col = 0x800 + 0x20 * col, .crop_flag = false,
+                            .motr = 0x314, .motw = 0x318,
+                            .mot_off = col * DIV_ROUND_UP(b->h, 8) * 32 };
         if (en & 2) {
             vpe_edge_smooth(s, b);
         }
@@ -821,7 +1166,8 @@ static void vpe_prescale(NvtEngineState *s, VpeBuf *b, const VpePic *src,
         pos[VPE_ST_SHP] = 2;
         t = (VpeTmnrRegs) { .refr = 0x310, .refw = 0x318, .hi = true,
                             .size_bits = 14, .refr_own_size = false,
-                            .col = 0x800, .crop_flag = true };
+                            .col = 0x800, .crop_flag = true,
+                            .motr = 0x320, .motw = 0x328, .mot_off = 0 };
     }
     for (p = 0; p < 15; p++) {
         for (st = 0; st < 3; st++) {

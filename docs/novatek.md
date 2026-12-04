@@ -2846,12 +2846,17 @@ TMNR, sharpening and the privacy masks: see
 compressed format the AHB DVRs' live view uses from capture to VPE to LCD)
 is the plain picture on both sides: `nvt-vcap316` writes its SCE outputs
 uncompressed, the VPE reads an SCE source and writes an SCE copy so, the
-LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3). A
-copy in 16x16 tiles (YUV420 MB, `+0x04` [9:8 + 2 d] = 1; the JPEG
-encoder's source) is written in that layout. Not modelled: the 16x2 and
-4:2:2 tiles and HEVC formats, bitmap
-masks and motion detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
-column seams can be a pixel off.
+LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3).
+Macroblock scan (`+0x04` [9:8 + 2 d] = 1 for a copy; source formats 1 and
+5) is read and written in its layout: YUV420 MB (the
+JPEG encoder's source; Y in 16x16 tiles, CbCr in 16x8) and YUV422 MB
+(packed pairs in 16x16-pixel tiles, the model's reading). Source format 6
+(H.265) is the decoder's 16x2 tiles, as `nvt-h26xdec` writes them on
+this machine. Motion detection and bitmap masks: see
+[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). Not modelled: the
+H.264 decoder's source format 7 (MCP100), tiles values 2 / 3; the
+multi-column phase (`sca_hstep_oft`) is ignored, so column seams can be
+a pixel off.
 
 ### YUV420 MB (16x16 tiles)
 
@@ -2873,15 +2878,17 @@ a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
   `W * H + (c / 8) * W * 8 + (x / 16) * 128 + (c % 8) * 16 + x % 16`.
 
 So a 16x16 macroblock is two contiguous blocks: 256 bytes of luma, 128 of
-CbCr. Who uses it here: NA51068's VPE321 writes an output copy so when
-the copy's `+0x04` [9:8 + 2 d] is 1 (`nvt-engine`, `v321_put_row`; NV12
-outputs only); NA51068's JPEG encoder reads its source so when
-FRAMEINFO1 (`0x200A4`) bit 29 is set -- which the vendor always sets --
-with Y / CbCr at `0x10500` / `0x10510` and W in `0x20434`
-(`nvt-media` `jpg68_source`); the kflow_videoenc of NA51068 takes only
-this format for JPEG. `test-novatek.py`'s `mb_tile()` / `mb_untile()`
-convert from / to NV12. Not modelled: 4:2:2 MB and the 16x2 tiles
-(`YUV420_MB2`, buffer type `0x13`).
+CbCr. Who uses it here: NA51068's VPE321 reads a source so (source
+format 5) and writes an output copy so when the copy's `+0x04` [9:8 + 2 d]
+is 1 (`nvt-engine`, `pic_off()` in `nvt-vpe-pix.c.inc`); NA51068's JPEG
+encoder reads its source so when FRAMEINFO1 (`0x200A4`) bit 29 is set --
+which the vendor always sets -- with Y / CbCr at `0x10500` / `0x10510`
+and W in `0x20434` (`nvt-media` `jpg68_source`); the kflow_videoenc of
+NA51068 takes only this format for JPEG. `test-novatek.py`'s `mb_tile()`
+/ `mb_untile()` convert from / to NV12. 4:2:2 MB (VPE321 source format 1)
+is the model's reading, packed pairs in 16x16-pixel tiles; the H.265
+decoder's 16x2 tiles (buffer type `0x13`) are described with the
+decoder.
 
 ### Clocks and timers
 
@@ -3737,8 +3744,23 @@ read with Ghidra.
   even line) and the mosaic's averaging are the model's reading, not
   checked against silicon. An SCE target (GLB [11]) is the plain picture,
   as the capture, VPE and encoder models keep SCE pictures, and is drawn
-  as raster. MB targets (and the rotation pass, MB only) only complete:
-  their layout is not known.
+  as raster. MB targets (GLB [15:14] 1..3) are drawn in macroblock scan,
+  the layout the VPE321's MB copies and NA51068's JPEG encoder use
+  (YUV420 MB: Y in 16x16 tiles of 256 bytes, CbCr in 16 x 8 tiles of 128,
+  raster order; YUV422 MB: the packed pairs of 16x16 pixels as tiles of
+  32 bytes x 16 rows). A graphic on an MB target with ROT_MODE 3 / 2 is
+  drawn turned 90 degrees clockwise / 270 (`0x1C` its size unturned, the
+  window `0x1C`'s height wide at `0x20`), through the rotation pass as
+  kdrv_osg programs it: the list's `0x3…` (or GLB [4] with FIRE) writes
+  the graphic turned into the work buffer `0x50` (16x16 blocks of 256
+  pixels in raster order, a pixel 2 / 4 bytes or its palette index in a
+  byte: within the 512 / 1024 / 256..1024 bytes a block
+  `osg_drv_uti_cal_rot_buf_size` allocates), and the blend (`0x2…`, or
+  FIRE) draws from it. NA51068's kdrv_osg runs the pass for every graphic
+  on an MB target (ROT_MODE 1: the buffer holds it unturned). The 4:2:2 MB
+  layout, the two directions and the buffer's layout are the model's
+  reading (no consumer reads them back otherwise); the tiling of a 4:2:0
+  target is exact to the JPEG encoder's.
 
 - **DEI** (`kdrv_dei`, `nvt-engine`). The VPE's interface at other
   offsets:
@@ -4268,8 +4290,10 @@ one column of one):
   the processed part's rows (`0x020` [12:0] from, `0x01C` [13:0] high)
   are read: 1920×1080 of the decoder's 1088-line buffer;
 - per output r (`0x500 + 0x80 r`, those with bit 0 set; output 0 when
-  none is, as in the NVR's lists), the frame at `0x360 + 8 r` (`+0x0C`
-  its size, its UV after its Y), the window in it: `+0x50` × `+0x08` at x
+  none is, as in the NVR's lists, NV12), the frame at `0x360 + 8 r`
+  (`+0x0C` its size, its UV after its Y; [13:11] its format: 0 packed
+  4:2:2, 2 NV12, 3 / 4 SCE written plain, 5 "420HEVC", NV12 in 16x2
+  tiles), the window in it: `+0x50` × `+0x08` at x
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
@@ -4277,7 +4301,9 @@ one column of one):
 - `0x008` says which: `0xC00` scales a reduced copy into a preview
   window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
-  stream). With bits 12:10 clear, the job fills the window with the
+  stream), `0x1C00` an H.265 picture in the decoder's 16x2 tiles (read
+  as tiles: a "line" of two rows, 32-byte tiles of 16 bytes of each).
+  With bits 12:10 clear, the job fills the window with the
   background colour `0x260` instead. That is how the NVR clears empty
   tiles to black; without it the frames read as all-zero YUV, i.e. green.
   (A 4:2:2 source is format 0 too; the model does not tell it from a
@@ -4534,28 +4560,66 @@ modelled in two kinds:
 
 | Block | Registers | Kind | The model |
 |---|---|---|---|
-| Rotation, flips | `0x008` [5:4] (2 clockwise, 3 counter-clockwise), [27] V, [28] H | exact | NA51103: each output's crop of the source is turned, then flipped (kdrv_vpe's crops are in the source). VPE321: the engine sees the turned and flipped source, and the processed rows (`0x020`, `0x01C`), the columns (`0x800 + 0x20 k`) and the crops are in that picture, as vpe321_drv computes them. 1 is logged and ignored. |
-| Privacy masks | `0x004` [15:8], `0xA00` mosaic block w / h, `0xA08 + 0x24 k` window, four lines at `+4 + 8 j` ([15:0] a, [31:16] b, `+8` [29:0] c, signed) | exact | A pixel is inside when its four lines, taken at the pixel's centre (2(ax + by + c) + a + b), all have the same sign: NA51103's kflow orders the corners clockwise, NA51068's vendor kflow counter-clockwise; either way a rectangle (x0, y0)..(x1, y1) covers [x0, x1) × [y0, y1). Area [9:8]: 0 inside, 1 outside, 2 the outline (inside pixels next to an outside one). [6:4] the palette entry, or with [1:0] (VPE321's `mask_did`) a mosaic: the mean of the block (grid from the picture's origin, the block's pixels within the job), rounded. Alpha [24:16]: 256 − alpha (kdrv_vpe writes `256 - alpha`; NA51068's vendor kflow_vpe hands vpe321_drv `256 - alpha`, recorded under the stock 4.9 stack); out = (m·α + p·(256 − α) + 128) / 256. Window 0 first; the first window that hits a pixel paints it. Coordinates: the source's on NA51103, the turned / flipped picture's on VPE321. The per-line "outside" bits are not used, VPE321's bitmap masks are not modelled. |
+| Rotation, flips | `0x008` [5:4] (2 clockwise, 3 counter-clockwise), [27] V, [28] H | exact | Both engines see the whole source turned and flipped, and the processed rows (`0x020`, `0x01C`), the columns (`0x800`, VPE321 `0x800 + 0x20 k`) and the crops are in that picture: vpe321_drv computes them so, and NA51103's kdrv_vpe (`vpe_eng_column_sca_config`) gives an H flip's crop x as W − (x + w), a V flip's y as H − (y + h), a turned crop in the turned picture, and plans the columns there left to right (`vpe_eng_get_in_column_info`), so a flipped job of several columns is the mirror of the whole window. 1 is logged and ignored. |
+| Privacy masks | `0x004` [15:8], `0xA00` mosaic block w / h, `0xA08 + 0x24 k` window, four lines at `+4 + 8 j` ([15:0] a, [31:16] b, `+8` [29:0] c, signed) | exact (in the engine picture's coordinates) | A pixel is inside when its four lines, taken at the pixel's centre (2(ax + by + c) + a + b), all have the same sign: NA51103's kflow orders the corners clockwise, NA51068's vendor kflow counter-clockwise; either way a rectangle (x0, y0)..(x1, y1) covers [x0, x1) × [y0, y1). Area [9:8]: 0 inside, 1 outside, 2 the outline (inside pixels next to an outside one). [6:4] the palette entry, or with [1:0] (VPE321's `mask_did`) a mosaic: the mean of the block (grid from the picture's origin, the block's pixels within the job), rounded. Alpha [24:16]: 256 − alpha (kdrv_vpe writes `256 - alpha`; NA51068's vendor kflow_vpe hands vpe321_drv `256 - alpha`, recorded under the stock 4.9 stack); out = (m·α + p·(256 − α) + 128) / 256. Window 0 first; the first window that hits a pixel paints it. Coordinates: the engine's turned / flipped picture's. The per-line "outside" bits are not used. |
+| Bitmap masks (VPE321) | `0x004` [6] the default bitmap, `0xA00` [2:1] its method (`mask_bitmap_did`), [4:3] `bitmap_step`; `0xA04` the map's width / height in entries; `0x338` the map; a window's [3:2] (`mask_bitmap`: 1 HIT_PAL, 2 HIT_MAP) | approximate (register use exact, the map's format the model's) | kflow_vpe's `mask_data_transform_process` programs these (step 0..3 for a ratio of the processed width to the map's of ≤ 2, 4, 8, 16), so an entry covers a 2^(1 + step) square. The model reads the map as 2 bits an entry, 16 to a little-endian word, rows of width / 4 bytes (the MD maps' layout; kflow wants the width a multiple of 16): 0 not hit, 1..3 hit. A window with HIT_PAL masks only its hit pixels, in its own colour (or mosaic); HIT_MAP in the palette entry the map gives. The default bitmap de-identifies the hit pixels no window took: method 0 the entry's palette colour, 1 mosaic, opaque. |
 | TMNR reference | `0x008` [2] read (unless `0x238` [0]), [0] write; NA51103 `0x310` / `0x318`, VPE321 `0x308` / `0x30C`; `0x018` write size; `0x804` reference x ([12:0] read, [28:16] write), `0x020` [28:16] / `0x024` read / write y; the write crop (NA51103 `0x808` with [31], VPE321 column `+8`) | exact | The reference picture is the source's size and format on NA51103 (the flow's reference is the previous source), `0x014`'s size in the format `0x008` [15:13] (4 NV12) on VPE321; the filtered part goes to the reference-write picture. |
-| TMNR filter | `0x170` [0] Y, [1] chroma; `0x174` k1 / k2 (Y, C); `0x17C` 3D / 2D strengths; `0x200` / `0x224` [7:0] | approximate | Each pixel moves toward the reference's by s / (s + 16) of the difference (s the 3D strength: 8 a third, 16 half) times the motion factor (1 up to k1, 0 from k2); then toward the mean of its 3×3 neighbours within the 2D LUT's first threshold by the 2D strength the same way. Noise models, the other LUT entries, dithering, false-colour suppression and the motion buffers are not modelled (the buffers are not touched). |
+| TMNR filter | `0x170` [0] Y, [1] chroma, [3] centre weight zero (2D), [7:6] blur; `0x174` k1 / k2 (Y, C); `0x17C` 3D / 2D strengths; `0x200` / `0x224` [7:0] | approximate | Each pixel moves toward the reference's by s / (s + 16) of the difference (s the 3D strength: 8 a third, 16 half) times the motion factor (1 up to k1, 0 from k2) times the 3D LUT's weight (below); then toward the mean of its 3×3 neighbours within the 2D LUT's first threshold plus its noise level / 8 by the 2D strength the same way (the centre left out of Y's mean with [3]). Y's difference is taken on 3×3 means with a blur strength. |
+| TMNR noise model, 3D LUT | `0x180 + 8 b` y_channel[b].std [31:16], `0x1C0` / `0x1E0 + 4 b` cb / cr std; `0x20C` lut_y_3d1_th, `0x218` lut_y_3d2_th, `0x230` lut_c_3d_th | approximate | A pixel's difference is taken in units of its band's (value >> 5) noise std: d · 64 / std (no model when 0), for the motion factor and the LUT. The LUT: thresholds `0x20C` (bytes) on that, weights `0x218` (Y) / `0x230` (chroma), linear between the points, the first weight 1. Base / coefficients and the chroma means are not used. |
+| TMNR dithering | `0x178` [4], [7:5] / [10:8] / [13:11] Y / Cb / Cr bits; seeds `0x228` / `0x22C` (Y odd / even rows), `0x23C` (chroma) | approximate | The 3D blend is rounded with random fractions in its lowest bits (a 32-bit xorshift from each seed) instead of truncated: a result differs by at most 1, the same seeds give the same picture. |
+| TMNR false-colour suppression | `0x234` [0], [7:4] strength, [15:8] threshold | approximate | Where Y's edge (\|dx\| + \|dy\| of the centred differences) is above the threshold, Cb and Cr move toward 128 by strength / 16. |
+| TMNR motion buffers | NA51103 `0x320` / `0x328`, VPE321 `0x314` / `0x318` (read / write) | approximate (the layout follows the drivers' sizes) | 32 bytes per band of 8 rows (the drivers size them ⌈h / 8⌉ · 32 a column; VPE321 column k at k · that), a bit per 8x8 block, LSB first: written set where the block's mean normalised Y difference is above k1; a block set in the buffer read (the previous frame's) takes half the 3D weight. |
 | Sharpening | `0x240..0x25C` | approximate | Unsharp mask on Y: d = pixel − 3×3 binomial blur, cut by `coring_th` + noise curve(level) · `noise_level` / 256; edge weight w = (\|dx\| + \|dy\| − `edge_weight_th`) · `edge_weight_gain` / 64, clamped to 0..255; strength from `flat_sharp_str` (w 0) to the edge strengths (`str1` blending to `str2` as w grows); the pixel moves by d · strength / 8, at most `bright_halo_clip` up and `dark_halo_clip` down. `blend_inv_gamma`, the weight source and the tune-out output are not modelled. |
 | MRNR | `0x130` / `0x138` [25:16], `0x140..0x14F`, `0x168` | approximate | Y: each pixel moves toward the mean of itself and its 8 neighbours at distance 1 that differ by at most the threshold of its level (byte [pixel >> 5] of `0x140..0x147`, / 4) by `0x168` [3:0] / 15; then at distance 2 with `0x148..0x14F` and [7:4]. Cb / Cr: distance 1, the edge-detection thresholds / 4, [23:20]. The luma edge-detection tables are not used. |
 | Edge smoothing (VPE321) | `0x004` [1], `0x3D0..0x3D8` | approximate | Gradients across the four directions; the largest is the edge energy. Below `edeng_th_lo`, or with less than `edi_th` between the largest and smallest, the pixel stays; else it moves by ew / 32 (`ew_lo` + (energy − lo) · `ew_slope` / 8, at most `ew_hi`) toward the 5-tap [fa fb fc fb fa] / 16 along the smallest gradient, the edge. A straight horizontal, vertical or diagonal edge is left as it is, a staircase is smoothed. vpe321_drv (as the vendor's) writes these registers only with sharpening on. |
 | Pipe order (VPE321) | `0x3C0` [3:0] sharpening, [11:8] MRNR, [19:16] TMNR | exact | The blocks run in the order of their positions; 15 (`PIPE_NULL`) takes a block out. Edge smoothing runs first, the masks last. NA51103 always runs MRNR, TMNR, sharpening. |
 | Range conversion | `0x008` [21:20] the source, an output's control [9:8] | approximate | 2: full to limited range (Y 16 + 219/255, chroma 16 + 224/255, rounded), 3 back; the source's before the blocks, an output's on its scaled pixels (not the background). With MRNR on, vpe321_drv converts the source to TV range and every output back (the vendor's), which costs a bit of precision. |
 
-Not modelled: VPE321's motion detection (statistics, events, the
-tamper / scene-change status bits: their buffer formats are unknown and
-nothing reads them back) and bitmap masks, the compressed (SCE) and MB
-tile formats, dithering. The H.265 decoder's 16×2 tiles (NA51103 source
-format 7, VPE321 6) are read as nvt-h26xdec writes them.
+VPE321's motion detection (`0x004` [5]) follows kflow_vpe's programming
+(`md_data_transform_process`, `md_main_job_process`, the open
+`kflow_vpe`; under this model's engine trace the stock kflow_vpe 1.1.19 +
+vpe321_drv and the open ones write the same MD lists): windows of 16 or 32 (`0x280` [31]), `md_win_width_num`
+(`0x024` [23:16]) across, `md_win_y_num` (`0x028` [23:16]) rows from
+`md_win_y`; column k holds `md_win_x_num` of them from `md_win_x`
+(`0x80C + 0x20 k`). Exact: the register use, the maps' layout as the
+vendor's kflow and library read them (per column a block of 32 bytes ×
+rows, column c at c · 32 · rows, 2 bits a window, 16 to a little-endian
+word; the event map at `0x324`, a copy at `0x328` with
+`md_evt_duplicate` 2; the level map `0x334`, a window's level 0..3
+picking `md_lv[l]` at `0x28C + 0x10 l`), the event bits' polarity (1:
+no event; the vendor's `vendor_md_get_result` inverts the bit), window row
+r in row slot r + 1 (both vendor readers take row r from min(r + 1,
+rows − 1)), and the status bits `0x400` [8] tamper / [9] scene change.
+Approximate (the model's): the statistics buffer (`0x32C` read, `0x330`
+written; 32 bytes a window: a tag, the background's mean luma and
+texture × 16) and the tests: first frame or `md_clr` (`0x008` [23]; the
+vendor's vpe321_drv never writes it, a traced kflow `PARAM_RST` included)
+learns, no event; a difference event when |m − mean| · 4 >
+`lum_diff_th` or the texture changed by more than `tex_diff_th` / 4
+where textured (`tex_th`); a learning event when |m − mean| · 4 >
+`gm_md2_th`; the background learns on `md2_upd_on` jobs by `alpha` /
+32768 (`one_min_alpha` the rest); tamper when more than
+`md_tamper_edg_th` % of the windows lost their texture (type 0) or
+`md_tamper_avg_th` % are darker than `md_tamper_avg_tex` (type 1); a
+scene change when more than `md_scene_change_th` % have a difference
+event.
+
+The tile formats: NA51103's 16×2 H.265 source (format 7) and output
+("420HEVC", 5) are read and written as the decoder's tiles, VPE321's
+macroblock-scan sources and copies in their layout (see the VPE321
+section). Not modelled: the TMNR noise estimate and its info buffer,
+small-vibration suppression, residue avoidance, the noise model's base
+and coefficients.
 Pattern images (NA51103's `SET_PATTERN_IMAGE` / `_SEL`) are kflow's: it
 swaps the job's source, the engine sees an ordinary job. Holes (PIP) are
 the result region's hole, left unwritten, as before.
 
 Tests: `test-novatek.py` checks each block on both chips (rotations,
-flips and masks against host-side pictures; TMNR toward the reference
-by strength and not where the picture moved, its reference write;
+flips and masks against host-side pictures, a flipped job of two
+columns; TMNR toward the reference
+by strength and not where the picture moved, its reference write, the
+noise model, the LUT, dithering, false colour, the motion buffers;
+tiled sources and outputs; VPE321's bitmap masks and motion detection;
 sharpening monotonic in strength with flat parts kept; MRNR; edge
 smoothing; the pipe's null mode; range conversion). In the guest,
 opennovatek's `vpe_selftest pixels=1` and `vpe321_selftest pixels=2`
@@ -4611,10 +4675,11 @@ put the same through the open drivers.
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
   every NA51103 map instantiates it), but neither NVR has a capture
   input: NT98332's firmware loads no VCAP driver, and NT98633's never
-  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
-  outputs, flips, rotation) with approximations of its filters (see
+  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the scale (crops, columns,
+  outputs, flips, rotation, 16x2 tiles) with approximations of its filters (see
   [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
-  draws masks, graphics and mosaics on raster (and SCE, plain) pictures,
+  draws masks, graphics and mosaics on raster (and SCE, plain) and
+  macroblock-scan pictures, graphics turned by its rotation pass,
   the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
   dithering), and the DEI deinterlaces (an approximate filter, see

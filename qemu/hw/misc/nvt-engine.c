@@ -125,10 +125,12 @@
  *          each 4:2:0 UV plane follows its Y plane, at address + line
  *          offset * height
  *
- * work=osg: the OSG's drawing (docs/osg.md; osg_drv_eng_gen_*), raster
+ * work=osg: the OSG's drawing (docs/osg.md; osg_drv_eng_gen_*): raster
  * targets (GLB [15:14] 0; an SCE target, GLB [11], is the plain picture,
- * as the capture / VPE / encoder models keep SCE pictures; MB targets are
- * left as they are): GLB [13] a 4:2:0 semi-planar target (Cb first),
+ * as the capture / VPE / encoder models keep SCE pictures) and
+ * macroblock-scan ones ([15:14] 1..3, nvt-vpe-pix.c.inc's PIC_MB: YUV420
+ * MB, and YUV422 MB as packed pairs in 16x16-pixel tiles): GLB [13] a
+ * 4:2:0 semi-planar target (Cb first),
  * else 4:2:2 packed Cb Y0 Cr Y1; TAR1 0x010 the target, TAR2 0x014
  * [12:0] its width, TAR0 0x00C [12:0] its height; GRA1 0x01C [12:0] /
  * [28:16] the window's width / height at DSP0 0x020 [12:0] / [28:16];
@@ -145,12 +147,16 @@
  *     R A bytes; [2] compares alpha too) takes its pixels out; RGB to
  *     YCbCr through CST0..2 0x040.. (signed 8-bit weights / 128, Cb and Cr
  *     + 128); a 4:2:0 / 4:2:2 target's chroma from each pair's even pixel
- *     (on the even line); GLB [4] (a rotation pass, MB targets only)
- *     draws nothing
+ *     (on the even line); on an MB target ROT_MODE [15:14] 3 / 2 turns
+ *     it 90 / 270 degrees (gh wide, gw high at DSP0): the rotation pass
+ *     (GLB [4] with FIRE, or the list's 0x3) writes it turned into the
+ *     ROT work buffer 0x050 (16x16 blocks, nvt_osg_rot_pass()) and the
+ *     blend that follows draws from there
  *   2 mosaic: blocks of 8 << DSP1 [21:20] from the window's corner, each
  *     its samples' rounded average inside the window
  * The masks follow kdrv_osg exactly; the graphic's alpha and chroma
- * sampling and the mosaic's averaging are this model's reading, not
+ * sampling, the mosaic's averaging, the 4:2:2 MB layout, the 90 / 270
+ * directions and the work buffer's layout are this model's reading, not
  * checked against the silicon.
  *
  * scaler=on (work=vpe) makes a job also do the VPE's pixel work, kdrv_vpe's
@@ -159,9 +165,9 @@
  *
  *   0x008  [12:10] source format: 0 the job fills (the NVR's "clear
  *          window" jobs; the open driver's fill jobs program 0 and no
- *          source), 7 ("420HEVC") the H.265 decoder's 16x2 tiles at a
- *          line offset of twice the width (nvt-vpe-pix.c.inc), else an
- *          NV12 picture is scaled; [27] / [28] V / H flip
+ *          source), else an NV12 picture is scaled (3 the decoder's SCE,
+ *          read plain; 7 its 16x2 H.265 tiles); [5:4] rotation, [27] /
+ *          [28] V / H flip
  *   0x010  source size, [13:0] width -- also the line offset -- and
  *          [29:16] height; UV follows Y at width x height
  *   0x01C  the processed part, [28:16] width, [13:0] height, from row
@@ -171,7 +177,9 @@
  *   0x800  the column: [11:0] its width, [28:16] its x in the source
  *   0x360 + 8 r   output r's frame (UV after Y), +4 [3:0] bits 35:32
  *   0x500 + 0x80 r  output r: +0x00 [0] on (when no output has it set, as
- *          in the NVR's lists, output 0 is used), [18:16] the background
+ *          in the NVR's lists, output 0 is used, NV12), [13:11] format (0
+ *          packed 4:2:2, 2 NV12, 3 / 4 SCE written plain, 5 NV12 in 16x2
+ *          tiles), [18:16] the background
  *          palette entry (0x260 + 4 n: [7:0] Y, [15:8] Cb, [23:16] Cr);
  *          +0x08 [13:0] the scaled height; +0x0C the frame, [13:0] width
  *          (the line offset), [29:16] height; +0x10 [12:0] the window's y;
@@ -183,14 +191,19 @@
  *
  * So a crop is the column's x and width, the processed part's y and
  * height, and the outputs' input crops; a column job writes its part of
- * the window.  The model scales NV12 to NV12 by nearest neighbour.  The
- * column's part of the source first goes through the blocks 0x004
+ * the window.  As on VPE321 the engine sees the whole source turned
+ * (0x008 [5:4]: 2 clockwise, 3 counter-clockwise) and flipped, and all of
+ * these are in that picture: kdrv_vpe's vpe_eng_column_sca_config gives
+ * an H flip's crop x as W - (x + w), a V flip's y as H - (y + h), a
+ * turned crop in the turned picture, and plans the columns there left to
+ * right, so a flipped job of several columns is the mirror as a whole.
+ * The model scales by nearest neighbour.  The
+ * column's part first goes through the blocks 0x004
  * enables (nvt-vpe-pix.c.inc: [3] sharpening, [4] MRNR, [5] TMNR,
- * [15:8] the privacy masks, in the source's coordinates) and the range
- * conversion of 0x008 [21:20]; each output's crop of it is then turned
- * (0x008 [5:4]: 2 clockwise, 3 counter-clockwise) and flipped, scaled,
- * and range-converted by the output's control [9:8].  A 4:2:2 source
- * (also format 0) is not distinguished from a fill job.
+ * [15:8] the privacy masks, in the engine picture's coordinates) and the
+ * range conversion of 0x008 [21:20]; each output's crop of it is then
+ * scaled and range-converted by the output's control [9:8].  A 4:2:2
+ * source (also format 0) is not distinguished from a fill job.
  *
  * The NVR's preview windows read the decoder's reduced copies, and its
  * single-channel view the decoder's full pictures (nvt-h26xdec); both
@@ -201,10 +214,11 @@
  * vpe321_regs.c, from the vendor's register-definition tables).  Every
  * "next" and the end run one job:
  *
- *   0x004  [26:24] columns - 1;  0x008 [12:10] source format (0 packed
- *          4:2:2 Cb Y0 Cr Y1, 4 NV12, 6 the decoder's 16x2 tiles), [8]
- *          SCE, [5:4] rotation, [24] UV
- *          swap, [27] / [28] V / H flip
+ *   0x004  [26:24] columns - 1, [5] motion detection, [6] the default
+ *          bitmap mask;  0x008 [12:10] source format (0 packed 4:2:2 Cb
+ *          Y0 Cr Y1, 1 the same in macroblock scan, 4 NV12, 5 YUV420 MB,
+ *          6 the H.265 decoder's 16x2 tiles), [8] SCE, [5:4] rotation,
+ *          [24] UV swap, [27] / [28] V / H flip, [23] md_clr
  *   0x010  source [12:0] width (the line offset), [28:16] height;
  *          0x01C [12:0] processed height from row 0x020 [12:0]; 0x304 the
  *          source (UV after Y at width x height)
@@ -213,7 +227,8 @@
  *   output r at 0x500 + 0x80 r (0xC00 + 0x80 (r - 2) for r >= 2):
  *          +0x00 [0] on, [2] crop, [11] NV12 (else packed 4:2:2), [13:12]
  *          copies, [18:16] background entry; +0x04 per copy [d] SCE,
- *          [9:8 + 2 d] tiles (1: 16x16, YUV420 MB); +0x08 [12:0] scaled
+ *          [9:8 + 2 d] tiles (1: macroblock scan, YUV420 MB or YUV422
+ *          MB); +0x08 [12:0] scaled
  *          height; +0x0C frame [12:0] width (line offset), [28:16]
  *          height; +0x10 window y / height; +0x14 result y / height in it;
  *          +0x18 hole y / height; +0x1C crop y / height
@@ -229,16 +244,18 @@
  * vpe321_drv computes them).  Column k's part of it goes through the
  * blocks 0x004 enables (nvt-vpe-pix.c.inc: [1] edge smoothing, [2]
  * sharpening, [3] MRNR, [4] TMNR in their pipe order 0x3C0, [15:8] the
- * privacy masks) and 0x008 [21:20]'s range conversion; its crop is then
+ * privacy masks with the bitmap ones) and 0x008 [21:20]'s range
+ * conversion, and with [5] motion detection reads it (v321_md_col());
+ * its crop is then
  * scaled to the scaled width and height by nearest neighbour; the kept
  * scaled columns go to the result region, the rest of the window takes
  * the background entry, the hole is not written.  SCE is the plain
  * picture on both sides: an SCE source is read so (nvt-vcap316 writes its
  * SCE outputs uncompressed) and an SCE copy written so (the LCD300 and the
- * encoders read them plain).  A copy in 16x16 tiles (YUV420 MB, what
+ * encoders read them plain).  A copy in macroblock scan (YUV420 MB, what
  * NA51068's JPEG encoder reads: NV12 with the luma in tiles of 16x16 and
- * the CbCr in tiles of 16x8 bytes, raster order) is written so; other
- * tiles (16x2, 4:2:2), bitmap masks and motion detection are not
+ * the CbCr in tiles of 16x8 bytes, raster order; YUV422 MB) is written
+ * so; tiles value 2 / 3 and the H.264 decoder's format 7 are not
  * modelled; the phase (+0x00 [30:16]) is ignored.
  *
  * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
@@ -296,6 +313,7 @@ struct NvtEngineState {
     uint8_t *regs;              /* size bytes, 32-bit registers */
     int work_kind;
     bool age_irq;               /* work=age: a job ended, not yet read */
+    bool osg_rot_valid;         /* work=osg: ROT holds this job's graphic */
 
     /* properties */
     char *name;
@@ -391,6 +409,50 @@ static void mem_write(hwaddr a, const void *buf, size_t len)
 
 #include "nvt-vpe-pix.c.inc"
 
+/*
+ * A column's processed part of the source as the engine sees it: the
+ * whole source turned (0x008 [5:4]: 2 clockwise, 3 counter-clockwise)
+ * and flipped (0x008 [27] / [28]) -- both drivers give the processed
+ * rows, the columns and the crops in that picture (vpe321_drv; kdrv_vpe's
+ * vpe_eng_column_sca_config: an H flip's crop x is W - (x + w), the
+ * columns are planned in the mirrored frame, left to right) -- rows
+ * [py, py + b->h), columns [px, px + b->w).
+ */
+static void vpe_read_turned(const VpePic *sp, int rot, bool hf, bool vf,
+                           uint32_t px, uint32_t py, VpeBuf *b)
+{
+    uint32_t x0, y0, x1, y1, i, j, x, y;
+    VpeBuf t;
+
+    if (!rot && !hf && !vf) {
+        vpe_pic_read(sp, px, py, b);
+        return;
+    }
+    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px, py, &x0, &y0);
+    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + b->w - 1, py + b->h - 1,
+              &x1, &y1);
+    if (x0 > x1) {
+        x = x0, x0 = x1, x1 = x;
+    }
+    if (y0 > y1) {
+        y = y0, y0 = y1, y1 = y;
+    }
+    if (!vpe_buf_alloc(&t, x1 - x0 + 1, y1 - y0 + 1)) {
+        return;
+    }
+    vpe_pic_read(sp, x0, y0, &t);
+    for (j = 0; j < b->h; j++) {
+        for (i = 0; i < b->w; i++) {
+            vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + i, py + j, &x, &y);
+            VB(b, 0, i, j) = VB(&t, 0, x - x0, y - y0);
+            VB(b, 1, i, j) = VB(&t, 1, x - x0, y - y0);
+            VB(b, 2, i, j) = VB(&t, 2, x - x0, y - y0);
+        }
+    }
+    vpe_buf_free(&t);
+}
+
+
 /* ---- VPE (NA51103's kdrv_vpe layout) ---- */
 
 /* a rectangle within [0, w) x [0, h), or all of it when empty or outside */
@@ -414,12 +476,17 @@ static bool in_rect(uint32_t x, uint32_t y, uint32_t rx, uint32_t ry,
  * Output r of one VPE job (one column): the column's processed part of
  * the source, b (NULL for a fill job), cropped by the output's scaler
  * crop, turned and flipped (0x008 [5:4], [27], [28]), scaled into the
- * column's part of the window.
+ * column's part of the window.  The frame's format is the control's
+ * [13:11]: 0 packed 4:2:2, 2 NV12, 3 / 4 SCE (written plain, as the
+ * decoder and capture models keep them), 5 NV12 in 16x2 tiles ("420HEVC",
+ * the H.265 decoder's layout); the NVR's lists, which turn no output on
+ * (implicit is set), are NV12.
  */
-static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b)
+static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
+                        bool implicit)
 {
     hwaddr o = 0x500 + 0x80 * r;
-    uint32_t ctrl = rd(s, o), src_ctrl = rd(s, 0x008);
+    uint32_t ctrl = rd(s, o);
     uint32_t fw = rd(s, o + 0x0C) & 0x3FFF;
     uint32_t fh = (rd(s, o + 0x0C) >> 16) & 0x3FFF;
     uint32_t dw = rd(s, o + 0x50) & 0xFFF, dh = rd(s, o + 0x08) & 0x3FFF;
@@ -434,20 +501,26 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b)
     uint32_t kx = rd(s, o + 0x60) & 0x7FF, kw = (rd(s, o + 0x60) >> 16) & 0xFFF;
     uint32_t ky = rd(s, o + 0x1C) & 0x1FFF;
     uint32_t kh = (rd(s, o + 0x1C) >> 16) & 0x3FFF;
-    hwaddr dy = rd(s, 0x360 + 8 * r) |
-                ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32);
-    int rot = (src_ctrl >> 4) & 3;
-    bool vflip = src_ctrl & (1u << 27), hflip = src_ctrl & (1u << 28);
+    uint32_t fmt = implicit ? 2 : (ctrl >> 11) & 7;
+    VpePic dp = { .base = rd(s, 0x360 + 8 * r) |
+                          ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32),
+                  .stride = fw, .h = fh, .nv12 = fmt != 0,
+                  .tiles = fmt == 5 ? PIC_T16X2 : PIC_RASTER };
     uint32_t bg = rd(s, 0x260 + 4 * ((ctrl >> 16) & 7));
-    uint32_t tw = 0, th = 0, x, y, u, v;
-    g_autofree uint8_t *line = NULL;
+    uint32_t x, y;
+    g_autofree uint8_t *yv = NULL, *cv = NULL;
+    g_autofree bool *keep = NULL, *ckeep = NULL;
     uint8_t lut[2][256];
-    hwaddr duv;
 
     if (!dw) {
         dw = (rd(s, o + 0x54) >> 16) & 0xFFF;
     }
-    if (!dw || !dh || !fw || !fh || !dy || wx + dw > fw || wy + dh > fh) {
+    if (!dw || !dh || !fw || !fh || !dp.base || wx + dw > fw || wy + dh > fh) {
+        return;
+    }
+    if (fmt == 1 || fmt > 5) {
+        qemu_log_mask(LOG_UNIMP, "%s: output %d format %u not modelled\n",
+                      s->name, r, fmt);
         return;
     }
     sub_rect(&rx, &ry, &rw, &rh, dw, dh);
@@ -457,54 +530,31 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b)
     if (b) {
         /* the scaler's input crop, within the column's part */
         sub_rect(&kx, &ky, &kw, &kh, b->w, b->h);
-        tw = rot >= 2 ? kh : kw;
-        th = rot >= 2 ? kw : kh;
     }
     vpe_drt_lut((ctrl >> 8) & 3, lut);
-    duv = dy + (hwaddr)fw * fh;
-    line = g_malloc(dw + 2);
-
-    /* Y */
+    yv = g_malloc(dw + 2);
+    cv = g_malloc(dw + 2);
+    keep = g_malloc0(dw + 2);
+    ckeep = g_malloc0(dw + 2);
     for (y = 0; y < dh; y++) {
-        hwaddr a = dy + (hwaddr)(wy + y) * fw + wx;
-
-        mem_read(a, line, dw);
         for (x = 0; x < dw; x++) {
-            if (!in_rect(x, y, rx, ry, rw, rh) ||
-                in_rect(x, y, px, py, pw, ph)) {
-                continue;
-            }
-            if (!b) {
-                line[x] = bg & 0xFF;
-                continue;
-            }
-            vpe_unmap(rot, hflip, vflip, kw, kh, x * tw / dw, y * th / dh,
-                      &u, &v);
-            line[x] = lut[0][VB(b, 0, kx + u, ky + v)];
-        }
-        mem_write(a, line, dw);
-    }
-    /* UV, a pair per two pixels, a row per two lines */
-    for (y = 0; y < dh / 2; y++) {
-        hwaddr a = duv + (hwaddr)(wy / 2 + y) * fw + wx;
+            /* a pair's chroma from its even pixel, which keeps it */
+            uint32_t xe = x & ~1u;
 
-        mem_read(a, line, dw & ~1u);
-        for (x = 0; x + 1 < dw; x += 2) {
-            if (!in_rect(x, 2 * y, rx, ry, rw, rh) ||
-                in_rect(x, 2 * y, px, py, pw, ph)) {
-                continue;
-            }
+            keep[x] = !in_rect(x, y, rx, ry, rw, rh) ||
+                      in_rect(x, y, px, py, pw, ph);
+            ckeep[x] = !in_rect(xe, y, rx, ry, rw, rh) ||
+                       in_rect(xe, y, px, py, pw, ph);
             if (!b) {
-                line[x] = (bg >> 8) & 0xFF;
-                line[x + 1] = (bg >> 16) & 0xFF;
+                yv[x] = bg & 0xFF;
+                cv[x] = (bg >> (x & 1 ? 16 : 8)) & 0xFF;
                 continue;
             }
-            vpe_unmap(rot, hflip, vflip, kw, kh, x * tw / dw,
-                      2 * y * th / dh, &u, &v);
-            line[x] = lut[1][VB(b, 1, kx + u, ky + v)];
-            line[x + 1] = lut[1][VB(b, 2, kx + u, ky + v)];
+            yv[x] = lut[0][VB(b, 0, kx + x * kw / dw, ky + y * kh / dh)];
+            cv[x] = lut[1][VB(b, x & 1 ? 2 : 1, kx + xe * kw / dw,
+                              ky + y * kh / dh)];
         }
-        mem_write(a, line, dw & ~1u);
+        vpe_put_row(&dp, wy + y, wx, wx + dw, yv, cv, keep, ckeep);
     }
 }
 
@@ -519,17 +569,28 @@ static void nvt_vpe_job(NvtEngineState *s)
     uint32_t cw = rd(s, 0x800) & 0xFFF, cx = (rd(s, 0x800) >> 16) & 0x1FFF;
     uint32_t ch = rd(s, 0x01C) & 0x3FFF, cy = rd(s, 0x020) & 0x1FFF;
     hwaddr sy = rd(s, 0x308) | ((hwaddr)(rd(s, 0x30C) & 0xF) << 32);
-    uint32_t x0 = cx, w0 = cw, y0 = 0, h0 = sh, g8 = rd(s, 0x008);
+    uint32_t g8 = rd(s, 0x008), sfmt = (g8 >> 10) & 7, rot = (g8 >> 4) & 3;
+    bool vflip = g8 & (1u << 27), hflip = g8 & (1u << 28);
+    uint32_t vw, vh, x0 = cx, w0 = cw, y0 = 0, h0;
+    /* 4 NV12, 3 the decoder's SCE (read plain), 7 its 16x2 H.265 tiles */
     VpePic src = { .base = sy, .stride = sw, .h = sh, .nv12 = true,
                    .uvswap = g8 & (1u << 24),
-                   .t16x2 = ((g8 >> 10) & 7) == 7 };
+                   .tiles = sfmt == 7 ? PIC_T16X2 : PIC_RASTER };
     VpeBuf b = { 0 };
-    bool any = false, fill = !(g8 & 0x1C00);
+    bool any = false, fill = !sfmt;
     int r;
 
+    if (rot == 1) {
+        qemu_log_mask(LOG_UNIMP, "%s: rotation 1 not modelled\n", s->name);
+        rot = 0;
+    }
+    /* the engine's picture: the source turned and flipped */
+    vw = rot >= 2 ? sh : sw;
+    vh = rot >= 2 ? sw : sh;
+    h0 = vh;
     /* the column across, the processed part down: inside the picture */
-    sub_rect(&x0, &y0, &w0, &h0, sw, sh);
-    if (ch && cy + ch <= sh) {
+    sub_rect(&x0, &y0, &w0, &h0, vw, vh);
+    if (ch && cy + ch <= vh) {
         y0 = cy;
         h0 = ch;
     }
@@ -545,18 +606,14 @@ static void nvt_vpe_job(NvtEngineState *s)
                           "more than the model takes\n", s->name, w0, h0);
             return;
         }
-        if (((g8 >> 4) & 3) == 1) {
-            qemu_log_mask(LOG_UNIMP, "%s: rotation 1 not modelled\n",
-                          s->name);
-        }
-        vpe_pic_read(&src, x0, y0, &b);
+        vpe_read_turned(&src, rot, hflip, vflip, x0, y0, &b);
         vpe_prescale(s, &b, &src, x0, y0, false, 0);
     }
     for (r = 0; r < 4; r++) {
         if (any ? !(rd(s, 0x500 + 0x80 * r) & 1) : r != 0) {
             continue;
         }
-        nvt_vpe_out(s, r, fill ? NULL : &b);
+        nvt_vpe_out(s, r, fill ? NULL : &b, !any);
     }
     vpe_buf_free(&b);
 }
@@ -714,6 +771,7 @@ static void nvt_ssca_job(NvtEngineState *s)
 #define OSG_DSP1            0x024
 #define OSG_MSK             0x028
 #define OSG_CST(n)          (0x040 + 4 * (n))
+#define OSG_ROT             0x050
 #define OSG_CKEY            0x060
 #define OSG_PAL(n)          (0x300 + 4 * (n))
 #define OSG_ADDR_H          0x344
@@ -743,29 +801,50 @@ static uint32_t osg_step(uint32_t a)
     return a >= 7 ? 256 : a * 32;
 }
 
-/* the raster target: 4:2:0 semi-planar (Cb first) or 4:2:2 Cb Y0 Cr Y1 */
+/*
+ * The target: 4:2:0 semi-planar (Cb first) or 4:2:2 Cb Y0 Cr Y1, raster
+ * or in macroblock scan (GLB [15:14] non-zero: nvt-vpe-pix.c.inc's
+ * PIC_MB, the layout of the VPE321's MB copies and NA51068's JPEG
+ * source).  rot is [15:14]: 2 a graphic turned 270 degrees (counter-
+ * clockwise), 3 90 (clockwise).
+ */
 typedef struct OsgTarget {
-    hwaddr t;
+    VpePic p;
     uint32_t tw, th;
     bool i420;
+    uint32_t rot;
 } OsgTarget;
+
+/* a whole row of the luma / packed plane (0) or of the CbCr plane (1) */
+static void osg_row(const OsgTarget *o, int plane, uint32_t row, uint8_t *buf,
+                    bool write)
+{
+    pic_row_io(&o->p, plane, row, 0, plane || o->i420 ? o->tw : 2 * o->tw,
+               buf, write);
+}
 
 static bool osg_target(NvtEngineState *s, uint32_t glb, OsgTarget *o)
 {
-    o->t = rd(s, OSG_TAR1) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
     o->tw = rd(s, OSG_TAR2) & 0x1FFF;
     o->th = rd(s, OSG_TAR0) & 0x1FFF;
     o->i420 = glb & OSG_GLB_IMG_420;
+    o->rot = (glb >> 14) & 3;
     /*
      * An SCE (compressed) target is the plain picture, as the capture,
      * VPE and encoder models keep SCE pictures: drawn as raster (its
      * TAR0 / TAR2 line offset fields, the compressed lines', ignored).
      */
-    if (glb & (3u << 14)) {
-        qemu_log_mask(LOG_UNIMP, "%s: an MB target is not drawn\n", s->name);
+    o->p = (VpePic) {
+        .base = rd(s, OSG_TAR1) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32),
+        .stride = o->tw, .h = o->th, .nv12 = o->i420,
+        .tiles = o->rot ? PIC_MB : PIC_RASTER,
+    };
+    if (o->rot && ((o->tw | o->th) & 15)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "%s: an MB target of %ux%u is not "
+                      "16-aligned\n", s->name, o->tw, o->th);
         return false;
     }
-    return o->t && o->tw && o->th;
+    return o->p.base && o->tw && o->th;
 }
 
 /* one OSG mask on a raster target */
@@ -779,7 +858,6 @@ static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
     uint32_t my = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
     uint32_t alpha = (dsp1 >> 4) & 7, border = 2 * (((dsp1 >> 17) & 3) + 1);
     bool hollow = dsp1 & (1u << 16), i420 = o->i420;
-    hwaddr t = o->t;
     uint8_t cb = msk, y0 = msk >> 8, cr = msk >> 16, y1 = msk >> 24;
     uint32_t stride = i420 ? tw : 2 * tw, x, y;
     g_autofree uint8_t *line = NULL;
@@ -794,7 +872,7 @@ static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
     for (y = my; y < my + mh; y++) {
         bool edge_row = y < my + border || y >= my + mh - border;
 
-        mem_read(t + (hwaddr)y * stride, line, stride);
+        osg_row(o, 0, y, line, false);
         for (x = mx; x < mx + mw; x++) {
             uint8_t *p = i420 ? &line[x] : &line[(x & ~1u) * 2];
 
@@ -813,11 +891,9 @@ static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
                 p[2] = osg_blend(p[2], cr, alpha);
             }
         }
-        mem_write(t + (hwaddr)y * stride, line, stride);
+        osg_row(o, 0, y, line, true);
         if (i420 && !(y & 1)) {
-            hwaddr a = t + (hwaddr)tw * th + (hwaddr)(y / 2) * tw;
-
-            mem_read(a, line, tw);
+            osg_row(o, 1, y / 2, line, false);
             for (x = mx & ~1u; x < mx + mw; x += 2) {
                 if (hollow && !edge_row && x >= mx + border &&
                     x + 1 < mx + mw - border) {
@@ -828,7 +904,7 @@ static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
                     line[x + 1] = osg_blend(line[x + 1], cr, alpha);
                 }
             }
-            mem_write(a, line, tw);
+            osg_row(o, 1, y / 2, line, true);
         }
     }
 }
@@ -851,49 +927,54 @@ typedef struct OsgPixel {
     uint32_t w;
 } OsgPixel;
 
-static void osg_graph_line(NvtEngineState *s, uint32_t glb, uint32_t type,
-                           const uint8_t *src, uint32_t gw, OsgPixel *px)
+static const uint8_t osg_bpp[5] = { 16, 32, 1, 2, 4 };     /* bits a pixel */
+
+/* pixel x of a graphic's line: a 16 / 32-bit value or a palette index */
+static uint32_t osg_raw(const uint8_t *line, uint32_t type, uint32_t x)
 {
-    uint32_t dsp1 = rd(s, OSG_DSP1), key = rd(s, OSG_CKEY), x;
+    uint32_t bits, per;
+
+    if (type == 0) {
+        return lduw_le_p(line + x * 2);
+    }
+    if (type == 1) {
+        return ldl_le_p(line + x * 4);
+    }
+    bits = 1u << (type - 2);                /* 1 / 2 / 4 bits, LSBs first */
+    per = 8 / bits;
+    return (line[x / per] >> (x % per * bits)) & ((1u << bits) - 1);
+}
+
+static void osg_decode(NvtEngineState *s, uint32_t glb, uint32_t type,
+                       uint32_t raw, OsgPixel *px)
+{
+    uint32_t dsp1 = rd(s, OSG_DSP1), key = rd(s, OSG_CKEY);
     uint32_t fg = osg_step((dsp1 >> 4) & 7), bg = osg_step(dsp1 & 7);
     bool key_en = glb & OSG_GLB_KEY_EN, key_alpha = glb & OSG_GLB_KEY_ALPHA;
+    uint32_t argb, a8;
+    bool keyed;
 
-    for (x = 0; x < gw; x++) {
-        uint32_t argb, a8;
-        bool keyed;
+    if (type == 0) {                        /* ARGB1555 */
+        uint32_t r5 = (raw >> 10) & 0x1F, g5 = (raw >> 5) & 0x1F;
+        uint32_t b5 = raw & 0x1F, a1 = (raw >> 15) & 1;
 
-        if (type == 0) {                    /* ARGB1555 */
-            uint32_t p = lduw_le_p(src + x * 2);
-            uint32_t r5 = (p >> 10) & 0x1F, g5 = (p >> 5) & 0x1F;
-            uint32_t b5 = p & 0x1F, a1 = p >> 15;
-
-            px[x].r = r5 << 3 | r5 >> 2;
-            px[x].g = g5 << 3 | g5 >> 2;
-            px[x].b = b5 << 3 | b5 >> 2;
-            px[x].w = a1 ? fg : bg;
-            keyed = r5 == ((key >> 19) & 0x1F) && g5 == ((key >> 11) & 0x1F) &&
-                    b5 == ((key >> 3) & 0x1F) &&
-                    (!key_alpha || a1 == (key >> 31));
-        } else {
-            if (type == 1) {                /* ARGB8888 */
-                argb = ldl_le_p(src + x * 4);
-            } else {                        /* 1 / 2 / 4 bits, LSBs first */
-                uint32_t bits = 1u << (type - 2), per = 8 / bits;
-                uint32_t i = (src[x / per] >> (x % per * bits)) &
-                             ((1u << bits) - 1);
-
-                argb = rd(s, OSG_PAL(i));
-            }
-            a8 = argb >> 24;
-            px[x].r = argb >> 16;
-            px[x].g = argb >> 8;
-            px[x].b = argb;
-            px[x].w = a8 + (a8 >> 7);
-            keyed = ((argb ^ key) & (key_alpha ? 0xFFFFFFFF : 0xFFFFFF)) == 0;
-        }
-        if (key_en && keyed) {
-            px[x].w = 0;
-        }
+        px->r = r5 << 3 | r5 >> 2;
+        px->g = g5 << 3 | g5 >> 2;
+        px->b = b5 << 3 | b5 >> 2;
+        px->w = a1 ? fg : bg;
+        keyed = r5 == ((key >> 19) & 0x1F) && g5 == ((key >> 11) & 0x1F) &&
+                b5 == ((key >> 3) & 0x1F) && (!key_alpha || a1 == (key >> 31));
+    } else {
+        argb = type == 1 ? raw : rd(s, OSG_PAL(raw & 15));
+        a8 = argb >> 24;
+        px->r = argb >> 16;
+        px->g = argb >> 8;
+        px->b = argb;
+        px->w = a8 + (a8 >> 7);
+        keyed = ((argb ^ key) & (key_alpha ? 0xFFFFFFFF : 0xFFFFFF)) == 0;
+    }
+    if (key_en && keyed) {
+        px->w = 0;
     }
 }
 
@@ -911,41 +992,188 @@ static void osg_rgb2yuv(NvtEngineState *s, const OsgPixel *p, uint8_t *yuv)
     }
 }
 
-/* one OSG graphic on a raster target */
-static void nvt_osg_graph(NvtEngineState *s, uint32_t glb, const OsgTarget *o)
-{
-    static const uint8_t bpp8[5] = { 16, 32, 1, 2, 4 };    /* bits a pixel */
-    uint32_t type = (glb >> 26) & 7, tw = o->tw, th = o->th;
-    uint32_t gw = rd(s, OSG_GRA1) & 0x1FFF;
-    uint32_t gh = (rd(s, OSG_GRA1) >> 16) & 0x1FFF;
-    uint32_t gx = rd(s, OSG_DSP0) & 0x1FFF;
-    uint32_t gy = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
-    hwaddr g = (rd(s, OSG_GRA0) & ~7u) |
-               ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
-    uint32_t sstride, stride = o->i420 ? tw : 2 * tw, w, h, x, y;
-    g_autofree uint8_t *src = NULL, *line = NULL, *cline = NULL;
-    g_autofree OsgPixel *px = NULL;
+/* the graphic: GRA0 (8-byte aligned), GRA1 [12:0] x [28:16], GLB format */
+typedef struct OsgGraph {
+    hwaddr g;
+    uint32_t type, gw, gh, sstride;
+} OsgGraph;
 
-    if (type > 4 || !g || !gw || !gh || gx >= tw || gy >= th) {
+static bool osg_graph_src(NvtEngineState *s, uint32_t glb, OsgGraph *gr)
+{
+    gr->type = (glb >> 26) & 7;
+    gr->gw = rd(s, OSG_GRA1) & 0x1FFF;
+    gr->gh = (rd(s, OSG_GRA1) >> 16) & 0x1FFF;
+    gr->g = (rd(s, OSG_GRA0) & ~7u) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
+    if (gr->type > 4 || !gr->g || !gr->gw || !gr->gh) {
+        return false;
+    }
+    gr->sstride = DIV_ROUND_UP(gr->gw * osg_bpp[gr->type], 8);
+    return true;
+}
+
+/*
+ * Pixel (u, v) of the graphic as drawn -- turned by rot (3: 90 degrees
+ * clockwise, 2: 270, the picture gh wide and gw high) -- is pixel (x, y)
+ * of the graphic.
+ */
+static void osg_unturn(uint32_t rot, uint32_t gw, uint32_t gh, uint32_t u,
+                       uint32_t v, uint32_t *x, uint32_t *y)
+{
+    switch (rot) {
+    case 3:
+        *x = v;
+        *y = gh - 1 - u;
+        break;
+    case 2:
+        *x = gw - 1 - v;
+        *y = u;
+        break;
+    default:
+        *x = u;
+        *y = v;
+        break;
+    }
+}
+
+/*
+ * The rotation work buffer (ROT 0x050) as this model fills it: the drawn
+ * (turned) graphic in 16x16 blocks of 256 pixels, raster order, each
+ * block's rows one after another; a pixel 2 bytes (ARGB1555), 4
+ * (ARGB8888) or its palette index in a byte -- within the 512 / 1024 /
+ * 256..1024 bytes a block kdrv_osg allocates (osg_drv_uti_cal_rot_buf_size).
+ */
+static uint32_t osg_rot_bpe(uint32_t type)
+{
+    return type == 0 ? 2 : type == 1 ? 4 : 1;
+}
+
+static hwaddr osg_rot_off(uint32_t type, uint32_t dw, uint32_t u, uint32_t v)
+{
+    uint32_t bx = DIV_ROUND_UP(dw, 16);
+
+    return ((hwaddr)(v / 16) * bx + u / 16) * 256 * osg_rot_bpe(type) +
+           ((v % 16) * 16 + u % 16) * osg_rot_bpe(type);
+}
+
+/* the whole graphic's lines, for turning it (NULL if too big) */
+static uint8_t *osg_graph_load(const OsgGraph *gr)
+{
+    size_t n = (size_t)gr->sstride * gr->gh;
+    uint8_t *buf = n <= (64u << 20) ? g_try_malloc(n) : NULL;
+
+    if (buf) {
+        mem_read(gr->g, buf, n);
+    }
+    return buf;
+}
+
+/*
+ * The rotation pass (GLB [4] with FIRE, or the list's 0x3 command): the
+ * graphic turned by the target's ROT_MODE into the work buffer, which the
+ * blend pass that follows draws from.  NA51103's kdrv_osg runs it for a
+ * turned graphic, NA51068's for every graphic on an MB target.
+ */
+static void nvt_osg_rot_pass(NvtEngineState *s)
+{
+    uint32_t glb = rd(s, OSG_GLB), rot = (glb >> 14) & 3, dw, dh, u, v, x, y;
+    hwaddr wb = (rd(s, OSG_ROT) & ~7u) |
+                ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
+    g_autofree uint8_t *src = NULL, *blk = NULL;
+    OsgGraph gr;
+
+    s->osg_rot_valid = false;
+    if (((glb >> 7) & 3) != 0 || !rot || !wb || !osg_graph_src(s, glb, &gr)) {
         return;
     }
-    sstride = DIV_ROUND_UP(gw * bpp8[type], 8);
-    w = MIN(gw, tw - gx);
-    h = MIN(gh, th - gy);
-    src = g_malloc(sstride);
-    px = g_new(OsgPixel, gw);
+    src = osg_graph_load(&gr);
+    if (!src) {
+        return;
+    }
+    dw = rot >= 2 ? gr.gh : gr.gw;
+    dh = rot >= 2 ? gr.gw : gr.gh;
+    blk = g_malloc(4);
+    for (v = 0; v < dh; v++) {
+        for (u = 0; u < dw; u++) {
+            uint32_t raw, bpe = osg_rot_bpe(gr.type);
+
+            osg_unturn(rot, gr.gw, gr.gh, u, v, &x, &y);
+            raw = osg_raw(src + (size_t)y * gr.sstride, gr.type, x);
+            stl_le_p(blk, raw);
+            mem_write(wb + osg_rot_off(gr.type, dw, u, v), blk, bpe);
+        }
+    }
+    s->osg_rot_valid = true;
+}
+
+/*
+ * One OSG graphic: drawn from the rotation pass's work buffer when one
+ * ran for it, else from GRA0 (turned by ROT_MODE 2 / 3 all the same).
+ */
+static void nvt_osg_graph(NvtEngineState *s, uint32_t glb, const OsgTarget *o)
+{
+    uint32_t tw = o->tw, th = o->th, rot = o->rot >= 2 ? o->rot : 0;
+    uint32_t gx = rd(s, OSG_DSP0) & 0x1FFF;
+    uint32_t gy = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
+    hwaddr wb = (rd(s, OSG_ROT) & ~7u) |
+                ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
+    uint32_t stride = o->i420 ? tw : 2 * tw, dw, dh, w, h, x, y, u, v;
+    bool from_wb = s->osg_rot_valid && o->rot && wb;
+    g_autofree uint8_t *src = NULL, *line = NULL, *cline = NULL;
+    g_autofree OsgPixel *px = NULL;
+    OsgGraph gr;
+
+    s->osg_rot_valid = false;
+    if (!osg_graph_src(s, glb, &gr)) {
+        return;
+    }
+    dw = rot ? gr.gh : gr.gw;
+    dh = rot ? gr.gw : gr.gh;
+    if (gx >= tw || gy >= th) {
+        return;
+    }
+    w = MIN(dw, tw - gx);
+    h = MIN(dh, th - gy);
+    if (rot && !from_wb) {
+        src = osg_graph_load(&gr);
+        if (!src) {
+            return;
+        }
+    } else if (!from_wb) {
+        src = g_malloc(gr.sstride);
+    }
+    px = g_new(OsgPixel, dw);
     line = g_malloc0(stride + 4);
     cline = g_malloc0(tw + 2);
-    for (y = 0; y < h; y++) {
-        uint32_t ty = gy + y;
+    for (v = 0; v < h; v++) {
+        uint32_t ty = gy + v;
         bool crow = o->i420 && !(ty & 1);
-        hwaddr ca = o->t + (hwaddr)tw * th + (hwaddr)(ty / 2) * tw;
 
-        mem_read(g + (hwaddr)y * sstride, src, sstride);
-        osg_graph_line(s, glb, type, src, gw, px);
-        mem_read(o->t + (hwaddr)ty * stride, line, stride);
+        if (from_wb) {
+            uint8_t b4[4] = { 0 };
+
+            for (u = 0; u < w; u++) {
+                mem_read(wb + osg_rot_off(gr.type, dw, u, v), b4,
+                         osg_rot_bpe(gr.type));
+                osg_decode(s, glb, gr.type,
+                           gr.type == 0 ? lduw_le_p(b4) :
+                           gr.type == 1 ? ldl_le_p(b4) : b4[0], &px[u]);
+            }
+        } else if (rot) {
+            for (u = 0; u < w; u++) {
+                osg_unturn(rot, gr.gw, gr.gh, u, v, &x, &y);
+                osg_decode(s, glb, gr.type,
+                           osg_raw(src + (size_t)y * gr.sstride, gr.type, x),
+                           &px[u]);
+            }
+        } else {
+            mem_read(gr.g + (hwaddr)v * gr.sstride, src, gr.sstride);
+            for (u = 0; u < w; u++) {
+                osg_decode(s, glb, gr.type, osg_raw(src, gr.type, u), &px[u]);
+            }
+        }
+        osg_row(o, 0, ty, line, false);
         if (crow) {
-            mem_read(ca, cline, tw);
+            osg_row(o, 1, ty / 2, cline, false);
         }
         for (x = 0; x < w; x++) {
             uint32_t tx = gx + x;
@@ -974,9 +1202,9 @@ static void nvt_osg_graph(NvtEngineState *s, uint32_t glb, const OsgTarget *o)
                 p[2] = osg_mix(p[2], yuv[2], px[x].w);
             }
         }
-        mem_write(o->t + (hwaddr)ty * stride, line, stride);
+        osg_row(o, 0, ty, line, true);
         if (crow) {
-            mem_write(ca, cline, tw);
+            osg_row(o, 1, ty / 2, cline, true);
         }
     }
 }
@@ -1009,15 +1237,12 @@ static void nvt_osg_mosaic(NvtEngineState *s, const OsgTarget *o)
         uint32_t bh = MIN(blk, my + mh - by);
         /* 4:2:0 chroma lines whose even line is in the band */
         uint32_t c0 = (by + 1) / 2, c1 = (by + bh + 1) / 2;
-        hwaddr ca = o->t + (hwaddr)tw * th;
-
         for (y = 0; y < bh; y++) {
-            mem_read(o->t + (hwaddr)(by + y) * stride, band + y * stride,
-                     stride);
+            osg_row(o, 0, by + y, band + y * stride, false);
         }
         if (o->i420) {
             for (y = c0; y < c1; y++) {
-                mem_read(ca + (hwaddr)y * tw, cband + (y - c0) * tw, tw);
+                osg_row(o, 1, y, cband + (y - c0) * tw, false);
             }
         }
         for (bx = mx; bx < mx + mw; bx += blk) {
@@ -1076,27 +1301,31 @@ static void nvt_osg_mosaic(NvtEngineState *s, const OsgTarget *o)
             }
         }
         for (y = 0; y < bh; y++) {
-            mem_write(o->t + (hwaddr)(by + y) * stride, band + y * stride,
-                      stride);
+            osg_row(o, 0, by + y, band + y * stride, true);
         }
         if (o->i420) {
             for (y = c0; y < c1; y++) {
-                mem_write(ca + (hwaddr)y * tw, cband + (y - c0) * tw, tw);
+                osg_row(o, 1, y, cband + (y - c0) * tw, true);
             }
         }
     }
 }
 
-/* one OSG job (GLB [8:7]: 0 graphic, 1 mask, 2 mosaic) on a raster target */
+/*
+ * One OSG job (GLB [8:7]: 0 graphic, 1 mask, 2 mosaic); a single fire
+ * with GLB [4] is the rotation pass.
+ */
 static void nvt_osg_job(NvtEngineState *s)
 {
     uint32_t glb = rd(s, OSG_GLB), op = (glb >> 7) & 3;
     OsgTarget o;
 
-    if (op > 2 || (glb & OSG_GLB_GRAPH_ROT)) {
-        return;                 /* the rotation pass: drawn by the blend */
+    if (glb & OSG_GLB_GRAPH_ROT) {
+        nvt_osg_rot_pass(s);
+        return;
     }
-    if (!osg_target(s, glb, &o)) {
+    if (op > 2 || !osg_target(s, glb, &o)) {
+        s->osg_rot_valid = false;
         return;
     }
     switch (op) {
@@ -1110,6 +1339,7 @@ static void nvt_osg_job(NvtEngineState *s)
         nvt_osg_mosaic(s, &o);
         break;
     }
+    s->osg_rot_valid = false;
 }
 
 /* ---- AGE ---- */
@@ -1512,16 +1742,11 @@ static void nvt_age_job(NvtEngineState *s)
 /* ---- VPE321 (NA51068's vpe321_drv layout; work=vpe321) ---- */
 
 #define V321_FMT_422        0       /* packed Cb Y0 Cr Y1 */
+#define V321_FMT_422_MB     1       /* the same in macroblock scan */
 #define V321_FMT_420        4       /* Y, then UV interleaved */
-#define V321_FMT_HEVC       6       /* the H.265 decoder's 16x2 tiles */
-
-/* a destination picture: the line offset is w */
-typedef struct V321Pic {
-    hwaddr base;
-    uint32_t w, h;
-    bool nv12;
-    bool mb;            /* NV12 in 16x16 tiles (YUV420 MB) */
-} V321Pic;
+#define V321_FMT_420_MB     5       /* the same in macroblock scan */
+#define V321_FMT_HEVC       6       /* NV12 in the H.265 decoder's 16x2 tiles */
+#define V321_FMT_MCP100     7       /* the H.264 decoder's own (not modelled) */
 
 /* field f of a register: lsb, width */
 static uint32_t fld(NvtEngineState *s, hwaddr off, int lsb, int width)
@@ -1540,133 +1765,206 @@ static hwaddr v321_rcol_base(int r, int k)
 }
 
 /*
- * Writes the pixels [x0, x1) of row y of a destination picture: Y from
- * yv[], chroma from cv[] (Cb at even, Cr at odd positions); keep[] marks
- * the pixels left as they are (outside the window part, the hole).
+ * VPE321 motion detection (0x004 [5]; kflow_vpe's md_data_transform_process
+ * programs it, see docs/novatek.md): the processed picture in windows of
+ * 16 or 32 pixels (0x280 [31]), md_win_width_num (0x024 [23:16]) across
+ * and md_win_y_num (0x028 [23:16]) rows of them from md_win_y (0x028
+ * [12:0]); column k holds md_win_x_num of them (0x80C + 0x20 k [23:16])
+ * from md_win_x ([11:0], in the column's processed part).
+ *
+ * The maps -- events (md_evt_dp_addr[0] 0x324, a copy at [1] 0x328 with
+ * md_evt_duplicate 0x004 [17:16] = 2) and levels (md_lv_addr 0x334) --
+ * are kflow's: per column a block of 32 bytes x md_win_y_num, column c at
+ * c * 32 * rows, a row's 32 bytes 2 bits a window (16 to a little-endian
+ * word, the lowest first).  A window's level (0..3, written by kflow from
+ * the level "vplane") picks its parameters md_lv[l] (0x28C + 0x10 l).
+ * The event bits are 1 when the window matches its background -- bit 0
+ * by the background model (the "learning" event), bit 1 by the
+ * luma / texture difference -- and 0 on an event, which is how the
+ * vendor's library reads them (vendor_md_get_result inverts the bit);
+ * window row r goes to row slot r + 1 (both vendor readers take row r
+ * from min(r + 1, rows - 1)), slot 0 repeats row 0.
+ *
+ * The model per window (approximate; the statistics buffer, 32 bytes a
+ * window at md_star 0x32C, written to md_staw 0x330, is the model's own:
+ * a tag, the background's mean luma and texture x 16): m the mean luma,
+ * t the mean |dx| + |dy|.  First (no tag) or with md_clr (0x008 [23])
+ * the background is the window as it is, no event.  Else the difference
+ * event is |m - mean| * 4 > lum_diff_th, or |t - tex| * 4 > tex_diff_th
+ * where the larger texture is at least tex_th / 4; the learning event
+ * |m - mean| * 4 > gm_md2_th.  The background learns on md2_upd_on jobs
+ * (0x284 [1]; every model_update one too): mean = (mean * one_min_alpha +
+ * m * alpha) / 32768, the texture alike.  Tamper (0x400 [8]):
+ * md_tamper_type (0x284 [16]) 0, more than md_tamper_edg_th % of the
+ * windows lost their texture (from at least md_tamper_edg_tex / 4 to
+ * below it); 1, more than md_tamper_avg_th % are darker than
+ * md_tamper_avg_tex.  Scene change (0x400 [9]): more than
+ * md_scene_change_th (0x284 [31:24]) % of the windows have a difference
+ * event.
  */
-static void v321_put_row(V321Pic *d, uint32_t y, uint32_t x0, uint32_t x1,
-                         const uint8_t *yv, const uint8_t *cv,
-                         const bool *keep)
+#define V321_MD_TAG         0x3144444Du         /* "MDD1" */
+
+typedef struct V321Md {
+    uint32_t n, diff, lost, dark;
+    bool learned;
+} V321Md;
+
+static void v321_md_map_put(hwaddr base, uint32_t rows, uint32_t col,
+                            uint32_t slot, uint32_t i, uint32_t v)
 {
-    uint32_t x, a = x0 & ~1u, b = (x1 + 1) & ~1u;
-    g_autofree uint8_t *buf = NULL;
+    hwaddr a = base + ((hwaddr)col * rows + slot) * 32 + (i / 16) * 4;
+    uint8_t w[4];
+    uint32_t word;
 
-    if (b > d->w) {
-        b = d->w & ~1u;
+    mem_read(a, w, 4);
+    word = ldl_le_p(w);
+    word = (word & ~(3u << (2 * (i % 16)))) | (v & 3) << (2 * (i % 16));
+    stl_le_p(w, word);
+    mem_write(a, w, 4);
+}
+
+static uint32_t v321_md_map_get(hwaddr base, uint32_t rows, uint32_t col,
+                                uint32_t slot, uint32_t i)
+{
+    uint8_t w[4];
+
+    if (!base) {
+        return 0;
     }
-    if (a >= b || y >= d->h) {
+    mem_read(base + ((hwaddr)col * rows + slot) * 32 + (i / 16) * 4, w, 4);
+    return (ldl_le_p(w) >> (2 * (i % 16))) & 3;
+}
+
+static void v321_md_col(NvtEngineState *s, uint32_t k, const VpeBuf *b,
+                        uint32_t col_x, V321Md *acc)
+{
+    uint32_t win = (rd(s, 0x280) >> 31) ? 32 : 16;
+    uint32_t wn = fld(s, 0x024, 16, 8), rows = fld(s, 0x028, 16, 8);
+    uint32_t wy0 = fld(s, 0x028, 0, 13), mx = fld(s, 0x80C + 0x20 * k, 0, 12);
+    uint32_t mn = fld(s, 0x80C + 0x20 * k, 16, 8);
+    uint32_t col0 = fld(s, 0x800, 16, 13), upd = rd(s, 0x284) & 2;
+    uint32_t dup = fld(s, 0x004, 16, 2);
+    bool clr = rd(s, 0x008) & (1u << 23);
+    hwaddr evt0 = rd(s, 0x324), evt1 = rd(s, 0x328), star = rd(s, 0x32C);
+    hwaddr staw = rd(s, 0x330), lv = rd(s, 0x334);
+    uint32_t i, j, x, y;
+
+    if (!rows || !mn || k > 7) {
         return;
     }
-    if (d->nv12 && d->mb) {
-        /*
-         * YUV420 MB: luma in 16x16 tiles of 256 bytes, CbCr (a line for
-         * two) in 16x8 tiles of 128, raster order, after w * h
-         */
-        uint8_t t[16];
-        uint32_t x16;
+    for (j = 0; j < rows; j++) {
+        for (i = 0; i < mn && i < 128; i++) {
+            uint32_t wx = mx + i * win, wy = wy0 + j * win;
+            uint32_t g = (col_x - col0 + wx) / win, l, sumy = 0, sumt = 0, n;
+            hwaddr lb = 0x28C + 0x10 * (l = v321_md_map_get(lv, rows, k, j, i));
+            uint32_t alpha = rd(s, lb) & 0x7FFF;
+            uint32_t oma = (rd(s, lb) >> 16) & 0x7FFF;
+            uint32_t lum_th = rd(s, lb + 8) & 0xFF;
+            uint32_t tex_dth = (rd(s, lb + 8) >> 8) & 0x7FF;
+            uint32_t gm_th = rd(s, lb + 0xC) & 0xFFF;
+            uint32_t tex_th = (rd(s, lb + 0xC) >> 16) & 0x7FF;
+            bool mupd = rd(s, lb + 4) & 1;
+            uint8_t rec[32];
+            uint32_t m16, t16, mean, tex, ev = 3;
 
-        for (x16 = a & ~15u; x16 < b; x16 += 16) {
-            hwaddr ya = d->base + (hwaddr)(y / 16) * d->w * 16 +
-                        (x16 / 16) * 256 + (y % 16) * 16;
-            hwaddr ca = d->base + (hwaddr)d->w * d->h +
-                        (hwaddr)(y / 16) * d->w * 8 + (x16 / 16) * 128 +
-                        ((y / 2) % 8) * 16;
-
-            mem_read(ya, t, 16);
-            for (x = MAX(x16, x0); x < x16 + 16 && x < x1 && x < b; x++) {
-                if (!keep[x - x0]) {
-                    t[x - x16] = yv[x - x0];
-                }
-            }
-            mem_write(ya, t, 16);
-            if (y & 1) {
+            if (wx + win > b->w || wy + win > b->h || g >= wn) {
                 continue;
             }
-            mem_read(ca, t, 16);
-            for (x = MAX(x16, x0); x < x16 + 16 && x < x1 && x < b; x++) {
-                if (!keep[x - x0]) {
-                    t[x - x16] = cv[x - x0];
+            for (y = wy; y < wy + win; y++) {
+                for (x = wx; x < wx + win; x++) {
+                    int c = VB(b, 0, x, y);
+
+                    sumy += c;
+                    sumt += abs(px_at(b->c[0], b->w, b->h, x + 1, y) - c) +
+                            abs(px_at(b->c[0], b->w, b->h, x, y + 1) - c);
                 }
             }
-            mem_write(ca, t, 16);
-        }
-        return;
-    }
-    if (d->nv12) {
-        buf = g_malloc(b - a);
-        mem_read(d->base + (hwaddr)y * d->w + a, buf, b - a);
-        for (x = x0; x < x1 && x < b; x++) {
-            if (!keep[x - x0]) {
-                buf[x - a] = yv[x - x0];
+            n = win * win;
+            m16 = (sumy * 16 + n / 2) / n;
+            t16 = (sumt * 16 + n / 2) / n;
+            memset(rec, 0, sizeof(rec));
+            if (star) {
+                mem_read(star + ((hwaddr)j * wn + g) * 32, rec, 32);
             }
-        }
-        mem_write(d->base + (hwaddr)y * d->w + a, buf, b - a);
-        if (y & 1) {
-            return;
-        }
-        hwaddr uv = d->base + (hwaddr)d->w * d->h + (hwaddr)(y / 2) * d->w + a;
-        mem_read(uv, buf, b - a);
-        for (x = x0; x < x1 && x < b; x++) {
-            if (!keep[x - x0]) {
-                buf[x - a] = cv[x - x0];
-            }
-        }
-        mem_write(uv, buf, b - a);
-    } else {
-        hwaddr row = d->base + (hwaddr)y * d->w * 2;
+            mean = ldl_le_p(rec + 4);
+            tex = ldl_le_p(rec + 8);
+            if (clr || ldl_le_p(rec) != V321_MD_TAG) {
+                mean = m16;
+                tex = t16;
+            } else {
+                uint32_t dm = abs((int)m16 - (int)mean);
+                uint32_t dt = abs((int)t16 - (int)tex);
+                bool diff = dm / 4 > lum_th ||
+                            (dt / 4 > tex_dth &&
+                             MAX(t16, tex) * 4 >= tex_th * 16);
 
-        buf = g_malloc((b - a) * 2);
-        mem_read(row + a * 2, buf, (b - a) * 2);
-        for (x = x0; x < x1 && x < b; x++) {
-            if (keep[x - x0]) {
-                continue;
+                if (diff) {
+                    ev &= ~2u;
+                    acc->diff++;
+                }
+                if (dm / 4 > gm_th) {
+                    ev &= ~1u;
+                }
+                if (tex * 4 >= (rd(s, 0x288) & 0xFF) * 16 &&
+                    t16 * 4 < (rd(s, 0x288) & 0xFF) * 16) {
+                    acc->lost++;
+                }
+                if (m16 < ((rd(s, 0x288) >> 16) & 0xFF) * 16) {
+                    acc->dark++;
+                }
+                acc->n++;
+                acc->learned = true;
+                if (upd || mupd) {
+                    mean = (uint32_t)(((uint64_t)mean * oma +
+                                       (uint64_t)m16 * alpha) / 32768);
+                    tex = (uint32_t)(((uint64_t)tex * oma +
+                                      (uint64_t)t16 * alpha) / 32768);
+                }
             }
-            buf[(x - a) * 2 + 1] = yv[x - x0];
-            buf[((x & ~1u) - a) * 2 + ((x & 1) ? 2 : 0)] = cv[x - x0];
+            stl_le_p(rec, V321_MD_TAG);
+            stl_le_p(rec + 4, mean);
+            stl_le_p(rec + 8, tex);
+            stl_le_p(rec + 12, l);
+            if (staw) {
+                mem_write(staw + ((hwaddr)j * wn + g) * 32, rec, 32);
+            }
+            if (evt0) {
+                if (j + 1 < rows) {
+                    v321_md_map_put(evt0, rows, k, j + 1, i, ev);
+                }
+                if (!j) {
+                    v321_md_map_put(evt0, rows, k, 0, i, ev);
+                }
+            }
+            if (evt1 && dup == 2) {
+                if (j + 1 < rows) {
+                    v321_md_map_put(evt1, rows, k, j + 1, i, ev);
+                }
+                if (!j) {
+                    v321_md_map_put(evt1, rows, k, 0, i, ev);
+                }
+            }
         }
-        mem_write(row + a * 2, buf, (b - a) * 2);
     }
 }
 
-/*
- * Column k's processed part of the source as the engine sees it: the
- * source turned (0x008 [5:4]: 2 clockwise, 3 counter-clockwise) and
- * flipped (0x008 [27] / [28]) -- vpe321_drv gives the processed rows,
- * the columns and the crops in that picture -- rows [py, py + b->h),
- * columns [px, px + b->w).
- */
-static void v321_read_part(const VpePic *sp, int rot, bool hf, bool vf,
-                           uint32_t px, uint32_t py, VpeBuf *b)
+/* the frame's tamper and scene-change status: 0x400 [8] / [9] */
+static void v321_md_end(NvtEngineState *s, const V321Md *acc)
 {
-    uint32_t x0, y0, x1, y1, i, j, x, y;
-    VpeBuf t;
+    uint32_t c4 = rd(s, 0x284), c8 = rd(s, 0x288), *sts = reg(s, 0x400);
+    bool tamper = false, scene = false;
 
-    if (!rot && !hf && !vf) {
-        vpe_pic_read(sp, px, py, b);
+    *sts &= ~0x300u;
+    if (!acc->learned || !acc->n) {
         return;
     }
-    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px, py, &x0, &y0);
-    vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + b->w - 1, py + b->h - 1,
-              &x1, &y1);
-    if (x0 > x1) {
-        x = x0, x0 = x1, x1 = x;
+    if (c4 & (1u << 16)) {
+        tamper = acc->dark * 100 > (c8 >> 24) * acc->n;
+    } else {
+        tamper = acc->lost * 100 > ((c8 >> 8) & 0xFF) * acc->n;
     }
-    if (y0 > y1) {
-        y = y0, y0 = y1, y1 = y;
-    }
-    if (!vpe_buf_alloc(&t, x1 - x0 + 1, y1 - y0 + 1)) {
-        return;
-    }
-    vpe_pic_read(sp, x0, y0, &t);
-    for (j = 0; j < b->h; j++) {
-        for (i = 0; i < b->w; i++) {
-            vpe_unmap(rot, hf, vf, sp->stride, sp->h, px + i, py + j, &x, &y);
-            VB(b, 0, i, j) = VB(&t, 0, x - x0, y - y0);
-            VB(b, 1, i, j) = VB(&t, 1, x - x0, y - y0);
-            VB(b, 2, i, j) = VB(&t, 2, x - x0, y - y0);
-        }
-    }
-    vpe_buf_free(&t);
+    scene = acc->diff * 100 > (c4 >> 24) * acc->n;
+    *sts |= (tamper ? 0x100 : 0) | (scene ? 0x200 : 0);
 }
 
 /*
@@ -1692,18 +1990,23 @@ static void nvt_vpe321_job(NvtEngineState *s)
     uint32_t ncol = fld(s, 0x004, 24, 3) + 1, k;
     uint32_t vw = rot >= 2 ? sh : sw, vh = rot >= 2 ? sw : sh;
     VpePic sp = { .base = rd(s, 0x304), .stride = sw, .h = sh,
-                  .nv12 = fmt == V321_FMT_420 || fmt == V321_FMT_HEVC,
-                  .uvswap = g8 & (1u << 24), .t16x2 = fmt == V321_FMT_HEVC };
-    bool any = false;
+                  .nv12 = fmt >= V321_FMT_420, .uvswap = g8 & (1u << 24),
+                  .tiles = fmt == V321_FMT_422_MB || fmt == V321_FMT_420_MB ?
+                           PIC_MB : fmt == V321_FMT_HEVC ? PIC_T16X2 :
+                           PIC_RASTER };
+    bool any = false, md = rd(s, 0x004) & 0x20;
+    V321Md mdacc = { 0 };
     int r;
 
     /*
      * SCE (the capture's compressed output, SUBCH bit 8) is read as the
      * plain picture: nvt-vcap316 writes it uncompressed, so the pair is
      * consistent (the DVRs' live view takes the capture's SCE path).
+     * Formats 1 / 5 are 4:2:2 / 4:2:0 in macroblock scan, 6 the H.265
+     * decoder's 16x2 tiles (nvt-h26xdec writes them so on NA51068).
      */
     (void)sced;
-    if (fmt != V321_FMT_422 && fmt != V321_FMT_420 && fmt != V321_FMT_HEVC) {
+    if (fmt == 2 || fmt == 3 || fmt == V321_FMT_MCP100) {
         qemu_log_mask(LOG_UNIMP, "%s: source format %u not modelled\n",
                       s->name, fmt);
         return;
@@ -1731,7 +2034,10 @@ static void nvt_vpe321_job(NvtEngineState *s)
                           "model takes\n", s->name, pw, ph);
             continue;
         }
-        v321_read_part(&sp, rot, hflip, vflip, px, py, &b);
+        vpe_read_turned(&sp, rot, hflip, vflip, px, py, &b);
+        if (md) {
+            v321_md_col(s, k, &b, px, &mdacc);
+        }
         vpe_prescale(s, &b, &sp, px, py, true, k);
         for (r = 0; r < 4; r++) {
             hwaddr rb = v321_res_base(r), cb = v321_rcol_base(r, k);
@@ -1778,17 +2084,19 @@ static void nvt_vpe321_job(NvtEngineState *s)
             for (d = 0; d < MAX(ndup, 1) && d < 3; d++) {
                 hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
                 uint32_t tiles = (dfmt >> (8 + 2 * d)) & 3;
-                V321Pic dp = { .base = dst, .w = dw, .h = dh, .nv12 = nv12,
-                               .mb = tiles == 1 };
+                VpePic dp = { .base = dst, .stride = dw, .h = dh,
+                              .nv12 = nv12,
+                              .tiles = tiles == 1 ? PIC_MB : PIC_RASTER };
 
                 /*
                  * An SCE copy (dfmt bit d) is written plain, as read;
-                 * [9:8 + 2 d] 1 is 16x16 tiles (YUV420 MB: NV12 only)
+                 * [9:8 + 2 d] 1 is macroblock scan (YUV420 MB, or YUV422
+                 * MB without [11]), 16-aligned
                  */
-                if (tiles > 1 || (tiles && (!nv12 || (dw | dh) & 15))) {
-                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u tiles %u%s not "
-                                  "modelled\n", s->name, r, d, tiles,
-                                  nv12 ? "" : " (4:2:2)");
+                if (tiles > 1 || (tiles && ((dw | dh) & 15))) {
+                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u tiles %u "
+                                  "(%ux%u) not modelled\n", s->name, r, d,
+                                  tiles, dw, dh);
                     continue;
                 }
                 if (!dst || !dw || !dh) {
@@ -1824,11 +2132,15 @@ static void nvt_vpe321_job(NvtEngineState *s)
                         /* Cb or Cr by the output's x */
                         cv[x] = lut[1][VB(&b, odd ? 2 : 1, sx, sy)];
                     }
-                    v321_put_row(&dp, oy + y, ox, ox + ow, yv, cv, keep);
+                    vpe_put_row(&dp, oy + y, ox, ox + ow, yv, cv, keep,
+                                NULL);
                 }
             }
         }
         vpe_buf_free(&b);
+    }
+    if (md) {
+        v321_md_end(s, &mdacc);
     }
 }
 
@@ -2176,7 +2488,10 @@ static void nvt_engine_run_ll(NvtEngineState *s)
             return;
         default:
             if (s->ll_format == 2 && cmd[1] >> 28 == LL_OP_ROT) {
-                break;          /* the OSG's rotation pass: nothing to do */
+                if (s->work_kind == WORK_OSG) {
+                    nvt_osg_rot_pass(s);    /* the OSG's rotation pass */
+                }
+                break;
             }
             qemu_log_mask(LOG_UNIMP, "%s: link list command 0x%08x%08x\n",
                           s->name, cmd[1], cmd[0]);
@@ -2385,6 +2700,7 @@ static void nvt_engine_reset(DeviceState *dev)
     timer_del(s->timer);
     memset(s->regs, 0, s->size);
     s->age_irq = false;
+    s->osg_rot_valid = false;
     qemu_irq_lower(s->irq);
 }
 
@@ -2464,12 +2780,13 @@ static const Property nvt_engine_properties[] = {
 
 static const VMStateDescription vmstate_nvt_engine = {
     .name = TYPE_NVT_ENGINE,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_VBUFFER_UINT32(regs, NvtEngineState, 1, NULL, size),
         VMSTATE_TIMER_PTR(timer, NvtEngineState),
         VMSTATE_BOOL_V(age_irq, NvtEngineState, 2),
+        VMSTATE_BOOL_V(osg_rot_valid, NvtEngineState, 3),
         VMSTATE_END_OF_LIST()
     },
 };

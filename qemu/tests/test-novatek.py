@@ -4924,6 +4924,31 @@ def test_na51103_vp_engines(qt):
     qt.writel(sc + 0x0C, 0xC0000000)
 
 
+def t16x2_tile(nv12, w, h):
+    """NV12 in the H.265 decoder's 16x2 tiles: a line of 2 * w bytes two
+    rows, 32-byte tiles of 16 bytes of the upper then 16 of the lower;
+    the CbCr the same after w * h"""
+    out = bytearray(len(nv12))
+    for base, rows in ((0, h), (w * h, h // 2)):
+        for r in range(rows):
+            for t in range(w // 16):
+                o = base + (r // 2) * 2 * w + t * 32 + (r % 2) * 16
+                out[o:o + 16] = nv12[base + r * w + t * 16:][:16]
+    return bytes(out)
+
+
+def t16x2_untile(tiled, w, h):
+    """t16x2_tile's inverse"""
+    out = bytearray(len(tiled))
+    for base, rows in ((0, h), (w * h, h // 2)):
+        for r in range(rows):
+            for t in range(w // 16):
+                o = base + (r // 2) * 2 * w + t * 32 + (r % 2) * 16
+                out[base + r * w + t * 16:base + r * w + t * 16 + 16] = \
+                    tiled[o:o + 16]
+    return bytes(out)
+
+
 def vpe_unmap(rot, hf, vf, w, h, u, v):
     """Pixel (u, v) of a w x h picture turned (2 clockwise, 3 counter-
     clockwise) then flipped: the pixel of the picture it comes from."""
@@ -4999,15 +5024,16 @@ def test_na51103_vpe_pixels(qt):
         qt.writel(vpe + 0x400, 5)
 
     def job(sw, sh, dw, dh, g8=4 << 10, en=0, extra=(), crop=None,
-            octl=0):
-        """an NV12 sw x sh source (or its crop x, y, w, h) 1:1 into a
-        dw x dh frame (the window all of it)"""
+            octl=0, ofmt=2):
+        """an NV12 sw x sh source (or its crop x, y, w, h, in the engine's
+        turned and flipped frame) 1:1 into a dw x dh frame (the window all
+        of it)"""
         cx, cy, cw, ch = crop or (0, 0, sw, sh)
         qt.write(dst, b'\xEE' * (dw * dh * 3 // 2))
         run([(0x004, en), (0x008, g8), (0x010, sh << 16 | sw),
              (0x01C, cw << 16 | ch), (0x020, cy), (0x308, src), (0x30C, 0),
-             (0x800, cx << 16 | cw), (0x818, cw),
-             (0x500, 0xD | 2 << 11 | octl), (0x50C, dh << 16 | dw),
+             (0x800, cx << 16 | cw), (0x818, 0),
+             (0x500, 0xD | ofmt << 11 | octl), (0x50C, dh << 16 | dw),
              (0x360, dst), (0x364, 0), (0x510, dh << 16), (0x51C, 0),
              (0x560, 0), (0x514, 0), (0x558, 0), (0x518, 0), (0x55C, 0),
              (0x550, dw), (0x554, dw << 16), (0x508, dh), (0x580, 0),
@@ -5020,16 +5046,21 @@ def test_na51103_vpe_pixels(qt):
     pic = nv12_planes(sw, sh, 1)
     qt.write(src, pic)
     for rot, name in ((2, 'clockwise'), (3, 'counter-clockwise')):
-        got = job(sw, sh, sh, sw, g8=4 << 10 | rot << 4)
+        # the processed part is the turned picture's: sh x sw
+        got = job(sw, sh, sh, sw, g8=4 << 10 | rot << 4, crop=(0, 0, sh, sw))
         want = nv12_from(lambda x, y: nv12_px(
             pic, sw, sh, *vpe_unmap(rot, False, False, sw, sh, x, y)), sh, sw)
         check('VPE: rotation %d (%s, 0x008 [5:4]) is the host\'s turn of '
               'the picture, Y and UV' % (rot, name), got, want)
-    # a flipped crop (NA51103: the crop is in the source, flipped in it)
-    crop = (4, 2, 8, 4)
+    # a flipped crop: kdrv_vpe gives it in the mirrored picture (x' = W -
+    # (x + w), y' = H - (y + h), vpe_eng_column_sca_config); the engine
+    # reads the source mirrored
+    crop = (2, 1, 8, 4)
     for g8, hf, vf in ((1 << 27, False, True), (1 << 28, True, False),
                        (3 << 27, True, True)):
-        got = job(sw, sh, 8, 4, g8=4 << 10 | g8, crop=crop)
+        ecrop = (sw - crop[0] - crop[2] if hf else crop[0],
+                 sh - crop[1] - crop[3] if vf else crop[1], 8, 4)
+        got = job(sw, sh, 8, 4, g8=4 << 10 | g8, crop=ecrop)
         want = nv12_from(lambda x, y: nv12_px(pic, sw, sh, *(
             a + b for a, b in zip(crop, vpe_unmap(0, hf, vf, 8, 4, x, y)))),
             8, 4)
@@ -5159,6 +5190,116 @@ def test_na51103_vpe_pixels(qt):
           '16), the 100 / 200 edge kept',
           (max(row[1:7]) - min(row[1:7]) < 8, row[2] < 110, row[12] > 190),
           (True, True, True))
+
+    # ---- columns and an H flip: the columns are planned in the mirrored
+    # picture left to right (kdrv_vpe), so the whole window is the mirror
+    sw, sh = 32, 4
+    pic = nv12_planes(sw, sh, 5)
+    qt.write(src, pic)
+    qt.write(dst, b'\xEE' * (sw * sh * 3 // 2))
+
+    def seg(regs):
+        return b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+    common = [(0x004, 0), (0x008, 4 << 10 | 1 << 28), (0x010, sh << 16 | sw),
+              (0x01C, sw << 16 | sh), (0x020, 0), (0x308, src), (0x30C, 0),
+              (0x500, 0xD | 2 << 11), (0x50C, sh << 16 | sw), (0x360, dst),
+              (0x364, 0), (0x510, sh << 16), (0x51C, 0), (0x514, 0),
+              (0x518, 0), (0x508, sh), (0x580, 0), (0x600, 0), (0x680, 0)]
+    first = seg(common + [(0x800, 0 << 16 | 16), (0x818, 0), (0x550, 16),
+                          (0x554, 16 << 16 | 0), (0x558, 0), (0x55C, 0),
+                          (0x560, 0)])
+    second = seg([(0x800, 16 << 16 | 16), (0x818, 16), (0x554, 16 << 16 | 16)])
+    lst = first + struct.pack('<II', ((ll + 0x400) << 8) & 0xFFFFFFFF,
+                              0x20000000 | (ll + 0x400) >> 24)
+    lst += b'\0' * (0x400 - len(lst)) + second + struct.pack('<II', 1, 0)
+    qt.write(ll, lst)
+    qt.writel(vpe + 0x300, ll)
+    qt.writel(vpe + 0x000, 0x80000000)
+    qt.step(5 * 1000 * 1000)
+    qt.writel(vpe + 0x400, 5)
+    check('VPE: an H-flipped job of two columns (0x008 [28]): the whole '
+          'window is the mirrored picture, not each column mirrored',
+          qt.read(dst, sw * sh * 3 // 2),
+          nv12_from(lambda x, y: nv12_px(pic, sw, sh, sw - 1 - x, y), sw, sh))
+
+    # ---- tiles: a 16x2-tiled source (format 7, the H.265 decoder's) and
+    # "420HEVC" (output format 5), packed 4:2:2 (output format 0)
+    sw, sh = 32, 8
+    pic = nv12_planes(sw, sh, 6)
+    qt.write(src, pic)
+    plain = job(sw, sh, sw, sh)
+    qt.write(src, t16x2_tile(pic, sw, sh))
+    check('VPE: a 16x2-tiled source (0x008 [12:10] 7) is read as tiles: the '
+          'same picture as its raster copy', job(sw, sh, sw, sh, g8=7 << 10),
+          plain)
+    qt.write(src, pic)
+    got = job(sw, sh, sw, sh, ofmt=5)
+    check('VPE: output format 5 ("420HEVC") writes 16x2 tiles',
+          t16x2_untile(got, sw, sh), plain)
+    job(sw, sh, sw, sh, ofmt=0)
+    check('VPE: output format 0 writes packed 4:2:2 (Cb Y0 Cr Y1), each '
+          'row its chroma', qt.read(dst, sw * sh * 2),
+          bytes(v for y in range(sh) for x in range(0, sw, 2)
+                for v in (pic[sw * sh + y // 2 * sw + x], pic[y * sw + x],
+                          pic[sw * sh + y // 2 * sw + x + 1],
+                          pic[y * sw + x + 1])))
+
+    # ---- TMNR: the noise model, the 3D LUT, dithering, false colour,
+    # the motion buffers
+    sw, sh = 16, 8
+    mtn = 0x01780000
+
+    def tmnr(cur, pre, regs, g8=4 << 10 | 4):
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        return job(sw, sh, sw, sh, g8=g8, en=1 << 5, extra=[
+            (0x170, 3), (0x174, 30 << 8 | 20), (0x17C, 16), (0x178, 0),
+            (0x238, 0), (0x200, 0), (0x224, 0), (0x20C, 0), (0x218, 0),
+            (0x230, 0), (0x234, 0), (0x180 + 8 * 3, 0), (0x310, ref),
+            (0x314, 0), (0x318, refw), (0x31C, 0), (0x320, 0), (0x328, 0),
+            (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+            (0x808, 1 << 31 | sw << 16)] + regs)
+    grey = bytes([0x80] * (sw * sh // 2))
+    cur = bytes([110] * (sw * sh)) + grey
+    far = bytes([70] * (sw * sh)) + grey
+    got = (tmnr(cur, far, [])[0],
+           tmnr(cur, far, [(0x180 + 8 * 3, 128 << 16)])[0])
+    check('VPE TMNR noise model: a difference of 40 is motion (above k2 30) '
+          'unless band 3\'s noise std (0x198 [31:16]) is 128: 40 * 64 / 128 '
+          '= 20, below k1: then the pixel moves half way',
+          got, (110, 110 - 40 * 128 // 256))
+    near = bytes([100] * (sw * sh)) + grey
+    got = tmnr(cur, near, [(0x20C, 4 | 8 << 8 | 12 << 16 | 16 << 24),
+                           (0x218, 64 | 32 << 8 | 16 << 16)])[0]
+    check('VPE TMNR 3D LUT: thresholds 4 / 8 / 12 / 16 (0x20C), weights '
+          '64 / 32 / 16 / 0 (0x218): a difference of 10 takes 96/256 of the '
+          'blend', got, 110 + int(-10 * (128 * 96 // 256) / 256))
+    vals = []
+    for seed in (1, 2, 1):
+        got = tmnr(cur, near, [(0x17C, 8), (0x178, 1 << 4 | 2 << 5),
+                               (0x228, seed), (0x22C, seed * 7)])
+        vals.append(got[:sw * sh])
+    check('VPE TMNR dithering (0x178 [4], 2 bits for Y): 106.7 rounds to '
+          '106 or 107 by the seeds (0x228 / 0x22C), the same seeds the same',
+          (set(vals[0]) == {106, 107}, vals[0] != vals[1], vals[0] == vals[2]),
+          (True, True, True))
+    edge = bytes(([60] * 8 + [200] * 8) * sh) + bytes([200] * (sw * sh // 2))
+    got = tmnr(edge, edge, [(0x17C, 0), (0x234, 1 | 8 << 4 | 20 << 8)],
+               g8=4 << 10)
+    check('VPE TMNR false-colour suppression (0x234: strength 8, threshold '
+          '20): chroma on the luma edge halves toward 128, flat chroma stays',
+          (got[sw * sh + 2 * sw + 8], got[sw * sh + 2 * sw + 2]),
+          (128 + 72 * 8 // 16, 200))
+    half = bytes(([100] * 8 + [20] * 8) * sh) + grey
+    qt.write(mtn, b'\xEE' * 32)
+    tmnr(cur, half, [(0x328, mtn)])
+    check('VPE TMNR motion buffer write (0x328): a bit per 8x8 block, set '
+          'where the mean difference is above k1 (block 1: 90)',
+          qt.read(mtn, 2), b'\x02\x00')
+    got = tmnr(cur, near, [(0x320, mtn)])
+    check('VPE TMNR motion buffer read (0x320): a block that moved before '
+          'takes half the 3D weight', (got[0], got[8]),
+          (110 + int(-10 * 128 / 256), 110 + int(-10 * 64 / 256)))
 
     # ---- range conversion of an output ([9:8] 2: full to limited)
     qt.write(src, bytes([0, 255] * (sw * sh // 2)) +
@@ -6779,6 +6920,180 @@ def from422(px, w, h):
     return bytes(out)
 
 
+def test_nt98323_vpe321_more(qemu):
+    """NA51068's VPE321: macroblock-scan and 16x2-tiled sources (0x008
+    [12:10] 1 / 5 / 6), a YUV422 MB copy, bitmap masks (0x004 [6], a
+    window's [3:2], the 2-bit map at 0x338) and motion detection (0x004
+    [5]: the event and level maps, the statistics, tamper and scene
+    change in 0x400 [8] / [9])"""
+    print('nt98323: VPE321 tiled sources, MB copies, bitmap masks, MD')
+    vpe, ll, src, dst = 0xFE2A0000, 0x01100000, 0x01200000, 0x01400000
+    evt, evt1, sta, lvm, bmp = 0x01600000, 0x01610000, 0x01620000, \
+        0x01630000, 0x01640000
+    qt = QTest(qemu, 'nt98323')
+
+    def run(regs):
+        qt.write(ll, b''.join(struct.pack('<II', v, 0x8F000000 | o)
+                              for o, v in regs) + struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x404, 4)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+
+    def job(sw, sh, fmt, en=1, g8=0, extra=(), nv12=True, tiles=0):
+        """the whole sw x sh source (format fmt) 1:1 into a frame"""
+        n = sw * sh * 3 // 2 if nv12 else sw * sh * 2
+        qt.write(dst, b'\xEE' * n)
+        run([(0x004, en), (0x008, fmt << 10 | g8), (0x010, sh << 16 | sw),
+             (0x01C, sh), (0x020, 0), (0x800, sw), (0x80C, 0),
+             (0x260, 0x804010), (0x264, 0x30F0A0), (0x268, 0x2050E0),
+             (0x26C, 0x90A0B0),
+             (0x500, 1 | (nv12 << 11) | 1 << 12), (0x504, tiles << 8),
+             (0x508, sh), (0x50C, sh << 16 | sw), (0x510, sh << 16),
+             (0x514, sh << 16), (0x518, 0), (0x51C, 0), (0x600, sw),
+             (0x604, sw << 16), (0x608, sw << 16), (0x60C, 0), (0x610, 0),
+             (0x614, sw << 16), (0x580, 0), (0xC00, 0), (0xC80, 0),
+             (0xA00, 0), (0x3C0, 0), (0x3C4, 0), (0x304, src),
+             (0x340, dst)] + list(extra))
+        return qt.read(dst, n)
+
+    try:
+        sw, sh = 32, 16
+        rnd = random.Random(41)
+        nv = bytes(rnd.randrange(256) for _ in range(sw * sh * 3 // 2))
+        p422 = bytes(rnd.randrange(256) for _ in range(sw * sh * 2))
+        qt.write(src, nv)
+        plain = job(sw, sh, 4)
+        qt.write(src, mb_tile(nv, sw, sh))
+        check('VPE321: a YUV420 MB source (format 5) is read in 16x16 '
+              'tiles: the plain picture', job(sw, sh, 5), plain)
+        qt.write(src, t16x2_tile(nv, sw, sh))
+        check('VPE321: an H.265 source (format 6, the decoder\'s 16x2 '
+              'tiles) likewise', job(sw, sh, 6), plain)
+        qt.write(src, p422)
+        plain = job(sw, sh, 0, nv12=False)
+        qt.write(src, mb422_tile(p422, sw, sh))
+        check('VPE321: a YUV422 MB source (format 1): packed pairs in '
+              '16x16-pixel tiles', job(sw, sh, 1, nv12=False), plain)
+        qt.write(src, p422)
+        got = job(sw, sh, 0, nv12=False, tiles=1)
+        check('VPE321: a copy in tiles without [11] (YUV422 MB) is the '
+              'packed copy in 16x16-pixel tiles',
+              mb422_untile(got, sw, sh), plain)
+
+        # ---- bitmap masks: 2 bits an entry, 16 to a word, step 0 (an
+        # entry 2x2 pixels); entry (2, 1) = 1, (5, 2) = 2
+        sw, sh = 16, 8
+        qt.write(src, p422[:sw * sh * 2])
+        pic = p422[:sw * sh * 2]
+        words = [0] * 4
+        words[1] |= 1 << 4
+        words[2] |= 2 << 10
+        qt.write(bmp, struct.pack('<4I', *words))
+        pal = {1: (0xA0, 0xF0, 0x30), 2: (0xE0, 0x50, 0x20),
+               3: (0xB0, 0xA0, 0x90)}
+
+        def ent(x, y):
+            return {(2, 1): 1, (5, 2): 2}.get((x // 2, y // 2), 0)
+
+        def want(f):
+            return from422(lambda x, y: f(x, y, px422(pic, sw, x, y)), sw, sh)
+        bm = [(0x338, bmp), (0xA04, 4 << 16 | 16)]
+        got = job(sw, sh, 0, en=1 | 1 << 6, nv12=False, extra=bm)
+        check('VPE321 bitmap: the default bitmap (0x004 [6], did 0) paints '
+              'each hit entry\'s pixels in its palette entry',
+              got, want(lambda x, y, p: pal[ent(x, y)] if ent(x, y) else p))
+        whole = [(0, 0), (0, 8), (16, 8), (16, 0)]
+        got = job(sw, sh, 0, en=1 | 1 << 8, nv12=False, extra=bm +
+                  mask_regs(0, whole, 1 << 2 | 3 << 4))
+        check('VPE321 bitmap: a window with HIT_PAL ([3:2] 1) masks only '
+              'the hit pixels, in its own entry (3)',
+              got, want(lambda x, y, p: pal[3] if ent(x, y) else p))
+        got = job(sw, sh, 0, en=1 | 1 << 8, nv12=False, extra=bm +
+                  mask_regs(0, whole, 2 << 2 | 3 << 4))
+        check('VPE321 bitmap: HIT_MAP ([3:2] 2): the hit pixels in the '
+              'entry the map gives', got,
+              want(lambda x, y, p: pal[ent(x, y)] if ent(x, y) else p))
+
+        # ---- motion detection: 64x48 NV12 in 16x16 windows, 4 x 3
+        sw, sh = 64, 48
+
+        def frame(f):
+            return bytes(f(x, y) for y in range(sh) for x in range(sw)) + \
+                bytes([0x80] * (sw * sh // 2))
+        tex = frame(lambda x, y: 100 + ((x ^ y) & 7))
+        lv = [(0x28C, 0x2000 | (0x8000 - 0x2000) << 16), (0x290, 0),
+              (0x294, 150 | 100 << 8 | 100 << 24), (0x298, 50 | 50 << 16)]
+        mdr = [(0x280, 0), (0x024, 4 << 16), (0x028, 3 << 16),
+               (0x80C, 4 << 16), (0x324, evt), (0x328, evt1), (0x32C, sta),
+               (0x330, sta), (0x334, lvm), (0x288, 50 | 60 << 8 | 80 << 16 |
+                                             70 << 24)] + lv
+
+        def md(pic, upd=0, clr=False, c4=64 << 24, dup=1, extra=()):
+            qt.write(src, pic)
+            job(sw, sh, 4, en=1 | 1 << 5 | dup << 16, g8=clr << 23,
+                extra=mdr + [(0x284, upd << 1 | c4)] + list(extra))
+            m = qt.read(evt, 3 * 32)
+            return ([m[32 * r] for r in range(3)],
+                    qt.readl(vpe + 0x400) >> 8 & 3)
+        qt.write(evt, bytes(4 * 32))
+        qt.write(evt1, bytes(4 * 32))
+        qt.write(sta, bytes(12 * 32))
+        qt.write(lvm, bytes(3 * 32))
+        got = md(tex)
+        check('VPE321 MD: the first frame learns (no event: both bits 1 for '
+              'all 4 windows of a row; row r in slot r + 1, slot 0 row 0)',
+              got, ([0xFF, 0xFF, 0xFF], 0))
+        check('the statistics: 32 bytes a window, the model\'s tag and the '
+              'window\'s mean luma x 16',
+              (qt.read(sta, 4), qt.readl(sta + 4) // 16), (b'MDD1', 103))
+        check('a still frame: no event', md(tex), ([0xFF, 0xFF, 0xFF], 0))
+        moved = frame(lambda x, y: 220 if 32 <= x < 48 and 16 <= y < 32 else
+                      100 + ((x ^ y) & 7))
+        got = md(moved, dup=2)
+        check('VPE321 MD: window (2, 1) changed: its two bits 0 (learning '
+              'and difference events), in slot 2; no scene change',
+              got, ([0xFF, 0xFF, 0xCF], 0))
+        check('md_evt_duplicate 2: the copy at 0x328', qt.read(evt1 + 64, 1),
+              b'\xcf')
+        check('md_clr (0x008 [23]) learns the frame again: no event',
+              md(moved, clr=True), ([0xFF, 0xFF, 0xFF], 0))
+        md(tex, clr=True)
+        grey = frame(lambda x, y: 150 if 32 <= x < 48 and 16 <= y < 32 else
+                     100 + ((x ^ y) & 7))
+        lv1 = [(0x2A4, 255 | 0x7FF << 8), (0x2A8, 0xFFF)]
+        got = [md(grey, extra=lv1)[0][2]]
+        md(tex, clr=True)
+        qt.write(lvm + 32, struct.pack('<I', 1 << 4))   # row 1 window 2: 1
+        got.append(md(grey, extra=lv1)[0][2])
+        check('the level map (0x334, 2 bits a window): a change of 46 is '
+              'both events at level 0 (lum_diff_th 150: 37.5, gm_md2_th 50), '
+              'none with window (2, 1) at level 1 (255, 4095)', got,
+              [0xCF, 0xFF])
+        qt.write(lvm, bytes(3 * 32))
+        got = md(frame(lambda x, y: 30 + ((x ^ y) & 7)))
+        check('every window darker: all events, scene change (0x400 [9]: '
+              'more than 64 % of the windows)', got, ([0, 0, 0], 2))
+        md(tex, clr=True)
+        got = md(frame(lambda x, y: 20), c4=1 << 16 | 100 << 24)
+        check('tamper (0x400 [8]), md_tamper_type 1: more than 70 % of the '
+              'windows darker than 80', got[1], 1)
+        md(frame(lambda x, y: 80 + ((x ^ y) & 1) * 60), clr=True)
+        got = md(frame(lambda x, y: 100), c4=100 << 24)
+        check('tamper, type 0: more than 60 % lost their texture (from at '
+              'least 50 / 4)', got[1], 1)
+        # learning: md2_upd_on with alpha 1/4: the mean moves toward 160
+        md(tex, clr=True)
+        before = qt.readl(sta + 4)
+        md(frame(lambda x, y: 160 + ((x ^ y) & 7)), upd=1)
+        check('md2_upd_on (0x284 [1]): the background mean (x 16) moves '
+              'alpha / 32768 of the way (1/4) to 163.5', qt.readl(sta + 4),
+              (before * 0x6000 + 2616 * 0x2000) // 32768)
+    finally:
+        qt.close()
+
+
 def test_nt98323_vpe321_pixels(qemu):
     """NA51068's VPE321 pre-scaler work (nvt-engine work=vpe321,
     nvt-vpe-pix.c.inc): the source turned and flipped with the processed
@@ -7976,6 +8291,174 @@ def test_osg_drawing(qt, osg, pic, name):
                       (a * 4 + P[o + 1] * 4) // 8,
                       (avg(crs) * 4 + P[o + 2] * 4) // 8,
                       (a * 4 + P[o + 3] * 4) // 8]))
+
+
+def mb422_untile(mb, w, h):
+    """packed 4:2:2 (Cb Y0 Cr Y1) from YUV422 MB: tiles of 16x16 pixels,
+    32 bytes by 16 rows (512), raster order (nvt-engine's PIC_MB)"""
+    out = bytearray(w * h * 2)
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w * 2 + tx * 32
+                out[o:o + 32] = mb[ty * w * 32 + tx * 512 + r * 32:][:32]
+    return bytes(out)
+
+
+def mb422_tile(raw, w, h):
+    """YUV422 MB from packed 4:2:2 (mb422_untile's inverse)"""
+    out = bytearray(len(raw))
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w * 2 + tx * 32
+                out[ty * w * 32 + tx * 512 + r * 32:
+                    ty * w * 32 + tx * 512 + r * 32 + 32] = raw[o:o + 32]
+    return bytes(out)
+
+
+def test_osg_mb(qt, osg, pic, name, ll_hi):
+    """The OSG on macroblock-scan targets (GLB [15:14], nvt-engine's
+    PIC_MB: YUV420 MB as NA51068's JPEG source, YUV422 MB as packed
+    tiles) and the rotation pass (list command 0x3, GLB [4] single fire):
+    a graphic turned 90 / 270 degrees through the ROT work buffer"""
+    print('%s: OSG on MB targets, the rotation pass' % name)
+    tw, th = 32, 32
+    img, wb, ll = pic + 0x10000, pic + 0x20000, pic + 0x30000
+    raw = pic + 0x40000
+    cst = (0x000F4B26, 0x0041D5EA, 0x00F5C941)
+    rnd = random.Random(31)
+    base = bytes(rnd.randrange(256) for _ in range(tw * th * 3 // 2))
+    base422 = bytes(rnd.randrange(256) for _ in range(tw * th * 2))
+
+    def fire(glb, regs, rot_pass=False):
+        for o, v in regs + [(0x040, cst[0]), (0x044, cst[1]),
+                            (0x048, cst[2])]:
+            qt.writel(osg + o, v)
+        if rot_pass:
+            qt.writel(osg + 0x000, 0x60001 | 1 << 3 | 1 << 4 | glb)
+            qt.step(5 * 1000 * 1000)
+            qt.writel(osg + 0x70, 1)
+        qt.writel(osg + 0x000, 0x60001 | 1 << 3 | glb)
+        qt.step(5 * 1000 * 1000)
+        ok = qt.readl(osg + 0x70) & 1
+        qt.writel(osg + 0x70, 1)
+        return ok
+
+    def both(glb, regs, i420=True):
+        """the job on a raster target and on an MB one: (raster, MB
+        untiled)"""
+        f = 1 << 13 if i420 else 0
+        n = tw * th * 3 // 2 if i420 else tw * th * 2
+        qt.write(raw, base if i420 else base422)
+        fire(glb | f, [(0x010, raw), (0x00C, th), (0x014, tw)] + regs)
+        a = qt.read(raw, n)
+        qt.write(pic, mb_tile(base, tw, th) if i420 else
+                 mb422_tile(base422, tw, th))
+        fire(glb | f | 1 << 14, [(0x010, pic), (0x00C, th), (0x014, tw)] +
+             regs)
+        b = qt.read(pic, n)
+        return a, mb_untile(b, tw, th) if i420 else mb422_untile(b, tw, th)
+
+    a, b = both(1 << 7, [(0x01C, 6 << 16 | 20), (0x020, 9 << 16 | 6),
+                         (0x028, 0x50A060B0), (0x024, 5 << 4)])
+    check('OSG MB target (GLB [15:14] 1): a mask across tiles is the raster '
+          'mask in YUV420 MB (luma 16x16, CbCr 16x8 tiles)',
+          (b == a, a != base), (True, True))
+    a, b = both(1 << 7, [(0x01C, 6 << 16 | 20), (0x020, 9 << 16 | 6),
+                         (0x028, 0x50A060B0), (0x024, 7 << 4 | 1 << 16)],
+                i420=False)
+    check('a hollow mask on a YUV422 MB target (packed pairs in 16x16-pixel '
+          'tiles of 512 bytes): the raster one, tiled',
+          (b == a, a != base422), (True, True))
+    a, b = both(2 << 7, [(0x01C, 16 << 16 | 24), (0x020, 8 << 16 | 4),
+                         (0x024, 7 << 4)])
+    check('a mosaic (8x8 blocks) on YUV420 MB: the raster mosaic, tiled',
+          (b == a, a != base), (True, True))
+    gw, gh = 6, 4
+    gpix = [0xFF000000 | rnd.randrange(1 << 24) for _ in range(gw * gh)]
+    gpix[3] = 0x00123456                    # a transparent pixel
+    qt.write(img, struct.pack('<%dI' % (gw * gh), *gpix))
+    a, b = both(1 << 26, [(0x018, img), (0x01C, gh << 16 | gw),
+                          (0x020, 10 << 16 | 12), (0x024, 7 << 4)])
+    check('an ARGB8888 graphic on YUV420 MB (no rotation): the raster one, '
+          'tiled', (b == a, a != base), (True, True))
+
+    # turned graphics: ROT_MODE 3 (90 degrees clockwise) and 2 (270), by
+    # a list (writes, 0x3 the rotation pass, 0x2 the blend, the end)
+    def turned(rot):
+        """the graphic turned: (w, h, pixels) as drawn"""
+        out = []
+        for v in range(gw):
+            for u in range(gh):
+                x, y = (v, gh - 1 - u) if rot == 3 else (gw - 1 - v, u)
+                out.append(gpix[y * gw + x])
+        return gh, gw, out
+
+    def ow(o, v):
+        return struct.pack('<II', v, 0x8000F000 | o)
+    for rot, deg in ((3, '90 (clockwise)'), (2, '270')):
+        dw, dh, tp = turned(rot)
+        # the reference: the host-turned graphic drawn unturned on raster
+        qt.write(img + 0x1000, struct.pack('<%dI' % (dw * dh), *tp))
+        qt.write(raw, base)
+        fire(1 << 26 | 1 << 13, [(0x010, raw), (0x00C, th), (0x014, tw),
+                                 (0x018, img + 0x1000),
+                                 (0x01C, dh << 16 | dw),
+                                 (0x020, 6 << 16 | 20), (0x024, 7 << 4)])
+        want = qt.read(raw, tw * th * 3 // 2)
+        qt.write(pic, mb_tile(base, tw, th))
+        qt.write(wb, b'\xEE' * 1024)
+        glb = 0x50003 | 1 << 26 | 1 << 13 | rot << 14
+        lst = (ow(0x000, glb) + ow(0x010, pic) + ow(0x00C, th) +
+               ow(0x014, tw) + ow(0x018, img) + ow(0x01C, gh << 16 | gw) +
+               ow(0x020, 6 << 16 | 20) + ow(0x024, 7 << 4) +
+               ow(0x040, cst[0]) + ow(0x044, cst[1]) + ow(0x048, cst[2]) +
+               ow(0x050, wb) + struct.pack('<II', 0, 0x30000000) +
+               struct.pack('<II', 0, 0x20000000) + struct.pack('<II', 0, 0))
+        qt.write(ll, lst)
+        if ll_hi:
+            qt.writel(osg + ll_hi, 0)
+        qt.writel(osg + 0x030, ll)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(osg + 0x70, 1)
+        got = mb_untile(qt.read(pic, tw * th * 3 // 2), tw, th)
+        blk = struct.unpack('<%dI' % (16 * dh), qt.read(wb, 4 * 16 * dh))
+        check('OSG ROT_MODE %d: the rotation pass (0x3) writes the graphic '
+              'turned %s into ROT (16x16 blocks, ARGB8888 4 bytes)' %
+              (rot, deg), [blk[v * 16 + u] for v in range(dh)
+                           for u in range(dw)], tp)
+        check('and the blend draws it from there on the MB target: the '
+              'host-turned graphic, %dx%d' % (dw, dh), got, want)
+    # single fire: GLB [4] + FIRE the rotation pass, FIRE the blend
+    qt.write(pic, mb_tile(base, tw, th))
+    qt.write(wb, b'\xEE' * 1024)
+    fire(1 << 26 | 1 << 13 | 3 << 14,
+         [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+          (0x01C, gh << 16 | gw), (0x020, 6 << 16 | 20), (0x024, 7 << 4),
+          (0x050, wb)], rot_pass=True)
+    dw, dh, tp = turned(3)
+    qt.write(img + 0x1000, struct.pack('<%dI' % (dw * dh), *tp))
+    qt.write(raw, base)
+    fire(1 << 26 | 1 << 13, [(0x010, raw), (0x00C, th), (0x014, tw),
+                             (0x018, img + 0x1000), (0x01C, dh << 16 | dw),
+                             (0x020, 6 << 16 | 20), (0x024, 7 << 4)])
+    check('OSG single fire: GLB [4] + FIRE (the rotation pass), then FIRE '
+          '(the blend): the turned graphic',
+          mb_untile(qt.read(pic, tw * th * 3 // 2), tw, th),
+          qt.read(raw, tw * th * 3 // 2))
+    # a palette graphic keeps its indexes in the buffer, a byte each
+    qt.write(img, bytes([0x21, 0x03]))          # 4 x 1, 4 bits: 1 2 3 0
+    qt.write(pic, mb_tile(base, tw, th))
+    qt.write(wb, b'\xEE' * 64)
+    fire(4 << 26 | 1 << 13 | 2 << 14,
+         [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+          (0x01C, 1 << 16 | 4), (0x020, 0 << 16 | 0), (0x024, 0),
+          (0x300, 0), (0x304, 0xFFFFFFFF), (0x308, 0xFFFF0000),
+          (0x30C, 0xFF00FF00), (0x050, wb)], rot_pass=True)
+    check('OSG ROT_MODE 2, a 4-bit palette graphic 4x1: the buffer holds '
+          'its indexes turned 270 (a column, bottom to top)',
+          [qt.read(wb + 16 * v, 1)[0] for v in range(4)], [0, 3, 2, 1])
 
 
 def test_nt98323_dec(qemu):
@@ -11144,6 +11627,7 @@ def run(args, tmp):
             test_vpe_16x2(qt)
             test_na51103_vp_engines(qt)
             test_osg_drawing(qt, 0x2F0300000, 0x01600000, 'nt98332')
+            test_osg_mb(qt, 0x2F0300000, 0x01600000, 'nt98332', 0x340)
             test_na51103_vpe_pixels(qt)
             test_na51103_age(qt)
             test_na51103_loader_models(qt)
@@ -11181,9 +11665,11 @@ def run(args, tmp):
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
     test_nt98323_vpe321_pixels(args.qemu)
+    test_nt98323_vpe321_more(args.qemu)
     qt = QTest(args.qemu, 'nt98323')
     try:
         test_osg_drawing(qt, 0xFD100000, 0x01600000, 'nt98323')
+        test_osg_mb(qt, 0xFD100000, 0x01600000, 'nt98323', 0)
     finally:
         qt.close()
     test_nt98323_dei321(args.qemu)
