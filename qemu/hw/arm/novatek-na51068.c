@@ -1223,6 +1223,10 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         qdev_prop_set_bit(dev, "phy-pages", true);
         qdev_prop_set_uint32(dev, "phy-offset", 0x8000);
         qdev_prop_set_bit(dev, "vref-strobe", true);
+        /* the PHY's per-lane sweep and QSEN are NA51090's */
+        qdev_prop_set_bit(dev, "psdk", true);
+        qdev_prop_set_bit(dev, "qsen-match", true);
+        qdev_prop_set_bit(dev, "na51090", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0,
                                 n ? 0xFD600000 : 0xFC400000, 1);

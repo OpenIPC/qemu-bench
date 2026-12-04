@@ -4331,6 +4331,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_uint32(dev, "phy-offset", 0x8000);
         qdev_prop_set_bit(dev, "qsen-match", true);
         qdev_prop_set_bit(dev, "na51090", m->a53s == 4);
+        qdev_prop_set_bit(dev, "psdk", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->ddrc[n], 1);
     }

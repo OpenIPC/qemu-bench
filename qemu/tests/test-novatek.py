@@ -8084,10 +8084,98 @@ def test_loader_models(qemu, tmp):
         qt.close()
 
 
+def ddr_phy(qt, phy):
+    """page select, a lane's gate (position coarse * 16 + ((fine - 13) &
+    15)), a register of the paged PHY at phy"""
+    def page(n):
+        qt.writel(phy + 0x3F8, n)
+
+    def gate(lane, pos):
+        coarse, fine = pos >> 4, ((pos & 15) + 13) & 15
+        sh = lane % 2 * 4
+        page(2)
+        r = phy + (0xBB + lane // 2) * 4
+        qt.writel(r, (qt.readl(r) & ~(0xF << sh)) | coarse << sh)
+        page(0)
+        r = phy + (0xD2 + lane // 2) * 4
+        qt.writel(r, (qt.readl(r) & ~(0xF << sh)) | fine << sh)
+
+    def reg(p, n):
+        page(p)
+        return qt.readl(phy + 4 * n)
+    return page, gate, reg
+
+
+def test_ddr_window(qemu, qemu_aarch64):
+    """nvt-ddrc's results follow its good window (gate-lo / gate-hi): QSEN
+    matches and finds its edge inside it, psdk passes when there is one,
+    the testers fail when a trained lane is outside it; an empty window is
+    DRAM that cannot be read back."""
+    print('nvt-ddrc: the good window, and a failing DRAM')
+    if os.path.exists(qemu_aarch64):
+        qt = QTest(qemu_aarch64, 'nt98332',
+                   ['-global', 'nvt-ddrc.gate-lo=0x20',
+                    '-global', 'nvt-ddrc.gate-hi=0x40'])
+        try:
+            page, gate, reg = ddr_phy(qt, 0x2F00E8000)
+            gate(0, 0x28)
+            got = (reg(3, 0x71), reg(0, 0xB6) & 1)
+            gate(0, 0x30)
+            got += (reg(3, 0x71), reg(0, 0xB6) & 1)
+            gate(0, 0x58)
+            got += (reg(3, 0x71),)
+            check('NA51103, window 0x20..0x40: matched at 0x28 (level 1) '
+                  'and 0x30 (level 0, past the middle), not at 0x58', got,
+                  (0xFF, 1, 0xFF, 0, 0))
+            check('lane 0 trained at 0x58: the tester fails',
+                  qt.readl(0x2F00A80A0) & 3, 2)
+            gate(0, 0x38)
+            check('at 0x38: it passes', qt.readl(0x2F00A80A0) & 3, 1)
+        finally:
+            qt.close()
+        qt = QTest(qemu_aarch64, 'nt98332',
+                   ['-global', 'nvt-ddrc.gate-lo=0x100',
+                    '-global', 'nvt-ddrc.gate-hi=0'])
+        try:
+            page, gate, reg = ddr_phy(qt, 0x2F00E8000)
+            matched = []
+            for pos in range(0, 0x100, 8):
+                gate(0, pos)
+                matched.append(reg(3, 0x71))
+            check('NA51103, no window: nothing ever matches',
+                  sorted(set(matched)), [0])
+            check('psdk: 0x01 not 0x78, error counts, 0x06 bit 7 set',
+                  (reg(3, 0x01), reg(3, 0x02), reg(3, 0x06) & 0x80),
+                  (0, 0xFF, 0x80))
+            check('the tester fails', qt.readl(0x2F00A80A0) & 3, 2)
+        finally:
+            qt.close()
+    for extra, good in (([], True), (['-global', 'nvt-ddrc.gate-lo=0x100',
+                                      '-global', 'nvt-ddrc.gate-hi=0'],
+                                     False)):
+        qt = QTest(qemu, 'nt98323', extra)
+        try:
+            page, gate, reg = ddr_phy(qt, 0xFC408000)
+            page(3)
+            qt.writel(0xFC408000, 3)
+            check('NA51068 (%s): psdk %s' %
+                  ('default' if good else 'no window',
+                   'passes' if good else 'fails'),
+                  (reg(3, 0x00) & 0x80, reg(3, 0x01), reg(3, 0x02)),
+                  (0x80, 0x78, 0) if good else (0x80, 0, 0xFF))
+            check('NA51068: QSEN\'s burst read-back of the pattern 0xAA %s'
+                  % ('echoed' if good else 'not echoed'),
+                  [reg(3, r) for r in range(0x70, 0x74)],
+                  [0xFF, 0, 0xFF, 0] if good else [0] * 4)
+        finally:
+            qt.close()
+
+
 def test_na51103_loader_models(qt):
     """NA51103's real-loader models: QSEN's per-lane compare and gate level,
-    the DRAM arbiters' testers, the 64-bit read of the BL31 entry."""
-    print('nt98332: QSEN read-gate training, DRAM testers, TOP 64-bit')
+    the per-lane sweep (psdk), the DRAM arbiters' testers following the
+    trained lanes, the 64-bit read of the BL31 entry."""
+    print('nt98332: QSEN read-gate training, psdk, DRAM testers, TOP 64-bit')
     phy = 0x2F00E8000
     def page(n):
         qt.writel(phy + 0x3F8, n)
@@ -8115,10 +8203,25 @@ def test_na51103_loader_models(qt):
     page(3)
     check('QSEN: past the edge, still matched, the level 0',
           (qt.readl(phy + 0x79 * 4), b6), (0xFF, 0))
+    # lanes 0 and 1 trained (their compares read): both in the window
+    gate(0, 5, 5)
     for base in (0x2F00A0000, 0x2F0110000, 0x2F0510000):
         qt.writel(base + 0x805C, 7)
         check('DRAM tester at 0x%X: started, done and passed' % base,
               (qt.readl(base + 0x805C), qt.readl(base + 0x80A0) & 3), (0, 1))
+    gate(0, 0xC, 5)
+    check('a trained lane left outside the window (0xC8): the tester fails',
+          qt.readl(0x2F00A0000 + 0x80A0) & 3, 2)
+    gate(0, 5, 5)
+    check('back inside: it passes', qt.readl(0x2F00A0000 + 0x80A0) & 3, 1)
+    page(3)
+    qt.writel(phy + 0x00, 3)
+    check('psdk (page 3 0x00 [1:0]): done, 0x01 = 0x78, no errors, 0x06 '
+          'bit 7 clear', (qt.readl(phy) & 0x80, qt.readl(phy + 4),
+                          [qt.readl(phy + 4 * r) for r in range(2, 6)],
+                          qt.readl(phy + 6 * 4) & 0x80),
+          (0x80, 0x78, [0] * 4, 0))
+    page(0)
     qt.writel(0x2F0011200, 0x01F00000)
     qt.writel(0x2F0011204, 0x2)
     check('TOP 0x1200: one 64-bit load reads both words',
@@ -9093,6 +9196,7 @@ def run(args, tmp):
     test_nt98323_vpe321_pixels(args.qemu)
     test_nt98323_dei321(args.qemu)
     test_nt98323_tse(args.qemu)
+    test_ddr_window(args.qemu, args.qemu_aarch64)
     test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
