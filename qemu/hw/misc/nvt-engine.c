@@ -125,15 +125,32 @@
  *          each 4:2:0 UV plane follows its Y plane, at address + line
  *          offset * height
  *
- * work=osg: the OSG's masks (docs/osg.md; osg_drv_eng_gen_*), raster
- * targets only (GLB [15:14] 0, [11] 0): GLB [8:7] = 1 is a mask, GLB [13]
- * a 4:2:0 semi-planar target (Cb first), else 4:2:2 packed Cb Y0 Cr Y1;
- * TAR1 0x010 the target, TAR2 0x014 [12:0] its width, TAR0 0x00C [12:0]
- * its height; GRA1 0x01C [12:0] / [28:16] the mask's width / height at
- * DSP0 0x020 [12:0] / [28:16]; MSK 0x028 [7:0] Cb, [15:8] Y0, [23:16] Cr,
- * [31:24] Y1; DSP1 0x024 [6:4] the alpha (0..6 eighths, 7 opaque),
- * [16] hollow with a [18:17] 2 / 4 / 6 / 8-pixel border.  Graphics and
- * mosaics only complete.
+ * work=osg: the OSG's drawing (docs/osg.md; osg_drv_eng_gen_*), raster
+ * targets only (GLB [15:14] 0, [11] 0; MB and SCE targets are left as
+ * they are): GLB [13] a 4:2:0 semi-planar target (Cb first), else 4:2:2
+ * packed Cb Y0 Cr Y1; TAR1 0x010 the target, TAR2 0x014 [12:0] its
+ * width, TAR0 0x00C [12:0] its height; GRA1 0x01C [12:0] / [28:16] the
+ * window's width / height at DSP0 0x020 [12:0] / [28:16]; DSP1 0x024
+ * [6:4] the foreground alpha step (0..6 eighths, 7 opaque).  GLB [8:7]
+ * the operation:
+ *   1 mask: MSK 0x028 [7:0] Cb, [15:8] Y0, [23:16] Cr, [31:24] Y1; DSP1
+ *     [16] hollow with a [18:17] 2 / 4 / 6 / 8-pixel border
+ *   0 graphic: GRA0 0x018 the picture (lines packed, a 1/2/4-bit line
+ *     rounded up to a byte), GLB [28:26] its format: 0 ARGB1555 (A set:
+ *     the foreground step, clear: DSP1 [2:0] the background one), 1
+ *     ARGB8888, 2 / 3 / 4 1 / 2 / 4 bits a pixel (the lowest bits of a
+ *     byte first) through PAL0..15 0x300.. (B G R A bytes), these three
+ *     with their own 8-bit alpha; GLB [23] the colour key CKEY 0x060 (B G
+ *     R A bytes; [2] compares alpha too) takes its pixels out; RGB to
+ *     YCbCr through CST0..2 0x040.. (signed 8-bit weights / 128, Cb and Cr
+ *     + 128); a 4:2:0 / 4:2:2 target's chroma from each pair's even pixel
+ *     (on the even line); GLB [4] (a rotation pass, MB targets only)
+ *     draws nothing
+ *   2 mosaic: blocks of 8 << DSP1 [21:20] from the window's corner, each
+ *     its samples' rounded average inside the window
+ * The masks follow kdrv_osg exactly; the graphic's alpha and chroma
+ * sampling and the mosaic's averaging are this model's reading, not
+ * checked against the silicon.
  *
  * scaler=on (work=vpe) makes a job also do the VPE's pixel work, kdrv_vpe's
  * register layout (vpe_eng_set_*_buf_reg(); the open driver's
@@ -686,6 +703,26 @@ static void nvt_ssca_job(NvtEngineState *s)
 
 /* ---- OSG ---- */
 
+#define OSG_GLB             0x000
+#define OSG_TAR0            0x00C
+#define OSG_TAR1            0x010
+#define OSG_TAR2            0x014
+#define OSG_GRA0            0x018
+#define OSG_GRA1            0x01C
+#define OSG_DSP0            0x020
+#define OSG_DSP1            0x024
+#define OSG_MSK             0x028
+#define OSG_CST(n)          (0x040 + 4 * (n))
+#define OSG_CKEY            0x060
+#define OSG_PAL(n)          (0x300 + 4 * (n))
+#define OSG_ADDR_H          0x344
+
+#define OSG_GLB_KEY_ALPHA   (1u << 2)
+#define OSG_GLB_GRAPH_ROT   (1u << 4)
+#define OSG_GLB_SCE         (1u << 11)
+#define OSG_GLB_IMG_420     (1u << 13)
+#define OSG_GLB_KEY_EN      (1u << 23)
+
 static uint8_t osg_blend(uint8_t pix, uint8_t col, uint32_t alpha)
 {
     uint32_t a = alpha >= 7 ? 8 : alpha;
@@ -693,28 +730,56 @@ static uint8_t osg_blend(uint8_t pix, uint8_t col, uint32_t alpha)
     return (col * a + pix * (8 - a)) / 8;
 }
 
-/* one OSG job: a mask on a raster target; graphics and mosaics complete */
-static void nvt_osg_job(NvtEngineState *s)
+/* col over pix with weight w / 256 (eighths: osg_blend()'s result) */
+static uint8_t osg_mix(uint8_t pix, uint8_t col, uint32_t w)
 {
-    uint32_t glb = rd(s, 0x000), dsp1 = rd(s, 0x024), msk = rd(s, 0x028);
-    uint32_t tw = rd(s, 0x014) & 0x1FFF, th = rd(s, 0x00C) & 0x1FFF;
-    uint32_t mw = rd(s, 0x01C) & 0x1FFF, mh = (rd(s, 0x01C) >> 16) & 0x1FFF;
-    uint32_t mx = rd(s, 0x020) & 0x1FFF, my = (rd(s, 0x020) >> 16) & 0x1FFF;
+    return (col * w + pix * (256 - w)) >> 8;
+}
+
+/* a 3-bit alpha step (DSP1) as a weight: n eighths, 7 opaque */
+static uint32_t osg_step(uint32_t a)
+{
+    return a >= 7 ? 256 : a * 32;
+}
+
+/* the raster target: 4:2:0 semi-planar (Cb first) or 4:2:2 Cb Y0 Cr Y1 */
+typedef struct OsgTarget {
+    hwaddr t;
+    uint32_t tw, th;
+    bool i420;
+} OsgTarget;
+
+static bool osg_target(NvtEngineState *s, uint32_t glb, OsgTarget *o)
+{
+    o->t = rd(s, OSG_TAR1) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
+    o->tw = rd(s, OSG_TAR2) & 0x1FFF;
+    o->th = rd(s, OSG_TAR0) & 0x1FFF;
+    o->i420 = glb & OSG_GLB_IMG_420;
+    if (glb & ((3u << 14) | OSG_GLB_SCE)) {
+        qemu_log_mask(LOG_UNIMP, "%s: an MB / SCE target is not drawn\n",
+                      s->name);
+        return false;
+    }
+    return o->t && o->tw && o->th;
+}
+
+/* one OSG mask on a raster target */
+static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
+{
+    uint32_t dsp1 = rd(s, OSG_DSP1), msk = rd(s, OSG_MSK);
+    uint32_t tw = o->tw, th = o->th;
+    uint32_t mw = rd(s, OSG_GRA1) & 0x1FFF;
+    uint32_t mh = (rd(s, OSG_GRA1) >> 16) & 0x1FFF;
+    uint32_t mx = rd(s, OSG_DSP0) & 0x1FFF;
+    uint32_t my = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
     uint32_t alpha = (dsp1 >> 4) & 7, border = 2 * (((dsp1 >> 17) & 3) + 1);
-    bool hollow = dsp1 & (1u << 16), i420 = glb & (1u << 13);
-    hwaddr t = rd(s, 0x010) | ((hwaddr)(rd(s, 0x344) & 0xF) << 32);
+    bool hollow = dsp1 & (1u << 16), i420 = o->i420;
+    hwaddr t = o->t;
     uint8_t cb = msk, y0 = msk >> 8, cr = msk >> 16, y1 = msk >> 24;
     uint32_t stride = i420 ? tw : 2 * tw, x, y;
     g_autofree uint8_t *line = NULL;
 
-    if (((glb >> 7) & 3) != 1) {
-        return;
-    }
-    if (glb & ((3u << 14) | (1u << 11))) {
-        qemu_log_mask(LOG_UNIMP, "%s: mask on an MB / SCE target\n", s->name);
-        return;
-    }
-    if (!t || !tw || !th || !mw || !mh || mx >= tw || my >= th) {
+    if (!mw || !mh || mx >= tw || my >= th) {
         return;
     }
     mw = MIN(mw, tw - mx);
@@ -760,6 +825,285 @@ static void nvt_osg_job(NvtEngineState *s)
             }
             mem_write(a, line, tw);
         }
+    }
+}
+
+static int osg_sat(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/*
+ * A graphic's pixel: R, G, B as 8 bits, its weight over the target (0
+ * transparent .. 256 opaque) -- ARGB1555 takes the foreground alpha step
+ * where its A bit is set and the background one where it is clear,
+ * ARGB8888 and the palette formats their own 8-bit alpha -- and whether
+ * the colour key takes it out (GLB bit 23; bit 2 compares alpha too).
+ * Keys compare at the source's precision (5 bits a channel for ARGB1555).
+ */
+typedef struct OsgPixel {
+    uint8_t r, g, b;
+    uint32_t w;
+} OsgPixel;
+
+static void osg_graph_line(NvtEngineState *s, uint32_t glb, uint32_t type,
+                           const uint8_t *src, uint32_t gw, OsgPixel *px)
+{
+    uint32_t dsp1 = rd(s, OSG_DSP1), key = rd(s, OSG_CKEY), x;
+    uint32_t fg = osg_step((dsp1 >> 4) & 7), bg = osg_step(dsp1 & 7);
+    bool key_en = glb & OSG_GLB_KEY_EN, key_alpha = glb & OSG_GLB_KEY_ALPHA;
+
+    for (x = 0; x < gw; x++) {
+        uint32_t argb, a8;
+        bool keyed;
+
+        if (type == 0) {                    /* ARGB1555 */
+            uint32_t p = lduw_le_p(src + x * 2);
+            uint32_t r5 = (p >> 10) & 0x1F, g5 = (p >> 5) & 0x1F;
+            uint32_t b5 = p & 0x1F, a1 = p >> 15;
+
+            px[x].r = r5 << 3 | r5 >> 2;
+            px[x].g = g5 << 3 | g5 >> 2;
+            px[x].b = b5 << 3 | b5 >> 2;
+            px[x].w = a1 ? fg : bg;
+            keyed = r5 == ((key >> 19) & 0x1F) && g5 == ((key >> 11) & 0x1F) &&
+                    b5 == ((key >> 3) & 0x1F) &&
+                    (!key_alpha || a1 == (key >> 31));
+        } else {
+            if (type == 1) {                /* ARGB8888 */
+                argb = ldl_le_p(src + x * 4);
+            } else {                        /* 1 / 2 / 4 bits, LSBs first */
+                uint32_t bits = 1u << (type - 2), per = 8 / bits;
+                uint32_t i = (src[x / per] >> (x % per * bits)) &
+                             ((1u << bits) - 1);
+
+                argb = rd(s, OSG_PAL(i));
+            }
+            a8 = argb >> 24;
+            px[x].r = argb >> 16;
+            px[x].g = argb >> 8;
+            px[x].b = argb;
+            px[x].w = a8 + (a8 >> 7);
+            keyed = ((argb ^ key) & (key_alpha ? 0xFFFFFFFF : 0xFFFFFF)) == 0;
+        }
+        if (key_en && keyed) {
+            px[x].w = 0;
+        }
+    }
+}
+
+/* RGB to Y, Cb, Cr through CST0..2 (signed 8-bit weights / 128) */
+static void osg_rgb2yuv(NvtEngineState *s, const OsgPixel *p, uint8_t *yuv)
+{
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        uint32_t c = rd(s, OSG_CST(i));
+        int v = (int8_t)c * p->r + (int8_t)(c >> 8) * p->g +
+                (int8_t)(c >> 16) * p->b;
+
+        yuv[i] = osg_sat(((v + 64) >> 7) + (i ? 128 : 0));
+    }
+}
+
+/* one OSG graphic on a raster target */
+static void nvt_osg_graph(NvtEngineState *s, uint32_t glb, const OsgTarget *o)
+{
+    static const uint8_t bpp8[5] = { 16, 32, 1, 2, 4 };    /* bits a pixel */
+    uint32_t type = (glb >> 26) & 7, tw = o->tw, th = o->th;
+    uint32_t gw = rd(s, OSG_GRA1) & 0x1FFF;
+    uint32_t gh = (rd(s, OSG_GRA1) >> 16) & 0x1FFF;
+    uint32_t gx = rd(s, OSG_DSP0) & 0x1FFF;
+    uint32_t gy = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
+    hwaddr g = (rd(s, OSG_GRA0) & ~7u) |
+               ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32);
+    uint32_t sstride, stride = o->i420 ? tw : 2 * tw, w, h, x, y;
+    g_autofree uint8_t *src = NULL, *line = NULL, *cline = NULL;
+    g_autofree OsgPixel *px = NULL;
+
+    if (type > 4 || !g || !gw || !gh || gx >= tw || gy >= th) {
+        return;
+    }
+    sstride = DIV_ROUND_UP(gw * bpp8[type], 8);
+    w = MIN(gw, tw - gx);
+    h = MIN(gh, th - gy);
+    src = g_malloc(sstride);
+    px = g_new(OsgPixel, gw);
+    line = g_malloc0(stride + 4);
+    cline = g_malloc0(tw + 2);
+    for (y = 0; y < h; y++) {
+        uint32_t ty = gy + y;
+        bool crow = o->i420 && !(ty & 1);
+        hwaddr ca = o->t + (hwaddr)tw * th + (hwaddr)(ty / 2) * tw;
+
+        mem_read(g + (hwaddr)y * sstride, src, sstride);
+        osg_graph_line(s, glb, type, src, gw, px);
+        mem_read(o->t + (hwaddr)ty * stride, line, stride);
+        if (crow) {
+            mem_read(ca, cline, tw);
+        }
+        for (x = 0; x < w; x++) {
+            uint32_t tx = gx + x;
+            uint8_t yuv[3];
+
+            if (!px[x].w) {
+                continue;
+            }
+            osg_rgb2yuv(s, &px[x], yuv);
+            if (o->i420) {
+                line[tx] = osg_mix(line[tx], yuv[0], px[x].w);
+                /* CbCr from the pair's even pixel on the even line */
+                if (crow && !(tx & 1) && tx + 1 < tw) {
+                    cline[tx] = osg_mix(cline[tx], yuv[1], px[x].w);
+                    cline[tx + 1] = osg_mix(cline[tx + 1], yuv[2], px[x].w);
+                }
+                continue;
+            }
+            line[(tx & ~1u) * 2 + (tx & 1 ? 3 : 1)] =
+                osg_mix(line[(tx & ~1u) * 2 + (tx & 1 ? 3 : 1)], yuv[0],
+                        px[x].w);
+            if (!(tx & 1)) {
+                uint8_t *p = &line[tx * 2];
+
+                p[0] = osg_mix(p[0], yuv[1], px[x].w);
+                p[2] = osg_mix(p[2], yuv[2], px[x].w);
+            }
+        }
+        mem_write(o->t + (hwaddr)ty * stride, line, stride);
+        if (crow) {
+            mem_write(ca, cline, tw);
+        }
+    }
+}
+
+/*
+ * One OSG mosaic strip on a raster target: blocks of 8 << DSP1 [21:20]
+ * pixels from the window's top left corner, each the average (rounded)
+ * of its samples inside the window -- Y over its pixels, Cb and Cr over
+ * its chroma samples -- blended at the foreground alpha step.
+ */
+static void nvt_osg_mosaic(NvtEngineState *s, const OsgTarget *o)
+{
+    uint32_t dsp1 = rd(s, OSG_DSP1), tw = o->tw, th = o->th;
+    uint32_t blk = 8u << ((dsp1 >> 20) & 3), alpha = (dsp1 >> 4) & 7;
+    uint32_t mw = rd(s, OSG_GRA1) & 0x1FFF;
+    uint32_t mh = (rd(s, OSG_GRA1) >> 16) & 0x1FFF;
+    uint32_t mx = rd(s, OSG_DSP0) & 0x1FFF;
+    uint32_t my = (rd(s, OSG_DSP0) >> 16) & 0x1FFF;
+    uint32_t stride = o->i420 ? tw : 2 * tw, by, bx, x, y;
+    g_autofree uint8_t *band = NULL, *cband = NULL;
+
+    if (!mw || !mh || mx >= tw || my >= th) {
+        return;
+    }
+    mw = MIN(mw, tw - mx);
+    mh = MIN(mh, th - my);
+    band = g_malloc0((size_t)blk * (stride + 4));
+    cband = g_malloc0((size_t)blk * (tw + 2));
+    for (by = my; by < my + mh; by += blk) {
+        uint32_t bh = MIN(blk, my + mh - by);
+        /* 4:2:0 chroma lines whose even line is in the band */
+        uint32_t c0 = (by + 1) / 2, c1 = (by + bh + 1) / 2;
+        hwaddr ca = o->t + (hwaddr)tw * th;
+
+        for (y = 0; y < bh; y++) {
+            mem_read(o->t + (hwaddr)(by + y) * stride, band + y * stride,
+                     stride);
+        }
+        if (o->i420) {
+            for (y = c0; y < c1; y++) {
+                mem_read(ca + (hwaddr)y * tw, cband + (y - c0) * tw, tw);
+            }
+        }
+        for (bx = mx; bx < mx + mw; bx += blk) {
+            uint32_t bw = MIN(blk, mx + mw - bx);
+            uint32_t sy = 0, ny = 0, sb = 0, sr = 0, nc = 0;
+            uint8_t ay, ab, ar;
+
+            for (y = 0; y < bh; y++) {
+                for (x = bx; x < bx + bw; x++) {
+                    sy += o->i420 ? band[y * stride + x] :
+                          band[y * stride + (x & ~1u) * 2 + (x & 1 ? 3 : 1)];
+                    ny++;
+                    if (!o->i420 && !(x & 1)) {
+                        sb += band[y * stride + x * 2];
+                        sr += band[y * stride + x * 2 + 2];
+                        nc++;
+                    }
+                }
+            }
+            if (o->i420) {
+                for (y = c0; y < c1; y++) {
+                    for (x = bx & ~1u; x < bx + bw && x + 1 < tw; x += 2) {
+                        sb += cband[(y - c0) * tw + x];
+                        sr += cband[(y - c0) * tw + x + 1];
+                        nc++;
+                    }
+                }
+            }
+            ay = (sy + ny / 2) / ny;
+            ab = nc ? (sb + nc / 2) / nc : 128;
+            ar = nc ? (sr + nc / 2) / nc : 128;
+            for (y = 0; y < bh; y++) {
+                for (x = bx; x < bx + bw; x++) {
+                    uint8_t *p = o->i420 ? &band[y * stride + x] :
+                                 &band[y * stride + (x & ~1u) * 2 +
+                                       (x & 1 ? 3 : 1)];
+
+                    *p = osg_blend(*p, ay, alpha);
+                    if (!o->i420 && !(x & 1)) {
+                        band[y * stride + x * 2] =
+                            osg_blend(band[y * stride + x * 2], ab, alpha);
+                        band[y * stride + x * 2 + 2] =
+                            osg_blend(band[y * stride + x * 2 + 2], ar, alpha);
+                    }
+                }
+            }
+            if (o->i420) {
+                for (y = c0; y < c1; y++) {
+                    for (x = bx & ~1u; x < bx + bw && x + 1 < tw; x += 2) {
+                        uint8_t *c = &cband[(y - c0) * tw + x];
+
+                        c[0] = osg_blend(c[0], ab, alpha);
+                        c[1] = osg_blend(c[1], ar, alpha);
+                    }
+                }
+            }
+        }
+        for (y = 0; y < bh; y++) {
+            mem_write(o->t + (hwaddr)(by + y) * stride, band + y * stride,
+                      stride);
+        }
+        if (o->i420) {
+            for (y = c0; y < c1; y++) {
+                mem_write(ca + (hwaddr)y * tw, cband + (y - c0) * tw, tw);
+            }
+        }
+    }
+}
+
+/* one OSG job (GLB [8:7]: 0 graphic, 1 mask, 2 mosaic) on a raster target */
+static void nvt_osg_job(NvtEngineState *s)
+{
+    uint32_t glb = rd(s, OSG_GLB), op = (glb >> 7) & 3;
+    OsgTarget o;
+
+    if (op > 2 || (glb & OSG_GLB_GRAPH_ROT)) {
+        return;                 /* the rotation pass: drawn by the blend */
+    }
+    if (!osg_target(s, glb, &o)) {
+        return;
+    }
+    switch (op) {
+    case 0:
+        nvt_osg_graph(s, glb, &o);
+        break;
+    case 1:
+        nvt_osg_mask(s, &o);
+        break;
+    case 2:
+        nvt_osg_mosaic(s, &o);
+        break;
     }
 }
 

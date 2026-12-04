@@ -3359,7 +3359,7 @@ The map is that firmware's own device tree; the machine builds none.
 | I2C 1..4 | `0x2_F01C0000` / `…1D0000` / `…1E0000` / `…1F0000` | 41 / 42 / 60 / 50 | `nvt-i2c`, empty buses |
 | Crypto / hash / RSA | `0x2_F0640000` / `…650000` / `…660000` | 79 / 46 / 48 | `nvt-crypto`, `nvt-hash`, `nvt-rsa` |
 | Thermal | `0x2_F0890000` | | `nvt-thermal`: trim 231 (`default_trim`), step 1319 |
-| OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks drawn |
+| OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks, graphics and mosaics drawn |
 | JPEG codec | `0x2_F0320000` | 17 | `nvt-media` `jpg`, NA51089's |
 | Hardware copy | `0x2_F0330000` | 70 | `nvt-hwcopy` |
 | Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, crop / mask / scaler / MD on a test-pattern camera |
@@ -3691,8 +3691,20 @@ read with Ghidra.
   back to clear. Masks (GLB [8:7] = 1) are drawn on raster targets:
   4:2:0 semi-planar (GLB [13]) or 4:2:2 packed Cb Y0 Cr Y1, the window
   `0x1C` at `0x20`, the colour `0x28`, `0x24` [6:4] the alpha in eighths
-  (7 opaque), [16] hollow with a [18:17] 2..8-pixel border. Graphics,
-  mosaics and MB / SCE targets only complete.
+  (7 opaque), [16] hollow with a [18:17] 2..8-pixel border. Graphics
+  (GLB [8:7] = 0) are drawn too: the picture at `0x18` (`0x1C` its size,
+  `0x20` its place), GLB [28:26] its format: ARGB1555 (the A bit picks
+  the foreground or background alpha step, `0x24` [6:4] / [2:0]),
+  ARGB8888 and 1/2/4-bit palette pictures (`0x300..`, B G R A, the
+  lowest bits of a byte first) with their own 8-bit alpha, the colour
+  key `0x60` (GLB [23], [2] compares alpha), RGB to YCbCr through
+  `0x40..0x48` (the driver's BT.601 weights / 128). Mosaics (GLB [8:7]
+  = 2): blocks of 8 << `0x24` [21:20] from the window's corner, each its
+  samples' rounded average, at the alpha step. The masks are exact; the
+  graphic's alpha and chroma sampling (each pair's even pixel, on the
+  even line) and the mosaic's averaging are the model's reading, not
+  checked against silicon. MB / SCE targets (and the rotation pass, MB
+  only) only complete.
 
 - **DEI** (`kdrv_dei`, `nvt-engine`). The VPE's interface at other
   offsets:
@@ -3864,6 +3876,21 @@ control at `+0x24` (bit 31 enable, [3:0] format), sizes at `+0x08`/`+0x1C`.
 The output size is `+0x04`; the application picks 1280×1024. The model
 composes the enabled channels on the QEMU console;
 `-global nvt-lcd300.trace=on` logs the register writes.
+
+**Write-back** (`0x53C..0x568`, the vendor `flcd300-drv`'s
+`dev_output_scaler1()` / `dev_setting_write_back()`, the same block on
+NA51068): at each frame end, before the frame interrupt, the desktop
+scaled by the second output scaler (SDO1: `0x51C` its size, the crop at
+`0x534` / `0x538` with `0x500` bit 5) or, with `0x53C` bit 4, the
+screen itself, goes to memory: `0x53C` bit 0 on, `0x540` the picture's
+place in the buffer, `0x544` the buffer's size, `0x548` its address
+(`0x550` the CbCr plane), `0x558` the format (0 YUV 4:2:2 U Y0 V Y1, as
+LCD210 reads it; 1 4:2:0; 2 compressed, not written), `0x564` / `0x568`
+the line offsets in words. The vendor uses it to mirror the HD output on
+the CVBS one: LCD210 shows the buffer (`LCD300_IOC_SET_FHD_WB`, or
+`SET_WBADDR_EX` with a ring of buffers and a shared index). YUV channels'
+samples go through unchanged, RGB ones through BT.601. Nothing is
+written while the timing generator is off.
 
 `nvt-hdmi` gives the TX what it polls: "clock stable" (`+0x00` bit 12) and
 the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). Hotplug reads
@@ -4442,7 +4469,7 @@ put the same through the open drivers.
   reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
   outputs, flips, rotation) with approximations of its filters (see
   [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
-  draws masks only, the SSCA scales without filters, the AGE copies,
+  draws masks, graphics and mosaics on raster pictures, the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
   dithering), and the DEI deinterlaces (an approximate filter, see
   [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).

@@ -24,7 +24,9 @@
  * plane's new framebuffer address from its handler, so without it the
  * GUI never reaches the registers.  Frames run at 60 Hz.
  *
- * Scanout scales, places and stacks the channels (see below).  trace=on logs
+ * Scanout scales, places and stacks the channels (see below); the
+ * write-back (0x53C..0x568, below) copies a frame to memory at each frame
+ * end, the vendor's way to mirror the HD picture on LCD210.  trace=on logs
  * every register write (-d unimp), for working out the rest of the plane
  * layout from a running firmware.
  *
@@ -85,9 +87,8 @@ struct NvtLcd300State {
     QEMUTimer *vsync;
     uint32_t regs[LCD_SIZE / 4];
     uint32_t width, height;
-    uint32_t *desk;                     /* the desktop, kept between frames */
-    uint32_t desk_w, desk_h;
     bool trace;
+    bool wb_fmt_logged;
     bool vtc;
 };
 
@@ -101,10 +102,13 @@ static void nvt_lcd300_update_irq(NvtLcd300State *s)
     qemu_set_irq(s->irq, (*reg(s, LCD_INT_STS) & *reg(s, LCD_INT_EN)) != 0);
 }
 
+static void nvt_lcd300_write_back(NvtLcd300State *s);
+
 static void nvt_lcd300_vsync(void *opaque)
 {
     NvtLcd300State *s = opaque;
 
+    nvt_lcd300_write_back(s);           /* the frame that ends, to memory */
     *reg(s, LCD_CTRL) &= ~CTRL_UPDATE;
     *reg(s, LCD_INT_STS) |= INT_FRAME_END;
     nvt_lcd300_update_irq(s);
@@ -201,16 +205,28 @@ static uint32_t rgb565_to_argb(uint16_t p)
            expand5(p & 0x1F);
 }
 
+/* BT.601 limited range, the inverse of yuv2rgb() */
+static uint32_t rgb2yuv(uint32_t p)
+{
+    int r = (p >> 16) & 0xFF, g = (p >> 8) & 0xFF, b = p & 0xFF;
+
+    return clamp8(((66 * r + 129 * g + 25 * b + 128) >> 8) + 16) << 16 |
+           clamp8(((-38 * r - 74 * g + 112 * b + 128) >> 8) + 128) << 8 |
+           clamp8(((112 * r - 94 * g - 18 * b + 128) >> 8) + 128);
+}
+
 /*
- * One source line of a channel as 32-bit ARGB (alpha 0: transparent), w
- * pixels, line sy of the part shown.
+ * One source line of a channel, w pixels, line sy of the part shown: as
+ * 32-bit ARGB (alpha 0: transparent) in out, and as Y << 16 | Cb << 8 |
+ * Cr in yuv -- a YUV format's own samples, an RGB one's through BT.601.
  */
 static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                              uint32_t w, uint32_t sy, uint8_t *tmp,
-                             uint8_t *ctmp, uint32_t *out)
+                             uint8_t *ctmp, uint32_t *out, uint32_t *yuv)
 {
     hwaddr base = LCD_CH_BASE(n);
     hwaddr a0 = *reg(s, base + LCD_CH_ADDR0) + *reg(s, base + LCD_CH_Y_XY);
+    bool native = false;
     uint32_t x;
 
     switch (fmt) {
@@ -228,7 +244,9 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                            MEMTXATTRS_UNSPECIFIED, ctmp, ROUND_UP(w, 2));
         for (x = 0; x < w; x++) {
             out[x] = yuv2rgb(tmp[x], ctmp[x & ~1], ctmp[x | 1]);
+            yuv[x] = tmp[x] << 16 | ctmp[x & ~1] << 8 | ctmp[x | 1];
         }
+        native = true;
         break;
     }
     case FMT_YUV422: {                      /* packed, Y0 U Y1 V */
@@ -240,7 +258,9 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
             uint8_t *p = tmp + (x & ~1) * 2;
 
             out[x] = yuv2rgb(p[(x & 1) * 2], p[1], p[3]);
+            yuv[x] = p[(x & 1) * 2] << 16 | p[1] << 8 | p[3];
         }
+        native = true;
         break;
     }
     case FMT_RGB888:
@@ -296,6 +316,11 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
         memset(out, 0, w * 4);
         break;
     }
+    if (!native) {
+        for (x = 0; x < w; x++) {
+            yuv[x] = rgb2yuv(out[x]);
+        }
+    }
     /* the colour key: those pixels transparent */
     if (*reg(s, LCD_CKEY(n) + 4) & (1u << 31)) {
         uint32_t key = (*reg(s, LCD_CKEY(n) + 4) & 0xFF) << 16 |
@@ -310,100 +335,344 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
     }
 }
 
-/* One channel onto the desktop: scaled to its size there, at its place. */
-static void nvt_lcd300_draw_channel(NvtLcd300State *s, int n, uint32_t *desk,
-                                    uint32_t dw, uint32_t dh)
-{
-    hwaddr base = LCD_CH_BASE(n);
-    uint32_t ctrl = *reg(s, base + LCD_CH_CTRL);
-    uint32_t sz = *reg(s, base + LCD_CH_SIZE);
-    uint32_t sc = *reg(s, base + LCD_CH_SC_SIZE);
-    uint32_t xy = *reg(s, LCD_CH_XY(n));
-    uint32_t w = sz & 0xFFF, h = (sz >> 16) & 0xFFF;
-    uint32_t ow = sc & 0xFFF, oh = (sc >> 16) & 0xFFF;
-    uint32_t px = xy & 0xFFF, py = (xy >> 16) & 0xFFF;
-    uint32_t fmt = ctrl & 0xF, x, y, last = UINT32_MAX;
-    g_autofree uint8_t *tmp = NULL, *ctmp = NULL;
-    g_autofree uint32_t *line = NULL;
+/*
+ * The desktop, a line at a time: each channel scaled (nearest pixel) to
+ * its size on the desktop, at its place, stacked in mixer order.  Lines
+ * are made as the screen or the write-back asks for them, each channel
+ * keeping the source line it fetched last.
+ */
+typedef struct NvtLcd300Ch {
+    int n;
+    uint32_t fmt, w, h, ow, oh, px, py;
+    int64_t last;                       /* the source line in line / yuv */
+    uint8_t *tmp, *ctmp;
+    uint32_t *line, *yuv;
+} NvtLcd300Ch;
 
-    if (!(ctrl & CH_EN) || !*reg(s, base + LCD_CH_ADDR0) || !w || !h) {
-        return;
-    }
-    if (!ow || !oh) {
-        ow = w;
-        oh = h;
-    }
-    if (fmt > FMT_YUV420SP) {
-        qemu_log_mask(LOG_UNIMP, "nvt-lcd300: channel %d format %u\n",
-                      n, fmt);
-        return;
-    }
-    tmp = g_malloc(w * 4 + 4);
-    ctmp = g_malloc(w + 2);
-    line = g_malloc(w * 4);
-    for (y = 0; y < oh && py + y < dh; y++) {
-        uint32_t sy = (uint64_t)y * h / oh;
-        uint32_t *d = desk + (py + y) * dw;
+typedef struct NvtLcd300Desk {
+    NvtLcd300Ch ch[LCD_CHANNELS];       /* bottom first */
+    int nch;
+    uint32_t dw, dh;
+    uint32_t bg_yuv;                    /* the background (0x008 / 0x00C) */
+    int64_t row;                        /* the desktop line in argb / yuv */
+    uint32_t *argb, *yuv;
+} NvtLcd300Desk;
 
-        if (sy != last) {
-            nvt_lcd300_fetch(s, n, fmt, w, sy, tmp, ctmp, line);
-            last = sy;
-        }
-        for (x = 0; x < ow && px + x < dw; x++) {
-            uint32_t p = line[(uint64_t)x * w / ow];
-
-            if (p) {
-                d[px + x] = p;
-            }
-        }
-    }
-}
-
-static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
-                               uint32_t w, uint32_t h, uint32_t stride)
+/* the desktop's size: 0x004, or the screen's (w x h) without one */
+static void nvt_lcd300_desk_init(NvtLcd300State *s, NvtLcd300Desk *d,
+                                 uint32_t w, uint32_t h)
 {
     uint32_t bg = *reg(s, LCD_OUT_SIZE), mix = *reg(s, LCD_MIXER);
-    uint32_t dw = bg & 0xFFF, dh = (bg >> 16) & 0xFFF, x, y;
-    uint32_t *desk;
+    uint32_t bgy = *reg(s, 0x008), bgc = *reg(s, 0x00C);
     int l;
 
-    for (y = 0; y < h; y++) {
-        memset((uint8_t *)dst + y * stride, 0, w * 4);
+    memset(d, 0, sizeof(*d));
+    d->dw = bg & 0xFFF;
+    d->dh = (bg >> 16) & 0xFFF;
+    if (!d->dw || !d->dh || d->dw > LCD_DESK_MAX || d->dh > LCD_DESK_MAX) {
+        d->dw = w;
+        d->dh = h;
     }
-    if (s->vtc && !(*reg(s, LCD_VTC_CTRL) & VTC_EN)) {
-        return;                             /* no timing: no picture */
-    }
-    if (!dw || !dh || dw > LCD_DESK_MAX || dh > LCD_DESK_MAX) {
-        dw = w;
-        dh = h;
-    }
-    if (dw != s->desk_w || dh != s->desk_h) {
-        g_free(s->desk);
-        s->desk = g_new(uint32_t, (size_t)dw * dh);
-        s->desk_w = dw;
-        s->desk_h = dh;
-    }
-    desk = s->desk;
-    memset(desk, 0, (size_t)dw * dh * 4);
+    /* 12-bit samples: Y [11:0], Cb [11:0] and Cr [27:16] */
+    d->bg_yuv = ((bgy & 0xFFF) >> 4) << 16 | ((bgc & 0xFFF) >> 4) << 8 |
+                ((bgc >> 16) & 0xFFF) >> 4;
+    d->row = -1;
+    d->argb = g_new(uint32_t, d->dw);
+    d->yuv = g_new(uint32_t, d->dw);
     if ((mix & 0x3F) == 0) {
         mix = 0x24;                         /* never set: in channel order */
     }
     for (l = 0; l < LCD_CHANNELS; l++) {
         int n = (mix >> (2 * l)) & 3;
+        hwaddr base = LCD_CH_BASE(n);
+        uint32_t ctrl = *reg(s, base + LCD_CH_CTRL);
+        uint32_t sz = *reg(s, base + LCD_CH_SIZE);
+        uint32_t sc = *reg(s, base + LCD_CH_SC_SIZE);
+        uint32_t xy = *reg(s, LCD_CH_XY(n));
+        NvtLcd300Ch *c = &d->ch[d->nch];
 
-        if (n < LCD_CHANNELS) {
-            nvt_lcd300_draw_channel(s, n, desk, dw, dh);
+        if (n >= LCD_CHANNELS || !(ctrl & CH_EN) ||
+            !*reg(s, base + LCD_CH_ADDR0)) {
+            continue;
+        }
+        c->n = n;
+        c->fmt = ctrl & 0xF;
+        c->w = sz & 0xFFF;
+        c->h = (sz >> 16) & 0xFFF;
+        c->ow = sc & 0xFFF;
+        c->oh = (sc >> 16) & 0xFFF;
+        c->px = xy & 0xFFF;
+        c->py = (xy >> 16) & 0xFFF;
+        if (!c->w || !c->h) {
+            continue;
+        }
+        if (!c->ow || !c->oh) {
+            c->ow = c->w;
+            c->oh = c->h;
+        }
+        if (c->fmt > FMT_YUV420SP) {
+            qemu_log_mask(LOG_UNIMP, "nvt-lcd300: channel %d format %u\n",
+                          n, c->fmt);
+            continue;
+        }
+        c->last = -1;
+        c->tmp = g_malloc(c->w * 4 + 4);
+        c->ctmp = g_malloc(c->w + 2);
+        c->line = g_new(uint32_t, c->w);
+        c->yuv = g_new(uint32_t, c->w);
+        d->nch++;
+    }
+}
+
+static void nvt_lcd300_desk_free(NvtLcd300Desk *d)
+{
+    int i;
+
+    for (i = 0; i < d->nch; i++) {
+        g_free(d->ch[i].tmp);
+        g_free(d->ch[i].ctmp);
+        g_free(d->ch[i].line);
+        g_free(d->ch[i].yuv);
+    }
+    g_free(d->argb);
+    g_free(d->yuv);
+}
+
+/* desktop line dy into d->argb (0: background) and d->yuv */
+static void nvt_lcd300_desk_row(NvtLcd300State *s, NvtLcd300Desk *d,
+                                uint32_t dy)
+{
+    uint32_t x;
+    int i;
+
+    if (d->row == dy) {
+        return;
+    }
+    d->row = dy;
+    memset(d->argb, 0, d->dw * 4);
+    for (x = 0; x < d->dw; x++) {
+        d->yuv[x] = d->bg_yuv;
+    }
+    for (i = 0; i < d->nch; i++) {
+        NvtLcd300Ch *c = &d->ch[i];
+        uint32_t sy;
+
+        if (dy < c->py || dy - c->py >= c->oh || c->px >= d->dw) {
+            continue;
+        }
+        sy = (uint64_t)(dy - c->py) * c->h / c->oh;
+        if (c->last != sy) {
+            nvt_lcd300_fetch(s, c->n, c->fmt, c->w, sy, c->tmp, c->ctmp,
+                             c->line, c->yuv);
+            c->last = sy;
+        }
+        for (x = 0; x < c->ow && c->px + x < d->dw; x++) {
+            uint32_t sx = (uint64_t)x * c->w / c->ow;
+
+            if (c->line[sx]) {
+                d->argb[c->px + x] = c->line[sx];
+                d->yuv[c->px + x] = c->yuv[sx];
+            }
         }
     }
-    /* the output scaler: desktop to screen */
+}
+
+/* the screen: the desktop through the output scaler (nearest pixel) */
+static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
+                               uint32_t w, uint32_t h, uint32_t stride)
+{
+    NvtLcd300Desk d;
+    uint32_t x, y;
+
+    if (s->vtc && !(*reg(s, LCD_VTC_CTRL) & VTC_EN)) {
+        for (y = 0; y < h; y++) {           /* no timing: no picture */
+            memset((uint8_t *)dst + y * stride, 0, w * 4);
+        }
+        return;
+    }
+    nvt_lcd300_desk_init(s, &d, w, h);
     for (y = 0; y < h; y++) {
-        uint32_t *d = (uint32_t *)((uint8_t *)dst + y * stride);
-        uint32_t *src = desk + (uint64_t)y * dh / h * dw;
+        uint32_t *o = (uint32_t *)((uint8_t *)dst + y * stride);
 
+        nvt_lcd300_desk_row(s, &d, (uint64_t)y * d.dh / h);
         for (x = 0; x < w; x++) {
-            d[x] = 0xFF000000 | src[(uint64_t)x * dw / w];
+            o[x] = 0xFF000000 | d.argb[(uint64_t)x * d.dw / w];
         }
     }
+    nvt_lcd300_desk_free(&d);
+}
+
+/*
+ * Write-back (the NA51103 SDK's write_back_t, the vendor flcd300-drv's
+ * dev_output_scaler1() / dev_setting_write_back() and the register writes
+ * after them; NA51068's flcd300-pip writes the same block): the picture
+ * written to memory once a frame, which the vendor shows on LCD210 (the
+ * CVBS output) as a copy of the HD one.
+ *
+ *   0x53C  control: bit 0 on; bit 4 the source: 0 the second output
+ *          scaler (SDO1), 1 the screen as the timing generator sends it
+ *          (VTC); [12:8] the DMA FIFO threshold (the vendors write 16);
+ *          the vendors' other bits (1 the scaler's mode, 2 / 3 the DMA
+ *          channel, 13, [15:14]) change nothing here
+ *   0x540  [12:0] x, [28:16] y: where the picture starts in the buffer
+ *   0x544  [12:0] width, [28:16] height: the buffer (the "outer" size)
+ *   0x548  the buffer (Y, or the packed picture); 0x550 the CbCr plane
+ *   0x558  [1:0] the format (NA51103): 0 YUV 4:2:2 packed U Y0 V Y1 (as
+ *          LCD210 reads it), 1 YUV 4:2:0, Y then CbCr interleaved (Cb
+ *          first), 2 compressed (SCE, not written here).  NA51068's
+ *          driver never writes it: 4:2:2.
+ *   0x564 / 0x568  the Y / CbCr line offsets in 32-bit words (0: the
+ *          buffer's width; NA51068 has neither)
+ *
+ * SDO1 scales the desktop (0x508 its size; with 0x500 bit 5, the crop at
+ * 0x534 [12:0] x [28:16] width, 0x538 the same for y) to 0x51C ([12:0]
+ * width, [28:16] height), nearest pixel as the screen; that picture goes
+ * to (x, y) of the buffer.  The VTC source is the screen at the timing's
+ * active size.  Only the picture is written: the buffer around it keeps
+ * what it holds.  Colours: a YUV channel's own samples, RGB ones through
+ * BT.601; the background is 0x008 / 0x00C.  Chroma is the even pixel's
+ * (4:2:2) and the even line's (4:2:0).  The frame is in memory when the
+ * frame-end interrupt (0x1A4 bit 5) comes; the write-back FIFO error
+ * (bit 6) never does.  Nothing is written while the timing generator is
+ * off (0x800 bit 0).
+ */
+#define LCD_SDO_BYPASS      0x500
+#define LCD_SDO_SRC         0x508
+#define LCD_SDO1_DST        0x51C
+#define LCD_SDO1_CROP_X     0x534
+#define LCD_SDO1_CROP_Y     0x538
+#define LCD_WB_CTRL         0x53C
+#define LCD_WB_XY           0x540
+#define LCD_WB_SIZE         0x544
+#define LCD_WB_ADDR         0x548
+#define LCD_WB_CADDR        0x550
+#define LCD_WB_FMT          0x558
+#define LCD_WB_LOFS         0x564
+#define LCD_WB_CLOFS        0x568
+
+#define WB_EN               (1u << 0)
+#define WB_FROM_VTC         (1u << 4)
+#define SDO1_CROP_EN        (1u << 5)
+#define WB_FMT_YUV422       0
+#define WB_FMT_YUV420       1
+
+static void nvt_lcd300_write_back(NvtLcd300State *s)
+{
+    uint32_t ctrl = *reg(s, LCD_WB_CTRL), fmt = *reg(s, LCD_WB_FMT) & 3;
+    uint32_t size = *reg(s, LCD_WB_SIZE), xy = *reg(s, LCD_WB_XY);
+    uint32_t bw = size & 0x1FFF, bh = (size >> 16) & 0x1FFF;
+    uint32_t lx = xy & 0x1FFF, ty = (xy >> 16) & 0x1FFF;
+    uint32_t vw = *reg(s, LCD_VTC_HTIMING) & 0xFFFF;
+    uint32_t vh = *reg(s, LCD_VTC_VTIMING) & 0xFFFF;
+    uint32_t cx = 0, cy = 0, cw, ch, iw, ih, nw, nh, ystride, cstride, x, y;
+    hwaddr a = *reg(s, LCD_WB_ADDR), ca = *reg(s, LCD_WB_CADDR);
+    g_autofree uint8_t *buf = NULL;
+    NvtLcd300Desk d;
+
+    if (!(ctrl & WB_EN) || !(*reg(s, LCD_VTC_CTRL) & VTC_EN) || !a ||
+        !bw || !bh) {
+        return;
+    }
+    if (fmt != WB_FMT_YUV422 && fmt != WB_FMT_YUV420) {
+        if (!s->wb_fmt_logged) {
+            qemu_log_mask(LOG_UNIMP, "nvt-lcd300: write-back format %u\n",
+                          fmt);
+            s->wb_fmt_logged = true;
+        }
+        return;
+    }
+    if (!vw || !vh) {
+        vw = LCD_DEFAULT_W;
+        vh = LCD_DEFAULT_H;
+    }
+    nvt_lcd300_desk_init(s, &d, vw, vh);
+    cw = d.dw;
+    ch = d.dh;
+    if (ctrl & WB_FROM_VTC) {
+        iw = vw;
+        ih = vh;
+    } else {
+        iw = *reg(s, LCD_SDO1_DST) & 0x1FFF;
+        ih = (*reg(s, LCD_SDO1_DST) >> 16) & 0x1FFF;
+        if (*reg(s, LCD_SDO_BYPASS) & SDO1_CROP_EN) {
+            uint32_t kx = *reg(s, LCD_SDO1_CROP_X);
+            uint32_t ky = *reg(s, LCD_SDO1_CROP_Y);
+
+            cx = MIN(kx & 0x1FFF, d.dw - 1);
+            cy = MIN(ky & 0x1FFF, d.dh - 1);
+            cw = MIN((kx >> 16) & 0x1FFF, d.dw - cx);
+            ch = MIN((ky >> 16) & 0x1FFF, d.dh - cy);
+            if (!cw || !ch) {
+                cw = d.dw - cx;
+                ch = d.dh - cy;
+            }
+        }
+        if (!iw || !ih) {
+            iw = bw > lx ? bw - lx : 0;
+            ih = bh > ty ? bh - ty : 0;
+        }
+    }
+    /* what fits in the buffer: the picture is cut, not scaled */
+    nw = lx < bw ? MIN(iw, bw - lx) : 0;
+    nh = ty < bh ? MIN(ih, bh - ty) : 0;
+    ystride = *reg(s, LCD_WB_LOFS) * 4;
+    cstride = *reg(s, LCD_WB_CLOFS) * 4;
+    if (!ystride) {
+        ystride = fmt == WB_FMT_YUV422 ? bw * 2 : bw;
+    }
+    if (!cstride) {
+        cstride = bw;
+    }
+    if (fmt == WB_FMT_YUV420 && !ca) {
+        ca = a + (hwaddr)ystride * bh;
+    }
+    buf = g_malloc(nw * 2 + 4);
+    for (y = 0; y < nh; y++) {
+        uint32_t oy = ty + y;
+
+        nvt_lcd300_desk_row(s, &d, cy + (uint64_t)y * ch / ih);
+        if (fmt == WB_FMT_YUV422) {
+            uint32_t pair = 0;
+
+            for (x = 0; x < nw; x++) {
+                uint32_t p = d.yuv[cx + (uint64_t)x * cw / iw];
+
+                if (!((lx + x) & 1) || !x) {
+                    pair = p;
+                }
+                buf[x * 2] = (lx + x) & 1 ? pair & 0xFF : (pair >> 8) & 0xFF;
+                buf[x * 2 + 1] = p >> 16;
+            }
+            address_space_write(&address_space_memory,
+                                a + (hwaddr)oy * ystride + lx * 2,
+                                MEMTXATTRS_UNSPECIFIED, buf, nw * 2);
+            continue;
+        }
+        for (x = 0; x < nw; x++) {
+            uint32_t p = d.yuv[cx + (uint64_t)x * cw / iw];
+
+            buf[x] = p >> 16;
+        }
+        address_space_write(&address_space_memory,
+                            a + (hwaddr)oy * ystride + lx,
+                            MEMTXATTRS_UNSPECIFIED, buf, nw);
+        if (!(oy & 1)) {               /* CbCr: the even pixels' */
+            g_autofree uint8_t *c = g_malloc(nw + 2);
+            uint32_t n = 0;
+
+            for (x = (lx & 1); x < nw; x += 2) {
+                uint32_t p = d.yuv[cx + (uint64_t)x * cw / iw];
+
+                c[n++] = (p >> 8) & 0xFF;
+                c[n++] = p & 0xFF;
+            }
+            address_space_write(&address_space_memory,
+                                ca + (hwaddr)(oy / 2) * cstride +
+                                ((lx + 1) & ~1u),
+                                MEMTXATTRS_UNSPECIFIED, c, n);
+        }
+    }
+    nvt_lcd300_desk_free(&d);
 }
 
 static void nvt_lcd300_gfx_update(void *opaque)
@@ -511,13 +780,6 @@ static void nvt_lcd300_realize(DeviceState *dev, Error **errp)
               LCD_REFRESH_NS);
 }
 
-static void nvt_lcd300_finalize(Object *obj)
-{
-    NvtLcd300State *s = NVT_LCD300(obj);
-
-    g_free(s->desk);
-}
-
 static void nvt_lcd300_init(Object *obj)
 {
     NvtLcd300State *s = NVT_LCD300(obj);
@@ -559,7 +821,6 @@ static const TypeInfo nvt_lcd300_info = {
     .parent         = TYPE_SYS_BUS_DEVICE,
     .instance_size  = sizeof(NvtLcd300State),
     .instance_init  = nvt_lcd300_init,
-    .instance_finalize = nvt_lcd300_finalize,
     .class_init     = nvt_lcd300_class_init,
 };
 

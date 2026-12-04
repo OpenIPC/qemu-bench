@@ -7051,6 +7051,323 @@ def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
 NA51068_DEC = 0xFCB00000
 
 
+def yuv2rgb_601(y, u, v):
+    """nvt-lcd300's / nvt-lcd210's BT.601 limited-range conversion"""
+    c, d, e = y - 16, u - 128, v - 128
+
+    def cl(x):
+        return 0 if x < 0 else 255 if x > 255 else x
+    return (cl((298 * c + 409 * e + 128) >> 8),
+            cl((298 * c - 100 * d - 208 * e + 128) >> 8),
+            cl((298 * c + 516 * d + 128) >> 8))
+
+
+def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
+    """LCD310's write-back (0x53C..0x568) as the vendor flcd300 and
+    open_flcd300 program it: the desktop through SDO1 into a buffer at
+    each frame end, 4:2:2 (U Y0 V Y1) or 4:2:0, placed in a larger
+    buffer, cropped, or the screen itself; then the vendor's HD -> CVBS
+    mirror: LCD210 showing that buffer"""
+    print('%s: LCD310 write-back, mirrored on LCD210' % machine)
+    mon = os.path.join(tmp, machine + '-wb.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    na51103 = machine != 'nt98323'
+    pl, wb, wb2 = ram + 0x1000000, ram + 0x1100000, ram + 0x1200000
+    dw, dh = 64, 32
+    try:
+        # channel 0: a 64x32 4:2:0 picture whose samples all differ
+        Y = [[(x * 3 + y * 7) & 0xFF for x in range(dw)] for y in range(dh)]
+        C = [[(x * 5 + y * 11 + 64) & 0xFF for x in range(dw)]
+             for y in range(dh // 2)]
+        qt.write(pl, bytes(v for r in Y for v in r))
+        qt.write(pl + dw * dh, bytes(v for r in C for v in r))
+        for o, v in [(0x004, dh << 16 | dw), (0x008, 16 << 4),
+                     (0x00C, (128 << 4) << 16 | 128 << 4),
+                     (0x010, pl), (0x014, pl + dw * dh),
+                     (0x018, dh << 16 | dw), (0x02C, dh << 16 | dw),
+                     (0x034, 1 << 31 | 9), (0x1E4, 0),
+                     (0x808, 44 << 16 | dw), (0x810, 5 << 16 | dh),
+                     (0x800, 0x00090083)]:
+            qt.writel(lcd + o, v)
+        # SDO1 half size into a 40x20 buffer at (4, 2), 4:2:2
+        qt.write(wb, b'\xAA' * 40 * 20 * 2)
+        regs = [(0x51C, 16 << 16 | 32), (0x540, 2 << 16 | 4),
+                (0x544, 20 << 16 | 40), (0x548, wb), (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x558, 0), (0x564, 40 * 2 // 4)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.writel(lcd + 0x1AC, 0xFF)
+        qt.step(20 * 1000 * 1000)
+        check('write-back: frame end (0x1A4 bit 5), no FIFO error (bit 6)',
+              qt.readl(lcd + 0x1A4) & 0x60, 0x20)
+
+        def uyvy_row(oy, x0, n, src):
+            """the 4:2:2 bytes the picture's row oy holds from x0, n wide"""
+            out = bytearray()
+            for ox in range(x0, x0 + n):
+                sx, sy = src(ox, oy)
+                ux, uy = src(ox & ~1, oy)
+                out += bytes([C[uy // 2][(ux & ~1) + (ox & 1)], Y[sy][sx]])
+            return bytes(out)
+
+        def half(ox, oy):
+            return ox * 2, oy * 2
+        check('4:2:2: picture row 0 at buffer row 2, from byte 8: the '
+              'desktop at half size, U Y0 V Y1, exact samples',
+              qt.read(wb + 2 * 80 + 8, 64), uyvy_row(0, 0, 32, half))
+        check('picture row 15 (desktop row 30)',
+              qt.read(wb + 17 * 80 + 8, 64), uyvy_row(15, 0, 32, half))
+        check('the buffer around the picture is left alone',
+              (qt.read(wb + 80, 80), qt.read(wb + 5 * 80, 8),
+               qt.read(wb + 5 * 80 + 72, 8)),
+              (b'\xAA' * 80, b'\xAA' * 8, b'\xAA' * 8))
+
+        # channel 1 over it: ARGB1555 8x8 at (8, 4), the left half alpha 0,
+        # the right half red: written back through BT.601
+        argb = pl + 0x10000
+        qt.write(argb, (struct.pack('<H', 0x7C00) * 4 +
+                        struct.pack('<H', 0xFC00) * 4) * 8)
+        for o, v in [(0x038, argb), (0x040, 8 << 16 | 8), (0x044, 0),
+                     (0x04C, 0), (0x054, 8 << 16 | 8),
+                     (0x05C, 1 << 31 | 1), (0x1E8, 4 << 16 | 8)]:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        row = qt.read(wb + (2 + 3) * 80 + (4 + 4) * 2, 8)
+        check('ARGB1555 over it: alpha 0 shows channel 0, red as BT.601 '
+              '(Y 82, Cb 90, Cr 240)',
+              (row[:4], row[4:]),
+              (uyvy_row(3, 4, 2, half), bytes([90, 82, 240, 82])))
+        qt.writel(lcd + 0x05C, 0)
+
+        if na51103:
+            # 4:2:0: Y at 0x548, CbCr at 0x550, line offsets in words
+            qt.write(wb2, b'\xAA' * 40 * 20 * 2)
+            for o, v in [(0x558, 1), (0x548, wb2), (0x550, wb2 + 0x1000),
+                         (0x564, 10), (0x568, 10)]:
+                qt.writel(lcd + o, v)
+            qt.step(20 * 1000 * 1000)
+            check('4:2:0: Y row 0 at (4, 2)', qt.read(wb2 + 2 * 40 + 4, 32),
+                  bytes(Y[0][x * 2] for x in range(32)))
+            check('CbCr row 1 (buffer rows 2, 3) from the even pixels',
+                  qt.read(wb2 + 0x1000 + 1 * 40 + 4, 32),
+                  bytes(v for x in range(0, 32, 2)
+                        for v in (C[0][x * 2], C[0][x * 2 + 1])))
+            check('nothing past the picture\'s width on its rows',
+                  qt.read(wb2 + 2 * 40 + 36, 4), b'\xAA' * 4)
+            qt.writel(lcd + 0x558, 0)
+            qt.writel(lcd + 0x548, wb)
+            qt.writel(lcd + 0x564, 20)
+
+        # the SDO1 crop (0x500 bit 5): x 16 width 32, y 8 height 16, 1:1
+        qt.writel(lcd + 0x534, 32 << 16 | 16)
+        qt.writel(lcd + 0x538, 16 << 16 | 8)
+        qt.writel(lcd + 0x500, qt.readl(lcd + 0x500) | 1 << 5)
+        qt.step(20 * 1000 * 1000)
+
+        def crop(ox, oy):
+            return 16 + ox, 8 + oy
+        check('SDO1 crop (0x534 / 0x538): the desktop from (16, 8), 1:1',
+              qt.read(wb + 2 * 80 + 8, 64), uyvy_row(0, 0, 32, crop))
+        qt.writel(lcd + 0x500, qt.readl(lcd + 0x500) & ~(1 << 5))
+
+        # the timing generator's picture (0x53C bit 4): the 64x32 screen,
+        # cut to what fits from (4, 2): 36x18
+        qt.writel(lcd + 0x53C, 1 | 1 << 4 | 16 << 8)
+        qt.step(20 * 1000 * 1000)
+
+        def full(ox, oy):
+            return ox, oy
+        check('source VTC (0x53C bit 4): the screen, cut to the buffer',
+              qt.read(wb + 3 * 80 + 8, 72), uyvy_row(1, 0, 36, full))
+
+        # timing generator off: no frames, nothing written
+        qt.writel(lcd + 0x53C, 1 | 16 << 8)
+        qt.write(wb, b'\x55' * 40 * 20 * 2)
+        qt.writel(lcd + 0x800, 0x00090082)
+        qt.step(40 * 1000 * 1000)
+        check('timing generator off: nothing written',
+              qt.read(wb + 2 * 80 + 8, 16), b'\x55' * 16)
+        qt.writel(lcd + 0x800, 0x00090083)
+
+        # the mirror: four colour quadrants written back at 720x480 4:2:2,
+        # LCD210 (NTSC BT.656) showing that buffer as image 0's UYVY
+        quad = [(81, 90, 240), (145, 54, 34), (41, 240, 110), (235, 128, 128)]
+        Yq = bytes(quad[(x >= 32) + 2 * (y >= 16)][0]
+                   for y in range(dh) for x in range(dw))
+        Cq = bytes(quad[(x >= 32) + 2 * (y >= 8)][1 + (x & 1)]
+                   for y in range(dh // 2) for x in range(dw))
+        qt.write(pl, Yq + Cq)
+        regs = [(0x51C, 480 << 16 | 720), (0x540, 0),
+                (0x544, 480 << 16 | 720), (0x548, wb2),
+                (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x564, 360), (0x568, 0)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        qt.writel(lcd2 + 0x018, wb2)
+        qt.writel(lcd2 + 0x318, 8)                      # image 0 UYVY
+        cvbs_mode(qt, lcd2, False)
+        ppm = os.path.join(tmp, machine + '-wb-cvbs.ppm')
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        want = [yuv2rgb_601(*q) for q in quad]
+        check('HD -> CVBS: LCD210 (720x480) shows the write-back: red, '
+              'green, blue, white quadrants',
+              (w, h, pix(100, 100), pix(600, 100), pix(100, 400),
+               pix(600, 400)), (720, 480) + tuple(want))
+        hd = os.path.join(tmp, machine + '-wb-hd.ppm')
+        size, px = screendump_ppm(mon, hd, dw * dh * 3)
+        check('the same quadrants on LCD310\'s own screen (64x32)',
+              (size, tuple(px[(8 * dw + 8) * 3:(8 * dw + 8) * 3 + 3]),
+               tuple(px[(24 * dw + 56) * 3:(24 * dw + 56) * 3 + 3])),
+              (b'64 32', want[0], want[3]))
+    finally:
+        qt.close()
+
+
+def test_osg_drawing(qt, osg, pic, name):
+    """The OSG's graphics and mosaics (nvt-engine work=osg) as kdrv_osg
+    programs them, by single fire: ARGB1555 with its two alpha steps and
+    the colour key, ARGB8888's own alpha, a 4-bit palette picture, RGB to
+    YCbCr through CST0..2; mosaics of 8x8 blocks on 4:2:0 and 4:2:2"""
+    print('%s: OSG graphics and mosaics' % name)
+    tw, th = 32, 16
+    img = pic + 0x10000
+    cst = (0x000F4B26, 0x0041D5EA, 0x00F5C941)
+
+    def s8(v):
+        return v - 256 if v & 0x80 else v
+
+    def yuv(r, g, b):
+        out = []
+        for i, c in enumerate(cst):
+            v = s8(c & 0xFF) * r + s8(c >> 8 & 0xFF) * g + \
+                s8(c >> 16 & 0xFF) * b
+            out.append(max(0, min(255, ((v + 64) >> 7) + (128 if i else 0))))
+        return out
+
+    def mix(pix, col, w):
+        return (col * w + pix * (256 - w)) >> 8
+
+    def fire(glb, regs):
+        for o, v in regs + [(0x040, cst[0]), (0x044, cst[1]),
+                            (0x048, cst[2]), (0x344, 0)]:
+            qt.writel(osg + o, v)
+        qt.writel(osg + 0x000, 0x60001 | 1 << 3 | glb)
+        qt.step(5 * 1000 * 1000)
+        ok = qt.readl(osg + 0x70) & 1
+        qt.writel(osg + 0x70, 1)
+        return ok
+
+    def target(i420):
+        qt.write(pic, bytes([0x10] * tw * th) + bytes([0x80] * (tw * th // 2))
+                 if i420 else bytes([0x80, 0x10]) * tw * th)
+
+    def graph(gtype, gw, gh, x, y, dsp1, glb=0, i420=True, extra=()):
+        return fire(gtype << 26 | (1 << 13 if i420 else 0) | glb,
+                    [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+                     (0x01C, gh << 16 | gw), (0x020, y << 16 | x),
+                     (0x024, dsp1)] + list(extra))
+
+    red, green = yuv(255, 0, 0), yuv(0, 255, 0)
+    # ARGB1555 8x2 at (4, 2): red with A 0 (background step 0), red,
+    # green, blue (the colour key: blue); foreground step 7 (opaque)
+    target(True)
+    qt.write(img, struct.pack('<8H', 0x7C00, 0x7C00, 0xFC00, 0xFC00,
+                              0x83E0, 0x83E0, 0x801F, 0x801F) * 2)
+    done = graph(0, 8, 2, 4, 2, 7 << 4, 1 << 23, extra=[(0x060, 0x0000FF)])
+    check('OSG graphic ARGB1555: done; A 0 at background step 0 left '
+          'alone, red and green opaque through CST, keyed blue left alone',
+          (done, qt.read(pic + 2 * tw + 4, 8)),
+          (1, bytes([0x10, 0x10, red[0], red[0], green[0], green[0],
+                     0x10, 0x10])))
+    check('its 4:2:0 chroma: each pair\'s even pixel, on the even line',
+          qt.read(pic + tw * th + tw + 4, 8),
+          bytes([0x80, 0x80, red[1], red[2], green[1], green[2],
+                 0x80, 0x80]))
+    check('the odd line has no chroma row of its own (row 1 is lines 2, 3)',
+          qt.read(pic + tw * th + 2 * tw + 4, 4), b'\x80' * 4)
+    # background step 4 (half) for A 0, foreground 2 (a quarter) for A 1
+    target(True)
+    graph(0, 8, 2, 4, 2, 2 << 4 | 4)
+    check('ARGB1555: A 0 at the background step (4/8), A 1 at the '
+          'foreground one (2/8)', qt.read(pic + 2 * tw + 4, 4),
+          bytes([mix(0x10, red[0], 128)] * 2 + [mix(0x10, red[0], 64)] * 2))
+    # ARGB8888: its own alpha (0x80: 129/256); alpha 0 untouched
+    target(True)
+    qt.write(img, struct.pack('<4I', 0x80FF0000, 0xFFFF0000, 0x00FF0000,
+                              0xFF00FF00))
+    graph(1, 4, 1, 8, 4, 0)
+    check('ARGB8888: alpha 0x80 half, 0xFF opaque, 0 left alone',
+          qt.read(pic + 4 * tw + 8, 4),
+          bytes([mix(0x10, red[0], 129), red[0], 0x10, green[0]]))
+    # 4 bits a pixel, the low nibble first, through PAL0..15 (B G R A):
+    # entry 0 transparent, 1 white, 2 red
+    target(True)
+    qt.write(img, bytes([0x10, 0x02, 0x21, 0x00]))
+    graph(4, 8, 1, 0, 6, 0, extra=[(0x300, 0), (0x304, 0xFFFFFFFF),
+                                   (0x308, 0xFFFF0000)])
+    white = yuv(255, 255, 255)
+    check('4-bit palette: low nibble first, entry 0 transparent',
+          qt.read(pic + 6 * tw, 8),
+          bytes([0x10, white[0], red[0], 0x10, white[0], red[0], 0x10,
+                 0x10]))
+    # a 4:2:2 target (Cb Y0 Cr Y1): an opaque red ARGB1555 pair
+    target(False)
+    qt.write(img, struct.pack('<2H', 0xFC00, 0xFC00))
+    graph(0, 2, 1, 2, 1, 7 << 4, i420=False)
+    check('4:2:2 target: Cb Y0 Cr Y1 of the pair',
+          qt.read(pic + (tw + 2) * 2, 4),
+          bytes([red[1], red[0], red[2], red[0]]))
+
+    # mosaic: 8x8 blocks from (8, 0), 16x8, on a 4:2:0 ramp
+    Y = [(x + 16 * y) & 0xFF for y in range(th) for x in range(tw)]
+    C = [(x * 3 + y * 5) & 0xFF for y in range(th // 2) for x in range(tw)]
+    qt.write(pic, bytes(Y + C))
+    done = fire(2 << 7 | 1 << 13,
+                [(0x010, pic), (0x00C, th), (0x014, tw),
+                 (0x01C, 8 << 16 | 16), (0x020, 8), (0x024, 7 << 4)])
+
+    def avg(v):
+        return (sum(v) + len(v) // 2) // len(v)
+    by = [avg([Y[y * tw + x] for y in range(8) for x in range(b, b + 8)])
+          for b in (8, 16)]
+    cb = [avg([C[y * tw + x] for y in range(4) for x in range(b, b + 8, 2)])
+          for b in (8, 16)]
+    cr = [avg([C[y * tw + x + 1] for y in range(4)
+               for x in range(b, b + 8, 2)]) for b in (8, 16)]
+    check('OSG mosaic 8x8 (4:2:0): done; each block its Y average',
+          (done, qt.read(pic + 3 * tw + 6, 20)),
+          (1, bytes(Y[3 * tw + 6:3 * tw + 8]) + bytes([by[0]] * 8) +
+           bytes([by[1]] * 8) + bytes(Y[3 * tw + 24:3 * tw + 26])))
+    check('and its Cb / Cr averages', qt.read(pic + tw * th + tw + 8, 16),
+          bytes([cb[0], cr[0]] * 4 + [cb[1], cr[1]] * 4))
+    check('below the window: untouched', qt.read(pic + 8 * tw + 8, 4),
+          bytes(Y[8 * tw + 8:8 * tw + 12]))
+    # 16x16 blocks at half alpha on 4:2:2, the window 12x4 (a part block)
+    P = bytes((x * 7 + y * 3) & 0xFF for y in range(th) for x in range(tw * 2))
+    qt.write(pic, P)
+    fire(2 << 7, [(0x010, pic), (0x00C, th), (0x014, tw),
+                  (0x01C, 4 << 16 | 12), (0x020, 2 << 16 | 4),
+                  (0x024, 4 << 4 | 1 << 20)])
+    ys = [P[y * tw * 2 + (x & ~1) * 2 + (3 if x & 1 else 1)]
+          for y in range(2, 6) for x in range(4, 16)]
+    cbs = [P[y * tw * 2 + x * 2] for y in range(2, 6) for x in range(4, 16, 2)]
+    crs = [P[y * tw * 2 + x * 2 + 2] for y in range(2, 6)
+           for x in range(4, 16, 2)]
+    a = avg(ys)
+    got = qt.read(pic + 3 * tw * 2 + 4 * 2, 4)
+    o = 3 * tw * 2 + 4 * 2
+    check('mosaic 16x16 at alpha 4/8 on 4:2:2, a block cut by the window: '
+          'its samples\' average, half over each',
+          got, bytes([(avg(cbs) * 4 + P[o] * 4) // 8,
+                      (a * 4 + P[o + 1] * 4) // 8,
+                      (avg(crs) * 4 + P[o + 2] * 4) // 8,
+                      (a * 4 + P[o + 3] * 4) // 8]))
+
+
 def test_nt98323_dec(qemu):
     """NA51068's H.26x decoder (h26xdec.ko 0x00102b00): NA51103's block in a
     16 KiB window at 0xFCB00000, SPI 27.  An H.264 job's interrupt follows
@@ -10086,6 +10403,8 @@ def run(args, tmp):
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
+        test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
+                              0x2F0820000, 0, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:
             test_na51103_gpio(qt)
@@ -10093,6 +10412,7 @@ def run(args, tmp):
             test_nt98332_vpe(qt)
             test_vpe_16x2(qt)
             test_na51103_vp_engines(qt)
+            test_osg_drawing(qt, 0x2F0300000, 0x01600000, 'nt98332')
             test_na51103_vpe_pixels(qt)
             test_na51103_age(qt)
             test_na51103_loader_models(qt)
@@ -10115,6 +10435,8 @@ def run(args, tmp):
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
     test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
+    test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
+                          tmp)
     test_nt98323_dec(args.qemu)
     test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
     test_h26xdec_check_h265(args.qemu, 'nt98323', NA51068_DEC)
@@ -10122,6 +10444,11 @@ def run(args, tmp):
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
     test_nt98323_vpe321_pixels(args.qemu)
+    qt = QTest(args.qemu, 'nt98323')
+    try:
+        test_osg_drawing(qt, 0xFD100000, 0x01600000, 'nt98323')
+    finally:
+        qt.close()
     test_nt98323_dei321(args.qemu)
     test_nt98323_tse(args.qemu)
     test_ddr_window(args.qemu, args.qemu_aarch64)
