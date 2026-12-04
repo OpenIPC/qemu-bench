@@ -4537,8 +4537,6 @@ tree there is no board and no chip unless an option asks for it.
 - `es8310`, `pcf8563`: the RV11xx boards' models (`hw/audio/rk-es8311.c`,
   `hw/rtc/rk-pcf8563.c`), built for NOVATEK too.
 
-Reset lines (the PSE's J_GPIO3, the LT8619C's P_GPIO2 and the NVP6201's
-E_GPIO12) are not wired: the chips never sit in reset.
 `qemu/tests/test-nvt-board-chips.py` drives every chip the way the drivers
 do (bit-banged through the GPIO registers, the 1-Wire slots on
 `clock_step`, and with the master's thread descheduled through
