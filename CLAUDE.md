@@ -275,6 +275,20 @@ versions, Goke↔HiSilicon equivalences) are the reference tables — new config
 should be justified against a vendor DTS, and the commit message should say
 which one.
 
+The Hi3520 V100 (`hw/arm/hisilicon-hi3520v100.c`) is the one HiSilicon part
+with a machine file of its own: two unlike cores (an ARMv6 master and an
+ARM926 slave the system controller releases), boot from parallel CFI NOR
+with an ITCM behind the boot alias, two DDR windows and a VIC per core are
+outside what `HisiSoCConfig` expresses, and adding fields for one 2008 die
+would only grow the shared struct. It still reuses the family's devices
+(`hisi-sysctl`, `hisi-regbank`) rather than copies of them, and its video
+blocks extend the later generations' models where the hardware is related
+(`hisi-tde-v100` in `hisi-tde.c`, `hisi-vedu` gen 1 in
+`hisi-vedu-v100.c.inc`); its VIU, VOU, PCI host and H2GMAC have files of
+their own. Its drivers test status registers with byte reads
+(`hi3520_chnl.ko`) and mark jobs running only after starting them, so
+completions must take hardware-like time.
+
 Non-HiSilicon families have their own table and init instead of
 `HisiSoCConfig` slots: Xiongmai XM510/XM530/XM550 (`hw/arm/xiongmai.c`,
 `docs/xiongmai.md`) and Goke GK7101/GK7102 (`hw/arm/goke.c`,

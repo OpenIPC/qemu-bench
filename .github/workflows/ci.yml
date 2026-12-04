@@ -327,6 +327,17 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-hi3531a.py']
         run: python3 qemu/tests/test-hisi-hi3531a.py
 
+      # The Hi3520 V100 as its vendor U-Boot 2008.10 and 2.6.24 kernel need
+      # it: the NOR's boot alias and the ITCM behind it, CFI and the AMD
+      # command set, SC_CTRL's mode status, SYSSTAT, SCSYSID, the VIC,
+      # console UART and tick timer where the kernel puts them; the IPCM
+      # mailbox between the cores; and, bit-banged over GPIO0, the ALPU
+      # copy-protection chip and the NVP1104 video decoders.  With TCG the
+      # ARM1176 master releases the ARM926 slave as slavestart does.
+      - name: HiSilicon Hi3520 V100 machine (ARM1176 + ARM926, parallel NOR)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-hi3520v100.py']
+        run: python3 qemu/tests/test-hisi-hi3520v100.py
+
       # The Hi3536DV100 video decoder as vfmw drives it: SCD jobs into a
       # wrapping ring (start codes, RBSP), H.264 and H.265 pictures from
       # slice messages (a NAL unit copied in front of the ring included),

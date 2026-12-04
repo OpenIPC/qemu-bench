@@ -18,6 +18,7 @@
 #include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "system/runstate.h"
+#include "qapi/visitor.h"
 
 #define TYPE_HISI_SYSCTL "hisi-sysctl"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiSysctlState, HISI_SYSCTL)
@@ -50,15 +51,25 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiSysctlState, HISI_SYSCTL)
 #define HISI_SYSCTL_NTIMERS     4
 
 /*
- * SC_CTRL[2:0] requests a system clock mode (2 = slow, 4 = normal) and
- * SC_CTRL[6:3] reports the mode the clock tree is in.  There is no PLL to
- * wait for here, so the status follows the request at once.  The V1 3.0.8
- * kernel's tcm_slow_reset (mach-hi3518/tcm_reset.S) requests slow mode and
- * polls the status for it before writing SC_SYSRES.
+ * SC_CTRL[2:0] requests a system clock mode and SC_CTRL[6:3] reports the
+ * mode the clock tree is in, as on the SP810 the block descends from: a
+ * request with bit 2 set is normal (status 4), else bit 1 slow (2), else
+ * bit 0 doze (1), else sleep (0).  There is no PLL to wait for here, so
+ * the status follows the request at once.  The V1 3.0.8 kernel's
+ * tcm_slow_reset (mach-hi3518/tcm_reset.S) requests slow mode and polls
+ * the status for it before writing SC_SYSRES; the Hi3520 V100's U-Boot
+ * requests 7 and waits for normal.
  */
 #define SC_CTRL_MODE_CTRL_MASK      0x7
 #define SC_CTRL_MODE_STATUS_SHIFT   3
 #define SC_CTRL_MODE_STATUS_MASK    (0xf << SC_CTRL_MODE_STATUS_SHIFT)
+
+static uint32_t hisi_sysctl_mode_status(uint32_t ctrl)
+{
+    uint32_t req = ctrl & SC_CTRL_MODE_CTRL_MASK;
+
+    return req & 4 ? 4 : req & 2 ? 2 : req & 1;
+}
 
 struct HisiSysctlState {
     SysBusDevice parent_obj;
@@ -97,6 +108,18 @@ struct HisiSysctlState {
      */
     uint32_t por_regs[HISI_SYSCTL_NREGS];
     bool por_valid;
+    /*
+     * A second core held in reset by a sysctl bit (Hi3520 V100: +0x50 bit
+     * 1 runs the ARM926 slave, whose boot address is in +0x74).  The
+     * "cpu-run" output follows (word at cpu_run_offset) & cpu_run_mask;
+     * cpu_run_offset 0 = none.  The machine reads the boot address word
+     * through the "cpu-boot-reg" property rather than over the bus, from
+     * inside this device's own write.
+     */
+    uint32_t cpu_run_offset;
+    uint32_t cpu_run_mask;
+    uint32_t cpu_boot_offset;
+    qemu_irq cpu_run;
     qemu_irq remap_clear;       /* SC_CTRL bit 8 level */
     qemu_irq timer_clk_sel[HISI_SYSCTL_NTIMERS];   /* SC_CTRL TIMERENxOV */
 };
@@ -122,7 +145,7 @@ static uint64_t hisi_sysctl_read(void *opaque, hwaddr offset, unsigned size)
     switch (offset) {
     case 0x00: /* SC_CTRL */
         return (s->regs[0] & ~SC_CTRL_MODE_STATUS_MASK) |
-               ((s->regs[0] & SC_CTRL_MODE_CTRL_MASK)
+               (hisi_sysctl_mode_status(s->regs[0])
                 << SC_CTRL_MODE_STATUS_SHIFT);
     case 0x88: /* V1 chip ID register (read-only, write-ignored) */
         return s->v1_chip_id_88;
@@ -191,8 +214,21 @@ static void hisi_sysctl_write(void *opaque, hwaddr offset,
         if (offset < HISI_SYSCTL_MMIO_SIZE) {
             s->regs[offset / 4] = (uint32_t)val;
         }
+        if (s->cpu_run_offset && offset == s->cpu_run_offset) {
+            qemu_set_irq(s->cpu_run, !!(val & s->cpu_run_mask));
+        }
         break;
     }
+}
+
+static void hisi_sysctl_get_cpu_boot_reg(Object *obj, Visitor *v,
+                                         const char *name, void *opaque,
+                                         Error **errp)
+{
+    HisiSysctlState *s = HISI_SYSCTL(obj);
+    uint32_t val = s->regs[(s->cpu_boot_offset % HISI_SYSCTL_MMIO_SIZE) / 4];
+
+    visit_type_uint32(v, name, &val, errp);
 }
 
 static const MemoryRegionOps hisi_sysctl_ops = {
@@ -213,6 +249,9 @@ static void hisi_sysctl_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->remap_clear, "remap-clear", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->timer_clk_sel, "timer-clk-sel",
                              HISI_SYSCTL_NTIMERS);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->cpu_run, "cpu-run", 1);
+    object_property_add(obj, "cpu-boot-reg", "uint32",
+                        hisi_sysctl_get_cpu_boot_reg, NULL, NULL, NULL);
 }
 
 static void hisi_sysctl_reset(DeviceState *dev)
@@ -246,6 +285,10 @@ static const Property hisi_sysctl_properties[] = {
     DEFINE_PROP_UINT32("v1-chip-id-88", HisiSysctlState, v1_chip_id_88, 0),
     DEFINE_PROP_UINT32("v1-chip-id-8c", HisiSysctlState, v1_chip_id_8c, 0),
     DEFINE_PROP_UINT32("sysres-offset", HisiSysctlState, sysres_offset, 0x04),
+    DEFINE_PROP_UINT32("cpu-run-offset", HisiSysctlState, cpu_run_offset, 0),
+    DEFINE_PROP_UINT32("cpu-run-mask", HisiSysctlState, cpu_run_mask, 0),
+    DEFINE_PROP_UINT32("cpu-boot-offset", HisiSysctlState, cpu_boot_offset,
+                       0),
 };
 
 /*

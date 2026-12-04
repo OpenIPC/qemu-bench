@@ -33,6 +33,7 @@ fi
 echo "Copying HiSilicon SoC sources..."
 
 cp qemu/hw/arm/hisilicon.c          "$QEMU_DIR/hw/arm/"
+cp qemu/hw/arm/hisilicon-hi3520v100.c "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/hisilicon.h  "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/arm/xiongmai.c           "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/xiongmai.h   "$QEMU_DIR/include/hw/arm/"
@@ -279,6 +280,10 @@ cp qemu/hw/sd/nvt-sdio.c            "$QEMU_DIR/hw/sd/"
 cp qemu/hw/net/nvt-eqos.c           "$QEMU_DIR/hw/net/"
 cp qemu/hw/usb/nvt-usb.c            "$QEMU_DIR/hw/usb/"
 cp qemu/hw/i2c/nvt-i2c.c            "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/neowine-alpu.c       "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/nextchip-nvp1104.c   "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/hisi-gpio-i2c.c      "$QEMU_DIR/hw/i2c/"
+cp qemu/chardev/hisi-mcu.c          "$QEMU_DIR/chardev/"
 cp qemu/include/hw/ssi/nvt-flash.h  "$QEMU_DIR/include/hw/ssi/"
 cp qemu/include/hw/misc/hisi-fastboot.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/hw/misc/hisi-sysctl.c       "$QEMU_DIR/hw/misc/"
@@ -286,13 +291,16 @@ cp qemu/hw/misc/hisi-crg.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-fmc.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-himci.c        "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-regbank.c      "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-ipcm.c         "$QEMU_DIR/hw/misc/"
+cp qemu/hw/pci-host/hisi-hi3520v100-pci.c "$QEMU_DIR/hw/pci-host/"
+cp qemu/hw/ide/atp862x.c            "$QEMU_DIR/hw/ide/"
 cp qemu/hw/misc/hisi-pwm.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-aiao.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/audio/tlv320aic31.c      "$QEMU_DIR/hw/audio/"
 cp qemu/hw/audio/nau88c10.c         "$QEMU_DIR/hw/audio/"
 cp qemu/hw/misc/xm-aiao.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-sfc350.c      "$QEMU_DIR/hw/misc/"
-cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc qemu/hw/misc/hisi-vedu-v100.c.inc "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vpss.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vi.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vgs.c          "$QEMU_DIR/hw/misc/"
@@ -304,6 +312,8 @@ cp qemu/hw/misc/hisi-hdmitx.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-jpgd.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vdec.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-tde.c          "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-vou-v100.c     "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-viu-v100.c     "$QEMU_DIR/hw/misc/"
 # XMedia lotus SPC030 media (GK7206 xmorca): VI, VPSS, VGS
 cp qemu/hw/misc/lotus-vi.c qemu/hw/misc/lotus-vpss.c qemu/hw/misc/lotus-vgs.c \
                                     "$QEMU_DIR/hw/misc/"
@@ -328,6 +338,7 @@ cp qemu/hw/misc/hisi-xmsp804.c     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-ddrc-v1.c     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/net/hisi-femac.c         "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/hisi-gmac.c          "$QEMU_DIR/hw/net/"
+cp qemu/hw/net/hisi-h2gmac.c        "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/hisi-hieth-sf.c      "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/ftgmac030.c          "$QEMU_DIR/hw/net/"
 cp qemu/hw/i2c/hisi-i2c.c          "$QEMU_DIR/hw/i2c/"
@@ -437,8 +448,11 @@ config HISILICON
     select HISI_HIETH_SF
     select XM_DWMAC
     select I2C
+    select BITBANG_I2C
     select HISI_I2C
     select CMSDK_APB_WATCHDOG
+    select PFLASH_CFI02
+    select SPLIT_IRQ
     select AHCI_SYSBUS
     select USB_EHCI_SYSBUS
     select USB_OHCI_SYSBUS
@@ -475,6 +489,59 @@ if ! grep -q hisilicon "$QEMU_DIR/hw/arm/meson.build"; then
     echo "  patched hw/arm/meson.build"
 else
     echo "  hw/arm/meson.build already patched"
+fi
+# Hi3520 V100: parallel NOR, two DDRs; a machine file of its own
+if ! grep -q "'hisilicon-hi3520v100.c'" "$QEMU_DIR/hw/arm/meson.build"; then
+    echo "arm_ss.add(when: 'CONFIG_HISILICON', if_true: files('hisilicon-hi3520v100.c'))" \
+        >> "$QEMU_DIR/hw/arm/meson.build"
+    echo "  hw/arm/meson.build: added hisilicon-hi3520v100.c"
+fi
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select PFLASH_CFI02"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select CMSDK_APB_WATCHDOG$/ a\\    select PFLASH_CFI02
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select PFLASH_CFI02 to HISILICON"
+fi
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select SPLIT_IRQ"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select PFLASH_CFI02$/ a\\    select SPLIT_IRQ
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select SPLIT_IRQ to HISILICON"
+fi
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select BITBANG_I2C"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select SPLIT_IRQ$/ a\\    select BITBANG_I2C
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select BITBANG_I2C to HISILICON"
+fi
+# its PCI host (SATA on the bus)
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select PCI$"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select BITBANG_I2C$/ a\\    select PCI
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select PCI to HISILICON"
+fi
+# and the Acard ATP862x SATA controller on it (AHCI, patch 0033)
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select AHCI_ICH9"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select PCI$/ a\\    select AHCI_ICH9
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select AHCI_ICH9 to HISILICON"
+fi
+if ! grep -q "'atp862x.c'" "$QEMU_DIR/hw/ide/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISILICON', 'CONFIG_AHCI_ICH9'], if_true: files('atp862x.c'))" \
+        >> "$QEMU_DIR/hw/ide/meson.build"
+    echo "  hw/ide/meson.build: added atp862x.c"
+fi
+if ! grep -q "'hisi-hi3520v100-pci.c'" "$QEMU_DIR/hw/pci-host/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISILICON', 'CONFIG_PCI'], if_true: files('hisi-hi3520v100-pci.c'))" \
+        >> "$QEMU_DIR/hw/pci-host/meson.build"
+    echo "  hw/pci-host/meson.build: added hisi-hi3520v100-pci.c"
 fi
 
 # Xiongmai XM510/XM530/XM550: a family of its own (hw/arm/xiongmai.c), not
@@ -1251,8 +1318,9 @@ fi
 # hisi-pwm, the PWM controller every HiSilicon IPC part carries;
 # hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 and Hi3520DV200 display
 # and HDMI TX; hisi-jpgd, their JPEG decoder, on the shared jpeg-dec.c;
-# hisi-tde, the Hi3536CV100's node-list 2D engine
-for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c hisi-tde.c; do
+# hisi-tde, the Hi3536CV100's node-list 2D engine (and the Hi3520 V100's);
+# hisi-vou-v100 / hisi-viu-v100, the Hi3520 V100's display and capture
+for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c hisi-tde.c hisi-vou-v100.c hisi-viu-v100.c; do
     if ! grep -q "CONFIG_HISI_MISC', if_true: files('$b')" \
             "$QEMU_DIR/hw/misc/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('$b'))" \
@@ -1294,7 +1362,7 @@ fi
 
 # hw/misc/meson.build
 if ! grep -q hisi-sysctl "$QEMU_DIR/hw/misc/meson.build"; then
-    echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('hisi-sysctl.c', 'hisi-crg.c', 'hisi-fmc.c', 'hisi-sfc350.c', 'hisi-himci.c', 'hisi-regbank.c', 'hisi-vedu.c', 'hisi-mipi-rx.c', 'hisi-rtc.c', 'hisi-ive.c', 'hisi-nnie.c', 'hisi-fastboot.c', 'hisi-gzip.c', 'hisi-hwrng.c', 'hisi-l2cache.c', 'hisi-xmsp804.c', 'hisi-ddrc-v1.c', 'hisi-vpss.c', 'hisi-vi.c', 'hisi-scene.c', 'hisi-ive-npu.c', 'hisi-ive-ops.c', 'lotus-vi.c', 'lotus-vpss.c', 'lotus-vgs.c', 'hisi-vgs.c', 'hisi-cipher.c', 'hisi-viu.c', 'hisi-vpss-v2.c'))" \
+    echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('hisi-sysctl.c', 'hisi-crg.c', 'hisi-fmc.c', 'hisi-sfc350.c', 'hisi-himci.c', 'hisi-regbank.c', 'hisi-vedu.c', 'hisi-mipi-rx.c', 'hisi-rtc.c', 'hisi-ive.c', 'hisi-nnie.c', 'hisi-fastboot.c', 'hisi-gzip.c', 'hisi-hwrng.c', 'hisi-l2cache.c', 'hisi-xmsp804.c', 'hisi-ddrc-v1.c', 'hisi-vpss.c', 'hisi-vi.c', 'hisi-scene.c', 'hisi-ive-npu.c', 'hisi-ive-ops.c', 'lotus-vi.c', 'lotus-vpss.c', 'lotus-vgs.c', 'hisi-vgs.c', 'hisi-cipher.c', 'hisi-viu.c', 'hisi-vpss-v2.c', 'hisi-ipcm.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
     echo "  patched hw/misc/meson.build"
 else
@@ -1379,6 +1447,11 @@ else
             "$QEMU_DIR/hw/misc/meson.build"
         echo "  hw/misc/meson.build: added hisi-vpss-v2.c"
     fi
+    if ! grep -q "'hisi-ipcm.c'" "$QEMU_DIR/hw/misc/meson.build"; then
+        sed -i "s/'hisi-vpss-v2.c'/'hisi-vpss-v2.c', 'hisi-ipcm.c'/" \
+            "$QEMU_DIR/hw/misc/meson.build"
+        echo "  hw/misc/meson.build: added hisi-ipcm.c"
+    fi
 fi
 
 # hw/net/Kconfig
@@ -1428,6 +1501,12 @@ if ! grep -q hisi-gmac "$QEMU_DIR/hw/net/meson.build"; then
     echo "  patched hw/net/meson.build (gmac)"
 else
     echo "  hw/net/meson.build already has gmac"
+fi
+# the Hi3520 V100's H2GMAC, with the HiSilicon GMAC symbol
+if ! grep -q "'hisi-h2gmac.c'" "$QEMU_DIR/hw/net/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_HISI_GMAC', if_true: files('hisi-h2gmac.c'))" \
+        >> "$QEMU_DIR/hw/net/meson.build"
+    echo "  patched hw/net/meson.build (h2gmac)"
 fi
 # Faraday FTGMAC030 (GK7206 xmorca) — built with the HiSilicon FEMAC symbol
 if ! grep -q ftgmac030 "$QEMU_DIR/hw/net/meson.build"; then
@@ -1518,7 +1597,7 @@ fi
 sed -i -E "/CONFIG_(HISI_I2C|FULLHAN|GRAINMEDIA|INGENIC)/s/'(hisi-(imx[0-9]+|f37|gc2053|sp2305|mis2006|nvp6124b|smartsens)|galaxycore|ingenic-ov2735)\.c'(, )?//g" \
     "$QEMU_DIR/hw/i2c/meson.build"
 if ! grep -q "'image-sensor.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
-    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
+    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'neowine-alpu.c', 'nextchip-nvp1104.c', 'hisi-gpio-i2c.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
         >> "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added the image sensors"
 fi
@@ -1526,6 +1605,26 @@ if ! grep -q "'sensor-sync.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'image-sensor.c', /'image-sensor.c', 'sensor-sync.c', /" \
         "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added sensor-sync.c"
+fi
+if ! grep -q "'neowine-alpu.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'image-sensor.c', /'image-sensor.c', 'neowine-alpu.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added neowine-alpu.c"
+fi
+if ! grep -q "'nextchip-nvp1104.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'image-sensor.c', /'image-sensor.c', 'nextchip-nvp1104.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added nextchip-nvp1104.c"
+fi
+if ! grep -q "'hisi-gpio-i2c.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'image-sensor.c', /'image-sensor.c', 'hisi-gpio-i2c.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added hisi-gpio-i2c.c"
+fi
+if ! grep -q "'hisi-mcu.c'" "$QEMU_DIR/chardev/meson.build"; then
+    sed -i "s/'msmouse.c',/'msmouse.c',\n    'hisi-mcu.c',/" \
+        "$QEMU_DIR/chardev/meson.build"
+    echo "  chardev/meson.build: added hisi-mcu.c"
 fi
 if ! grep -q "'imagedesign-mis.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'galaxycore.c', /'galaxycore.c', 'imagedesign-mis.c', /" \

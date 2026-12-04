@@ -119,6 +119,7 @@ modelled yet.
 
 | Machine | CPU | Kernel | Boot tested | Notes |
 |---------|-----|--------|-------------|-------|
+| `hi3520v100` | ARM1176 + ARM926EJ-S | 2.6.24-rt1 vendor (master and slave) | Full firmware, end to end: master to `login:`, IPCM handshake, ALPU check, NVP1104 probe and board-MCU profile pass; the 16-ch DVR app captures, encodes and records: 16 VIU channels feed the slave's encoder (16 D1 + 16 CIF H.264 streams, decodable), the GUI draws through the TDE on the VOU console, the vendor `atp8624.ko` finds a `-drive if=ide` disk on the PCI bus, Ethernet links at 100 Mb/s | 2008 DVR, two unlike cores: the ARM1176 master runs U-Boot and its kernel from parallel CFI NOR (`flash-file=`) and releases the ARM926 slave (sysctl +0x50 / +0x74, as `slavestart`), whose U-Boot boots the media kernel. A VIC per core; the cores' IPCM mailbox (`hisi-ipcm`, PL320 layout) on line 31 of each; GPIO0 (PL061) bit-banged I2C (`hisi-gpio-i2c`) with the NeoWine ALPU chip (`neowine-alpu`) and four NVP1104 video decoders (`nextchip-nvp1104`, 16 channels); the board MCU (`chardev-hisi-mcu`) on UART2 reporting the model. Video: VIU capture (`hisi-viu-v100`, 16 field-based channels, a test card per channel), VEDU0/1 H.264 encoders (`hisi-vedu` gen 1), the TDE 2D engine both cores share (`hisi-tde-v100`), the VOU display (`hisi-vou-v100`, graphic console). PCI host (`hisi-hi3520v100-pci`) with the board's Acard ATP8624 SATA controller (`atp862x`, AHCI with Acard PRDs) at slot 1; Ethernet `hisi-h2gmac` (address-FIFO MAC, 100 Mb/s PHY). `kernel-core=slave` boots a slave kernel with `-kernel`. Audio (SIO/DMAC), USB and the RTC are not modelled |
 | `hi3520dv200` | Cortex-A9 | 4.9.37 backported from vendor 3.0 | yes | V1-era 0x20xxxxxx layout, 2013 legacy DVR |
 | `hi3521v100`, `hi3520av100` | Cortex-A9 | U-Boot only so far | U-Boot | the Hi3520D's parent die ("godarm"): same map, SFC v300 without DMA, TOE GMAC (`xm-dwmac`, `gmac`), VO + SiI HDMI at 0x205d0000 |
 | `hi3520dv300` | Cortex-A7 | 4.9.37 (Hi3521A artifact reuse) | yes | shares Hi3521A SDK base per LKML |
@@ -838,6 +839,7 @@ arithmetic fitted against a CV608 board (`docs/ive-registers.md`, "V5").
 ```
 qemu/
 ├── hw/arm/hisilicon.c           # HiSilicon/Goke-rebrand machines (53)
+├── hw/arm/hisilicon-hi3520v100.c # Hi3520 V100: ARM1176 master + ARM926 slave, parallel NOR, IPCM
 ├── hw/misc/hisi-sysctl.c        # SysCtrl (SoC ID, reset, general registers)
 ├── hw/misc/hisi-crg.c           # CRG clock/reset stub
 ├── hw/misc/hisi-fmc.c           # HiFMC V100 flash controller (CV200+, flash-file for dumps)
@@ -846,11 +848,15 @@ qemu/
 ├── hw/misc/hisi-ddrc-v1.c       # V1 DDR controller/PHY: DDR dead until reg_info runs
 ├── hw/misc/hisi-himci.c         # DW MMC (himciv200) SD/MMC controller
 ├── hw/misc/hisi-regbank.c       # Generic RAM-backed register bank
+├── hw/misc/hisi-ipcm.c          # IPCM inter-core mailbox (Hi3520 V100, PL320 layout)
+├── hw/misc/hisi-viu-v100.c      # Hi3520 V100 VIU: 16 field-based capture channels, test card
+├── hw/misc/hisi-vou-v100.c      # Hi3520 V100 VOU: HD/AD/SD channels, video + graphics layers
+├── hw/misc/hisi-vedu-v100.c.inc # Hi3520 V100 VEDU (hisi-vedu gen 1): MMIO jobs, main + minor H.264
 ├── hw/misc/hisi-ive.c           # IVE: 18 ops (SAD, CCL, Sub, Thresh, Erode...)
 ├── hw/misc/hisi-ive-npu.c       # V5 IVE: ops as SVP NPU tasks (34 ops)
 ├── hw/misc/hisi-ive-ops.c       # IVE image ops on host buffers, shared by V4 and V5
 ├── hw/misc/hisi-fastboot.c      # Boot ROM fastboot serial protocol (defib compat)
-├── hw/misc/hisi-vedu.c          # V4 / V5 video encoder: VEDU (H.264/H.265) + JPGE
+├── hw/misc/hisi-vedu.c          # V4 / V5 video encoder: VEDU (H.264/H.265) + JPGE; Hi3520 V100 (gen 1)
 ├── hw/misc/hisi-vi.c            # V4 VI capture + ISP pipe: the frame clock
 ├── hw/misc/hisi-vpss.c          # V4 VPSS online / node list: paints the channels' frames
 ├── hw/misc/hisi-scene.c         # V4 camera twin: the scene the sensor looks at (PPM/PFM, light)
@@ -858,7 +864,14 @@ qemu/
 ├── hw/misc/hisi-mipi-rx.c       # MIPI RX controller stub
 ├── hw/misc/hisi-rtc.c           # SPI-bridge RTC device
 ├── hw/net/hisi-femac.c          # Fast Ethernet MAC + MDIO PHY stub
+├── hw/net/hisi-h2gmac.c         # Hi3520 V100 H2GMAC: RX/TX address FIFOs, MII PHY
+├── hw/pci-host/hisi-hi3520v100-pci.c # Hi3520 V100 PCI host: configuration by DMA, pass-through windows
+├── hw/ide/atp862x.c             # Acard ATP8624/8620 SATA (AHCI, Acard PRD format, patch 0033)
 ├── hw/i2c/hisi-i2c.c            # HiBVT I2C controller
+├── hw/i2c/neowine-alpu.c        # NeoWine ALPU copy-protection chip on bit-banged GPIO I2C (Hi3520 V100 DVR app)
+├── hw/i2c/nextchip-nvp1104.c    # NVP1104 4-channel analog video decoder (Hi3520 V100 DVR)
+├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
+├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
 ├── hw/i2c/hisi-imx335.c         # IMX335 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs
