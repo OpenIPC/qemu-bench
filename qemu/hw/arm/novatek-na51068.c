@@ -466,16 +466,18 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  * sends channels 0..3 in slots 0..3 (bank 1 0xC0 + 2 * port = 0x98, 0xBA),
  * and enables port 1 (VPORT B) only (0xCA = 0x22); so chip k's port 1 feeds
  * XCAP k, VI k's four channels (VCAP channel 4k + n is chip k's input n).
- * The AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, 1080p 2-mux; one chip,
- * 0x31 only identified) drives the first NVP6158C's ports 1 and 2 (0xCA =
- * 0x66), each port 2-mux (0xC8 / 0xC9 = 0x22: port 1 inputs 0 / 1, port
- * 2 inputs 2 / 3), VI 0 and VI 1 in 2CH_DUALEDGE on their own pads (TOP
- * 0xC0 = 0) with port 1 on its own clock (0x647C = 0xE3E3): its inputs 2
- * / 3 come out as VCAP channels 4 / 6, so port 2 is on XCAP 1, port 1 on
- * XCAP 0.  The AHB88N04R-LM shares its tree and is taken to be wired
- * alike.
+ * The AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, CAPTURE_SIZE_5M_N) drives
+ * its four cameras through chip 0 alone: ports 1 and 2 in 2-mux (bank 1
+ * 0xC2 / 0xC3 = 0x10: inputs 0 / 1; 0xC4 / 0xC5 = 0x32: inputs 2 / 3),
+ * 0xCA = 0x66 (VPORT B and C), and captures them on VI 0 / 1 channels 0 and
+ * 2 (2CH_DUALEDGE on their own pads, TOP 0xC0 = 0, port 1 on its own clock,
+ * 0x647C = 0xE3E3); its channel table (ad ch 0 = VCAP channel 0, ad 2 = 4)
+ * puts port 1 on XCAP 0 and port 2 on XCAP 1.  Chip 1 (0x31) answers its
+ * probe but is never set up.  The AHB88N04R-LM keeps chip k's port 1 on
+ * XCAP k (its Sofia, with that dump's HWID, sets up no decoder port).
  */
-#define XCAP_321    0xFFFF0201
+#define XCAP_MH     0xFFFF0201
+#define XCAP_321    0xFFFF1101
 #define XCAP_323    0x31211101
 
 typedef struct {
@@ -486,7 +488,7 @@ typedef struct {
 } Na51068Board;
 
 static const Na51068Board na51068_boards_321[] = {
-    { "ahb80n04r-mh", true, false, XCAP_321 },
+    { "ahb80n04r-mh", true, false, XCAP_MH },
     { "ahb88n04r-lm", true, false, XCAP_321 },
 };
 
@@ -585,8 +587,9 @@ static void na51068_board_props(ObjectClass *oc, const char *boards)
                               na51068_u32_prop, NULL, &na51068_ahd_xcap);
     object_class_property_set_description(oc, "ahd-xcap",
         "which decoder port feeds each BT.656 pad XCAP 0..3: a byte a pad, "
-        "chip << 4 | port, 0xFF none (default 0: the board's, chip k's "
-        "port 1 on XCAP k)");
+        "chip << 4 | port, 0xFF none (default 0: the board's; chip k's "
+        "port 1 on XCAP k, the AHB80N04R-MH's chip 0 ports 1 / 2 on XCAP "
+        "0 / 1)");
 }
 
 static const Na51068Board *na51068_find_board(const Na51068SoCConfig *c)

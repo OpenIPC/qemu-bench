@@ -3134,7 +3134,9 @@ default and only there for experiments with the drivers.
 
 The decoders feed the capture block: `nvt-vcap316`'s `ahd`, `ahd1` ..
 `ahd3` links are chips 0..3, and VCAP channel 4 *v* + *n* is what the
-decoder port wired to the pad VI *v* selects sends in time slot *n*. A
+decoder port wired to the pad VI *v* selects sends in time slot *n* (in
+the 2-channel TDM modes, `VI_CTRL` [2:0] 2 `2CH_DUALEDGE` or 3 `2CH_MUX`,
+the VI's channels are 0 and 2: time slots 0 and 1). A
 camera's picture is the model's pattern with Cb `0x40 + (4 * chip +
 input) * 8 + path * 2`; a slot without a camera, a VI on a BT.1120 pair or
 on a pad without a decoder captures black (Y 0x10, Cb / Cr 0x80). How the
@@ -3158,8 +3160,9 @@ pieces are set:
   channels 0 / 2 and 4 / 6 at 1080p, `0x647C` = `0xE3E3`; a camera on
   input 2 is its app channel 0, on input 0 app channel 2, and its HDAL
   capture paths run channels 4, 6, 0, 2. So port 1 is on XCAP 0 and
-  port 2 on XCAP 1: NT98321 boards `0xFFFF0201` (the AHB88N04R-LM shares
-  the tree and is taken to be wired alike). The model follows the slot
+  port 2 on XCAP 1: the MH's `0xFFFF0201`. The AHB88N04R-LM keeps
+  `0xFFFF1101` (two chips' port 1 on XCAP 0 / 1): its Sofia, with that
+  dump's HWID, sets up no port. The model follows the slot
   registers and the VI's TDM mode as written, so a driver that maps
   other inputs to a slot moves the camera.
 - **Input mux.** Which pad a VI takes is TOP `0xC0` (`TOP_VCAP_MUX`, a

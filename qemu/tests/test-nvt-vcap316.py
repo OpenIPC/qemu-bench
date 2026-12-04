@@ -1184,6 +1184,23 @@ def nvp68_sofia_ports(qt, base, addr):
         ft_wr(qt, base, addr, [0xCA, 0x22])
 
 
+def nvp68_mh_ports(qt, base, addr):
+    """What the AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, 5M_N) writes to
+    chip 0: ports 1 and 2 in 2-mux, inputs 0 / 1 (0x10) and 2 / 3 (0x32);
+    VPORT B and C enabled (0xCA = 0x66)."""
+    ft_wr(qt, base, addr, [0xFF, 0x01])
+    for port, slots in ((0, 0x10), (1, 0x10), (2, 0x32), (3, 0x32)):
+        ft_wr(qt, base, addr, [0xC0 + 2 * port, slots])
+        ft_wr(qt, base, addr, [0xC1 + 2 * port, slots])
+        ft_wr(qt, base, addr, [0xC8 + port // 2, 0x22 if port & 1 else 0x02])
+        ft_wr(qt, base, addr, [0xCC + port, 0x57])
+    ft_wr(qt, base, addr, [0xCA, 0x66])
+
+
+VI_CTRL_2CH_DUALEDGE = 0x00080042   # VI_CTRL as HDAL leaves it: TDM 2
+VI_CTRL_4CH_MUX = 0x00080041
+
+
 def capture68(v, chans, W=16, H=2):
     """One YUV422 progressive frame on path 0 of each channel; its first
     eight bytes (Cb Y Cr Y ...) by channel."""
@@ -1284,8 +1301,9 @@ def test_ahd68(qemu_arm):
               (cam_px(2), cam_px(15), BLACK, BLACK))
     finally:
         qt.close()
-    print('nt98321 (AHB80N04R-MH): two NVP6158Cs on FTIIC010 1, XCAP 0 / 1')
-    qt = QTest(qemu_arm, 'nt98321')
+    print('nt98321 board=ahb88n04r-lm: two NVP6158Cs on FTIIC010 1, '
+          'port 1 on XCAP 0 / 1')
+    qt = QTest(qemu_arm, 'nt98321,board=ahb88n04r-lm')
     try:
         i2c = N68_I2C[1]
         check('0x30, 0x31: NVP6158C; nothing at 0x32',
@@ -1305,6 +1323,27 @@ def test_ahd68(qemu_arm):
               'Sofia: XCAP 1), its slot 0 input 0, camera 0 too; ch 8 (XCAP '
               '2, no decoder) black', (px(f[0]), px(f[4]), f[8]),
               (cam_px(0), cam_px(0), BLACK))
+    finally:
+        qt.close()
+    print('nt98321 (AHB80N04R-MH): chip 0 ports 1 / 2, 2-mux, on XCAP 0 / 1')
+    qt = QTest(qemu_arm, 'nt98321,ahd-cameras=0xB')
+    try:
+        i2c = N68_I2C[1]
+        nvp68_mh_ports(qt, i2c, 0x30)
+        v = Vcap(qt)
+        v.w(0x647C, 0xE3E3)     # port 1 on its own clock, as Sofia leaves it
+        v.w(0x6000, VI_CTRL_2CH_DUALEDGE)
+        v.w(0x6028, VI_CTRL_2CH_DUALEDGE)
+        f = capture68(v, [0, 2, 4, 6])
+        check('2CH_DUALEDGE: ch 0 / 2 are port 1 slots 0 / 1 (inputs 0, 1), '
+              'ch 4 / 6 port 2 (input 2 without a camera, input 3)',
+              (px(f[0]), px(f[2]), f[4], px(f[6])),
+              (cam_px(0), cam_px(1), BLACK, cam_px(3)))
+        v.w(0x6000, VI_CTRL_4CH_MUX)
+        f = capture68(v, [0, 1, 2])
+        check('VI 0 in 4CH_MUX: ch n is slot n (0x10 0x10: inputs 0 1 0)',
+              (px(f[0]), px(f[1]), px(f[2])),
+              (cam_px(0), cam_px(1), cam_px(0)))
     finally:
         qt.close()
     print('nt98323 board=nbd80n32ra-kl / ahd=none: no decoder, the pattern')
