@@ -2867,7 +2867,7 @@ and NBD80N32RA-KL trees are identical, so the board is a machine option:
 | Option | Values | Default |
 |---|---|---|
 | `board=` | nt98321: `ahb80n04r-mh`, `ahb88n04r-lm`; nt98323: `ahb80n16t-lm-v2`, `nbd80n32ra-kl`; `none` | the first |
-| `ext-rtc=` | `bm8563`, `rsm4337` (QEMU's `ds1338` at 0x68: the DS1337's time registers, a status that reads 0), `none` | `bm8563` |
+| `ext-rtc=` | `bm8563`, `rsm4337` (`rsm4337.c`, a DS1337 at 0x68: control, status, alarms), `none` | `bm8563` |
 | `es8310=` | `on`, `off` | on for `nbd80n32ra-kl` |
 | `ahd=` | `nvp6158c`, `nvp6158`, `nvp6168c`, `nvp6168` (one per address), `tp2830` (one, 0x44), `none` | `nvp6158c` on the AHB boards |
 | `ahd-cameras=` | the decoders' inputs with a camera, bit 4 * chip + input | 1: chip 0's input 0, VCAP channel 0 |
@@ -3364,7 +3364,24 @@ read with Ghidra.
   - software reset at `0x00` bit 3.
 
   NA51103 adds address bits 35:32 at `0xC8` / `0xCC`, which DRAM below
-  4 GiB leaves 0.
+  4 GiB leaves 0. CFG (`0x04`) bit 19 reads the source CrCb.
+
+  **Decode** (CFG bit 0, the vendor's `jpeg_dec_trigger` /
+  `jpeg_set_decode_hufftabhw`): the driver parses the header and loads
+  the tables through the LUT port (`0x10` / `0x14`) -- select 8 the
+  symbols, two a word in [7:0] / [23:16] (luma AC 162, chroma AC 162,
+  luma DC 12, chroma DC 12), select 4 the base index and select 2 the low
+  8 bits of the mincode of each code length (luma AC, luma DC, chroma AC,
+  chroma DC, four words each), select 1 the quantisation as for encode.
+  The model rebuilds the code lengths from the base indexes (checked
+  against the mincodes), decodes the scan at `0x40` (up to EOI or
+  `0x44` bytes) with `jpeg-dec.c` and writes NV12 at `0x54` / `0x58` with
+  the line offsets (CFG bit 19: CrCb), restart interval from CFG bit 1 /
+  `0x0C`. Frame end with `0x4C` the bits read; tables or data that do not
+  decode raise bit 2 (decode error), data that ends before the last MCU
+  bit 3 (buffer end). 4:2:0 only, no scaling, cropping or DC output.
+  `test-novatek.py` checks it against libjpeg (PIL) within 1; open_kdrv_jpg
+  decodes baseline 4:2:0 on it, falling back to its software decoder.
 - **Hardware copy** (`kdrv_hwcopy`, `nvt-hwcopy`). `0x04` [1:0] picks the
   job: linear set, block set, linear copy or block copy.
   - Source and destination addresses are at `0x40` / `0x48`, with bits
@@ -3947,7 +3964,22 @@ high until the bus pulls it low; driven, it is an output 0.
 | P_GPIO8 / 9 | LT8619C 0x32 + NVP6201 0x33 | `lt8619c`, `nvp6201` |
 | P_GPIO8 / 9 | IP808AR / TME7628R, 0x74 | `ip808ar`, `tme7628r` |
 | E_GPIO13 | DS18B20 (1-Wire) | `ds18b20` |
-| nvt-i2c `ext-rtc-bus` (2) | BM8563 0x51 / RSM4337 0x68 | `pcf8563` / `ds1338` |
+| nvt-i2c `ext-rtc-bus` (2) | BM8563 0x51 / RSM4337 0x68 | `pcf8563` / `rsm4337` |
+
+The chips' reset pins are wired to the GPIOs their drivers pulse, with
+board pull-ups (a chip runs until its pin is driven low): J_GPIO3 the PSE
+(XmPse `g_aRest`), P_GPIO2 the LT8619C and E_GPIO12 the NVP6201
+(XmLT8612C), P_GPIO26 the AHD receiver (XmVideo `g_aResetGpio`). While
+its pin is low a chip does not acknowledge its address and its registers
+go back to their power-on values.
+
+The RSM4337 (`rsm4337`) follows the DS1337 data sheet: BCD time with a
+12 / 24-hour bit and a century bit, a day register of its own advancing at
+midnight, two alarms with mask bits and DY/DT setting A1F / A2F (GPIO
+outputs INTA, SQW/INTB per INTCN / A1IE / A2IE), control 0x18 at power-on,
+EOSC stopping the clock and setting OSF, the time read through a buffer
+latched at START / STOP / pointer wrap. `battery=off` starts it as at its
+first power-up (OSF set, 2000-01-01).
 
 Which board has which, from its firmware and its owner: both load
 `XmE2prom.ko g_aSCL=2,20 g_aSDA=2,21` (`/usr/etc/loadpublic`), but neither

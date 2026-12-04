@@ -16,7 +16,11 @@ drivers/na51103, drivers/na51068) put on the wires:
     ID on bank 0x60, HDCP key load, no clock without a source; a 1080p60
     source's clock, AVI and timing) and the NVP6201 (storage); the
     external RTC on nvt-i2c bus 2 (BM8563: set a time, read it back; the
-    RSM4337 stand-in); the DS18B20 on 1-Wire E_GPIO13, timed on the
+    RSM4337, a DS1337: power-on control / status, the clock from -rtc
+    base past midnight, the day register, the pointer wrap, 12-hour mode,
+    EOSC / OSF, the alarms); the chips' reset pins (PSE J_GPIO3, LT8619C
+    P_GPIO2, NVP6201 E_GPIO12, the AHD receiver P_GPIO26: no answer while
+    low, registers cleared); the DS18B20 on 1-Wire E_GPIO13, timed on the
     virtual clock (presence, Skip ROM, Read ROM with its CRC, Convert T,
     the scratchpad with CRC and +85 degC before / the set temperature
     after);
@@ -58,6 +62,10 @@ def check(what, got, want):
 
 N3_GPIO = 0x2F0040000
 N3_I2C = [0x2F01C0000, 0x2F01D0000, 0x2F01E0000, 0x2F01F0000]
+
+
+def J(n):
+    return 0x20 + n
 
 
 def P(n):
@@ -399,6 +407,30 @@ def test_n3_gpio_i2c(qemu):
         check('NVP6201 bank 2 storage', bus.read(0x33, 0x5D, 3),
               b'\xca\xf0\x2c')
         check('LT8619C still on bank 0x80', bus.read(0x32, 0xFF, 1), b'\x80')
+        # the reset pins (pulled up; the drivers drive them low)
+        pins = N3Pins(qt)
+        bus.write(0x74, 0x00, b'\x40')
+        pins.low(J(3))
+        check('PSE reset (J_GPIO3) low: no answer at 0x74; the ES8310 does',
+              (bus.read(0x74, 0x00, 1), bus.read(0x10, 0x00, 1)),
+              (None, b'\x03'))
+        pins.release(J(3))
+        check('released: it answers, the page bit back to 0',
+              bus.read(0x74, 0x00, 1), b'\x00')
+        pins.low(P(2))
+        check('LT8619C reset (P_GPIO2) low: no answer at 0x32, the NVP6201 '
+              'does', (bus.read(0x32, 0xFF, 1), bus.read(0x33, 0xFF, 1)),
+              (None, b'\x02'))
+        pins.release(P(2))
+        check('released: chip ID again, its bank register back to 0',
+              (bus.read(0x32, 0xFF, 1), bus.write(0x32, 0xFF, b'\x60'),
+               bus.read(0x32, 0x00, 2)), (b'\x00', True, b'\x16\x04'))
+        pins.low(E(12))
+        check('NVP6201 reset (E_GPIO12) low: no answer at 0x33, the LT8619C '
+              'does', (bus.read(0x33, 0xFF, 1), bus.read(0x32, 0xFF, 1)),
+              (None, b'\x60'))
+        pins.release(E(12))
+        check('released: storage cleared', bus.read(0x33, 0x5D, 3), bytes(3))
     finally:
         qt.close()
 
@@ -428,6 +460,11 @@ def test_n3_gpio_i2c(qemu):
     try:
         bus = BitI2C(N3Pins(qt), P(8), P(9))
         check('TME7628R revision 0xD0', bus.read(0x74, 0x2C, 1), b'\xd0')
+        pins = N3Pins(qt)
+        pins.low(J(3))
+        check('TME7628R held in reset (J_GPIO3): no answer',
+              bus.read(0x74, 0x2C, 1), None)
+        pins.release(J(3))
         check('shutdown: port 0 reads 0', bus.read(0x74, 0x14, 1), b'\0')
         bus.write(0x74, 0x1F, b'\xff\xff')
         bus.write(0x74, 0x21, b'\xff\xff\xff')
@@ -443,6 +480,120 @@ def test_n3_gpio_i2c(qemu):
               (((cur & 0x1FF8) * 1956 >> 4) // 1000,
                (vol & 0x3FF0) * 1245 // 320 // 100,
                (tmp - 280) * 10000 // 10876), (119, 514, 37))
+    finally:
+        qt.close()
+
+
+def test_n3_ahd_reset(qemu):
+    print('nt98331 (ahb80n04r-mh-v3): the AHD receiver\'s reset (P_GPIO26)')
+    qt = QTest(qemu, 'nt98331,board=ahb80n04r-mh-v3')
+    try:
+        base, pins = N3_I2C[1], N3Pins(qt)
+
+        def chip_id():
+            if not nvt_i2c_write(qt, base, 0x30, [0xFF, 0x00]):
+                return None
+            nvt_i2c_write(qt, base, 0x30, [0xF4], stop=False)
+            return nvt_i2c_read(qt, base, 0x30, 1)
+
+        check('NVP6158C at 0x30 on I2C 1: ID 0xA0', chip_id(), b'\xa0')
+        nvt_i2c_write(qt, base, 0x30, [0xFF, 0x01])
+        nvt_i2c_write(qt, base, 0x30, [0xC0, 0x10])
+        pins.low(P(26))
+        check('reset low (XmVideo g_aResetGpio 2,26): no answer', chip_id(),
+              None)
+        pins.release(P(26))
+        nvt_i2c_write(qt, base, 0x30, [0xFF, 0x01])
+        nvt_i2c_write(qt, base, 0x30, [0xC0], stop=False)
+        check('released: answers, its port set-up cleared',
+              (chip_id(), (nvt_i2c_write(qt, base, 0x30, [0xFF, 0x01]),
+                           nvt_i2c_write(qt, base, 0x30, [0xC0], stop=False),
+                           nvt_i2c_read(qt, base, 0x30, 1))[2]),
+              (b'\xa0', b'\x00'))
+    finally:
+        qt.close()
+
+
+def bcd_time(t):
+    """(sec, min, hour 24h, day, date, month, year) from the 7 registers"""
+    def b(v):
+        return (v >> 4) * 10 + (v & 15)
+    h = t[2]
+    hour = (b(h & 0x1F) % 12 + (12 if h & 0x20 else 0)) if h & 0x40 \
+        else b(h & 0x3F)
+    return (b(t[0]), b(t[1]), hour, t[3], b(t[4]), b(t[5] & 0x1F), b(t[6]))
+
+
+def test_n3_rsm4337(qemu):
+    print('nt98332: RSM4337 (DS1337) on nvt-i2c')
+    base = N3_I2C[2]
+
+    def rd(reg, n):
+        nvt_i2c_write(qt, base, 0x68, [reg], stop=False)
+        return nvt_i2c_read(qt, base, 0x68, n)
+
+    qt = QTest(qemu, 'nt98332,board=none,ext-rtc=rsm4337',
+               ['-rtc', 'clock=vm,base=2026-12-04T23:59:58'])
+    try:
+        check('power-on: control 0x18 (32 kHz, INTCN 0), status clear '
+              '(battery kept it)', rd(0x0E, 2), b'\x18\x00')
+        t = rd(0x00, 7)
+        check('the clock runs from -rtc base: 2026-12-04 23:59:58..59',
+              bcd_time(t)[1:3] + bcd_time(t)[4:] + (t[0] >= 0x58,),
+              (59, 23, 4, 12, 26, True))
+        day = t[3]
+        qt.step(3 * 10 ** 9)
+        t = rd(0x00, 7)
+        check('past midnight: 2026-12-05, the day register advanced',
+              (bcd_time(t)[2], bcd_time(t)[4:], t[3]),
+              (0, (5, 12, 26), day % 7 + 1))
+        # set a time, day 5, standard coding; the pointer wraps 0x0F -> 0x00
+        nvt_i2c_write(qt, base, 0x68,
+                      [0x00, 0x00, 0x30, 0x08, 0x05, 0x15, 0x06, 0x27])
+        t = rd(0x00, 7)
+        check('set 2027-06-15 08:30:00, day 5: reads back',
+              bcd_time(t)[1:], (30, 8, 5, 15, 6, 27))
+        t = rd(0x0F, 3)
+        check('a read from 0x0F wraps to the seconds', (t[0], t[2]),
+              (0x00, 0x30))
+        nvt_i2c_write(qt, base, 0x68, [0x02, 0x68])     # 12 h, PM, 8
+        check('12-hour mode: hours 0x68 (8 PM) read back',
+              rd(0x02, 1), b'\x68')
+        nvt_i2c_write(qt, base, 0x68, [0x02, 0x20])     # 24 h, 20
+        check('back to 24 hours: 20', rd(0x02, 1), b'\x20')
+        # EOSC stops the clock and sets OSF; OSF only clears
+        nvt_i2c_write(qt, base, 0x68, [0x0E, 0x80])
+        t0 = rd(0x00, 1)
+        qt.step(3 * 10 ** 9)
+        check('EOSC: the time stands, OSF set',
+              (rd(0x00, 1) == t0, rd(0x0F, 1)), (True, b'\x80'))
+        nvt_i2c_write(qt, base, 0x68, [0x0E, 0x00, 0x00])
+        check('OSF written 0: clear', rd(0x0F, 1), b'\x00')
+        nvt_i2c_write(qt, base, 0x68, [0x0F, 0xFF])
+        check('writing 1s sets no flag', rd(0x0F, 1), b'\x00')
+        qt.step(2 * 10 ** 9)
+        check('running again', rd(0x00, 1) != t0, True)
+        # alarm 1 once a second (A1M1..4), INTA through A1IE; alarm 2 at
+        # 20:31:00 exactly (minutes and hours)
+        nvt_i2c_write(qt, base, 0x68, [0x00, 0x55, 0x30, 0x20])
+        nvt_i2c_write(qt, base, 0x68, [0x07, 0x80, 0x80, 0x80, 0x80,
+                                       0x31, 0x20, 0x80, 0x01, 0x00])
+        qt.step(int(1.2 * 10 ** 9))
+        check('alarm 1 every second: A1F', rd(0x0F, 1)[0] & 3, 1)
+        nvt_i2c_write(qt, base, 0x68, [0x0F, 0x00])
+        check('A1F written 0: clear', rd(0x0F, 1), b'\x00')
+        nvt_i2c_write(qt, base, 0x68, [0x0E, 0x00])
+        qt.step(6 * 10 ** 9)
+        check('20:31:00 matches alarm 2: A2F (A1F again)',
+              rd(0x0F, 1)[0] & 3, 3)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98332,board=none,ext-rtc=rsm4337',
+               ['-global', 'rsm4337.battery=off', '-rtc', 'clock=vm'])
+    try:
+        t = rd(0x00, 7)
+        check('battery=off: OSF set, 2000-01-01 00:00, day 1',
+              (rd(0x0F, 1), bcd_time(t)[1:]), (b'\x80', (0, 0, 1, 1, 1, 0)))
     finally:
         qt.close()
 
@@ -473,14 +624,14 @@ def test_n3_rtc(qemu):
         nvt_i2c_write(qt, base, 0x68, [0x0F, 0x00])
         nvt_i2c_write(qt, base, 0x68, [0x0E, 0x00])
         nvt_i2c_write(qt, base, 0x68, [0x0E], stop=False)
-        check('RSM4337 (ds1338) on bus 1: control 0x0E reads 0',
+        check('RSM4337 on bus 1: control 0x0E reads 0 after XmRtc\'s probe',
               nvt_i2c_read(qt, base, 0x68, 2), b'\0\0')
         nvt_i2c_write(qt, base, 0x68,
                       [0x00, 0x00, 0x30, 0x08, 0x05, 0x15, 0x06, 0x27])
         nvt_i2c_write(qt, base, 0x68, [0x01], stop=False)
         t = nvt_i2c_read(qt, base, 0x68, 6)
-        check('its time reads back (the weekday its own)', t[:2] + t[3:],
-              b'\x30\x08\x15\x06\x27')
+        check('its time reads back, day 5 too', t,
+              b'\x30\x08\x05\x15\x06\x27')
     finally:
         qt.close()
 
@@ -673,9 +824,10 @@ def test_n68(qemu):
         ids = [ft_read(qt, N68_I2C[1], a, 0xF4, 1) for a in (0x30, 0x31, 0x32)]
         check('nt98321 (ahb80n04r-mh): two NVP6158Cs on I2C 1',
               ids, [b'\xa0', b'\xa0', None])
-        check('ext-rtc=rsm4337: 0x68 on I2C 0, no 0x51',
-              (ft_read(qt, N68_I2C[0], 0x68, 0x0E, 1),
-               ft_read(qt, N68_I2C[0], 0x51, 0, 1)), (b'\0', None))
+        check('ext-rtc=rsm4337: 0x68 on I2C 0 (control 0x18 at power-on), '
+              'no 0x51', (ft_read(qt, N68_I2C[0], 0x68, 0x0E, 1),
+                           ft_read(qt, N68_I2C[0], 0x51, 0, 1)),
+              (b'\x18', None))
     finally:
         qt.close()
 
@@ -690,6 +842,8 @@ def main():
         test_n3_eeprom(args.qemu_aarch64, tmp)
         test_n3_gpio_i2c(args.qemu_aarch64)
         test_n3_rtc(args.qemu_aarch64)
+        test_n3_rsm4337(args.qemu_aarch64)
+        test_n3_ahd_reset(args.qemu_aarch64)
         test_n3_ds18b20(args.qemu_aarch64)
         test_n3_boards(args.qemu_aarch64, tmp)
         test_n68(args.qemu)
