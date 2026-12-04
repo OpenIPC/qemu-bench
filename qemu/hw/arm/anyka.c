@@ -550,6 +550,8 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     memory_region_add_subregion(sysmem, AK_DDR_BASE, machine->ram);
 
     sysctrl = qdev_new("ak-sysctrl");
+    /* /machine/sysctrl, for qom-set /machine/sysctrl ain0 (its SAR ADC) */
+    object_property_add_child(OBJECT(machine), "sysctrl", OBJECT(sysctrl));
     qdev_prop_set_uint32(sysctrl, "chip-id", c->chip_id);
     qdev_prop_set_uint32(sysctrl, "chip-id-av", c->chip_id_av);
     qdev_prop_set_bit(sysctrl, "cascade", c->av130);

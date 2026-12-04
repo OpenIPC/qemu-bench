@@ -33,7 +33,10 @@
 #     light sensor (OpenIPC/majestic#420): /metrics carries isp_again, the
 #     camera is in day under the default light, goes to night when the
 #     scene goes dark (qom-set /machine/isp light 1, the lens covered), and
-#     back to day when it is lit again.
+#     back to day when it is lit again;
+#   - no battery is reported until one is set; on EV300, whose SAR ADC the
+#     model has, battery.* on AIN0 reads the voltage set with qom-set
+#     /machine/sysctrl ain0 as charge and charging (OpenIPC/majestic#421).
 #
 #   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
@@ -338,6 +341,32 @@ night_becomes() {
 }
 covered() { qom_set /machine/isp light 1 && night_becomes 1 120; }
 uncovered() { qom_set /machine/isp light 100 && night_becomes 0 120; }
+# battery_at MV PERCENT CHARGING: AIN0 at MV, and what /api/v1/battery says
+battery_at() {
+    local got want
+    qom_set /machine/sysctrl ain0 "$1" || return 1
+    want="$2 $3"
+    for _ in $(seq 10); do
+        got=$(curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/battery" |
+            jq -r '"\(.percent) \(.charging)"' 2>/dev/null)
+        [ "$got" = "$want" ] && return 0
+        sleep 1
+    done
+    echo "    (/api/v1/battery at $1 mV: '$got', want $want)"
+    return 1
+}
+# The PE3020-W's SAR ADC has one input, AIN0, and its photocell is on it; the
+# check takes it over, as a board whose battery divider is there would
+# (OpenIPC/majestic#421: 1250 mV empty, 1650 full, above it the charger).
+battery_set() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"battery":{"adcChannel":0,"emptyMv":1250,"fullMv":1650,"chargingMv":1660}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+}
+no_battery() {
+    [ "$(curl -s -m 30 -o /dev/null -w '%{http_code}' -u root:12345 \
+        "http://127.0.0.1:$HTTP/api/v1/battery")" = 404 ]
+}
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
@@ -369,6 +398,13 @@ if [ $fail = 0 ]; then
     check 'the lens covered (light 1): night' covered
     check 'lit again (light 100): day' uncovered
     check 'the light monitor never gave up' monitor_kept
+    check 'no battery until one is set: /api/v1/battery is 404' no_battery
+    if [ "$SOC" = ev300 ]; then
+        check 'battery.* saved' battery_set
+        check 'AIN0 1450 mV: 50%, not charging' battery_at 1450 50 false
+        check 'AIN0 1250 mV: empty' battery_at 1250 0 false
+        check 'AIN0 1700 mV: charging, charge unknown' battery_at 1700 null true
+    fi
     check 'still no SDK or encoder error' no_sdk_error
 fi
 if [ $fail != 0 ]; then
