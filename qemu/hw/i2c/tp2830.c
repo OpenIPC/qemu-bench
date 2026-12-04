@@ -27,6 +27,11 @@
  * 0x23, 4-mux 0x10 each with 0xB2 at 0x50..0x53.  They are kept apart
  * from the page stores, as the page register does not select them.
  *
+ * GPIO input "reset" is the chip's active-low reset pin (XmVideo's
+ * g_aResetGpio, P_GPIO26 on the NA51103 DVR: low 10 ms, then high): while
+ * it is low the chip does not answer on the bus and its registers return
+ * to their power-on values.  Unconnected, the chip runs.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -49,6 +54,7 @@ struct Tp2830State {
     uint8_t regs[TP_STORES][256];
     uint8_t page, ptr;
     bool have_ptr;
+    bool held;                  /* the reset pin low */
     uint8_t cameras;
     uint8_t mux[2][4];          /* 0xF6..0xF9, 0x50..0x53: slots 0/1, 2/3 */
 };
@@ -75,6 +81,9 @@ static int tp2830_event(I2CSlave *i2c, enum i2c_event event)
 {
     Tp2830State *s = TP2830(i2c);
 
+    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset: no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->have_ptr = false;
     }
@@ -152,6 +161,22 @@ static void tp2830_reset(DeviceState *dev)
     s->have_ptr = false;
 }
 
+/* the reset pin: low holds the chip in reset */
+static void tp2830_set_reset(void *opaque, int n, int level)
+{
+    Tp2830State *s = opaque;
+
+    s->held = !level;
+    if (s->held) {
+        tp2830_reset(DEVICE(s));
+    }
+}
+
+static void tp2830_init(Object *obj)
+{
+    qdev_init_gpio_in_named(DEVICE(obj), tp2830_set_reset, "reset", 1);
+}
+
 /* the camera (channel, -1 none) port vport sends in time slot slot */
 static int tp2830_camera(Object *obj, int vport, int slot)
 {
@@ -186,6 +211,7 @@ static const TypeInfo tp2830_info = {
     .name = TYPE_TP2830,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(Tp2830State),
+    .instance_init = tp2830_init,
     .class_init = tp2830_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { TYPE_XM_AHD },

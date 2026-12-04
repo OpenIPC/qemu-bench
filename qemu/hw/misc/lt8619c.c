@@ -29,6 +29,12 @@
  * full range over HDMI (VIC 16, 148.5 MHz), 48 kHz audio.  Without it the
  * status registers read 0: no clock.  The NVP6201 is plain storage.
  *
+ * GPIO input "reset" is each chip's active-low reset pin (XmLT8612C:
+ * the LT8619C's on P_GPIO2, pulsed low 5 ms at load; the NVP6201's on
+ * E_GPIO12, held low until ioctl 1): while it is low the chip does not
+ * answer on the bus and its registers return to their power-on values.
+ * Unconnected, the chip runs.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -56,6 +62,7 @@ struct Lt8619cState {
     uint8_t edid_ptr;
     uint8_t ptr;
     bool addr_phase;
+    bool held;                  /* the reset pin low */
     bool lt;                    /* the LT8619C, not the NVP6201 */
     bool input;
 };
@@ -155,6 +162,9 @@ static int lt8619c_event(I2CSlave *i2c, enum i2c_event event)
 {
     Lt8619cState *s = LT8619C(i2c);
 
+    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset: no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->addr_phase = true;
     }
@@ -200,9 +210,21 @@ static void lt8619c_reset(DeviceState *dev)
     s->addr_phase = false;
 }
 
+/* the reset pin: low holds the chip in reset */
+static void lt8619c_set_reset(void *opaque, int n, int level)
+{
+    Lt8619cState *s = opaque;
+
+    s->held = !level;
+    if (s->held) {
+        lt8619c_reset(DEVICE(s));
+    }
+}
+
 static void lt8619c_init(Object *obj)
 {
     LT8619C(obj)->lt = true;
+    qdev_init_gpio_in_named(DEVICE(obj), lt8619c_set_reset, "reset", 1);
 }
 
 static void nvp6201_init(Object *obj)
@@ -216,7 +238,7 @@ static const Property lt8619c_properties[] = {
 
 static const VMStateDescription lt8619c_vmstate = {
     .name = TYPE_LT8619C,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, Lt8619cState),
@@ -225,6 +247,7 @@ static const VMStateDescription lt8619c_vmstate = {
         VMSTATE_UINT8(edid_ptr, Lt8619cState),
         VMSTATE_UINT8(ptr, Lt8619cState),
         VMSTATE_BOOL(addr_phase, Lt8619cState),
+        VMSTATE_BOOL_V(held, Lt8619cState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

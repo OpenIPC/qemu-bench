@@ -26,6 +26,11 @@
  * 1080p30, 0x21 720p25, 0x20 720p30.  A channel without a camera reads
  * 0xFF there and its 0xA8 bit set.
  *
+ * GPIO input "reset" is the chip's active-low reset pin (XmVideo's
+ * g_aResetGpio, P_GPIO26 on the NA51103 DVR: low 10 ms, then high): while
+ * it is low the chip does not answer on the bus and its registers return
+ * to their power-on values.  Unconnected, the chip runs.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -48,6 +53,7 @@ struct Nvp6158State {
     uint8_t regs[NVP_BANKS][256];
     uint8_t bank, ptr;
     bool have_ptr;
+    bool held;                  /* the reset pin low */
     uint8_t id, format, cameras;
     uint32_t logged;            /* accesses logged under -d unimp so far */
 };
@@ -113,6 +119,9 @@ static int nvp6158_event(I2CSlave *i2c, enum i2c_event event)
 {
     Nvp6158State *s = NVP6158(i2c);
 
+    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset: no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->have_ptr = false;
     }
@@ -167,6 +176,22 @@ static void nvp6158_reset(DeviceState *dev)
     s->have_ptr = false;
 }
 
+/* the reset pin: low holds the chip in reset */
+static void nvp6158_set_reset(void *opaque, int n, int level)
+{
+    Nvp6158State *s = opaque;
+
+    s->held = !level;
+    if (s->held) {
+        nvp6158_reset(DEVICE(s));
+    }
+}
+
+static void nvp6158_init(Object *obj)
+{
+    qdev_init_gpio_in_named(DEVICE(obj), nvp6158_set_reset, "reset", 1);
+}
+
 /*
  * Bank 1 0xC0 + 2 * port (+1): the port's time slots, a nibble each, low
  * first; 0..3 / 8..0xB a channel (the 8s for the 960-wide 2-mux modes).
@@ -208,6 +233,7 @@ static const TypeInfo nvp6158_info = {
     .name = TYPE_NVP6158,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(Nvp6158State),
+    .instance_init = nvp6158_init,
     .class_init = nvp6158_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { TYPE_XM_AHD },

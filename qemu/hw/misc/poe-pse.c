@@ -39,6 +39,11 @@
  * "pd-ma" (default 120 mA) at the supply ("supply-mv", default 52000 mV)
  * minus 500 mV, at 38 degC.  An enabled port without a device detects.
  *
+ * GPIO input "reset" is the chip's active-low reset pin (XmPse's g_aRest,
+ * J_GPIO3 on the NA51103 boards: low 100 ms, then high): while it is low
+ * the chip does not answer on the bus and its registers return to their
+ * power-on values.  Unconnected, the chip runs.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -94,6 +99,7 @@ struct PoePseState {
     uint8_t regs[2][256];       /* the IP808AR's two pages; [0] TME7628R */
     uint8_t ptr;
     bool addr_phase;
+    bool held;                  /* the reset pin low */
 
     uint8_t pd_ports;
     uint8_t mode;               /* IP808AR system mode strap */
@@ -283,6 +289,9 @@ static int poe_pse_event(I2CSlave *i2c, enum i2c_event event)
 {
     PoePseState *s = POE_PSE(i2c);
 
+    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset: no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->addr_phase = true;
     }
@@ -318,6 +327,22 @@ static void poe_pse_reset(DeviceState *dev)
     s->addr_phase = false;
 }
 
+/* the reset pin: low holds the chip in reset */
+static void poe_pse_set_reset(void *opaque, int n, int level)
+{
+    PoePseState *s = opaque;
+
+    s->held = !level;
+    if (s->held) {
+        poe_pse_reset(DEVICE(s));
+    }
+}
+
+static void poe_pse_init(Object *obj)
+{
+    qdev_init_gpio_in_named(DEVICE(obj), poe_pse_set_reset, "reset", 1);
+}
+
 static const Property poe_pse_properties[] = {
     DEFINE_PROP_UINT8("pd-ports", PoePseState, pd_ports, 0x01),
     DEFINE_PROP_UINT8("mode", PoePseState, mode, 1),
@@ -327,13 +352,14 @@ static const Property poe_pse_properties[] = {
 
 static const VMStateDescription poe_pse_vmstate = {
     .name = TYPE_POE_PSE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, PoePseState),
         VMSTATE_UINT8_2DARRAY(regs, PoePseState, 2, 256),
         VMSTATE_UINT8(ptr, PoePseState),
         VMSTATE_BOOL(addr_phase, PoePseState),
+        VMSTATE_BOOL_V(held, PoePseState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -374,6 +400,7 @@ static const TypeInfo poe_pse_types[] = {
         .name = TYPE_POE_PSE,
         .parent = TYPE_I2C_SLAVE,
         .instance_size = sizeof(PoePseState),
+        .instance_init = poe_pse_init,
         .class_size = sizeof(PoePseClass),
         .class_init = poe_pse_class_init,
         .abstract = true,
