@@ -57,11 +57,47 @@
  * standard's line count.  In RGB it is what the VGA DAC shows from
  * LCD210 (DAC_TOP_CTRL source 0): the desk at its size.
  *
- * Not modelled: the scaler (0x1100), POP, the hardware cursor (0x1200),
- * gamma (0x600), colour management (0x400: brightness, hue, saturation,
- * contrast), YUV420, frame-base latching (the registers are read at each
- * screen update), underrun / bus-error interrupts, and the TVE100's CVBS
- * plug detection (its interrupt never fires).
+ * Frame bases (0x018 + 0xC n, and image 0's U / V at 0x01C / 0x020) are
+ * taken at the start of a frame (the frame interrupt's tick) while the
+ * controller runs, at once while it is off or as it starts: the vendor
+ * writes them from its frame-done handler, with no strobe (EXACT); when
+ * the hardware takes them is INFERRED (Faraday's "next base" latch).
+ *
+ * Colour management (0x400..0x40C, the vendor's words: 0x400 [7:0]
+ * brightness sign / magnitude, [13:8] saturation, 32 unity; 0x404 hue
+ * cos [13:8] / sign 14, sin [5:0] / sign 6, in 32nds; 0x408 sharpness,
+ * not applied; 0x40C contrast slope [20:16] in quarters and the offset
+ * [11:0] (bit 12 its sign: set, subtracted) -- EXACT) acts on the picture
+ * in YCbCr (BT.601): Y + brightness, CbCr x saturation / 32, CbCr turned
+ * by (cos, sin) / 32, Y x slope / 4 less the offset / 4 -- the arithmetic
+ * APPROXIMATE.  Reset is the vendor's defaults (0x2000, 0x2000, 0x422008,
+ * 0x40000: unchanged), which leave the pixels exact.
+ *
+ * Gamma: 0x600 / 0x700 / 0x800, 256 R / G / B entries four a word (entry
+ * 4k in [7:0]), on the RGB output only -- the vendor loads its table
+ * (within 2 of identity) when it starts an RGB / VGA mode, never in
+ * BT.656 (EXACT); there is no enable bit.  Reset: identity.
+ *
+ * The hardware cursor (FEATURE bit 12; the vendor's dev_cursor() for
+ * LCD200_IOC_SET_IOCURSOR, a struct fb_cursor): 0x1200 [27:16] x, [11:0]
+ * y of its top left, bit 29 32x32 (else 12x16), bit 28 set by the vendor;
+ * 0x1204 / 0x1208 / 0x120C colours 1..3, Y << 16 | Cb << 8 | Cr; the
+ * 32x32 image at 2 bits a pixel, a line 16 pixels a word in two halves
+ * (0x1300 + 4r left / 0x1340 + 4r right for lines 0..15, 0x1380 / 0x13C0
+ * for 16..31) -- EXACT; the first pixel in a word's [31:30], 0
+ * transparent, the 12x16 layout (a line a word from 0x1300) INFERRED.  It
+ * is drawn last, over the desk.
+ *
+ * Never used by either vendor and modelled as the FTLCDC210's features
+ * would suggest (INFERRED): YUV420 (FEATURE bit 2 with bit 3: image 0
+ * planar, Y at 0x018, Cb at 0x01C, Cr at 0x020, each 0 meaning right
+ * after the previous plane); POP (FEATURE bit 7: images 0..3 at half size
+ * in the desk's quarters, image 3 at 0x03C with its format in 0x318
+ * [15:12]); the scaler (FEATURE bit 5: the images make a 0x1100 x 0x1104
+ * picture, scaled, nearest pixel, to 0x1108 x 0x110C at the desk's top
+ * left).
+ *
+ * Not modelled: sharpness, underrun / bus-error interrupts.
  *
  * trace=on logs every register write (-d unimp).
  *
@@ -101,6 +137,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtTve100State, NVT_TVE100)
  * powered, NTSC.  The boards load the drivers with plug detection off,
  * and neither NA51103's vendor module nor the Apps then power the CVBS
  * DAC on: on silicon it must come up powered.
+ *
+ * CVBS plug detection (the vendor's nvt_tve100.ko plug_in_init(),
+ * tve100_handle_irq() and plug task, both chips; tve100_reg.h's names):
+ *   0x40  AUTO_DET_EN: bit 0 op_en_sel, 1 fw_op_en (the firmware's
+ *         plug-in check), 2 hw_op_en (the hardware's plug-out watch); 4 /
+ *         5 clear the plug-in / plug-out status (strobes, read 0)
+ *   0x4C  DET_INTEN, 0x50 DET_INTSTS: bit 0 plug in, bit 1 plug out; the
+ *         status is cleared only through 0x40 bits 4 / 5
+ * "cvbs-plugged" (on / off, settable at run time: HMP "qom-set
+ * /machine/tve100 cvbs-plugged off") is the cable, a TV on it by default.
+ * The plug-in status latches while a TV is on the cable, fw_op_en is set
+ * and the CVBS DAC is powered (0x44 [1:0] 0: the vendor powers it for
+ * 100 us around each arming); the plug-out status while none is and
+ * hw_op_en is set; a clear while the condition holds latches it again.
+ * The interrupt is 0x50 & 0x4C.  EXACT as the vendor's code reads and
+ * writes the bits; the comparator behind them (0x44 [13:12] reference,
+ * 0x48 level, 0x54 inversion, bits 30 / 31 its outputs, never read) is
+ * not modelled.  The picture does not depend on the cable.
  */
 #define TVE_SIZE            0x1000
 #define TVE_FORMAT          0x00
@@ -114,6 +168,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtTve100State, NVT_TVE100)
 #define TVE_VGA_B_DAC       0x64
 #define TVE_DAC_TOP         0x68
 #define TVE_TEST            0x6C
+#define TVE_DET_EN          0x40
+#define TVE_DET_INTEN       0x4C
+#define TVE_DET_INTSTS      0x50
+
+#define DET_FW_OP           (1u << 1)
+#define DET_HW_OP           (1u << 2)
+#define DET_CLR_IN          (1u << 4)
+#define DET_CLR_OUT         (1u << 5)
+#define DET_IN              (1u << 0)
+#define DET_OUT             (1u << 1)
 
 #define TVE_OUT_BLACK       (1u << 4)
 #define TVE_OUT_BLUE        (1u << 5)
@@ -125,6 +189,7 @@ struct NvtTve100State {
     qemu_irq irq;
     uint32_t regs[TVE_SIZE / 4];
     bool trace;
+    bool plugged;               /* a TV on the CVBS output */
 };
 
 static uint64_t nvt_tve100_read(void *opaque, hwaddr offset, unsigned size)
@@ -132,6 +197,21 @@ static uint64_t nvt_tve100_read(void *opaque, hwaddr offset, unsigned size)
     NvtTve100State *s = opaque;
 
     return s->regs[offset / 4];
+}
+
+/* the plug detection's status latches, and the interrupt */
+static void nvt_tve100_detect(NvtTve100State *s)
+{
+    uint32_t en = s->regs[TVE_DET_EN / 4];
+
+    if (s->plugged && (en & DET_FW_OP) && !(s->regs[TVE_CVBS_DAC / 4] & 3)) {
+        s->regs[TVE_DET_INTSTS / 4] |= DET_IN;
+    }
+    if (!s->plugged && (en & DET_HW_OP)) {
+        s->regs[TVE_DET_INTSTS / 4] |= DET_OUT;
+    }
+    qemu_set_irq(s->irq, (s->regs[TVE_DET_INTSTS / 4] &
+                          s->regs[TVE_DET_INTEN / 4] & 3) != 0);
 }
 
 static void nvt_tve100_write(void *opaque, hwaddr offset, uint64_t value,
@@ -143,7 +223,21 @@ static void nvt_tve100_write(void *opaque, hwaddr offset, uint64_t value,
         qemu_log_mask(LOG_UNIMP, "nvt-tve100: 0x%03x <- 0x%08x\n",
                       (unsigned)offset, (uint32_t)value);
     }
+    switch (offset) {
+    case TVE_DET_INTSTS:
+        return;                         /* cleared through 0x40 only */
+    case TVE_DET_EN:
+        if (value & DET_CLR_IN) {
+            s->regs[TVE_DET_INTSTS / 4] &= ~DET_IN;
+        }
+        if (value & DET_CLR_OUT) {
+            s->regs[TVE_DET_INTSTS / 4] &= ~DET_OUT;
+        }
+        value &= ~(DET_CLR_IN | DET_CLR_OUT);
+        break;
+    }
     s->regs[offset / 4] = value;
+    nvt_tve100_detect(s);
 }
 
 static const MemoryRegionOps nvt_tve100_ops = {
@@ -189,10 +283,31 @@ static void nvt_tve100_reset(DeviceState *dev)
     qemu_irq_lower(s->irq);
 }
 
+static bool nvt_tve100_get_plugged(Object *obj, Error **errp)
+{
+    return NVT_TVE100(obj)->plugged;
+}
+
+static void nvt_tve100_set_plugged(Object *obj, bool value, Error **errp)
+{
+    NvtTve100State *s = NVT_TVE100(obj);
+
+    s->plugged = value;
+    if (DEVICE(s)->realized) {
+        nvt_tve100_detect(s);
+    }
+}
+
+static void nvt_tve100_instance_init(Object *obj)
+{
+    NVT_TVE100(obj)->plugged = true;
+}
+
 static void nvt_tve100_init(Object *obj)
 {
     NvtTve100State *s = NVT_TVE100(obj);
 
+    nvt_tve100_instance_init(obj);
     memory_region_init_io(&s->iomem, obj, &nvt_tve100_ops, s,
                           TYPE_NVT_TVE100, TVE_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
@@ -203,6 +318,23 @@ static const Property nvt_tve100_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtTve100State, trace, false),
 };
 
+/* the cable, sent only when no TV is on it (the default has one) */
+static bool nvt_tve100_cable_needed(void *opaque)
+{
+    return !((NvtTve100State *)opaque)->plugged;
+}
+
+static const VMStateDescription vmstate_nvt_tve100_cable = {
+    .name = TYPE_NVT_TVE100 "/cable",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_tve100_cable_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(plugged, NvtTve100State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_tve100 = {
     .name = TYPE_NVT_TVE100,
     .version_id = 1,
@@ -211,6 +343,10 @@ static const VMStateDescription vmstate_nvt_tve100 = {
         VMSTATE_UINT32_ARRAY(regs, NvtTve100State, TVE_SIZE / 4),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_tve100_cable,
+        NULL
+    }
 };
 
 static void nvt_tve100_class_init(ObjectClass *klass, const void *data)
@@ -220,6 +356,12 @@ static void nvt_tve100_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, nvt_tve100_reset);
     device_class_set_props(dc, nvt_tve100_properties);
     dc->vmsd = &vmstate_nvt_tve100;
+    object_class_property_add_bool(klass, "cvbs-plugged",
+                                   nvt_tve100_get_plugged,
+                                   nvt_tve100_set_plugged);
+    object_class_property_set_description(klass, "cvbs-plugged",
+        "a TV on the CVBS output, for the plug detection (on, off; "
+        "settable at run time)");
 }
 
 /* ---- LCD210 ---- */
@@ -244,11 +386,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtLcd210State, NVT_LCD210)
 #define LCD_IMG_FMT         0x318
 #define LCD_COLOR_KEY       0x320
 #define LCD_COLOR_KEY2      0x324
+#define LCD_COLOR_MP(n)     (0x400 + 4 * (n))
+#define LCD_GAMMA(c)        (0x600 + 0x100 * (c))
 #define LCD_PALETTE         0xA00
+#define LCD_SCALER_HIN      0x1100
+#define LCD_SCALER_VIN      0x1104
+#define LCD_SCALER_HOUT     0x1108
+#define LCD_SCALER_VOUT     0x110C
+#define LCD_CURSOR_POS      0x1200
+#define LCD_CURSOR_COL(k)   (0x1200 + 4 * (k))
+#define LCD_CURSOR_DATA     0x1300
+#define LCD_BASES           0x018           /* 0x018..0x047: latched */
+#define LCD_NBASES          12
 
 #define FEAT_EN             (1u << 0)
 #define FEAT_ON             (1u << 1)
+#define FEAT_YUV420         (1u << 2)
 #define FEAT_YUV            (1u << 3)
+#define FEAT_SCALER         (1u << 5)
+#define FEAT_POP            (1u << 7)
+#define FEAT_CURSOR         (1u << 12)
 #define FEAT_BLEND_SHIFT    8
 #define FEAT_PIP_SHIFT      10
 #define FEAT_CCIR           (1u << 13)
@@ -270,11 +427,13 @@ struct NvtLcd210State {
     QEMUTimer *vsync;
     NvtTve100State *tve;
     uint32_t regs[LCD_SIZE / 4];
+    uint32_t base[LCD_NBASES];          /* the frame bases taken */
     uint32_t width, height;
     uint32_t *desk;
     uint32_t desk_w, desk_h;
     bool trace;
     bool warned_std;
+    bool base_loaded;
 };
 
 static uint32_t *lreg(NvtLcd210State *s, hwaddr off)
@@ -304,11 +463,23 @@ static int64_t nvt_lcd210_period(NvtLcd210State *s)
     return NANOSECONDS_PER_SECOND / fps;
 }
 
+/* the frame bases as the controller takes them */
+static void nvt_lcd210_latch(NvtLcd210State *s)
+{
+    memcpy(s->base, lreg(s, LCD_BASES), sizeof(s->base));
+}
+
+static uint32_t lbase(NvtLcd210State *s, hwaddr off)
+{
+    return s->base[(off - LCD_BASES) / 4];
+}
+
 static void nvt_lcd210_vsync(void *opaque)
 {
     NvtLcd210State *s = opaque;
 
     if (*lreg(s, LCD_FEATURE) & FEAT_EN) {
+        nvt_lcd210_latch(s);                /* the frame that starts */
         *lreg(s, LCD_INT_STATUS) |= INT_VSTATUS;
         nvt_lcd210_update_irq(s);
     }
@@ -357,6 +528,8 @@ static uint32_t nvt_lcd210_line_bytes(uint32_t fmt, uint32_t w)
         return w * 2;
     case 8:                         /* UYVY: four bytes a pixel pair */
         return DIV_ROUND_UP(w, 2) * 4;
+    case 9:                         /* YUV420: the Y plane's line */
+        return w;
     case 5:
     case 6:
         return w * 4;
@@ -370,14 +543,31 @@ static uint32_t nvt_lcd210_line_bytes(uint32_t fmt, uint32_t w)
  * ext: the RGB555 variant ([25+2n:24+2n]).
  */
 static void nvt_lcd210_fetch(NvtLcd210State *s, int n, uint32_t fmt,
-                             uint32_t ext, uint32_t w, uint32_t sy,
-                             uint8_t *tmp, uint32_t *out)
+                             uint32_t ext, uint32_t w, uint32_t h,
+                             uint32_t sy, uint8_t *tmp, uint32_t *out)
 {
     uint32_t bytes = nvt_lcd210_line_bytes(fmt, w), x;
-    hwaddr a = *lreg(s, LCD_FB_BASE(n)) + (hwaddr)sy * bytes;
+    hwaddr a = lbase(s, LCD_FB_BASE(n)) + (hwaddr)sy * bytes;
 
     address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
                        tmp, bytes);
+    if (fmt == 9) {                 /* planar 4:2:0: Y, then Cb, then Cr */
+        hwaddr y0 = lbase(s, LCD_FB_BASE(n));
+        hwaddr cb = lbase(s, LCD_FB_BASE(n) + 4), cr = lbase(s,
+                                                   LCD_FB_BASE(n) + 8);
+        uint32_t cw = DIV_ROUND_UP(w, 2);
+
+        cb = cb ? cb : y0 + (hwaddr)w * h;
+        cr = cr ? cr : cb + (hwaddr)cw * DIV_ROUND_UP(h, 2);
+        address_space_read(&address_space_memory, cb + (sy / 2) * cw,
+                           MEMTXATTRS_UNSPECIFIED, tmp + w, cw);
+        address_space_read(&address_space_memory, cr + (sy / 2) * cw,
+                           MEMTXATTRS_UNSPECIFIED, tmp + w + cw, cw);
+        for (x = 0; x < w; x++) {
+            out[x] = yuv2rgb(tmp[x], tmp[w + x / 2], tmp[w + cw + x / 2]);
+        }
+        return;
+    }
     for (x = 0; x < w; x++) {
         switch (fmt) {
         case 0 ... 3: {             /* palette indexes, the low bits first */
@@ -426,29 +616,32 @@ static void nvt_lcd210_fetch(NvtLcd210State *s, int n, uint32_t fmt,
     }
 }
 
-/* image n onto the desk, at its place, over what the lower ones drew */
+/*
+ * image n onto the desk, at its place, over what the lower ones drew;
+ * whole: the image at the desk's size, alone (POP)
+ */
 static void nvt_lcd210_draw_image(NvtLcd210State *s, int n, uint32_t *desk,
-                                  uint32_t dw, uint32_t dh)
+                                  uint32_t dw, uint32_t dh, bool whole)
 {
     uint32_t feat = *lreg(s, LCD_FEATURE);
     uint32_t fmts = *lreg(s, LCD_IMG_FMT);
     uint32_t fmt = (fmts >> (4 * n)) & 0xF;
     uint32_t ext = (fmts >> (24 + 2 * n)) & 3;
     uint32_t px = 0, py = 0, w = dw, h = dh, x, y;
-    uint32_t key = *lreg(s, LCD_COLOR_KEY);
-    uint32_t key2 = n == 2 ? *lreg(s, LCD_COLOR_KEY2) : 0;
-    bool blended = n && ((feat >> FEAT_BLEND_SHIFT) & 3) >= n;
+    uint32_t key = whole ? 0 : *lreg(s, LCD_COLOR_KEY);
+    uint32_t key2 = n == 2 && !whole ? *lreg(s, LCD_COLOR_KEY2) : 0;
+    bool blended = n && !whole && ((feat >> FEAT_BLEND_SHIFT) & 3) >= n;
     /* sub picture n's weight, PIP_BLEND [8n-1:8n-8]; image 0 has none */
     uint32_t a = blended ? (*lreg(s, LCD_PIP_BLEND) >> (8 * (n - 1))) & 0xFF
                          : 255;
     g_autofree uint8_t *tmp = NULL;
     g_autofree uint32_t *line = NULL;
 
-    if (!*lreg(s, LCD_FB_BASE(n))) {
+    if (!lbase(s, LCD_FB_BASE(n))) {
         return;
     }
     if (!n && (feat & FEAT_YUV)) {
-        fmt = 8;
+        fmt = feat & FEAT_YUV420 ? 9 : 8;
     } else if (!n && !fmt) {
         static const uint8_t bpp_fmt[8] = { 0, 1, 2, 3, 4, 5, 15, 15 };
 
@@ -458,7 +651,7 @@ static void nvt_lcd210_draw_image(NvtLcd210State *s, int n, uint32_t *desk,
         qemu_log_mask(LOG_UNIMP, "nvt-lcd210: image %d format %u\n", n, fmt);
         return;
     }
-    if (n) {
+    if (n && !whole) {
         uint32_t pos = *lreg(s, LCD_PIP_POS(n));
         uint32_t dim = *lreg(s, LCD_PIP_DIM(n));
 
@@ -475,7 +668,7 @@ static void nvt_lcd210_draw_image(NvtLcd210State *s, int n, uint32_t *desk,
     for (y = 0; y < h && py + y < dh; y++) {
         uint32_t *d = desk + (size_t)(py + y) * dw;
 
-        nvt_lcd210_fetch(s, n, fmt, ext, w, y, tmp, line);
+        nvt_lcd210_fetch(s, n, fmt, ext, w, h, y, tmp, line);
         for (x = 0; x < w && px + x < dw; x++) {
             uint32_t p = line[x], q = d[px + x];
             int c;
@@ -521,6 +714,173 @@ static const uint32_t nvt_lcd210_bars[8] = {
     0xFF00FF, 0xFF0000, 0x0000FF, 0x000000,
 };
 
+/* the images shown, lowest priority first (equal: by number), on desk */
+static void nvt_lcd210_compose(NvtLcd210State *s, uint32_t *desk,
+                               uint32_t dw, uint32_t dh)
+{
+    uint32_t feat = *lreg(s, LCD_FEATURE);
+    uint32_t pip = (feat >> FEAT_PIP_SHIFT) & 3, pri = *lreg(s, LCD_PIP_PRI);
+    int order[LCD_IMAGES], n, i, lvl;
+
+    for (n = 0, lvl = 0; lvl < 4; lvl++) {
+        for (i = 0; i <= MIN(pip, 2u); i++) {
+            if (((pri >> (2 * i)) & 3) == lvl) {
+                order[n++] = i;
+            }
+        }
+    }
+    for (i = 0; i < n; i++) {
+        nvt_lcd210_draw_image(s, order[i], desk, dw, dh, false);
+    }
+}
+
+/* POP (INFERRED): images 0..3, each at half size in a quarter */
+static void nvt_lcd210_pop(NvtLcd210State *s, uint32_t dw, uint32_t dh)
+{
+    g_autofree uint32_t *img = g_new(uint32_t, (size_t)dw * dh);
+    uint32_t x, y;
+    int n;
+
+    for (n = 0; n < 4; n++) {
+        uint32_t ox = (n & 1) * (dw / 2), oy = (n >> 1) * (dh / 2);
+
+        memset(img, 0, (size_t)dw * dh * 4);
+        nvt_lcd210_draw_image(s, n, img, dw, dh, true);
+        for (y = 0; y < dh / 2; y++) {
+            for (x = 0; x < dw / 2; x++) {
+                s->desk[(size_t)(oy + y) * dw + ox + x] =
+                    img[(size_t)(2 * y) * dw + 2 * x];
+            }
+        }
+    }
+}
+
+/*
+ * The scaler (INFERRED): the images make a HIN x VIN picture, scaled
+ * (nearest pixel) to HOUT x VOUT at the desk's top left. false: not set up
+ */
+static bool nvt_lcd210_scaled(NvtLcd210State *s, uint32_t dw, uint32_t dh)
+{
+    uint32_t iw = *lreg(s, LCD_SCALER_HIN) & 0xFFF;
+    uint32_t ih = *lreg(s, LCD_SCALER_VIN) & 0xFFF;
+    uint32_t ow = MIN(*lreg(s, LCD_SCALER_HOUT) & 0x1FFF, dw);
+    uint32_t oh = MIN(*lreg(s, LCD_SCALER_VOUT) & 0x1FFF, dh);
+    g_autofree uint32_t *img = NULL;
+    uint32_t x, y;
+
+    if (!iw || !ih || !ow || !oh) {
+        return false;
+    }
+    img = g_new0(uint32_t, (size_t)iw * ih);
+    nvt_lcd210_compose(s, img, iw, ih);
+    for (y = 0; y < oh; y++) {
+        for (x = 0; x < ow; x++) {
+            s->desk[(size_t)y * dw + x] =
+                img[(size_t)(y * ih / oh) * iw + x * iw / ow];
+        }
+    }
+    return true;
+}
+
+static int signmag(uint32_t v, uint32_t mag_mask, uint32_t sign)
+{
+    return v & sign ? -(int)(v & mag_mask) : (int)(v & mag_mask);
+}
+
+/*
+ * Colour management in YCbCr (APPROXIMATE arithmetic, the header), then
+ * on the RGB output the gamma tables
+ */
+static void nvt_lcd210_colour(NvtLcd210State *s, uint32_t *desk,
+                              uint32_t dw, uint32_t dh, bool rgb)
+{
+    uint32_t m0 = *lreg(s, LCD_COLOR_MP(0)), m1 = *lreg(s, LCD_COLOR_MP(1));
+    uint32_t m3 = *lreg(s, LCD_COLOR_MP(3));
+    int bright = signmag(m0, 0x7F, 0x80), sat = (m0 >> 8) & 0x3F;
+    int hcos = signmag(m1 >> 8, 0x3F, 0x40), hsin = signmag(m1, 0x3F, 0x40);
+    /* bit 12 set: a positive offset, subtracted */
+    int slope = (m3 >> 16) & 0x1F, off = -signmag(m3, 0xFFF, 0x1000);
+    bool cm = bright || sat != 32 || hcos != 32 || hsin || slope != 4 || off;
+    bool gamma = false;
+    uint8_t lut[3][256];
+    size_t i, n = (size_t)dw * dh;
+    int c, k;
+
+    if (rgb) {
+        for (c = 0; c < 3; c++) {
+            for (k = 0; k < 256; k++) {
+                lut[c][k] = *lreg(s, LCD_GAMMA(c) + (k & ~3)) >> (8 * (k & 3));
+                gamma |= lut[c][k] != k;
+            }
+        }
+    }
+    if (!cm && !gamma) {
+        return;
+    }
+    for (i = 0; i < n; i++) {
+        uint32_t p = desk[i];
+
+        if (cm) {
+            int y = 16 + ((66 * ((p >> 16) & 0xFF) + 129 * ((p >> 8) & 0xFF) +
+                           25 * (p & 0xFF) + 128) >> 8);
+            int u = ((-38 * (int)((p >> 16) & 0xFF) -
+                      74 * (int)((p >> 8) & 0xFF) +
+                      112 * (int)(p & 0xFF) + 128) >> 8);
+            int v = ((112 * (int)((p >> 16) & 0xFF) -
+                      94 * (int)((p >> 8) & 0xFF) -
+                      18 * (int)(p & 0xFF) + 128) >> 8);
+            int u2, v2;
+
+            y += bright;
+            u = u * sat / 32;
+            v = v * sat / 32;
+            u2 = (u * hcos + v * hsin) / 32;
+            v2 = (v * hcos - u * hsin) / 32;
+            y = (y * slope - off) / 4;
+            p = yuv2rgb(clamp8(y), clamp8(u2 + 128), clamp8(v2 + 128));
+        }
+        if (gamma) {
+            p = (uint32_t)lut[0][(p >> 16) & 0xFF] << 16 |
+                (uint32_t)lut[1][(p >> 8) & 0xFF] << 8 | lut[2][p & 0xFF];
+        }
+        desk[i] = 0xFF000000 | p;
+    }
+}
+
+/* the hardware cursor over the desk */
+static void nvt_lcd210_cursor(NvtLcd210State *s, uint32_t *desk,
+                              uint32_t dw, uint32_t dh)
+{
+    uint32_t pos = *lreg(s, LCD_CURSOR_POS);
+    uint32_t x0 = (pos >> 16) & 0xFFF, y0 = pos & 0xFFF, x, y;
+    bool big = pos & (1u << 29);
+    uint32_t cw = big ? 32 : 12, ch = big ? 32 : 16;
+
+    if (!(*lreg(s, LCD_FEATURE) & FEAT_CURSOR)) {
+        return;
+    }
+    for (y = 0; y < ch && y0 + y < dh; y++) {
+        for (x = 0; x < cw && x0 + x < dw; x++) {
+            hwaddr w;
+            uint32_t k, c;
+
+            if (big) {
+                w = LCD_CURSOR_DATA + (y >= 16 ? 0x80 : 0) +
+                    (x >= 16 ? 0x40 : 0) + 4 * (y & 15);
+            } else {
+                w = LCD_CURSOR_DATA + 4 * y;
+            }
+            k = (*lreg(s, w) >> (30 - 2 * (x & 15))) & 3;
+            if (!k) {
+                continue;
+            }
+            c = *lreg(s, LCD_CURSOR_COL(k));
+            desk[(size_t)(y0 + y) * dw + x0 + x] =
+                yuv2rgb((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
+        }
+    }
+}
+
 /* what the screen shows */
 static void nvt_lcd210_scanout(NvtLcd210State *s, uint32_t *dst,
                                uint32_t w, uint32_t h, uint32_t stride)
@@ -528,9 +888,7 @@ static void nvt_lcd210_scanout(NvtLcd210State *s, uint32_t *dst,
     uint32_t feat = *lreg(s, LCD_FEATURE);
     uint32_t dw = ((*lreg(s, LCD_HTIMING) & 0xFF) + 1) * 16;
     uint32_t dh = (*lreg(s, LCD_VTIMING0) & 0xFFF) + 1;
-    uint32_t pip = (feat >> FEAT_PIP_SHIFT) & 3, pri = *lreg(s, LCD_PIP_PRI);
     uint32_t cw, ch, x, y;
-    int order[LCD_IMAGES], n, i, lvl;
 
     nvt_lcd210_fill(dst, w, h, stride, 0);
     if (!(feat & FEAT_EN)) {
@@ -588,17 +946,15 @@ static void nvt_lcd210_scanout(NvtLcd210State *s, uint32_t *dst,
         s->desk_h = dh;
     }
     memset(s->desk, 0, (size_t)dw * dh * 4);
-    /* the images shown, lowest priority first (equal: by number) */
-    for (n = 0, lvl = 0; lvl < 4; lvl++) {
-        for (i = 0; i <= MIN(pip, 2u); i++) {
-            if (((pri >> (2 * i)) & 3) == lvl) {
-                order[n++] = i;
-            }
-        }
+    if (feat & FEAT_POP) {
+        nvt_lcd210_pop(s, dw, dh);
+    } else if ((feat & FEAT_SCALER) && nvt_lcd210_scaled(s, dw, dh)) {
+        /* drawn and scaled */
+    } else {
+        nvt_lcd210_compose(s, s->desk, dw, dh);
     }
-    for (i = 0; i < n; i++) {
-        nvt_lcd210_draw_image(s, order[i], s->desk, dw, dh);
-    }
+    nvt_lcd210_colour(s, s->desk, dw, dh, !nvt_lcd210_tv(s));
+    nvt_lcd210_cursor(s, s->desk, dw, dh);
     for (y = 0; y < ch; y++) {
         uint32_t *d = (uint32_t *)((uint8_t *)dst + y * stride);
 
@@ -669,9 +1025,19 @@ static void nvt_lcd210_write(void *opaque, hwaddr offset, uint64_t value,
         nvt_lcd210_update_irq(s);
         return;
     }
+    if (offset == LCD_FEATURE && (val & FEAT_EN) &&
+        !(*lreg(s, LCD_FEATURE) & FEAT_EN)) {
+        *lreg(s, offset) = val;
+        nvt_lcd210_latch(s);                /* starting: the bases now */
+        return;
+    }
     *lreg(s, offset) = val;
     if (offset == LCD_INT_MASK) {
         nvt_lcd210_update_irq(s);
+    }
+    if (offset >= LCD_BASES && offset < LCD_BASES + 4 * LCD_NBASES &&
+        !(*lreg(s, LCD_FEATURE) & FEAT_EN)) {
+        nvt_lcd210_latch(s);                /* off: taken at once */
     }
 }
 
@@ -688,8 +1054,21 @@ static const MemoryRegionOps nvt_lcd210_ops = {
 static void nvt_lcd210_reset(DeviceState *dev)
 {
     NvtLcd210State *s = NVT_LCD210(dev);
+    int c, k;
 
     memset(s->regs, 0, sizeof(s->regs));
+    memset(s->base, 0, sizeof(s->base));
+    /* colour management unchanged, gamma identity */
+    *lreg(s, LCD_COLOR_MP(0)) = 0x2000;
+    *lreg(s, LCD_COLOR_MP(1)) = 0x2000;
+    *lreg(s, LCD_COLOR_MP(2)) = 0x422008;
+    *lreg(s, LCD_COLOR_MP(3)) = 0x40000;
+    for (c = 0; c < 3; c++) {
+        for (k = 0; k < 256; k += 4) {
+            *lreg(s, LCD_GAMMA(c) + k) = k | (k + 1) << 8 | (k + 2) << 16 |
+                                         (uint32_t)(k + 3) << 24;
+        }
+    }
     s->warned_std = false;
     qemu_irq_lower(s->irq);
 }
@@ -730,15 +1109,69 @@ static const Property nvt_lcd210_properties[] = {
                      NvtTve100State *),
 };
 
+/*
+ * The frame bases taken, when they differ from the registers (a base
+ * written since the last frame start); a stream without it (version 1)
+ * takes the registers' values.
+ */
+static bool nvt_lcd210_base_needed(void *opaque)
+{
+    NvtLcd210State *s = opaque;
+
+    return memcmp(s->base, lreg(s, LCD_BASES), sizeof(s->base)) != 0;
+}
+
+static int nvt_lcd210_pre_load(void *opaque)
+{
+    NvtLcd210State *s = opaque;
+
+    s->base_loaded = false;
+    return 0;
+}
+
+static int nvt_lcd210_post_load(void *opaque, int version_id)
+{
+    NvtLcd210State *s = opaque;
+
+    if (!s->base_loaded) {
+        nvt_lcd210_latch(s);
+    }
+    return 0;
+}
+
+static int nvt_lcd210_base_post_load(void *opaque, int version_id)
+{
+    ((NvtLcd210State *)opaque)->base_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_nvt_lcd210_base = {
+    .name = TYPE_NVT_LCD210 "/base",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_lcd210_base_needed,
+    .post_load = nvt_lcd210_base_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(base, NvtLcd210State, LCD_NBASES),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_lcd210 = {
     .name = TYPE_NVT_LCD210,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_load = nvt_lcd210_pre_load,
+    .post_load = nvt_lcd210_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtLcd210State, LCD_SIZE / 4),
         VMSTATE_TIMER_PTR(vsync, NvtLcd210State),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_lcd210_base,
+        NULL
+    }
 };
 
 static void nvt_lcd210_class_init(ObjectClass *klass, const void *data)

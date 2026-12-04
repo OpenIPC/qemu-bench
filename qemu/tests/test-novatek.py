@@ -6823,12 +6823,14 @@ def test_nt98323_display(qemu, tmp):
 
 
 def screendump_head(mon, ppm, device):
-    """A screendump of one display device's console: (w, h, pixel(x, y))"""
+    """A screendump of one display device's console (None: the first):
+    (w, h, pixel(x, y))"""
     if os.path.exists(ppm):
         os.unlink(ppm)
     c = socket.socket(socket.AF_UNIX)
     c.connect(mon)
-    c.sendall(('screendump %s %s\n' % (ppm, device)).encode())
+    c.sendall(('screendump %s%s\n' % (ppm, ' ' + device if device else ''))
+              .encode())
     data = b''
     for i in range(100):
         if os.path.exists(ppm):
@@ -6960,6 +6962,10 @@ def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
         qt.writel(lcd + 0x314, 2 << 4 | 1 << 2 | 0)
         qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 10 | 1 << 8)
         w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('a frame base written while running waits for the next '
+              'frame: no sub picture 1 yet', pix(100, 40), (255, 0, 0))
+        qt.step(40 * 1000 * 1000)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
         check('sub picture 1 at x << 16 | y, w << 16 | h: green at (100, 40)',
               (pix(100, 40), pix(100, 31), pix(100, 96), pix(192, 40)),
               ((0, 255, 0), (255, 0, 0), (255, 0, 0), (255, 0, 0)))
@@ -6991,6 +6997,7 @@ def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
         qt.writel(lcd + 0xA00, 0xFFE0 << 16 | 0x1234)   # entries 0, 1
         qt.writel(lcd + 0xA08, 0xF81F << 16)            # entry 5
         qt.writel(lcd + 0x030, fb2)
+        qt.step(40 * 1000 * 1000)                       # taken at a frame
         qt.writel(lcd + 0x318, qt.readl(lcd + 0x318) | 3 << 8)
         qt.writel(lcd + 0x30C, 400 << 16 | 200)
         qt.writel(lcd + 0x310, 8 << 16 | 2)
@@ -7049,6 +7056,198 @@ def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
         qt.close()
 
 
+def test_lcd210_features(qemu, machine, lcd, tve, ram, tmp):
+    """LCD210's colour management, gamma, hardware cursor, YUV420, POP and
+    scaler, and the TVE100's CVBS plug detection, as nvt-lcd210.c models
+    them (the vendor's register words; the INFERRED parts as documented
+    there)"""
+    print('%s: LCD210 colour, gamma, cursor, YUV420, POP, scaler; TVE100 '
+          'plug detection' % machine)
+    mon = os.path.join(tmp, machine + '-l2f.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    ppm = os.path.join(tmp, machine + '-l2f.ppm')
+    fb = ram + 0x1000000
+
+    def shot():
+        return screendump_head(mon, ppm, 'lcd210')
+
+    def frame():
+        qt.step(40 * 1000 * 1000)
+    try:
+        # image 0 RGB565 NTSC: left half grey (0x8410: 132), right red
+        line = struct.pack('<H', 0x8410) * 360 + struct.pack('<H', 0xF800) * 360
+        qt.write(fb, line * 480)
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x318, 4)
+        cvbs_mode(qt, lcd, False)
+        w, h, pix = shot()
+        grey, red = pix(100, 100), pix(600, 100)
+        check('reset colour management (0x2000, 0x2000, 0x422008, 0x40000): '
+              'exact', (grey, red), ((132, 130, 132), (255, 0, 0)))
+        check('the reset words', [qt.readl(lcd + 0x400 + 4 * i)
+                                  for i in range(4)],
+              [0x2000, 0x2000, 0x422008, 0x40000])
+        qt.writel(lcd + 0x400, 0x2000 | 30)             # brightness +30
+        w, h, pix = shot()
+        g = pix(100, 100)
+        check('brightness +30: grey ~ +35', all(160 <= c <= 172 for c in g),
+              True)
+        qt.writel(lcd + 0x400, 0x2000 | 0x80 | 30)      # -30
+        w, h, pix = shot()
+        check('brightness -30 (sign bit 7): darker',
+              all(90 <= c <= 102 for c in pix(100, 100)), True)
+        qt.writel(lcd + 0x400, 0x0000)                  # saturation 0
+        w, h, pix = shot()
+        r = pix(600, 100)
+        check('saturation 0: red is grey', max(r) - min(r) <= 2, True)
+        qt.writel(lcd + 0x400, 0x2000)
+        qt.writel(lcd + 0x404, 0x4000 | 32 << 8)        # cos -1: CbCr negated
+        w, h, pix = shot()
+        r = pix(600, 100)
+        check('hue cos -32 (bit 14): red turns cyan-ish', (r[0] < 60,
+              r[1] > 60, r[2] > 60), (True, True, True))
+        qt.writel(lcd + 0x404, 0x2000)
+        # contrast slope 8 (x2) about 128: offset |8*128-512| = 512, bit 12
+        qt.writel(lcd + 0x40C, 8 << 16 | 1 << 12 | 512)
+        w, h, pix = shot()
+        check('contrast slope 8: grey 132 stays ~mid, red\'s luma down '
+              '(G, B clipped 0)', (all(120 <= c <= 150 for c in
+                                       pix(100, 100)), pix(600, 100)[1]),
+              (True, 0))
+        qt.writel(lcd + 0x40C, 0x40000)
+        # gamma: inverted R table, on BT.656 not applied
+        for k in range(0, 256, 4):
+            qt.writel(lcd + 0x600 + k, (255 - k) | (254 - k) << 8 |
+                      (253 - k) << 16 | (252 - k) << 24)
+        w, h, pix = shot()
+        check('gamma not on the BT.656 output', pix(600, 100), (255, 0, 0))
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 13)) | 1 << 1)
+        qt.writel(lcd + 0x100, 720 // 16 - 1)
+        qt.writel(lcd + 0x104, 479)
+        w, h, pix = shot()
+        check('gamma on the RGB output: red\'s R inverted, G B as is',
+              pix(600, 100), (0, 0, 0))
+        for k in range(0, 256, 4):
+            qt.writel(lcd + 0x600 + k, k | (k + 1) << 8 | (k + 2) << 16 |
+                      (k + 3) << 24)
+        cvbs_mode(qt, lcd, False)
+        # the cursor: 32x32, colour 2 = red (81, 90, 240), colour 3 white;
+        # line 0: pixel 0 colour 2, pixel 1 colour 3 ([31:30], [29:28]),
+        # right half's pixel 16 colour 2; line 17: pixel 0 colour 3
+        qt.writel(lcd + 0x1208, 81 << 16 | 90 << 8 | 240)
+        qt.writel(lcd + 0x120C, 235 << 16 | 128 << 8 | 128)
+        qt.writel(lcd + 0x1300, 0xB0000000)
+        qt.writel(lcd + 0x1340, 0x80000000)
+        qt.writel(lcd + 0x1384, 0xC0000000)
+        qt.writel(lcd + 0x1200, 1 << 29 | 1 << 28 | 50 << 16 | 40)
+        w, h, pix = shot()
+        check('cursor: FEATURE bit 12 clear, not shown', pix(50, 40), grey)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 12)
+        w, h, pix = shot()
+        check('cursor 32x32 at x 50, y 40: colour 2, colour 3, '
+              'transparent; the right half; line 17 (0x1384)',
+              (pix(50, 40), pix(51, 40), pix(52, 40), pix(66, 40),
+               pix(50, 57)),
+              ((255, 0, 0), (255, 255, 255), grey, (255, 0, 0),
+               (255, 255, 255)))
+        qt.writel(lcd + 0x1200, 1 << 28 | 50 << 16 | 40)  # 12x16: a line a word
+        w, h, pix = shot()
+        check('cursor 12x16: line 1 from 0x1304 (none), line 0 as is',
+              (pix(50, 40), pix(50, 41)), ((255, 0, 0), grey))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 12))
+        # YUV420 on image 0: Y 81, Cb 90, Cr 240 (red) planar, bases
+        # 0x018 / 0x01C / 0x020
+        yb, ub, vb = fb + 0x100000, fb + 0x180000, fb + 0x1A0000
+        qt.write(yb, bytes([81]) * 720 * 480)
+        qt.write(ub, bytes([90]) * 360 * 240)
+        qt.write(vb, bytes([240]) * 360 * 240)
+        qt.writel(lcd + 0x018, yb)
+        qt.writel(lcd + 0x01C, ub)
+        qt.writel(lcd + 0x020, vb)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 3 | 1 << 2)
+        frame()
+        w, h, pix = shot()
+        r = pix(300, 300)
+        check('YUV420 planar image 0: red', (r[0] > 240, r[1] < 15,
+                                             r[2] < 15), (True, True, True))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(3 << 2))
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x01C, 0)
+        qt.writel(lcd + 0x020, 0)
+        # POP: image 0 (grey | red) in the top left quarter at half size,
+        # image 1 (RGB565 green) in the top right
+        fb1 = fb + 0x200000
+        qt.write(fb1, struct.pack('<H', 0x07E0) * 720 * 480)
+        qt.writel(lcd + 0x024, fb1)
+        qt.writel(lcd + 0x318, 4 | 4 << 4)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 7)
+        frame()
+        w, h, pix = shot()
+        check('POP: image 0 halved top left (grey, red at x 50 / 300), '
+              'image 1 top right, quarters 3 / 4 empty',
+              (pix(50, 100), pix(300, 100), pix(500, 100), pix(100, 400)),
+              (grey, red, (0, 255, 0), (0, 0, 0)))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 7))
+        # the scaler: image 0 360x240 (its lines 360 pixels apart), grey
+        # | red, to 720x480
+        small = fb + 0x300000
+        qt.write(small, (struct.pack('<H', 0x8410) * 180 +
+                         struct.pack('<H', 0xF800) * 180) * 240)
+        qt.writel(lcd + 0x018, small)
+        for o, v in [(0x1100, 360), (0x1104, 240), (0x1108, 720),
+                     (0x110C, 480)]:
+            qt.writel(lcd + o, v)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 5)
+        frame()
+        w, h, pix = shot()
+        check('scaler: 360x240 doubled to 720x480 (grey to x 359, red '
+              'from 360, down to line 479)',
+              (pix(100, 100), pix(359, 10), pix(360, 10), pix(719, 479)),
+              (grey, grey, red, red))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 5))
+        qt.writel(lcd + 0x018, fb)
+        # TVE100 plug detection, the vendor's sequence
+        qt.cmd('irq_intercept_out /machine/tve100 sysbus-irq')
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) & ~7)
+        qt.writel(tve + 0x54, 1)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x30)
+        qt.writel(tve + 0x6C, 2)
+        qt.writel(tve + 0x4C, 1)
+        check('armed, fw_op_en clear: no plug-in status',
+              (qt.readl(tve + 0x50), qt.irqs.get(0, False)), (0, False))
+        qt.writel(tve + 0x44, qt.readl(tve + 0x44) | 3)    # DAC off
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 2)    # fw_op_en
+        check('fw_op_en with the CVBS DAC off: nothing',
+              qt.readl(tve + 0x50), 0)
+        qt.writel(tve + 0x44, qt.readl(tve + 0x44) & ~3)   # DAC on
+        check('DAC on, a TV on the cable: plug-in status, the interrupt',
+              (qt.readl(tve + 0x50), qt.irqs.get(0, False)), (1, True))
+        qt.writel(tve + 0x50, 1)
+        check('0x50 is not write-1-to-clear', qt.readl(tve + 0x50), 1)
+        qt.writel(tve + 0x4C, 0)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x10)
+        check('cleared through 0x40 bit 4 -- and latched again (the TV is '
+              'still there), the line down (masked)',
+              (qt.readl(tve + 0x50), qt.readl(tve + 0x40) & 0x30,
+               qt.irqs.get(0, False)), (1, 0, False))
+        # plugged in: the vendor watches for plug-out with hw_op_en
+        qt.writel(tve + 0x40, (qt.readl(tve + 0x40) & ~7) | 1)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x30)
+        qt.writel(tve + 0x4C, 2)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 4)
+        check('watching, TV in: no plug-out', qt.readl(tve + 0x50) & 2, 0)
+        monitor(mon, 'qom-set /machine/tve100 cvbs-plugged off')
+        check('the TV unplugged (qom-set): plug-out status, the interrupt',
+              (qt.readl(tve + 0x50) & 2, qt.irqs.get(0, False)), (2, True))
+        monitor(mon, 'qom-set /machine/tve100 cvbs-plugged on')
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x20)
+        check('back in: plug-out cleared stays clear',
+              (qt.readl(tve + 0x50) & 2, qt.irqs.get(0, False)), (0, False))
+    finally:
+        qt.close()
+
+
 NA51068_DEC = 0xFCB00000
 
 
@@ -7061,6 +7260,139 @@ def yuv2rgb_601(y, u, v):
     return (cl((298 * c + 409 * e + 128) >> 8),
             cl((298 * c - 100 * d - 208 * e + 128) >> 8),
             cl((298 * c + 516 * d + 128) >> 8))
+
+
+# the vendor flcd300's defaults (dev_construct()): Y gamma on, its curve
+LCD310_GM_IDX = [0x0c0a0800, 0x100f0e0d, 0x14131211, 0x1c181615, 0xa4000017]
+LCD310_GM_LUT = [0x003f001f, 0x0080005f, 0x00c100a1, 0x010000e1, 0x02000180,
+                 0x03000280, 0x05000400, 0x07000600, 0x09000800, 0x0b000a00,
+                 0x0d000c00, 0x0e000d80, 0x0e800e3f, 0x0f000ec1, 0x0f800f3f,
+                 0x0fff0fc1]
+LCD310_RGB2YUV = [0, 0, 256 | 2048 << 16, 2048, 1032 | 201 << 16,
+                  526 | (-596 & 0xFFFF) << 16, 899 | (-303 & 0xFFFF) << 16,
+                  (-754 & 0xFFFF) | (-145 & 0xFFFF) << 16, 899]
+LCD310_YUV2RGB = [0xf800ff00, 0xf800, 0, 0, 0xfcdd0950, 0x0950f97f, 0x1023,
+                  0x0950, 0x0cc5]
+
+
+def test_lcd310_iq_cursor(qemu, machine, lcd, ram, tmp):
+    """LCD310's colour pipeline on channels 0 / 1 (YUV adjust, Y gamma,
+    the CSCs) and the hardware cursor (0x700, colours 0x704.., the 64x64
+    4-bit image at 0xE000), as the vendor flcd300 and open_flcd300-drv
+    program them"""
+    print('%s: LCD310 colour pipeline and hardware cursor' % machine)
+    mon = os.path.join(tmp, machine + '-iq.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    pl0, pl1, w, h = ram + 0x1000000, ram + 0x1100000, 160, 64
+    ppm = os.path.join(tmp, machine + '-iq.ppm')
+    try:
+        # channel 0: RGB888 160x64, left half grey 128, right half red;
+        # channel 1: RGB888 32x16 blue at (120, 40)
+        qt.write(pl0, b''.join(struct.pack('<I', 0x808080 if x < 80 else
+                                           0xFF0000)
+                               for y in range(h) for x in range(w)))
+        qt.write(pl1, struct.pack('<I', 0x0000FF) * 32 * 16)
+        for o, v in [(0x004, h << 16 | w), (0x010, pl0),
+                     (0x018, h << 16 | w), (0x02C, h << 16 | w),
+                     (0x034, 1 << 31 | 2), (0x1E4, 0),
+                     (0x038, pl1), (0x040, 16 << 16 | 32),
+                     (0x054, 16 << 16 | 32), (0x05C, 1 << 31 | 2),
+                     (0x1E8, 40 << 16 | 120), (0x190, 0x24),
+                     (0x808, 44 << 16 | w), (0x810, 5 << 16 | h),
+                     (0x800, 0x00090083)]:
+            qt.writel(lcd + o, v)
+
+        def shot():
+            return screendump_head(mon, ppm, None)[2]
+        pix = shot()
+        base = (pix(20, 10), pix(100, 10), pix(130, 45))
+        check('reset: grey, red, the blue channel 1 exact',
+              base, ((128, 128, 128), (255, 0, 0), (0, 0, 255)))
+        # the vendor's defaults: YUV adjust off (contrast 128, saturation
+        # 128), Y gamma on with its curve, the CSCs: pixels unchanged
+        for n in (0, 1):
+            qt.writel(lcd + 0x300 + 0x14 * n, 0x00800000)
+            qt.writel(lcd + 0x30C + 0x14 * n, 0x80808080)
+            qt.writel(lcd + 0x310 + 0x14 * n, 0x8080)
+            for i, v in enumerate(LCD310_GM_IDX):
+                qt.writel(lcd + 0x340 + 0x14 * n + 4 * i, v)
+            for i, v in enumerate(LCD310_GM_LUT):
+                qt.writel(lcd + 0x380 + 0x40 * n + 4 * i, v)
+            for i, v in enumerate(LCD310_RGB2YUV):
+                qt.writel(lcd + 0xB0 + 0x28 * n + 4 * i, v)
+        qt.writel(lcd + 0x368, 3)
+        for i, v in enumerate(LCD310_YUV2RGB):
+            qt.writel(lcd + 0x814 + 4 * i, v)
+        qt.writel(lcd + 0x838, 3)
+        pix = shot()
+        check('the vendor\'s defaults (gamma curve, CSCs): unchanged',
+              (pix(20, 10), pix(100, 10), pix(130, 45)), base)
+        # brightness +40 on channel 0 only: grey 128 -> Y 126 + 40 -> 175
+        qt.writel(lcd + 0x300, 0x00800000 | 40 << 8 | 1)
+        pix = shot()
+        g = pix(20, 10)
+        check('channel 0 brightness +40: grey 128 -> ~175, channel 1 as is',
+              (max(abs(c - 175) for c in g) <= 2, pix(130, 45)),
+              (True, (0, 0, 255)))
+        # contrast 64 (half), mode 0: Y towards 128; red's Y 81 -> 104,
+        # its chroma kept: (255, ~27, ~26)
+        qt.writel(lcd + 0x300, 0x00400000 | 2)
+        r = shot()(100, 10)
+        check('contrast 0.5: red\'s Y 81 -> 104, chroma kept: (255, ~27, ~26)',
+              (r[0], 20 <= r[1] <= 34, 19 <= r[2] <= 33), (255, True, True))
+        # saturation 0 in every sector: grey
+        qt.writel(lcd + 0x300, 0x00800000 | 4)
+        qt.writel(lcd + 0x30C, 0)
+        qt.writel(lcd + 0x310, 0)
+        r = shot()(100, 10)
+        check('saturation 0: red becomes grey (Y 81 -> 76)',
+              max(r) - min(r) <= 2 and abs(r[0] - 76) <= 3, True)
+        # hue +60 degrees in every sector: CbCr turned from red's angle to
+        # yellow's (the direction is the model's choice)
+        qt.writel(lcd + 0x30C, 0x80808080)
+        qt.writel(lcd + 0x310, 0x8080)
+        qt.writel(lcd + 0x304, 0x3C3C3C3C)
+        qt.writel(lcd + 0x308, 0x3C3C)
+        r = shot()(100, 10)
+        check('hue +60 in every sector: red turns yellow-ish (G up, B low)',
+              (r[1] > 100, r[2] < 60), (True, True))
+        qt.writel(lcd + 0x304, 0)
+        qt.writel(lcd + 0x308, 0)
+        qt.writel(lcd + 0x300, 0x00800000)
+        # Y gamma: every point 4095 -> white
+        for i in range(16):
+            qt.writel(lcd + 0x380 + 4 * i, 0x0FFF0FFF)
+        r = shot()
+        check('Y gamma all 4095: channel 0 white-ish luma (grey -> 255)',
+              r(20, 10), (255, 255, 255))
+        qt.writel(lcd + 0x368, 2)                   # channel 0 gamma off
+        pix = shot()
+        check('0x368 bit 0 off: exact again', (pix(20, 10), pix(100, 10)),
+              base[:2])
+        # the hardware cursor: colour 1 green, colour 3 white; the image's
+        # first line: pixel 0 colour 1, pixel 1 colour 3 (the high nibble)
+        qt.writel(lcd + 0x704, 145 << 16 | 54 << 8 | 34)
+        qt.writel(lcd + 0x70C, 235 << 16 | 128 << 8 | 128)
+        qt.write(lcd + 0xE000, bytes([0x31]) + bytes(31))
+        qt.write(lcd + 0xE000 + 5 * 32, bytes([0x11] * 4) + bytes(28))
+        qt.writel(lcd + 0x700, 20 << 16 | 50)
+        pix = shot()
+        check('cursor off (bit 31 clear): nothing', pix(50, 20), base[0])
+        qt.writel(lcd + 0x700, 1 << 31 | 20 << 16 | 50)
+        pix = shot()
+        check('cursor at (50, 20): pixel 0 green, pixel 1 white, 2 '
+              'transparent', (pix(50, 20), pix(51, 20), pix(52, 20)),
+              ((0, 255, 1), (255, 255, 255), base[0]))
+        check('line 5: pixels 0..7 green, 8 transparent, (49, 25) not',
+              (pix(57, 25), pix(58, 25), pix(49, 25)),
+              ((0, 255, 1), base[0], base[0]))
+        qt.writel(lcd + 0x700, 1 << 31 | 60 << 16 | 158)
+        pix = shot()
+        check('clipped at the screen\'s right edge (x 158, 159 only)',
+              (pix(158, 60), pix(159, 60)), ((0, 255, 1), (255, 255, 255)))
+    finally:
+        qt.close()
 
 
 def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
@@ -10559,6 +10891,10 @@ def run(args, tmp):
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
                               0x2F0820000, 0, tmp)
+        test_lcd310_iq_cursor(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0,
+                              tmp)
+        test_lcd210_features(args.qemu_aarch64, 'nt98332', 0x2F0820000,
+                             0x2F0840000, 0, tmp)
         # the DDC: I2C 3 (the tree's id 3, i2c4@f01f0000)
         test_hdmi_hotplug(args.qemu_aarch64, 'nt98332', 0x2F0880000,
                           lambda qt, o, n: ddc_nvt_i2c(qt, 0x2F01F0000, o, n),
@@ -10592,10 +10928,13 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_lcd310_iq_cursor(args.qemu, 'nt98323', NA51068_LCD, 0, tmp)
     test_hdmi_hotplug(args.qemu, 'nt98323', NA51068_HDMI,
                       lambda qt, o, n: ddc_ftiic(qt, NA51068_I2C0 + 3 * 0x20000,
                                                  o, n), True, tmp)
     test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
+    test_lcd210_features(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0,
+                         tmp)
     test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
                           tmp)
     test_nt98323_dec(args.qemu)

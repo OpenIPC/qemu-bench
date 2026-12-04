@@ -3897,6 +3897,34 @@ the CVBS one: LCD210 shows the buffer (`LCD300_IOC_SET_FHD_WB`, or
 samples go through unchanged, RGB ones through BT.601. Nothing is
 written while the timing generator is off.
 
+**Colour pipeline** (planes 0 and 1: the vendor flcd300's per-plane blocks,
+`dev_construct()` / its tasklet, the IQ proc files and
+`LCD300_IOC_SET_IQ` / `SET_HUESAT` / `SET_YGAMMA`; field layouts and
+defaults EXACT, the arithmetic APPROXIMATE): the channel CSC (`0x0B0` +
+0x28n, RGB to YUV, rows Y/Cb/Cr, columns G/B/R, 2048ths on 12-bit
+samples), YUV adjust (`0x300` + 0x14n: brightness, contrast about 128
+with its shadow / highlight modes, hue and saturation of six colour
+sectors), the Y gamma (`0x340` + 0x14n indexes and splits, `0x380` +
+0x40n the 32 points, `0x368` bit n), the screen's CSC (`0x814..0x838`).
+A channel whose blocks change nothing keeps its exact pixels -- the
+reset state and the vendor's defaults, whose gamma curve rounds to
+identity on 8-bit samples; otherwise its pixels go RGB to YUV through its
+CSC, brightness, contrast, gamma, hue / saturation (sectors centred on
+BT.601's red, yellow, green, cyan, blue, magenta, interpolated), and back
+through the screen's CSC; the write-back takes the adjusted samples.
+Contrast enhancement (`0x204` + 0x18n) and sharpness (`0x600..0x6E0`)
+are storage.
+
+**Hardware cursor** (EXACT from the vendor's `LCD300_IOC_SET_IOCURSOR`
+handler, a `struct fb_cursor`, and the SDK's `test_lcd_cur`; Sofia moves
+and shows it with `set = FB_CUR_SETPOS`): `0x700` [11:0] x, [27:16] y of
+the image's top left, bit 31 on; `0x704 + 4k` colour k + 1 as
+Y << 16 | Cb << 8 | Cr; `0xE000` a 64x64 image at 4 bits a pixel, 32
+bytes a line. Pixel value 0 transparent and the low nibble the first
+pixel are INFERRED. It is drawn over the screen after the output scaler
+(NA51068's driver scales the position by SDO0's ratio), not into the
+write-back.
+
 `nvt-hdmi` gives the TX what it polls: "clock stable" (`+0x00` bit 12) and
 the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). On NA51103
 no monitor is plugged in at reset (`hotplug` off), so the drivers skip
@@ -3983,10 +4011,54 @@ bars -- what the NBD80N32RA-KL U-Boot puts on CVBS (`FEATURE` 0x26001). The fram
 (`0x010` bit 2, mask `0x008`, write-1 clear `0x00C`) comes at 30 / 25 Hz
 in BT.656 and 60 in RGB.
 
-Not modelled: the scaler, POP, the hardware cursor, gamma, colour
-management (brightness, hue, saturation, contrast), YUV420, frame-base
-latching and TVE100's plug detection. `trace=on` on either logs its
-register writes.
+Frame bases (`0x018` + 0xC n, image 0's Cb / Cr at `0x01C` / `0x020`)
+are taken at the start of a frame (the frame interrupt's tick) while
+LCD210 runs, at once while it is off or as it starts: a base written
+mid-frame shows from the next frame. The vendor writes them from its
+frame-done handler with no strobe (EXACT); when the hardware takes them
+is INFERRED (Faraday's "next base" latch).
+
+Colour management (`0x400..0x40C`; the field layouts EXACT from the
+vendor's `pip_set_iq()` and `flcd200-drv` proc files, see the file's
+header): brightness (sign / magnitude), saturation in 32nds, hue as a
+(cos, sin) pair in 32nds, contrast as a slope in quarters with the
+offset that keeps mid grey, on the picture in YCbCr -- the arithmetic
+APPROXIMATE; sharpness (`0x408`) is not applied. Reset is the vendor's
+defaults (`0x2000`, `0x2000`, `0x422008`, `0x40000`), which change
+nothing. Gamma: `0x600` / `0x700` / `0x800`, 256 entries each, applied
+on the RGB / VGA output only, as the vendor loads its near-identity
+table only there (EXACT); reset identity.
+
+The hardware cursor (`FEATURE` bit 12; the vendor's `dev_cursor()`):
+`0x1200` [27:16] x, [11:0] y, bit 29 32x32 (else 12x16); `0x1204..0x120C`
+colours 1..3 in YCbCr; the 32x32 2-bit image in four 16-line halves at
+`0x1300` / `0x1340` / `0x1380` / `0x13C0` (EXACT); the pixel order (the
+first in a word's top bits), value 0 transparent and the 12x16 layout
+INFERRED. Drawn last, over the desk.
+
+Never used by either vendor, modelled as the FTLCDC210 suggests
+(INFERRED): YUV420 (`FEATURE` bits 2 and 3, image 0 planar), POP
+(`FEATURE` bit 7, images 0..3 halved into the desk's quarters), the
+scaler (`FEATURE` bit 5, a `0x1100` x `0x1104` picture scaled to `0x1108`
+x `0x110C`).
+
+TVE100's CVBS plug detection (EXACT as the vendor's `nvt_tve100.ko`
+drives it: `plug_in_init()`, its interrupt handler and plug task):
+`0x40` bit 1 arms the firmware's plug-in check, bit 2 the hardware's
+plug-out watch, bits 4 / 5 clear their status (`0x50`, not
+write-1-to-clear); `0x4C` the interrupt enables. A TV is on the cable by
+default; `cvbs-plugged` (settable at run time: HMP `qom-set
+/machine/tve100 cvbs-plugged off`) pulls it out. The plug-in status
+latches while a TV is there, the check is armed and the CVBS DAC is
+powered (the vendor powers it for 100 us around each arming), the
+plug-out status while none is and the watch is armed. The comparator
+behind them is not modelled; the picture does not depend on the cable.
+
+Not modelled: sharpness, LCD210's underrun / bus-error interrupts.
+`trace=on` on either logs its register writes. `test-novatek.py`'s
+`test_lcd210_features` checks colour management, gamma, the cursor,
+YUV420, POP, the scaler and the plug detection's sequence (nt98332,
+nt98323); `test_cvbs` the frame-base latch.
 
 ### USB and SATA
 
@@ -4523,8 +4595,8 @@ put the same through the open drivers.
   qtest's list jobs and its coded pictures (the open driver's headers,
   decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
-- Audio content (RX is silence, TX is dropped), the LCD300's cursor and
-  colour pipeline; LCD210's (below).
+- Audio content (RX is silence, TX is dropped); LCD310's contrast
+  enhancement and sharpness, LCD210's sharpness.
 - The DDR PHY's other trainings (write levelling, read / write eye,
   Vref): their done flags read as set and their results as stored; the
   DRAM itself never fails, whatever the window says.

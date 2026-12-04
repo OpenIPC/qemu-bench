@@ -24,7 +24,9 @@
  * plane's new framebuffer address from its handler, so without it the
  * GUI never reaches the registers.  Frames run at 60 Hz.
  *
- * Scanout scales, places and stacks the channels (see below); the
+ * Scanout scales, places and stacks the channels (see below), through
+ * channels 0 / 1's colour pipeline (CSC, YUV adjust, Y gamma) when it
+ * changes something, with the hardware cursor (0x700) on top; the
  * write-back (0x53C..0x568, below) copies a frame to memory at each frame
  * end, the vendor's way to mirror the HD picture on LCD210.  trace=on logs
  * every register write (-d unimp), for working out the rest of the plane
@@ -53,6 +55,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "ui/console.h"
+#include <math.h>
 
 #define TYPE_NVT_LCD300 "nvt-lcd300"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtLcd300State, NVT_LCD300)
@@ -220,13 +223,197 @@ static uint32_t rgb2yuv(uint32_t p)
 }
 
 /*
+ * The colour pipeline of input channels 0 and 1 (the vendor flcd300's
+ * per-plane blocks: fb0 video, fb1 GUI; channel 2 has none), as the
+ * vendor's dev_construct() / tasklet and opennovatek's open_flcd300-drv
+ * program it:
+ *
+ *   0x0B0 + 0x28n  CSC, RGB to YUV: +0 in_off0 | in_off1 << 16, +4 in_off2,
+ *                  +8 out_off0 | out_off1 << 16, +0xC out_off2, +0x10..+0x20
+ *                  c0..c8 two a word; rows Y, Cb, Cr, columns G, B, R, in
+ *                  2048ths, on 12-bit samples (8-bit << 4); bypassed for the
+ *                  YUV formats
+ *   0x300 + 0x14n  YUV adjust: [0] brightness on, [1] contrast on, [2]
+ *                  hue / saturation on, [5:4] contrast mode, [15:8]
+ *                  brightness (signed), [23:16] contrast (128 unity); +4 /
+ *                  +8 hue of the six colour sectors (signed degrees, a byte
+ *                  each), +0xC / +0x10 their saturation (128 unity)
+ *   0x340 + 0x14n  Y gamma: 16 segment start indexes (bytes), +0x10 16
+ *                  two-bit splits (a segment has 1 << split points);
+ *                  0x380 + 0x40n the 32 12-bit points, two a word; 0x368
+ *                  bit n on
+ *   0x204 + 0x18n  contrast enhancement, 0x600..0x6E0 sharpness: storage
+ *   0x814..0x838   CSC, YUV to RGB, for the screen: as the channels' (rows
+ *                  G, B, R), 0x838 the clips
+ *
+ * What a channel's pixels go through when its blocks change something
+ * (APPROXIMATE: the hardware's arithmetic is not in the vendor's code;
+ * the field layouts and the identity values are EXACT): an RGB pixel to
+ * YUV by the channel's CSC (BT.601 when it is not programmed), then
+ * brightness (+b on 8-bit Y), contrast (Y about 128 by c / 128; mode 1
+ * only below 128, 2 only above), the Y gamma (the point at the end of
+ * each sub-step, straight lines between), hue and saturation (the six
+ * sectors centred on BT.601's red, yellow, green, cyan, blue, magenta,
+ * interpolated between neighbours: a rotation of CbCr by the hue, a gain
+ * of sat / 128), back to RGB by the screen's CSC (BT.601 when not
+ * programmed).  A channel whose blocks change nothing (the reset state,
+ * the vendor's defaults: the gamma curve the vendor loads rounds to
+ * identity on 8-bit samples) keeps its exact pixels.  Contrast
+ * enhancement and sharpness are not applied.
+ */
+#define LCD_CH_CSC(n)       (0x0B0 + 0x28 * (n))
+#define LCD_YUVADJ(n)       (0x300 + 0x14 * (n))
+#define LCD_GM_IDX(n)       (0x340 + 0x14 * (n))
+#define LCD_GM_LUT(n)       (0x380 + 0x40 * (n))
+#define LCD_GM_EN           0x368
+#define LCD_VTC_CSC         0x814
+#define LCD_VTC_CSC_EN      0x838
+#define LCD_IQ_CHANNELS     2
+
+typedef struct NvtLcd300Iq {
+    bool on;                            /* anything to apply */
+    bool huesat;
+    bool csc;                           /* the channel's CSC programmed */
+    uint8_t ylut[256];
+    int hue[6], sat[6];
+    int16_t c[15];                      /* in_off[3], out_off[3], c0..c8 */
+} NvtLcd300Iq;
+
+static int sext16(uint32_t v)
+{
+    return (int16_t)v;
+}
+
+/* nine coefficients and six offsets of a CSC block; false: all zero */
+static bool nvt_lcd300_csc_load(NvtLcd300State *s, hwaddr b, int16_t *c)
+{
+    uint32_t w[9];
+    bool any = false;
+    int i;
+
+    for (i = 0; i < 9; i++) {
+        w[i] = *reg(s, b + 4 * i);
+        any |= i >= 4 && w[i];
+    }
+    c[0] = sext16(w[0]);
+    c[1] = sext16(w[0] >> 16);
+    c[2] = sext16(w[1]);
+    c[3] = sext16(w[2]);
+    c[4] = sext16(w[2] >> 16);
+    c[5] = sext16(w[3]);
+    for (i = 0; i < 9; i++) {
+        c[6 + i] = sext16(w[4 + i / 2] >> (i & 1 ? 16 : 0));
+    }
+    return any;
+}
+
+/* a CSC on 8-bit samples (a, b, c in the block's column order) */
+static void nvt_lcd300_csc(const int16_t *k, int a, int b, int c, int *o)
+{
+    int in[3] = { a * 16 + k[0], b * 16 + k[1], c * 16 + k[2] }, i;
+
+    for (i = 0; i < 3; i++) {
+        int v = ((k[6 + 3 * i] * in[0] + k[7 + 3 * i] * in[1] +
+                  k[8 + 3 * i] * in[2]) >> 11) + k[3 + i];
+
+        o[i] = clamp8((v + 8) >> 4);
+    }
+}
+
+/* one 12-bit Y through the gamma of channel n */
+static int nvt_lcd300_gamma(NvtLcd300State *s, int n, int y)
+{
+    uint32_t split = *reg(s, LCD_GM_IDX(n) + 0x10);
+    int seg = y >> 8, pts = 1 << ((split >> (2 * seg)) & 3);
+    int idx = (*reg(s, LCD_GM_IDX(n) + (seg & ~3)) >> (8 * (seg & 3))) & 0xFF;
+    int step = 256 / pts, sub = (y & 0xFF) / step, i = idx + sub;
+    int x0 = (seg << 8) + sub * step, p0, p1;
+
+    if (i > 31) {
+        i = 31;
+    }
+    p1 = (*reg(s, LCD_GM_LUT(n) + (i / 2) * 4) >> (i & 1 ? 16 : 0)) & 0xFFF;
+    p0 = i ? (*reg(s, LCD_GM_LUT(n) + ((i - 1) / 2) * 4) >>
+              ((i - 1) & 1 ? 16 : 0)) & 0xFFF : 0;
+    return p0 + (p1 - p0) * (y - x0) / step;
+}
+
+/* channel n's pipeline, for one frame */
+static void nvt_lcd300_iq_load(NvtLcd300State *s, int n, NvtLcd300Iq *q)
+{
+    uint32_t ctl = *reg(s, LCD_YUVADJ(n));
+    bool gamma = *reg(s, LCD_GM_EN) & (1u << n);
+    int b = (int8_t)(ctl >> 8), c = (ctl >> 16) & 0xFF, mode = (ctl >> 4) & 3;
+    int y, i;
+
+    memset(q, 0, sizeof(*q));
+    if (n >= LCD_IQ_CHANNELS) {
+        return;
+    }
+    for (y = 0; y < 256; y++) {
+        int v = y * 16;
+
+        if (ctl & 1) {
+            v += b * 16;
+        }
+        if ((ctl & 2) && (mode == 0 || (mode == 1 && v < 2048) ||
+                          (mode == 2 && v > 2048))) {
+            v = 2048 + (v - 2048) * c / 128;
+        }
+        v = v < 0 ? 0 : v > 4095 ? 4095 : v;
+        if (gamma) {
+            v = nvt_lcd300_gamma(s, n, v);
+        }
+        q->ylut[y] = clamp8((v + 8) >> 4);
+        q->on |= q->ylut[y] != y;
+    }
+    if (ctl & 4) {
+        for (i = 0; i < 6; i++) {
+            q->hue[i] = (int8_t)(*reg(s, LCD_YUVADJ(n) + 4 + (i / 4) * 4) >>
+                                 (8 * (i & 3)));
+            q->sat[i] = (*reg(s, LCD_YUVADJ(n) + 0xC + (i / 4) * 4) >>
+                         (8 * (i & 3))) & 0xFF;
+            q->huesat |= q->hue[i] || q->sat[i] != 128;
+        }
+        q->on |= q->huesat;
+    }
+    q->csc = nvt_lcd300_csc_load(s, LCD_CH_CSC(n), q->c);
+}
+
+/* hue and saturation of one CbCr pair (APPROXIMATE, above) */
+static void nvt_lcd300_huesat(const NvtLcd300Iq *q, int *u, int *v)
+{
+    double du = *u - 128, dv = *v - 128, a, t, h, g, r, cs, sn;
+    int i, j;
+
+    if (!du && !dv) {
+        return;
+    }
+    a = atan2(dv, du) * 180 / M_PI - 109;   /* 0 at red, 60 a sector */
+    a = fmod(a + 720, 360);
+    i = (int)(a / 60) % 6;
+    j = (i + 1) % 6;
+    t = (a - 60 * i) / 60;
+    h = (q->hue[i] * (1 - t) + q->hue[j] * t) * M_PI / 180;
+    g = (q->sat[i] * (1 - t) + q->sat[j] * t) / 128;
+    cs = cos(h);
+    sn = sin(h);
+    r = du;
+    du = (r * cs - dv * sn) * g;
+    dv = (r * sn + dv * cs) * g;
+    *u = clamp8(lround(128 + du));
+    *v = clamp8(lround(128 + dv));
+}
+
+/*
  * One source line of a channel, w pixels, line sy of the part shown: as
  * 32-bit ARGB (alpha 0: transparent) in out, and as Y << 16 | Cb << 8 |
  * Cr in yuv -- a YUV format's own samples, an RGB one's through BT.601.
  */
 static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                              uint32_t w, uint32_t sy, uint8_t *tmp,
-                             uint8_t *ctmp, uint32_t *out, uint32_t *yuv)
+                             uint8_t *ctmp, uint32_t *out, uint32_t *yuv,
+                             const NvtLcd300Iq *iq, const int16_t *cout)
 {
     hwaddr base = LCD_CH_BASE(n);
     bool swap = *reg(s, base + LCD_CH_CTRL) & CH_FMT_SWAP;
@@ -331,7 +518,36 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
     }
     if (!native) {
         for (x = 0; x < w; x++) {
-            yuv[x] = rgb2yuv(out[x]);
+            if (iq && iq->on && iq->csc) {          /* the channel's CSC */
+                int o[3], p = out[x];
+
+                nvt_lcd300_csc(iq->c, (p >> 8) & 0xFF, p & 0xFF,
+                               (p >> 16) & 0xFF, o);
+                yuv[x] = o[0] << 16 | o[1] << 8 | o[2];
+            } else {
+                yuv[x] = rgb2yuv(out[x]);
+            }
+        }
+    }
+    if (iq && iq->on) {
+        for (x = 0; x < w; x++) {
+            int y = iq->ylut[yuv[x] >> 16], u = (yuv[x] >> 8) & 0xFF;
+            int v = yuv[x] & 0xFF;
+
+            if (iq->huesat) {
+                nvt_lcd300_huesat(iq, &u, &v);
+            }
+            yuv[x] = y << 16 | u << 8 | v;
+            if (out[x]) {
+                if (cout) {                         /* rows G, B, R */
+                    int o[3];
+
+                    nvt_lcd300_csc(cout, y, u, v, o);
+                    out[x] = 0xFF000000 | o[2] << 16 | o[0] << 8 | o[1];
+                } else {
+                    out[x] = yuv2rgb(y, u, v);
+                }
+            }
         }
     }
     /* the colour key: those pixels transparent */
@@ -356,6 +572,7 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
  */
 typedef struct NvtLcd300Ch {
     int n;
+    NvtLcd300Iq iq;
     uint32_t fmt, w, h, ow, oh, px, py;
     int64_t last;                       /* the source line in line / yuv */
     uint8_t *tmp, *ctmp;
@@ -367,6 +584,8 @@ typedef struct NvtLcd300Desk {
     int nch;
     uint32_t dw, dh;
     uint32_t bg_yuv;                    /* the background (0x008 / 0x00C) */
+    bool cout_on;                       /* the screen's CSC programmed */
+    int16_t cout[15];
     int64_t row;                        /* the desktop line in argb / yuv */
     uint32_t *argb, *yuv;
 } NvtLcd300Desk;
@@ -390,6 +609,7 @@ static void nvt_lcd300_desk_init(NvtLcd300State *s, NvtLcd300Desk *d,
     d->bg_yuv = ((bgy & 0xFFF) >> 4) << 16 | ((bgc & 0xFFF) >> 4) << 8 |
                 ((bgc >> 16) & 0xFFF) >> 4;
     d->row = -1;
+    d->cout_on = nvt_lcd300_csc_load(s, LCD_VTC_CSC, d->cout);
     d->argb = g_new(uint32_t, d->dw);
     d->yuv = g_new(uint32_t, d->dw);
     if ((mix & 0x3F) == 0) {
@@ -428,6 +648,7 @@ static void nvt_lcd300_desk_init(NvtLcd300State *s, NvtLcd300Desk *d,
                           n, c->fmt);
             continue;
         }
+        nvt_lcd300_iq_load(s, n, &c->iq);
         c->last = -1;
         c->tmp = g_malloc(c->w * 4 + 4);
         c->ctmp = g_malloc(c->w + 2);
@@ -476,7 +697,8 @@ static void nvt_lcd300_desk_row(NvtLcd300State *s, NvtLcd300Desk *d,
         sy = (uint64_t)(dy - c->py) * c->h / c->oh;
         if (c->last != sy) {
             nvt_lcd300_fetch(s, c->n, c->fmt, c->w, sy, c->tmp, c->ctmp,
-                             c->line, c->yuv);
+                             c->line, c->yuv, &c->iq,
+                             d->cout_on ? d->cout : NULL);
             c->last = sy;
         }
         for (x = 0; x < c->ow && c->px + x < d->dw; x++) {
@@ -486,6 +708,54 @@ static void nvt_lcd300_desk_row(NvtLcd300State *s, NvtLcd300Desk *d,
                 d->argb[c->px + x] = c->line[sx];
                 d->yuv[c->px + x] = c->yuv[sx];
             }
+        }
+    }
+}
+
+/*
+ * The hardware cursor (the vendor flcd300's LCD300_IOC_SET_IOCURSOR, a
+ * struct fb_cursor; the SDK's test_lcd_cur): one 64x64 image at 4 bits a
+ * pixel over the screen, after the output scaler (the vendor scales the
+ * position by SDO0's ratio), its colours YCbCr.
+ *
+ *   0x700         [11:0] x, [27:16] y of the image's top left (no hot
+ *                 spot), bit 30 the monitor of a twin display, bit 31 on
+ *   0x704 + 4k    colour k + 1 (k 0..14): Y [23:16], Cb [15:8], Cr [7:0]
+ *   0xE000        the image, 64 lines of 32 bytes, byte n of a line
+ *                 pixels 2n ([3:0]) and 2n + 1 ([7:4])
+ *
+ * EXACT from the vendor's code; pixel 0 transparent and 1..15 colours
+ * 0x704..0x73C, and the low nibble first, INFERRED (the driver swaps the
+ * nibbles of fb_cursor's image, whose first pixel is in the high one).
+ * Not in the write-back (APPROXIMATE).
+ */
+#define LCD_CURSOR          0x700
+#define LCD_CURSOR_COLOR    0x704
+#define LCD_CURSOR_FONT     0xE000
+#define CURSOR_EN           (1u << 31)
+#define CURSOR_SIZE         64
+
+static void nvt_lcd300_cursor(NvtLcd300State *s, uint32_t *dst,
+                              uint32_t w, uint32_t h, uint32_t stride)
+{
+    uint32_t ctl = *reg(s, LCD_CURSOR), x0 = ctl & 0xFFF;
+    uint32_t y0 = (ctl >> 16) & 0xFFF, x, y;
+
+    if (!(ctl & CURSOR_EN)) {
+        return;
+    }
+    for (y = 0; y < CURSOR_SIZE && y0 + y < h; y++) {
+        uint32_t *d = (uint32_t *)((uint8_t *)dst + (y0 + y) * stride);
+
+        for (x = 0; x < CURSOR_SIZE && x0 + x < w; x++) {
+            uint32_t word = *reg(s, LCD_CURSOR_FONT + y * 32 + (x / 8) * 4);
+            uint32_t k = (word >> (4 * (x & 7))) & 0xF, c;
+
+            if (!k) {
+                continue;
+            }
+            c = *reg(s, LCD_CURSOR_COLOR + 4 * (k - 1));
+            d[x0 + x] = yuv2rgb((c >> 16) & 0xFF, (c >> 8) & 0xFF, c & 0xFF);
         }
     }
 }
@@ -513,6 +783,7 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
         }
     }
     nvt_lcd300_desk_free(&d);
+    nvt_lcd300_cursor(s, dst, w, h, stride);
 }
 
 /*
