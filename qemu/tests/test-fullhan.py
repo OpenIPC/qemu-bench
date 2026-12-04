@@ -580,6 +580,20 @@ def test_v200_media(qt):
     check('CTU table answered, then HEVC_CB', str([t for t, _, _ in r]),
           str([0x2B, 0x2A]))
     check('HEVC_CB', r[1][2][:8], b'HEVC_CB\0')
+    # FT-C203's enc.ko: ft_veu_register_interrupt(), 32 bytes, five
+    # interrupt numbers from the media base 0x20; it wants status >= 0 and
+    # keeps the words that come back (+0x0C) for the unregister
+    irqs = (0x24, 0x25, 0x26, 0x29, 0x20)
+    for seq, cmd in ((4, 0x00144307), (5, 0x00144308)):
+        xb_send(qt, 0x10000000, seq,
+                struct.pack('<III5I', ch, 4, cmd, *irqs))
+        qt.step(100000)
+        r = xb_recv(qt)
+        check('softcore 0x%08x: one reply, status 0' % cmd,
+              str([(t, struct.unpack_from('<i', p, 4)[0]) for t, _, p in r]),
+              str([(0x2B, 0)]))
+        check('softcore 0x%08x: the words back' % cmd,
+              str(struct.unpack_from('<5I', r[0][2], 12)), str(irqs))
 
     print('fh-v200-veu: boot and idle handshakes')
     VEU = 0xE7080000
@@ -1742,6 +1756,7 @@ MACHINES = (
     ('fh8652', 0x20031601, 0x33C, 0xC),
     ('fh8656', 0x20031601, 0x33C, 0x8),
     ('fh8658', 0x20031601, 0x33C, 0x4),
+    ('ftc203', 0x20102801, 0x33C, 0x00010003),
     ('fh8852v100', 0x17092901, 0x004, 0xC),
     ('fh8856v100', 0x17092901, 0x004, 0x7840D),
     ('fh8626v100', 0x18112301, None, None),

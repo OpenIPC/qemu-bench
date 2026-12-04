@@ -258,6 +258,30 @@ static const FhSoCConfig fh8658_soc = {
 };
 
 /*
+ * FT-C203: the Wyze Window Cam's SoC (OpenIPC/qemu-bench#427), package
+ * marked FT-C203W, kernel machine FT_C203S (number 9999).  An FH865x die:
+ * every MMIO base and every interrupt of its board file is FH8652's.  Its
+ * identity is its own, from the stock 4.9.129 kernel's ft_get_chip_info()
+ * table: chip ID 0x20102801 and package 0x00010003 at 0x33C (mask
+ * 0x00FFFFFF), model 0xC203A100, what ft_is_c203s() tests.  Its
+ * media_process.ko accepts chip IDs 0x20102801 and 0x21072701 only and
+ * refuses FH8652's ("Fail to Detect Chip info[0x20031601,0x0]").  Linux
+ * gets 43 MiB of the 64 and the media pool 20 MiB at 0xA2B00000.  The
+ * stock application drives an SC2336P (its configuration names it; the
+ * APP partition also carries SC231HAI tables).
+ */
+static const FhSoCConfig ftc203_soc = {
+    FH865X_COMMON,
+    .desc               = "FT-C203 (Wyze Window Cam; FH865x die, Cortex-A7, "
+                          "64 MB DDR)",
+    .ram_size_default   = 64 * MiB,
+    .chip_id            = 0x20102801,
+    .chip_info          = 0x00010003,
+    .ddr_mbit           = 512,
+    .sensor             = "sc2336p",
+};
+
+/*
  * FH8852 / FH8856 (V100, SDK FH8856_IPC_V1.2.0, Linux 3.0.8): the same map
  * with the AHB DMAC, two UARTs and I2Cs, the flash select on GPIO 54 and
  * their own interrupt numbers (mach-fh/include/mach/fh8856.h, the board
@@ -1186,6 +1210,7 @@ DEFINE_FH_MACHINE("fh8858v200", fh8858v200, fh8858v200_soc)
 DEFINE_FH_MACHINE("fh8652", fh8652, fh8652_soc)
 DEFINE_FH_MACHINE("fh8656", fh8656, fh8656_soc)
 DEFINE_FH_MACHINE("fh8658", fh8658, fh8658_soc)
+DEFINE_FH_MACHINE("ftc203", ftc203, ftc203_soc)
 DEFINE_FH_MACHINE("fh8852v100", fh8852v100, fh8852v100_soc)
 DEFINE_FH_MACHINE("fh8856v100", fh8856v100, fh8856v100_soc)
 DEFINE_FH_MACHINE("fh8626v100", fh8626v100, fh8626v100_soc)

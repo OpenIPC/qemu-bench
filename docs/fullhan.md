@@ -1,4 +1,4 @@
-# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `fh885xv100`, `fh8626v100`, `fh8632`)
+# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `ftc203`, `fh885xv100`, `fh8626v100`, `fh8632`)
 
 Fullhan's IP-camera SoCs. Every generation keeps one memory map -- DDR at
 `0xA0000000` and mostly DesignWare peripherals behind Fullhan's own PMU --
@@ -12,6 +12,7 @@ controller and numbering, and a few blocks.
 |---|---|---|---|---|
 | FH885xV200 | FH8852V200, FH8856V200, FH8858V200 | SDK `FH885XV200_IPC_V1.1.0` (+ FP13), dumps of an FH8852V200 and an FH8856V200 camera, OpenIPC `fh8852v200` | 4.9.129 (board files) | ROM loads U-Boot |
 | FH865x | FH8652, FH8656, FH8658 | the FH885xV200 SDK's `#ifdef`s and chip-ID table, an FH8652 camera dump | 4.9.129 (board files, Cortex-A7) | ROM loads a ramboot (DDR sizing), it loads U-Boot |
+| FT-C203 | FT-C203W (Wyze Window Cam) | the stock 4.9.129 kernel's tables and modules, worked through in OpenIPC/qemu-bench#427 | 4.9.129 (board file `FT_C203S`, Cortex-A7) | ROM loads a ramboot, it loads U-Boot, both signed and AES-encrypted |
 | FH885x V100 | FH8852, FH8856 | SDK `FH8856_IPC_V1.2.0`, an FH8852 camera dump, OpenIPC `fh8852v100` | 3.0.8 | ROM loads U-Boot (dumps) or a ramboot (SDK images) |
 | FH8626V100 | FH8626V100 | a camera dump only (its kernel's kallsyms, IKCONFIG and resource tables) | 3.0.8 | ROM loads U-Boot |
 | FH8632 | FH8632, FH8632v2 (mach `FH8833`) | SDK `FH8632_IPC_V1.0` + FP62 patch | 3.0.8 | ROM loads an SPL, it loads U-Boot |
@@ -27,12 +28,16 @@ controller and numbering, and a few blocks.
 | `fh8858v200` | ARM1176JZF-S | 128 MB | DW ICTL | AXI | `0x19112201`, 0x33C = `0x410001` | —¹ |
 | `fh8652` | Cortex-A7 | 64 MB² | GIC-400 at `0x30000000` | AXI | `0x20031601`, 0x33C = `0xC` | dump |
 | `fh8656` / `fh8658` | Cortex-A7 | 128 MB² | GIC-400 | AXI | `0x20031601`, `0x8` / `0x4` | —¹ |
+| `ftc203` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x10003` | `-kernel`⁴ |
 | `fh8852v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0xC` | dump, OpenIPC |
 | `fh8856v100` | ARM1176JZF-S | 128 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0x7840D` | dump³, OpenIPC |
 | `fh8626v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x18112301` | dump |
 | `fh8632` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x46488302`, 0x054 = `0x37` | SDK images |
 
 ¹ Same die and models as a tested sibling; no image was at hand.
+
+⁴ The camera's ramboot and U-Boot are encrypted for its eFuse key (see
+"The mask ROM" below), so its stock kernel runs with `-kernel`.
 
 ³ A Vatilon PB1 (board IF56N), sold as "FH8856V200": its U-Boot drives the
 AHB DMAC and its kernel is 3.0.8 (`FH8856 board init`), so it is this
@@ -707,6 +712,29 @@ the number of macroblocks per row. The twin paints BLK as NV12 with those
 pitches divided by 16 and 8. The buffer is the same size and the strides
 are what its VEU and JPEG models read, so the 1280x720 stream carries the
 scene: 2931 pictures, I and P, all decodable, in a 160 s run.
+
+### FT-C203
+
+`ftc203` is the Wyze Window Cam's SoC, marked FT-C203W and called
+`FT_C203S` by its kernel (machine 9999). It is an FH865x die: every MMIO base
+and interrupt of its board file is FH8652's, so it is `FH865X_COMMON` with its
+own identity. The stock kernel's `ft_get_chip_info()` table gives chip ID
+`0x20102801` and package `0x00010003` at 0x33C (mask `0x00FFFFFF`), model
+`0xC203A100`, which is what `ft_is_c203s()` tests. Its `media_process.ko` accepts
+chip IDs `0x20102801` and `0x21072701` only; on `fh8652` it stops at
+`Fail to Detect Chip info[0x20031601,0x0]`. The default sensor is `sc2336p`,
+the one the stock application names; the APP partition also carries
+SC231HAI tables.
+
+Its `enc.ko` registers the encoder's interrupts with the ARC before it
+opens. `ft_veu_register_interrupt()` sends softcore call `0x00144307` with five
+numbers from the media IRQ base 0x20 (`0x24 0x25 0x26 0x29 0x20`), wants a
+status of 0 or more back, and keeps the five returned words for the
+unregister call (`0x00144308`). `fh-xbus` answers both with the words as
+sent. The driver then maps hwirq 41 (SPI 9) for `hhe_handle_irq`, where
+FH8652's `enc.ko` takes the VEU on SPI 4, and SPI 9 is the VPU's line. How
+the silicon routes the VEU's completion there (directly or through the ARC)
+is not known, so the VEU still raises SPI 4.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the

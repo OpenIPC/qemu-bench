@@ -39,7 +39,9 @@
  * data[cmd >> 16]} is a call.  media_process.ko opens "v_score" and
  * "v_venc" (its softcore) and calls four commands on them: 0x0004430A the
  * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table,
- * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.  The
+ * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.
+ * FT-C203's enc.ko also registers and unregisters the encoder's interrupt
+ * lines with the ARC (0x00144307 / 0x00144308, five words each).  The
  * last three compute tables in DDR for blocks modelled here at their own
  * interfaces, which read no such tables; they answer 0, and the CTU table
  * then sends "HEVC_CB" back, as the firmware's does when it finishes one.
@@ -334,6 +336,16 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             break;
         case 0x00A04302:
         case 0x00304301:
+            break;
+        case 0x00144307:
+        case 0x00144308:
+            /*
+             * FT-C203's enc.ko (ft_veu_register_interrupt(), and the
+             * unregister): five interrupt numbers from the media IRQ base
+             * (0x20: 0x24, 0x25, 0x26, 0x29, 0x20) for the ARC to take.
+             * The driver wants a non-negative status and keeps the words
+             * it gets back for the unregister: they come back as sent.
+             */
             break;
         default:
             qemu_log_mask(LOG_UNIMP, "fh-xbus: softcore command 0x%08x\n",
