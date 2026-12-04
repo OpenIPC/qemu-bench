@@ -4408,6 +4408,49 @@ def test_nt98332_vpe(qt):
 
 
 
+
+def tiles16x2(rows):
+    """Rows of a plane as the H.265 decoder's 16x2 tiles (nvt-h26xdec):
+    a line two rows, 32-byte tiles of 16 bytes of the upper row then 16 of
+    the lower."""
+    out = b''
+    for r in range(0, len(rows), 2):
+        for t in range(0, len(rows[r]), 16):
+            out += rows[r][t:t + 16] + rows[r + 1][t:t + 16]
+    return out
+
+
+def test_vpe_16x2(qt):
+    """The VPE reads the H.265 decoder's pictures as kdrv_vpe gives them:
+    source format 7 ("420HEVC"), 16x2 tiles at a line offset of twice the
+    0x010 width, UV at width x height after Y."""
+    print('nt98332: VPE source format 7, the decoder\'s 16x2 tiles')
+    ll, src, dst = 0x01100000, 0x01200000, 0x01400000
+    sw, sh, fw, fh = 32, 8, 64, 16
+    ys = [bytes((x * 3 + y * 17) & 0xFF for x in range(sw))
+          for y in range(sh)]
+    uvs = [bytes((0x40 + x + y * 8) if not x & 1 else (0xC0 - x - y * 8)
+                 for x in range(sw)) for y in range(sh // 2)]
+    qt.write(src, tiles16x2(ys) + tiles16x2(uvs))
+    qt.write(dst, b'\x00' * (fw * fh * 3 // 2))
+    lst = b''.join(struct.pack('<II', v, 0x8F000000 | off) for off, v in
+                   [(0x050C, fh << 16 | fw), (0x0360, dst),
+                    (0x0008, 7 << 10), (0x0010, sh << 16 | sw),
+                    (0x0308, src), (0x0800, sw), (0x0550, sw),
+                    (0x0508, sh)]) + struct.pack('<II', 0, 0)
+    qt.write(ll, lst)
+    qt.writel(NA51103_VPE + 0x300, ll)
+    qt.writel(NA51103_VPE + 0x000, 0x80000000)
+    qt.step(5 * 1000 * 1000)
+    qt.writel(NA51103_VPE + 0x400, 5)
+    check('VPE format 7: the tiled picture comes out raster, Y',
+          b''.join(qt.read(dst + y * fw, sw) for y in range(sh)),
+          b''.join(ys))
+    check('and its UV pairs',
+          b''.join(qt.read(dst + fw * fh + y * fw, sw)
+                   for y in range(sh // 2)), b''.join(uvs))
+
+
 def test_na51103_vp_engines(qt):
     """The VPE as kdrv_vpe programs it (columns, crops, 14-bit sizes,
     outputs), the OSG's job lists, single fire and masks, the SSCA's
@@ -9540,6 +9583,7 @@ def run(args, tmp):
             test_na51103_gpio(qt)
             test_nt98332_dec(qt)
             test_nt98332_vpe(qt)
+            test_vpe_16x2(qt)
             test_na51103_vp_engines(qt)
             test_na51103_vpe_pixels(qt)
             test_na51103_age(qt)

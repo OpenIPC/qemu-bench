@@ -51,11 +51,11 @@
  * display order, held back for reordering, while the hardware writes a
  * job's own picture when the job ends, so a picture libavcodec holds is
  * made by replaying the packets since the last IRAP into a fresh decoder
- * and draining it. With hevc-16x2=on, H.265 with a line offset in 0x28C0
- * is written as the NA51103 hardware's 16x2 tiles
- * (nvt_h26xdec_put_tiled()); off (the default), raster, which is what the
- * VPE model (nvt-engine scaler=on) reads back for the vendor firmware's
- * single-channel view.  With
+ * and draining it. With hevc-16x2=on (the default), H.265 with a line
+ * offset in 0x28C0 is written as the NA51103 hardware's 16x2 tiles
+ * (nvt_h26xdec_put_tiled()), which the VPE reads as its source format 7
+ * ("420HEVC"; NA51068's VPE321: 6) for the vendor firmware's
+ * single-channel view; off, raster.  With
  * 0x1894 bit 0 set it also writes the reduced copy the preview windows
  * scale from: 1 / 2^[11:8] of the width and 1 / 2^[15:12] of the height
  * (half each way as the NVR sets it), to 0x1898, its width the stride and
@@ -511,9 +511,14 @@ static NvtDecCtx *nvt_h26xdec_ctx(NvtH26xDecState *s, uint32_t key,
  * H.265 on NA51103 writes 16x2 tiles: a "line" (the line offset in 0x28C0,
  * [15:0] Y, [31:16] UV) holds two picture rows, as 32-byte tiles of 16
  * bytes of the upper row then 16 of the lower, left to right; UV the same
- * with Cb/Cr pairs. The byte order inside a tile is this model's (the
- * vendor driver never converts the format); open_h26xdec's tests read it
- * back the same way.
+ * with Cb/Cr pairs, UV at the driver's 0x28BC (Y + the 64-aligned width x
+ * the 64-aligned height). The reader is the VPE: kflow_vpe turns the
+ * buffer type (0x13) into kdrv_vpe's "420HEVC", source format 7 in 0x008
+ * [12:10] (VPE321: 6); it is given the base, the aligned size (a height
+ * that is a multiple of 4) and crops at even x / y, and finds the bytes
+ * itself, so no driver gives away the order inside a tile: that is this
+ * model's, and nvt-engine reads it back the same way (as open_h26xdec's
+ * tests do).
  */
 static void nvt_h26xdec_put_tiled(hwaddr base, uint32_t line_ofs,
                                   const uint8_t *const *rows, int nrows,
@@ -1338,8 +1343,8 @@ static const Property nvt_h26xdec_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtH26xDecState, trace, false),
     DEFINE_PROP_BOOL("na51090", NvtH26xDecState, na51090, false),
     DEFINE_PROP_BOOL("na51068", NvtH26xDecState, na51068, false),
-    /* off: H.265 pictures raster, which the VPE model reads */
-    DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, false),
+    /* the VPE reads them as its format 7 (VPE321: 6); off: raster */
+    DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, true),
     /* the register image against the bitstream (nvt-h26xdec-check.c) */
     DEFINE_PROP_BOOL("check", NvtH26xDecState, check, true),
 };

@@ -21,12 +21,20 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
-/* a raster picture in guest memory: UV (Cb Cr pairs) after Y, or 4:2:2 */
+/*
+ * A picture in guest memory: UV (Cb Cr pairs) after Y, or 4:2:2; or
+ * the H.265 decoder's 16x2 tiles (t16x2, the VPE's source format 7 /
+ * VPE321's 6, "420HEVC"): Y and UV both as nvt-h26xdec writes them, a
+ * line of 2 x stride bytes holding two rows (two chroma rows in UV) as
+ * 32-byte tiles, 16 bytes of the upper row then 16 of the lower, UV at
+ * stride x h after Y.
+ */
 typedef struct VpePic {
     hwaddr base;
     uint32_t stride, h;         /* line offset in pixels, rows */
     bool nv12;                  /* else packed 4:2:2 Cb Y0 Cr Y1 */
     bool uvswap;
+    bool t16x2;                 /* 4:2:0 in 16x2 tiles (read only) */
 } VpePic;
 
 /* a picture region, Y Cb Cr per pixel (chroma repeated over its pixels) */
@@ -73,12 +81,51 @@ static void vpe_buf_free(VpeBuf *b)
 }
 
 /* rows [y, y + b->h) and columns [x, x + b->w) of a picture into b */
+/*
+ * bytes [x, x + n) of row r of a 16x2-tiled plane at base, line offset
+ * 2 x stride: the tiles they are in, read whole into t
+ */
+static const uint8_t *t16x2_row(hwaddr base, uint32_t stride, uint32_t x,
+                                uint32_t n, uint32_t r, uint8_t *t,
+                                uint32_t *t0)
+{
+    uint32_t first = x / 16, last = (x + n + 15) / 16;
+
+    mem_read(base + (hwaddr)(r / 2) * stride * 2 + first * 32, t,
+             (last - first) * 32);
+    *t0 = first;
+    return t + (r & 1) * 16;
+}
+
+#define T16X2(t, t0, x) ((t)[((x) / 16 - (t0)) * 32 + (x) % 16])
+
 static void vpe_pic_read(const VpePic *p, uint32_t x, uint32_t y, VpeBuf *b)
 {
     uint32_t a = x & ~1u, n = ((x + b->w + 1) & ~1u) - a, i, j;
     g_autofree uint8_t *line = g_malloc(n * 2 + 2);
     int cb = p->uvswap ? 2 : 1, cr = p->uvswap ? 1 : 2;
 
+    if (p->t16x2) {
+        g_autofree uint8_t *t = g_malloc((n / 16 + 3) * 32);
+        hwaddr uv = p->base + (hwaddr)p->stride * p->h;
+        const uint8_t *row;
+        uint32_t t0;
+
+        for (j = 0; j < b->h; j++) {
+            row = t16x2_row(p->base, p->stride, x, b->w, y + j, t, &t0);
+            for (i = 0; i < b->w; i++) {
+                VB(b, 0, i, j) = T16X2(row, t0, x + i);
+            }
+            row = t16x2_row(uv, p->stride, a, n, (y + j) / 2, t, &t0);
+            for (i = 0; i < b->w; i++) {
+                uint32_t q = (x + i) & ~1u;
+
+                VB(b, cb, i, j) = T16X2(row, t0, q);
+                VB(b, cr, i, j) = T16X2(row, t0, q + 1);
+            }
+        }
+        return;
+    }
     for (j = 0; j < b->h; j++) {
         uint32_t row = y + j;
 

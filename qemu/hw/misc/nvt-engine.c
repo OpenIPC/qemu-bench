@@ -141,7 +141,9 @@
  *
  *   0x008  [12:10] source format: 0 the job fills (the NVR's "clear
  *          window" jobs; the open driver's fill jobs program 0 and no
- *          source), else an NV12 picture is scaled; [27] / [28] V / H flip
+ *          source), 7 ("420HEVC") the H.265 decoder's 16x2 tiles at a
+ *          line offset of twice the width (nvt-vpe-pix.c.inc), else an
+ *          NV12 picture is scaled; [27] / [28] V / H flip
  *   0x010  source size, [13:0] width -- also the line offset -- and
  *          [29:16] height; UV follows Y at width x height
  *   0x01C  the processed part, [28:16] width, [13:0] height, from row
@@ -182,7 +184,8 @@
  * "next" and the end run one job:
  *
  *   0x004  [26:24] columns - 1;  0x008 [12:10] source format (0 packed
- *          4:2:2 Cb Y0 Cr Y1, 4 NV12), [8] SCE, [5:4] rotation, [24] UV
+ *          4:2:2 Cb Y0 Cr Y1, 4 NV12, 6 the decoder's 16x2 tiles), [8]
+ *          SCE, [5:4] rotation, [24] UV
  *          swap, [27] / [28] V / H flip
  *   0x010  source [12:0] width (the line offset), [28:16] height;
  *          0x01C [12:0] processed height from row 0x020 [12:0]; 0x304 the
@@ -495,7 +498,8 @@ static void nvt_vpe_job(NvtEngineState *s)
     hwaddr sy = rd(s, 0x308) | ((hwaddr)(rd(s, 0x30C) & 0xF) << 32);
     uint32_t x0 = cx, w0 = cw, y0 = 0, h0 = sh, g8 = rd(s, 0x008);
     VpePic src = { .base = sy, .stride = sw, .h = sh, .nv12 = true,
-                   .uvswap = g8 & (1u << 24) };
+                   .uvswap = g8 & (1u << 24),
+                   .t16x2 = ((g8 >> 10) & 7) == 7 };
     VpeBuf b = { 0 };
     bool any = false, fill = !(g8 & 0x1C00);
     int r;
@@ -1155,6 +1159,7 @@ static void nvt_age_job(NvtEngineState *s)
 
 #define V321_FMT_422        0       /* packed Cb Y0 Cr Y1 */
 #define V321_FMT_420        4       /* Y, then UV interleaved */
+#define V321_FMT_HEVC       6       /* the H.265 decoder's 16x2 tiles */
 
 /* a destination picture: the line offset is w */
 typedef struct V321Pic {
@@ -1297,11 +1302,13 @@ static void nvt_vpe321_job(NvtEngineState *s)
     uint32_t ncol = fld(s, 0x004, 24, 3) + 1, k;
     uint32_t vw = rot >= 2 ? sh : sw, vh = rot >= 2 ? sw : sh;
     VpePic sp = { .base = rd(s, 0x304), .stride = sw, .h = sh,
-                  .nv12 = fmt == V321_FMT_420, .uvswap = g8 & (1u << 24) };
+                  .nv12 = fmt == V321_FMT_420 || fmt == V321_FMT_HEVC,
+                  .uvswap = g8 & (1u << 24), .t16x2 = fmt == V321_FMT_HEVC };
     bool any = false;
     int r;
 
-    if (sced || (fmt != V321_FMT_422 && fmt != V321_FMT_420)) {
+    if (sced || (fmt != V321_FMT_422 && fmt != V321_FMT_420 &&
+                 fmt != V321_FMT_HEVC)) {
         qemu_log_mask(LOG_UNIMP, "%s: source format %u, SCE %u not "
                       "modelled\n", s->name, fmt, sced);
         return;
