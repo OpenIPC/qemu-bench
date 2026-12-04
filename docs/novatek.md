@@ -2962,16 +2962,28 @@ pieces are set:
   `0xCC + port` = `0x57`, and `0xCA` = `0x22` after each: only port 1
   (VPORT B) drives its pins. So chip *k*'s port 1 is taken to feed XCAP
   *k* (`ahd-xcap`: a byte a pad, `chip << 4 | port`, `0xFF` none;
-  NT98323 AHB `0x31211101`, NT98321 boards `0xFFFF1101`: their two chips
-  on XCAP 0 / 1). The model follows the slot registers as written, so a
-  driver that maps other inputs to a slot moves the camera.
+  NT98323 AHB `0x31211101`). The AHB80N04R-MH's stock Sofia (run under
+  qemu from its flash: HWID NVT98321, 4 VI channels,
+  `NVP6158_OUTMODE` 11, 1080p 2-mux) uses one NVP6158C (0x31 is only
+  identified): ports 1 and 2 enabled (`0xCA` = `0x66`), each 2-mux
+  (`0xC8` / `0xC9` = `0x22`; `0xC2` / `0xC3` = `0x10`: port 1 inputs 0,
+  1; `0xC4` / `0xC5` = `0x32`: port 2 inputs 2, 3), VI 0 and VI 1 in
+  2CH_DUALEDGE (`VI_CTRL` `0x80042`) on their own pads (TOP `0xC0` = 0),
+  channels 0 / 2 and 4 / 6 at 1080p, `0x647C` = `0xE3E3`; a camera on
+  input 2 is its app channel 0, on input 0 app channel 2, and its HDAL
+  capture paths run channels 4, 6, 0, 2. So port 1 is on XCAP 0 and
+  port 2 on XCAP 1: NT98321 boards `0xFFFF0201` (the AHB88N04R-LM shares
+  the tree and is taken to be wired alike). The model follows the slot
+  registers and the VI's TDM mode as written, so a driver that maps
+  other inputs to a slot moves the camera.
 - **Input mux.** Which pad a VI takes is TOP `0xC0` (`TOP_VCAP_MUX`, a
   nibble a VI; the kernel's `pinmux_config_vcapint`, which the capture
   driver sets from `HOST_INIT`'s `vi_src`): 0 the VI's own XCAP *v*, 1
   XCAP 0 for VI 2 and XCAP 1 for VI 3, 2..4 the BT.1120 pairs. The VCAP
-  registers `0x6478` / `0x647C` are the VI's clock delay, clock invert,
-  port-1 clock / data source and data swap, pad timing that has no effect
-  on the picture here.
+  register `0x647C`'s port-1 clock / data bits and `VI_CTRL`'s TDM mode
+  say which port and slot a channel takes (see "Capture and deinterlace
+  pixel work"); `0x6478` and the clock delay / invert / data swap bits
+  are pad timing, no effect on the picture.
 - **Cameras.** `ahd-cameras` sets each chip's `cameras` (its no-video
   mask `0xA8` and format codes, which libfvideo polls); the format is
   `-global nvp6158.format=` (0x31 AHD 1080p25).
@@ -3530,14 +3542,18 @@ read with Ghidra.
     right a frame. Each path crops, masks, scales, crops again, adds its
     border and writes YUV422 UYVY or YUV420 (CbCr at `UVOFS`) with
     `DMA_SKIP` after each line.
+  - Tamper and scene change come from the picture (see "Capture and
+    deinterlace pixel work"): the camera can be covered (black) or
+    fogged (flat grey) at run time, `qom-set /machine/vcap cover` /
+    `fog` (a bit a camera; also `-global nvt-vcap316.cover=`).
   - Not modelled: the pattern generator's output, measure, VI errors,
-    DPCM (SCE) compression, tamper detection (property `tamper=on`
-    reports tamper on every MD frame: STATUS1 bit 18, `0x662C`).
+    DPCM (SCE) compression.
   - Migration: the section stays at version 1 (the old frame timer is
     loaded and unused); the channels' timers and their field / MD state
-    are the `nvt-vcap316/vi` subsection, sent while capture is on, so a
-    stream from before them loads (its channels run on from reset's
-    timers).
+    are the `nvt-vcap316/vi` subsection, the MD frame's (time period,
+    scene change / tamper bits, the camera states) `nvt-vcap316/md`,
+    both sent while capture is on, so a stream from before them loads
+    (its channels run on from reset's timers).
 
   `qemu/tests/test-nvt-vcap316.py` drives it the way the driver does.
 - **OSG** (`kdrv_osg`, `nvt-engine` `work=osg`, `ll-format` 2).
@@ -3893,13 +3909,59 @@ pieces in order: open_h26xdec gives a bitstream that wrapped its ring
 buffer as two.
 
 NA51103's H.265 output is 16x2 tiles at a line offset of twice the
-width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). With `hevc-16x2=on`
-(`-global nvt-h26xdec.hevc-16x2=on`) the model writes that: each line two
-picture rows, as 32-byte tiles of 16 bytes of the upper row then 16 of the
-lower (the byte order inside a tile is the model's; the vendor driver
-never converts the format), UV the same with Cb/Cr pairs. Off, the
-default, H.265 stays raster, which the VPE model reads back for the
-single-channel view.
+width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). The model writes that
+(`hevc-16x2`, on by default; off: raster): each line two picture rows, as
+32-byte tiles of 16 bytes of the upper row then 16 of the lower, UV the
+same with Cb/Cr pairs at the driver's UV address. Who reads the tiles
+settles it as far as software can: not the kernel drivers (h26xdec.ko
+and kflow_videodec never convert or dump a picture; the LCD300, OSG,
+encoders and JPEG take no such format) but the VPE -- kflow_vpe turns
+buffer type 0x13 into kdrv_vpe's "420HEVC", hardware source format 7
+(`0x008` [12:10]); it is given the base, the background size (64-aligned:
+kflow_videodec refuses other H.265 sizes; kdrv_vpe's alignment table
+wants a height that is a multiple of 4 for this format) and crops at even
+x / y, and works out the addresses itself. NA51068's VPE321 has the same
+type (6). So the byte order inside a tile is in no driver: it is the
+model's (approximate), and the VPE model reads formats 7 / 6 back the
+same way, so the vendor firmware's single-channel view goes through the
+tiles as on the hardware.
+
+The H.265 data the bitstream table points at (512 KiB pieces from the
+first slice) ends at AD's `0x0EC` (eced_max_dec_len), on both chips.
+
+#### The register image checked against the bitstream
+
+The hardware parses slice headers and data itself; software gives it the
+words it derives from the same bitstream. With `check` (on by default;
+not on NA51090) the model parses each job's access unit itself
+(`nvt-h26xdec-check.c`: parameter sets, the first slice header), keeps
+each stream's decoded pictures (their buffers, POC, marking) and checks:
+
+| Codec | Words | Kind |
+|---|---|---|
+| H.264 | `0x1004` size, `0x100C` sequence, `0x1010` / `0x1014` picture words (the fields of open_h26xdec's `docs/h26xdec.md`), `0x1008` line offsets against the width, `0x1030` the descriptor's length, `0x180C` from the list block | exact |
+| H.264 | `0x101C` / `0x1020` top / bottom POC (8.2.1, types 0, 1, 2; MMCO 5) | exact |
+| H.264 | the reference table `0x1024` and lists `0x1028`: each active entry of lists 0 / 1 (initialisation 8.2.4.2, modification 8.2.4.3; marking 8.2.5: sliding window, MMCO 1..6, long-term) names the table entry with that picture's top / bottom POC, Y / UV / co-located buffers and long-term bit | exact (the table's layout as `docs/h26xdec.md` reads the vendor) |
+| H.264 | `0x1018` the 224-byte scaling matrix, when the SPS or PPS has one (fall-back rules A / B, defaults) | the coded (zig-zag) order is the driver's reading, unverified |
+| H.265 | `0x004`..`0x018`, `0x088`, `0x0F4`, `0x0FC`, tile boundaries (low bits in AD and BIN, bit 8 of the rows, bit 9 on NA51103), `0x0D0` (slice address length, the slice's RPS sizes, inter-RPS `NumDeltaPocs`, long-term counts), `0x0D4` | exact (the fields of `docs/h26xdec-h265.md`; NA51068's `0x010` [31:30] not looked at) |
+| H.265 | BIN `0x08C` POC (8.3.1); the picture table `0x098` and lists `0x09C`: RefPicListTemp0 / 1 of the RPS (8.3.2, inter-RPS prediction, long-term by LSB or full POC) over 16 slots, each slot's table entry with that picture's POC, MV, Y, UV; the long-term and POC ≤ current flags | exact |
+| H.265 | BIN `0x0C4` the 1000-byte scaling table, when scaling lists are on (PPS, SPS or default lists, DC values) | the coded order is the driver's reading, unverified |
+| Both | the picture is not written over one of its references | exact |
+
+A job whose image the bitstream contradicts fails as the drivers see a
+failed picture: H.264 with `0x103C` bit 2 (error) and not bit 0 (done),
+`0x1098` = `0x80000000 | offset` of the first word found wrong; H.265
+with AD's error register `0x211C` the same. The mismatch is logged
+(`-d guest_errors`); the picture is still decoded. Streams are told
+apart by their references (the open driver keeps its tables in one
+buffer for every channel): a job belongs to the stream that holds the
+buffer its list's first entry names as a reference, an IDR (H.265 IDR,
+BLA) starts a stream, a picture without references continues the last
+one. A stream is checked from its IDR / IRAP on; a `frame_num` gap
+without gaps allowed, a field picture or a reference not decoded stops
+the reference checks until the next one. Not checked: words the
+bitstream does not decide (buffers, SRAM offsets, interrupt enables,
+watchdog, the reduced copy, the MC cache word).
 
 The reduced copy's layout is this model's choice: its stride is its width
 and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
@@ -4194,8 +4256,9 @@ modelled in two kinds:
 
 Not modelled: VPE321's motion detection (statistics, events, the
 tamper / scene-change status bits: their buffer formats are unknown and
-nothing reads them back) and bitmap masks, the compressed (SCE) and tile
-formats (NA51103's 16×2 H.265 source is read as raster), dithering.
+nothing reads them back) and bitmap masks, the compressed (SCE) and MB
+tile formats, dithering. The H.265 decoder's 16×2 tiles (NA51103 source
+format 7, VPE321 6) are read as nvt-h26xdec writes them.
 Pattern images (NA51103's `SET_PATTERN_IMAGE` / `_SEL`) are kflow's: it
 swaps the job's source, the engine sees an ordinary job. Holes (PIP) are
 the result region's hole, left unwritten, as before.
@@ -4228,9 +4291,12 @@ documented, so those are approximations of what the parameters name.
 | Scaler filter | `SD_HCOEF` / `SD_VCOEF` | approximate | The symmetric 7-tap c0 c1 c2 c3 c2 c1 c0 of the rule's coefficients (10-bit signed, normalised by their sum), then linear interpolation between the two nearest filtered samples. `SD_CTRL` (algorithms, map select, phase), `SD_DIV` and `SD_AVG` are not used. Chroma is scaled at full resolution, a pair's from its even pixel. |
 | Target crop, border, DMA | `TC_X` / `TC_Y`, `EXT_V` / `EXT_H`, `DMA_*` | exact | The target crop of the scaled picture, the palette border around it, `DMA_W` pixels a line (YUV422 UYVY, or YUV420 with a CbCr row from each field's even luma rows), `DMA_SKIP` after each line. |
 | Range conversion | `TC_Y` [31:30] | approximate | 2: to 16..235 (chroma 16..240), 3: back to 0..255, on the picture (not the border). |
-| MD: what is computed | `+0x138` / `+0x13C` region, `0x14C` output mode, LVL / EVT / GAU (`+0x1F0..+0x1FC`) | exact | Per MB of the region, at its LVL level (2 bits a MB, 64-byte rows), on the field the output mode picks (3: every second frame): EVT bit 1 the frame-difference event, bit 0 the learning (background model) event; the GAU trailer word counts MD frames; `0x643C` restarts (no previous frame, new models). |
-| MD: the statistics | `+0x140` DxDy, `+0x144` scene change, `+0x150 + 0x10 l` the level's alpha, model update, sigma, TG, luma / texture thresholds, texture ratio, init weight | approximate | Bit 1: the MB's mean absolute difference from the previous MD frame (sum · DxDy / 8192) above the level's luma threshold. Bit 0: the MB's mean and texture (mean absolute neighbour difference) against its model in GAU (32 bytes a MB: valid, mean·16, variance·256, texture·16, weight, foreground / background frames, frames): foreground when the mean differs by more than the luma threshold with d² · 16 > TG · variance (variance at least sigma²), or the texture by more than the texture difference, the larger above the texture threshold and min · 128 < ratio · max. The model learns at alpha / 32768 each frame (model update set: on background MBs only), so a moved object leaves a ghost that fades at that rate. More foreground MBs than the scene-change share (/ 256) start every model again. TBG, the time period, TB, prune, GM_MD2 and the tamper thresholds are not used; tamper is the `tamper` property. |
-| The camera | | stand-in | Y = (x + y) & 0xFF, Cb marks the camera and path, Cr the frame; a 32x32 Y 0xEB square moving 32 pixels a frame on channels with MD on. |
+| MD: what is computed | `+0x138` / `+0x13C` region, `0x14C` output mode, LVL / EVT / GAU (`+0x1F0..+0x1FC`) | exact | Per MB of the region, at its LVL level (2 bits a MB, 64-byte rows), on the field the output mode picks (3: every second frame): EVT bit 1 the frame-difference event, bit 0 the learning (background model) event; the GAU trailer word counts MD frames; `0x643C` restarts (no previous frame, new models). Scene change: STATUS1 bit 17, `0x6628`; tamper: STATUS1 bit 18, `0x662C`. |
+| MD: difference events | `+0x140` DxDy, `+0x144` [11:8] time period, the level's GM_MD2 (`+0xC` [17:6]) | approximate | Every period-th MD frame (0 as 1; vcap_md.c's default 10), the MB's mean absolute difference from the MD frame of the update before, × 16 (sum · DxDy / 512), above GM_MD2 ("md threshold for difference base"); the bits hold in between. The SDK names these; the measure is the model's. |
+| MD: learning events | `+0x140` [30:16] TBG, the level's alpha / one minus alpha, model update, TB, sigma, TG, prune, luma / texture thresholds, texture ratio, init weight | approximate | The parameters are those of Zivkovic's adaptive Gaussian mixture, as the SDK's `vcap_md.h` describes them (TB / TG "the threshold on the squared Mahalanobis distance", sigma "the initial standard deviation for the newly generated components", prune "−(alpha · CT) · 8191 / 256", TBG 29490 = 0.9 in Q15): per MB, up to three Gaussians of its mean luma in GAU (32 bytes: components' weight Q15, mean · 16, variance · 16; the texture model; counts). A component decays by one minus alpha and loses prune / 32; the first within TG of the sample takes it (+ alpha, mean and variance move by alpha / weight); the sample is background when a component it is within TB of comes before the weights reach TBG; no taker starts a component (the initial weight, variance sigma², replacing the lightest); variances stay in [4, 5 sigma²]. Foreground when not background and at least the luma threshold from the nearest background mean, or by the texture test (differs by more than the texture difference, the larger above the texture threshold, min · 128 < ratio · max). Model update set: a foreground MB's models do not learn. More foreground MBs than the scene-change share (/ 256): every model starts again. The arithmetic (fixed point, component count, the variance limits) is the model's. |
+| Tamper | `+0x144` [16] type, `+0x148` thresholds | approximate | Intensity-based: the MBs whose mean Y is under the average threshold ([23:16], "Y value less than"); edge-based: those whose edge strength -- the luma differences between the MB's mean and its right and lower neighbours' -- is under the edge threshold ([7:0], "edge strength"); tamper when they are at least the window threshold ([31:24] / [15:8]) in 128ths of the region (over 128: off, as the SDK says). The camera's ramp has edges (16 + 16 a 16-pixel MB; the default threshold 30) and light, so nothing fires by default; a covered camera (`cover`, black) fires both types, a fogged one (`fog`, flat Y 0x80) the edge type. What the hardware measures inside a window is not known. |
+| VI ports, time slots | `VI_CTRL` [2:0] TDM, NA51068 `0x647C` port-1 bits | exact (the mapping) | Bypass and 4-channel mux: channel 4v + n is slot n of port 0's pad; 2CH_DUALEDGE: 4v port 0 (slot 0, the rising edge), 4v + 2 port 1 latching the falling edge (slot 1) when it runs on its own clock (`0x647C` bits 1, 6; else the rising edge, slot 0, again); 2CH_MUX: 4v / 4v + 2 slots 0 / 1 of port 0; 2CH_2P_BYPASS, 4CH_2P_MUX, the 3-channel mixes: channels 4v + 2 / + 3 from port 1's slots, port 1 reading the pair's other pad with `0x647C` bits 2, 5 (the high byte), else port 0's. The bit meanings are the vendor's `vcap_plat_vi_init` (`plat_na51068.o`): BT.656 sets 1, 5, 6, 1CH_2P_DUP none, BT.1120 2, 5. NA51103's input mux (`0x6208`) is not modelled: port 1 on its own clock, BT.1120 with its high byte. |
+| BT.1120 pairs | `VI_CH_CFG` [2:0] 1 / 7, TOP `0xC0` 2..4 | exact (the routing) | TOP's BT.1120 values put port 0 on the pair's first pad (XCAP 0 + 1 for VI 0 / 1, 2 + 3 for VI 2 / 3); a BT.1120 channel needs the high byte (NA51068: `0x647C` bits 2, 5; else black). The AHD receivers send BT.656, so with them a BT.1120 channel is black; without a receiver link it is the channel's pattern. |
 | DEI geometry | `0x008` [3:2] / [5:4] / [8], `0x110..0x13C`, `0x150 + 4 n` (NA51103 bits 35:32 at `0x1D0 + 4 n`) | exact | Fields from the top / bottom addresses (type 0 two planes, 1 interleaved lines), window x and y (field rows) in the buffer's width; destination row 2k the top field's row k, 2k + 1 the bottom's; 4:2:2 raster, or 4:2:0 (CbCr from the even rows at buffer w · h); channels 0 / 1 (`0x004` [3] / [4]); the read / write references at their own windows. Compressed and MB destinations are not drawn. |
 | DEI: weave / bob / motion-adaptive | `0x004` [1] / [2], `0x0A4`, `0x0A8`, `0x0B4` | approximate | Weave without spatial or temporal DI, with all static (`0x0A4` [17]) or with no detector ([9:0]) on; bob with all motion ([16]); otherwise a bottom pixel moves when its comb, \|b − (u + d) / 2\| − \|u − d\| / 2, exceeds the motion threshold `0x0A8` [23:16] -- with temporal DI and a read reference, when it or the top pixel above differ from the reference's by more (or, with the strong-motion detector [3], the comb exceeds `0x0A8` [15:8]). A moving pixel is interpolated from the top rows: edge-directed (of −1, 0, +1 the closest pair; vertical while its difference is at most the ELA low threshold `0x0B4` [15:8]) with spatial DI, vertical with temporal alone; its pair's chroma vertically. |
 | TMNR | `0x004` [0], `0x008` [0], `0x070` | approximate | With a read reference, each byte moves toward the reference's by d · k / (k + 1) · (var − \|d\|) / var while \|d\| < var (Y / Cb / Cr variance, k `0x070` [27:24]); the filtered fields are what is deinterlaced, and with `0x008` [0] they go to the write reference. GMM, PMMB, colour key, FCS, DPR, the motion buffers and the boundary rows are not modelled. |
