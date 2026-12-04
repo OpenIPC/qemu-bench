@@ -174,7 +174,7 @@ jobs:
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^v3s '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^v851s '
           # Fullhan (hw/arm/fullhan.c)
-          for m in fh8852v200 fh8856v200 fh8858v200 fh8652 fh8656 fh8658 \
+          for m in fh8852v200 fh8856v200 fh8858v200 fh8652 fh8656 fh8658 ftc203 \
                    fh8852v100 fh8856v100 fh8626v100 fh8632; do
             ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
           done
