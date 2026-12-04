@@ -3683,6 +3683,14 @@ static uint64_t nvt_dtb_linux_mem(const char *dtb)
  *   E_GPIO13               DS18B20 (1-Wire)
  *   I2C n (nvt-i2c)        BM8563 (0x51) / RSM4337 (0x68): XmRtc g_I2C
  *
+ * and the reset pins (active low, pulled up on the board: a chip runs
+ * until its driver drives the pin low) the drivers pulse:
+ *
+ *   J_GPIO3                the PSE (XmPse g_aRest)
+ *   P_GPIO2                the LT8619C (XmLT8612C)
+ *   E_GPIO12               the NVP6201 (XmLT8612C, high at ioctl 1)
+ *   P_GPIO26               the AHD receiver (XmVideo g_aResetGpio)
+ *
  * Which board has which (the AHB80N04R-MH-V3 DVR is the tree that routes
  * the 27 MHz extclk out for its AHD receiver, the NVR's does not):
  *
@@ -3700,6 +3708,7 @@ static uint64_t nvt_dtb_linux_mem(const char *dtb)
  *
  * Each is a machine option; "auto" is the board's.
  */
+#define NA51103_PIN_J(n)        (0x20 + (n))
 #define NA51103_PIN_P(n)        (0x40 + (n))
 #define NA51103_PIN_E(n)        (0x60 + (n))
 #define NA51103_EEPROM_SCL      NA51103_PIN_P(20)
@@ -3707,6 +3716,10 @@ static uint64_t nvt_dtb_linux_mem(const char *dtb)
 #define NA51103_GI2C_SCL        NA51103_PIN_P(8)
 #define NA51103_GI2C_SDA        NA51103_PIN_P(9)
 #define NA51103_DS18B20_DQ      NA51103_PIN_E(13)
+#define NA51103_PSE_RST         NA51103_PIN_J(3)
+#define NA51103_LT8619C_RST     NA51103_PIN_P(2)
+#define NA51103_NVP6201_RST     NA51103_PIN_E(12)
+#define NA51103_AHD_RST         NA51103_PIN_P(26)
 
 typedef enum {
     NVT_XM_BOARD_NONE,          /* no tree: no board to go by */
@@ -3804,7 +3817,7 @@ static const char *nvt_xm_pse_type(const char *v, bool board)
 
 /*
  * The external RTC: auto, none, bm8563 (QEMU type pcf8563, 0x51), rsm4337
- * (ds1338, 0x68: the DS1337's time registers and a status that reads 0)
+ * (rsm4337.c, a DS1337 compatible at 0x68)
  */
 const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr)
 {
@@ -3820,7 +3833,7 @@ const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr)
     }
     if (!strcmp(v, "rsm4337")) {
         *addr = 0x68;
-        return "ds1338";
+        return "rsm4337";
     }
     error_report("novatek: ext-rtc=%s: auto, none, bm8563 or rsm4337", v);
     exit(1);
@@ -3977,14 +3990,20 @@ static void nvt_a64_xm_chips(MachineState *machine, const NvtXmChips *xc,
         dev = DEVICE(i2c_slave_new("lt8619c", 0x32));
         object_property_add_child(mo, "xm-lt8619c", OBJECT(dev));
         i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_LT8619C_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
         dev = DEVICE(i2c_slave_new("nvp6201", 0x33));
         object_property_add_child(mo, "xm-nvp6201", OBJECT(dev));
         i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_NVP6201_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
     }
     if (xc->pse) {
         dev = DEVICE(i2c_slave_new(xc->pse, 0x74));
         object_property_add_child(mo, "xm-pse", OBJECT(dev));
         i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_PSE_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
     }
     if (xc->rtc) {
         if (nms->xm_rtc_bus >= ARRAY_SIZE(na51103_i2c)) {
@@ -4010,7 +4029,7 @@ static void nvt_a64_xm_chips(MachineState *machine, const NvtXmChips *xc,
     }
 }
 
-/* nvt-gpio's "pull-up" pins for the buses in use */
+/* nvt-gpio's "pull-up" pins: the buses in use and the chips' reset pins */
 static void nvt_a64_xm_pull_ups(DeviceState *gpio, const NvtXmChips *xc)
 {
     QList *pins = qlist_new();
@@ -4025,6 +4044,16 @@ static void nvt_a64_xm_pull_ups(DeviceState *gpio, const NvtXmChips *xc)
     }
     if (xc->ds18b20) {
         qlist_append_int(pins, NA51103_DS18B20_DQ);
+    }
+    if (xc->pse) {
+        qlist_append_int(pins, NA51103_PSE_RST);
+    }
+    if (xc->hdmi_rx) {
+        qlist_append_int(pins, NA51103_LT8619C_RST);
+        qlist_append_int(pins, NA51103_NVP6201_RST);
+    }
+    if (xc->ahd) {
+        qlist_append_int(pins, NA51103_AHD_RST);
     }
     qdev_prop_set_array(gpio, "pull-up", pins);
 }
@@ -4255,6 +4284,8 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
             ahd = nvt_ahd_create(OBJECT(machine), "ahd-chip",
                     (I2CBus *)qdev_get_child_bus(i2c[1], "i2c"), xc.ahd, 0,
                     nms->ahd_cameras);
+            qdev_connect_gpio_out_named(gpio, "out", NA51103_AHD_RST,
+                qdev_get_gpio_in_named(DEVICE(ahd), "reset", 0));
         }
     }
     for (n = 0; n < 3; n++) {
