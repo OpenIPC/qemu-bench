@@ -2668,7 +2668,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | H.264 / H.265 decoder | `0xFCB00000`, 16 KiB | 27 | `nvt-h26xdec`, `na51068=on`, `hevc-16x2=on`, `/machine/h26xdec` |
 | Audio SSP0 / SSP1 / SSP2 / SSP6 (FTSSP010, I2S/TDM) | `0xFA300000` / `0xFA320000` / `0xFE500000` / `0xFE4C0000` | | `nvt-ftssp010`, `/machine/ssp0..6`; `audio-out=<prefix>` writes `<prefix>-ssp<n>.raw` |
 | FTDMAC020 0 / 1 (audio record) | `0xFA100000` / `0xFA200000` | | `nvt-ftdmac020`, `/machine/dma200`, `dma201` |
-| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | QEMU's `i2c-ddc` |
+| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | `nvt-hdmi-ddc` (see "HDMI hotplug and EDID") |
 | VPE321 (scaler) | `0xFE2A0000` | 4 | `nvt-engine` `work=vpe321`, `/machine/vpe321` |
 | OSG | `0xFD100000` | 23 | `nvt-engine` `work=osg` (NA51103's engine), `/machine/osg` |
 | DEI321 (deinterlacer) | `0xFD800000` | 18 | `nvt-engine` (list format 0, `work=dei`), `/machine/dei321` |
@@ -3898,8 +3898,44 @@ samples go through unchanged, RGB ones through BT.601. Nothing is
 written while the timing generator is off.
 
 `nvt-hdmi` gives the TX what it polls: "clock stable" (`+0x00` bit 12) and
-the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). Hotplug reads
-0, so the drivers skip EDID; the output shows regardless.
+the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). On NA51103
+no monitor is plugged in at reset (`hotplug` off), so the drivers skip
+EDID; the output shows regardless. Plugging one in is below.
+
+### HDMI hotplug and EDID
+
+`nvt-hdmi` (`/machine/hdmi` on both chips) has a monitor that can come
+and go while the guest runs:
+
+- `hotplug` (on / off; `-global nvt-hdmi.hotplug=on` at start, HMP
+  `qom-set /machine/hdmi hotplug off` at run time) is the cable. Status
+  bits 13 (hotplug) and 14 (receiver sense) follow it and each change
+  raises interrupt bits 2 and 1 (`+0x20` status, write 1 to clear;
+  `+0x24` enable). EXACT as the vendor's `nvt_hdmi20.ko` reads them:
+  `hdmi_isr()` takes bit 2 with bit 13 low as an unplug, its polling
+  thread (`hdmitx_check_hotplug()`: `(+0x00 & 0x3FFF) >> 13`, every 50 ms)
+  finds the plug-in. The receiver-sense timing of a real link is
+  APPROXIMATE (it follows hotplug).
+- `edid` picks the monitor: `hdmi-1080p`, `hdmi-720p`, `hdmi-2160p30`
+  (HDMI sinks: the preferred mode's detailed timing, a CEA-861 block
+  with their VICs, the first native, and the HDMI vendor block),
+  `dvi-1024x768` (one block: a DVI monitor), `qemu` (QEMU's generated
+  EDID, 1280x800 preferred; the default, as `i2c-ddc` served before) or
+  `none` (the monitor does not answer DDC). Set while plugged in it is a
+  monitor swap: hotplug drops for 200 ms (virtual time) and comes back,
+  an interrupt each way.
+- The EDID is on the DDC bus both vendors' modules use,
+  `i2c_get_adapter(3)`: NA51068's I2C 3 (`0xFE360000`), NA51103's tree id
+  3 (`i2c4@f01f0000`), where `nvt-hdmi-ddc` (an I2C slave at `0x50`,
+  linked to `nvt-hdmi`) answers word-offset reads while a monitor with
+  an EDID is in, and NAKs otherwise. No E-DDC segment pointer (`0x30`):
+  the EDIDs are two blocks at most.
+
+The cable and the monitor migrate in a subsection sent only when they
+differ from reset. opennovatek's `tests/hdmi_selftest` drives all of it
+through the smoke harness's `=== qom` requests; `test-novatek.py`'s
+`test_hdmi_hotplug` checks the bits, the interrupt, the swap's 200 ms and
+the EDIDs over I2C on nt98323 and nt98332.
 
 ### CVBS: LCD210 and TVE100
 
@@ -4487,8 +4523,8 @@ put the same through the open drivers.
   qtest's list jobs and its coded pictures (the open driver's headers,
   decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
-- Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID,
-  the LCD300's cursor and colour pipeline; LCD210's (below).
+- Audio content (RX is silence, TX is dropped), the LCD300's cursor and
+  colour pipeline; LCD210's (below).
 - The DDR PHY's other trainings (write levelling, read / write eye,
   Vref): their done flags read as set and their results as stored; the
   DRAM itself never fails, whatever the window says.

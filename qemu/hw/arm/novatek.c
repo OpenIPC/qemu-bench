@@ -4495,7 +4495,23 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
 
     dev = sysbus_create_simple("nvt-lcd300", NA51103_IO(0x00800000), pic[18]);
-    sysbus_create_simple("nvt-hdmi", NA51103_IO(0x00880000), pic[52]);
+    dev = qdev_new("nvt-hdmi");
+    object_property_add_child(OBJECT(machine), "hdmi", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00880000));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[52]);
+    {
+        /*
+         * the monitor's EDID: nvt_hdmi20.ko's DDC is i2c_get_adapter(3),
+         * the tree's i2c4@f01f0000 (id 3)
+         */
+        I2CSlave *ddc = i2c_slave_new("nvt-hdmi-ddc", 0x50);
+
+        object_property_set_link(OBJECT(ddc), "hdmi", OBJECT(dev),
+                                 &error_fatal);
+        i2c_slave_realize_and_unref(ddc, (I2CBus *)qdev_get_child_bus(
+                                    i2c[3], "i2c"), &error_fatal);
+    }
     if (m->lcd210) {
         nvt_cvbs_create(machine, NA51103_IO(0x00820000), pic[20],
                         NA51103_IO(0x00840000), pic[51]);

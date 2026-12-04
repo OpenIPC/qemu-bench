@@ -22,7 +22,7 @@
  * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
- * plugged in, its EDID on I2C 3 as QEMU's i2c-ddc), the video capture
+ * plugged in, its EDID on I2C 3 through nvt-hdmi-ddc), the video capture
  * block (nvt-vcap316, na51068=on: a test pattern a frame, motion
  * detection), the encoders: the H.26x encoder's codec (nvt-media
  * "venc", NA51103's engine generation) and the FTMCP100 JPEG codec
@@ -48,7 +48,6 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
-#include "hw/display/i2c-ddc.h"
 #include "hw/i2c/i2c.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
@@ -918,11 +917,6 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             i2c_slave_realize_and_unref(ee, (I2CBus *)qdev_get_child_bus(
                                         dev, "i2c"), &error_fatal);
         }
-        if (n == NA51068_HDMI_DDC_BUS) {
-            /* the monitor behind HDMI answers EDID reads (QEMU's default) */
-            i2c_slave_create_simple((I2CBus *)qdev_get_child_bus(dev, "i2c"),
-                                    TYPE_I2CDDC, 0x50);
-        }
     }
     board = na51068_board_chips(machine, c, gpio, i2c, ahd_chips);
 
@@ -1090,6 +1084,16 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_HDMI_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_HDMI]);
+    {
+        /* the monitor's EDID on the DDC bus, while it is plugged in */
+        I2CSlave *ddc = i2c_slave_new("nvt-hdmi-ddc", 0x50);
+
+        object_property_set_link(OBJECT(ddc), "hdmi", OBJECT(dev),
+                                 &error_fatal);
+        i2c_slave_realize_and_unref(ddc, (I2CBus *)qdev_get_child_bus(
+                                    i2c[NA51068_HDMI_DDC_BUS], "i2c"),
+                                    &error_fatal);
+    }
     nvt_cvbs_create(machine, NA51068_LCD210_BASE, pic[NA51068_IRQ_LCD210],
                     NA51068_TVE_BASE, pic[NA51068_IRQ_TVE]);
 

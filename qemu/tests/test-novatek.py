@@ -1086,7 +1086,7 @@ def i2c_chunk(qt, n, data=None, start=False, stop=False, nack=False,
     return qt.readl(base + 0x04)
 
 
-def i2c_write(qt, addr, payload, stop=True):
+def i2c_write(qt, addr, payload, stop=True, base=I2C0):
     """i2c_nvtim_xfer_msg() for a write: the address, then four-byte
     chunks; returns the last chunk's status."""
     stream = bytes([addr << 1]) + bytes(payload)
@@ -1094,13 +1094,13 @@ def i2c_write(qt, addr, payload, stop=True):
         part = stream[i:i + 4]
         last = i + 4 >= len(stream)
         sts = i2c_chunk(qt, len(part), int.from_bytes(part, 'little'),
-                        start=(i == 0), stop=last and stop)
+                        start=(i == 0), stop=last and stop, base=base)
         if sts & I2C_BERR:
             return sts
     return sts
 
 
-def i2c_read(qt, addr, length):
+def i2c_read(qt, addr, length, base=I2C0):
     """The read side: the first chunk carries the address byte."""
     out = b''
     remain = length + 1
@@ -1109,10 +1109,11 @@ def i2c_read(qt, addr, length):
         n = min(remain, 4)
         remain -= n
         sts = i2c_chunk(qt, n, (addr << 1 | 1) if first else None,
-                        start=first, stop=not remain, nack=not remain)
+                        start=first, stop=not remain, nack=not remain,
+                        base=base)
         if sts & I2C_BERR:
             return sts, None
-        data = qt.readl(I2C0 + 0x10).to_bytes(4, 'little')
+        data = qt.readl(base + 0x10).to_bytes(4, 'little')
         out += data[1 if first else 0:n]
         first = False
     return sts, out
@@ -8999,6 +9000,117 @@ def monitor(sock_path, line):
     return out
 
 
+def ddc_nvt_i2c(qt, base, offset, n):
+    """n EDID bytes from offset over nvt-i2c (NA51103): the word offset
+    written, then a read; None when 0x50 does not answer."""
+    sts = i2c_write(qt, 0x50, [offset], base=base)
+    if sts & I2C_BERR:
+        return None
+    sts, data = i2c_read(qt, 0x50, n, base=base)
+    return data
+
+
+def ddc_ftiic(qt, base, offset, n):
+    """The same over FTIIC010 (NA51068)."""
+    if ftiic_byte(qt, 0xA0, start=True, base=base) & 0x40:
+        return None
+    ftiic_byte(qt, offset, base=base)
+    if ftiic_byte(qt, 0xA1, start=True, base=base) & 0x40:
+        return None
+    out = b''
+    for i in range(n):
+        ftiic_byte(qt, nak=i == n - 1, stop=i == n - 1, base=base)
+        out += bytes([qt.readl(base + 0x0C) & 0xFF])
+    return out
+
+
+def test_hdmi_hotplug(qemu, machine, hdmi, ddc_read, plugged, tmp):
+    """nvt-hdmi's monitor: hotplug and edid set at run time (HMP qom-set),
+    the status and interrupt bits nvt_hdmi20 takes, the EDID on the DDC
+    bus (nvt-hdmi-ddc at 0x50) answering only while a monitor is in, a
+    swap dropping hotplug for 200 ms"""
+    print('%s: HDMI hotplug and EDID (nvt-hdmi, nvt-hdmi-ddc)' % machine)
+    mon = os.path.join(tmp, machine + '-hdmi.mon')
+    qt = QTest(qemu, machine, ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+
+    def hpd():
+        return qt.readl(hdmi) >> 13 & 3
+
+    def edid(n=128, offset=0):
+        return ddc_read(qt, offset, n)
+
+    def edid_ok(b):
+        return b is not None and b[:8] == bytes([0] + [0xFF] * 6 + [0]) and \
+            sum(b[:128]) & 0xFF == 0
+
+    try:
+        qt.cmd('irq_intercept_out /machine/hdmi sysbus-irq')
+        check('at reset: hotplug %s' % ('on' if plugged else 'off'),
+              hpd(), 3 if plugged else 0)
+        check('the DDC answers only with a monitor in',
+              edid_ok(edid()), plugged)
+        monitor(mon, 'qom-set /machine/hdmi hotplug off')
+        qt.writel(hdmi + 0x20, 0xFF)
+        qt.writel(hdmi + 0x24, 6)                   # hotplug, receiver sense
+        check('unplugged: bits 13 / 14 clear, no DDC',
+              (hpd(), edid()), (0, None))
+        monitor(mon, 'qom-set /machine/hdmi edid hdmi-1080p')
+        check('a new EDID while out: no interrupt',
+              (qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)), (0, False))
+        monitor(mon, 'qom-set /machine/hdmi hotplug on')
+        check('plugged in: bits 13 / 14, interrupt bits 1 and 2, the line',
+              (hpd(), qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)),
+              (3, 6, True))
+        qt.writel(hdmi + 0x20, 6)
+        check('written 1 to clear: the line drops',
+              (qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)), (0, False))
+        b = edid(256)
+        check('hdmi-1080p: two blocks, both checksums', (edid_ok(b),
+              b and b[126], b and sum(b[128:]) & 0xFF), (True, 1, 0))
+        dtd = b[54:72]
+        check('its preferred timing 1920x1080, 148.5 MHz',
+              (dtd[2] | (dtd[4] >> 4) << 8, dtd[5] | (dtd[7] >> 4) << 8,
+               dtd[0] | dtd[1] << 8), (1920, 1080, 14850))
+        check('the CEA block: VIC 16 native first, the HDMI VSDB',
+              (b[128], b[132] >> 5, b[133], bytes(b[134 + (b[132] & 31) - 1:
+                                                     134 + (b[132] & 31) + 3])),
+              (2, 2, 0x80 | 16, bytes([0x65, 0x03, 0x0C, 0x00])))
+        monitor(mon, 'qom-set /machine/hdmi edid dvi-1024x768')
+        check('another monitor while plugged in: hotplug drops at once, '
+              'with the interrupt', (hpd(), qt.readl(hdmi + 0x20) & 4,
+                                     edid()), (0, 4, None))
+        qt.writel(hdmi + 0x20, 6)
+        qt.step(199 * 1000 * 1000)
+        check('still out at 199 ms', hpd(), 0)
+        qt.step(2 * 1000 * 1000)
+        check('back at 200 ms, the interrupt again', (hpd(),
+              qt.readl(hdmi + 0x20) & 4, qt.irqs.get(0, False)), (3, 4, True))
+        b = edid()
+        dtd = b[54:72]
+        check('dvi-1024x768: one block, 1024x768, no extension',
+              (edid_ok(b), b[126], dtd[2] | (dtd[4] >> 4) << 8,
+               dtd[5] | (dtd[7] >> 4) << 8), (True, 0, 1024, 768))
+        qt.writel(hdmi + 0x20, 6)
+        monitor(mon, 'qom-set /machine/hdmi edid none')
+        qt.step(300 * 1000 * 1000)
+        check('edid none: plugged in, DDC silent', (hpd(), edid()),
+              (3, None))
+        monitor(mon, 'qom-set /machine/hdmi edid qemu')
+        qt.step(300 * 1000 * 1000)
+        b = edid()
+        dtd = b[54:72]
+        check('edid qemu: QEMU\'s generated EDID, 1280x800 preferred',
+              (edid_ok(b), dtd[2] | (dtd[4] >> 4) << 8,
+               dtd[5] | (dtd[7] >> 4) << 8), (True, 1280, 800))
+        out = monitor(mon, 'qom-set /machine/hdmi edid foo')
+        check('an unknown EDID is refused', 'Error' in out, True)
+        monitor(mon, 'qom-set /machine/hdmi hotplug off')
+        check('unplugged again: interrupt bit 2', (hpd(),
+              qt.readl(hdmi + 0x20) & 4), (0, 4))
+    finally:
+        qt.close()
+
+
 def test_imx415_power(qemu, tmp):
     """OpenIPC/firmware#1889: the XM IVG-N8S IMX415 answers only with XCLR
     (S_GPIO 1) high and its INCK gate (CLK_EN0 bit 2) open, and keeps that
@@ -10447,6 +10559,10 @@ def run(args, tmp):
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
                               0x2F0820000, 0, tmp)
+        # the DDC: I2C 3 (the tree's id 3, i2c4@f01f0000)
+        test_hdmi_hotplug(args.qemu_aarch64, 'nt98332', 0x2F0880000,
+                          lambda qt, o, n: ddc_nvt_i2c(qt, 0x2F01F0000, o, n),
+                          False, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:
             test_na51103_gpio(qt)
@@ -10476,6 +10592,9 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_hdmi_hotplug(args.qemu, 'nt98323', NA51068_HDMI,
+                      lambda qt, o, n: ddc_ftiic(qt, NA51068_I2C0 + 3 * 0x20000,
+                                                 o, n), True, tmp)
     test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
     test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
                           tmp)
