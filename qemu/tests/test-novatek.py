@@ -6892,6 +6892,208 @@ def test_nt98323_dei321(qemu):
         qt.close()
 
 
+NA51068_TSE = 0xFE6E0000
+
+
+def ts_packet(pid, cc, payload=None, afc=1, aflen=0, sync=0x47, tei=False,
+              fill=0):
+    """One 188-byte transport-stream packet: header, an adaptation field
+    of aflen bytes (afc 2 / 3), the payload (filler bytes by default)."""
+    head = bytes([sync, (0x80 if tei else 0) | pid >> 8, pid & 0xFF,
+                  afc << 4 | (cc & 0xF)])
+    body = b''
+    if afc & 2:
+        body += bytes([aflen]) + bytes([0xFF] * aflen)
+    room = 188 - 4 - len(body)
+    if payload is None:
+        payload = bytes((fill + i) & 0xFF for i in range(max(room, 0)))
+    return (head + body + payload)[:188].ljust(188, b'\xff')
+
+
+def ts_payload(pkt):
+    afc = pkt[3] >> 4 & 3
+    if not afc & 1:
+        return b''
+    return pkt[5 + pkt[4]:] if afc & 2 else pkt[4:]
+
+
+def test_nt98323_tse(qemu):
+    """NA51068's TS demuxer the way nvt_tse.ko drives it: PID filters,
+    payloads to per-filter outputs, input and output block lists fed from
+    the interrupt, continuity / TEI / sync / adaptation errors."""
+    print('nt98323: TSE (TS demuxer): filters, block lists, errors')
+    qt = QTest(qemu, 'nt98323', [])
+    t = NA51068_TSE
+    try:
+        qt.cmd('irq_intercept_out /machine/tse sysbus-irq')
+        check('TSE: the sync byte 0x47 out of reset', qt.readl(t + 0x18),
+              0x47)
+
+        def filt(n, pid, en=True, mode=False, cc=0):
+            qt.writel(t + 0x100 + 4 * n, pid | en << 16 | mode << 17 |
+                      cc << 24)
+
+        def out(n, addr, size):
+            qt.writel(t + 0x180 + 4 * n, addr)
+            qt.writel(t + 0x200 + 4 * n, size)
+
+        def start(addr, size, last=True, en0=1, en1=0, errs=0):
+            for r in (0x88, 0x8C, 0xB0, 0xB4, 0xB8, 0xBC, 0xD0):
+                qt.writel(t + r, 0xFFFFFFFF)
+            for r in (0xA0, 0xA4, 0xA8, 0xAC, 0xC0):
+                qt.writel(t + r, errs)
+            qt.writel(t + 0x40, addr)
+            qt.writel(t + 0x50, size)
+            qt.writel(t + 0x84, en1)
+            qt.writel(t + 0x80, en0)
+            qt.writel(t + 0x00, 1 | last << 1)
+
+        src, o0, o1 = 0x1000000, 0x1100000, 0x1200000
+        # 1. one block, two filters, PIDs 0x100 / 0x101 alternating, a
+        #    third PID nobody wants
+        pkts = [ts_packet((0x100, 0x101, 0x1FFF)[i % 3], i // 3, fill=i * 3)
+                for i in range(9)]
+        qt.write(src, b''.join(pkts))
+        for a in (o0, o1):
+            qt.write(a, b'\0' * 2048)
+        filt(0, 0x100)
+        filt(1, 0x101)
+        out(0, o0, 2048)
+        out(1, o1, 2048)
+        start(src, len(pkts) * 188)
+        check('TSE: running (OP_CTRL START) until the engine has worked',
+              (qt.readl(t) & 1, qt.irqs.get(0, False)), (1, False))
+        qt.step(100000)
+        want0 = b''.join(ts_payload(p) for p in pkts[0::3])
+        want1 = b''.join(ts_payload(p) for p in pkts[1::3])
+        check('TSE: complete (INTSTS0 bit 0), the line up, START clear',
+              (qt.readl(t + 0x88), qt.irqs.get(0), qt.readl(t) & 1),
+              (1, True, 0))
+        check('TSE: filter 0 got the payloads of PID 0x100 in order',
+              qt.read(o0, len(want0) + 4), want0 + b'\0' * 4)
+        check('TSE: filter 1 those of PID 0x101',
+              qt.read(o1, len(want1)), want1)
+        check('TSE: OUT_TOTAL 0 / 1: 3 x 184 bytes',
+              (qt.readl(t + 0x280), qt.readl(t + 0x284)), (552, 552))
+        check('TSE: FILTER [31:28]: the last continuity counters (2), no '
+              'errors', (qt.readl(t + 0x100) >> 28, qt.readl(t + 0x104) >> 28,
+                         qt.readl(t + 0xB0)), (2, 2, 0))
+        qt.writel(t + 0x88, 1)
+        check('TSE: complete written back, the line low',
+              qt.irqs.get(0), False)
+
+        # 2. the input in three blocks split inside packets, the output
+        #    of filter 0 in blocks of 256 / 200 / the rest, fed as the
+        #    ISR feeds them
+        pkts = [ts_packet(0x100, i, fill=i * 5) for i in range(6)]
+        data = b''.join(pkts)
+        blocks = [(src, 400), (src + 0x10000, 500),
+                  (src + 0x20000, len(data) - 900)]
+        pos = 0
+        for a, n in blocks:
+            qt.write(a, data[pos:pos + n])
+            pos += n
+        outs = [(o0, 256), (o0 + 0x1000, 200), (o0 + 0x2000, 4096)]
+        filt(1, 0x101, en=False)
+        out(0, *outs[0])
+        start(blocks[0][0], blocks[0][1], last=False, en0=3, en1=1)
+        events, nin, nout, totals = [], 1, 1, []
+        for _ in range(40):
+            qt.step(100000)
+            s0, s1 = qt.readl(t + 0x88), qt.readl(t + 0x8C)
+            if s1 & 1:
+                totals.append(qt.readl(t + 0x280))
+                qt.writel(t + 0x8C, 1)
+                out(0, *outs[nout])
+                nout += 1
+                qt.writel(t + 0x14, 1)
+                events.append('full')
+            if s0 & 2:
+                qt.writel(t + 0x88, 2)
+                qt.writel(t + 0x40, blocks[nin][0])
+                qt.writel(t + 0x50, blocks[nin][1])
+                last = nin == len(blocks) - 1
+                if last:
+                    qt.writel(t + 0x80, 1)
+                qt.writel(t + 0x00, qt.readl(t) | 0x10 | last << 1)
+                nin += 1
+                events.append('in')
+            if s0 & 1:
+                events.append('done')
+                break
+        want = b''.join(ts_payload(p) for p in pkts)
+        got = b''.join(qt.read(a, n) for a, n in outs)
+        check('TSE: two input ends, two outputs full, then complete',
+              (events.count('in'), events.count('full'), events[-1]),
+              (2, 2, 'done'))
+        check('TSE: a full block holds its limit (OUT_TOTAL 256, 200)',
+              totals, [256, 200])
+        check('TSE: the payloads run on across the input and output blocks',
+              got[:len(want)], want)
+        check('TSE: OUT_TOTAL of the last block, the rest',
+              qt.readl(t + 0x280), len(want) - 456)
+
+        # 3. adaptation fields, a block filled exactly, the counter of a
+        #    packet without payload
+        pkts = [ts_packet(0x100, 0, afc=3, aflen=10, fill=1),
+                ts_packet(0x100, 0, afc=2, aflen=183),
+                ts_packet(0x100, 1, afc=3, aflen=0, fill=2),
+                ts_packet(0x100, 2, fill=3)]
+        want = b''.join(ts_payload(p) for p in pkts)
+        qt.write(src, b''.join(pkts))
+        out(0, o1, len(want))
+        start(src, 4 * 188, en1=1)
+        qt.step(100000)
+        check('TSE: payloads after the adaptation fields, none from an '
+              'adaptation-only packet', qt.read(o1, len(want)), want)
+        check('TSE: an exactly filled block completes, no full, no error',
+              (qt.readl(t + 0x88), qt.readl(t + 0x8C), qt.readl(t + 0x280),
+               qt.readl(t + 0xB0)), (1, 0, len(want), 0))
+
+        # 4. errors, each flagged for its filter and the packet dropped
+        filt(1, 0x101)
+        out(1, o1 + 0x1000, 4096)
+        pkts = [ts_packet(0x100, 0, fill=10),
+                ts_packet(0x100, 1, sync=0x48),
+                ts_packet(0x101, 0, tei=True),
+                ts_packet(0x101, 1, afc=0),
+                ts_packet(0x100, 1, afc=3, aflen=190),
+                ts_packet(0x100, 3, fill=20),        # 2 is missing
+                ts_packet(0x101, 5, fill=30)]
+        qt.write(src, b''.join(pkts))
+        out(0, o0, 4096)
+        start(src, len(pkts) * 188, errs=0x3)
+        qt.step(100000)
+        check('TSE: sync byte error (INTSTS4) for filter 0',
+              qt.readl(t + 0xB8), 1)
+        check('TSE: transport error (INTSTS3) and adaptation control 0 '
+              '(INTSTS5) for filter 1', (qt.readl(t + 0xB4),
+                                         qt.readl(t + 0xBC)), (2, 2))
+        check('TSE: adaptation length error (INTSTS6) for filter 0',
+              qt.readl(t + 0xD0), 1)
+        check('TSE: continuity error (INTSTS2) for filter 0 only (filter 1 '
+              'starts at its first good packet)', qt.readl(t + 0xB0), 1)
+        check('TSE: only the good packets\' payloads are kept',
+              (qt.readl(t + 0x280), qt.readl(t + 0x284),
+               qt.read(o0, 368) == ts_payload(pkts[0]) + ts_payload(pkts[5])),
+              (368, 184, True))
+        check('TSE: an enabled error raises the line', qt.irqs.get(0), True)
+        for r in (0x88, 0xB0, 0xB4, 0xB8, 0xBC, 0xD0):
+            qt.writel(t + r, 0xFFFFFFFF)
+        check('TSE: written back, the line low', qt.irqs.get(0), False)
+
+        # 5. the continuity mode: the first counter checked against [27:24]
+        filt(0, 0x100, mode=True, cc=4)
+        filt(1, 0x101, mode=True, cc=7)
+        qt.write(src, ts_packet(0x100, 4) + ts_packet(0x101, 6))
+        start(src, 2 * 188)
+        qt.step(100000)
+        check('TSE: continuity mode: 4 expected and seen, 7 expected and 6 '
+              'seen', (qt.readl(t + 0xB0), qt.readl(t + 0x104) >> 28), (2, 6))
+    finally:
+        qt.close()
+
+
 NA51068_SSP1 = 0xFA320000
 NA51068_SSP6 = 0xFE4C0000
 NA51068_DMA201 = 0xFA200000
@@ -8802,6 +9004,7 @@ def run(args, tmp):
     test_nt98323_vpe321(args.qemu)
     test_nt98323_vpe321_pixels(args.qemu)
     test_nt98323_dei321(args.qemu)
+    test_nt98323_tse(args.qemu)
     test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)

@@ -32,8 +32,9 @@
  * engines the open video-process drivers use (nvt-engine): the VPE321
  * scaler (work=vpe321), the OSG, the DEI321 deinterlacer, and the GM2D
  * 2D engine with the SSCA scaler, and the CVBS path: LCD210 and the
- * TVE100 (nvt-lcd210.c).  What is left is the other media blocks (DSP,
- * CNN, TSE): their windows read as zero and are logged under -d unimp.
+ * TVE100 (nvt-lcd210.c), and the TS demuxer (nvt-tse).  What is left is
+ * the other media blocks (DSP, CNN): their windows read as zero and are
+ * logged under -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -84,6 +85,8 @@
 #define NA51068_IRQ_VPE321      4
 #define NA51068_DEI321_BASE     0xFD800000  /* dei321@fd800000 */
 #define NA51068_IRQ_DEI321      18
+#define NA51068_TSE_BASE        0xFE6E0000  /* tse@fe6e0000, SPI 13 */
+#define NA51068_IRQ_TSE         13
 #define NA51068_GM2D_BASE       0xFAA00000  /* gm2d@faa00000, SPI 22 */
 #define NA51068_IRQ_GM2D        22
 #define NA51068_SSCA_BASE       0xFD500000  /* ssca@fd500000, SPI 28 */
@@ -1172,6 +1175,13 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_DEI321_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_DEI321]);
+
+    /* The TS demuxer (nvt_tse.ko; hw/misc/nvt-tse.c) */
+    dev = qdev_new("nvt-tse");
+    object_property_add_child(OBJECT(machine), "tse", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_TSE_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_TSE]);
 
     /*
      * 2D graphics (the open driver's docs/gm2d.md): the GM2D, whose
