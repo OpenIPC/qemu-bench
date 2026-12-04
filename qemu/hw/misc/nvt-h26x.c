@@ -29,7 +29,13 @@
  *
  * The source is NV12 at the source registers; with FUNC_CFG [10:9] 1 / 2
  * (NA51103's rotation) it is the picture turned a quarter counter-
- * clockwise / clockwise, so it is read transposed.
+ * clockwise / clockwise, so it is read transposed.  A compressed (SCE)
+ * source, FUNC_CFG bits 2 / 3 (the drivers set both for HDAL's YUV420
+ * SCE buffers, whose line offsets are 3/4 of the width), is read as the
+ * plain picture it stands for -- the way nvt-vcap316 writes its SCE
+ * outputs and nvt-engine's VPE321 reads them: lines of 4/3 of the line
+ * offset rounded down to 32 (960 pixels for 720), the chroma as many of
+ * those lines below the luma as SRC_C is compressed lines below SRC_Y.
  *
  * Tiled H.265 (the 2880x1620 stream: a row of tile columns, a slice for
  * each, nothing filtered across) is coded a column at a time, each by an
@@ -51,7 +57,8 @@
  *   0x06C          BSDMA list
  *   0x070 / 0x07C  bitstream buffer and its size
  *   0x084          source line offsets, words: Y [15:0], C [31:16]
- *   0x0A0          FUNC_CFG: bit 0 H.264; bits 2 / 3 compressed source,
+ *   0x0A0          FUNC_CFG: bit 0 H.264; bits 2 / 3 compressed (SCE)
+ *                  luma / chroma: the plain picture, see above,
  *                  [10:9] rotation (1 a quarter turn counter-clockwise,
  *                  2 clockwise: the source is the picture transposed),
  *                  bits 20 / 21 direct from IME
@@ -93,7 +100,8 @@
 #define H26X_SEQ_CFG        0x0A8
 
 #define FUNC_H264           (1u << 0)
-#define FUNC_SRC_COMPRESS   (3u << 2)
+#define FUNC_SRC_SCE_Y      (1u << 2)
+#define FUNC_SRC_SCE_C      (1u << 3)
 #define FUNC_SRC_ROTATE     (3u << 9)
 #define FUNC_SRC_CBCR_SWAP  (1u << 17)
 #define FUNC_SRC_DIRECT     (3u << 20)
@@ -1693,18 +1701,43 @@ static void rotate_plane(uint8_t *out, size_t olofs, const uint8_t *src,
     }
 }
 
+/*
+ * The plain line an SCE line offset stands for: 4 pixels for every 3
+ * bytes, rounded down to 32 (HDAL's SCE line is 3/4 of the width rounded
+ * up to 32, then to 16: 720 for 960, 272 for 352).
+ */
+static unsigned sce_plain_line(unsigned lofs)
+{
+    return (lofs * 4 / 3) & ~31u;
+}
+
 /* the source picture, rotated as asked, padded to the coded size */
 static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
                         uint8_t *y, uint8_t *uv)
 {
     uint32_t size = R(H26X_SEQ_CFG), lofs = R(H26X_SRC_LOFS);
+    uint32_t func = R(H26X_FUNC_CFG);
     unsigned dw = MIN(size & 0xFFFF, w), dh = MIN(size >> 16, h);
     unsigned ylofs = (lofs & 0xFFFF) * 4, clofs = (lofs >> 16) * 4, r, x;
-    unsigned rot = (R(H26X_FUNC_CFG) & FUNC_SRC_ROTATE) >> 9;
+    unsigned rot = (func & FUNC_SRC_ROTATE) >> 9;
     unsigned sw = rot ? dh : dw, sh = rot ? dw : dh;    /* the source's */
-    bool swap = R(H26X_FUNC_CFG) & FUNC_SRC_CBCR_SWAP;
+    bool swap = func & FUNC_SRC_CBCR_SWAP;
+    hwaddr src_y = R(H26X_SRC_Y), src_c = R(H26X_SRC_C);
     g_autofree uint8_t *sy = NULL, *suv = NULL;
 
+    if (func & FUNC_SRC_SCE_C) {
+        /* the plain chroma: as many plain lines down as compressed ones */
+        unsigned yl = func & FUNC_SRC_SCE_Y ? sce_plain_line(ylofs) : ylofs;
+
+        if (!ylofs || src_c < src_y) {
+            return false;
+        }
+        src_c = src_y + (src_c - src_y) / ylofs * yl;
+        clofs = sce_plain_line(clofs);
+    }
+    if (func & FUNC_SRC_SCE_Y) {
+        ylofs = sce_plain_line(ylofs);
+    }
     if (dw < 2 || dh < 2 || ylofs < sw || clofs < sw ||
         (rot && ((dw | dh) & 1))) {
         return false;
@@ -1715,7 +1748,7 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         suv = g_malloc((size_t)sw * sh / 2);
         for (r = 0; r < sh; r++) {
             if (dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_Y) + (hwaddr)r * ylofs,
+                                src_y + (hwaddr)r * ylofs,
                                 sy + (size_t)r * sw, sw,
                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
                 return false;
@@ -1723,7 +1756,7 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         }
         for (r = 0; r < sh / 2; r++) {
             if (dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_C) + (hwaddr)r * clofs,
+                                src_c + (hwaddr)r * clofs,
                                 suv + (size_t)r * sw, sw,
                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
                 return false;
@@ -1738,7 +1771,7 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         if (r < dh) {
             if (!rot &&
                 dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_Y) + (hwaddr)r * ylofs, row, dw,
+                                src_y + (hwaddr)r * ylofs, row, dw,
                                 MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
                 return false;
             }
@@ -1753,7 +1786,7 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         if (r < (dh + 1) / 2) {
             if (!rot &&
                 dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_C) + (hwaddr)r * clofs, row,
+                                src_c + (hwaddr)r * clofs, row,
                                 dw & ~1u, MEMTXATTRS_UNSPECIFIED) !=
                 MEMTX_OK) {
                 return false;
@@ -2196,8 +2229,8 @@ static bool work_setup(H26xWork *wk)
         unimp_once("no slice header list");
         return false;
     }
-    if (R(H26X_FUNC_CFG) & (FUNC_SRC_COMPRESS | FUNC_SRC_DIRECT)) {
-        unimp_once("a compressed or direct source");
+    if (R(H26X_FUNC_CFG) & FUNC_SRC_DIRECT) {
+        unimp_once("a direct source");
         return false;
     }
     if ((R(H26X_FUNC_CFG) & FUNC_SRC_ROTATE) == FUNC_SRC_ROTATE) {

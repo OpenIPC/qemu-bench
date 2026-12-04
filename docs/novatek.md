@@ -1377,10 +1377,19 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   rotation) turn it a quarter counter-clockwise / clockwise: the source is
   the coded picture transposed. 3 is not modelled (filler).
 
+  A compressed (SCE) source, `FUNC_CFG` bits 2 / 3 (what the NA51103 /
+  NA51068 drivers set for HDAL's YUV420 SCE buffers, whose line offsets
+  are 3/4 of the width: Sofia's 960x1080 streams come at 720), is read as
+  the plain picture it stands for, the way `nvt-vcap316` writes its SCE
+  outputs and the VPE321 reads them. Its lines are 4/3 of the line offset
+  rounded down to 32 (960 for 720, 352 for HDAL's 272). Its chroma is as
+  many of those lines below the luma as `0x028` is compressed lines below
+  `0x024`. No decompression is modelled.
+
   The slice data is filler, not coded, where the encoders cannot follow
   the driver: a P picture whose reference (`0x034`) is not the picture
   before's reconstruction (temporal layers, a long-term reference), H.265
-  in several slices, other tile layouts, a compressed or direct source.
+  in several slices, other tile layouts, a direct source.
 
   **Tiled H.265.** At 2880x1620 the driver codes H.265 in tile columns:
   - one row of two columns, 1472 and 1408 pixels;
@@ -1411,7 +1420,7 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   happens for a stream the encoders cannot match:
   - several slices without tiles, or tiles in rows or not one slice per
     column, or filtered across;
-  - a compressed or direct-from-IME source;
+  - a direct-from-IME source;
   - a reference that is not the previous picture.
 
   Such a stream stays filler until its next IDR. So does every stream
@@ -2768,8 +2777,8 @@ TMNR, sharpening and the privacy masks: see
 [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). SCE (the
 compressed format the AHB DVRs' live view uses from capture to VPE to LCD)
 is the plain picture on both sides: `nvt-vcap316` writes its SCE outputs
-uncompressed, the VPE reads an SCE source and writes an SCE copy so, and
-the LCD shows it. Not modelled: the 16x16-tile and HEVC formats, bitmap
+uncompressed, the VPE reads an SCE source and writes an SCE copy so, the
+LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3). Not modelled: the 16x16-tile and HEVC formats, bitmap
 masks and motion detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
 column seams can be a pixel off.
 

@@ -9424,15 +9424,22 @@ def test_na51103_venc_pictures(qt, qemu):
     """NA51103's H.26x encoder coding pictures (x264 / x265): an IDR and
     two P pictures of a moving source each, H.264 in two slices of MB rows,
     under the parameter sets and slice headers open_kdrv_venc writes; the
-    stream decodes (ffmpeg) to pictures close to the source."""
+    stream decodes (ffmpeg) to pictures close to the source.  Then both
+    again from a compressed (SCE) source as the drivers program HDAL's
+    YUV420 SCE buffers: FUNC_CFG bits 2 / 3, line offsets of 3/4 of the
+    width, the chroma that many lines down; the buffer holds the plain
+    picture (as nvt-vcap316 writes SCE), which comes out the same."""
     print('nt98332: H.26x encoder pictures')
     v = 0x2F0500000
     w, h, qp, n = 320, 240, 26, 3
     src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
                                   0x2700000, 0x2710000, 0x2720000)
     have = shutil.which('ffmpeg')
-    for h264 in (True, False):
+    for h264, sce in ((True, False), (False, False), (True, True),
+                      (False, True)):
         name, prop = ('H.264', 'x264') if h264 else ('H.265', 'x265')
+        name += ' SCE' if sce else ''
+        lofs = w * 3 // 4 if sce else w
         if not venc_codes(qemu, prop):
             print('  %s: built without %s, skipped' % (name, prop))
             continue
@@ -9459,12 +9466,13 @@ def test_na51103_venc_pictures(qt, qemu):
                 words += [at, len(x) | (8 << 28)]
                 at += (len(x) + 3) & ~3
             qt.write(lst, struct.pack('<%dI' % len(words), *words))
-            regs = {0x024: sy, 0x028: sy + w * h,
+            regs = {0x024: sy, 0x028: sy + lofs * h,
                     0x02C: rec + (k & 1) * 0x40000,
                     0x034: rec + (~k & 1) * 0x40000,
                     0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
-                    0x084: (w // 4) << 16 | w // 4,
-                    0x0A0: 1 if h264 else 0, 0x0A8: h << 16 | w}
+                    0x084: (lofs // 4) << 16 | lofs // 4,
+                    0x0A0: (1 if h264 else 0) | (0xC if sce else 0),
+                    0x0A8: h << 16 | w}
             for off, val in regs.items():
                 qt.writel(v + off, val)
             qt.writel(v + 0x004, 0xFFFFFFFF)
