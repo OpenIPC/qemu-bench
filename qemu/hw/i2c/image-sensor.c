@@ -177,6 +177,11 @@ static const ImageSensorSpec image_sensors[] = {
      * at 0x3000 (ipctool's "mis2008_i2c" on a GK7205V510 MIS2009 camera) */
     { "mis2008", IMAGEDESIGN, 0x30, 0x2008 },
     { "mis2009", IMAGEDESIGN, 0x30, 0x2008 },
+    /* MIS4001, 2560x1440 MIPI: the same 16-bit register file at 0x30, its
+     * ID 0x1311 at 0x3000 (the Tuya F1602-D2's FH8852V200 library probes
+     * 8-bit 0x60 then 0x62).  The MIS2009 map's timing registers do not
+     * apply to it; on FH885xV200 the ISP model times the frames itself. */
+    { "mis4001", IMAGEDESIGN, 0x30, 0x1311 },
 
     /* others */
     { "mis2006", "hisi-mis2006", 0x30 },

@@ -32,6 +32,7 @@
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
 #       [--night-adc] [--overlay DIR] [--rclocal CMD] [--mem MB]
+#       [--sensor NAME]
 #
 # --mem gives the kernel MB of the 64 MB (mem=MB), 32 by default, as
 # OpenIPC's U-Boot does; load_fullhan sizes the media pool from it.
@@ -41,6 +42,10 @@
 # reboot from the guest boots again with whatever the guest left in it
 # (fw_setenv) -- the way load_fullhan's own mem= change takes effect on a
 # camera. A twin that reboots three times is a reboot loop, and fails.
+#
+# --sensor puts that sensor on I2C 0 (the machine's sensor=) and names it in
+# U-Boot's sensor variable, as a camera's customizer.sh does; majestic then
+# loads /usr/lib/sensors/libNAME_mipi.so.  The image's own gc4653 by default.
 #
 # --overlay copies DIR over the root before it is packed; --rclocal adds a
 # command to rc.local, its output on the console (a probe run by hand).
@@ -66,6 +71,7 @@ NIGHT_ADC=
 OVERLAY=
 RCLOCAL=
 MEM=32
+SENSOR=
 while [ $# -gt 0 ]; do
     case "$1" in
         --majestic) BIN=$(realpath "$2"); shift 2 ;;
@@ -79,6 +85,7 @@ while [ $# -gt 0 ]; do
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
+        --sensor) SENSOR=$2; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -150,9 +157,9 @@ mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "${RFS:?}"
 
 BOOTARGS="mem=${MEM}M console=ttyS0,115200 panic=20 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=spi0.0:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)"
-python3 - "$WORK/nor.bin" "$WORK/uImage.$SOC" "$WORK/root.sq" "$BOOTARGS" <<'PY'
+python3 - "$WORK/nor.bin" "$WORK/uImage.$SOC" "$WORK/root.sq" "$BOOTARGS" "$SENSOR" <<'PY'
 import struct, sys, zlib
-nor, kernel, root, bootargs = sys.argv[1:5]
+nor, kernel, root, bootargs, sensor = sys.argv[1:6]
 img = bytearray(b'\xff' * (8 << 20))
 for path, off, room in ((kernel, 0x50000, 2048 << 10),
                         (root, 0x250000, 5120 << 10)):
@@ -160,6 +167,8 @@ for path, off, room in ((kernel, 0x50000, 2048 << 10),
     assert len(data) <= room, path + ' does not fit'
     img[off:off + len(data)] = data
 env = ('bootargs=' + bootargs).encode() + b'\0'
+if sensor:
+    env += ('sensor=' + sensor).encode() + b'\0'
 env += b'\0' * (0x10000 - 4 - len(env))
 img[0x40000:0x50000] = struct.pack('<I', zlib.crc32(env)) + env
 open(nor, 'wb').write(img)
@@ -237,7 +246,7 @@ boot() {
     while :; do
         from=$(($(stat -c %s "$CON") + 1))
         echo "$from" > "$WORK/boot.from"
-        "$QEMU" -M "$SOC,flash-file=$WORK/nor.bin" -no-reboot \
+        "$QEMU" -M "$SOC,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
             -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
@@ -457,7 +466,10 @@ PY
 
 [ -z "$NIGHT_ADC" ] || sadc 1800
 waitfor "login:" "$TIMEOUT" || { echo "FAIL: no login prompt"; tail -30 "$CON"; exit 1; }
-waitfor "Cannot start SDK|HTTP server started" 120 || true
+# RTSP listens only once both encoders have a first frame, which takes
+# longer with a sensor whose init list is long (I2C is slow here): checking
+# a fixed time after the HTTP server came up found nothing on 554 yet.
+waitfor "Cannot start SDK|RTSP server started" 180 || true
 sleep 15
 if grep -aq "Cannot start SDK" <(thisboot); then
     echo "  FAIL: majestic starts its SDK"
