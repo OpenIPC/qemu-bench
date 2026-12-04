@@ -1023,8 +1023,8 @@ def test_n68(qemu):
     qt = QTest(qemu, 'nt98321,board=ahb88n04r-lm', [])
     try:
         ids = [ft_read(qt, N68_I2C[1], a, 0xF4, 1) for a in (0x30, 0x31, 0x32)]
-        check('nt98321 board=ahb88n04r-lm: two NVP6158Cs on I2C 1',
-              ids, [b'\xa0', b'\xa0', None])
+        check('nt98321 board=ahb88n04r-lm (a 4-channel DVR): one NVP6158C '
+              'on I2C 1 at 0x30, 0x31 does not ACK', ids, [b'\xa0', None, None])
     finally:
         qt.close()
 

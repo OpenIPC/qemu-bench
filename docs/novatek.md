@@ -3104,7 +3104,7 @@ out, on the NVR) and the buses the vendor's per-chip builds use
 |---|---|---|---|
 | EEPROM | none (`at24c.ko` probes I2C 2, 0x50 and fails) | same | same |
 | BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
-| AHD decoders (`nvp6158`, NVP6158C) | I2C 1: MH one at 0x30 (a 4-channel DVR); LM 0x30, 0x31 | I2C 0, 0x30..0x33 | none |
+| AHD decoders (`nvp6158`, NVP6158C) | I2C 1, one at 0x30 (4-channel DVRs) | I2C 0, 0x30..0x33 | none |
 | ES8310 codec (`es8310`) | none | none | GPIO 20 / 21, 0x10 |
 
 The decoder addresses are those the vendor `fvideo` builds reserve; the
@@ -3168,9 +3168,9 @@ pieces are set:
   capture paths run channels 4, 6, 0, 2. So port 1 is on XCAP 0 and
   port 2 on XCAP 1: the MH's `0xFFFF0201`. The board fits that one
   decoder (a 4-channel DVR): nothing answers at 0x31, and Sofia's probe
-  finds 4 channels. The AHB88N04R-LM keeps
-  `0xFFFF1101` (two chips' port 1 on XCAP 0 / 1): its Sofia, with that
-  dump's HWID, sets up no port. The model follows the slot
+  finds 4 channels. The AHB88N04R-LM is a 4-channel DVR with one NVP6158C too: its Sofia (on an
+  image with a HWID for the board, below) sets up port 1 in 4-mux, as the
+  AHB80N16T-LM-V2's on each chip: `0xFFFFFF01`. The model follows the slot
   registers and the VI's TDM mode as written, so a driver that maps
   other inputs to a slot moves the camera.
 - **Input mux.** Which pad a VI takes is TOP `0xC0` (`TOP_VCAP_MUX`, a
@@ -3214,7 +3214,7 @@ this firmware's Sofia carries its own HVR channel defaults for, and its
 libfvideo lists with the NT9832x AHB DVRs; its model-to-board table
 names `0xEF` .. `0xF2` and `0x106` as other boards (AHB80N04R-MH,
 AHB80N08R-LME / -GS, AHB80N04R-GS, AHB80N08R-LM). Neither HWID is in
-this repository. The LM's Sofia then drives the NVP6158C at 0x30 in
+this repository. The LM's Sofia then drives its one NVP6158C (0x30) in
 4-mux on port 1 (XCAP 0), and its vcap316 build (0.2.11) is older than
 the other boards' (0.2.12): its HDAL fills ioctl structures of version
 `0x202`.

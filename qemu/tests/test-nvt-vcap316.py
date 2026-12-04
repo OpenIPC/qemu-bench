@@ -1305,28 +1305,24 @@ def test_ahd68(qemu_arm):
               (cam_px(1), cam_px(15), BLACK, BLACK))
     finally:
         qt.close()
-    print('nt98321 board=ahb88n04r-lm: two NVP6158Cs on FTIIC010 1, '
-          'port 1 on XCAP 0 / 1')
-    qt = QTest(qemu_arm, 'nt98321,board=ahb88n04r-lm')
+    print('nt98321 board=ahb88n04r-lm: one NVP6158C on FTIIC010 1, port 1 '
+          'on XCAP 0')
+    qt = QTest(qemu_arm, 'nt98321,board=ahb88n04r-lm,ahd-cameras=0x11')
     try:
         i2c = N68_I2C[1]
-        check('0x30, 0x31: NVP6158C; nothing at 0x32',
-              (nvp68_read(qt, i2c, 0x30, 0, 0xF4),
-               nvp68_read(qt, i2c, 0x31, 0, 0xF4),
-               ft_wr(qt, i2c, 0x32, [0xFF, 0])), (0xA0, 0xA0, False))
+        check('0x30: NVP6158C; nothing at 0x31 / 0x32 (a 4-channel DVR, one '
+              'decoder)', (nvp68_read(qt, i2c, 0x30, 0, 0xF4),
+                           ft_wr(qt, i2c, 0x31, [0xFF, 0]),
+                           ft_wr(qt, i2c, 0x32, [0xFF, 0])), (0xA0, False, False))
         check('nothing on FTIIC010 0', ft_wr(qt, N68_I2C[0], 0x30,
                                              [0xFF, 0]), False)
-        check('ahd-cameras default 1: chip 0 0xA8 = 0x0E, chip 1 0x0F',
-              (nvp68_read(qt, i2c, 0x30, 0, 0xA8),
-               nvp68_read(qt, i2c, 0x31, 0, 0xA8)), (0x0E, 0x0F))
-        for k in range(2):
-            nvp68_sofia_ports(qt, i2c, 0x30 + k)
+        check('ahd-cameras 0x11: chip 0 0xA8 = 0x0E (the second chip\'s bit '
+              'has no chip)', nvp68_read(qt, i2c, 0x30, 0, 0xA8), 0x0E)
+        nvp68_sofia_ports(qt, i2c, 0x30)
         v = Vcap(qt)
         f = capture68(v, [0, 4, 8])
-        check('ch 0 camera 0; ch 4 chip 0\'s port 2 (the AHB80N04R-MH\'s '
-              'Sofia: XCAP 1), its slot 0 input 0, camera 0 too; ch 8 (XCAP '
-              '2, no decoder) black', (px(f[0]), px(f[4]), f[8]),
-              (cam_px(0), cam_px(0), BLACK))
+        check('ch 0 camera 0; ch 4 (XCAP 1) and ch 8 (XCAP 2): no decoder, '
+              'black', (px(f[0]), f[4], f[8]), (cam_px(0), BLACK, BLACK))
     finally:
         qt.close()
     print('nt98321 board=ahb88n04r-lm: its Sofia (HWID model 0x10B) drives '

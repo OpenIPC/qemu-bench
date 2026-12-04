@@ -439,9 +439,8 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  *                     nothing (the HWID is in the SPI NOR); eeprom-buses=
  *                     bit 2 puts an AT24C08 there for experiments
  *   BM8563 RTC        I2C 0, 0x51             I2C 1, 0x51
- *   AHD decoders      I2C 1, 0x30 (MH: one,   I2C 0, 0x30..0x33 (AHB)
- *                     a 4-channel DVR), 0x30
- *                     0x31 (LM)
+ *   AHD decoders      I2C 1, 0x30 (one:       I2C 0, 0x30..0x33 (AHB)
+ *                     4-channel DVRs)
  *   ES8310 codec      -                       NBD: GPIO 20 / 21, 0x10
  *
  * The decoders are NVP61xx (fvideo's "nvp61xx_rstb"; the boards' Sofia
@@ -475,12 +474,13 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  * 2 (2CH_DUALEDGE on their own pads, TOP 0xC0 = 0, port 1 on its own clock,
  * 0x647C = 0xE3E3); its channel table (ad ch 0 = VCAP channel 0, ad 2 = 4)
  * puts port 1 on XCAP 0 and port 2 on XCAP 1.  The board, a 4-channel DVR,
- * fits that one decoder: nothing answers at 0x31.  The AHB88N04R-LM keeps
- * two, chip k's port 1 on XCAP k (its Sofia, with that dump's HWID, sets
- * up no decoder port).
+ * fits that one decoder: nothing answers at 0x31.  The AHB88N04R-LM is a
+ * 4-channel DVR with one decoder too: its Sofia (on an image with a HWID
+ * for the board) sets up 0x30's port 1 in 4-mux (as the AHB80N16T-LM-V2's
+ * chips) on XCAP 0.
  */
 #define XCAP_MH     0xFFFF0201
-#define XCAP_321    0xFFFF1101
+#define XCAP_LM     0xFFFFFF01
 #define XCAP_323    0x31211101
 
 typedef struct {
@@ -493,7 +493,7 @@ typedef struct {
 
 static const Na51068Board na51068_boards_321[] = {
     { "ahb80n04r-mh", true, false, XCAP_MH, 1 },
-    { "ahb88n04r-lm", true, false, XCAP_321, 0 },
+    { "ahb88n04r-lm", true, false, XCAP_LM, 1 },
 };
 
 static const Na51068Board na51068_boards_323[] = {
@@ -560,8 +560,7 @@ static void na51068_board_props(ObjectClass *oc, const char *boards)
           "ES8310 codec at 0x10 on GPIO-I2C GPIO 20/21 (on, off; auto: the "
           "NBD80N32RA-KL); -global es8310.address=0x11 for the other strap" },
         { "ahd", na51068_ahd_get, na51068_ahd_set,
-          "AHD decoders on I2C 1 at 0x30 (AHB80N04R-MH), 0x30, 0x31 "
-          "(AHB88N04R-LM) / I2C 0 at "
+          "AHD decoders on I2C 1 at 0x30 (NT98321, one) / I2C 0 at "
           "0x30..0x33 (NT98323): nvp6158c, nvp6158, nvp6168c, nvp6168, "
           "tp2830 (one, 0x44), none; auto: NVP6158Cs on the AHB DVRs" },
         { "eeprom-file", na51068_eeprom_file_get, na51068_eeprom_file_set,
