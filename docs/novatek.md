@@ -3104,7 +3104,7 @@ out, on the NVR) and the buses the vendor's per-chip builds use
 |---|---|---|---|
 | EEPROM | none (`at24c.ko` probes I2C 2, 0x50 and fails) | same | same |
 | BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
-| AHD decoders (`nvp6158`, NVP6158C) | I2C 1, 0x30, 0x31 | I2C 0, 0x30..0x33 | none |
+| AHD decoders (`nvp6158`, NVP6158C) | I2C 1: MH one at 0x30 (a 4-channel DVR); LM 0x30, 0x31 | I2C 0, 0x30..0x33 | none |
 | ES8310 codec (`es8310`) | none | none | GPIO 20 / 21, 0x10 |
 
 The decoder addresses are those the vendor `fvideo` builds reserve; the
@@ -3152,15 +3152,16 @@ pieces are set:
   *k* (`ahd-xcap`: a byte a pad, `chip << 4 | port`, `0xFF` none;
   NT98323 AHB `0x31211101`). The AHB80N04R-MH's stock Sofia (run under
   qemu from its flash: HWID NVT98321, 4 VI channels,
-  `NVP6158_OUTMODE` 11, 1080p 2-mux) uses one NVP6158C (0x31 is only
-  identified): ports 1 and 2 enabled (`0xCA` = `0x66`), each 2-mux
+  `NVP6158_OUTMODE` 11, 1080p 2-mux) uses its one NVP6158C: ports 1 and 2 enabled (`0xCA` = `0x66`), each 2-mux
   (`0xC8` / `0xC9` = `0x22`; `0xC2` / `0xC3` = `0x10`: port 1 inputs 0,
   1; `0xC4` / `0xC5` = `0x32`: port 2 inputs 2, 3), VI 0 and VI 1 in
   2CH_DUALEDGE (`VI_CTRL` `0x80042`) on their own pads (TOP `0xC0` = 0),
   channels 0 / 2 and 4 / 6 at 1080p, `0x647C` = `0xE3E3`; a camera on
   input 2 is its app channel 0, on input 0 app channel 2, and its HDAL
   capture paths run channels 4, 6, 0, 2. So port 1 is on XCAP 0 and
-  port 2 on XCAP 1: the MH's `0xFFFF0201`. The AHB88N04R-LM keeps
+  port 2 on XCAP 1: the MH's `0xFFFF0201`. The board fits that one
+  decoder (a 4-channel DVR): nothing answers at 0x31, and Sofia's probe
+  finds 4 channels. The AHB88N04R-LM keeps
   `0xFFFF1101` (two chips' port 1 on XCAP 0 / 1): its Sofia, with that
   dump's HWID, sets up no port. The model follows the slot
   registers and the VI's TDM mode as written, so a driver that maps

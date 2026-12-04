@@ -439,7 +439,9 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  *                     nothing (the HWID is in the SPI NOR); eeprom-buses=
  *                     bit 2 puts an AT24C08 there for experiments
  *   BM8563 RTC        I2C 0, 0x51             I2C 1, 0x51
- *   AHD decoders      I2C 1, 0x30 0x31        I2C 0, 0x30..0x33 (AHB)
+ *   AHD decoders      I2C 1, 0x30 (MH: one,   I2C 0, 0x30..0x33 (AHB)
+ *                     a 4-channel DVR), 0x30
+ *                     0x31 (LM)
  *   ES8310 codec      -                       NBD: GPIO 20 / 21, 0x10
  *
  * The decoders are NVP61xx (fvideo's "nvp61xx_rstb"; the boards' Sofia
@@ -472,9 +474,10 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  * 0xCA = 0x66 (VPORT B and C), and captures them on VI 0 / 1 channels 0 and
  * 2 (2CH_DUALEDGE on their own pads, TOP 0xC0 = 0, port 1 on its own clock,
  * 0x647C = 0xE3E3); its channel table (ad ch 0 = VCAP channel 0, ad 2 = 4)
- * puts port 1 on XCAP 0 and port 2 on XCAP 1.  Chip 1 (0x31) answers its
- * probe but is never set up.  The AHB88N04R-LM keeps chip k's port 1 on
- * XCAP k (its Sofia, with that dump's HWID, sets up no decoder port).
+ * puts port 1 on XCAP 0 and port 2 on XCAP 1.  The board, a 4-channel DVR,
+ * fits that one decoder: nothing answers at 0x31.  The AHB88N04R-LM keeps
+ * two, chip k's port 1 on XCAP k (its Sofia, with that dump's HWID, sets
+ * up no decoder port).
  */
 #define XCAP_MH     0xFFFF0201
 #define XCAP_321    0xFFFF1101
@@ -485,16 +488,17 @@ typedef struct {
     bool ahd;                   /* AHD decoders (fvideo) */
     bool es8310;                /* the codec (es8310) */
     uint32_t xcap;              /* nvt-vcap316 "xcap": decoder ports on XCAP */
+    int ahd_chips;              /* decoders fitted, 0: the SoC's video_chips */
 } Na51068Board;
 
 static const Na51068Board na51068_boards_321[] = {
-    { "ahb80n04r-mh", true, false, XCAP_MH },
-    { "ahb88n04r-lm", true, false, XCAP_321 },
+    { "ahb80n04r-mh", true, false, XCAP_MH, 1 },
+    { "ahb88n04r-lm", true, false, XCAP_321, 0 },
 };
 
 static const Na51068Board na51068_boards_323[] = {
-    { "ahb80n16t-lm-v2", true, false, XCAP_323 },
-    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF },
+    { "ahb80n16t-lm-v2", true, false, XCAP_323, 0 },
+    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF, 0 },
 };
 
 typedef struct {
@@ -556,7 +560,8 @@ static void na51068_board_props(ObjectClass *oc, const char *boards)
           "ES8310 codec at 0x10 on GPIO-I2C GPIO 20/21 (on, off; auto: the "
           "NBD80N32RA-KL); -global es8310.address=0x11 for the other strap" },
         { "ahd", na51068_ahd_get, na51068_ahd_set,
-          "AHD decoders on I2C 1 at 0x30, 0x31 (NT98321) / I2C 0 at "
+          "AHD decoders on I2C 1 at 0x30 (AHB80N04R-MH), 0x30, 0x31 "
+          "(AHB88N04R-LM) / I2C 0 at "
           "0x30..0x33 (NT98323): nvp6158c, nvp6158, nvp6168c, nvp6168, "
           "tp2830 (one, 0x44), none; auto: NVP6158Cs on the AHB DVRs" },
         { "eeprom-file", na51068_eeprom_file_get, na51068_eeprom_file_set,
@@ -625,7 +630,7 @@ static const Na51068Board *na51068_board_chips(MachineState *machine,
     const NvtAhdChip *ahd;
     const char *rtc;
     uint8_t addr = 0;
-    int k;
+    int k, chips;
 
     rtc = nvt_xm_rtc_type(na51068_rtc, b ? "bm8563" : NULL, &addr);
     if (rtc) {
@@ -649,7 +654,8 @@ static const Na51068Board *na51068_board_chips(MachineState *machine,
         return b;
     }
     bus = (I2CBus *)qdev_get_child_bus(i2c[c->video_bus], "i2c");
-    for (k = 0; k < (ahd->id < 0 ? 1 : c->video_chips); k++) {
+    chips = ahd->id < 0 ? 1 : b && b->ahd_chips ? b->ahd_chips : c->video_chips;
+    for (k = 0; k < chips; k++) {
         g_autofree char *name = g_strdup_printf("ahd-chip[%d]", k);
 
         ahd_chips[k] = nvt_ahd_create(mo, name, bus, ahd, k,

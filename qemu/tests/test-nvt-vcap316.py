@@ -1325,10 +1325,14 @@ def test_ahd68(qemu_arm):
               (cam_px(0), cam_px(0), BLACK))
     finally:
         qt.close()
-    print('nt98321 (AHB80N04R-MH): chip 0 ports 1 / 2, 2-mux, on XCAP 0 / 1')
-    qt = QTest(qemu_arm, 'nt98321,ahd-cameras=0xB')
+    print('nt98321 (AHB80N04R-MH): one decoder, ports 1 / 2, 2-mux, on '
+          'XCAP 0 / 1')
+    qt = QTest(qemu_arm, 'nt98321,ahd-cameras=0xFB')
     try:
         i2c = N68_I2C[1]
+        check('0x30: NVP6158C; nothing at 0x31 (a 4-channel DVR, one '
+              'decoder)', (nvp68_read(qt, i2c, 0x30, 0, 0xF4),
+                           ft_wr(qt, i2c, 0x31, [0xFF, 0])), (0xA0, False))
         nvp68_mh_ports(qt, i2c, 0x30)
         v = Vcap(qt)
         v.w(0x647C, 0xE3E3)     # port 1 on its own clock, as Sofia leaves it
