@@ -23,7 +23,9 @@
 # What is checked:
 #   - majestic reaches the first frame ("anyka: first frame") and never
 #     logs "Cannot start SDK" or a stuck encoder ("no encoder interrupt");
-#   - the main stream is in the codec asked for, by ffprobe;
+#   - the settings schema offers the codecs the encoder has, and no other;
+#   - the main stream is in the codec asked for, by ffprobe (H.264 on the
+#     EV200 whatever is asked: its 8290 has no HEVC);
 #   - 50 pictures of each RTSP stream decode, by ffmpeg's own count, with
 #     ffmpeg saying nothing at error level (bar the RTP timestamps);
 #   - /image.jpg is a JPEG of the main stream's size;
@@ -57,7 +59,7 @@
 # The EV200 nightly comes through fetch-openipc-lite.sh, which takes the
 # newer of the plain and the split release, so a chip that moves to the split
 # one is not tested on its frozen plain archive.
-# Needs ffmpeg, ffprobe, curl, unsquashfs, mksquashfs, openssl and file on
+# Needs ffmpeg, ffprobe, curl, jq, unsquashfs, mksquashfs, openssl and file on
 # PATH.
 set -eu
 
@@ -111,7 +113,16 @@ h264) PROBED=h264 ;;
 h265) PROBED=hevc ;;
 *) echo "--codec h264 or h265" >&2; exit 2 ;;
 esac
-for t in ffmpeg ffprobe curl unsquashfs mksquashfs openssl file; do
+# The codecs the encoder has, which is what the settings schema must offer:
+# the EV200's 8290 has no HEVC, the EV300's Allegro core has both
+# (OpenIPC/majestic#417). Asked for H.265 on the EV200, majestic puts the
+# saved value back to its default and streams H.264.
+case $SOC in
+ev200) OFFERED=h264
+       [ "$CODEC" = h265 ] && PROBED=h264 ;;
+ev300) OFFERED="h264 h265" ;;
+esac
+for t in ffmpeg ffprobe curl jq unsquashfs mksquashfs openssl file; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
 done
 
@@ -330,6 +341,15 @@ uncovered() { qom_set /machine/isp light 100 && night_becomes 0 120; }
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
+codecs_offered() {
+    local got
+    got=$(curl -s -m 60 -u root:12345 \
+        "http://127.0.0.1:$HTTP/api/v1/config.schema.json" |
+        jq -r '[.properties.video0.properties.codec.enum[]] | join(" ")') ||
+        return 1
+    [ "$got" = "$OFFERED" ] ||
+        { echo "    (video0.codec offers '${got:-nothing}', not '$OFFERED')"; return 1; }
+}
 no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
@@ -339,7 +359,8 @@ check 'boots to the login prompt' waitfor 'login:'
 [ $fail = 0 ] && check 'majestic gets the first frame' waitfor 'anyka: first frame'
 check 'majestic starts its SDK and the encoder answers' no_sdk_error
 if [ $fail = 0 ]; then
-    check "main stream is $CODEC" main_codec
+    check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered
+    check "main stream is $PROBED" main_codec
     check 'main stream decodes (50 pictures)' decodes stream=0
     check 'second stream decodes (50 pictures)' decodes stream=1
     check '/image.jpg is a JPEG of the main stream' snapshot
