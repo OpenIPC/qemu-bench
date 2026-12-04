@@ -7984,6 +7984,194 @@ def test_na51103_hwcopy(qt):
           (1, 0, True, 0, 0, False))
 
 
+def jpeg_segments(jpg):
+    """DQT (zig-zag), DHT by class | id, SOS component tables, DRI and
+    where the scan starts"""
+    q, dht, comps, pos, dri = {}, {}, [], 2, 0
+    while pos < len(jpg):
+        m, ln = jpg[pos + 1], int.from_bytes(jpg[pos + 2:pos + 4], 'big')
+        seg = jpg[pos + 4:pos + 2 + ln]
+        if m == 0xDB:
+            o = 0
+            while o < len(seg):
+                q[seg[o] & 3] = seg[o + 1:o + 65]
+                o += 65
+        elif m == 0xC4:
+            o = 0
+            while o < len(seg):
+                n = sum(seg[o + 1:o + 17])
+                dht[seg[o]] = (list(seg[o + 1:o + 17]),
+                               list(seg[o + 17:o + 17 + n]))
+                o += 17 + n
+        elif m == 0xC0:
+            comps = [seg[6 + 3 * i + 2] for i in range(seg[5])]
+        elif m == 0xDD:
+            dri = int.from_bytes(seg[:2], 'big')
+        elif m == 0xDA:
+            sel = [(seg[2 + 2 * i] >> 4, seg[2 + 2 * i] & 15)
+                   for i in range(seg[0])]
+            return q, dht, comps, sel, dri, pos + 2 + ln
+        pos += 2 + ln
+    raise ValueError('no SOS')
+
+
+def na51103_jpg_dec(qt, J, jpg, src, out, swap=False, corrupt=None):
+    """open_kdrv_jpg's jpg_dec_program (the vendor's decode sequence)"""
+    q, dht, comps, sel, dri, hdr = jpeg_segments(jpg)
+    w = int.from_bytes(jpg[jpg.index(b'\xff\xc0') + 7:][:2], 'big')
+    h = int.from_bytes(jpg[jpg.index(b'\xff\xc0') + 5:][:2], 'big')
+    stride, rows = (w + 63) & ~63, (h + 15) & ~15
+    qt.write(src, jpg)
+    cfg = 0x80114000
+    for off, v in ((0x04, cfg), (0x18, 0), (0x1C, 0x3F), (0x20, 1),
+                   (0x3C, 0x20), (0x84, 0)):
+        qt.writel(J + off, v)
+    tabs = {}
+    for t in range(2):
+        tabs[('ac', t)] = dht[0x10 | sel[t][1]]
+        tabs[('dc', t)] = dht[sel[t][0]]
+    qt.writel(J + 0x10, 0x100000)
+    qt.writel(J + 0x10, 0x118000)
+    for cls, n in (('ac', 162), ('dc', 12)):
+        for t in range(2):
+            v = (tabs[(cls, t)][1] + [0] * n)[:n]
+            for i in range(0, n, 2):
+                qt.writel(J + 0x14, v[i] | v[i + 1] << 16)
+    qt.writel(J + 0x10, 0x110000)
+    bm = []
+    for key in (('ac', 0), ('dc', 0), ('ac', 1), ('dc', 1)):
+        bits = tabs[key][0]
+        base, mn, idx, code = [], [], 0, 0
+        for i in range(16):
+            mn.append(code & 0xFF)
+            base.append(idx & 0xFF)
+            idx += bits[i]
+            code = (code + bits[i]) << 1
+        bm.append((base, mn))
+    if corrupt == 'mincode':
+        bm[0][1][3] ^= 0x40
+    for sel_, k in ((0x4000, 0), (0x2000, 1)):
+        qt.writel(J + 0x10, 0x110000 | sel_)
+        for t in range(4):
+            v = bm[t][k]
+            for i in range(0, 16, 4):
+                qt.writel(J + 0x14, int.from_bytes(bytes(v[i:i + 4]), 'little'))
+        qt.writel(J + 0x10, 0x110000)
+    qt.writel(J + 0x10, 0x010000)
+    qt.writel(J + 0x10, 0x100000)
+    qt.writel(J + 0x10, 0x111000)
+    for t in range(2):
+        v = q[comps[t]]
+        for i in range(0, 64, 4):
+            qt.writel(J + 0x14, int.from_bytes(v[i:i + 4], 'little'))
+    qt.writel(J + 0x10, 0x110000)
+    qt.writel(J + 0x10, 0x010000)
+    cfg = (cfg & ~(0xF << 15)) | 3 << 16 | 1 << 14
+    qt.writel(J + 0x04, cfg)
+    mw, mh = (w + 15) >> 4, (h + 15) >> 4
+    qt.writel(J + 0x28, (mw - 1) | (mh - 1) << 16)
+    qt.writel(J + 0x2C, mw * mh - 1)
+    qt.writel(J + 0x54, out)
+    qt.writel(J + 0x58, out + stride * rows)
+    if dri:
+        qt.writel(J + 0x0C, dri - 1)
+        cfg |= 2
+        qt.writel(J + 0x04, cfg)
+    n = len(jpg) - hdr
+    if corrupt == 'short':
+        n //= 3
+        qt.write(src + hdr + n, b'\xff\xd9')       # EOI a third of the way
+    qt.writel(J + 0x44, max(256, (n + 0x203) & ~0xFF))
+    qt.writel(J + 0x40, src + hdr)
+    qt.writel(J + 0xC4, 0x100)
+    qt.writel(J + 0x60, stride - 1)
+    qt.writel(J + 0x64, stride - 1)
+    cfg |= (1 << 19 | 1 << 25 if swap else 0) | 1 << 25
+    qt.writel(J + 0x04, cfg)
+    qt.writel(J + 0x3C, 0x20)
+    qt.writel(J + 0x18, 0x1D)
+    qt.writel(J + 0x04, cfg | 1)
+    qt.writel(J + 0x00, 8)                          # software reset
+    qt.writel(J + 0x00, 1)
+    qt.step(2 * 1000 * 1000)
+    return w, h, stride, rows
+
+
+def test_na51103_jpeg_decode(qt):
+    """NA51103's JPEG codec decoding (CFG bit 0), programmed as the vendor's
+    kdrv_jpg.ko / open_kdrv_jpg do, against PIL"""
+    print('nt98332: JPEG decode')
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('  SKIP: JPEG decode (no Python PIL)')
+        return
+    J, SRC, OUT, gic = 0x2F0320000, 0x2400000, 0x2500000, 0x2FFF01000
+    qt.writel(gic + 0x100 + (32 + 17) // 32 * 4, 1 << (32 + 17) % 32)
+
+    def picture(w, h, **kw):
+        im = Image.new('YCbCr', (w, h))
+        im.putdata([(16 + x * 3 + y, 100 + x - y // 2,
+                     90 + y * 2 - x // 2) for y in range(h)
+                    for x in range(w)])
+        b = io.BytesIO()
+        im.save(b, 'JPEG', quality=85, subsampling=2, **kw)
+        return b.getvalue()
+
+    def compare(jpg, w, h, stride, rows, swap=False):
+        y = qt.read(OUT, stride * rows)
+        uv = qt.read(OUT + stride * rows, stride * rows // 2)
+        ref = Image.open(io.BytesIO(jpg))
+        ref.draft('YCbCr', ref.size)                # libjpeg's YCbCr, no RGB
+        ry, rcb, rcr = ref.convert('YCbCr').split()
+        dy = [abs(y[r * stride + x] - ry.getpixel((x, r)))
+              for r in range(h) for x in range(w)]
+        cb, cr = (1, 0) if swap else (0, 1)
+        dc = [max(abs(uv[r * stride + 2 * x + cb] - rcb.getpixel((2 * x, 2 * r))),
+                  abs(uv[r * stride + 2 * x + cr] - rcr.getpixel((2 * x, 2 * r))))
+              for r in range(h // 2) for x in range(w // 2)]
+        return sum(dy) / len(dy), max(dy), max(dc)
+
+    jpg = picture(40, 24)
+    qt.write(OUT, bytes([0xEE]) * 0x4000)
+    w, h, stride, rows = na51103_jpg_dec(qt, J, jpg, SRC, OUT)
+    check('decode 40x24 4:2:0: frame end, SPI 17, ACT clear',
+          (qt.readl(J + 0x1C) & 0x1F, na51103_pending(qt, 17),
+           qt.readl(J) & 1), (1, True, 0))
+    mean, worst, worst_c = compare(jpg, w, h, stride, rows)
+    # libjpeg's integer IDCT rounds differently from the model's; its fancy
+    # upsampling puts chroma between the samples
+    check('Y as libjpeg (PIL) decodes it, within 1; CbCr within 4',
+          (mean < 0.1, worst <= 1, worst_c <= 4), (True, True, True))
+    check('the MCU padding is written (row 31, column 47), the stride gap not',
+          (qt.read(OUT + 31 * stride + 47, 1) != b'\xee',
+           qt.read(OUT + 48, 1)), (True, b'\xee'))
+    check('BS_CODECLEN counts bits', qt.readl(J + 0x4C) % 8, 0)
+    qt.writel(J + 0x1C, 0x3F)
+    check('INT_STA write-1-clears, SPI 17 drops', na51103_pending(qt, 17),
+          False)
+    # restart markers, CrCb output (jpeg_dec_uv_swap)
+    jpg = picture(64, 48, restart_marker_blocks=2)
+    w, h, stride, rows = na51103_jpg_dec(qt, J, jpg, SRC, OUT, swap=True)
+    mean, worst, worst_c = compare(jpg, w, h, stride, rows, swap=True)
+    check('DRI 2 + uv swap: frame end, CrCb as libjpeg decodes',
+          (qt.readl(J + 0x1C) & 0x1F, mean < 0.1, worst <= 1, worst_c <= 4),
+          (1, True, True, True))
+    qt.writel(J + 0x1C, 0x3F)
+    # a mincode table that does not match the base indexes: decode error
+    na51103_jpg_dec(qt, J, jpg, SRC, OUT, corrupt='mincode')
+    check('inconsistent mincode: decode error (bit 2), no frame end',
+          (qt.readl(J + 0x1C) & 0x1F, na51103_pending(qt, 17)), (4, True))
+    qt.writel(J + 0x1C, 0x3F)
+    # data cut short: the buffer's end before the last MCU
+    na51103_jpg_dec(qt, J, picture(128, 96), SRC, OUT, corrupt='short')
+    check('a third of the scan: buffer end (bit 3)',
+          qt.readl(J + 0x1C) & 0x1F, 8)
+    qt.writel(J + 0x1C, 0x3F)
+    qt.writel(J + 0x04, 0x80134000)                 # back to encode
+
+
 def test_na51103_venc(qt):
     """NA51103's H.26x encoder (nvt-media "venc"): two jobs from one link
     list, as kdrv_venc's h26xEnc_wrapLLCmd builds them -- registers from
@@ -8591,6 +8779,7 @@ def run(args, tmp):
             test_na51103_age(qt)
             test_na51103_loader_models(qt)
             test_na51103_hwcopy(qt)
+            test_na51103_jpeg_decode(qt)
             test_na51103_venc(qt)
             test_na51103_venc_pictures(qt, args.qemu_aarch64)
         finally:
