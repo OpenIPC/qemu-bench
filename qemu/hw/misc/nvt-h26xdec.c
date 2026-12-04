@@ -42,8 +42,9 @@
  * A decode reads the job's bitstream -- a whole Annex-B access unit, from
  * the {count, {address, length}...} block 0x102C points at, every piece in
  * order (a bitstream that wrapped its ring buffer comes in two); for
- * H.265, 0x2094's block points at the first slice and gives the buffer's
- * size (see nvt_hevc_prefix()) -- and, built with
+ * H.265, 0x2094's block points at the first slice in 512 KiB pieces, the
+ * data bounded by 0x20EC (eced_max_dec_len; see nvt_hevc_prefix()) -- and,
+ * built with
  * libavcodec, decodes it and writes the picture to 0x1040 (Y) and 0x1044
  * (UV interleaved), at the strides in 0x1008 ([15:0] Y, [31:16] UV).
  * Each picture goes to the buffers of the job whose packet coded it (the
@@ -947,8 +948,12 @@ static uint8_t *nvt_h26xdec_read_au(NvtH26xDecState *s, const NvtDecRegs *rs,
     if (!n) {
         return NULL;
     }
-    /* NA51068's H.265 pieces are 512 KiB each: the access unit's own length */
-    if (rs->hevc && s->na51068 && *reg(s, HEVC_AU_LEN) &&
+    /*
+     * H.265's pieces are 512 KiB each: the data ends at eced_max_dec_len
+     * (AD 0x0EC, the access unit's size as user space gave it), not at
+     * whatever follows the access unit in memory
+     */
+    if (rs->hevc && *reg(s, HEVC_AU_LEN) &&
         *reg(s, HEVC_AU_LEN) != UINT32_MAX && *reg(s, HEVC_AU_LEN) < len) {
         size_t left = *reg(s, HEVC_AU_LEN);
 
