@@ -2234,9 +2234,15 @@ jobs:
         run: |
           # All three V5 dies take the one hi3516cv6xx release, so they boot
           # from the kernel and rootfs fetched above rather than each paying
-          # for its own download (#272).  cv610's kernel is capped to 32 MiB
-          # by default (mmz claims the rest); the "ultimate" rootfs ramdisk
-          # needs more, so pass mem=128M.
+          # for its own download (#272).  The "ultimate" rootfs is a 13.9 MB
+          # ramdisk here, which the kernel copies out at boot, so Linux needs
+          # more than a camera's 32-36 MiB: give it 128M and put MMZ above it.
+          # Both must be said.  The 5.10 kernels' hisi_mem (since the Dec
+          # 2026 releases) ignore mem= unless mmz= comes with it ("OS 36M"
+          # of 256M), and take mmz= as CMA at boot, so the machine's default
+          # zone for its own mem=32M (cv610 / cv613: 96M at 0x42000000)
+          # would be reserved inside this mem=128M: 11 MiB left, "System is
+          # deadlocked on memory" unpacking the initrd, before the console.
           QEMU=./qemu-src/build/qemu-system-arm
           rc=0
           for mach in hi3516cv608 hi3516cv610 hi3516cv613; do
@@ -2247,7 +2253,7 @@ jobs:
               $( [ -f qemu-boot/cv6xx.dtb ] && echo -dtb qemu-boot/cv6xx.dtb ) \
               -initrd qemu-boot/rootfs.squashfs.hi3516cv6xx \
               -nographic -serial mon:stdio -nic user,restrict=on \
-              -append 'mem=128M console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs' \
+              -append 'mem=128M mmz=anonymous,0,0x48000000,128M console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs' \
               -d unimp,guest_errors -D qemu-boot/qemu-$mach.log > "$out" 2>&1 &
             # $! of a pipeline is its LAST process, so this must not pipe
             # into tee: killing tee would leave QEMU running into the next
