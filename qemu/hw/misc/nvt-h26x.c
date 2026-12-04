@@ -32,10 +32,13 @@
  * clockwise / clockwise, so it is read transposed.  A compressed (SCE)
  * source, FUNC_CFG bits 2 / 3 (the drivers set both for HDAL's YUV420
  * SCE buffers, whose line offsets are 3/4 of the width), is read as the
- * plain picture it stands for -- the way nvt-vcap316 writes its SCE
- * outputs and nvt-engine's VPE321 reads them: lines of 4/3 of the line
- * offset rounded down to 32 (960 pixels for 720), the chroma as many of
- * those lines below the luma as SRC_C is compressed lines below SRC_Y.
+ * plain picture it stands for: lines of 4/3 of the line offset rounded
+ * down to 32 (960 pixels for 720), the chroma as many of those lines
+ * below the luma as SRC_C is compressed lines below SRC_Y.  With
+ * nvt_h26x_set_sce_standin() (the NA51068 and NA51103 machines, whose
+ * captures and VPEs keep SCE pictures in HDAL's 3/4 buffers) it is the
+ * nvt-sce.h stand-in instead: each line at the line offsets, kept in
+ * ((w + 31) & ~31) * 3 / 4 bytes, stretched back.
  *
  * Tiled H.265 (the 2880x1620 stream: a row of tile columns, a slice for
  * each, nothing filtered across) is coded a column at a time, each by an
@@ -81,6 +84,7 @@
 #include "system/dma.h"
 #include "block/thread-pool.h"
 #include "hw/misc/nvt-h26x.h"
+#include "hw/misc/nvt-sce.h"
 
 #ifdef NVT_H26X_X264
 #include <x264.h>
@@ -984,6 +988,7 @@ typedef struct {
 struct NvtH26x {
     H26xStream st[H26X_STREAMS];
     bool rec_flag;              /* PIC_CFG bit 4: the picture is a reference */
+    bool sce_standin;           /* an SCE source is the nvt-sce.h stand-in */
     bool no_rebuild;            /* code intra rather than rebuild */
     unsigned victim;
     unsigned gen;               /* bumped by a reset, voiding a running job */
@@ -1081,6 +1086,11 @@ NvtH26x *nvt_h26x_new(void)
 void nvt_h26x_set_rec_flag(NvtH26x *h, bool on)
 {
     h->rec_flag = on;
+}
+
+void nvt_h26x_set_sce_standin(NvtH26x *h, bool on)
+{
+    h->sce_standin = on;
 }
 
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on)
@@ -1978,9 +1988,33 @@ static unsigned sce_plain_line(unsigned lofs)
     return (lofs * 4 / 3) & ~31u;
 }
 
+/*
+ * Row r of a source plane: n plain bytes, from the plain line or (sce)
+ * from its nvt-sce.h stand-in of a pw-byte line
+ */
+static bool read_row(hwaddr a, uint8_t *row, unsigned n, bool sce,
+                     unsigned pw, bool chroma)
+{
+    g_autofree uint8_t *pk = NULL, *pl = NULL;
+
+    if (!sce) {
+        return dma_memory_read(&address_space_memory, a, row, n,
+                               MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
+    }
+    pk = g_malloc(nvt_sce_line(pw) + 2);
+    pl = g_malloc(pw + 2);
+    if (dma_memory_read(&address_space_memory, a, pk, nvt_sce_line(pw),
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        return false;
+    }
+    nvt_sce_unpack(pk, pw, pl, chroma);
+    memcpy(row, pl, MIN(n, pw));
+    return true;
+}
+
 /* the source picture, rotated as asked, padded to the coded size */
 static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
-                        uint8_t *y, uint8_t *uv)
+                        uint8_t *y, uint8_t *uv, bool standin)
 {
     uint32_t size = R(H26X_SEQ_CFG), lofs = R(H26X_SRC_LOFS);
     uint32_t func = R(H26X_FUNC_CFG);
@@ -1992,7 +2026,10 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
     hwaddr src_y = R(H26X_SRC_Y), src_c = R(H26X_SRC_C);
     g_autofree uint8_t *sy = NULL, *suv = NULL;
 
-    if (func & FUNC_SRC_SCE_C) {
+    bool sce_y = standin && (func & FUNC_SRC_SCE_Y);
+    bool sce_c = standin && (func & FUNC_SRC_SCE_C);
+
+    if (!standin && (func & FUNC_SRC_SCE_C)) {
         /* the plain chroma: as many plain lines down as compressed ones */
         unsigned yl = func & FUNC_SRC_SCE_Y ? sce_plain_line(ylofs) : ylofs;
 
@@ -2002,11 +2039,12 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         src_c = src_y + (src_c - src_y) / ylofs * yl;
         clofs = sce_plain_line(clofs);
     }
-    if (func & FUNC_SRC_SCE_Y) {
+    if (!standin && (func & FUNC_SRC_SCE_Y)) {
         ylofs = sce_plain_line(ylofs);
     }
-    if (dw < 2 || dh < 2 || ylofs < sw || clofs < sw ||
-        (rot && ((dw | dh) & 1))) {
+    if (dw < 2 || dh < 2 || (rot && ((dw | dh) & 1)) ||
+        ylofs < (sce_y ? nvt_sce_line(sw) : sw) ||
+        clofs < (sce_c ? nvt_sce_line(sw) : sw)) {
         return false;
     }
     if (rot) {
@@ -2014,18 +2052,14 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         sy = g_malloc((size_t)sw * sh);
         suv = g_malloc((size_t)sw * sh / 2);
         for (r = 0; r < sh; r++) {
-            if (dma_memory_read(&address_space_memory,
-                                src_y + (hwaddr)r * ylofs,
-                                sy + (size_t)r * sw, sw,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            if (!read_row(src_y + (hwaddr)r * ylofs, sy + (size_t)r * sw, sw,
+                          sce_y, sw, false)) {
                 return false;
             }
         }
         for (r = 0; r < sh / 2; r++) {
-            if (dma_memory_read(&address_space_memory,
-                                src_c + (hwaddr)r * clofs,
-                                suv + (size_t)r * sw, sw,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            if (!read_row(src_c + (hwaddr)r * clofs, suv + (size_t)r * sw, sw,
+                          sce_c, sw, true)) {
                 return false;
             }
         }
@@ -2036,10 +2070,8 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         uint8_t *row = y + (size_t)r * w;
 
         if (r < dh) {
-            if (!rot &&
-                dma_memory_read(&address_space_memory,
-                                src_y + (hwaddr)r * ylofs, row, dw,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            if (!rot && !read_row(src_y + (hwaddr)r * ylofs, row, dw, sce_y,
+                                  dw, false)) {
                 return false;
             }
         } else {
@@ -2051,11 +2083,8 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         uint8_t *row = uv + (size_t)r * w;
 
         if (r < (dh + 1) / 2) {
-            if (!rot &&
-                dma_memory_read(&address_space_memory,
-                                src_c + (hwaddr)r * clofs, row,
-                                dw & ~1u, MEMTXATTRS_UNSPECIFIED) !=
-                MEMTX_OK) {
+            if (!rot && !read_row(src_c + (hwaddr)r * clofs, row, dw & ~1u,
+                                  sce_c, dw, true)) {
                 return false;
             }
         } else {
@@ -2919,7 +2948,7 @@ static bool work_setup(H26xWork *wk)
     }
     wk->y = g_malloc((size_t)st->w * st->h);
     wk->uv = g_malloc((size_t)st->w * st->h / 2);
-    if (!read_source(regs, st->w, st->h, wk->y, wk->uv)) {
+    if (!read_source(regs, st->w, st->h, wk->y, wk->uv, wk->h->sce_standin)) {
         st->broken = true;
         return false;
     }

@@ -37,6 +37,12 @@ void nvt_h26x_set_rec_flag(NvtH26x *h, bool on);
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on);
 
 /*
+ * NA51068: a compressed (SCE) source is the nvt-sce.h stand-in its
+ * capture and VPE321 write (default off: NA51103's plain picture).
+ */
+void nvt_h26x_set_sce_standin(NvtH26x *h, bool on);
+
+/*
  * Forget every stream: after a reset each starts again at an IDR.  A
  * picture still coding is dropped.
  */

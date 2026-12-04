@@ -12,7 +12,8 @@
     registers and the SUBCH halfword) chained through an update table to a
     NEXT_LLI; LL_CUR / LL_NEXT as the driver's busy test reads them; the
     frame's pattern in DDR (YUV422 with a line skip; YUV420 with the CbCr
-    plane at UVOFS, on an odd path); the status words written back and
+    plane at UVOFS, on an odd path; YUV420 SCE in the nvt-sce.h stand-in,
+    within HDAL's 3/4 buffer); the status words written back and
     0x663C; the next NULL parks the path;
   - a path stopped through 0x6410 drops the frame it has in flight;
   - border extension: EXT_V / EXT_H and the palette colour around it;
@@ -194,8 +195,9 @@ def test_tick_and_timers(v):
 
 
 def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
-               w, h, addr1=None, tc=(0, 0), rng=0):
-    """The driver's shape: normal table -> update table -> NEXT_LLI."""
+               w, h, addr1=None, tc=(0, 0), rng=0, dma_w=None):
+    """The driver's shape: normal table -> update table -> NEXT_LLI.
+    dma_w: DMA_W when it is not the target crop's width (SCE)."""
     b = ch * STRIDE
     be = 0xC if p & 1 else 0x3
     half = lambda x: x << 16 if p & 1 else x
@@ -209,7 +211,8 @@ def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
     v.slot(normal + 5, uvofs, ctrl_reg(2, ch, 0xF, b + L(0x1BC) + p * 0x10))
     v.slot(normal + 6, half(subch), ctrl_reg(2, ch, be, b + p // 2 * 4))
     v.slot(normal + 7, 0, ctrl_ptr(5, ch, p, LLI + upd * 8))
-    v.slot(upd + 0, half(w), ctrl_reg(2, ch, be, b + L(0x18) + p // 2 * 4))
+    v.slot(upd + 0, half(w if dma_w is None else dma_w),
+           ctrl_reg(2, ch, be, b + L(0x18) + p // 2 * 4))
     v.slot(upd + 1, tc[0] | (tc[0] + w - 1) << 16,
            ctrl_reg(2, ch, 0xF, b + L(0x190) + p * 8))
     v.slot(upd + 2, tc[1] | (tc[1] + h - 1) << 16 | rng << 30,
@@ -217,6 +220,23 @@ def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
     v.slot(upd + 3, 0, ctrl_ptr(4, ch, p, LLI + tail * 8))
     # fire
     v.slot(park, 0, ctrl_ptr(5, ch, p, LLI + normal * 8))
+
+
+def test_lli_sce(v, ch, b):
+    SCE = BUF + 0x5000
+    v.qt.write(SCE, b'\xee' * 0x200)
+    frame_list(v, ch, 1, 0x10, 0xA0, 0x43, 0x44, SCE, 0, 48 * 4,
+               0x0902, 64, 4, dma_w=48)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + L(0x23A)) == 0x44 * 8)
+    v.step_until(lambda: v.r(0x663C) & 1 << ch)
+    cr = (v.rslot(0x10)[0] >> 16) & 0xFF
+    want_y = bytes((-(-i * 64 // 48) + l) & 0xFF for l in range(4) for i in range(48))
+    check('SCE: each luma line in 48 bytes', v.qt.read(SCE, 48 * 4), want_y)
+    check('SCE: the CbCr lines (pairs kept) 48 * 4 on',
+          v.qt.read(SCE + 48 * 4, 96), bytes([0x40 + ch * 8 + 2, cr] * 48))
+    check('SCE: nothing past 3/4 of the plain picture',
+          v.qt.read(SCE + 288, 4), b'\xee' * 4)
 
 
 def test_lli(v):
@@ -281,6 +301,16 @@ def test_lli(v):
     check('YUV420 CbCr plane at UVOFS, h / 2 lines',
           v.qt.read(Y420 + 0x100, 64), bytes([0x40 + ch * 8 + 2, cr] * 32))
     check('STATUS0 of path 1', s0[1] >> 22, 1 << 7 | ch << 2 | 1)
+
+    # path 1 again, YUV420 SCE (SUBCH bit 8) 64x4, as open_vcap316 and
+    # both chips' vendor tasklets program HDAL's 3/4 layout: DMA_W
+    # (64 / 32) * 24 = 48, lines 48 bytes apart, the CbCr 48 * 4 on;
+    # nvt-sce.h's stand-in: each line resampled into 48 bytes, nothing past
+    # the 288-byte picture (NA51103's live view and main streams are such
+    # outputs: written plain they ran into the next buffer of the pool)
+    test_lli_sce(v, ch, b)
+
+
 
     # path 2: YUV422 16x4 with a border: 2 left, 4 right, 1 top, 2 bottom, palette 3
     v.w(0x6300 + 3 * 4, 0x30201F)

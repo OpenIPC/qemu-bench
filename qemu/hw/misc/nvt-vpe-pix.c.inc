@@ -39,15 +39,21 @@
  *              "line" of 2 * stride bytes holds two rows as 32-byte tiles,
  *              16 bytes of the upper row then 16 of the lower; CbCr the
  *              same with chroma rows, after stride * h.
+ *   PIC_SCE    NV12 compressed (HDAL's YUV420 SCE), as the nvt-sce.h
+ *              stand-in keeps it: each row at the SCE line offset
+ *              nvt_sce_pitch(stride), resampled into nvt_sce_line(stride)
+ *              bytes; the CbCr rows after h of them.  Read, a row is
+ *              stretched back; written, only the stand-in bytes of the
+ *              pixels written change.
  */
-enum { PIC_RASTER, PIC_MB, PIC_T16X2 };
+enum { PIC_RASTER, PIC_MB, PIC_T16X2, PIC_SCE };
 
 typedef struct VpePic {
     hwaddr base;
     uint32_t stride, h;         /* line offset in pixels, rows */
     bool nv12;                  /* else packed 4:2:2 Cb Y0 Cr Y1 */
     bool uvswap;
-    int tiles;                  /* PIC_RASTER, PIC_MB, PIC_T16X2 */
+    int tiles;                  /* PIC_RASTER, PIC_MB, PIC_T16X2, PIC_SCE */
 } VpePic;
 
 /*
@@ -74,6 +80,32 @@ static hwaddr pic_off(const VpePic *p, int plane, uint32_t row, uint32_t xb)
     }
 }
 
+/*
+ * Plain bytes [xb, xb + n) of an SCE row (chroma: whole CbCr pairs, xb
+ * and xb + n even or the row's end), to or from buf
+ */
+static void pic_sce_io(const VpePic *p, int plane, uint32_t row, uint32_t xb,
+                       uint32_t n, uint8_t *buf, bool write)
+{
+    uint32_t w = p->stride, pitch = nvt_sce_pitch(w), x1 = MIN(xb + n, w);
+    hwaddr a = p->base + (plane ? (hwaddr)pitch * p->h : 0) +
+               (hwaddr)row * pitch;
+    g_autofree uint8_t *pk = g_malloc(nvt_sce_line(w) + 2);
+    uint32_t i0, i1;
+
+    if (xb >= x1) {
+        return;
+    }
+    if (write) {
+        nvt_sce_span(w, plane, xb, x1, &i0, &i1);
+        nvt_sce_pack_part(buf, w, plane, xb, i0, i1, pk);
+        mem_write(a + i0, pk, i1 - i0);
+    } else {
+        mem_read(a, pk, nvt_sce_line(w));
+        nvt_sce_unpack_part(pk, w, plane, xb, x1, buf);
+    }
+}
+
 /* bytes [xb, xb + n) of a row of a plane, to or from buf */
 static void pic_row_io(const VpePic *p, int plane, uint32_t row, uint32_t xb,
                        uint32_t n, uint8_t *buf, bool write)
@@ -81,6 +113,10 @@ static void pic_row_io(const VpePic *p, int plane, uint32_t row, uint32_t xb,
     uint32_t run = p->tiles == PIC_T16X2 ? 16 :
                    p->tiles == PIC_MB ? (p->nv12 ? 16 : 32) : 0;
 
+    if (p->tiles == PIC_SCE) {
+        pic_sce_io(p, plane, row, xb, n, buf, write);
+        return;
+    }
     while (n) {
         uint32_t c = run ? MIN(n, run - xb % run) : n;
         hwaddr a = p->base + pic_off(p, plane, row, xb);
@@ -711,6 +747,8 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
     if (v321) {
         rp.nv12 = ((g8 >> 13) & 7) == 4;
         rp.tiles = PIC_RASTER;
+    } else if (rp.tiles == PIC_SCE) {
+        rp.tiles = PIC_RASTER;  /* SCE only with tmnr_refr_dec_en */
     }
     rp.uvswap = g8 & (1u << 25);
     if (use_ref) {
@@ -719,6 +757,14 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
         if (t->refr_own_size) {
             rp.stride = rd(s, 0x014) & mask;
             rp.h = (rd(s, 0x014) >> 16) & mask;
+        }
+        if (rp.nv12 && (g8 & (1u << 6))) {
+            /*
+             * tmnr_refr_dec_en (both VPEs; kflow_vpe's FUNC_TMNR_REF_SCE_EN):
+             * the reference is read compressed, in the nvt-sce.h stand-in,
+             * from a buffer HDAL sizes at 3/4 of the plain picture
+             */
+            rp.tiles = PIC_SCE;
         }
         if (!rp.base || rx + b->w > rp.stride || ry + b->h > rp.h ||
             !vpe_buf_alloc(&ref, b->w, b->h)) {
@@ -880,6 +926,12 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
         wp.stride = wsz & mask;
         wp.h = (wsz >> 16) & mask;
         wp.uvswap = g8 & (1u << 26);
+        /* tmnr_refw_enc_en (both VPEs): the reference written so */
+        if (wp.nv12 && (g8 & (1u << 7))) {
+            wp.tiles = PIC_SCE;
+        } else if (wp.tiles == PIC_SCE) {
+            wp.tiles = PIC_RASTER;
+        }
         if (!wp.base || cx + cw > b->w || wx + cw > wp.stride ||
             wy + b->h > wp.h) {
             qemu_log_mask(LOG_GUEST_ERROR, "%s: TMNR reference write (%u, "

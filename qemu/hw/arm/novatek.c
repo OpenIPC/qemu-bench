@@ -4487,6 +4487,8 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         dev = qdev_new("nvt-media");
         qdev_prop_set_string(dev, "engine", "venc");
         qdev_prop_set_uint32(dev, "size", 0x8000);
+        /* SCE sources: the stand-in nvt-vcap316 writes (nvt-sce.h) */
+        qdev_prop_set_bit(dev, "sce-standin", true);
         object_property_add_child(OBJECT(machine), n ? "venc2" : "venc",
                                   OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);

@@ -4601,10 +4601,10 @@ def test_nt98332_vpe(qt):
           qt.readl(NA51103_VPE + 0x400) & 5, 5)
     qt.writel(NA51103_VPE + 0x400, 5)
 
-    # an 8x4 source: Y counts across, UV a fixed pair
+    # an 8x4 source (plain NV12, format 4): Y counts across, UV a fixed pair
     qt.write(src, bytes(range(32)))
     qt.write(src + 32, b'\x11\x22' * 8)
-    job(frame + [(0x0008, 0xC00), (0x0010, 4 << 16 | 8), (0x0308, src),
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x0308, src),
                  (0x0800, 8), (0x0550, 4), (0x0508, 2)])
     check('a scale job halves the source into the window, Y',
           qt.read(dst, 4), bytes([0, 2, 4, 6]))
@@ -5153,6 +5153,40 @@ def test_na51103_vpe_pixels(qt):
     check('VPE TMNR: 0x008 [0] writes the filtered picture to the '
           'reference-write buffer (0x318, 0x018 its size)',
           qt.read(refw, sw * sh * 3 // 2), got)
+
+    # ---- an SCE source (format 3: the capture's compressed outputs, the
+    # NVRs' live view): nvt-vcap316's nvt-sce.h stand-in at HDAL's SCE line
+    # offset, read back as the plain picture it stands for -- and nothing
+    # past the 3/4 buffer HDAL sizes for it
+    sw, sh = 64, 8
+    pic = nv12_planes(sw, sh, 3)
+    qt.write(src, sce_picture(pic, sw, sh) + b'\xEE' * 64)
+    got = job(sw, sh, sw, sh, g8=3 << 10)
+    check('VPE: an SCE source (0x008 [12:10] 3) is the stand-in, read '
+          'back as its plain picture', got, sce_round_trip(pic, sw, sh))
+    check('VPE: an SCE source\'s buffer is 3/4 of the plain picture',
+          sce_pitch(sw) * sh * 3 // 2, sw * sh * 3 // 2 * 3 // 4)
+    # an SCE output ([13:11] 3, kdrv_vpe's YUV420 SCE): written in the same
+    # stand-in, which the encoders and the VPE read back
+    qt.write(src, pic)
+    got = job(sw, sh, sw, sh, ofmt=3)
+    check('VPE: an SCE output ([13:11] 3) is written in the stand-in',
+          got[:sce_pitch(sw) * sh * 3 // 2], sce_picture(pic, sw, sh, 0xEE))
+    # TMNR with an SCE source: the reference (the source before) in the
+    # stand-in too (0x008 [7:6] 3, kdrv_vpe's ref_compress)
+    sw, sh = 32, 8
+    cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    pre = bytes([100] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    qt.write(src, sce_picture(cur, sw, sh))
+    qt.write(ref, sce_picture(pre, sw, sh))
+    tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+          (0x310, ref), (0x314, 0), (0x318, refw), (0x31C, 0),
+          (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+          (0x808, 1 << 31 | sw << 16), (0x17C, 16)]
+    got = job(sw, sh, sw, sh, g8=3 << 10 | 3 << 6 | 4, en=1 << 5, extra=tm)
+    check('VPE TMNR: an SCE reference (0x008 [6]) is read from the '
+          'stand-in, as the SCE source is', got[0],
+          110 - 10 * (16 * 256 // 32) // 256)
 
     # ---- sharpening: an edge's overshoot grows with the strength
     sw, sh = 16, 8
@@ -6780,6 +6814,65 @@ def screendump_ppm(mon, ppm, size):
     return hdr[1], hdr[3]
 
 
+def sce_line(w):
+    """nvt-sce.h: the bytes the SCE stand-in keeps of a w-pixel line"""
+    return ((w + 31) & ~31) * 3 // 4
+
+
+def sce_pitch(w):
+    """nvt-sce.h: HDAL's SCE line offset for w pixels"""
+    return (sce_line(w) + 15) & ~15
+
+
+def sce_pack(plain, chroma=False):
+    """nvt-sce.h's nvt_sce_pack: a plain line into its stand-in"""
+    w, n = len(plain), sce_line(len(plain))
+    if chroma:
+        out = bytearray(n)
+        for i in range(0, n - 1, 2):
+            s = min(-(-(i // 2) * (w // 2) // (n // 2)), w // 2 - 1) * 2
+            out[i], out[i + 1] = plain[s], plain[s + 1]
+        return bytes(out)
+    return bytes(plain[min(-(-i * w // n), w - 1)] for i in range(n))
+
+
+def sce_unpack(sce, w, chroma=False):
+    """nvt-sce.h's nvt_sce_unpack: the plain line a stand-in stands for"""
+    n = sce_line(w)
+    if chroma:
+        out = bytearray(w)
+        for x in range(0, w - 1, 2):
+            s = (x // 2) * (n // 2) // (w // 2) * 2
+            out[x], out[x + 1] = sce[s], sce[s + 1]
+        return bytes(out)
+    return bytes(sce[x * n // w] for x in range(w))
+
+
+def sce_picture(nv12, w, h, pad=0):
+    """an NV12 picture (w x h, CbCr after Y) in the SCE stand-in: lines at
+    sce_pitch(w), the CbCr lines sce_pitch(w) * h on; pad: the bytes of a
+    line offset past its stand-in"""
+    p = sce_pitch(w)
+    out = bytearray(bytes([pad]) * (p * h * 3 // 2))
+    for r in range(h):
+        out[r * p:r * p + sce_line(w)] = sce_pack(nv12[r * w:(r + 1) * w])
+    for r in range(h // 2):
+        c = nv12[w * h + r * w:w * h + (r + 1) * w]
+        out[p * h + r * p:p * h + r * p + sce_line(w)] = sce_pack(c, True)
+    return bytes(out)
+
+
+def sce_round_trip(nv12, w, h):
+    """the plain NV12 picture its SCE stand-in reads back as"""
+    out = bytearray(nv12)
+    for r in range(h):
+        out[r * w:(r + 1) * w] = sce_unpack(sce_pack(nv12[r * w:(r + 1) * w]), w)
+    for r in range(h // 2):
+        a = w * h + r * w
+        out[a:a + w] = sce_unpack(sce_pack(nv12[a:a + w], True), w, True)
+    return bytes(out)
+
+
 def test_nt98323_vpe321(qemu):
     """NA51068's VPE321 (nvt-engine work=vpe321) as open_vpe321_drv and
     the stock vpe321_drv program it: a list of register writes ending in
@@ -6836,10 +6929,11 @@ def test_nt98323_vpe321(qemu):
         uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
         check('VPE321: NV12 chroma of the result and the background',
               (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
-        # SCE (the DVRs' live view: capture SCE output -> VPE -> SCE copy
-        # for the LCD): the same picture, read and written plain
+        # an SCE copy (0x504 bit 0): the result in the nvt-sce.h stand-in
+        # (lines at HDAL's SCE line offset, each kept in 3/4 of its width,
+        # the CbCr lines after them), within 3/4 of the plain frame
         qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
-        sce = [(o, v | (1 << 8 if o == 0x008 else 0)) for o, v in regs]
+        sce = list(regs)
         sce.insert(-2, (0x504, 1))                      # copy 0 SCE
         qt.write(ll, b''.join(w(o, v) for o, v in sce) +
                  struct.pack('<II', 1, 0))
@@ -6847,8 +6941,39 @@ def test_nt98323_vpe321(qemu):
         qt.writel(vpe + 0x300, ll)
         qt.writel(vpe + 0x000, 0x80000000)
         qt.step(5 * 1000 * 1000)
-        check('VPE321: SCE source and SCE copy: the same result, plain',
-              qt.read(dst, fw * fh * 3 // 2), out)
+        check('VPE321: an SCE copy is the result in the SCE stand-in',
+              qt.read(dst, sce_pitch(fw) * fh * 3 // 2),
+              sce_picture(out, fw, fh, 0x11))
+        # an SCE source (0x008 bit 8, NV12): the stand-in read back --
+        # the result is the plain run's of the picture it stands for
+        nv = bytearray(sw * sh * 3 // 2)
+        for y in range(sh):
+            for x in range(sw):
+                nv[y * sw + x] = x * 4 + y
+        for y in range(sh // 2):
+            for x in range(0, sw, 2):
+                nv[sw * sh + y * sw + x] = 0x40 + y
+                nv[sw * sh + y * sw + x + 1] = 0x80 + x
+        res = []
+        for pic_bytes, g8 in ((sce_round_trip(bytes(nv), sw, sh), 4 << 10),
+                              (sce_picture(bytes(nv), sw, sh),
+                               4 << 10 | 1 << 8)):
+            qt.write(src, pic_bytes)
+            qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
+            lst = [(o, g8 if o == 0x008 else v) for o, v in regs]
+            lst.insert(-2, (0x504, 0))                  # a plain copy
+            qt.write(ll, b''.join(w(o, v) for o, v in lst) +
+                     struct.pack('<II', 1, 0))
+            qt.writel(vpe + 0x400, 5)
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            res.append(qt.read(dst, fw * fh * 3 // 2))
+        check('VPE321: an SCE source is its stand-in read back',
+              res[1], res[0])
+        check('VPE321: ... and the result is the picture (not the fill)',
+              res[0][4 * fw + 10] != 0x11, True)
+        qt.write(src, bytes(pic))
         # a copy in 16x16 tiles (YUV420 MB, NA51068's JPEG source), in a
         # 32x16 frame: the same picture as plain NV12, tiled
         fh2 = 16
@@ -7210,6 +7335,35 @@ def test_nt98323_vpe321_pixels(qemu):
               'not at all out of the pipe (0x3C0 [19:16] 15)', res,
               [110 - 10 * (8 * 256 // 24) // 256,
                110 - 10 * (48 * 256 // 64) // 256, 110])
+
+        # the reference in SCE (0x008 [6] tmnr_refr_dec_en, [7]
+        # tmnr_refw_enc_en, FUNC_TMNR_REF_SCE_EN sets both): read and
+        # written in the stand-in at nvt_sce_pitch of 0x014 / 0x018's width
+        tw, th = 64, 8
+        cur = bytes([110] * (tw * th)) + bytes([0x80] * (tw * th // 2))
+        pre = bytes(90 + 2 * (i // tw) for i in range(tw * th)) + \
+            bytes(0x70 + (i // tw) for i in range(tw * th // 2))
+        refw = 0x01700000
+        tm = [(0x170, 3), (0x174, 30 << 8 | 20 | 30 << 24 | 20 << 16),
+              (0x17C, 48 | 48 << 8), (0x238, 0), (0x200, 0), (0x224, 0),
+              (0x308, ref), (0x30C, refw), (0x014, th << 16 | tw),
+              (0x018, th << 16 | tw), (0x804, 0), (0x808, 0), (0x024, 0),
+              (0x3C0, 0x10000)]
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        plain = job(tw, th, g8=4 << 10 | 4 << 13 | 4, en=1 | 1 << 4,
+                    nv12=True, extra=tm)
+        qt.write(ref, sce_picture(pre, tw, th))
+        qt.write(refw, b'\xEE' * (sce_pitch(tw) * th * 3 // 2 + 64))
+        got = job(tw, th, g8=4 << 10 | 4 << 13 | 4 | 1 << 6 | 1 << 7 | 1,
+                  en=1 | 1 << 4, nv12=True, extra=tm)
+        wrote = qt.read(refw, sce_pitch(tw) * th * 3 // 2 + 64)
+        check('VPE321 TMNR: an SCE reference (0x008 [6]) reads as the '
+              'plain one', (got == plain, len(set(got[:tw * th])) > 1),
+              (True, True))
+        check('VPE321 TMNR: the reference written SCE (0x008 [7]) in the '
+              'stand-in, nothing past it',
+              wrote, sce_picture(got, tw, th, 0xEE) + b'\xEE' * 64)
 
         # sharpening in the pipe, off with the pipe null
         edge = bytes(([60] * 8 + [160] * 8) * sh) + \
@@ -8239,13 +8393,30 @@ def test_osg_drawing(qt, osg, pic, name):
     check('4:2:2 target: Cb Y0 Cr Y1 of the pair',
           qt.read(pic + (tw + 2) * 2, 4),
           bytes([red[1], red[0], red[2], red[0]]))
-    # an SCE target (GLB bit 11) is the plain picture: drawn the same
-    target(True)
+    # an SCE target (GLB bit 11): drawn through the nvt-sce.h stand-in the
+    # capture, VPEs and encoders keep SCE pictures in (lines at
+    # sce_pitch(tw), each kept in sce_line(tw) bytes, the CbCr th on): the
+    # rows read back as the plain rows drawn, packed and stretched again
+    sp = sce_pitch(tw)
+    qt.write(pic, sce_picture(bytes([0x10] * tw * th) +
+                              bytes([0x80] * (tw * th // 2)), tw, th, 0x55))
     qt.write(img, struct.pack('<4H', 0xFC00, 0xFC00, 0xFC00, 0xFC00))
-    graph(0, 2, 2, 2, 2, 7 << 4, 1 << 11)
-    check('SCE 4:2:0 target: drawn as the plain picture',
-          (qt.read(pic + 2 * tw + 2, 2), qt.read(pic + tw * th + tw + 2, 2)),
+    graph(0, 2, 2, 4, 2, 7 << 4, 1 << 11)
+    py = bytearray([0x10] * tw)
+    py[4:6] = bytes([red[0]] * 2)
+    pc = bytearray([0x80] * tw)
+    pc[4:6] = bytes(red[1:3])
+    yl = qt.read(pic + 2 * sp, sce_line(tw))
+    cl = qt.read(pic + sp * th + sp, sce_line(tw))
+    check('SCE 4:2:0 target: the row drawn into the stand-in (pixels 4, 5 '
+          'and the pair of 4 red)', (yl, cl),
+          (sce_pack(bytes(py)), sce_pack(bytes(pc), True)))
+    check('SCE 4:2:0 target: read back, the red at 4..5',
+          (sce_unpack(yl, tw)[4:6], sce_unpack(cl, tw, True)[4:6]),
           (bytes([red[0]] * 2), bytes(red[1:3])))
+    check('SCE 4:2:0 target: nothing past the stand-in\'s line',
+          qt.read(pic + 2 * sp + sce_line(tw), sp - sce_line(tw)),
+          b'\x55' * (sp - sce_line(tw)))
 
     # mosaic: 8x8 blocks from (8, 0), 16x8, on a 4:2:0 ramp
     Y = [(x + 16 * y) & 0xFF for y in range(th) for x in range(tw)]
@@ -11036,23 +11207,25 @@ def venc_psnr(a, b):
     return 99.0 if not se else 10 * math.log10(255 * 255 * len(a) / se)
 
 
-def test_na51103_venc_pictures(qt, qemu):
+def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
     """NA51103's H.26x encoder coding pictures (x264 / x265): an IDR and
     two P pictures of a moving source each, H.264 in two slices of MB rows,
     under the parameter sets and slice headers open_kdrv_venc writes; the
     stream decodes (ffmpeg) to pictures close to the source.  Then both
     again from a compressed (SCE) source as the drivers program HDAL's
     YUV420 SCE buffers: FUNC_CFG bits 2 / 3, line offsets of 3/4 of the
-    width, the chroma that many lines down; the buffer holds the plain
-    picture (as nvt-vcap316 writes SCE), which comes out the same."""
-    print('nt98332: H.26x encoder pictures')
-    v = 0x2F0500000
+    width, the chroma that many lines down; the buffer holds the picture
+    in the nvt-sce.h stand-in both chips' captures write (the machines set
+    sce-standin), which comes out as the picture it stands for.  standin
+    (NA51068's nt98323, the encoder at v): the SCE cases only."""
+    print('%s: H.26x encoder pictures' % ('nt98323' if standin else 'nt98332'))
     w, h, qp, n = 320, 240, 26, 3
     src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
                                   0x2700000, 0x2710000, 0x2720000)
     have = shutil.which('ffmpeg')
-    for h264, sce in ((True, False), (False, False), (True, True),
-                      (False, True)):
+    for h264, sce in (((True, True), (False, True)) if standin else
+                      ((True, False), (False, False), (True, True),
+                       (False, True))):
         name, prop = ('H.264', 'x264') if h264 else ('H.265', 'x265')
         name += ' SCE' if sce else ''
         lofs = w * 3 // 4 if sce else w
@@ -11063,10 +11236,14 @@ def test_na51103_venc_pictures(qt, qemu):
         frames = []
         for k in range(n):
             y, uv = venc_source(k, w, h)
-            frames.append(y + uv)
             sy = src + k * 0x20000
-            qt.write(sy, y)
-            qt.write(sy + w * h, uv)
+            if sce:
+                frames.append(sce_round_trip(y + uv, w, h))
+                qt.write(sy, sce_picture(y + uv, w, h))
+            else:
+                frames.append(y + uv)
+                qt.write(sy, y)
+                qt.write(sy + w * h, uv)
             if h264:
                 mbw, mbh = w // 16, h // 16
                 heads = [venc_avc_slice(k, i * 8 * mbw, qp, 2)
@@ -11640,6 +11817,11 @@ def run(args, tmp):
             qt.close()
     else:
         print('nt98332: %s not built, skipped' % args.qemu_aarch64)
+    qt = QTest(args.qemu, 'nt98323')
+    try:
+        test_na51103_venc_pictures(qt, args.qemu, 0xFC603000, True)
+    finally:
+        qt.close()
 
     test_uart_rx_after_fifo_reset(args.qemu, tmp)
     test_fdt(args.qemu, tmp)

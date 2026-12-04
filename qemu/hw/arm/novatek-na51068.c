@@ -1134,6 +1134,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-media");
     qdev_prop_set_string(dev, "engine", "venc");
     qdev_prop_set_uint32(dev, "size", 0x2000);
+    /* SCE sources: the stand-in nvt-vcap316 / VPE321 write (nvt-sce.h) */
+    qdev_prop_set_bit(dev, "sce-standin", true);
     object_property_add_child(OBJECT(machine), "venc", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VENC_BASE, 1);

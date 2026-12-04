@@ -1379,12 +1379,14 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
 
   A compressed (SCE) source, `FUNC_CFG` bits 2 / 3 (what the NA51103 /
   NA51068 drivers set for HDAL's YUV420 SCE buffers, whose line offsets
-  are 3/4 of the width: Sofia's 960x1080 streams come at 720), is read as
-  the plain picture it stands for, the way `nvt-vcap316` writes its SCE
-  outputs and the VPE321 reads them. Its lines are 4/3 of the line offset
-  rounded down to 32 (960 for 720, 352 for HDAL's 272). Its chroma is as
-  many of those lines below the luma as `0x028` is compressed lines below
-  `0x024`. No decompression is modelled.
+  are 3/4 of the width: Sofia's 960x1080 streams come at 720), is read
+  from the `nvt-sce.h` stand-in the capture writes on both chips' machines
+  (`nvt-media` `sce-standin`): each line kept, resampled, in
+  `ALIGN32(w) * 3 / 4` bytes at the line offsets and stretched back.
+  Without `sce-standin` it is read as the plain picture it stands for
+  (lines of 4/3 of the line offset rounded down to 32, the chroma as many
+  of those lines below the luma as `0x028` is compressed lines below
+  `0x024`). Novatek's compression itself is not modelled.
 
   **References.** The driver's slice headers decide which picture the
   decoder refers to; the engine reads it from the frame buffer at `0x034`.
@@ -2843,10 +2845,15 @@ the hole left alone. Before the scale each column's part of the source
 goes through rotation and flips, range conversion, edge smoothing, MRNR,
 TMNR, sharpening and the privacy masks: see
 [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). SCE (the
-compressed format the AHB DVRs' live view uses from capture to VPE to LCD)
-is the plain picture on both sides: `nvt-vcap316` writes its SCE outputs
-uncompressed, the VPE reads an SCE source and writes an SCE copy so, the
-LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3).
+compressed format the NVRs' live views and main streams take from the
+capture, in buffers HDAL sizes at 3/4 of the plain picture) is kept in the
+`nvt-sce.h` stand-in on both chips: each line resampled (nearest) into
+`ALIGN32(w) * 3 / 4` bytes at HDAL's SCE line offset, the CbCr lines after
+the luma ones. `nvt-vcap316` writes its 4:2:0 SCE outputs so, both VPEs
+read an SCE source (NA51103's format 3, VPE321's `0x008` [8]) and a TMNR
+reference with `0x008` [6] so and write SCE outputs / copies (and a TMNR
+reference with `0x008` [7]) so, the OSG draws on an SCE target through
+it, and the H.26x encoders read SCE sources so (`FUNC_CFG` bits 2 / 3).
 Macroblock scan (`+0x04` [9:8 + 2 d] = 1 for a copy; source formats 1 and
 5) is read and written in its layout: YUV420 MB (the
 JPEG encoder's source; Y in 16x16 tiles, CbCr in 16x8) and YUV422 MB
@@ -3742,9 +3749,9 @@ read with Ghidra.
   samples' rounded average, at the alpha step. The masks are exact; the
   graphic's alpha and chroma sampling (each pair's even pixel, on the
   even line) and the mosaic's averaging are the model's reading, not
-  checked against silicon. An SCE target (GLB [11]) is the plain picture,
-  as the capture, VPE and encoder models keep SCE pictures, and is drawn
-  as raster. MB targets (GLB [15:14] 1..3) are drawn in macroblock scan,
+  checked against silicon. An SCE 4:2:0 target (GLB [11]) is drawn
+  through the `nvt-sce.h` stand-in the capture, VPE and encoder models
+  keep SCE pictures in. MB targets (GLB [15:14] 1..3) are drawn in macroblock scan,
   the layout the VPE321's MB copies and NA51068's JPEG encoder use
   (YUV420 MB: Y in 16x16 tiles of 256 bytes, CbCr in 16 x 8 tiles of 128,
   raster order; YUV422 MB: the packed pairs of 16x16 pixels as tiles of
@@ -4292,7 +4299,7 @@ one column of one):
 - per output r (`0x500 + 0x80 r`, those with bit 0 set; output 0 when
   none is, as in the NVR's lists, NV12), the frame at `0x360 + 8 r`
   (`+0x0C` its size, its UV after its Y; [13:11] its format: 0 packed
-  4:2:2, 2 NV12, 3 / 4 SCE written plain, 5 "420HEVC", NV12 in 16x2
+  4:2:2, 2 NV12, 3 / 4 SCE in the `nvt-sce.h` stand-in, 5 "420HEVC", NV12 in 16x2
   tiles), the window in it: `+0x50` × `+0x08` at x
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
@@ -4676,7 +4683,7 @@ put the same through the open drivers.
   reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the scale (crops, columns,
   outputs, flips, rotation, 16x2 tiles) with approximations of its filters (see
   [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
-  draws masks, graphics and mosaics on raster (and SCE, plain) and
+  draws masks, graphics and mosaics on raster (and SCE, through its stand-in) and
   macroblock-scan pictures, graphics turned by its rotation pass,
   the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or

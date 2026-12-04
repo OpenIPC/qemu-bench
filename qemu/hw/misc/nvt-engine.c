@@ -126,8 +126,9 @@
  *          offset * height
  *
  * work=osg: the OSG's drawing (docs/osg.md; osg_drv_eng_gen_*): raster
- * targets (GLB [15:14] 0; an SCE target, GLB [11], is the plain picture,
- * as the capture / VPE / encoder models keep SCE pictures) and
+ * targets (GLB [15:14] 0; an SCE 4:2:0 target, GLB [11], is drawn through
+ * the nvt-sce.h stand-in the capture / VPE / encoder models keep SCE
+ * pictures in, nvt-vpe-pix.c.inc's PIC_SCE) and
  * macroblock-scan ones ([15:14] 1..3, nvt-vpe-pix.c.inc's PIC_MB: YUV420
  * MB, and YUV422 MB as packed pairs in 16x16-pixel tiles): GLB [13] a
  * 4:2:0 semi-planar target (Cb first),
@@ -165,9 +166,9 @@
  *
  *   0x008  [12:10] source format: 0 the job fills (the NVR's "clear
  *          window" jobs; the open driver's fill jobs program 0 and no
- *          source), else an NV12 picture is scaled (3 the decoder's SCE,
- *          read plain; 7 its 16x2 H.265 tiles); [5:4] rotation, [27] /
- *          [28] V / H flip
+ *          source), else an NV12 picture is scaled (3 YUV420 SCE, the
+ *          capture's nvt-sce.h stand-in; 7 the decoder's 16x2 H.265
+ *          tiles); [5:4] rotation, [27] / [28] V / H flip
  *   0x010  source size, [13:0] width -- also the line offset -- and
  *          [29:16] height; UV follows Y at width x height
  *   0x01C  the processed part, [28:16] width, [13:0] height, from row
@@ -178,8 +179,8 @@
  *   0x360 + 8 r   output r's frame (UV after Y), +4 [3:0] bits 35:32
  *   0x500 + 0x80 r  output r: +0x00 [0] on (when no output has it set, as
  *          in the NVR's lists, output 0 is used, NV12), [13:11] format (0
- *          packed 4:2:2, 2 NV12, 3 / 4 SCE written plain, 5 NV12 in 16x2
- *          tiles), [18:16] the background
+ *          packed 4:2:2, 2 NV12, 3 / 4 SCE in the nvt-sce.h stand-in,
+ *          5 NV12 in 16x2 tiles), [18:16] the background
  *          palette entry (0x260 + 4 n: [7:0] Y, [15:8] Cb, [23:16] Cr);
  *          +0x08 [13:0] the scaled height; +0x0C the frame, [13:0] width
  *          (the line offset), [29:16] height; +0x10 [12:0] the window's y;
@@ -249,10 +250,11 @@
  * its crop is then
  * scaled to the scaled width and height by nearest neighbour; the kept
  * scaled columns go to the result region, the rest of the window takes
- * the background entry, the hole is not written.  SCE is the plain
- * picture on both sides: an SCE source is read so (nvt-vcap316 writes its
- * SCE outputs uncompressed) and an SCE copy written so (the LCD300 and the
- * encoders read them plain).  A copy in macroblock scan (YUV420 MB, what
+ * the background entry, the hole is not written.  An SCE (4:2:0) source
+ * is read, and an SCE copy written, in the nvt-sce.h stand-in that
+ * nvt-vcap316 writes for its SCE outputs and nvt-h26x reads: lines at
+ * HDAL's SCE line offset, each kept resampled in 3/4 of its width, the
+ * CbCr lines after the luma ones.  A copy in macroblock scan (YUV420 MB, what
  * NA51068's JPEG encoder reads: NV12 with the luma in tiles of 16x16 and
  * the CbCr in tiles of 16x8 bytes, raster order; YUV422 MB) is written
  * so; tiles value 2 / 3 and the H.264 decoder's format 7 are not
@@ -407,6 +409,7 @@ static void mem_write(hwaddr a, const void *buf, size_t len)
                         buf, len);
 }
 
+#include "hw/misc/nvt-sce.h"
 #include "nvt-vpe-pix.c.inc"
 
 /*
@@ -477,8 +480,8 @@ static bool in_rect(uint32_t x, uint32_t y, uint32_t rx, uint32_t ry,
  * the source, b (NULL for a fill job), cropped by the output's scaler
  * crop, turned and flipped (0x008 [5:4], [27], [28]), scaled into the
  * column's part of the window.  The frame's format is the control's
- * [13:11]: 0 packed 4:2:2, 2 NV12, 3 / 4 SCE (written plain, as the
- * decoder and capture models keep them), 5 NV12 in 16x2 tiles ("420HEVC",
+ * [13:11]: 0 packed 4:2:2, 2 NV12, 3 / 4 SCE (in the nvt-sce.h stand-in,
+ * as the capture model keeps them), 5 NV12 in 16x2 tiles ("420HEVC",
  * the H.265 decoder's layout); the NVR's lists, which turn no output on
  * (implicit is set), are NV12.
  */
@@ -502,10 +505,12 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     uint32_t ky = rd(s, o + 0x1C) & 0x1FFF;
     uint32_t kh = (rd(s, o + 0x1C) >> 16) & 0x3FFF;
     uint32_t fmt = implicit ? 2 : (ctrl >> 11) & 7;
+    /* 3 / 4 (YUV420 SCE, Y SCE): the nvt-sce.h stand-in, as read */
     VpePic dp = { .base = rd(s, 0x360 + 8 * r) |
                           ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32),
                   .stride = fw, .h = fh, .nv12 = fmt != 0,
-                  .tiles = fmt == 5 ? PIC_T16X2 : PIC_RASTER };
+                  .tiles = fmt == 5 ? PIC_T16X2 :
+                           fmt == 3 || fmt == 4 ? PIC_SCE : PIC_RASTER };
     uint32_t bg = rd(s, 0x260 + 4 * ((ctrl >> 16) & 7));
     uint32_t x, y;
     g_autofree uint8_t *yv = NULL, *cv = NULL;
@@ -572,10 +577,15 @@ static void nvt_vpe_job(NvtEngineState *s)
     uint32_t g8 = rd(s, 0x008), sfmt = (g8 >> 10) & 7, rot = (g8 >> 4) & 3;
     bool vflip = g8 & (1u << 27), hflip = g8 & (1u << 28);
     uint32_t vw, vh, x0 = cx, w0 = cw, y0 = 0, h0;
-    /* 4 NV12, 3 the decoder's SCE (read plain), 7 its 16x2 H.265 tiles */
+    /*
+     * 4 NV12 (the decoder's reduced copies), 7 the decoder's 16x2 H.265
+     * tiles, 3 kdrv_vpe's YUV420 SCE: the capture's compressed outputs
+     * (the NVRs' live view), nvt-vcap316's nvt-sce.h stand-in
+     */
     VpePic src = { .base = sy, .stride = sw, .h = sh, .nv12 = true,
                    .uvswap = g8 & (1u << 24),
-                   .tiles = sfmt == 7 ? PIC_T16X2 : PIC_RASTER };
+                   .tiles = sfmt == 7 ? PIC_T16X2 :
+                            sfmt == 3 ? PIC_SCE : PIC_RASTER };
     VpeBuf b = { 0 };
     bool any = false, fill = !sfmt;
     int r;
@@ -830,14 +840,16 @@ static bool osg_target(NvtEngineState *s, uint32_t glb, OsgTarget *o)
     o->i420 = glb & OSG_GLB_IMG_420;
     o->rot = (glb >> 14) & 3;
     /*
-     * An SCE (compressed) target is the plain picture, as the capture,
-     * VPE and encoder models keep SCE pictures: drawn as raster (its
-     * TAR0 / TAR2 line offset fields, the compressed lines', ignored).
+     * An SCE (compressed) 4:2:0 target is drawn through the nvt-sce.h
+     * stand-in the capture, VPEs and encoders keep SCE pictures in (its
+     * TAR0 / TAR2 line offset fields, the compressed lines', not used:
+     * the stand-in's line offset follows from the width).
      */
     o->p = (VpePic) {
         .base = rd(s, OSG_TAR1) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32),
         .stride = o->tw, .h = o->th, .nv12 = o->i420,
-        .tiles = o->rot ? PIC_MB : PIC_RASTER,
+        .tiles = o->rot ? PIC_MB :
+                 o->i420 && (glb & OSG_GLB_SCE) ? PIC_SCE : PIC_RASTER,
     };
     if (o->rot && ((o->tw | o->th) & 15)) {
         qemu_log_mask(LOG_GUEST_ERROR, "%s: an MB target of %ux%u is not "
@@ -1993,19 +2005,18 @@ static void nvt_vpe321_job(NvtEngineState *s)
                   .nv12 = fmt >= V321_FMT_420, .uvswap = g8 & (1u << 24),
                   .tiles = fmt == V321_FMT_422_MB || fmt == V321_FMT_420_MB ?
                            PIC_MB : fmt == V321_FMT_HEVC ? PIC_T16X2 :
+                           sced && fmt == V321_FMT_420 ? PIC_SCE :
                            PIC_RASTER };
     bool any = false, md = rd(s, 0x004) & 0x20;
     V321Md mdacc = { 0 };
     int r;
 
     /*
-     * SCE (the capture's compressed output, SUBCH bit 8) is read as the
-     * plain picture: nvt-vcap316 writes it uncompressed, so the pair is
-     * consistent (the DVRs' live view takes the capture's SCE path).
+     * SCE (0x008 [8], the capture's compressed output, SUBCH bit 8; the
+     * DVRs' live view takes it) is nvt-vcap316's nvt-sce.h stand-in.
      * Formats 1 / 5 are 4:2:2 / 4:2:0 in macroblock scan, 6 the H.265
      * decoder's 16x2 tiles (nvt-h26xdec writes them so on NA51068).
      */
-    (void)sced;
     if (fmt == 2 || fmt == 3 || fmt == V321_FMT_MCP100) {
         qemu_log_mask(LOG_UNIMP, "%s: source format %u not modelled\n",
                       s->name, fmt);
@@ -2086,10 +2097,13 @@ static void nvt_vpe321_job(NvtEngineState *s)
                 uint32_t tiles = (dfmt >> (8 + 2 * d)) & 3;
                 VpePic dp = { .base = dst, .stride = dw, .h = dh,
                               .nv12 = nv12,
-                              .tiles = tiles == 1 ? PIC_MB : PIC_RASTER };
+                              .tiles = tiles == 1 ? PIC_MB :
+                                       nv12 && ((dfmt >> d) & 1) ? PIC_SCE :
+                                       PIC_RASTER };
 
                 /*
-                 * An SCE copy (dfmt bit d) is written plain, as read;
+                 * An SCE copy (dfmt bit d, 4:2:0) is written in the
+                 * nvt-sce.h stand-in, as an SCE source is read;
                  * [9:8 + 2 d] 1 is macroblock scan (YUV420 MB, or YUV422
                  * MB without [11]), 16-aligned
                  */

@@ -44,8 +44,15 @@
  * its next frame: the commands run from LL_NEXT (LL_CUR set to it) up to a
  * NEXT_LLI, which becomes LL_NEXT, or a NULL, which parks the path (its
  * masked write of 0 to the SUBCH halfword stops it).  SUBCH bit 8
- * (compressed, SCE) changes nothing: the picture is written plain, and
- * nvt-engine's VPE321 reads an SCE source so.
+ * (compressed, SCE) with 4:2:0 writes the nvt-sce.h stand-in (both
+ * chips): the picture's width w is the target crop's (and the border),
+ * each line kept in ((w + 31) & ~31) * 3 / 4 bytes, the lines DMA_W +
+ * SKIP apart (the driver's compressed line, (w / 32) * 24, and HDAL's
+ * SCE line offset), the CbCr lines at UVOFS -- inside the buffer HDAL
+ * sizes at 3/4 of the plain picture; nvt-engine's VPEs and OSG and
+ * nvt-h26x read it back.  (Written plain, NA51103's NVR live views and
+ * main streams ran a quarter of a picture into the next buffer of the
+ * pool.)  A 4:2:2 SCE output is written plain.
  *
  * The camera: Y = (x + y) & 0xFF at camera pixel x, frame line y (field f
  * of an interlaced input is lines 2r + f).  On a channel with motion
@@ -197,6 +204,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "hw/arm/xiongmai.h"
+#include "hw/misc/nvt-sce.h"
 
 #define TYPE_NVT_VCAP316 "nvt-vcap316"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
@@ -271,6 +279,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 
 #define SUBCH_BYPASS        (1u << 0)
 #define SUBCH_RUN           (1u << 1)
+#define SUBCH_SCE           (1u << 8)
 #define SUBCH_YUV420        (1u << 11)
 #define SUBCH_NO_DMA        (1u << 12)
 #define SUBCH_EXT           (1u << 14)
@@ -1232,17 +1241,31 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
                              const VcapSrc *v, int f)
 {
     uint32_t w = s->width[i], h = s->height[i], skip = s->skip[i];
+    uint32_t lw = w;            /* a line's bytes in DDR before the skip */
     bool yuv420 = s->subch[i] & SUBCH_YUV420;
+    bool sce = yuv420 && (s->subch[i] & SUBCH_SCE);
     bool novid = v->cam < 0 || v->scene;
     uint8_t cb = novid ? 0x80 : 0x40 + v->cam * 8 + p * 2;
     uint8_t cr = novid ? 0x80 : v->n;
     uint32_t pal = *reg(s, 0x6300 + (s->ext_c[i] & 7) * 4);
     uint32_t el = s->ext_l[i], et = s->ext_t[i], pw, ph;
     hwaddr a = f ? s->addr1[i] : s->addr0[i];
-    g_autofree uint8_t *buf = NULL;
+    g_autofree uint8_t *buf = NULL, *pk = NULL;
     uint32_t x, y;
     Pic pc;
 
+    if (sce) {
+        /*
+         * DMA_W is the compressed line ((w / 32) * 24): the picture's
+         * width is the target crop's and the border's; its lines go out
+         * in the nvt-sce.h stand-in, DMA_W + SKIP apart
+         */
+        uint32_t tcx = *reg(s, CH(ch, 0x190 + p * 8));
+
+        w = ((tcx >> 16) & 0xFFF) - (tcx & 0xFFF) + 1 + s->ext_l[i] +
+            s->ext_r[i];
+        pk = g_malloc(nvt_sce_line(MIN(w, 8192)) + 2);
+    }
     if (!w || !h || w > 8192 || h > 4096 || s->ext_l[i] + s->ext_r[i] >= w ||
         s->ext_t[i] + s->ext_b[i] >= h) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-vcap316: ch%d p%d: %ux%u\n",
@@ -1267,6 +1290,12 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
             for (x = 0; x < w; x++) {
                 buf[x] = PX(0, x, y);
             }
+            if (sce) {
+                nvt_sce_pack(buf, w, pk, false);
+                put_line(a, pk, nvt_sce_line(w));
+                a += lw + skip;
+                continue;
+            }
             put_line(a, buf, w);
             a += w + skip;
             continue;
@@ -1286,6 +1315,12 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
         for (x = 0; x < w; x += 2) {
             buf[x] = PX(1, x, y * 2);
             buf[x + 1] = PX(2, x, y * 2);
+        }
+        if (sce) {
+            nvt_sce_pack(buf, w, pk, true);
+            put_line(a, pk, nvt_sce_line(w));
+            a += lw + skip;
+            continue;
         }
         put_line(a, buf, w);
         a += w + skip;
