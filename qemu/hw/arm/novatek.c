@@ -4023,12 +4023,16 @@ static void nvt_a64_xm_chips(MachineState *machine, const NvtXmChips *xc,
     }
     if (xc->ds18b20) {
         dev = qdev_new("ds18b20");
+        qdev_prop_set_bit(dev, "sample-hold", true);
         object_property_add_child(mo, "xm-ds18b20", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         qdev_connect_gpio_out_named(gpio, "out", NA51103_DS18B20_DQ,
                                     qdev_get_gpio_in_named(dev, "dq", 0));
         qdev_connect_gpio_out_named(dev, "dq-drive", 0,
             qdev_get_gpio_in_named(gpio, "in", NA51103_DS18B20_DQ));
+        /* the master sampling the line: its bank's DATA word read */
+        qdev_connect_gpio_out_named(gpio, "read", NA51103_DS18B20_DQ / 32,
+                                    qdev_get_gpio_in_named(dev, "sample", 0));
     }
 }
 

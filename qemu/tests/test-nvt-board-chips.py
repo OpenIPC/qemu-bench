@@ -23,7 +23,12 @@ drivers/na51103, drivers/na51068) put on the wires:
     low, registers cleared); the DS18B20 on 1-Wire E_GPIO13, timed on the
     virtual clock (presence, Skip ROM, Read ROM with its CRC, Convert T,
     the scratchpad with CRC and +85 degC before / the set temperature
-    after);
+    after), and with the master's thread descheduled (sched=on, its CPU
+    time and run-queue wait from sched-file): a reset slept through, a
+    stall before the presence sample, a 1 stalled 2 ms in its low, a 0
+    whose udelay() was cut short, every read slot stalled before its
+    sample; slots stretched past 480 us mid-transaction, which the
+    model leaves open until the master samples or starts the next slot;
   - the board= / chip defaults: which chips answer on each board (no
     EEPROM on any: the boards keep their HWID in the SPI NOR; eeprom=on /
     eeprom-buses bit 2 add one for experiments);
@@ -740,6 +745,191 @@ def test_n3_ds18b20(qemu):
         qt.close()
 
 
+class SchedWire(OneWire):
+    """OneWire whose thread the host can take off its CPU: ds18b20's
+    sched-file gets "<cpu ns> <run-queue wait ns>", as /proc's schedstat
+    has them.  us() runs the master (CPU time moves with the clock),
+    sleep() idles it (neither moves), stall() keeps it waiting for a host
+    CPU (the wait moves)."""
+
+    def __init__(self, qt, pins, pin, path):
+        super().__init__(qt, pins, pin)
+        self.path, self.cpu, self.wait = path, 0, 0
+        self.put()
+
+    def put(self):
+        with open(self.path, 'w') as f:
+            f.write('%d %d 1\n' % (self.cpu, self.wait))
+
+    def us(self, n):
+        self.cpu += n * 1000
+        self.put()
+        self.qt.step(n * 1000)
+
+    def sleep(self, n):
+        self.qt.step(n * 1000)
+
+    def stall(self, n):
+        self.wait += n * 1000
+        self.put()
+        self.qt.step(n * 1000)
+
+    def reset(self, stall=0):
+        self.p.low(self.pin)
+        self.sleep(550)                 # usleep_range(500, 600)
+        self.p.release(self.pin)
+        if stall:
+            self.stall(stall)           # the 70 us of udelay() then pass at once
+        else:
+            self.us(70)
+        present = self.p.get(self.pin) == 0
+        self.us(5)
+        self.sleep(430)
+        return present, self.p.get(self.pin)
+
+    def wbit(self, b, stall=0, at=0):
+        """a write slot; stall: descheduled that long, at us into the low
+        (its udelay() then ends at once: the clock went past it)"""
+        self.p.low(self.pin)
+        want = 6 if b else 60
+        if stall:
+            self.us(at)
+            self.stall(stall)
+        else:
+            self.us(want)
+        self.p.release(self.pin)
+        self.us(64 if b else 10)
+
+    def rbit(self, stall=0):
+        """a read slot; stall: descheduled between letting go and sampling"""
+        self.p.low(self.pin)
+        self.us(6)
+        self.p.release(self.pin)
+        if stall:
+            self.stall(stall)
+        else:
+            self.us(9)
+        b = self.p.get(self.pin)
+        self.us(55)
+        return b
+
+
+def test_n3_ds18b20_sched(qemu, tmp):
+    print('nt98332: DS18B20 slots with the master descheduled (sched=on)')
+    path = os.path.join(tmp, 'ds18b20-sched')
+    open(path, 'w').write('0 0 1\n')
+    qt = QTest(qemu, 'nt98332,board=none,ds18b20=on',
+               ['-global', 'ds18b20.millicelsius=23500',
+                '-global', 'ds18b20.sched=on',
+                '-global', 'ds18b20.sched-file=' + path])
+    try:
+        ow = SchedWire(qt, N3Pins(qt), E(13), path)
+
+        def scratchpad(**kw):
+            ow.reset()
+            ow.wbyte(0xCC)
+            ow.wbyte(0xBE)
+            return bytes(ow.rbyte() for _ in range(9))
+
+        ow.reset()
+        ow.wbyte(0xCC)
+        ow.wbyte(0x44)
+        sp = scratchpad()
+        check('undisturbed slots: 23.5 degC, CRC, as on the virtual clock',
+              (int.from_bytes(sp[:2], 'little'), ow_crc(sp[:8])),
+              (0x178, sp[8]))
+        check('a reset the master sleeps through: presence, then released',
+              ow.reset(), (True, 1))
+        check('descheduled before sampling the presence: still there',
+              ow.reset(stall=900)[0], True)
+        # Skip ROM (0xCC: 0 0 1 1 0 0 1 1) with its first 1 stalled for 2 ms
+        # in the low: no reset (no presence), still a 1
+        ow.reset()
+        for i in range(8):
+            b = 0xCC >> i & 1
+            if i == 2:
+                ow.p.low(ow.pin)
+                ow.us(3)
+                ow.stall(2000)
+                ow.p.release(ow.pin)
+                check('a 1 stalled 2 ms in its low: no presence pulse',
+                      ow.p.get(ow.pin), 1)
+                ow.us(64)
+            elif i == 4:
+                ow.wbit(0, stall=1500, at=8)    # a 0 whose udelay() was cut
+            else:
+                ow.wbit(b)
+        ow.wbyte(0xBE)
+        sp = bytes(ow.rbyte() for _ in range(9))
+        check('the command arrives whole: the scratchpad, CRC',
+              (int.from_bytes(sp[:2], 'little'), ow_crc(sp[:8])),
+              (0x178, sp[8]))
+        # the scratchpad again, every read slot descheduled for 300 us
+        # between letting go and sampling
+        ow.reset()
+        ow.wbyte(0xCC)
+        ow.wbyte(0xBE)
+        sp = bytes(sum(ow.rbit(stall=300) << i for i in range(8))
+                   for _ in range(9))
+        check('read 0s held until the master samples them: CRC',
+              (int.from_bytes(sp[:2], 'little'), ow_crc(sp[:8])),
+              (0x178, sp[8]))
+        check('the line released after the last slot', ow.p.get(ow.pin), 1)
+
+        # stalls the model cannot see (no run-queue wait: the vCPU waiting
+        # for QEMU's lock): slots stretched past 480 us mid-transaction
+        def long_slot(b=None):
+            """a write (b) or read (None) slot, its low stretched 2 ms"""
+            ow.p.low(ow.pin)
+            ow.us(3)
+            ow.sleep(2000)
+            ow.p.release(ow.pin)
+            if b is not None:
+                ow.us(64 if b else 10)
+                return None
+            ow.us(9)
+            v = ow.p.get(ow.pin)
+            ow.us(55)
+            return v
+        ow.reset()
+        for i in range(8):                  # Skip ROM, bits 2 (1) and 4 (0)
+            b = 0xCC >> i & 1
+            long_slot(b) if i in (2, 4) else ow.wbit(b)
+        ow.wbyte(0xBE)
+        sp = []
+        for n in range(9):
+            v = 0
+            for i in range(8):
+                bit = long_slot() if (n, i) in ((0, 0), (0, 3)) else \
+                    ow.rbit()
+                v |= bit << i
+            sp.append(v)
+        sp = bytes(sp)
+        check('write and read slots stretched 2 ms: no reset taken, the '
+              'scratchpad and its CRC', (int.from_bytes(sp[:2], 'little'),
+                                         ow_crc(sp[:8])), (0x178, sp[8]))
+        check('a reset out of a reply\'s middle still answers',
+              ow.reset(), (True, 1))
+    finally:
+        qt.close()
+
+    # the same stalled 1 on the bare virtual clock (sched=off): a reset
+    qt = QTest(qemu, 'nt98332,board=none,ds18b20=on',
+               ['-global', 'ds18b20.sched=off',
+                '-global', 'ds18b20.sched-file=' + path])
+    try:
+        ow = SchedWire(qt, N3Pins(qt), E(13), path)
+        ow.reset()
+        ow.p.low(ow.pin)
+        ow.us(3)
+        ow.stall(2000)
+        ow.p.release(ow.pin)
+        check('sched=off: that 1 reads as a reset (a presence pulse)',
+              ow.p.get(ow.pin), 0)
+    finally:
+        qt.close()
+
+
 def answers(bus, addr):
     """an ACK on a pulled-up bus (an unwired pin, not pulled up, reads 0)"""
     return bus.p.get(bus.sda) == 1 and bus.read(addr, 0, 1) is not None
@@ -845,6 +1035,7 @@ def main():
         test_n3_rsm4337(args.qemu_aarch64)
         test_n3_ahd_reset(args.qemu_aarch64)
         test_n3_ds18b20(args.qemu_aarch64)
+        test_n3_ds18b20_sched(args.qemu_aarch64, tmp)
         test_n3_boards(args.qemu_aarch64, tmp)
         test_n68(args.qemu)
     print('%d failure(s)' % nvt.failures)

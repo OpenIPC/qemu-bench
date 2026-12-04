@@ -41,6 +41,10 @@
  * the pin an input: such a pin's "out" line is high while it is an input,
  * so it carries what the SoC puts on the wire (low or released), and its
  * pad reads high until something drives its "in" line low.
+ *
+ * "read" 0..7 go high just before the CPU reads a bank's DATA word and low
+ * after it: the moment the SoC samples those pads, for a device that
+ * drives a line until then (or starts to).
  */
 
 #include "qemu/osdep.h"
@@ -150,6 +154,7 @@ struct NvtGpioState {
     MemoryRegion iomem;
     qemu_irq irq;
     qemu_irq out[NVT_GPIO_PINS];
+    qemu_irq read[NVT_GPIO_BANKS];      /* a bank's pads sampled */
     uint8_t layout;
     const NvtGpioLayout *l;
     uint32_t n_pull_up;
@@ -288,9 +293,17 @@ static uint64_t nvt_gpio_read(void *opaque, hwaddr offset, unsigned size)
     NvtGpioState *s = opaque;
     int bank;
 
+    uint32_t v;
+
     switch (nvt_gpio_array(s, offset, &bank)) {
     case ARR_DATA:
-        return bank < NVT_GPIO_BANKS ? nvt_gpio_level(s, bank) : 0;
+        if (bank >= NVT_GPIO_BANKS) {
+            return 0;
+        }
+        qemu_irq_raise(s->read[bank]);
+        v = nvt_gpio_level(s, bank);
+        qemu_irq_lower(s->read[bank]);
+        return v;
     case ARR_DIR:
         return bank < NVT_GPIO_BANKS ? s->dir[bank] : 0;
     case ARR_SET:
@@ -388,6 +401,7 @@ static void nvt_gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(dev, nvt_gpio_set_input, "in", NVT_GPIO_PINS);
     qdev_init_gpio_out_named(dev, s->out, "out", NVT_GPIO_PINS);
+    qdev_init_gpio_out_named(dev, s->read, "read", NVT_GPIO_BANKS);
 }
 
 static void nvt_gpio_realize(DeviceState *dev, Error **errp)
