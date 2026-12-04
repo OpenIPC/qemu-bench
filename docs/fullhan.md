@@ -634,6 +634,20 @@ block) the front end follows the ISPP without a kick. The ISPB's start
 starts the VPU. The light's tint is balanced out for the scene, as a
 settled AWB would.
 
+`isp.ko` resets the whole ISP when its interrupts come out of the
+hardware's order -- a frame end that finds the next start already pending,
+a start whose pass never ended, a back end kicked while the VPU still has
+the last frame -- and counts each in `/proc/driver/isp` ("ISP Soft Reset
+Total Count"). On the SoC its handler runs microseconds after an edge;
+here it can take longer than a frame while the host paints one, and the
+model used to fire on its timers regardless: about six resets a second,
+and one frame in six reached the encoders. So an event waits until the
+guest has cleared the one before it in its status register, and a frame
+starts only once the last one is over as the guest sees it -- the ISPP's
+end, the back-end kick that follows the front end, the back end, and the
+VPU, which says so on its `busy` line. Frames come late, never out of
+order; about 15 a second reach the VPU on this host.
+
 **VPU** (`fh-v200-vpu`, 0xEC000000, IRQ 9). Programmed through "packages",
 command lists in DDR the block applies at each frame start and the driver
 reads back (0xEC must name the package that ran, the enables and sizes what
@@ -644,7 +658,10 @@ scale, the frame number as 16 squares along the top, as NV12 or in the tile
 modes majestic asks for (TILE224). The silicon's tile compression is not
 documented; `fh-v200-tile.h` is the twin's: 64 x 4 luma at 4 / 5 / 6 bits
 and 32 x 2 Cb and Cr at 4 bits fill a 192 / 224 / 256-byte unit exactly,
-and the VEU and JPEG models read it back.
+and the VEU and JPEG models read it back. Rendering the scene is most of a
+frame's cost, so a channel's picture is rendered again only when the scene,
+the frame's level, tint or white balance, or the channel's window and scale
+change; otherwise only the frame number is redrawn.
 
 **VEU** (`fh-v200-veu`: RAM 0xE70C0000, mailbox 0xE7080000, top 0xE7000000,
 lambda 0xE7046000; IRQ 4). Its own ARC's firmware is not run either: after
@@ -672,7 +689,9 @@ size; with `--night-adc` the SADC's channel 0 (`qom-set /machine/sadc ch0`)
 moves `night_adc_raw` and day / night through a 320 / 1400 mV dead band
 (OpenIPC/majestic#411's wiring); with `--audio` `/audio.pcm` carries the
 tone and a clip POSTed to `/play_audio` comes out in the wav, with
-`speakerPin` 4 up while it plays (OpenIPC/majestic#410). `--shell` leaves
+`speakerPin` 4 up while it plays (OpenIPC/majestic#410). The guest prints
+`isp.ko`'s reset count to the console every 20 s, and it must still be 0
+after the streams. `--shell` leaves
 the twin running for work by hand. The image's majestic from before those
 two issues fails exactly the ADC and audio checks.
 

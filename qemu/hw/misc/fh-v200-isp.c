@@ -31,7 +31,27 @@
  *     fixed mid level with the light's tint balanced out, as a settled AE
  *     and AWB would leave it.
  * Status registers are write-1-to-clear; each IRQ is up while its status
- * is non-zero.  The reset handshakes (ISPP+0x130 bit 28, ISPF+0x94 bit 0)
+ * is non-zero.
+ *
+ * isp.ko reads the order of the events from when its handler sees them, and
+ * resets the whole ISP when it is not the hardware's: a frame end that finds
+ * the next start already pending ("Interrupt Responce Delayed" in
+ * /proc/driver/isp), a start whose pass never ended ("Pipeline not
+ * complished"), or a back end kicked while the VPU still has the last frame
+ * ("Vpu Busy").  On the SoC the handler runs microseconds after each edge
+ * and the VPU is done well inside a frame.  Here the guest can take longer
+ * than the 20 ms between a frame's end and the next start -- its handler
+ * can sit at an MMIO access while the host paints a frame -- and a timer
+ * that fired late landed two events in one status read, or re-armed a pass
+ * end that had not fired, losing it.  The ISP was reset about six times a
+ * second and one frame in six reached the encoders.  So an event waits
+ * until the guest has cleared the one before it in its status register,
+ * and a frame starts only once the last one is over as the guest sees it:
+ * the ISPP's end, the back-end kick that follows the front end, the back
+ * end, and the VPU ("vpu-busy", hw/misc/fh-v200-vpu.c).  The sensor's clock
+ * goes on; a frame comes late rather than out of order.
+ *
+ * The reset handshakes (ISPP+0x130 bit 28, ISPF+0x94 bit 0)
  * always read done.
  *
  * Copyright (c) 2026 OpenIPC.
@@ -87,6 +107,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 
 #define PASS_START_NS   (100 * SCALE_US)
 #define PASS_NS         (4 * SCALE_MS)
+/* how soon an event that had to wait for the guest looks again */
+#define RETRY_NS        (200 * SCALE_US)
+/* a status nobody clears for this long (IRQ off) no longer holds frames */
+#define STALL_NS        NANOSECONDS_PER_SECOND
 
 struct FhV200IspState {
     SysBusDevice parent_obj;
@@ -98,7 +122,11 @@ struct FhV200IspState {
     uint32_t ispp[ISPP_REGS / 4];
     uint32_t ispf[ISPF_REGS / 4];
     bool running;
+    bool vpu_busy;              /* the VPU has the last frame still */
     int64_t frame_due;          /* the sensor's clock, never re-based */
+    int64_t held_since;         /* a frame start waiting on the guest */
+    int64_t kick_due;           /* direct: the front end ended, no back-end
+                                 * kick yet -- since when, else 0 */
     HisiSceneState *scene;
 
     uint32_t fps;
@@ -124,6 +152,44 @@ static int64_t isp_period(FhV200IspState *s)
 static bool isp_on(FhV200IspState *s)
 {
     return (s->ispp[P_RUN / 4] & 1) && (s->ispp[P_INPUT / 4] & 1);
+}
+
+/* fire T again shortly when BUSY: the guest has not taken the last event */
+static bool isp_hold(QEMUTimer *t, bool busy)
+{
+    if (busy) {
+        timer_mod(t, isp_now() + RETRY_NS);
+    }
+    return busy;
+}
+
+static bool isp_direct(FhV200IspState *s)
+{
+    return (s->ispf[F_DIRECT / 4] & 1) && s->ispf[F_FUSED / 4] != 1 &&
+           (s->ispf[F_ENABLE / 4] & 1);
+}
+
+/* the last frame is not over, as the guest sees it: the ISPP, the back end
+ * the kernel kicked and the VPU it hands the picture to */
+static bool isp_frame_busy(FhV200IspState *s)
+{
+    if (timer_pending(&s->end_timer) || s->ispp[P_STATUS / 4] ||
+        timer_pending(&s->b_start) || timer_pending(&s->b_end) ||
+        s->ispf[B_STATUS / 4] || s->vpu_busy) {
+        return true;
+    }
+    /*
+     * isp.ko kicks the back end at the end of its front-end handler, which
+     * cleared the status first; on the SoC that is microseconds, here the
+     * handler can sit at an MMIO access while the host paints a frame.  Not
+     * every front end is followed by a kick, so wait one frame at most.
+     */
+    if (s->kick_due && isp_now() - s->kick_due < isp_period(s)) {
+        return true;
+    }
+    return isp_direct(s) && (timer_pending(&s->f_start) ||
+                             timer_pending(&s->f_end) ||
+                             s->ispf[F_STATUS / 4]);
 }
 
 /* the picture the sensor delivers: ISPP+0x8C, (W - 1) | (H - 1) << 16 */
@@ -156,6 +222,16 @@ static void isp_frame(void *opaque)
         s->running = false;
         return;
     }
+    if (isp_frame_busy(s)) {
+        if (!s->held_since) {
+            s->held_since = isp_now();
+        }
+        if (isp_now() - s->held_since < STALL_NS) {
+            timer_mod(&s->frame_timer, isp_now() + RETRY_NS);
+            return;
+        }
+    }
+    s->held_since = 0;
     if (s->scene) {
         double tint[3];
 
@@ -169,8 +245,7 @@ static void isp_frame(void *opaque)
     isp_measure(s);
     s->ispp[P_STATUS / 4] |= ST_START;
     isp_update(s);
-    if ((s->ispf[F_DIRECT / 4] & 1) && s->ispf[F_FUSED / 4] != 1 &&
-        (s->ispf[F_ENABLE / 4] & 1)) {
+    if (isp_direct(s)) {
         /* direct: the front end runs on the ISPP's picture */
         timer_mod(&s->f_start, isp_now() + SCALE_MS);
         timer_mod(&s->f_end, isp_now() + isp_period(s) / 3);
@@ -187,6 +262,9 @@ static void isp_frame_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
+    if (isp_hold(&s->end_timer, s->ispp[P_STATUS / 4] & ST_START)) {
+        return;
+    }
     s->ispp[P_STATUS / 4] |= P_ST_END;
     isp_update(s);
 }
@@ -231,6 +309,9 @@ static void isp_f_start(void *opaque)
 {
     FhV200IspState *s = opaque;
 
+    if (isp_hold(&s->f_start, s->ispf[F_STATUS / 4])) {
+        return;
+    }
     s->ispf[F_STATUS / 4] |= ST_START;
     isp_update(s);
     if (!timer_pending(&s->f_end)) {
@@ -242,7 +323,14 @@ static void isp_f_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
+    if (isp_hold(&s->f_end, timer_pending(&s->f_start) ||
+                            (s->ispf[F_STATUS / 4] & ST_START))) {
+        return;
+    }
     s->ispf[F_STATUS / 4] |= F_ST_END;
+    if (isp_direct(s)) {
+        s->kick_due = isp_now();
+    }
     isp_update(s);
 }
 
@@ -250,6 +338,10 @@ static void isp_b_start(void *opaque)
 {
     FhV200IspState *s = opaque;
 
+    if (isp_hold(&s->b_start, timer_pending(&s->b_end) ||
+                               s->ispf[B_STATUS / 4])) {
+        return;
+    }
     s->ispf[B_STATUS / 4] |= ST_START;
     isp_update(s);
     qemu_irq_pulse(s->vpu_frame);
@@ -260,6 +352,9 @@ static void isp_b_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
+    if (isp_hold(&s->b_end, s->ispf[B_STATUS / 4] & ST_START)) {
+        return;
+    }
     s->ispf[B_STATUS / 4] |= F_ST_END;
     isp_update(s);
 }
@@ -347,6 +442,9 @@ static void ispf_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->ispf[off / 4] = val;
+    if (off == B_KICK && (val & 3) == 1) {
+        s->kick_due = 0;
+    }
     if (off == F_KICK && (val & 3) == 1 && (s->ispf[F_ENABLE / 4] & 1)) {
         isp_kick_front(s);
     } else if (off == B_KICK && (val & 3) == 1 &&
@@ -384,7 +482,14 @@ static void fh_v200_isp_reset(DeviceState *dev)
     memset(s->ispp, 0, sizeof(s->ispp));
     memset(s->ispf, 0, sizeof(s->ispf));
     s->running = false;
+    s->held_since = 0;
+    s->kick_due = 0;
     isp_update(s);
+}
+
+static void isp_vpu_busy(void *opaque, int n, int level)
+{
+    FH_V200_ISP(opaque)->vpu_busy = level;
 }
 
 static void fh_v200_isp_init(Object *obj)
@@ -401,6 +506,7 @@ static void fh_v200_isp_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_p);
     sysbus_init_irq(sbd, &s->irq_f);
     qdev_init_gpio_out_named(DEVICE(obj), &s->vpu_frame, "vpu-frame", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_busy, "vpu-busy", 1);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
                              (Object **)&s->scene,
                              qdev_prop_allow_set_link_before_realize,
@@ -431,14 +537,17 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ispp, FhV200IspState, ISPP_REGS / 4),
         VMSTATE_UINT32_ARRAY(ispf, FhV200IspState, ISPF_REGS / 4),
         VMSTATE_BOOL(running, FhV200IspState),
         VMSTATE_INT64(frame_due, FhV200IspState),
+        VMSTATE_INT64(held_since, FhV200IspState),
+        VMSTATE_INT64(kick_due, FhV200IspState),
+        VMSTATE_BOOL(vpu_busy, FhV200IspState),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),

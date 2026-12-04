@@ -920,6 +920,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, fh_irq(fms, 8));
         qdev_connect_gpio_out_named(dev, "vpu-frame", 0,
                                     qdev_get_gpio_in_named(vpu, "frame", 0));
+        qdev_connect_gpio_out_named(vpu, "busy", 0,
+                                    qdev_get_gpio_in_named(dev, "vpu-busy", 0));
         /* the encoders: the VEU (its RAM, mailbox, top, lambda table) */
         dev = qdev_new("fh-v200-veu");
         object_property_add_child(OBJECT(machine), "veu", OBJECT(dev));
