@@ -7122,6 +7122,249 @@ def test_h26xdec_check_h264(qemu, machine, dec):
         qt.close()
 
 
+
+class Rbsp:
+    """Exp-Golomb reader over a NAL unit's payload (emulation removed)."""
+
+    def __init__(self, data):
+        out, z = bytearray(), 0
+        for b in data:
+            if z >= 2 and b == 3:
+                z = 0
+                continue
+            z = z + 1 if b == 0 else 0
+            out.append(b)
+        self.d, self.p = bytes(out), 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = v << 1 | (self.d[self.p >> 3] >> (7 - (self.p & 7)) & 1)
+            self.p += 1
+        return v
+
+    def ue(self):
+        z = 0
+        while not self.u(1):
+            z += 1
+        return (1 << z) - 1 + self.u(z)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+def hevc_nals(au):
+    """(type, payload after the 2-byte header) of each NAL unit."""
+    out, i = [], 0
+    while True:
+        i = au.find(b'\x00\x00\x01', i)
+        if i < 0:
+            return out
+        j = au.find(b'\x00\x00\x01', i + 3)
+        j = len(au) if j < 0 else j
+        out.append(((au[i + 3] >> 1) & 0x3F, au[i + 5:j]))
+        i += 3
+
+
+def hevc_st_rps(r, idx, sets):
+    """st_ref_pic_set(idx) of an SPS: its delta POCs (negative, positive)."""
+    if idx and r.u(1):                  # inter_ref_pic_set_prediction
+        ref = sets[idx - 1]
+        sign, absd = r.u(1), r.ue() + 1
+        drps = -absd if sign else absd
+        deltas = ref[0] + ref[1]
+        out = []
+        for j in range(len(deltas) + 1):
+            used = r.u(1)
+            use = used or r.u(1)
+            d = (deltas[j] if j < len(deltas) else 0) + drps
+            if use and d:
+                out.append(d)
+        return (sorted([d for d in out if d < 0], reverse=True),
+                sorted(d for d in out if d > 0))
+    nn, np_ = r.ue(), r.ue()
+    neg, pos, poc = [], [], 0
+    for _ in range(nn):
+        poc -= r.ue() + 1
+        neg.append(poc)
+        r.u(1)
+    poc = 0
+    for _ in range(np_):
+        poc += r.ue() + 1
+        pos.append(poc)
+        r.u(1)
+    return neg, pos
+
+
+def hevc_intra_words(au):
+    """The register image words of an H.265 IDR (no references, no tiles,
+    no scaling lists): x265's SPS / PPS parsed as nvt-h26xdec-check.c's
+    reading of docs/h26xdec-h265.md says."""
+    sps = pps = None
+    for t, d in hevc_nals(au):
+        if t == 33:
+            sps = Rbsp(d)
+        elif t == 34:
+            pps = Rbsp(d)
+    r = sps
+    r.u(4)
+    maxsub = r.u(3)
+    r.u(1)
+    r.u(8 + 32 + 4 + 32 + 12 + 8)
+    assert maxsub == 0
+    r.ue()
+    assert r.ue() == 1                  # 4:2:0
+    w, h = r.ue(), r.ue()
+    if r.u(1):
+        [r.ue() for _ in range(4)]
+    r.ue()
+    r.ue()
+    mpl = r.ue()
+    r.u(1)                              # sub-layer ordering: one layer
+    r.ue(), r.ue(), r.ue()
+    min_cb, diff_cb, min_tb, diff_tb = r.ue(), r.ue(), r.ue(), r.ue()
+    dinter, dintra = r.ue(), r.ue()
+    assert not r.u(1)                   # no scaling lists
+    amp, sao, pcm = r.u(1), r.u(1), r.u(1)
+    assert not pcm
+    nst = r.ue()
+    sets = []
+    for i in range(nst):
+        sets.append(hevc_st_rps(r, i, sets))
+    ltp = r.u(1)
+    nlt = 0
+    if ltp:
+        nlt = r.ue()
+        for _ in range(nlt):
+            r.u(mpl + 4)
+            r.u(1)
+    tmvp, sis = r.u(1), r.u(1)
+    q = pps
+    q.ue()
+    q.ue()
+    dep, outf, extra = q.u(1), q.u(1), q.u(3)
+    sdh, cabi = q.u(1), q.u(1)
+    l0, l1, qp = q.ue(), q.ue(), q.se()
+    cip, tskip, cuqp = q.u(1), q.u(1), q.u(1)
+    cudepth = q.ue() if cuqp else 0
+    cb, cr = q.se(), q.se()
+    slcqo, wp, wbp, tqb, tiles, wpp = (q.u(1) for _ in range(6))
+    assert not tiles
+    lfs = q.u(1)
+    dfc = q.u(1)
+    dfo = dfd = beta = tc = 0
+    if dfc:
+        dfo, dfd = q.u(1), q.u(1)
+        if not dfd:
+            beta, tc = q.se(), q.se()
+    log2ctb = min_cb + 3 + diff_cb
+    ctb = 1 << log2ctb
+    pic = ((w + ctb - 1) // ctb) * ((h + ctb - 1) // ctb)
+    return {0x004: w | h << 16,
+            0x00C: min_cb | (log2ctb - 3) << 4 | min_tb << 8 |
+            (min_tb + diff_tb) << 12 | dinter << 24 | dintra << 28,
+            0x014: (qp & 0x3F) | tskip << 6 | cuqp << 7 | cudepth << 8 |
+            slcqo << 11 | (cb & 0x1F) << 12 | (cr & 0x1F) << 20 |
+            ((qp >> 6) & 1) << 25,
+            0x018: wp | wbp << 1 | outf << 2 | tqb << 3 | dep << 4 |
+            wpp << 5 | tiles << 7,
+            0x088: lfs << 1 | dfc << 2 | dfo << 3 | dfd << 4 |
+            (beta & 0xF) << 8 | (tc & 0xF) << 12,
+            0x0D0: (pic - 1).bit_length() if pic > 1 else 0,
+            0x0F4: pic - 1,
+            0x0FC: (cb & 0x1F) | (cr & 0x1F) << 5 | sis << 10 | extra << 11,
+            0x010: amp | sao << 1 | ltp << 3 | tmvp << 4 | sdh << 5 |
+            cabi << 6 | cip << 7 | (l0 & 0xF) << 8 | (l1 & 0xF) << 12 |
+            nst << 16 | nlt << 24 | 1 << 30,
+            '_w': w, '_h': h, '_ctb': ctb, '_mpl': mpl}
+
+
+def test_h26xdec_check_h265(qemu, machine, dec):
+    """The H.265 image check: an x265 IDR as the drivers program it (its
+    SPS / PPS words in both stages, POC 0, no references) is done; a wrong
+    size, POC, CTB count or a reference list on a picture without
+    references makes 0x211C name the word."""
+    print('%s: H.265 register image checked against the bitstream' % machine)
+    if not shutil.which('ffmpeg'):
+        print('  no ffmpeg, skipped')
+        return
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc=size=128x64:rate=25', '-frames:v', '1',
+                        '-pix_fmt', 'yuv420p', '-c:v', 'libx265',
+                        '-x265-params', 'log-level=error', '-f', 'hevc',
+                        '-'], capture_output=True)
+    if r.returncode or not r.stdout:
+        print('  no libx265 in ffmpeg, skipped')
+        return
+    au = r.stdout
+    wd = hevc_intra_words(au)
+    qt = QTest(qemu, machine, ['-d', 'guest_errors'])
+    ll, tbl, bs, rpic, rl, y = (0x01000000, 0x01010000, 0x01020000,
+                                0x01030000, 0x01031000, 0x01100000)
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(muts=(), rlist=bytes(24)):
+        qt.write(bs, au)
+        qt.write(tbl, struct.pack('<5I', 1, bs, len(au), 0, 0))
+        qt.write(rpic, bytes(256))
+        qt.write(rl, rlist)
+        img = {0x004: wd[0x004], 0x008: 1 | (wd['_mpl'] & 0xF) << 4,
+               0x00C: wd[0x00C],
+               0x010: wd[0x010],
+               0x014: wd[0x014], 0x018: wd[0x018], 0x088: wd[0x088],
+               0x0D0: wd[0x0D0], 0x0D4: 0, 0x0F4: wd[0x0F4],
+               0x0FC: wd[0x0FC], 0x098: rpic, 0x09C: rl}
+        xs = [(wd['_w'] + wd['_ctb'] - 1) // wd['_ctb'] * wd['_ctb'] >> 4] * 32
+        ys = [(wd['_h'] + wd['_ctb'] - 1) // wd['_ctb'] * wd['_ctb'] >> 4] * 64
+        for i in range(11):
+            img[0x01C + 4 * i] = sum((xs[3 * i + k] & 0x1FF) << (9 * k)
+                                     for k in range(3) if 3 * i + k < 32)
+        for i in range(16):
+            img[0x048 + 4 * i] = sum((ys[4 * i + k] & 0xFF) << (8 * k)
+                                     for k in range(4))
+        lst = cmd(0xC, 0, ll + 8)
+        for base in (0x2000, 0x2800):
+            for off, val in img.items():
+                lst += cmd(0, base + off, val)
+        poc = dict(muts).pop('poc', 0)
+        lst += cmd(0, 0x2094, tbl) + cmd(0, 0x288C, poc) + \
+            cmd(0, 0x28B8, y) + cmd(0, 0x28BC, y + 128 * 64) + \
+            cmd(0, 0x28C0, 256 << 16 | 256) + cmd(0, 0x20EC, len(au))
+        for off, val in muts:
+            if off != 'poc':
+                lst += cmd(0, off, val)
+        lst += cmd(0, 0x2000, 0xE) + cmd(0, 0x2800, 6) + \
+            cmd(0xC, 0, 0xFFFFFFF0)
+        qt.write(ll, lst)
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        e = qt.readl(dec + 0x211C)
+        qt.writel(dec + 0x2800, 0x10000)
+        qt.writel(dec + 0x2000, 0x10000)
+        return e
+
+    try:
+        check('an x265 IDR, its words as the drivers program them: no error '
+              'in 0x211C', job(), 0)
+        check('the width one CTB wider in BIN 0x004: 0x211C names it',
+              job([(0x2804, wd[0x004] + wd['_ctb'])]), 0x80000000 | 0x2804)
+        check('POC 1 for the IDR (BIN 0x08C)', job([('poc', 1)]),
+              0x80000000 | 0x288C)
+        check('the CTB count 0x0F4 one short in AD',
+              job([(0x20F4, wd[0x0F4] - 1)]), 0x80000000 | 0x20F4)
+        check('a picture without references whose list names entry 1',
+              job(rlist=b'\x01' + bytes(23)), 0x80000000 | 0x289C)
+        check('and it is logged', 'list 0 slot 0 of a picture without '
+              'references' in qemu_log(qt), True)
+        check('the IDR right again: no error', job(), 0)
+    finally:
+        qt.close()
+
+
 NA51068_DEI321 = 0xFD800000
 
 
@@ -9577,6 +9820,7 @@ def run(args, tmp):
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
@@ -9609,6 +9853,7 @@ def run(args, tmp):
     test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
     test_nt98323_dec(args.qemu)
     test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
+    test_h26xdec_check_h265(args.qemu, 'nt98323', NA51068_DEC)
     test_nt98323_audio(args.qemu, tmp)
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
