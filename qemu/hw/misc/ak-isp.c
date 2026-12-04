@@ -101,8 +101,31 @@
  *    CSI window, then the crop window), because its SC1345 model reports
  *    none.
  *
- * Not modelled: the image processing itself, the statistics the 3A reads
- * (they stay zero), the 3D-NR reference reads and writes, OSD, channel 3
+ * The light (OpenIPC/majestic#420).  The OpenIPC kernels run the 3A
+ * themselves (ak39_isp2_3a.c) on the statistics the core writes beside each
+ * frame, at the address the table gives that buffer (block 5 word 31 on
+ * EV200 / 34 on EV300 for buffer 1, block 1 words 49..51 / 58..60 for 2..4).
+ * The model writes the part AE reads, _get_raw_hist(): words 0..255 a
+ * histogram of the raw green level (0..255, linear) and word 256 the sum of
+ * the levels, so sum / count is the mean AE meters.  The level is the
+ * test pattern's (or the recording's) reflectance, decoded from its BT.601
+ * gamma, lit as the sensor's exposure says:
+ *
+ *     level = 255 x reflectance x light / 100 x rows / VTS x gain
+ *
+ * so white at a whole frame's rows and 1x is full scale at "light" 100,
+ * and at "light" 1 AE has to find 100x.  "light" is a percentage that can
+ * be changed while the guest runs (qom-set /machine/isp light 2),
+ * which is how a test covers the lens.  The picture is lit the same way:
+ * its luma is that level put back through the gamma, so a dark scene is a
+ * dark picture and AE brightening it shows.  A sensor model that reports
+ * no exposure leaves the picture as it was and the statistics at the
+ * pattern's own levels.  The ISP's own digital gain (folded into its white
+ * balance gains by the driver) is not applied; nor are the other
+ * statistics (AWB, AF, 3D-NR motion), which stay zero.
+ *
+ * Not modelled: the image processing itself, the 3D-NR reference reads and
+ * writes, OSD, channel 3
  * (EV300's driver turns it off with a frame-control byte of 0; anything else
  * is logged as unimplemented), the MIPI receiver (frames flow whatever the
  * D-PHY at 0x20400000 is set to), the scaler's limits, and frame-control
@@ -121,6 +144,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
@@ -173,6 +197,8 @@ typedef struct AkIspLayout {
     uint32_t dst_bits;
     uint32_t frame_ctrl;        /* block 4 word */
     uint32_t r5_enable;         /* block 5 word: [25] mirror, [26] flip */
+    uint32_t r5_stat;           /* block 5 word: buffer 1's statistics */
+    uint32_t r1_stat;           /* block 1 words: buffers 2..4's */
     uint32_t st_w1c;            /* STATUS bits a 1 clears */
     uint32_t irq_mask;          /* interrupt-enable bits that are enables */
 } AkIspLayout;
@@ -180,7 +206,7 @@ typedef struct AkIspLayout {
 static const AkIspLayout ak_isp_ev200 = {
     .tbl_size = 3424, .blk4 = 3152, .blk5 = 3292,
     .main_dst = 31, .sub_dst = 33, .dst_bits = 12, .frame_ctrl = 34,
-    .r5_enable = 32,
+    .r5_enable = 32, .r5_stat = 31, .r1_stat = 49,
     .st_w1c = 0xFFFF, .irq_mask = 0xFFFF,
 };
 
@@ -188,7 +214,7 @@ static const AkIspLayout ak_isp_ev200 = {
 static const AkIspLayout ak_isp_ev300 = {
     .tbl_size = 3540, .blk4 = 3188, .blk5 = 3396,
     .main_dst = 48, .sub_dst = 50, .dst_bits = 13, .frame_ctrl = 51,
-    .r5_enable = 35,
+    .r5_enable = 35, .r5_stat = 34, .r1_stat = 58,
     .st_w1c = 0x3FFFF & ~(1u << 14), .irq_mask = 0xFFFFF,
 };
 
@@ -216,6 +242,13 @@ struct AkIspState {
      * waits 200 ms for that bit to clear.
      */
     bool stuck_busy;
+
+    /* "light", the scene's, in percent (above); set while the guest runs */
+    uint32_t light;
+    double lit;                 /* this frame's light x exposure, 1 = full */
+    bool exposed;               /* the sensor reported its exposure */
+    uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
+    double lin[256];            /* pattern luma -> reflectance */
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
@@ -490,6 +523,98 @@ static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
     }
 }
 
+/* BT.601 limited-range luma to reflectance, and back, at gamma 2.2 */
+static void ak_isp_lin_init(AkIspState *s)
+{
+    for (int y = 0; y < 256; y++) {
+        double v = (y - 16) / 219.0;
+
+        s->lin[y] = v <= 0 ? 0 : v >= 1 ? 1 : pow(v, 2.2);
+    }
+}
+
+/* This frame's exposure, from the sensor's registers, and the luma table */
+static void ak_isp_light_frame(AkIspState *s)
+{
+    ImageSensorExposure e;
+    uint32_t frame;
+
+    s->exposed = s->sensor &&
+                 image_sensor_exposure(OBJECT(s->sensor), &e) && e.lines;
+    if (!s->exposed) {
+        s->lit = 1;
+        for (int y = 0; y < 256; y++) {
+            s->ylut[y] = y;
+        }
+        return;
+    }
+    frame = e.vts ? e.vts : (e.height ? e.height : e.lines);
+    s->lit = s->light / 100.0 * MIN(e.lines, frame) / frame *
+             (e.gain ? e.gain : 1024) / 1024.0;
+    for (int y = 0; y < 256; y++) {
+        double v = MIN(s->lin[y] * s->lit, 1.0);
+
+        s->ylut[y] = 16 + lround(219 * pow(v, 1 / 2.2));
+    }
+}
+
+/* Light the luma (and so the chroma's strength) of src[] for @n pixels */
+static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
+{
+    if (!s->exposed) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t y = s->src[0][i], ly = s->ylut[y];
+
+        if (chroma) {
+            /* the colour fades with the light, as it does through a CCM */
+            double k = y > 16 ? MIN((ly - 16) / (double)(y - 16), 1.0) : 0;
+
+            s->src[1][i] = 128 + lround((s->src[1][i] - 128) * k);
+            s->src[2][i] = 128 + lround((s->src[2][i] - 128) * k);
+        }
+        s->src[0][i] = ly;
+    }
+}
+
+/*
+ * The AE statistics of buffer @buf (above): every fourth pixel of every
+ * fourth row of the sensor frame.  What the core counts is not known; the
+ * mean is what AE reads, and a sample has the same mean.
+ */
+static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
+                               uint32_t fh)
+{
+    uint32_t hist[257] = { 0 };
+    uint8_t out[257 * 4];
+    hwaddr a = buf == 0 ?
+        tbl_word(s, s->l->blk5 + s->l->r5_stat * 4) :
+        tbl_word(s, (s->l->r1_stat + buf - 1) * 4);
+
+    if (!a) {
+        return;
+    }
+    for (uint32_t x = 0; x < fw; x++) {
+        s->xmap[x] = x;
+    }
+    for (uint32_t y = 0; y < fh; y += 4) {
+        pattern_row(s, y, fw, fh, fw / 4, 4);
+        for (uint32_t i = 0; i < fw / 4; i++) {
+            uint32_t v = MIN(lround(255 * s->lin[s->src[0][i]] *
+                                    (s->exposed ? s->lit : 1)), 255);
+
+            hist[v]++;
+            hist[256] += v;
+        }
+    }
+    for (int i = 0; i < 257; i++) {
+        stl_le_p(out + i * 4, hist[i]);
+    }
+    dma_memory_write(&address_space_memory, a, out, sizeof(out),
+                     MEMTXATTRS_UNSPECIFIED);
+}
+
 static void put_row(hwaddr a, const uint8_t *data, uint32_t n)
 {
     dma_memory_write(&address_space_memory, a, data, n,
@@ -525,6 +650,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
     for (uint32_t y = 0; y < h; y++) {
         pattern_row(s, cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h,
                     fw, fh, w, 1);
+        ak_isp_light_row(s, w, false);
         put_row(p->y + (hwaddr)y * w, s->src[0], w);
     }
     if (!p->u || (!nv12 && !p->v)) {
@@ -534,6 +660,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
         uint32_t ry = vflip ? h / 2 - 1 - y : y;
 
         pattern_row(s, cy + (uint64_t)ry * 2 * ch / h, fw, fh, w / 2, 2);
+        ak_isp_light_row(s, w / 2, true);
         if (nv12) {
             for (uint32_t x = 0; x < w / 2; x++) {
                 s->row[2 * x] = s->src[1][x];
@@ -641,8 +768,10 @@ static void ak_isp_frame(void *opaque)
     }
 
     pattern_prepare(s, fw);
+    ak_isp_light_frame(s);
     if (write_channel(s, s->cur, false, fw, fh)) {
         status |= ST_MAIN_DONE;
+        ak_isp_write_stats(s, s->cur, fw, fh);
     }
     if ((sub_enables(s) & (1u << s->cur)) &&
         write_channel(s, s->cur, true, fw, fh)) {
@@ -761,11 +890,20 @@ static void ak_isp_set_stuck_busy(Object *obj, bool value, Error **errp)
     AK_ISP(obj)->stuck_busy = value;
 }
 
-/* Not a qdev property: it is set while the guest runs (and by -global) */
+/*
+ * Not qdev properties: they are set while the guest runs (and by -global).
+ * "light" is the scene's light in percent (above).
+ */
 static void ak_isp_init(Object *obj)
 {
+    AkIspState *s = AK_ISP(obj);
+
     object_property_add_bool(obj, "stuck-busy", ak_isp_get_stuck_busy,
                              ak_isp_set_stuck_busy);
+    s->light = 100;
+    object_property_add_uint32_ptr(obj, "light", &s->light,
+                                   OBJ_PROP_FLAG_READWRITE);
+    ak_isp_lin_init(s);
 }
 
 static void ak_isp_realize(DeviceState *dev, Error **errp)
@@ -823,7 +961,7 @@ static int ak_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .post_load = ak_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -833,6 +971,7 @@ static const VMStateDescription ak_isp_vmstate = {
         VMSTATE_UINT32(frames, AkIspState),
         VMSTATE_TIMER_PTR(timer, AkIspState),
         VMSTATE_UINT32_V(src_index, AkIspState, 3),
+        VMSTATE_UINT32_V(light, AkIspState, 4),
         VMSTATE_END_OF_LIST()
     },
 };

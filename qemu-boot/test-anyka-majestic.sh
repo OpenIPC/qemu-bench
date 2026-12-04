@@ -26,7 +26,12 @@
 #   - the main stream is in the codec asked for, by ffprobe;
 #   - 50 pictures of each RTSP stream decode, by ffmpeg's own count, with
 #     ffmpeg saying nothing at error level (bar the RTP timestamps);
-#   - /image.jpg is a JPEG of the main stream's size.
+#   - /image.jpg is a JPEG of the main stream's size;
+#   - automatic day and night from the ISP's own exposure state, with no
+#     light sensor (OpenIPC/majestic#420): /metrics carries isp_again, the
+#     camera is in day under the default light, goes to night when the
+#     scene goes dark (qom-set /machine/isp light 1, the lens covered), and
+#     back to day when it is lit again.
 #
 #   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
@@ -160,10 +165,19 @@ video1:
   size: 640x360
 jpeg:
   enabled: true
+nightMode:
+  lightMonitor: true
+  autoNightDelay: 5
+  autoDayDelay: 5
 EOF
-# the codec asked for, over the customizer's (S30) and before majestic (S95)
-printf '#!/bin/sh\n[ "$1" = start ] && cli -s .video0.codec %s\nexit 0\n' \
-    "$CODEC" > "$RFS/etc/init.d/S31codec"
+# the codec asked for, over the customizer's (S30) and before majestic (S95);
+# and day/night from the picture: the PE3020-W's customizer switches on its
+# photocell (adcReadout and a threshold pair on AIN0), which the twin holds
+# lit, and the check below is of the ISP's own exposure state
+printf '#!/bin/sh\n[ "$1" = start ] || exit 0\ncli -s .video0.codec %s\n%s\nexit 0\n' \
+    "$CODEC" 'cli -s .nightMode.adcReadout false
+cli -d .nightMode.minThreshold
+cli -d .nightMode.maxThreshold' > "$RFS/etc/init.d/S31codec"
 chmod 755 "$RFS/etc/init.d/S31codec"
 # claimed: an unclaimed camera streams nothing
 HASH=$(openssl passwd -1 12345)
@@ -196,15 +210,19 @@ s = [socket.socket() for _ in range(2)]
 for x in s: x.bind(("127.0.0.1", 0))
 print(*(x.getsockname()[1] for x in s))')"
 CON=$WORK/console.log
+# a UNIX socket's path must be under 108 bytes, which a --work path may not be
+QMPDIR=$(mktemp -d /tmp/ak-qmp.XXXXXX)
+QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
 "$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}" -display none \
     -serial file:"$CON" -monitor none \
+    -qmp unix:"$QMP",server=on,wait=off \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
     </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
-trap 'kill $QPID 2>/dev/null' EXIT
+trap 'kill $QPID 2>/dev/null; rm -f "$QMP"; rmdir "$QMPDIR" 2>/dev/null' EXIT
 DEADLINE=$((SECONDS + TIMEOUT))
 
 # waitfor PATTERN: until the boot's one deadline
@@ -258,6 +276,60 @@ snapshot() {
     [ -n "$got" ] && [ "$got" = "$want" ] ||
         { echo "    (/image.jpg: '${got:-not a JPEG}', main stream '$want')"; return 1; }
 }
+# qom_set PATH PROPERTY VALUE: on the running machine, over QMP
+qom_set() {
+    python3 - "$QMP" "$@" <<'PY'
+import json, socket, sys
+sock, path, prop, value = sys.argv[1:]
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock)
+f = s.makefile('rw')
+f.readline()                                    # the greeting
+for cmd in ({'execute': 'qmp_capabilities'},
+            {'execute': 'qom-set', 'arguments': {
+                'path': path, 'property': prop, 'value': int(value)}}):
+    f.write(json.dumps(cmd) + '\n')
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r:
+            break
+    if 'error' in r:
+        sys.exit(r['error']['desc'])
+PY
+}
+# gauge NAME [PATH]: a value off /metrics (or /metrics/night), empty if absent
+gauge() {
+    curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP${2:-/metrics}" |
+        sed -n "s/^$1 \([-0-9.]*\)\$/\1/p" | head -1
+}
+reports_exposure() {
+    local got=
+    for _ in $(seq 30); do
+        got=$(gauge isp_again)
+        [ -n "$got" ] && return 0
+        sleep 1
+    done
+    echo "    (/metrics has no isp_again)"
+    return 1
+}
+# night_becomes 0|1 SECONDS: until /metrics/night says night_enabled is that
+night_becomes() {
+    local got=
+    for _ in $(seq "$2"); do
+        got=$(gauge night_enabled /metrics/night)
+        [ "$got" = "$1" ] && return 0
+        sleep 1
+    done
+    echo "    (night_enabled ${got:-absent} after $2 s; isp_again $(gauge isp_again)," \
+        "isp_avelum $(gauge isp_avelum), isp_exposureismax $(gauge isp_exposureismax))"
+    return 1
+}
+covered() { qom_set /machine/isp light 1 && night_becomes 1 120; }
+uncovered() { qom_set /machine/isp light 100 && night_becomes 0 120; }
+monitor_kept() {
+    ! grep -a 'reports no exposure state' "$CON"
+}
 no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
@@ -271,6 +343,11 @@ if [ $fail = 0 ]; then
     check 'main stream decodes (50 pictures)' decodes stream=0
     check 'second stream decodes (50 pictures)' decodes stream=1
     check '/image.jpg is a JPEG of the main stream' snapshot
+    check 'the ISP reports its exposure (isp_again on /metrics)' reports_exposure
+    check 'day under the default light' night_becomes 0 60
+    check 'the lens covered (light 1): night' covered
+    check 'lit again (light 100): day' uncovered
+    check 'the light monitor never gave up' monitor_kept
     check 'still no SDK or encoder error' no_sdk_error
 fi
 if [ $fail != 0 ]; then

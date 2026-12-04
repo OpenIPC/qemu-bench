@@ -333,7 +333,21 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   the table says, which on EV300 is `main + w * h * 3 / 2`, outside the
   V4L2 buffer, at the size `VIDIOC_S_PARM` raw `{1, w, h}` set (none: not
   written); on EV300 a sensor that has not been set up or is held in reset
-  sends no frames. Not modelled: statistics (the 3A reads zeros), 3D-NR,
+  sends no frames.
+
+  The light: the OpenIPC kernels run the 3A themselves on the statistics
+  the core writes beside each frame, and the model writes the part AE
+  reads (the raw-green histogram and its sum) at each buffer's statistics
+  address. The scene is lit as the sensor's exposure says: level = 255 x
+  reflectance x `light` / 100 x rows / VTS x gain, and the picture is lit
+  the same way, so a dark scene is a dark picture. `light` is the ISP's,
+  in percent, and can be set while the guest runs:
+  `qom-set /machine/isp light 1` covers the lens, `light 100` lights it
+  again. That is how `test-anyka-majestic.sh` checks automatic day/night
+  from the exposure state (OpenIPC/majestic#420). The sensor models must
+  decode the gain their driver writes; the SC1345's is the SC2310's
+  layout. Not modelled: the ISP's own digital gain, the AWB / AF / 3D-NR
+  statistics (zeros), 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
@@ -543,11 +557,10 @@ try a fix before it ships. The Anyka twins need `-nic user` without
 
 ## Not modelled
 
-The MCI's L2 DMA data path, the ISP's image processing and statistics
-(EV200's and AK3918EV300's frames are `ak-isp`; the other parts' ISP is
-storage), the EV330 video encoder (EV200's is `ak-h8290`, EV300's
-`ingenic-avpu`), audio
-codec, SAR ADC. Only the EV200 and the AK3918EV300 have a sensor on I2C
+The MCI's L2 DMA data path, the ISP's image processing and all but its AE
+statistics (EV200's and AK3918EV300's frames and AE statistics are
+`ak-isp`; the other parts' ISP is storage), the EV330 video encoder
+(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the audio codec. Only the EV200 and the AK3918EV300 have a sensor on I2C
 (`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
 input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
 `ak-apb` catch-all (reads 0): the vendor modules probe and map them but no

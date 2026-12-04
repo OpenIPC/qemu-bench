@@ -789,6 +789,8 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     if (c->isp2) {
         DeviceState *isp = qdev_new("ak-isp");
 
+        /* /machine/isp, for qom-set /machine/isp light (ak-isp.c) */
+        object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
         qdev_prop_set_bit(isp, "ev300", c->isp2_ev300);
         if (c->isp_fps) {
             qdev_prop_set_uint32(isp, "fps", c->isp_fps);
