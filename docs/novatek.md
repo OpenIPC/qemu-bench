@@ -753,11 +753,18 @@ The boot, on Xiongmai's NBD80N36RA-KL dump, step by step:
   `0xD2`/`0xD3`) gate delay. It reads the MPR compare (page 3
   `0x70 + 8 × lane`..`+3`) and the gate's sampled level (page 0 `0xB6` bit
   `2 × lane`), looking for the window where the pattern matches and then
-  for the level's 1-to-0 edge inside it. The model matches across
-  positions `0x48`..`0xB8` with the edge at `0x80`;
+  for the level's 1-to-0 edge inside it. The model matches across the
+  good window (below), `0x48`..`0xB8` by default, the edge in its middle
+  (`0x80`);
+- psdk, the per-lane PHY sweep: started with page 3 `0x00` [1:0], done
+  at bit 7 there; a lane is good when page 3 `0x01` reads `0x78`,
+  `0x02`..`0x05` (its error counts) 0 and `0x06` bit 7 is clear
+  (without it the loader printed "psdk fail" for every lane and went on);
 - the DRAM arbiters' testers at `0xF00A8000`, `0xF0118000` and
   `0xF0518000` (the loader's `hvyload` check, `tester`): start bits at
-  `+0x5C`, status at `+0xA0` (bit 0 passed);
+  `+0x5C`, status at `+0xA0`, bit 0 passed, bit 1 failed: a tester
+  fails while a lane QSEN trained (whose compare the loader read) has
+  its gate outside the window;
 - the A53's 64-bit IMPLEMENTATION DEFINED registers on the boot core
   (CPUECTLR's SMPEN), as zero;
 - the boot core's L2CTLR counts the two A53s, and the loader sets up one
@@ -767,9 +774,24 @@ The boot, on Xiongmai's NBD80N36RA-KL dump, step by step:
   boot core stops, and the A53s come up in AArch64 at EL3 at 0. The
   trampoline reads the entry with one 64-bit load (TOP takes it as two),
   and each core jumps to BL31;
-- the real BL31 (v2.2) sets up the GIC (secure) and the TZASC, answers
-  PSCI, and enters U-Boot at EL2. Linux brings CPU1 up with PSCI CPU_ON
+- the real BL31 (v2.2) sets up the GIC (secure) and the TZASC (the DRAM
+  arbiter's protection of its own 1 MiB, see
+  [DRAM protection](#dram-protection-bl31s-tzasc)), answers PSCI, and
+  enters U-Boot at EL2. Linux brings CPU1 up with PSCI CPU_ON
   and runs the NVR application.
+
+The window is `nvt-ddrc`'s `gate-lo` / `gate-hi` (`-global
+nvt-ddrc.gate-lo=0x20`; positions coarse × 16 + ((fine − 13) & 15)).
+NA51090's QSEN and psdk follow it the same way (its window `0x14..0x15`,
+where its loader leaves the gate), and NA51068's PHY (the same "673c"
+PHY, its loader's QSEN and psdk being NA51090's). An empty window
+(`gate-lo` > `gate-hi`) is DRAM that does not read back: psdk fails, QSEN
+matches nowhere, the testers fail. The boards' loaders then stop after
+"psdk fail" / "qsenk fail" (NT98331's FW98331A, NT98332's FW98332A);
+NA51068's SDK loader prints "psdk fail" and goes on. With the default
+window the loaders the U-Boot ports carry (NT98331 / NT98332 / NT98321
+/ NT98323) and the NBD80N36RA's train without a failure, print `HVYOK`
+and reach U-Boot.
 
 The firmware's first boot saves `osmem` to the environment and restarts
 itself; the restart runs the loader again. The loader reaches BL31 in
@@ -2578,6 +2600,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | VPE321 (scaler) | `0xFE2A0000` | 4 | `nvt-engine` `work=vpe321`, `/machine/vpe321` |
 | OSG | `0xFD100000` | 23 | `nvt-engine` `work=osg` (NA51103's engine), `/machine/osg` |
 | DEI321 (deinterlacer) | `0xFD800000` | 18 | `nvt-engine` (list format 0, `work=dei`), `/machine/dei321` |
+| TSE (TS demuxer) | `0xFE6E0000` | 13 | `nvt-tse`, `/machine/tse` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2626,8 +2649,42 @@ while they are) and weaves each job's two fields into its destination (4:2:2
 or 4:2:0 raster; no motion detection or TMNR): the open drivers'
 `docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
 
+The TSE ("TS MUXER/TS DEMUXER/HWCOPY Engine Integration", only its
+demuxer on this chip: `nvt_tse.ko`, OpenIPC's `open_nvt_tse`) is
+`nvt-tse`, its registers from the SDK's `tse_reg.h` and what it does from
+the vendor's `tse.o` (`tse_demux_start`, `tsde_isr`, `tse_demux_end`):
+
+- `OP_CTRL` (`0x00`) START takes the input block (`0x40` / `0x50`, word
+  aligned) and each enabled filter's output block (`0x180` / `0x200` +
+  4 n); bit 1 says the input block is the list's last. 188-byte packets
+  may be split anywhere between input blocks.
+- A packet's PID picks the enabled filters with that PID (`0x100` + 4 n:
+  [12:0] PID, bit 16 enable); each gets the payload after the adaptation
+  field appended to its output, `OUT_TOTAL` (`0x280` + 4 n) counting.
+- The end of an input block that is not the last raises "input end"
+  (`INTSTS0` bit 1) and the engine waits for `OP_CTRL` INPUT_RELOAD (bit
+  4) with the next block in `0x40` / `0x50`. An output with no room for the
+  next byte raises "full" (`INTSTS1` bit n) and waits for `OUTRELOAD`
+  (`0x14`) bit n, the next block in its registers; `OUT_TOTAL` starts
+  again from 0. So a block is filled to its limit, which is what the
+  vendor ISR's arithmetic expects. The end of the last block raises
+  "complete" (`INTSTS0` bit 0).
+- A bad sync byte (`0x18` [7:0]), the transport error bit,
+  adaptation_field_control 0 or an adaptation field longer than the packet
+  drop the packet and set the filter's bit in `INTSTS4` / `3` / `5` / `6`
+  (`0xB8` / `0xB4` / `0xBC` / `0xD0`, the vendor ISR's SYNC / TEI / ADAP /
+  ADAP-LEN). A continuity counter out of sequence sets `INTSTS2`
+  (`0xB0`, CONT) and the payload is kept; the first packet's counter is
+  checked against `FILTER` [27:24] when bit 17 says so, and [31:28] keeps
+  the last one. Enables `0x80` / `0x84` / `0xA0..0xAC` / `0xC0`.
+
+The adaptation flag (`0x18` [15:8], "the adaptation flag checking
+value") is stored only: what the engine compares it with is not known.
+`test-novatek.py` drives it as the drivers do, and `open_nvt_tse`'s
+`w demux` in the guest checks its output byte for byte.
+
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(the DSP, CNN and TSE). A boot of the SDK kernel with
+(the DSP and CNN). A boot of the SDK kernel with
 every driver below enabled
 logs no unimplemented access outside them.
 
@@ -3119,7 +3176,7 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 ### Not modelled on NT98323
 
-- The media engines: TSE, the DSP and CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
+- The media engines: the DSP and CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
   nearest pixel, placed and stacked in mixer order, alpha is on/off).
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
@@ -3220,6 +3277,49 @@ start the way BL31 leaves them (`irq_reset_nonsecure`).
 
 `-kernel Image -dtb fdt.dtb` boots a kernel directly, with the firmware's
 device tree (required; it is not built here).
+
+### DRAM protection (BL31's "TZASC")
+
+BL31 prints `TZASC config: 0x00100000@0x01f00000 (RW/N) Ree`: it keeps
+the normal world out of its own MiB, which the tree reserves (`atf@`,
+`no-map`). The unit is the DRAM arbiter's address-range protection
+(`nvt_arb@f0080000`, SPI 33), whose code BL31 shares with the vendor
+`ddr_arb.ko` (`arb_enable_wp`, `arb_isr`, its `dram_protect` help). The
+model is `nvt-arb` (`hw/misc/nvt-arb.c`, `/machine/nvt-arb`):
+
+| Offset | Register |
+|---|---|
+| `0x190` / `0x194` | INT_EN / INT_STS (write 1 to clear): bit p an access outside set 5's range by port p, bit 8 + p one inside an IN set's |
+| `0x440` + 8 n, `+4` | set n's DMA channel mask, channels 0..31 / 32..63 (0 CPU_S, 1 CPU_NS) |
+| `0x48C` | set n's level at [4n + 1 : 4n] (set 5 at [21:20]): 0 WP, 1 WD (write protect / detect), 2 RP, 3 RD |
+| `0x490` + 8 n, `+4` | IN set n's (0..4) first and last byte |
+| `0x4B8` / `0x4BC` | the OUT set's (5): it watches everything outside |
+| `0x4D0` / `0x4D4` | byte p: the IN sets port p's access hit |
+| `0x4E0` + 8 p, `+4` | port p's offending address, its channel within the port [4:0] |
+
+BL31 uses sets 2 (WP) and 3 (RP) with CPU_NS over `0x01F00000..0x01FFFFFF`
+and leaves INT_EN off. The model knows two requesters: secure CPU
+accesses are channel 0, non-secure ones channel 1 (port 0); device DMA
+is not told apart and never checked. A protected access is not done and
+answers with a bus error that the CPU takes as a synchronous external
+abort, although the board otherwise ignores bus errors (QEMU's
+`ignore_memory_transaction_failures`; the device sets `MEMTX_FAULT`,
+`qemu/patches/0033`). A detected one is done. Both are logged, and
+interrupt when INT_EN says so (the vendor ISR panics). The rest of the
+arbiter reads as zero as before, apart from the priorities and grant
+counts, which keep what is written.
+
+The DRAM sits behind the device's IOMMU region: pages no set watches for
+a requester translate straight to the DRAM, the rest to a region that
+checks each access, mapped at `0x40_0000_0000` in the system address
+space (TCG looks an I/O page up in the CPU's own address space, so a CPU
+with another one, the loader's boot core, would get the wrong region: it
+runs only in the secure world, which nothing protects against). With no
+set programmed (the stand-in, `-kernel`, the AArch32 boards) nothing
+changes. `test_na51103_arb` runs a program on an AArch32 core in secure
+SVC that programs the sets, then reads and writes from the normal world;
+the NBD80N36RA dump boots through BL31 to Linux (PSCI, both CPUs) with
+no access logged.
 
 ### U-Boot environment
 
@@ -4021,16 +4121,38 @@ tree there is no board and no chip unless an option asks for it.
   once (0xC0 bit 3). `-global lt8619c.input=on` puts a 1080p60 HDMI
   source on it (TMDS clock, PLL lock, AVI, measured timing); otherwise no
   clock. `nvp6201`: banked storage.
-- `ds18b20`: times the master's low pulses on the virtual clock (reset >=
-  480 us, write 0 >= 30 us), answers presence (up to 400 us) and read-0
-  slots (until max(24 us, 3 x the master's pulse) after the master lets
-  go: a host-loaded guest is slow at both) by pulling the line, a hold
-  ending early at the master's next falling edge; Skip
-  / Read / Match ROM, Convert T (at once), Read / Write Scratchpad with
-  CRC; +85 degC until the first conversion, then `millicelsius` (25000).
-  The slots are timed on the host's clock: on a heavily loaded host a
-  descheduled vCPU stretches a pulse and a read can fail its CRC (the
-  driver retries); `-icount` makes it exact, as qtest's `clock_step` is.
+- `ds18b20`: times the master's low pulses on the virtual clock: a reset
+  is 480 us or more, a write 0 45 us or more (halfway between the 6 and
+  60 us a master means: the 10 us or more its code takes around each
+  edge under TCG adds to both). It answers presence and read-0 slots by
+  pulling the line, held until the master samples it (`sample-hold`: the
+  board wires `nvt-gpio`'s `read` strobe of the pin's bank, high around
+  each read of its DATA word, so a master that is slow or descheduled
+  still finds the pulse) or its next falling edge. Skip / Read / Match
+  ROM, Convert T (at once), Read / Write Scratchpad with CRC; +85 degC
+  until the first conversion, then `millicelsius` (25000).
+  Without `-icount` the virtual clock is the host's, so a vCPU thread
+  descheduled inside a slot stretches its pulse. With `sched=auto` (on
+  unless `-icount` or qtest) the model reads that thread's run-queue wait
+  from `/proc` (schedstat `run_delay`) and takes it off the pulse; a
+  write pulse that had such a wait and is still short may be a 0 whose
+  `udelay()` was cut short by the jump of the clock, so the recovery after
+  it decides (a 1's is the long part of its slot). Stalls it cannot see
+  (the vCPU waiting for QEMU's lock while the main loop is descheduled:
+  milliseconds on a loaded host) can stretch a slot past 480 us; in the
+  middle of a transaction such a low is left open until the master shows
+  what it was. While the sensor replies, a sample within 30 us of letting
+  go is a read slot's, a later one a reset's presence check (the
+  presence pulse starts then, just before the read: the `read` strobe
+  rises before the DATA word is read and falls after); otherwise any
+  sample is a presence check; a next slot within 300 us makes it a write
+  slot, its recovery giving the bit. A write 1 stretched past 45 us still
+  reads as a 0, which the scratchpad's CRC catches (XmDs18b20 reads it up
+  to three times). On a host running twice as many busy loops as it has
+  CPUs, nt98331 read 96-97 of 100 scratchpads at the first try (the
+  model before: 16-28) and the stock driver 150 of 150 temperatures, twice.
+  `sched-file` stands in for `/proc`
+  (the qtest), `trace=on` logs every pulse and decision.
 - `es8310`, `pcf8563`: the RV11xx boards' models (`hw/audio/rk-es8311.c`,
   `hw/rtc/rk-pcf8563.c`), built for NOVATEK too.
 
@@ -4038,7 +4160,8 @@ Reset lines (the PSE's J_GPIO3, the LT8619C's P_GPIO2 and the NVP6201's
 E_GPIO12) are not wired: the chips never sit in reset.
 `qemu/tests/test-nvt-board-chips.py` drives every chip the way the drivers
 do (bit-banged through the GPIO registers, the 1-Wire slots on
-`clock_step`), and NT98323's.
+`clock_step`, and with the master's thread descheduled through
+`sched-file`), and NT98323's.
 
 ### VPE pixel work (NT98332 and NT98323)
 
@@ -4103,9 +4226,9 @@ put the same through the open kdrv drivers.
 - The decoder's own picture formats beyond what is described above.
 - Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID,
   the LCD300's cursor and colour pipeline; LCD210's (below).
-- DDR training's real results (the read-gate window and the DRAM
-  testers always pass) and secure-world memory protection: nothing
-  blocks the normal world from secure memory.
+- The DDR PHY's other trainings (write levelling, read / write eye,
+  Vref): their done flags read as set and their results as stored; the
+  DRAM itself never fails, whatever the window says.
 
 ## NT98633 (NA51090)
 
@@ -4319,8 +4442,9 @@ disk (`SnapFromVdec`). None of these boots ran it.
 
 ### Not modelled on NT98633
 
-- DDR training's real results (all of the above always pass) and the
-  TZASC BL31 programs.
+- DDR training beyond QSEN, psdk and the testers (which follow the good
+  window), and the TZASC BL31 programs: `nvt-arb` is NA51103's, NA51090's
+  arbiter is not known to share its layout.
 - The USB 3 device side (FOTG330), PCIe, the IR remote, and the media
   engines NT98332 lacks too.
 - The decoder's compressed reduced copy (a stand-in, above). The encoder
