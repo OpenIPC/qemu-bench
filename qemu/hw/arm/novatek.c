@@ -4270,6 +4270,8 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51103_IRQ_GPIO]);
 
     dev = qdev_new("nvt-wdt");
+    /* plat-na51103 / na51090 wdt_reg.h: WDT_SOURCE_CLOCK 12 MHz >> 11 */
+    qdev_prop_set_uint32(dev, "prescaler", 2048);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->wdt, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[m->irq_wdt]);

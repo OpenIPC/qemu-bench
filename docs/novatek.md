@@ -195,7 +195,10 @@ Three tests cover the timer:
 ## Device notes
 
 - **`nvt-wdt`.** Every CTRL write must carry the key `0x5A96` in [31:16]. The
-  count runs at 12 MHz / 1024 up to `(MSB << 12) | 0xFFF`, and expiry either
+  count runs at 12 MHz / 1024 (its `prescaler` property; NA51090 / NA51103
+  count at 12 MHz / 2048, their `plat-*/wdt_reg.h` `WDT_SOURCE_CLOCK`, and
+  their machines set 2048, or the kernel's 80 s default expires after 40)
+  up to `(MSB << 12) | 0xFFF`, and expiry either
   interrupts or resets. A write of 1 to MANUAL (`+0x0C`) resets at once
   while the watchdog is enabled; the kernel's restart hook uses it. The
   driver is a module (`na51055_wdt.ko`).

@@ -15,6 +15,7 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-gpio: SET / CLR / DIR / DATA, input pads, a rising-edge interrupt
     on C_GPIO 3 and a level-low one on D_GPIO 0 through SPI 24; the "out"
     lines follow the pad drivers through direction changes and a reset;
+  - nvt-wdt on nt98332: NA51103's count at 12 MHz / 2048;
   - nvt-gpio with NA51103's layout on nt98332: DIR / SET / CLR at 0x30 /
     0x60 / 0x90, both CPUs' status words, interrupts 0 and 94 of its
     table;
@@ -334,6 +335,26 @@ def test_wdt(qt):
     qt.writel(WDT + 0x0C, 1)
     qt.step(1000)
     check('manual reset resets the machine', qt.readl(CG + 0x10) & 3, 1)
+
+
+def test_na51103_wdt(qemu_aarch64):
+    """NA51103's watchdog counts at 12 MHz / 2048 (plat-na51103 wdt_reg.h)."""
+    print('nvt-wdt (NA51103, 12 MHz / 2048)')
+    wdt = 0x2F0060000
+    qt = QTest(qemu_aarch64, 'nt98332')
+    try:
+        # MSB 1: 0x1FFF ticks, 1.40 s at 5859 Hz (0.70 s at 12 MHz / 1024)
+        qt.writel(wdt + 0x00, WDT_KEY | (1 << 8) | 0x01)
+        qt.step(1000 * 1000 * 1000)
+        check('not expired after 1.0 s', bool(qt.readl(wdt + 0x04) & (1 << 31)),
+              False)
+        check('count at 1.0 s', abs((qt.readl(wdt + 0x04) & 0xFFFFF) - 5859) < 64,
+              True)
+        qt.step(500 * 1000 * 1000)
+        check('expired after 1.5 s', bool(qt.readl(wdt + 0x04) & (1 << 31)),
+              True)
+    finally:
+        qt.close()
 
 
 def test_gpio(qt):
@@ -11784,6 +11805,7 @@ def run(args, tmp):
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_na51103_wdt(args.qemu_aarch64)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
