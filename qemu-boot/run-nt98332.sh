@@ -30,7 +30,10 @@ if [ "${LAN:-}" = mcast ]; then
     NET=(-netdev socket,id=lan,mcast="${MCAST:-230.0.0.1:12345}"
          -net nic,netdev=lan,macaddr=52:54:00:00:00:10)
 else
+    # restrict=on: the stock App phones Xiongmai's cloud with the board's serial
+    # number; OPEN_NET=1 lets the guest out on purpose
     USER=user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp:127.0.0.1:8080-192.168.1.10:80
+    [ "${OPEN_NET:-}" = 1 ] || USER+=",restrict=on"
     if [ "${LAN:-}" = fake ]; then
         USER+=",guestfwd=tcp:192.168.1.20:554-cmd:python3 qemu-boot/fake-ipcam.py --relay ${FAKE_RTSP:-18554}"
     fi

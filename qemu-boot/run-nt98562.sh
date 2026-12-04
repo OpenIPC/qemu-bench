@@ -32,7 +32,10 @@ if ip link show "$TAP" &>/dev/null; then
     NIC_ARGS="-nic tap,ifname=$TAP,script=no,downscript=no"
     echo "Using bridged TAP networking ($TAP)"
 else
+    # restrict=on: vendor firmware phones home with the board's identity;
+    # OPEN_NET=1 lets the guest out on purpose
     NIC_ARGS="-nic user"
+    [ "${OPEN_NET:-}" = 1 ] || NIC_ARGS="$NIC_ARGS,restrict=on"
     echo "TAP not available; using SLIRP user-mode networking"
 fi
 
