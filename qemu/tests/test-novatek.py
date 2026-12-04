@@ -9324,9 +9324,9 @@ def venc_nal(hdr, rbsp):
 # (venc_hdr.c), for a 320x240 picture: H.264 High, CABAC, 8x8 transform,
 # deblocking on but not across slices; H.265 Main, CTB 64, SAO, TMVP, CU QP
 # delta at 16x16, one short-term set (the picture before)
-def venc_avc_seq(mbw, mbh):
+def venc_avc_seq(mbw, mbh, nref=1):
     sps = VencBits().u(100, 8).u(0, 8).u(30, 8).ue(0).ue(1).ue(0).ue(0).u(0, 2)
-    sps.ue(4).ue(0).ue(4).ue(1).u(1, 1).ue(mbw - 1).ue(mbh - 1)
+    sps.ue(4).ue(0).ue(4).ue(nref).u(1, 1).ue(mbw - 1).ue(mbh - 1)
     sps.u(1, 1).u(1, 1).u(0, 1).u(0, 1).trailing()
     pps = VencBits().ue(0).ue(0).u(1, 1).u(0, 1).ue(0).ue(0).ue(0).u(0, 1)
     pps.u(0, 2).se(0).se(0).se(0).u(1, 1).u(0, 1).u(0, 1)
@@ -9334,21 +9334,31 @@ def venc_avc_seq(mbw, mbh):
     return venc_nal(b'\x67', sps.bytes()) + venc_nal(b'\x68', pps.bytes())
 
 
-def venc_avc_slice(n, first_mb, qp, slices):
+def venc_avc_slice(n, first_mb, qp, slices, fn=None, ref=True, mod=None):
+    """Picture n's slice; frame_num fn (n), a reference or not, and with
+    mod a list modification to the picture abs_diff_pic_num_minus1 + 1
+    back."""
     idr = n == 0
-    b = VencBits().ue(first_mb).ue(7 if idr else 5).ue(0).u(n, 8)
+    b = VencBits().ue(first_mb).ue(7 if idr else 5).ue(0)
+    b.u(n if fn is None else fn, 8)
     if idr:
         b.ue(0)
     b.u(2 * n, 8)
     if not idr:
-        b.u(0, 1).u(0, 1)              # no override, no reordering
-    b.u(0, 1)
-    if idr:
-        b.u(0, 1)
-    else:
+        b.u(0, 1)                       # no override
+        if mod is None:
+            b.u(0, 1)
+        else:
+            b.u(1, 1).ue(0).ue(mod).ue(3)
+    if ref:
+        b.u(0, 1)                       # sliding window / no output, ...
+        if idr:
+            b.u(0, 1)                   # ... long_term_reference_flag
+    if not idr:
         b.ue(0)                         # cabac_init_idc
     b.se(qp - 26).ue(2 if slices > 1 else 0).se(0).se(0).align(1)
-    return venc_nal(b'\x65' if idr else b'\x61', b.bytes())
+    return venc_nal(b'\x65' if idr else b'\x61' if ref else b'\x01',
+                    b.bytes())
 
 
 def venc_hevc_ptl(b):
@@ -9358,7 +9368,7 @@ def venc_hevc_ptl(b):
     b.u(0, 4).u(0, 32).u(0, 11).u(0, 1).u(90, 8)
 
 
-def venc_hevc_seq(w, h):
+def venc_hevc_seq(w, h, sets=1):
     vps = VencBits().u(0, 4).u(1, 1).u(1, 1).u(0, 6).u(0, 3).u(1, 1).u(0xFFFF, 16)
     venc_hevc_ptl(vps)
     vps.u(1, 1).ue(0).ue(0).ue(0).u(0, 6).ue(0).u(0, 1).u(0, 1).trailing()
@@ -9368,7 +9378,9 @@ def venc_hevc_seq(w, h):
     sps.ue(0).ue(0).ue(4).u(1, 1).ue(0).ue(0).ue(0)
     sps.ue(1).ue(2).ue(0).ue(2).ue(0).ue(1)
     sps.u(0, 1).u(0, 1).u(1, 1).u(0, 1)            # scaling, AMP, SAO, PCM
-    sps.ue(1).ue(1).ue(0).ue(0).u(1, 1)            # one set: POC - 1
+    sps.ue(sets).ue(1).ue(0).ue(0).u(1, 1)         # set 0: POC - 1
+    if sets > 1:
+        sps.u(0, 1).ue(1).ue(0).ue(1).u(1, 1)     # set 1: POC - 2
     sps.u(0, 1).u(1, 1).u(1, 1).u(0, 1).u(0, 1).trailing()
     pps = VencBits().ue(0).ue(0).u(0, 1).u(0, 1).u(0, 3).u(0, 1).u(0, 1)
     pps.ue(0).ue(0).se(0).u(0, 1).u(0, 1).u(1, 1).ue(2).se(0).se(0)
@@ -9378,19 +9390,28 @@ def venc_hevc_seq(w, h):
             venc_nal(b'\x44\x01', pps.bytes()))
 
 
-def venc_hevc_slice(n, qp):
+def venc_hevc_slice(n, qp, addr=0, abits=0, rps=None, ref=True):
+    """Picture n's slice segment at CTB addr (abits bits), with rps the
+    SPS set's index (of two), TRAIL_N if not ref."""
     idr = n == 0
-    b = VencBits().u(1, 1)
+    b = VencBits().u(not addr, 1)
     if idr:
         b.u(0, 1)
-    b.ue(0).ue(2 if idr else 1)
+    b.ue(0)
+    if addr:
+        b.u(addr, abits)
+    b.ue(2 if idr else 1)
     if not idr:
-        b.u(n, 8).u(1, 1).u(1, 1)       # POC, the SPS's set, TMVP
+        b.u(n, 8).u(1, 1)               # POC, the SPS's set
+        if rps is not None:
+            b.u(rps, 1)
+        b.u(1, 1)                       # TMVP
     b.u(1, 1).u(1, 1)                   # SAO luma, chroma
     if not idr:
         b.u(0, 1).ue(3)
     b.se(qp - 26).u(1, 1).u(0, 1).se(0).se(0).trailing()
-    return venc_nal(b'\x26\x01' if idr else b'\x02\x01', b.bytes())
+    return venc_nal(b'\x26\x01' if idr else b'\x02\x01' if ref else
+                    b'\x00\x01', b.bytes())
 
 
 def venc_source(n, w, h):
@@ -9472,7 +9493,8 @@ def test_na51103_venc_pictures(qt, qemu):
                     0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
                     0x084: (lofs // 4) << 16 | lofs // 4,
                     0x0A0: (1 if h264 else 0) | (0xC if sce else 0),
-                    0x0A8: h << 16 | w}
+                    0x0A8: h << 16 | w,
+                    0x0B4: 0x10 | (k > 0)}     # reconstruction out, P
             for off, val in regs.items():
                 qt.writel(v + off, val)
             qt.writel(v + 0x004, 0xFFFFFFFF)
@@ -9497,9 +9519,9 @@ def test_na51103_venc_pictures(qt, qemu):
                    ([7, 8] if h264 else [32, 33, 34]) * (k == 0) +
                    ([1 if k else 5] * 2 if h264 else [1 if k else 19])))
             stream += pic
-        # a P picture whose reference is not the picture before (SVC, a
-        # long-term reference): x264 / x265 cannot follow, so a filler NAL
-        # unit takes the slice data's place
+        # a P picture whose reference no picture of the stream was coded
+        # into: no encoder holds it, a filler NAL unit takes the slice
+        # data's place
         qt.writel(v + 0x034, rec + 0x80000)
         qt.writel(v + 0x004, 0xFFFFFFFF)
         qt.writel(v + 0x000, 0x100)
@@ -9508,7 +9530,7 @@ def test_na51103_venc_pictures(qt, qemu):
             if qt.readl(v + 0x004) & 0x1001:
                 break
             time.sleep(0.01)
-        check('%s: a picture of another reference: a filler NAL unit' % name,
+        check('%s: a reference never coded into: a filler NAL unit' % name,
               qt.read(bs, 6).hex(),
               '000000010cff' if h264 else '000000014c01')
         if not have:
@@ -9530,6 +9552,122 @@ def test_na51103_venc_pictures(qt, qemu):
               'the source' % name,
               (len(out), r.stderr.strip()[:200], min(ps + pc + [99]) >= 35),
               (n, b'', True))
+
+
+def venc_code(qt, v, regs, heads, bs, hdr, lst):
+    """One picture through NA51103's encoder: the slice headers into the
+    BSDMA list, the registers, start; its bytes."""
+    words, at = [len(heads)], hdr
+    for x in heads:
+        qt.write(at, x)
+        words += [at, len(x) | (8 << 28)]
+        at += (len(x) + 3) & ~3
+    qt.write(lst, struct.pack('<%dI' % len(words), *words))
+    for off, val in regs.items():
+        qt.writel(v + off, val)
+    qt.writel(v + 0x004, 0xFFFFFFFF)
+    qt.writel(v + 0x000, 0x100)
+    for _ in range(500):                # the encoder runs in a thread
+        qt.step(1000 * 1000)
+        if qt.readl(v + 0x004) & 0x1001:
+            break
+        time.sleep(0.01)
+    return qt.read(bs, qt.readl(v + 0xD2C))
+
+
+def venc_decode(name, stream, frames, w, h, h264, nmin=35):
+    """ffmpeg the stream; every picture within nmin dB of its source."""
+    if not shutil.which('ffmpeg'):
+        print('  %s: no ffmpeg, decoding skipped' % name)
+        return
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f',
+                        'h264' if h264 else 'hevc', '-i', '-',
+                        '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                       input=stream, capture_output=True)
+    fs = w * h * 3 // 2
+    out = [r.stdout[i:i + fs] for i in range(0, len(r.stdout), fs)]
+    ps = [round(venc_psnr(o[:w * h], f[:w * h]), 1)
+          for o, f in zip(out, frames)]
+    pc = [round(venc_psnr(o[w * h:], f[w * h:]), 1)
+          for o, f in zip(out, frames)]
+    print('  %s: %d bytes, luma PSNR %s, chroma %s' %
+          (name, len(stream), ps, pc))
+    check('%s: every picture decodes, luma and chroma within %d dB of the '
+          'source' % (name, nmin),
+          (len(out), r.stderr.strip()[:200], min(ps + pc + [99]) >= nmin),
+          (len(frames), b'', True))
+
+
+def test_na51103_venc_refs(qt, qemu):
+    """Pictures whose reference is not the picture before, as
+    open_kdrv_venc's temporal layers make them, and H.265 in several
+    slices: x264 / x265 code them for real (the model rebuilds an encoder
+    at the reference from the pictures since the IDR, and x264 forgets a
+    picture nothing refers to; each slice of CTB rows is coded intra by an
+    encoder of its own), and the streams decode to the moving source.
+      H.264, three layers: picture k (k % 4) 0 refers to frame buffer A
+    and records into it, 1 refers to A and records nothing (PIC bit 4
+    off, nal_ref_idc 0), 2 refers to A and records into B, 3 refers to B,
+    nothing; two references (the 0 pictures list A first).
+      H.265, two layers: odd pictures refer to A, record nothing
+    (TRAIL_N, the set POC - 1), even ones refer to A and record into it
+    (the set POC - 2).
+      H.265 in two slices of two CTB rows each (slice split): plain P."""
+    print('nt98332: H.26x encoder: layered references, H.265 slices')
+    v = 0x2F0500000
+    w, h, qp, n = 320, 240, 26, 9
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    fa, fb = rec, rec + 0x40000
+    for case in ('avc3', 'hevc2', 'hevc-slices'):
+        h264 = case == 'avc3'
+        name = {'avc3': 'H.264 three layers', 'hevc2': 'H.265 two layers',
+                'hevc-slices': 'H.265 two slices'}[case]
+        if not venc_codes(qemu, 'x264' if h264 else 'x265'):
+            print('  %s: built without the encoder, skipped' % name)
+            continue
+        stream, frames, coded = b'', [], []
+        for k in range(n):
+            y, uv = venc_source(k, w, h)
+            frames.append(y + uv)
+            sy = src + k * 0x20000
+            qt.write(sy, y)
+            qt.write(sy + w * h, uv)
+            if case == 'avc3':
+                lay = k % 4
+                ref = fb if lay == 3 else fa
+                out = None if lay in (1, 3) else fb if lay == 2 else fa
+                heads = [venc_avc_slice(k, 0, qp, 1, fn=(k + 1) // 2,
+                                        ref=out is not None,
+                                        mod=1 if k and not lay else None)]
+                seq = venc_avc_seq(w // 16, h // 16, 2) if k == 0 else b''
+            elif case == 'hevc2':
+                ref, out = fa, (fa if k % 2 == 0 else None)
+                heads = [venc_hevc_slice(k, qp, rps=None if k == 0 else
+                                         (0 if k % 2 else 1),
+                                         ref=out is not None), b'\0']
+                seq = venc_hevc_seq(w, h, 2) if k == 0 else b''
+            else:
+                ref, out = (fa, fb) if k % 2 else (fb, fa)
+                heads = [venc_hevc_slice(k, qp, addr=10 * r, abits=5)
+                         for r in range(2)] + [b'\0']
+                seq = venc_hevc_seq(w, h) if k == 0 else b''
+            heads[0] = seq + heads[0]
+            regs = {0x024: sy, 0x028: sy + w * h,
+                    0x02C: out or fa, 0x034: ref,
+                    0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                    0x084: (w // 4) << 16 | w // 4,
+                    0x0A0: 1 if h264 else 0, 0x0A8: h << 16 | w,
+                    0x0B4: (0x10 if out else 0) | (k > 0)}
+            pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+            types = [(c >> 1) & 0x3F if not h264 else c & 0x1F
+                     for c in (pic[i + 3] for i in range(len(pic) - 3)
+                               if pic[i:i + 3] == b'\0\0\1')]
+            coded.append(all(t not in (12, 38) for t in types))
+            stream += pic
+        check('%s: %d pictures, every one coded (no filler NAL unit)' %
+              (name, n), coded, [True] * n)
+        venc_decode(name, stream, frames, w, h, h264)
 
 
 def test_na51103_ir(qemu, tmp):
@@ -9858,6 +9996,7 @@ def run(args, tmp):
             test_na51103_jpeg_decode(qt)
             test_na51103_venc(qt)
             test_na51103_venc_pictures(qt, args.qemu_aarch64)
+            test_na51103_venc_refs(qt, args.qemu_aarch64)
         finally:
             qt.close()
     else:

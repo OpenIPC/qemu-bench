@@ -1386,10 +1386,47 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   many of those lines below the luma as `0x028` is compressed lines below
   `0x024`. No decompression is modelled.
 
+  **References.** The driver's slice headers decide which picture the
+  decoder refers to; the engine reads it from the frame buffer at `0x034`.
+  With temporal layers or a long-term reference that is not always the
+  picture before. The model follows a stream's pictures since its IDR:
+  - the frame buffer each was reconstructed into (`0x02C`), unless
+    `PIC_CFG` (`0x0B4`) bit 4 is off: nothing refers to that picture
+    (NA51103 / NA51068; NA51089's engine has every picture written);
+  - the picture each referred to.
+
+  A picture is coded by a whole-picture encoder whose own reference is
+  the picture in the buffer at `0x034`. A stream keeps up to three. When
+  none is at that picture, one is rebuilt: opened again, then fed the
+  IDR and each reference since, from their sources at their QPs.
+  x264 and x265 are deterministic, so the rebuilt encoder's reference is,
+  bit for bit, the decoder's. Sources are kept only for streams whose
+  parameter sets allow such references (H.264 more than one reference
+  frame; H.265 several short-term sets or long-term pictures). Rebuilds
+  are bounded: 64 pictures, 8 Mi luma samples coded again.
+  - x264 invalidates a picture nothing refers to once coded
+    (`x264_encoder_invalidate_reference`, a DPB of two): its encoder
+    stays at the reference, so two H.264 layers never rebuild.
+  - x265 has no such call: an H.265 stream with layers rebuilds an
+    encoder for most pictures.
+  - Such H.265 streams code without temporal MV prediction, whose scaling
+    follows POCs that x265, fed a chain, does not have. The driver's
+    long-term pictures go into the slice header as written.
+
+  **H.265 slices.** The driver's slice split cuts whole CTB rows and
+  does not filter across slices (`loop_filter_across_slices` off). So a
+  slice decodes like a picture of its rows: intra prediction, CABAC,
+  deblocking and SAO all stop at its edges. Like a tile column, each
+  slice gets its own x265 of its rows, which codes it intra, and goes out
+  as an I slice under the driver's header. x265 itself makes several
+  slices only with wavefronts, which the driver's PPS lacks, and inter
+  prediction would reach across the slices. A last slice shorter than a
+  CTB (x265 wants a CTB at least) is filler.
+
   The slice data is filler, not coded, where the encoders cannot follow
-  the driver: a P picture whose reference (`0x034`) is not the picture
-  before's reconstruction (temporal layers, a long-term reference), H.265
-  in several slices, other tile layouts, a direct source.
+  the driver: a reference no picture of the stream was coded into, or
+  one that cannot be rebuilt; other slice or tile layouts; a direct
+  source.
 
   **Tiled H.265.** At 2880x1620 the driver codes H.265 in tile columns:
   - one row of two columns, 1472 and 1408 pixels;
@@ -1418,10 +1455,11 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   Without the libraries, every slice is a filler NAL unit, which decoders
   skip; on an IDR the sequence header still goes in front. The same
   happens for a stream the encoders cannot match:
-  - several slices without tiles, or tiles in rows or not one slice per
-    column, or filtered across;
+  - several slices without tiles other than of whole CTB rows (H.265,
+    the last a CTB at least) or of whole MB rows (H.264), or tiles in
+    rows or not one slice per column, or filtered across;
   - a direct-from-IME source;
-  - a reference that is not the previous picture.
+  - a reference that cannot be rebuilt.
 
   Such a stream stays filler until its next IDR. So does every stream
   after a migration, since the encoders are host state. A real picture

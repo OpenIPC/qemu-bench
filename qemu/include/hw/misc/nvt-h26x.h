@@ -1,6 +1,6 @@
 /*
- * Novatek NA51089 H.26x encoder pictures (hw/misc/nvt-h26x.c), for the
- * nvt-media H.26x engine.
+ * Novatek H.26x encoder pictures (hw/misc/nvt-h26x.c: NA51089, NA51103,
+ * NA51068), for the nvt-media H.26x engines.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -21,6 +21,13 @@ bool nvt_h26x_codes(bool h264);
 
 NvtH26x *nvt_h26x_new(void);
 void nvt_h26x_free(NvtH26x *h);
+
+/*
+ * NA51103 / NA51068's engine: PIC_CFG (0x0B4) bit 4 says whether the
+ * picture's reconstruction is written -- without it nothing refers to
+ * the picture (temporal layers).  Otherwise every picture's is.
+ */
+void nvt_h26x_set_rec_flag(NvtH26x *h, bool on);
 
 /*
  * Forget every stream: after a reset each starts again at an IDR.  A

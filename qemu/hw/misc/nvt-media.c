@@ -2220,6 +2220,7 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
     s->ai_regs = g_malloc0(s->size);
     if (s->engine->timer == h26x_done || s->engine->timer == venc_done) {
         s->h26x = nvt_h26x_new();
+        nvt_h26x_set_rec_flag(s->h26x, s->engine->timer == venc_done);
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_media_timer, s);
     memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_media_ops, s,
