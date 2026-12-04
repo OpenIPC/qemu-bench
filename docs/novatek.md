@@ -3298,8 +3298,9 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
   key (`0x150` + 8n) makes a channel's pixels of one colour transparent.
   `-display` / `screendump` show it.
 - The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
-  `hotplug=on`, a monitor plugged in (status bits 12-14 set), the PHY's
-  registers storage. `trace=on` logs each write under `-d unimp`, as
+  `hotplug=on`, a monitor plugged in (status bits 12-14 set; it can be
+  pulled out and swapped at run time, see "HDMI hotplug and EDID"), the
+  PHY's registers storage. `trace=on` logs each write under `-d unimp`, as
   `nvt-cg.trace=on` and `nvt-lcd300.trace=on` do; with them the SDK's
   boot logo's HDMI PHY writes were recorded for OpenIPC's own HDMI start
   (OpenIPC/u-boot `openipc-novatek`, `drivers/video/novatek/nvt_hdmi.c`).
@@ -3310,8 +3311,10 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
 
 ### Not modelled on NT98323
 
-- The media engines: the DSP and CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
-  nearest pixel, placed and stacked in mixer order, alpha is on/off).
+- The media engines: the DSP and CNN; LCD310's scaler filters and
+  blending (planes are scaled by nearest pixel, placed and stacked in
+  mixer order, alpha is on/off); its colour blocks are approximated, its
+  contrast enhancement and sharpness not applied (see "Display").
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
   timing (frames arrive decoded), and the PWM's pattern and repeat modes
@@ -4624,8 +4627,10 @@ put the same through the open drivers.
   qtest's list jobs and its coded pictures (the open driver's headers,
   decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
-- Audio content (RX is silence, TX is dropped); LCD310's contrast
-  enhancement and sharpness, LCD210's sharpness.
+- A codec or host audio behind the DAIs (recording is silence or the
+  `tone-hz` tone, playback goes to `audio-out=` files, at the nominal
+  rate); LCD310's contrast enhancement and sharpness, LCD210's
+  sharpness.
 - The DDR PHY's other trainings (write levelling, read / write eye,
   Vref): their done flags read as set and their results as stored; the
   DRAM itself never fails, whatever the window says.
