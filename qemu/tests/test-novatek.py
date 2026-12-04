@@ -4407,6 +4407,7 @@ def test_nt98332_vpe(qt):
           b'\x40\x80')
 
 
+
 def test_na51103_vp_engines(qt):
     """The VPE as kdrv_vpe programs it (columns, crops, 14-bit sizes,
     outputs), the OSG's job lists, single fire and masks, the SSCA's
@@ -6974,6 +6975,109 @@ def test_nt98323_dec(qemu):
         qt.close()
 
 
+
+def fake_ipcam():
+    """qemu-boot/fake-ipcam.py: its synthetic H.264 (H264Pattern)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
+        __file__)), '../../qemu-boot'))
+    import importlib
+    sys.dont_write_bytecode = True
+    return importlib.import_module('fake-ipcam')
+
+
+def qemu_log(qt):
+    """What QEMU logged so far (-d guest_errors goes to its stderr)."""
+    return open(os.path.join(qt.dir, 'qemu.err')).read()
+
+
+def test_h26xdec_check_h264(qemu, machine, dec):
+    """The decoder checks an H.264 job's register image against its access
+    unit (nvt-h26xdec-check.c): the picture size, sequence and picture
+    words, the POC, the reference table and list against the stream's
+    decoded pictures.  A wrong word ends the job with 0x103C bit 2 (error)
+    instead of done and 0x1098 = 0x80000000 | the offset."""
+    print('%s: H.264 register image checked against the bitstream'
+          % machine)
+    qt = QTest(qemu, machine, ['-d', 'guest_errors'])
+    cam = fake_ipcam()
+    ll, desc, bs, tbl, lst = (0x01000000, 0x01010000, 0x01020000,
+                              0x01030000, 0x01031000)
+    frames = [0x01100000 + 0x10000 * i for i in range(8)]
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(au, out, poc, refs=(), muts=()):
+        """One picture as open_h26xdec programs it: out the buffer index,
+        refs the table entries (buffer index, poc) list 0 names in order."""
+        y = frames[out]
+        qt.write(bs, au)
+        qt.write(desc, struct.pack('<III', 1, bs, len(au)))
+        ents = [(frames[r], p) for r, p in refs] or [(y, poc)]
+        t = b''
+        for i in range(16):
+            a, p = ents[min(i, len(ents) - 1)]
+            t += struct.pack('<5I', p, p, a >> 3, (a + 64 * 48) >> 3,
+                             (a + 0x8000) >> 3)
+        qt.write(tbl, t)
+        qt.write(lst, bytes(range(len(refs))) + bytes(0x6C - len(refs)))
+        regs = {0x1004: 3 << 4 | 2 << 20, 0x1008: 64 << 16 | 64,
+                0x100C: 0xA009, 0x1010: 0x20, 0x1014: 0, 0x101C: poc,
+                0x1020: poc, 0x1024: tbl, 0x1028: lst, 0x102C: desc,
+                0x1030: len(au), 0x1040: y, 0x1044: y + 64 * 48,
+                0x1048: y + 0x8000, 0x180C: 0}
+        regs.update(muts)
+        qt.write(ll, cmd(0xC, 0, ll + 8) +
+                 b''.join(cmd(0, o, v) for o, v in regs.items()) +
+                 cmd(0, 0x103C, 0xFF) + cmd(0, 0x1000, 2) +
+                 cmd(0xC, 0, 0xFFFFFFF0))
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        r = (qt.readl(dec + 0x103C) & 0x1F, qt.readl(dec + 0x1098))
+        qt.writel(dec + 0x103C, 0x1F)
+        qt.writel(dec + 0x1848, 1)
+        return r
+
+    try:
+        gen = cam.H264Pattern(64, 48)
+        idr, p1, p2 = (gen.picture()[0] for _ in range(3))
+        ok = (1, 0)
+        check('an IDR whose words match its SPS / PPS: done',
+              job(idr, 0, 0), ok)
+        check('a P picture naming the IDR (POC 2, frame_num 1): done',
+              job(p1, 1, 2, [(0, 0)]), ok)
+        check('the next P with POC 6 (the stream says 4): an error, 0x1098 '
+              'names 0x101C', job(p2, 2, 6, [(1, 2)]),
+              (4, 0x80000000 | 0x101C))
+        check('and it is logged', 'top field order count: 0x6, the '
+              'bitstream gives 0x4' in qemu_log(qt), True)
+        check('a new IDR (a stream of its own) is fine again',
+              job(idr, 3, 0), ok)
+        check('its P naming a picture the stream never decoded (the table '
+              'entry at another buffer)', job(p1, 4, 2, [(5, 0)]),
+              (4, 0x80000000 | 0x1028))
+        job(idr, 3, 0)
+        check('a P written over the buffer of its own reference',
+              job(p1, 3, 2, [(3, 0)]), (4, 0x80000000 | 0x1040))
+        check('an IDR with the width 5 MBs (the SPS says 4)',
+              job(idr, 0, 0, muts={0x1004: 4 << 4 | 2 << 20}),
+              (4, 0x80000000 | 0x1004))
+        check('an IDR with POC type 0 in the sequence word (the SPS: 2)',
+              job(idr, 0, 0, muts={0x100C: 0xA001}),
+              (4, 0x80000000 | 0x100C))
+        check('an IDR with CABAC on in the picture word (the PPS: CAVLC)',
+              job(idr, 0, 0, muts={0x1010: 0x21}),
+              (4, 0x80000000 | 0x1010))
+        check('an IDR whose descriptor length 0x1030 is not its pieces\'',
+              job(idr, 0, 0, muts={0x1030: len(idr) + 4}),
+              (4, 0x80000000 | 0x1030))
+        check('the stream goes on from the last good IDR: its P is done',
+              job(p1, 1, 2, [(0, 0)]), ok)
+    finally:
+        qt.close()
+
+
 NA51068_DEI321 = 0xFD800000
 
 
@@ -9428,6 +9532,7 @@ def run(args, tmp):
         test_na51103_arb(args.qemu_aarch64, tmp)
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
+        test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
@@ -9458,6 +9563,7 @@ def run(args, tmp):
     test_nt98323_display(args.qemu, tmp)
     test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
     test_nt98323_dec(args.qemu)
+    test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
     test_nt98323_audio(args.qemu, tmp)
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
