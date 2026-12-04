@@ -177,7 +177,7 @@ def test_tick_and_timers(v):
 
 
 def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
-               w, h, addr1=None):
+               w, h, addr1=None, tc=(0, 0), rng=0):
     """The driver's shape: normal table -> update table -> NEXT_LLI."""
     b = ch * STRIDE
     be = 0xC if p & 1 else 0x3
@@ -193,8 +193,10 @@ def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
     v.slot(normal + 6, half(subch), ctrl_reg(2, ch, be, b + p // 2 * 4))
     v.slot(normal + 7, 0, ctrl_ptr(5, ch, p, LLI + upd * 8))
     v.slot(upd + 0, half(w), ctrl_reg(2, ch, be, b + L(0x18) + p // 2 * 4))
-    v.slot(upd + 1, (w - 1) << 16, ctrl_reg(2, ch, 0xF, b + L(0x190) + p * 8))
-    v.slot(upd + 2, (h - 1) << 16, ctrl_reg(2, ch, 0xF, b + L(0x194) + p * 8))
+    v.slot(upd + 1, tc[0] | (tc[0] + w - 1) << 16,
+           ctrl_reg(2, ch, 0xF, b + L(0x190) + p * 8))
+    v.slot(upd + 2, tc[1] | (tc[1] + h - 1) << 16 | rng << 30,
+           ctrl_reg(2, ch, 0xF, b + L(0x194) + p * 8))
     v.slot(upd + 3, 0, ctrl_ptr(4, ch, p, LLI + tail * 8))
     # fire
     v.slot(park, 0, ctrl_ptr(5, ch, p, LLI + normal * 8))
@@ -380,29 +382,48 @@ def sq_mbs(n, xn, yn, sz):
 
 
 def evt_map(v, addr, xn, yn):
-    got = set()
+    """{(x, y): event bits} of the MBs with any."""
+    got = {}
     for y in range(yn):
         row = v.qt.read(addr + y * 64, 64)
         for x in range(xn):
-            if (row[x // 4] >> (x % 4 * 2)) & 3 == 3:
-                got.add((x, y))
-            elif (row[x // 4] >> (x % 4 * 2)) & 3:
-                got.add(('odd', x, y))
+            e = (row[x // 4] >> (x % 4 * 2)) & 3
+            if e:
+                got[(x, y)] = e
     return got
+
+
+def mbs(*sets):
+    """{(x, y): bits} from (set, bits) pairs, later ones on top."""
+    out = {}
+    for mset, bits in sets:
+        for mb in mset:
+            out[mb] = bits
+    return out
+
+
+MD_DEFAULTS = [(0x140, 0x73320020), (0x144, 0x40000A00), (0x148, 0x4646401E),
+               (0x14C, 0)] + [(0x150 + l * 0x10 + k * 4, w) for l in range(4)
+                              for k, w in enumerate((0x7FE00020, 0x00334E72,
+                                                     0x00007F00, 0x00800C80))]
 
 
 def test_md(v, tamper):
     print('nvt-vcap316: motion detection%s' % (' (tamper=on)' if tamper else ''))
     ch = 2
     b = ch * STRIDE
-    EVT, GAU, FRM = BUF + 0x10000, BUF + 0x20000, BUF + 0x30000
+    EVT, GAU, FRM, LVL = BUF + 0x10000, BUF + 0x20000, BUF + 0x30000, BUF + 0x40000
     XN, YN, SZ = 20, 15, 16
     v.w(0x6018, 1 << 4 | 1)                 # VI0 ch2: progressive 320x240
     v.w(0x601C, 240 << 16 | 320)
     v.qt.write(EVT, b'\xee' * YN * 64)
+    v.qt.write(LVL, bytes(YN * 64))
     v.w(b + L(0x138), 0)
     v.w(b + L(0x13C), SZ | SZ << 8 | (XN - 1) << 16 | (YN - 1) << 24)
+    for off, val in MD_DEFAULTS:            # vcap_md_defaults()
+        v.w(b + L(off), val)
     v.w(b + L(0x1F0), GAU)
+    v.w(b + L(0x1F4), LVL)
     v.w(b + L(0x1F8), EVT)
     v.w(b + L(0x1FC), EVT)
     v.slot(0x50, 0, ctrl_reg(0, ch, 0x3, b))
@@ -413,19 +434,70 @@ def test_md(v, tamper):
     v.w(0x662C, 0xFFFFFFFF)
     v.w(0x6438, 1 << ch)
     v.w(0x643C, 1 << ch)                    # learning restarts
+
+    def md_frame():
+        v.w(0x6630, 1 << ch)
+        v.step_until(lambda: bool(v.r(0x6630) & 1 << ch))
+        return v.qt.readl(GAU + XN * YN * 32)
+
+    def sq(n):
+        return sq_mbs(n, XN, YN, SZ)
+
     v.step_until(lambda: bool(v.r(0x6630) & 1 << ch))
-    n = v.qt.readl(GAU + XN * YN * 32)
-    check('restart: the EVT map is the square alone',
-          evt_map(v, EVT, XN, YN), sq_mbs(n, XN, YN, SZ))
+    n0 = v.qt.readl(GAU + XN * YN * 32)
+    check('restart: no previous frame, every model new: no events',
+          evt_map(v, EVT, XN, YN), {})
     check('0x643C consumed, 0x6634 set', (v.r(0x643C) & 1 << ch, bool(v.r(0x6634) & 1 << ch)),
           (0, True))
     check('tamper flag', bool(v.r(0x662C) & 1 << ch), tamper)
-    v.w(0x6630, 1 << ch)
-    v.step_until(lambda: bool(v.r(0x6630) & 1 << ch))
-    n2 = v.qt.readl(GAU + XN * YN * 32)
-    check('the next MD frame: GAU trailer counts', n2, n + 1)
-    check('events: the square now and before',
-          evt_map(v, EVT, XN, YN), sq_mbs(n2, XN, YN, SZ) | sq_mbs(n, XN, YN, SZ))
+    rec = struct.unpack('<HHIHHHHI', v.qt.read(GAU, 20))
+    check('GAU record of MB (0, 0): valid, mean 15 and texture 1.875 (x 16), '
+          'variance sigma^2 (x 256), the initial weight',
+          rec[:5], (1, 240, 625 * 256, 30, 0x20))
+    n1 = md_frame()
+    check('the next MD frame: GAU trailer counts', n1, n0 + 1)
+    check('frame difference and the model: the square now and where the '
+          'first model has it (both bits)',
+          evt_map(v, EVT, XN, YN), mbs((sq(n0), 3), (sq(n1), 3)))
+    n2 = md_frame()
+    check('then: the square 3, where it was 2 (difference only), the first '
+          'model\'s ghost 1 (learning only)',
+          evt_map(v, EVT, XN, YN), mbs((sq(n0), 1), (sq(n1), 2), (sq(n2), 3)))
+    # the next square's MBs at level 2, whose thresholds nothing exceeds
+    lvl = bytearray(YN * 64)
+    for (x, y) in sq(n2 + 1):
+        lvl[y * 64 + x // 4] |= 2 << (x % 4 * 2)
+    v.qt.write(LVL, bytes(lvl))
+    v.w(b + L(0x158) + 2 * 0x10, 0xFF | 0x7F << 8 | 0x7FF << 16)
+    n3 = md_frame()
+    check('LVL level 2 (luma 255, texture difference 0x7FF): the square '
+          'there has no event', evt_map(v, EVT, XN, YN),
+          mbs((sq(n0), 1), (sq(n2), 2)))
+    # level 0 learns at once (alpha 32767): ghosts last a frame
+    v.qt.write(LVL, bytes(YN * 64))
+    v.w(b + L(0x150), 32767 | 1 << 16)
+    md_frame()
+    n5 = md_frame()
+    check('alpha 32767: the square and the frame-old ghost only',
+          evt_map(v, EVT, XN, YN), mbs((sq(n5 - 1), 3), (sq(n5), 3)))
+    # scene change at any foreground (0x144 [31:24] 0): every model new
+    v.w(b + L(0x144), 0x00000A00)
+    md_frame()
+    n7 = md_frame()
+    check('scene change: new models, the difference events alone',
+          evt_map(v, EVT, XN, YN), mbs((sq(n7 - 1), 2), (sq(n7), 2)))
+    v.w(b + L(0x144), 0x40000A00)
+    v.w(b + L(0x150), 0x7FE00020)
+    v.w(0x643C, 1 << ch)
+    md_frame()
+    check('0x643C again: no events', evt_map(v, EVT, XN, YN), {})
+    # output mode 3, "skip next": every second frame
+    v.w(b + L(0x14C), 3)
+    a = md_frame()
+    b2 = md_frame()
+    check('output mode 3: MD on every second frame (the trailer moves by 2)',
+          b2 - a, 2)
+    v.w(b + L(0x14C), 0)
     # a captured frame shows the square and reports MD in STATUS1
     frame_list(v, ch, 0, 0x18, 0xB0, 0x50, 0x51, FRM, 0, 0, 0x0002, 320, 64)
     v.w(0x663C, 0xFFFFFFFF)
@@ -437,10 +509,252 @@ def test_md(v, tamper):
           s1[1] & (1 << 13 | 1 << 16 | 1 << 18 | 1 << 21), want1)
     x0 = 16 + (m % 8) * 32
     line = v.qt.read(FRM + 20 * 640, 640)
-    check('the square: inverted luma in it, the ramp outside',
+    check('the square: Y 0xEB in it, the ramp outside',
           (line[(x0 + 2) * 2 + 1], line[(x0 - 2) * 2 + 1]),
-          ((255 - (x0 + 2 + 20)) & 0xFF, (x0 - 2 + 20) & 0xFF))
+          (0xEB, (x0 - 2 + 20) & 0xFF))
     v.w(0x6438, 0)
+
+
+# ---- the pipeline: source crop, masks, scaler, target crop, range ----------
+
+def clip8(x):
+    return 0 if x < 0 else 255 if x > 255 else x
+
+
+def sd_lpf(c, line, i):
+    s = 2 * (c[0] + c[1] + c[2]) + c[3]
+    if s <= 0:
+        return line[i]
+    n = len(line)
+    acc = sum(c[3 - abs(j)] * line[min(max(i + j, 0), n - 1)] for j in range(-3, 4))
+    return (acc + s // 2) // s
+
+
+def sd_plane(src, cw, chh, pw, ph, tx, ty, ow, oh, hstep, vstep, hc, vc):
+    """The model's scaler: 7-tap low-pass, then linear interpolation."""
+    hb = []
+    for y in range(chh):
+        line = src[y * cw:(y + 1) * cw]
+        lp = [sd_lpf(hc, line, x) for x in range(cw)]
+        row = []
+        for x in range(pw):
+            pos = min(tx + x, ow - 1) * hstep
+            i, fr = min(pos >> 12, cw - 1), pos & 0xFFF
+            i1 = min(i + 1, cw - 1)
+            row.append(clip8((lp[i] * (4096 - fr) + lp[i1] * fr + 2048) >> 12))
+        hb.append(row)
+    out = []
+    for y in range(ph):
+        pos = min(ty + y, oh - 1) * vstep
+        i, fr = min(pos >> 12, chh - 1), pos & 0xFFF
+        i1 = min(i + 1, chh - 1)
+        for x in range(pw):
+            col = [hb[r][x] for r in range(chh)]
+            a, bb = sd_lpf(vc, col, i), sd_lpf(vc, col, i1)
+            out.append(clip8((a * (4096 - fr) + bb * fr + 2048) >> 12))
+    return out
+
+
+PALETTE = [0x8080EB, 0x808010, 0xF05A52, 0x6EF029, 0x9210D2, 0x515B51,
+           0xA15B51, 0x3FCB69]
+EIGHTHS = [0, 2, 3, 4, 5, 6, 7, 8]
+
+
+def render(cam, scx, scy, cw, chh, cb, cr, wins, yfn):
+    """The crop's Y / Cb / Cr with the masks (x0, x1, y0, y1, colour, alpha)."""
+    pl = [[yfn(scx + x, scy + y) for y in range(chh) for x in range(cw)],
+          [cb] * (cw * chh), [cr] * (cw * chh)]
+    for (x0, x1, y0, y1, col, a) in wins:
+        pal = PALETTE[col]
+        k = EIGHTHS[a]
+        for y in range(max(y0, scy), min(y1 + 1, scy + chh)):
+            for x in range(max(x0, scx), min(x1 + 1, scx + cw)):
+                o = (y - scy) * cw + x - scx
+                for c in range(3):
+                    pl[c][o] = (pl[c][o] * (8 - k) + (pal >> (8 * c) & 0xFF) * k + 4) // 8
+    return pl
+
+
+def uyvy(pl, w, h):
+    out = bytearray()
+    for y in range(h):
+        for x in range(0, w, 2):
+            o = y * w + x
+            out += bytes([pl[1][o], pl[0][o], pl[2][o], pl[0][o + 1]])
+    return bytes(out)
+
+
+def coef_words(c):
+    return (c[0] & 0x3FF | (c[1] & 0x3FF) << 16, c[2] & 0x3FF | (c[3] & 0x3FF) << 16)
+
+
+def test_pipeline(v):
+    print('nvt-vcap316: source crop, privacy masks, scaler, target crop')
+    ch = 3
+    b = ch * STRIDE
+    cfg = VI_CFG(ch)
+    v.w(cfg, 1 << 4 | 1)                    # VI0 ch3: progressive 320x240
+    v.w(cfg + 4, 240 << 16 | 320)
+    for p in range(4):
+        v.slot(0x70 + p, 0, ctrl_reg(0, ch, 0xC if p & 1 else 0x3, b + p // 2 * 4))
+        v.ww16(b + L(0x238) + p * 2, (0x70 + p) * 8)
+        v.ww16(b + L(0x230) + p * 2, (0x70 + p) * 8)
+    for i, c in enumerate(PALETTE):
+        v.w(0x6300 + i * 4, c)
+    # masks: in the source, field lines; MASK_Y [31:28] the paths
+    wins = {0: (8, 23, 4, 11, 1, 7, 0b0010), 1: (16, 31, 8, 15, 2, 3, 0b0010),
+            2: (100, 131, 40, 55, 4, 7, 0b0001)}
+    if NA68:
+        wins[9] = (40, 47, 20, 23, 5, 5, 0b0010)  # NA51068's windows 8..15
+    for w in range(16 if NA68 else 8):
+        v.w(b + 0x28 + w * 8, 0)
+        v.w(b + 0x2C + w * 8, 0)
+    for w, (x0, x1, y0, y1, col, a, paths) in wins.items():
+        v.w(b + 0x28 + w * 8, x0 | col << 12 | x1 << 16)
+        v.w(b + 0x2C + w * 8, y0 | a << 12 | y1 << 16 | paths << 28)
+    # path 0: crop (16, 8) 256x128 scaled to 128x64, vcap_path_compute()'s
+    # step and the scaler rules' coefficients
+    SCX, SCY, SCW, SCH, OW, OH = 16, 8, 256, 128, 128, 64
+    hs, vs = (SCW - 1) * 4096 // (OW - 1), (SCH - 1) * 4096 // (OH - 1)
+    HC, VC = (0, 1, 13, 36), (0, 0, 20, 24)
+    v.w(b + L(0x68), SCX | SCW << 16)
+    v.w(b + L(0x6C), SCY | SCH << 16)
+    v.w(b + 0x08, OW | OH << 16)
+    v.w(b + L(0x88), (0x800 - hs // 2) << 14 & 0xFFFFFFFF | 0x100)
+    v.w(b + L(0x8C), hs | vs << 16)
+    hw, vw = coef_words(HC), coef_words(VC)
+    v.w(b + L(0x98), hw[0])
+    v.w(b + L(0x9C), hw[1])
+    v.w(b + L(0xA0), vw[0])
+    v.w(b + L(0xA4), vw[1])
+    # path 1: no scaling (SUBCH bit 0), crop (8, 4) 64x32, target crop
+    # (4, 2) 48x28 of it
+    v.w(b + L(0x68) + 8, 8 | 64 << 16)
+    v.w(b + L(0x6C) + 8, 4 | 32 << 16)
+    v.w(b + 0x0C, 64 | 32 << 16)
+    A0, A1 = BUF + 0x50000, BUF + 0x60000
+    v.qt.write(A0, b'\xee' * 0x8000)
+    v.qt.write(A1, b'\xee' * 0x2000)
+    frame_list(v, ch, 0, 0x140, 0x160, 0x70, 0x74, A0, 0, 0, 0x0002, OW, OH)
+    frame_list(v, ch, 1, 0x150, 0x168, 0x71, 0x75, A1, 0, 0, 0x0003, 48, 28,
+               tc=(4, 2))
+    v.w(0x6408, 1 << ch)
+    v.w(0x6404, 1 << 24)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + L(0x23A)) == 0x75 * 8)
+    v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+    cr0 = (v.rslot(0x140)[0] >> 16) & 0xFF
+    cr1 = (v.rslot(0x150)[0] >> 16) & 0xFF
+
+    def ramp(x, y):
+        return (x + y) & 0xFF
+
+    def wl(p):
+        return [w[:6] for w in wins.values() if w[6] >> p & 1]
+    pl = render(ch, SCX, SCY, SCW, SCH, 0x40 + ch * 8, cr0, wl(0), ramp)
+    sc = [sd_plane(pl[k], SCW, SCH, OW, OH, 0, 0, OW, OH, hs, vs, HC, VC)
+          for k in range(3)]
+    got = v.qt.read(A0, OW * OH * 2)
+    check('path 0: 256x128 at (16, 8) scaled to 128x64 (low-pass, linear '
+          'interpolation), its mask with it', got == uyvy(sc, OW, OH), True)
+    def cdist(a, e):
+        return min((a - e) % 256, (e - a) % 256)
+    near = sum(1 for y in range(OH) for x in range(OW)
+               if cdist(got[(y * OW + x) * 2 + 1],
+                        (SCX + SCY + (x * hs + y * vs) // 4096) & 0xFF) <= 2)
+    check('path 0: the ramp, (x + y) * 2 from (16, 8), where no mask and no '
+          'wrap', near > OW * OH * 85 // 100, True)
+    pl = render(ch, 8, 4, 64, 32, 0x40 + ch * 8 + 2, cr1, wl(1), ramp)
+    want = uyvy([[pl[k][(y + 2) * 64 + x + 4] for y in range(28) for x in range(48)]
+                 for k in range(3)], 48, 28)
+    check('path 1: crop (8, 4), target crop (4, 2) 48x28, masks 0 and 1 '
+          '(100 %%, 50 %% on top)%s; path 0\'s mask not in it' %
+          (', 9 (62.5 %)' if NA68 else ''), v.qt.read(A1, 48 * 28 * 2), want)
+    # the VI's 2:1 skip and a range conversion to 16..235: path 1 again
+    for w in wins:
+        v.w(b + 0x2C + w * 8, 0)
+    v.w(cfg, 1 << 4 | 1 | 2 << 16)
+    v.qt.write(A1, b'\xee' * 0x2000)
+    frame_list(v, ch, 1, 0x150, 0x168, 0x75, 0x77, A1, 0, 0, 0x0003, 48, 28,
+               tc=(4, 2), rng=2)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + L(0x23A)) == 0x77 * 8)
+    v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+    cr1 = (v.rslot(0x150)[0] >> 16) & 0xFF
+    pl = render(ch, 8, 4, 64, 32, 0x40 + ch * 8 + 2, cr1, [],
+                lambda x, y: (2 * x + y) & 0xFF)
+    pl = [[16 + (c * (219 if k == 0 else 224) + 127) // 255 for c in pl[k]] for k in range(3)]
+    want = uyvy([[pl[k][(y + 2) * 64 + x + 4] for y in range(28) for x in range(48)]
+                 for k in range(3)], 48, 28)
+    check('VI 2:1 skip (camera x = 2 x), TC_Y [31:30] 2: 16..235',
+          v.qt.read(A1, 48 * 28 * 2), want)
+    v.w(cfg, 1 << 4 | 1)
+    v.w(0x6408, 0)
+
+
+def md_count(v, ch, ns):
+    """MD frames of channel ch (its GAU trailer) in ns."""
+    b = ch * STRIDE
+    GAU, EVT = BUF + 0x70000, BUF + 0x71000
+    v.w(b + L(0x13C), 16 | 16 << 8 | 1 << 16 | 1 << 24)
+    v.w(b + L(0x1F0), GAU)
+    v.w(b + L(0x1F8), EVT)
+    v.w(0x6438, 1 << ch)
+    v.w(0x6630, 1 << ch)
+    v.step_until(lambda: bool(v.r(0x6630) & 1 << ch))
+    n0 = v.qt.readl(GAU + 4 * 32)
+    v.step(ns)
+    n = v.qt.readl(GAU + 4 * 32) - n0
+    v.w(0x6438, 0)
+    return n
+
+
+def test_vi_timing(v):
+    print('nvt-vcap316: VI timing, the input standard, fields')
+    ch = 3
+    b = ch * STRIDE
+    cfg = VI_CFG(ch)
+    v.w(0x6404, 1 << 24)
+    v.w(0x6408, 1 << ch)
+    v.w(cfg, 1 << 4 | 1)
+    v.w(cfg + 4, 240 << 16 | 320)
+    check('progressive, no receiver: the fps property, 25 frames a second',
+          md_count(v, ch, 1000000000) in (24, 25, 26), True)
+    v.w(cfg, 1)
+    check('interlaced, 240 lines a field: NTSC, 30 frames',
+          md_count(v, ch, 1000000000) in (29, 30, 31), True)
+    v.w(cfg + 4, 288 << 16 | 720)
+    check('interlaced, 288 lines: PAL, 25 frames',
+          md_count(v, ch, 1000000000) in (24, 25, 26), True)
+    # a field at a time: ADDR0 at the first field, ADDR1 and the frame end
+    # with the second
+    v.w(cfg + 4, 240 << 16 | 320)
+    v.w(b + L(0x68), 0)                     # no crop, no scaler
+    v.w(b + L(0x6C), 0)
+    v.w(b + 0x08, 0)
+    F0, F1 = BUF + 0x72000, BUF + 0x73000
+    v.qt.write(F0, b'\xee' * 0x100)
+    v.qt.write(F1, b'\xee' * 0x100)
+    v.slot(0x78, 0, ctrl_reg(0, ch, 0x3, b))
+    v.ww16(b + L(0x238), 0x78 * 8)
+    v.ww16(b + L(0x230), 0x78 * 8)
+    frame_list(v, ch, 0, 0x178, 0x188, 0x78, 0x79, F0, 0, 0, 0x0002, 16, 2,
+               addr1=F1)
+    v.w(0x663C, 0xFFFFFFFF)
+    v.step_until(lambda: v.rw16(b + L(0x238)) == 0x79 * 8, quantum=500000)
+    v.step(8000000)
+    check('8 ms after the load: nothing yet', (v.qt.read(F0, 2), v.qt.read(F1, 2)),
+          (b'\xee' * 2, b'\xee' * 2))
+    v.step(10000000)
+    check('18 ms (a field is 16.7 ms): field 0 in ADDR0, field 1 not yet, '
+          'no frame end', (v.qt.read(F0, 2) != b'\xee' * 2, v.qt.read(F1, 2),
+                           v.r(0x663C) >> ch & 1), (True, b'\xee' * 2, 0))
+    v.step(16000000)
+    check('34 ms: field 1 in ADDR1 (frame line 1), field 0 frame line 0, '
+          'the frame ends', (v.qt.read(F1, 2)[1], v.qt.read(F0, 2)[1],
+                             v.r(0x663C) >> ch & 1), (1, 0, 1))
+    v.w(cfg, 1 << 4 | 1)
+    v.w(0x6408, 0)
 
 
 # ---- the AHD receiver on I2C 1 (nvt-i2c at 0x2_F01D0000, SPI 42) ----------
@@ -587,6 +901,19 @@ def test_ahd_capture(qemu):
               (f0[0], f0[1], f0[3]), (0x40, 0, 1))
         check('channel 1 (slot 1: channel 1, no camera): black',
               f1, bytes([0x80, 0x10] * 4))
+        check('the camera\'s format 0x31 (1080p25): 25 frames a second',
+              md_count(v, 0, 1000000000) in (24, 25, 26), True)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98331,ahd=nvp6158c', ['-global', 'nvp6158.format=0x30'])
+    try:
+        v = Vcap(qt)
+        v.w(VI_CFG(0), 1 << 4 | 1)
+        v.w(VI_CFG(0) + 4, 2 << 16 | 16)
+        v.w(0x6408, 1)
+        v.w(0x6404, 1 << 24)
+        check('format 0x30 (1080p30): 30 frames a second',
+              md_count(v, 0, 1000000000) in (29, 30, 31), True)
     finally:
         qt.close()
 
@@ -841,6 +1168,8 @@ def main():
             if machine == 'nt98331':
                 test_lli(v)
                 test_md(v, False)
+                test_pipeline(v)
+                test_vi_timing(v)
         finally:
             qt.close()
     qt = QTest(args.qemu, 'nt98331', ['-global', 'nvt-vcap316.tamper=on'])
@@ -858,6 +1187,7 @@ def main():
             test_tick_and_timers(v)
             test_lli(v)
             test_md(v, False)
+            test_pipeline(v)
         finally:
             qt.close()
     na51068(False)

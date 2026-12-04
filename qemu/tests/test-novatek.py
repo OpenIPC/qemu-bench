@@ -4148,6 +4148,72 @@ def test_na51103_arb(qemu, tmp):
         proc.wait()
 
 
+def vcap_sections(mig):
+    """The nvt-vcap316 section's version_id, and whether the vi subsection
+    (the channels' timers) is in the stream."""
+    data = open(mig, 'rb').read()
+    vers = [struct.unpack('>I', data[m.end() + 4:m.end() + 8])[0]
+            for m in re.finditer(rb'\x0bnvt-vcap316', data)]
+    return vers, b'nvt-vcap316/vi' in data
+
+
+def test_vcap_migration(qemu, tmp):
+    """nvt-vcap316's stream stays at version 1 (so the streams from before
+    the channels had their own timers load); the timers and the field / MD
+    state are a subsection, sent while capture is on, and the frames go on
+    after a load."""
+    print('nt98331: nvt-vcap316 migration (version 1, vi subsection)')
+    mig = os.path.join(tmp, 'nt98331-vcap-idle.mig')
+    out = hmp(qemu, ['-M', 'nt98331', '-S'],
+              ['migrate file:' + mig, 'info migrate'])
+    check('idle: saved', 'completed' in out, True)
+    check('idle: version 1, no vi subsection', vcap_sections(mig), ([1], False))
+    out = hmp(qemu, ['-M', 'nt98331', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('idle: loaded back', 'error' not in out.lower() and
+          'Assertion' not in out, True)
+
+    v, gau, evt = 0x2F0700000, 0x2000000, 0x2010000
+    mon = os.path.join(tmp, 'nt98331-vcap-mon.sock')
+    mig = os.path.join(tmp, 'nt98331-vcap-run.mig')
+    args = ['-monitor', 'unix:%s,server,nowait' % mon]
+    qt = QTest(qemu, 'nt98331', args)
+    try:
+        qt.writel(v + 0x6008, 1 << 4 | 1)       # VI0 ch0 progressive
+        qt.writel(v + 0x600C, 32 << 16 | 32)
+        qt.writel(v + 0x13C, 16 | 16 << 8 | 1 << 16 | 1 << 24)
+        qt.writel(v + 0x1F0, gau)
+        qt.writel(v + 0x1F8, evt)
+        qt.writel(v + 0x6438, 1)                # MD: a frame counter in GAU
+        qt.writel(v + 0x6408, 1)
+        qt.writel(v + 0x6404, 1 << 24)
+        qt.step(100 * 1000 * 1000)
+        n0 = qt.readl(gau + 4 * 32)
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    check('capturing: version 1 and the vi subsection', vcap_sections(mig),
+          ([1], True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98331', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        # qtest's clock starts again at 0; the channel's next frame (just
+        # after 100 ms) came with the stream
+        qt.step(200 * 1000 * 1000)
+        check('after the load: the channel\'s frames go on (25 fps: 2 or 3 '
+              'from 100 to 200 ms)', qt.readl(gau + 4 * 32) - n0 in (2, 3), True)
+    finally:
+        qt.close()
+
+
 def test_na51103_gpio(qt):
     """nvt-gpio with NA51103's layout (plat-na51103_a32/nvt-gpio.h): twelve
     words per array, DIR / SET / CLR at 0x30 / 0x60 / 0x90, the interrupt
@@ -9159,6 +9225,7 @@ def run(args, tmp):
         test_na51103_dai(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
+        test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)

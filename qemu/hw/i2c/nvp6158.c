@@ -210,6 +210,20 @@ static int nvp6158_camera(Object *obj, int vport, int slot)
     return (v & 4) || !(s->cameras & (1 << ch)) ? -1 : ch;
 }
 
+/* the format code's low nibble: 0 a 30 fps format, 1 a 25 fps one */
+static int nvp6158_fps(Object *obj)
+{
+    Nvp6158State *s = NVP6158(obj);
+
+    switch (s->format & 0xF) {
+    case 0:
+        return 30;
+    case 1:
+        return 25;
+    }
+    return 0;
+}
+
 static const Property nvp6158_props[] = {
     DEFINE_PROP_UINT8("id", Nvp6158State, id, 0xA0),
     DEFINE_PROP_UINT8("format", Nvp6158State, format, 0x31),
@@ -227,6 +241,7 @@ static void nvp6158_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, nvp6158_reset);
     device_class_set_props(dc, nvp6158_props);
     XM_AHD_CLASS(klass)->camera = nvp6158_camera;
+    XM_AHD_CLASS(klass)->fps = nvp6158_fps;
 }
 
 static const TypeInfo nvp6158_info = {

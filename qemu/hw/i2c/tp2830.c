@@ -190,6 +190,12 @@ static int tp2830_camera(Object *obj, int vport, int slot)
     return s->cameras & (1 << ch) ? ch : -1;
 }
 
+/* every channel reports 1080p25 (0x03 [2:0] = 3) */
+static int tp2830_fps(Object *obj)
+{
+    return 25;
+}
+
 static const Property tp2830_props[] = {
     DEFINE_PROP_UINT8("cameras", Tp2830State, cameras, 0x0F),
 };
@@ -205,6 +211,7 @@ static void tp2830_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, tp2830_reset);
     device_class_set_props(dc, tp2830_props);
     XM_AHD_CLASS(klass)->camera = tp2830_camera;
+    XM_AHD_CLASS(klass)->fps = tp2830_fps;
 }
 
 static const TypeInfo tp2830_info = {
