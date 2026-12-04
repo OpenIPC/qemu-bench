@@ -1407,6 +1407,7 @@ static uint32_t vedu_encode(HisiVeduState *s)
 }
 
 #include "hisi-vedu-xm.c.inc"
+#include "hisi-vedu-v100.c.inc"
 
 static void vedu_v5_update_irq(HisiVeduState *s)
 {
@@ -1434,6 +1435,11 @@ static void vedu_done(void *opaque)
 {
     HisiVeduState *s = opaque;
 
+    if (s->gen == 1) {
+        s->vedu_raw |= v1_vedu_job(s);
+        v1_update_irq(s);
+        return;
+    }
     if (s->gen == 7) {
         s->vedu_raw |= xm_vedu_encode(s);
         xm_vedu_update_irq(s);
@@ -1609,6 +1615,15 @@ static uint64_t hisi_vedu_read(void *opaque, hwaddr offset, unsigned size)
     HisiVeduState *s = HISI_VEDU(opaque);
     uint32_t val;
 
+    if (s->gen == 1) {
+        val = v1_vedu_read(s, offset);
+        if (s->trace) {
+            fprintf(stderr, "vedu %p %" PRId64 " R %04x = %08x\n", s,
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000,
+                    (int)offset, val);
+        }
+        return val;
+    }
     if (s->gen == 2) {
         val = s->vedu_regs[offset / 4];
         if (s->trace) {
@@ -1650,7 +1665,13 @@ static void hisi_vedu_write(void *opaque, hwaddr offset,
     HisiVeduState *s = HISI_VEDU(opaque);
 
     if (s->trace) {
-        fprintf(stderr, "vedu W %04x : %08x\n", (int)offset, (uint32_t)val);
+        fprintf(stderr, "vedu %p %" PRId64 " W %04x : %08x\n", s,
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000, (int)offset,
+                (uint32_t)val);
+    }
+    if (s->gen == 1) {
+        v1_vedu_write(s, offset, val);
+        return;
     }
     if (s->gen == 5) {
         hisi_vedu_v5_write(s, offset, val);
@@ -1994,12 +2015,18 @@ static void hisi_jpge_write(void *opaque, hwaddr offset,
     s->jpge_regs[offset / 4] = val;
 }
 
+/*
+ * Words; byte and halfword reads too (the Hi3520 V100's hi3520_chnl.ko
+ * tests the status a byte at a time, VPU_GetIsIntOk).
+ */
 static const MemoryRegionOps hisi_vedu_ops = {
     .read = hisi_vedu_read,
     .write = hisi_vedu_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
+    .valid.min_access_size = 1,
     .valid.max_access_size = 4,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
 };
 
 static const MemoryRegionOps hisi_jpge_ops = {
@@ -2072,8 +2099,9 @@ static const Property hisi_vedu_properties[] = {
     DEFINE_PROP_UINT32("skip-min-pixels", HisiVeduState, skip_min_pixels,
                        1920 * 1088),
     /*
-     * register layout: 4 (Hi3516EV200 family), 5 (Hi3516CV610) or 7
-     * (Goke GK7206 / Xiongmai xmorca, hisi-vedu-xm.c.inc)
+     * register layout: 1 (Hi3520 V100, hisi-vedu-v100.c.inc), 2
+     * (Hi3516CV200), 4 (Hi3516EV200 family), 5 (Hi3516CV610) or 7 (Goke
+     * GK7206 / Xiongmai xmorca, hisi-vedu-xm.c.inc)
      */
     DEFINE_PROP_UINT8("gen", HisiVeduState, gen, 4),
 };
@@ -2082,8 +2110,9 @@ static void hisi_vedu_realize(DeviceState *dev, Error **errp)
 {
     HisiVeduState *s = HISI_VEDU(dev);
 
-    if (s->gen != 2 && s->gen != 4 && s->gen != 5 && s->gen != 7) {
-        error_setg(errp, "hisi-vedu: gen must be 2, 4, 5 or 7");
+    if (s->gen != 1 && s->gen != 2 && s->gen != 4 && s->gen != 5 &&
+        s->gen != 7) {
+        error_setg(errp, "hisi-vedu: gen must be 1, 2, 4, 5 or 7");
     }
 }
 

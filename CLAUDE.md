@@ -280,7 +280,13 @@ ARM926 slave the system controller releases), boot from parallel CFI NOR
 with an ITCM behind the boot alias, two DDR windows and a VIC per core are
 outside what `HisiSoCConfig` expresses, and adding fields for one 2008 die
 would only grow the shared struct. It still reuses the family's devices
-(`hisi-sysctl`, `hisi-regbank`) rather than copies of them.
+(`hisi-sysctl`, `hisi-regbank`) rather than copies of them, and its video
+blocks extend the later generations' models where the hardware is related
+(`hisi-tde-v100` in `hisi-tde.c`, `hisi-vedu` gen 1 in
+`hisi-vedu-v100.c.inc`); its VIU, VOU, PCI host and H2GMAC have files of
+their own. Its drivers test status registers with byte reads
+(`hi3520_chnl.ko`) and mark jobs running only after starting them, so
+completions must take hardware-like time.
 
 Non-HiSilicon families have their own table and init instead of
 `HisiSoCConfig` slots: Xiongmai XM510/XM530/XM550 (`hw/arm/xiongmai.c`,

@@ -55,6 +55,44 @@
  * resize filters (nearest sampling), deflicker, colour space matrices,
  * colourize, macroblock YCbCr sources and sub-byte formats (logged).
  *
+ * hisi-tde-v100 is the Hi3520 V100's TDE (driver "TDE_MAIN_VERSION
+ * v2.0.0.0", tde.ko of the SDVR611Z firmware, 2010), the generation before:
+ * the same node idea and operation registers 0..30 with the same fields,
+ * shared by the chip's two CPUs (base 0x20140000, VIC source 18 on both
+ * VICs). Its differences, all from that driver (TdeHalSubJob,
+ * TdeHalCtlFifoIntStats, TdeHalNodeMakeNd, TdeHalNodeSet*):
+ *   - 31 operation registers; a node's update mask is 32 bits and its tail
+ *     8 bytes (next node's address, next node's mask);
+ *   - RSZ_STEP holds both steps, horizontal [15:0] and vertical [31:16];
+ *   - no ARGB order, colour-key mask or blend registers: ARGB order, all
+ *     key bits compared, and blend modes 2 / 3 are source over: the
+ *     foreground's alpha (times the global alpha) over the background;
+ *   - alphas the driver writes into registers (global alpha, COLOR_CONV's
+ *     1-bit alpha expansion, the key's alpha) are 0..128, not 0..255;
+ *   - the fill colour of a non-quick fill (S2_FILL) is ARGB8888 whatever
+ *     the surface's format;
+ *   - macroblock nodes (INS [18]; formats 24..29, the slave's DSU
+ *     composing its live-view mosaic from the semi-planar captures): one
+ *     plane of a semi-planar picture copied, or resized as the RGB ops
+ *     are, from S1 (INS src1 1) or S2 (src2 1) to the target; INS [17:15]
+ *     mode 0 is a luma plane (a byte a sample), mode 2 a chroma plane
+ *     (a Cb/Cr pair a sample); the source size is S2_SIZE;
+ *   - jobs go through a page shared by the CPUs at +0x2000, one set of
+ *     registers per CPU c (master 0, slave 1); each CPU also has its own
+ *     copy of the control page at +0x800 + 0x1000 * c, which the driver
+ *     only initialises (plain storage here; +0x814 bit 0 is busy):
+ *       0x2000 + 4c     busy: 1 when CPU c cannot queue another job
+ *       0x2008 + 4c     start (written last, with 0): queue the job
+ *       0x2010 + 0x10c  INDEX: the job's handle [23:0] and slot [31:24]
+ *       0x2014 + 0x10c  NADDR: its first node; 0x201c + 0x10c its mask
+ *       0x2030 + 4c     completions waiting for CPU c
+ *       0x2038 + 0xc*c  the nodes the oldest of them ran
+ *       0x2040 + 0xc*c  its INDEX word; reading it takes it off the queue
+ *     The interrupt handler reads those three until the count is 0 and
+ *     writes nothing, so a read of 0x2040 is what acknowledges; CPU c's
+ *     interrupt (output c) is high while it has completions waiting. Jobs
+ *     of both CPUs run one at a time, in the order they were queued.
+ *
  * Copyright (c) 2026 OpenIPC
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -72,6 +110,7 @@
 #include "system/dma.h"
 
 #define TYPE_HISI_TDE "hisi-tde"
+#define TYPE_HISI_TDE_V100 "hisi-tde-v100"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiTdeState, HISI_TDE)
 
 #define TDE_SIZE            0x10000
@@ -98,6 +137,20 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiTdeState, HISI_TDE)
 /* pixels run per timer callback: a longer list goes on in the next one,
  * the block busy meanwhile, so a guest's list cannot hold the main loop */
 #define TDE_BUDGET_PX       (1 << 22)
+
+/* hisi-tde-v100 */
+#define V100_NODE_REGS      31
+#define V100_FIFO           0x2000
+#define V100_QUEUE          8       /* jobs queued, both CPUs: 1 + 4 used */
+#define V100_CPU_DEPTH      4       /* the slave's FIFO depth */
+#define V100_DONE           8
+/*
+ * A job's completion comes as long after its start as the engine takes,
+ * 5 ns a pixel (50 us at least): the driver marks a slot running only
+ * after its start, and a completion for a slot not running is a panic.
+ */
+#define V100_NS_PER_PX      5
+#define V100_MIN_NS         50000
 
 /* node register indices */
 enum {
@@ -150,6 +203,25 @@ struct HisiTdeState {
     uint32_t status;
     bool trace;
 
+    /*
+     * hisi-tde-v100: the slave's control page, the job registers each CPU
+     * writes (INDEX, NADDR, 0x18, UPDATE), the jobs queued (oldest first,
+     * the running one at 0 while run_cpu >= 0) and each CPU's completions
+     * (INDEX word, node count)
+     */
+    bool v100;
+    qemu_irq irq1;
+    uint32_t ctl1[TDE_CTL_NREGS];
+    uint32_t fifo[2][4];
+    uint32_t q_index[V100_QUEUE], q_naddr[V100_QUEUE], q_update[V100_QUEUE];
+    uint8_t q_cpu[V100_QUEUE];
+    uint32_t q_len;
+    int32_t run_cpu;
+    bool run_done;              /* the job ran; its completion is due */
+    uint64_t run_px;
+    uint32_t done_index[2][V100_DONE], done_nodes[2][V100_DONE];
+    uint32_t done_len[2];
+
     /* decoded 16-bit pixels (A << 24 | R << 16 | G << 8 | B) for recent
      * format / order / alpha settings: a full-screen blit then costs a
      * lookup a pixel.  Derived state, rebuilt as needed, not migrated. */
@@ -175,7 +247,17 @@ typedef struct TdePix {
 
 static uint32_t *ctlreg(HisiTdeState *s, hwaddr addr)
 {
+    if (s->v100 && addr >= 0x1000) {
+        return &s->ctl1[(addr - 0x1000 - TDE_CTL_BASE) / 4];
+    }
     return &s->ctl[(addr - TDE_CTL_BASE) / 4];
+}
+
+/* an alpha the V100 driver halved into a register (0..128) at 0..255 */
+static int alpha_reg(HisiTdeState *s, uint32_t v)
+{
+    v &= 0xff;
+    return s->v100 ? MIN(v * 255 / 128, 255) : v;
 }
 
 /*
@@ -186,6 +268,12 @@ static uint32_t *ctlreg(HisiTdeState *s, hwaddr addr)
 static void tde_update_irq(HisiTdeState *s)
 {
     uint32_t v = *ctlreg(s, TDE_INT);
+
+    if (s->v100) {
+        qemu_set_irq(s->irq, s->done_len[0] > 0);
+        qemu_set_irq(s->irq1, s->done_len[1] > 0);
+        return;
+    }
 
     qemu_set_irq(s->irq, ((v >> 16) & v & 0x7fff) || (v & TDE_INT_ERROR));
 }
@@ -322,7 +410,7 @@ static TdePix decode_pix(HisiTdeState *s, const TdeSurf *sf, uint32_t v)
                 uint32_t conv = s->node[R_COLOR_CONV];
 
                 ch[0] = sf->alpha_exp ?
-                    (set ? (conv >> 24) & 0xff : (conv >> 16) & 0xff) :
+                    alpha_reg(s, set ? conv >> 24 : conv >> 16) :
                     (set ? 255 : 0);
             }
             shift += bits;
@@ -449,7 +537,7 @@ static void surf_lut(HisiTdeState *s, TdeSurf *sf)
     if (sf->fmt > F_ARGB8888 || fmt_bits(sf->fmt) != 16) {
         return;
     }
-    key = sf->fmt | sf->order << 5 | sf->alpha_exp << 10 |
+    key = sf->fmt | sf->order << 5 | sf->alpha_exp << 10 | s->v100 << 27 |
           (sf->alpha_exp ? (s->node[R_COLOR_CONV] >> 16) << 11 : 0);
     for (k = 0; k < ARRAY_SIZE(s->lut); k++) {
         if (s->lut[k].valid && s->lut[k].key == key) {
@@ -540,6 +628,18 @@ static int blend_factor(int mode, int a1, int a2, int c1, int c2)
 static TdePix blend(HisiTdeState *s, TdePix p1, TdePix p2)
 {
     uint32_t ab = s->node[R_ALPHA_BLEND];
+
+    if (s->v100) {
+        /* source over: foreground (src2) alpha times the global alpha */
+        int a = p2.a * alpha_reg(s, s->node[R_ALU] >> 13) / 255;
+
+        return (TdePix){
+            clamp255(a + (p1.a * (255 - a) + 127) / 255),
+            clamp255((p2.r * a + p1.r * (255 - a) + 127) / 255),
+            clamp255((p2.g * a + p1.g * (255 - a) + 127) / 255),
+            clamp255((p2.b * a + p1.b * (255 - a) + 127) / 255),
+        };
+    }
     int ga = (s->node[R_ALU] >> 13) & 0xff;
     int m1 = ab & 0xf, m2 = (ab >> 8) & 0xf;
     int a1 = 255, a2 = 255;
@@ -574,7 +674,7 @@ static bool keyed(HisiTdeState *s, TdePix p)
 {
     uint32_t alu = s->node[R_ALU];
     uint32_t mn = s->node[R_CK_MIN], mx = s->node[R_CK_MAX];
-    uint32_t mask = s->node[R_CK_MASK];
+    uint32_t mask = s->v100 ? 0xffffffff : s->node[R_CK_MASK];
     int ch[4] = { p.b, p.g, p.r, p.a };       /* field order B G R A */
 
     for (int i = 0; i < 4; i++) {
@@ -583,6 +683,11 @@ static bool keyed(HisiTdeState *s, TdePix p)
         int v = ch[i] & m;
         int lo = ((mn >> (8 * i)) & 0xff) & m;
         int hi = ((mx >> (8 * i)) & 0xff) & m;
+
+        if (i == 3) {
+            lo = alpha_reg(s, lo);
+            hi = alpha_reg(s, hi);
+        }
         bool in = v >= lo && v <= hi;
 
         if (mode == 2) {
@@ -630,6 +735,73 @@ static bool tde_quick(HisiTdeState *s, int w, int h)
     return ok;
 }
 
+/*
+ * hisi-tde-v100: a macroblock node, one plane of a semi-planar picture
+ * (see the header); false on a bus error
+ */
+static bool tde_mb_node(HisiTdeState *s, int w, int h)
+{
+    uint32_t ins = s->node[R_INS];
+    int bpp = ((ins >> 15) & 7) == 2 ? 2 : 1;
+    bool from1 = (ins & 7) == SRC_BMP;
+    uint32_t sz = s->node[R_S2_SIZE];
+    int sw = sz & 0xfff, sh = (sz >> 16) & 0xfff;
+    bool resize = ins & (1u << 6);
+    uint32_t st = s->node[R_RSZ_STEP];
+    uint32_t xo = s->node[R_RSZ_X_OFST], yo = s->node[R_RSZ_Y_OFST];
+    int64_t hstep = 4096, vstep = 4096, xofs = 0, yofs = 0;
+    TdeSurf src, dst;
+    g_autofree uint8_t *srow = NULL, *drow = NULL;
+    int srow_y = -1;
+
+    if (!from1 && ((ins >> 3) & 3) != SRC_BMP) {
+        qemu_log_mask(LOG_UNIMP, "hisi-tde: macroblock node 0x%08x not "
+                      "modelled\n", ins);
+        return true;
+    }
+    if (!resize || !sw || !sh) {
+        sw = w;
+        sh = h;
+    } else {
+        hstep = (st & 0xffff) ? (st & 0xffff) : (int64_t)sw * 4096 / w;
+        vstep = (st >> 16) ? (st >> 16) : (int64_t)sh * 4096 / h;
+        xofs = (xo & 0x10000) ? -(int64_t)(xo & 0xffff) : (xo & 0xffff);
+        yofs = (yo & 0x10000) ? -(int64_t)(yo & 0xffff) : (yo & 0xffff);
+    }
+    surf_from(s, &src, from1 ? R_S1_ADDR : R_S2_ADDR,
+              from1 ? R_S1_TYPE : R_S2_TYPE, from1 ? R_S1_XY : R_S2_XY,
+              0, sw, sh);
+    surf_from(s, &dst, R_TAR_ADDR, R_TAR_TYPE, R_TAR_XY, 16, w, h);
+    srow = g_malloc((size_t)sw * bpp);
+    drow = g_malloc((size_t)w * bpp);
+    for (int k = 0; k < h; k++) {
+        int j = scan_row(s, k, h);
+        int sy = resize ? (int)((yofs + j * vstep) >> 12) : j;
+
+        sy = sy < 0 ? 0 : sy >= sh ? sh - 1 : sy;
+        if (sy != srow_y) {
+            if (!row_read(&src, sy, sw, bpp, srow)) {
+                return false;
+            }
+            srow_y = sy;
+        }
+        if (!resize) {
+            memcpy(drow, srow, (size_t)w * bpp);
+        } else {
+            for (int i = 0; i < w; i++) {
+                int sx = (int)((xofs + i * hstep) >> 12);
+
+                sx = sx < 0 ? 0 : sx >= sw ? sw - 1 : sx;
+                memcpy(drow + (size_t)i * bpp, srow + (size_t)sx * bpp, bpp);
+            }
+        }
+        if (!row_write(&dst, j, w, bpp, drow)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 /* one node; false on a bus error.  Row by row, so the buffers are a row
  * of each surface whatever the size. */
 static bool tde_run_node(HisiTdeState *s)
@@ -641,8 +813,8 @@ static bool tde_run_node(HisiTdeState *s)
     int s1mod = ins & 7, s2mod = (ins >> 3) & 3;
     int alumode = alu & 0xf;
     int alpha_from = (s->node[R_TAR_TYPE] >> 22) & 3;
-    int ga = (alu >> 13) & 0xff;
-    TdeSurf dst, s1 = { 0 }, s2 = { 0 };
+    int ga = alpha_reg(s, alu >> 13);
+    TdeSurf dst, s1 = { 0 }, s2 = { 0 }, fill = { .fmt = F_ARGB8888 };
     int db, b1 = 0, b2 = 0, s2w = 0, s2h = 0, b2row = -1;
     uint8_t *dbuf, *b1buf = NULL, *b2buf = NULL;
     int64_t hstep = 4096, vstep = 4096, xofs = 0, yofs = 0;
@@ -663,6 +835,9 @@ static bool tde_run_node(HisiTdeState *s)
     }
     if (s1mod == SRC_QFILL || s1mod == SRC_QCOPY) {
         return tde_quick(s, w, h);
+    }
+    if (s->v100 && (ins & (1u << 18))) {
+        return tde_mb_node(s, w, h);
     }
 
     surf_from(s, &dst, R_TAR_ADDR, R_TAR_TYPE, R_TAR_XY, 16, w, h);
@@ -704,10 +879,12 @@ static bool tde_run_node(HisiTdeState *s)
     if (resize && s2mod == SRC_BMP) {
         uint32_t xo = s->node[R_RSZ_X_OFST], yo = s->node[R_RSZ_Y_OFST];
 
-        hstep = s->node[R_RSZ_STEP] ? s->node[R_RSZ_STEP] :
-                (int64_t)s2w * 4096 / w;
-        vstep = s->node[R_RSZ_VSTEP] ? s->node[R_RSZ_VSTEP] :
-                (int64_t)s2h * 4096 / h;
+        uint32_t st = s->node[R_RSZ_STEP];
+        uint32_t hs = s->v100 ? st & 0xffff : st;
+        uint32_t vs = s->v100 ? st >> 16 : s->node[R_RSZ_VSTEP];
+
+        hstep = hs ? hs : (int64_t)s2w * 4096 / w;
+        vstep = vs ? vs : (int64_t)s2h * 4096 / h;
         xofs = (xo & 0x10000) ? -(int64_t)(xo & 0xffff) : (xo & 0xffff);
         yofs = (yo & 0x10000) ? -(int64_t)(yo & 0xffff) : (yo & 0xffff);
     }
@@ -780,7 +957,7 @@ static bool tde_run_node(HisiTdeState *s)
                 p1 = decode_pix(s, &s1, load_raw(b1buf + (size_t)i * b1, b1));
             }
             if (s2mod == SRC_FILL) {
-                p2 = decode_pix(s, &s2, s->node[R_S2_FILL]);
+                p2 = decode_pix(s, s->v100 ? &fill : &s2, s->node[R_S2_FILL]);
             } else if (have2) {
                 int sx = s2mod == SRC_PATTERN ? i % s2w :
                          resize ? (int)((xofs + i * hstep) >> 12) : i;
@@ -863,8 +1040,44 @@ static bool tde_run_node(HisiTdeState *s)
     return ok;
 }
 
+static void v100_kick(HisiTdeState *s);
+
 static void tde_finish(HisiTdeState *s)
 {
+    if (s->v100) {
+        int c = s->run_cpu;
+
+        if (c < 0) {
+            return;
+        }
+        if (!s->run_done) {
+            /* ran: the completion when the engine would have finished */
+            s->run_done = true;
+            timer_mod(s->run, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      MAX(V100_MIN_NS, s->run_px * V100_NS_PER_PX));
+            return;
+        }
+        s->run_done = false;
+        /* the job's completion to its CPU, then the next job */
+        if (s->done_len[c] < V100_DONE) {
+            s->done_index[c][s->done_len[c]] = s->q_index[0];
+            s->done_nodes[c][s->done_len[c]] = s->nodes_done;
+            s->done_len[c]++;
+        } else {
+            qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: CPU %d left %d "
+                          "completions unread, one lost\n", c, V100_DONE);
+        }
+        s->next_addr = 0;
+        s->run_cpu = -1;
+        s->q_len--;
+        memmove(s->q_index, s->q_index + 1, s->q_len * 4);
+        memmove(s->q_naddr, s->q_naddr + 1, s->q_len * 4);
+        memmove(s->q_update, s->q_update + 1, s->q_len * 4);
+        memmove(s->q_cpu, s->q_cpu + 1, s->q_len);
+        tde_update_irq(s);
+        v100_kick(s);
+        return;
+    }
     s->next_addr = 0;
     *ctlreg(s, TDE_STA) &= ~1u;
     *ctlreg(s, TDE_INT) |= s->status;
@@ -881,6 +1094,14 @@ static void tde_run(void *opaque)
     HisiTdeState *s = HISI_TDE(opaque);
     uint64_t px = 0;
 
+    int nregs = s->v100 ? V100_NODE_REGS : TDE_NODE_REGS;
+    int tail = s->v100 ? 2 : 3;
+
+    if (s->v100 && s->run_done) {
+        tde_finish(s);                  /* the completion, now due */
+        return;
+    }
+
     while (s->next_addr && s->nodes_done < TDE_MAX_NODES) {
         uint32_t words[TDE_NODE_REGS + 3];
         uint64_t update = s->next_update;
@@ -893,23 +1114,26 @@ static void tde_run(void *opaque)
                       TDE_RUN_NS);
             return;
         }
-        for (int r = 0; r < TDE_NODE_REGS; r++) {
+        for (int r = 0; r < nregs; r++) {
             cnt += (update >> r) & 1;
         }
         if (dma_memory_read(&address_space_memory, addr, words,
-                            (cnt + 3) * 4, MEMTXATTRS_UNSPECIFIED)) {
+                            (cnt + tail) * 4, MEMTXATTRS_UNSPECIFIED)) {
             s->status |= TDE_INT_ERROR;
             break;
         }
-        for (int r = 0, k = 0; r < TDE_NODE_REGS; r++) {
+        for (int r = 0, k = 0; r < nregs; r++) {
             if ((update >> r) & 1) {
                 s->node[r] = le32_to_cpu(words[k++]);
             }
         }
-        *ctlreg(s, TDE_AQ_ADDR) = addr;
+        if (!s->v100) {
+            *ctlreg(s, TDE_AQ_ADDR) = addr;
+        }
         s->nodes_done++;
         ts = s->node[R_TS_SIZE];
         px += (uint64_t)(ts & 0xfff) * ((ts >> 16) & 0xfff) + 1;
+        s->run_px += (uint64_t)(ts & 0xfff) * ((ts >> 16) & 0xfff) + 1;
         if (!tde_run_node(s)) {
             qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: bus error in the "
                           "surfaces of node 0x%x\n", addr);
@@ -918,7 +1142,8 @@ static void tde_run(void *opaque)
         }
         s->next_addr = le32_to_cpu(words[cnt]);
         s->next_update = le32_to_cpu(words[cnt + 1]) |
-                         (uint64_t)le32_to_cpu(words[cnt + 2]) << 32;
+                         (s->v100 ? 0 :
+                          (uint64_t)le32_to_cpu(words[cnt + 2]) << 32);
     }
     if (s->next_addr && s->nodes_done >= TDE_MAX_NODES) {
         qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: list longer than %d "
@@ -927,11 +1152,110 @@ static void tde_run(void *opaque)
     tde_finish(s);
 }
 
+/* start the oldest queued job when the engine is free */
+static void v100_kick(HisiTdeState *s)
+{
+    if (s->run_cpu >= 0 || !s->q_len) {
+        return;
+    }
+    s->run_cpu = s->q_cpu[0];
+    s->next_addr = s->q_naddr[0];
+    s->next_update = s->q_update[0];
+    s->nodes_done = 0;
+    s->status = 0;
+    s->run_done = false;
+    s->run_px = 0;
+    timer_mod(s->run, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + TDE_RUN_NS);
+}
+
+/* jobs of CPU c queued or running */
+static int v100_jobs(HisiTdeState *s, int c)
+{
+    int n = 0;
+
+    for (uint32_t i = 0; i < s->q_len; i++) {
+        n += s->q_cpu[i] == c;
+    }
+    return n;
+}
+
+static uint64_t v100_fifo_read(HisiTdeState *s, hwaddr off)
+{
+    for (int c = 0; c < 2; c++) {
+        if (off == 0x00 + 4 * c) {
+            return v100_jobs(s, c) >= V100_CPU_DEPTH;
+        }
+        if (off == 0x30 + 4 * c) {
+            return s->done_len[c];
+        }
+        if (off == 0x38 + 0xc * c) {
+            return s->done_len[c] ? s->done_nodes[c][0] & 0xff : 0;
+        }
+        if (off == 0x40 + 0xc * c) {
+            uint32_t v;
+
+            if (!s->done_len[c]) {
+                return 0;
+            }
+            v = s->done_index[c][0];
+            s->done_len[c]--;
+            memmove(s->done_index[c], s->done_index[c] + 1,
+                    s->done_len[c] * 4);
+            memmove(s->done_nodes[c], s->done_nodes[c] + 1,
+                    s->done_len[c] * 4);
+            tde_update_irq(s);
+            return v;
+        }
+        if (off >= 0x10 + 0x10 * c && off < 0x20 + 0x10 * c) {
+            return s->fifo[c][(off & 0xf) >> 2];
+        }
+    }
+    return 0;
+}
+
+static void v100_fifo_write(HisiTdeState *s, hwaddr off, uint32_t val)
+{
+    for (int c = 0; c < 2; c++) {
+        if (off == 0x08 + 4 * c) {
+            if (s->q_len >= V100_QUEUE || v100_jobs(s, c) >= V100_CPU_DEPTH) {
+                qemu_log_mask(LOG_GUEST_ERROR, "hisi-tde: CPU %d queued a "
+                              "job while busy, dropped\n", c);
+                return;
+            }
+            s->q_index[s->q_len] = s->fifo[c][0];
+            s->q_naddr[s->q_len] = s->fifo[c][1];
+            s->q_update[s->q_len] = s->fifo[c][3];
+            s->q_cpu[s->q_len] = c;
+            s->q_len++;
+            v100_kick(s);
+            return;
+        }
+        if (off >= 0x10 + 0x10 * c && off < 0x20 + 0x10 * c) {
+            s->fifo[c][(off & 0xf) >> 2] = val;
+            return;
+        }
+    }
+}
+
 static uint64_t tde_read(void *opaque, hwaddr addr, unsigned size)
 {
     HisiTdeState *s = HISI_TDE(opaque);
 
     addr &= ~3;
+    if (s->v100) {
+        hwaddr page = addr & 0xfff;
+
+        if (addr >= V100_FIFO && addr < V100_FIFO + 0x1000) {
+            return v100_fifo_read(s, addr - V100_FIFO);
+        }
+        if (addr < 0x2000 && page == TDE_STA) {
+            return v100_jobs(s, addr >> 12) > 0;
+        }
+        if (addr < 0x2000 && page >= TDE_CTL_BASE &&
+            page < TDE_CTL_BASE + TDE_CTL_NREGS * 4) {
+            return *ctlreg(s, addr);
+        }
+    }
     if (addr < TDE_NODE_REGS * 4) {
         return s->node[addr / 4];
     }
@@ -947,6 +1271,20 @@ static void tde_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
     uint32_t *r;
 
     addr &= ~3;
+    if (s->v100) {
+        hwaddr page = addr & 0xfff;
+
+        if (addr >= V100_FIFO && addr < V100_FIFO + 0x1000) {
+            v100_fifo_write(s, addr - V100_FIFO, val);
+        } else if (addr < 0x2000 && page >= TDE_CTL_BASE &&
+                   page < TDE_CTL_BASE + TDE_CTL_NREGS * 4 &&
+                   page != TDE_STA) {
+            *ctlreg(s, addr) = val;     /* set up at open; storage */
+        } else if (addr < TDE_NODE_REGS * 4) {
+            s->node[addr / 4] = val;
+        }
+        return;
+    }
     if (addr < TDE_NODE_REGS * 4) {
         s->node[addr / 4] = val;
         return;
@@ -1005,6 +1343,13 @@ static void tde_reset(DeviceState *dev)
     s->next_update = 0;
     s->nodes_done = 0;
     s->status = 0;
+    memset(s->ctl1, 0, sizeof(s->ctl1));
+    memset(s->fifo, 0, sizeof(s->fifo));
+    s->q_len = 0;
+    s->run_cpu = -1;
+    s->run_done = false;
+    s->run_px = 0;
+    memset(s->done_len, 0, sizeof(s->done_len));
     tde_update_irq(s);
 }
 
@@ -1036,6 +1381,51 @@ static int tde_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool tde_v100_needed(void *opaque)
+{
+    return HISI_TDE(opaque)->v100;
+}
+
+static int tde_v100_post_load(void *opaque, int version_id)
+{
+    HisiTdeState *s = HISI_TDE(opaque);
+
+    if (s->q_len > V100_QUEUE || s->done_len[0] > V100_DONE ||
+        s->done_len[1] > V100_DONE || s->run_cpu < -1 || s->run_cpu > 1) {
+        return -EINVAL;
+    }
+    for (uint32_t i = 0; i < s->q_len; i++) {
+        if (s->q_cpu[i] > 1) {
+            return -EINVAL;
+        }
+    }
+    return 0;
+}
+
+static const VMStateDescription vmstate_tde_v100 = {
+    .name = TYPE_HISI_TDE "/v100",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = tde_v100_needed,
+    .post_load = tde_v100_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(ctl1, HisiTdeState, TDE_CTL_NREGS),
+        VMSTATE_UINT32_2DARRAY(fifo, HisiTdeState, 2, 4),
+        VMSTATE_UINT32_ARRAY(q_index, HisiTdeState, V100_QUEUE),
+        VMSTATE_UINT32_ARRAY(q_naddr, HisiTdeState, V100_QUEUE),
+        VMSTATE_UINT32_ARRAY(q_update, HisiTdeState, V100_QUEUE),
+        VMSTATE_UINT8_ARRAY(q_cpu, HisiTdeState, V100_QUEUE),
+        VMSTATE_UINT32(q_len, HisiTdeState),
+        VMSTATE_INT32(run_cpu, HisiTdeState),
+        VMSTATE_BOOL(run_done, HisiTdeState),
+        VMSTATE_UINT64(run_px, HisiTdeState),
+        VMSTATE_UINT32_2DARRAY(done_index, HisiTdeState, 2, V100_DONE),
+        VMSTATE_UINT32_2DARRAY(done_nodes, HisiTdeState, 2, V100_DONE),
+        VMSTATE_UINT32_ARRAY(done_len, HisiTdeState, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_tde = {
     .name = TYPE_HISI_TDE,
     .version_id = 1,
@@ -1050,6 +1440,10 @@ static const VMStateDescription vmstate_tde = {
         VMSTATE_UINT32(status, HisiTdeState),
         VMSTATE_TIMER_PTR(run, HisiTdeState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_tde_v100,
+        NULL
     }
 };
 
@@ -1063,6 +1457,16 @@ static void tde_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_tde;
 }
 
+/* the Hi3520 V100 generation: a second interrupt output, for the slave */
+static void tde_v100_init(Object *obj)
+{
+    HisiTdeState *s = HISI_TDE(obj);
+
+    s->v100 = true;
+    s->run_cpu = -1;
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq1);
+}
+
 static const TypeInfo tde_types[] = {
     {
         .name           = TYPE_HISI_TDE,
@@ -1070,6 +1474,11 @@ static const TypeInfo tde_types[] = {
         .instance_size  = sizeof(HisiTdeState),
         .instance_init  = tde_init,
         .class_init     = tde_class_init,
+    },
+    {
+        .name           = TYPE_HISI_TDE_V100,
+        .parent         = TYPE_HISI_TDE,
+        .instance_init  = tde_v100_init,
     },
 };
 

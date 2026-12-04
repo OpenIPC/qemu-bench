@@ -288,13 +288,15 @@ cp qemu/hw/misc/hisi-fmc.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-himci.c        "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-regbank.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-ipcm.c         "$QEMU_DIR/hw/misc/"
+cp qemu/hw/pci-host/hisi-hi3520v100-pci.c "$QEMU_DIR/hw/pci-host/"
+cp qemu/hw/ide/atp862x.c            "$QEMU_DIR/hw/ide/"
 cp qemu/hw/misc/hisi-pwm.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-aiao.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/audio/tlv320aic31.c      "$QEMU_DIR/hw/audio/"
 cp qemu/hw/audio/nau88c10.c         "$QEMU_DIR/hw/audio/"
 cp qemu/hw/misc/xm-aiao.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-sfc350.c      "$QEMU_DIR/hw/misc/"
-cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-vedu.c qemu/hw/misc/hisi-vedu-xm.c.inc qemu/hw/misc/hisi-vedu-v100.c.inc "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vpss.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vi.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vgs.c          "$QEMU_DIR/hw/misc/"
@@ -306,6 +308,8 @@ cp qemu/hw/misc/hisi-hdmitx.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-jpgd.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-vdec.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-tde.c          "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-vou-v100.c     "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/hisi-viu-v100.c     "$QEMU_DIR/hw/misc/"
 # XMedia lotus SPC030 media (GK7206 xmorca): VI, VPSS, VGS
 cp qemu/hw/misc/lotus-vi.c qemu/hw/misc/lotus-vpss.c qemu/hw/misc/lotus-vgs.c \
                                     "$QEMU_DIR/hw/misc/"
@@ -330,6 +334,7 @@ cp qemu/hw/misc/hisi-xmsp804.c     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-ddrc-v1.c     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/net/hisi-femac.c         "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/hisi-gmac.c          "$QEMU_DIR/hw/net/"
+cp qemu/hw/net/hisi-h2gmac.c        "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/hisi-hieth-sf.c      "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/ftgmac030.c          "$QEMU_DIR/hw/net/"
 cp qemu/hw/i2c/hisi-i2c.c          "$QEMU_DIR/hw/i2c/"
@@ -507,6 +512,32 @@ if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
         /^    select SPLIT_IRQ$/ a\\    select BITBANG_I2C
     }" "$QEMU_DIR/hw/arm/Kconfig"
     echo "  hw/arm/Kconfig: added select BITBANG_I2C to HISILICON"
+fi
+# its PCI host (SATA on the bus)
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select PCI$"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select BITBANG_I2C$/ a\\    select PCI
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select PCI to HISILICON"
+fi
+# and the Acard ATP862x SATA controller on it (AHCI, patch 0033)
+if ! awk '/^config HISILICON$/,/^$/' "$QEMU_DIR/hw/arm/Kconfig" \
+        | grep -q "select AHCI_ICH9"; then
+    sed -i "/^config HISILICON$/,/^$/ {
+        /^    select PCI$/ a\\    select AHCI_ICH9
+    }" "$QEMU_DIR/hw/arm/Kconfig"
+    echo "  hw/arm/Kconfig: added select AHCI_ICH9 to HISILICON"
+fi
+if ! grep -q "'atp862x.c'" "$QEMU_DIR/hw/ide/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISILICON', 'CONFIG_AHCI_ICH9'], if_true: files('atp862x.c'))" \
+        >> "$QEMU_DIR/hw/ide/meson.build"
+    echo "  hw/ide/meson.build: added atp862x.c"
+fi
+if ! grep -q "'hisi-hi3520v100-pci.c'" "$QEMU_DIR/hw/pci-host/meson.build"; then
+    echo "system_ss.add(when: ['CONFIG_HISILICON', 'CONFIG_PCI'], if_true: files('hisi-hi3520v100-pci.c'))" \
+        >> "$QEMU_DIR/hw/pci-host/meson.build"
+    echo "  hw/pci-host/meson.build: added hisi-hi3520v100-pci.c"
 fi
 
 # Xiongmai XM510/XM530/XM550: a family of its own (hw/arm/xiongmai.c), not
@@ -1268,8 +1299,9 @@ fi
 # hisi-pwm, the PWM controller every HiSilicon IPC part carries;
 # hisi-vou / hisi-hdmitx, the Hi3536CV100 / DV100 and Hi3520DV200 display
 # and HDMI TX; hisi-jpgd, their JPEG decoder, on the shared jpeg-dec.c;
-# hisi-tde, the Hi3536CV100's node-list 2D engine
-for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c hisi-tde.c; do
+# hisi-tde, the Hi3536CV100's node-list 2D engine (and the Hi3520 V100's);
+# hisi-vou-v100 / hisi-viu-v100, the Hi3520 V100's display and capture
+for b in hantro-h264.c hevc-enc.c jpeg-enc.c hisi-aiao.c xm-aiao.c lotus-rtc.c lotus-wdt.c hisi-pwm.c hisi-vou.c hisi-hdmitx.c hisi-jpgd.c jpeg-dec.c hisi-tde.c hisi-vou-v100.c hisi-viu-v100.c; do
     if ! grep -q "CONFIG_HISI_MISC', if_true: files('$b')" \
             "$QEMU_DIR/hw/misc/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_HISI_MISC', if_true: files('$b'))" \
@@ -1450,6 +1482,12 @@ if ! grep -q hisi-gmac "$QEMU_DIR/hw/net/meson.build"; then
     echo "  patched hw/net/meson.build (gmac)"
 else
     echo "  hw/net/meson.build already has gmac"
+fi
+# the Hi3520 V100's H2GMAC, with the HiSilicon GMAC symbol
+if ! grep -q "'hisi-h2gmac.c'" "$QEMU_DIR/hw/net/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_HISI_GMAC', if_true: files('hisi-h2gmac.c'))" \
+        >> "$QEMU_DIR/hw/net/meson.build"
+    echo "  patched hw/net/meson.build (h2gmac)"
 fi
 # Faraday FTGMAC030 (GK7206 xmorca) — built with the HiSilicon FEMAC symbol
 if ! grep -q ftgmac030 "$QEMU_DIR/hw/net/meson.build"; then

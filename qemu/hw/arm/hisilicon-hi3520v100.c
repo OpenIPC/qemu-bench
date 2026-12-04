@@ -22,6 +22,16 @@
  *              and waits for +0x20 bit 0, ready, which an idle one reads
  *   0x10070000 PL190 VIC, 32 lines, the master's (its kernel's init_irq)
  *   0x10080000 PL190 VIC, 32 lines, the slave's
+ *   0x10090000 Ethernet (hisi-h2gmac), line 14: buffer addresses in, frames
+ *              out by address FIFOs; a 100 Mb/s PHY at MDIO address 1
+ *   0x100a0000 USB OHCI (line 22), the companion of the EHCI at 0x100b0000
+ *              (line 23): -device usb-mouse drives the DVR's GUI
+ *   0x100e0000 VEDU0, 0x100f0000 VEDU1 (hisi-vedu gen 1), lines 20 / 21:
+ *              the slave's H.264 encoders; a job codes a captured picture
+ *              as a channel's main and minor streams into their rings
+ *   0x10100000 VIU, video capture (hisi-viu-v100), line 17: 16 channels
+ *              from the four NVP1104s, D1 fields at 50 a second, each a
+ *              test card naming its channel
  *   0x20000000 SP804 x3 at 0x10000 steps, at the 202 MHz bus clock / 2:
  *              the master kernel ticks on the first (0x20000000), the
  *              slave U-Boot and kernel on the third (0x20020000), each
@@ -39,6 +49,13 @@
  *   0x20090000 PL011 uart:0, the master's console (serial0)
  *   0x200a0000 PL011 uart:1
  *   0x200b0000 PL011 uart:2, line 13: the slave's console (serial1)
+ *   0x20130000 VOU, video output (hisi-vou-v100), line 19: the console
+ *              shows its HD channel (VGA, 1024x768): the master's GUI
+ *              (hifb, graphics layers) over the slave's live view (video
+ *              layer, a mosaic the slave composes with the TDE)
+ *   0x20140000 TDE, the 2D engine (hisi-tde-v100): both cores queue jobs
+ *              (the master's GUI, the slave's video mosaic); each job's
+ *              completion goes to the core that queued it, line 18
  *   0x20150000 GPIO0 (PL061): a bit-banged I2C bus on pins 0 (SDA) and 1
  *              (SCL) carries the NeoWine ALPU copy-protection chip
  *              (neowine-alpu, address 0x3D) the DVR app checks at start
@@ -46,10 +63,11 @@
  *              0xE0000000: the slave's 32 MiB from 0xE0000000, the
  *              master's from 0xE2000000 (U-Boot at 0xE2500000)
  *   0x80000000 the NOR, CFI with the AMD command set, 128 KiB sectors
- *   0xB0000000 PCI host: registers at 0xB0000000 / 0xB0010000, windows
- *              at 0xB0020000 and 0xB8000000 (the master kernel's map).
- *              start.S reads SCSYSID through it to tell a PCI slave board
- *              from the host; nothing answers here
+ *   0xB0000000 PCI host (hisi-hi3520v100-pci), line 29: registers, then
+ *              the bus's I/O at 0xB0010000 and memory from 0xB0020000,
+ *              addresses unchanged; configuration cycles by its DMA.
+ *              At slot 1 the board's Acard ATP8624 SATA controller
+ *              (atp862x): -drive if=ide,index=0..3 are its four ports
  *
  * Firmware boot (flash-file=): the master runs the NOR at 0.  start.S
  * reads the boot device from SYSSTAT (sysctl + 0x8c bits 6:5, 0 = NOR),
@@ -67,8 +85,8 @@
  * the slave parked) or, with kernel-core=slave, on an ARM926 alone (ATAGs
  * at 0xE0000100): the way to run a slave kernel without its U-Boot.
  *
- * Everything else (Ethernet, the PCI host, video, the CRG) is
- * storage that reads as zero.
+ * Everything else (audio, the IR receiver, the RTC, the CRG) is storage
+ * that reads as zero.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -93,6 +111,10 @@
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "hw/ide/ahci-pci.h"
+#include "hw/ide/ide-dev.h"
+#include "hw/pci/pci.h"
+#include "net/net.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -110,6 +132,14 @@
 #define HI3520V100_VIC_SLAVE    0x10080000
 #define HI3520V100_SYSCTL       0x20050000
 #define HI3520V100_IPCM         0x20080000
+#define HI3520V100_TDE          0x20140000
+#define HI3520V100_VOU          0x20130000
+#define HI3520V100_VIU          0x10100000
+#define HI3520V100_VEDU0        0x100e0000
+#define HI3520V100_PCI          0xb0000000
+#define HI3520V100_GMAC         0x10090000
+#define HI3520V100_OHCI         0x100a0000
+#define HI3520V100_EHCI         0x100b0000
 #define HI3520V100_UART_MCU     0x200b0000      /* UART2: the board MCU */
 #define HI3520V100_SLAVE_RUN    0x50        /* bit 1: the slave runs */
 #define HI3520V100_SLAVE_BOOT   0x74        /* bits 7:0: entry >> 24 */
@@ -313,6 +343,21 @@ static ARMCPU *hi3520v100_cpu(const char *type, bool powered_off)
     return ARM_CPU(cpu);
 }
 
+
+/*
+ * A peripheral's line to both cores' VICs, at the same number: either
+ * core's driver may own the interrupt (the hardware raises it on both).
+ */
+static qemu_irq hi3520v100_both_vics(DeviceState **vic, int line)
+{
+    DeviceState *split = qdev_new(TYPE_SPLIT_IRQ);
+
+    qdev_prop_set_uint16(split, "num-lines", 2);
+    qdev_realize_and_unref(split, NULL, &error_fatal);
+    qdev_connect_gpio_out(split, 0, qdev_get_gpio_in(vic[0], line));
+    qdev_connect_gpio_out(split, 1, qdev_get_gpio_in(vic[1], line));
+    return qdev_get_gpio_in(split, 0);
+}
 static void hi3520v100_init(MachineState *machine)
 {
     static struct arm_boot_info binfo;
@@ -459,6 +504,78 @@ static void hi3520v100_init(MachineState *machine)
                           qdev_get_gpio_in(vic[0], 31),
                           qdev_get_gpio_in(vic[1], 31), NULL);
 
+    /* VIU: 16 capture channels, the slave's driver, line 17 */
+    sysbus_create_simple("hisi-viu-v100", HI3520V100_VIU,
+                         hi3520v100_both_vics(vic, 17));
+
+    /*
+     * USB 2.0 host, the master's: EHCI (line 23) with the OHCI (line 22)
+     * as its companion, so a full-speed device (-device usb-mouse: the
+     * DVR's GUI takes a USB mouse) lands on the OHCI
+     */
+    dev = qdev_new("platform-ehci-usb");
+    qdev_prop_set_bit(dev, "companion-enable", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, HI3520V100_EHCI);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       hi3520v100_both_vics(vic, 23));
+    dev = qdev_new("sysbus-ohci");
+    qdev_prop_set_string(dev, "masterbus", "usb-bus.0");
+    qdev_prop_set_uint32(dev, "num-ports", 6);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, HI3520V100_OHCI);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       hi3520v100_both_vics(vic, 22));
+
+    /* Ethernet (the master's, line 14) */
+    dev = qdev_new("hisi-h2gmac");
+    qemu_configure_nic_device(dev, true, NULL);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, HI3520V100_GMAC);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       hi3520v100_both_vics(vic, 14));
+
+    /* PCI host (the master's, line 29): its I/O and memory windows */
+    dev = qdev_new("hisi-hi3520v100-pci");
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, HI3520V100_PCI);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, HI3520V100_PCI + 0x10000);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, HI3520V100_PCI + 0x20000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       hi3520v100_both_vics(vic, 29));
+    /*
+     * The DVR's disk controller, an Acard ATP8624 (four SATA ports; the
+     * firmware's atp8624.ko), at slot 1: -drive if=ide,index=0..3
+     */
+    {
+        PCIBus *pci = PCI_BUS(qdev_get_child_bus(dev, "pci"));
+        PCIDevice *sata = pci_create_simple(pci, PCI_DEVFN(1, 0), "atp862x");
+        DriveInfo *hd[4];
+
+        ide_drive_get(hd, ARRAY_SIZE(hd));
+        ahci_ide_create_devs(&ICH9_AHCI(sata)->ahci, hd);
+    }
+
+    /* VEDU0 / VEDU1: H.264 encoders, the slave's, lines 20 / 21 */
+    for (n = 0; n < 2; n++) {
+        dev = qdev_new("hisi-vedu");
+        qdev_prop_set_uint8(dev, "gen", 1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                        HI3520V100_VEDU0 + n * 0x10000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           hi3520v100_both_vics(vic, 20 + n));
+    }
+
+    /* VOU: the slave's VO driver owns its line, 19 */
+    sysbus_create_simple("hisi-vou-v100", HI3520V100_VOU,
+                         hi3520v100_both_vics(vic, 19));
+
+    /* TDE: one engine for both cores, each completing on its line 18 */
+    sysbus_create_varargs("hisi-tde-v100", HI3520V100_TDE,
+                          qdev_get_gpio_in(vic[0], 18),
+                          qdev_get_gpio_in(vic[1], 18), NULL);
+
     /*
      * GPIO0 (PL061) at 0x20150000 and its bit-banged I2C bus (gpioi2c.ko:
      * SDA = pin 0, SCL = pin 1).  The lines are open-drain with pull-ups,
@@ -491,9 +608,8 @@ static void hi3520v100_init(MachineState *machine)
         }
     }
 
-    create_unimplemented_device("hi3520v100.apb-low", 0x10000000, 0x100000);
+    create_unimplemented_device("hi3520v100.apb-low", 0x10000000, 0x200000);
     create_unimplemented_device("hi3520v100.apb", 0x20000000, 0x200000);
-    create_unimplemented_device("hi3520v100.pci", 0xB0000000, 0x10000000);
 
     binfo.board_id = HI3520V100_MACH;
     if (slave_only) {
