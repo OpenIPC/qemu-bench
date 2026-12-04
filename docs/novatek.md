@@ -3041,6 +3041,57 @@ have one (default `0x1`); bit 2 puts an AT24C08 on bus 2, where Xiongmai's
 `at24c.ko` looks -- for experiments: the boards fit none (see "Xiongmai's
 board chips" below).
 
+### The NBD80N32RA-KL-V3's App on OpenIPC's kernel and the open modules
+
+The board boots from a copy of its dump through its own loader and U-Boot
+(`flash-file=`, no `-kernel`), with only the romfs (flash `0x50000`, 4 MiB)
+rebuilt: the stock root file system with `boot/uImage` OpenIPC's 5.10
+kernel (zImage in an uncompressed-kernel uImage at `0x8000`, which U-Boot's
+`loadromfs` / `squashfsload` / `nvt_boot` boot as they do the vendor's) and
+opennovatek's `open_*.ko` loaded in the order and with the parameters of
+`/usr/etc/loadpublic` and `Load_NT98332`. Everything else (loader, U-Boot,
+HWID, usr, custom, logo) is the dump's.
+
+- **Memory.** XmServices_Mgr saves `osmem=0x11800000` on its first boot
+  (then reboots once); U-Boot makes `memory` 0x11800000 and
+  `hdal-memory/media` 0x11800000 + 0x2E800000. Both are 2 MiB aligned, so
+  the 5.10 kernel takes them as they are (unlike the AHB80N04R-MH-V3's
+  0x7300000). Seed the environment (flash `0x40000`) with
+  `qemu-boot/uboot-env.py --offset 0x40000 --uboot-at 0x10000 copy.bin
+  xmuart=0 osmem=0x11800000 ethaddr=00:0b:3f:00:00:01`.
+- **`/proc/xm/xminfo`.** The stock rcS mounts usr, custom, logo and mtd by
+  its `xmboot_sys` / `romfs_index`; Xiongmai's kernel builds it from the
+  `/chosen` `xm_bootargs` U-Boot writes. OpenIPC's has none, so the romfs
+  loads opennovatek's `open_XmInfo.ko` first.
+- **The network.** The App's address is a static 192.168.1.10 (and DHCP
+  once it has asked "DHCP take effect now?", which defaults to yes): user
+  networking on 192.168.1.0/24 with `dhcpstart=192.168.1.10`. Use
+  `restrict=on`: unrestricted, the App reaches Xiongmai's cloud
+  (`*.secu100.net`, `3.68.5.131:6501`) within minutes, with the board's
+  serial number. NetIP (TCP 34567) is reachable through a `hostfwd`.
+- **A camera.** `qemu-boot/fake-ipcam.py` on the host, relayed to
+  192.168.1.20:554 by a `guestfwd` (`cmd:` form, one `--relay` per
+  connection), as for the NBD80N36RA-KL above. The channel is set over
+  NetIP as a CMS does it: `NetWork.RemoteDeviceV3[ch]` with `Enable`,
+  `ConnType` `SINGLE`, `SingleConnId` `0x00000001` (1-based: the App
+  connects `Decoder[SingleConnId - 1]`, and 0 is never connected, without
+  a word in the log) and one decoder `{"Protocol": "RTSP", "IPAddress":
+  "192.168.1.20", "Port": 554, "MainRtspUrl": "rtsp://192.168.1.20:554/main",
+  "SubRtspUrl": "rtsp://192.168.1.20:554/sub", ...}`: for RTSP the App
+  takes the URLs as they are and refuses ones without `rtsp://` ("the rtsp
+  format is error"). The protocol names are `TCP` (NetIP), `ONVIF`,
+  `RTSP`, `TCP-ipv6`, ...; an unknown one reads back as `N1`.
+- **What is on screen.** The App decodes a channel only while its window is
+  on the current split page (`startDecoder chl[n] [s=.., e=..], error!`
+  otherwise), and the first-boot wizard, which runs again on every boot
+  until it is finished, changes the split (25, 16, 6 windows) and its page,
+  which `SplitMode` keeps across boots. Channel 0 is on every split's first
+  page. The output is HDMI 1280×1024 (the App's otype 13).
+- With the open modules the camera's picture shows in its window, the
+  decoder (`nvt-h26xdec`, H.264 from fake-ipcam) and LCD310 running at the
+  camera's 10 fps, with no reboot in 20 minutes; the stock modules on the
+  same flash show the same.
+
 ### Xiongmai's board chips
 
 What the four Xiongmai boards on this die carry, from the driver lines in
@@ -4436,9 +4487,11 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
   1 KiB HWID block (`d2d4…`, `a5` fill) is past it, at flash `0x3FC00`
   (`boot` + `0x2FC00`). A first copy of that dump had the block at flash
   `0x2FC00`, over U-Boot (whose stream then went bad after `0x4A370`
-  bytes): a bad dump, replaced. The NBD80N32RA-KL-V3 dump still has the
-  block at `0x2FC00` and its stream does not decode past it, which points
-  to the same fault in that dump.
+  bytes): a bad dump, replaced. The NBD80N32RA-KL-V3 dump had the same
+  fault and was replaced too: in the new one U-Boot's stream decodes whole
+  (`0x66858` bytes, ending at flash `0x3601D`) and the HWID block is at
+  flash `0x3FC00`, where XmServices_Mgr decrypts it ("ID(Encr): 0x0217
+  (NBD80N32RA-KL-V3)", "DSP chip: NT98332(5)").
 - **The vendor kernel** boots with `-kernel` (the uImage's zImage from the
   romfs), the loader's tree as `-dtb` with `xm_bootargs`' `XmUart:0`, and
   the U-Boot's bootargs: root on `mtdblock2`, both CPUs come up ("smp:
