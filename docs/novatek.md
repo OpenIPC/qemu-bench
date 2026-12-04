@@ -3612,11 +3612,18 @@ the App as the board does, through `XmServices_Mgr /usr/sbin/AppRun.sh
 64 KiB of `boot` (flash 0x40000), which the dump carries zeroed: unless
 its `bootargs` equals `/sbin/env_mtdparts`, the service rewrites it and
 reboots, every boot. Seed it (`bootargs` from `/sbin/env_mtdparts`,
-`osmem=0x7300000`, CRC32 first) in the scratch copy. With four channels the HDAL
-pool the App lays out runs to about 0xF200000, past the tree's
-`hdal-memory` (0x1200000 at 0x6E00000), which U-Boot resizes from
-`osmem` on the board; with `-kernel` give the tree a pool to the end of
-DDR. The App also needs a kernel with `INITIAL_JIFFIES` 0 (OpenIPC
+`osmem=0x7300000`, CRC32 first) in the scratch copy (the App itself saves
+that value on its first boot). With four channels the HDAL pool the App lays
+out is 0x8741000 bytes, past the tree's `hdal-memory` (0x1200000 at
+0x6E00000), which U-Boot resizes from `osmem` on the board: booted from the
+flash with that environment, its `fdt_fixup_memory_banks()` makes `memory`
+0x7300000 and `hdal-memory/media` 0x7300000 + 0x8D00000 (osmem to the end of
+DDR) and passes `mem=0x7300000`; the vendor 4.19 kernel takes it. OpenIPC's
+5.10 kernel stops with "os mem start and end address must 0x200000
+alignment" (and then the same for the HDAL block), so with `-kernel` give the
+tree the nearest 2 MiB-aligned split: `memory` 0x7200000 and `media`
+0x7200000 + 0x8E00000 (Linux MemTotal 98720 kB; a tree with `memory`
+0x6C00000 and the pool from 0x6E00000 gives it 92624 kB). The App also needs a kernel with `INITIAL_JIFFIES` 0 (OpenIPC
 opennovatek `drivers/na51103/README.md`).
 
 ### HDAL engines (`nvt-engine`)
