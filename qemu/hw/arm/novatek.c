@@ -2974,6 +2974,8 @@ struct NvtA64Map {
     bool vcap;                          /* the capture block (nvt-vcap316) */
     bool xm_board_chips;                /* Xiongmai's (nvt_xm_chips()) */
     bool lcd210;                        /* LCD210 + TVE100 (nvt-lcd210.c) */
+    hwaddr arb;                         /* the DRAM arbiter (nvt-arb.c) */
+    int irq_arb;
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -3201,6 +3203,7 @@ static const NvtA64Map na51103_map = {
     .vcap = true,
     .xm_board_chips = true,
     .lcd210 = true,
+    .arb = NA51103_IO(0x00080000), .irq_arb = 33,   /* nvt_arb@f0080000 */
 };
 
 /*
@@ -4067,7 +4070,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     /* the A53s; one more CPU slot is the real loader's boot core */
     unsigned int smp_cpus = MIN(machine->smp.cpus, m->a53s);
     qemu_irq pic[NA51103_NUM_SPI];
-    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)];
+    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb;
     NvtXmChips xc;
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
@@ -4154,7 +4157,28 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         na51103_boot_core(machine);
     }
 
-    memory_region_add_subregion(sysmem, 0, machine->ram);
+    /*
+     * The DRAM, through the arbiter's address-range protection when the
+     * die has the model (BL31's "TZASC"): its IOMMU region in the DRAM's
+     * place, the DRAM behind it.
+     */
+    arb = NULL;
+    if (m->arb) {
+        arb = qdev_new("nvt-arb");
+        object_property_set_link(OBJECT(arb), "dram", OBJECT(machine->ram),
+                                 &error_fatal);
+        object_property_add_child(OBJECT(machine), "nvt-arb", OBJECT(arb));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(arb), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(arb), 0, m->arb, 1);
+        memory_region_add_subregion(sysmem, 0,
+                                    sysbus_mmio_get_region(
+                                        SYS_BUS_DEVICE(arb), 1));
+        sysbus_mmio_map(SYS_BUS_DEVICE(arb), 2,
+                        object_property_get_uint(OBJECT(arb), "check-base",
+                                                 &error_fatal));
+    } else {
+        memory_region_add_subregion(sysmem, 0, machine->ram);
+    }
     create_unimplemented_device("nvt-periph", NA51103_IO(0),
                                 NA51103_PERIPH_SIZE);
 
@@ -4210,6 +4234,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
     for (n = 0; n < NA51103_NUM_SPI; n++) {
         pic[n] = qdev_get_gpio_in(gic, n);
+    }
+    if (arb) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(arb), 0, pic[m->irq_arb]);
     }
 
     dev = qdev_new("nvt-top");

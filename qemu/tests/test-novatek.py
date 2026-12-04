@@ -4061,6 +4061,93 @@ def test_na51103_dai_migration(qemu, tmp):
         qt.close()
 
 
+# The arbiter's protection test, ARMv7, run by the mask ROM from flash on an
+# AArch32 NA51103 core in secure SVC (as the loader is):
+#   program sets 2 (WP) and 3 (RP) over 0x01F00000..0x01FFFFFF and set 4
+#   (WD) over 0x01E00000..0x01E0FFFF, all for channel 1 (CPU_NS), INT_EN on;
+#   secure: write 0x11111111 there, read it back to res[0];
+#   SCR.NS = 1, the non-secure VBAR at its vectors (the data abort handler
+#   counts aborts in r9, keeps the first DFSR / DFAR at res[8] / res[9],
+#   sets r2 = 0xDEADBEEF and returns past the access);
+#   non-secure: read (res[1], aborts res[2]), write 0x22222222 (aborts
+#   res[3]), write 0x33333333 to the WD range and read it (res[4], res[5]),
+#   the same at 0x02100000 (res[6]); res[7] = 0x600D600D; wfi.
+#   res = 0x02000000.  (Assembled with GNU as -march=armv7-a.)
+NA51103_ARB_PROG = (
+    0xE59FA118, 0xE3A0B402, 0xE3A0161F, 0xE3A0461E, 0xE3E004FE, 0xE58A14A0,
+    0xE58A04A4, 0xE58A14A8, 0xE58A04AC, 0xE59F00F8, 0xE58A44B0, 0xE58A04B4,
+    0xE3A00A12, 0xE58A048C, 0xE3A00002, 0xE58A0450, 0xE58A0458, 0xE58A0460,
+    0xE59F00D8, 0xE58A0190, 0xE59F00D4, 0xE5810000, 0xE5912000, 0xE58B2000,
+    0xEE113F11, 0xE3833001, 0xEE013F11, 0xF57FF06F, 0xE28F0068, 0xEE0C0F10,
+    0xEE113F10, 0xE3C33A02, 0xEE013F10, 0xF57FF06F, 0xE3A09000, 0xE5912000,
+    0xE58B2004, 0xE58B9008, 0xE59F0090, 0xE5810000, 0xE58B900C, 0xE59F0088,
+    0xE5840000, 0xE5945000, 0xE58B5010, 0xE58B9014, 0xE3A04621, 0xE5840000,
+    0xE5945000, 0xE58B5018, 0xE59F0068, 0xE58B001C, 0xE320F003, 0xEAFFFFFD,
+    0xE320F000, 0xE320F000, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE,
+    0xEA000002, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE, 0xE2899001, 0xEE157F10,
+    0xEE168F10, 0xE3590001, 0x058B7020, 0x058B8024, 0xE59F201C, 0xE25EF004,
+    0xF0080000, 0x01E0FFFF, 0x0000FFFF, 0x11111111, 0x22222222, 0x33333333,
+    0x600D600D, 0xDEADBEEF,
+)
+
+
+def test_na51103_arb(qemu, tmp):
+    """NA51103's DRAM arbiter protection (BL31's "TZASC", nvt-arb): a
+    non-secure CPU access to a protected range takes an external abort and
+    is not done, a secure one passes, a write-detect range is written and
+    logged, the logs and status say who and where."""
+    print('nt98332: the DRAM arbiter\'s protection (nvt-arb)')
+    code = struct.pack('<%dI' % len(NA51103_ARB_PROG), *NA51103_ARB_PROG)
+    flash = os.path.join(tmp, 'arb-flash.bin')
+    img = bytearray(b'\xff' * (16 << 20))
+    struct.pack_into('<II', img, 0, 0xFE000040, 0xFE000000)  # entry, SRAM
+    struct.pack_into('<I', img, 0x24, 0x40 + len(code))
+    img[0x40:0x40 + len(code)] = code
+    open(flash, 'wb').write(img)
+    mon = os.path.join(tmp, 'arb-qmp.sock')
+    dump = os.path.join(tmp, 'arb-mem.bin')
+    proc = subprocess.Popen([qemu, '-M', 'nt98332,aarch32=on,flash-file=' +
+                             flash, '-display', 'none', '-nodefaults',
+                             '-qmp', 'unix:%s,server=on,wait=off' % mon],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+    def words(addr, n):
+        qmp(mon, 'pmemsave', val=addr, size=4 * n, filename=dump)
+        return struct.unpack('<%dI' % n, open(dump, 'rb').read())
+    try:
+        for _ in range(100):
+            if os.path.exists(mon):
+                break
+            time.sleep(0.05)
+        for _ in range(100):
+            res = words(0x02000000, 10)
+            if res[7] == 0x600D600D:
+                break
+            time.sleep(0.1)
+        check('the program ran to its end', res[7], 0x600D600D)
+        check('secure: the protected range written and read back',
+              res[0], 0x11111111)
+        check('non-secure read: an external abort (DFSR 0x1008, DFAR '
+              '0x01F00000), the load not done', (res[1], res[2], res[8],
+                                                 res[9]),
+              (0xDEADBEEF, 1, 0x1008, 0x01F00000))
+        check('non-secure write: an abort, the memory kept',
+              (res[3], words(0x01F00000, 1)[0]), (2, 0x11111111))
+        check('write-detect range: written, read back, no abort',
+              (res[4], res[5]), (0x33333333, 2))
+        check('elsewhere: no protection', res[6], 0x33333333)
+        check('INT_STS bit 8 (an IN range, port 0)', words(0xF0080194, 1)[0],
+              0x100)
+        check('0x4D0: port 0 hit IN sets 2, 3, 4', words(0xF00804D0, 1)[0],
+              0x1C)
+        check('0x4E0 / 0x4E4: the last address (the detected write), '
+              'channel 1 (CPU_NS)', words(0xF00804E0, 2), (0x01E00000, 1))
+    finally:
+        proc.kill()
+        proc.wait()
+
+
 def test_na51103_gpio(qt):
     """nvt-gpio with NA51103's layout (plat-na51103_a32/nvt-gpio.h): twelve
     words per array, DIR / SET / CLR at 0x30 / 0x60 / 0x90, the interrupt
@@ -8968,6 +9055,7 @@ def run(args, tmp):
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
+        test_na51103_arb(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
