@@ -1653,7 +1653,7 @@ static void jpg_decode(NvtMediaState *s)
  * 1 MiB window, SRAM at 0x10000, registers at 0x20000, the DMA at
  * 0x20400.  What an encode programs (jpeg_trigger):
  *
- *   0x10500 / 0x10510  the local DMA's source: Y / CbCr (NV12), physical
+ *   0x10500 / 0x10510  the local DMA's source: Y / CbCr, physical
  *   0x17C00 / 0x17D00  quantisation, 64 words each: Q in [7:0], column by
  *                      column (row by row when rotating)
  *   0x2004C / 0x20050  "put bits": a write of n to 0x20050 appends the low
@@ -1661,6 +1661,10 @@ static void jpg_decode(NvtMediaState *s)
  *   0x20078            the bitstream (bit 0: write); 0x20430 its size
  *   0x20434            the source's Y row offset
  *   0x200A4            MCU columns - 1 [12:0], rows - 1 [25:13], format,
+ *                      [29] MB scan (the vendor always sets it, 0x38000000:
+ *                      the source is YUV420 MB -- NV12 in tiles of 16x16
+ *                      luma / 16x8 CbCr bytes, raster order, a row of
+ *                      tiles 16 / 8 times the row offset -- else NV12),
  *                      rotation [31:30] (3: 90 counter-clockwise, 2: 90
  *                      clockwise, 1: never set, coded unrotated; the
  *                      columns and rows are the coded ones)
@@ -1688,6 +1692,7 @@ static void jpg_decode(NvtMediaState *s)
 #define J68_INTSTS          0x20098
 #define J68_SEQCTL          0x200A0
 #define J68_FI1             0x200A4
+#define J68_FI1_MB          (1u << 29)  /* MB scan: the source in 16x16 tiles */
 #define J68_FI2             0x200A8
 #define J68_FI3             0x200AC
 #define J68_DMA_CTRL        0x2040C
@@ -1773,13 +1778,42 @@ static bool jpg68_source(NvtMediaState *s, uint32_t w, uint32_t h, int rot,
     }
     sy = g_malloc((size_t)sw * sh);
     suv = g_malloc((size_t)sw * sh / 2);
-    for (r = 0; r < sh; r++) {
-        dma_memory_read(&address_space_memory, ya + (hwaddr)r * lofs,
-                        sy + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
-    }
-    for (r = 0; r < sh / 2; r++) {
-        dma_memory_read(&address_space_memory, ca + (hwaddr)r * lofs,
-                        suv + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
+    if (*reg(s, J68_FI1) & J68_FI1_MB) {
+        /*
+         * MB scan (YUV420 MB): luma in 16x16 tiles of 256 bytes, CbCr in
+         * 16x8 tiles of 128, each in raster order, lofs * 16 / lofs * 8
+         * bytes a row of tiles
+         */
+        g_autofree uint8_t *row = g_malloc((size_t)lofs * 16);
+        uint32_t t, k;
+
+        for (t = 0; t < sh / 16; t++) {
+            dma_memory_read(&address_space_memory, ya + (hwaddr)t * lofs * 16,
+                            row, (size_t)lofs * 16, MEMTXATTRS_UNSPECIFIED);
+            for (x = 0; x < sw / 16; x++) {
+                for (k = 0; k < 16; k++) {
+                    memcpy(sy + (size_t)(t * 16 + k) * sw + x * 16,
+                           row + x * 256 + k * 16, 16);
+                }
+            }
+            dma_memory_read(&address_space_memory, ca + (hwaddr)t * lofs * 8,
+                            row, (size_t)lofs * 8, MEMTXATTRS_UNSPECIFIED);
+            for (x = 0; x < sw / 16; x++) {
+                for (k = 0; k < 8; k++) {
+                    memcpy(suv + (size_t)(t * 8 + k) * sw + x * 16,
+                           row + x * 128 + k * 16, 16);
+                }
+            }
+        }
+    } else {
+        for (r = 0; r < sh; r++) {
+            dma_memory_read(&address_space_memory, ya + (hwaddr)r * lofs,
+                            sy + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
+        }
+        for (r = 0; r < sh / 2; r++) {
+            dma_memory_read(&address_space_memory, ca + (hwaddr)r * lofs,
+                            suv + (size_t)r * sw, sw, MEMTXATTRS_UNSPECIFIED);
+        }
     }
     for (r = 0; r < h; r++) {
         for (x = 0; x < w; x++) {

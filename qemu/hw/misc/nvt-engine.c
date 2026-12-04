@@ -195,7 +195,7 @@
  *   output r at 0x500 + 0x80 r (0xC00 + 0x80 (r - 2) for r >= 2):
  *          +0x00 [0] on, [2] crop, [11] NV12 (else packed 4:2:2), [13:12]
  *          copies, [18:16] background entry; +0x04 per copy [d] SCE,
- *          [9:8 + 2 d] 16x16 tiles (not modelled); +0x08 [12:0] scaled
+ *          [9:8 + 2 d] tiles (1: 16x16, YUV420 MB); +0x08 [12:0] scaled
  *          height; +0x0C frame [12:0] width (line offset), [28:16]
  *          height; +0x10 window y / height; +0x14 result y / height in it;
  *          +0x18 hole y / height; +0x1C crop y / height
@@ -217,8 +217,11 @@
  * the background entry, the hole is not written.  SCE is the plain
  * picture on both sides: an SCE source is read so (nvt-vcap316 writes its
  * SCE outputs uncompressed) and an SCE copy written so (the LCD300 and the
- * encoders read them plain).  Tiles, bitmap masks and motion detection are
- * not modelled; the phase (+0x00 [30:16]) is ignored.
+ * encoders read them plain).  A copy in 16x16 tiles (YUV420 MB, what
+ * NA51068's JPEG encoder reads: NV12 with the luma in tiles of 16x16 and
+ * the CbCr in tiles of 16x8 bytes, raster order) is written so; other
+ * tiles (16x2, 4:2:2), bitmap masks and motion detection are not
+ * modelled; the phase (+0x00 [30:16]) is ignored.
  *
  * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
  * registers: the window's width in 0x604 [28:16]
@@ -1168,6 +1171,7 @@ typedef struct V321Pic {
     hwaddr base;
     uint32_t w, h;
     bool nv12;
+    bool mb;            /* NV12 in 16x16 tiles (YUV420 MB) */
 } V321Pic;
 
 /* field f of a register: lsb, width */
@@ -1202,6 +1206,41 @@ static void v321_put_row(V321Pic *d, uint32_t y, uint32_t x0, uint32_t x1,
         b = d->w & ~1u;
     }
     if (a >= b || y >= d->h) {
+        return;
+    }
+    if (d->nv12 && d->mb) {
+        /*
+         * YUV420 MB: luma in 16x16 tiles of 256 bytes, CbCr (a line for
+         * two) in 16x8 tiles of 128, raster order, after w * h
+         */
+        uint8_t t[16];
+        uint32_t x16;
+
+        for (x16 = a & ~15u; x16 < b; x16 += 16) {
+            hwaddr ya = d->base + (hwaddr)(y / 16) * d->w * 16 +
+                        (x16 / 16) * 256 + (y % 16) * 16;
+            hwaddr ca = d->base + (hwaddr)d->w * d->h +
+                        (hwaddr)(y / 16) * d->w * 8 + (x16 / 16) * 128 +
+                        ((y / 2) % 8) * 16;
+
+            mem_read(ya, t, 16);
+            for (x = MAX(x16, x0); x < x16 + 16 && x < x1 && x < b; x++) {
+                if (!keep[x - x0]) {
+                    t[x - x16] = yv[x - x0];
+                }
+            }
+            mem_write(ya, t, 16);
+            if (y & 1) {
+                continue;
+            }
+            mem_read(ca, t, 16);
+            for (x = MAX(x16, x0); x < x16 + 16 && x < x1 && x < b; x++) {
+                if (!keep[x - x0]) {
+                    t[x - x16] = cv[x - x0];
+                }
+            }
+            mem_write(ca, t, 16);
+        }
         return;
     }
     if (d->nv12) {
@@ -1389,12 +1428,18 @@ static void nvt_vpe321_job(NvtEngineState *s)
             keep = g_malloc0(ow + 2);
             for (d = 0; d < MAX(ndup, 1) && d < 3; d++) {
                 hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
-                V321Pic dp = { .base = dst, .w = dw, .h = dh, .nv12 = nv12 };
+                uint32_t tiles = (dfmt >> (8 + 2 * d)) & 3;
+                V321Pic dp = { .base = dst, .w = dw, .h = dh, .nv12 = nv12,
+                               .mb = tiles == 1 };
 
-                /* an SCE copy (dfmt bit d) is written plain, as read */
-                if (dfmt & (1u << (8 + 2 * d))) {
-                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u tiles not "
-                                  "modelled\n", s->name, r, d);
+                /*
+                 * An SCE copy (dfmt bit d) is written plain, as read;
+                 * [9:8 + 2 d] 1 is 16x16 tiles (YUV420 MB: NV12 only)
+                 */
+                if (tiles > 1 || (tiles && (!nv12 || (dw | dh) & 15))) {
+                    qemu_log_mask(LOG_UNIMP, "%s: output %d.%u tiles %u%s not "
+                                  "modelled\n", s->name, r, d, tiles,
+                                  nv12 ? "" : " (4:2:2)");
                     continue;
                 }
                 if (!dst || !dw || !dh) {

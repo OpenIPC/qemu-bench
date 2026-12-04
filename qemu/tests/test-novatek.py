@@ -6214,6 +6214,32 @@ def na51068_codecs(qt):
     qt.writel(J + 0x20098, 1 << 25)
     check('jpg68: INTSTS write-1-clears, SPI 26 drops',
           (qt.readl(J + 0x20098), na51068_pending(qt, 26)), (0, False))
+    # MB scan (0x200A4 bit 29, which the vendor always sets): the source
+    # in YUV420 MB tiles codes as the same picture in NV12 does without it
+    def enc68(y, c, fi1):
+        qt.writel(J + 0x20078, BS | 1)
+        qt.writel(J + 0x20430, 0x1000)
+        for b in hdr:
+            qt.writel(J + 0x2004C, b)
+            qt.writel(J + 0x20050, 8)
+        qt.writel(J + 0x10500, y)
+        qt.writel(J + 0x10510, c)
+        qt.writel(J + 0x200A4, fi1)
+        qt.writel(J + 0x200AC, 0)
+        qt.writel(J + 0x200A0, 2)
+        qt.step(1000 * 1000)
+        scan = qt.read(BS, len(hdr) + qt.readl(J + 0x200AC))
+        qt.writel(J + 0x20098, 0xFFFFFFFF)
+        return scan
+    nv12 = bytes((x * 5 + y * 9 + (x * y) % 7) & 0xFF
+                 for y in range(16) for x in range(32)) + \
+        bytes((64 + x * 3 + y * 11) & 0xFF for y in range(8) for x in range(32))
+    qt.write(SRC + 0x2000, nv12)
+    qt.write(SRC + 0x3000, mb_tile(nv12, 32, 16))
+    plain = enc68(SRC + 0x2000, SRC + 0x2000 + 512, 1 | 0x18000000)
+    tiled = enc68(SRC + 0x3000, SRC + 0x3000 + 512, 1 | 0x38000000)
+    check('jpg68: an MB-scan source (YUV420 MB tiles) codes as its NV12 '
+          'picture', (len(tiled) > len(hdr) + 2, tiled == plain), (True, True))
     # rotated 90 clockwise: one MCU column, two rows
     qt.writel(J + 0x20078, BS | 1)
     qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (2 << 30))
@@ -6446,8 +6472,56 @@ def test_nt98323_vpe321(qemu):
         qt.step(5 * 1000 * 1000)
         check('VPE321: SCE source and SCE copy: the same result, plain',
               qt.read(dst, fw * fh * 3 // 2), out)
+        # a copy in 16x16 tiles (YUV420 MB, NA51068's JPEG source), in a
+        # 32x16 frame: the same picture as plain NV12, tiled
+        fh2 = 16
+        plain = [(o, (fh2 << 16 | fw) if o == 0x50C else v) for o, v in regs]
+        outs = []
+        for tiles in (False, True):
+            qt.write(dst, b'\x11' * (fw * fh2 * 3 // 2))
+            lst = list(plain)
+            if tiles:
+                lst.insert(-2, (0x504, 1 << 8))         # copy 0: 16x16 tiles
+            qt.write(ll, b''.join(w(o, v) for o, v in lst) +
+                     struct.pack('<II', 1, 0))
+            qt.writel(vpe + 0x400, 5)
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            outs.append(qt.read(dst, fw * fh2 * 3 // 2))
+        check('VPE321: a YUV420 MB copy is the NV12 picture in 16x16 tiles',
+              mb_untile(outs[1], fw, fh2), outs[0])
     finally:
         qt.close()
+
+
+def mb_untile(mb, w, h):
+    """NV12 from YUV420 MB: luma in 16x16 tiles of 256 bytes, CbCr in
+    16x8 tiles of 128, raster order, the CbCr after w * h"""
+    out = bytearray(w * h * 3 // 2)
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w + tx * 16
+                out[o:o + 16] = mb[ty * w * 16 + tx * 256 + r * 16:][:16]
+            for r in range(8):
+                o = w * h + (ty * 8 + r) * w + tx * 16
+                out[o:o + 16] = mb[w * h + ty * w * 8 + tx * 128 + r * 16:][:16]
+    return bytes(out)
+
+
+def mb_tile(nv12, w, h):
+    """YUV420 MB from NV12 (mb_untile's inverse)"""
+    out = bytearray(len(nv12))
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = ty * w * 16 + tx * 256 + r * 16
+                out[o:o + 16] = nv12[(ty * 16 + r) * w + tx * 16:][:16]
+            for r in range(8):
+                o = w * h + ty * w * 8 + tx * 128 + r * 16
+                out[o:o + 16] = nv12[w * h + (ty * 8 + r) * w + tx * 16:][:16]
+    return bytes(out)
 
 
 def px422(pic, w, x, y):

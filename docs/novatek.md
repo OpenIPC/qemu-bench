@@ -2766,7 +2766,12 @@ codes the picture from the local DMA's Y / CbCr addresses (`0x10500` /
 `0x10510`), the Y row offset (`0x20434`), the MCU counts and rotation
 (`0x200A4`), the restart interval (`0x200A8`) and the quantisation the
 driver loaded (column by column, row by row when rotating), with the
-standard Huffman tables -- which are all the vendor loads. Frame done is
+standard Huffman tables -- which are all the vendor loads. With
+`0x200A4` bit 29 (MB scan; the vendor's encode always sets it, ORing
+`0x38000000`) the source is YUV420 MB: NV12 with the luma in tiles of
+16x16 bytes and the CbCr in tiles of 16x8, raster order, a row of tiles
+16 / 8 times the row offset -- what NA51068's kflow_videoenc takes for
+JPEG (format `0x12`) and the VPE321 writes for it. Frame done is
 `0x20098` bit 25 (bit 27 when the buffer at `0x20078` / size `0x20430`
 is too small), enabled by `0x20094` bit 9 / 11.
 
@@ -2816,7 +2821,10 @@ TMNR, sharpening and the privacy masks: see
 compressed format the AHB DVRs' live view uses from capture to VPE to LCD)
 is the plain picture on both sides: `nvt-vcap316` writes its SCE outputs
 uncompressed, the VPE reads an SCE source and writes an SCE copy so, the
-LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3). Not modelled: the 16x16-tile and HEVC formats, bitmap
+LCD shows it and the H.26x encoders code it (`FUNC_CFG` bits 2 / 3). A
+copy in 16x16 tiles (YUV420 MB, `+0x04` [9:8 + 2 d] = 1; the JPEG
+encoder's source) is written in that layout. Not modelled: the 16x2 and
+4:2:2 tiles and HEVC formats, bitmap
 masks and motion detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
 column seams can be a pixel off.
 
