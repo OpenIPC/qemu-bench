@@ -257,10 +257,18 @@ static const VMStateDescription vmstate_ipcm_mailbox = {
     }
 };
 
+/* the interrupt lines follow the restored mailboxes */
+static int hisi_ipcm_post_load(void *opaque, int version_id)
+{
+    hisi_ipcm_update(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_hisi_ipcm = {
     .name = TYPE_HISI_IPCM,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = hisi_ipcm_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(mb, HisiIpcmState, IPCM_MAILBOXES, 1,
                              vmstate_ipcm_mailbox, IpcmMailbox),
