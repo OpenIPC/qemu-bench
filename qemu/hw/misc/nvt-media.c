@@ -71,6 +71,10 @@ struct NvtMediaState {
     NvtMediaState *ipp_src;     /* IME: the IFE whose input it finishes */
     uint8_t jpg_q[128];         /* JPEG: luma / chroma quantisation, zig-zag */
     uint32_t jpg_lut;           /* JPEG: the LUT port's select / address */
+    /* JPEG decode: the LUT's symbol (select 8), base index (4), mincode (2) */
+    uint32_t jpg_huff[256];
+    uint32_t jpg_dbase[16];
+    uint32_t jpg_dmin[16];
     /*
      * H.26x: its streams' encoders, host state that is not migrated --
      * after a migration each stream codes filler slices until its next
@@ -1268,9 +1272,12 @@ static void venc_done(NvtMediaState *s)
  * grey picture: every block "DC difference 0, end of block" in the
  * standard (Annex K) Huffman codes, four luma and two chroma blocks per
  * 4:2:0 MCU, then EOI after the software's header -- a valid JPEG of the
- * frame's size, if not of its pixels.
+ * frame's size, if not of its pixels.  With CFG bit 0 set a start decodes
+ * instead (jpg_decode, below).
  */
 #define JPG_CTRL            0x00
+#define JPG_CFG             0x04
+#define JPG_RSTR            0x0C
 #define JPG_INT_EN          0x18
 #define JPG_INT_STA         0x1C
 #define JPG_LUT             0x10
@@ -1285,11 +1292,14 @@ static void venc_done(NvtMediaState *s)
 #define JPG_BS_BUFLEN       0x44
 #define JPG_BS_CURADR       0x48
 #define JPG_BS_CODECLEN     0x4C
+#define JPG_CFG_UV_SWAP     (1u << 19)
 #define JPG_CTRL_ACT        (1u << 0)
 #define JPG_CTRL_SRST       (1u << 3)
 #define JPG_CTRL_ABORT      (1u << 4)
 #define JPG_CTRL_DMA_IDLE   (1u << 5)
 #define JPG_INT_FRAME_END   (1u << 0)
+#define JPG_INT_DEC_ERR     (1u << 2)
+#define JPG_INT_BUF_END     (1u << 3)
 #define JPG_INT_ABORT_DONE  (1u << 5)
 
 static void jpg_update_irq(NvtMediaState *s)
@@ -1316,17 +1326,36 @@ static uint64_t jpg_write(NvtMediaState *s, hwaddr off, uint64_t val)
     case JPG_LUT:
         s->jpg_lut = val;
         return val;
-    case JPG_LUT_DATA:
-        /* table 1: the quantisation, luma then chroma, 4 bytes a word */
-        if (((s->jpg_lut >> 12) & 0xF) == 1 && (s->jpg_lut & 0x3FF) < 32) {
-            uint8_t *q = s->jpg_q + 4 * (s->jpg_lut & 0x3FF);
+    case JPG_LUT_DATA: {
+        uint32_t a = s->jpg_lut & 0x3FF, *t = NULL;
 
-            stl_le_p(q, (ldl_le_p(q) & ~s->wmask) | (val & s->wmask));
+        /* table 1: the quantisation, luma then chroma, 4 bytes a word */
+        switch ((s->jpg_lut >> 12) & 0xF) {
+        case 1:
+            if (a < 32) {
+                uint8_t *q = s->jpg_q + 4 * a;
+
+                stl_le_p(q, (ldl_le_p(q) & ~s->wmask) | (val & s->wmask));
+            }
+            break;
+        case 2:
+            t = a < 16 ? &s->jpg_dmin[a] : NULL;
+            break;
+        case 4:
+            t = a < 16 ? &s->jpg_dbase[a] : NULL;
+            break;
+        case 8:
+            t = a < 256 ? &s->jpg_huff[a] : NULL;
+            break;
+        }
+        if (t) {
+            *t = (*t & ~s->wmask) | (val & s->wmask);
         }
         if (s->jpg_lut & (1u << 16)) {      /* auto-increment */
             s->jpg_lut = (s->jpg_lut & ~0x3FFu) | ((s->jpg_lut + 1) & 0x3FF);
         }
         return val;
+    }
     }
     return val;
 }
@@ -1343,10 +1372,10 @@ static bool jpg_read(NvtMediaState *s, hwaddr off, uint64_t *val)
 /*
  * A frame: MCU columns / rows in DATA_SIZE [12:0] / [28:16] and the MCU
  * count, each stored minus one; the 4:2:0 picture at Y / UV (line
- * offsets minus one).  It is encoded with the quantisation the driver
- * loaded and the standard Huffman tables; with no picture to read, every
- * block is coded flat grey ("DC difference 0, end of block": 4 bytes an
- * MCU).  Either way the scan ends in EOI after the software's header.
+ * offsets minus one; CFG bit 19: CrCb).  It is encoded with the
+ * quantisation the driver loaded and the standard Huffman tables; with no
+ * picture to read, every block is coded flat grey ("DC difference 0, end
+ * of block": 4 bytes an MCU).  Either way the scan ends in EOI after the software's header.
  */
 static size_t jpg_encode(NvtMediaState *s, uint8_t *buf, size_t room)
 {
@@ -1382,6 +1411,14 @@ static size_t jpg_encode(NvtMediaState *s, uint8_t *buf, size_t room)
         dma_memory_read(&address_space_memory, uva + (hwaddr)r * uvlofs,
                         uvp + (size_t)r * w, w, MEMTXATTRS_UNSPECIFIED);
     }
+    if (*reg(s, JPG_CFG) & JPG_CFG_UV_SWAP) {      /* the source is CrCb */
+        for (r = 0; r < w * h / 2; r += 2) {
+            uint8_t t = uvp[r];
+
+            uvp[r] = uvp[r + 1];
+            uvp[r + 1] = t;
+        }
+    }
     return nvt_pixel_jpeg_scan(buf, room, yp, w, uvp, w, mw, mh,
                                s->jpg_q, s->jpg_q + 64);
 }
@@ -1396,6 +1433,8 @@ static uint64_t jpg_bound(NvtMediaState *s)
     return mcus * 6 * 512 + 2;
 }
 
+static void jpg_decode(NvtMediaState *s);
+
 static void jpg_done(NvtMediaState *s)
 {
     uint32_t room = *reg(s, JPG_BS_BUFLEN) & 0x1FFFFFF;
@@ -1403,6 +1442,10 @@ static void jpg_done(NvtMediaState *s)
     g_autofree uint8_t *buf = NULL;
     size_t len;
 
+    if (*reg(s, JPG_CFG) & 1) {
+        jpg_decode(s);
+        return;
+    }
     /*
      * No more than the frame can take: a block codes in at most 27 + 63 x
      * 26 bits (DC, then 63 AC codes of up to 16 bits plus a 10-bit
@@ -1420,6 +1463,184 @@ static void jpg_done(NvtMediaState *s)
                          MEMTXATTRS_UNSPECIFIED);
     }
     *reg(s, JPG_BS_CODECLEN) = len;
+    *reg(s, JPG_BS_CURADR) = bs + len;
+    *reg(s, JPG_CTRL) &= ~JPG_CTRL_ACT;
+    *reg(s, JPG_INT_STA) |= JPG_INT_FRAME_END;
+    jpg_update_irq(s);
+}
+
+/*
+ * Decode (vendor kdrv_jpg.ko 0.3.47.1 jpeg_dec_trigger, jpeg_set_decode_
+ * hufftabhw; opennovatek docs/jpeg.md): the driver parses the header and
+ * loads the tables through the LUT port --
+ *
+ *   select 8  the symbols (HUFFVAL), two a word in [7:0] / [23:16]: luma
+ *             AC (162, words 0..80), chroma AC (81..161), luma DC (12,
+ *             162..167), chroma DC (168..173)
+ *   select 4  base index: a byte for each code length 1..16, the index of
+ *             its first symbol -- luma AC, luma DC, chroma AC, chroma DC,
+ *             four words each
+ *   select 2  mincode: the same layout, the low 8 bits of the first code of
+ *             each length
+ *   select 1  quantisation, as for encode (zig-zag)
+ *
+ * -- and programs 4:2:0 (CFG Y blocks 3, COMP3), DATA_SIZE, the restart
+ * interval (CFG bit 1, RSTR), the entropy-coded data at BS_STADR (BS_BUFLEN
+ * bytes at most), the NV12 output at Y / UV with their line offsets (CFG
+ * bit 19: CrCb), then CFG bit 0 and ACT.  The code lengths come from the
+ * base indexes (the last length's count: the symbols left), checked against
+ * the mincodes; the scan decodes up to EOI or the buffer's end.  Done:
+ * frame end, BS_CODECLEN the bits read.  Tables or data that do not decode:
+ * decode error (INT bit 2); data that ends before the last MCU: buffer end
+ * (bit 3).  Other formats, scaling, cropping and DC output are not modelled
+ * (a decode error).
+ */
+#define JPG_DEC_MAX_SCAN    (16 * MiB)
+
+static const uint8_t jpg_zigzag[64] = {
+     0,  1,  8, 16,  9,  2,  3, 10, 17, 24, 32, 25, 18, 11,  4,  5,
+    12, 19, 26, 33, 40, 48, 41, 34, 27, 20, 13,  6,  7, 14, 21, 28,
+    35, 42, 49, 56, 57, 50, 43, 36, 29, 22, 15, 23, 30, 37, 44, 51,
+    58, 59, 52, 45, 38, 31, 39, 46, 53, 60, 61, 54, 47, 55, 62, 63,
+};
+
+/* byte i of the 16 of table t (0 luma AC, 1 luma DC, 2 chroma AC, 3 DC) */
+static uint8_t jpg_dec_byte(const uint32_t *words, int t, int i)
+{
+    return words[4 * t + i / 4] >> (8 * (i % 4));
+}
+
+/* table t (as above) in DHT form; false when its words are no code */
+static bool jpg_dec_table(NvtMediaState *s, int t, JpegDecTable *h)
+{
+    static const int first[4] = { 0, 162, 81, 168 };
+    int nsym = t & 1 ? 12 : 162, l, i, n;
+    uint32_t code = 0;
+
+    memset(h, 0, sizeof(*h));
+    for (i = 0; i < nsym; i++) {
+        uint32_t w = s->jpg_huff[(first[t] + i / 2) & 0xFF];
+
+        h->val[i] = w >> (16 * (i & 1));
+    }
+    for (l = 1; l <= 16; l++) {
+        int base = jpg_dec_byte(s->jpg_dbase, t, l - 1);
+        int next = l < 16 ? jpg_dec_byte(s->jpg_dbase, t, l) : nsym;
+
+        if ((code & 0xFF) != jpg_dec_byte(s->jpg_dmin, t, l - 1) ||
+            next < base) {
+            return false;
+        }
+        n = next - base;
+        if (code + n > (1u << l)) {
+            if (l < 16) {
+                return false;   /* more codes than the length has */
+            }
+            n = (1u << l) - code;
+        }
+        h->bits[l] = n;
+        code = (code + n) << 1;
+    }
+    return jpg_dec_byte(s->jpg_dbase, t, 0) == 0;
+}
+
+static void jpg_dec_fail(NvtMediaState *s, uint32_t bit, const char *why)
+{
+    qemu_log_mask(LOG_GUEST_ERROR, "nvt-media jpg: decode: %s\n", why);
+    *reg(s, JPG_CTRL) &= ~JPG_CTRL_ACT;
+    *reg(s, JPG_INT_STA) |= bit;
+    jpg_update_irq(s);
+}
+
+static void jpg_decode(NvtMediaState *s)
+{
+    uint32_t cfg = *reg(s, JPG_CFG), sz = *reg(s, JPG_DATA_SIZE);
+    uint32_t mw = (sz & 0x1FFF) + 1, mh = ((sz >> 16) & 0x1FFF) + 1;
+    uint32_t w = mw * 16, h = mh * 16, r, i, len, room;
+    uint32_t ylofs = (*reg(s, JPG_Y_LOFS) & 0x1FFFF) + 1;
+    uint32_t uvlofs = (*reg(s, JPG_UV_LOFS) & 0x1FFFF) + 1;
+    hwaddr ya = *reg(s, JPG_Y_ADDR), uva = *reg(s, JPG_UV_ADDR);
+    hwaddr bs = *reg(s, JPG_BS_STADR);
+    bool swap = cfg & JPG_CFG_UV_SWAP, short_stream = false;
+    JpegDecTable *t = g_new(JpegDecTable, 4);
+    const JpegDecTable *dc[3], *ac[3];
+    uint16_t q[2][64];
+    const uint16_t *qp[3];
+    JpegDecImage img = { .w = w, .h = h, .ncomp = 3,
+                         .hs = { 2, 1, 1 }, .vs = { 2, 1, 1 } };
+    g_autofree uint8_t *scan = NULL, *row = NULL;
+    const char *err = NULL;
+
+    if (((cfg >> 15) & 0xF) != 6 || !(cfg & (1u << 14)) ||
+        (*reg(s, 0x20) & 0x12) || (*reg(s, 0x84) & (1u << 31))) {
+        jpg_dec_fail(s, JPG_INT_DEC_ERR, "not plain 4:2:0");
+        g_free(t);
+        return;
+    }
+    if (mw > 1024 || mh > 1024 || !ya || !uva || ylofs < w || uvlofs < w) {
+        jpg_dec_fail(s, JPG_INT_DEC_ERR, "frame size or output");
+        g_free(t);
+        return;
+    }
+    for (i = 0; i < 4; i++) {
+        if (!jpg_dec_table(s, i, &t[i])) {
+            jpg_dec_fail(s, JPG_INT_DEC_ERR, "Huffman tables");
+            g_free(t);
+            return;
+        }
+    }
+    for (i = 0; i < 64; i++) {
+        q[0][jpg_zigzag[i]] = MAX(s->jpg_q[i], 1);
+        q[1][jpg_zigzag[i]] = MAX(s->jpg_q[64 + i], 1);
+    }
+    ac[0] = &t[0], dc[0] = &t[1];
+    ac[1] = ac[2] = &t[2], dc[1] = dc[2] = &t[3];
+    qp[0] = q[0], qp[1] = qp[2] = q[1];
+    /* the entropy-coded data up to EOI or the buffer's end */
+    room = MIN(*reg(s, JPG_BS_BUFLEN) & 0x1FFFFFF, JPG_DEC_MAX_SCAN);
+    scan = g_malloc(room + 1);
+    for (len = 0, r = 0; r < room; r += 64 * KiB) {
+        uint32_t n = MIN(64 * KiB, room - r);
+
+        if (dma_memory_read(&address_space_memory, bs + r, scan + r, n,
+                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            break;
+        }
+        for (len = r ? r - 1 : 0; len + 1 < r + n; len++) {
+            if (scan[len] == 0xFF && scan[len + 1] == 0xD9) {
+                break;
+            }
+        }
+        if (len + 1 < r + n) {
+            break;
+        }
+        len = r + n;
+    }
+    if (!jpeg_dec_scan(scan, len, &img, qp, dc, ac,
+                       cfg & 2 ? (*reg(s, JPG_RSTR) & 0xFFFF) + 1 : 0,
+                       &short_stream, &err)) {
+        jpg_dec_fail(s, short_stream ? JPG_INT_BUF_END : JPG_INT_DEC_ERR,
+                     err ? err : "scan");
+        g_free(t);
+        return;
+    }
+    g_free(t);
+    for (r = 0; r < h; r++) {
+        dma_memory_write(&address_space_memory, ya + (hwaddr)r * ylofs,
+                         img.plane[0] + (size_t)r * img.pw[0], w,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    row = g_malloc(w);
+    for (r = 0; r < h / 2; r++) {
+        for (i = 0; i < w / 2; i++) {
+            row[2 * i + swap] = img.plane[1][(size_t)r * img.pw[1] + i];
+            row[2 * i + !swap] = img.plane[2][(size_t)r * img.pw[2] + i];
+        }
+        dma_memory_write(&address_space_memory, uva + (hwaddr)r * uvlofs,
+                         row, w, MEMTXATTRS_UNSPECIFIED);
+    }
+    jpeg_dec_free(&img);
+    *reg(s, JPG_BS_CODECLEN) = len * 8;
     *reg(s, JPG_BS_CURADR) = bs + len;
     *reg(s, JPG_CTRL) &= ~JPG_CTRL_ACT;
     *reg(s, JPG_INT_STA) |= JPG_INT_FRAME_END;
@@ -1967,6 +2188,9 @@ static void nvt_media_reset(DeviceState *dev)
     s->direct_frame = false;
     s->jpg_lut = 0;
     memset(s->jpg_q, 0, sizeof(s->jpg_q));
+    memset(s->jpg_huff, 0, sizeof(s->jpg_huff));
+    memset(s->jpg_dbase, 0, sizeof(s->jpg_dbase));
+    memset(s->jpg_dmin, 0, sizeof(s->jpg_dmin));
     s->jpg68_hdr_bits = 0;
     if (s->engine->reset) {
         s->engine->reset(s);
@@ -2040,6 +2264,27 @@ static int nvt_media_post_load(void *opaque, int version_id)
     return 0;
 }
 
+/* the JPEG codec's decode tables (the LUT's selects 8, 4 and 2) */
+static bool nvt_media_jpg_dec_needed(void *opaque)
+{
+    NvtMediaState *s = opaque;
+
+    return s->engine->timer == jpg_done;
+}
+
+static const VMStateDescription vmstate_nvt_media_jpg_dec = {
+    .name = TYPE_NVT_MEDIA "/jpg-dec",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_media_jpg_dec_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(jpg_huff, NvtMediaState, 256),
+        VMSTATE_UINT32_ARRAY(jpg_dbase, NvtMediaState, 16),
+        VMSTATE_UINT32_ARRAY(jpg_dmin, NvtMediaState, 16),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
     .version_id = 7,
@@ -2069,6 +2314,10 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT32_V(jpg68_hdr_bits, NvtMediaState, 7),
         VMSTATE_UINT32_V(jpg68_skip, NvtMediaState, 7),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_nvt_media_jpg_dec,
+        NULL
     }
 };
 
