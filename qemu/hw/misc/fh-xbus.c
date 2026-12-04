@@ -41,7 +41,9 @@
  * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table,
  * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.
  * FT-C203's enc.ko also registers and unregisters the encoder's interrupt
- * lines with the ARC (0x00144307 / 0x00144308, five words each).  The
+ * lines with the ARC (0x00144307 / 0x00144308, five words each) and hands
+ * it 128 bytes of the encoder's memory layout (0x00804306,
+ * ft_veu_core_init_mem(); the driver does not look at the answer).  The
  * last three compute tables in DDR for blocks modelled here at their own
  * interfaces, which read no such tables; they answer 0, and the CTU table
  * then sends "HEVC_CB" back, as the firmware's does when it finishes one.
@@ -336,6 +338,13 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             break;
         case 0x00A04302:
         case 0x00304301:
+            break;
+        case 0x00804306:
+            /*
+             * FT-C203's hhe_sys_init(): ft_veu_core_init_mem(), 128 bytes
+             * from its control block for the ARC, which here keeps no
+             * memory of the VEU's: answered 0, the data as sent.
+             */
             break;
         case 0x00144307:
         case 0x00144308:

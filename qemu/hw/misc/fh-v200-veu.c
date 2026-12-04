@@ -34,6 +34,12 @@
  * through the ARC625's softcore ("HEVC_CB" from hw/misc/fh-xbus.c) for
  * H.264 too.
  *
+ * FT-C203's enc.ko gives the VEU's interrupts to the ARC625
+ * (ft_veu_register_interrupt(), hw/misc/fh-xbus.c) and takes a finished
+ * frame from it in a PMU word instead (hw/misc/fh-pmu.c "veu-done-reg"),
+ * so with "done-via-arc" a frame done pulses "arc-done" and leaves the
+ * mailbox's bit 0 alone; the boot and ping answers stay in the mailbox.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -100,6 +106,8 @@ struct FhV200VeuState {
 
     MemoryRegion fw, mbox, top, lambda;
     qemu_irq irq;
+    qemu_irq arc_done;
+    bool done_via_arc;
     QEMUTimer boot_timer, job_timer;
     uint32_t mb[0x40 / 4];
     uint32_t topr[0x100 / 4];
@@ -118,6 +126,16 @@ static void veu_raise(FhV200VeuState *s, uint32_t bits)
 {
     s->mb[MB_STATUS / 4] |= bits;
     veu_update(s);
+}
+
+/* a job finished, to wherever this SoC's driver takes it from */
+static void veu_done(FhV200VeuState *s)
+{
+    if (s->done_via_arc) {
+        qemu_irq_pulse(s->arc_done);
+    } else {
+        veu_raise(s, ST_DONE);
+    }
 }
 
 static uint8_t *veu_f(FhV200VeuState *s)
@@ -266,7 +284,7 @@ static void veu_job(void *opaque)
         stl_le_p(F + 0x264, 1);
         stl_le_p(F + 0x260, 0);
         F[0x290] = 0;
-        veu_raise(s, ST_DONE);
+        veu_done(s);
         return;
     }
     c = veu_chan(s, key, h265, w, h);
@@ -329,7 +347,7 @@ static void veu_job(void *opaque)
         stl_le_p(F + 0x27C, 0);
         F[0x290] = 0;
         F[0x291] = qp;
-        veu_raise(s, ST_DONE);
+        veu_done(s);
         return;
     }
     payload = n - lead;
@@ -384,7 +402,7 @@ static void veu_job(void *opaque)
             fclose(fp);
         }
     }
-    veu_raise(s, ST_DONE);
+    veu_done(s);
 }
 
 static void veu_boot(void *opaque)
@@ -539,6 +557,7 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->top);
     sysbus_init_mmio(sbd, &s->lambda);
     sysbus_init_irq(sbd, &s->irq);
+    qdev_init_gpio_out_named(dev, &s->arc_done, "arc-done", 1);
     timer_init_ns(&s->boot_timer, QEMU_CLOCK_VIRTUAL, veu_boot, s);
     timer_init_ns(&s->job_timer, QEMU_CLOCK_VIRTUAL, veu_job, s);
 }
@@ -578,6 +597,8 @@ static const VMStateDescription vmstate_fh_v200_veu = {
 static const Property fh_v200_veu_props[] = {
     /* DIR/veu-<channel>.h264 / .h265: each channel's stream as coded */
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
+    /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
+    DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
 };
 
 static void fh_v200_veu_class_init(ObjectClass *oc, const void *data)

@@ -37,6 +37,8 @@ vendor drivers (docs/fullhan.md):
   - fh8852v100: its chip IDs, the timer clock the PMU's divider sets (the
     kernel's 50 MHz), and a flash read on GPIO 54 drained by the AHB DMAC
     on handshake 2 through a descriptor list;
+  - ftc203: a VEU frame done comes from PMU 0x1DC on SPI 9, acknowledged
+    at 0x1D8; fh8652 keeps it in the VEU's mailbox.
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
@@ -114,12 +116,17 @@ class QTest:
         srv.settimeout(20)
         self.sock, _ = srv.accept()
         self.f = self.sock.makefile('rw', buffering=1)
+        self.irq = None             # an intercepted line's last level
 
     def cmd(self, line):
         self.f.write(line + '\n')
         self.f.flush()
         while True:
             r = self.f.readline().strip()
+            if r.startswith('IRQ raise'):
+                self.irq = 1
+            elif r.startswith('IRQ lower'):
+                self.irq = 0
             if r.startswith(('OK', 'FAIL', 'ERR')):
                 return r
 
@@ -594,6 +601,14 @@ def test_v200_media(qt):
               str([(0x2B, 0)]))
         check('softcore 0x%08x: the words back' % cmd,
               str(struct.unpack_from('<5I', r[0][2], 12)), str(irqs))
+    # and hhe_sys_init()'s ft_veu_core_init_mem(): 128 bytes, answered 0
+    mem = bytes(range(128))
+    xb_send(qt, 0x10000000, 6, struct.pack('<III', ch, 4, 0x00804306) + mem)
+    qt.step(100000)
+    r = xb_recv(qt)
+    check('softcore 0x00804306: one reply, status 0',
+          str([(t, struct.unpack_from('<i', p, 4)[0]) for t, _, p in r]),
+          str([(0x2B, 0)]))
 
     print('fh-v200-veu: boot and idle handshakes')
     VEU = 0xE7080000
@@ -876,6 +891,43 @@ def test_fh8652(qemu):
         # delivery itself is left to booting the dump.
         check('GICD_TYPER at 0x30001004: 64 SPIs',
               qt.readl(gicd + 0x004) & 0x1F, 2)
+    finally:
+        qt.close()
+
+
+def test_ftc203_veu_done(qemu):
+    """FT-C203's enc.ko takes a VEU frame done from the ARC625: PMU 0x1DC
+    bit 0 on SPI 9, acknowledged by writing the word back to 0x1D8 with
+    bits 30, 7 and 0 cleared (hhe_handle_irq(), OpenIPC/qemu-bench#427)."""
+    print('ftc203: a VEU frame done through the PMU')
+    qt = QTest(qemu, 'ftc203')
+    VEU = 0xE7080000
+    try:
+        qt.cmd('irq_intercept_out /machine/pmu veu-irq')
+        qt.writel(VEU + 0x18, 0xFFFFFFFF)
+        # an empty job: the VEU refuses it as an overflow, and is done
+        qt.writel(VEU + 0x14, 1)
+        qt.step(2000000)
+        check('0x1DC bit 0', qt.readl(PMU + 0x1DC), 1)
+        check('not in the mailbox', qt.readl(VEU + 0x00) & 1, 0)
+        check('SPI 9 up', qt.irq, 1)
+        st = qt.readl(PMU + 0x1DC)
+        qt.writel(PMU + 0x1D8, st & ~0x40000081 & 0xFFFFFFFF)
+        check('acknowledged at 0x1D8', qt.readl(PMU + 0x1DC), 0)
+        check('SPI 9 down', qt.irq, 0)
+        qt.writel(VEU + 0x14, 1)
+        qt.step(2000000)
+        check('the next frame sets it again', qt.readl(PMU + 0x1DC), 1)
+    finally:
+        qt.close()
+    print('fh8652: a VEU frame done in the mailbox, as before')
+    qt = QTest(qemu, 'fh8652')
+    try:
+        qt.writel(VEU + 0x18, 0xFFFFFFFF)
+        qt.writel(VEU + 0x14, 1)
+        qt.step(2000000)
+        check('mailbox bit 0', qt.readl(VEU + 0x00) & 1, 1)
+        check('PMU 0x1DC untouched', qt.readl(PMU + 0x1DC), 0)
     finally:
         qt.close()
 
@@ -1829,6 +1881,7 @@ def main():
     test_gmac_rx_start(args.qemu)
     test_long_header(args.qemu, os.path.join(tmp, 'flash-long.bin'))
     test_fh8652(args.qemu)
+    test_ftc203_veu_done(args.qemu)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)
     test_fh8626_arc(args.qemu)

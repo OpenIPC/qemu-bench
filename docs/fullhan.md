@@ -753,10 +753,30 @@ opens. `ft_veu_register_interrupt()` sends softcore call `0x00144307` with five
 numbers from the media IRQ base 0x20 (`0x24 0x25 0x26 0x29 0x20`), wants a
 status of 0 or more back, and keeps the five returned words for the
 unregister call (`0x00144308`). `fh-xbus` answers both with the words as
-sent. The driver then maps hwirq 41 (SPI 9) for `hhe_handle_irq`, where
-FH8652's `enc.ko` takes the VEU on SPI 4, and SPI 9 is the VPU's line. How
-the silicon routes the VEU's completion there (directly or through the ARC)
-is not known, so the VEU still raises SPI 4.
+sent. `hhe_sys_init()` also hands the ARC 128 bytes of the encoder's memory
+layout (`0x00804306`, `ft_veu_core_init_mem()`), answered 0; the driver
+does not check the answer.
+
+The five numbers are the VEU's lines (SPI 4-6), SPI 9 and SPI 0: the ARC
+takes the VEU's interrupts, and the ARM hears of a finished frame from it.
+`enc.ko` maps hwirq 41 (SPI 9) for `hhe_handle_irq`, which reads PMU
+0x1DC, acts on bits 30, 7 and 0 (bit 0 a frame done), and writes the word
+back to 0x1D8 with those three cleared (`0x1` is acknowledged with `0`).
+On `ftc203` the VEU's frame done therefore sets bit 0 of that PMU word
+(`fh-v200-veu` `done-via-arc`, `fh-pmu` `veu-done-reg`), which drives
+SPI 9 while any of the three bits is set; the mailbox at 0xE7080000 keeps
+the boot and ping answers. SPI 9 is the VPU's line on FH8652, but the
+FT-C203 kernel has no `vpu.ko`: its `isp.ko` holds the VPU and requests
+SPI 7 (the ISP) and the loop buffers' 15 and 22, so on `ftc203` the VPU's
+own line is left unconnected.
+
+The FT-C203 application still waits for its first picture in vain ("wait
+pic_start fail", `isp.ko` ioctl `0x40046906`). FH8652's `isp.ko` wakes that
+wait from its ISPP handler on the frame start, which the twin raises on
+SPI 7; FT-C203's single ISP handler (`isp_interrupt`, which also calls the
+VPU's) evidently decides differently what fired. If its load script turns
+on `cirbuf_on` as FH8652's does, its 1920x1080 stream also needs the loop
+buffer below.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the

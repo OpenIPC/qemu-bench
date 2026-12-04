@@ -111,6 +111,8 @@ typedef struct FhSoCConfig {
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
     int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
+    int veu_arc_irq;            /* FT-C203: a VEU frame done through the
+                                 * ARC, PMU 0x1D8 / 0x1DC; 0: the mailbox */
     int isp_irq;                /* fh-isp + fh-csi, FH8626V100's; 0: none */
     int pae_irq;                /* fh-pae, FH8626V100's H.264; 0: none */
     int jpeg_irq;               /* fh-jpeg, FH8626V100's; 0: none */
@@ -269,6 +271,12 @@ static const FhSoCConfig fh8658_soc = {
  * gets 43 MiB of the 64 and the media pool 20 MiB at 0xA2B00000.  The
  * stock application drives an SC2336P (its configuration names it; the
  * APP partition also carries SC231HAI tables).
+ *
+ * Its enc.ko hands the VEU's interrupts to the ARC625 and takes a finished
+ * frame from PMU 0x1DC on GIC SPI 9 (hwirq 41), acknowledging it at 0x1D8
+ * (OpenIPC/qemu-bench#427).  That is FH8652's VPU line, but nothing in the
+ * FT-C203 kernel asks for the VPU there: its isp.ko holds the VPU and
+ * requests the loop buffers' 15 and 22 and the ISP's 7 only.
  */
 static const FhSoCConfig ftc203_soc = {
     FH865X_COMMON,
@@ -279,6 +287,7 @@ static const FhSoCConfig ftc203_soc = {
     .chip_info          = 0x00010003,
     .ddr_mbit           = 512,
     .sensor             = "sc2336p",
+    .veu_arc_irq        = 9,
 };
 
 /*
@@ -824,6 +833,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     fh_create_irqc(fms, c, DEVICE(cpuobj));
 
     pmu = qdev_new("fh-pmu");
+    object_property_add_child(OBJECT(machine), "pmu", OBJECT(pmu));
     qdev_prop_set_uint32(pmu, "chip-id", c->chip_id);
     qdev_prop_set_uint32(pmu, "ip-ver", c->ip_ver);
     qdev_prop_set_uint32(pmu, "chip-info", c->chip_info);
@@ -844,6 +854,9 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         qdev_prop_set_uint32(pmu, "arc-rst-reg", 0x078);
         qdev_prop_set_uint32(pmu, "arc-rst-bit", 22);
         qdev_prop_set_uint32(pmu, "arc-db-mask", 0xFFFFFFFF);
+    }
+    if (c->veu_arc_irq) {
+        qdev_prop_set_uint32(pmu, "veu-done-reg", 0x1D8);
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(pmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(pmu), 0, FH_PMU_BASE);
@@ -895,6 +908,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
          * of /machine/scene, what the camera looks at: the ISP (ISPP
          * 0xE8400000 IRQ 7, ISPF/ISPB 0xE8500000 IRQ 8) starts the VPU
          * (0xEC000000 IRQ 9; its loop blocks 0xE7400000, 0xE8700000).
+         * On FT-C203, IRQ 9 is the VEU's frame done, through the PMU.
          */
         DeviceState *scene = qdev_new("hisi-scene"), *vpu;
 
@@ -908,7 +922,9 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 0, 0xEC000000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 1, 0xE7400000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 2, 0xE8700000);
-        sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0, fh_irq(fms, 9));
+        if (c->veu_arc_irq != 9) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0, fh_irq(fms, 9));
+        }
         dev = qdev_new("fh-v200-isp");
         object_property_add_child(OBJECT(machine), "isp", OBJECT(dev));
         object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
@@ -925,7 +941,14 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         /* the encoders: the VEU (its RAM, mailbox, top, lambda table) */
         dev = qdev_new("fh-v200-veu");
         object_property_add_child(OBJECT(machine), "veu", OBJECT(dev));
+        qdev_prop_set_bit(dev, "done-via-arc", c->veu_arc_irq != 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        if (c->veu_arc_irq) {
+            qdev_connect_gpio_out_named(dev, "arc-done", 0,
+                qdev_get_gpio_in_named(pmu, "veu-done", 0));
+            qdev_connect_gpio_out_named(pmu, "veu-irq", 0,
+                                        fh_irq(fms, c->veu_arc_irq));
+        }
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE70C0000);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0xE7080000);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, 0xE7000000);
