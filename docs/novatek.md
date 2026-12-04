@@ -2857,6 +2857,11 @@ read an SCE source (NA51103's format 3, VPE321's `0x008` [8]) and a TMNR
 reference with `0x008` [6] so and write SCE outputs / copies (and a TMNR
 reference with `0x008` [7]) so, the OSG draws on an SCE target through
 it, and the H.26x encoders read SCE sources so (`FUNC_CFG` bits 2 / 3).
+`qemu/tests/nvt-live-frame.py` checks a screendump of such a live view
+(the AHB80N04R-MH-V3's: a 1280x1024 SCE frame on the 1600x1200 desktop)
+against the capture's pattern pixel by pixel, band by band, so a frame
+torn between pictures or line pitches fails (`--self-test` builds torn
+ones).
 Macroblock scan (`+0x04` [9:8 + 2 d] = 1 for a copy; source formats 1 and
 5) is read and written in its layout: YUV420 MB (the
 JPEG encoder's source; Y in 16x16 tiles, CbCr in 16x8) and YUV422 MB
