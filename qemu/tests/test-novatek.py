@@ -4179,7 +4179,7 @@ def test_vcap_migration(qemu, tmp):
     args = ['-monitor', 'unix:%s,server,nowait' % mon]
     qt = QTest(qemu, 'nt98331', args)
     try:
-        qt.writel(v + 0x6008, 1 << 4 | 1)       # VI0 ch0 progressive
+        qt.writel(v + 0x6008, 1 << 4)           # VI0 ch0 progressive
         qt.writel(v + 0x600C, 32 << 16 | 32)
         qt.writel(v + 0x13C, 16 | 16 << 8 | 1 << 16 | 1 << 24)
         qt.writel(v + 0x1F0, gau)
@@ -4436,8 +4436,9 @@ def test_vpe_16x2(qt):
     lst = b''.join(struct.pack('<II', v, 0x8F000000 | off) for off, v in
                    [(0x050C, fh << 16 | fw), (0x0360, dst),
                     (0x0008, 7 << 10), (0x0010, sh << 16 | sw),
-                    (0x0308, src), (0x0800, sw), (0x0550, sw),
-                    (0x0508, sh)]) + struct.pack('<II', 0, 0)
+                    (0x001C, 0), (0x0020, 0), (0x0308, src),
+                    (0x0800, sw), (0x0550, sw), (0x0508, sh),
+                    (0x0554, 0), (0x0510, 0)]) + struct.pack('<II', 0, 0)
     qt.write(ll, lst)
     qt.writel(NA51103_VPE + 0x300, ll)
     qt.writel(NA51103_VPE + 0x000, 0x80000000)

@@ -32,7 +32,7 @@ LL_CUR / LL_NEXT at +0x260 / +0x268, 16 mask windows in the capability).
 
     python3 qemu/tests/test-nvt-vcap316.py [--qemu PATH] [--qemu-arm PATH]
 """
-import argparse, os, struct, sys
+import argparse, json, os, shutil, socket, struct, sys, tempfile
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -65,6 +65,23 @@ FRAME_NS = 40000000             # the default 25 fps
 BUF = 0x02000000
 
 failures = 0
+
+
+def qmp(sock_path, cmd, **args):
+    """One QMP command on the monitor socket; returns its 'return'."""
+    sk = socket.socket(socket.AF_UNIX)
+    sk.connect(sock_path)
+    f = sk.makefile('rw', buffering=1)
+    f.readline()                                    # greeting
+    for c, a in (('qmp_capabilities', {}), (cmd, args)):
+        f.write(json.dumps({'execute': c, 'arguments': a}) + '\n')
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if 'return' in r or 'error' in r:
+                break
+    sk.close()
+    return r.get('return', r.get('error'))
 
 
 def check(name, got, want):
@@ -208,7 +225,7 @@ def test_lli(v):
     b = ch * STRIDE
     W, H, SKIP = 64, 8, 16
     # VI0 ch1: progressive, 320x240
-    v.w(0x6010, 1 << 4 | 1)
+    v.w(0x6010, 1 << 4)
     v.w(0x6014, 240 << 16 | 320)
     v.w(0x645C, 5000)
     for p in (0, 1):
@@ -324,7 +341,7 @@ def test_lli(v):
     # interlaced YUV420 with a top border: field f's CbCr row y is its luma
     # rows 2y and 2y + 1, frame lines 4y + f, so field 1's first CbCr row
     # is border, like its first luma row (frame line 1)
-    v.w(0x6010, 1)                          # VI0 ch1 interlaced
+    v.w(0x6010, 0)                          # VI0 ch1 interlaced
     v.w(b + L(0x200) + 3 * 8, 3 | 1 << 16)     # palette 3, a line on top
     v.w(b + L(0x204) + 3 * 8, 0)
     F0, F1 = BUF + 0x7400, BUF + 0x7800
@@ -336,7 +353,7 @@ def test_lli(v):
     v.w(0x663C, 0xFFFFFFFF)
     v.step_until(lambda: v.rw16(b + L(0x23E)) == 0x63 * 8)
     v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
-    v.w(0x6010, 1 << 4 | 1)
+    v.w(0x6010, 1 << 4)
     cr = (v.rslot(0x30)[0] >> 16) & 0xFF
     cb = 0x40 + ch * 8 + 6
     for f, a in ((0, F0), (1, F1)):
@@ -351,7 +368,7 @@ def test_lli(v):
     A = {4: BUF + 0x8000, 12: BUF + 0x9000}
     for n, c in enumerate((4, 12)):
         cfg = 0x6000 + c // 4 * 0x28 + 8 + c % 4 * 8
-        v.w(cfg, 1 << 4 | 1)
+        v.w(cfg, 1 << 4)
         v.w(cfg + 4, 240 << 16 | 320)
         v.slot(0x120 + 2 * n, 0, ctrl_reg(0, c, 0x3, c * STRIDE))
         v.ww16(c * STRIDE + L(0x238), (0x120 + 2 * n) * 8)
@@ -408,20 +425,26 @@ MD_DEFAULTS = [(0x140, 0x73320020), (0x144, 0x40000A00), (0x148, 0x4646401E),
                                                      0x00007F00, 0x00800C80))]
 
 
-def test_md(v, tamper):
-    print('nvt-vcap316: motion detection%s' % (' (tamper=on)' if tamper else ''))
-    ch = 2
+MD_EVT, MD_GAU, MD_FRM, MD_LVL = (BUF + 0x10000, BUF + 0x20000,
+                                  BUF + 0x30000, BUF + 0x40000)
+
+
+def md_setup(v, ch, XN=20, YN=15, SZ=16):
+    """MD on channel ch of a progressive 320x240 VI 0, as vcap_md.c sets it
+    up (its defaults, the difference events every frame), learning
+    restarted; returns md_frame(), which waits for the next MD frame and
+    gives its number."""
     b = ch * STRIDE
-    EVT, GAU, FRM, LVL = BUF + 0x10000, BUF + 0x20000, BUF + 0x30000, BUF + 0x40000
-    XN, YN, SZ = 20, 15, 16
-    v.w(0x6018, 1 << 4 | 1)                 # VI0 ch2: progressive 320x240
-    v.w(0x601C, 240 << 16 | 320)
+    EVT, GAU, LVL = MD_EVT, MD_GAU, MD_LVL
+    v.w(VI_CFG(ch), 1 << 4)                 # BT.656, progressive 320x240
+    v.w(VI_CFG(ch) + 4, 240 << 16 | 320)
     v.qt.write(EVT, b'\xee' * YN * 64)
     v.qt.write(LVL, bytes(YN * 64))
     v.w(b + L(0x138), 0)
     v.w(b + L(0x13C), SZ | SZ << 8 | (XN - 1) << 16 | (YN - 1) << 24)
     for off, val in MD_DEFAULTS:            # vcap_md_defaults()
         v.w(b + L(off), val)
+    v.w(b + L(0x144), 0x40000100)           # difference events every frame
     v.w(b + L(0x1F0), GAU)
     v.w(b + L(0x1F4), LVL)
     v.w(b + L(0x1F8), EVT)
@@ -439,6 +462,16 @@ def test_md(v, tamper):
         v.w(0x6630, 1 << ch)
         v.step_until(lambda: bool(v.r(0x6630) & 1 << ch))
         return v.qt.readl(GAU + XN * YN * 32)
+    return md_frame
+
+
+def test_md(v):
+    print('nvt-vcap316: motion detection')
+    ch = 2
+    b = ch * STRIDE
+    EVT, GAU, FRM, LVL = MD_EVT, MD_GAU, MD_FRM, MD_LVL
+    XN, YN, SZ = 20, 15, 16
+    md_frame = md_setup(v, ch)
 
     def sq(n):
         return sq_mbs(n, XN, YN, SZ)
@@ -449,11 +482,14 @@ def test_md(v, tamper):
           evt_map(v, EVT, XN, YN), {})
     check('0x643C consumed, 0x6634 set', (v.r(0x643C) & 1 << ch, bool(v.r(0x6634) & 1 << ch)),
           (0, True))
-    check('tamper flag', bool(v.r(0x662C) & 1 << ch), tamper)
-    rec = struct.unpack('<HHIHHHHI', v.qt.read(GAU, 20))
-    check('GAU record of MB (0, 0): valid, mean 15 and texture 1.875 (x 16), '
-          'variance sigma^2 (x 256), the initial weight',
-          rec[:5], (1, 240, 625 * 256, 30, 0x20))
+    check('no tamper: the ramp has edges (each MB 16 + 16 from its '
+          'neighbours, the edge threshold 30)', bool(v.r(0x662C) & 1 << ch),
+          False)
+    rec = struct.unpack('<HHHH', v.qt.read(GAU, 8)) + \
+        struct.unpack('<H', v.qt.read(GAU + 20, 2))
+    check('GAU record of MB (0, 0): one component, all the weight (Q15), '
+          'mean 15 (x 16), variance sigma^2 (x 16), texture 1.875 (x 16)',
+          rec, (1, 32768, 240, 625 * 16, 30))
     n1 = md_frame()
     check('the next MD frame: GAU trailer counts', n1, n0 + 1)
     check('frame difference and the model: the square now and where the '
@@ -469,9 +505,10 @@ def test_md(v, tamper):
         lvl[y * 64 + x // 4] |= 2 << (x % 4 * 2)
     v.qt.write(LVL, bytes(lvl))
     v.w(b + L(0x158) + 2 * 0x10, 0xFF | 0x7F << 8 | 0x7FF << 16)
+    v.w(b + L(0x15C) + 2 * 0x10, 0x00800000 | 0xFFF << 6)
     n3 = md_frame()
-    check('LVL level 2 (luma 255, texture difference 0x7FF): the square '
-          'there has no event', evt_map(v, EVT, XN, YN),
+    check('LVL level 2 (luma 255, texture difference 0x7FF, GM_MD2 0xFFF): '
+          'the square there has no event', evt_map(v, EVT, XN, YN),
           mbs((sq(n0), 1), (sq(n2), 2)))
     # level 0 learns at once (alpha 32767): ghosts last a frame
     v.qt.write(LVL, bytes(YN * 64))
@@ -481,12 +518,15 @@ def test_md(v, tamper):
     check('alpha 32767: the square and the frame-old ghost only',
           evt_map(v, EVT, XN, YN), mbs((sq(n5 - 1), 3), (sq(n5), 3)))
     # scene change at any foreground (0x144 [31:24] 0): every model new
-    v.w(b + L(0x144), 0x00000A00)
+    v.w(b + L(0x144), 0x00000100)
+    v.w(0x6628, 1 << ch)
     md_frame()
+    check('a scene change, which 0x6628 reports', bool(v.r(0x6628) & 1 << ch),
+          True)
     n7 = md_frame()
-    check('scene change: new models, the difference events alone',
+    check('then new models: the difference events alone',
           evt_map(v, EVT, XN, YN), mbs((sq(n7 - 1), 2), (sq(n7), 2)))
-    v.w(b + L(0x144), 0x40000A00)
+    v.w(b + L(0x144), 0x40000100)
     v.w(b + L(0x150), 0x7FE00020)
     v.w(0x643C, 1 << ch)
     md_frame()
@@ -504,15 +544,153 @@ def test_md(v, tamper):
     v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
     s0, s1 = v.rslot(0x18), v.rslot(0x19)
     m = (s0[0] >> 16) & 0xFF
-    want1 = 1 << 13 | 1 << 16 | 1 << 21 | (1 << 18 if tamper else 0)
-    check('STATUS1: MD DMA done, MD done, MD ran%s' % (', tamper' if tamper else ''),
-          s1[1] & (1 << 13 | 1 << 16 | 1 << 18 | 1 << 21), want1)
+    check('STATUS1: MD DMA done, MD done, MD ran (no scene change, no '
+          'tamper)', s1[1] & (1 << 13 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 21),
+          1 << 13 | 1 << 16 | 1 << 21)
     x0 = 16 + (m % 8) * 32
     line = v.qt.read(FRM + 20 * 640, 640)
     check('the square: Y 0xEB in it, the ramp outside',
           (line[(x0 + 2) * 2 + 1], line[(x0 - 2) * 2 + 1]),
           (0xEB, (x0 - 2 + 20) & 0xFF))
     v.w(0x6438, 0)
+
+
+def diff_mbs(m):
+    """The MBs of an EVT map with the difference event (bit 1)."""
+    return {mb for mb, e in m.items() if e & 2}
+
+
+def test_md_params(v):
+    """GM_MD2, the time period, TB, TBG and sigma (0x140, 0x144, the
+    levels' +4 / +0xC), as nvt-vcap316 uses them."""
+    print('nvt-vcap316: MD parameters')
+    ch = 2
+    b = ch * STRIDE
+    XN, YN, SZ = 20, 15, 16
+    md_frame = md_setup(v, ch)
+
+    def sq(n):
+        return set(sq_mbs(n, XN, YN, SZ))
+
+    def evt():
+        return evt_map(v, MD_EVT, XN, YN)
+
+    md_frame()
+    md_frame()
+    v.w(b + L(0x15C), 0x00800000 | 0xFFF << 6)
+    md_frame()
+    check('GM_MD2 0xFFF: no difference event', diff_mbs(evt()), set())
+    v.w(b + L(0x15C), 0x00800000 | 50 << 6)
+    n = md_frame()
+    check('GM_MD2 50 (mean |difference| x 16): the square now and where it '
+          'was', diff_mbs(evt()), sq(n) | sq(n - 1))
+    # every third MD frame, against the one three before; held between
+    v.w(b + L(0x144), 0x40000300)
+    v.w(0x643C, 1 << ch)
+    ns, maps = [], []
+    for i in range(7):
+        ns.append(md_frame())
+        maps.append(diff_mbs(evt()))
+    check('time period 3: restarted, no reference yet', maps[0], set())
+    check('frames 1, 2 hold it', (maps[1], maps[2]), (set(), set()))
+    check('frame 3: the square now and three frames before',
+          maps[3], sq(ns[3]) | sq(ns[0]))
+    check('frames 4, 5 hold frame 3\'s', (maps[4], maps[5]),
+          (maps[3], maps[3]))
+    check('frame 6: against frame 3', maps[6], sq(ns[6]) | sq(ns[3]))
+    v.w(b + L(0x144), 0x40000100)
+    # TB 0 at level 2 on two still MBs: never within it of a component
+    lvl = bytearray(YN * 64)
+    for x in (0, 1):
+        lvl[5 * 64 + x // 4] |= 2 << (x % 4 * 2)
+    v.qt.write(MD_LVL, bytes(lvl))
+    v.w(b + L(0x154) + 0x20, 0x00334E72 & ~(0x1F << 1))
+    md_frame()
+    check('TB 0 (level 2 on MBs (0, 5), (1, 5)): learning events though '
+          'nothing moves there',
+          {mb: e for mb, e in evt().items() if mb[1] == 5},
+          {(0, 5): 1, (1, 5): 1})
+    v.qt.write(MD_LVL, bytes(YN * 64))
+    v.w(b + L(0x154) + 0x20, 0x00334E72)
+    md_frame()
+    # TBG 0: no component is background; every MB foreground
+    v.w(b + L(0x140), 0x00000020)
+    v.w(0x6628, 1 << ch)
+    md_frame()
+    m = evt()
+    check('TBG 0: every MB a learning event, a scene change (0x6628)',
+          (len([e for e in m.values() if e & 1]), bool(v.r(0x6628) & 1 << ch)),
+          (XN * YN, True))
+    v.w(b + L(0x140), 0x73320020)
+    # sigma: the variance a new component starts with
+    v.w(b + L(0x154), (0x00334E72 & ~(0x1F << 6)) | 10 << 6)
+    v.w(0x643C, 1 << ch)
+    md_frame()
+    check('sigma 10: a new model\'s variance 100 (x 16)',
+          struct.unpack('<H', v.qt.read(MD_GAU + 6, 2))[0], 100 * 16)
+    v.w(0x6438, 0)
+
+
+def test_tamper(qemu):
+    """Tamper detection from the picture: a covered (black) or fogged (flat
+    grey) camera, nvt-vcap316's "cover" / "fog" (a bit a camera, set at
+    run time), against the thresholds of 0x144 [16] / 0x148."""
+    print('nvt-vcap316: tamper detection (camera covered, fogged)')
+    d = tempfile.mkdtemp()
+    mon = os.path.join(d, 'qmp.sock')
+    qt = QTest(qemu, 'nt98331', ['-qmp', 'unix:%s,server=on,wait=off' % mon])
+    try:
+        v = Vcap(qt)
+        ch = 2
+        b = ch * STRIDE
+        md_frame = md_setup(v, ch)
+
+        def flags():
+            v.w(0x662C, 1 << ch)
+            v.w(0x6628, 1 << ch)
+            md_frame()
+            return (bool(v.r(0x662C) & 1 << ch), bool(v.r(0x6628) & 1 << ch))
+
+        def cam(prop, val):
+            qmp(mon, 'qom-set', path='/machine/vcap', property=prop,
+                value=val)
+
+        md_frame()
+        check('the ramp: no tamper, no scene change', flags(), (False, False))
+        cam('cover', 0xFFFFFFFF)
+        check('covered (black): tamper, edge-based (no MB has edges), and a '
+              'scene change', flags(), (True, True))
+        check('still covered: tamper, the models now the black picture: no '
+              'scene change', flags(), (True, False))
+        v.w(b + L(0x144), 0x40010100)
+        check('intensity-based: tamper (every MB under Y 70)', flags()[0],
+              True)
+        v.w(b + L(0x148), 0x8146401E)
+        check('its window threshold 129: off', flags()[0], False)
+        v.w(b + L(0x148), 0x4646401E)
+        # a captured frame: black, and tamper in STATUS1
+        frame_list(v, ch, 0, 0x18, 0xB0, 0x50, 0x51, MD_FRM, 0, 0, 0x0002,
+                   320, 64)
+        v.w(0x663C, 0xFFFFFFFF)
+        v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+        s1 = v.rslot(0x19)
+        check('a frame of the covered camera: black, STATUS1 bit 18 '
+              '(tamper)', (v.qt.read(MD_FRM + 20 * 640, 4),
+                           bool(s1[1] & 1 << 18)),
+              (bytes([0x80, 0x10, 0x80, 0x10]), True))
+        cam('cover', 0)
+        cam('fog', 0xFFFFFFFF)
+        flags()
+        check('fogged (flat grey), intensity-based: no tamper (Y 0x80)',
+              flags()[0], False)
+        v.w(b + L(0x144), 0x40000100)
+        check('edge-based: tamper (no edges)', flags()[0], True)
+        cam('fog', 0)
+        check('the lens clear again: no tamper', flags()[0], False)
+        v.w(0x6438, 0)
+    finally:
+        qt.close()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 # ---- the pipeline: source crop, masks, scaler, target crop, range ----------
@@ -593,7 +771,7 @@ def test_pipeline(v):
     ch = 3
     b = ch * STRIDE
     cfg = VI_CFG(ch)
-    v.w(cfg, 1 << 4 | 1)                    # VI0 ch3: progressive 320x240
+    v.w(cfg, 1 << 4)                    # VI0 ch3: progressive 320x240
     v.w(cfg + 4, 240 << 16 | 320)
     for p in range(4):
         v.slot(0x70 + p, 0, ctrl_reg(0, ch, 0xC if p & 1 else 0x3, b + p // 2 * 4))
@@ -673,7 +851,7 @@ def test_pipeline(v):
     # the VI's 2:1 skip and a range conversion to 16..235: path 1 again
     for w in wins:
         v.w(b + 0x2C + w * 8, 0)
-    v.w(cfg, 1 << 4 | 1 | 2 << 16)
+    v.w(cfg, 1 << 4 | 2 << 16)
     v.qt.write(A1, b'\xee' * 0x2000)
     frame_list(v, ch, 1, 0x150, 0x168, 0x75, 0x77, A1, 0, 0, 0x0003, 48, 28,
                tc=(4, 2), rng=2)
@@ -688,7 +866,7 @@ def test_pipeline(v):
                  for k in range(3)], 48, 28)
     check('VI 2:1 skip (camera x = 2 x), TC_Y [31:30] 2: 16..235',
           v.qt.read(A1, 48 * 28 * 2), want)
-    v.w(cfg, 1 << 4 | 1)
+    v.w(cfg, 1 << 4)
     v.w(0x6408, 0)
 
 
@@ -716,11 +894,11 @@ def test_vi_timing(v):
     cfg = VI_CFG(ch)
     v.w(0x6404, 1 << 24)
     v.w(0x6408, 1 << ch)
-    v.w(cfg, 1 << 4 | 1)
+    v.w(cfg, 1 << 4)
     v.w(cfg + 4, 240 << 16 | 320)
     check('progressive, no receiver: the fps property, 25 frames a second',
           md_count(v, ch, 1000000000) in (24, 25, 26), True)
-    v.w(cfg, 1)
+    v.w(cfg, 0)
     check('interlaced, 240 lines a field: NTSC, 30 frames',
           md_count(v, ch, 1000000000) in (29, 30, 31), True)
     v.w(cfg + 4, 288 << 16 | 720)
@@ -753,7 +931,7 @@ def test_vi_timing(v):
     check('34 ms: field 1 in ADDR1 (frame line 1), field 0 frame line 0, '
           'the frame ends', (v.qt.read(F1, 2)[1], v.qt.read(F0, 2)[1],
                              v.r(0x663C) >> ch & 1), (1, 0, 1))
-    v.w(cfg, 1 << 4 | 1)
+    v.w(cfg, 1 << 4)
     v.w(0x6408, 0)
 
 
@@ -885,7 +1063,7 @@ def test_ahd_capture(qemu):
         v.w(0x645C, 0)
         for ch, buf in ((0, BUF), (1, BUF + 0x1000)):
             b = ch * 0x240
-            v.w(VI_CFG(ch), 1 << 4 | 1)
+            v.w(VI_CFG(ch), 1 << 4)
             v.w(VI_CFG(ch) + 4, H << 16 | W)
             v.slot(0x40 + ch * 4, 0, ctrl_reg(0, ch, 0x3, b))
             v.ww16(b + 0x238, (0x40 + ch * 4) * 8)
@@ -908,7 +1086,7 @@ def test_ahd_capture(qemu):
     qt = QTest(qemu, 'nt98331,ahd=nvp6158c', ['-global', 'nvp6158.format=0x30'])
     try:
         v = Vcap(qt)
-        v.w(VI_CFG(0), 1 << 4 | 1)
+        v.w(VI_CFG(0), 1 << 4)
         v.w(VI_CFG(0) + 4, 2 << 16 | 16)
         v.w(0x6408, 1)
         v.w(0x6404, 1 << 24)
@@ -979,7 +1157,7 @@ def capture68(v, chans, W=16, H=2):
     for i, ch in enumerate(chans):
         b = ch * STRIDE
         park = 0x40 + ch * 4
-        v.w(VI_CFG(ch), 1 << 4 | 1)
+        v.w(VI_CFG(ch), 1 << 4)
         v.w(VI_CFG(ch) + 4, H << 16 | W)
         v.slot(park, 0, ctrl_reg(0, ch, 0x3, b))
         v.ww16(b + L(0x238), park * 8)
@@ -1048,7 +1226,8 @@ def test_ahd68(qemu_arm):
         # the TOP mux: VI 2 from XCAP 0, VI 3 from XCAP 1; VI 0 a BT.1120 pair
         qt.writel(N68_TOP_MUX, 0x1102)
         f = capture68(v, [0, 8, 13])
-        check('TOP 0xC0 VI 0 = 2 (BT.1120 XCAP0_1): black', f[0], BLACK)
+        check('TOP 0xC0 VI 0 = 2 (the XCAP0_1 pair), BT.656 on it: port 0 '
+              'reads XCAP 0, camera 0', px(f[0]), cam_px(0))
         check('VI 2 = 1: ch 8 is XCAP 0 slot 0, camera 0', px(f[8]),
               cam_px(0))
         check('VI 3 = 1: ch 13 is XCAP 1 slot 1 (reversed: none)', f[13],
@@ -1089,9 +1268,10 @@ def test_ahd68(qemu_arm):
             nvp68_sofia_ports(qt, i2c, 0x30 + k)
         v = Vcap(qt)
         f = capture68(v, [0, 4, 8])
-        check('ch 0 camera 0; ch 4 (chip 1, no camera) and ch 8 (XCAP 2, '
-              'no decoder) black', (px(f[0]), f[4], f[8]),
-              (cam_px(0), BLACK, BLACK))
+        check('ch 0 camera 0; ch 4 chip 0\'s port 2 (the AHB80N04R-MH\'s '
+              'Sofia: XCAP 1), its slot 0 input 0, camera 0 too; ch 8 (XCAP '
+              '2, no decoder) black', (px(f[0]), px(f[4]), f[8]),
+              (cam_px(0), cam_px(0), BLACK))
     finally:
         qt.close()
     print('nt98323 board=nbd80n32ra-kl / ahd=none: no decoder, the pattern')
@@ -1106,6 +1286,94 @@ def test_ahd68(qemu_arm):
                   (px(f[0]), px(f[6])), (cam_px(0), cam_px(6)))
         finally:
             qt.close()
+    na51068(False)
+
+
+
+def capture68_fmt(v, chans, fmt):
+    """capture68 with VI_CH_CFG [2:0] = fmt (1: BT.1120) on the channels."""
+    for ch in chans:
+        v.w(VI_CFG(ch), 1 << 4 | fmt)
+    old = v.w
+    v.w = lambda off, val: old(off, val | fmt) if off in \
+        [VI_CFG(c) for c in chans] else old(off, val)
+    try:
+        return capture68(v, chans)
+    finally:
+        v.w = old
+
+
+def test_ahd68_ports(qemu_arm):
+    """The VI's ports as NA51068's vcap316 programs them: VI_CTRL's TDM mode
+    picks which time slot of which port a channel is, 0x647C port 1's clock
+    (bits 1, 6) and data (bits 2, 5: the pair's high byte) sources; a
+    BT.1120 channel needs the high byte. The AHB80N04R-MH's Sofia: one
+    NVP6158C, ports 1 and 2 in 2-mux, VI 0 / 1 in 2CH_DUALEDGE."""
+    na51068(True)
+    print('nt98321 (AHB80N04R-MH): Sofia\'s 2-mux dual-edge ports, TDM modes, '
+          'BT.1120 pairs')
+    qt = QTest(qemu_arm, 'nt98321,ahd-cameras=0xF')
+    try:
+        i2c, a = N68_I2C[1], 0x30
+        ft_wr(qt, i2c, a, [0xFF, 0x01])
+        for r, val in ((0xC0, 0x10), (0xC1, 0x10), (0xC2, 0x10), (0xC3, 0x10),
+                       (0xC4, 0x32), (0xC5, 0x32), (0xC6, 0x32), (0xC7, 0x32),
+                       (0xC8, 0x22), (0xC9, 0x22), (0xCA, 0x66),
+                       (0xCC, 0x57), (0xCD, 0x57), (0xCE, 0x57),
+                       (0xCF, 0x57)):
+            ft_wr(qt, i2c, a, [r, val])
+        v = Vcap(qt)
+        v.w(0x6000, 0x80042)            # VI 0: 2CH_DUALEDGE, chid in EAV
+        v.w(0x6028, 0x80042)            # VI 1
+        v.w(0x647C, 0xE3E3)             # Sofia's: port 1 on clock 2, dat2
+        f = capture68(v, [0, 2, 4, 6])
+        check('dual edge: ch 0 / 2 the rising / falling edge of XCAP 0 '
+              '(port 1: inputs 0, 1), ch 4 / 6 of XCAP 1 (port 2: 2, 3)',
+              [px(f[c]) for c in (0, 2, 4, 6)],
+              [cam_px(0), cam_px(1), cam_px(2), cam_px(3)])
+        v.w(0x647C, 0x8181)
+        f = capture68(v, [2, 6])
+        check('0x647C without port 1\'s clock (bits 1, 6): port 1 latches '
+              'the rising edge too, ch 2 / 6 repeat ch 0 / 4',
+              (px(f[2]), px(f[6])), (cam_px(0), cam_px(2)))
+        v.w(0x6000, 0x80045)            # VI 0: 4CH_2P_MUX
+        v.w(0x647C, 0x81A5)             # port 1 the pair's high byte
+        f = capture68(v, [0, 1, 2, 3])
+        check('4CH_2P_MUX, port 1 the high byte (bits 2, 5): ch 0 / 1 XCAP 0 '
+              'slots 0 / 1, ch 2 / 3 XCAP 1\'s',
+              [px(f[c]) for c in range(4)],
+              [cam_px(0), cam_px(1), cam_px(2), cam_px(3)])
+        v.w(0x647C, 0x8181)
+        f = capture68(v, [2, 3])
+        check('without: port 1 reads XCAP 0 again', (px(f[2]), px(f[3])),
+              (cam_px(0), cam_px(1)))
+        v.w(0x6000, 0x80043)            # VI 0: 2CH_MUX
+        f = capture68(v, [0, 2])
+        check('2CH_MUX: ch 0 / 2 slots 0 / 1 of port 0',
+              (px(f[0]), px(f[2])), (cam_px(0), cam_px(1)))
+        v.w(0x6000, 0x80040)
+        v.w(0x647C, 0x81A5)
+        f = capture68_fmt(v, [0], 1)
+        check('a BT.1120 channel on the pair: the receivers send BT.656, '
+              'black', f[0], BLACK)
+    finally:
+        qt.close()
+    print('nt98323 ahd=none: a BT.1120 VI and its high byte')
+    qt = QTest(qemu_arm, 'nt98323,ahd=none')
+    try:
+        v = Vcap(qt)
+        v.w(0x647C, 0x24)
+        f = capture68_fmt(v, [0], 1)
+        check('0x647C port 1 the pair\'s high byte: the channel\'s pattern',
+              px(f[0]), cam_px(0))
+        v.w(0x647C, 0)
+        f = capture68_fmt(v, [0], 1)
+        check('without it (port 1 on port 0\'s byte): no BT.1120, black',
+              f[0], BLACK)
+        f = capture68_fmt(v, [0], 7)
+        check('the dual-edge BT.1120 format (7) too', f[0], BLACK)
+    finally:
+        qt.close()
     na51068(False)
 
 
@@ -1167,14 +1435,14 @@ def main():
             test_tick_and_timers(v)
             if machine == 'nt98331':
                 test_lli(v)
-                test_md(v, False)
+                test_md(v)
                 test_pipeline(v)
                 test_vi_timing(v)
         finally:
             qt.close()
-    qt = QTest(args.qemu, 'nt98331', ['-global', 'nvt-vcap316.tamper=on'])
+    qt = QTest(args.qemu, 'nt98331')
     try:
-        test_md(Vcap(qt), True)
+        test_md_params(Vcap(qt))
     finally:
         qt.close()
     na51068(True)
@@ -1186,14 +1454,16 @@ def main():
             print('%s:' % machine)
             test_tick_and_timers(v)
             test_lli(v)
-            test_md(v, False)
+            test_md(v)
             test_pipeline(v)
         finally:
             qt.close()
     na51068(False)
+    test_tamper(args.qemu)
     test_ahd_ids(args.qemu)
     test_ahd_capture(args.qemu)
     test_ahd68(args.qemu_arm)
+    test_ahd68_ports(args.qemu_arm)
     test_tp2830_capture(args.qemu, args.qemu_arm)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)

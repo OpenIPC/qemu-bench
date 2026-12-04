@@ -467,9 +467,16 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  * sends channels 0..3 in slots 0..3 (bank 1 0xC0 + 2 * port = 0x98, 0xBA),
  * and enables port 1 (VPORT B) only (0xCA = 0x22); so chip k's port 1 feeds
  * XCAP k, VI k's four channels (VCAP channel 4k + n is chip k's input n).
- * The NT98321 boards get the same per chip on XCAP 0, 1.
+ * The AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, 1080p 2-mux; one chip,
+ * 0x31 only identified) drives the first NVP6158C's ports 1 and 2 (0xCA =
+ * 0x66), each port 2-mux (0xC8 / 0xC9 = 0x22: port 1 inputs 0 / 1, port
+ * 2 inputs 2 / 3), VI 0 and VI 1 in 2CH_DUALEDGE on their own pads (TOP
+ * 0xC0 = 0) with port 1 on its own clock (0x647C = 0xE3E3): its inputs 2
+ * / 3 come out as VCAP channels 4 / 6, so port 2 is on XCAP 1, port 1 on
+ * XCAP 0.  The AHB88N04R-LM shares its tree and is taken to be wired
+ * alike.
  */
-#define XCAP_321    0xFFFF1101
+#define XCAP_321    0xFFFF0201
 #define XCAP_323    0x31211101
 
 typedef struct {

@@ -86,30 +86,43 @@
  * x_num - 1, y_num - 1).  For each MB, at the level its LVL entry
  * (C+0x1F4: 64-byte rows, 2 bits a MB) selects, with that level's
  * parameters (C+0x150 + level * 0x10):
- *   - bit 1 (difference event): the mean absolute difference from the
- *     previous MD frame (the sum scaled by DxDy, 0x140 [15:0], / 8192)
- *     above the luma difference threshold (+8 [7:0]);
- *   - bit 0 (learning event): the MB's mean luma and texture (mean
- *     absolute neighbour difference) against its background model, kept
- *     in the GAU record (C+0x1F0, 32 bytes a MB: [0] valid, [2] mean x 16,
- *     [4] variance x 256, [8] texture x 16, [10] weight, [12] / [14]
- *     foreground / background frames, [16] frames): the mean is foreground
- *     when it is further than the luma threshold and d^2 * 16 > TG *
- *     variance (+4 [15:11]; variance at least sigma^2, +4 [10:6]), the
- *     texture when it differs by more than the texture difference (+8
- *     [26:16]), the larger is above the texture threshold (+8 [31:27], +C
- *     [5:0]) and min * 128 < ratio (+8 [15:8]) * max.  The model learns at
- *     alpha / 32768 (+0 [14:0]) every frame, or (+4 [0] set) on background
- *     MBs only; a new model starts from the frame (weight +C [31:18]).
+ *   - bit 1 (difference event): every period-th MD frame (0x144 [11:8],
+ *     0 as 1; the bits hold in between), the mean absolute difference
+ *     from the MD frame of the update before (x 16: the sum x DxDy, 0x140
+ *     [15:0], / 512) above GM_MD2 (+C [17:6]);
+ *   - bit 0 (learning event): the MB's mean luma against a mixture of up
+ *     to three Gaussians (Zivkovic's adaptive mixture, see md_mog():
+ *     alpha +0 [14:0] and one minus alpha [30:16], TB +4 [5:1] and TG
+ *     [15:11] the squared Mahalanobis thresholds of background and of a
+ *     component taking the sample, TBG 0x140 [30:16] the background
+ *     ratio, prune +4 [31:16] (alpha x CT x 32), sigma [10:6] a new
+ *     component's deviation, the initial weight +C [31:18]), foreground
+ *     when no background component is within TB of it and it is at
+ *     least the luma difference threshold (+8 [7:0]) from the nearest;
+ *     or its texture (mean absolute neighbour difference) against the
+ *     texture model when it differs by more than the texture difference
+ *     (+8 [26:16]), the larger is above the texture threshold (+8
+ *     [31:27], +C [5:0]) and min * 128 < ratio (+8 [15:8]) * max.  With
+ *     model update (+4 [0]) a foreground MB's models do not learn.  The
+ *     GAU record (C+0x1F0, 32 bytes a MB): [0] components, [2 + 6k]
+ *     component k's weight (Q15), mean x 16, variance x 16; [20] texture
+ *     x 16; [22] / [24] foreground / background frames; [28] frames.
  *     When more than the scene-change share (0x144 [31:24] / 256) of the
- *     MBs is foreground, every model starts again.
+ *     MBs is foreground, every model starts again: scene change, STATUS1
+ *     bit 17, 0x6628.
+ *   - Tamper (vcap_tamper(), 0x144 [16] the type, 0x148 the thresholds):
+ *     intensity-based, the MBs whose mean is under 0x148 [23:16];
+ *     edge-based, those whose edge strength (the luma differences from
+ *     the means of the MBs to the right and below) is under [7:0]; at
+ *     least the window threshold ([31:24] / [15:8], in 128ths of the
+ *     region; over 128 off) of them: tamper, STATUS1 bit 18, 0x662C.  The
+ *     camera's ramp has edges (16 + 16 a 16-pixel MB); a covered or
+ *     fogged camera (the "cover" / "fog" properties, a bit a camera, set
+ *     at any time: black, flat Y 0x80) has none.
  * The events go to EVT (C+0x1F8, 64-byte rows), the GAU trailer word
  * (C+0x1F0 + MBs * 32) counts the MD frames; STATUS1 gets bits 13, 16 and
  * 21 (MD DMA done, MD done, MD ran) and 0x6630 / 0x6634 bit ch are set.  A
- * 0x643C bit restarts it (no previous frame, every model new).  With the
- * property tamper=on every MD frame also reports tamper: STATUS1 bit 18,
- * 0x662C.  The parameters the driver also programs (TBG, time period, TB,
- * prune, GM_MD2, tamper thresholds) are not used.
+ * 0x643C bit restarts it (no previous frame, every model new).
  *
  * NA51068 (NT98321/NT98323, "nvt,vcap316" at 0xF9D00000, SPI 5) has the
  * same block with another per-channel layout; the property na51068=on
@@ -124,11 +137,18 @@
  *
  * Video source (the "ahd" links ahd, ahd1 .. ahd3: xm-ahd receivers such as
  * nvp6158, chip 0 .. 3 of the board; the nt98331 and nt98321 / nt98323
- * machines set them).  VI v (channels 4v .. 4v + 3) takes the BT.656 pad
- * XCAP x its input mux selects; channel ch is then the camera that the
- * receiver port wired to XCAP x sends in time slot ch % 4, as the
- * receiver's driver programmed its port (nvp6158: bank 1 0xC0 + 2 * port;
- * tp2830: 0xF6 + port, 0x50 + port).
+ * machines set them).  VI v (channels 4v .. 4v + 3) has two ports: port
+ * 0 takes the BT.656 pad XCAP x its input mux selects, port 1 that pad or
+ * the second pad of its pair (below).  The VI's TDM mode (VI_CTRL [2:0])
+ * says which port and time slot a channel is (vcap_camera()): bypass and
+ * 4-channel mux, slot ch % 4 of port 0; 2CH_DUALEDGE, ch 4v of port 0's
+ * rising edge (slot 0) and 4v + 2 of port 1 latching the falling one
+ * (slot 1) -- the rising one again unless port 1 runs on its own clock;
+ * 2CH_MUX, 4v / 4v + 2 slots 0 / 1 of port 0; the two-port modes,
+ * channels 4v + 2 / + 3 from port 1's slots.  The channel is then the
+ * camera that the receiver port wired to that pad sends in that slot, as
+ * the receiver's driver programmed its port (nvp6158: bank 1 0xC0 + 2 *
+ * port; tp2830: 0xF6 + port, 0x50 + port).
  * The camera's Cb is 0x40 + (chip * 4 + camera) * 8 + p * 2.  A channel
  * whose slot carries no camera, or whose VI has no pad, captures black
  * (Y 0x10, Cb / Cr 0x80) -- the frames still complete, so the driver's job
@@ -138,14 +158,23 @@
  *     receiver port, 0xFF for a pad without one.  Default 0x03020100:
  *     chip 0's port n on XCAP n.  The machines set their boards'.
  *   - The input mux: NA51103 takes XCAP v for VI v (its 0x6208 words are
- *     not modelled).  NA51068 selects it in TOP (the "top-mux" address,
- *     TOP 0xC0, a nibble a VI: the kernel's pinmux_config_vcapint, which
- *     the driver sets from HOST_INIT's vi_src): 0 the VI's own XCAP v, 1
- *     XCAP 0 for VI 2 and XCAP 1 for VI 3; 2 .. 4 are the BT.1120 pairs,
- *     which no decoder here drives (black).  VCAP 0x6478 / 0x647C (clock
- *     delay, clock invert, port-1 clock / data source, data swap) are the
- *     VI's pad timing and lane order: stored, no effect on the picture.
- *     Without top-mux (and on NA51103) VI v reads XCAP v.
+ *     not modelled: port 1 is taken to be on its own clock, and a BT.1120
+ *     VI to have its high byte).  NA51068 selects it in TOP (the
+ *     "top-mux" address, TOP 0xC0, a nibble a VI: the kernel's
+ *     pinmux_config_vcapint, which the driver sets from HOST_INIT's
+ *     vi_src): 0 the VI's own XCAP v, 1 XCAP 0 for VI 2 and XCAP 1 for VI
+ *     3, 2 .. 4 a BT.1120 pair (XCAP 0 + 1 for VI 0 / 1, 2 + 3 for VI 2 /
+ *     3; port 0 its first pad).  Without top-mux (and on NA51103) VI v
+ *     reads XCAP v.
+ *   - Port 1 on NA51068: VCAP 0x647C byte v, as vcap_plat_vi_init sets it
+ *     per VI mode (vcap_plat_set_vi_clk_src / _data_src): bits 1 and 6 its
+ *     own clock (else port 0's), bits 2 and 5 the pair's high byte (only
+ *     5: its own pad on its own clock, the vendor's BT.656; neither: port
+ *     0's data).  A BT.1120 channel (VI_CH_CFG [2:0] 1, or 7 dual edge)
+ *     needs the high byte -- without it, black -- and a source on the
+ *     pair: the AHD receivers send BT.656 (black); without a link, the
+ *     pattern.  0x6478 and the other 0x647C bits (clock delay, invert,
+ *     data swap) are pad timing: stored, no effect.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -177,7 +206,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 #define CH_STRIDE_68        0x280
 #define CH(ch, off)         ch_off(s, ch, off)
 
+#define VI_CTRL(vi)         (0x6000 + (vi) * 0x28)
 #define VI_CH_CFG(ch)       (0x6000 + ((ch) / 4) * 0x28 + 0x08 + ((ch) % 4) * 8)
+#define VI_INMUX            0x647C      /* NA51068: a byte a VI */
+#define INMUX_P1_CLK        0x42        /* port 1 on its own clock */
+#define INMUX_P1_HI8        0x24        /* port 1 the pair's high byte */
 #define VI_CH_SIZE(ch)      (VI_CH_CFG(ch) + 4)
 #define GCTRL0              0x6400
 #define GCTRL0_TIMER_HOLD   (1u << 3)
@@ -214,6 +247,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 #define MD_LEVEL(l)         (0x150 + (l) * 0x10)
 #define MD_GAU_REC          32
 #define OBJ_SZ              32          /* the moving square */
+#define MD_PARAM_148        0x148       /* tamper thresholds */
+#define FLAG_MD_SCENE       0x6628
+#define MD_STS_SCENE        (1u << 17)  /* STATUS1: scene change */
+#define MD_STS_TAMPER       (1u << 18)  /* STATUS1: tamper */
+#define SCENE_COVER         1           /* a covered lens: black */
+#define SCENE_FOG           2           /* a fogged lens: no detail */
 #define OBJ_Y               0xEB
 #define LLI_BASE            0x10000
 
@@ -248,7 +287,7 @@ struct NvtVcap316State {
     QEMUTimer *frame;           /* version 1's frame timer: loaded, unused */
     VcapViTick vt[VCAP_CHS];
     uint32_t fps;
-    bool tamper;
+    uint32_t cover, fog;        /* cameras covered / fogged, a bit each */
     bool na51068;               /* NA51068's per-channel layout */
     uint32_t regs_size;         /* the window: registers, LLI SRAM to its end */
     Object *ahd[VCAP_AHDS];     /* the video sources (chip 0 .. 3), or NULL */
@@ -258,6 +297,9 @@ struct NvtVcap316State {
     uint32_t md_cam[VCAP_CHS];      /* its camera + 2 (1 no video) */
     uint32_t md_seq[VCAP_CHS];      /* MD frames, for output mode 3 */
     uint32_t md_ran[VCAP_CHS];      /* MD ran at this frame end */
+    uint32_t md_sts[VCAP_CHS];      /* its scene change / tamper bits */
+    uint32_t md_dseq[VCAP_CHS];     /* MD frames since the restart */
+    uint32_t md_pscene[VCAP_CHS];   /* the reference frame's camera state */
     uint32_t field[VCAP_CHS];       /* interlaced: the field coming next */
     struct VcapMdCache *md_cache[VCAP_CHS]; /* not migrated: rebuilt */
     uint32_t regs[VCAP_SIZE / 4];
@@ -418,6 +460,7 @@ typedef struct VcapSrc {
     uint32_t cfg;               /* VI_CH_CFG */
     uint32_t n;                 /* the frame counter */
     int cam;                    /* chip * 4 + camera, -1 no video */
+    int scene;                  /* 0, SCENE_COVER, SCENE_FOG */
     bool obj;                   /* the moving square (MD on) */
     bool prog;
 } VcapSrc;
@@ -430,8 +473,11 @@ static uint8_t vi_y(const VcapSrc *v, bool obj, uint32_t n, uint32_t x,
     uint32_t fac = (hs == 0 ? 1 : hs == 3 ? 4 : 2) *
                    (v->cfg & (1u << 18) ? 2 : 1);
 
-    if (v->cam < 0) {
+    if (v->cam < 0 || v->scene == SCENE_COVER) {
         return 0x10;
+    }
+    if (v->scene == SCENE_FOG) {
+        return 0x80;
     }
     if (hs == 1) {              /* 2:1 average (after any DS2 skip) */
         return (cam_y(obj, n, x * fac, y) +
@@ -448,42 +494,65 @@ static uint32_t frame_line(const VcapSrc *v, int f, uint32_t r)
 
 /* ---- motion detection ---- */
 
+/*
+ * The background model of an MB (the GAU record, 32 bytes): up to three
+ * Gaussians of its mean luma, by weight, the largest first, and a model
+ * of its texture.
+ *   [0] components (0: none), [2 + 6k] component k: weight (Q15), mean x
+ *   16, variance x 16; [20] texture x 16; [22] / [24] foreground /
+ *   background frames; [28] frames
+ */
+#define MD_COMPS            3
+
+typedef struct MdComp {
+    uint16_t w, mean, var;
+} MdComp;
+
 typedef struct MdGau {
-    uint16_t valid, mean;       /* mean x 16 */
-    uint32_t var;               /* x 256 */
-    uint16_t tex, weight;       /* texture x 16 */
+    uint16_t n;
+    MdComp c[MD_COMPS];
+    uint16_t tex;
     uint16_t fg, bg;
     uint32_t frames;
 } MdGau;
 
 static void gau_get(const uint8_t *b, MdGau *g)
 {
-    g->valid = lduw_le_p(b);
-    g->mean = lduw_le_p(b + 2);
-    g->var = ldl_le_p(b + 4);
-    g->tex = lduw_le_p(b + 8);
-    g->weight = lduw_le_p(b + 10);
-    g->fg = lduw_le_p(b + 12);
-    g->bg = lduw_le_p(b + 14);
-    g->frames = ldl_le_p(b + 16);
+    int k;
+
+    g->n = MIN(lduw_le_p(b), MD_COMPS);
+    for (k = 0; k < MD_COMPS; k++) {
+        g->c[k].w = lduw_le_p(b + 2 + 6 * k);
+        g->c[k].mean = lduw_le_p(b + 4 + 6 * k);
+        g->c[k].var = lduw_le_p(b + 6 + 6 * k);
+    }
+    g->tex = lduw_le_p(b + 20);
+    g->fg = lduw_le_p(b + 22);
+    g->bg = lduw_le_p(b + 24);
+    g->frames = ldl_le_p(b + 28);
 }
 
 static void gau_put(uint8_t *b, const MdGau *g)
 {
+    int k;
+
     memset(b, 0, MD_GAU_REC);
-    stw_le_p(b, g->valid);
-    stw_le_p(b + 2, g->mean);
-    stl_le_p(b + 4, g->var);
-    stw_le_p(b + 8, g->tex);
-    stw_le_p(b + 10, g->weight);
-    stw_le_p(b + 12, g->fg);
-    stw_le_p(b + 14, g->bg);
-    stl_le_p(b + 16, g->frames);
+    stw_le_p(b, g->n);
+    for (k = 0; k < MD_COMPS; k++) {
+        stw_le_p(b + 2 + 6 * k, g->c[k].w);
+        stw_le_p(b + 4 + 6 * k, g->c[k].mean);
+        stw_le_p(b + 6 + 6 * k, g->c[k].var);
+    }
+    stw_le_p(b + 20, g->tex);
+    stw_le_p(b + 22, g->fg);
+    stw_le_p(b + 24, g->bg);
+    stl_le_p(b + 28, g->frames);
 }
 
 /* a level's parameters (the MD_*_PARAM fields of vcap_md.c) */
 typedef struct MdLevel {
-    uint32_t alpha, update, sigma, tg, luma, ratio, tdiff, tthr, weight;
+    uint32_t alpha, oma, update, tb, sigma, tg, prune;
+    uint32_t luma, ratio, tdiff, tthr, md2, weight;
 } MdLevel;
 
 static void md_level(NvtVcap316State *s, int ch, int l, MdLevel *m)
@@ -494,52 +563,142 @@ static void md_level(NvtVcap316State *s, int ch, int l, MdLevel *m)
     uint32_t w3 = *reg(s, CH(ch, MD_LEVEL(l) + 12));
 
     m->alpha = w0 & 0x7FFF;
+    m->oma = (w0 >> 16) & 0x7FFF;
     m->update = w1 & 1;
+    m->tb = (w1 >> 1) & 0x1F;
     m->sigma = (w1 >> 6) & 0x1F;
     m->tg = (w1 >> 11) & 0x1F;
+    m->prune = w1 >> 16;
     m->luma = w2 & 0xFF;
     m->ratio = (w2 >> 8) & 0xFF;
     m->tdiff = (w2 >> 16) & 0x7FF;
     m->tthr = (w2 >> 27) | (w3 & 0x3F) << 5;
+    m->md2 = (w3 >> 6) & 0xFFF;
     m->weight = w3 >> 18;
 }
 
-/* the learning-based event of an MB, and its model's update */
-static bool md_learn(MdGau *g, const MdLevel *m, uint32_t mean, uint32_t tex)
+static void md_sort(MdGau *g)
 {
-    uint32_t var0 = m->sigma * m->sigma * 256;
-    uint32_t d = mean > g->mean ? mean - g->mean : g->mean - mean;
-    uint32_t dt = tex > g->tex ? tex - g->tex : g->tex - tex;
-    uint32_t tmax = MAX(tex, g->tex), tmin = MIN(tex, g->tex);
-    uint64_t d2 = (uint64_t)d * d;              /* x 256 */
-    bool fg;
+    int i, j;
 
-    if (!g->valid) {
-        g->valid = 1;
-        g->mean = mean;
-        g->var = var0;
+    for (i = 1; i < g->n; i++) {
+        for (j = i; j > 0 && g->c[j].w > g->c[j - 1].w; j--) {
+            MdComp t = g->c[j];
+
+            g->c[j] = g->c[j - 1];
+            g->c[j - 1] = t;
+        }
+    }
+}
+
+static void md_normalise(MdGau *g)
+{
+    uint32_t sum = 0;
+    int k;
+
+    for (k = 0; k < g->n; k++) {
+        sum += g->c[k].w;
+    }
+    for (k = 0; sum && k < g->n; k++) {
+        g->c[k].w = MIN((uint64_t)g->c[k].w * 32768 / sum, 32768);
+    }
+}
+
+/*
+ * The mixture of an MB's mean x (x 16) for one frame, as Zivkovic's
+ * adaptive mixture: each component decays by one minus alpha and loses
+ * prune / 32 (prune = alpha x CT x 32, Q15 x 32); the first component
+ * (by weight) whose squared Mahalanobis distance is under TG takes the
+ * sample (its weight + alpha, mean and variance move by alpha / weight);
+ * the sample is background when a component it is within TB of comes
+ * while the weights before it are under TBG (the background ratio, Q15);
+ * a sample no component takes starts one (its weight the initial weight,
+ * its variance sigma^2), in place of the lightest when all three are in
+ * use; a component whose weight runs out goes.  Variances stay within
+ * [4, 5 sigma^2].  Returns whether x is foreground; *near: how far it is
+ * from the nearest background component (x 16).
+ */
+static bool md_mog(MdGau *g, const MdLevel *m, uint32_t tbg, uint32_t x,
+                   uint32_t *near)
+{
+    uint64_t var0 = (uint64_t)m->sigma * m->sigma * 16;
+    uint64_t vmax = MAX(5 * var0, 64), vmin = 4 * 16;
+    uint32_t oma = m->oma ? m->oma : 32768 - m->alpha;
+    uint32_t total = 0, decay = (m->prune + 16) / 32;
+    bool fit = false, bg = false;
+    int k, n = 0;
+
+    *near = UINT32_MAX;
+    for (k = 0; k < g->n; k++) {
+        MdComp c = g->c[k];
+        int64_t d = (int64_t)x - c.mean;
+        uint64_t d2 = d * d, var256 = (uint64_t)MAX(c.var, 1) * 16;
+        int64_t w = (int64_t)c.w * oma / 32768 - decay;
+
+        if (total < tbg) {
+            *near = MIN(*near, (uint32_t)ABS(d));
+            if (d2 < (uint64_t)m->tb * var256) {
+                bg = true;
+            }
+        }
+        if (!fit && d2 < (uint64_t)m->tg * var256) {
+            int64_t v;
+
+            fit = true;
+            w += m->alpha;
+            w = MAX(w, 1);
+            c.mean = c.mean + d * m->alpha / w;
+            v = (int64_t)c.var + ((int64_t)(d2 / 16) - c.var) * m->alpha / w;
+            c.var = MIN(MAX(v, (int64_t)vmin), (int64_t)MIN(vmax, 0xFFFF));
+        }
+        total += c.w;
+        if (w > 0) {
+            c.w = MIN(w, 32768);
+            g->c[n++] = c;
+        }
+    }
+    g->n = n;
+    if (!fit) {
+        k = g->n < MD_COMPS ? g->n++ : MD_COMPS - 1;
+        g->c[k].w = g->n == 1 ? 32768 : MAX(m->weight, 1);
+        g->c[k].mean = x;
+        g->c[k].var = MIN(var0, 0xFFFF);
+    }
+    md_normalise(g);
+    md_sort(g);
+    return !bg;
+}
+
+/* the learning-based event of an MB, and its model's update */
+static bool md_learn(MdGau *g, const MdLevel *m, uint32_t tbg,
+                     uint32_t mean, uint32_t tex)
+{
+    uint32_t dt = tex > g->tex ? tex - g->tex : g->tex - tex;
+    uint32_t tmax = MAX(tex, g->tex), tmin = MIN(tex, g->tex), near;
+    bool first = !g->n, fg;
+    MdGau old = *g;
+
+    fg = md_mog(g, m, tbg, mean, &near) && near / 16 >= m->luma;
+    if (first) {
         g->tex = tex;
-        g->weight = m->weight;
         g->frames = 1;
         return false;
     }
-    fg = (d / 16 > m->luma && d2 * 16 > (uint64_t)m->tg * g->var) ||
-         (tmax / 16 > m->tthr && dt / 16 > m->tdiff &&
-          (uint64_t)tmin * 128 < (uint64_t)m->ratio * tmax);
-    if (!fg || !m->update) {
-        int64_t a = m->alpha;
+    fg |= tmax / 16 > m->tthr && dt / 16 > m->tdiff &&
+          (uint64_t)tmin * 128 < (uint64_t)m->ratio * tmax;
+    if (fg && m->update) {
+        /* model update: the models learn from background MBs only */
+        uint32_t f = g->frames;
 
-        g->mean += ((int64_t)mean - g->mean) * a / 32768;
-        g->tex += ((int64_t)tex - g->tex) * a / 32768;
-        g->var += ((int64_t)MIN(d2, UINT32_MAX) - g->var) * a / 32768;
-        g->var = MAX(g->var, var0);
+        *g = old;
+        g->frames = f;
+    } else {
+        g->tex += ((int64_t)tex - g->tex) * (int64_t)m->alpha / 32768;
     }
     if (fg) {
         g->fg = MIN(g->fg + 1, 0xFFFF);
-        g->weight = g->weight ? g->weight - 1 : 0;
     } else {
         g->bg = MIN(g->bg + 1, 0xFFFF);
-        g->weight = MIN(g->weight + 1, 0x3FFF);
     }
     g->frames++;
     return fg;
@@ -551,7 +710,7 @@ static bool md_learn(MdGau *g, const MdLevel *m, uint32_t mean, uint32_t tex)
  * square touches a few MBs a frame, only those are computed from pixels.
  */
 typedef struct VcapMdCache {
-    uint32_t key[9];
+    uint32_t key[10];
     uint32_t *mean, *tex;
 } VcapMdCache;
 
@@ -565,11 +724,14 @@ static void md_cache_free(VcapMdCache **c)
     }
 }
 
-/* an MB's sums of frame n (the square in it if obj), against frame pn's */
-static void md_mb_sums(const VcapSrc *v, bool obj, uint32_t n, bool prev,
-                       uint32_t pn, int f, uint32_t px0, uint32_t py0,
-                       uint32_t sz, uint64_t *sum, uint64_t *tex,
-                       uint64_t *sad)
+/*
+ * An MB's sums of frame n (the square in it if obj), against frame pn of
+ * pv (its square if pobj), NULL none
+ */
+static void md_mb_sums(const VcapSrc *v, bool obj, uint32_t n,
+                       const VcapSrc *pv, bool pobj, uint32_t pn, int f,
+                       uint32_t px0, uint32_t py0, uint32_t sz,
+                       uint64_t *sum, uint64_t *tex, uint64_t *sad)
 {
     uint8_t cur[32 * 32];
     uint32_t i, j;
@@ -583,8 +745,8 @@ static void md_mb_sums(const VcapSrc *v, bool obj, uint32_t n, bool prev,
 
             cur[j * sz + i] = c;
             *sum += c;
-            if (prev) {
-                *sad += ABS(c - vi_y(v, obj, pn, px0 + i, fl));
+            if (pv) {
+                *sad += ABS(c - vi_y(pv, pobj, pn, px0 + i, fl));
             }
         }
     }
@@ -621,6 +783,44 @@ static uint32_t md_map_get(const uint8_t *map, uint32_t x, uint32_t y)
     return map[y * 64 + x / 4] >> ((x % 4) * 2) & 3;
 }
 
+/*
+ * Tamper detection over an MD frame's MB means (x 16), as 0x144 [16] and
+ * 0x148 set it: intensity-based, an MB is dark when its mean is under the
+ * average threshold (0x148 [23:16]); edge-based, it has no edges when its
+ * edge strength -- the luma differences between its mean and its right
+ * and lower neighbours' -- is under the edge threshold ([7:0]).  Tamper
+ * when such MBs are at least the window threshold ([31:24] / [15:8]) in
+ * 128ths of the region; over 128 turns it off.
+ */
+static bool vcap_tamper(uint32_t td, uint32_t p144, const uint32_t *means,
+                        uint32_t xn, uint32_t yn)
+{
+    bool intensity = p144 & (1u << 16);
+    uint32_t thr = intensity ? (td >> 16) & 0xFF : td & 0xFF;
+    uint32_t win = intensity ? td >> 24 : (td >> 8) & 0xFF;
+    uint32_t x, y, cnt = 0;
+
+    if (win > 128 || !xn || !yn) {
+        return false;
+    }
+    for (y = 0; y < yn; y++) {
+        for (x = 0; x < xn; x++) {
+            int32_t m = means[y * xn + x], v;
+
+            if (intensity) {
+                v = m / 16;
+            } else {
+                int32_t r = means[y * xn + (x + 1 < xn ? x + 1 : x ? x - 1 : x)];
+                int32_t d = means[(y + 1 < yn ? y + 1 : y ? y - 1 : y) * xn + x];
+
+                v = (ABS(r - m) + ABS(d - m)) / 16;
+            }
+            cnt += (uint32_t)v < thr;
+        }
+    }
+    return cnt && (uint64_t)cnt * 128 >= (uint64_t)win * xn * yn;
+}
+
 /* a channel's MD frame (see the header); false when it does not run */
 static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
 {
@@ -628,31 +828,46 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     uint32_t xs = start & 0xFFF, ys = (start >> 16) & 0xFFF, sz = mb & 0x3F;
     uint32_t xn = MIN(((mb >> 16) & 0xFF) + 1, 256), yn = ((mb >> 24) & 0xFF) + 1;
     uint32_t mode = *reg(s, CH(ch, MD_OUT_MODE)) & 3;
-    uint32_t dxdy = *reg(s, CH(ch, MD_PARAM_140)) & 0xFFFF;
-    uint32_t scene = *reg(s, CH(ch, MD_PARAM_144)) >> 24;
+    uint32_t p140 = *reg(s, CH(ch, MD_PARAM_140));
+    uint32_t p144 = *reg(s, CH(ch, MD_PARAM_144));
+    uint32_t td = *reg(s, CH(ch, MD_PARAM_148));
+    uint32_t dxdy = p140 & 0xFFFF, tbg = (p140 >> 16) & 0x7FFF;
+    uint32_t period = MAX((p144 >> 8) & 0xF, 1), scene = p144 >> 24;
     hwaddr evt = *reg(s, CH(ch, 0x1F8)) & ~0xF, gau = *reg(s, CH(ch, 0x1F0)) & ~0xF;
     hwaddr lvla = *reg(s, CH(ch, 0x1F4)) & ~0xF;
     uint32_t n = v->n, pn = s->md_prev[ch] - 1, x, y, i, fg_n = 0, cnt;
     int f = mode == 2 && !v->prog ? 1 : 0;
-    bool prev, reset = false;
+    bool prev, upd, reset = false;
     g_autofree uint8_t *model = NULL, *lvl = NULL;
+    g_autofree uint32_t *means = NULL;
     uint8_t row[64];
     MdLevel lv[4];
     VcapMdCache *mc;
-    uint32_t key[9];
+    uint32_t key[10];
+    VcapSrc pv = *v;
+    bool obj = v->obj && !v->scene, pobj, full;
 
+    s->md_sts[ch] = 0;
     if (*reg(s, MD_RESET) & (1u << ch)) {
         *reg(s, MD_RESET) &= ~(1u << ch);
         s->md_prev[ch] = 0;
+        s->md_dseq[ch] = 0;
         reset = true;
     }
     if (mode == 3 && (s->md_seq[ch]++ & 1)) {
         return false;           /* "skip next" */
     }
-    prev = s->md_prev[ch] && s->md_cam[ch] == (uint32_t)(v->cam + 2);
     if ((sz != 16 && sz != 32) || !evt) {
         return false;
     }
+    /* the difference-based events: every period-th MD frame, against
+     * the one before them */
+    upd = s->md_dseq[ch]++ % period == 0;
+    prev = s->md_prev[ch] && s->md_cam[ch] == (uint32_t)(v->cam + 2);
+    /* the reference frame: its own camera state (covered, fogged) */
+    pv.scene = s->md_pscene[ch];
+    pobj = v->obj && !pv.scene;
+    full = prev && pv.scene != v->scene;
     if (!dxdy) {
         dxdy = 8192 / (sz * sz);
     }
@@ -669,6 +884,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
         dma_memory_read(&address_space_memory, lvla, lvl, (size_t)yn * 64,
                         MEMTXATTRS_UNSPECIFIED);
     }
+    means = g_new(uint32_t, xn * yn);
     /* the square-free statistics, for the MBs the square does not touch */
     key[0] = v->cfg;
     key[1] = v->cam + 2;
@@ -679,6 +895,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     key[6] = v->prog;
     key[7] = xn;
     key[8] = yn;
+    key[9] = v->scene;
     mc = s->md_cache[ch];
     if (!mc || memcmp(mc->key, key, sizeof(key))) {
         md_cache_free(&s->md_cache[ch]);
@@ -690,7 +907,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
             for (x = 0; x < xn; x++) {
                 uint64_t sum, tex, sad;
 
-                md_mb_sums(v, false, n, false, 0, f, xs + x * sz,
+                md_mb_sums(v, false, n, NULL, false, 0, f, xs + x * sz,
                            ys + y * sz, sz, &sum, &tex, &sad);
                 mc->mean[y * xn + x] = sum * 16 * dxdy >> 13;
                 mc->tex[y * xn + x] = tex * 16 * dxdy >> 13;
@@ -699,38 +916,56 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     }
     for (y = 0; y < yn; y++) {
         memset(row, 0, sizeof(row));
+        if (!upd) {
+            /* the difference events hold until the next update */
+            dma_memory_read(&address_space_memory, evt + y * 64, row, 64,
+                            MEMTXATTRS_UNSPECIFIED);
+            for (i = 0; i < 64; i++) {
+                row[i] &= 0xAA;
+            }
+        }
         for (x = 0; x < xn; x++) {
             uint64_t sad = 0, sum, tex;
-            uint32_t l = md_map_get(lvl, x, y), ev = 0, mean, texq;
+            uint32_t l = md_map_get(lvl, x, y), mean, texq;
             uint32_t px0 = xs + x * sz, py0 = ys + y * sz;
             MdGau g;
 
-            if (v->obj && (md_mb_obj(v, n, f, px0, py0, sz) ||
-                           (prev && md_mb_obj(v, pn, f, px0, py0, sz)))) {
-                md_mb_sums(v, true, n, prev, pn, f, px0, py0, sz, &sum,
-                           &tex, &sad);
+            if (full || (obj && md_mb_obj(v, n, f, px0, py0, sz)) ||
+                (prev && pobj && md_mb_obj(v, pn, f, px0, py0, sz))) {
+                md_mb_sums(v, obj, n, prev ? &pv : NULL, pobj, pn, f, px0,
+                           py0, sz, &sum, &tex, &sad);
                 mean = sum * 16 * dxdy >> 13;
                 texq = tex * 16 * dxdy >> 13;
             } else {
                 mean = mc->mean[y * xn + x];
                 texq = mc->tex[y * xn + x];
             }
+            means[y * xn + x] = mean;
             gau_get(model + (y * xn + x) * MD_GAU_REC, &g);
-            if (md_learn(&g, &lv[l], mean, texq)) {
-                ev |= 1;
+            if (md_learn(&g, &lv[l], tbg, mean, texq)) {
+                row[x / 4] |= 1 << ((x % 4) * 2);
                 fg_n++;
             }
             gau_put(model + (y * xn + x) * MD_GAU_REC, &g);
-            if (prev && (sad * dxdy >> 13) > lv[l].luma) {
-                ev |= 2;
+            if (upd) {
+                row[x / 4] &= ~(2 << ((x % 4) * 2));
+                /* the mean absolute difference, x 16, over GM_MD2 */
+                if (prev && (sad * 16 * dxdy >> 13) > lv[l].md2) {
+                    row[x / 4] |= 2 << ((x % 4) * 2);
+                }
             }
-            row[x / 4] |= ev << ((x % 4) * 2);
         }
         dma_memory_write(&address_space_memory, evt + y * 64, row, 64,
                          MEMTXATTRS_UNSPECIFIED);
     }
     if ((uint64_t)fg_n * 256 > (uint64_t)scene * xn * yn) {
         memset(model, 0, (size_t)xn * yn * MD_GAU_REC);   /* a new scene */
+        s->md_sts[ch] |= MD_STS_SCENE;
+        *reg(s, FLAG_MD_SCENE) |= 1u << ch;
+    }
+    if (vcap_tamper(td, p144, means, xn, yn)) {
+        s->md_sts[ch] |= MD_STS_TAMPER;
+        *reg(s, FLAG_MD_TAMPER) |= 1u << ch;
     }
     if (gau) {
         dma_memory_write(&address_space_memory, gau, model,
@@ -739,13 +974,13 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
         dma_memory_write(&address_space_memory, gau + xn * yn * MD_GAU_REC,
                          &cnt, 4, MEMTXATTRS_UNSPECIFIED);
     }
-    s->md_prev[ch] = n + 1;
+    if (upd) {
+        s->md_prev[ch] = n + 1;
+        s->md_pscene[ch] = v->scene;
+    }
     s->md_cam[ch] = v->cam + 2;
     *reg(s, FLAG_MD_DONE) |= 1u << ch;
     *reg(s, FLAG_MD_DMA_DONE) |= 1u << ch;
-    if (s->tamper) {
-        *reg(s, FLAG_MD_TAMPER) |= 1u << ch;
-    }
     return true;
 }
 
@@ -988,7 +1223,7 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
 {
     uint32_t w = s->width[i], h = s->height[i], skip = s->skip[i];
     bool yuv420 = s->subch[i] & SUBCH_YUV420;
-    bool novid = v->cam < 0;
+    bool novid = v->cam < 0 || v->scene;
     uint8_t cb = novid ? 0x80 : 0x40 + v->cam * 8 + p * 2;
     uint8_t cr = novid ? 0x80 : v->n;
     uint32_t pal = *reg(s, 0x6300 + (s->ext_c[i] & 7) * 4);
@@ -1050,23 +1285,34 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
     pic_free(&pc);
 }
 
-/* the XCAP pad VI vi reads (see "Video source"), -1 none */
-static int vcap_vi_pad(NvtVcap316State *s, int vi)
+/*
+ * The pads VI vi reads (see "Video source"): *p0 its port 0's, *hi the
+ * second pad of its BT.1120 pair (the high byte: XCAP 1 for VI 0 / 1,
+ * XCAP 3 for VI 2 / 3); -1 none.
+ */
+static void vcap_vi_pads(NvtVcap316State *s, int vi, int *p0, int *hi)
 {
     uint32_t sel;
 
+    *p0 = vi;
+    *hi = (vi & 2) | 1;
     if (!s->na51068 || !s->top_mux) {
-        return vi;
+        return;
     }
     sel = address_space_ldl_le(&address_space_memory, s->top_mux,
                                MEMTXATTRS_UNSPECIFIED, NULL) >> (vi * 4) & 0xF;
-    if (sel == 0) {
-        return vi;
+    switch (sel) {
+    case 0:
+        break;
+    case 1:
+        *p0 = vi >= 2 ? vi - 2 : -1;    /* VI 2 from XCAP 0, VI 3 from 1 */
+        break;
+    case 2 ... 4:
+        *p0 = vi & 2;                   /* a BT.1120 pair */
+        break;
+    default:
+        *p0 = -1;
     }
-    if (sel == 1 && vi >= 2) {
-        return vi - 2;          /* VI 2 from XCAP 0, VI 3 from XCAP 1 */
-    }
-    return -1;                  /* a BT.1120 pair, or reserved */
 }
 
 /*
@@ -1075,15 +1321,52 @@ static int vcap_vi_pad(NvtVcap316State *s, int vi)
  */
 static int vcap_camera(NvtVcap316State *s, int ch, Object **rx)
 {
-    int pad, chip, cam;
+    int vi = ch / 4, sub = ch % 4, p0, hi, pad, slot, chip, cam;
+    uint32_t tdm = *reg(s, VI_CTRL(vi)) & 7, fmt = vi_cfg(s, ch) & 7;
+    uint32_t mux = (*reg(s, VI_INMUX) >> (vi * 8)) & 0xFF;
+    /* port 1's clock and data: NA51103's 0x6208 is not modelled */
+    bool clk2 = !s->na51068 || (mux & INMUX_P1_CLK) == INMUX_P1_CLK;
+    bool bt1120 = fmt == 1 || fmt == 7;     /* single / dual edge */
+    bool hi8 = s->na51068 ? (mux & INMUX_P1_HI8) == INMUX_P1_HI8 : bt1120;
+    bool p1 = sub >= 2 && (tdm == 2 || tdm >= 4);
     uint8_t w;
     Object *ahd;
 
     *rx = NULL;
+    if (bt1120 && !hi8) {
+        return -1;                      /* BT.1120 without its high byte */
+    }
     if (!s->ahd[0]) {
         return ch;
     }
-    pad = vcap_vi_pad(s, ch / 4);
+    if (bt1120) {
+        return -1;                      /* the receivers send BT.656 */
+    }
+    vcap_vi_pads(s, vi, &p0, &hi);
+    switch (tdm) {
+    case 2:                             /* P1 the falling edge, on clock 2 */
+        slot = sub >= 2 && clk2 ? 1 : 0;
+        break;
+    case 3:                             /* channels 0 and 2 from port 0 */
+        slot = sub >= 2;
+        break;
+    case 4:
+        slot = 0;
+        break;
+    case 5:
+        slot = sub & 1;
+        break;
+    case 6:
+        slot = sub >= 2 ? sub - 2 : 0;
+        break;
+    case 7:
+        slot = sub < 2 ? sub : 0;
+        break;
+    default:                            /* bypass, 4-channel mux */
+        slot = sub;
+        break;
+    }
+    pad = p1 && hi8 ? hi : p0;
     if (pad < 0) {
         return -1;
     }
@@ -1093,9 +1376,21 @@ static int vcap_camera(NvtVcap316State *s, int ch, Object **rx)
     if (!ahd) {
         return -1;
     }
-    cam = XM_AHD_GET_CLASS(ahd)->camera(ahd, w & 0xF, ch % 4);
+    cam = XM_AHD_GET_CLASS(ahd)->camera(ahd, w & 0xF, slot);
     *rx = ahd;
     return cam < 0 ? -1 : chip * 4 + cam;
+}
+
+/* the camera's state: covered (black), fogged (flat grey) or neither */
+static int vcap_scene(NvtVcap316State *s, int cam)
+{
+    if (cam < 0 || cam >= 32) {
+        return 0;
+    }
+    if (s->cover & (1u << cam)) {
+        return SCENE_COVER;
+    }
+    return s->fog & (1u << cam) ? SCENE_FOG : 0;
 }
 
 /* the channel's frame rate: its input's standard (see "VI timing") */
@@ -1147,7 +1442,7 @@ static void vcap_complete(NvtVcap316State *s, int ch, int p)
                        OP_STATUS1 << 29 | ch << 24 | p << 22 | 1u << 14 |
                        1u << 15 | ((size >> 16) & 0x1FFF) |
                        (s->md_ran[ch] ? (1u << 13 | 1u << 16 | 1u << 21 |
-                                         (s->tamper ? 1u << 18 : 0)) : 0));
+                                         s->md_sts[ch]) : 0));
     }
     *reg(s, FLAG_FRAME_END) |= 1u << ch;
 }
@@ -1258,6 +1553,7 @@ static void vcap_vi_tick(void *opaque)
     v.prog = vi_prog(s, ch);
     v.n = s->frame_cnt[ch];
     v.cam = vcap_camera(s, ch, &rx);
+    v.scene = vcap_scene(s, v.cam);
     v.obj = md_on(s, ch) && v.cam >= 0;
     f = v.prog ? 0 : s->field[ch] & 1;
     end = v.prog || f == 1;
@@ -1421,6 +1717,9 @@ static void nvt_vcap316_reset(DeviceState *dev)
     memset(s->md_cam, 0, sizeof(s->md_cam));
     memset(s->md_seq, 0, sizeof(s->md_seq));
     memset(s->md_ran, 0, sizeof(s->md_ran));
+    memset(s->md_sts, 0, sizeof(s->md_sts));
+    memset(s->md_dseq, 0, sizeof(s->md_dseq));
+    memset(s->md_pscene, 0, sizeof(s->md_pscene));
     memset(s->field, 0, sizeof(s->field));
     for (ch = 0; ch < VCAP_CHS; ch++) {
         md_cache_free(&s->md_cache[ch]);
@@ -1442,8 +1741,14 @@ static void nvt_vcap316_init(Object *obj)
 {
     NvtVcap316State *s = NVT_VCAP316(obj);
 
-    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     int ch;
+
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    /* settable at any time (qom-set), so a running camera can be covered */
+    object_property_add_uint32_ptr(obj, "cover", &s->cover,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "fog", &s->fog,
+                                   OBJ_PROP_FLAG_READWRITE);
 
     s->tick = timer_new_ns(QEMU_CLOCK_VIRTUAL, vcap_tick, s);
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, vcap_frame_v1, s);
@@ -1468,7 +1773,6 @@ static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
 
 static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_UINT32("fps", NvtVcap316State, fps, 25),
-    DEFINE_PROP_BOOL("tamper", NvtVcap316State, tamper, false),
     DEFINE_PROP_BOOL("na51068", NvtVcap316State, na51068, false),
     DEFINE_PROP_LINK("ahd", NvtVcap316State, ahd[0], TYPE_XM_AHD, Object *),
     DEFINE_PROP_LINK("ahd1", NvtVcap316State, ahd[1], TYPE_XM_AHD, Object *),
@@ -1508,6 +1812,22 @@ static const VMStateDescription vmstate_nvt_vcap316_vi = {
     }
 };
 
+/* the MD frame's state (time period, scene change and tamper bits) */
+static const VMStateDescription vmstate_nvt_vcap316_md = {
+    .name = TYPE_NVT_VCAP316 "/md",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vcap_vi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(md_sts, NvtVcap316State, VCAP_CHS),
+        VMSTATE_UINT32_ARRAY(md_dseq, NvtVcap316State, VCAP_CHS),
+        VMSTATE_UINT32_ARRAY(md_pscene, NvtVcap316State, VCAP_CHS),
+        VMSTATE_UINT32(cover, NvtVcap316State),
+        VMSTATE_UINT32(fog, NvtVcap316State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_vcap316 = {
     .name = TYPE_NVT_VCAP316,
     .version_id = 1,
@@ -1539,6 +1859,7 @@ static const VMStateDescription vmstate_nvt_vcap316 = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvt_vcap316_vi,
+        &vmstate_nvt_vcap316_md,
         NULL
     }
 };
