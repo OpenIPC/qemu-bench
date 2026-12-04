@@ -57,6 +57,7 @@ struct NvtMediaState {
     uint32_t *regs;
     char *engine_name;
     uint32_t size;
+    bool h26x_rebuild;          /* nvt-h26x: rebuild encoders at a reference */
     bool trace;
     uint32_t wmask;             /* the byte lanes the current write covers */
     char *ai_dump;              /* AI: a directory to dump jobs and RAM to */
@@ -2255,6 +2256,7 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
     if (s->engine->timer == h26x_done || s->engine->timer == venc_done) {
         s->h26x = nvt_h26x_new();
         nvt_h26x_set_rec_flag(s->h26x, s->engine->timer == venc_done);
+        nvt_h26x_set_rebuild(s->h26x, s->h26x_rebuild);
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_media_timer, s);
     memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_media_ops, s,
@@ -2281,6 +2283,7 @@ static const Property nvt_media_properties[] = {
     DEFINE_PROP_STRING("engine", NvtMediaState, engine_name),
     DEFINE_PROP_UINT32("size", NvtMediaState, size, 0x1000),
     DEFINE_PROP_BOOL("trace", NvtMediaState, trace, false),
+    DEFINE_PROP_BOOL("h26x-rebuild", NvtMediaState, h26x_rebuild, true),
     DEFINE_PROP_STRING("ai-dump", NvtMediaState, ai_dump),
     DEFINE_PROP_UINT32("ai-dump-ram", NvtMediaState, ai_dump_ram, 128 * MiB),
     DEFINE_PROP_LINK("ipp-input", NvtMediaState, ipp_src, TYPE_NVT_MEDIA,

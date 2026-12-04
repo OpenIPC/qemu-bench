@@ -9675,10 +9675,8 @@ def venc_decode(name, stream, frames, w, h, h264, nmin=35):
 def test_na51103_venc_refs(qt, qemu):
     """Pictures whose reference is not the picture before, as
     open_kdrv_venc's temporal layers make them, and H.265 in several
-    slices: x264 / x265 code them for real (the model rebuilds an encoder
-    at the reference from the pictures since the IDR, and x264 forgets a
-    picture nothing refers to; each slice of CTB rows is coded intra by an
-    encoder of its own), and the streams decode to the moving source.
+    slices: x264 / x265 code them for real, and the streams decode to the
+    moving source.
       H.264, three layers: picture k (k % 4) 0 refers to frame buffer A
     and records into it, 1 refers to A and records nothing (PIC bit 4
     off, nal_ref_idc 0), 2 refers to A and records into B, 3 refers to B,
@@ -9686,62 +9684,94 @@ def test_na51103_venc_refs(qt, qemu):
       H.265, two layers: odd pictures refer to A, record nothing
     (TRAIL_N, the set POC - 1), even ones refer to A and record into it
     (the set POC - 2).
-      H.265 in two slices of two CTB rows each (slice split): plain P."""
+    Both once with the model rebuilding an encoder at the reference from
+    the pictures since the IDR (and x264 forgetting a picture nothing
+    refers to), once with h26x-rebuild=off: a picture whose reference no
+    encoder holds is coded intra by an encoder set up afresh, which then
+    holds it -- no history needed.
+      H.265 slice split, plain P: a slice a CTB row (the last 48 lines):
+    x265's own slices, inter coded; two CTB rows a slice: a slice an
+    x265, intra."""
     print('nt98332: H.26x encoder: layered references, H.265 slices')
+    sizes = {}
+    for case in ('avc3', 'hevc2', 'hevc-rows1', 'hevc-rows2'):
+        sizes[case] = venc_refs_case(qt, qemu, case)
+    q2 = QTest(qemu, 'nt98332', ['-global', 'nvt-media.h26x-rebuild=off'])
+    try:
+        for case in ('avc3', 'hevc2'):
+            sizes[case + '-intra'] = venc_refs_case(
+                q2, qemu, case, ' (h26x-rebuild=off)')
+    finally:
+        q2.close()
+    if all(sizes.get(c) for c in ('hevc-rows1', 'hevc-rows2')):
+        check('H.265 slices of a CTB row coded inter: P pictures under a '
+              'third of the intra-coded two-row slices\'',
+              sizes['hevc-rows1'][1] * 3 < sizes['hevc-rows2'][1], True)
+    for c in ('avc3', 'hevc2'):
+        if sizes.get(c) and sizes.get(c + '-intra'):
+            check('%s with h26x-rebuild=off: larger (more intra pictures)' % c,
+                  sizes[c + '-intra'][0] > sizes[c][0], True)
+
+
+def venc_refs_case(qt, qemu, case, suffix=''):
+    """One of test_na51103_venc_refs's streams; (bytes, P picture bytes)"""
     v = 0x2F0500000
     w, h, qp, n = 320, 240, 26, 9
     src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
                                   0x2700000, 0x2710000, 0x2720000)
     fa, fb = rec, rec + 0x40000
-    for case in ('avc3', 'hevc2', 'hevc-slices'):
-        h264 = case == 'avc3'
-        name = {'avc3': 'H.264 three layers', 'hevc2': 'H.265 two layers',
-                'hevc-slices': 'H.265 two slices'}[case]
-        if not venc_codes(qemu, 'x264' if h264 else 'x265'):
-            print('  %s: built without the encoder, skipped' % name)
-            continue
-        stream, frames, coded = b'', [], []
-        for k in range(n):
-            y, uv = venc_source(k, w, h)
-            frames.append(y + uv)
-            sy = src + k * 0x20000
-            qt.write(sy, y)
-            qt.write(sy + w * h, uv)
-            if case == 'avc3':
-                lay = k % 4
-                ref = fb if lay == 3 else fa
-                out = None if lay in (1, 3) else fb if lay == 2 else fa
-                heads = [venc_avc_slice(k, 0, qp, 1, fn=(k + 1) // 2,
-                                        ref=out is not None,
-                                        mod=1 if k and not lay else None)]
-                seq = venc_avc_seq(w // 16, h // 16, 2) if k == 0 else b''
-            elif case == 'hevc2':
-                ref, out = fa, (fa if k % 2 == 0 else None)
-                heads = [venc_hevc_slice(k, qp, rps=None if k == 0 else
-                                         (0 if k % 2 else 1),
-                                         ref=out is not None), b'\0']
-                seq = venc_hevc_seq(w, h, 2) if k == 0 else b''
-            else:
-                ref, out = (fa, fb) if k % 2 else (fb, fa)
-                heads = [venc_hevc_slice(k, qp, addr=10 * r, abits=5)
-                         for r in range(2)] + [b'\0']
-                seq = venc_hevc_seq(w, h) if k == 0 else b''
-            heads[0] = seq + heads[0]
-            regs = {0x024: sy, 0x028: sy + w * h,
-                    0x02C: out or fa, 0x034: ref,
-                    0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
-                    0x084: (w // 4) << 16 | w // 4,
-                    0x0A0: 1 if h264 else 0, 0x0A8: h << 16 | w,
-                    0x0B4: (0x10 if out else 0) | (k > 0)}
-            pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
-            types = [(c >> 1) & 0x3F if not h264 else c & 0x1F
-                     for c in (pic[i + 3] for i in range(len(pic) - 3)
-                               if pic[i:i + 3] == b'\0\0\1')]
-            coded.append(all(t not in (12, 38) for t in types))
-            stream += pic
-        check('%s: %d pictures, every one coded (no filler NAL unit)' %
-              (name, n), coded, [True] * n)
-        venc_decode(name, stream, frames, w, h, h264)
+    h264 = case == 'avc3'
+    name = {'avc3': 'H.264 three layers', 'hevc2': 'H.265 two layers',
+            'hevc-rows1': 'H.265 four slices of a CTB row',
+            'hevc-rows2': 'H.265 two slices of two CTB rows'}[case] + suffix
+    if not venc_codes(qemu, 'x264' if h264 else 'x265'):
+        print('  %s: built without the encoder, skipped' % name)
+        return None
+    stream, frames, coded, pbytes = b'', [], [], 0
+    for k in range(n):
+        y, uv = venc_source(k, w, h)
+        frames.append(y + uv)
+        sy = src + k * 0x20000
+        qt.write(sy, y)
+        qt.write(sy + w * h, uv)
+        if case == 'avc3':
+            lay = k % 4
+            ref = fb if lay == 3 else fa
+            out = None if lay in (1, 3) else fb if lay == 2 else fa
+            heads = [venc_avc_slice(k, 0, qp, 1, fn=(k + 1) // 2,
+                                    ref=out is not None,
+                                    mod=1 if k and not lay else None)]
+            seq = venc_avc_seq(w // 16, h // 16, 2) if k == 0 else b''
+        elif case == 'hevc2':
+            ref, out = fa, (fa if k % 2 == 0 else None)
+            heads = [venc_hevc_slice(k, qp, rps=None if k == 0 else
+                                     (0 if k % 2 else 1),
+                                     ref=out is not None), b'\0']
+            seq = venc_hevc_seq(w, h, 2) if k == 0 else b''
+        else:
+            ref, out = (fa, fb) if k % 2 else (fb, fa)
+            rows = 1 if case == 'hevc-rows1' else 2
+            heads = [venc_hevc_slice(k, qp, addr=5 * r, abits=5)
+                     for r in range(0, 4, rows)] + [b'\0']
+            seq = venc_hevc_seq(w, h) if k == 0 else b''
+        heads[0] = seq + heads[0]
+        regs = {0x024: sy, 0x028: sy + w * h,
+                0x02C: out or fa, 0x034: ref,
+                0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                0x084: (w // 4) << 16 | w // 4,
+                0x0A0: 1 if h264 else 0, 0x0A8: h << 16 | w,
+                0x0B4: (0x10 if out else 0) | (k > 0)}
+        pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+        types = [(c >> 1) & 0x3F if not h264 else c & 0x1F
+                 for c in (pic[i + 3] for i in range(len(pic) - 3)
+                           if pic[i:i + 3] == b'\0\0\1')]
+        coded.append(all(t not in (12, 38) for t in types))
+        stream += pic
+        pbytes += len(pic) if k else 0
+    check('%s: %d pictures, every one coded (no filler NAL unit)' %
+          (name, n), coded, [True] * n)
+    venc_decode(name, stream, frames, w, h, h264)
+    return len(stream), pbytes
 
 
 def test_na51103_ir(qemu, tmp):

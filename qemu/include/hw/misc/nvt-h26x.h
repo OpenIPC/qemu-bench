@@ -30,6 +30,13 @@ void nvt_h26x_free(NvtH26x *h);
 void nvt_h26x_set_rec_flag(NvtH26x *h, bool on);
 
 /*
+ * Whether an encoder may be rebuilt at a reference from the pictures
+ * since the IDR (default on); off, a picture whose reference no encoder
+ * holds is coded intra (nvt-media's h26x-rebuild, for tests).
+ */
+void nvt_h26x_set_rebuild(NvtH26x *h, bool on);
+
+/*
  * Forget every stream: after a reset each starts again at an IDR.  A
  * picture still coding is dropped.
  */

@@ -1396,37 +1396,61 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   - the picture each referred to.
 
   A picture is coded by a whole-picture encoder whose own reference is
-  the picture in the buffer at `0x034`. A stream keeps up to three. When
-  none is at that picture, one is rebuilt: opened again, then fed the
-  IDR and each reference since, from their sources at their QPs.
-  x264 and x265 are deterministic, so the rebuilt encoder's reference is,
-  bit for bit, the decoder's. Sources are kept only for streams whose
-  parameter sets allow such references (H.264 more than one reference
-  frame; H.265 several short-term sets or long-term pictures). Rebuilds
-  are bounded: 64 pictures, 8 Mi luma samples coded again.
+  the picture in the buffer at `0x034`; a stream keeps up to three. When
+  none is at that picture -- or coding on the only one would lose a
+  reference the stream may come back to (its parameter sets allow more
+  than the last reference: H.264 more than one reference frame, H.265
+  several short-term sets or long-term pictures) -- the model takes,
+  in this order:
+  - a rebuild: an encoder opened again and fed the IDR and each
+    reference since, from their kept sources at their QPs. x264 and x265
+    are deterministic, so its reference is, bit for bit, the decoder's.
+    Bounded: 64 pictures, sources up to 24 Mi luma samples a stream, a
+    rebuild coding at most 8 Mi samples again (four 1080p pictures);
+  - else an encoder set up afresh that codes the picture as its first,
+    intra: an I slice under the driver's header (H.264: the driver's
+    fields without the P-only ones -- reference count, list
+    modification, `cabac_init_idc`; H.265: the driver's POC, reference
+    set and long-term pictures). That decodes as the picture whatever
+    the reference, and the encoder is then at it, so the next pictures
+    referring to it are inter coded again. No history is needed: long
+    layered streams code on, more pictures intra.
+    `-global nvt-media.h26x-rebuild=off` always takes this way (tests).
+
   - x264 invalidates a picture nothing refers to once coded
     (`x264_encoder_invalidate_reference`, a DPB of two): its encoder
     stays at the reference, so two H.264 layers never rebuild.
-  - x265 has no such call: an H.265 stream with layers rebuilds an
-    encoder for most pictures.
+  - x265 has no such call: an H.265 picture nothing refers to is coded
+    on a rebuilt encoder, or intra.
   - Such H.265 streams code without temporal MV prediction, whose scaling
     follows POCs that x265, fed a chain, does not have. The driver's
     long-term pictures go into the slice header as written.
 
   **H.265 slices.** The driver's slice split cuts whole CTB rows and
-  does not filter across slices (`loop_filter_across_slices` off). So a
-  slice decodes like a picture of its rows: intra prediction, CABAC,
-  deblocking and SAO all stop at its edges. Like a tile column, each
-  slice gets its own x265 of its rows, which codes it intra, and goes out
-  as an I slice under the driver's header. x265 itself makes several
-  slices only with wavefronts, which the driver's PPS lacks, and inter
-  prediction would reach across the slices. A last slice shorter than a
-  CTB (x265 wants a CTB at least) is filler.
+  does not filter across slices (`loop_filter_across_slices` off).
+  - A slice a CTB row (the last may be shorter than a CTB): one x265
+    codes the picture in its own slices, inter. x265 makes several
+    slices only with wavefronts (`entropy_coding_sync`), which the
+    driver's PPS lacks; in a slice of one row no row starts within the
+    slice, so neither the CABAC synchronisation nor
+    `end_of_subset_one_bit` happens and the data decodes under the
+    driver's PPS. Wavefronts need an x265 thread pool (one thread here);
+    x265 then holds each picture back until the next comes, so the
+    model flushes it out. x265 filters across its slices, the driver
+    does not: these streams code without deblocking and SAO, and the
+    slice headers say so. The model checks that x265 kept wavefronts
+    (it drops them without a thread pool) and otherwise codes as below.
+  - Slices of several rows: each decodes like a picture of its rows --
+    intra prediction, CABAC, deblocking and SAO all stop at its edges --
+    so, like a tile column, each gets an x265 of its rows and goes out
+    intra, an I slice under the driver's header. Inter prediction would
+    reach across the slices, and x265's own slices of several rows carry
+    wavefront syntax the driver's PPS does not have. A last slice
+    shorter than a CTB (x265's smallest picture) is filler here.
 
   The slice data is filler, not coded, where the encoders cannot follow
-  the driver: a reference no picture of the stream was coded into, or
-  one that cannot be rebuilt; other slice or tile layouts; a direct
-  source.
+  the driver: a reference no picture of the stream was coded into;
+  other slice or tile layouts; a direct source.
 
   **Tiled H.265.** At 2880x1620 the driver codes H.265 in tile columns:
   - one row of two columns, 1472 and 1408 pixels;
@@ -1455,11 +1479,12 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   Without the libraries, every slice is a filler NAL unit, which decoders
   skip; on an IDR the sequence header still goes in front. The same
   happens for a stream the encoders cannot match:
-  - several slices without tiles other than of whole CTB rows (H.265,
-    the last a CTB at least) or of whole MB rows (H.264), or tiles in
-    rows or not one slice per column, or filtered across;
+  - several slices without tiles other than of whole CTB rows (H.265;
+    of several rows, the last a CTB at least) or of whole MB rows
+    (H.264), or tiles in rows or not one slice per column, or filtered
+    across;
   - a direct-from-IME source;
-  - a reference that cannot be rebuilt.
+  - a reference no picture of the stream was coded into.
 
   Such a stream stays filler until its next IDR. So does every stream
   after a migration, since the encoders are host state. A real picture
@@ -2827,6 +2852,36 @@ encoder's source) is written in that layout. Not modelled: the 16x2 and
 4:2:2 tiles and HEVC formats, bitmap
 masks and motion detection; the multi-column phase (`sca_hstep_oft`) is ignored, so
 column seams can be a pixel off.
+
+### YUV420 MB (16x16 tiles)
+
+HDAL's `HD_VIDEO_PXLFMT_YUV420_MB` (em / vpd buffer type `0x12`,
+`KDRV_BUFTYPE_YUV420_MB`, kflow_vpe's `DES_TYPE_YUV420_MB`) is NV12
+stored in macroblock tiles. For a buffer W pixels wide (the line offset,
+a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
+= W x H x 3 / 2):
+
+- Luma, from the buffer's start: 16x16 tiles of 256 bytes, each its 16
+  rows of 16 bytes in order; the tiles in raster order, a row of tiles
+  W x 16 bytes. Pixel (x, y) is at
+  `(y / 16) * W * 16 + (x / 16) * 256 + (y % 16) * 16 + x % 16`.
+- Chroma, from W x H on: CbCr interleaved as in NV12 (Cb at even, Cr at
+  odd bytes), a chroma line for two luma lines, in 16x8 tiles of 128
+  bytes -- 8 chroma lines of 16 bytes, the CbCr of a 16x16 luma tile --
+  in raster order, a row of tiles W x 8 bytes. Chroma line c (luma lines
+  2c and 2c + 1), byte x (x even: Cb of pixels x, x + 1) is at
+  `W * H + (c / 8) * W * 8 + (x / 16) * 128 + (c % 8) * 16 + x % 16`.
+
+So a 16x16 macroblock is two contiguous blocks: 256 bytes of luma, 128 of
+CbCr. Who uses it here: NA51068's VPE321 writes an output copy so when
+the copy's `+0x04` [9:8 + 2 d] is 1 (`nvt-engine`, `v321_put_row`; NV12
+outputs only); NA51068's JPEG encoder reads its source so when
+FRAMEINFO1 (`0x200A4`) bit 29 is set -- which the vendor always sets --
+with Y / CbCr at `0x10500` / `0x10510` and W in `0x20434`
+(`nvt-media` `jpg68_source`); the kflow_videoenc of NA51068 takes only
+this format for JPEG. `test-novatek.py`'s `mb_tile()` / `mb_untile()`
+convert from / to NV12. Not modelled: 4:2:2 MB and the 16x2 tiles
+(`YUV420_MB2`, buffer type `0x13`).
 
 ### Clocks and timers
 
