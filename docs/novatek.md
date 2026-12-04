@@ -2610,7 +2610,9 @@ MD region, target crop, DMA, MD DMA and border blocks up by `0x40`
 (`+0xA8`, `+0xC8`, `+0x178`, `+0x1D0`, `+0x1F0`, `+0x230`, `+0x240`);
 LL_CUR / LL_NEXT are at `+0x260` / `+0x268`; the window and its LLI SRAM
 end at `0x18000`; the capability reads 16 mask windows. Frames are the
-model's test pattern, motion detection its moving square.
+model's test-pattern camera through each path's pipeline, motion
+detection its block statistics (see
+[Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
 `qemu/tests/test-nvt-vcap316.py` runs its link-list and MD checks on
 `nt98323` and `nt98321` too.
 
@@ -2645,9 +2647,11 @@ work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
 
 The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
 `0x1C` bits 0 and 2 set at the end, written back to clear, the line high
-while they are) and weaves each job's two fields into its destination (4:2:2
-or 4:2:0 raster; no motion detection or TMNR): the open drivers'
-`docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
+while they are) and deinterlaces each job's two fields into its
+destination (4:2:2 or 4:2:0 raster) -- weave, motion-adaptive or bob --
+with TMNR against the read reference when programmed (the open drivers'
+`docs/dei321.md`; see
+[Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)). `-global nvt-engine.trace=on` logs every list command.
 
 The TSE ("TS MUXER/TS DEMUXER/HWCOPY Engine Integration", only its
 demuxer on this chip: `nvt_tse.ko`, OpenIPC's `open_nvt_tse`) is
@@ -3228,9 +3232,9 @@ The map is that firmware's own device tree; the machine builds none.
 | OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks drawn |
 | JPEG codec | `0x2_F0320000` | 17 | `nvt-media` `jpg`, NA51089's |
 | Hardware copy | `0x2_F0330000` | 70 | `nvt-hwcopy` |
-| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, test-pattern frames |
+| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, crop / mask / scaler / MD on a test-pattern camera |
 | H.26x encoder | `0x2_F0500000` | 7 | `nvt-media` `venc` (NA51090: and `…A00000`, 8) |
-| DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine`: link lists complete (NA51090: and `…620000`, 21) |
+| DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine` `work=dei`: deinterlace, TMNR (NA51090's `…620000`, 21: lists complete) |
 | SSCA / AGE (2D) | `0x2_F0310000` / `…3A0000` | 74 / 16 | `nvt-engine`: SSCA scales (`work=ssca`); AGE copies, converts, rotates, fills, blends (`work=age`) |
 | IR remote | `0x2_F0130000` | 25 | `nvt-ir`; `qom-set /machine/ir frame=…` |
 | SPI NOR controller | `0x2_F0180000` | 29 | `nvt-flash` |
@@ -3497,8 +3501,9 @@ read with Ghidra.
   The driver's own self-test (`emu_hwcopy_auto`) fixes these semantics,
   and the qtest repeats it.
 - **Video capture** (`vcap316_common.ko`, OpenIPC's `open_vcap316`;
-  `nvt-vcap316`). No video input: the model is the register file, the
-  timers and the link-list engine, enough for the driver to capture.
+  `nvt-vcap316`). The register file, the timers, the link-list engine and
+  each path's pixel pipeline on a test-pattern camera (see
+  [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
   - The interrupt is the sync tick: `0x664C` bit 16 every
     (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
     SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
@@ -3506,39 +3511,33 @@ read with Ghidra.
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
-  - Frames: every 1/25 s (property `fps`), for each channel enabled in
-    `0x6408` (with `0x6404` bit 24) and each path, the frame loaded at the
-    previous boundary completes and the next loads. Loading runs the
+  - Frames: each channel enabled in `0x6408` (with `0x6404` bit 24) runs
+    at its input's rate (below); at a frame end the frames in flight
+    complete and every path loads its next. Loading runs the
     commands of the 8-byte slots at `0x10000` from `LL_NEXT`
     (`ch*0x240 + 0x238 + path*2`, the slot's offset): UPDATE is a write
     with byte enables, NEXT_CMD jumps, STATUS0/1 are remembered,
     NEXT_LLI becomes `LL_NEXT` and ends the frame's list, NULL (its
     masked write clears the path's SUBCH halfword) parks the path.
-  - A completed frame writes a test pattern at the DMA addresses (YUV422
-    UYVY, or YUV420 with CbCr at `UVOFS`; the width from `DMA_W`, the
-    lines from the target crop, `DMA_SKIP` after each line, two fields
-    at `ADDR0` / `ADDR1` for interlaced input): Y = (x + y) & 0xFF,
-    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter (with an AHD
-    receiver, `ahd=`: the camera its time slot carries in place of ch, or
-    black for none; see "AHD receiver"). It overwrites
-    the STATUS0 slot (ready, frame mode, the counter; ch/path, measured
-    width) and STATUS1 (the timestamp; ch/path, DMA done, height) and
-    sets `0x663C` bit ch. A path stop bit (`0x6410`) drops a frame in
-    flight.
-  - Border extension (SUBCH bit 14): `EXT_V` / `EXT_H` (`+0x200` /
-    `+0x204` a path) put palette colour (`0x6300`) lines and pixels around
-    the pattern; `DMA_W` is then the whole width. Interlaced YUV420 writes
-    each field's Y and CbCr from `ADDR0` / `ADDR1`.
-  - Motion detection (`0x6438` bit ch): the channel's frames carry a 32x32
-    square of inverted luma moving 32 pixels right a frame; each frame end
-    writes the EVT map (`+0x1F8`, 64-byte rows, 2 bits a MB of the
-    `+0x138` / `+0x13C` region) with 3 for the MBs the square covers now or
-    covered in the previous frame, the GAU trailer word (frame count),
-    STATUS1 bits 13 / 16 / 21 and `0x6630` / `0x6634`; `0x643C` restarts
-    it. Property `tamper=on` adds STATUS1 bit 18 and `0x662C`.
-  - Not modelled: the MD algorithm itself, the scaler and mask pixel work
-    (the pattern comes at the output size), the pattern generator's
-    output, measure, VI errors.
+  - A completed frame overwrites the STATUS0 slot (ready, frame mode,
+    the counter; ch/path, measured width) and STATUS1 (the timestamp;
+    ch/path, DMA done, height, the MD bits) and sets `0x663C` bit ch. A
+    path stop bit (`0x6410`) drops a frame in flight.
+  - The camera: Y = (x + y) & 0xFF, Cb = 0x40 + camera * 8 + path * 2,
+    Cr = the frame counter (with an AHD receiver, `ahd=`: the camera its
+    time slot carries, or black for none; see "AHD receiver"); with
+    motion detection on, a 32x32 white square (Y 0xEB) moving 32 pixels
+    right a frame. Each path crops, masks, scales, crops again, adds its
+    border and writes YUV422 UYVY or YUV420 (CbCr at `UVOFS`) with
+    `DMA_SKIP` after each line.
+  - Not modelled: the pattern generator's output, measure, VI errors,
+    DPCM (SCE) compression, tamper detection (property `tamper=on`
+    reports tamper on every MD frame: STATUS1 bit 18, `0x662C`).
+  - Migration: the section stays at version 1 (the old frame timer is
+    loaded and unused); the channels' timers and their field / MD state
+    are the `nvt-vcap316/vi` subsection, sent while capture is on, so a
+    stream from before them loads (its channels run on from reset's
+    timers).
 
   `qemu/tests/test-nvt-vcap316.py` drives it the way the driver does.
 - **OSG** (`kdrv_osg`, `nvt-engine` `work=osg`, `ll-format` 2).
@@ -3573,6 +3572,10 @@ read with Ghidra.
     `0x200` directly and the rest through the list; nothing at
     `0x00C`..`0x018`; the open driver's `docs/dei.md`), so the line
     follows the status alone.
+  - The register file is the DEI321's (`work=dei`): each job (each
+    "next" and the end) deinterlaces and denoises, with the high address
+    bits at `0x1D0 + 4 n`; see
+    [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323).
 - **SSCA** (`kdrv_ssca`, `nvt-engine` `work=ssca`).
   - The list's address is at `0xAC`, bits 35:32 in `0xA8` [31:28]
     (`ll-hi-shift` 28), and `CTRL` bit 8 fires it (bit 1 a single job).
@@ -4205,6 +4208,48 @@ smoothing; the pipe's null mode; range conversion). In the guest,
 opennovatek's `vpe_selftest pixels=1` and `vpe321_selftest pixels=2`
 put the same through the open kdrv drivers.
 
+### Capture and deinterlace pixel work (NT98331 and NT98323)
+
+The capture (`nvt-vcap316`, NA51103 and `na51068=on`) and the
+deinterlacer (`nvt-engine` `work=dei`: NA51103's DEI and NA51068's DEI321,
+one register file) do the pixel work their drivers program. Geometry --
+what goes where, which registers say so -- follows the drivers (OpenIPC
+opennovatek `docs/vcap316-hw.md`, `docs/vcap316-68.md`, `docs/dei.md`,
+`docs/dei321.md`); Novatek's filters and the MD algorithm are not
+documented, so those are approximations of what the parameters name.
+
+| Block | Registers | Kind | The model |
+|---|---|---|---|
+| VI timing | `VI_CH_CFG` [4], `VI_CH_SIZE` | exact (the rate) | A channel's frame rate is its input standard's: interlaced 240 / 480 lines a field NTSC (30 frames, 60 fields), 288 / 576 PAL (25 / 50); else the AHD camera's format (the receiver's: NVP6158 `format` 0x?0 30, 0x?1 25; TP2830 25), else the `fps` property (25). An interlaced channel captures a field at a time: field 0's lines at its field period (to `ADDR0`), field 1 and the frame end at the next (to `ADDR1`); a path whose `ADDR1` is `ADDR0` takes field 0 only. Each channel has its own clock. |
+| VI pre-scale | `VI_CH_CFG` [17:16], [18] | exact | The camera is the wider picture: 1 a 2:1 average, 2 a 2:1 skip, 3 a 4:1 skip, DS2 a further 2:1 skip. |
+| Source crop | `+0x68` / `+0x6C` a path (NA51068 `+0xA8`) | exact | x, y, width, height in the VI's picture, field lines when interlaced; 0 sizes (a list that never set them): the picture from the origin. |
+| Privacy masks | `+0x28 + 8 w` (8 windows, NA51068 16) | exact | MASK_X [11:0] / [27:16] x start / end, [14:12] palette colour; MASK_Y [11:0] / [27:16] y start / end (field lines), [14:12] alpha, [31:28] the paths. In the source's coordinates, before the scaler, window 0 first; an x end of 0 is no window. Alpha 0..7 is 0, 25, 37.5, 50, 62.5, 75, 87.5, 100 % of the colour: out = (src (8 − a) + colour a + 4) / 8 for a = 0, 2, 3 .. 8 eighths, on Y, Cb and Cr. |
+| Scaler geometry | `SD_OUT` (`+0x08` a path), `SD_STEP`, SUBCH bit 0 | exact | The crop scaled to `SD_OUT` (bypassed by SUBCH bit 0 or an `SD_OUT` of 0); output pixel x samples the crop at x · step / 4096 (4.12, `SD_STEP` [15:0] / [31:16]; 0: (src − 1) · 4096 / (out − 1)). |
+| Scaler filter | `SD_HCOEF` / `SD_VCOEF` | approximate | The symmetric 7-tap c0 c1 c2 c3 c2 c1 c0 of the rule's coefficients (10-bit signed, normalised by their sum), then linear interpolation between the two nearest filtered samples. `SD_CTRL` (algorithms, map select, phase), `SD_DIV` and `SD_AVG` are not used. Chroma is scaled at full resolution, a pair's from its even pixel. |
+| Target crop, border, DMA | `TC_X` / `TC_Y`, `EXT_V` / `EXT_H`, `DMA_*` | exact | The target crop of the scaled picture, the palette border around it, `DMA_W` pixels a line (YUV422 UYVY, or YUV420 with a CbCr row from each field's even luma rows), `DMA_SKIP` after each line. |
+| Range conversion | `TC_Y` [31:30] | approximate | 2: to 16..235 (chroma 16..240), 3: back to 0..255, on the picture (not the border). |
+| MD: what is computed | `+0x138` / `+0x13C` region, `0x14C` output mode, LVL / EVT / GAU (`+0x1F0..+0x1FC`) | exact | Per MB of the region, at its LVL level (2 bits a MB, 64-byte rows), on the field the output mode picks (3: every second frame): EVT bit 1 the frame-difference event, bit 0 the learning (background model) event; the GAU trailer word counts MD frames; `0x643C` restarts (no previous frame, new models). |
+| MD: the statistics | `+0x140` DxDy, `+0x144` scene change, `+0x150 + 0x10 l` the level's alpha, model update, sigma, TG, luma / texture thresholds, texture ratio, init weight | approximate | Bit 1: the MB's mean absolute difference from the previous MD frame (sum · DxDy / 8192) above the level's luma threshold. Bit 0: the MB's mean and texture (mean absolute neighbour difference) against its model in GAU (32 bytes a MB: valid, mean·16, variance·256, texture·16, weight, foreground / background frames, frames): foreground when the mean differs by more than the luma threshold with d² · 16 > TG · variance (variance at least sigma²), or the texture by more than the texture difference, the larger above the texture threshold and min · 128 < ratio · max. The model learns at alpha / 32768 each frame (model update set: on background MBs only), so a moved object leaves a ghost that fades at that rate. More foreground MBs than the scene-change share (/ 256) start every model again. TBG, the time period, TB, prune, GM_MD2 and the tamper thresholds are not used; tamper is the `tamper` property. |
+| The camera | | stand-in | Y = (x + y) & 0xFF, Cb marks the camera and path, Cr the frame; a 32x32 Y 0xEB square moving 32 pixels a frame on channels with MD on. |
+| DEI geometry | `0x008` [3:2] / [5:4] / [8], `0x110..0x13C`, `0x150 + 4 n` (NA51103 bits 35:32 at `0x1D0 + 4 n`) | exact | Fields from the top / bottom addresses (type 0 two planes, 1 interleaved lines), window x and y (field rows) in the buffer's width; destination row 2k the top field's row k, 2k + 1 the bottom's; 4:2:2 raster, or 4:2:0 (CbCr from the even rows at buffer w · h); channels 0 / 1 (`0x004` [3] / [4]); the read / write references at their own windows. Compressed and MB destinations are not drawn. |
+| DEI: weave / bob / motion-adaptive | `0x004` [1] / [2], `0x0A4`, `0x0A8`, `0x0B4` | approximate | Weave without spatial or temporal DI, with all static (`0x0A4` [17]) or with no detector ([9:0]) on; bob with all motion ([16]); otherwise a bottom pixel moves when its comb, \|b − (u + d) / 2\| − \|u − d\| / 2, exceeds the motion threshold `0x0A8` [23:16] -- with temporal DI and a read reference, when it or the top pixel above differ from the reference's by more (or, with the strong-motion detector [3], the comb exceeds `0x0A8` [15:8]). A moving pixel is interpolated from the top rows: edge-directed (of −1, 0, +1 the closest pair; vertical while its difference is at most the ELA low threshold `0x0B4` [15:8]) with spatial DI, vertical with temporal alone; its pair's chroma vertically. |
+| TMNR | `0x004` [0], `0x008` [0], `0x070` | approximate | With a read reference, each byte moves toward the reference's by d · k / (k + 1) · (var − \|d\|) / var while \|d\| < var (Y / Cb / Cr variance, k `0x070` [27:24]); the filtered fields are what is deinterlaced, and with `0x008` [0] they go to the write reference. GMM, PMMB, colour key, FCS, DPR, the motion buffers and the boundary rows are not modelled. |
+
+Tests: `test-nvt-vcap316.py` checks the scaled path against the same
+filter computed on the host, the masks (alpha, order, per path, NA51068's
+windows past 8), the target crop, the pre-scale and range, the field
+timing and the frame rates (PAL, NTSC, the AHD camera's format), and the
+MD events frame by frame (difference, learning, ghosts, levels, alpha,
+scene change, restart, output mode 3); `test-novatek.py` the capture's
+migration (version 1, the subsection while capturing, frames after a
+load). `test-novatek.py` deinterlaces on
+both chips: weave, motion-adaptive (a progressive picture comes back),
+all static, all motion, random fields against the host's version, temporal
+DI with a reference, TMNR and its reference write. In the guest,
+opennovatek's `vcap_selftest` (scaled and masked frames, MD events from
+the moving square, levels) and `dei_selftest` / `di_selftest pixels=1`
+put the same through the open drivers.
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
@@ -4215,8 +4260,9 @@ put the same through the open kdrv drivers.
   [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
   draws masks only, the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
-  dithering), and the DEI only completes its jobs: there is no
-  deinterlacing. Their drivers only set
+  dithering), and the DEI deinterlaces (an approximate filter, see
+  [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
+  Their drivers only set
   them up at boot, and live view, the single-channel view, recording and
   playback use none of them.
 - The encoder's coding is NA51089's (`nvt-h26x.c`; with x264 / x265 built
