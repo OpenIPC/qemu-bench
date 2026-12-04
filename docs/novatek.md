@@ -3196,6 +3196,29 @@ channels and programs the decoders for that. With no EEPROM (the default)
 it falls back to the HWID in the flash dump (0x9FC00) and drives them as
 above. These boards carry no EEPROM (their owner confirmed it).
 
+**AHB88N04R-LM.** Its 8 MiB flash has no `fdt` partition: the loader
+partition holds the loader, then the board's tree packed as BCL1 LZ
+(algorithm 9) at flash `0xE7B4`, which the loader unpacks to
+`/nvt_memory_cfg/fdt` (`FW98321A`, 128 MiB of DDR, Linux `0x5000000`).
+Its Sofia reads the HWID 1 KiB below the env, at flash `0x2FC00` (the
+16 MiB boards' `0x9FC00` sits there too). The HWID in the owner's dump
+belongs to another device: it decodes cleanly, but as master chip 31
+(an XM8536E), production model `0x11A`, 10 video and no audio channels,
+and the board's Sofia refuses it ("System CPU type[16] or [18] is not
+maching saved CPU type[31]") and sets up no analog channel. The
+emulated image that runs it uses an edited HWID, made from the pristine
+dump in the run harness: master chip 16 (NT98321), production model
+`0x10B`, 4 video and 4 audio channels, every other field as decoded,
+re-encoded in the same block format at `0x2FC00`. The model is the one
+this firmware's Sofia carries its own HVR channel defaults for, and its
+libfvideo lists with the NT9832x AHB DVRs; its model-to-board table
+names `0xEF` .. `0xF2` and `0x106` as other boards (AHB80N04R-MH,
+AHB80N08R-LME / -GS, AHB80N04R-GS, AHB80N08R-LM). Neither HWID is in
+this repository. The LM's Sofia then drives the NVP6158C at 0x30 in
+4-mux on port 1 (XCAP 0), and its vcap316 build (0.2.11) is older than
+the other boards' (0.2.12): its HDAL fills ioctl structures of version
+`0x202`.
+
 With the AHB80N16T-LM-V2's stock Sofia (HDAL of Nov 2021) on the open
 modules (OpenIPC/opennovatek `na51068-ahd-fixes`) the decoders' camera
 reaches the LCD's video plane: capture channel 0 (path 0, SCE) -> VPE321
