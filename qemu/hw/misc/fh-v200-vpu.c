@@ -120,7 +120,7 @@ static void vpu_update(FhV200VpuState *s)
                  !!(s->regs[R_STATUS / 4] & s->regs[R_INTEN / 4] &
                     (ST_DONE | ST_START)));
     qemu_set_irq(s->busy, s->phase != IDLE ||
-                 (s->regs[R_STATUS / 4] & s->regs[R_INTEN / 4] & ST_DONE));
+                 (s->regs[R_STATUS / 4] & ST_DONE));
 }
 
 /* Load the package at 0xF0 into the registers, as the block does. */

@@ -148,16 +148,24 @@ INIT
 chmod 755 "$RFS/etc/init.d/S00twin"
 sed -i 's#^exit 0$#logread -f | grep -E "majestic" > /dev/console 2>\&1 \&\nexit 0#' "$RFS/etc/rc.local"
 grep -q '^logread -f' "$RFS/etc/rc.local" || { echo "rc.local: no exit 0 to insert before" >&2; exit 1; }
-# isp.ko's count of the times it reset the ISP, every 20 s: it resets on
+# rclocal_add FILE: FILE's lines into rc.local, before its exit 0
+rclocal_add() {
+    awk -v f="$1" '/^exit 0$/ { while ((getline l < f) > 0) print l } { print }' \
+        "$RFS/etc/rc.local" > "$WORK/rc.local.new" &&
+        grep -qxF "$(head -1 "$1")" "$WORK/rc.local.new" &&
+        cat "$WORK/rc.local.new" > "$RFS/etc/rc.local" ||
+        { echo "rc.local: $1 not added" >&2; exit 1; }
+}
+# isp.ko's count of the times it reset the ISP, every 10 s: it resets on
 # interrupts out of the hardware's order, which only a model gets wrong
 cat > "$WORK/isp-resets.line" <<'LINE'
-[ -r /proc/driver/isp ] && (while sleep 20; do echo "twin-isp-resets $(sed -n 's/.*Soft Reset Total Count:[^0-9]*//p' /proc/driver/isp | head -1)"; done > /dev/console 2>&1 &)
+[ -r /proc/driver/isp ] && (while sleep 10; do echo "twin-isp-resets $(sed -n 's/.*Soft Reset Total Count:[^0-9]*//p' /proc/driver/isp | head -1)"; done > /dev/console 2>&1 &)
 LINE
-sed -i "/^exit 0$/e cat $WORK/isp-resets.line" "$RFS/etc/rc.local"
+rclocal_add "$WORK/isp-resets.line"
 [ -z "$OVERLAY" ] || cp -a "$OVERLAY"/. "$RFS"/
 if [ -n "$RCLOCAL" ]; then
     printf '%s\n' "$RCLOCAL > /dev/console 2>&1" > "$WORK/rclocal.line"
-    sed -i "/^exit 0$/e cat $WORK/rclocal.line" "$RFS/etc/rc.local"
+    rclocal_add "$WORK/rclocal.line"
 fi
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "${RFS:?}"
@@ -506,11 +514,13 @@ if [ "$AUDIO" = true ]; then
     check "speaker: /play_audio comes out, amplifier up while it plays" speaker
     check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
 fi
-# after the streams: isp.ko never had to reset the ISP
-isp_count() { thisboot | tr -d '\r' | grep -a '^twin-isp-resets ' | tail -1 | awk '{print $2}'; }
+# after the streams: isp.ko never had to reset the ISP -- by a count it
+# printed after the checks above, not one from before the last of them
+isp_count() { tail -c +"$isp_from" "$CON" | tr -d '\r' | grep -a '^twin-isp-resets ' | tail -1 | awk '{print $2}'; }
 isp_counted() { [ -n "$(isp_count)" ]; }
 isp_steady() {
     local n
+    isp_from=$(($(stat -c %s "$CON") + 1))
     pollfor 25 isp_counted || { echo '    (no ISP reset count on the console)'; return 1; }
     n=$(isp_count)
     [ "$n" = 0 ] || { echo "    (isp.ko reset the ISP $n times)"; return 1; }

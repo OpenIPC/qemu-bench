@@ -646,7 +646,9 @@ guest has cleared the one before it in its status register, and a frame
 starts only once the last one is over as the guest sees it -- the ISPP's
 end, the back-end kick that follows the front end, the back end, and the
 VPU, which says so on its `busy` line. Frames come late, never out of
-order; about 15 a second reach the VPU on this host.
+order; about 15 a second reach the VPU on this host. A guest that stops
+answering for ten seconds (its interrupt off, the driver gone) gets the plain
+sensor clock back until it has caught up.
 
 **VPU** (`fh-v200-vpu`, 0xEC000000, IRQ 9). Programmed through "packages",
 command lists in DDR the block applies at each frame start and the driver
@@ -690,8 +692,8 @@ moves `night_adc_raw` and day / night through a 320 / 1400 mV dead band
 (OpenIPC/majestic#411's wiring); with `--audio` `/audio.pcm` carries the
 tone and a clip POSTed to `/play_audio` comes out in the wav, with
 `speakerPin` 4 up while it plays (OpenIPC/majestic#410). The guest prints
-`isp.ko`'s reset count to the console every 20 s, and it must still be 0
-after the streams. `--shell` leaves
+`isp.ko`'s reset count to the console every 10 s, and the first count
+printed after the other checks must be 0. `--shell` leaves
 the twin running for work by hand. The image's majestic from before those
 two issues fails exactly the ADC and audio checks.
 

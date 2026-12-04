@@ -49,7 +49,8 @@
  * and a frame starts only once the last one is over as the guest sees it:
  * the ISPP's end, the back-end kick that follows the front end, the back
  * end, and the VPU ("vpu-busy", hw/misc/fh-v200-vpu.c).  The sensor's clock
- * goes on; a frame comes late rather than out of order.
+ * goes on; a frame comes late rather than out of order.  A guest that stops
+ * answering altogether (STALL_NS) gets the plain sensor clock back.
  *
  * The reset handshakes (ISPP+0x130 bit 28, ISPF+0x94 bit 0)
  * always read done.
@@ -109,8 +110,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define PASS_NS         (4 * SCALE_MS)
 /* how soon an event that had to wait for the guest looks again */
 #define RETRY_NS        (200 * SCALE_US)
-/* a status nobody clears for this long (IRQ off) no longer holds frames */
-#define STALL_NS        NANOSECONDS_PER_SECOND
+/*
+ * A frame held this long means the guest has stopped answering (its IRQ
+ * off, the driver gone): the model goes back to the sensor's clock, as the
+ * silicon would, until the guest has caught up with everything again.
+ */
+#define STALL_NS        (10 * NANOSECONDS_PER_SECOND)
 
 struct FhV200IspState {
     SysBusDevice parent_obj;
@@ -123,6 +128,7 @@ struct FhV200IspState {
     uint32_t ispf[ISPF_REGS / 4];
     bool running;
     bool vpu_busy;              /* the VPU has the last frame still */
+    bool stalled;               /* the guest stopped answering: no holds */
     int64_t frame_due;          /* the sensor's clock, never re-based */
     int64_t held_since;         /* a frame start waiting on the guest */
     int64_t kick_due;           /* direct: the front end ended, no back-end
@@ -155,9 +161,9 @@ static bool isp_on(FhV200IspState *s)
 }
 
 /* fire T again shortly when BUSY: the guest has not taken the last event */
-static bool isp_hold(QEMUTimer *t, bool busy)
+static bool isp_hold(FhV200IspState *s, QEMUTimer *t, bool busy)
 {
-    if (busy) {
+    if (busy && !s->stalled) {
         timer_mod(t, isp_now() + RETRY_NS);
     }
     return busy;
@@ -181,10 +187,9 @@ static bool isp_frame_busy(FhV200IspState *s)
     /*
      * isp.ko kicks the back end at the end of its front-end handler, which
      * cleared the status first; on the SoC that is microseconds, here the
-     * handler can sit at an MMIO access while the host paints a frame.  Not
-     * every front end is followed by a kick, so wait one frame at most.
+     * handler can sit at an MMIO access while the host paints a frame.
      */
-    if (s->kick_due && isp_now() - s->kick_due < isp_period(s)) {
+    if (s->kick_due) {
         return true;
     }
     return isp_direct(s) && (timer_pending(&s->f_start) ||
@@ -222,7 +227,9 @@ static void isp_frame(void *opaque)
         s->running = false;
         return;
     }
-    if (isp_frame_busy(s)) {
+    if (!isp_frame_busy(s)) {
+        s->stalled = false;
+    } else if (!s->stalled) {
         if (!s->held_since) {
             s->held_since = isp_now();
         }
@@ -230,6 +237,8 @@ static void isp_frame(void *opaque)
             timer_mod(&s->frame_timer, isp_now() + RETRY_NS);
             return;
         }
+        s->stalled = true;
+        s->kick_due = 0;
     }
     s->held_since = 0;
     if (s->scene) {
@@ -262,7 +271,7 @@ static void isp_frame_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
-    if (isp_hold(&s->end_timer, s->ispp[P_STATUS / 4] & ST_START)) {
+    if (isp_hold(s, &s->end_timer, s->ispp[P_STATUS / 4] & ST_START)) {
         return;
     }
     s->ispp[P_STATUS / 4] |= P_ST_END;
@@ -309,7 +318,7 @@ static void isp_f_start(void *opaque)
 {
     FhV200IspState *s = opaque;
 
-    if (isp_hold(&s->f_start, s->ispf[F_STATUS / 4])) {
+    if (isp_hold(s, &s->f_start, s->ispf[F_STATUS / 4])) {
         return;
     }
     s->ispf[F_STATUS / 4] |= ST_START;
@@ -323,8 +332,8 @@ static void isp_f_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
-    if (isp_hold(&s->f_end, timer_pending(&s->f_start) ||
-                            (s->ispf[F_STATUS / 4] & ST_START))) {
+    if (isp_hold(s, &s->f_end, timer_pending(&s->f_start) ||
+                               (s->ispf[F_STATUS / 4] & ST_START))) {
         return;
     }
     s->ispf[F_STATUS / 4] |= F_ST_END;
@@ -338,8 +347,8 @@ static void isp_b_start(void *opaque)
 {
     FhV200IspState *s = opaque;
 
-    if (isp_hold(&s->b_start, timer_pending(&s->b_end) ||
-                               s->ispf[B_STATUS / 4])) {
+    if (isp_hold(s, &s->b_start, timer_pending(&s->b_end) ||
+                                  s->ispf[B_STATUS / 4])) {
         return;
     }
     s->ispf[B_STATUS / 4] |= ST_START;
@@ -352,7 +361,7 @@ static void isp_b_end(void *opaque)
 {
     FhV200IspState *s = opaque;
 
-    if (isp_hold(&s->b_end, s->ispf[B_STATUS / 4] & ST_START)) {
+    if (isp_hold(s, &s->b_end, s->ispf[B_STATUS / 4] & ST_START)) {
         return;
     }
     s->ispf[B_STATUS / 4] |= F_ST_END;
@@ -484,6 +493,7 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->running = false;
     s->held_since = 0;
     s->kick_due = 0;
+    s->stalled = false;
     isp_update(s);
 }
 
@@ -548,6 +558,7 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_INT64(held_since, FhV200IspState),
         VMSTATE_INT64(kick_due, FhV200IspState),
         VMSTATE_BOOL(vpu_busy, FhV200IspState),
+        VMSTATE_BOOL(stalled, FhV200IspState),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),
