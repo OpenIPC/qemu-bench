@@ -559,12 +559,42 @@ try a fix before it ships. The Anyka twins need `-nic user` without
   hostfwd=tcp::41080-192.168.1.88:80`, the camera's nginx answers from the
   host; a `filter-dump` capture shows ARP and the whole TCP exchange.
 
+## Audio
+
+On the EV200 and the AK3918EV300 the kernel's `ak_pcm` ALSA card ("ADDA")
+works end to end (OpenIPC/majestic#418):
+
+- `ak-adda` (0x20110000) is the codec. It takes its rate from the system
+  controller's clocks:
+  - DAC = PLL / (div + 1) / OSR
+  - ADC = PLL / (div + 1) / 256
+
+  The divider "valid" bits there now self-clear on every part, as the
+  codec driver polls them.
+- The ADC fills its L2 common buffer with a sine of `tone-hz` (1000 by
+  default, 0 for silence; `qom-set /machine/adda tone-hz 440`), or with
+  `-global ak-adda.adc-source=FILE` (raw s16le mono, looped).
+- The DAC drains its buffer at its rate into
+  `-global ak-adda.dac-sink=FILE` (raw s16le stereo).
+- `ak-l2` raises a buffer's interrupt as a level, while its enable is set
+  and its DMA is not busy. The kernel sets the enable after starting the
+  transfer, so a playback period that went into an empty buffer at once
+  still interrupts, and no DMAREQ read loses one. `ak_pcm` is the first
+  user of these interrupts; SPI and MCI poll.
+- The PE3020-W's device tree disables the codec, so there the card
+  refuses the open (ENODEV), as on the camera.
+
+`test-anyka-majestic.sh` checks that RTSP carries the ADC's 1 kHz and that
+`/play_audio`'s 440 Hz reaches the DAC.
+
 ## Not modelled
 
 The MCI's L2 DMA data path, the ISP's image processing and all but its AE
 statistics (EV200's and AK3918EV300's frames and AE statistics are
 `ak-isp`; the other parts' ISP is storage), the EV330 video encoder
-(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the audio codec. Only the EV200 and the AK3918EV300 have a sensor on I2C
+(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the codec's analog side
+and the audio codec on the parts other than the EV200 and the AK3918EV300.
+Only the EV200 and the AK3918EV300 have a sensor on I2C
 (`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
 input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
 `ak-apb` catch-all (reads 0): the vendor modules probe and map them but no

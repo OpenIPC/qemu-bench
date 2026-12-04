@@ -22,6 +22,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/misc/ak-l2.h"
+#include "hw/misc/ak-sysctrl.h"
 #include "hw/misc/unimp.h"
 #include "hw/qdev-properties.h"
 #include "hw/sd/sd.h"
@@ -101,6 +102,7 @@ static const AkSoCConfig ak3918ev200_soc = {
     .flash_cs_gpio      = -1,
     .i2c_layout         = 1,
     .isp2               = true,
+    .adda               = true,
     /* the lab board's (and the Gwell boards'): OpenIPC's sc1345 driver */
     .default_sensor     = "sc1345",
     .sensor_reset_gpio  = -1,
@@ -136,6 +138,7 @@ static const AkSoCConfig ak3918ev300_soc = {
     .venc_allegro       = true,
     .sar_ev300          = true,
     .isp2               = true,
+    .adda               = true,
     .isp2_ev300         = true,
     .isp_fps            = 25,
     .default_sensor     = "jxf37",
@@ -806,10 +809,31 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
                            qdev_get_gpio_in(irqc, AK_IRQ_ISP));
     }
+    if (c->adda) {
+        /*
+         * The codec: ak_pcm's ADC and DAC through the L2 buffers, clocked
+         * by the system controller (OpenIPC/majestic#418).  /machine/adda,
+         * for qom-set /machine/adda tone-hz; -global ak-adda.dac-sink=FILE
+         * records what is played.
+         */
+        DeviceState *adda = qdev_new("ak-adda");
+
+        object_property_add_child(OBJECT(machine), "adda", OBJECT(adda));
+        object_property_set_link(OBJECT(adda), "l2", OBJECT(l2),
+                                 &error_fatal);
+        object_property_set_link(OBJECT(adda), "sysctrl", OBJECT(sysctrl),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(adda), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(adda), 0, 0x20110000);
+    }
     for (n = 0; n < ARRAY_SIZE(ak_regbanks); n++) {
         DeviceState *rb;
 
         if (c->isp2 && ak_regbanks[n].base == 0x20000000) {
+            continue;
+        }
+        if (c->adda && (ak_regbanks[n].base == 0x20110000 ||
+                        ak_regbanks[n].base == 0x20118000)) {
             continue;
         }
         if ((c->venc_h8290 || c->venc_allegro) &&

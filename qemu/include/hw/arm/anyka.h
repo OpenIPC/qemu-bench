@@ -52,6 +52,8 @@ typedef struct AkSoCConfig {
      * sensor= overrides it, "none" leaves the bus empty.
      */
     bool        isp2;
+    /* the codec (ak-adda) in place of the DAC / ADC storage: EV200, EV300 */
+    bool        adda;
     bool        isp2_ev300;     /* the EV300 core's buffer enables and table */
     uint32_t    isp_fps;        /* 0: ak-isp's default */
     const char *default_sensor;

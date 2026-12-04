@@ -64,7 +64,7 @@
 #include "qom/object.h"
 #include "system/runstate.h"
 
-#define TYPE_AK_SYSCTRL "ak-sysctrl"
+#include "hw/misc/ak-sysctrl.h"
 OBJECT_DECLARE_SIMPLE_TYPE(AkSysctrlState, AK_SYSCTRL)
 
 #define AK_SYSCTRL_SIZE     0x8000
@@ -487,8 +487,15 @@ static void ak_sysctrl_write(void *opaque, hwaddr offset, uint64_t val,
         return;
     case R_SPI0_CLK:
     case R_HS_CLK:
-        /* EV300L: SD ADC / SPI0 / SD DAC divider "valid" bits */
-        s->regs[offset / 4] = s->clk_v2 ? val & ~CLK_V2_DIV_VLD : val;
+        /*
+         * Divider "valid" bits, bits 29 / 19 / 9: the new divider takes at
+         * once and the bit reads back 0. EV300L: SD ADC / SPI0 / SD DAC.
+         * EV200 / EV300 / EV330: the codec's (ak39_codec.c): 0x0C bit 29 the
+         * DAC's, 0x10 bits 29 / 19 / 9 the ADC2 HCLK / DAC HCLK / ADC2
+         * dividers. The driver polls each until it clears, and without
+         * that gave up before enabling the DAC ("set da clk reg fail").
+         */
+        s->regs[offset / 4] = val & ~CLK_V2_DIV_VLD;
         return;
     case R_PERI_PLL2:
         if (s->clk_v2) {
@@ -758,6 +765,13 @@ static const TypeInfo ak_sysctrl_info = {
 static void ak_sysctrl_register_types(void)
 {
     type_register_static(&ak_sysctrl_info);
+}
+
+uint32_t ak_sysctrl_reg(DeviceState *dev, unsigned offset)
+{
+    AkSysctrlState *s = AK_SYSCTRL(dev);
+
+    return offset / 4 < AK_SYSCTRL_NREGS ? s->regs[offset / 4] : 0;
 }
 
 type_init(ak_sysctrl_register_types)

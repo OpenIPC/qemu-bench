@@ -37,6 +37,10 @@
 #   - no battery is reported until one is set; on EV300, whose SAR ADC the
 #     model has, battery.* on AIN0 reads the voltage set with qom-set
 #     /machine/sysctrl ain0 as charge and charging (OpenIPC/majestic#421);
+#   - audio (OpenIPC/majestic#418): on EV200 the twin's codec feeds the ADC a
+#     1 kHz sine, which RTSP must carry, and /play_audio's 440 Hz must reach
+#     the DAC (-global ak-adda.dac-sink); the PE3020-W disables its codec,
+#     so there audio is refused and video goes on;
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419).
@@ -236,6 +240,7 @@ QMP=$QMPDIR/qmp.sock
 "$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}" -display none \
     -serial file:"$CON" -monitor none \
     -qmp unix:"$QMP",server=on,wait=off \
+    -global ak-adda.dac-sink="$WORK/dac.raw" \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
     </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
@@ -400,6 +405,65 @@ hlg_labelled() {
     echo "    (main stream's colour: '${got:-nothing}')"
     return 1
 }
+# Audio (OpenIPC/majestic#418): the twin's codec plays a 1 kHz sine into the
+# ADC and records the DAC. A tone's frequency by its zero crossings, so the
+# check needs no numpy: tone_hz FILE CHANNELS RATE
+tone_hz() {
+    python3 - "$@" <<'PY'
+import struct, sys
+path, ch, rate = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+d = open(path, 'rb').read()
+n = len(d) // (2 * ch)
+s = struct.unpack('<%dh' % (n * ch), d[:2 * n * ch])[0::ch]
+loud = [i for i, v in enumerate(s) if abs(v) > 1000]
+s = s[loud[0]:loud[-1]] if loud else []
+if len(s) < rate / 2:
+    print(0)
+    sys.exit()
+zc = sum(1 for a, b in zip(s, s[1:]) if (a < 0) != (b < 0))
+print(round(zc / 2 / (len(s) / rate)))
+PY
+}
+near() { [ "$1" -ge $(($2 * 97 / 100)) ] && [ "$1" -le $(($2 * 103 / 100)) ]; }
+audio_on() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"audio":{"enabled":true,"srate":8000,"outputEnabled":true}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null || return 1
+    for _ in $(seq 60); do
+        grep -aq -e 'Audio in from' -e 'Audio is enabled but did not start' \
+            "$CON" && return 0
+        sleep 1
+    done
+    echo "    (majestic said nothing about audio)"
+    return 1
+}
+mic_tone() {
+    local hz
+    rm -f "$WORK/mic.raw"
+    timeout -k 10 120 ffmpeg -nostdin -v error -rtsp_transport tcp \
+        -i "$URL/stream=0" -vn -t 6 -ac 1 -ar 8000 -f s16le -y "$WORK/mic.raw" \
+        2>>"$WORK/ffmpeg.err"
+    hz=$(tone_hz "$WORK/mic.raw" 1 8000)
+    near "$hz" 1000 || { echo "    (the stream's audio: ${hz:-no} Hz, not 1000)"; return 1; }
+}
+speaker_tone() {
+    local hz
+    python3 -c '
+import math, struct, sys
+sys.stdout.buffer.write(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000)))' \
+        > "$WORK/tone.pcm"
+    : > "$WORK/dac.raw"
+    curl -s -m 60 -u root:12345 --data-binary @"$WORK/tone.pcm" \
+        -H 'Content-Type: application/octet-stream' \
+        "http://127.0.0.1:$HTTP/play_audio" >/dev/null || return 1
+    sleep 4
+    hz=$(tone_hz "$WORK/dac.raw" 2 8000)
+    near "$hz" 440 || { echo "    (the DAC played ${hz:-nothing} Hz, not 440)"; return 1; }
+}
+audio_refused() {
+    grep -aq 'Audio is enabled but did not start' "$CON" &&
+        ! grep -aq 'Audio in from' "$CON"
+}
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
@@ -437,6 +501,15 @@ if [ $fail = 0 ]; then
         check 'AIN0 1450 mV: 50%, not charging' battery_at 1450 50 false
         check 'AIN0 1250 mV: empty' battery_at 1250 0 false
         check 'AIN0 1700 mV: charging, charge unknown' battery_at 1700 null true
+    fi
+    check 'audio.enabled: majestic answers for the microphone' audio_on
+    if [ "$SOC" = ev200 ]; then
+        check 'the microphone: the stream carries the 1 kHz the ADC hears' mic_tone
+        check 'the speaker: /play_audio reaches the DAC at 440 Hz' speaker_tone
+    else
+        # the PE3020-W's device tree disables the codec: the card refuses
+        check 'no codec on this board: audio refused, video goes on' audio_refused
+        check 'and the main stream still decodes' decodes stream=0
     fi
     check 'SDR: the stream carries no HLG label' sdr_labelled
     check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
