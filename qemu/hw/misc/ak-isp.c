@@ -120,8 +120,12 @@
  * its luma is that level put back through the gamma, so a dark scene is a
  * dark picture and AE brightening it shows.  A sensor model that reports
  * no exposure leaves the picture as it was and the statistics at the
- * pattern's own levels.  The ISP's own digital gain (folded into its white
- * balance gains by the driver) is not applied; nor are the other
+ * pattern's own levels.  Where the table carries an RGB gamma (config
+ * memory block 2), the picture's luma is that curve of the lit level,
+ * green's curve, so the tuning's look and majestic's HLG curve
+ * (OpenIPC/majestic#419) both show; the Y gamma after it is not applied.
+ * The ISP's own digital gain (folded into its white balance gains by the
+ * driver) is not applied; nor are the other
  * statistics (AWB, AF, 3D-NR motion), which stay zero.
  *
  * Not modelled: the image processing itself, the 3D-NR reference reads and
@@ -247,6 +251,7 @@ struct AkIspState {
     uint32_t light;
     double lit;                 /* this frame's light x exposure, 1 = full */
     bool exposed;               /* the sensor reported its exposure */
+    bool shaped;                /* exposed, or a gamma in the table: ylut[] */
     uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
     double lin[256];            /* pattern luma -> reflectance */
 
@@ -534,34 +539,67 @@ static void ak_isp_lin_init(AkIspState *s)
 }
 
 /* This frame's exposure, from the sensor's registers, and the luma table */
+/*
+ * The ISP's RGB gamma (OpenIPC/majestic#419): 129 nodes over the stage's
+ * linear input, 10 bits out, of which the driver writes nodes 1..128 into
+ * config memory block 2 as r | g << 10 | b << 20 (ak_isp_vp_set_rgb_gamma_
+ * attr(); node 0 is black). Block 2 follows register blocks 1 and 2 and
+ * config block 1 (512 bytes) in the table. The picture is luma, so green's
+ * curve is the one applied. False when the table holds none (nothing
+ * written there yet), and the picture keeps the pattern's own gamma.
+ */
+static bool ak_isp_gamma(AkIspState *s, uint16_t lut[129])
+{
+    uint32_t off = (s->ev300 ? 272 : 236) + 208 + 512;
+    bool any = false;
+
+    lut[0] = 0;
+    for (int i = 1; i < 129; i++) {
+        lut[i] = (tbl_word(s, off + (i - 1) * 4) >> 10) & 0x3FF;
+        any |= lut[i] != 0;
+    }
+    return any;
+}
+
+/* This frame's exposure, from the sensor's registers, and the luma table */
 static void ak_isp_light_frame(AkIspState *s)
 {
     ImageSensorExposure e;
     uint32_t frame;
+    uint16_t lut[129];
+    bool gamma = ak_isp_gamma(s, lut);
 
     s->exposed = s->sensor &&
                  image_sensor_exposure(OBJECT(s->sensor), &e) && e.lines;
-    if (!s->exposed) {
-        s->lit = 1;
-        for (int y = 0; y < 256; y++) {
-            s->ylut[y] = y;
-        }
-        return;
+    s->shaped = s->exposed || gamma;
+    s->lit = 1;
+    if (s->exposed) {
+        frame = e.vts ? e.vts : (e.height ? e.height : e.lines);
+        s->lit = s->light / 100.0 * MIN(e.lines, frame) / frame *
+                 (e.gain ? e.gain : 1024) / 1024.0;
     }
-    frame = e.vts ? e.vts : (e.height ? e.height : e.lines);
-    s->lit = s->light / 100.0 * MIN(e.lines, frame) / frame *
-             (e.gain ? e.gain : 1024) / 1024.0;
     for (int y = 0; y < 256; y++) {
-        double v = MIN(s->lin[y] * s->lit, 1.0);
+        double v = MIN(s->lin[y] * s->lit, 1.0), out;
 
-        s->ylut[y] = 16 + lround(219 * pow(v, 1 / 2.2));
+        if (gamma) {
+            double p = v * 128;
+            int i = MIN((int)p, 127);
+
+            out = (lut[i] + (lut[i + 1] - lut[i]) * (p - i)) / 1023.0;
+        } else if (s->exposed) {
+            out = pow(v, 1 / 2.2);
+        } else {
+            s->ylut[y] = y;
+            continue;
+        }
+        s->ylut[y] = 16 + lround(219 * MIN(MAX(out, 0.0), 1.0));
     }
 }
 
 /* Light the luma (and so the chroma's strength) of src[] for @n pixels */
 static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
 {
-    if (!s->exposed) {
+    if (!s->shaped) {
         return;
     }
     for (uint32_t i = 0; i < n; i++) {

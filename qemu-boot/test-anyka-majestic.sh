@@ -36,7 +36,10 @@
 #     back to day when it is lit again;
 #   - no battery is reported until one is set; on EV300, whose SAR ADC the
 #     model has, battery.* on AIN0 reads the voltage set with qom-set
-#     /machine/sysctrl ain0 as charge and charging (OpenIPC/majestic#421).
+#     /machine/sysctrl ain0 as charge and charging (OpenIPC/majestic#421);
+#   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
+#     BT.709 / ARIB STD-B67, where SDR carried no such label
+#     (OpenIPC/majestic#419).
 #
 #   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
@@ -367,6 +370,36 @@ no_battery() {
     [ "$(curl -s -m 30 -o /dev/null -w '%{http_code}' -u root:12345 \
         "http://127.0.0.1:$HTTP/api/v1/battery")" = 404 ]
 }
+# isp.hdr: hlg (OpenIPC/majestic#419): a pipeline rebuild, after which the
+# ISP holds the HLG curve and every SPS says so
+colour_of() {
+    timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=color_primaries,color_transfer,color_space \
+        -of csv=p=0 "$URL/stream=0"
+}
+sdr_labelled() {
+    case $(colour_of) in *arib-std-b67*) return 1 ;; esac
+}
+hlg_labelled() {
+    local got=
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"isp":{"hdr":"hlg"}}' "http://127.0.0.1:$HTTP/api/v1/config" \
+        >/dev/null || return 1
+    # its own minute: the boot's deadline may have passed by now
+    for _ in $(seq 60); do
+        grep -aq 'isp.hdr: HLG' "$CON" && break
+        sleep 1
+    done
+    grep -aq 'isp.hdr: HLG' "$CON" ||
+        { echo "    (majestic never said isp.hdr: HLG)"; return 1; }
+    for _ in $(seq 30); do
+        got=$(colour_of)
+        [ "$got" = "bt709,arib-std-b67,bt709" ] && return 0
+        sleep 2
+    done
+    echo "    (main stream's colour: '${got:-nothing}')"
+    return 1
+}
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
@@ -405,6 +438,8 @@ if [ $fail = 0 ]; then
         check 'AIN0 1250 mV: empty' battery_at 1250 0 false
         check 'AIN0 1700 mV: charging, charge unknown' battery_at 1700 null true
     fi
+    check 'SDR: the stream carries no HLG label' sdr_labelled
+    check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
     check 'still no SDK or encoder error' no_sdk_error
 fi
 if [ $fail != 0 ]; then

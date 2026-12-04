@@ -160,7 +160,34 @@ def lit_luma(y, k):
     return 16 + int(219 * min(v, 1.0) ** (1 / 2.2) + 0.5)
 
 
-def lit_frame(qemu, light, lines, vts, gain_reg):
+def gamma_words(lut):
+    """ak_isp_vp_set_rgb_gamma_attr(): nodes 1..128, r | g << 10 | b << 20"""
+    return [lut[i] | lut[i] << 10 | lut[i] << 20 for i in range(1, 129)]
+
+
+def hlg_lut():
+    """majestic's isp.hdr curve: the HLG OETF of 0.72 x^1.6 (cinema_curve.c)"""
+    import math
+    a, b = 0.17883277, 1 - 4 * 0.17883277
+    c = 0.5 - a * math.log(4 * a)
+    out = []
+    for i in range(129):
+        e = 0.72 * (i / 128) ** 1.6
+        y = math.sqrt(3 * e) if e <= 1 / 12 else a * math.log(12 * e - b) + c
+        out.append(max(0, min(1023, round(y * 1023))))
+    return out
+
+
+def gamma_luma(y, k, lut):
+    """The model's luma for pattern luma y lit by k through the table's curve"""
+    v = min(min(max((y - 16) / 219.0, 0.0), 1.0) ** 2.2 * k, 1.0)
+    p = v * 128
+    i = min(int(p), 127)
+    out = (lut[i] + (lut[i + 1] - lut[i]) * (p - i)) / 1023.0
+    return 16 + int(219 * min(max(out, 0.0), 1.0) + 0.5)
+
+
+def lit_frame(qemu, light, lines, vts, gain_reg, lut=None):
     """One EV300 frame under \"light\" and that exposure: the statistics of
     buffer 1 (count, sum), main Y row 0, and buffer 2's statistics after a
     second frame."""
@@ -174,6 +201,10 @@ def lit_frame(qemu, light, lines, vts, gain_reg):
         for n in range(2):
             t.buffer(n, BUF[n], BUF[n] + W * H * 3 // 2)
             stat_addr(lay, t, n, STATS + n * 0x1000)
+        if lut:
+            off = (272 if lay.ev300 else 236) + 208 + 512
+            for i, w in enumerate(gamma_words(lut)):
+                t.put(off + 4 * i, w)
         t.load(q)
         q.write(STATS, b'\xaa' * 0x2000)
         f37_window(q, W, H)
@@ -415,6 +446,17 @@ def main():
     check(dark[1] / samples < 3 and max(y_dark) < 60,
           'light 1 at 1x: a dark picture AE has to find gain for '
           '(mean %.2f, brightest luma %d)' % (dark[1] / samples, max(y_dark)))
+
+    # ---- the table's RGB gamma shapes the picture ------------------------
+    linear = [round(i * 1023 / 128) for i in range(129)]
+    _, y_lin, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, linear)
+    check(y_lin == bytes(gamma_luma(c, 1.0, linear) for c in y_full),
+          'a straight-line RGB gamma: the picture is the linear level')
+    hlg = hlg_lut()
+    _, y_hlg, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, hlg)
+    check(y_hlg == bytes(gamma_luma(c, 1.0, hlg) for c in y_full),
+          "majestic's HLG curve in the table: the picture follows it")
+    check(y_hlg != y_full, 'and it is not the SDR picture')
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

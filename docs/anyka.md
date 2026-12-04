@@ -346,8 +346,12 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   again. That is how `test-anyka-majestic.sh` checks automatic day/night
   from the exposure state (OpenIPC/majestic#420). The sensor models must
   decode the gain their driver writes; the SC1345's is the SC2310's
-  layout. Not modelled: the ISP's own digital gain, the AWB / AF / 3D-NR
-  statistics (zeros), 3D-NR,
+  layout. Where the table carries an RGB gamma (config memory block 2,
+  after register blocks 1 and 2 and config block 1), the picture's luma is
+  green's curve of the lit level, so the tuning's look and majestic's
+  `isp.hdr: hlg` show (OpenIPC/majestic#419). Not modelled: the Y gamma
+  after it, the ISP's own digital gain, the AWB / AF / 3D-NR statistics
+  (zeros), 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
