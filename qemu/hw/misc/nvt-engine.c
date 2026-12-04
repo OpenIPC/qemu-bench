@@ -224,8 +224,9 @@
  * copies: nvt-h26xdec's stand-in, rows resampled to the stride the driver
  * sizes them to, ((width + 31) & ~31) * 3 / 4, 16-aligned.
  *
- * work=dei: NA51068's DEI321 (kdrv_dei321): the two fields woven into the
- * destination frame, see nvt_dei_job().
+ * work=dei: NA51103's DEI (kdrv_dei) and NA51068's DEI321 (kdrv_dei321),
+ * one register file: the deinterlace -- weave, motion-adaptive, bob -- and
+ * TMNR, see nvt_dei_job().
  *
  * The DEI has no interrupt enable: neither its vendor driver nor the open
  * one writes one (dei_eng_*: CTRL 0x000, STATUS 0x01C, 0x180 and 0x200
@@ -1422,74 +1423,250 @@ static void nvt_vpe321_job(NvtEngineState *s)
     }
 }
 
-/* ---- DEI321 (NA51068's kdrv_dei321 layout, work=dei) ---- */
+/* ---- DEI / DEI321 (kdrv_dei, kdrv_dei321: one register file, work=dei) ---- */
 
 /*
- * A stand-in for the deinterlace: the two fields woven into a frame (no
- * motion detection, no TMNR).  Registers as dei321_drv programs them (the
- * open driver's docs/dei321.md): 0x008 [3:2] source type (0 the fields in
- * two planes, 1 interleaved lines), [8] a 4:2:0 destination, [1] / [7:6]
- * compressed / MB destinations (not drawn); 0x110 source buffer width
- * [12:0], 0x114 window w/h, 0x118 window x/y; 0x134 destination buffer
- * w/h, 0x138 window w/h, 0x13C window x/y; 0x150 / 0x154 the top / bottom
- * field, 0x178 / 0x17C destination channel 0 / 1 (0x004 [3] / [4]).
- * Pixels are 4:2:2 packed (two bytes each, Cb Y Cr Y); a 4:2:0
- * destination is Y then CbCr at buffer w * h.  Destination row r is field
- * (r & 1) row r / 2 of the window.
+ * The deinterlacer, as dei_drv / dei321_drv program it (the open drivers'
+ * docs/dei.md, docs/dei321.md):
+ *
+ *   0x004  [0] TMNR, [1] spatial DI, [2] temporal DI, [3] / [4]
+ *          destination channel 0 / 1
+ *   0x008  [0] TMNR result to the write reference, [3:2] source / [5:4]
+ *          reference type (0 the fields in two planes, 1 interleaved
+ *          lines), [8] a 4:2:0 destination; [1] / [7:6] compressed / MB
+ *          destinations are not drawn
+ *   0x070  TMNR [7:0] / [15:8] / [23:16] Y / Cb / Cr variance, [27:24] k
+ *   0x0A4  the motion detectors [9:0], [16] all motion, [17] all static
+ *   0x0A8  [15:8] strong motion threshold, [23:16] motion threshold
+ *   0x0B4  [15:8] the ELA low threshold
+ *   0x110 / 0x118  source buffer width [12:0], window x / y (field rows)
+ *   0x11C / 0x124, 0x128 / 0x130  read / write reference, the same
+ *   0x134 / 0x138 / 0x13C  destination buffer w / h, window w / h, x / y
+ *   0x150 + 4 n  DMA address n (NA51103: bits 35:32 at 0x1D0 + 4 n): 0 / 1
+ *          source top / bottom field, 2 / 3 read reference, 4 / 5 write
+ *          reference, 10 / 11 destination channel 0 / 1
+ *
+ * Pixels are 4:2:2 packed (Cb Y Cr Y); a 4:2:0 destination is Y then CbCr
+ * at buffer w * h.  Destination row 2k is the top field's row k, row
+ * 2k + 1 the bottom field's row k (a weave) unless that pixel moves: then
+ * it is interpolated from the top rows k and k + 1, along the edge (ELA:
+ * of the three directions -1, 0, +1 the closest pair, the vertical one
+ * while its difference is at most the ELA low threshold) with spatial DI
+ * on, vertically with temporal DI alone; the chroma of a moving pair
+ * vertically.  A pixel moves when all motion is set; never when all
+ * static is, neither DI is on, or no detector is enabled; otherwise when
+ * its comb (|bottom - the top rows' mean| - |their difference| / 2)
+ * exceeds the motion threshold -- or, with temporal DI and a read
+ * reference, when the bottom pixel or the top one above differ from the
+ * reference's by more than it (or the comb exceeds the strong threshold,
+ * with the strong-motion detector [3] on).
+ *
+ * TMNR (0x004 [0], with a read reference): each source byte moves toward
+ * the reference's by d * k / (k + 1) * (var - |d|) / var, d their
+ * difference, while |d| is under its channel's variance; with 0x008 [0] the filtered
+ * fields are written to the write reference.  GMM, PMMB, colour key, FCS,
+ * DPR and the boundary rows are not modelled.
  */
-static void nvt_dei_out(NvtEngineState *s, hwaddr dst)
-{
-    uint32_t fmt = rd(s, 0x008);
-    uint32_t sbw = rd(s, 0x110) & 0x1FFF;
-    uint32_t sx = rd(s, 0x118) & 0x1FFF, sy = (rd(s, 0x118) >> 16) & 0x1FFF;
-    uint32_t dbw = rd(s, 0x134) & 0x1FFF, dbh = (rd(s, 0x134) >> 16) & 0x1FFF;
-    uint32_t w = rd(s, 0x138) & 0x1FFF, h = (rd(s, 0x138) >> 16) & 0x1FFF;
-    uint32_t dx = rd(s, 0x13C) & 0x1FFF, dy = (rd(s, 0x13C) >> 16) & 0x1FFF;
-    hwaddr top = rd(s, 0x150), bot = rd(s, 0x154);
-    uint32_t fstride = ((fmt >> 2) & 3) == 1 ? sbw * 4 : sbw * 2;
-    bool yuv420 = fmt & 0x100;
-    g_autofree uint8_t *line = NULL;
-    g_autofree uint8_t *y = NULL;
-    uint32_t r, i;
+#define DEI_ROWS_MAX    2048
 
-    if (fmt & 0xC2) {
-        return;                 /* compressed / MB destinations: not drawn */
+static hwaddr dei_addr(NvtEngineState *s, int n)
+{
+    return rd(s, 0x150 + 4 * n) | (hwaddr)(rd(s, 0x1D0 + 4 * n) & 0xF) << 32;
+}
+
+typedef struct DeiWin {
+    uint32_t bw, x, y;          /* buffer width, window x, y (field rows) */
+    uint32_t type;              /* 0 two planes, 1 interleaved lines */
+    hwaddr top, bot;
+} DeiWin;
+
+static void dei_win(NvtEngineState *s, DeiWin *d, uint32_t bufr, uint32_t xyr,
+                    int a0, uint32_t type)
+{
+    d->bw = rd(s, bufr) & 0x1FFF;
+    d->x = rd(s, xyr) & 0x1FFF;
+    d->y = (rd(s, xyr) >> 16) & 0x1FFF;
+    d->type = type;
+    d->top = dei_addr(s, a0);
+    d->bot = dei_addr(s, a0 + 1);
+}
+
+/* field f's row r of a window, w pixels: 2 w bytes */
+static hwaddr dei_row(const DeiWin *d, int f, uint32_t r)
+{
+    uint32_t stride = d->type == 1 ? d->bw * 4 : d->bw * 2;
+
+    return (f ? d->bot : d->top) + (hwaddr)(d->y + r) * stride + d->x * 2;
+}
+
+static void dei_fields(const DeiWin *d, uint32_t w, uint32_t n, uint8_t *t,
+                       uint8_t *b)
+{
+    uint32_t r;
+
+    for (r = 0; r < n; r++) {
+        mem_read(dei_row(d, 0, r), t + (size_t)r * w * 2, w * 2);
+        mem_read(dei_row(d, 1, r), b + (size_t)r * w * 2, w * 2);
     }
-    if (!w || !h || w > 4096 || dx + w > dbw || dy + h > dbh) {
+}
+
+/* TMNR of one field's bytes against the reference's */
+static void dei_tmnr(NvtEngineState *s, uint8_t *cur, const uint8_t *ref,
+                     size_t n)
+{
+    uint32_t v = rd(s, 0x070), k = (v >> 24) & 0xF;
+    size_t i;
+
+    for (i = 0; i < n; i++) {
+        int thr = i & 1 ? v & 0xFF : i & 2 ? (v >> 16) & 0xFF : (v >> 8) & 0xFF;
+        int d = ref[i] - cur[i], ad = ABS(d);
+
+        if (thr && ad < thr) {
+            cur[i] += d * (int)k * (thr - ad) / (thr * ((int)k + 1));
+        }
+    }
+}
+
+static uint8_t dei_px(const uint8_t *row, uint32_t w, int x, int c)
+{
+    x = MIN(MAX(x, 0), (int)w - 1);
+    return row[x * 2 + c];
+}
+
+/* the luma of a moving pixel x of the missing row between u and d */
+static uint8_t dei_interp(const uint8_t *u, const uint8_t *d, uint32_t w,
+                          int x, bool ela, int ela_l)
+{
+    int best = 0, bd, k;
+
+    bd = ABS(dei_px(u, w, x, 1) - dei_px(d, w, x, 1));
+    if (ela && bd > ela_l) {
+        for (k = -1; k <= 1; k += 2) {
+            int diff = ABS(dei_px(u, w, x - k, 1) - dei_px(d, w, x + k, 1));
+
+            if (diff < bd) {
+                bd = diff;
+                best = k;
+            }
+        }
+    }
+    return (dei_px(u, w, x - best, 1) + dei_px(d, w, x + best, 1) + 1) / 2;
+}
+
+static void dei_put(hwaddr dst, uint32_t dbw, uint32_t dbh, uint32_t dx,
+                    uint32_t row, const uint8_t *line, uint32_t w,
+                    bool yuv420, uint8_t *tmp)
+{
+    uint32_t i;
+
+    if (!yuv420) {
+        mem_write(dst + ((hwaddr)row * dbw + dx) * 2, line, w * 2);
         return;
     }
-    line = g_malloc(w * 2);
-    y = g_malloc(w);
-    for (r = 0; r < h; r++) {
-        mem_read((r & 1 ? bot : top) + (hwaddr)(sy + r / 2) * fstride + sx * 2,
-                 line, w * 2);
-        if (!yuv420) {
-            mem_write(dst + ((hwaddr)(dy + r) * dbw + dx) * 2, line, w * 2);
-            continue;
-        }
+    for (i = 0; i < w; i++) {
+        tmp[i] = line[i * 2 + 1];
+    }
+    mem_write(dst + (hwaddr)row * dbw + dx, tmp, w);
+    if (!(row & 1)) {
         for (i = 0; i < w; i++) {
-            y[i] = line[i * 2 + 1];
+            tmp[i] = line[(i & ~1u) * 2 + (i & 1) * 2];     /* Cb, Cr */
         }
-        mem_write(dst + (hwaddr)(dy + r) * dbw + dx, y, w);
-        if (!((dy + r) & 1)) {
-            for (i = 0; i < w; i++) {
-                y[i] = line[(i & ~1u) * 2 + (i & 1) * 2];   /* Cb, Cr */
-            }
-            mem_write(dst + (hwaddr)dbw * dbh + (hwaddr)((dy + r) / 2) * dbw +
-                      (dx & ~1u), y, w);
-        }
+        mem_write(dst + (hwaddr)dbw * dbh + (hwaddr)(row / 2) * dbw +
+                  (dx & ~1u), tmp, w);
     }
 }
 
 static void nvt_dei_job(NvtEngineState *s)
 {
-    uint32_t glb = rd(s, 0x004);
+    uint32_t glb = rd(s, 0x004), fmt = rd(s, 0x008), die = rd(s, 0x0A4);
+    uint32_t dbw = rd(s, 0x134) & 0x1FFF, dbh = (rd(s, 0x134) >> 16) & 0x1FFF;
+    uint32_t w = rd(s, 0x138) & 0x1FFF, h = (rd(s, 0x138) >> 16) & 0x1FFF;
+    uint32_t dx = rd(s, 0x13C) & 0x1FFF, dy = (rd(s, 0x13C) >> 16) & 0x1FFF;
+    int md_th = (rd(s, 0x0A8) >> 16) & 0xFF, smd_th = (rd(s, 0x0A8) >> 8) & 0xFF;
+    int ela_l = (rd(s, 0x0B4) >> 8) & 0xFF;
+    bool spdi = glb & 2, tmndi = glb & 4, yuv420 = fmt & 0x100;
+    bool bob = !(die & (1u << 17)) && (spdi || tmndi) && (die & (1u << 16));
+    bool weave = !bob && (!(spdi || tmndi) || (die & (1u << 17)) ||
+                          !(die & 0x3FF));
+    uint32_t n = (h + 1) / 2, r, x, c;
+    g_autofree uint8_t *t = NULL, *b = NULL, *rt = NULL, *rb = NULL;
+    g_autofree uint8_t *line = NULL, *tmp = NULL;
+    hwaddr dst[2] = { dei_addr(s, 10), dei_addr(s, 11) };
+    bool ref, mv[2] = { false, false };
+    DeiWin src, rr, rw;
 
-    if (glb & 0x8) {
-        nvt_dei_out(s, rd(s, 0x178));
+    if (fmt & 0xC2 || !(glb & 0x18)) {
+        return;                 /* compressed / MB destinations: not drawn */
     }
-    if (glb & 0x10) {
-        nvt_dei_out(s, rd(s, 0x17C));
+    if (!w || !h || w > 4096 || n > DEI_ROWS_MAX || dx + w > dbw ||
+        dy + h > dbh) {
+        return;
+    }
+    dei_win(s, &src, 0x110, 0x118, 0, (fmt >> 2) & 3);
+    dei_win(s, &rr, 0x11C, 0x124, 2, (fmt >> 4) & 3);
+    dei_win(s, &rw, 0x128, 0x130, 4, (fmt >> 4) & 3);
+    t = g_malloc((size_t)n * w * 2);
+    b = g_malloc((size_t)n * w * 2);
+    dei_fields(&src, w, n, t, b);
+    ref = (glb & 0x5) && rr.top && rr.bot && rr.bw;
+    if (ref) {
+        rt = g_malloc((size_t)n * w * 2);
+        rb = g_malloc((size_t)n * w * 2);
+        dei_fields(&rr, w, n, rt, rb);
+    }
+    if ((glb & 1) && ref) {
+        dei_tmnr(s, t, rt, (size_t)n * w * 2);
+        dei_tmnr(s, b, rb, (size_t)n * w * 2);
+        if ((fmt & 1) && rw.top && rw.bot && rw.bw) {
+            for (r = 0; r < n; r++) {
+                mem_write(dei_row(&rw, 0, r), t + (size_t)r * w * 2, w * 2);
+                mem_write(dei_row(&rw, 1, r), b + (size_t)r * w * 2, w * 2);
+            }
+        }
+    }
+    line = g_malloc(w * 2 + 4);
+    tmp = g_malloc(w + 2);
+    for (r = 0; r < h; r++) {
+        uint32_t k = r / 2;
+        const uint8_t *u = t + (size_t)k * w * 2;
+        const uint8_t *d = t + (size_t)MIN(k + 1, n - 1) * w * 2;
+        const uint8_t *bo = b + (size_t)k * w * 2;
+
+        if (!(r & 1) || weave) {
+            memcpy(line, r & 1 ? bo : u, w * 2);
+        } else {
+            for (x = 0; x < w; x += 2) {
+                mv[0] = mv[1] = false;
+                for (c = 0; c < 2 && x + c < w; c++) {
+                    int i = (x + c) * 2 + 1;
+                    int comb = ABS(bo[i] - (u[i] + d[i] + 1) / 2) -
+                               ABS(u[i] - d[i]) / 2;
+
+                    if (bob) {
+                        mv[c] = true;
+                    } else if (tmndi && ref) {
+                        mv[c] = ABS(bo[i] - rb[(size_t)k * w * 2 + i]) > md_th ||
+                                ABS(u[i] - rt[(size_t)k * w * 2 + i]) > md_th ||
+                                ((die & 8) && comb > smd_th);
+                    } else {
+                        mv[c] = comb > md_th;
+                    }
+                    line[i] = mv[c] ? dei_interp(u, d, w, x + c, spdi, ela_l)
+                                    : bo[i];
+                }
+                /* the pair's Cb and Cr */
+                for (c = 0; c < 4 && x * 2 + c < w * 2; c += 2) {
+                    int i = x * 2 + c;
+
+                    line[i] = mv[0] || mv[1] ? (u[i] + d[i] + 1) / 2 : bo[i];
+                }
+            }
+        }
+        for (c = 0; c < 2; c++) {
+            if (glb & (0x8 << c)) {
+                dei_put(dst[c], dbw, dbh, dx, dy + r, line, w, yuv420, tmp);
+            }
+        }
     }
 }
 

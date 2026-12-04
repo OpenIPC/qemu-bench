@@ -3032,10 +3032,11 @@ static const NvtA64Engine na51103_engines[] = {
      * at 0x180, bits 35:32 at 0x200, then CTRL bit 31 (bit 30 a single
      * job); 0x1C the status, bit 0 frame done, bit 2 list done, written
      * back to clear.  The VPE's command format.  No interrupt enable
-     * (neither driver writes one), no pixel work. */
+     * (neither driver writes one).  The deinterlace and TMNR (work=dei,
+     * the DEI321's register file). */
     { "nvt-dei", NA51103_IO(0x00610000), 0x1000, 6,
       0x000, 0xC0000000, 0x01C, 0x000, 0x5, 0x180, 0x80000000, false,
-      0x200, 0xFFC },
+      0x200, 0xFFC, 0, 0, 0, "dei" },
     /* kdrv_ssca (ssca_eng_trig_ll_hw_reg / _isr_hw_reg): the list's
      * address at 0xAC, bits 35:32 in 0xA8 [31:28], CTRL bit 8 fires it
      * (bit 1 a single job); 0x0C the status, bits 31 / 30 the list and

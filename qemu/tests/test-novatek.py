@@ -7247,6 +7247,207 @@ def test_nt98323_tse(qemu):
         qt.close()
 
 
+def dei_model(T, B, RT, RB, w, h, glb, fmt, die, a8, b4, v70):
+    """The model's deinterlace (nvt_dei_job): destination rows, and the
+    fields after TMNR.  T, B, RT, RB: lists of 2 w-byte rows (4:2:2)."""
+    T, B = [bytearray(r) for r in T], [bytearray(r) for r in B]
+    ref = RT is not None
+    if glb & 1 and ref:
+        k = v70 >> 24 & 0xF
+        for cur, rf in ((T, RT), (B, RB)):
+            for r in range(len(cur)):
+                for i in range(2 * w):
+                    thr = (v70 & 0xFF if i & 1 else
+                           (v70 >> 16) & 0xFF if i & 2 else (v70 >> 8) & 0xFF)
+                    d = rf[r][i] - cur[r][i]
+                    if thr and abs(d) < thr:
+                        q = d * k * (thr - abs(d))
+                        cur[r][i] += int(q / (thr * (k + 1)))
+    spdi, tmndi = bool(glb & 2), bool(glb & 4)
+    bob = not die & 1 << 17 and (spdi or tmndi) and bool(die & 1 << 16)
+    weave = not bob and (not (spdi or tmndi) or bool(die & 1 << 17) or
+                         not die & 0x3FF)
+    md_th, smd_th, ela_l = a8 >> 16 & 0xFF, a8 >> 8 & 0xFF, b4 >> 8 & 0xFF
+    n = (h + 1) // 2
+
+    def px(row, x, c):
+        return row[min(max(x, 0), w - 1) * 2 + c]
+
+    def interp(u, d, x):
+        best, bd = 0, abs(px(u, x, 1) - px(d, x, 1))
+        if spdi and bd > ela_l:
+            for k in (-1, 1):
+                diff = abs(px(u, x - k, 1) - px(d, x + k, 1))
+                if diff < bd:
+                    bd, best = diff, k
+        return (px(u, x - best, 1) + px(d, x + best, 1) + 1) // 2
+    out = []
+    for r in range(h):
+        k = r // 2
+        u, d, bo = T[k], T[min(k + 1, n - 1)], B[k]
+        if not r & 1 or weave:
+            out.append(bytes(bo if r & 1 else u))
+            continue
+        line = bytearray(2 * w)
+        for x in range(0, w, 2):
+            mv = [False, False]
+            for c in range(2):
+                i = (x + c) * 2 + 1
+                comb = abs(bo[i] - (u[i] + d[i] + 1) // 2) - abs(u[i] - d[i]) // 2
+                if bob:
+                    mv[c] = True
+                elif tmndi and ref:
+                    mv[c] = (abs(bo[i] - RB[k][i]) > md_th or
+                             abs(u[i] - RT[k][i]) > md_th or
+                             bool(die & 8) and comb > smd_th)
+                else:
+                    mv[c] = comb > md_th
+                line[i] = interp(u, d, x + c) if mv[c] else bo[i]
+            for c in (0, 2):
+                i = x * 2 + c
+                line[i] = (u[i] + d[i] + 1) // 2 if mv[0] or mv[1] else bo[i]
+        out.append(bytes(line))
+    return out, T, B
+
+
+def dei_pixel_tests(qt, d, irq, name, ll_hi):
+    """The deinterlace and TMNR of an engine with the DEI321 register file
+    (NA51068's DEI321, NA51103's DEI), as the drivers program them."""
+    w, fh = 64, 8
+    h = 2 * fh
+    top, bot, rtop, rbot, wtop, wbot, dst, ll = (
+        0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000, 0x1500000,
+        0x1600000, 0x1700000)
+
+    def frame_px(x, y):
+        """A progressive picture: a linear ramp, Cb by the line."""
+        return [0x50 + y, (x + 2 * y) & 0xFF, 0x90, (x + 1 + 2 * y) & 0xFF]
+
+    def field(f, block=None):
+        rows = []
+        for r in range(fh):
+            y = 2 * r + f
+            row = bytearray()
+            for x in range(0, w, 2):
+                row += bytes(frame_px(x, y))
+            if block and block[2] <= r < block[3]:
+                for x in range(block[0], block[1]):
+                    row[x * 2 + 1] = 0xEB
+            rows.append(bytes(row))
+        return rows
+
+    def put(a, rows):
+        qt.write(a, b''.join(rows))
+
+    def job(glb, fmt=0, die=0, a8=0x0A2828, b4=0x143C, v70=0x030C0C14, ref=False):
+        regs = [(0x004, glb), (0x008, fmt), (0x070, v70), (0x0A4, die),
+                (0x0A8, a8), (0x0B4, b4),
+                (0x110, fh << 16 | w), (0x114, fh << 16 | w), (0x118, 0),
+                (0x11C, fh << 16 | w), (0x120, fh << 16 | w), (0x124, 0),
+                (0x128, fh << 16 | w), (0x12C, fh << 16 | w), (0x130, 0),
+                (0x134, h << 16 | w), (0x138, h << 16 | w), (0x13C, 0),
+                (0x150, top), (0x154, bot),
+                (0x158, rtop if ref else 0), (0x15C, rbot if ref else 0),
+                (0x160, wtop if ref else 0), (0x164, wbot if ref else 0),
+                (0x178, dst), (0x17C, 0)]
+        if ll_hi:
+            regs += [(0x1D0 + 4 * i, 0) for i in range(12)]
+        qt.write(dst, bytes(w * h * 2))
+        qt.write(ll, dei321_cmds(regs))
+        qt.writel(d + 0x01C, 5)
+        qt.writel(d + 0x180, ll)
+        if ll_hi:
+            qt.writel(d + 0x200, 0)
+        qt.writel(d + 0x000, 0x80000000)
+        qt.step(2000000)
+        qt.writel(d + 0x01C, 5)
+        return [qt.read(dst + y * w * 2, w * 2) for y in range(h)]
+
+    prog = [bytes(sum((frame_px(x, y) for x in range(0, w, 2)), []))
+            for y in range(h)]
+    blk = (16, 32, 2, 5)                # x 16..31, bottom rows 2..4
+    T, B = field(0), field(1, blk)
+    put(top, T)
+    put(bot, B)
+    DIE = 0x3FF
+    got = job(0x0A, die=DIE)
+    check('%s: motion-adaptive: the static ramp woven, the block the bottom '
+          'field alone has interpolated away: the progressive picture' % name,
+          got == prog, True)
+    check('%s: the same as the model\'s reference' % name,
+          got == dei_model(T, B, None, None, w, h, 0x0A, 0, DIE, 0x0A2828,
+                           0x143C, 0)[0], True)
+    got = job(0x0A, die=DIE | 1 << 17)
+    check('%s: all static: a weave, the block in the odd rows' % name,
+          (got[5][16 * 2 + 1], got[5][15 * 2 + 1], got[4] == prog[4]),
+          (0xEB, prog[5][15 * 2 + 1], True))
+    got = job(0x0A, die=1 << 16)
+    check('%s: all motion: bob, the last odd row its top row (no row below)'
+          % name, (got[1:h - 1] == prog[1:h - 1], got[h - 1] == prog[h - 2]),
+          (True, True))
+    # ELA: a steep edge, the diagonal neighbours
+    rng = random.Random(6)
+    T = [bytes(rng.randrange(256) for _ in range(2 * w)) for _ in range(fh)]
+    B = [bytes(rng.randrange(256) for _ in range(2 * w)) for _ in range(fh)]
+    put(top, T)
+    put(bot, B)
+    for glb, die in ((0x0A, 1 << 16), (0x0A, DIE), (0x0C, DIE)):
+        got = job(glb, die=die)
+        check('%s: random fields, 0x004 %#x, 0x0A4 %#x: the model\'s ELA / '
+              'motion masks' % (name, glb, die), got ==
+              dei_model(T, B, None, None, w, h, glb, 0, die, 0x0A2828, 0x143C,
+                        0)[0], True)
+    # temporal DI: a static block with vertical detail stays woven
+    T, B = field(0), field(1, blk)
+    put(top, T)
+    put(bot, B)
+    put(rtop, T)
+    put(rbot, B)
+    got = job(0x0C | 0x2, die=DIE & ~8, ref=True)
+    check('%s: temporal DI, the reference the same picture: nothing moves, '
+          'the static block woven' % name,
+          (got[5][16 * 2 + 1], got == [T[y // 2] if y % 2 == 0 else B[y // 2]
+                                       for y in range(h)]), (0xEB, True))
+    got = job(0x0C | 0x2, die=DIE, ref=True)
+    check('%s: temporal DI with the strong-motion detector: the block\'s comb '
+          'above its threshold, interpolated' % name, got == prog, True)
+    # TMNR: toward a noisy reference, the result to the write reference
+    rng = random.Random(7)
+    RT = [bytes(max(0, min(255, b + rng.randrange(-30, 31))) for b in r) for r in T]
+    RB = [bytes(max(0, min(255, b + rng.randrange(-30, 31))) for b in r) for r in B]
+    put(rtop, RT)
+    put(rbot, RB)
+    qt.write(wtop, bytes(fh * w * 2))
+    qt.write(wbot, bytes(fh * w * 2))
+    got = job(0x01 | 0x08, fmt=1, ref=True)
+    out, FT, FB = dei_model(T, B, RT, RB, w, h, 0x09, 1, 0, 0x0A2828, 0x143C,
+                            0x030C0C14)
+    check('%s: TMNR (Y / Cb / Cr variance 20 / 12 / 12, k 3): the woven '
+          'fields filtered toward the reference' % name,
+          (got == out, out != [T[y // 2] if y % 2 == 0 else B[y // 2]
+                               for y in range(h)]), (True, True))
+    check('%s: TMNR result written to the write reference' % name,
+          (qt.read(wtop, fh * w * 2) == b''.join(FT),
+           qt.read(wbot, fh * w * 2) == b''.join(FB)), (True, True))
+
+
+def test_dei_pixels(qemu, qemu_aarch64):
+    print('nt98323: DEI321 pixels: weave, motion-adaptive, bob, ELA, TMNR')
+    qt = QTest(qemu, 'nt98323', [])
+    try:
+        dei_pixel_tests(qt, NA51068_DEI321, None, 'DEI321', False)
+    finally:
+        qt.close()
+    if not os.path.exists(qemu_aarch64):
+        return
+    print('nt98331: DEI (kdrv_dei) pixels')
+    qt = QTest(qemu_aarch64, 'nt98331')
+    try:
+        dei_pixel_tests(qt, 0x2F0610000, None, 'DEI', True)
+    finally:
+        qt.close()
+
+
 NA51068_SSP1 = 0xFA320000
 NA51068_SSP6 = 0xFE4C0000
 NA51068_DMA201 = 0xFA200000
@@ -9264,6 +9465,7 @@ def run(args, tmp):
     test_nt98323_dei321(args.qemu)
     test_nt98323_tse(args.qemu)
     test_ddr_window(args.qemu, args.qemu_aarch64)
+    test_dei_pixels(args.qemu, args.qemu_aarch64)
     test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)
