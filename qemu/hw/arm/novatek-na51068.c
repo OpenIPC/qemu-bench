@@ -465,9 +465,9 @@ static void na51068_set_flash_file(Object *obj, const char *value,
  * The decoders' video ports on the BT.656 pads (nvt-vcap316 "xcap", a byte
  * a pad: chip << 4 | port).  The AHB80N16T-LM-V2's Sofia (libfvideo,
  * NVP6158_OUTMODE 3: 4-mux 1080N) programs every NVP6158C alike: each port
- * sends channels 0..3 in slots 0..3 (bank 1 0xC0 + 2 * port = 0x98, 0xBA),
- * and enables port 1 (VPORT B) only (0xCA = 0x22); so chip k's port 1 feeds
- * XCAP k, VI k's four channels (VCAP channel 4k + n is chip k's input n).
+ * sends its four inputs (bank 1 0xC0 + 2 * port = 0x98, 0xBA: slots 0..3
+ * inputs 0, 2, 1, 3, nvp6158.c) and enables port 1 (VPORT B) only (0xCA =
+ * 0x22); so chip k's port 1 feeds XCAP k, VI k's four channels.
  * The AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, CAPTURE_SIZE_5M_N) drives
  * its four cameras through chip 0 alone: ports 1 and 2 in 2-mux (bank 1
  * 0xC2 / 0xC3 = 0x10: inputs 0 / 1; 0xC4 / 0xC5 = 0x32: inputs 2 / 3),

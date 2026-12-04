@@ -1256,23 +1256,27 @@ def test_ahd68(qemu_arm):
         for k in range(4):
             nvp68_sofia_ports(qt, i2c, 0x30 + k)
         v = Vcap(qt)
-        f = capture68(v, [0, 1, 5, 10, 15])
-        check('VCAP ch 0 = chip 0 input 0 (XCAP 0, slot 0): Cb 0x40',
+        f = capture68(v, [0, 1, 5, 6, 9, 10, 15])
+        # 4-mux (0xC8 / 0xC9 nibble 8), 0x98 / 0xBA: slots 0..3 are inputs
+        # 0, 2, 1, 3
+        check('VCAP ch 0 = chip 0 slot 0, input 0 (XCAP 0): Cb 0x40',
               px(f[0]), cam_px(0))
-        check('ch 1 = chip 0 input 1, no camera: black', f[1], BLACK)
-        check('ch 5 = chip 1 input 1 (XCAP 1, slot 1): camera 5, Cb 0x68',
-              px(f[5]), cam_px(5))
-        check('ch 10 = chip 2 input 2 (XCAP 2): camera 10', px(f[10]),
-              cam_px(10))
-        check('ch 15 = chip 3 input 3 (XCAP 3): camera 15', px(f[15]),
-              cam_px(15))
-        # chip 1 sends its slots reversed: ch 6 is now chip 1's input 1
+        check('ch 1 = chip 0 slot 1, input 2, no camera: black', f[1], BLACK)
+        check('ch 5 = chip 1 slot 1 (XCAP 1), input 2: black; ch 6 = slot '
+              '2, input 1: camera 5, Cb 0x68', (f[5], px(f[6])),
+              (BLACK, cam_px(5)))
+        check('ch 9 = chip 2 slot 1, input 2 (XCAP 2): camera 10; ch 10 '
+              '(input 1) black', (px(f[9]), f[10]), (cam_px(10), BLACK))
+        check('ch 15 = chip 3 slot 3, input 3 (XCAP 3): camera 15',
+              px(f[15]), cam_px(15))
+        # chip 1 sends its inputs in another order: 0xC2 0xAB, 0xC3 0x89 put
+        # input 3 / 1 / 2 / 0 in slots 0..3
         ft_wr(qt, i2c, 0x31, [0xFF, 0x01])
         ft_wr(qt, i2c, 0x31, [0xC2, 0xAB])
         ft_wr(qt, i2c, 0x31, [0xC3, 0x89])
         f = capture68(v, [5, 6])
-        check('chip 1 port 1 slots 3..0: ch 5 black, ch 6 its camera 5',
-              (f[5], px(f[6])), (BLACK, cam_px(5)))
+        check('chip 1 port 1 reordered: ch 5 (slot 1) its camera 5, ch 6 '
+              '(slot 2, input 2) black', (px(f[5]), f[6]), (cam_px(5), BLACK))
         # the TOP mux: VI 2 from XCAP 0, VI 3 from XCAP 1; VI 0 a BT.1120 pair
         qt.writel(N68_TOP_MUX, 0x1102)
         f = capture68(v, [0, 8, 13])
@@ -1280,8 +1284,8 @@ def test_ahd68(qemu_arm):
               'reads XCAP 0, camera 0', px(f[0]), cam_px(0))
         check('VI 2 = 1: ch 8 is XCAP 0 slot 0, camera 0', px(f[8]),
               cam_px(0))
-        check('VI 3 = 1: ch 13 is XCAP 1 slot 1 (reversed: none)', f[13],
-              BLACK)
+        check('VI 3 = 1: ch 13 is XCAP 1 slot 1 (reordered: camera 5)',
+              px(f[13]), cam_px(5))
         qt.writel(N68_TOP_MUX, 0)
         f = capture68(v, [8])
         check('TOP 0xC0 back to 0: ch 8 is chip 2 input 0 (no camera)',
@@ -1295,10 +1299,10 @@ def test_ahd68(qemu_arm):
             nvp68_sofia_ports(qt, N68_I2C[0], 0x30 + k)
         v = Vcap(qt)
         f = capture68(v, [2, 7, 9, 12])
-        check('ahd-xcap=0xFFFF3101: ch 2 chip 0, ch 7 chip 3 input 3, '
-              'ch 9 / 12 no decoder on XCAP 2 / 3',
+        check('ahd-xcap=0xFFFF3101: ch 2 chip 0 slot 2 (input 1), ch 7 chip '
+              '3 input 3, ch 9 / 12 no decoder on XCAP 2 / 3',
               (px(f[2]), px(f[7]), f[9], f[12]),
-              (cam_px(2), cam_px(15), BLACK, BLACK))
+              (cam_px(1), cam_px(15), BLACK, BLACK))
     finally:
         qt.close()
     print('nt98321 board=ahb88n04r-lm: two NVP6158Cs on FTIIC010 1, '
@@ -1325,6 +1329,20 @@ def test_ahd68(qemu_arm):
               (cam_px(0), cam_px(0), BLACK))
     finally:
         qt.close()
+    print('nt98321 board=ahb88n04r-lm: its Sofia (HWID model 0x10B) drives '
+          'chip 0 port 1 in 4-mux')
+    qt = QTest(qemu_arm, 'nt98321,board=ahb88n04r-lm,ahd-cameras=0xB')
+    try:
+        nvp68_sofia_ports(qt, N68_I2C[1], 0x30)
+        v = Vcap(qt)
+        v.w(0x6000, VI_CTRL_4CH_MUX)
+        f = capture68(v, [0, 1, 2, 3])
+        check('ch 0..3 = inputs 0, 2 (no camera), 1, 3: the order its channel '
+              'table assumes (CAM03 / CAM01 / CAM04 / CAM02)',
+              (px(f[0]), f[1], px(f[2]), px(f[3])),
+              (cam_px(0), BLACK, cam_px(1), cam_px(3)))
+    finally:
+        qt.close()
     print('nt98321 (AHB80N04R-MH): one decoder, ports 1 / 2, 2-mux, on '
           'XCAP 0 / 1')
     qt = QTest(qemu_arm, 'nt98321,ahd-cameras=0xFB')
@@ -1345,8 +1363,8 @@ def test_ahd68(qemu_arm):
               (cam_px(0), cam_px(1), BLACK, cam_px(3)))
         v.w(0x6000, VI_CTRL_4CH_MUX)
         f = capture68(v, [0, 1, 2])
-        check('VI 0 in 4CH_MUX: ch n is slot n (0x10 0x10: inputs 0 1 0)',
-              (px(f[0]), px(f[1]), px(f[2])),
+        check('VI 0 in 4CH_MUX: ch n is slot n (a 2-mux port, 0x10 0x10: '
+              'inputs 0 1 0)', (px(f[0]), px(f[1]), px(f[2])),
               (cam_px(0), cam_px(1), cam_px(0)))
     finally:
         qt.close()

@@ -193,19 +193,34 @@ static void nvp6158_init(Object *obj)
 }
 
 /*
- * Bank 1 0xC0 + 2 * port (+1): the port's time slots, a nibble each, low
- * first; 0..3 / 8..0xB a channel (the 8s for the 960-wide 2-mux modes).
+ * The cameras a port sends, slot by slot (the capture's stream index in
+ * the port's multiplex): bank 1 0xC0 + 2 * port and 0xC1 + 2 * port hold
+ * a nibble a slot, 0..3 / 8..0xB a channel (the 8s for the 1080N /
+ * 960-wide modes); the port's multiplex is its nibble of 0xC8 / 0xC9 (low
+ * port 0 / 2, high port 1 / 3: 8 4-mux, 2 2-mux). In 4-mux the slots are
+ * the low nibble of 0xC0 + 2p, the low one of 0xC1 + 2p, then their high
+ * nibbles: the order the AHB80N16T-LM-V2's and the AHB88N04R-LM's Sofia
+ * assume (0x98 / 0xBA, inputs 0, 2, 1, 3; their channel tables take input
+ * 2 from VCAP channel 1). Otherwise (2-mux: the AHB80N04R-MH's 0x10 /
+ * 0x32, inputs 0 / 1 and 2 / 3) slots 0 / 1 are the low and high nibble
+ * of 0xC0 + 2p.
  */
 static int nvp6158_camera(Object *obj, int vport, int slot)
 {
     Nvp6158State *s = NVP6158(obj);
-    uint8_t v;
+    uint8_t v, mux;
     int ch;
 
     if (vport < 0 || vport > 3 || slot < 0 || slot > 3) {
         return -1;
     }
-    v = s->regs[1][0xC0 + 2 * vport + slot / 2] >> (4 * (slot & 1)) & 0xF;
+    mux = s->regs[1][0xC8 + vport / 2] >> (4 * (vport & 1)) & 0xF;
+    if (mux == 8) {
+        v = s->regs[1][0xC0 + 2 * vport + (slot & 1)] >> (4 * (slot >> 1));
+    } else {
+        v = s->regs[1][0xC0 + 2 * vport + slot / 2] >> (4 * (slot & 1));
+    }
+    v &= 0xF;
     ch = v & 3;
     return (v & 4) || !(s->cameras & (1 << ch)) ? -1 : ch;
 }

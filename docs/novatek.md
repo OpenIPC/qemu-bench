@@ -3136,7 +3136,13 @@ The decoders feed the capture block: `nvt-vcap316`'s `ahd`, `ahd1` ..
 `ahd3` links are chips 0..3, and VCAP channel 4 *v* + *n* is what the
 decoder port wired to the pad VI *v* selects sends in time slot *n* (in
 the 2-channel TDM modes, `VI_CTRL` [2:0] 2 `2CH_DUALEDGE` or 3 `2CH_MUX`,
-the VI's channels are 0 and 2: time slots 0 and 1). A
+the VI's channels are 0 and 2: time slots 0 and 1). An NVP6158 port in
+4-mux (its nibble of bank 1 `0xC8` / `0xC9` = 8) sends slot 0 from the
+low nibble of `0xC0 + 2 * port`, slot 1 from the low nibble of `0xC1 + 2
+* port`, slots 2 / 3 from their high nibbles: the order the
+AHB80N16T-LM-V2's and the AHB88N04R-LM's Sofia assume in their channel
+tables. Otherwise (2-mux, the AHB80N04R-MH) slots 0 / 1 are the low and
+high nibble of `0xC0 + 2 * port`. A
 camera's picture is the model's pattern with Cb `0x40 + (4 * chip +
 input) * 8 + path * 2`; a slot without a camera, a VI on a BT.1120 pair or
 on a pad without a decoder captures black (Y 0x10, Cb / Cr 0x80). How the
@@ -3145,8 +3151,9 @@ pieces are set:
 - **Decoder ports.** The AHB80N16T-LM-V2's Sofia (its flash HWID: CPU
   type NVT98323, 16 VI channels; libfvideo `NVP6158_OUTMODE` 15, "1080N or
   720P MUX=4") programs all four NVP6158Cs alike: every port 4-mux with
-  slots 0..3 = inputs 0..3 (bank 1 `0xC0 + 2 * port` = `0x98`, `0xBA`:
-  the 1080N codes 8 + input), `0xC8` / `0xC9` `0x08` / `0x88`, clocks
+  its four inputs (bank 1 `0xC0 + 2 * port` = `0x98`, `0xBA`, the 1080N
+  codes 8 + input: slots 0..3 = inputs 0, 2, 1, 3; its channel table
+  takes input 2 from VCAP channel 1), `0xC8` / `0xC9` `0x08` / `0x88`, clocks
   `0xCC + port` = `0x57`, and `0xCA` = `0x22` after each: only port 1
   (VPORT B) drives its pins. So chip *k*'s port 1 is taken to feed XCAP
   *k* (`ahd-xcap`: a byte a pad, `chip << 4 | port`, `0xFF` none;
