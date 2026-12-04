@@ -4,17 +4,22 @@
  * Five instances on NA51103 (the tree's "nvt,nvt_dai" node: 0x2_F0850000,
  * 0x2_F0860000, 0x2_F0220000, 0x2_F0230000, 0x2_F0870000; SPI 15, 34..37),
  * driven by the HDAL's kdrv_audioio/nvt_audio.ko.  Registers, from that
- * module's dai_* functions (it is not stripped):
+ * module's dai_* functions (it is not stripped), field names from the GPL
+ * NA51102 sound/soc/novatek dai_reg.h:
  *
- *   0x00  CTRL     bit 4/5 TX DMA ch 0/1, bit 6 RX DMA, bit 12/13 TX ch 0/1,
- *                  bit 14 RX
+ *   0x00  CTRL     bit 4/5 TX DMA ch 0/1 (TX1/TX2), bit 6 RX DMA, bit 7 TXLB
+ *                  DMA, bit 12/13 TX ch 0/1, bit 14 RX, bit 15 TXLB
+ *   0x04  CONFIG   bit 9 the TX mixer (see TX2 below)
+ *   0x10  FMTCFG0  TX1 [15:0], TX2 [31:16]; 0x18 FMTCFG2 the TXLB format,
+ *                  bit 11 "DRAM data mono"
  *   0x20/0x28      interrupt enable / status 0: bit 0 TX ch 0 buffer done,
  *                  bit 1 TX ch 1, bit 2 RX buffer done
- *   0x24/0x2C      enable / status 1
+ *   0x24/0x2C      enable / status 2, TXLB: bit 0 buffer done, bit 4 load,
+ *                  bit 8 stop
  *   0x30/0xC0      per-DMA enable / status, buffer done: bit 0 TX ch 0,
  *                  bit k + 1 RX multi-channel buffer k (dai_isr()'s
  *                  numbering: it hands bit 0 to playback, bits 1..20 to
- *                  record)
+ *                  record).  TX ch 1 has no bit here
  *   0x34/0xC4      per-DMA enable / status, the same bits: "load done" -- the
  *                  queued buffer was taken.  aud_record_rx() and the
  *                  playback path poll [19:0] after enabling the DMA, for
@@ -25,6 +30,7 @@
  *                  address in use.  TX ch 1 at 0x120/0x130/0x128
  *   0x140/0x150    RX buffer (dai_set_rx_dma_para); 0x148 in use.  A second
  *                  at 0x160/0x170/0x168
+ *   0x180/0x190    TXLB buffer address / size in words; 0x188 in use
  *   0x200 + 0x20k  RX multi-channel buffer k, k = 0..20: address, and its
  *   0x210 + 0x20k  size in words (dai_set_rx_muti_ch_dma_para), which ids
  *                  0/1 use
@@ -35,14 +41,42 @@
  * runs, and each completion takes what is queued.  Here a DMA enable takes
  * the queued buffers at once (load done), and the buffers complete on a
  * timer at a nominal 8 kHz 16-bit mono per channel, the rate the vendor
- * boards record at.  There is no codec behind it and no host audio:
+ * boards record at; a completion uses the size registers as they are then
+ * (the drivers queue buffers of one size).  There is no codec behind it
+ * and no host audio:
  *
  *   "tone-hz"  RX buffers are a tone, s16le, multi-channel buffer k at
  *              tone-hz x (k + 1) Hz (the single RX buffer at tone-hz),
  *              sampled at the nominal 8 kHz and amplitude 0x2000; the
  *              phase runs on across buffers.  0 (the default): silence
- *   "tx-file"  every TX ch 0 buffer that completes is appended to this
- *              file as the guest laid it out (the machines' audio-out=)
+ *   "tx-file"  the DAI's output -- every TX buffer that completes, as the
+ *              guest laid it out -- is appended to this file (the
+ *              machines' audio-out=)
+ *
+ * TX2 (TX ch 1): the vendor module never uses it (every dai_* call passes
+ * channel 0), but its dai_* layer has it: FMTCFG0 [31:16], CTRL bits 5 and
+ * 13, 0x120/0x130, done in status 0 bit 1 (EXACT).  Its buffers complete
+ * on the TX clock with TX1's: both channels run on one tick, as long as the
+ * longer buffer.  What is heard is INFERRED from the GPL dai_debug()'s
+ * "Playback Mixer output" and CONFIG bit 9's name: with the mixer bit the
+ * output is TX1 + TX2, s16le sample by sample, saturating, the shorter
+ * buffer padded with silence (TX2 alone while TX1 is idle); without it
+ * only TX1 is heard and TX2 plays into nothing.
+ *
+ * TXLB (TX loopback record, the vendor's engines 0x6010..0x6013): CTRL
+ * bit 7 rising takes 0x180/0x190 (0x188 follows) and raises status 2 bit
+ * 4 (load) -- aud_record_txlb() polls that raw bit before it queues the
+ * second buffer and sets bit 15 (EXACT).  While bits 7 and 15 are set, a
+ * timer at the buffer's nominal duration fills it, raises status 2 bit 0
+ * and takes 0x180/0x190 again (and bit 4); bit 15 falling raises bit 8.
+ * What it records is INFERRED: the DAI's output as above, looped back, in
+ * FMTCFG2's layout (bit 11 set: one 16-bit sample a word as played; clear:
+ * each played sample as a left / right pair).  The output reaches it
+ * through a FIFO (64 KiB) fed while the loopback runs: a TX buffer's
+ * samples go in when the TX clock takes it (so a running playback is
+ * always ahead of the recording), and stopping the playback mid-buffer
+ * takes back what was not played yet.  A loopback buffer the FIFO cannot
+ * fill gets silence for the rest.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -67,6 +101,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
 #define DAI_REGS_SIZE       0x1000
 
 #define DAI_CTRL            0x00
+#define DAI_CONFIG          0x04
+#define DAI_FMT2            0x18
 #define DAI_INT_EN0         0x20
 #define DAI_INT_EN1         0x24
 #define DAI_CH_EN_DONE      0x30
@@ -87,18 +123,30 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
 #define DAI_RXM_ADDR(k)     (0x200 + 0x20 * (k))
 #define DAI_RXM_SIZE(k)     (0x210 + 0x20 * (k))
 #define DAI_RXM_CHANNELS    21
+#define DAI_LB_ADDR         0x180
+#define DAI_LB_CUR          0x188
+#define DAI_LB_SIZE         0x190
 
 #define CTRL_TX_DMA(n)      (1u << (4 + (n)))
 #define CTRL_RX_DMA         (1u << 6)
 #define CTRL_TX(n)          (1u << (12 + (n)))
 #define CTRL_RX             (1u << 14)
+#define CTRL_LB_DMA         (1u << 7)
+#define CTRL_LB             (1u << 15)
+
+#define CONFIG_TX_MIXER     (1u << 9)
+#define FMT_DRAM_MONO       (1u << 11)
 
 #define STS0_TX_DONE(n)     (1u << (n))
 #define STS0_RX_DONE        (1u << 2)
+#define STS1_LB_DONE        (1u << 0)
+#define STS1_LB_LOAD        (1u << 4)
+#define STS1_LB_STOP        (1u << 8)
 
 #define DAI_SIZE_MASK       0x7FFFF     /* words */
 #define DAI_BYTES_PER_SEC   16000       /* 8 kHz, 16-bit, one channel */
 #define DAI_MIN_PERIOD_NS   (1 * SCALE_MS)
+#define DAI_LB_FIFO         0x10000     /* bytes of output for the loopback */
 
 struct NvtDaiState {
     SysBusDevice parent_obj;
@@ -107,8 +155,13 @@ struct NvtDaiState {
     qemu_irq irq;
     QEMUTimer *tx_timer;
     QEMUTimer *rx_timer;
+    QEMUTimer *lb_timer;
     uint32_t regs[DAI_REGS_SIZE / 4];
     uint64_t rx_phase[DAI_RXM_CHANNELS]; /* tone samples written per channel */
+    /* the output on its way to the loopback: lb_count bytes from lb_head */
+    uint8_t lb_fifo[DAI_LB_FIFO];
+    uint32_t lb_head;
+    uint32_t lb_count;
 
     uint32_t tone_hz;
     char *tx_file;
@@ -186,6 +239,21 @@ static void nvt_dai_rx_load(NvtDaiState *s)
     *reg(s, DAI_CH_STS_LOAD) |= (mask ? mask : 1) << 1;
 }
 
+/* The TX channels that play: enabled, their DMA on, a buffer set up. */
+static uint32_t tx_playing(NvtDaiState *s)
+{
+    uint32_t mask = 0;
+    int n;
+
+    for (n = 0; n < 2; n++) {
+        if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
+            (tx_channels(s) & (1u << n))) {
+            mask |= 1u << n;
+        }
+    }
+    return mask;
+}
+
 static void nvt_dai_tx_load(NvtDaiState *s)
 {
     uint32_t mask = tx_channels(s);
@@ -223,25 +291,124 @@ static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
     }
 }
 
-/* A TX ch 0 buffer finished: what it held goes to tx-file. */
-static void tx_out(NvtDaiState *s, hwaddr addr, uint32_t len)
+static bool lb_running(NvtDaiState *s)
 {
-    uint8_t buf[4096];
+    uint32_t ctrl = *reg(s, DAI_CTRL);
 
-    while (s->tx_fp && len) {
-        uint32_t n = MIN(len, sizeof(buf));
+    return (ctrl & CTRL_LB_DMA) && (ctrl & CTRL_LB);
+}
 
-        dma_memory_read(&address_space_memory, addr, buf, n,
-                        MEMTXATTRS_UNSPECIFIED);
-        if (fwrite(buf, 1, n, s->tx_fp) != n) {
+/* Output on its way to the loopback, while it runs; the oldest goes first. */
+static void lb_push(NvtDaiState *s, const uint8_t *buf, uint32_t n)
+{
+    uint32_t tail, part;
+
+    if (!lb_running(s)) {
+        return;
+    }
+    if (n > DAI_LB_FIFO) {
+        buf += n - DAI_LB_FIFO;
+        n = DAI_LB_FIFO;
+    }
+    if (s->lb_count + n > DAI_LB_FIFO) {
+        uint32_t drop = s->lb_count + n - DAI_LB_FIFO;
+
+        s->lb_head = (s->lb_head + drop) % DAI_LB_FIFO;
+        s->lb_count -= drop;
+    }
+    tail = (s->lb_head + s->lb_count) % DAI_LB_FIFO;
+    part = MIN(n, DAI_LB_FIFO - tail);
+    memcpy(s->lb_fifo + tail, buf, part);
+    memcpy(s->lb_fifo, buf + part, n - part);
+    s->lb_count += n;
+}
+
+static uint32_t lb_pop(NvtDaiState *s, uint8_t *buf, uint32_t n)
+{
+    uint32_t part;
+
+    n = MIN(n, s->lb_count);
+    part = MIN(n, DAI_LB_FIFO - s->lb_head);
+    memcpy(buf, s->lb_fifo + s->lb_head, part);
+    memcpy(buf + part, s->lb_fifo, n - part);
+    s->lb_head = (s->lb_head + n) % DAI_LB_FIFO;
+    s->lb_count -= n;
+    return n;
+}
+
+/*
+ * The DAI's output from the buffers in use of the TX channels in mask
+ * (bit n: TX ch n), chunk by chunk, to tx-file and / or the loopback.
+ * TX ch 1 is heard only through the mixer (INFERRED, see the header):
+ * then the channels are summed, s16le, saturating, the shorter buffer
+ * padded with silence.  TX ch 0 alone comes out as it was laid out.
+ */
+static void tx_output(NvtDaiState *s, uint32_t mask, bool to_file, bool to_lb)
+{
+    int16_t out[1024], in[1024];
+    uint32_t len[2] = { 0, 0 }, total = 0, off;
+    int n;
+
+    if (!(*reg(s, DAI_CONFIG) & CONFIG_TX_MIXER)) {
+        mask &= 1;
+    }
+    for (n = 0; n < 2; n++) {
+        if (mask & (1u << n)) {
+            len[n] = buf_bytes(s, DAI_TX_SIZE(n));
+            total = MAX(total, len[n]);
+        }
+    }
+    to_file = to_file && s->tx_fp;
+    to_lb = to_lb && lb_running(s);
+    for (off = 0; off < total && (to_file || to_lb); off += sizeof(out)) {
+        uint32_t c = MIN(total - off, sizeof(out)), i;
+
+        memset(out, 0, sizeof(out));
+        for (n = 0; n < 2; n++) {
+            if (len[n] <= off) {
+                continue;
+            }
+            memset(in, 0, sizeof(in));
+            dma_memory_read(&address_space_memory, *reg(s, DAI_TX_CUR(n)) + off,
+                            in, MIN(c, len[n] - off), MEMTXATTRS_UNSPECIFIED);
+            for (i = 0; i < c / 2; i++) {
+                int v = (int16_t)le16_to_cpu(out[i]) +
+                        (int16_t)le16_to_cpu(in[i]);
+
+                out[i] = cpu_to_le16(MIN(MAX(v, INT16_MIN), INT16_MAX));
+            }
+        }
+        if (to_file && fwrite(out, 1, c, s->tx_fp) != c) {
             qemu_log_mask(LOG_UNIMP, "nvt-dai: tx-file write failed\n");
         }
-        addr += n;
-        len -= n;
+        if (to_lb) {
+            lb_push(s, (const uint8_t *)out, c);
+        }
     }
-    if (s->tx_fp) {
+    if (to_file) {
         fflush(s->tx_fp);
     }
+}
+
+/*
+ * The playback stops before the end of its buffers: what the loopback was
+ * given but was not played yet is taken back (the end of the FIFO).
+ */
+static void tx_cut(NvtDaiState *s)
+{
+    int64_t left;
+    uint64_t bytes;
+
+    if (!timer_pending(s->tx_timer)) {
+        return;
+    }
+    left = timer_expire_time_ns(s->tx_timer) -
+           qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    if (left <= 0) {
+        return;
+    }
+    bytes = muldiv64(left, DAI_BYTES_PER_SEC, NANOSECONDS_PER_SECOND) & ~1ull;
+    s->lb_count -= MIN(bytes, s->lb_count);
 }
 
 /*
@@ -324,12 +491,14 @@ static void nvt_dai_tx_tick(void *opaque)
         return;
     }
     *reg(s, DAI_STS0) |= mask;
+    /* the buffers that were in use are the ones that finished */
+    tx_output(s, mask, true, false);
     if (mask & STS0_TX_DONE(0)) {
-        /* the buffer that was in use is the one that finished */
-        tx_out(s, *reg(s, DAI_TX_CUR(0)), buf_bytes(s, DAI_TX_SIZE(0)));
         *reg(s, DAI_CH_STS_DONE) |= 1;
     }
     nvt_dai_tx_load(s);
+    /* the next ones play from now on */
+    tx_output(s, tx_playing(s), false, true);
     nvt_dai_update_irq(s);
     timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               buf_period_ns(len));
@@ -348,9 +517,82 @@ static void nvt_dai_tx_arm(NvtDaiState *s)
         }
     }
     if (len && !timer_pending(s->tx_timer)) {
+        /* the clock starts: the buffers in use play from now on */
+        tx_output(s, tx_playing(s), false, true);
         timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   buf_period_ns(len));
     }
+}
+
+/* ---- TXLB ---- */
+
+static bool lb_stereo(NvtDaiState *s)
+{
+    return !(*reg(s, DAI_FMT2) & FMT_DRAM_MONO);
+}
+
+/* a loopback buffer of len bytes lasts as long as the output it holds */
+static int64_t lb_period_ns(NvtDaiState *s, uint32_t len)
+{
+    return buf_period_ns(lb_stereo(s) ? len / 2 : len);
+}
+
+/* Take the queued loopback buffer: the "in use" address follows, load. */
+static void nvt_dai_lb_load(NvtDaiState *s)
+{
+    *reg(s, DAI_LB_CUR) = *reg(s, DAI_LB_ADDR);
+    *reg(s, DAI_STS1) |= STS1_LB_LOAD;
+}
+
+static void nvt_dai_lb_arm(NvtDaiState *s)
+{
+    uint32_t len = buf_bytes(s, DAI_LB_SIZE);
+
+    if (lb_running(s) && len && !timer_pending(s->lb_timer)) {
+        timer_mod(s->lb_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  lb_period_ns(s, len));
+    }
+}
+
+/* Fill a loopback buffer from the FIFO in FMTCFG2's layout; silence after. */
+static void lb_fill(NvtDaiState *s, hwaddr addr, uint32_t len)
+{
+    uint8_t buf[4096], smp[2048];
+
+    while (len) {
+        uint32_t n = MIN(len, sizeof(buf)), got, i;
+
+        memset(buf, 0, sizeof(buf));
+        if (lb_stereo(s)) {
+            got = lb_pop(s, smp, n / 2 & ~1u);
+            for (i = 0; i + 1 < got; i += 2) {
+                memcpy(buf + 2 * i, smp + i, 2);
+                memcpy(buf + 2 * i + 2, smp + i, 2);
+            }
+        } else {
+            lb_pop(s, buf, n & ~1u);
+        }
+        dma_memory_write(&address_space_memory, addr, buf, n,
+                         MEMTXATTRS_UNSPECIFIED);
+        addr += n;
+        len -= n;
+    }
+}
+
+static void nvt_dai_lb_tick(void *opaque)
+{
+    NvtDaiState *s = opaque;
+    uint32_t len = buf_bytes(s, DAI_LB_SIZE);
+
+    if (!lb_running(s) || !len) {
+        return;
+    }
+    lb_fill(s, *reg(s, DAI_LB_CUR), len);
+    *reg(s, DAI_STS1) |= STS1_LB_DONE;
+    nvt_dai_lb_load(s);
+    nvt_dai_update_irq(s);
+    timer_mod(s->lb_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              lb_period_ns(s, len));
 }
 
 static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
@@ -366,6 +608,18 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
             nvt_dai_tx_load(s);
         }
     }
+    if (rise & CTRL_LB_DMA) {
+        nvt_dai_lb_load(s);
+    }
+    if (old & ~val & CTRL_LB) {
+        *reg(s, DAI_STS1) |= STS1_LB_STOP;
+    }
+    if (lb_running(s)) {
+        nvt_dai_lb_arm(s);
+    } else {
+        timer_del(s->lb_timer);
+        s->lb_head = s->lb_count = 0;
+    }
     if (rx_running(s)) {
         nvt_dai_rx_arm(s);
     } else {
@@ -374,6 +628,7 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
     if (val & (CTRL_TX(0) | CTRL_TX(1))) {
         nvt_dai_tx_arm(s);
     } else {
+        tx_cut(s);
         timer_del(s->tx_timer);
     }
     nvt_dai_update_irq(s);
@@ -407,6 +662,7 @@ static void nvt_dai_write(void *opaque, hwaddr offset, uint64_t value,
     case DAI_TX_CUR(1):
     case DAI_RX_CUR(0):
     case DAI_RX_CUR(1):
+    case DAI_LB_CUR:
         return;                             /* read-only */
     }
     *reg(s, offset) = val;
@@ -421,6 +677,9 @@ static void nvt_dai_write(void *opaque, hwaddr offset, uint64_t value,
     case DAI_RX_SIZE(0):
     case DAI_RX_SIZE(1):
         nvt_dai_rx_arm(s);
+        break;
+    case DAI_LB_SIZE:
+        nvt_dai_lb_arm(s);
         break;
     case DAI_INT_EN0:
     case DAI_INT_EN1:
@@ -455,8 +714,10 @@ static void nvt_dai_reset(DeviceState *dev)
 
     timer_del(s->rx_timer);
     timer_del(s->tx_timer);
+    timer_del(s->lb_timer);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->rx_phase, 0, sizeof(s->rx_phase));
+    s->lb_head = s->lb_count = 0;
     qemu_irq_lower(s->irq);
 }
 
@@ -470,6 +731,7 @@ static void nvt_dai_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->rx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_dai_rx_tick, s);
     s->tx_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_dai_tx_tick, s);
+    s->lb_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_dai_lb_tick, s);
 }
 
 static void nvt_dai_realize(DeviceState *dev, Error **errp)
@@ -528,6 +790,41 @@ static const VMStateDescription vmstate_nvt_dai_rx_phase = {
     }
 };
 
+/*
+ * The loopback's clock and the output on its way to it, in a subsection
+ * sent only while it has either: a machine that never ran a loopback
+ * writes the version 1 layout, and a stream from before TXLB loads.
+ */
+static bool nvt_dai_txlb_needed(void *opaque)
+{
+    NvtDaiState *s = opaque;
+
+    return timer_pending(s->lb_timer) || s->lb_count;
+}
+
+static int nvt_dai_txlb_post_load(void *opaque, int version_id)
+{
+    NvtDaiState *s = opaque;
+
+    return s->lb_head < DAI_LB_FIFO && s->lb_count <= DAI_LB_FIFO ?
+           0 : -EINVAL;
+}
+
+static const VMStateDescription vmstate_nvt_dai_txlb = {
+    .name = TYPE_NVT_DAI "/txlb",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_dai_txlb_needed,
+    .post_load = nvt_dai_txlb_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(lb_timer, NvtDaiState),
+        VMSTATE_UINT32(lb_head, NvtDaiState),
+        VMSTATE_UINT32(lb_count, NvtDaiState),
+        VMSTATE_UINT8_ARRAY(lb_fifo, NvtDaiState, DAI_LB_FIFO),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_dai = {
     .name = TYPE_NVT_DAI,
     .version_id = 1,
@@ -540,6 +837,7 @@ static const VMStateDescription vmstate_nvt_dai = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvt_dai_rx_phase,
+        &vmstate_nvt_dai_txlb,
         NULL
     }
 };

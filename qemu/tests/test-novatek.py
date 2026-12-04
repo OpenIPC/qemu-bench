@@ -21,8 +21,12 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-dai (NA51103): RX multi-channel buffers filled with the
     tone-hz tone per TDM slot, its phase running on across buffers;
     a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw once per
-    completion, nothing from the other DAIs; its migration stream still
-    version 1, the tone's phase in a subsection only once it runs;
+    completion, nothing from the other DAIs; the TX loopback record
+    (TXLB) getting back what TX ch 0 played (mono and stereo FMTCFG2),
+    its load / done / stop bits and SPI 15; TX2 completing, heard only
+    through the TX mixer (TX1 + TX2, saturating); its migration stream
+    still version 1, the tone's phase and the loopback in subsections
+    only while they run;
   - nvt-rtc: a kept-alive RTC (key, oscillator) reading the host's year;
     a CSET commits the time and raises SPI 56; the daily alarm and the
     driver's wake alarm (PWRALM, committed by CSET) go off; powering off with the
@@ -3991,6 +3995,185 @@ def test_na51103_dai(qemu, tmp):
           [0, 0, 0, 0])
 
 
+def test_na51103_dai_txlb(qemu, tmp):
+    """nvt-dai's TX loopback record (TXLB), as aud_record_txlb() runs it:
+    the DMA enable takes 0x180/0x190 and raises the raw load bit
+    (status 2 bit 4) the driver polls, then the second buffer and bit 15;
+    each loopback buffer holds the samples TX ch 0 played (FMTCFG2 mono:
+    as laid out; stereo: each one as a left / right pair), with status 2
+    bit 0 and SPI 15, and takes the queued buffer again; silence once the
+    playback is over; bit 8 when bit 15 falls."""
+    print('nt98332: nvt-dai TX loopback record (TXLB)')
+    qt = QTest(qemu, 'nt98332')
+    dai = NA51103_DAI0
+    try:
+        m, k = 480, 160                         # TX 60 ms, loopback 20 ms
+        tx, lb0, lb1 = 0x1000000, 0x1010000, 0x1020000
+        pcm = [(i * 97) % 4000 - 2000 for i in range(m)]
+        qt.write(tx, struct.pack('<%dh' % m, *pcm))
+        for b in (lb0, lb1):
+            qt.write(b, b'\xa5' * 2 * k)
+        qt.writel(dai + 0x18, 0x0902)           # FMTCFG2: 16-bit, mono L, DRAM mono
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x184, 0)
+        qt.writel(dai + 0x190, k // 2)          # words
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x24, 0x1)              # TXLB done interrupt
+        qt.writel(dai + 0x00, 0x80)             # TXLB DMA
+        check('TXLB DMA on: buffer taken (0x188), raw load bit 4, no IRQ '
+              '(load not enabled)',
+              (qt.readl(dai + 0x188), qt.readl(dai + 0x2C) & 0x111,
+               na51103_pending(qt, 15)), (lb0, 0x10, False))
+        qt.writel(dai + 0x180, lb1)             # the second buffer
+        qt.writel(dai + 0x2C, 0x10)
+        qt.writel(dai + 0x00, 0x8080)           # TXLB on
+        # playback starts with it: the loopback hears it from now on
+        qt.writel(dai + 0x100, tx)
+        qt.writel(dai + 0x110, m // 2)
+        qt.writel(dai + 0x00, 0x8080 | 0x1010)
+        qt.step(19 * 1000 * 1000)
+        check('not done before its 20 ms', qt.readl(dai + 0x2C) & 1, 0)
+        qt.step(2 * 1000 * 1000)
+        check('done after them: status 2 bit 0, SPI 15; the queued buffer '
+              'taken (0x188, load bit 4)',
+              (qt.readl(dai + 0x2C) & 0x11, na51103_pending(qt, 15),
+               qt.readl(dai + 0x188)), (0x11, True, lb1))
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('buffer 1: the first 20 ms TX ch 0 played', list(got),
+              pcm[:k])
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        check('status written back: SPI 15 down', na51103_pending(qt, 15),
+              False)
+        qt.writel(dai + 0x180, lb0)             # the driver queues the next
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('buffer 2: the next 20 ms', list(got), pcm[k:2 * k])
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x180, lb1)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('buffer 3: the last 20 ms', list(got), pcm[2 * k:])
+        # at 60 ms the DMA took the same buffer again (nothing new was
+        # queued) and played it for the 1 ms until the stop
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x180, lb0)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('the 1 ms the buffer played again before the stop, then '
+              'silence', list(got), pcm[:8] + [0] * (k - 8))
+        qt.writel(dai + 0x00, 0x80)             # TXLB off
+        check('bit 15 falling: stop (status 2 bit 8)',
+              qt.readl(dai + 0x2C) & 0x100, 0x100)
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.write(lb0, b'\xa5' * 2 * k)
+        qt.step(40 * 1000 * 1000)
+        check('stopped: no more buffers',
+              (qt.readl(dai + 0x2C), qt.read(lb0, 4)), (0, b'\xa5' * 4))
+        qt.writel(dai + 0x00, 0)
+
+        # FMTCFG2 stereo (0x0101): every played sample as a L / R pair;
+        # a buffer of k frames lasts k samples
+        qt.writel(dai + 0x18, 0x0101)
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x190, k)               # k frames of 4 bytes
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x00, 0x8080 | 0x1010)  # the same 60 ms again
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % (2 * k), qt.read(lb0, 4 * k))
+        check('stereo: each sample twice, left and right',
+              list(got), [v for v in pcm[:k] for _ in (0, 1)])
+        # playback stopped 30 ms into its 60: the rest is not heard
+        qt.step(9 * 1000 * 1000)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x180, lb1)
+        qt.step(20 * 1000 * 1000)               # the 20..40 ms buffer
+        got = struct.unpack('<%dh' % (2 * k), qt.read(lb0, 4 * k))
+        check('stopped mid-buffer: 10 ms more of it, then silence',
+              list(got), [v for v in pcm[k:k + k // 2] for _ in (0, 1)] +
+              [0] * k)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close()
+
+
+def test_na51103_dai_tx2(qemu, tmp):
+    """nvt-dai's second playback channel (TX2: CTRL bits 5 / 13, 0x120 /
+    0x130, status 0 bit 1): its buffers complete as TX1's; heard only
+    through the TX mixer (CONFIG bit 9, INFERRED), as TX1 + TX2 sample
+    by sample, saturating, or alone while TX1 is idle; the loopback
+    hears the mix too."""
+    print('nt98332: nvt-dai TX2 and the TX mixer (audio-out)')
+    prefix = os.path.join(tmp, 'nt98332-tx2')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix)
+    dai = NA51103_DAI0
+    m = 160                                     # 20 ms
+    tx1, tx2, lb = 0x1000000, 0x1010000, 0x1020000
+    p1 = [(i * 211) % 20000 - 10000 for i in range(m)]
+    p1[0], p1[1] = 30000, -30000
+    p2 = [(i * 53) % 6000 - 3000 for i in range(m)]
+    p2[0], p2[1] = 10000, -10000
+
+    def sat(v):
+        return max(-32768, min(32767, v))
+
+    mix = [sat(a + b) for a, b in zip(p1, p2)]
+    try:
+        qt.write(tx1, struct.pack('<%dh' % m, *p1))
+        qt.write(tx2, struct.pack('<%dh' % m, *p2))
+        for n, b in ((0, tx1), (1, tx2)):
+            qt.writel(dai + 0x100 + 0x20 * n, b)
+            qt.writel(dai + 0x110 + 0x20 * n, m // 2)
+        qt.writel(dai + 0x20, 0x3)
+        # 1: no mixer -- TX2 runs, completes, and is not heard
+        qt.writel(dai + 0x00, 0x3030)           # TX1 + TX2 DMA, both on
+        check('TX2: its buffer taken (0x128)', qt.readl(dai + 0x128), tx2)
+        qt.step(21 * 1000 * 1000)
+        check('TX1 and TX2 done (status 0 bits 0, 1); per-DMA done only '
+              'for TX1', (qt.readl(dai + 0x28) & 3, qt.readl(dai + 0xC0)),
+              (3, 1))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        # 2: the mixer, both
+        qt.writel(dai + 0x04, 1 << 9)
+        qt.writel(dai + 0x00, 0x3030)
+        qt.step(21 * 1000 * 1000)
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        # 3: the mixer, TX2 alone
+        qt.writel(dai + 0x00, 0x2020)
+        qt.step(21 * 1000 * 1000)
+        check('TX2 alone: done (status 0 bit 1), no TX1 done',
+              qt.readl(dai + 0x28) & 3, 2)
+        qt.writel(dai + 0x00, 0)
+        # 4: the loopback hears the mix
+        qt.writel(dai + 0x18, 0x0902)
+        qt.writel(dai + 0x180, lb)
+        qt.writel(dai + 0x190, m // 2)
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x00, 0x8080 | 0x3030)
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % m, qt.read(lb, 2 * m))
+        check('TXLB: the mixed output', list(got), mix)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    n = 2 * m
+    check('<prefix>-dai0.raw holds four buffers', len(out), 4 * n)
+    check('no mixer: TX1 alone, as laid out', out[:n],
+          struct.pack('<%dh' % m, *p1))
+    check('mixer: TX1 + TX2, saturating',
+          list(struct.unpack('<%dh' % m, out[n:2 * n])), mix)
+    check('mixer, TX1 idle: TX2 alone', out[2 * n:3 * n],
+          struct.pack('<%dh' % m, *p2))
+    check('the loopback\'s run: the mix',
+          list(struct.unpack('<%dh' % m, out[3 * n:])), mix)
+
+
 def dai_sections(mig):
     """The nvt-dai sections of a migration stream: their version_ids, and
     whether the rx-phase subsection is in it."""
@@ -4003,14 +4186,18 @@ def dai_sections(mig):
 def test_na51103_dai_migration(qemu, tmp):
     """nvt-dai's stream stays at version 1, which loads the streams from
     before tone-hz: the tone's phase is a subsection, sent once a tone has
-    been written, and it carries the phase on into the next buffer."""
-    print('nt98332: nvt-dai migration (version 1, rx-phase subsection)')
+    been written, and it carries the phase on into the next buffer; the
+    TX loopback's clock and FIFO another, sent while it runs."""
+    print('nt98332: nvt-dai migration (version 1, rx-phase and txlb '
+          'subsections)')
     mig = os.path.join(tmp, 'nt98332-dai-idle.mig')
     out = hmp(qemu, ['-M', 'nt98332', '-S'],
               ['migrate file:' + mig, 'info migrate'])
     check('idle: saved', 'completed' in out, True)
     check('idle: five nvt-dai sections, version 1, no rx-phase subsection '
           '(the version 1 layout)', dai_sections(mig), ([1] * 5, False))
+    check('idle: no txlb subsection either',
+          b'nvt-dai/txlb' in open(mig, 'rb').read(), False)
     out = hmp(qemu, ['-M', 'nt98332', '-S', '-incoming', 'file:' + mig],
               ['info status'])
     check('idle: loaded back', 'error' not in out.lower() and
@@ -4058,6 +4245,54 @@ def test_na51103_dai_migration(qemu, tmp):
         got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
         check('after the load: the tone runs on into the next buffer',
               got == tuple(tone(n + i) for i in range(n)), True)
+    finally:
+        qt.close()
+
+    # a loopback running: its clock and the output on its way to it go in
+    # the txlb subsection
+    os.unlink(mon)
+    mig = os.path.join(tmp, 'nt98332-dai-txlb.mig')
+    args = ['-monitor', 'unix:%s,server,nowait' % mon]
+    m, k = 480, 160
+    tx, lb0, lb1 = 0x1000000, 0x1010000, 0x1020000
+    pcm = [(i * 97) % 4000 - 2000 for i in range(m)]
+    qt = QTest(qemu, 'nt98332', args)
+    try:
+        qt.write(tx, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x18, 0x0902)
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x190, k // 2)
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x180, lb1)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x100, tx)
+        qt.writel(dai + 0x110, m // 2)
+        qt.writel(dai + 0x00, 0x9090)
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('before: the first loopback buffer', list(got), pcm[:k])
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    vers, _ = dai_sections(mig)
+    check('a loopback running: version 1 and the txlb subsection',
+          (vers, b'nvt-dai/txlb' in open(mig, 'rb').read()),
+          ([1] * 5, True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98332', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        qt.step(45 * 1000 * 1000)               # the deadline at 40 ms
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('after the load: the next loopback buffer goes on with the '
+              'played samples', list(got), pcm[k:2 * k])
     finally:
         qt.close()
 
@@ -10881,6 +11116,8 @@ def run(args, tmp):
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
+        test_na51103_dai_txlb(args.qemu_aarch64, tmp)
+        test_na51103_dai_tx2(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
         test_vcap_migration(args.qemu_aarch64, tmp)

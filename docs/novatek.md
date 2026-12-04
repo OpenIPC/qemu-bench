@@ -3491,14 +3491,43 @@ numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 There is no codec and no host audio; the samples go to and come from
 files and a tone, as on NA51068's FTSSP010s:
 
-- `-M nt98331,audio-out=PREFIX`: each TX ch 0 buffer that completes is
-  appended to `PREFIX-dai<n>.raw` (*n* = 0..4 in the tree's order, the
+- `-M nt98331,audio-out=PREFIX`: each TX ch 0 buffer that completes
+  (with TX2 through the mixer, below) is appended to `PREFIX-dai<n>.raw` (*n* = 0..4 in the tree's order, the
   HDAL's playback engine 0x700*n*; 4 is HDMI), as the guest laid it out (16-bit little-endian, the device's
   channels interleaved);
 - `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
   TDM slot *k* (multi-channel buffer *k*) at F × (*k* + 1) Hz, amplitude
   0x2000, sampled at the nominal 8 kHz with its phase running on across
   buffers.
+
+The two paths the vendor module has code for but its kflow never uses
+for playback are there too (the file header has the details):
+
+- **TX2** (TX ch 1: CTRL bits 5 / 13, `+0x120` / `+0x130`, done in
+  INTSTATUS bit 1, no per-DMA bit; EXACT from the `dai_*` layer) runs on
+  TX1's clock. What it sounds like is APPROXIMATE / INFERRED from
+  CONFIG bit 9's name (TX mixer) and the GPL `dai_debug()`'s "Playback
+  Mixer output": with bit 9 the output -- `audio-out`'s file and the
+  loopback -- is TX1 + TX2, 16-bit sample by sample, saturating (TX2 alone
+  while TX1 is idle); without it TX2 completes its buffers but is not
+  heard.
+- **TXLB** (TX loopback record, the HDAL's engines 0x6010..0x6013;
+  `+0x180` / `+0x190`, `+0x188` in use; INTSTATUS2 `+0x2C` / INTEN2
+  `+0x24`: bit 0 done, 4 load, 8 stop). EXACT, from `aud_record_txlb()`:
+  CTRL bit 7 rising takes the buffer and raises the raw load bit the
+  driver polls before it queues the second buffer and sets bit 15.
+  APPROXIMATE: while bits 7 and 15 are set, each buffer completes after
+  its nominal duration (FMTCFG2 bit 11 clear, stereo: half of it, each
+  sample a left / right pair); bit 15 falling raises the stop bit. INFERRED:
+  what it records is the DAI's output as `audio-out` gets it, through a
+  64 KiB FIFO filled while the loopback runs -- a TX buffer goes in when
+  the TX clock takes it, a playback stopped mid-buffer takes back what it
+  did not play -- and silence when nothing plays. The DMA playing a
+  buffer again when the driver queued nothing new is heard too, until the
+  driver stops it.
+
+The loopback's clock and FIFO travel in a migration subsection sent only
+while it runs, as the tone's phase does: the stream stays at version 1.
 
 ### AHD receiver (AHB80N04R-MH-V3)
 
