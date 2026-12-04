@@ -3416,6 +3416,83 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
   (see "CVBS: LCD210 and TVE100" below); its picture is the second
   console.
 
+### The NBD80N32RA-KL's Sofia (an NVR with an IP camera)
+
+Xiongmai's NBD80N32RA-KL is a 32-channel NVR on NT98323 (512 MiB, the
+AHB80N16T-LM-V2's tree, 16 MiB SPI NOR). Its stock Sofia (Feb 2022) runs
+on OpenIPC's open NA51068 modules (opennovatek `drivers/na51068`, with
+OpenIPC's 4.9.118 kernel built with `INITIAL_JIFFIES` 0), booted the
+board's way: `-M nt98323,board=nbd80n32ra-kl,flash-file=` a scratch copy
+of the dump, `-m 512M`, the dump's loader and U-Boot. Only the U-Boot
+environment (flash `0xA0000`) is changed:
+
+- `xmuart=0` (the console);
+- `bootargs` with the root on SD partition 3 (the stock root and `/usr`,
+  squashfs) and `init=` the harness's init;
+- `bootcmd`: the stock logo (`run loadlogo`), then `sf read` of the `fdt`
+  partition and `bootm` of the kernel uImage that a `-device loader` put
+  at `0x10000000`. U-Boot sets `mem=` from `osmem` and moves
+  `/hdal-memory` in the tree.
+
+There is no `xmauto`, as on the board: U-Boot's default `XmAuto=1` starts
+the watchdog (`nvt-wdt`, "NovaWdt_Start nSecs :88") and the services
+start the application. The init does what the stock `rcS` does: it mounts
+the flash's `web`, `custom` and `logo` squashfs and the jffs2 `mtd`
+partition at `/mnt/mtd`, loads the modules in `vg_boot.sh`'s order with
+its parameters, starts `WdtMonitor`, `routedaemon`, `dogtest`,
+`timecheck` and `netinit`, and runs `dvrHelper /lib/modules
+/usr/sbin/SofiaRun.sh 127.0.0.1 9578 1`. `dvrHelper` takes `xmauto` from
+the flash environment: `xmauto=0` there keeps it from starting the
+application ("do not auto to start app"). Its read of `/proc/xm/xminfo`
+fails on the vendor 4.9 kernel too ("Get xmauto Fialed, xmauto = 1,
+res:-1"), so this kernel needs no `xminfo`. The dump's `mtd` partition is
+all zeros, so the first boot erases it and mounts an empty jffs2, as the
+stock `rcS` does.
+
+The HWID is the board's own, at the stock place: one block at flash
+`0x9FC00`, 1 KiB below the environment. It decodes cleanly to CPU type
+18 (NT98323), production model `0x117` (the NBD80N32RA-KL in Sofia's
+model table), 32 video channels and 1 audio channel. On its first boot
+Sofia writes `osmem=0x12000000` into the environment and reboots through
+the watchdog. It needs the watchdog for that: without `/dev/watchdog`
+("wdt_fd < 0") it does not reboot. From the second boot on, Linux has
+288 MiB. The GUI is on the LCD310 at 1280x1024: a 6x6 split for the 32
+channels, with the stock "no storage device" notice, since no disk is
+fitted.
+
+**The IP camera.** `qemu-boot/fake-ipcam.py` stands in for it. The
+server runs on the host:
+
+    fake-ipcam.py --http 5680 --rtsp 5654 --advertise 192.168.1.20
+
+The guest reaches it through a `guestfwd` on a restricted user network.
+The stock application calls Xiongmai's cloud with the board's serial, so
+the network must give it no way out:
+
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,dns=192.168.1.3,restrict=on,\
+    guestfwd=tcp:192.168.1.20:554-cmd:python3 qemu-boot/fake-ipcam.py --relay 5654,\
+    hostfwd=tcp:127.0.0.1:34640-192.168.1.10:34567
+
+Sofia keeps its default address, 192.168.1.10. A CMS gives it the camera
+over NetIP (TCP 34567): `NetWork.RemoteDeviceV3[0]` enabled with one
+decoder, protocol RTSP, `MainRtspUrl` / `SubRtspUrl` full `rtsp://`
+URLs, `ConnType` SINGLE and `SingleConnId` 1 (the decoders count from 1).
+Sofia saves this in the jffs2 settings, so later cold boots show the
+camera. The split view decodes the 640x360 H.264 sub stream into 720x576
+backgrounds through the H.26x decoder (`nvt-h26xdec`, `na51068=on`) and
+the VPE into channel 0's tile.
+
+**GPIO reads.** Sofia reads its GPIO inputs through `/dev/gpio_ctrl`.
+The vendor's 4.9 kernel takes `0xC004DC00` (request), `0x4004DF00`
+(output), `0xC004DE00` (read), `0xC004DD00` (request, then input when the
+value is 0, else output) and `0x4004DB00` (input). OpenIPC's 4.9 kernel
+has the Novatek SDK's `drivers/gpio/gpioioctl.c`, where that `0xDD`
+command is `_IOW` (`0x4004DD00`) and `0xDB` does not exist. So every
+`gpio_readbit` of Sofia's fails with `EINVAL` ("misc/gpio.c(234)
+[gpio_readbit_83XX]", about 50 a second on the console). The live view
+does not need these reads, but the stock firmware on its own kernel shows
+none of these errors: the kernel's driver needs the vendor's numbers.
+
 ### Not modelled on NT98323
 
 - The media engines: the DSP and CNN; LCD310's scaler filters and
