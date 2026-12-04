@@ -349,7 +349,10 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   layout. Where the table carries an RGB gamma (config memory block 2,
   after register blocks 1 and 2 and config block 1), the picture's luma is
   green's curve of the lit level, so the tuning's look and majestic's
-  `isp.hdr: hlg` show (OpenIPC/majestic#419). Not modelled: the Y gamma
+  `isp.hdr: hlg` show (OpenIPC/majestic#419). The YUV effect (register
+  block 3 words 40 / 41: Y and chroma gain and offset, 64 = 1x) is applied
+  too, once a tuning has written it, so a night style's `uv_a` 0 is a grey
+  picture (OpenIPC/majestic#423). Not modelled: the Y gamma
   after it, the ISP's own digital gain, the AWB / AF / 3D-NR statistics
   (zeros), 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at

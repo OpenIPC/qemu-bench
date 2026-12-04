@@ -187,7 +187,7 @@ def gamma_luma(y, k, lut):
     return 16 + int(219 * min(max(out, 0.0), 1.0) + 0.5)
 
 
-def lit_frame(qemu, light, lines, vts, gain_reg, lut=None):
+def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False):
     """One EV300 frame under \"light\" and that exposure: the statistics of
     buffer 1 (count, sum), main Y row 0, and buffer 2's statistics after a
     second frame."""
@@ -201,6 +201,11 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None):
         for n in range(2):
             t.buffer(n, BUF[n], BUF[n] + W * H * 3 // 2)
             stat_addr(lay, t, n, STATS + n * 0x1000)
+        if effect:                  # ak_isp_vp_set_effect_attr()
+            ya, yb, uva, uvb = effect
+            blk3 = lay.blk4 - 168
+            t.put(blk3 + 40 * 4, ya | (yb & 0xFF) << 8 | (uva & 0x1FF) << 16)
+            t.put(blk3 + 41 * 4, uvb & 0x1FF)
         if lut:
             off = (272 if lay.ev300 else 236) + 208 + 512
             for i, w in enumerate(gamma_words(lut)):
@@ -215,7 +220,7 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None):
         q.writel(ISP + GEN_CTRL, UV_MODES | ISP_ENABLE)
         step(q)
         w1 = struct.unpack('<%dI' % STAT_WORDS, q.read(STATS, 4 * STAT_WORDS))
-        y = q.read(BUF[0], W)
+        y = q.read(BUF[0], W) if not uv else q.read(BUF[0] + W * H, W)
         step(q)
         w2 = struct.unpack('<%dI' % STAT_WORDS,
                            q.read(STATS + 0x1000, 4 * STAT_WORDS))
@@ -457,6 +462,15 @@ def main():
     check(y_hlg == bytes(gamma_luma(c, 1.0, hlg) for c in y_full),
           "majestic's HLG curve in the table: the picture follows it")
     check(y_hlg != y_full, 'and it is not the SDR picture')
+
+    # ---- the YUV effect: a night style's grey ---------------------------
+    _, uv_none, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True)
+    _, uv_day, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 0, 64, 0), uv=True)
+    _, uv_night, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(70, 0, 0, 0), uv=True)
+    check(uv_day == uv_none and len(set(uv_none)) > 1,
+          'the day effect (64, 0, 64, 0): the colours as they are')
+    check(set(uv_night) == {128},
+          'the night effect (uv_a 0): no chroma, a grey picture')
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

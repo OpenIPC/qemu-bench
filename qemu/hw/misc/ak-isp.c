@@ -150,6 +150,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/log.h"
+#include "qemu/bitops.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
@@ -596,6 +597,37 @@ static void ak_isp_light_frame(AkIspState *s)
     }
 }
 
+/*
+ * The YUV effect (OpenIPC/majestic#423), ak_isp_vp_set_effect_attr()'s
+ * yuv_reg_41 / 42: register block 3 (the 168 bytes before block 4) words 40
+ * and 41.  Y gain y_a in 7:0 and offset y_b in 15:8, chroma gain uv_a in
+ * 24:16 (9 bits, signed) and offset uv_b in word 41's 8:0, gains 64 = 1x.
+ * A tuning's night style takes the chroma away with uv_a 0, which is how an
+ * infrared night is grey.  An empty word is a table no tuning has filled,
+ * and leaves the picture alone (a uv_a of 0 there would grey everything).
+ */
+static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
+{
+    uint32_t blk3 = s->l->blk4 - 168;
+    uint32_t w40 = tbl_word(s, blk3 + 40 * 4), w41 = tbl_word(s, blk3 + 41 * 4);
+    int ya = w40 & 0xFF, yb = (int8_t)(w40 >> 8);
+    int uva = sextract32(w40, 16, 9), uvb = sextract32(w41, 0, 9);
+
+    if (!w40) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        s->src[0][i] = MIN(MAX(s->src[0][i] * ya / 64 + yb, 0), 255);
+        if (chroma) {
+            for (int c = 1; c <= 2; c++) {
+                int v = 128 + (s->src[c][i] - 128) * uva / 64 + uvb;
+
+                s->src[c][i] = MIN(MAX(v, 0), 255);
+            }
+        }
+    }
+}
+
 /* Light the luma (and so the chroma's strength) of src[] for @n pixels */
 static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
 {
@@ -689,6 +721,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
         pattern_row(s, cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h,
                     fw, fh, w, 1);
         ak_isp_light_row(s, w, false);
+        ak_isp_effect_row(s, w, false);
         put_row(p->y + (hwaddr)y * w, s->src[0], w);
     }
     if (!p->u || (!nv12 && !p->v)) {
@@ -699,6 +732,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
 
         pattern_row(s, cy + (uint64_t)ry * 2 * ch / h, fw, fh, w / 2, 2);
         ak_isp_light_row(s, w / 2, true);
+        ak_isp_effect_row(s, w / 2, true);
         if (nv12) {
             for (uint32_t x = 0; x < w / 2; x++) {
                 s->row[2 * x] = s->src[1][x];

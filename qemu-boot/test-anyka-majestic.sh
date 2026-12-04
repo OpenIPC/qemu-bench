@@ -41,6 +41,9 @@
 #     1 kHz sine, which RTSP must carry, and /play_audio's 440 Hz must reach
 #     the DAC (-global ak-adda.dac-sink); the PE3020-W disables its codec,
 #     so there audio is refused and video goes on;
+#   - an infrared night is grey: /night/on takes /image.jpg's saturation to
+#     0 (the tuning's night style), /night/off brings it back, and both
+#     streams survive the switches (OpenIPC/majestic#423);
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419).
@@ -464,6 +467,34 @@ audio_refused() {
     grep -aq 'Audio is enabled but did not start' "$CON" &&
         ! grep -aq 'Audio in from' "$CON"
 }
+# sat: the mean saturation of /image.jpg, by ffmpeg's signalstats
+sat() {
+    curl -s -m 60 -u root:12345 -o "$WORK/sat.jpg" "http://127.0.0.1:$HTTP/image.jpg" &&
+        ffmpeg -nostdin -v error -i "$WORK/sat.jpg" -vf signalstats,metadata=print:file=- \
+            -f null - 2>/dev/null | sed -n 's/.*SATAVG=\([0-9]*\).*/\1/p' | head -1
+}
+# An infrared night is grey (OpenIPC/majestic#423): the tuning's night style,
+# whose YUV effect has no chroma; the day brings the colour back, and both
+# streams go on through the switches
+night_grey() {
+    local s
+    # by hand: the light monitor would take a lit scene straight back to day
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"nightMode":{"lightMonitor":false}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+    sleep 3
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
+    sleep 5
+    s=$(sat)
+    [ "${s:-99}" -le 1 ] || { echo "    (/image.jpg at night: saturation ${s:-unknown})"; return 1; }
+}
+day_colour() {
+    local s
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
+    sleep 5
+    s=$(sat)
+    [ "${s:-0}" -ge 10 ] || { echo "    (/image.jpg by day: saturation ${s:-unknown})"; return 1; }
+}
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
@@ -511,6 +542,10 @@ if [ $fail = 0 ]; then
         check 'no codec on this board: audio refused, video goes on' audio_refused
         check 'and the main stream still decodes' decodes stream=0
     fi
+    check '/night/on: the picture goes grey' night_grey
+    check '/night/off: the colour comes back' day_colour
+    check 'and both streams still decode' decodes stream=0
+    check '...the second too' decodes stream=1
     check 'SDR: the stream carries no HLG label' sdr_labelled
     check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
     check 'still no SDK or encoder error' no_sdk_error
