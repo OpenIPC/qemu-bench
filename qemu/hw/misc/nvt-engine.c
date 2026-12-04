@@ -126,13 +126,14 @@
  *          offset * height
  *
  * work=osg: the OSG's drawing (docs/osg.md; osg_drv_eng_gen_*), raster
- * targets only (GLB [15:14] 0, [11] 0; MB and SCE targets are left as
- * they are): GLB [13] a 4:2:0 semi-planar target (Cb first), else 4:2:2
- * packed Cb Y0 Cr Y1; TAR1 0x010 the target, TAR2 0x014 [12:0] its
- * width, TAR0 0x00C [12:0] its height; GRA1 0x01C [12:0] / [28:16] the
- * window's width / height at DSP0 0x020 [12:0] / [28:16]; DSP1 0x024
- * [6:4] the foreground alpha step (0..6 eighths, 7 opaque).  GLB [8:7]
- * the operation:
+ * targets (GLB [15:14] 0; an SCE target, GLB [11], is the plain picture,
+ * as the capture / VPE / encoder models keep SCE pictures; MB targets are
+ * left as they are): GLB [13] a 4:2:0 semi-planar target (Cb first),
+ * else 4:2:2 packed Cb Y0 Cr Y1; TAR1 0x010 the target, TAR2 0x014
+ * [12:0] its width, TAR0 0x00C [12:0] its height; GRA1 0x01C [12:0] /
+ * [28:16] the window's width / height at DSP0 0x020 [12:0] / [28:16];
+ * DSP1 0x024 [6:4] the foreground alpha step (0..6 eighths, 7 opaque).
+ * GLB [8:7] the operation:
  *   1 mask: MSK 0x028 [7:0] Cb, [15:8] Y0, [23:16] Cr, [31:24] Y1; DSP1
  *     [16] hollow with a [18:17] 2 / 4 / 6 / 8-pixel border
  *   0 graphic: GRA0 0x018 the picture (lines packed, a 1/2/4-bit line
@@ -755,9 +756,13 @@ static bool osg_target(NvtEngineState *s, uint32_t glb, OsgTarget *o)
     o->tw = rd(s, OSG_TAR2) & 0x1FFF;
     o->th = rd(s, OSG_TAR0) & 0x1FFF;
     o->i420 = glb & OSG_GLB_IMG_420;
-    if (glb & ((3u << 14) | OSG_GLB_SCE)) {
-        qemu_log_mask(LOG_UNIMP, "%s: an MB / SCE target is not drawn\n",
-                      s->name);
+    /*
+     * An SCE (compressed) target is the plain picture, as the capture,
+     * VPE and encoder models keep SCE pictures: drawn as raster (its
+     * TAR0 / TAR2 line offset fields, the compressed lines', ignored).
+     */
+    if (glb & (3u << 14)) {
+        qemu_log_mask(LOG_UNIMP, "%s: an MB target is not drawn\n", s->name);
         return false;
     }
     return o->t && o->tw && o->th;

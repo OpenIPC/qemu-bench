@@ -3703,8 +3703,10 @@ read with Ghidra.
   samples' rounded average, at the alpha step. The masks are exact; the
   graphic's alpha and chroma sampling (each pair's even pixel, on the
   even line) and the mosaic's averaging are the model's reading, not
-  checked against silicon. MB / SCE targets (and the rotation pass, MB
-  only) only complete.
+  checked against silicon. An SCE target (GLB [11]) is the plain picture,
+  as the capture, VPE and encoder models keep SCE pictures, and is drawn
+  as raster. MB targets (and the rotation pass, MB only) only complete:
+  their layout is not known.
 
 - **DEI** (`kdrv_dei`, `nvt-engine`). The VPE's interface at other
   offsets:
@@ -3872,7 +3874,10 @@ LCD300 scans out with the video. Two things the vendor driver depends on:
 Three input channels, `0x28` apart from `+0x10`: video (YUV 4:2:0, chroma
 plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor
 (2 bits a pixel through the palette, keyed with the colour key);
-control at `+0x24` (bit 31 enable, [3:0] format), sizes at `+0x08`/`+0x1C`.
+control at `+0x24` (bit 31 enable, [3:0] format, bit 30 the byte order:
+the SDK's `fmt_swap`, clear in both vendors' drivers, so YUV 4:2:2 (format
+8) is Cb Y0 Cr Y1, as the write-back writes it and LCD210 reads it; set,
+Y0 Cb Y1 Cr, and RGBA for the ARGB formats), sizes at `+0x08`/`+0x1C`.
 The output size is `+0x04`; the application picks 1280×1024. The model
 composes the enabled channels on the QEMU console;
 `-global nvt-lcd300.trace=on` logs the register writes.
@@ -4469,7 +4474,8 @@ put the same through the open drivers.
   reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
   outputs, flips, rotation) with approximations of its filters (see
   [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
-  draws masks, graphics and mosaics on raster pictures, the SSCA scales without filters, the AGE copies,
+  draws masks, graphics and mosaics on raster (and SCE, plain) pictures,
+  the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
   dithering), and the DEI deinterlaces (an approximate filter, see
   [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).

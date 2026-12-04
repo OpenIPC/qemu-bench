@@ -117,26 +117,29 @@ static void nvt_lcd300_vsync(void *opaque)
 }
 
 /*
- * The three input channels, 0x28 apart from 0x010 (dev_channel_cfg()):
- * +0x00 / +0x04 the buffer (luma / chroma for YUV), +0x08 the part shown
- * ([27:16] height, [11:0] width), +0x0C / +0x10 its byte offset in the
- * luma / chroma buffer, +0x14 / +0x18 the bytes skipped at each line end,
- * +0x1C the size after the channel's input scaler, +0x24 control: bit 31
- * enable, [3:0] the format.  0x1E4 + 4n: the channel's position on the
- * desktop, [27:16] y, [11:0] x.  0x190: the mixer, layer l (bottom first)
- * shows channel [2l+1:2l].  As the NVR firmware sets them: channel 0 is
- * video, YUV 4:2:0 with chroma in its own plane (format 9); channel 1 the
- * GUI framebuffer, ARGB1555 (format 1); channel 2 the mouse cursor
- * (format 5: 2 bits a pixel through the palette; Sofia on NA51068 uses
- * format 6, 4 bits).  The formats, as both chips' vendor flcd300 maps the
- * HDAL's: 0 RGB565, 1 ARGB1555, 2 RGB888, 3 ARGB8888, 4..7 1/2/4/8 bits
- * a pixel through the palette (the lowest bits of a byte first), 8
- * YUV422 packed, 9 YUV420 with chroma in its own plane.  The palette RAM:
- * 256 RGB565 entries, two a word from 0xF000 (even in [15:0]); reset
- * leaves entries 0..7 white, yellow, cyan, green, magenta, red, blue,
- * black.  Colour key, 0x150 + 8n: [23:16] G, [7:0] B, and at +4 bit 31
- * on, [7:0] R; a channel's pixels of that colour (to RGB565 precision)
- * are transparent.
+ * The three input channels, 0x28 apart from 0x010 (dev_channel_cfg()): +0x00 /
+ * +0x04 the buffer (luma / chroma for YUV), +0x08 the part shown ([27:16]
+ * height, [11:0] width), +0x0C / +0x10 its byte offset in the luma / chroma
+ * buffer, +0x14 / +0x18 the bytes skipped at each line end, +0x1C the size
+ * after the channel's input scaler, +0x24 control: bit 31 enable, bit 30 the
+ * byte order (the SDK's channel_t fmt_swap, "0: ARGB/CbYCrY format, 1:
+ * RGBA/YCbrYCr format"; both vendors' flcd300 and the open driver leave it
+ * clear), [3:0] the format.  0x1E4 + 4n: the channel's position on the desktop,
+ * [27:16] y, [11:0] x.  0x190: the mixer, layer l (bottom first) shows channel
+ * [2l+1:2l].  As the NVR firmware sets them: channel 0 is video, YUV 4:2:0 with
+ * chroma in its own plane (format 9); channel 1 the GUI framebuffer, ARGB1555
+ * (format 1); channel 2 the mouse cursor (format 5: 2 bits a pixel through the
+ * palette; Sofia on NA51068 uses format 6, 4 bits).  The formats, as both
+ * chips' vendor flcd300 maps the HDAL's: 0 RGB565, 1 ARGB1555, 2 RGB888, 3
+ * ARGB8888, 4..7 1/2/4/8 bits a pixel through the palette (the lowest bits of a
+ * byte first), 8 YUV422 packed (Cb Y0 Cr Y1, the HDAL's YUV422_ONE "UYVY"; Y0
+ * Cb Y1 Cr with bit 30), 9 YUV420 with chroma in its own plane.  Bit 30 also
+ * turns ARGB8888 / RGB888 into RGBA (alpha in [7:0]) and ARGB1555 into RGBA5551
+ * (alpha in bit 0).  The palette RAM: 256 RGB565 entries, two a word from
+ * 0xF000 (even in [15:0]); reset leaves entries 0..7 white, yellow, cyan,
+ * green, magenta, red, blue, black.  Colour key, 0x150 + 8n: [23:16] G, [7:0]
+ * B, and at +4 bit 31 on, [7:0] R; a channel's pixels of that colour (to RGB565
+ * precision) are transparent.
  *
  * The channels are scaled (nearest pixel) to their size on the desktop
  * (0x004), placed and stacked in mixer order; the desktop is then scaled
@@ -160,6 +163,7 @@ static void nvt_lcd300_vsync(void *opaque)
 #define LCD_DESK_MAX        4096
 
 #define CH_EN               (1u << 31)
+#define CH_FMT_SWAP         (1u << 30)
 #define FMT_RGB565          0
 #define FMT_ARGB1555        1
 #define FMT_RGB888          2
@@ -225,6 +229,7 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                              uint8_t *ctmp, uint32_t *out, uint32_t *yuv)
 {
     hwaddr base = LCD_CH_BASE(n);
+    bool swap = *reg(s, base + LCD_CH_CTRL) & CH_FMT_SWAP;
     hwaddr a0 = *reg(s, base + LCD_CH_ADDR0) + *reg(s, base + LCD_CH_Y_XY);
     bool native = false;
     uint32_t x;
@@ -249,16 +254,18 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
         native = true;
         break;
     }
-    case FMT_YUV422: {                      /* packed, Y0 U Y1 V */
+    case FMT_YUV422: {          /* packed, U Y0 V Y1 (swapped: Y0 U Y1 V) */
         uint32_t stride = w * 2 + *reg(s, base + LCD_CH_Y_OFS);
+        int yo = swap ? 0 : 1, co = swap ? 1 : 0;
 
         address_space_read(&address_space_memory, a0 + (hwaddr)sy * stride,
                            MEMTXATTRS_UNSPECIFIED, tmp, w * 2 + 2);
         for (x = 0; x < w; x++) {
             uint8_t *p = tmp + (x & ~1) * 2;
+            uint8_t y = p[yo + (x & 1) * 2], u = p[co], v = p[co + 2];
 
-            out[x] = yuv2rgb(p[(x & 1) * 2], p[1], p[3]);
-            yuv[x] = p[(x & 1) * 2] << 16 | p[1] << 8 | p[3];
+            out[x] = yuv2rgb(y, u, v);
+            yuv[x] = y << 16 | u << 8 | v;
         }
         native = true;
         break;
@@ -272,6 +279,9 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
         for (x = 0; x < w; x++) {
             uint32_t p = ldl_le_p(tmp + x * 4);
 
+            if (swap) {                     /* RGBA: alpha in [7:0] */
+                p = p >> 8 | p << 24;
+            }
             out[x] = fmt == FMT_RGB888 ? 0xFF000000 | p :
                      (p >> 24) ? 0xFF000000 | p : 0;
         }
@@ -302,6 +312,9 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
         for (x = 0; x < w; x++) {
             uint16_t p = lduw_le_p(tmp + x * 2);
 
+            if (swap && fmt == FMT_ARGB1555) {  /* RGBA5551 */
+                p = p >> 1 | (p & 1) << 15;
+            }
             if (fmt == FMT_RGB565) {
                 out[x] = rgb565_to_argb(p);
             } else {

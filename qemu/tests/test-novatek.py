@@ -7191,6 +7191,41 @@ def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
               qt.read(wb + 2 * 80 + 8, 16), b'\x55' * 16)
         qt.writel(lcd + 0x800, 0x00090083)
 
+        # a 4:2:2 channel (format 8): Cb Y0 Cr Y1 (the SDK's fmt_swap 0,
+        # CbYCrY), written back 1:1 to the same bytes; with control bit 30
+        # (fmt_swap) the plane is Y0 Cb Y1 Cr
+        uyvy = bytes((x * 7 + y * 13 + 1) & 0xFF for y in range(dh)
+                     for x in range(dw * 2))
+        qt.write(pl, uyvy)
+        qt.write(wb, b'\xAA' * dw * dh * 2)
+        regs = [(0x034, 1 << 31 | 8), (0x024, 0), (0x51C, dh << 16 | dw),
+                (0x540, 0), (0x544, dh << 16 | dw), (0x548, wb),
+                (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x558, 0), (0x564, dw * 2 // 4)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        check('4:2:2 channel (format 8) written back 1:1: the same bytes '
+              '(Cb Y0 Cr Y1 both ways)', qt.read(wb, dw * dh * 2), uyvy)
+        qt.writel(lcd + 0x034, 1 << 31 | 1 << 30 | 8)
+        qt.step(20 * 1000 * 1000)
+        swapped = bytes(uyvy[(i & ~3) + (1, 0, 3, 2)[i & 3]]
+                        for i in range(len(uyvy)))
+        check('control bit 30 (fmt_swap): the plane read as Y0 Cb Y1 Cr',
+              qt.read(wb, dw * dh * 2), swapped)
+        qt.write(pl, bytes([90, 81, 240, 81]) * (dw * dh // 2))  # red, swapped
+        hd = os.path.join(tmp, machine + '-wb-422.ppm')
+        size, px = screendump_ppm(mon, hd, dw * dh * 3)
+        check('on the screen: Y0 Cb Y1 Cr bytes 90 81 240 81 are not red',
+              tuple(px[0:3]) != yuv2rgb_601(81, 90, 240), True)
+        qt.writel(lcd + 0x034, 1 << 31 | 8)
+        size, px = screendump_ppm(mon, hd.replace('422', '422b'), dw * dh * 3)
+        check('and as Cb Y0 Cr Y1 (bit 30 clear) they are',
+              tuple(px[0:3]), yuv2rgb_601(81, 90, 240))
+        qt.writel(lcd + 0x034, 1 << 31 | 9)
+        qt.writel(lcd + 0x024, 0)
+
         # the mirror: four colour quadrants written back at 720x480 4:2:2,
         # LCD210 (NTSC BT.656) showing that buffer as image 0's UYVY
         quad = [(81, 90, 240), (145, 54, 34), (41, 240, 110), (235, 128, 128)]
@@ -7321,6 +7356,13 @@ def test_osg_drawing(qt, osg, pic, name):
     check('4:2:2 target: Cb Y0 Cr Y1 of the pair',
           qt.read(pic + (tw + 2) * 2, 4),
           bytes([red[1], red[0], red[2], red[0]]))
+    # an SCE target (GLB bit 11) is the plain picture: drawn the same
+    target(True)
+    qt.write(img, struct.pack('<4H', 0xFC00, 0xFC00, 0xFC00, 0xFC00))
+    graph(0, 2, 2, 2, 2, 7 << 4, 1 << 11)
+    check('SCE 4:2:0 target: drawn as the plain picture',
+          (qt.read(pic + 2 * tw + 2, 2), qt.read(pic + tw * th + tw + 2, 2)),
+          (bytes([red[0]] * 2), bytes(red[1:3])))
 
     # mosaic: 8x8 blocks from (8, 0), 16x8, on a 4:2:0 ramp
     Y = [(x + 16 * y) & 0xFF for y in range(th) for x in range(tw)]
