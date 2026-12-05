@@ -4390,10 +4390,11 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
 
     /*
-     * The DRAM, through the arbiter's address-range protection when the
-     * die has the model (BL31's "TZASC"): its IOMMU region in the DRAM's
-     * place, the DRAM behind it.
+     * The DRAM, and over it the arbiter's windows onto the ranges its
+     * address-range protection watches when the die has the model (BL31's
+     * "TZASC").
      */
+    memory_region_add_subregion(sysmem, 0, machine->ram);
     arb = NULL;
     if (m->arb) {
         arb = qdev_new("nvt-arb");
@@ -4402,14 +4403,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         object_property_add_child(OBJECT(machine), "nvt-arb", OBJECT(arb));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(arb), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(arb), 0, m->arb, 1);
-        memory_region_add_subregion(sysmem, 0,
-                                    sysbus_mmio_get_region(
-                                        SYS_BUS_DEVICE(arb), 1));
-        sysbus_mmio_map(SYS_BUS_DEVICE(arb), 2,
-                        object_property_get_uint(OBJECT(arb), "check-base",
-                                                 &error_fatal));
-    } else {
-        memory_region_add_subregion(sysmem, 0, machine->ram);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(arb), 1, 0, 1);
     }
     create_unimplemented_device("nvt-periph", NA51103_IO(0),
                                 NA51103_PERIPH_SIZE);
