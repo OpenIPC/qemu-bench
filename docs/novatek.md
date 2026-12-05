@@ -4897,8 +4897,24 @@ Convolutions sum 32-bit partial products exactly; the stock App's person
 detector (75 layers, 3.2 GMAC) takes about 1 s of host time a picture,
 its face detector about 0.55 s. With OpenIPC's open_kdrv_ai /
 open_kflow_ai and tools/ai_run, both detectors' output tensors are
-byte-identical to a numpy implementation of the same rules.
-`qemu/tests/test-nvt-ai103.py` checks the engines.
+byte-identical to a numpy implementation of the same rules. NUE2's YUV
+mode 1 (function register bit 21, what the AHB80N04R-MH-V3's
+libvendor_ai sets for its pictures; the NT9832x SDK calls it NV21) reads
+V before U. That is the platform's own YUV420: the NT9832x SDK's
+`vendor_common.h` defines `HD_VIDEO_PXLFMT_YUV420` as NV21 there (NV12 on
+NT98533). qemu-bench's NA51103 / NA51068 capture, VPE, display and codec
+models all keep YUV420 as NV12 instead -- consistent with each other, so
+pictures look right, but in the App's detector input U and V come out
+swapped. `qemu/tests/test-nvt-ai103.py` checks the engines.
+
+For the detectors to look at something, `nvt-vcap316`'s `picture=FILE`
+(an 8-bit P6 PPM) replaces the capture's test pattern on every camera;
+with `picture-alt=FILE` (the same size) and `picture-period=N` the
+cameras show one for N seconds of virtual time, then the other: people
+who come and go:
+
+    -global nvt-vcap316.picture=people.ppm \
+    -global nvt-vcap316.picture-alt=empty.ppm -global nvt-vcap316.picture-period=120
 
 ### Not modelled on NT98332
 

@@ -63,6 +63,15 @@
  * average, 2:1 skip, 4:1 skip; [18] DS2, 2:1 skip more) takes the camera's
  * pixels to the VI_CH_SIZE width.
  *
+ * With picture=FILE (an 8-bit P6 PPM) every camera shows that still scene
+ * instead: the camera's frame is the picture scaled to the VI_CH_SIZE
+ * width and the frame's lines (nearest pixel), in YUV by full-range
+ * BT.601, chroma included; the square is not drawn.  With picture-alt=FILE
+ * (the same size) and picture-period=N the cameras show picture for N
+ * seconds of virtual time, then picture-alt for N, and so on: people
+ * coming and going for the boards' detectors (motion detection sees the
+ * change).
+ *
  * A path (SUBCH bit 1, bit 12 clear) then writes, per field:
  *   - the source crop SC (+0x68 x / width, +0x6C y / height a path, field
  *     lines; 0 sizes: the whole picture);
@@ -193,6 +202,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -303,6 +313,11 @@ struct NvtVcap316State {
     VcapViTick vt[VCAP_CHS];
     uint32_t fps;
     uint32_t cover, fog;        /* cameras covered / fogged, a bit each */
+    char *picture, *picture_alt;    /* still scenes instead of the ramp */
+    uint32_t picture_period;    /* seconds a scene, picture-alt set */
+    uint8_t *pics[2];           /* their Y, Cb, Cr planes, pic_w x pic_h */
+    uint32_t pic_w, pic_h;
+    uint32_t md_ppic[VCAP_CHS];     /* the reference frame's scene */
     bool na51068;               /* NA51068's per-channel layout */
     uint32_t regs_size;         /* the window: registers, LLI SRAM to its end */
     Object *ahd[VCAP_AHDS];     /* the video sources (chip 0 .. 3), or NULL */
@@ -317,7 +332,7 @@ struct NvtVcap316State {
     uint32_t md_pscene[VCAP_CHS];   /* the reference frame's camera state */
     uint32_t field[VCAP_CHS];       /* interlaced: the field coming next */
     struct VcapMdCache *md_cache[VCAP_CHS]; /* not migrated: rebuilt */
-    struct VcapPicCache *pic_cache[VCAP_CHS * VCAP_PATHS]; /* likewise */
+    struct VcapPicCache *pic_cache[VCAP_CHS * VCAP_PATHS]; /* picture= */
     uint32_t regs[VCAP_SIZE / 4];
     uint32_t ts_base;           /* 0x6704 at ts_base_ns */
     int64_t ts_base_ns;
@@ -479,7 +494,19 @@ typedef struct VcapSrc {
     int scene;                  /* 0, SCENE_COVER, SCENE_FOG */
     bool obj;                   /* the moving square (MD on) */
     bool prog;
+    const uint8_t *pic;         /* picture=: the scene's planes, or NULL */
+    uint32_t pic_w, pic_h;
+    uint32_t pic_i;             /* which scene (0 picture, 1 picture-alt) */
+    uint32_t vw, fh;            /* the VI's width and the frame's lines */
+    const uint32_t *xmap;       /* VI pixel -> scene column (vw) */
+    const uint32_t *ymap;       /* frame line -> scene row offset (fh) */
 } VcapSrc;
+
+/* the scene's pixel for VI pixel x, frame line y */
+static size_t vi_pic_at(const VcapSrc *v, uint32_t x, uint32_t y)
+{
+    return v->ymap[MIN(y, v->fh - 1)] + v->xmap[MIN(x, v->vw - 1)];
+}
 
 /* VI pixel x (after the horizontal pre-scale) of frame line y */
 static uint8_t vi_y(const VcapSrc *v, bool obj, uint32_t n, uint32_t x,
@@ -494,6 +521,9 @@ static uint8_t vi_y(const VcapSrc *v, bool obj, uint32_t n, uint32_t x,
     }
     if (v->scene == SCENE_FOG) {
         return 0x80;
+    }
+    if (v->pic) {
+        return v->pic[vi_pic_at(v, x, y)];
     }
     if (hs == 1) {              /* 2:1 average (after any DS2 skip) */
         return (cam_y(obj, n, x * fac, y) +
@@ -882,8 +912,12 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     prev = s->md_prev[ch] && s->md_cam[ch] == (uint32_t)(v->cam + 2);
     /* the reference frame: its own camera state (covered, fogged) */
     pv.scene = s->md_pscene[ch];
+    if (v->pic) {
+        pv.pic_i = s->md_ppic[ch] & 1;
+        pv.pic = s->pics[pv.pic_i];
+    }
     pobj = v->obj && !pv.scene;
-    full = prev && pv.scene != v->scene;
+    full = prev && (pv.scene != v->scene || pv.pic_i != v->pic_i);
     if (!dxdy) {
         dxdy = 8192 / (sz * sz);
     }
@@ -911,7 +945,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     key[6] = v->prog;
     key[7] = xn;
     key[8] = yn;
-    key[9] = v->scene;
+    key[9] = v->scene | v->pic_i << 8;
     mc = s->md_cache[ch];
     if (!mc || memcmp(mc->key, key, sizeof(key))) {
         md_cache_free(&s->md_cache[ch]);
@@ -997,6 +1031,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     if (upd) {
         s->md_prev[ch] = n + 1;
         s->md_pscene[ch] = v->scene;
+        s->md_ppic[ch] = v->pic_i;
     }
     s->md_cam[ch] = v->cam + 2;
     *reg(s, FLAG_MD_DONE) |= 1u << ch;
@@ -1050,8 +1085,23 @@ static void vcap_render(NvtVcap316State *s, int ch, int p, const VcapSrc *v,
             pc->p[0][y * pc->w + x] = vi_y(v, v->obj, v->n, scx + x, fl);
         }
     }
-    memset(pc->p[1], cb, (size_t)pc->w * pc->h);
-    memset(pc->p[2], cr, (size_t)pc->w * pc->h);
+    if (v->pic && v->cam >= 0 && !v->scene) {
+        size_t plane = (size_t)v->pic_w * v->pic_h;
+
+        for (y = 0; y < pc->h; y++) {
+            uint32_t fl = frame_line(v, f, scy + y);
+
+            for (x = 0; x < pc->w; x++) {
+                size_t o = vi_pic_at(v, scx + x, fl);
+
+                pc->p[1][y * pc->w + x] = v->pic[plane + o];
+                pc->p[2][y * pc->w + x] = v->pic[2 * plane + o];
+            }
+        }
+    } else {
+        memset(pc->p[1], cb, (size_t)pc->w * pc->h);
+        memset(pc->p[2], cr, (size_t)pc->w * pc->h);
+    }
     for (w = 0; w < nwin; w++) {
         hwaddr m = ch * (s->na51068 ? CH_STRIDE_68 : CH_STRIDE) + 0x28 + w * 8;
         uint32_t mx = *reg(s, m), my = *reg(s, m + 4);
@@ -1171,12 +1221,12 @@ static void sd_plane(const uint8_t *src, uint32_t cw, uint32_t chh,
  * the target crop's lines): crop, masks, scaler, target crop, range.
  */
 /*
- * A path's luma is the same frame after frame for the test pattern without
- * the moving square and the privacy masks: only the pattern's chroma (flat:
- * the camera, the path and the frame counter) changes.  The luma is made
- * again only when a register it depends on changes.
+ * A path's picture is the same frame after frame for a still scene
+ * (picture=), and so is its luma for the test pattern without the square
+ * (only the pattern's flat chroma, the frame counter, changes): it is
+ * made again only when the scene or a register it depends on changes.
  */
-#define PIC_KEY_WORDS       24
+#define PIC_KEY_WORDS       48
 
 typedef struct VcapPicCache {
     uint32_t key[PIC_KEY_WORDS];
@@ -1187,14 +1237,18 @@ static void pic_cache_key(NvtVcap316State *s, int ch, int p, int i,
                           const VcapSrc *v, int f, uint32_t pw, uint32_t ph,
                           uint32_t *key)
 {
-    int n = 0;
+    hwaddr cb = ch * (s->na51068 ? CH_STRIDE_68 : CH_STRIDE);
+    int nwin = s->na51068 ? 16 : 8, w, n = 0;
 
     memset(key, 0, PIC_KEY_WORDS * 4);
+    key[n++] = v->pic_i;
     key[n++] = f;
     key[n++] = pw;
     key[n++] = ph;
     key[n++] = v->cfg;
     key[n++] = v->prog;
+    key[n++] = v->vw;
+    key[n++] = v->fh;
     key[n++] = s->subch[i];
     key[n++] = *reg(s, CH(ch, 0x68 + p * 8));
     key[n++] = *reg(s, CH(ch, 0x6C + p * 8));
@@ -1206,9 +1260,20 @@ static void pic_cache_key(NvtVcap316State *s, int ch, int p, int i,
     key[n++] = *reg(s, CH(ch, 0xA4 + p * 0x20));
     key[n++] = *reg(s, CH(ch, 0x190 + p * 8));
     key[n++] = *reg(s, CH(ch, 0x194 + p * 8));
+    for (w = 0; w < 8; w++) {
+        key[n++] = *reg(s, 0x6300 + w * 4);
+    }
+    for (w = 0; w < nwin && n + 2 <= PIC_KEY_WORDS; w++) {
+        key[n++] = *reg(s, cb + 0x28 + w * 8);
+        key[n++] = *reg(s, cb + 0x2C + w * 8);
+    }
 }
 
-/* a privacy mask drawn on path p */
+static bool vcap_picture_make(NvtVcap316State *s, int ch, int p, int i,
+                              const VcapSrc *v, int f, uint8_t cb, uint8_t cr,
+                              uint32_t pw, uint32_t ph, Pic *out);
+
+/* a privacy mask drawn on path p (it colours the chroma too) */
 static bool vcap_path_masked(NvtVcap316State *s, int ch, int p)
 {
     int nwin = s->na51068 ? 16 : 8, w;
@@ -1227,21 +1292,17 @@ static bool vcap_path_masked(NvtVcap316State *s, int ch, int p)
 }
 
 /* a flat chroma value through the target crop's range conversion */
-static uint8_t vcap_range(uint32_t tcy, int c)
+static uint8_t vcap_range(uint32_t tcy, int k, int c)
 {
     uint32_t range = tcy >> 30;
 
     if (range == 2) {
-        c = 16 + (c * 224 + 127) / 255;
+        c = 16 + (c * (k ? 224 : 219) + 127) / 255;
     } else if (range == 3) {
-        c = (c - 128) * 255 / 224 + 128;
+        c = k ? (c - 128) * 255 / 224 + 128 : (c - 16) * 255 / 219;
     }
     return clip8(c);
 }
-
-static bool vcap_picture_make(NvtVcap316State *s, int ch, int p, int i,
-                              const VcapSrc *v, int f, uint8_t cb, uint8_t cr,
-                              uint32_t pw, uint32_t ph, Pic *out);
 
 static bool vcap_picture(NvtVcap316State *s, int ch, int p, int i,
                          const VcapSrc *v, int f, uint8_t cb, uint8_t cr,
@@ -1249,12 +1310,17 @@ static bool vcap_picture(NvtVcap316State *s, int ch, int p, int i,
 {
     uint32_t key[PIC_KEY_WORDS];
     VcapPicCache *c = s->pic_cache[i];
-    uint32_t tcy = *reg(s, CH(ch, 0x194 + p * 8));
+    bool pattern = !v->pic;
+    int k;
 
-    if (v->cam < 0 || v->scene || v->obj || vcap_path_masked(s, ch, p)) {
+    if (v->cam < 0 || v->scene ||
+        (pattern && (v->obj || vcap_path_masked(s, ch, p)))) {
         return vcap_picture_make(s, ch, p, i, v, f, cb, cr, pw, ph, out);
     }
     pic_cache_key(s, ch, p, i, v, f, pw, ph, key);
+    if (pattern) {
+        key[0] = UINT32_MAX;
+    }
     if (!c || memcmp(c->key, key, sizeof(key))) {
         if (!c) {
             c = s->pic_cache[i] = g_new0(VcapPicCache, 1);
@@ -1268,9 +1334,15 @@ static bool vcap_picture(NvtVcap316State *s, int ch, int p, int i,
         memcpy(c->key, key, sizeof(key));
     }
     pic_alloc(out, pw, ph);
-    memcpy(out->p[0], c->pc.p[0], (size_t)pw * ph);
-    memset(out->p[1], vcap_range(tcy, cb), (size_t)pw * ph);
-    memset(out->p[2], vcap_range(tcy, cr), (size_t)pw * ph);
+    for (k = 0; k < 3; k++) {
+        if (pattern && k) {
+            /* the pattern's chroma: flat, this frame's */
+            memset(out->p[k], vcap_range(*reg(s, CH(ch, 0x194 + p * 8)), k,
+                                         k == 1 ? cb : cr), (size_t)pw * ph);
+        } else {
+            memcpy(out->p[k], c->pc.p[k], (size_t)pw * ph);
+        }
+    }
     return true;
 }
 
@@ -1707,6 +1779,8 @@ static void vcap_vi_tick(void *opaque)
     bool done = false, end;
     Object *rx;
     VcapSrc v;
+    g_autofree uint32_t *xmap = NULL, *ymap = NULL;
+    uint32_t k;
 
     if (!(*reg(s, GCTRL1) & GCTRL1_CAPTURE) || !(*reg(s, CH_EN) & (1u << ch))) {
         s->field[ch] = 0;
@@ -1719,6 +1793,33 @@ static void vcap_vi_tick(void *opaque)
     v.cam = vcap_camera(s, ch, &rx);
     v.scene = vcap_scene(s, v.cam);
     v.obj = md_on(s, ch) && v.cam >= 0;
+    v.pic = NULL;
+    v.pic_i = 0;
+    if (s->pics[0]) {
+        uint32_t size = *reg(s, VI_CH_SIZE(ch)), h = (size >> 16) & 0x1FFF;
+
+        if (s->pics[1] && s->picture_period) {
+            v.pic_i = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                       (NANOSECONDS_PER_SECOND *
+                        (int64_t)s->picture_period)) & 1;
+        }
+        v.pic = s->pics[v.pic_i];
+        v.pic_w = s->pic_w;
+        v.pic_h = s->pic_h;
+        v.vw = MAX(size & 0x1FFF, 1u);
+        v.fh = MAX(v.prog ? h : 2 * h, 1u);
+        xmap = g_new(uint32_t, v.vw);
+        ymap = g_new(uint32_t, v.fh);
+        for (k = 0; k < v.vw; k++) {
+            xmap[k] = MIN((uint64_t)k * s->pic_w / v.vw, s->pic_w - 1);
+        }
+        for (k = 0; k < v.fh; k++) {
+            ymap[k] = MIN((uint64_t)k * s->pic_h / v.fh, s->pic_h - 1) *
+                      s->pic_w;
+        }
+        v.xmap = xmap;
+        v.ymap = ymap;
+    }
     f = v.prog ? 0 : s->field[ch] & 1;
     end = v.prog || f == 1;
     for (p = 0; p < VCAP_PATHS; p++) {
@@ -1884,6 +1985,7 @@ static void nvt_vcap316_reset(DeviceState *dev)
     memset(s->md_sts, 0, sizeof(s->md_sts));
     memset(s->md_dseq, 0, sizeof(s->md_dseq));
     memset(s->md_pscene, 0, sizeof(s->md_pscene));
+    memset(s->md_ppic, 0, sizeof(s->md_ppic));
     memset(s->field, 0, sizeof(s->field));
     for (ch = 0; ch < VCAP_CHS; ch++) {
         md_cache_free(&s->md_cache[ch]);
@@ -1930,9 +2032,62 @@ static void nvt_vcap316_init(Object *obj)
     }
 }
 
+/* a P6 PPM as Y, Cb, Cr planes, full-range BT.601 (once); one size */
+static bool vcap_pic_load(NvtVcap316State *s, const char *path,
+                          uint8_t **planes, Error **errp)
+{
+    g_autofree char *data = NULL;
+    gsize len;
+    unsigned w, h, max;
+    int at = 0;
+    size_t plane, o;
+    const uint8_t *rgb;
+    uint8_t *pl;
+
+    if (!g_file_get_contents(path, &data, &len, NULL) ||
+        sscanf(data, "P6 %u %u %u%n", &w, &h, &max, &at) != 3 ||
+        max != 255 || !w || !h || w > 8192 || h > 8192 ||
+        (gsize)at + 1 + (gsize)w * h * 3 > len) {
+        error_setg(errp, "nvt-vcap316: picture %s is not an 8-bit P6 PPM",
+                   path);
+        return false;
+    }
+    if (s->pics[0] && (w != s->pic_w || h != s->pic_h)) {
+        error_setg(errp, "nvt-vcap316: picture %s is not %ux%u", path,
+                   s->pic_w, s->pic_h);
+        return false;
+    }
+    s->pic_w = w;
+    s->pic_h = h;
+    plane = (size_t)w * h;
+    rgb = (const uint8_t *)data + at + 1;
+    pl = g_malloc(plane * 3);
+    for (o = 0; o < plane; o++) {
+        int r = rgb[3 * o], g = rgb[3 * o + 1], b = rgb[3 * o + 2];
+
+        pl[o] = (77 * r + 150 * g + 29 * b + 128) >> 8;
+        pl[plane + o] = MIN(MAX(((-43 * r - 85 * g + 128 * b + 128) >> 8) +
+                                128, 0), 255);
+        pl[2 * plane + o] = MIN(MAX(((128 * r - 107 * g - 21 * b + 128) >> 8) +
+                                    128, 0), 255);
+    }
+    *planes = pl;
+    return true;
+}
+
 static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
 {
     NvtVcap316State *s = NVT_VCAP316(dev);
+
+    if (s->picture_alt && !s->picture) {
+        error_setg(errp, "nvt-vcap316: picture-alt without picture");
+        return;
+    }
+    if ((s->picture && !vcap_pic_load(s, s->picture, &s->pics[0], errp)) ||
+        (s->picture_alt &&
+         !vcap_pic_load(s, s->picture_alt, &s->pics[1], errp))) {
+        return;
+    }
 
     /* NA51103 decodes the 0x1A000 DT window and uses 0x17000 of it */
     s->regs_size = s->na51068 ? VCAP_REGS_68 : VCAP_REGS;
@@ -1944,6 +2099,9 @@ static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
 
 static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_UINT32("fps", NvtVcap316State, fps, 25),
+    DEFINE_PROP_STRING("picture", NvtVcap316State, picture),
+    DEFINE_PROP_STRING("picture-alt", NvtVcap316State, picture_alt),
+    DEFINE_PROP_UINT32("picture-period", NvtVcap316State, picture_period, 0),
     DEFINE_PROP_BOOL("na51068", NvtVcap316State, na51068, false),
     DEFINE_PROP_LINK("ahd", NvtVcap316State, ahd[0], TYPE_XM_AHD, Object *),
     DEFINE_PROP_LINK("ahd1", NvtVcap316State, ahd[1], TYPE_XM_AHD, Object *),
