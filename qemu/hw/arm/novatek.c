@@ -31,6 +31,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/bitbang_i2c.h"
 #include "hw/i2c/image-sensor.h"
+#include "hw/qdev-clock.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
 #include "hw/intc/arm_gic.h"
@@ -512,6 +513,7 @@ struct NvtMachineState {
     uint32_t boot_strap;
     uint32_t flash_jedec;
     char *sensor;
+    char *ptz;
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
     char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
@@ -1838,7 +1840,9 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     qemu_irq pic[NVT_NUM_IRQ - 32];
     DeviceState *mp, *dev, *flash, *cg, *gpio, *ife = NULL;
     DeviceState *sensor = NULL;
+    DeviceState *top;
     I2CBus *i2c0 = NULL;
+    I2CBus *i2c2 = NULL;
     SysBusDevice *mpbus;
     unsigned int smp_cpus = machine->smp.cpus;
     ARMCPU *cpu[2];
@@ -1932,13 +1936,15 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
 
     sysbus_create_simple("l2x0", NVT_L2_BASE, NULL);
 
-    dev = qdev_new("nvt-top");
+    cg = qdev_new("nvt-cg");
+    top = dev = qdev_new("nvt-top");
     qdev_prop_set_uint32(dev, "chip-id", c->chip_id);
     qdev_prop_set_uint32(dev, "strap", nms->boot_strap);
+    /* SP2_CLK goes out through the pad multiplexer */
+    qdev_connect_clock_in(dev, "sp2-clk", qdev_get_clock_out(cg, "sp2-clk"));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NVT_TOP_BASE, 1);
 
-    cg = qdev_new("nvt-cg");
     /* nvt-cg "layout": where the die keeps its PLL ratio registers */
     if (c->na51055) {
         qdev_prop_set_uint8(cg, "layout", c->chip_id == 0x4821 ? 1 : 2);
@@ -2082,7 +2088,48 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
                                    pic[nvt_i2c_irq(n)]);
         if (n == 0) {
             i2c0 = (I2CBus *)qdev_get_child_bus(dev, "i2c");
+        } else if (n == 2) {
+            i2c2 = (I2CBus *)qdev_get_child_bus(dev, "i2c");
         }
+    }
+
+    /*
+     * ptz=ms32006: the pan / tilt head of the Reolink E340, as
+     * /machine/ptz-chip.  An MS32006 at 0x10 on I2C 2 steps the pan motor
+     * (A, 7360 steps of travel) and the tilt motor (B, 1240 steps, wired
+     * the other way round) between hard stops, and pulses the IR-cut
+     * filter coil, bit 3 of its register 9 for day and bit 2 for night.
+     * Its reference clock is SP2_CLK on D_GPIO4, so it runs only while
+     * the guest has that clock enabled (nvt-cg) and routed to the pad
+     * (nvt-top).  The head starts mid-travel.  The travel is the stock
+     * firmware's figure and has not been measured, so -global
+     * ms32006.travel-a=... overrides these defaults.
+     */
+    if (nms->ptz && !strcmp(nms->ptz, "ms32006") && !c->na51055) {
+        I2CSlave *m = i2c_slave_new("ms32006", 0x10);
+        DeviceState *d = DEVICE(m);
+
+        object_property_add_child(OBJECT(machine), "ptz-chip", OBJECT(m));
+        qdev_prop_set_uint32(d, "travel-a", 7360);
+        qdev_prop_set_uint32(d, "travel-b", 1240);
+        qdev_prop_set_bit(d, "invert-b", true);
+        qdev_prop_set_string(d, "ircut-name-lo", "night");
+        qdev_prop_set_string(d, "ircut-name-hi", "day");
+        qdev_prop_set_globals(d);
+        qdev_connect_clock_in(d, "clk",
+                              qdev_get_clock_out(top, "sp2-clk-pad"));
+        i2c_slave_realize_and_unref(m, i2c2, &error_fatal);
+        object_property_set_int(OBJECT(m), "pos-a",
+                                object_property_get_uint(OBJECT(m),
+                                    "travel-a", &error_fatal) / 2,
+                                &error_fatal);
+        object_property_set_int(OBJECT(m), "pos-b",
+                                object_property_get_uint(OBJECT(m),
+                                    "travel-b", &error_fatal) / 2,
+                                &error_fatal);
+    } else if (nms->ptz && strcmp(nms->ptz, "none")) {
+        error_report("novatek: ptz=%s: ms32006 (NT9856x) or none", nms->ptz);
+        exit(1);
     }
     if (nms->sensor && !strcmp(nms->sensor, "imx415")) {
         sensor = DEVICE(i2c_slave_new("hisi-imx415", 0x1A));
@@ -2299,6 +2346,29 @@ static void nvt_machine_set_sensor(Object *obj, const char *value,
     s->sensor = g_strdup(value);
 }
 
+static char *nvt_machine_get_ptz(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->ptz);
+}
+
+static void nvt_machine_set_ptz(Object *obj, const char *value, Error **errp)
+{
+    NvtMachineState *s = NVT_MACHINE(obj);
+
+    g_free(s->ptz);
+    s->ptz = g_strdup(value);
+}
+
+/* ptz= is read by novatek_common_init() alone, so only its machines have it */
+static void nvt_machine_add_ptz(ObjectClass *oc)
+{
+    object_class_property_add_str(oc, "ptz",
+        nvt_machine_get_ptz, nvt_machine_set_ptz);
+    object_class_property_set_description(oc, "ptz",
+        "Pan / tilt head (none, ms32006: the stepper driver on I2C 2 with "
+        "its head and IR-cut filter, as on the Reolink E340); default none");
+}
+
 static void nvt_machine_get_flash_jedec(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -2479,6 +2549,7 @@ type_init(nvt_machine_register_types)
         mc->default_ram_size = config.ram_size_default;              \
         mc->max_cpus = nvt_num_cpus(&config);                        \
         mc->default_cpus = nvt_num_cpus(&config);                    \
+        nvt_machine_add_ptz(OBJECT_CLASS(mc));                       \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \
                             tag##_class_init, false,                  \

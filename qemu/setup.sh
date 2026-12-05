@@ -363,6 +363,7 @@ cp qemu/include/hw/i2c/image-sensor.h "$QEMU_DIR/include/hw/i2c/"
 cp qemu/hw/i2c/image-sensor.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imx323.c             "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/os04d10.c            "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/ms32006.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-sp2305.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-mis2006.c      "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-nvp6124b.c     "$QEMU_DIR/hw/i2c/"
@@ -1641,6 +1642,15 @@ if ! grep -q "'image-sensor.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'neowine-alpu.c', 'nextchip-nvp1104.c', 'hisi-gpio-i2c.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
         >> "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added the image sensors"
+fi
+# The MS32006 stepper driver: Ingenic's motor= and Novatek's ptz= attach
+# the one model.  A tree from before that has ingenic-ms32006.c instead.
+sed -i "/'ingenic-ms32006.c'/d" "$QEMU_DIR/hw/i2c/meson.build"
+rm -f "$QEMU_DIR/hw/i2c/ingenic-ms32006.c"
+if ! grep -q "'ms32006.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('ms32006.c'))" \
+        >> "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added ms32006.c"
 fi
 if ! grep -q "'sensor-sync.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'image-sensor.c', /'image-sensor.c', 'sensor-sync.c', /" \

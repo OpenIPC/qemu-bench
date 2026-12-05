@@ -1850,9 +1850,9 @@ def test_motor_ms41929(qt):
     qt.writel(SSI0 + 0x04, 0)
 
 
-def test_motor_ms32006(qt):
-    print('ingenic-ms32006 (sample_motor_i2c on I2C1)')
-    i2c1 = I2C0 + 0x1000
+def test_motor_ms32006(qt, chip='/machine/motor-chip', i2c1=I2C0 + 0x1000,
+                       what='ms32006 (sample_motor_i2c on I2C1)'):
+    print(what)
     qt.writel(i2c1 + 0x6C, 0)
     qt.writel(i2c1 + 0x04, 0x10)
     qt.writel(i2c1 + 0x6C, 1)
@@ -1863,7 +1863,7 @@ def test_motor_ms32006(qt):
         qt.writel(i2c1 + 0x10, v | (1 << 10) | (1 << 9))
 
     rd = lambda r: i2c_read_reg(qt, i2c1, 0x10, r)[0]
-    pos = lambda m: qt.qom_get('/machine/motor-chip', 'pos-' + m)
+    pos = lambda m: qt.qom_get(chip, 'pos-' + m)
     wr(0x00, 0x01)
     # motor A: 100 pps (24 MHz / 100 / 128 = 1875), 50 steps clockwise
     wr(0x01, 1875 & 0xff)
@@ -1878,6 +1878,17 @@ def test_motor_ms32006(qt):
     qt.step(500 * 1000 * 1000)
     check('the run ends at 50, bit 7 clears', (pos('a'), rd(0x09) & 0x80),
           (50, 0))
+    # i2cmotor_stop: a count of 0, then register 9 written back as read
+    wr(0x03, 50)
+    wr(0x04, 0x80)
+    wr(0x09, 0x80)
+    qt.step(100 * 1000 * 1000)
+    wr(0x04, 0x00)
+    wr(0x09, rd(0x09))
+    check('stopped 10 steps into a run of 50', (pos('a'), rd(0x09) & 0x80),
+          (60, 0))
+    qt.step(500 * 1000 * 1000)
+    check('and stays there', pos('a'), 60)
     # motor B: 20 steps counter-clockwise
     wr(0x05, 1875 & 0xff)
     wr(0x06, 1875 >> 8)
@@ -1886,8 +1897,140 @@ def test_motor_ms32006(qt):
     wr(0x09, 0x40 | 0x04)
     qt.step(1000 * 1000 * 1000)
     check('motor B -20, IR-cut one way', (pos('b'),
-          qt.qom_get('/machine/motor-chip', 'ircut')), (-20, 'cw'))
+          qt.qom_get(chip, 'ircut')), (-20, 'cw'))
     qt.writel(i2c1 + 0x6C, 0)
+
+
+def _ms32006_v1_stream(src, dst, ctrl=0):
+    """src, a stream taken during a run of motor A, with its
+    ingenic-ms32006 section as the model before version 2 wrote it: the
+    same fields up to the run timer, the run bits kept in register 9.
+    ctrl is ORed into register 0.  Returns the section's version in src,
+    0 if it has none."""
+    data = bytearray(open(src, 'rb').read())
+    name = b'ingenic-ms32006'
+    at = data.find(bytes([len(name)]) + name)
+    if at < 0:
+        return 0
+    # QEMU_VM_SECTION_FULL, section id, name, instance id, version
+    sid = data[at - 4:at]
+    ver_at = at + 1 + len(name) + 4
+    version = struct.unpack('>I', data[ver_at:ver_at + 4])[0]
+    body = ver_at + 4
+    end = data.find(b'\x7e' + sid, body + 69)     # QEMU_VM_SECTION_FOOTER
+    # I2CSlave, regs[16], ptr, nbytes, ptr_only, stopped,
+    # m[2] { pos, left, dir, last_ns }, the run timer
+    v1 = data[body:body + 69]
+    v1[1 + 9] |= 0x80                           # motor A was running
+    v1[1 + 0] |= ctrl
+    data[ver_at:ver_at + 4] = struct.pack('>I', 1)
+    data[body:end] = v1
+    open(dst, 'wb').write(data)
+    return version
+
+
+def test_motor_ms32006_migration(qemu, tmp):
+    """a run of motor A across a migration, and a stream in the layout
+    the model had as ingenic-ms32006 before it served Novatek too"""
+    print('ingenic-ms32006 migration (version 2, and a version 1 stream)')
+    i2c1 = I2C0 + 0x1000
+    out = os.path.join(tmp, 'mig-ms32006')
+    old = os.path.join(tmp, 'mig-ms32006-v1')
+    paused = os.path.join(tmp, 'mig-ms32006-v1-paused')
+    machine = 't23,motor=ms32006'
+
+    def bus(qt):
+        qt.writel(i2c1 + 0x6C, 0)
+        qt.writel(i2c1 + 0x04, 0x10)
+        qt.writel(i2c1 + 0x6C, 1)
+
+    def wr(qt, r, v):
+        qt.writel(i2c1 + 0x10, r)
+        qt.writel(i2c1 + 0x10, v | (1 << 10) | (1 << 9))
+
+    rd = lambda qt, r: i2c_read_reg(qt, i2c1, 0x10, r)[0]
+    pos = lambda qt: qt.qom_get('/machine/motor-chip', 'pos-a')
+
+    qt = QTest(qemu, machine)
+    bus(qt)
+    wr(qt, 0x00, 0x01)
+    wr(qt, 0x01, 1875 & 0xff)                   # 100 pps at 24 MHz
+    wr(qt, 0x02, 1875 >> 8)
+    wr(qt, 0x03, 50)
+    wr(qt, 0x04, 0x80)
+    wr(qt, 0x09, 0x80)
+    now = int(qt.cmd('clock_step %d' % (250 * 1000 * 1000)).split()[1])
+    check('the source: 25 of 50 steps', pos(qt), 25)
+    qt.qmp('migrate', uri='exec:cat > %s' % out)
+    for _ in range(100):
+        if qt.qmp('query-migrate').get('status') in ('completed', 'failed'):
+            break
+        time.sleep(0.1)
+    qt.close()
+    version = _ms32006_v1_stream(out, old)
+    check('the stream carries ingenic-ms32006 at version 2', version, 2)
+    if version != 2:
+        return
+    _ms32006_v1_stream(out, paused, 0x04)       # motor A's stop bit
+
+    for what, path in (('version 2', out), ('version 1', old)):
+        qt = QTest(qemu, machine, ['-incoming', 'exec:cat %s' % path])
+        try:
+            for _ in range(100):
+                if qt.qmp('query-status').get('status') != 'inmigrate':
+                    break
+                time.sleep(0.1)
+            qt.cmd('clock_set %d' % now)
+            bus(qt)
+            check('%s: loaded, mid-run at 25' % what,
+                  (qt.qmp('query-status').get('status'), pos(qt),
+                   rd(qt, 0x09)), ('running', 25, 0x80))
+            qt.step(250 * 1000 * 1000)
+            check('%s: the run ends at 50 on time' % what,
+                  (pos(qt), rd(qt, 0x09), rd(qt, 0x0B) & 0x80),
+                  (50, 0, 0x80))
+        finally:
+            qt.close()
+
+    # the earlier model held the run while the stop bit was set; this one
+    # drops it, as a stop written to it would
+    qt = QTest(qemu, machine, ['-incoming', 'exec:cat %s' % paused])
+    try:
+        for _ in range(100):
+            if qt.qmp('query-status').get('status') != 'inmigrate':
+                break
+            time.sleep(0.1)
+        qt.cmd('clock_set %d' % now)
+        bus(qt)
+        check('version 1, motor A stopped: loaded at 25, no run',
+              (qt.qmp('query-status').get('status'), pos(qt),
+               rd(qt, 0x09)), ('running', 25, 0))
+        qt.step(250 * 1000 * 1000)
+        check('version 1, motor A stopped: still at 25', pos(qt), 25)
+    finally:
+        qt.close()
+    os.unlink(out)
+    os.unlink(old)
+    os.unlink(paused)
+
+
+def test_motor_ingenic_ms32006(qemu):
+    """-device ingenic-ms32006, the name the chip had on its own"""
+    out = subprocess.run([qemu, '-M', 'none', '-device',
+                          'ingenic-ms32006,help'],
+                         capture_output=True, text=True, timeout=30)
+    known = 'ingenic-ms32006 options' in out.stdout
+    check('-device ingenic-ms32006 is a known device', known, True)
+    if not known:
+        return
+    # it lands on the last I2C bus created, I2C2 on the T23
+    qt = QTest(qemu, 't23', ['-device', 'ingenic-ms32006,address=0x10,id=old'])
+    try:
+        test_motor_ms32006(qt, '/machine/peripheral/old', I2C0 + 0x2000,
+                           'ingenic-ms32006 from -device, without a clock '
+                           'input: 24 MHz')
+    finally:
+        qt.close()
 
 
 def test_uart_dma(qt):
@@ -5102,6 +5245,8 @@ def main():
         qt = QTest(a.qemu, 't23,motor=ms32006')
         test_motor_ms32006(qt)
         qt.close()
+        test_motor_ingenic_ms32006(a.qemu)
+        test_motor_ms32006_migration(a.qemu, tmp)
         qt = QTest(a.qemu, 't20')
         test_aes(qt)
         test_tcu_pwm(qt)
