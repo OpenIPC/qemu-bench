@@ -383,6 +383,11 @@ typedef struct HisiSoCConfig {
     /* Extra SYSSTAT bits that read "SPI NAND" on a NAND flash-file boot,
      * where the SoC's strap is neither bit 6 nor bit 10 (set for all). */
     uint32_t        sysstat_nand_strap;
+    /* The SPI-NAND chip the FMC reports when the SoC's boards carry one
+     * other than the hisi-fmc default (GD5F1GM7): its READ_ID bytes and
+     * spare bytes per page, unless -global hisi-fmc.nand-jedec chose. */
+    uint32_t        fmc_nand_jedec;
+    uint32_t        fmc_nand_oob_size;
     /* Boot ROM UART-download protocol used in fastboot mode (no -kernel,
      * no flash).  false = the classic HiSilicon protocol (ROM sends 0x20,
      * host uploads DDR/SPL/U-Boot).  true = the HiSilicon V500 protocol
@@ -443,7 +448,8 @@ typedef struct HisiSoCConfig {
     /* CV200 VPSS node engine (hisi-vpss-v2) over the "hisi-vpss" bank:
      * its VIC line, 0 = the bank stays a stub */
     int             vpss_v2_irq;
-    uint32_t        vpss_v2_layout; /* hisi-vpss-v2 "layout": 1 = Hi3520DV200 */
+    uint32_t        vpss_v2_layout; /* hisi-vpss-v2 "layout": 1 = Hi3520DV200,
+                                       2 = Hi3536CV100 */
     /* CV200 VGS: the same node front end (a second hisi-vpss-v2), which
      * VPSS's extended channels go through; 0 = absent */
     hwaddr          vgs_v2_base;

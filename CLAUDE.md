@@ -197,13 +197,11 @@ and its protocol on 37777:
 ```bash
 python3 qemu-boot/dahua-pkg2flash.py DH_NVR2XXX-W-4KS2_MultiLang_V3.216.0000000.0.R.180705.bin dahua.bin
 qemu-system-arm -M hi3536cv100,flash-file=dahua.bin,gpio-high=0:0x38,codec=nau88c10 \
-    -global hisi-fmc.nand-jedec=0xEFAA21 -global hisi-fmc.nand-oob-size=64 \
     -global hisi-gmac.phy-id=0x1cc915 -global hisi-gmac.phy-bcast=on \
     -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.108:80
 ```
 
-Each option is the board, not a workaround. Its U-Boot knows no GD5F NAND
-(the W25N01GV ID). Its kernel accepts only PHY IDs it knows, and with no
+Each option is the board, not a workaround. Its kernel accepts only PHY IDs it knows, and with no
 `reg` in the DT PHY node it scans the bus and keeps an RTL8211 only at the
 broadcast address 0: the board's RTL8211EG is `phy-id=0x1cc915`,
 `phy-bcast=on`. `gpio-high=BANK:MASK` (any HiSilicon machine) straps GPIO
@@ -213,7 +211,43 @@ DHI-NVR2104-W-4KS2; all low is a DH-NVR2204-HDS3 and the application shows
 NAU88C10 at 0x1a (`nau88c10`, the NAU8810 register map). GPIO13_5 is the
 reset button (pulled up in the machine: held low, U-Boot erases the
 configuration and resets), SYSSTAT bit 8 the SPI NAND strap. The environment
-keeps `dh_keyboard=0`; at 1 the kernel turns its console off.
+keeps `dh_keyboard=0`; at 1 the kernel turns its console off. The machine's
+SPI NAND is a W25N01GV (`fmc_nand_jedec`): the vendor U-Boots' tables have
+no GD5F, the `hisi-fmc` default.
+
+**Xiongmai NVR (Hi3536C).** A NBD8025R-PL NOR dump (V4.03.R11.7601) boots
+the same machine to Sofia's GUI, web on 80 and DVRIP on 34567. Its U-Boot
+is a `u-boot-z` (LZMA at 0x4a00); a dump's environment (0x40000, 64 KiB) may
+be erased, and the kernel keeps its console off unless the XMINFO block
+U-Boot passes says `xmuart=0`; `xmauto=1` starts Sofia. Its DT straps the PHY
+at MDIO address 2. Work on a copy: `uboot-env.py` rewrites the file in
+place, and the guest writes to its flash file:
+
+```bash
+cp dump.bin nor.bin
+python3 qemu-boot/uboot-env.py --offset 0x40000 --size 0x10000 --uboot-at 0x4a00 \
+    nor.bin xmuart=0 xmauto=1
+qemu-system-arm -M hi3536cv100,flash-file=nor.bin -m 512M -global hisi-gmac.phy-addr=2 \
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.9:80
+```
+
+Its codec (an ES8310) and AT24C16 EEPROM sit on a GPIO-bit-banged I2C and
+are not modelled (they read 0xff). Its digital channels are gated by the
+board's burned HWID (Sofia `--burnHWID`, kept off the SPI NOR): without it
+the NVR is product 0x0 with no digital channel, and NetWork.RemoteDevice
+writes fail (DVRIP 606). A third vendor's NAND NVR, an owner's dump, boots as
+is to its setup wizard.
+
+A disk goes on the AHCI (port 0; `bus=ide.1` is port 1) with these two
+options added to the command line:
+
+```bash
+    -drive if=none,id=hd0,file=hdd.img,format=raw -device ide-hd,drive=hd0,bus=ide.0
+```
+
+Make it large and sparse (`truncate -s 500G`): Dahua's DHFS refuses one with too few
+clusters for its reserved area (a 2 GiB disk: "no enough space for
+rev_area"); a big one it formats, mounts and logs to, and "No HDD" goes.
 
 `test-vtund-tunnel.sh` boots the image twice on a QEMU socket network and
 runs each guest's script as PID 1 from the kernel command line
@@ -1036,8 +1070,16 @@ in this order:
   0x044 pending); the same decode core. Its VPSS is `hisi-vpss-v2`
   `layout` 1 (`vpss_v2_layout`, 0x20600000, SPI 37: next 0x3f0, START
   0x400, status 0x404, id 0x0e0, channel 0 at 0x0a0, enable CTRL bit 2).
+  The CV100's VPSS, unlike the DV100's, is a block of its own:
+  `hisi-vpss-v2` `layout` 2 (0x13110000, SPI 37; the CV200's MMIO with
+  the node's id at 0xf4 and mask at 0xfc, the source at 0x00c / 0x02c..
+  0x034, channel 0 at 0x0b8 / 0x0c4..0x0cc, its enable CTRL bit 0). The
+  CV100's VDEC gives 64x16 tiles by default (CFG1 bit 29 clear): tiles are
+  not modelled, `hisi-vdec` writes such a picture as lines YSTRIDE / 16
+  apart, a stand-in the VPSS reads as lines (`hisi-vgs` still skips a
+  tiled source). vigil's tiles show their cameras' pictures this way.
   `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o / chnl / vpss.ko on
-  both (pictures equal to ffmpeg's decode when built with libavcodec).
+  all three (pictures equal to ffmpeg's decode when built with libavcodec).
   The CV100's 2D engine `hisi-tde` (`tde_irq`, 0x13050000, SPI 32) is the
   node-list generation HiSTB calls tde_v1_0 (hi3536c_tde.ko's HAL stores
   the same fields): a node is the 42 operation registers its 64-bit update
