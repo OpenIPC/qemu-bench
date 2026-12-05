@@ -32,7 +32,11 @@
  *         during a run, the bit queues one more run, which starts when
  *         the current one ends [fw]: the vendor code starts every move
  *         with 20 steps at a low speed and writes the rest of the move,
- *         at full speed, within a millisecond of them
+ *         at full speed, within a millisecond of them.  A run bit
+ *         written with a count of 0, or with the output not armed, ends
+ *         the run, drops the queued one and starts the counter again.
+ *         The sample stops a motor that way, writing 0 to 0x04 / 0x08
+ *         and then register 9 back as it reads, run bit set [sdk]
  *   0x0A  reads 0x21 on a running chip and 0x00 on one without its
  *         clock [hw]; meaning unknown
  *   0x0B / 0x0C  motor A status: 0x0B bit 7 set once the chip has left
@@ -291,7 +295,7 @@ static void ms_load(Ms32006State *s, uint8_t v)
         m->next_dir = ((hi & DIR) ? -1 : 1) * (s->invert[i] ? -1 : 1);
         m->next_period = (s->regs[1 + 4 * i] | (s->regs[2 + 4 * i] << 8)) &
                          0x3fff;
-        if (m->left) {
+        if (m->left && m->next_left) {
             m->queued = 1;
         } else {
             ms_next_run(m);

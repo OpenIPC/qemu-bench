@@ -1878,6 +1878,17 @@ def test_motor_ms32006(qt, chip='/machine/motor-chip', i2c1=I2C0 + 0x1000,
     qt.step(500 * 1000 * 1000)
     check('the run ends at 50, bit 7 clears', (pos('a'), rd(0x09) & 0x80),
           (50, 0))
+    # i2cmotor_stop: a count of 0, then register 9 written back as read
+    wr(0x03, 50)
+    wr(0x04, 0x80)
+    wr(0x09, 0x80)
+    qt.step(100 * 1000 * 1000)
+    wr(0x04, 0x00)
+    wr(0x09, rd(0x09))
+    check('stopped 10 steps into a run of 50', (pos('a'), rd(0x09) & 0x80),
+          (60, 0))
+    qt.step(500 * 1000 * 1000)
+    check('and stays there', pos('a'), 60)
     # motor B: 20 steps counter-clockwise
     wr(0x05, 1875 & 0xff)
     wr(0x06, 1875 >> 8)

@@ -1004,11 +1004,16 @@ The model assumes the following. None of it is confirmed on a chip.
   starts slowly. One queued run is kept per motor, a later write replaces
   it, and the step counter starts again with each run. A status of `0xD0`
   seen on an E340 at the start of moves is read as bit 6 marking the
-  queued run. Writing a run bit with a count of zero queues an empty run.
+  queued run.
   The E340 stock firmware, run on this machine, does not settle the
   question. It reports its own pan position from the step counters, and
   that figure falls behind `pos-a` by about 60 steps on each jog with the
   queue, and by about 40 when a run bit loads at once instead.
+- A run bit written with a count of zero, or with the output not armed,
+  ends the current run, drops the queued one and starts the step counter
+  again. The Ingenic SDK's `sample_motor_i2c` stops a motor this way in
+  the middle of a run, and the model the Ingenic machines had before
+  this one ended the run the same way. No capture of the chip shows it.
 - The stop bits. To stop a jog the vendor code sets one, reads the status,
   writes a run of no steps and clears the bit. Here a stop bit drops the
   motor's run and its queued one, and keeps run bits from loading while
