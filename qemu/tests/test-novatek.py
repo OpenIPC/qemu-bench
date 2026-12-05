@@ -7,7 +7,8 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-top: the chip ID nvt_get_chip_id() and U-Boot read, pinmux
     storage;
   - nvt-cg: the PLL8 ratio and CPU clock select the clock driver turns
-    into periph_clk, which must be the 100 MHz QEMU's A9 timers tick at;
+    into periph_clk, which must be the 100 MHz QEMU's A9 timers tick at,
+    and stays there when U-Boot writes 960 MHz;
     PLL lock status following PLL_EN;
   - nvt-wdt: a CTRL write without the key is lost; an interrupt-mode
     expiry raises SPI 57 and the status write-back acknowledges it; a
@@ -16,6 +17,7 @@ plays the vendor drivers (docs/novatek.md):
     on C_GPIO 3 and a level-low one on D_GPIO 0 through SPI 24; the "out"
     lines follow the pad drivers through direction changes and a reset;
   - nvt-wdt on nt98332: NA51103's count at 12 MHz / 2048;
+  - nvt-cg on nt98332: NA51103's PLL0 at 0x4420 takes writes;
   - nvt-gpio with NA51103's layout on nt98332: DIR / SET / CLR at 0x30 /
     0x60 / 0x90, both CPUs' status words, interrupts 0 and 94 of its
     table;
@@ -294,6 +296,9 @@ def test_top_cg(qt):
     periph = 12000000 * ratio // 131072 // 8
     check('periph_clk = PLL8 / 8 within 1 kHz of 100 MHz',
           abs(periph - 100000000) < 1000, True)
+    qt.writel(CG + 0x4428, 0xA0)
+    check('a write of 960 MHz to PLL8 is dropped',
+          qt.readl(CG + 0x4428) & 0xFF, ratio >> 16)
     qt.writel(CG + 0x00, 0x00000100)
     check('PLL_STAT follows PLL_EN', qt.readl(CG + 0x04), 0x00000100)
 
@@ -353,6 +358,16 @@ def test_na51103_wdt(qemu_aarch64):
         qt.step(500 * 1000 * 1000)
         check('expired after 1.5 s', bool(qt.readl(wdt + 0x04) & (1 << 31)),
               True)
+    finally:
+        qt.close()
+
+
+def test_na51103_cg(qemu_aarch64):
+    print('nvt-cg (NA51103)')
+    qt = QTest(qemu_aarch64, 'nt98332')
+    try:
+        qt.writel(0x2F0024428, 0xA0)
+        check('a write to PLL0 holds', qt.readl(0x2F0024428) & 0xFF, 0xA0)
     finally:
         qt.close()
 
@@ -11829,6 +11844,7 @@ def run(args, tmp):
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
+        test_na51103_cg(args.qemu_aarch64)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,

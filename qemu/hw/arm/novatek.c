@@ -1942,6 +1942,8 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     /* nvt-cg "layout": where the die keeps its PLL ratio registers */
     if (c->na51055) {
         qdev_prop_set_uint8(cg, "layout", c->chip_id == 0x4821 ? 1 : 2);
+    } else {
+        qdev_prop_set_bit(cg, "keep-pll8", true);
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(cg), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(cg), 0, NVT_CG_BASE, 1);
