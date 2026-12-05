@@ -152,6 +152,10 @@ typedef struct AkTimer {
     ptimer_state *ptimer;
     uint32_t load;
     uint32_t ctrl2;
+    uint32_t feeds;             /* every FEED, counted */
+    uint32_t exp_feeds;         /* feeds at the last expiry */
+    uint32_t read_feeds;        /* feeds when CTRL2 last read as expired */
+    bool read_expired;          /* ... and no CLEAR since */
 } AkTimer;
 
 struct AkSysctrlState {
@@ -254,6 +258,7 @@ static void ak_timer_tick(void *opaque)
     AkTimer *t = opaque;
 
     t->ctrl2 |= TMR_STATUS;
+    t->exp_feeds = t->feeds;
     if (TMR_MODE(t->ctrl2) == TMR_MODE_ONESHOT) {
         ptimer_stop(t->ptimer);
     }
@@ -279,8 +284,28 @@ static void ak_timer_write_ctrl2(AkTimer *t, uint32_t val)
     /* The expired flag is the timer's; CLEAR and FEED are commands. */
     t->ctrl2 = (val & ~(TMR_CLEAR | TMR_FEED | TMR_STATUS)) |
                (old & TMR_STATUS);
+    /*
+     * CLEAR acknowledges the expiry the driver read, not one after it. The
+     * kernel's handler (ak_timer.c) reads CTRL2, runs the clockevent
+     * handler -- which programs the next one-shot with a FEED -- and only
+     * then writes back what it read with CLEAR. On the chip that window is
+     * a few instructions against a minimum delta of many more. Here the
+     * virtual clock runs on host time while the vCPU may not, so on a busy
+     * host the new one-shot could expire inside the window and the CLEAR
+     * wiped it: no tick ever again, and the guest idled in WFI for good
+     * (a whole board wedged, about one run in ten under load).
+     * So when the driver read the flag, then fed a new count, and that
+     * count has expired since, the CLEAR is the old expiry's and the new
+     * one stays pending. Any other CLEAR clears, as on the chip.
+     */
     if (val & TMR_CLEAR) {
-        t->ctrl2 &= ~TMR_STATUS;
+        if (!t->read_expired || (int32_t)(t->exp_feeds - t->read_feeds) <= 0) {
+            t->ctrl2 &= ~TMR_STATUS;
+        }
+        t->read_expired = false;
+    }
+    if (val & TMR_FEED) {
+        t->feeds++;
     }
     if ((val & TMR_FEED) || ((val ^ old) & TMR_EN)) {
         ak_timer_start(t);
@@ -414,6 +439,10 @@ static uint64_t ak_sysctrl_read(void *opaque, hwaddr offset, unsigned size)
             return t->load;
         }
         if (offset == base + 4) {
+            if (t->ctrl2 & TMR_STATUS) {
+                t->read_expired = true;
+                t->read_feeds = t->feeds;
+            }
             return t->ctrl2;
         }
     }
@@ -690,12 +719,16 @@ static const Property ak_sysctrl_properties[] = {
 
 static const VMStateDescription vmstate_ak_timer = {
     .name = "ak-sysctrl-timer",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_PTIMER(ptimer, AkTimer),
         VMSTATE_UINT32(load, AkTimer),
         VMSTATE_UINT32(ctrl2, AkTimer),
+        VMSTATE_UINT32_V(feeds, AkTimer, 2),
+        VMSTATE_UINT32_V(exp_feeds, AkTimer, 2),
+        VMSTATE_UINT32_V(read_feeds, AkTimer, 2),
+        VMSTATE_BOOL_V(read_expired, AkTimer, 2),
         VMSTATE_END_OF_LIST()
     }
 };
