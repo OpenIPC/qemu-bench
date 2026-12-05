@@ -87,7 +87,7 @@ From `nvt-basic.dtsi`, `nvt-peri.dtsi` and U-Boot's
 | SDIO 3 (eMMC host) | `0xF0510000` | 32 | `nvt-sdio`, an eMMC from `-drive if=sd,index=2` |
 | PWM | `0xF0210000` | 26 | `nvt-pwm` |
 | I2C 1 / 2 / 3 | `0xF0220000` / `0xF0350000` / `0xF03A0000` | 41 / 42 / 60 | `nvt-i2c` (`/dev/i2c-0..2`); `sensor=` puts a sensor on the first |
-| SPI 1 / 2 / 3 | `0xF0230000` / `0xF0320000` / `0xF0340000` | 35 / 36 / 37 | `nvt-spi` (`spi0..2`), empty buses |
+| SPI 1 / 2 / 3 | `0xF0230000` / `0xF0320000` / `0xF0340000` | 35 / 36 / 37 | `nvt-spi` (`spi0..2`); `lens=` puts a lens driver on the second |
 | USB 2.0 (FOTG200) | `0xF0600000`, alias `0xFF600000` | 27 | `nvt-usb`, host side; devices from `-device usb-*` |
 | OTP / eFuse | `0xF0660000` | | `nvt-otp`, blank |
 | Crypto (AES, DES, 3DES) | `0xF0620000` | 38 | `nvt-crypto` |
@@ -941,6 +941,102 @@ the chip-ID read (address write, repeated START, read), writes and reads
 that span two chunks, a NACK and its STOP, and the `i2cdetect` quick
 write.
 
+## Zoom and focus lens (`lens=an41908`)
+
+`-M nt98566,lens=an41908` attaches the zoom / focus lens of the Reolink
+E340 as `/machine/lens-chip`: an `an41908` lens driver on SPI 1
+(`0xF0320000`, `spi1`), the two stepper motors behind it, and its VD_FZ
+strobe on DSI_GPIO 3 (GPIO 227). The chip selects active high on the
+controller's CS pin, and `nvt-spi1` drives the CS input of the slave
+on its bus from SPICS_VALUE. The default is `lens=none`, and the bus
+is then empty.
+
+The E340's stock driver is `nvt_mtr_an41908.ko` (it calls itself
+`mtr_an41929`), set up by `mtr_an41908_OS05A10_YT3005.cfg`: SPI mode 3,
+8 bits, LSB first, CS active high, zoom on channel AB, focus on CD, VD_FZ
+on GPIO 227, no photo-interrupter or status pins. The AN41908A,
+MS41908 and MS41929 are one register-compatible family, and the model
+(`hw/ssi/an41908.c`) is generic. Its sources are the register tables
+published with the part, Rockchip's `ms41908.c` kernel driver, OpenIPC
+majestic-af's `act_ms41908.c`, and the stock driver with a trace of its
+start-up.
+
+| Register | Use |
+|---|---|
+| `0x00`..`0x0F` | the iris block: storage, except `0x0C` (IRSAD, the iris ADC), which is read-only and reads 0 |
+| `0x20` | [7:0] DT1, the start-point wait, in units of 8192 OSCIN cycles; the PWM fields are stored |
+| `0x22` / `0x27` | [7:0] DT2A / DT2B, each channel's start-point excitation wait, in the same units; the phase correction is stored |
+| `0x23` / `0x28` | the coils' peak pulse widths (drive current), stored |
+| `0x24` / `0x29` | [7:0] PSUM, the burst; bit 8 the direction; bit 10 the outputs on; brake (bit 9), LED (bit 11) and micro-step division ([13:12]) stored |
+| `0x25` / `0x2A` | INTCT, the step cycle |
+
+A frame is any number of three-byte triplets while CS is high: an address
+byte with bit 6 set for a read, then the value low byte first. Every
+register stores 16 bits and reads back. The stock driver writes the
+motor registers two to a frame.
+
+A falling edge on VD_FZ starts a burst on each channel from what its
+registers hold at that edge; 0x0B bit 9 (MODESEL_FZ) selects the rising
+edge instead. With the outputs on, the channel turns PSUM units, each
+1/32 of an electrical cycle and INTCT x 24 cycles of the 27 MHz OSCIN
+long, after the waits (DT1 + DT2) x 8192 cycles. Writes between edges
+wait for the next edge, and an edge with nothing rewritten repeats the
+burst. The stock driver's start-up moves are bursts of 240 units at INTCT 0x9C,
+33.28 ms each after 0.61 ms of waits, then PSUM 0 to stop and ENDIS 0 to
+release the motor.
+
+### The lens
+
+`/machine/lens-chip` has these properties (`qom-get`; the positions also
+take `qom-set`):
+
+| Property | |
+|---|---|
+| `zoom`, `focus` | aliases of `pos-ab` and `pos-cd`, the motor positions in PSUM units. A driver step is 16 units for zoom and 20 for focus (the configuration's gear ratios). Zoom runs 0..16704 (1044 steps) and focus 0..31000 (1550 steps), the configuration's `zoom_dis_max` and `focus_dis_max`. Focus counts up with bit 8 set; zoom is wired the other way round, as the configuration's `zoom_pos_dir` says. The lens starts mid-travel and keeps its place across a machine reset |
+| `lost-ab`, `lost-cd` | units driven into a stop since the position was last set |
+| `moving-ab`, `moving-cd` | a burst in progress |
+| `cut-ab`, `cut-cd` | bursts cut short by the next edge, each also logged under `-d guest_errors` |
+| `travel-ab`, `travel-cd`, `invert-ab`, `invert-cd`, `oscin` | the stops, the wiring and the chip's clock, settable with `-global an41908.<name>=...` |
+
+### What the stock firmware does with it
+
+On the stock firmware twin with `lens=an41908` (emulator-observed only):
+the driver's start-up writes the same 700 transfers as on an empty bus,
+and every read-back now returns what was written. It homes focus with
+1705 steps toward 0 and 51 more at low current, then drives it out 1010
+steps; it homes zoom with 1148 steps and 34 more toward its stop and
+leaves it there. From mid-travel that leaves zoom at 0 and focus at
+20200, with 10560 and 19620 units lost into the stops. The driver waits
+longer than each burst, so no edge cuts one short. The autofocus module
+then searches focus in bursts of 80 to 180 units.
+
+The application's API reports zoom 0..32 and focus 0..211. Under the
+model one zoom unit is 512 PSUM units, and focus reads about 211 less
+the position over 100. `StartZoomFocus` with `ZoomPos` moves zoom 3
+steps per VD_FZ while the driver moves focus along its zoom curve, and
+the autofocus runs afterwards; `FocusPos` moves focus alone, and
+`GetZoomFocus` then reports the position asked for. At `ZoomPos` 32 the
+focus curve and the autofocus drove focus 100 units into its stop at 0.
+
+### Not known
+
+- The travel. 1044 and 1550 steps are the stock configuration's figures,
+  and the driver homes over 110 % of them. Whether the near focus stop
+  leaves the room the tele end asks for is open.
+- Which VD_FZ edge starts a burst with MODESEL_FZ clear (falling here,
+  following earlier readings of the family, none measured), and what an
+  edge in the middle of a burst does (here it stops the burst where it
+  is and starts the next).
+- That the two start-point waits run one after the other.
+- The reset values and whether a reset keeps the registers (they are
+  cleared here), BRAKE, the iris block, the PLS1 / PLS2 outputs set up by
+  0x21, and the RSTB pin.
+- OSCIN on the board: 27 MHz is the figure the stock driver works out
+  INTCT for.
+
+`test-novatek.py` covers the start-up writes and read-backs, a burst on
+each channel with its timing, and an end stop.
+
 ## SPI
 
 `nvt-spi` is the general-purpose SPI master `spi-na51055.c` drives
@@ -986,7 +1082,8 @@ driver wrote; clock mode and the bit order within a byte are left to the
 slave model. The interrupt and `cs` lines are driven again after a
 migration.
 
-Nothing is attached, and an empty bus reads 0. The CS input of the slave
+Nothing is attached unless `lens=an41908` puts its lens driver on
+`spi1`, and an empty bus reads 0. The CS input of the slave
 with `cs` 0 on the bus follows SPICS_VALUE as `cs` does, so a slave
 added from the command line with `-device …,bus=spi` sees each command
 start and end. Both carry the pin level, and the slave model's polarity
@@ -998,7 +1095,8 @@ returns, so a firmware that loads an SPI device driver at boot hangs in
 that `insmod`. The E340's stock firmware does this with its lens-motor
 driver, `nvt_mtr_an41908.ko` (AN41908 on bus 1, mode 3, LSB first, CS
 active high). On an empty bus that driver reads zeros back, does not
-treat them as an error, and returns.
+treat them as an error, and returns. `lens=an41908` gives it the chip,
+and the driver then sends its focus and zoom start-up moves to it.
 
 NA51055 has the same block (`na51055-clk.c` lists the same three
 addresses, and two more), but no device tree here gives its interrupts,
@@ -2361,8 +2459,7 @@ way: `bash qemu-boot/run-nt98562.sh -drive if=sd,format=raw,file=sd.img`.
 - The SPI masters' DMA mode (the driver uses it only with
   `dma-support = <1>`; the mode never starts, so such a tree would wait
   for its interrupt forever), their flash-status and gyro polling modes,
-  the clock rate and sample delay, and any slave: no AN41908 motor
-  driver, so no lens position.
+  the clock rate and sample delay.
 - PWM micro-step (motor) mode, the cycle counters (CCNT), and the clock
   generator's real PWM dividers (cycle runs are timed at a nominal 30 MHz).
 - The Novatek timer's other cores (its DST routing and their status

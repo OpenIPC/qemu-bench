@@ -379,6 +379,7 @@ cp qemu/hw/i2c/hisi-i2c-dw.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/dw-i2c.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/ssi/hisi-spi.c          "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/ssi/hisi-imx122.c       "$QEMU_DIR/hw/ssi/"
+cp qemu/hw/ssi/an41908.c            "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/arm/axera.c              "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/axera.h      "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/misc/axera-eip130.c      "$QEMU_DIR/hw/misc/"
@@ -1641,6 +1642,12 @@ if ! grep -q "'image-sensor.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'neowine-alpu.c', 'nextchip-nvp1104.c', 'hisi-gpio-i2c.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
         >> "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added the image sensors"
+fi
+# The AN41908A-family lens driver: any machine with an SSI bus may attach it.
+if ! grep -q "'an41908.c'" "$QEMU_DIR/hw/ssi/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_SSI', if_true: files('an41908.c'))" \
+        >> "$QEMU_DIR/hw/ssi/meson.build"
+    echo "  hw/ssi/meson.build: added an41908.c"
 fi
 if ! grep -q "'sensor-sync.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'image-sensor.c', /'image-sensor.c', 'sensor-sync.c', /" \
