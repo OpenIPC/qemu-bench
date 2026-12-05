@@ -948,6 +948,26 @@ the chip-ID read (address write, repeated START, read), writes and reads
 that span two chunks, a NACK and its STOP, and the `i2cdetect` quick
 write.
 
+## Reolink E340 (`board=reolink-566sd664m5mp`)
+
+`-M nt98566,board=reolink-566sd664m5mp` is the Reolink E340, named by its
+hardware ID. It sets `sensor=os05a10`, `ptz=ms32006` and `lens=an41908`
+(an explicit `sensor=`, `ptz=` or `lens=`, `none` included, overrides
+them) and releases the reset key.
+The default is `board=none`, and only nt98566 has the option.
+
+The reset key is DSI_GPIO 1 (pin 225), active low behind a pull-up, so
+the board holds it at 1. The stock U-Boot requests it as `reset_key`,
+prints `gpio:225 key_val:<level>` and erases the `para` partition, where
+the firmware keeps its settings, when it reads 0. With the key released,
+an image made from a camera's flash dump boots with that camera owner's
+settings and credentials, as the camera itself would. To start from
+factory settings, fill `para` in the image with `0xFF`: the 4 MiB at
+flash offset `0x1F80000`, the same file offset in an image of the data
+alone. In an image with the OOB every 2 KiB page takes 2112 bytes, so
+`para` is the `0x420000` bytes at file offset `0x207C000`, its OOB
+included.
+
 ## Pan / tilt and the IR-cut filter (`ptz=ms32006`)
 
 `-M nt98566,ptz=ms32006` attaches the pan / tilt head of the Reolink E340
