@@ -4555,6 +4555,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51090", m->media_na51090);
+    qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00600000));

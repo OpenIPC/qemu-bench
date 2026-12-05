@@ -46,7 +46,14 @@
  * data bounded by 0x20EC (eced_max_dec_len; see nvt_hevc_prefix()) -- and,
  * built with
  * libavcodec, decodes it and writes the picture to 0x1040 (Y) and 0x1044
- * (UV interleaved), at the strides in 0x1008 ([15:0] Y, [31:16] UV).
+ * (the chroma pairs), at the strides in 0x1008 ([15:0] Y, [31:16] UV).
+ * The pairs, here and in the reduced copies, are Cb Cr -- or Cr Cb with
+ * yuv420-nv21=on, which the NA51068 and NA51103 machines set: HDAL's
+ * YUV420 is NV21 on those chips (the NT9832x SDK's vendor_common.h), and
+ * the vendor flows hand a decoded picture to the VPE with no UV swap
+ * (its swap bit stays clear on a bound decoder -> VPE path, measured
+ * with the stock NVR firmware) for the display, which shows the
+ * capture's NV21 pictures the same way.
  * Each picture goes to the buffers of the job whose packet coded it (the
  * job's registers are kept until then): libavcodec returns pictures in
  * display order, held back for reordering, while the hardware writes a
@@ -309,6 +316,7 @@ struct NvtH26xDecState {
     bool trace;
     bool na51090;
     bool na51068;
+    bool nv21;                          /* 4:2:0 chroma pairs Cr first */
     bool hevc_16x2;                     /* H.265 output as 16x2 tiles */
     bool check;                         /* check the register images */
     NvtDecCheck *chk;                   /* not migrated: from the IRAPs */
@@ -546,6 +554,15 @@ static void nvt_h26xdec_put_tiled(hwaddr base, uint32_t line_ofs,
     }
 }
 
+/*
+ * The plane (of libavcodec's YUV 4:2:0: 1 U, 2 V) whose sample is the
+ * first of a chroma pair: Cb, or Cr with yuv420-nv21
+ */
+static int nvt_h26xdec_c0(const NvtH26xDecState *s)
+{
+    return s->nv21 ? 2 : 1;
+}
+
 static void nvt_h26xdec_put_picture_tiled(NvtH26xDecState *s, AVFrame *f,
                                           uint32_t ofs)
 {
@@ -553,6 +570,7 @@ static void nvt_h26xdec_put_picture_tiled(NvtH26xDecState *s, AVFrame *f,
     int w = f->width & ~1, h = f->height & ~1, r, x;
     g_autofree const uint8_t **rows = g_new(const uint8_t *, h);
     g_autofree uint8_t *c = g_malloc((size_t)w * (h / 2));
+    int c0 = nvt_h26xdec_c0(s), c1 = 3 - c0;
 
     if (s->trace) {
         qemu_log("nvt-h26xdec: job %u picture %dx%d 16x2 -> y %08" HWADDR_PRIx
@@ -567,8 +585,8 @@ static void nvt_h26xdec_put_picture_tiled(NvtH26xDecState *s, AVFrame *f,
         uint8_t *l = c + (size_t)r * w;
 
         for (x = 0; x < w / 2; x++) {
-            l[2 * x] = f->data[1][r * f->linesize[1] + x];
-            l[2 * x + 1] = f->data[2][r * f->linesize[2] + x];
+            l[2 * x] = f->data[c0][r * f->linesize[c0] + x];
+            l[2 * x + 1] = f->data[c1][r * f->linesize[c1] + x];
         }
         rows[r] = l;
     }
@@ -576,10 +594,11 @@ static void nvt_h26xdec_put_picture_tiled(NvtH26xDecState *s, AVFrame *f,
                           rows, h / 2, w);
 }
 
-/* The picture to the job's buffers: Y, then U and V interleaved. */
+/* The picture to the job's buffers: Y, then the chroma pairs. */
 static void nvt_h26xdec_put_picture(NvtH26xDecState *s,
                                     const NvtDecRegs *rs, AVFrame *f)
 {
+    int c0 = nvt_h26xdec_c0(s), c1 = 3 - c0;
     uint32_t stride = rs->stride ? *reg(s, rs->stride) : 0;
     uint32_t ys = (stride & 0xFFFF) >> rs->stride_shift;
     uint32_t cs = (stride >> 16) >> rs->stride_shift;
@@ -607,8 +626,8 @@ static void nvt_h26xdec_put_picture(NvtH26xDecState *s,
     line = g_malloc(w);
     for (r = 0; r < h / 2; r++) {
         for (x = 0; x < w / 2; x++) {
-            line[2 * x] = f->data[1][r * f->linesize[1] + x];
-            line[2 * x + 1] = f->data[2][r * f->linesize[2] + x];
+            line[2 * x] = f->data[c0][r * f->linesize[c0] + x];
+            line[2 * x + 1] = f->data[c1][r * f->linesize[c1] + x];
         }
         dma_memory_write(&address_space_memory, uv + (hwaddr)r * cs, line,
                          w & ~1, MEMTXATTRS_UNSPECIFIED);
@@ -616,12 +635,13 @@ static void nvt_h26xdec_put_picture(NvtH26xDecState *s,
 }
 
 /*
- * NA51068's reduced copy: nearest neighbour, Y then UV interleaved, a half
- * or a quarter each way (0x1894 bits 2 / 1; H.265 0x29D0 bits 16 / 17).
+ * NA51068's reduced copy: nearest neighbour, Y then the chroma pairs, a
+ * half or a quarter each way (0x1894 bits 2 / 1; H.265 0x29D0 bits 16 / 17).
  */
 static void nvt_h26xdec_put_sub68(NvtH26xDecState *s, const NvtDecRegs *rs,
                                   AVFrame *f)
 {
+    int c0 = nvt_h26xdec_c0(s), c1 = 3 - c0;
     uint32_t ctrl = *reg(s, rs->sub_ctrl);
     bool hq = rs->hevc ? (ctrl >> 16) & 1 : (ctrl >> 2) & 1;
     bool vq = rs->hevc ? (ctrl >> 17) & 1 : (ctrl >> 1) & 1;
@@ -652,8 +672,8 @@ static void nvt_h26xdec_put_sub68(NvtH26xDecState *s, const NvtDecRegs *rs,
         for (x = 0; x < sw / 2; x++) {
             int sx = x * (f->width / 2) / (sw / 2);
 
-            line[2 * x] = f->data[1][sr * f->linesize[1] + sx];
-            line[2 * x + 1] = f->data[2][sr * f->linesize[2] + sx];
+            line[2 * x] = f->data[c0][sr * f->linesize[c0] + sx];
+            line[2 * x + 1] = f->data[c1][sr * f->linesize[c1] + sx];
         }
         dma_memory_write(&address_space_memory, uv + r * stride, line,
                          sw & ~1, MEMTXATTRS_UNSPECIFIED);
@@ -674,6 +694,7 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
                                 AVFrame *f)
 {
     static const uint8_t eighths[] = { 2, 4, 5, 6 };
+    int c0 = nvt_h26xdec_c0(s), c1 = 3 - c0;
     uint32_t ctrl = *reg(s, rs->sub_ctrl), code = (ctrl >> 8) & 0xF;
     hwaddr y = *reg(s, rs->sub_y), uv = *reg(s, rs->sub_y + 4);
     uint32_t ys = *reg(s, rs->sub_y + 8) & 0xFFFF;
@@ -728,8 +749,8 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
         for (x = 0; x < dw / 2; x++) {
             uint32_t sx = MIN(x * aw / dw, (uint32_t)(f->width / 2) - 1);
 
-            line[2 * x] = f->data[1][sr * f->linesize[1] + sx];
-            line[2 * x + 1] = f->data[2][sr * f->linesize[2] + sx];
+            line[2 * x] = f->data[c0][sr * f->linesize[c0] + sx];
+            line[2 * x + 1] = f->data[c1][sr * f->linesize[c1] + sx];
         }
         if (cmp) {
             /* an odd stand-in line keeps its last byte: give it one */
@@ -1423,6 +1444,7 @@ static const Property nvt_h26xdec_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtH26xDecState, trace, false),
     DEFINE_PROP_BOOL("na51090", NvtH26xDecState, na51090, false),
     DEFINE_PROP_BOOL("na51068", NvtH26xDecState, na51068, false),
+    DEFINE_PROP_BOOL("yuv420-nv21", NvtH26xDecState, nv21, false),
     /* the VPE reads them as its format 7 (VPE321: 6); off: raster */
     DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, true),
     /* the register image against the bitstream (nvt-h26xdec-check.c) */

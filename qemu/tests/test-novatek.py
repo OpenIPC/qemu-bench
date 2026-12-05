@@ -8827,6 +8827,12 @@ def test_h26xdec_check_h264(qemu, machine, dec):
         ok = (1, 0)
         check('an IDR whose words match its SPS / PPS: done',
               job(idr, 0, 0), ok)
+        if h26xdec_decodes(qemu):
+            # the yellow bar (x 8..15; U 16, V 146) above the counter: its
+            # chroma pair Cr first, as the chip's YUV420 (crcb())
+            check('the IDR\'s picture: the yellow bar\'s chroma pair, V U',
+                  qt.read(frames[0] + 64 * 48 + 64 + 8, 2),
+                  crcb(bytes([16, 146])))
         check('a P picture naming the IDR (POC 2, frame_num 1): done',
               job(p1, 1, 2, [(0, 0)]), ok)
         check('the next P with POC 6 (the stream says 4): an error, 0x1098 '
