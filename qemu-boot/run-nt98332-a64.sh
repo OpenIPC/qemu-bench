@@ -8,9 +8,10 @@
 #   FLASH=nor.bin [DISK=disk.img] [LAN=fake|none] bash qemu-boot/run-nt98332-a64.sh
 #
 # The stock application calls Xiongmai's cloud with the board's serial, so
-# the network gives it no way out (restrict=on): the board's static
-# 192.168.1.10 on 192.168.1.0/24, its web UI at http://127.0.0.1:8080/ and
-# NetIP (34567) at 127.0.0.1:34567.  LAN=fake also relays the IP camera's
+# the network gives it no way out (restrict=on, as run-nt98332.sh; OPEN_NET=1
+# lets the guest out on purpose): the board's static 192.168.1.10 on
+# 192.168.1.0/24, its web UI at http://127.0.0.1:8080/ and NetIP (34567) at
+# 127.0.0.1:34567.  LAN=fake also relays the IP camera's
 # address (192.168.1.20:554) to a qemu-boot/fake-ipcam.py on the host's
 # port FAKE_RTSP (18554); LAN=none gives the board no NIC at all.
 #
@@ -30,7 +31,8 @@ DISK=${DISK:-qemu-boot/sata-nt98332.img}
 if [ "${LAN:-}" = none ]; then
     NET=(-nic none)
 else
-    USER=user,net=192.168.1.0/24,host=192.168.1.1,dhcpstart=192.168.1.10,restrict=on
+    USER=user,net=192.168.1.0/24,host=192.168.1.1,dhcpstart=192.168.1.10
+    [ "${OPEN_NET:-}" = 1 ] || USER+=",restrict=on"
     USER+=",hostfwd=tcp:127.0.0.1:8080-192.168.1.10:80"
     USER+=",hostfwd=tcp:127.0.0.1:34567-192.168.1.10:34567"
     if [ "${LAN:-}" = fake ]; then
