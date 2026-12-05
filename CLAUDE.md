@@ -1063,8 +1063,16 @@ in this order:
   0x044 pending); the same decode core. Its VPSS is `hisi-vpss-v2`
   `layout` 1 (`vpss_v2_layout`, 0x20600000, SPI 37: next 0x3f0, START
   0x400, status 0x404, id 0x0e0, channel 0 at 0x0a0, enable CTRL bit 2).
+  The CV100's VPSS, unlike the DV100's, is a block of its own:
+  `hisi-vpss-v2` `layout` 2 (0x13110000, SPI 37; the CV200's MMIO with
+  the node's id at 0xf4 and mask at 0xfc, the source at 0x00c / 0x02c..
+  0x034, channel 0 at 0x0b8 / 0x0c4..0x0cc, its enable CTRL bit 0). The
+  CV100's VDEC gives 64x16 tiles by default (CFG1 bit 29 clear): tiles are
+  not modelled, `hisi-vdec` writes such a picture as lines YSTRIDE / 16
+  apart, a stand-in the VPSS reads as lines (`hisi-vgs` still skips a
+  tiled source). vigil's tiles show their cameras' pictures this way.
   `qemu/tests/test-hisi-vdec.py` plays vfmw and vgs.o / chnl / vpss.ko on
-  both (pictures equal to ffmpeg's decode when built with libavcodec).
+  all three (pictures equal to ffmpeg's decode when built with libavcodec).
   The CV100's 2D engine `hisi-tde` (`tde_irq`, 0x13050000, SPI 32) is the
   node-list generation HiSTB calls tde_v1_0 (hi3536c_tde.ko's HAL stores
   the same fields): a node is the 42 operation registers its 64-bit update

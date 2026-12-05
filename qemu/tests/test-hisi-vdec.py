@@ -26,6 +26,10 @@ pending), the H.264 pictures on the VEDU (0x20620000, SPI 40) from
 chnl's 64-byte slice list, status bit 8; and its VPSS node engine
 (hisi-vpss-v2 layout 1, SPI 37) scaling a picture into channel 0.
 
+And the Hi3536CV100's VPSS (0x13110000, SPI 37), a node engine of its own
+(hisi-vpss-v2 layout 2): channel 0 left alone while CTRL bit 0 is clear,
+then a picture scaled into it.
+
     python3 qemu/tests/test-hisi-vdec.py [--qemu PATH]
 """
 import argparse
@@ -58,6 +62,7 @@ LIST, UP, PIC, SLICES, REPORT = (DRAM + 0x0f00000, DRAM + 0x0f10000,
 SRC, RING, OUT = DRAM + 0x1000000, DRAM + 0x2010000, DRAM + 0x3000000
 
 W, H, FRAMES = 176, 144, 12
+TILED = False       # CFG1 bit 29 clear: VDEC's 64x16 tiles (the CV100's)
 
 failures = 0
 
@@ -270,7 +275,7 @@ def vdh_job(qt, ring, hevc, slices, raw_len, job, stats):
                   if k + 1 < len(msgs) else 0)
     qt.writel(PIC + (63 if hevc else 9) * 4, SLICES)
     qt.write(REPORT, b'\xee' * 0x40)
-    regs = ((V_CFG0, mbw * mbh - 1), (V_CFG1, 1 << 29), (V_AVM, PIC),
+    regs = ((V_CFG0, mbw * mbh - 1), (V_CFG1, 0 if TILED else 1 << 29), (V_AVM, PIC),
             (V_VAM, REPORT), (V_BASE, base), (V_YST, OUT),
             (V_YSTRIDE, stride * 16), (V_UVOFF, stride * mbh * 16),
             (V_MODE, 2 if hevc else 3), (V_INT, 0xffffffff),
@@ -353,12 +358,17 @@ def read_picture(qt, stride, rows):
     return Y + bytes(U) + bytes(V)
 
 
-def test_codec(args, hevc, decode, machine='hi3536dv100'):
+def test_codec(args, hevc, decode, machine='hi3536dv100', tiled=False):
+    """tiled: the pictures asked for in tiles come out as hisi-vdec's
+    stand-in, the same lines"""
+    global TILED
+    TILED = tiled
     name = 'H.265' if hevc else 'H.264'
     use_machine(machine)
-    print('%s: %s, %d pictures of %dx%d, %s'
+    print('%s: %s, %d pictures of %dx%d, %s%s'
           % (machine, name, FRAMES, W, H,
-             'a slice each' if hevc else 'two slices'))
+             'a slice each' if hevc else 'two slices',
+             ', tiled output (lines: the stand-in)' if tiled else ''))
     tmp = tempfile.mkdtemp()
     try:
         stream, ref = encode(tmp, hevc)
@@ -536,6 +546,79 @@ def test_vpss_3520(args):
         qt.writel(VPSS + 0x408, 0xffffffff)
         check('VPSS: 0x408 clears, the line drops',
               (qt.readl(VPSS + 0x404), pending(qt, SPI_VPSS)), (0, 0))
+    finally:
+        qt.close()
+
+
+def test_vpss_3536c(args):
+    """hisi-vpss-v2 layout 2: Hi3536CV100 nodes as hi3536c_vpss.ko's
+    VPSS_HAL_* write them for vigil (CTRL 0x2001, a source VDEC gave in
+    tiles: 0x020 bit 6, read as hisi-vdec's line stand-in): one with
+    channel 0's enable (CTRL bit 0) clear leaves it alone, one with it set
+    scales 176x144 into 88x72 (Y and C)"""
+    print('hi3536cv100: VPSS (hisi-vpss-v2 layout 2), two nodes')
+    use_machine('hi3536cv100')
+    VPSS, SPI_VPSS = 0x13110000, 37
+    qt = QTest(args.qemu, 'hi3536cv100')
+    try:
+        sw, sh, ss = 176, 144, 176
+        sy, sc = DRAM + 0x1000000, DRAM + 0x1100000
+        dy, dc, dw, dh, ds = DRAM + 0x2000000, DRAM + 0x2100000, 88, 72, 96
+        y = bytes((x * 3 + r * 5) & 0xff for r in range(sh) for x in range(ss))
+        c = bytes((x * 11 + r) & 0xff for r in range(sh // 2)
+                  for x in range(ss))
+        qt.write(sy, y)
+        qt.write(sc, c)
+        qt.write(dy, b'\x55' * ds * dh)
+        qt.write(dc, b'\x55' * (ds * dh // 2))
+        node = bytearray(0x400)
+
+        def put(off, v):
+            node[off:off + 4] = v.to_bytes(4, 'little')
+        put(0x000, 0x2000)
+        put(0x00c, (sw - 1) | (sh - 1) << 16)
+        put(0x020, 1 << 6)
+        put(0x02c, sy)
+        put(0x030, sc)
+        put(0x034, ss | ss << 16)
+        put(0x0b8, (dw - 1) | (dh - 1) << 16)
+        put(0x0c4, dy)
+        put(0x0c8, dc)
+        put(0x0cc, ds | ds << 16)
+        put(0x0f4, 8)
+        put(0x0fc, 0x87)
+        n = DRAM + 0x0e00000
+        qt.write(n, bytes(node))
+        qt.writel(VPSS + 0x2fc, n)
+        check('VPSS: the first node reads back', qt.readl(VPSS + 0x2fc), n)
+        qt.writel(VPSS + 0x300, 1)
+        qt.cmd('clock_step 3000000')
+        check('VPSS: status 1, the node id at 0xf4',
+              (qt.readl(VPSS + 0x304), qt.readl(VPSS + 0xf4)), (1, 8))
+        check('VPSS: channel 0, CTRL bit 0 clear, left alone',
+              qt.read(dy, ds * dh) == b'\x55' * ds * dh, True)
+        qt.writel(VPSS + 0x308, 0xffffffff)
+        put(0x000, 0x2001)
+        put(0x0f4, 9)
+        qt.write(n, bytes(node))
+        qt.writel(VPSS + 0x300, 1)
+        qt.cmd('clock_step 3000000')
+        check('VPSS: status 1, the node id, SPI %d' % SPI_VPSS,
+              (qt.readl(VPSS + 0x304), qt.readl(VPSS + 0xf4),
+               pending(qt, SPI_VPSS)), (1, 9, 1))
+        got = qt.read(dy, ds * dh)
+        want = bytes(y[(r * sh // dh) * ss + x * sw // dw] if x < dw else 0x55
+                     for r in range(dh) for x in range(ds))
+        check('VPSS: channel 0 Y scaled 176x144 -> 88x72', got == want, True)
+        got = qt.read(dc, ds * dh // 2)
+        want = bytes(c[(r * (sh // 2) // (dh // 2)) * ss
+                       + (x // 2) * (sw // 2) // (dw // 2) * 2 + x % 2]
+                     if x < dw else 0x55
+                     for r in range(dh // 2) for x in range(ds))
+        check('VPSS: channel 0 C pairs scaled', got == want, True)
+        qt.writel(VPSS + 0x308, 0xffffffff)
+        check('VPSS: 0x308 clears, the line drops',
+              (qt.readl(VPSS + 0x304), pending(qt, SPI_VPSS)), (0, 0))
     finally:
         qt.close()
 
@@ -748,12 +831,14 @@ def main():
     decode = decodes(args.qemu)
     for hevc in (False, True):
         test_codec(args, hevc, decode)
+    test_codec(args, True, decode, tiled=True)
     test_vgs(args)
     test_malicious(args)
     test_split_start_code(args, decode)
     test_split_ps(args, decode)
     test_codec(args, False, decode, 'hi3520dv200')
     test_vpss_3520(args)
+    test_vpss_3536c(args)
     test_vpss_cv200(args)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)

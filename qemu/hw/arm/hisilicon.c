@@ -4997,6 +4997,12 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * 0x2fc, START 0x300, status 0x304, clear 0x308): layout 1. */
     .vgs_irq            = 35,
     .vgs_layout         = 1,
+    /* VPSS: hi3536c.dtsi vpss@13110000, "vpss0" <0 37 4>.  Unlike the
+     * DV100's, a node engine of its own (hi3536c_vpss.ko's VPSS_HAL_*;
+     * the VGS takes only the tasks VPSS_COMM_SubmitVgsNode hands it):
+     * hisi-vpss-v2 layout 2. */
+    .vpss_v2_irq        = 37,
+    .vpss_v2_layout     = 2,
 
     /*
      * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
@@ -5014,7 +5020,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
     .reg_presets        = { { 0x12118294, 0x00000001 } },
 
-    .num_regbanks       = 13,
+    .num_regbanks       = 14,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
@@ -5026,6 +5032,7 @@ static const HisiSoCConfig hi3536cv100_soc = {
         { "hisi-tde",        0x13050000, 0x10000 },
         { "hisi-vdec",       0x13100000, 0x10000 },
         { "hisi-vgs",        0x13080000, 0x10000 },
+        { "hisi-vpss",       0x13110000, 0x10000 },
         { "hisi-gmac1",      0x100a1000, 0x1000  },  /* HIGMAC1 stub
                                                        — DT ethernet@100a1000,
                                                        responds 0 so the
