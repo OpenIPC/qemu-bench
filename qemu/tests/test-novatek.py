@@ -293,6 +293,19 @@ def check(what, got, want):
     print('  %s: %s (%s)' % ('PASS' if ok else 'FAIL', what, shown))
 
 
+def crcb(cbcr):
+    """
+    4:2:0 chroma pairs given Cb first as NA51068 and NA51103 hold them: Cr
+    first.  HDAL's YUV420 is NV21 on those chips (NT9832x SDK
+    vendor_common.h: VENDOR_COMMON_PXLFMT_YUV420_TYPE is
+    VENDOR_YUV420SP_TYPE_NV21); the machines set the capture's, VPE's,
+    OSG's, DEI's, decoder's, LCD's and JPEG (jpg68) models' yuv420-nv21.
+    """
+    b = bytearray(cbcr)
+    b[0::2], b[1::2] = cbcr[1::2], cbcr[0::2]
+    return bytes(b)
+
+
 def gic_enable(qt, spi):
     n = 32 + spi
     qt.writel(GICD + 0x100 + (n // 32) * 4, 1 << (n % 32))
@@ -4783,7 +4796,8 @@ def test_nt98332_vpe(qt):
                  (0x0550, fw), (0x0508, fh)])
     check('a fill job paints the background colour, Y',
           qt.read(dst, 8), b'\x10' * 8)
-    check('and UV', qt.read(dst + fw * fh, 4), b'\x40\x80\x40\x80')
+    check('and UV (Cr first)', qt.read(dst + fw * fh, 4),
+          crcb(b'\x40\x80\x40\x80'))
     check('it reports done (frame end, list end)',
           qt.readl(NA51103_VPE + 0x400) & 5, 5)
     qt.writel(NA51103_VPE + 0x400, 5)
@@ -4825,9 +4839,9 @@ def test_nt98332_vpe(qt):
           qt.read(dst + 4 * fw + 6, 6), b'\x10\x10\x20\x20\x20\x20')
     check('and not at the frame origin', qt.read(dst, 2), b'\x10\x10')
     check('its UV at half the rows', qt.read(dst + fw * fh + 2 * fw + 8, 4),
-          b'\xbb\xaa\xbb\xaa')
+          crcb(b'\xbb\xaa\xbb\xaa'))
     check('the row above it untouched', qt.read(dst + fw * fh + fw + 8, 2),
-          b'\x40\x80')
+          crcb(b'\x40\x80'))
 
 
 
@@ -4980,7 +4994,7 @@ def test_na51103_vp_engines(qt):
           'its window (6, 2)',
           (qt.read(dst2 + 2 * fw + 4, 6), qt.read(dst + 2 * fw + 6, 4),
            qt.read(dst2 + fw * fh + fw + 6, 4)),
-          (b'\0\0' + b'\x10' * 4, bytes(4), b'\x20\x30\x20\x30'))
+          (b'\0\0' + b'\x10' * 4, bytes(4), crcb(b'\x20\x30\x20\x30')))
 
     # the result region and the hole: written only inside the one and
     # outside the other
@@ -5018,8 +5032,8 @@ def test_na51103_vp_engines(qt):
           qt.read(dst + 2 * tw + 2, 4), b'\x60\x50\x60\x50')
     check('the second (after a 0x3 rotation pass), alpha 4/8 over 0',
           qt.read(dst + 5 * tw + 10, 4), b'\x60' * 4)
-    check('the first mask\'s chroma (4:2:0, Cb first)',
-          qt.read(dst + tw * th + tw + 2, 4), b'\xb0\xa0\xb0\xa0')
+    check('the first mask\'s chroma (4:2:0: Cb 0xB0, Cr 0xA0, Cr first)',
+          qt.read(dst + tw * th + tw + 2, 4), crcb(b'\xb0\xa0\xb0\xa0'))
     check('OSG: done (0x70 bit 0), the jobs\' registers are the last\'s',
           (qt.readl(osg + 0x70) & 1, qt.readl(osg + 0x020)), (1, 4 << 16 | 10))
     qt.writel(osg + 0x70, 1)
@@ -5149,29 +5163,30 @@ def vpe_unmap(rot, hf, vf, w, h, u, v):
     return u, v
 
 
-def nv12_planes(w, h, seed):
-    """A random NV12 picture: Y, then the Cb Cr pairs"""
+def sp420_planes(w, h, seed):
+    """A random 4:2:0 semi-planar picture: Y, then the chroma pairs"""
     rnd = random.Random(seed)
     return bytes(rnd.randrange(256) for _ in range(w * h * 3 // 2))
 
 
-def nv12_px(pic, w, h, x, y):
-    """(Y, Cb, Cr) of pixel (x, y) of an NV12 picture"""
+def sp420_px(pic, w, h, x, y):
+    """(Y, Cb, Cr) of pixel (x, y) of a 4:2:0 picture as NA51103 holds it:
+    the pairs Cr first (NV21; crcb())"""
     uv = w * h + (y // 2) * w + (x & ~1)
-    return pic[y * w + x], pic[uv], pic[uv + 1]
+    return pic[y * w + x], pic[uv + 1], pic[uv]
 
 
-def nv12_from(px, w, h):
-    """An NV12 picture from px(x, y) -> (Y, Cb, Cr): the chroma of a pair
-    from its even pixel of an even row"""
+def sp420_from(px, w, h):
+    """A 4:2:0 picture (NV21, as sp420_px()) from px(x, y) -> (Y, Cb, Cr):
+    the chroma of a pair from its even pixel of an even row"""
     out = bytearray(w * h * 3 // 2)
     for y in range(h):
         for x in range(w):
             p = px(x, y)
             out[y * w + x] = p[0]
             if not (x & 1) and not (y & 1):
-                out[w * h + (y // 2) * w + x] = p[1]
-                out[w * h + (y // 2) * w + x + 1] = p[2]
+                out[w * h + (y // 2) * w + x] = p[2]
+                out[w * h + (y // 2) * w + x + 1] = p[1]
     return bytes(out)
 
 
@@ -5212,7 +5227,7 @@ def test_na51103_vpe_pixels(qt):
 
     def job(sw, sh, dw, dh, g8=4 << 10, en=0, extra=(), crop=None,
             octl=0, ofmt=2):
-        """an NV12 sw x sh source (or its crop x, y, w, h, in the engine's
+        """a 4:2:0 sw x sh source (or its crop x, y, w, h, in the engine's
         turned and flipped frame) 1:1 into a dw x dh frame (the window all
         of it)"""
         cx, cy, cw, ch = crop or (0, 0, sw, sh)
@@ -5230,12 +5245,12 @@ def test_na51103_vpe_pixels(qt):
 
     # ---- rotation and flips: a host-side turn of the picture, exactly
     sw, sh = 16, 8
-    pic = nv12_planes(sw, sh, 1)
+    pic = sp420_planes(sw, sh, 1)
     qt.write(src, pic)
     for rot, name in ((2, 'clockwise'), (3, 'counter-clockwise')):
         # the processed part is the turned picture's: sh x sw
         got = job(sw, sh, sh, sw, g8=4 << 10 | rot << 4, crop=(0, 0, sh, sw))
-        want = nv12_from(lambda x, y: nv12_px(
+        want = sp420_from(lambda x, y: sp420_px(
             pic, sw, sh, *vpe_unmap(rot, False, False, sw, sh, x, y)), sh, sw)
         check('VPE: rotation %d (%s, 0x008 [5:4]) is the host\'s turn of '
               'the picture, Y and UV' % (rot, name), got, want)
@@ -5248,7 +5263,7 @@ def test_na51103_vpe_pixels(qt):
         ecrop = (sw - crop[0] - crop[2] if hf else crop[0],
                  sh - crop[1] - crop[3] if vf else crop[1], 8, 4)
         got = job(sw, sh, 8, 4, g8=4 << 10 | g8, crop=ecrop)
-        want = nv12_from(lambda x, y: nv12_px(pic, sw, sh, *(
+        want = sp420_from(lambda x, y: sp420_px(pic, sw, sh, *(
             a + b for a, b in zip(crop, vpe_unmap(0, hf, vf, 8, 4, x, y)))),
             8, 4)
         check('VPE: %s flip of a crop (0x008 [27] / [28]) is exact' %
@@ -5256,7 +5271,7 @@ def test_na51103_vpe_pixels(qt):
 
     # ---- masks
     sw, sh = 16, 8
-    pic = nv12_planes(sw, sh, 2)
+    pic = sp420_planes(sw, sh, 2)
     qt.write(src, pic)
     rect = [(2, 2), (10, 2), (10, 6), (2, 6)]      # [2, 10) x [2, 6)
 
@@ -5264,7 +5279,7 @@ def test_na51103_vpe_pixels(qt):
         return 2 <= x < 10 and 2 <= y < 6
 
     def masked(f):
-        return nv12_from(lambda x, y: f(x, y, nv12_px(pic, sw, sh, x, y)),
+        return sp420_from(lambda x, y: f(x, y, sp420_px(pic, sw, sh, x, y)),
                          sw, sh)
     pal1 = (0xA0, 0xF0, 0x30)
     got = job(sw, sh, sw, sh, en=1 << 8,
@@ -5300,7 +5315,7 @@ def test_na51103_vpe_pixels(qt):
         if not inside(x, y):
             return p
         bx, by = x // 4 * 4, y // 2 * 2
-        blk = [nv12_px(pic, sw, sh, bx + i, by + j)
+        blk = [sp420_px(pic, sw, sh, bx + i, by + j)
                for j in range(2) for i in range(4)]
         return tuple((sum(c) + 4) // 8 for c in zip(*blk))
     got = job(sw, sh, sw, sh, en=1 << 8,
@@ -5346,7 +5361,7 @@ def test_na51103_vpe_pixels(qt):
     # offset, read back as the plain picture it stands for -- and nothing
     # past the 3/4 buffer HDAL sizes for it
     sw, sh = 64, 8
-    pic = nv12_planes(sw, sh, 3)
+    pic = sp420_planes(sw, sh, 3)
     qt.write(src, sce_picture(pic, sw, sh) + b'\xEE' * 64)
     got = job(sw, sh, sw, sh, g8=3 << 10)
     check('VPE: an SCE source (0x008 [12:10] 3) is the stand-in, read '
@@ -5415,7 +5430,7 @@ def test_na51103_vpe_pixels(qt):
     # ---- columns and an H flip: the columns are planned in the mirrored
     # picture left to right (kdrv_vpe), so the whole window is the mirror
     sw, sh = 32, 4
-    pic = nv12_planes(sw, sh, 5)
+    pic = sp420_planes(sw, sh, 5)
     qt.write(src, pic)
     qt.write(dst, b'\xEE' * (sw * sh * 3 // 2))
 
@@ -5441,12 +5456,13 @@ def test_na51103_vpe_pixels(qt):
     check('VPE: an H-flipped job of two columns (0x008 [28]): the whole '
           'window is the mirrored picture, not each column mirrored',
           qt.read(dst, sw * sh * 3 // 2),
-          nv12_from(lambda x, y: nv12_px(pic, sw, sh, sw - 1 - x, y), sw, sh))
+          sp420_from(lambda x, y: sp420_px(pic, sw, sh, sw - 1 - x, y), sw,
+                     sh))
 
     # ---- tiles: a 16x2-tiled source (format 7, the H.265 decoder's) and
     # "420HEVC" (output format 5), packed 4:2:2 (output format 0)
     sw, sh = 32, 8
-    pic = nv12_planes(sw, sh, 6)
+    pic = sp420_planes(sw, sh, 6)
     qt.write(src, pic)
     plain = job(sw, sh, sw, sh)
     qt.write(src, t16x2_tile(pic, sw, sh))
@@ -5461,8 +5477,8 @@ def test_na51103_vpe_pixels(qt):
     check('VPE: output format 0 writes packed 4:2:2 (Cb Y0 Cr Y1), each '
           'row its chroma', qt.read(dst, sw * sh * 2),
           bytes(v for y in range(sh) for x in range(0, sw, 2)
-                for v in (pic[sw * sh + y // 2 * sw + x], pic[y * sw + x],
-                          pic[sw * sh + y // 2 * sw + x + 1],
+                for v in (pic[sw * sh + y // 2 * sw + x + 1], pic[y * sw + x],
+                          pic[sw * sh + y // 2 * sw + x],     # Cr first
                           pic[y * sw + x + 1])))
 
     # ---- TMNR: the noise model, the 3D LUT, dithering, false colour,
@@ -6637,10 +6653,10 @@ def test_nt98323(qemu, tmp):
         qt.step(10 * 1000 * 1000)
         check('OSG: the list ran, done in 0x70, SPI 23 pending',
               (qt.readl(osg + 0x70) & 1, na51068_pending(qt, 23)), (1, True))
-        check('OSG: the mask is in the picture (Y0 / Y1, Cb / Cr)',
+        check('OSG: the mask is in the picture (Y0 / Y1, Cr / Cb)',
               (qt.read(pic, 2), qt.read(pic + 8, 1), qt.read(pic + 64 * 4, 1),
                qt.read(pic + 64 * 32, 2)),
-              (b'\x55\x66', b'\x10', b'\x10', b'\x90\xa0'))
+              (b'\x55\x66', b'\x10', b'\x10', crcb(b'\x90\xa0')))
         qt.writel(osg + 0x70, 1)
         check('OSG: status written back clears it and the line',
               (qt.readl(osg + 0x70) & 1, na51068_pending(qt, 23)), (0, False))
@@ -7140,8 +7156,9 @@ def test_nt98323_vpe321(qemu):
               (row[4], row[27], row[28], out[3 * fw + 7], out[2 * fw + 7],
                out[0]), (0x70, 0x70, 0x11, 0x11, 0x11, 0x11))
         uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
-        check('VPE321: NV12 chroma of the result and the background',
-              (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
+        check('VPE321: 4:2:0 chroma of the result and the background, Cr '
+              'first (NV21)', (uv[10], uv[11], uv[4], uv[5]),
+              (0x80, 0x40 + 4, 0x30, 0x50))
         # an SCE copy (0x504 bit 0): the result in the nvt-sce.h stand-in
         # (lines at HDAL's SCE line offset, each kept in 3/4 of its width,
         # the CbCr lines after them), within 3/4 of the plain frame
@@ -8568,10 +8585,10 @@ def test_osg_drawing(qt, osg, pic, name):
           (done, qt.read(pic + 2 * tw + 4, 8)),
           (1, bytes([0x10, 0x10, red[0], red[0], green[0], green[0],
                      0x10, 0x10])))
-    check('its 4:2:0 chroma: each pair\'s even pixel, on the even line',
-          qt.read(pic + tw * th + tw + 4, 8),
-          bytes([0x80, 0x80, red[1], red[2], green[1], green[2],
-                 0x80, 0x80]))
+    check('its 4:2:0 chroma: each pair\'s even pixel, on the even line, '
+          'Cr first', qt.read(pic + tw * th + tw + 4, 8),
+          crcb(bytes([0x80, 0x80, red[1], red[2], green[1], green[2],
+                      0x80, 0x80])))
     check('the odd line has no chroma row of its own (row 1 is lines 2, 3)',
           qt.read(pic + tw * th + 2 * tw + 4, 4), b'\x80' * 4)
     # background step 4 (half) for A 0, foreground 2 (a quarter) for A 1
@@ -8618,7 +8635,7 @@ def test_osg_drawing(qt, osg, pic, name):
     py = bytearray([0x10] * tw)
     py[4:6] = bytes([red[0]] * 2)
     pc = bytearray([0x80] * tw)
-    pc[4:6] = bytes(red[1:3])
+    pc[4:6] = crcb(bytes(red[1:3]))
     yl = qt.read(pic + 2 * sp, sce_line(tw))
     cl = qt.read(pic + sp * th + sp, sce_line(tw))
     check('SCE 4:2:0 target: the row drawn into the stand-in (pixels 4, 5 '
@@ -8626,7 +8643,7 @@ def test_osg_drawing(qt, osg, pic, name):
           (sce_pack(bytes(py)), sce_pack(bytes(pc), True)))
     check('SCE 4:2:0 target: read back, the red at 4..5',
           (sce_unpack(yl, tw)[4:6], sce_unpack(cl, tw, True)[4:6]),
-          (bytes([red[0]] * 2), bytes(red[1:3])))
+          (bytes([red[0]] * 2), crcb(bytes(red[1:3]))))
     check('SCE 4:2:0 target: nothing past the stand-in\'s line',
           qt.read(pic + 2 * sp + sce_line(tw), sp - sce_line(tw)),
           b'\x55' * (sp - sce_line(tw)))
@@ -9413,9 +9430,10 @@ def test_nt98323_dei321(qemu):
         check('DEI321: 4:2:2 destination, lines alternate top / bottom',
               qt.read(dst, len(want)) == want, True)
         ys = bytes(want[i] for i in range(1, len(want), 2))
-        uv = b''.join(want[y * w * 2:(y + 1) * w * 2][0::2]
-                      for y in range(0, 2 * fh, 2))     # Cb Cr of even lines
-        check('DEI321: 4:2:0 destination of the interleaved frame, Y then CbCr',
+        uv = crcb(b''.join(want[y * w * 2:(y + 1) * w * 2][0::2]
+                           for y in range(0, 2 * fh, 2)))   # even lines'
+        check('DEI321: 4:2:0 destination of the interleaved frame, Y then '
+              'the pairs Cr first',
               (qt.read(dst2, len(ys)) == ys,
                qt.read(dst2 + w * 2 * fh, len(uv)) == uv), (True, True))
         qt.writel(d + 0x01C, 5)         # the ISR's write-back

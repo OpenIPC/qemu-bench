@@ -4658,6 +4658,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         }
         qdev_prop_set_uint32(dev, "single-reg", e->single_reg);
         qdev_prop_set_uint32(dev, "single-mask", e->single_mask);
+        qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e->base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e->irq]);

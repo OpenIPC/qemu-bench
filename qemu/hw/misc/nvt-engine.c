@@ -68,6 +68,21 @@
  * trace=on logs every list command (hi, lo), for working out an engine's
  * registers from a running firmware.
  *
+ * yuv420-nv21=on (the NA51068 and NA51103 machines' engines; not
+ * NA51090's): the chip's 4:2:0 semi-planar pictures hold their chroma
+ * pairs Cr first (NV21), as HDAL's YUV420 is on those chips (NT9832x SDK
+ * vendor_common.h: VENDOR_COMMON_PXLFMT_YUV420_TYPE is
+ * VENDOR_YUV420SP_TYPE_NV21).  The VPE's and VPE321's sources, outputs
+ * and TMNR references, the OSG's 4:2:0 targets and the DEI's 4:2:0
+ * destinations then read and write Cr at the even byte, Cb at the odd
+ * one; a palette or mask colour's Cb and Cr go to their places.  The UV
+ * swap bits (VPE / VPE321 0x008 [24] source, [25] / [26] TMNR reference
+ * read / write) swap that order -- the order the flows ask them for, a
+ * picture of the other order (vendor_videoproc.h
+ * VENDOR_VIDEOPROC_FLAG_UV_SWAP: "uv swap when vproc getting yuv from
+ * decoder").  Off, every 4:2:0 picture is NV12 (Cb first).  4:2:2 is
+ * always Cb Y0 Cr Y1; the SSCA's and the AGE's formats name their order.
+ *
  * work= picks the pixel work a job does, from the engine's registers:
  *
  * work=age: the AGE's status (kdrv_age's age_eng_isr_hw_reg()).  In list
@@ -131,7 +146,7 @@
  * pictures in, nvt-vpe-pix.c.inc's PIC_SCE) and
  * macroblock-scan ones ([15:14] 1..3, nvt-vpe-pix.c.inc's PIC_MB: YUV420
  * MB, and YUV422 MB as packed pairs in 16x16-pixel tiles): GLB [13] a
- * 4:2:0 semi-planar target (Cb first),
+ * 4:2:0 semi-planar target (Cb first, or Cr with yuv420-nv21),
  * else 4:2:2 packed Cb Y0 Cr Y1; TAR1 0x010 the target, TAR2 0x014
  * [12:0] its width, TAR0 0x00C [12:0] its height; GRA1 0x01C [12:0] /
  * [28:16] the window's width / height at DSP0 0x020 [12:0] / [28:16];
@@ -340,6 +355,7 @@ struct NvtEngineState {
     bool scaler;
     bool na51090;
     bool uv_follows;
+    bool nv21;                  /* 4:2:0 chroma pairs Cr first (NV21) */
     uint32_t jobs;
 };
 
@@ -508,7 +524,7 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     /* 3 / 4 (YUV420 SCE, Y SCE): the nvt-sce.h stand-in, as read */
     VpePic dp = { .base = rd(s, 0x360 + 8 * r) |
                           ((hwaddr)(rd(s, 0x364 + 8 * r) & 0xF) << 32),
-                  .stride = fw, .h = fh, .nv12 = fmt != 0,
+                  .stride = fw, .h = fh, .nv12 = fmt != 0, .crcb = s->nv21,
                   .tiles = fmt == 5 ? PIC_T16X2 :
                            fmt == 3 || fmt == 4 ? PIC_SCE : PIC_RASTER };
     uint32_t bg = rd(s, 0x260 + 4 * ((ctrl >> 16) & 7));
@@ -552,11 +568,11 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
                        in_rect(xe, y, px, py, pw, ph);
             if (!b) {
                 yv[x] = bg & 0xFF;
-                cv[x] = (bg >> (x & 1 ? 16 : 8)) & 0xFF;
+                cv[x] = (bg >> (8 * vpe_pic_cplane(&dp, x))) & 0xFF;
                 continue;
             }
             yv[x] = lut[0][VB(b, 0, kx + x * kw / dw, ky + y * kh / dh)];
-            cv[x] = lut[1][VB(b, x & 1 ? 2 : 1, kx + xe * kw / dw,
+            cv[x] = lut[1][VB(b, vpe_pic_cplane(&dp, x), kx + xe * kw / dw,
                               ky + y * kh / dh)];
         }
         vpe_put_row(&dp, wy + y, wx, wx + dw, yv, cv, keep, ckeep);
@@ -583,7 +599,7 @@ static void nvt_vpe_job(NvtEngineState *s)
      * (the NVRs' live view), nvt-vcap316's nvt-sce.h stand-in
      */
     VpePic src = { .base = sy, .stride = sw, .h = sh, .nv12 = true,
-                   .uvswap = g8 & (1u << 24),
+                   .uvswap = g8 & (1u << 24), .crcb = s->nv21,
                    .tiles = sfmt == 7 ? PIC_T16X2 :
                             sfmt == 3 ? PIC_SCE : PIC_RASTER };
     VpeBuf b = { 0 };
@@ -812,7 +828,8 @@ static uint32_t osg_step(uint32_t a)
 }
 
 /*
- * The target: 4:2:0 semi-planar (Cb first) or 4:2:2 Cb Y0 Cr Y1, raster
+ * The target: 4:2:0 semi-planar (Cb first; Cr with yuv420-nv21) or 4:2:2
+ * Cb Y0 Cr Y1, raster
  * or in macroblock scan (GLB [15:14] non-zero: nvt-vpe-pix.c.inc's
  * PIC_MB, the layout of the VPE321's MB copies and NA51068's JPEG
  * source).  rot is [15:14]: 2 a graphic turned 270 degrees (counter-
@@ -847,7 +864,7 @@ static bool osg_target(NvtEngineState *s, uint32_t glb, OsgTarget *o)
      */
     o->p = (VpePic) {
         .base = rd(s, OSG_TAR1) | ((hwaddr)(rd(s, OSG_ADDR_H) & 0xF) << 32),
-        .stride = o->tw, .h = o->th, .nv12 = o->i420,
+        .stride = o->tw, .h = o->th, .nv12 = o->i420, .crcb = s->nv21,
         .tiles = o->rot ? PIC_MB :
                  o->i420 && (glb & OSG_GLB_SCE) ? PIC_SCE : PIC_RASTER,
     };
@@ -911,9 +928,10 @@ static void nvt_osg_mask(NvtEngineState *s, const OsgTarget *o)
                     x + 1 < mx + mw - border) {
                     continue;
                 }
-                line[x] = osg_blend(line[x], cb, alpha);
+                line[x] = osg_blend(line[x], o->p.crcb ? cr : cb, alpha);
                 if (x + 1 < tw) {
-                    line[x + 1] = osg_blend(line[x + 1], cr, alpha);
+                    line[x + 1] = osg_blend(line[x + 1], o->p.crcb ? cb : cr,
+                                            alpha);
                 }
             }
             osg_row(o, 1, y / 2, line, true);
@@ -1197,10 +1215,17 @@ static void nvt_osg_graph(NvtEngineState *s, uint32_t glb, const OsgTarget *o)
             osg_rgb2yuv(s, &px[x], yuv);
             if (o->i420) {
                 line[tx] = osg_mix(line[tx], yuv[0], px[x].w);
-                /* CbCr from the pair's even pixel on the even line */
+                /*
+                 * the chroma from the pair's even pixel on the even line,
+                 * the pair in the target's order
+                 */
                 if (crow && !(tx & 1) && tx + 1 < tw) {
-                    cline[tx] = osg_mix(cline[tx], yuv[1], px[x].w);
-                    cline[tx + 1] = osg_mix(cline[tx + 1], yuv[2], px[x].w);
+                    cline[tx] = osg_mix(cline[tx],
+                                        yuv[vpe_pic_cplane(&o->p, 0)],
+                                        px[x].w);
+                    cline[tx + 1] = osg_mix(cline[tx + 1],
+                                            yuv[vpe_pic_cplane(&o->p, 1)],
+                                            px[x].w);
                 }
                 continue;
             }
@@ -2003,6 +2028,7 @@ static void nvt_vpe321_job(NvtEngineState *s)
     uint32_t vw = rot >= 2 ? sh : sw, vh = rot >= 2 ? sw : sh;
     VpePic sp = { .base = rd(s, 0x304), .stride = sw, .h = sh,
                   .nv12 = fmt >= V321_FMT_420, .uvswap = g8 & (1u << 24),
+                  .crcb = s->nv21,
                   .tiles = fmt == V321_FMT_422_MB || fmt == V321_FMT_420_MB ?
                            PIC_MB : fmt == V321_FMT_HEVC ? PIC_T16X2 :
                            sced && fmt == V321_FMT_420 ? PIC_SCE :
@@ -2096,7 +2122,7 @@ static void nvt_vpe321_job(NvtEngineState *s)
                 hwaddr dst = rd(s, 0x340 + 0xC * r + 4 * d);
                 uint32_t tiles = (dfmt >> (8 + 2 * d)) & 3;
                 VpePic dp = { .base = dst, .stride = dw, .h = dh,
-                              .nv12 = nv12,
+                              .nv12 = nv12, .crcb = s->nv21,
                               .tiles = tiles == 1 ? PIC_MB :
                                        nv12 && ((dfmt >> d) & 1) ? PIC_SCE :
                                        PIC_RASTER };
@@ -2133,7 +2159,8 @@ static void nvt_vpe321_job(NvtEngineState *s)
                                   y >= hy && y < hy + hh;
                         if (!in_r || !in_x) {
                             yv[x] = pal & 0xFF;
-                            cv[x] = (pal >> (odd ? 16 : 8)) & 0xFF;
+                            cv[x] = (pal >> (8 * vpe_pic_cplane(&dp, odd)))
+                                    & 0xFF;
                             continue;
                         }
                         u = tx + (x - rx);
@@ -2144,7 +2171,8 @@ static void nvt_vpe321_job(NvtEngineState *s)
                         sx = MIN(sx, x0 + w0 - 1);
                         yv[x] = lut[0][VB(&b, 0, sx, sy)];
                         /* Cb or Cr by the output's x */
-                        cv[x] = lut[1][VB(&b, odd ? 2 : 1, sx, sy)];
+                        cv[x] = lut[1][VB(&b, vpe_pic_cplane(&dp, odd), sx,
+                                          sy)];
                     }
                     vpe_put_row(&dp, oy + y, ox, ox + ow, yv, cv, keep,
                                 NULL);
@@ -2181,9 +2209,10 @@ static void nvt_vpe321_job(NvtEngineState *s)
  *          source top / bottom field, 2 / 3 read reference, 4 / 5 write
  *          reference, 10 / 11 destination channel 0 / 1
  *
- * Pixels are 4:2:2 packed (Cb Y Cr Y); a 4:2:0 destination is Y then CbCr
- * at buffer w * h.  Destination row 2k is the top field's row k, row
- * 2k + 1 the bottom field's row k (a weave) unless that pixel moves: then
+ * Pixels are 4:2:2 packed (Cb Y Cr Y); a 4:2:0 destination is Y then the
+ * chroma pairs at buffer w * h, CbCr or (yuv420-nv21) CrCb.  Destination
+ * row 2k is the top field's row k, row 2k + 1 the bottom field's row k (a
+ * weave) unless that pixel moves: then
  * it is interpolated from the top rows k and k + 1, along the edge (ELA:
  * of the three directions -1, 0, +1 the closest pair, the vertical one
  * while its difference is at most the ELA low threshold) with spatial DI
@@ -2288,9 +2317,14 @@ static uint8_t dei_interp(const uint8_t *u, const uint8_t *d, uint32_t w,
     return (dei_px(u, w, x - best, 1) + dei_px(d, w, x + best, 1) + 1) / 2;
 }
 
+/*
+ * Row row of the destination from a 4:2:2 line (Cb Y Cr Y): as it is, or
+ * 4:2:0, the chroma pairs of the even rows in the chip's order (crcb: Cr
+ * first)
+ */
 static void dei_put(hwaddr dst, uint32_t dbw, uint32_t dbh, uint32_t dx,
                     uint32_t row, const uint8_t *line, uint32_t w,
-                    bool yuv420, uint8_t *tmp)
+                    bool yuv420, bool crcb, uint8_t *tmp)
 {
     uint32_t i;
 
@@ -2304,7 +2338,8 @@ static void dei_put(hwaddr dst, uint32_t dbw, uint32_t dbh, uint32_t dx,
     mem_write(dst + (hwaddr)row * dbw + dx, tmp, w);
     if (!(row & 1)) {
         for (i = 0; i < w; i++) {
-            tmp[i] = line[(i & ~1u) * 2 + (i & 1) * 2];     /* Cb, Cr */
+            /* Cb, Cr (crcb: Cr, Cb) */
+            tmp[i] = line[(i & ~1u) * 2 + ((i & 1) ^ crcb) * 2];
         }
         mem_write(dst + (hwaddr)dbw * dbh + (hwaddr)(row / 2) * dbw +
                   (dx & ~1u), tmp, w);
@@ -2399,7 +2434,8 @@ static void nvt_dei_job(NvtEngineState *s)
         }
         for (c = 0; c < 2; c++) {
             if (glb & (0x8 << c)) {
-                dei_put(dst[c], dbw, dbh, dx, dy + r, line, w, yuv420, tmp);
+                dei_put(dst[c], dbw, dbh, dx, dy + r, line, w, yuv420, s->nv21,
+                        tmp);
             }
         }
     }
@@ -2790,6 +2826,7 @@ static const Property nvt_engine_properties[] = {
     DEFINE_PROP_BOOL("scaler", NvtEngineState, scaler, false),
     DEFINE_PROP_BOOL("na51090", NvtEngineState, na51090, false),
     DEFINE_PROP_BOOL("uv-follows", NvtEngineState, uv_follows, false),
+    DEFINE_PROP_BOOL("yuv420-nv21", NvtEngineState, nv21, false),
 };
 
 static const VMStateDescription vmstate_nvt_engine = {
