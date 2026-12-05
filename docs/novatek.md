@@ -90,6 +90,7 @@ From `nvt-basic.dtsi`, `nvt-peri.dtsi` and U-Boot's
 | SPI 1 / 2 / 3 | `0xF0230000` / `0xF0320000` / `0xF0340000` | 35 / 36 / 37 | `nvt-spi` (`spi0..2`), empty buses |
 | USB 2.0 (FOTG200) | `0xF0600000`, alias `0xFF600000` | 27 | `nvt-usb`, host side; devices from `-device usb-*` |
 | OTP / eFuse | `0xF0660000` | | `nvt-otp`, blank |
+| Random number generator | `0xF0680000` | | `nvt-rng` |
 | Crypto (AES, DES, 3DES) | `0xF0620000` | 38 | `nvt-crypto` |
 | Hash (SHA-1/256, HMAC) | `0xF0670000` | 28 | `nvt-hash` |
 | RSA | `0xF06A0000` | 20 | `nvt-rsa` |
@@ -1111,6 +1112,33 @@ finds in the image, and keeps a vfat file across a remount: 11/11 on
 nt98562 and nt98566. `test-novatek.py` covers the model in CI: the
 EHCI at both addresses, PORTSC and the OTG speed bits with and without a
 device, a port reset, the glue storage, and the OTP handshake.
+
+## Random number generator
+
+`nvt-rng` is the true random number generator that
+`drivers/char/hw_random/nvt-rng.c` binds through the `rng@f0680000` node.
+The driver ORs bits 8 and 9 into the control register at 0x00 and then
+reads a word from 0x0C for every four bytes it hands out, with no polling.
+The model follows what the NT98566 of a Reolink E340 reads back:
+
+- control resets to `0x00180070`, so it reads `0x00180370` after the
+  driver's init;
+- 0x0C returns a fresh word on every read;
+- 0x04, 0x08 and 0x10 to 0x20 read 0;
+- bit 16 of control (`RNG_TDES_DONE`) shows in about one read in ten,
+  clears itself and does not depend on the data reads. On the camera its
+  real period is shorter than register polling could resolve, so the
+  model draws it at random on each control read (probability 25/256)
+  instead of timing it.
+
+The words and the bit 16 draws come from QEMU's guest random source, so
+`-seed` makes them repeatable and record / replay replays them. The seed
+and ring oscillator registers of the vendor's `trng.h` and the block's
+clocks are not modelled.
+
+A kernel that registers the driver with a non-zero `quality` credits the
+words to the entropy pool, and such a guest reaches `random: crng init
+done` without a saved seed.
 
 ## Crypto
 
