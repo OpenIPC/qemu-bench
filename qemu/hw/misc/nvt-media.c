@@ -288,6 +288,7 @@ typedef struct {
     uint32_t ll_err;            /* status of a broken list, 0: list end */
     hwaddr ll_base;             /* the base bit-59 updates add, 0: none */
     hwaddr idle;                /* reads with bit 15 set (engine idle) */
+    uint32_t idle_bits;         /* the idle bits there, 0: bit 15 */
 } NvtIppParams;
 
 #define IPP_CTRL            0x00
@@ -355,6 +356,26 @@ static const NvtIppParams ipp_cnn = {
 };
 
 /*
+ * NA51103's engines (its kdrv_ai 01.04's cnn_* / nue_* / nue2_* register
+ * accesses; docs/novatek.md, "NA51103 AI engines"): NUE as NA51089's;
+ * the CNN's DMA-disable / idle moved to 0x214, idle bit 16; NUE2 the
+ * NT98533 generation, idle 0x0F0 bit 31.  Their work: nvt-ai.c's NA51103
+ * variants.
+ */
+static const NvtIppParams ipp_nue_103 = {
+    0x038, 0x03C, 0x024, 1u << 10, 1u << 8, 1u << 0, 1u << 1, 1u << 0,
+    1u << 9, 0x1CC, 0x1AC,
+};
+static const NvtIppParams ipp_nue2_103 = {
+    0x03C, 0x040, 0x014, 1u << 10, 1u << 8, 1u << 0, 1u << 1, 1u << 0,
+    1u << 9, 0x09C, 0x0F0, 1u << 31,
+};
+static const NvtIppParams ipp_cnn_103 = {
+    0x008, 0x00C, 0x040, 1u << 10, 1u << 8, 1u << 0, 1u << 1, 1u << 0,
+    1u << 9, 0x204, 0x214, 1u << 16,
+};
+
+/*
  * MDBC, motion detection (kdrv_md: mdbc_reg.h): control bit 0 resets --
  * a running job and the status go, the interrupt enables (written before
  * it) stay -- bit 1 runs a frame (done: status bit 0, which
@@ -397,7 +418,7 @@ static bool ai_read(NvtMediaState *s, hwaddr off, uint64_t *val)
     const NvtIppParams *p = s->engine->opaque;
 
     if (off == p->idle) {
-        *val |= 1u << 15;
+        *val |= p->idle_bits ? p->idle_bits : 1u << 15;
         return true;
     }
     return false;
@@ -875,12 +896,16 @@ struct NvtAiWork {
 
 static NvtAiRun *ai_engine_run(NvtMediaState *s)
 {
-    if (s->engine->opaque == &ipp_nue) {
+    if (s->engine->opaque == &ipp_nue || s->engine->opaque == &ipp_nue_103) {
         return nvt_ai_nue_run;
     } else if (s->engine->opaque == &ipp_nue2) {
         return nvt_ai_nue2_run;
     } else if (s->engine->opaque == &ipp_cnn) {
         return nvt_ai_cnn_run;
+    } else if (s->engine->opaque == &ipp_nue2_103) {
+        return nvt_ai_nue2_run_na51103;
+    } else if (s->engine->opaque == &ipp_cnn_103) {
+        return nvt_ai_cnn_run_na51103;
     }
     return NULL;
 }
@@ -916,14 +941,22 @@ static void ai_job_detach(NvtMediaState *s)
     }
 }
 
+/* the engine's number in an ai-dump: 0 NUE, 1 NUE2, 2 CNN */
+static uint32_t wk_engine_index(NvtMediaState *s)
+{
+    const void *p = s->engine->opaque;
+
+    return p == &ipp_nue || p == &ipp_nue_103 ? 0 :
+           p == &ipp_nue2 || p == &ipp_nue2_103 ? 1 : 2;
+}
+
 /* the job the registers in ai_regs describe */
 static void ai_job_start(NvtMediaState *s, bool single, IppLlResult res)
 {
     NvtAiWork *wk = g_malloc0(sizeof(*wk) + s->size);
 
     if (s->ai_dump) {
-        ai_dump_job(s, s->engine->opaque == &ipp_nue ? 0 :
-                       s->engine->opaque == &ipp_nue2 ? 1 : 2);
+        ai_dump_job(s, wk_engine_index(s));
     }
     wk->s = s;
     wk->run = ai_engine_run(s);
@@ -2152,6 +2185,13 @@ static const NvtMediaEngine nvt_media_engines[] = {
     /* NA51055's second CNN: its "ai" node is NUE, NUE2, CNN2, CNN1 */
     { "ai4", ipp_write, ai_read, NULL, ipp_job_done, ipp_update_irq,
       &ipp_cnn },
+    /* NA51103's: NUE, NUE2, CNN */
+    { "ai103-nue", ipp_write, ai_read, NULL, ipp_job_done, ipp_update_irq,
+      &ipp_nue_103 },
+    { "ai103-nue2", ipp_write, ai_read, NULL, ipp_job_done, ipp_update_irq,
+      &ipp_nue2_103 },
+    { "ai103-cnn", ipp_write, ai_read, NULL, ipp_job_done, ipp_update_irq,
+      &ipp_cnn_103 },
     { "md", ipp_write, ai_read, NULL, ipp_job_done, ipp_update_irq, &ipp_md },
     { "ive", ipp_write, ive_read, NULL, ipp_job_done, ipp_update_irq,
       &ipp_ive },
