@@ -91,7 +91,12 @@ static const ImageSensorSpec image_sensors[] = {
     GC16("gc4663", 0x29, 0x4653),
 
     /* SmartSens */
-    SC("sc1345", 0xDA23),       /* OpenIPC's Anyka EV200 driver */
+    /* OpenIPC's Anyka EV200 driver (sensor_sc1345.c), which programs the
+     * SC2310's gain layout: coarse 0x3E08 0x03 / 0x07 / 0x0F / 0x1F (x1 to
+     * x8), fine 0x3E09 from 0x20, exposure in half rows.  Without it the
+     * ISP model saw 1x whatever the AE asked for, and an EV200 twin that
+     * went to night never came back (OpenIPC/majestic#420). */
+    { "sc1345", SMARTSENS, 0x30, 0xDA23, .gain_fine = 0x20 },
     SC("sc2235", 0x2235),
     SC_DISC("sc2235e", 0x2232, 0x20),
     SC_DISC("sc2235p", 0x2232, 0x01),

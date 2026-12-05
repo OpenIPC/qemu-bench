@@ -35,8 +35,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkL2State, AK_L2)
 enum {
     AK_L2_DEV_SPI0_RX = 7,
     AK_L2_DEV_SPI0_TX = 8,
+    AK_L2_DEV_DAC = 9,
     AK_L2_DEV_SPI1_RX = 10,
     AK_L2_DEV_SPI1_TX = 11,
+    AK_L2_DEV_ADC = 14,
 };
 
 typedef bool (*AkL2PumpFn)(void *opaque);

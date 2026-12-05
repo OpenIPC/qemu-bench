@@ -8,7 +8,8 @@ script plays the vendor drivers (docs/anyka.md):
     staged where the ROM puts them (stub + table at 0, U-Boot at its load
     address, the header behind it and in L2 memory at 0x48000200);
   - ak-sysctrl: chip ID, a one-shot timer expiring into the timer's
-    sub-interrupt and the cascaded module interrupt, the RTC link, the
+    sub-interrupt and the cascaded module interrupt, an expiry between the
+    kernel handler's read and its CLEAR kept pending, the RTC link, the
     SAR-ADC1 samples from the ain0 / ain1 / bat properties (millivolts):
     EV330's three packed 10-bit fields, EV300's 12-bit conversion on
     demand of a powered, enabled AIN0;
@@ -210,6 +211,25 @@ def test_sysctrl(qt):
     check('module interrupt 3', qt.readl(SYSCTRL + 0x4C) & (1 << 3), 1 << 3)
     qt.writel(SYSCTRL + 0xB8, (1 << 28) | (1 << 24) | (1 << 30))
     check('CLEAR drops it', qt.readl(SYSCTRL + 0x4C) & (1 << 3), 0)
+    # The kernel's handler: read CTRL2, program the next one-shot (FEED),
+    # then write back what it read with CLEAR. A one-shot that expires in
+    # between -- the virtual clock outrunning a descheduled vCPU -- must not
+    # be wiped with the old one, or the clockevent never fires again.
+    qt.writel(SYSCTRL + 0xB4, 12000)
+    qt.writel(SYSCTRL + 0xB8, (1 << 28) | (1 << 24) | (1 << 29))
+    qt.step(2000000)
+    read = qt.readl(SYSCTRL + 0xB8)
+    qt.writel(SYSCTRL + 0xB4, 1200)
+    qt.writel(SYSCTRL + 0xB8, (1 << 28) | (1 << 24) | (1 << 29))
+    qt.step(200000)
+    qt.writel(SYSCTRL + 0xB8, read | (1 << 30))
+    check('an expiry after the handler read survives its CLEAR',
+          (qt.readl(SYSCTRL + 0xB8) >> 27) & 1, 1)
+    check('...and keeps the module interrupt up',
+          qt.readl(SYSCTRL + 0x4C) & (1 << 3), 1 << 3)
+    qt.writel(SYSCTRL + 0xB8, qt.readl(SYSCTRL + 0xB8) | (1 << 30))
+    check('the next handler pass clears it',
+          qt.readl(SYSCTRL + 0x4C) & (1 << 3), 0)
     # RTC: write register 3, read it back through the serial link.
     qt.writel(SYSCTRL + 0x50, (1 << 21) | (2 << 18) | (3 << 14) | 0x1234)
     qt.writel(SYSCTRL + 0x50, (1 << 21) | (2 << 18) | (1 << 17) | (3 << 14))
@@ -804,6 +824,22 @@ def test_av130(qemu, tmp):
               1)
         qt.writel(t1 + 0x0C, 1)
         check('INTCLR clears it', qt.readl(intc + 0x08) >> 28 & 1, 0)
+        # The kernel's handler: read INT_STA, re-arm (LOAD, CTRL + RELOAD),
+        # then INTCLR. A one-shot expiring in between stays pending.
+        qt.writel(t1 + 0x00, 1200)
+        qt.writel(t1 + 0x08, (2 << 1) | (1 << 3) | 1)
+        qt.step(200000)
+        check('re-armed one-shot expired', qt.readl(t1 + 0x18), 1)
+        qt.writel(t1 + 0x00, 1200)
+        qt.writel(t1 + 0x08, (2 << 1) | (1 << 3) | 1)
+        qt.step(200000)
+        qt.writel(t1 + 0x0C, 1)
+        check('an expiry after the handler read survives its INTCLR',
+              qt.readl(intc + 0x08) >> 28 & 1, 1)
+        qt.readl(t1 + 0x18)
+        qt.writel(t1 + 0x0C, 1)
+        check('the next handler pass clears it',
+              qt.readl(intc + 0x08) >> 28 & 1, 0)
         qt.writel(intc + 0x0C, 1)                # TWI bank mask: I2C 0
         check('an idle TWI bank raises no cascade bit (13)',
               qt.readl(intc + 0x08) >> 13 & 1, 0)

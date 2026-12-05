@@ -15,7 +15,7 @@
 # environment as on a camera. Four changes to the root, and only these:
 # root's password is 12345 (an unclaimed camera streams nothing, and is
 # claimed here as the Ingenic twin's test claims it), majestic.yaml turns
-# the 640x360 second stream on and logs at debug level, S31codec sets the
+# the second stream on at its automatic size and logs at debug level, S31codec sets the
 # main stream's codec (--codec) after the first-boot customizer, which
 # sets its own (the PE3020-W's: H.264), and rc.local mirrors
 # the syslog, where majestic logs, to the console the checks read.
@@ -23,10 +23,34 @@
 # What is checked:
 #   - majestic reaches the first frame ("anyka: first frame") and never
 #     logs "Cannot start SDK" or a stuck encoder ("no encoder interrupt");
-#   - the main stream is in the codec asked for, by ffprobe;
+#   - the settings schema offers the codecs the encoder has, and no other;
+#   - the second stream, left at its automatic size, is the largest of the
+#     frame's shape the sub channel takes: 640x360 on the EV200, whose sub
+#     scaler is 640 wide (OpenIPC/majestic#424), 800x448 on the EV300;
+#   - the main stream is in the codec asked for, by ffprobe (H.264 on the
+#     EV200 whatever is asked: its 8290 has no HEVC);
 #   - 50 pictures of each RTSP stream decode, by ffmpeg's own count, with
 #     ffmpeg saying nothing at error level (bar the RTP timestamps);
-#   - /image.jpg is a JPEG of the main stream's size.
+#   - /image.jpg is a JPEG of the main stream's size;
+#   - automatic day and night from the ISP's own exposure state, with no
+#     light sensor (OpenIPC/majestic#420): /metrics carries isp_again, the
+#     camera is in day under the default light, goes to night when the
+#     scene goes dark (qom-set /machine/isp light 1, the lens covered), and
+#     back to day when it is lit again;
+#   - no battery is reported until one is set; on EV300, whose SAR ADC the
+#     model has, battery.* on AIN0 reads the voltage set with qom-set
+#     /machine/sysctrl ain0 as charge and charging (OpenIPC/majestic#421);
+#   - audio (OpenIPC/majestic#418): on EV200 the twin's codec feeds the ADC a
+#     1 kHz sine, which RTSP must carry, and /play_audio's 440 Hz must reach
+#     the DAC (-global ak-adda.dac-sink); the PE3020-W disables its codec,
+#     so there audio is refused and video goes on;
+#   - an infrared night is grey: /night/on takes /image.jpg's saturation to
+#     0 (the tuning's night style), /night/off brings it back, and both
+#     streams survive the switches (OpenIPC/majestic#423), and image.mirror
+#     survives them, though a style reloads the ISP's orientation;
+#   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
+#     BT.709 / ARIB STD-B67, where SDR carried no such label
+#     (OpenIPC/majestic#419).
 #
 #   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
@@ -52,7 +76,7 @@
 # The EV200 nightly comes through fetch-openipc-lite.sh, which takes the
 # newer of the plain and the split release, so a chip that moves to the split
 # one is not tested on its frozen plain archive.
-# Needs ffmpeg, ffprobe, curl, unsquashfs, mksquashfs, openssl and file on
+# Needs ffmpeg, ffprobe, curl, jq, unsquashfs, mksquashfs, openssl and file on
 # PATH.
 set -eu
 
@@ -106,7 +130,22 @@ h264) PROBED=h264 ;;
 h265) PROBED=hevc ;;
 *) echo "--codec h264 or h265" >&2; exit 2 ;;
 esac
-for t in ffmpeg ffprobe curl unsquashfs mksquashfs openssl file; do
+# The codecs the encoder has, which is what the settings schema must offer:
+# the EV200's 8290 has no HEVC, the EV300's Allegro core has both
+# (OpenIPC/majestic#417). Asked for H.265 on the EV200, majestic puts the
+# saved value back to its default and streams H.264.
+# The second stream's automatic size: the EV200's sub channel is 640 wide, so
+# its 16:9 frame is 640x360 there; elsewhere 800x448 (OpenIPC/majestic#424)
+case $SOC in
+ev200) SUB_AUTO=640x360 ;;
+*) SUB_AUTO=800x448 ;;
+esac
+case $SOC in
+ev200) OFFERED=h264
+       if [ "$CODEC" = h265 ]; then PROBED=h264; fi ;;
+ev300) OFFERED="h264 h265" ;;
+esac
+for t in ffmpeg ffprobe curl jq unsquashfs mksquashfs openssl file; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
 done
 
@@ -157,13 +196,21 @@ system:
   logLevel: debug
 video1:
   enabled: true
-  size: 640x360
 jpeg:
   enabled: true
+nightMode:
+  lightMonitor: true
+  autoNightDelay: 5
+  autoDayDelay: 5
 EOF
-# the codec asked for, over the customizer's (S30) and before majestic (S95)
-printf '#!/bin/sh\n[ "$1" = start ] && cli -s .video0.codec %s\nexit 0\n' \
-    "$CODEC" > "$RFS/etc/init.d/S31codec"
+# the codec asked for, over the customizer's (S30) and before majestic (S95);
+# and day/night from the picture: the PE3020-W's customizer switches on its
+# photocell (adcReadout and a threshold pair on AIN0), which the twin holds
+# lit, and the check below is of the ISP's own exposure state
+printf '#!/bin/sh\n[ "$1" = start ] || exit 0\ncli -s .video0.codec %s\n%s\nexit 0\n' \
+    "$CODEC" 'cli -s .nightMode.adcReadout false
+cli -d .nightMode.minThreshold
+cli -d .nightMode.maxThreshold' > "$RFS/etc/init.d/S31codec"
 chmod 755 "$RFS/etc/init.d/S31codec"
 # claimed: an unclaimed camera streams nothing
 HASH=$(openssl passwd -1 12345)
@@ -196,15 +243,20 @@ s = [socket.socket() for _ in range(2)]
 for x in s: x.bind(("127.0.0.1", 0))
 print(*(x.getsockname()[1] for x in s))')"
 CON=$WORK/console.log
+# a UNIX socket's path must be under 108 bytes, which a --work path may not be
+QMPDIR=$(mktemp -d /tmp/ak-qmp.XXXXXX)
+QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
 "$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}" -display none \
     -serial file:"$CON" -monitor none \
+    -qmp unix:"$QMP",server=on,wait=off \
+    -global ak-adda.dac-sink="$WORK/dac.raw" \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
     </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
-trap 'kill $QPID 2>/dev/null' EXIT
+trap 'kill $QPID 2>/dev/null; rm -f "$QMP"; rmdir "$QMPDIR" 2>/dev/null' EXIT
 DEADLINE=$((SECONDS + TIMEOUT))
 
 # waitfor PATTERN: until the boot's one deadline
@@ -258,6 +310,260 @@ snapshot() {
     [ -n "$got" ] && [ "$got" = "$want" ] ||
         { echo "    (/image.jpg: '${got:-not a JPEG}', main stream '$want')"; return 1; }
 }
+# qom_set PATH PROPERTY VALUE: on the running machine, over QMP
+qom_set() {
+    python3 - "$QMP" "$@" <<'PY'
+import json, socket, sys
+sock, path, prop, value = sys.argv[1:]
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock)
+f = s.makefile('rw')
+f.readline()                                    # the greeting
+for cmd in ({'execute': 'qmp_capabilities'},
+            {'execute': 'qom-set', 'arguments': {
+                'path': path, 'property': prop, 'value': int(value)}}):
+    f.write(json.dumps(cmd) + '\n')
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r:
+            break
+    if 'error' in r:
+        sys.exit(r['error']['desc'])
+PY
+}
+# gauge NAME [PATH]: a value off /metrics (or /metrics/night), empty if absent
+gauge() {
+    curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP${2:-/metrics}" |
+        sed -n "s/^$1 \([-0-9.]*\)\$/\1/p" | head -1
+}
+reports_exposure() {
+    local got=
+    for _ in $(seq 30); do
+        got=$(gauge isp_again)
+        [ -n "$got" ] && return 0
+        sleep 1
+    done
+    echo "    (/metrics has no isp_again)"
+    return 1
+}
+# night_becomes 0|1 SECONDS: until /metrics/night says night_enabled is that
+night_becomes() {
+    local got=
+    for _ in $(seq "$2"); do
+        got=$(gauge night_enabled /metrics/night)
+        [ "$got" = "$1" ] && return 0
+        sleep 1
+    done
+    echo "    (night_enabled ${got:-absent} after $2 s; isp_again $(gauge isp_again)," \
+        "isp_avelum $(gauge isp_avelum), isp_exposureismax $(gauge isp_exposureismax))"
+    return 1
+}
+covered() { qom_set /machine/isp light 1 && night_becomes 1 120; }
+uncovered() { qom_set /machine/isp light 100 && night_becomes 0 120; }
+# battery_at MV PERCENT CHARGING: AIN0 at MV, and what /api/v1/battery says
+battery_at() {
+    local got want
+    qom_set /machine/sysctrl ain0 "$1" || return 1
+    want="$2 $3"
+    for _ in $(seq 10); do
+        got=$(curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/battery" |
+            jq -r '"\(.percent) \(.charging)"' 2>/dev/null)
+        [ "$got" = "$want" ] && return 0
+        sleep 1
+    done
+    echo "    (/api/v1/battery at $1 mV: '$got', want $want)"
+    return 1
+}
+# The PE3020-W's SAR ADC has one input, AIN0, and its photocell is on it; the
+# check takes it over, as a board whose battery divider is there would
+# (OpenIPC/majestic#421: 1250 mV empty, 1650 full, above it the charger).
+battery_set() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"battery":{"adcChannel":0,"emptyMv":1250,"fullMv":1650,"chargingMv":1660}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+}
+no_battery() {
+    [ "$(curl -s -m 30 -o /dev/null -w '%{http_code}' -u root:12345 \
+        "http://127.0.0.1:$HTTP/api/v1/battery")" = 404 ]
+}
+# isp.hdr: hlg (OpenIPC/majestic#419): a pipeline rebuild, after which the
+# ISP holds the HLG curve and every SPS says so
+colour_of() {
+    timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=color_primaries,color_transfer,color_space \
+        -of csv=p=0 "$URL/stream=0"
+}
+sdr_labelled() {
+    local got
+    # a stream ffprobe could not read says nothing about its label
+    got=$(colour_of) && [ -n "$got" ] ||
+        { echo "    (ffprobe read no colour fields from stream=0)"; return 1; }
+    case $got in *arib-std-b67*) echo "    (SDR labelled: $got)"; return 1 ;; esac
+}
+hlg_labelled() {
+    local got=
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"isp":{"hdr":"hlg"}}' "http://127.0.0.1:$HTTP/api/v1/config" \
+        >/dev/null || return 1
+    # its own minute: the boot's deadline may have passed by now
+    for _ in $(seq 60); do
+        grep -aq 'isp.hdr: HLG' "$CON" && break
+        sleep 1
+    done
+    grep -aq 'isp.hdr: HLG' "$CON" ||
+        { echo "    (majestic never said isp.hdr: HLG)"; return 1; }
+    for _ in $(seq 30); do
+        got=$(colour_of)
+        [ "$got" = "bt709,arib-std-b67,bt709" ] && return 0
+        sleep 2
+    done
+    echo "    (main stream's colour: '${got:-nothing}')"
+    return 1
+}
+# Audio (OpenIPC/majestic#418): the twin's codec plays a 1 kHz sine into the
+# ADC and records the DAC. A tone's frequency by its zero crossings, so the
+# check needs no numpy: tone_hz FILE CHANNELS RATE
+tone_hz() {
+    python3 - "$@" <<'PY'
+import struct, sys
+path, ch, rate = sys.argv[1], int(sys.argv[2]), float(sys.argv[3])
+d = open(path, 'rb').read()
+n = len(d) // (2 * ch)
+s = struct.unpack('<%dh' % (n * ch), d[:2 * n * ch])[0::ch]
+loud = [i for i, v in enumerate(s) if abs(v) > 1000]
+s = s[loud[0]:loud[-1]] if loud else []
+if len(s) < rate / 2:
+    print(0)
+    sys.exit()
+zc = sum(1 for a, b in zip(s, s[1:]) if (a < 0) != (b < 0))
+print(round(zc / 2 / (len(s) / rate)))
+PY
+}
+near() { [ "$1" -ge $(($2 * 97 / 100)) ] && [ "$1" -le $(($2 * 103 / 100)) ]; }
+audio_on() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"audio":{"enabled":true,"srate":8000,"outputEnabled":true}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null || return 1
+    for _ in $(seq 60); do
+        grep -aq -e 'Audio in from' -e 'Audio is enabled but did not start' \
+            "$CON" && return 0
+        sleep 1
+    done
+    echo "    (majestic said nothing about audio)"
+    return 1
+}
+mic_tone() {
+    local hz
+    rm -f "$WORK/mic.raw"
+    timeout -k 10 120 ffmpeg -nostdin -v error -rtsp_transport tcp \
+        -i "$URL/stream=0" -vn -t 6 -ac 1 -ar 8000 -f s16le -y "$WORK/mic.raw" \
+        2>>"$WORK/ffmpeg.err"
+    hz=$(tone_hz "$WORK/mic.raw" 1 8000)
+    near "$hz" 1000 || { echo "    (the stream's audio: ${hz:-no} Hz, not 1000)"; return 1; }
+}
+speaker_tone() {
+    local hz
+    python3 -c '
+import math, struct, sys
+sys.stdout.buffer.write(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000)))' \
+        > "$WORK/tone.pcm"
+    : > "$WORK/dac.raw"
+    curl -s -m 60 -u root:12345 --data-binary @"$WORK/tone.pcm" \
+        -H 'Content-Type: application/octet-stream' \
+        "http://127.0.0.1:$HTTP/play_audio" >/dev/null || return 1
+    sleep 4
+    hz=$(tone_hz "$WORK/dac.raw" 2 8000)
+    near "$hz" 440 || { echo "    (the DAC played ${hz:-nothing} Hz, not 440)"; return 1; }
+}
+audio_refused() {
+    grep -aq 'Audio is enabled but did not start' "$CON" &&
+        ! grep -aq 'Audio in from' "$CON"
+}
+# sat: the mean saturation of /image.jpg, by ffmpeg's signalstats
+sat() {
+    curl -s -m 60 -u root:12345 -o "$WORK/sat.jpg" "http://127.0.0.1:$HTTP/image.jpg" &&
+        ffmpeg -nostdin -v error -i "$WORK/sat.jpg" -vf signalstats,metadata=print:file=- \
+            -f null - 2>/dev/null | sed -n 's/.*SATAVG=\([0-9]*\).*/\1/p' | head -1
+}
+# An infrared night is grey (OpenIPC/majestic#423): the tuning's night style,
+# whose YUV effect has no chroma; the day brings the colour back, and both
+# streams go on through the switches
+night_grey() {
+    local s
+    # by hand: the light monitor would take a lit scene straight back to day
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d '{"nightMode":{"lightMonitor":false}}' \
+        "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+    sleep 3
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
+    sleep 5
+    s=$(sat)
+    [ "${s:-99}" -le 1 ] || { echo "    (/image.jpg at night: saturation ${s:-unknown})"; return 1; }
+}
+day_colour() {
+    local s
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
+    sleep 5
+    s=$(sat)
+    [ "${s:-0}" -ge 10 ] || { echo "    (/image.jpg by day: saturation ${s:-unknown})"; return 1; }
+}
+# sides: the mean luma of /image.jpg's left and right quarters. The bars run
+# from white to black, so a mirrored picture is the darker on the left
+sides() {
+    local l r
+    curl -s -m 60 -u root:12345 -o "$WORK/side.jpg" "http://127.0.0.1:$HTTP/image.jpg" || return 1
+    l=$(ffmpeg -nostdin -v error -i "$WORK/side.jpg" -vf crop=iw/4:ih:0:0,signalstats,metadata=print:file=- \
+        -f null - 2>/dev/null | sed -n 's/.*YAVG=\([0-9]*\).*/\1/p' | head -1)
+    r=$(ffmpeg -nostdin -v error -i "$WORK/side.jpg" -vf crop=iw/4:ih:iw*3/4:0,signalstats,metadata=print:file=- \
+        -f null - 2>/dev/null | sed -n 's/.*YAVG=\([0-9]*\).*/\1/p' | head -1)
+    echo "${l:-0} ${r:-0}"
+}
+mirror_set() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d "{\"image\":{\"mirror\":$1}}" "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+    sleep 3
+}
+mirrored() {
+    local l r
+    read -r l r <<<"$(sides)"
+    [ "$l" -lt "$r" ] || { echo "    (/image.jpg $1: left quarter luma $l, right $r: not mirrored)"; return 1; }
+}
+# A night style reloads the ISP from the tuning file, mirror and flip with
+# it on the kernels that turn the picture through the ISP control node:
+# image.mirror must come back with it (review of OpenIPC/majestic#423)
+mirror_at_night() {
+    local rc=0
+    mirror_set true
+    mirrored 'with image.mirror on' || rc=1
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
+    sleep 5
+    [ $rc != 0 ] || mirrored 'at night' || rc=1
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
+    sleep 5
+    [ $rc != 0 ] || mirrored 'by day again' || rc=1
+    mirror_set false
+    return $rc
+}
+monitor_kept() {
+    ! grep -a 'reports no exposure state' "$CON"
+}
+codecs_offered() {
+    local got
+    got=$(curl -s -m 60 -u root:12345 \
+        "http://127.0.0.1:$HTTP/api/v1/config.schema.json" |
+        jq -r '[.properties.video0.properties.codec.enum[]] | join(" ")') ||
+        return 1
+    [ "$got" = "$OFFERED" ] ||
+        { echo "    (video0.codec offers '${got:-nothing}', not '$OFFERED')"; return 1; }
+}
+sub_auto() {
+    local got
+    got=$(timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/stream=1")
+    [ "$got" = "$SUB_AUTO" ] ||
+        { echo "    (second stream at its automatic size: '${got:-nothing}', not $SUB_AUTO)"; return 1; }
+}
 no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
@@ -267,10 +573,40 @@ check 'boots to the login prompt' waitfor 'login:'
 [ $fail = 0 ] && check 'majestic gets the first frame' waitfor 'anyka: first frame'
 check 'majestic starts its SDK and the encoder answers' no_sdk_error
 if [ $fail = 0 ]; then
-    check "main stream is $CODEC" main_codec
+    check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered
+    check "main stream is $PROBED" main_codec
     check 'main stream decodes (50 pictures)' decodes stream=0
     check 'second stream decodes (50 pictures)' decodes stream=1
+    check "second stream's automatic size is $SUB_AUTO" sub_auto
     check '/image.jpg is a JPEG of the main stream' snapshot
+    check 'the ISP reports its exposure (isp_again on /metrics)' reports_exposure
+    check 'day under the default light' night_becomes 0 60
+    check 'the lens covered (light 1): night' covered
+    check 'lit again (light 100): day' uncovered
+    check 'the light monitor never gave up' monitor_kept
+    check 'no battery until one is set: /api/v1/battery is 404' no_battery
+    if [ "$SOC" = ev300 ]; then
+        check 'battery.* saved' battery_set
+        check 'AIN0 1450 mV: 50%, not charging' battery_at 1450 50 false
+        check 'AIN0 1250 mV: empty' battery_at 1250 0 false
+        check 'AIN0 1700 mV: charging, charge unknown' battery_at 1700 null true
+    fi
+    check 'audio.enabled: majestic answers for the microphone' audio_on
+    if [ "$SOC" = ev200 ]; then
+        check 'the microphone: the stream carries the 1 kHz the ADC hears' mic_tone
+        check 'the speaker: /play_audio reaches the DAC at 440 Hz' speaker_tone
+    else
+        # the PE3020-W's device tree disables the codec: the card refuses
+        check 'no codec on this board: audio refused, video goes on' audio_refused
+        check 'and the main stream still decodes' decodes stream=0
+    fi
+    check '/night/on: the picture goes grey' night_grey
+    check '/night/off: the colour comes back' day_colour
+    check 'and both streams still decode' decodes stream=0
+    check '...the second too' decodes stream=1
+    check 'image.mirror stays through a night and back' mirror_at_night
+    check 'SDR: the stream carries no HLG label' sdr_labelled
+    check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
     check 'still no SDK or encoder error' no_sdk_error
 fi
 if [ $fail != 0 ]; then

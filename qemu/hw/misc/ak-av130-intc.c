@@ -80,6 +80,9 @@ typedef struct AkAv130Timer {
     struct AkAv130IntcState *s;
     QEMUTimer *timer;
     uint32_t load, ctrl, int_en, div, sta;
+    /* the read / re-arm / INTCLR race: see T_INTCLR */
+    uint32_t feeds, exp_feeds, read_feeds;
+    bool read_expired;
     /* VALUE: base_count at base_ns, counting while CTRL_EN */
     int64_t base_ns;
     uint32_t base_count;
@@ -214,6 +217,7 @@ static void ak_av130_timer_tick(void *opaque)
     AkAv130Timer *t = opaque;
 
     t->sta |= 1;
+    t->exp_feeds = t->feeds;
     if (CTRL_MODE(t->ctrl) == MODE_ONESHOT) {
         t->base_count = 0;
         t->ctrl &= ~CTRL_EN;
@@ -232,6 +236,9 @@ static void ak_av130_timer_rebase(AkAv130Timer *t, bool reload)
 static void ak_av130_timer_ctrl(AkAv130Timer *t, uint32_t val)
 {
     ak_av130_timer_rebase(t, val & CTRL_RELOAD);
+    if (val & CTRL_RELOAD) {
+        t->feeds++;
+    }
     t->ctrl = val & ~CTRL_RELOAD;
     ak_av130_timer_schedule(t);
 }
@@ -249,7 +256,12 @@ static uint64_t ak_av130_read(void *opaque, hwaddr off, unsigned size)
         case T_CTRL:    return t->ctrl;
         case T_INT_EN:  return t->int_en;
         case T_DIV:     return t->div;
-        case T_INT_STA: return t->sta;
+        case T_INT_STA:
+            if (t->sta) {
+                t->read_expired = true;
+                t->read_feeds = t->feeds;
+            }
+            return t->sta;
         default:        return 0;
         }
     }
@@ -291,8 +303,23 @@ static void ak_av130_write(void *opaque, hwaddr off, uint64_t val,
             ak_av130_timer_ctrl(t, val);
             break;
         case T_INTCLR:
-            if (val & 1) {
+            /*
+             * The kernel's handler (ak_timer_av130.c) reads INT_STA, runs
+             * the clockevent handler -- which re-arms the one-shot with
+             * LOAD and a RELOAD -- and only then writes INTCLR. The
+             * virtual clock runs on host time while the vCPU may not, so on
+             * a busy host the new one-shot could expire in that window and
+             * the INTCLR wiped it with the old one: the clockevent never
+             * fired again (as on the EV200, ak-sysctrl.c). An expiry of a
+             * count re-armed after the read stays pending; any other INTCLR
+             * clears.
+             */
+            if ((val & 1) && (!t->read_expired ||
+                              (int32_t)(t->exp_feeds - t->read_feeds) <= 0)) {
                 t->sta = 0;
+            }
+            if (val & 1) {
+                t->read_expired = false;
             }
             break;
         case T_INT_EN:
@@ -375,7 +402,7 @@ static void ak_av130_init(Object *obj)
 
 static const VMStateDescription vmstate_ak_av130_timer = {
     .name = "ak-av130-timer",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(timer, AkAv130Timer),
@@ -386,6 +413,10 @@ static const VMStateDescription vmstate_ak_av130_timer = {
         VMSTATE_UINT32(sta, AkAv130Timer),
         VMSTATE_INT64(base_ns, AkAv130Timer),
         VMSTATE_UINT32(base_count, AkAv130Timer),
+        VMSTATE_UINT32_V(feeds, AkAv130Timer, 2),
+        VMSTATE_UINT32_V(exp_feeds, AkAv130Timer, 2),
+        VMSTATE_UINT32_V(read_feeds, AkAv130Timer, 2),
+        VMSTATE_BOOL_V(read_expired, AkAv130Timer, 2),
         VMSTATE_END_OF_LIST()
     }
 };
