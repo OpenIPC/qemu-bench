@@ -775,6 +775,18 @@ static void *nvt_build_fdt(const struct arm_boot_info *info, int *size)
                                nvt_linux_mem, ms->ram_size - nvt_linux_mem);
     }
 
+    /*
+     * The DDR the vendor U-Boot reports to Linux, the whole of it: the
+     * device tree of every NA51089 camera has it, and OpenIPC's
+     * load_novatek and majestic read it to tell a 64 MB board from a
+     * 128 MB one (majestic's NPU detector needs more than 64).
+     */
+    qemu_fdt_add_subnode(fdt, "/nvt_memory_cfg");
+    qemu_fdt_setprop_cell(fdt, "/nvt_memory_cfg", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/nvt_memory_cfg", "#size-cells", 1);
+    qemu_fdt_add_subnode(fdt, "/nvt_memory_cfg/dram");
+    qemu_fdt_setprop_cells(fdt, "/nvt_memory_cfg/dram", "reg", 0, ms->ram_size);
+
     qemu_fdt_add_subnode(fdt, "/cpus");
     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);

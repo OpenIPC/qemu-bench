@@ -6141,11 +6141,20 @@ def test_fdt(qemu, tmp):
     check('the NOR under spinor.c', b'nvt,nvt_spinor\0' in data and
           b'spi_nor.0\0' in data, True)
 
+    # nvt-mem-tbl.dtsi: the DDR the board has (cfg_566_IPCAM1_EVB 128 MB),
+    # which load_novatek reads to tell a 64 MB board from a 128 MB one
+    check('nvt_memory_cfg/dram: the machine\'s 224 MB',
+          (find_nodes(data, ['nvt_memory_cfg', 'dram']).count(-1),
+           cells(0, 0x0E000000) in data), (0, True))
+
     subprocess.run([qemu, '-M', 'nt98562', '-m', '64M',
                     '-machine', 'dumpdtb=' + dtb, '-kernel', kernel,
                     '-display', 'none', '-nodefaults'],
                    capture_output=True, timeout=30)
     small = open(dtb, 'rb').read()
+    check('-m 64: nvt_memory_cfg/dram says 64 MB, as on an NT98562',
+          (find_nodes(small, ['dram'])[0] > 0, cells(0, 0x04000000) in small),
+          (True, True))
     check('-m 64: the SDK split, Linux 30 MB, the media pool the rest',
           (find_nodes(small, ['hdal-memory'])[0] > 0,
            cells(0, 0x01E00000) in small,

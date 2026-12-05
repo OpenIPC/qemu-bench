@@ -137,6 +137,11 @@ board files, keeping only what is modelled. Things the kernel depends on:
   too.
 - `memory` is the Linux part of DDR, and `hdal-memory/media` is the rest,
   for the vendor modules.
+- `nvt_memory_cfg/dram` is the whole of it, as the vendor U-Boot reports
+  it (`nvt-mem-tbl.dtsi`: 128 MB on `cfg_566_IPCAM1_EVB`, 64 MB on the
+  562's). OpenIPC's `load_novatek` reads it to tell a 64 MB board from a
+  128 MB one. It is the machine's RAM, so `-m 64` reads as a 64 MB board
+  and the default 224 MB as more than the package holds.
 
 `-dtb` overrides it, for example with a DTB extracted from a vendor
 `FW9856xA.bin` (partition 0 of the NVTPACK).
