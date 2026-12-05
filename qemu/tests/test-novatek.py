@@ -83,6 +83,10 @@ plays the vendor drivers (docs/novatek.md):
     GPIO, then recovery; the IR-cut coil pulse, both coil bits and a coil
     left on (guest errors); the head keeping its place across a machine
     reset; a run continuing across a migration;
+  - an41908 (lens=an41908), the zoom / focus lens driver on SPI 1:
+    nothing on the bus without the option; the stock start-up writes
+    reading back; a focus and a zoom burst started by VD_FZ on DSI_GPIO 3
+    and timed by INTCT and the start-point waits; an end stop;
   - nvt-spi, the way spi-na51055.c drives it: the SPI_EN and SPICS_VALUE
     read-backs nvt_spi_setup() loops on, the "cs" line, the mode strobes
     not sticking, a
@@ -10799,6 +10803,122 @@ def imx415_answers(qt):
     return True
 
 
+# ---- an41908 -----------------------------------------------------------------
+
+LENS = '/machine/lens-chip'
+LENS_SPI = NVT_SPI[1][0]
+LENS_VD = 0xE0 + 3                  # DSI_GPIO 3, the stock fz_vd_pin 227
+LENS_UNIT = 156 * 24 * 10**9 / 27e6     # ns a PSUM unit at INTCT 0x9C
+LENS_DT = 2 * 8192 * 10**9 / 27e6       # DT1 1 + DT2 1, ns
+
+# The stock driver's register writes at start-up, in its order
+# (nvt_mtr_an41908.ko an41908_open(), from a trace of it).
+LENS_INIT = ((0x00, 0x0064), (0x01, 0xA000), (0x02, 0x0300), (0x03, 0x0210),
+             (0x04, 0x6048), (0x05, 0x0328), (0x06, 0), (0x07, 0),
+             (0x08, 0), (0x09, 0), (0x0A, 0), (0x0B, 0x0080),
+             (0x0E, 0x1200), (0x20, 0x5501), (0x21, 0x0087), (0x22, 0x0001),
+             (0x23, 0x3737), (0x24, 0), (0x25, 0x009D), (0x27, 0x0001),
+             (0x28, 0x3737), (0x29, 0), (0x2A, 0x0139), (0x2C, 0))
+
+
+def lens_frame(qt, data, select=True):
+    """One CS-high frame, as the stock driver sends it through the
+    controller: SPICS_VALUE up, four bytes per TDR write while four are
+    left, then single bytes, SPICS_VALUE down.  Returns the bytes read."""
+    qt.writel(LENS_SPI + 0x00, SPI_EN | (SPI_CS if select else 0))
+    rx = b''
+    while data:
+        k = 4 if len(data) >= 4 else 1
+        word = spi_word(qt, LENS_SPI, int.from_bytes(data[:k], 'little'),
+                        packets=k)
+        rx += word.to_bytes(4, 'little')[:k]
+        data = data[k:]
+    qt.writel(LENS_SPI + 0x00, SPI_EN)
+    return rx
+
+
+def lens_wr(qt, *regs):
+    """Registers written in one frame, three bytes each."""
+    lens_frame(qt, b''.join(bytes([a, v & 0xFF, v >> 8]) for a, v in regs))
+
+
+def lens_rd(qt, a):
+    rx = lens_frame(qt, bytes([a | 0x40, 0, 0]))
+    return rx[1] | rx[2] << 8
+
+
+def lens_setup(qt):
+    """The controller in the stock driver's mode: 8 bits, LSB first,
+    mode 3, the CS pin low between frames; the VD_FZ pin an output."""
+    spi_setup(qt, LENS_SPI, lsb=True)
+    qt.writel(LENS_SPI + 0x00, SPI_EN)
+    qt.writel(GPIO + 0x3C, qt.readl(GPIO + 0x3C) | 1 << 3)
+
+
+def lens_vd(qt, level=None):
+    """mdrv_write_2_spi(): the VD_FZ pin raised and dropped at once."""
+    for lv in ((1, 0) if level is None else (level,)):
+        qt.writel(GPIO + (0x5C if lv else 0x7C), 1 << 3)
+
+
+def test_lens(qemu, tmp):
+    print('an41908 (lens=an41908)')
+    qt = QTest(qemu, 'nt98566')
+    try:
+        lens_setup(qt)
+        lens_wr(qt, (0x20, 0x5501))
+        check('no lens= option: nothing answers on SPI 1',
+              lens_rd(qt, 0x20), 0)
+    finally:
+        qt.close()
+
+    mon = os.path.join(tmp, 'lens-mon.sock')
+    qt = QTest(qemu, 'nt98566,lens=an41908',
+               ['-qmp', 'unix:%s,server=on,wait=off' % mon])
+    get = lambda prop: qmp(mon, 'qom-get', path=LENS, property=prop)
+    pos = lambda: (get('zoom'), get('focus'))
+    try:
+        check('the lens starts mid-travel', pos(), (8352, 15500))
+        lens_setup(qt)
+        for a, v in LENS_INIT:
+            lens_wr(qt, (a, v))
+            lens_vd(qt)
+        check('the stock start-up writes all read back',
+              [lens_rd(qt, a) for a, _ in LENS_INIT], [v for _, v in LENS_INIT])
+        check('and move nothing', pos(), (8352, 15500))
+
+        # focus: PSUM 240 at INTCT 0x9C, started by VD_FZ falling
+        lens_wr(qt, (0x20, 0x5501), (0x2A, 0x009C))
+        lens_wr(qt, (0x29, 0x34F0), (0x28, 0xB8B8))
+        lens_vd(qt)
+        qt.step(int(LENS_DT + 240 * LENS_UNIT) - 1000)
+        check('one unit short of PSUM 240: still moving',
+              (get('focus'), get('moving-cd')), (15261, True))
+        qt.step(2000)
+        check('PSUM 240 in 33.28 ms after the waits',
+              (pos(), get('moving-cd')), ((8352, 15260), False))
+        lens_wr(qt, (0x29, 0x3400), (0x28, 0x3737))
+        lens_vd(qt)
+
+        # zoom: the stock homing direction, on the inverted AB channel
+        lens_wr(qt, (0x25, 0x009C), (0x24, 0x35F0), (0x23, 0xB8B8))
+        lens_vd(qt)
+        qt.step(40 * 1000 * 1000)
+        check('zoom: CCWCW set counts down 240', pos(), (8112, 15260))
+        lens_wr(qt, (0x24, 0x3400), (0x23, 0x3737))
+        lens_vd(qt)
+
+        qmp(mon, 'qom-set', path=LENS, property='focus', value=100)
+        lens_wr(qt, (0x29, 0x34F0), (0x28, 0xB8B8))
+        lens_vd(qt)
+        qt.step(40 * 1000 * 1000)
+        check('focus driven 240 units toward a stop 100 away: at 0, 140 '
+              'lost', (get('focus'), get('lost-cd')), (0, 140))
+    finally:
+        qt.close()
+    os.unlink(mon)
+
+
 def monitor(sock_path, line):
     """One HMP command on a -monitor unix socket; returns what it said."""
     s = socket.socket(socket.AF_UNIX)
@@ -12472,6 +12592,7 @@ def run(args, tmp):
     test_imx415_power(args.qemu, tmp)
     test_ptz(args.qemu, tmp)
     test_ptz_option(args.qemu, args.qemu_aarch64)
+    test_lens(args.qemu, tmp)
     test_rtc_no_crystal(args.qemu, args.qemu_aarch64)
 
     print('%d failure(s)' % failures)

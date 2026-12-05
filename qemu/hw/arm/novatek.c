@@ -41,6 +41,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/sd/sd.h"
 #include "hw/ssi/nvt-flash.h"
+#include "hw/ssi/ssi.h"
 #include "hw/arm/nvt-lzma.h"
 #include "hw/sysbus.h"
 #include "net/net.h"
@@ -98,6 +99,7 @@
 #define NVT_IRQ_DSI         50
 #define NVT_D_GPIO(n)       (0x80 + (n))    /* nvt-gpio.h D_GPIO() */
 #define NVT_S_GPIO(n)       (0x40 + (n))    /* nvt-gpio.h S_GPIO() */
+#define NVT_DSI_GPIO(n)     (0xE0 + (n))    /* nvt-gpio.h DSI_GPIO() */
 /* CLK_EN0 bit 2, the SIE MCLK gate (na51089-clk.c "f0c00000.siemck") */
 #define NVT_CG_SIEMCLK      2
 #define NVT_IRQ_ARB         33
@@ -515,6 +517,7 @@ struct NvtMachineState {
     uint32_t flash_jedec;
     char *sensor;
     char *ptz;
+    char *lens;
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
     char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
@@ -1848,6 +1851,7 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     DeviceState *mp, *dev, *flash, *cg, *gpio, *ife = NULL;
     DeviceState *sensor = NULL;
     DeviceState *top;
+    DeviceState *spi1 = NULL;
     I2CBus *i2c0 = NULL;
     I2CBus *i2c2 = NULL;
     SysBusDevice *mpbus;
@@ -2091,6 +2095,9 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, nvt_spi[n].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[nvt_spi[n].irq]);
+        if (n == 1) {
+            spi1 = dev;
+        }
     }
 
     for (n = 0; n < nvt_num_i2c(c); n++) {
@@ -2139,6 +2146,46 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
                                 &error_fatal);
     } else if (nms->ptz && strcmp(nms->ptz, "none")) {
         error_report("novatek: ptz=%s: ms32006 (NT9856x) or none", nms->ptz);
+        exit(1);
+    }
+
+    /*
+     * lens=an41908: the zoom / focus lens of the Reolink E340, as
+     * /machine/lens-chip.  An AN41908A-family driver on SPI 1, selected
+     * by that controller's CS pin (high), steps the zoom motor on channel
+     * AB and the focus motor on CD on each VD_FZ pulse from DSI_GPIO 3.
+     * The stock driver's configuration gives the travel, 1044 steps of 16
+     * PSUM units for zoom and 1550 of 20 for focus, and inverts the zoom
+     * direction; none of it has been measured, so -global
+     * an41908.travel-ab=... overrides it.  "zoom" and "focus" name the two
+     * positions, and the lens starts mid-travel.
+     */
+    if (nms->lens && !strcmp(nms->lens, "an41908") && spi1) {
+        DeviceState *d = qdev_new("an41908");
+        Object *o = OBJECT(d);
+
+        object_property_add_child(OBJECT(machine), "lens-chip", o);
+        qdev_prop_set_uint32(d, "travel-ab", 1044 * 16);
+        qdev_prop_set_uint32(d, "travel-cd", 1550 * 20);
+        qdev_prop_set_bit(d, "invert-ab", true);
+        qdev_prop_set_globals(d);
+        ssi_realize_and_unref(d, (SSIBus *)qdev_get_child_bus(spi1, "spi"),
+                              &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NVT_DSI_GPIO(3),
+                                    qdev_get_gpio_in_named(d, "vd-fz", 0));
+        object_property_add_alias(o, "zoom", o, "pos-ab");
+        object_property_add_alias(o, "focus", o, "pos-cd");
+        object_property_set_int(o, "pos-ab",
+                                object_property_get_uint(o, "travel-ab",
+                                                         &error_fatal) / 2,
+                                &error_fatal);
+        object_property_set_int(o, "pos-cd",
+                                object_property_get_uint(o, "travel-cd",
+                                                         &error_fatal) / 2,
+                                &error_fatal);
+    } else if (nms->lens && strcmp(nms->lens, "none")) {
+        error_report("novatek: lens=%s: an41908 (NT9856x) or none",
+                     nms->lens);
         exit(1);
     }
     if (nms->sensor && !strcmp(nms->sensor, "imx415")) {
@@ -2379,6 +2426,20 @@ static void nvt_machine_add_ptz(ObjectClass *oc)
         "its head and IR-cut filter, as on the Reolink E340); default none");
 }
 
+static char *nvt_machine_get_lens(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->lens);
+}
+
+static void nvt_machine_set_lens(Object *obj, const char *value,
+                                 Error **errp)
+{
+    NvtMachineState *s = NVT_MACHINE(obj);
+
+    g_free(s->lens);
+    s->lens = g_strdup(value);
+}
+
 static void nvt_machine_get_flash_jedec(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -2522,6 +2583,11 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
         nvt_machine_get_sensor, nvt_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "Image sensor on I2C 0 (none, sc401ai, sc501ai, imx415); default none");
+    object_class_property_add_str(oc, "lens",
+        nvt_machine_get_lens, nvt_machine_set_lens);
+    object_class_property_set_description(oc, "lens",
+        "Zoom / focus lens (none, an41908: the lens driver on SPI 1 with "
+        "VD_FZ on DSI_GPIO 3, as on the Reolink E340); default none");
     object_class_property_add_bool(oc, "rtc-crystal",
         nvt_machine_get_rtc_crystal, nvt_machine_set_rtc_crystal);
     object_class_property_set_description(oc, "rtc-crystal",
