@@ -95,6 +95,7 @@ python3 qemu/tests/test-hisi-timer-clk-sel.py  # Hi3520D SP804 clock: 3 MHz unti
 python3 qemu/tests/test-hisi-vdec.py       # NVR decoders: DV100 VDH / SCD / VGS, 3520DV200 VEDU / VPSS
 python3 qemu/tests/test-nvt-vcap316.py     # nt98331 capture: sync tick, LLI frames, border, MD (aarch64 binary)
 python3 qemu/tests/test-nvt-board-chips.py # Xiongmai NA51103 / NA51068 board chips over bit-banged I2C / 1-Wire
+python3 qemu/tests/test-nvt-ai103.py       # nt98331 / nt98332 AI engines: CNN rules, NUE2, idle bits, lists (aarch64 binary)
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
                                            # 8290 encoder; test-ak-isp.py, the ISP2 and the EV300's
