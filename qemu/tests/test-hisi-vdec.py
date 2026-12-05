@@ -62,7 +62,6 @@ LIST, UP, PIC, SLICES, REPORT = (DRAM + 0x0f00000, DRAM + 0x0f10000,
 SRC, RING, OUT = DRAM + 0x1000000, DRAM + 0x2010000, DRAM + 0x3000000
 
 W, H, FRAMES = 176, 144, 12
-TILED = False       # CFG1 bit 29 clear: VDEC's 64x16 tiles (the CV100's)
 
 failures = 0
 
@@ -248,9 +247,10 @@ def scd_job(qt, ring, au, job):
     return [ring.add(ring.wptr, -len(raw) + p) for p in want], raw
 
 
-def vdh_job(qt, ring, hevc, slices, raw_len, job, stats):
+def vdh_job(qt, ring, hevc, slices, raw_len, job, stats, tiled=False):
     """the picture whose slice NAL units start at ring addresses slices
-    (the record of each), as vfmw's StartDec programs it"""
+    (the record of each), as vfmw's StartDec programs it; tiled: CFG1
+    bit 29 clear, VDEC's 64x16 tiles (the CV100's default)"""
     mbw, mbh = (W + 15) // 16, (H + 15) // 16
     stride = (W + 63) // 64 * 64
     base = (ring.first - 0x1000) & ~15
@@ -275,7 +275,8 @@ def vdh_job(qt, ring, hevc, slices, raw_len, job, stats):
                   if k + 1 < len(msgs) else 0)
     qt.writel(PIC + (63 if hevc else 9) * 4, SLICES)
     qt.write(REPORT, b'\xee' * 0x40)
-    regs = ((V_CFG0, mbw * mbh - 1), (V_CFG1, 0 if TILED else 1 << 29), (V_AVM, PIC),
+    regs = ((V_CFG0, mbw * mbh - 1), (V_CFG1, 0 if tiled else 1 << 29),
+            (V_AVM, PIC),
             (V_VAM, REPORT), (V_BASE, base), (V_YST, OUT),
             (V_YSTRIDE, stride * 16), (V_UVOFF, stride * mbh * 16),
             (V_MODE, 2 if hevc else 3), (V_INT, 0xffffffff),
@@ -361,8 +362,6 @@ def read_picture(qt, stride, rows):
 def test_codec(args, hevc, decode, machine='hi3536dv100', tiled=False):
     """tiled: the pictures asked for in tiles come out as hisi-vdec's
     stand-in, the same lines"""
-    global TILED
-    TILED = tiled
     name = 'H.265' if hevc else 'H.264'
     use_machine(machine)
     print('%s: %s, %d pictures of %dx%d, %s%s'
@@ -396,7 +395,7 @@ def test_codec(args, hevc, decode, machine='hi3536dv100', tiled=False):
                 stride, rows = vedu_job(qt, ring, slices, k)
             else:
                 stride, rows = vdh_job(qt, ring, hevc, slices, len(raw), k,
-                                       stats)
+                                       stats, tiled)
             if decode:
                 pic = read_picture(qt, stride, rows)
                 same += pic == ref[k * fsize:(k + 1) * fsize]

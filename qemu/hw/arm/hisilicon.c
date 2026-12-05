@@ -6489,13 +6489,21 @@ static void hisilicon_common_init(MachineState *machine,
             object_property_get_uint(OBJECT(fmc), "flash-cs", NULL) == 0xff) {
             qdev_prop_set_uint8(fmc, "flash-cs", c->fmc_flash_cs);
         }
-        /* The SoC's boards' SPI NAND, unless -global hisi-fmc.nand-jedec
-         * chose one. */
+        /*
+         * The SoC's boards' SPI NAND, unless -global hisi-fmc.nand-jedec
+         * chose one (globals are set when the device is created, so they
+         * read back here); its spare size with it, unless -global
+         * hisi-fmc.nand-oob-size moved that off the default (128).
+         */
         if (c->fmc_nand_jedec &&
             (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc")) &&
             object_property_get_uint(OBJECT(fmc), "nand-jedec", NULL) == 0) {
             qdev_prop_set_uint32(fmc, "nand-jedec", c->fmc_nand_jedec);
-            qdev_prop_set_uint32(fmc, "nand-oob-size", c->fmc_nand_oob_size);
+            if (object_property_get_uint(OBJECT(fmc), "nand-oob-size",
+                                         NULL) == 128) {
+                qdev_prop_set_uint32(fmc, "nand-oob-size",
+                                     c->fmc_nand_oob_size);
+            }
         }
 
         /*

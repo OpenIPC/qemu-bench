@@ -220,9 +220,11 @@ the same machine to Sofia's GUI, web on 80 and DVRIP on 34567. Its U-Boot
 is a `u-boot-z` (LZMA at 0x4a00); a dump's environment (0x40000, 64 KiB) may
 be erased, and the kernel keeps its console off unless the XMINFO block
 U-Boot passes says `xmuart=0`; `xmauto=1` starts Sofia. Its DT straps the PHY
-at MDIO address 2:
+at MDIO address 2. Work on a copy: `uboot-env.py` rewrites the file in
+place, and the guest writes to its flash file:
 
 ```bash
+cp dump.bin nor.bin
 python3 qemu-boot/uboot-env.py --offset 0x40000 --size 0x10000 --uboot-at 0x4a00 \
     nor.bin xmuart=0 xmauto=1
 qemu-system-arm -M hi3536cv100,flash-file=nor.bin -m 512M -global hisi-gmac.phy-addr=2 \
@@ -236,9 +238,14 @@ the NVR is product 0x0 with no digital channel, and NetWork.RemoteDevice
 writes fail (DVRIP 606). A third vendor's NAND NVR, an owner's dump, boots as
 is to its setup wizard.
 
-A disk goes on the AHCI with `-drive if=none,id=hd0,file=hdd.img,format=raw
--device ide-hd,drive=hd0,bus=ide.0` (port 0; `ide.1` is port 1). Make it
-large and sparse (`truncate -s 500G`): Dahua's DHFS refuses one with too few
+A disk goes on the AHCI (port 0; `bus=ide.1` is port 1) with these two
+options added to the command line:
+
+```bash
+    -drive if=none,id=hd0,file=hdd.img,format=raw -device ide-hd,drive=hd0,bus=ide.0
+```
+
+Make it large and sparse (`truncate -s 500G`): Dahua's DHFS refuses one with too few
 clusters for its reserved area (a 2 GiB disk: "no enough space for
 rev_area"); a big one it formats, mounts and logs to, and "No HDD" goes.
 
