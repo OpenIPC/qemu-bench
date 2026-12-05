@@ -48,13 +48,13 @@
  * drivers (spinand.c) copy it word for word to and from their buffer.
  *
  * The flash is a generic SPI NOR answering with JEDEC ID "jedec", or, for
- * an image of 128 or 256 MiB, a Winbond W25N01GV / W25N02KV SPI NAND
- * (EF AA 21 / 22: 2 KiB pages, 64 bytes of OOB, 128 KiB blocks) with its
- * on-die ECC enabled and never reporting an error.  A NAND image is the
- * data alone, its OOB then kept in memory as erased, or every page
+ * an image the size of a part in nvt_nand_parts[], a SPI NAND (2 KiB
+ * pages, 64 bytes of OOB, 128 KiB blocks) with its on-die ECC enabled and
+ * never reporting an error (nvt_flash_geometry() picks the part).  A NAND
+ * image is the data alone, its OOB then kept in memory as erased, or every page
  * followed by its 64 OOB bytes (2112 bytes a page).  Erases and programs
- * complete at once and are written through to flash-file; block
- * protection (feature A0) is storage only.
+ * complete at once and are written through to flash-file; block protection
+ * (feature A0) is storage only.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -1290,33 +1290,79 @@ static void nvt_flash_reset(DeviceState *dev)
     qemu_irq_lower(s->irq);
 }
 
-/*
- * Which flash an image of len bytes is: a NOR of a power of two from 1 to
- * 32 MiB, or a NAND of 128 or 256 MiB, with or without the OOB.
- */
-static bool nvt_flash_geometry(NvtFlashState *s, uint64_t len)
-{
-    uint64_t data = len;
+typedef struct NvtNandPart {
+    uint32_t jedec;
+    uint32_t size;                          /* data bytes, OOB not counted */
+} NvtNandPart;
 
-    s->file_oob = false;
-    if (len % NVT_NAND_RAW == 0) {
-        data = len / NVT_NAND_RAW * NVT_NAND_PAGE;
-        if (data == 128 * MiB || data == 256 * MiB) {
-            s->file_oob = true;
-        } else {
-            data = len;
+/* The SPI NAND parts, in the order an image's length picks them. */
+static const NvtNandPart nvt_nand_parts[] = {
+    { 0xCD7000,  64 * MiB },                /* FORESEE F35SQA512M */
+    { 0xEFAA21, 128 * MiB },                /* Winbond W25N01GV */
+    { 0xEFAA22, 256 * MiB },                /* Winbond W25N02KV */
+};
+
+static const NvtNandPart *nvt_nand_part_by_id(uint32_t jedec)
+{
+    for (size_t i = 0; i < ARRAY_SIZE(nvt_nand_parts); i++) {
+        if (nvt_nand_parts[i].jedec == jedec) {
+            return &nvt_nand_parts[i];
         }
     }
-    if (data >= 1 * MiB && data <= 32 * MiB && !(data & (data - 1))) {
+    return NULL;
+}
+
+/* The NAND sizes in nvt_nand_parts[], as "64, 128 or 256 MiB". */
+static char *nvt_nand_sizes(void)
+{
+    GString *str = g_string_new(NULL);
+    size_t n = ARRAY_SIZE(nvt_nand_parts);
+
+    for (size_t i = 0; i < n; i++) {
+        if (i) {
+            g_string_append(str, i == n - 1 ? " or " : ", ");
+        }
+        g_string_append_printf(str, "%u",
+                               (unsigned)(nvt_nand_parts[i].size / MiB));
+    }
+    g_string_append(str, " MiB");
+    return g_string_free(str, false);
+}
+
+/*
+ * Which flash an image of len bytes is: a NOR of a power of two from 1 to
+ * 32 MiB, or the part "jedec" names, or else the first NAND part whose
+ * data, with or without the OOB, is len bytes.  *part is the NAND part,
+ * NULL for a NOR.
+ */
+static bool nvt_flash_geometry(NvtFlashState *s, uint64_t len,
+                               const NvtNandPart **part)
+{
+    const NvtNandPart *named = nvt_nand_part_by_id(s->jedec);
+    const NvtNandPart *p;
+
+    *part = NULL;
+    s->file_oob = false;
+    if (len >= 1 * MiB && len <= 32 * MiB && !(len & (len - 1))) {
         s->nand = false;
-        s->size = data;
-        s->array_size = data;
+        s->size = len;
+        s->array_size = len;
         return true;
     }
-    if (data == 128 * MiB || data == 256 * MiB) {
+    for (size_t i = 0; i < ARRAY_SIZE(nvt_nand_parts); i++) {
+        p = &nvt_nand_parts[i];
+        if (named && p != named) {
+            continue;
+        }
+        if (len != p->size &&
+            len != (uint64_t)p->size / NVT_NAND_PAGE * NVT_NAND_RAW) {
+            continue;
+        }
+        *part = p;
         s->nand = true;
-        s->size = data;
-        s->pages = data / NVT_NAND_PAGE;
+        s->file_oob = len != p->size;
+        s->size = p->size;
+        s->pages = p->size / NVT_NAND_PAGE;
         s->array_size = s->pages * NVT_NAND_RAW;
         return true;
     }
@@ -1326,6 +1372,8 @@ static bool nvt_flash_geometry(NvtFlashState *s, uint64_t len)
 static void nvt_flash_realize(DeviceState *dev, Error **errp)
 {
     NvtFlashState *s = NVT_FLASH(dev);
+    const NvtNandPart *part, *named;
+    g_autofree char *sizes = nvt_nand_sizes();
     uint32_t p;
     off_t len;
 
@@ -1347,11 +1395,18 @@ static void nvt_flash_realize(DeviceState *dev, Error **errp)
             goto fail;
         }
         len = lseek(s->fd, 0, SEEK_END);
-        if (len < 0 || !nvt_flash_geometry(s, len)) {
-            error_setg(errp, "nvt-flash: %s is neither a SPI NOR image (a "
-                       "power of two from 1 to 32 MiB) nor a SPI NAND one "
-                       "(128 or 256 MiB, or 2112 bytes a 2 KiB page)",
-                       s->flash_file);
+        if (len < 0 || !nvt_flash_geometry(s, len, &part)) {
+            named = nvt_nand_part_by_id(s->jedec);
+            if (len >= 0 && named) {
+                error_setg(errp, "nvt-flash: %s does not fit flash-jedec "
+                           "0x%06X, a SPI NAND of %u MiB", s->flash_file,
+                           s->jedec, (unsigned)(named->size / MiB));
+            } else {
+                error_setg(errp, "nvt-flash: %s is neither a SPI NOR image "
+                           "(a power of two from 1 to 32 MiB) nor a SPI NAND "
+                           "one (%s, or %u bytes a 2 KiB page)",
+                           s->flash_file, sizes, NVT_NAND_RAW);
+            }
             goto fail;
         }
         error_setg(&s->migration_blocker, "nvt-flash: flash-file %s is "
@@ -1359,9 +1414,16 @@ static void nvt_flash_realize(DeviceState *dev, Error **errp)
         if (migrate_add_blocker(&s->migration_blocker, errp) < 0) {
             goto fail;
         }
-    } else if (!nvt_flash_geometry(s, s->size) || s->file_oob) {
-        error_setg(errp, "nvt-flash: size must be a power of two from 1 to "
-                   "32 MiB (NOR), or 128 or 256 MiB (NAND)");
+    } else if (!nvt_flash_geometry(s, s->size, &part) || s->file_oob) {
+        named = nvt_nand_part_by_id(s->jedec);
+        if (named) {
+            error_setg(errp, "nvt-flash: size %u does not fit flash-jedec "
+                       "0x%06X, a SPI NAND of %u MiB", s->size, s->jedec,
+                       (unsigned)(named->size / MiB));
+        } else {
+            error_setg(errp, "nvt-flash: size must be a power of two from 1 "
+                       "to 32 MiB (NOR), or %s (NAND)", sizes);
+        }
         goto fail;
     }
     s->array = g_malloc(s->array_size);
@@ -1379,9 +1441,8 @@ static void nvt_flash_realize(DeviceState *dev, Error **errp)
             goto fail;
         }
     }
-    if (!s->jedec && s->nand) {
-        /* Winbond W25N01GV / W25N02KV, both in spinand.c's table. */
-        s->jedec = s->size == 128 * MiB ? 0xEFAA21 : 0xEFAA22;
+    if (!s->jedec && part) {
+        s->jedec = part->jedec;
     } else if (!s->jedec) {
         /* A Winbond W25Q part of the image's size (capacity 0x14..0x19);
          * spinor.c's standard table matches on the capacity byte. */

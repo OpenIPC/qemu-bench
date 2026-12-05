@@ -2424,8 +2424,8 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
         nvt_machine_get_flash_file, nvt_machine_set_flash_file);
     object_class_property_set_description(oc, "flash-file",
         "SPI NOR image (power-of-two size, 1..32 MiB) or SPI NAND image "
-        "(128 or 256 MiB, or 2112 bytes a page with the OOB); erases and "
-        "programs are written back to it");
+        "(the data alone, or each page followed by its OOB); "
+        "erases and programs are written back to it");
     object_class_property_add(oc, "flash-jedec", "uint32",
         nvt_machine_get_flash_jedec, nvt_machine_set_flash_jedec, NULL, NULL);
     object_class_property_set_description(oc, "flash-jedec",
