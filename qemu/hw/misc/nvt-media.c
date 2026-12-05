@@ -59,6 +59,7 @@ struct NvtMediaState {
     uint32_t size;
     bool h26x_rebuild;          /* nvt-h26x: rebuild encoders at a reference */
     bool sce_standin;           /* nvt-h26x: SCE sources are nvt-sce.h's */
+    bool nv21;                  /* jpg68: 4:2:0 chroma pairs Cr first */
     bool trace;
     uint32_t wmask;             /* the byte lanes the current write covers */
     char *ai_dump;              /* AI: a directory to dump jobs and RAM to */
@@ -1664,9 +1665,10 @@ static void jpg_decode(NvtMediaState *s)
  *   0x20434            the source's Y row offset
  *   0x200A4            MCU columns - 1 [12:0], rows - 1 [25:13], format,
  *                      [29] MB scan (the vendor always sets it, 0x38000000:
- *                      the source is YUV420 MB -- NV12 in tiles of 16x16
- *                      luma / 16x8 CbCr bytes, raster order, a row of
- *                      tiles 16 / 8 times the row offset -- else NV12),
+ *                      the source is YUV420 MB -- 4:2:0 semi-planar in
+ *                      tiles of 16x16 luma / 16x8 chroma bytes, raster
+ *                      order, a row of tiles 16 / 8 times the row offset
+ *                      -- else raster 4:2:0 semi-planar),
  *                      rotation [31:30] (3: 90 counter-clockwise, 2: 90
  *                      clockwise, 1: never set, coded unrotated; the
  *                      columns and rows are the coded ones)
@@ -1677,6 +1679,18 @@ static void jpg_decode(NvtMediaState *s)
  *                      done, FFD7, buffer full, buffer empty, VLD error,
  *                      idle; write 1 to clear)
  *   0x2040C            DMA control, bit 27 reset (clears itself)
+ *
+ * The source's chroma pairs are Cb Cr, or Cr Cb with yuv420-nv21=on,
+ * which the NA51068 machine sets: HDAL's YUV420 is NV21 there (the
+ * NT9832x SDK's vendor_common.h) and the vendor programs no order (its
+ * MCUTIR codes the pair's first byte as block 5, the second as block 6,
+ * one table for both), so the engine takes the platform's pictures as
+ * they are -- INFERRED from the platform's order, not from the engine.
+ * A decoded picture's pairs go out Cb first whatever the property: the
+ * vendor's decode reports yuv_fmt 8 (NV12) for the engine's pictures as
+ * for its software decoder's, which writes CbCr, and the SDK's
+ * user_playback.c has the VPE swap UV "when vproc getting yuv from
+ * decoder" (vendor_videoproc.h VENDOR_VIDEOPROC_FLAG_UV_SWAP).
  *
  * The frame is coded with the loaded quantisation and the standard
  * (Annex K) Huffman tables, which is all the vendor loads.  With MCCTL's
@@ -1881,7 +1895,9 @@ static void jpg68_done(NvtMediaState *s)
     y = g_malloc((size_t)w * h);
     uv = g_malloc((size_t)w * h / 2);
     if (jpg68_source(s, w, h, rot, y, uv)) {
-        len = nvt_pixel_jpeg_scan_rst(out, cap, y, w, uv, uv + 1, w, 2,
+        /* the pairs Cb Cr, or Cr Cb (yuv420-nv21) */
+        len = nvt_pixel_jpeg_scan_rst(out, cap, y, w, uv + s->nv21,
+                                      uv + !s->nv21, w, 2,
                                       mw, mh, qy, qc,
                                       *reg(s, J68_FI2) & 0xFFFF);
     } else {
@@ -1912,8 +1928,9 @@ static void jpg68_done(NvtMediaState *s)
  * Y (tables 0) and Cb / Cr (tables 1), as MCUTIR 0xDD000900 says.  An
  * entry is 16 bits, two a word, the even one high: bit 15 pointer, bit 14
  * valid, [13:11] n - 1, [9:0] the symbol or the subtable's first entry.
- * The picture goes out NV12 to the local DMA's Y / CbCr addresses
- * (0x10500 / 0x10510), a row the picture's width.  Frame done, or a VLD
+ * The picture goes out 4:2:0 semi-planar to the local DMA's Y / CbCr
+ * addresses (0x10500 / 0x10510), a row the picture's width, the chroma
+ * pairs Cb first (above).  Frame done, or a VLD
  * error (INTSTS bit 29) for tables or data that do not decode.
  */
 #define J68_DEC_MAX_SCAN    (8 * MiB)
@@ -2287,6 +2304,7 @@ static const Property nvt_media_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtMediaState, trace, false),
     DEFINE_PROP_BOOL("h26x-rebuild", NvtMediaState, h26x_rebuild, true),
     DEFINE_PROP_BOOL("sce-standin", NvtMediaState, sce_standin, false),
+    DEFINE_PROP_BOOL("yuv420-nv21", NvtMediaState, nv21, false),
     DEFINE_PROP_STRING("ai-dump", NvtMediaState, ai_dump),
     DEFINE_PROP_UINT32("ai-dump-ram", NvtMediaState, ai_dump_ram, 128 * MiB),
     DEFINE_PROP_LINK("ipp-input", NvtMediaState, ipp_src, TYPE_NVT_MEDIA,

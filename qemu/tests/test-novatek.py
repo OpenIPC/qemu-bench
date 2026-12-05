@@ -6796,6 +6796,8 @@ def jpg68_decode(qt):
     ry, rcb, _ = Image.open(io.BytesIO(jpg)).convert('YCbCr').split()
     worst = max(abs(y[r * 32 + x] - ry.getpixel((x, r)))
                 for r in range(16) for x in range(32))
+    # Cb first: the decoder's output is NV12 on NA51068 (the vendor's
+    # yuv_fmt 8, as its software decoder's; the VPE swaps it for display)
     worst_c = max(abs(uv[r * 32 + 2 * x] - rcb.getpixel((2 * x, 2 * r)))
                   for r in range(8) for x in range(16))
     mean = sum(abs(y[r * 32 + x] - ry.getpixel((x, r)))
@@ -6803,8 +6805,8 @@ def jpg68_decode(qt):
     # PIL's IDCT and fancy upsampling round differently from the model's
     check('jpg68 decode: Y as PIL decodes it (mean < 1, worst <= 6)',
           (mean < 1, worst <= 6), (True, True))
-    check('jpg68 decode: Cb (NV12) within 12 of PIL\'s upsampled', worst_c <= 12,
-          True)
+    check('jpg68 decode: Cb (NV12, Cb first) within 12 of PIL\'s upsampled',
+          worst_c <= 12, True)
     qt.writel(J + 0x20098, 0xFFFFFFFF)
     # a broken table: a VLD error (bit 29), nothing decoded
     qt.writel(J + 0x18000, 0x80008000)              # pointers, not valid
@@ -6814,6 +6816,53 @@ def jpg68_decode(qt):
           qt.readl(J + 0x20098) >> 25, 0x10)
     qt.writel(J + 0x20098, 0xFFFFFFFF)
     qt.writel(J + 0x2001C, 0x01000202)              # back to encode
+
+
+def jpg68_colour(qt, enc68):
+    """
+    jpg68 codes NA51068's 4:2:0 pictures, chroma pairs Cr first (NV21,
+    crcb()), as JFIF's Cb / Cr: a flat Cb 0x40 / Cr 0xC0 picture decodes
+    (PIL) to those, not swapped.
+    """
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('  SKIP: jpg68 colour (no Python PIL)')
+        return
+    J, SRC, BS = 0xFAC00000, 0x01000000, 0x01100000
+    qt.write(SRC + 0x4000, bytes([0x80]) * 512 + crcb(b'\x40\xc0' * 128))
+    # a whole JFIF header through the VLC: Q 1 (as loaded), 32x16 4:2:0,
+    # the Annex K tables
+    hdr = (b'\xff\xd8\xff\xdb\x00\x84' + (b'\x00' + b'\x01' * 64) +
+           (b'\x01' + b'\x01' * 64) +
+           bytes.fromhex('ffc0001108001000200301220002110103110100') +
+           jpeg_std_dht() + bytes.fromhex('ffda000c03010002110311003f00'))
+    ldma = (qt.readl(J + 0x10500), qt.readl(J + 0x10510))
+    qt.writel(J + 0x20078, BS | 1)
+    qt.writel(J + 0x20430, 0x1000)
+    for b in hdr:
+        qt.writel(J + 0x2004C, b)
+        qt.writel(J + 0x20050, 8)
+    qt.writel(J + 0x10500, SRC + 0x4000)
+    qt.writel(J + 0x10510, SRC + 0x4000 + 512)
+    qt.writel(J + 0x20434, 32)
+    qt.writel(J + 0x200A4, 1 | 0x18000000)          # 2 x 1 MCUs, raster
+    qt.writel(J + 0x200AC, 0)
+    qt.writel(J + 0x200A0, 2)
+    qt.step(1000 * 1000)
+    jpg = qt.read(BS, len(hdr) + qt.readl(J + 0x200AC))
+    qt.writel(J + 0x20098, 0xFFFFFFFF)
+    qt.writel(J + 0x10500, ldma[0])     # the source the next cases code
+    qt.writel(J + 0x10510, ldma[1])
+    try:
+        _, cb, cr = Image.open(io.BytesIO(jpg)).convert('YCbCr').split()
+        got = (cb.getpixel((8, 8)), cr.getpixel((8, 8)))
+    except Exception as e:      # noqa: BLE001 - a stream PIL refuses
+        got = str(e)
+    check('jpg68: an NV21 picture (Cb 0x40, Cr 0xC0) decodes to its Cb / '
+          'Cr, within 2', isinstance(got, tuple) and
+          abs(got[0] - 0x40) <= 2 and abs(got[1] - 0xC0) <= 2, True)
 
 
 def na51068_codecs(qt):
@@ -6878,8 +6927,10 @@ def na51068_codecs(qt):
     qt.write(SRC + 0x3000, mb_tile(nv12, 32, 16))
     plain = enc68(SRC + 0x2000, SRC + 0x2000 + 512, 1 | 0x18000000)
     tiled = enc68(SRC + 0x3000, SRC + 0x3000 + 512, 1 | 0x38000000)
-    check('jpg68: an MB-scan source (YUV420 MB tiles) codes as its NV12 '
-          'picture', (len(tiled) > len(hdr) + 2, tiled == plain), (True, True))
+    check('jpg68: an MB-scan source (YUV420 MB tiles) codes as its '
+          'raster picture', (len(tiled) > len(hdr) + 2, tiled == plain),
+          (True, True))
+    jpg68_colour(qt, enc68)
     # rotated 90 clockwise: one MCU column, two rows
     qt.writel(J + 0x20078, BS | 1)
     qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (2 << 30))
