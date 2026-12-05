@@ -43,7 +43,8 @@
 #     so there audio is refused and video goes on;
 #   - an infrared night is grey: /night/on takes /image.jpg's saturation to
 #     0 (the tuning's night style), /night/off brings it back, and both
-#     streams survive the switches (OpenIPC/majestic#423);
+#     streams survive the switches (OpenIPC/majestic#423), and image.mirror
+#     survives them, though a style reloads the ISP's orientation;
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419).
@@ -132,7 +133,7 @@ esac
 # saved value back to its default and streams H.264.
 case $SOC in
 ev200) OFFERED=h264
-       [ "$CODEC" = h265 ] && PROBED=h264 ;;
+       if [ "$CODEC" = h265 ]; then PROBED=h264; fi ;;
 ev300) OFFERED="h264 h265" ;;
 esac
 for t in ffmpeg ffprobe curl jq unsquashfs mksquashfs openssl file; do
@@ -386,7 +387,11 @@ colour_of() {
         -of csv=p=0 "$URL/stream=0"
 }
 sdr_labelled() {
-    case $(colour_of) in *arib-std-b67*) return 1 ;; esac
+    local got
+    # a stream ffprobe could not read says nothing about its label
+    got=$(colour_of) && [ -n "$got" ] ||
+        { echo "    (ffprobe read no colour fields from stream=0)"; return 1; }
+    case $got in *arib-std-b67*) echo "    (SDR labelled: $got)"; return 1 ;; esac
 }
 hlg_labelled() {
     local got=
@@ -495,6 +500,43 @@ day_colour() {
     s=$(sat)
     [ "${s:-0}" -ge 10 ] || { echo "    (/image.jpg by day: saturation ${s:-unknown})"; return 1; }
 }
+# sides: the mean luma of /image.jpg's left and right quarters. The bars run
+# from white to black, so a mirrored picture is the darker on the left
+sides() {
+    local l r
+    curl -s -m 60 -u root:12345 -o "$WORK/side.jpg" "http://127.0.0.1:$HTTP/image.jpg" || return 1
+    l=$(ffmpeg -nostdin -v error -i "$WORK/side.jpg" -vf crop=iw/4:ih:0:0,signalstats,metadata=print:file=- \
+        -f null - 2>/dev/null | sed -n 's/.*YAVG=\([0-9]*\).*/\1/p' | head -1)
+    r=$(ffmpeg -nostdin -v error -i "$WORK/side.jpg" -vf crop=iw/4:ih:iw*3/4:0,signalstats,metadata=print:file=- \
+        -f null - 2>/dev/null | sed -n 's/.*YAVG=\([0-9]*\).*/\1/p' | head -1)
+    echo "${l:-0} ${r:-0}"
+}
+mirror_set() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d "{\"image\":{\"mirror\":$1}}" "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+    sleep 3
+}
+mirrored() {
+    local l r
+    read -r l r <<<"$(sides)"
+    [ "$l" -lt "$r" ] || { echo "    (/image.jpg $1: left quarter luma $l, right $r: not mirrored)"; return 1; }
+}
+# A night style reloads the ISP from the tuning file, mirror and flip with
+# it on the kernels that turn the picture through the ISP control node:
+# image.mirror must come back with it (review of OpenIPC/majestic#423)
+mirror_at_night() {
+    local rc=0
+    mirror_set true
+    mirrored 'with image.mirror on' || rc=1
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
+    sleep 5
+    [ $rc != 0 ] || mirrored 'at night' || rc=1
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
+    sleep 5
+    [ $rc != 0 ] || mirrored 'by day again' || rc=1
+    mirror_set false
+    return $rc
+}
 monitor_kept() {
     ! grep -a 'reports no exposure state' "$CON"
 }
@@ -546,6 +588,7 @@ if [ $fail = 0 ]; then
     check '/night/off: the colour comes back' day_colour
     check 'and both streams still decode' decodes stream=0
     check '...the second too' decodes stream=1
+    check 'image.mirror stays through a night and back' mirror_at_night
     check 'SDR: the stream carries no HLG label' sdr_labelled
     check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
     check 'still no SDK or encoder error' no_sdk_error

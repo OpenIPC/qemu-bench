@@ -62,6 +62,7 @@
 #include "hw/misc/ak-l2.h"
 #include "hw/misc/ak-sysctrl.h"
 #include "migration/vmstate.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 
 #define TYPE_AK_ADDA "ak-adda"
@@ -101,7 +102,7 @@ struct AkAddaState {
     char *adc_source;
     FILE *src_f;
     uint32_t tone_hz;
-    double phase;
+    uint32_t phase;             /* of the tone: 2^32 is one turn */
 };
 
 static double ak_adda_pll(AkAddaState *s)
@@ -168,22 +169,34 @@ static void ak_adda_dac_tick(void *opaque)
 static void ak_adda_fill(AkAddaState *s, int16_t *pcm, double rate)
 {
     if (s->src_f) {
-        size_t got = fread(pcm, 2, ADC_FRAMES, s->src_f);
+        size_t got = 0;
 
-        if (got < ADC_FRAMES) {
-            rewind(s->src_f);
-            got += fread(pcm + got, 2, ADC_FRAMES - got, s->src_f);
+        /* looped however short the file: silence only for an empty one */
+        while (got < ADC_FRAMES) {
+            size_t n = fread(pcm + got, 2, ADC_FRAMES - got, s->src_f);
+
+            if (!n) {
+                rewind(s->src_f);
+                n = fread(pcm + got, 2, ADC_FRAMES - got, s->src_f);
+                if (!n) {
+                    break;
+                }
+            }
+            got += n;
         }
         while (got < ADC_FRAMES) {
             pcm[got++] = 0;
         }
         return;
     }
-    for (int i = 0; i < ADC_FRAMES; i++) {
-        pcm[i] = s->tone_hz ? (int16_t)lround(16383 * sin(s->phase)) : 0;
-        s->phase += 2 * M_PI * s->tone_hz / rate;
-        if (s->phase > 2 * M_PI) {
-            s->phase -= 2 * M_PI;
+    {
+        /* a fixed-point phase, so it migrates with the rest */
+        const uint32_t step = (uint32_t)llround(s->tone_hz / rate * 4294967296.0);
+
+        for (int i = 0; i < ADC_FRAMES; i++) {
+            pcm[i] = s->tone_hz ? (int16_t)lround(16383 *
+                         sin(s->phase * (2 * M_PI / 4294967296.0))) : 0;
+            s->phase += step;
         }
     }
 }
@@ -277,7 +290,9 @@ static void ak_adda_realize(DeviceState *dev, Error **errp)
     s->dac_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_adda_dac_tick, s);
     s->adc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_adda_adc_tick, s);
     if (s->dac_sink && *s->dac_sink) {
-        s->sink_f = fopen(s->dac_sink, "wb");
+        /* an incoming migration goes on with the recording it was given */
+        s->sink_f = fopen(s->dac_sink,
+                          runstate_check(RUN_STATE_INMIGRATE) ? "ab" : "wb");
         if (!s->sink_f) {
             error_setg_errno(errp, errno, "ak-adda: dac-sink %s", s->dac_sink);
             return;
@@ -335,6 +350,8 @@ static const VMStateDescription ak_adda_vmstate = {
         VMSTATE_UINT32(dac_cfg, AkAddaState),
         VMSTATE_UINT32(i2s_cfg, AkAddaState),
         VMSTATE_UINT32(adc_cfg, AkAddaState),
+        VMSTATE_UINT32(tone_hz, AkAddaState),
+        VMSTATE_UINT32(phase, AkAddaState),
         VMSTATE_TIMER_PTR(dac_timer, AkAddaState),
         VMSTATE_TIMER_PTR(adc_timer, AkAddaState),
         VMSTATE_END_OF_LIST()

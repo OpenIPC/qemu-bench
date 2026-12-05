@@ -416,6 +416,14 @@ def main():
               'EV200: I420 U plane')
         check(q.read(BUF[0] + W * H * 3 // 2, SW) == expect_bars(SW),
               'EV200: sub Y')
+
+        # the codec's clock dividers (sysctrl 0x0C): bit 29 is the DAC
+        # divider's "valid" and reads back 0; bits 11:4 are the divider, so
+        # bit 9 is data (16 kHz at 400 MHz, OSR 256: divider 0x60)
+        q.writel(0x08000000 + 0x0C, 1 << 29 | 0x60 << 4)
+        got = q.readl(0x08000000 + 0x0C)
+        check(got == 0x60 << 4,
+              'EV200: DAC divider 0x60 kept, its valid bit cleared (0x%x)' % got)
     finally:
         q.close()
 

@@ -494,8 +494,10 @@ static void ak_sysctrl_write(void *opaque, hwaddr offset, uint64_t val,
          * DAC's, 0x10 bits 29 / 19 / 9 the ADC2 HCLK / DAC HCLK / ADC2
          * dividers. The driver polls each until it clears, and without
          * that gave up before enabling the DAC ("set da clk reg fail").
+         * There 0x0C bits 11:4 are the DAC's divider, so bit 9 is data.
          */
-        s->regs[offset / 4] = val & ~CLK_V2_DIV_VLD;
+        s->regs[offset / 4] = val & ~(offset / 4 == R_SPI0_CLK && !s->clk_v2
+                                      ? (1u << 29) : CLK_V2_DIV_VLD);
         return;
     case R_PERI_PLL2:
         if (s->clk_v2) {
