@@ -11,9 +11,9 @@
     NEXT_CMD, its normal table (STATUS0, STATUS1, UPDATEs of the DMA
     registers and the SUBCH halfword) chained through an update table to a
     NEXT_LLI; LL_CUR / LL_NEXT as the driver's busy test reads them; the
-    frame's pattern in DDR (YUV422 with a line skip; YUV420 with the CbCr
-    plane at UVOFS, on an odd path; YUV420 SCE in the nvt-sce.h stand-in,
-    within HDAL's 3/4 buffer); the status words written back and
+    frame's pattern in DDR (YUV422 with a line skip; YUV420 with the CrCb
+    (NV21) plane at UVOFS, on an odd path; YUV420 SCE in the nvt-sce.h
+    stand-in, within HDAL's 3/4 buffer); the status words written back and
     0x663C; the next NULL parks the path;
   - a path stopped through 0x6410 drops the frame it has in flight;
   - border extension: EXT_V / EXT_H and the palette colour around it;
@@ -83,6 +83,16 @@ def qmp(sock_path, cmd, **args):
                 break
     sk.close()
     return r.get('return', r.get('error'))
+
+
+def pair(cb, cr):
+    """
+    A 4:2:0 chroma pair as both chips' capture writes it: Cr first (NV21).
+    HDAL's YUV420 is NV21 on NA51068 and NA51103 (NT9832x SDK
+    vendor_common.h, VENDOR_COMMON_PXLFMT_YUV420_TYPE); the machines set
+    the model's yuv420-nv21.
+    """
+    return bytes([cr, cb])
 
 
 def check(name, got, want):
@@ -233,8 +243,8 @@ def test_lli_sce(v, ch, b):
     cr = (v.rslot(0x10)[0] >> 16) & 0xFF
     want_y = bytes((-(-i * 64 // 48) + l) & 0xFF for l in range(4) for i in range(48))
     check('SCE: each luma line in 48 bytes', v.qt.read(SCE, 48 * 4), want_y)
-    check('SCE: the CbCr lines (pairs kept) 48 * 4 on',
-          v.qt.read(SCE + 48 * 4, 96), bytes([0x40 + ch * 8 + 2, cr] * 48))
+    check('SCE: the CrCb lines (pairs kept) 48 * 4 on',
+          v.qt.read(SCE + 48 * 4, 96), pair(0x40 + ch * 8 + 2, cr) * 48)
     check('SCE: nothing past 3/4 of the plain picture',
           v.qt.read(SCE + 288, 4), b'\xee' * 4)
 
@@ -298,8 +308,8 @@ def test_lli(v):
     cr = (s0[0] >> 16) & 0xFF
     y = v.qt.read(Y420, 32 * 4)
     check('YUV420 Y plane', y, bytes((x + l) & 0xFF for l in range(4) for x in range(32)))
-    check('YUV420 CbCr plane at UVOFS, h / 2 lines',
-          v.qt.read(Y420 + 0x100, 64), bytes([0x40 + ch * 8 + 2, cr] * 32))
+    check('YUV420 CrCb plane at UVOFS, h / 2 lines',
+          v.qt.read(Y420 + 0x100, 64), pair(0x40 + ch * 8 + 2, cr) * 32)
     check('STATUS0 of path 1', s0[1] >> 22, 1 << 7 | ch << 2 | 1)
 
     # path 1 again, YUV420 SCE (SUBCH bit 8) 64x4, as open_vcap316 and
@@ -390,9 +400,9 @@ def test_lli(v):
         check('interlaced field %d: luma rows 0, 1 (frame lines %d, %d)'
               % (f, f, 2 + f),
               v.qt.read(a, 16), b'\x1f' * 8 + bytes(x + f for x in range(8)))
-        check('interlaced field %d: CbCr row 0 the border, row 1 the picture'
+        check('interlaced field %d: CrCb row 0 the border, row 1 the picture'
               % f, v.qt.read(a + 0x80, 16),
-              b'\x20\x30' * 4 + bytes([cb, cr]) * 4)
+              pair(0x20, 0x30) * 4 + pair(cb, cr) * 4)
 
     # 0x6414 stops channels 8..15: ch 12's frame dropped, ch 4's not
     A = {4: BUF + 0x8000, 12: BUF + 0x9000}
