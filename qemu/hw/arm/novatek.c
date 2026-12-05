@@ -775,6 +775,18 @@ static void *nvt_build_fdt(const struct arm_boot_info *info, int *size)
                                nvt_linux_mem, ms->ram_size - nvt_linux_mem);
     }
 
+    /*
+     * The DDR the vendor U-Boot reports to Linux, the whole of it: the
+     * device tree of every NA51089 camera has it, and OpenIPC's
+     * load_novatek and majestic read it to tell a 64 MB board from a
+     * 128 MB one (majestic's NPU detector needs more than 64).
+     */
+    qemu_fdt_add_subnode(fdt, "/nvt_memory_cfg");
+    qemu_fdt_setprop_cell(fdt, "/nvt_memory_cfg", "#address-cells", 1);
+    qemu_fdt_setprop_cell(fdt, "/nvt_memory_cfg", "#size-cells", 1);
+    qemu_fdt_add_subnode(fdt, "/nvt_memory_cfg/dram");
+    qemu_fdt_setprop_cells(fdt, "/nvt_memory_cfg/dram", "reg", 0, ms->ram_size);
+
     qemu_fdt_add_subnode(fdt, "/cpus");
     qemu_fdt_setprop_cell(fdt, "/cpus", "#address-cells", 1);
     qemu_fdt_setprop_cell(fdt, "/cpus", "#size-cells", 0);
@@ -1833,6 +1845,18 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     int n;
 
     nvt_config = c;
+    /*
+     * DDR starts at 0 and the peripherals at 0xF0000000; more RAM than fits
+     * below them would sit under the registers, and the device tree's
+     * one-cell sizes (memory, hdal-memory, nvt_memory_cfg/dram) would wrap.
+     */
+    if (machine->ram_size > NVT_PERIPH_BASE) {
+        error_report("novatek: %" PRIu64 " MiB of RAM runs into the "
+                     "peripherals at 0x%x: at most %u MiB",
+                     machine->ram_size / MiB, NVT_PERIPH_BASE,
+                     (unsigned)(NVT_PERIPH_BASE / MiB));
+        exit(1);
+    }
     nvt_linux_mem = machine->ram_size >= c->ram_size_default ? c->linux_mem :
                     MIN(c->sdk_linux_mem, machine->ram_size);
 
