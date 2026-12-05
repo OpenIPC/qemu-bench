@@ -1112,6 +1112,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
      */
     dev = qdev_new("nvt-vcap316");
     qdev_prop_set_bit(dev, "na51068", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
     /* the AHD decoders' ports on the XCAP pads; TOP 0xC0 picks a VI's pad */
     qdev_prop_set_uint64(dev, "top-mux", NA51068_TOP_BASE + 0xC0);

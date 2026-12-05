@@ -80,9 +80,17 @@
  *     SD_CTRL, SD_DIV and SD_AVG are not used;
  *   - the target crop TC of the scaled picture (TC_Y [31:30] 2 / 3: to
  *     16..235 / 0..255 range), the border extension around it (below) and
- *     the DMA: YUV422 UYVY (or YUV420 semi-planar, Y then CbCr at UVOFS, a
- *     CbCr row from a field's even luma rows), DMA_W pixels a line, SKIP
- *     bytes after each.
+ *     the DMA: YUV422 UYVY (or YUV420 semi-planar, Y then the chroma
+ *     pairs at UVOFS, a row of them from a field's even luma rows),
+ *     DMA_W pixels a line, SKIP bytes after each.  The pairs are CbCr
+ *     (NV12), or with yuv420-nv21=on CrCb (NV21): the NA51068 / NA51103
+ *     machines set it, HDAL's YUV420 on those chips being NV21 (NT9832x
+ *     SDK vendor_common.h: VENDOR_COMMON_PXLFMT_YUV420_TYPE is
+ *     VENDOR_YUV420SP_TYPE_NV21, "'HD_VIDEO_PXLFMT_YUV420' type in this
+ *     platform"), which the capture writes as it is: the drivers set the
+ *     H.26x encoder's SourceCbCrIv (CrCb) and the JPEG codec's source
+ *     uv swap for the pictures it captures, and NUE2's NV21 input mode
+ *     for the VPE's copies of them, with no swap anywhere in between.
  *
  * Border extension (SUBCH bit 14): EXT_V (C+0x200 + p*8: [2:0] palette
  * colour, [23:16] top, [31:24] bottom lines a field) and EXT_H (+4: left,
@@ -304,6 +312,7 @@ struct NvtVcap316State {
     uint32_t fps;
     uint32_t cover, fog;        /* cameras covered / fogged, a bit each */
     bool na51068;               /* NA51068's per-channel layout */
+    bool nv21;                  /* 4:2:0 chroma Cr first (yuv420-nv21) */
     uint32_t regs_size;         /* the window: registers, LLI SRAM to its end */
     Object *ahd[VCAP_AHDS];     /* the video sources (chip 0 .. 3), or NULL */
     uint32_t xcap;              /* XCAP x: chip << 4 | port (byte x), 0xFF */
@@ -1468,12 +1477,15 @@ static void vcap_write_field(NvtVcap316State *s, int ch, int p, int i,
         put_line(a, buf, w * 2);
         a += w * 2 + skip;
     }
-    /* CbCr: a line for two of the field's, at its Y start + UVOFS */
+    /*
+     * The chroma: a line for two of the field's, at its Y start + UVOFS,
+     * the pairs in the chip's order (yuv420-nv21: Cr first)
+     */
     a = (f ? s->addr1[i] : s->addr0[i]) + s->uvofs[i];
     for (y = 0; yuv420 && y < h / 2; y++) {
         for (x = 0; x < w; x += 2) {
-            buf[x] = PX(1, x, y * 2);
-            buf[x + 1] = PX(2, x, y * 2);
+            buf[x] = PX(s->nv21 ? 2 : 1, x, y * 2);
+            buf[x + 1] = PX(s->nv21 ? 1 : 2, x, y * 2);
         }
         if (sce) {
             nvt_sce_pack(buf, w, pk, true);
@@ -1981,6 +1993,7 @@ static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
 static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_UINT32("fps", NvtVcap316State, fps, 25),
     DEFINE_PROP_BOOL("na51068", NvtVcap316State, na51068, false),
+    DEFINE_PROP_BOOL("yuv420-nv21", NvtVcap316State, nv21, false),
     DEFINE_PROP_LINK("ahd", NvtVcap316State, ahd[0], TYPE_XM_AHD, Object *),
     DEFINE_PROP_LINK("ahd1", NvtVcap316State, ahd[1], TYPE_XM_AHD, Object *),
     DEFINE_PROP_LINK("ahd2", NvtVcap316State, ahd[2], TYPE_XM_AHD, Object *),
