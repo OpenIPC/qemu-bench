@@ -4640,9 +4640,12 @@ itself and hands each picture over as a link list of register writes:
 - The bitstream is a whole Annex-B access unit, at the `{count, address,
   length}` block `+0x102C` points at. The picture goes to `+0x1040` (Y) and
   `+0x1044` (UV interleaved) at the strides in `+0x1008`. With `+0x1894`
-  bit 0 set, a reduced copy follows: 1 / 2^[11:8] of the width and
-  1 / 2^[15:12] of the height (half each way here), at `+0x1898`. The
-  preview windows read that copy.
+  bit 0 set, a reduced copy follows: `[11:8]` its ratio per side of the
+  macroblock-aligned picture (0 1/4, 1 1/2, 2 5/8, 3 3/4), bit 12
+  compressed, Y at `+0x1898`, UV at `+0x189C`, line offsets in `+0x18A0`
+  (`[15:0]` Y, `[31:16]` UV). The NVR asks for half each way, compressed
+  (`0x1101`, line offset 480 for a 1280-wide stream). The preview windows
+  read that copy.
 
 H.265 jobs use their own banks, the list writing `+0x1800` = 0 where
 H.264's write 2:
@@ -4747,10 +4750,16 @@ the reference checks until the next one. Not checked: words the
 bitstream does not decide (buffers, SRAM offsets, interrupt enables,
 watchdog, the reduced copy, the MC cache word).
 
-The reduced copy's layout is this model's choice: its stride is its width
-and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
-for a half-size copy at that stride. Only the VPE model reads the copy, so
-the two agree.
+The reduced copy is where the driver says, at its line offsets. A
+compressed one is HDAL's YUV420 SCE, which the VPE reads as its source
+format 3 (`0x008` = `0xC00`): the model stores it as the `nvt-sce.h`
+stand-in the capture and the VPE use, each row resampled to
+`nvt_sce_line(width)` bytes (480 for 640) -- the driver's line offset.
+(Before, the copy was written plain at its width as the stride, past the
+driver's UV offset and its buffer; after the VPE began to read format 3
+as the stand-in, the NVR's preview tiles of 720p and larger streams came
+out as stripes.) A line offset short of the copy is a guest error and
+nothing is written.
 
 The VPE (`nvt-engine` with `scaler=on`) does the window work from its
 list's registers, at every "next" and at the end of the list (a job, or
@@ -4770,8 +4779,8 @@ one column of one):
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
   entry;
-- `0x008` says which: `0xC00` scales a reduced copy into a preview
-  window, `0x1000` a full picture into the single-channel view (a
+- `0x008` says which: `0xC00` scales a (compressed) reduced copy into a
+  preview window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
   stream), `0x1C00` an H.265 picture in the decoder's 16x2 tiles (read
   as tiles: a "line" of two rows, 32-byte tiles of 16 bytes of each).
