@@ -21,6 +21,8 @@
 #define HW_ARM_NOVATEK_H
 
 #include "exec/hwaddr.h"
+#include "hw/boards.h"
+#include "hw/irq.h"
 
 /* The A64 dies' block map (novatek.c): NA51103's or NA51090's */
 typedef struct NvtA64Map NvtA64Map;
@@ -51,6 +53,16 @@ typedef struct NvtFlashState NvtFlashState;
  */
 void nvt_flash_boot(NvtFlashState *flash, uint64_t ram_size, bool a64);
 
+/*
+ * The CVBS / VGA display path: LCD210 and the TVE100 behind it
+ * (hw/display/nvt-lcd210.c), /machine/lcd210 and /machine/tve100.
+ * LCD210's picture is a console of its own, QOM id "lcd210"
+ * ("screendump file lcd210"): create it after LCD310's, which stays
+ * the first (novatek.c).
+ */
+void nvt_cvbs_create(MachineState *machine, hwaddr lcd, qemu_irq lcd_irq,
+                     hwaddr tve, qemu_irq tve_irq);
+
 /* The mask ROM model's per-chip setting (nvt-bootrom.c) */
 typedef struct NvtRomConfig {
     uint64_t sram_base;         /* where the loader runs */
@@ -72,5 +84,30 @@ void nvt_rom_set_loader_file(const char *path);
  */
 void nvt_rom_set_fallback(bool on, uint32_t strap, bool fast);
 bool nvt_rom_strap_is_flash(uint32_t strap);
+
+/*
+ * Xiongmai's board chips (novatek.c), shared with novatek-na51068.c: a
+ * bit-banged I2C bus on two GPIO pins with pull-ups ("out"/"in": the
+ * GPIO controller's line names, NULL for unnamed ones), the AT24C08
+ * licence EEPROM (eeprom-file, or a synthetic block), and the parsing of
+ * the chip options.
+ */
+I2CBus *nvt_gpio_i2c_create(Object *parent, const char *name,
+                            DeviceState *gpio, const char *out,
+                            const char *in, int scl, int sda);
+void nvt_xm_eeprom_create(I2CBus *bus, const char *file);
+bool nvt_xm_onoff(const char *name, const char *v, bool board);
+const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr);
+void nvt_need_type(const char *opt, const char *type);
+
+/* the AHD receivers (ahd=): the part, its QOM type, address, nvp6158 "id" */
+typedef struct NvtAhdChip {
+    const char *name, *type;
+    uint8_t addr;               /* 7-bit, chip 0 */
+    int id;                     /* -1: none */
+} NvtAhdChip;
+const NvtAhdChip *nvt_ahd_chip(const char *v, bool board);
+Object *nvt_ahd_create(Object *parent, const char *name, I2CBus *bus,
+                       const NvtAhdChip *c, int k, uint8_t cameras);
 
 #endif /* HW_ARM_NOVATEK_H */

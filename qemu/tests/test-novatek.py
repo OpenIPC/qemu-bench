@@ -15,9 +15,19 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-gpio: SET / CLR / DIR / DATA, input pads, a rising-edge interrupt
     on C_GPIO 3 and a level-low one on D_GPIO 0 through SPI 24; the "out"
     lines follow the pad drivers through direction changes and a reset;
+  - nvt-wdt on nt98332: NA51103's count at 12 MHz / 2048;
   - nvt-gpio with NA51103's layout on nt98332: DIR / SET / CLR at 0x30 /
     0x60 / 0x90, both CPUs' status words, interrupts 0 and 94 of its
     table;
+  - nvt-dai (NA51103): RX multi-channel buffers filled with the
+    tone-hz tone per TDM slot, its phase running on across buffers;
+    a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw once per
+    completion, nothing from the other DAIs; the TX loopback record
+    (TXLB) getting back what TX ch 0 played (mono and stereo FMTCFG2),
+    its load / done / stop bits and SPI 15; TX2 completing, heard only
+    through the TX mixer (TX1 + TX2, saturating); its migration stream
+    still version 1, the tone's phase and the loopback in subsections
+    only while they run;
   - nvt-rtc: a kept-alive RTC (key, oscillator) reading the host's year;
     a CSET commits the time and raises SPI 56; the daily alarm and the
     driver's wake alarm (PWRALM, committed by CSET) go off; powering off with the
@@ -325,6 +335,26 @@ def test_wdt(qt):
     qt.writel(WDT + 0x0C, 1)
     qt.step(1000)
     check('manual reset resets the machine', qt.readl(CG + 0x10) & 3, 1)
+
+
+def test_na51103_wdt(qemu_aarch64):
+    """NA51103's watchdog counts at 12 MHz / 2048 (plat-na51103 wdt_reg.h)."""
+    print('nvt-wdt (NA51103, 12 MHz / 2048)')
+    wdt = 0x2F0060000
+    qt = QTest(qemu_aarch64, 'nt98332')
+    try:
+        # MSB 1: 0x1FFF ticks, 1.40 s at 5859 Hz (0.70 s at 12 MHz / 1024)
+        qt.writel(wdt + 0x00, WDT_KEY | (1 << 8) | 0x01)
+        qt.step(1000 * 1000 * 1000)
+        check('not expired after 1.0 s', bool(qt.readl(wdt + 0x04) & (1 << 31)),
+              False)
+        check('count at 1.0 s', abs((qt.readl(wdt + 0x04) & 0xFFFFF) - 5859) < 64,
+              True)
+        qt.step(500 * 1000 * 1000)
+        check('expired after 1.5 s', bool(qt.readl(wdt + 0x04) & (1 << 31)),
+              True)
+    finally:
+        qt.close()
 
 
 def test_gpio(qt):
@@ -1081,7 +1111,7 @@ def i2c_chunk(qt, n, data=None, start=False, stop=False, nack=False,
     return qt.readl(base + 0x04)
 
 
-def i2c_write(qt, addr, payload, stop=True):
+def i2c_write(qt, addr, payload, stop=True, base=I2C0):
     """i2c_nvtim_xfer_msg() for a write: the address, then four-byte
     chunks; returns the last chunk's status."""
     stream = bytes([addr << 1]) + bytes(payload)
@@ -1089,13 +1119,13 @@ def i2c_write(qt, addr, payload, stop=True):
         part = stream[i:i + 4]
         last = i + 4 >= len(stream)
         sts = i2c_chunk(qt, len(part), int.from_bytes(part, 'little'),
-                        start=(i == 0), stop=last and stop)
+                        start=(i == 0), stop=last and stop, base=base)
         if sts & I2C_BERR:
             return sts
     return sts
 
 
-def i2c_read(qt, addr, length):
+def i2c_read(qt, addr, length, base=I2C0):
     """The read side: the first chunk carries the address byte."""
     out = b''
     remain = length + 1
@@ -1104,10 +1134,11 @@ def i2c_read(qt, addr, length):
         n = min(remain, 4)
         remain -= n
         sts = i2c_chunk(qt, n, (addr << 1 | 1) if first else None,
-                        start=first, stop=not remain, nack=not remain)
+                        start=first, stop=not remain, nack=not remain,
+                        base=base)
         if sts & I2C_BERR:
             return sts, None
-        data = qt.readl(I2C0 + 0x10).to_bytes(4, 'little')
+        data = qt.readl(base + 0x10).to_bytes(4, 'little')
         out += data[1 if first else 0:n]
         first = False
     return sts, out
@@ -3916,6 +3947,530 @@ def na51103_pending(qt, spi):
                 (1 << (n % 32)))
 
 
+NA51103_DAI0 = 0x2F0850000
+
+
+def test_na51103_dai(qemu, tmp):
+    """nvt-dai's samples, the way nvt_audio.ko sets a DAI up: two RX
+    multi-channel buffers (TDM slots 0 and 1) filled with the tone-hz
+    tone, slot k at tone-hz x (k + 1), its phase running on into the
+    next buffer; a TX ch 0 buffer reaching audio-out's <prefix>-dai0.raw
+    as it was laid out, once per completion."""
+    print('nt98332: nvt-dai recording tone and playback file (audio-out)')
+    prefix = os.path.join(tmp, 'nt98332-audio')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=250'])
+    dai = NA51103_DAI0
+    try:
+        n = 400                                 # samples a buffer, 50 ms
+        bufs = (0x1000000, 0x1010000)
+        for k, buf in enumerate(bufs):
+            qt.writel(dai + 0x200 + 0x20 * k, buf)
+            qt.writel(dai + 0x210 + 0x20 * k, n // 2)   # words
+        qt.writel(dai + 0x20, 0x4)              # RX done interrupt
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        qt.step(60 * 1000 * 1000)
+
+        def tone(k, i):
+            return int(0x2000 * math.sin(2 * math.pi * 250 * (k + 1) *
+                                         (i / 8000.0)))
+
+        for k, buf in enumerate(bufs):
+            got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+            check('RX slot %d: its %d Hz tone' % (k, 250 * (k + 1)),
+                  got == tuple(tone(k, i) for i in range(n)), True)
+        check('RX done, slots 0 and 1 in the per-DMA status, SPI 15',
+              (qt.readl(dai + 0x28) & 4, qt.readl(dai + 0xC0) & 6,
+               na51103_pending(qt, 15)), (4, 6, True))
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        qt.step(50 * 1000 * 1000)               # the next buffer
+        got = struct.unpack('<%dh' % n, qt.read(bufs[0], 2 * n))
+        check('RX slot 0: the tone runs on into the next buffer',
+              got == tuple(tone(0, n + i) for i in range(n)), True)
+        qt.writel(dai + 0x00, 0)
+
+        # playback: 480 samples (60 ms) of a ramp from TX ch 0
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x100, buf)
+        qt.writel(dai + 0x110, m // 2)          # words
+        qt.writel(dai + 0x20, 0x1)
+        qt.writel(dai + 0x00, 0x1010)           # TX ch 0 DMA, TX ch 0 on
+        check('TX: the buffer taken (in use, load done)',
+              (qt.readl(dai + 0x108), qt.readl(dai + 0xC4) & 1), (buf, 1))
+        qt.step(50 * 1000 * 1000)
+        check('TX: not done before its 60 ms', qt.readl(dai + 0x28) & 1, 0)
+        qt.step(20 * 1000 * 1000)
+        check('TX: done after them', qt.readl(dai + 0x28) & 1, 1)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    check('TX: the buffer reached <prefix>-dai0.raw once, as played',
+          out, struct.pack('<%dh' % m, *pcm))
+    check('the other DAIs played nothing',
+          [os.path.getsize('%s-dai%d.raw' % (prefix, d))
+           for d in (1, 2, 3, 4)],
+          [0, 0, 0, 0])
+
+
+def test_na51103_dai_txlb(qemu, tmp):
+    """nvt-dai's TX loopback record (TXLB), as aud_record_txlb() runs it:
+    the DMA enable takes 0x180/0x190 and raises the raw load bit
+    (status 2 bit 4) the driver polls, then the second buffer and bit 15;
+    each loopback buffer holds the samples TX ch 0 played (FMTCFG2 mono:
+    as laid out; stereo: each one as a left / right pair), with status 2
+    bit 0 and SPI 15, and takes the queued buffer again; silence once the
+    playback is over; bit 8 when bit 15 falls."""
+    print('nt98332: nvt-dai TX loopback record (TXLB)')
+    qt = QTest(qemu, 'nt98332')
+    dai = NA51103_DAI0
+    try:
+        m, k = 480, 160                         # TX 60 ms, loopback 20 ms
+        tx, lb0, lb1 = 0x1000000, 0x1010000, 0x1020000
+        pcm = [(i * 97) % 4000 - 2000 for i in range(m)]
+        qt.write(tx, struct.pack('<%dh' % m, *pcm))
+        for b in (lb0, lb1):
+            qt.write(b, b'\xa5' * 2 * k)
+        qt.writel(dai + 0x18, 0x0902)           # FMTCFG2: 16-bit, mono L, DRAM mono
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x184, 0)
+        qt.writel(dai + 0x190, k // 2)          # words
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x24, 0x1)              # TXLB done interrupt
+        qt.writel(dai + 0x00, 0x80)             # TXLB DMA
+        check('TXLB DMA on: buffer taken (0x188), raw load bit 4, no IRQ '
+              '(load not enabled)',
+              (qt.readl(dai + 0x188), qt.readl(dai + 0x2C) & 0x111,
+               na51103_pending(qt, 15)), (lb0, 0x10, False))
+        qt.writel(dai + 0x180, lb1)             # the second buffer
+        qt.writel(dai + 0x2C, 0x10)
+        qt.writel(dai + 0x00, 0x8080)           # TXLB on
+        # playback starts with it: the loopback hears it from now on
+        qt.writel(dai + 0x100, tx)
+        qt.writel(dai + 0x110, m // 2)
+        qt.writel(dai + 0x00, 0x8080 | 0x1010)
+        qt.step(19 * 1000 * 1000)
+        check('not done before its 20 ms', qt.readl(dai + 0x2C) & 1, 0)
+        qt.step(2 * 1000 * 1000)
+        check('done after them: status 2 bit 0, SPI 15; the queued buffer '
+              'taken (0x188, load bit 4)',
+              (qt.readl(dai + 0x2C) & 0x11, na51103_pending(qt, 15),
+               qt.readl(dai + 0x188)), (0x11, True, lb1))
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('buffer 1: the first 20 ms TX ch 0 played', list(got),
+              pcm[:k])
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        check('status written back: SPI 15 down', na51103_pending(qt, 15),
+              False)
+        qt.writel(dai + 0x180, lb0)             # the driver queues the next
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('buffer 2: the next 20 ms', list(got), pcm[k:2 * k])
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x180, lb1)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('buffer 3: the last 20 ms', list(got), pcm[2 * k:])
+        # at 60 ms the DMA took the same buffer again (nothing new was
+        # queued) and played it for the 1 ms until the stop
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.writel(dai + 0x180, lb0)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('the 1 ms the buffer played again before the stop, then '
+              'silence', list(got), pcm[:8] + [0] * (k - 8))
+        qt.writel(dai + 0x00, 0x80)             # TXLB off
+        check('bit 15 falling: stop (status 2 bit 8)',
+              qt.readl(dai + 0x2C) & 0x100, 0x100)
+        qt.writel(dai + 0x2C, 0xFFFFFFFF)
+        qt.write(lb0, b'\xa5' * 2 * k)
+        qt.step(40 * 1000 * 1000)
+        check('stopped: no more buffers',
+              (qt.readl(dai + 0x2C), qt.read(lb0, 4)), (0, b'\xa5' * 4))
+        qt.writel(dai + 0x00, 0)
+
+        # FMTCFG2 stereo (0x0101): every played sample as a L / R pair;
+        # a buffer of k frames lasts k samples
+        qt.writel(dai + 0x18, 0x0101)
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x190, k)               # k frames of 4 bytes
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x00, 0x8080 | 0x1010)  # the same 60 ms again
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % (2 * k), qt.read(lb0, 4 * k))
+        check('stereo: each sample twice, left and right',
+              list(got), [v for v in pcm[:k] for _ in (0, 1)])
+        # playback stopped 30 ms into its 60: the rest is not heard
+        qt.step(9 * 1000 * 1000)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x180, lb1)
+        qt.step(20 * 1000 * 1000)               # the 20..40 ms buffer
+        got = struct.unpack('<%dh' % (2 * k), qt.read(lb0, 4 * k))
+        check('stopped mid-buffer: 10 ms more of it, then silence',
+              list(got), [v for v in pcm[k:k + k // 2] for _ in (0, 1)] +
+              [0] * k)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close()
+
+
+def test_na51103_dai_tx2(qemu, tmp):
+    """nvt-dai's second playback channel (TX2: CTRL bits 5 / 13, 0x120 /
+    0x130, status 0 bit 1): its buffers complete as TX1's; heard only
+    through the TX mixer (CONFIG bit 9, INFERRED), as TX1 + TX2 sample
+    by sample, saturating, or alone while TX1 is idle; the loopback
+    hears the mix too."""
+    print('nt98332: nvt-dai TX2 and the TX mixer (audio-out)')
+    prefix = os.path.join(tmp, 'nt98332-tx2')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix)
+    dai = NA51103_DAI0
+    m = 160                                     # 20 ms
+    tx1, tx2, lb = 0x1000000, 0x1010000, 0x1020000
+    p1 = [(i * 211) % 20000 - 10000 for i in range(m)]
+    p1[0], p1[1] = 30000, -30000
+    p2 = [(i * 53) % 6000 - 3000 for i in range(m)]
+    p2[0], p2[1] = 10000, -10000
+
+    def sat(v):
+        return max(-32768, min(32767, v))
+
+    mix = [sat(a + b) for a, b in zip(p1, p2)]
+    try:
+        qt.write(tx1, struct.pack('<%dh' % m, *p1))
+        qt.write(tx2, struct.pack('<%dh' % m, *p2))
+        for n, b in ((0, tx1), (1, tx2)):
+            qt.writel(dai + 0x100 + 0x20 * n, b)
+            qt.writel(dai + 0x110 + 0x20 * n, m // 2)
+        qt.writel(dai + 0x20, 0x3)
+        # 1: no mixer -- TX2 runs, completes, and is not heard
+        qt.writel(dai + 0x00, 0x3030)           # TX1 + TX2 DMA, both on
+        check('TX2: its buffer taken (0x128)', qt.readl(dai + 0x128), tx2)
+        qt.step(21 * 1000 * 1000)
+        check('TX1 and TX2 done (status 0 bits 0, 1); per-DMA done only '
+              'for TX1', (qt.readl(dai + 0x28) & 3, qt.readl(dai + 0xC0)),
+              (3, 1))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        # 2: the mixer, both
+        qt.writel(dai + 0x04, 1 << 9)
+        qt.writel(dai + 0x00, 0x3030)
+        qt.step(21 * 1000 * 1000)
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        # 3: the mixer, TX2 alone
+        qt.writel(dai + 0x00, 0x2020)
+        qt.step(21 * 1000 * 1000)
+        check('TX2 alone: done (status 0 bit 1), no TX1 done',
+              qt.readl(dai + 0x28) & 3, 2)
+        qt.writel(dai + 0x00, 0)
+        # 4: the loopback hears the mix
+        qt.writel(dai + 0x18, 0x0902)
+        qt.writel(dai + 0x180, lb)
+        qt.writel(dai + 0x190, m // 2)
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x00, 0x8080 | 0x3030)
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % m, qt.read(lb, 2 * m))
+        check('TXLB: the mixed output', list(got), mix)
+        qt.writel(dai + 0x00, 0)
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    n = 2 * m
+    check('<prefix>-dai0.raw holds four buffers', len(out), 4 * n)
+    check('no mixer: TX1 alone, as laid out', out[:n],
+          struct.pack('<%dh' % m, *p1))
+    check('mixer: TX1 + TX2, saturating',
+          list(struct.unpack('<%dh' % m, out[n:2 * n])), mix)
+    check('mixer, TX1 idle: TX2 alone', out[2 * n:3 * n],
+          struct.pack('<%dh' % m, *p2))
+    check('the loopback\'s run: the mix',
+          list(struct.unpack('<%dh' % m, out[3 * n:])), mix)
+
+
+def dai_sections(mig):
+    """The nvt-dai sections of a migration stream: their version_ids, and
+    whether the rx-phase subsection is in it."""
+    data = open(mig, 'rb').read()
+    vers = [struct.unpack('>I', data[m.end() + 4:m.end() + 8])[0]
+            for m in re.finditer(rb'\x07nvt-dai', data)]
+    return vers, b'nvt-dai/rx-phase' in data
+
+
+def test_na51103_dai_migration(qemu, tmp):
+    """nvt-dai's stream stays at version 1, which loads the streams from
+    before tone-hz: the tone's phase is a subsection, sent once a tone has
+    been written, and it carries the phase on into the next buffer; the
+    TX loopback's clock and FIFO another, sent while it runs."""
+    print('nt98332: nvt-dai migration (version 1, rx-phase and txlb '
+          'subsections)')
+    mig = os.path.join(tmp, 'nt98332-dai-idle.mig')
+    out = hmp(qemu, ['-M', 'nt98332', '-S'],
+              ['migrate file:' + mig, 'info migrate'])
+    check('idle: saved', 'completed' in out, True)
+    check('idle: five nvt-dai sections, version 1, no rx-phase subsection '
+          '(the version 1 layout)', dai_sections(mig), ([1] * 5, False))
+    check('idle: no txlb subsection either',
+          b'nvt-dai/txlb' in open(mig, 'rb').read(), False)
+    out = hmp(qemu, ['-M', 'nt98332', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('idle: loaded back', 'error' not in out.lower() and
+          'Assertion' not in out, True)
+
+    mon = os.path.join(tmp, 'nt98332-dai-mon.sock')
+    mig = os.path.join(tmp, 'nt98332-dai-tone.mig')
+    args = ['-global', 'nvt-dai.tone-hz=250',
+            '-monitor', 'unix:%s,server,nowait' % mon]
+    dai, n, buf = NA51103_DAI0, 400, 0x1000000
+
+    def tone(i):
+        return int(0x2000 * math.sin(2 * math.pi * 250 * (i / 8000.0)))
+
+    qt = QTest(qemu, 'nt98332', args)
+    try:
+        qt.writel(dai + 0x200, buf)
+        qt.writel(dai + 0x210, n // 2)
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        qt.step(60 * 1000 * 1000)
+        got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+        check('before: the first buffer\'s tone',
+              got == tuple(tone(i) for i in range(n)), True)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    check('a tone written: version 1 and the rx-phase subsection',
+          dai_sections(mig), ([1] * 5, True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98332', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        # qtest's clock starts again at 0, the RX timer's deadline (about
+        # 100 ms, the second buffer's end) came with the stream
+        qt.step(110 * 1000 * 1000)
+        got = struct.unpack('<%dh' % n, qt.read(buf, 2 * n))
+        check('after the load: the tone runs on into the next buffer',
+              got == tuple(tone(n + i) for i in range(n)), True)
+    finally:
+        qt.close()
+
+    # a loopback running: its clock and the output on its way to it go in
+    # the txlb subsection
+    os.unlink(mon)
+    mig = os.path.join(tmp, 'nt98332-dai-txlb.mig')
+    args = ['-monitor', 'unix:%s,server,nowait' % mon]
+    m, k = 480, 160
+    tx, lb0, lb1 = 0x1000000, 0x1010000, 0x1020000
+    pcm = [(i * 97) % 4000 - 2000 for i in range(m)]
+    qt = QTest(qemu, 'nt98332', args)
+    try:
+        qt.write(tx, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x18, 0x0902)
+        qt.writel(dai + 0x180, lb0)
+        qt.writel(dai + 0x190, k // 2)
+        qt.writel(dai + 0x00, 0x80)
+        qt.writel(dai + 0x180, lb1)
+        qt.writel(dai + 0x00, 0x8080)
+        qt.writel(dai + 0x100, tx)
+        qt.writel(dai + 0x110, m // 2)
+        qt.writel(dai + 0x00, 0x9090)
+        qt.step(21 * 1000 * 1000)
+        got = struct.unpack('<%dh' % k, qt.read(lb0, 2 * k))
+        check('before: the first loopback buffer', list(got), pcm[:k])
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    vers, _ = dai_sections(mig)
+    check('a loopback running: version 1 and the txlb subsection',
+          (vers, b'nvt-dai/txlb' in open(mig, 'rb').read()),
+          ([1] * 5, True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98332', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        qt.step(45 * 1000 * 1000)               # the deadline at 40 ms
+        got = struct.unpack('<%dh' % k, qt.read(lb1, 2 * k))
+        check('after the load: the next loopback buffer goes on with the '
+              'played samples', list(got), pcm[k:2 * k])
+    finally:
+        qt.close()
+
+
+# The arbiter's protection test, ARMv7, run by the mask ROM from flash on an
+# AArch32 NA51103 core in secure SVC (as the loader is):
+#   program sets 2 (WP) and 3 (RP) over 0x01F00000..0x01FFFFFF and set 4
+#   (WD) over 0x01E00000..0x01E0FFFF, all for channel 1 (CPU_NS), INT_EN on;
+#   secure: write 0x11111111 there, read it back to res[0];
+#   SCR.NS = 1, the non-secure VBAR at its vectors (the data abort handler
+#   counts aborts in r9, keeps the first DFSR / DFAR at res[8] / res[9],
+#   sets r2 = 0xDEADBEEF and returns past the access);
+#   non-secure: read (res[1], aborts res[2]), write 0x22222222 (aborts
+#   res[3]), write 0x33333333 to the WD range and read it (res[4], res[5]),
+#   the same at 0x02100000 (res[6]); res[7] = 0x600D600D; wfi.
+#   res = 0x02000000.  (Assembled with GNU as -march=armv7-a.)
+NA51103_ARB_PROG = (
+    0xE59FA118, 0xE3A0B402, 0xE3A0161F, 0xE3A0461E, 0xE3E004FE, 0xE58A14A0,
+    0xE58A04A4, 0xE58A14A8, 0xE58A04AC, 0xE59F00F8, 0xE58A44B0, 0xE58A04B4,
+    0xE3A00A12, 0xE58A048C, 0xE3A00002, 0xE58A0450, 0xE58A0458, 0xE58A0460,
+    0xE59F00D8, 0xE58A0190, 0xE59F00D4, 0xE5810000, 0xE5912000, 0xE58B2000,
+    0xEE113F11, 0xE3833001, 0xEE013F11, 0xF57FF06F, 0xE28F0068, 0xEE0C0F10,
+    0xEE113F10, 0xE3C33A02, 0xEE013F10, 0xF57FF06F, 0xE3A09000, 0xE5912000,
+    0xE58B2004, 0xE58B9008, 0xE59F0090, 0xE5810000, 0xE58B900C, 0xE59F0088,
+    0xE5840000, 0xE5945000, 0xE58B5010, 0xE58B9014, 0xE3A04621, 0xE5840000,
+    0xE5945000, 0xE58B5018, 0xE59F0068, 0xE58B001C, 0xE320F003, 0xEAFFFFFD,
+    0xE320F000, 0xE320F000, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE,
+    0xEA000002, 0xEAFFFFFE, 0xEAFFFFFE, 0xEAFFFFFE, 0xE2899001, 0xEE157F10,
+    0xEE168F10, 0xE3590001, 0x058B7020, 0x058B8024, 0xE59F201C, 0xE25EF004,
+    0xF0080000, 0x01E0FFFF, 0x0000FFFF, 0x11111111, 0x22222222, 0x33333333,
+    0x600D600D, 0xDEADBEEF,
+)
+
+
+def test_na51103_arb(qemu, tmp):
+    """NA51103's DRAM arbiter protection (BL31's "TZASC", nvt-arb): a
+    non-secure CPU access to a protected range takes an external abort and
+    is not done, a secure one passes, a write-detect range is written and
+    logged, the logs and status say who and where."""
+    print('nt98332: the DRAM arbiter\'s protection (nvt-arb)')
+    code = struct.pack('<%dI' % len(NA51103_ARB_PROG), *NA51103_ARB_PROG)
+    flash = os.path.join(tmp, 'arb-flash.bin')
+    img = bytearray(b'\xff' * (16 << 20))
+    struct.pack_into('<II', img, 0, 0xFE000040, 0xFE000000)  # entry, SRAM
+    struct.pack_into('<I', img, 0x24, 0x40 + len(code))
+    img[0x40:0x40 + len(code)] = code
+    open(flash, 'wb').write(img)
+    mon = os.path.join(tmp, 'arb-qmp.sock')
+    dump = os.path.join(tmp, 'arb-mem.bin')
+    proc = subprocess.Popen([qemu, '-M', 'nt98332,aarch32=on,flash-file=' +
+                             flash, '-display', 'none', '-nodefaults',
+                             '-qmp', 'unix:%s,server=on,wait=off' % mon],
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL)
+
+    def words(addr, n):
+        qmp(mon, 'pmemsave', val=addr, size=4 * n, filename=dump)
+        return struct.unpack('<%dI' % n, open(dump, 'rb').read())
+    try:
+        for _ in range(100):
+            if os.path.exists(mon):
+                break
+            time.sleep(0.05)
+        for _ in range(100):
+            res = words(0x02000000, 10)
+            if res[7] == 0x600D600D:
+                break
+            time.sleep(0.1)
+        check('the program ran to its end', res[7], 0x600D600D)
+        check('secure: the protected range written and read back',
+              res[0], 0x11111111)
+        check('non-secure read: an external abort (DFSR 0x1008, DFAR '
+              '0x01F00000), the load not done', (res[1], res[2], res[8],
+                                                 res[9]),
+              (0xDEADBEEF, 1, 0x1008, 0x01F00000))
+        check('non-secure write: an abort, the memory kept',
+              (res[3], words(0x01F00000, 1)[0]), (2, 0x11111111))
+        check('write-detect range: written, read back, no abort',
+              (res[4], res[5]), (0x33333333, 2))
+        check('elsewhere: no protection', res[6], 0x33333333)
+        check('INT_STS bit 8 (an IN range, port 0)', words(0xF0080194, 1)[0],
+              0x100)
+        check('0x4D0: port 0 hit IN sets 2, 3, 4', words(0xF00804D0, 1)[0],
+              0x1C)
+        check('0x4E0 / 0x4E4: the last address (the detected write), '
+              'channel 1 (CPU_NS)', words(0xF00804E0, 2), (0x01E00000, 1))
+    finally:
+        proc.kill()
+        proc.wait()
+
+
+def vcap_sections(mig):
+    """The nvt-vcap316 section's version_id, and whether the vi subsection
+    (the channels' timers) is in the stream."""
+    data = open(mig, 'rb').read()
+    vers = [struct.unpack('>I', data[m.end() + 4:m.end() + 8])[0]
+            for m in re.finditer(rb'\x0bnvt-vcap316', data)]
+    return vers, b'nvt-vcap316/vi' in data
+
+
+def test_vcap_migration(qemu, tmp):
+    """nvt-vcap316's stream stays at version 1 (so the streams from before
+    the channels had their own timers load); the timers and the field / MD
+    state are a subsection, sent while capture is on, and the frames go on
+    after a load."""
+    print('nt98331: nvt-vcap316 migration (version 1, vi subsection)')
+    mig = os.path.join(tmp, 'nt98331-vcap-idle.mig')
+    out = hmp(qemu, ['-M', 'nt98331', '-S'],
+              ['migrate file:' + mig, 'info migrate'])
+    check('idle: saved', 'completed' in out, True)
+    check('idle: version 1, no vi subsection', vcap_sections(mig), ([1], False))
+    out = hmp(qemu, ['-M', 'nt98331', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('idle: loaded back', 'error' not in out.lower() and
+          'Assertion' not in out, True)
+
+    v, gau, evt = 0x2F0700000, 0x2000000, 0x2010000
+    mon = os.path.join(tmp, 'nt98331-vcap-mon.sock')
+    mig = os.path.join(tmp, 'nt98331-vcap-run.mig')
+    args = ['-monitor', 'unix:%s,server,nowait' % mon]
+    qt = QTest(qemu, 'nt98331', args)
+    try:
+        qt.writel(v + 0x6008, 1 << 4)           # VI0 ch0 progressive
+        qt.writel(v + 0x600C, 32 << 16 | 32)
+        qt.writel(v + 0x13C, 16 | 16 << 8 | 1 << 16 | 1 << 24)
+        qt.writel(v + 0x1F0, gau)
+        qt.writel(v + 0x1F8, evt)
+        qt.writel(v + 0x6438, 1)                # MD: a frame counter in GAU
+        qt.writel(v + 0x6408, 1)
+        qt.writel(v + 0x6404, 1 << 24)
+        qt.step(100 * 1000 * 1000)
+        n0 = qt.readl(gau + 4 * 32)
+        monitor(mon, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(mon, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    check('capturing: version 1 and the vi subsection', vcap_sections(mig),
+          ([1], True))
+    os.unlink(mon)
+    qt = QTest(qemu, 'nt98331', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(mon, 'info status'):
+                break
+            time.sleep(0.05)
+        # qtest's clock starts again at 0; the channel's next frame (just
+        # after 100 ms) came with the stream
+        qt.step(200 * 1000 * 1000)
+        check('after the load: the channel\'s frames go on (25 fps: 2 or 3 '
+              'from 100 to 200 ms)', qt.readl(gau + 4 * 32) - n0 in (2, 3), True)
+    finally:
+        qt.close()
+
+
 def test_na51103_gpio(qt):
     """nvt-gpio with NA51103's layout (plat-na51103_a32/nvt-gpio.h): twelve
     words per array, DIR / SET / CLR at 0x30 / 0x60 / 0x90, the interrupt
@@ -4067,10 +4622,10 @@ def test_nt98332_vpe(qt):
           qt.readl(NA51103_VPE + 0x400) & 5, 5)
     qt.writel(NA51103_VPE + 0x400, 5)
 
-    # an 8x4 source: Y counts across, UV a fixed pair
+    # an 8x4 source (plain NV12, format 4): Y counts across, UV a fixed pair
     qt.write(src, bytes(range(32)))
     qt.write(src + 32, b'\x11\x22' * 8)
-    job(frame + [(0x0008, 0xC00), (0x0010, 4 << 16 | 8), (0x0308, src),
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x0308, src),
                  (0x0800, 8), (0x0550, 4), (0x0508, 2)])
     check('a scale job halves the source into the window, Y',
           qt.read(dst, 4), bytes([0, 2, 4, 6]))
@@ -4107,6 +4662,51 @@ def test_nt98332_vpe(qt):
           b'\xbb\xaa\xbb\xaa')
     check('the row above it untouched', qt.read(dst + fw * fh + fw + 8, 2),
           b'\x40\x80')
+
+
+
+
+def tiles16x2(rows):
+    """Rows of a plane as the H.265 decoder's 16x2 tiles (nvt-h26xdec):
+    a line two rows, 32-byte tiles of 16 bytes of the upper row then 16 of
+    the lower."""
+    out = b''
+    for r in range(0, len(rows), 2):
+        for t in range(0, len(rows[r]), 16):
+            out += rows[r][t:t + 16] + rows[r + 1][t:t + 16]
+    return out
+
+
+def test_vpe_16x2(qt):
+    """The VPE reads the H.265 decoder's pictures as kdrv_vpe gives them:
+    source format 7 ("420HEVC"), 16x2 tiles at a line offset of twice the
+    0x010 width, UV at width x height after Y."""
+    print('nt98332: VPE source format 7, the decoder\'s 16x2 tiles')
+    ll, src, dst = 0x01100000, 0x01200000, 0x01400000
+    sw, sh, fw, fh = 32, 8, 64, 16
+    ys = [bytes((x * 3 + y * 17) & 0xFF for x in range(sw))
+          for y in range(sh)]
+    uvs = [bytes((0x40 + x + y * 8) if not x & 1 else (0xC0 - x - y * 8)
+                 for x in range(sw)) for y in range(sh // 2)]
+    qt.write(src, tiles16x2(ys) + tiles16x2(uvs))
+    qt.write(dst, b'\x00' * (fw * fh * 3 // 2))
+    lst = b''.join(struct.pack('<II', v, 0x8F000000 | off) for off, v in
+                   [(0x050C, fh << 16 | fw), (0x0360, dst),
+                    (0x0008, 7 << 10), (0x0010, sh << 16 | sw),
+                    (0x001C, 0), (0x0020, 0), (0x0308, src),
+                    (0x0800, sw), (0x0550, sw), (0x0508, sh),
+                    (0x0554, 0), (0x0510, 0)]) + struct.pack('<II', 0, 0)
+    qt.write(ll, lst)
+    qt.writel(NA51103_VPE + 0x300, ll)
+    qt.writel(NA51103_VPE + 0x000, 0x80000000)
+    qt.step(5 * 1000 * 1000)
+    qt.writel(NA51103_VPE + 0x400, 5)
+    check('VPE format 7: the tiled picture comes out raster, Y',
+          b''.join(qt.read(dst + y * fw, sw) for y in range(sh)),
+          b''.join(ys))
+    check('and its UV pairs',
+          b''.join(qt.read(dst + fw * fh + y * fw, sw)
+                   for y in range(sh // 2)), b''.join(uvs))
 
 
 def test_na51103_vp_engines(qt):
@@ -4343,6 +4943,426 @@ def test_na51103_vp_engines(qt):
           (qt.read(dst, 7), qt.read(dst + 0x100, 3)),
           (bytes(range(0x10, 0x16)) + b'\xee', b'\x80\x81\xee'))
     qt.writel(sc + 0x0C, 0xC0000000)
+
+
+def t16x2_tile(nv12, w, h):
+    """NV12 in the H.265 decoder's 16x2 tiles: a line of 2 * w bytes two
+    rows, 32-byte tiles of 16 bytes of the upper then 16 of the lower;
+    the CbCr the same after w * h"""
+    out = bytearray(len(nv12))
+    for base, rows in ((0, h), (w * h, h // 2)):
+        for r in range(rows):
+            for t in range(w // 16):
+                o = base + (r // 2) * 2 * w + t * 32 + (r % 2) * 16
+                out[o:o + 16] = nv12[base + r * w + t * 16:][:16]
+    return bytes(out)
+
+
+def t16x2_untile(tiled, w, h):
+    """t16x2_tile's inverse"""
+    out = bytearray(len(tiled))
+    for base, rows in ((0, h), (w * h, h // 2)):
+        for r in range(rows):
+            for t in range(w // 16):
+                o = base + (r // 2) * 2 * w + t * 32 + (r % 2) * 16
+                out[base + r * w + t * 16:base + r * w + t * 16 + 16] = \
+                    tiled[o:o + 16]
+    return bytes(out)
+
+
+def vpe_unmap(rot, hf, vf, w, h, u, v):
+    """Pixel (u, v) of a w x h picture turned (2 clockwise, 3 counter-
+    clockwise) then flipped: the pixel of the picture it comes from."""
+    tw, th = (h, w) if rot in (2, 3) else (w, h)
+    u = tw - 1 - u if hf else u
+    v = th - 1 - v if vf else v
+    if rot == 2:
+        return v, h - 1 - u
+    if rot == 3:
+        return w - 1 - v, u
+    return u, v
+
+
+def nv12_planes(w, h, seed):
+    """A random NV12 picture: Y, then the Cb Cr pairs"""
+    rnd = random.Random(seed)
+    return bytes(rnd.randrange(256) for _ in range(w * h * 3 // 2))
+
+
+def nv12_px(pic, w, h, x, y):
+    """(Y, Cb, Cr) of pixel (x, y) of an NV12 picture"""
+    uv = w * h + (y // 2) * w + (x & ~1)
+    return pic[y * w + x], pic[uv], pic[uv + 1]
+
+
+def nv12_from(px, w, h):
+    """An NV12 picture from px(x, y) -> (Y, Cb, Cr): the chroma of a pair
+    from its even pixel of an even row"""
+    out = bytearray(w * h * 3 // 2)
+    for y in range(h):
+        for x in range(w):
+            p = px(x, y)
+            out[y * w + x] = p[0]
+            if not (x & 1) and not (y & 1):
+                out[w * h + (y // 2) * w + x] = p[1]
+                out[w * h + (y // 2) * w + x + 1] = p[2]
+    return bytes(out)
+
+
+def mask_lines(pts):
+    """kflow_vpe's four lines of a clockwise quadrilateral: a, b, c"""
+    out = []
+    for i in range(4):
+        (x0, y0), (x1, y1) = pts[i], pts[(i + 1) & 3]
+        out.append((y0 - y1, x1 - x0, x0 * y1 - y0 * x1))
+    return out
+
+
+def mask_regs(k, pts, ctl):
+    """window k: its control word and its four lines"""
+    regs = [(0xA08 + 0x24 * k, ctl)]
+    for j, (a, b, c) in enumerate(mask_lines(pts)):
+        regs += [(0xA0C + 0x24 * k + 8 * j, (a & 0xFFFF) | (b & 0xFFFF) << 16),
+                 (0xA10 + 0x24 * k + 8 * j, c & 0x3FFFFFFF)]
+    return regs
+
+
+def test_na51103_vpe_pixels(qt):
+    """NA51103's VPE pre-scaler work (nvt-engine scaler=on,
+    nvt-vpe-pix.c.inc): rotation and flips (exact), privacy masks with
+    palette, alpha, outside / line areas and mosaic (exact), TMNR's
+    reference read and write, sharpening, MRNR and range conversion."""
+    print('nt98332: VPE rotation, flips, masks, TMNR, sharpening, MRNR')
+    vpe, ll, src, dst = NA51103_VPE, 0x01100000, 0x01200000, 0x01400000
+    ref, refw = 0x01600000, 0x01700000
+
+    def run(regs):
+        lst = b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+        qt.write(ll, lst + struct.pack('<II', 0, 0))
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(vpe + 0x400, 5)
+
+    def job(sw, sh, dw, dh, g8=4 << 10, en=0, extra=(), crop=None,
+            octl=0, ofmt=2):
+        """an NV12 sw x sh source (or its crop x, y, w, h, in the engine's
+        turned and flipped frame) 1:1 into a dw x dh frame (the window all
+        of it)"""
+        cx, cy, cw, ch = crop or (0, 0, sw, sh)
+        qt.write(dst, b'\xEE' * (dw * dh * 3 // 2))
+        run([(0x004, en), (0x008, g8), (0x010, sh << 16 | sw),
+             (0x01C, cw << 16 | ch), (0x020, cy), (0x308, src), (0x30C, 0),
+             (0x800, cx << 16 | cw), (0x818, 0),
+             (0x500, 0xD | ofmt << 11 | octl), (0x50C, dh << 16 | dw),
+             (0x360, dst), (0x364, 0), (0x510, dh << 16), (0x51C, 0),
+             (0x560, 0), (0x514, 0), (0x558, 0), (0x518, 0), (0x55C, 0),
+             (0x550, dw), (0x554, dw << 16), (0x508, dh), (0x580, 0),
+             (0x600, 0), (0x680, 0), (0x260, 0x804010), (0x264, 0x30F0A0),
+             (0xA00, 0)] + list(extra))
+        return qt.read(dst, dw * dh * 3 // 2)
+
+    # ---- rotation and flips: a host-side turn of the picture, exactly
+    sw, sh = 16, 8
+    pic = nv12_planes(sw, sh, 1)
+    qt.write(src, pic)
+    for rot, name in ((2, 'clockwise'), (3, 'counter-clockwise')):
+        # the processed part is the turned picture's: sh x sw
+        got = job(sw, sh, sh, sw, g8=4 << 10 | rot << 4, crop=(0, 0, sh, sw))
+        want = nv12_from(lambda x, y: nv12_px(
+            pic, sw, sh, *vpe_unmap(rot, False, False, sw, sh, x, y)), sh, sw)
+        check('VPE: rotation %d (%s, 0x008 [5:4]) is the host\'s turn of '
+              'the picture, Y and UV' % (rot, name), got, want)
+    # a flipped crop: kdrv_vpe gives it in the mirrored picture (x' = W -
+    # (x + w), y' = H - (y + h), vpe_eng_column_sca_config); the engine
+    # reads the source mirrored
+    crop = (2, 1, 8, 4)
+    for g8, hf, vf in ((1 << 27, False, True), (1 << 28, True, False),
+                       (3 << 27, True, True)):
+        ecrop = (sw - crop[0] - crop[2] if hf else crop[0],
+                 sh - crop[1] - crop[3] if vf else crop[1], 8, 4)
+        got = job(sw, sh, 8, 4, g8=4 << 10 | g8, crop=ecrop)
+        want = nv12_from(lambda x, y: nv12_px(pic, sw, sh, *(
+            a + b for a, b in zip(crop, vpe_unmap(0, hf, vf, 8, 4, x, y)))),
+            8, 4)
+        check('VPE: %s flip of a crop (0x008 [27] / [28]) is exact' %
+              ('both' if hf and vf else 'H' if hf else 'V'), got, want)
+
+    # ---- masks
+    sw, sh = 16, 8
+    pic = nv12_planes(sw, sh, 2)
+    qt.write(src, pic)
+    rect = [(2, 2), (10, 2), (10, 6), (2, 6)]      # [2, 10) x [2, 6)
+
+    def inside(x, y):
+        return 2 <= x < 10 and 2 <= y < 6
+
+    def masked(f):
+        return nv12_from(lambda x, y: f(x, y, nv12_px(pic, sw, sh, x, y)),
+                         sw, sh)
+    pal1 = (0xA0, 0xF0, 0x30)
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 0 << 16))
+    check('VPE mask: a rectangle (four lines a*x + b*y + c) filled with '
+          'its palette entry, opaque (alpha 256: [24:16] 0)',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) else p))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 1 << 8))
+    check('VPE mask: area 1, everything outside it',
+          got, masked(lambda x, y, p: p if inside(x, y) else pal1))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | 2 << 8))
+    check('VPE mask: area 2, its outline',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) and (
+              x in (2, 9) or y in (2, 5)) else p))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1 << 4 | (256 - 64) << 16))
+    check('VPE mask: alpha 64 (kdrv_vpe writes 256 - 64), the palette '
+          'blended over the picture',
+          got, masked(lambda x, y, p: tuple(
+              (m * 64 + o * 192 + 128) >> 8 for m, o in zip(pal1, p))
+              if inside(x, y) else p))
+    tri = [(0, 0), (8, 0), (8, 8), (0, 8)]
+    got = job(sw, sh, sw, sh, en=3 << 8,
+              extra=mask_regs(0, rect, 1 << 4) + mask_regs(1, tri, 0))
+    check('VPE masks: window 0 over window 1 where both hit',
+          got, masked(lambda x, y, p: pal1 if inside(x, y) else
+                      (0x10, 0x40, 0x80) if x < 8 else p))
+
+    # mosaic: 4x2 blocks from the picture's origin, each its mean
+    def mosaic(x, y, p):
+        if not inside(x, y):
+            return p
+        bx, by = x // 4 * 4, y // 2 * 2
+        blk = [nv12_px(pic, sw, sh, bx + i, by + j)
+               for j in range(2) for i in range(4)]
+        return tuple((sum(c) + 4) // 8 for c in zip(*blk))
+    got = job(sw, sh, sw, sh, en=1 << 8,
+              extra=mask_regs(0, rect, 1) + [(0xA00, 4 << 16 | 2 << 24)])
+    check('VPE mask: mosaic ([1:0]), 4x2 blocks (0xA00), each its mean',
+          got, masked(mosaic))
+
+    # ---- TMNR: toward the reference, by the strength, not where it moved
+    sw, sh = 16, 8
+    cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    pre = bytes([100] * (sw * sh // 2) + [200] * (sw * sh // 2)) + \
+        bytes([0x80] * (sw * sh // 2))
+    qt.write(src, cur)
+    qt.write(ref, pre)
+    tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+          (0x310, ref), (0x314, 0), (0x318, refw), (0x31C, 0),
+          (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+          (0x808, 1 << 31 | sw << 16)]
+    res = []
+    for s3 in (8, 16, 48):
+        got = job(sw, sh, sw, sh, g8=4 << 10 | 4, en=1 << 5,
+                  extra=tm + [(0x17C, s3)])
+        res.append((got[0], got[sw * sh - 1]))
+    check('VPE TMNR: luma moves toward the reference (100) by its 3D '
+          'strength, 8 / 16 / 48 (0x17C), and stays where it moved '
+          '(difference 90 > k2 30)', res,
+          [(110 - 10 * (8 * 256 // 24) // 256, 110),
+           (110 - 10 * (16 * 256 // 32) // 256, 110),
+           (110 - 10 * (48 * 256 // 64) // 256, 110)])
+    got = job(sw, sh, sw, sh, g8=4 << 10 | 4, en=1 << 5,
+              extra=tm + [(0x17C, 16), (0x238, 1)])
+    check('VPE TMNR: 0x238 [0] (the source its own reference): unchanged',
+          got[0], 110)
+    qt.write(refw, bytes(sw * sh * 3 // 2))
+    got = job(sw, sh, sw, sh, g8=4 << 10 | 4 | 1, en=1 << 5,
+              extra=tm + [(0x17C, 16)])
+    check('VPE TMNR: 0x008 [0] writes the filtered picture to the '
+          'reference-write buffer (0x318, 0x018 its size)',
+          qt.read(refw, sw * sh * 3 // 2), got)
+
+    # ---- an SCE source (format 3: the capture's compressed outputs, the
+    # NVRs' live view): nvt-vcap316's nvt-sce.h stand-in at HDAL's SCE line
+    # offset, read back as the plain picture it stands for -- and nothing
+    # past the 3/4 buffer HDAL sizes for it
+    sw, sh = 64, 8
+    pic = nv12_planes(sw, sh, 3)
+    qt.write(src, sce_picture(pic, sw, sh) + b'\xEE' * 64)
+    got = job(sw, sh, sw, sh, g8=3 << 10)
+    check('VPE: an SCE source (0x008 [12:10] 3) is the stand-in, read '
+          'back as its plain picture', got, sce_round_trip(pic, sw, sh))
+    check('VPE: an SCE source\'s buffer is 3/4 of the plain picture',
+          sce_pitch(sw) * sh * 3 // 2, sw * sh * 3 // 2 * 3 // 4)
+    # an SCE output ([13:11] 3, kdrv_vpe's YUV420 SCE): written in the same
+    # stand-in, which the encoders and the VPE read back
+    qt.write(src, pic)
+    got = job(sw, sh, sw, sh, ofmt=3)
+    check('VPE: an SCE output ([13:11] 3) is written in the stand-in',
+          got[:sce_pitch(sw) * sh * 3 // 2], sce_picture(pic, sw, sh, 0xEE))
+    # TMNR with an SCE source: the reference (the source before) in the
+    # stand-in too (0x008 [7:6] 3, kdrv_vpe's ref_compress)
+    sw, sh = 32, 8
+    cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    pre = bytes([100] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+    qt.write(src, sce_picture(cur, sw, sh))
+    qt.write(ref, sce_picture(pre, sw, sh))
+    tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+          (0x310, ref), (0x314, 0), (0x318, refw), (0x31C, 0),
+          (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+          (0x808, 1 << 31 | sw << 16), (0x17C, 16)]
+    got = job(sw, sh, sw, sh, g8=3 << 10 | 3 << 6 | 4, en=1 << 5, extra=tm)
+    check('VPE TMNR: an SCE reference (0x008 [6]) is read from the '
+          'stand-in, as the SCE source is', got[0],
+          110 - 10 * (16 * 256 // 32) // 256)
+
+    # ---- sharpening: an edge's overshoot grows with the strength
+    sw, sh = 16, 8
+    edge = bytes(([60] * 8 + [160] * 8) * sh) + bytes([0x80] * (sw * sh // 2))
+    qt.write(src, edge)
+    over = []
+    for st in (0, 4, 16, 64):
+        got = job(sw, sh, sw, sh, en=1 << 3,
+                  extra=[(0x240, 2 << 8 | 175 << 16), (0x244, st | st << 8 |
+                                                       st << 16),
+                         (0x248, 255 << 16 | 255 << 24)] +
+                  [(0x24C + i, 0) for i in range(0, 20, 4)])
+        row = got[4 * sw:5 * sw]
+        over.append((row[7], row[8], row[0], row[15]))
+    steps = [b - a for a, b, c, d in over]
+    check('VPE sharpening: the step across a 60 / 160 edge grows with '
+          'the strength (0, 4, 16, 64: 0x244), dark side darker, bright '
+          'side brighter', (steps == sorted(steps), steps[0] == 100,
+                            steps[3] > steps[1] > 100), (True, True, True))
+    check('VPE sharpening: flat parts stay', [(c, d) for a, b, c, d in over],
+          [(60, 160)] * 4)
+
+    # ---- MRNR: noise smoothed, an edge above the threshold kept
+    noisy = bytearray(sw * sh)
+    for y in range(sh):
+        for x in range(sw):
+            noisy[y * sw + x] = (100 if x < 8 else 200) + \
+                (4 if (x + y) & 1 else -4)
+    qt.write(src, bytes(noisy) + bytes([0x80] * (sw * sh // 2)))
+    got = job(sw, sh, sw, sh, en=1 << 4,
+              extra=[(0x168, 15), (0x140, 0x40404040), (0x144, 0x40404040),
+                     (0x130, 0), (0x138, 0)])
+    row = got[3 * sw:4 * sw]
+    check('VPE MRNR: luma noise of +-4 smoothed (strength 15, threshold '
+          '16), the 100 / 200 edge kept',
+          (max(row[1:7]) - min(row[1:7]) < 8, row[2] < 110, row[12] > 190),
+          (True, True, True))
+
+    # ---- columns and an H flip: the columns are planned in the mirrored
+    # picture left to right (kdrv_vpe), so the whole window is the mirror
+    sw, sh = 32, 4
+    pic = nv12_planes(sw, sh, 5)
+    qt.write(src, pic)
+    qt.write(dst, b'\xEE' * (sw * sh * 3 // 2))
+
+    def seg(regs):
+        return b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+    common = [(0x004, 0), (0x008, 4 << 10 | 1 << 28), (0x010, sh << 16 | sw),
+              (0x01C, sw << 16 | sh), (0x020, 0), (0x308, src), (0x30C, 0),
+              (0x500, 0xD | 2 << 11), (0x50C, sh << 16 | sw), (0x360, dst),
+              (0x364, 0), (0x510, sh << 16), (0x51C, 0), (0x514, 0),
+              (0x518, 0), (0x508, sh), (0x580, 0), (0x600, 0), (0x680, 0)]
+    first = seg(common + [(0x800, 0 << 16 | 16), (0x818, 0), (0x550, 16),
+                          (0x554, 16 << 16 | 0), (0x558, 0), (0x55C, 0),
+                          (0x560, 0)])
+    second = seg([(0x800, 16 << 16 | 16), (0x818, 16), (0x554, 16 << 16 | 16)])
+    lst = first + struct.pack('<II', ((ll + 0x400) << 8) & 0xFFFFFFFF,
+                              0x20000000 | (ll + 0x400) >> 24)
+    lst += b'\0' * (0x400 - len(lst)) + second + struct.pack('<II', 1, 0)
+    qt.write(ll, lst)
+    qt.writel(vpe + 0x300, ll)
+    qt.writel(vpe + 0x000, 0x80000000)
+    qt.step(5 * 1000 * 1000)
+    qt.writel(vpe + 0x400, 5)
+    check('VPE: an H-flipped job of two columns (0x008 [28]): the whole '
+          'window is the mirrored picture, not each column mirrored',
+          qt.read(dst, sw * sh * 3 // 2),
+          nv12_from(lambda x, y: nv12_px(pic, sw, sh, sw - 1 - x, y), sw, sh))
+
+    # ---- tiles: a 16x2-tiled source (format 7, the H.265 decoder's) and
+    # "420HEVC" (output format 5), packed 4:2:2 (output format 0)
+    sw, sh = 32, 8
+    pic = nv12_planes(sw, sh, 6)
+    qt.write(src, pic)
+    plain = job(sw, sh, sw, sh)
+    qt.write(src, t16x2_tile(pic, sw, sh))
+    check('VPE: a 16x2-tiled source (0x008 [12:10] 7) is read as tiles: the '
+          'same picture as its raster copy', job(sw, sh, sw, sh, g8=7 << 10),
+          plain)
+    qt.write(src, pic)
+    got = job(sw, sh, sw, sh, ofmt=5)
+    check('VPE: output format 5 ("420HEVC") writes 16x2 tiles',
+          t16x2_untile(got, sw, sh), plain)
+    job(sw, sh, sw, sh, ofmt=0)
+    check('VPE: output format 0 writes packed 4:2:2 (Cb Y0 Cr Y1), each '
+          'row its chroma', qt.read(dst, sw * sh * 2),
+          bytes(v for y in range(sh) for x in range(0, sw, 2)
+                for v in (pic[sw * sh + y // 2 * sw + x], pic[y * sw + x],
+                          pic[sw * sh + y // 2 * sw + x + 1],
+                          pic[y * sw + x + 1])))
+
+    # ---- TMNR: the noise model, the 3D LUT, dithering, false colour,
+    # the motion buffers
+    sw, sh = 16, 8
+    mtn = 0x01780000
+
+    def tmnr(cur, pre, regs, g8=4 << 10 | 4):
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        return job(sw, sh, sw, sh, g8=g8, en=1 << 5, extra=[
+            (0x170, 3), (0x174, 30 << 8 | 20), (0x17C, 16), (0x178, 0),
+            (0x238, 0), (0x200, 0), (0x224, 0), (0x20C, 0), (0x218, 0),
+            (0x230, 0), (0x234, 0), (0x180 + 8 * 3, 0), (0x310, ref),
+            (0x314, 0), (0x318, refw), (0x31C, 0), (0x320, 0), (0x328, 0),
+            (0x018, sh << 16 | sw), (0x024, 0), (0x804, 0),
+            (0x808, 1 << 31 | sw << 16)] + regs)
+    grey = bytes([0x80] * (sw * sh // 2))
+    cur = bytes([110] * (sw * sh)) + grey
+    far = bytes([70] * (sw * sh)) + grey
+    got = (tmnr(cur, far, [])[0],
+           tmnr(cur, far, [(0x180 + 8 * 3, 128 << 16)])[0])
+    check('VPE TMNR noise model: a difference of 40 is motion (above k2 30) '
+          'unless band 3\'s noise std (0x198 [31:16]) is 128: 40 * 64 / 128 '
+          '= 20, below k1: then the pixel moves half way',
+          got, (110, 110 - 40 * 128 // 256))
+    near = bytes([100] * (sw * sh)) + grey
+    got = tmnr(cur, near, [(0x20C, 4 | 8 << 8 | 12 << 16 | 16 << 24),
+                           (0x218, 64 | 32 << 8 | 16 << 16)])[0]
+    check('VPE TMNR 3D LUT: thresholds 4 / 8 / 12 / 16 (0x20C), weights '
+          '64 / 32 / 16 / 0 (0x218): a difference of 10 takes 96/256 of the '
+          'blend', got, 110 + int(-10 * (128 * 96 // 256) / 256))
+    vals = []
+    for seed in (1, 2, 1):
+        got = tmnr(cur, near, [(0x17C, 8), (0x178, 1 << 4 | 2 << 5),
+                               (0x228, seed), (0x22C, seed * 7)])
+        vals.append(got[:sw * sh])
+    check('VPE TMNR dithering (0x178 [4], 2 bits for Y): 106.7 rounds to '
+          '106 or 107 by the seeds (0x228 / 0x22C), the same seeds the same',
+          (set(vals[0]) == {106, 107}, vals[0] != vals[1], vals[0] == vals[2]),
+          (True, True, True))
+    edge = bytes(([60] * 8 + [200] * 8) * sh) + bytes([200] * (sw * sh // 2))
+    got = tmnr(edge, edge, [(0x17C, 0), (0x234, 1 | 8 << 4 | 20 << 8)],
+               g8=4 << 10)
+    check('VPE TMNR false-colour suppression (0x234: strength 8, threshold '
+          '20): chroma on the luma edge halves toward 128, flat chroma stays',
+          (got[sw * sh + 2 * sw + 8], got[sw * sh + 2 * sw + 2]),
+          (128 + 72 * 8 // 16, 200))
+    half = bytes(([100] * 8 + [20] * 8) * sh) + grey
+    qt.write(mtn, b'\xEE' * 32)
+    tmnr(cur, half, [(0x328, mtn)])
+    check('VPE TMNR motion buffer write (0x328): a bit per 8x8 block, set '
+          'where the mean difference is above k1 (block 1: 90)',
+          qt.read(mtn, 2), b'\x02\x00')
+    got = tmnr(cur, near, [(0x320, mtn)])
+    check('VPE TMNR motion buffer read (0x320): a block that moved before '
+          'takes half the 3D weight', (got[0], got[8]),
+          (110 + int(-10 * 128 / 256), 110 + int(-10 * 64 / 256)))
+
+    # ---- range conversion of an output ([9:8] 2: full to limited)
+    qt.write(src, bytes([0, 255] * (sw * sh // 2)) +
+             bytes([0, 255] * (sw * sh // 4)))
+    got = job(sw, sh, sw, sh, octl=2 << 8)
+    check('VPE: an output\'s range conversion 2 (PC to TV): Y 0 / 255 -> '
+          '16 / 235, Cb 0 -> 16, Cr 255 -> 240',
+          (got[0], got[1], got[sw * sh], got[sw * sh + 1]), (16, 235, 16, 240))
 
 
 # The AGE's formats as kdrv_age programs them (the open drivers'
@@ -5626,6 +6646,32 @@ def na51068_codecs(qt):
     qt.writel(J + 0x20098, 1 << 25)
     check('jpg68: INTSTS write-1-clears, SPI 26 drops',
           (qt.readl(J + 0x20098), na51068_pending(qt, 26)), (0, False))
+    # MB scan (0x200A4 bit 29, which the vendor always sets): the source
+    # in YUV420 MB tiles codes as the same picture in NV12 does without it
+    def enc68(y, c, fi1):
+        qt.writel(J + 0x20078, BS | 1)
+        qt.writel(J + 0x20430, 0x1000)
+        for b in hdr:
+            qt.writel(J + 0x2004C, b)
+            qt.writel(J + 0x20050, 8)
+        qt.writel(J + 0x10500, y)
+        qt.writel(J + 0x10510, c)
+        qt.writel(J + 0x200A4, fi1)
+        qt.writel(J + 0x200AC, 0)
+        qt.writel(J + 0x200A0, 2)
+        qt.step(1000 * 1000)
+        scan = qt.read(BS, len(hdr) + qt.readl(J + 0x200AC))
+        qt.writel(J + 0x20098, 0xFFFFFFFF)
+        return scan
+    nv12 = bytes((x * 5 + y * 9 + (x * y) % 7) & 0xFF
+                 for y in range(16) for x in range(32)) + \
+        bytes((64 + x * 3 + y * 11) & 0xFF for y in range(8) for x in range(32))
+    qt.write(SRC + 0x2000, nv12)
+    qt.write(SRC + 0x3000, mb_tile(nv12, 32, 16))
+    plain = enc68(SRC + 0x2000, SRC + 0x2000 + 512, 1 | 0x18000000)
+    tiled = enc68(SRC + 0x3000, SRC + 0x3000 + 512, 1 | 0x38000000)
+    check('jpg68: an MB-scan source (YUV420 MB tiles) codes as its NV12 '
+          'picture', (len(tiled) > len(hdr) + 2, tiled == plain), (True, True))
     # rotated 90 clockwise: one MCU column, two rows
     qt.writel(J + 0x20078, BS | 1)
     qt.writel(J + 0x200A4, 0 | (1 << 13) | 0x38000000 | (2 << 30))
@@ -5747,26 +6793,26 @@ def eeprom_rw(qt, base, offset, value=None):
 
 
 def test_nt98323_eeprom_buses(qemu):
-    # Xiongmai's NT9832x DVRs read their EEPROM at I2C 2 / 0x50, the SDK's
-    # tests at I2C 0: a 24C02 on each by default, eeprom-buses= picks.
-    print('nt98323: 24C02s on I2C 0 and 2 (eeprom-buses)')
+    # The SDK's tests use a 24C02 at I2C 0 / 0x50 (the default); Xiongmai's
+    # at24c.ko looks at I2C 2, where the boards fit nothing (their HWID is
+    # in the SPI NOR): eeprom-buses bit 2 adds an AT24C08 there.
+    print('nt98323: the 24C02 on I2C 0, none on I2C 2 (eeprom-buses)')
     i2c2 = NA51068_I2C0 + 2 * 0x20000
     qt = QTest(qemu, 'nt98323', [])
     try:
         check('EEPROM: bus 0 keeps a byte',
               eeprom_rw(qt, NA51068_I2C0, 0x20, 0x11), 0x11)
-        check('EEPROM: bus 2 keeps another',
-              eeprom_rw(qt, i2c2, 0x20, 0x22), 0x22)
-        check('EEPROM: two chips, bus 0 unchanged',
-              eeprom_rw(qt, NA51068_I2C0, 0x20), 0x11)
+        check('EEPROM: bus 2 has none by default (BERR)',
+              eeprom_rw(qt, i2c2, 0x20) is None, True)
     finally:
         qt.close()
-    qt = QTest(qemu, 'nt98323,eeprom-buses=0x1', [])
+    qt = QTest(qemu, 'nt98323,eeprom-buses=0x5', [])
     try:
-        check('EEPROM: eeprom-buses=0x1, bus 0 still answers',
+        check('EEPROM: eeprom-buses=0x5, bus 2 keeps a byte',
+              eeprom_rw(qt, i2c2, 0x20, 0x22), 0x22)
+        check('EEPROM: two chips, bus 0 its own',
               eeprom_rw(qt, NA51068_I2C0, 0x20, 0x33), 0x33)
-        check('EEPROM: and bus 2 does not (BERR)',
-              eeprom_rw(qt, i2c2, 0x20) is None, True)
+        check('EEPROM: bus 2 unchanged', eeprom_rw(qt, i2c2, 0x20), 0x22)
     finally:
         qt.close()
 
@@ -5787,6 +6833,65 @@ def screendump_ppm(mon, ppm, size):
     c.close()
     hdr = open(ppm, 'rb').read().split(b'\n', 3)
     return hdr[1], hdr[3]
+
+
+def sce_line(w):
+    """nvt-sce.h: the bytes the SCE stand-in keeps of a w-pixel line"""
+    return ((w + 31) & ~31) * 3 // 4
+
+
+def sce_pitch(w):
+    """nvt-sce.h: HDAL's SCE line offset for w pixels"""
+    return (sce_line(w) + 15) & ~15
+
+
+def sce_pack(plain, chroma=False):
+    """nvt-sce.h's nvt_sce_pack: a plain line into its stand-in"""
+    w, n = len(plain), sce_line(len(plain))
+    if chroma:
+        out = bytearray(n)
+        for i in range(0, n - 1, 2):
+            s = min(-(-(i // 2) * (w // 2) // (n // 2)), w // 2 - 1) * 2
+            out[i], out[i + 1] = plain[s], plain[s + 1]
+        return bytes(out)
+    return bytes(plain[min(-(-i * w // n), w - 1)] for i in range(n))
+
+
+def sce_unpack(sce, w, chroma=False):
+    """nvt-sce.h's nvt_sce_unpack: the plain line a stand-in stands for"""
+    n = sce_line(w)
+    if chroma:
+        out = bytearray(w)
+        for x in range(0, w - 1, 2):
+            s = (x // 2) * (n // 2) // (w // 2) * 2
+            out[x], out[x + 1] = sce[s], sce[s + 1]
+        return bytes(out)
+    return bytes(sce[x * n // w] for x in range(w))
+
+
+def sce_picture(nv12, w, h, pad=0):
+    """an NV12 picture (w x h, CbCr after Y) in the SCE stand-in: lines at
+    sce_pitch(w), the CbCr lines sce_pitch(w) * h on; pad: the bytes of a
+    line offset past its stand-in"""
+    p = sce_pitch(w)
+    out = bytearray(bytes([pad]) * (p * h * 3 // 2))
+    for r in range(h):
+        out[r * p:r * p + sce_line(w)] = sce_pack(nv12[r * w:(r + 1) * w])
+    for r in range(h // 2):
+        c = nv12[w * h + r * w:w * h + (r + 1) * w]
+        out[p * h + r * p:p * h + r * p + sce_line(w)] = sce_pack(c, True)
+    return bytes(out)
+
+
+def sce_round_trip(nv12, w, h):
+    """the plain NV12 picture its SCE stand-in reads back as"""
+    out = bytearray(nv12)
+    for r in range(h):
+        out[r * w:(r + 1) * w] = sce_unpack(sce_pack(nv12[r * w:(r + 1) * w]), w)
+    for r in range(h // 2):
+        a = w * h + r * w
+        out[a:a + w] = sce_unpack(sce_pack(nv12[a:a + w], True), w, True)
+    return bytes(out)
 
 
 def test_nt98323_vpe321(qemu):
@@ -5845,6 +6950,492 @@ def test_nt98323_vpe321(qemu):
         uv = out[fw * fh + 2 * fw:fw * fh + 3 * fw]
         check('VPE321: NV12 chroma of the result and the background',
               (uv[10], uv[11], uv[4], uv[5]), (0x40 + 4, 0x80, 0x50, 0x30))
+        # an SCE copy (0x504 bit 0): the result in the nvt-sce.h stand-in
+        # (lines at HDAL's SCE line offset, each kept in 3/4 of its width,
+        # the CbCr lines after them), within 3/4 of the plain frame
+        qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
+        sce = list(regs)
+        sce.insert(-2, (0x504, 1))                      # copy 0 SCE
+        qt.write(ll, b''.join(w(o, v) for o, v in sce) +
+                 struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+        check('VPE321: an SCE copy is the result in the SCE stand-in',
+              qt.read(dst, sce_pitch(fw) * fh * 3 // 2),
+              sce_picture(out, fw, fh, 0x11))
+        # an SCE source (0x008 bit 8, NV12): the stand-in read back --
+        # the result is the plain run's of the picture it stands for
+        nv = bytearray(sw * sh * 3 // 2)
+        for y in range(sh):
+            for x in range(sw):
+                nv[y * sw + x] = x * 4 + y
+        for y in range(sh // 2):
+            for x in range(0, sw, 2):
+                nv[sw * sh + y * sw + x] = 0x40 + y
+                nv[sw * sh + y * sw + x + 1] = 0x80 + x
+        res = []
+        for pic_bytes, g8 in ((sce_round_trip(bytes(nv), sw, sh), 4 << 10),
+                              (sce_picture(bytes(nv), sw, sh),
+                               4 << 10 | 1 << 8)):
+            qt.write(src, pic_bytes)
+            qt.write(dst, b'\x11' * (fw * fh * 3 // 2))
+            lst = [(o, g8 if o == 0x008 else v) for o, v in regs]
+            lst.insert(-2, (0x504, 0))                  # a plain copy
+            qt.write(ll, b''.join(w(o, v) for o, v in lst) +
+                     struct.pack('<II', 1, 0))
+            qt.writel(vpe + 0x400, 5)
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            res.append(qt.read(dst, fw * fh * 3 // 2))
+        check('VPE321: an SCE source is its stand-in read back',
+              res[1], res[0])
+        check('VPE321: ... and the result is the picture (not the fill)',
+              res[0][4 * fw + 10] != 0x11, True)
+        qt.write(src, bytes(pic))
+        # a copy in 16x16 tiles (YUV420 MB, NA51068's JPEG source), in a
+        # 32x16 frame: the same picture as plain NV12, tiled
+        fh2 = 16
+        plain = [(o, (fh2 << 16 | fw) if o == 0x50C else v) for o, v in regs]
+        outs = []
+        for tiles in (False, True):
+            qt.write(dst, b'\x11' * (fw * fh2 * 3 // 2))
+            lst = list(plain)
+            if tiles:
+                lst.insert(-2, (0x504, 1 << 8))         # copy 0: 16x16 tiles
+            qt.write(ll, b''.join(w(o, v) for o, v in lst) +
+                     struct.pack('<II', 1, 0))
+            qt.writel(vpe + 0x400, 5)
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            outs.append(qt.read(dst, fw * fh2 * 3 // 2))
+        check('VPE321: a YUV420 MB copy is the NV12 picture in 16x16 tiles',
+              mb_untile(outs[1], fw, fh2), outs[0])
+    finally:
+        qt.close()
+
+
+def mb_untile(mb, w, h):
+    """NV12 from YUV420 MB: luma in 16x16 tiles of 256 bytes, CbCr in
+    16x8 tiles of 128, raster order, the CbCr after w * h"""
+    out = bytearray(w * h * 3 // 2)
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w + tx * 16
+                out[o:o + 16] = mb[ty * w * 16 + tx * 256 + r * 16:][:16]
+            for r in range(8):
+                o = w * h + (ty * 8 + r) * w + tx * 16
+                out[o:o + 16] = mb[w * h + ty * w * 8 + tx * 128 + r * 16:][:16]
+    return bytes(out)
+
+
+def mb_tile(nv12, w, h):
+    """YUV420 MB from NV12 (mb_untile's inverse)"""
+    out = bytearray(len(nv12))
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = ty * w * 16 + tx * 256 + r * 16
+                out[o:o + 16] = nv12[(ty * 16 + r) * w + tx * 16:][:16]
+            for r in range(8):
+                o = w * h + ty * w * 8 + tx * 128 + r * 16
+                out[o:o + 16] = nv12[w * h + (ty * 8 + r) * w + tx * 16:][:16]
+    return bytes(out)
+
+
+def px422(pic, w, x, y):
+    """(Y, Cb, Cr) of pixel (x, y) of a packed 4:2:2 (Cb Y0 Cr Y1) picture"""
+    p = (y * w + (x & ~1)) * 2
+    return pic[(y * w + x) * 2 + 1], pic[p], pic[p + 2]
+
+
+def from422(px, w, h):
+    """A packed 4:2:2 picture from px(x, y): Cb from the pair's even pixel,
+    Cr from its odd one (VPE321 samples the chroma per output pixel)"""
+    out = bytearray(w * h * 2)
+    for y in range(h):
+        for x in range(w):
+            p = px(x, y)
+            out[(y * w + x) * 2 + 1] = p[0]
+            out[(y * w + (x & ~1)) * 2 + (2 if x & 1 else 0)] = \
+                p[2] if x & 1 else p[1]
+    return bytes(out)
+
+
+def test_nt98323_vpe321_more(qemu):
+    """NA51068's VPE321: macroblock-scan and 16x2-tiled sources (0x008
+    [12:10] 1 / 5 / 6), a YUV422 MB copy, bitmap masks (0x004 [6], a
+    window's [3:2], the 2-bit map at 0x338) and motion detection (0x004
+    [5]: the event and level maps, the statistics, tamper and scene
+    change in 0x400 [8] / [9])"""
+    print('nt98323: VPE321 tiled sources, MB copies, bitmap masks, MD')
+    vpe, ll, src, dst = 0xFE2A0000, 0x01100000, 0x01200000, 0x01400000
+    evt, evt1, sta, lvm, bmp = 0x01600000, 0x01610000, 0x01620000, \
+        0x01630000, 0x01640000
+    qt = QTest(qemu, 'nt98323')
+
+    def run(regs):
+        qt.write(ll, b''.join(struct.pack('<II', v, 0x8F000000 | o)
+                              for o, v in regs) + struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x404, 4)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+
+    def job(sw, sh, fmt, en=1, g8=0, extra=(), nv12=True, tiles=0):
+        """the whole sw x sh source (format fmt) 1:1 into a frame"""
+        n = sw * sh * 3 // 2 if nv12 else sw * sh * 2
+        qt.write(dst, b'\xEE' * n)
+        run([(0x004, en), (0x008, fmt << 10 | g8), (0x010, sh << 16 | sw),
+             (0x01C, sh), (0x020, 0), (0x800, sw), (0x80C, 0),
+             (0x260, 0x804010), (0x264, 0x30F0A0), (0x268, 0x2050E0),
+             (0x26C, 0x90A0B0),
+             (0x500, 1 | (nv12 << 11) | 1 << 12), (0x504, tiles << 8),
+             (0x508, sh), (0x50C, sh << 16 | sw), (0x510, sh << 16),
+             (0x514, sh << 16), (0x518, 0), (0x51C, 0), (0x600, sw),
+             (0x604, sw << 16), (0x608, sw << 16), (0x60C, 0), (0x610, 0),
+             (0x614, sw << 16), (0x580, 0), (0xC00, 0), (0xC80, 0),
+             (0xA00, 0), (0x3C0, 0), (0x3C4, 0), (0x304, src),
+             (0x340, dst)] + list(extra))
+        return qt.read(dst, n)
+
+    try:
+        sw, sh = 32, 16
+        rnd = random.Random(41)
+        nv = bytes(rnd.randrange(256) for _ in range(sw * sh * 3 // 2))
+        p422 = bytes(rnd.randrange(256) for _ in range(sw * sh * 2))
+        qt.write(src, nv)
+        plain = job(sw, sh, 4)
+        qt.write(src, mb_tile(nv, sw, sh))
+        check('VPE321: a YUV420 MB source (format 5) is read in 16x16 '
+              'tiles: the plain picture', job(sw, sh, 5), plain)
+        qt.write(src, t16x2_tile(nv, sw, sh))
+        check('VPE321: an H.265 source (format 6, the decoder\'s 16x2 '
+              'tiles) likewise', job(sw, sh, 6), plain)
+        qt.write(src, p422)
+        plain = job(sw, sh, 0, nv12=False)
+        qt.write(src, mb422_tile(p422, sw, sh))
+        check('VPE321: a YUV422 MB source (format 1): packed pairs in '
+              '16x16-pixel tiles', job(sw, sh, 1, nv12=False), plain)
+        qt.write(src, p422)
+        got = job(sw, sh, 0, nv12=False, tiles=1)
+        check('VPE321: a copy in tiles without [11] (YUV422 MB) is the '
+              'packed copy in 16x16-pixel tiles',
+              mb422_untile(got, sw, sh), plain)
+
+        # ---- bitmap masks: 2 bits an entry, 16 to a word, step 0 (an
+        # entry 2x2 pixels); entry (2, 1) = 1, (5, 2) = 2
+        sw, sh = 16, 8
+        qt.write(src, p422[:sw * sh * 2])
+        pic = p422[:sw * sh * 2]
+        words = [0] * 4
+        words[1] |= 1 << 4
+        words[2] |= 2 << 10
+        qt.write(bmp, struct.pack('<4I', *words))
+        pal = {1: (0xA0, 0xF0, 0x30), 2: (0xE0, 0x50, 0x20),
+               3: (0xB0, 0xA0, 0x90)}
+
+        def ent(x, y):
+            return {(2, 1): 1, (5, 2): 2}.get((x // 2, y // 2), 0)
+
+        def want(f):
+            return from422(lambda x, y: f(x, y, px422(pic, sw, x, y)), sw, sh)
+        bm = [(0x338, bmp), (0xA04, 4 << 16 | 16)]
+        got = job(sw, sh, 0, en=1 | 1 << 6, nv12=False, extra=bm)
+        check('VPE321 bitmap: the default bitmap (0x004 [6], did 0) paints '
+              'each hit entry\'s pixels in its palette entry',
+              got, want(lambda x, y, p: pal[ent(x, y)] if ent(x, y) else p))
+        whole = [(0, 0), (0, 8), (16, 8), (16, 0)]
+        got = job(sw, sh, 0, en=1 | 1 << 8, nv12=False, extra=bm +
+                  mask_regs(0, whole, 1 << 2 | 3 << 4))
+        check('VPE321 bitmap: a window with HIT_PAL ([3:2] 1) masks only '
+              'the hit pixels, in its own entry (3)',
+              got, want(lambda x, y, p: pal[3] if ent(x, y) else p))
+        got = job(sw, sh, 0, en=1 | 1 << 8, nv12=False, extra=bm +
+                  mask_regs(0, whole, 2 << 2 | 3 << 4))
+        check('VPE321 bitmap: HIT_MAP ([3:2] 2): the hit pixels in the '
+              'entry the map gives', got,
+              want(lambda x, y, p: pal[ent(x, y)] if ent(x, y) else p))
+
+        # ---- motion detection: 64x48 NV12 in 16x16 windows, 4 x 3
+        sw, sh = 64, 48
+
+        def frame(f):
+            return bytes(f(x, y) for y in range(sh) for x in range(sw)) + \
+                bytes([0x80] * (sw * sh // 2))
+        tex = frame(lambda x, y: 100 + ((x ^ y) & 7))
+        lv = [(0x28C, 0x2000 | (0x8000 - 0x2000) << 16), (0x290, 0),
+              (0x294, 150 | 100 << 8 | 100 << 24), (0x298, 50 | 50 << 16)]
+        mdr = [(0x280, 0), (0x024, 4 << 16), (0x028, 3 << 16),
+               (0x80C, 4 << 16), (0x324, evt), (0x328, evt1), (0x32C, sta),
+               (0x330, sta), (0x334, lvm), (0x288, 50 | 60 << 8 | 80 << 16 |
+                                             70 << 24)] + lv
+
+        def md(pic, upd=0, clr=False, c4=64 << 24, dup=1, extra=()):
+            qt.write(src, pic)
+            job(sw, sh, 4, en=1 | 1 << 5 | dup << 16, g8=clr << 23,
+                extra=mdr + [(0x284, upd << 1 | c4)] + list(extra))
+            m = qt.read(evt, 3 * 32)
+            return ([m[32 * r] for r in range(3)],
+                    qt.readl(vpe + 0x400) >> 8 & 3)
+        qt.write(evt, bytes(4 * 32))
+        qt.write(evt1, bytes(4 * 32))
+        qt.write(sta, bytes(12 * 32))
+        qt.write(lvm, bytes(3 * 32))
+        got = md(tex)
+        check('VPE321 MD: the first frame learns (no event: both bits 1 for '
+              'all 4 windows of a row; row r in slot r + 1, slot 0 row 0)',
+              got, ([0xFF, 0xFF, 0xFF], 0))
+        check('the statistics: 32 bytes a window, the model\'s tag and the '
+              'window\'s mean luma x 16',
+              (qt.read(sta, 4), qt.readl(sta + 4) // 16), (b'MDD1', 103))
+        check('a still frame: no event', md(tex), ([0xFF, 0xFF, 0xFF], 0))
+        moved = frame(lambda x, y: 220 if 32 <= x < 48 and 16 <= y < 32 else
+                      100 + ((x ^ y) & 7))
+        got = md(moved, dup=2)
+        check('VPE321 MD: window (2, 1) changed: its two bits 0 (learning '
+              'and difference events), in slot 2; no scene change',
+              got, ([0xFF, 0xFF, 0xCF], 0))
+        check('md_evt_duplicate 2: the copy at 0x328', qt.read(evt1 + 64, 1),
+              b'\xcf')
+        check('md_clr (0x008 [23]) learns the frame again: no event',
+              md(moved, clr=True), ([0xFF, 0xFF, 0xFF], 0))
+        md(tex, clr=True)
+        grey = frame(lambda x, y: 150 if 32 <= x < 48 and 16 <= y < 32 else
+                     100 + ((x ^ y) & 7))
+        lv1 = [(0x2A4, 255 | 0x7FF << 8), (0x2A8, 0xFFF)]
+        got = [md(grey, extra=lv1)[0][2]]
+        md(tex, clr=True)
+        qt.write(lvm + 32, struct.pack('<I', 1 << 4))   # row 1 window 2: 1
+        got.append(md(grey, extra=lv1)[0][2])
+        check('the level map (0x334, 2 bits a window): a change of 46 is '
+              'both events at level 0 (lum_diff_th 150: 37.5, gm_md2_th 50), '
+              'none with window (2, 1) at level 1 (255, 4095)', got,
+              [0xCF, 0xFF])
+        qt.write(lvm, bytes(3 * 32))
+        got = md(frame(lambda x, y: 30 + ((x ^ y) & 7)))
+        check('every window darker: all events, scene change (0x400 [9]: '
+              'more than 64 % of the windows)', got, ([0, 0, 0], 2))
+        md(tex, clr=True)
+        got = md(frame(lambda x, y: 20), c4=1 << 16 | 100 << 24)
+        check('tamper (0x400 [8]), md_tamper_type 1: more than 70 % of the '
+              'windows darker than 80', got[1], 1)
+        md(frame(lambda x, y: 80 + ((x ^ y) & 1) * 60), clr=True)
+        got = md(frame(lambda x, y: 100), c4=100 << 24)
+        check('tamper, type 0: more than 60 % lost their texture (from at '
+              'least 50 / 4)', got[1], 1)
+        # learning: md2_upd_on with alpha 1/4: the mean moves toward 160
+        md(tex, clr=True)
+        before = qt.readl(sta + 4)
+        md(frame(lambda x, y: 160 + ((x ^ y) & 7)), upd=1)
+        check('md2_upd_on (0x284 [1]): the background mean (x 16) moves '
+              'alpha / 32768 of the way (1/4) to 163.5', qt.readl(sta + 4),
+              (before * 0x6000 + 2616 * 0x2000) // 32768)
+    finally:
+        qt.close()
+
+
+def test_nt98323_vpe321_pixels(qemu):
+    """NA51068's VPE321 pre-scaler work (nvt-engine work=vpe321,
+    nvt-vpe-pix.c.inc): the source turned and flipped with the processed
+    part in that picture (exact), masks (exact; [24:16] is 256 - alpha,
+    as the vendor's kflow_vpe writes it), TMNR toward the reference, the pipe order and its null mode,
+    sharpening, edge smoothing, MRNR."""
+    print('nt98323: VPE321 rotation, flips, masks, TMNR, pipe, filters')
+    vpe, ll, src, dst, ref = 0xFE2A0000, 0x01100000, 0x01200000, \
+        0x01400000, 0x01600000
+
+    qt = QTest(qemu, 'nt98323')
+
+    def run(regs):
+        qt.write(ll, b''.join(struct.pack('<II', v, 0x8F000000 | o)
+                              for o, v in regs) + struct.pack('<II', 1, 0))
+        qt.writel(vpe + 0x400, 5)
+        qt.writel(vpe + 0x404, 4)
+        qt.writel(vpe + 0x300, ll)
+        qt.writel(vpe + 0x000, 0x80000000)
+        qt.step(5 * 1000 * 1000)
+
+    def job(sw, sh, g8=0, en=1, extra=(), part=None, nv12=False):
+        """a sw x sh source; the part (x, y, w, h) of the turned picture
+        1:1 into a frame of its size, 4:2:2 (or NV12)"""
+        rot = g8 >> 4 & 3
+        vw, vh = (sh, sw) if rot >= 2 else (sw, sh)
+        px, py, pw, ph = part or (0, 0, vw, vh)
+        n = pw * ph * 3 // 2 if nv12 else pw * ph * 2
+        qt.write(dst, b'\xEE' * n)
+        run([(0x004, en), (0x008, g8), (0x010, sh << 16 | sw),
+             (0x01C, ph), (0x020, py), (0x800, px << 16 | pw),
+             (0x260, 0x804010), (0x264, 0x30F0A0),
+             (0x500, 1 | (nv12 << 11) | 1 << 12), (0x504, 0), (0x508, ph),
+             (0x50C, ph << 16 | pw), (0x510, ph << 16), (0x514, ph << 16),
+             (0x518, 0), (0x51C, 0), (0x600, pw), (0x604, pw << 16),
+             (0x608, pw << 16), (0x60C, 0), (0x610, 0), (0x614, pw << 16),
+             (0x580, 0), (0xC00, 0), (0xC80, 0), (0xA00, 0),
+             (0x3C0, 0), (0x3C4, 0), (0x304, src), (0x340, dst)] +
+            list(extra))
+        return qt.read(dst, n)
+
+    try:
+        sw, sh = 16, 8
+        rnd = random.Random(7)
+        pic = bytes(rnd.randrange(256) for _ in range(sw * sh * 2))
+        qt.write(src, pic)
+
+        def turned(rot, hf, vf, px=0, py=0):
+            return lambda x, y: px422(pic, sw, *vpe_unmap(
+                rot, hf, vf, sw, sh, px + x, py + y))
+        for rot in (2, 3):
+            got = job(sw, sh, g8=rot << 4)
+            check('VPE321: rotation %d (0x008 [5:4]) is the host\'s turn '
+                  'of the 4:2:2 picture' % rot, got,
+                  from422(turned(rot, False, False), sh, sw))
+        got = job(sw, sh, g8=2 << 4, part=(2, 4, 4, 8))
+        check('VPE321: rotated, the processed part (0x800, 0x020 / 0x01C) '
+              'is in the turned picture', got,
+              from422(turned(2, False, False, 2, 4), 4, 8))
+        for g8, hf, vf in ((1 << 27, False, True), (1 << 28, True, False)):
+            got = job(sw, sh, g8=g8, part=(4, 2, 8, 4))
+            check('VPE321: %s flip, the processed part in the flipped '
+                  'picture (vpe321_drv mirrors its rows and columns)' %
+                  ('H' if hf else 'V'), got,
+                  from422(turned(0, hf, vf, 4, 2), 8, 4))
+
+        # masks: [24:16] is 256 - alpha; the lines counter-clockwise, as
+        # NA51068's vendor kflow_vpe orders them
+        rect = [(2, 2), (10, 2), (10, 6), (2, 6)]
+        pal1 = (0xA0, 0xF0, 0x30)
+
+        def masked(f):
+            return from422(lambda x, y: f(x, y, px422(pic, sw, x, y)), sw, sh)
+
+        def inside(x, y):
+            return 2 <= x < 10 and 2 <= y < 6
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect[::-1], 1 << 4))
+        check('VPE321 mask: the rectangle in palette entry 1, alpha 256',
+              got, masked(lambda x, y, p: pal1 if inside(x, y) else p))
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect[::-1], 1 << 4 | (256 - 64) << 16))
+        check('VPE321 mask: alpha 64 blends a quarter of the palette in',
+              got, masked(lambda x, y, p: tuple(
+                  (m * 64 + o * 192 + 128) >> 8 for m, o in zip(pal1, p))
+                  if inside(x, y) else p))
+
+        def mosaic(x, y, p):
+            if not inside(x, y):
+                return p
+            bx, by = x // 2 * 2, y // 2 * 2
+            blk = [px422(pic, sw, bx + i, by + j)
+                   for j in range(2) for i in range(2)]
+            return tuple((sum(c) + 2) // 4 for c in zip(*blk))
+        got = job(sw, sh, en=1 | 1 << 8,
+                  extra=mask_regs(0, rect[::-1], 1) +
+                  [(0xA00, 2 << 16 | 2 << 24)])
+        check('VPE321 mask: mosaic ([1:0] mask_did), 2x2 blocks, opaque',
+              got, masked(mosaic))
+
+        # TMNR toward an NV12 reference (0x308, 0x014, 0x008 [15:13] 4)
+        cur = bytes([110] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+        pre = bytes([100] * (sw * sh)) + bytes([0x80] * (sw * sh // 2))
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        tm = [(0x170, 1), (0x174, 30 << 8 | 20), (0x238, 0), (0x200, 0),
+              (0x308, ref), (0x014, sh << 16 | sw), (0x804, 0)]
+        res = []
+        for s3, pipe in ((8, 0x10000), (48, 0x10000), (48, 0xF0000)):
+            got = job(sw, sh, g8=4 << 10 | 4 << 13 | 4, en=1 | 1 << 4,
+                      nv12=True, extra=tm + [(0x17C, s3), (0x3C0, pipe)])
+            res.append(got[0])
+        check('VPE321 TMNR: toward the reference by the strength (8, 48); '
+              'not at all out of the pipe (0x3C0 [19:16] 15)', res,
+              [110 - 10 * (8 * 256 // 24) // 256,
+               110 - 10 * (48 * 256 // 64) // 256, 110])
+
+        # the reference in SCE (0x008 [6] tmnr_refr_dec_en, [7]
+        # tmnr_refw_enc_en, FUNC_TMNR_REF_SCE_EN sets both): read and
+        # written in the stand-in at nvt_sce_pitch of 0x014 / 0x018's width
+        tw, th = 64, 8
+        cur = bytes([110] * (tw * th)) + bytes([0x80] * (tw * th // 2))
+        pre = bytes(90 + 2 * (i // tw) for i in range(tw * th)) + \
+            bytes(0x70 + (i // tw) for i in range(tw * th // 2))
+        refw = 0x01700000
+        tm = [(0x170, 3), (0x174, 30 << 8 | 20 | 30 << 24 | 20 << 16),
+              (0x17C, 48 | 48 << 8), (0x238, 0), (0x200, 0), (0x224, 0),
+              (0x308, ref), (0x30C, refw), (0x014, th << 16 | tw),
+              (0x018, th << 16 | tw), (0x804, 0), (0x808, 0), (0x024, 0),
+              (0x3C0, 0x10000)]
+        qt.write(src, cur)
+        qt.write(ref, pre)
+        plain = job(tw, th, g8=4 << 10 | 4 << 13 | 4, en=1 | 1 << 4,
+                    nv12=True, extra=tm)
+        qt.write(ref, sce_picture(pre, tw, th))
+        qt.write(refw, b'\xEE' * (sce_pitch(tw) * th * 3 // 2 + 64))
+        got = job(tw, th, g8=4 << 10 | 4 << 13 | 4 | 1 << 6 | 1 << 7 | 1,
+                  en=1 | 1 << 4, nv12=True, extra=tm)
+        wrote = qt.read(refw, sce_pitch(tw) * th * 3 // 2 + 64)
+        check('VPE321 TMNR: an SCE reference (0x008 [6]) reads as the '
+              'plain one', (got == plain, len(set(got[:tw * th])) > 1),
+              (True, True))
+        check('VPE321 TMNR: the reference written SCE (0x008 [7]) in the '
+              'stand-in, nothing past it',
+              wrote, sce_picture(got, tw, th, 0xEE) + b'\xEE' * 64)
+
+        # sharpening in the pipe, off with the pipe null
+        edge = bytes(([60] * 8 + [160] * 8) * sh) + \
+            bytes([0x80] * (sw * sh // 2))
+        qt.write(src, edge)
+        shp = [(0x240, 2 << 8 | 175 << 16), (0x244, 0x101010),
+               (0x248, 255 << 16 | 255 << 24)]
+        steps = []
+        for pipe in (0x2, 0xF):
+            got = job(sw, sh, g8=4 << 10, en=1 | 1 << 2, nv12=True,
+                      extra=shp + [(0x3C0, pipe | 0xF0F00)])
+            steps.append(got[4 * sw + 8] - got[4 * sw + 7])
+        check('VPE321 sharpening (0x004 [2]) steepens the edge in the pipe, '
+              'not with the pipe null (0x3C0 [3:0] 15)',
+              (steps[0] > 100, steps[1]), (True, 100))
+
+        # edge smoothing: a staircase smoothed, a straight edge and flat
+        # parts left
+        stair = bytearray([40] * (sw * sh))
+        for y in range(sh):
+            for x in range(sw):
+                if x >= 8:
+                    stair[y * sw + x] = 200         # straight edge at 8
+                elif x >= (y // 2) * 2:
+                    stair[y * sw + x] = 140         # a 2-step staircase
+        qt.write(src, bytes(stair) + bytes([0x80] * (sw * sh // 2)))
+        es = [(0x3D0, 10 | 70 << 8 | 2 << 16 | 32 << 24),
+              (0x3D4, 3 | 0 << 16 | 9 << 24), (0x3D8, 1 | 4 << 8 | 6 << 16)]
+        got = job(sw, sh, g8=4 << 10, en=1 | 1 << 1, nv12=True, extra=es)
+        ys = got[:sw * sh]
+        changed = [(x, y) for y in range(sh) for x in range(sw)
+                   if ys[y * sw + x] != stair[y * sw + x]]
+        check('VPE321 edge smoothing (0x004 [1], 0x3D0..0x3D8): the '
+              'staircase\'s steps change',
+              any(x < 8 for x, y in changed), True)
+        check('and the straight vertical edge at x 8 and the flat right '
+              'side do not', [p for p in changed if p[0] >= 9], [])
+        got = job(sw, sh, g8=4 << 10, en=1, nv12=True, extra=es)
+        check('VPE321: without 0x004 [1] the picture is copied',
+              got[:sw * sh], bytes(stair))
+
+        # MRNR (0x004 [3]) smooths noise below its threshold
+        noisy = bytes((100 + (4 if (x + y) & 1 else -4))
+                      for y in range(sh) for x in range(sw))
+        qt.write(src, noisy + bytes([0x80] * (sw * sh // 2)))
+        got = job(sw, sh, g8=4 << 10, en=1 | 1 << 3, nv12=True,
+                  extra=[(0x168, 15), (0x140, 0x40404040),
+                         (0x144, 0x40404040), (0x3C0, 0xF01FF)])
+        row = got[3 * sw:4 * sw]
+        check('VPE321 MRNR: +-4 noise flattened (strength 15)',
+              max(row[1:15]) - min(row[1:15]) < 8, True)
     finally:
         qt.close()
 
@@ -5956,7 +7547,1110 @@ def test_nt98323_display(qemu, tmp):
         qt.close()
 
 
+def screendump_head(mon, ppm, device):
+    """A screendump of one display device's console (None: the first):
+    (w, h, pixel(x, y))"""
+    if os.path.exists(ppm):
+        os.unlink(ppm)
+    c = socket.socket(socket.AF_UNIX)
+    c.connect(mon)
+    c.sendall(('screendump %s%s\n' % (ppm, ' ' + device if device else ''))
+              .encode())
+    data = b''
+    for i in range(100):
+        if os.path.exists(ppm):
+            data = open(ppm, 'rb').read()
+            hdr = data.split(b'\n', 3)
+            if len(hdr) == 4:
+                w, h = map(int, hdr[1].split())
+                if len(hdr[3]) >= w * h * 3:
+                    break
+        time.sleep(0.05)
+    c.close()
+    hdr = data.split(b'\n', 3)
+    w, h = map(int, hdr[1].split())
+    px = hdr[3]
+
+    def pixel(x, y):
+        return tuple(px[(y * w + x) * 3:(y * w + x) * 3 + 3])
+    return w, h, pixel
+
+
+def cvbs_mode(qt, lcd, pal):
+    """LCD210 in BT.656 as open_flcd200-drv's lcd200_hw_set_mode() sets it
+    (lcd200_logic.h): the CCIR words, the size in the RGB timing words,
+    BT.656 and enable in FEATURE"""
+    xres, yres = 720, 576 if pal else 480
+    f0, f1, hblk, vb = (1, 313, 140, (22, 25, 2)) if pal else \
+        (4, 266, 134, (22, 23, 0))
+    lines = yres + sum(vb)
+    qt.writel(lcd + 0x000, qt.readl(lcd) & ~1)
+    qt.writel(lcd + 0x204, 2)
+    qt.writel(lcd + 0x208, lines << 12 | (hblk + xres) * 2 + 8)
+    qt.writel(lcd + 0x20C, f1 << 12 | f0)
+    qt.writel(lcd + 0x210, vb[1] << 12 | vb[0])
+    qt.writel(lcd + 0x214, vb[2])
+    qt.writel(lcd + 0x218, (yres // 2) << 12 | yres // 2)
+    qt.writel(lcd + 0x21C, hblk * 2)
+    qt.writel(lcd + 0x224, xres * 2)
+    qt.writel(lcd + 0x004, 0x400)
+    qt.writel(lcd + 0x100, 0xFFFFFF00 | (xres // 16 - 1))
+    qt.writel(lcd + 0x104, 0x3F0000 | (yres - 1))
+    qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 1)) | 1 << 13 | 1)
+
+
+def test_cvbs(qemu, machine, lcd, tve, ram, tmp):
+    """LCD210 (nvt-lcd210) and the TVE100 behind it: the second console,
+    QOM id lcd210, programmed as open_flcd200-drv / open_nvt_tve100 do"""
+    print('%s: LCD210 + TVE100 (CVBS)' % machine)
+    mon = os.path.join(tmp, machine + '-cvbs.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    ppm = os.path.join(tmp, machine + '-cvbs.ppm')
+    try:
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('off: the TV encoder\'s NTSC, 720x480, black',
+              (w, h, pix(360, 240)), (720, 480, (0, 0, 0)))
+        size, _ = screendump_ppm(mon, os.path.join(tmp, machine + '-0.ppm'),
+                                 1280 * 720 * 3)
+        check('the first console is still LCD310\'s (1280x720)', size,
+              b'1280 720')
+        # image 0: RGB565, red left half, blue right half, a white line 8
+        fb = ram + 0x1000000
+        line = struct.pack('<H', 0xF800) * 360 + struct.pack('<H', 0x1F) * 360
+        qt.write(fb, line * 576)
+        qt.write(fb + 8 * 1440, struct.pack('<H', 0xFFFF) * 720)
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x318, 4)                       # image 0 RGB565
+        cvbs_mode(qt, lcd, False)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('NTSC: 720x480, image 0 red | blue, line 8 white',
+              (w, h, pix(100, 240), pix(600, 240), pix(360, 8)),
+              (720, 480, (255, 0, 0), (0, 0, 255), (255, 255, 255)))
+        # the vendor U-Boot (NBD80N32RA-KL): no 0x318, PANEL_PARAM 0x84
+        # ([2:0] 4: 16 bits a pixel), FEATURE 0x26001: the pattern
+        # generator's bars; without bit 14, image 0 as RGB565
+        qt.writel(lcd + 0x318, 0)
+        qt.writel(lcd + 0x004, 0x84)
+        qt.writel(lcd + 0x000, 0x26001)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('the vendor U-Boot\'s FEATURE 0x26001: colour bars',
+              (pix(45, 240), pix(135, 240), pix(675, 240)),
+              ((255, 255, 255), (255, 255, 0), (0, 0, 0)))
+        qt.writel(lcd + 0x000, 0x22001)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('no 0x318: image 0 RGB565 by PANEL_PARAM [2:0]',
+              (pix(100, 240), pix(600, 240)), ((255, 0, 0), (0, 0, 255)))
+        qt.writel(lcd + 0x318, 4)
+        qt.writel(lcd + 0x004, 0x400)
+        qt.writel(lcd + 0x000, 1 << 13 | 1)
+        # the frame interrupt: bit 2, at 30 Hz, write 1 to clear
+        qt.cmd('irq_intercept_out /machine/lcd210 sysbus-irq')
+        qt.writel(lcd + 0x00C, 0xF)
+        qt.writel(lcd + 0x008, 4)
+        qt.step(34 * 1000 * 1000)
+        check('frame done (status bit 2) and the interrupt',
+              (qt.readl(lcd + 0x010) & 4, qt.irqs.get(0)), (4, True))
+        qt.writel(lcd + 0x00C, 4)
+        check('cleared', (qt.readl(lcd + 0x010) & 4, qt.irqs.get(0)),
+              (0, False))
+        # the TV encoder: PAL against 525-line frames: no picture
+        qt.writel(tve + 0x00, 2)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('TVE PAL, LCD210 NTSC frames: 720x576, black',
+              (w, h, pix(100, 240)), (720, 576, (0, 0, 0)))
+        cvbs_mode(qt, lcd, True)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('both PAL: 720x576, line 575 of image 0 shown',
+              (w, h, pix(100, 575), pix(700, 300)),
+              (720, 576, (255, 0, 0), (0, 0, 255)))
+        qt.writel(tve + 0x44, 3)                        # CVBS DAC down
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('CVBS DAC powered down (TV_DEV_SET_EN 0): black',
+              pix(100, 100), (0, 0, 0))
+        qt.writel(tve + 0x44, 0)
+        qt.writel(tve + 0x08, 1 << 5)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('TVE OUTPUT_CTRL blue', pix(100, 100), (0, 0, 255))
+        qt.writel(tve + 0x08, 0)
+        # sub picture 1: ARGB1555 128x64 at (64, 32), its lines 128 apart:
+        # green, the left 16 columns alpha 0; blending on, sub picture 1's
+        # weight ([7:0]) 255: opaque
+        fb1 = ram + 0x1200000
+        qt.write(fb1, (struct.pack('<H', 0x03E0) * 16 +
+                       struct.pack('<H', 0x83E0) * 112) * 64)
+        qt.writel(lcd + 0x024, fb1)
+        qt.writel(lcd + 0x318, 7 << 4 | 1 << 26 | 4)
+        qt.writel(lcd + 0x304, 64 << 16 | 32)
+        qt.writel(lcd + 0x308, 128 << 16 | 64)
+        qt.writel(lcd + 0x300, 0x00FF)
+        qt.writel(lcd + 0x314, 2 << 4 | 1 << 2 | 0)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 10 | 1 << 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('a frame base written while running waits for the next '
+              'frame: no sub picture 1 yet', pix(100, 40), (255, 0, 0))
+        qt.step(40 * 1000 * 1000)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('sub picture 1 at x << 16 | y, w << 16 | h: green at (100, 40)',
+              (pix(100, 40), pix(100, 31), pix(100, 96), pix(192, 40)),
+              ((0, 255, 0), (255, 0, 0), (255, 0, 0), (255, 0, 0)))
+        check('alpha 0 shows image 0 below', pix(70, 40), (255, 0, 0))
+        qt.writel(lcd + 0x300, 0xFF80)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('weight 128: half green over half red',
+              pix(100, 40), (127, 128, 0))
+        qt.writel(lcd + 0x300, 0xFF00)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('weight 0 (0xFF00, the open driver\'s old default): gone',
+              pix(100, 40), (255, 0, 0))
+        qt.writel(lcd + 0x300, 0x00FF)
+        qt.writel(lcd + 0x314, 0 << 4 | 0 << 2 | 2)     # image 0 on top
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('priority: image 0 over sub picture 1', pix(100, 40),
+              (255, 0, 0))
+        qt.writel(lcd + 0x314, 2 << 4 | 1 << 2 | 0)
+        qt.writel(lcd + 0x320, 1 << 24 | 0x00FF00)      # key: green
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('colour key green: sub picture 1 transparent', pix(100, 40),
+              (255, 0, 0))
+        qt.writel(lcd + 0x320, 0)
+        # sub picture 2: 8 bits a pixel through the palette at (400, 200),
+        # 8x2: indexes 0..7, palette 1 = yellow, 5 = magenta, 0 transparent
+        # (image 0 is blue there)
+        fb2 = ram + 0x1300000
+        qt.write(fb2, bytes(range(8)) * 2)
+        qt.writel(lcd + 0xA00, 0xFFE0 << 16 | 0x1234)   # entries 0, 1
+        qt.writel(lcd + 0xA08, 0xF81F << 16)            # entry 5
+        qt.writel(lcd + 0x030, fb2)
+        qt.step(40 * 1000 * 1000)                       # taken at a frame
+        qt.writel(lcd + 0x318, qt.readl(lcd + 0x318) | 3 << 8)
+        qt.writel(lcd + 0x30C, 400 << 16 | 200)
+        qt.writel(lcd + 0x310, 8 << 16 | 2)
+        qt.writel(lcd + 0x300, 0xFFFF)                  # as Sofia sets it
+        qt.writel(lcd + 0x324, 1 << 24 | 0xFFFF00)      # key 2: yellow
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(0xF << 8)) |
+                  2 << 10 | 2 << 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('sub picture 2, 8 bpp palette: 0 transparent, 1 yellow '
+              'keyed out by 0x324, 5 magenta',
+              (pix(400, 200), pix(401, 201), pix(405, 200)),
+              ((0, 0, 255), (0, 0, 255), (255, 0, 255)))
+        qt.writel(lcd + 0x324, 0)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('0x324 off: palette 1 yellow', pix(401, 201), (255, 255, 0))
+        # UYVY on image 0: grey Y 128, then the pattern generator
+        qt.write(fb, bytes([128, 126, 128, 126]) * 360 * 4)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF) | 8)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        p = pix(300, 1)
+        check('image 0 YUV422 UYVY: grey', max(p) - min(p) <= 2 and
+              120 <= p[0] <= 135, True)
+        # sub picture 1 in UYVY, 3x2 (odd: a line is two pixel pairs, 8
+        # bytes): line 0 red, line 1 blue, opaque over image 0
+        red, blue = bytes([90, 82, 240, 82]), bytes([240, 41, 110, 41])
+        qt.write(fb1, red * 2 + blue * 2)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF0) | 8 << 4)
+        qt.writel(lcd + 0x308, 3 << 16 | 2)
+        qt.writel(lcd + 0x320, 0)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        shown = [pix(64 + x, 32 + y) for y in (0, 1) for x in (0, 2)]
+        check('odd-width UYVY sub picture 1: line 0 red to its last pixel, '
+              'line 1 blue (8 bytes a line)',
+              [max(range(3), key=lambda c: p[c]) for p in shown],
+              [0, 0, 2, 2])
+        qt.writel(lcd + 0x308, 128 << 16 | 64)
+        qt.writel(lcd + 0x318, (qt.readl(lcd + 0x318) & ~0xF0) | 7 << 4)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 14)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('pattern generator: eight bars, white .. black',
+              [pix(45 + 90 * i, 300) for i in (0, 1, 5, 7)],
+              [(255, 255, 255), (255, 255, 0), (255, 0, 0), (0, 0, 0)])
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 14))
+        # RGB to the VGA DAC: 1280x720 desk, the console at its size;
+        # DAC_TOP_CTRL source LCD310 (1) takes it away
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 13)) | 1 << 1)
+        qt.writel(lcd + 0x100, 1280 // 16 - 1)
+        qt.writel(lcd + 0x104, 719)
+        qt.writel(lcd + 0x318, 4 | 3 << 8 | 7 << 4 | 1 << 26)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('RGB (VGA from LCD210): 1280x720', (w, h), (1280, 720))
+        qt.writel(tve + 0x68, 1)
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        check('VGA DAC from LCD310: black', pix(100, 100), (0, 0, 0))
+    finally:
+        qt.close()
+
+
+def test_lcd210_features(qemu, machine, lcd, tve, ram, tmp):
+    """LCD210's colour management, gamma, hardware cursor, YUV420, POP and
+    scaler, and the TVE100's CVBS plug detection, as nvt-lcd210.c models
+    them (the vendor's register words; the INFERRED parts as documented
+    there)"""
+    print('%s: LCD210 colour, gamma, cursor, YUV420, POP, scaler; TVE100 '
+          'plug detection' % machine)
+    mon = os.path.join(tmp, machine + '-l2f.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    ppm = os.path.join(tmp, machine + '-l2f.ppm')
+    fb = ram + 0x1000000
+
+    def shot():
+        return screendump_head(mon, ppm, 'lcd210')
+
+    def frame():
+        qt.step(40 * 1000 * 1000)
+    try:
+        # image 0 RGB565 NTSC: left half grey (0x8410: 132), right red
+        line = struct.pack('<H', 0x8410) * 360 + struct.pack('<H', 0xF800) * 360
+        qt.write(fb, line * 480)
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x318, 4)
+        cvbs_mode(qt, lcd, False)
+        w, h, pix = shot()
+        grey, red = pix(100, 100), pix(600, 100)
+        check('reset colour management (0x2000, 0x2000, 0x422008, 0x40000): '
+              'exact', (grey, red), ((132, 130, 132), (255, 0, 0)))
+        check('the reset words', [qt.readl(lcd + 0x400 + 4 * i)
+                                  for i in range(4)],
+              [0x2000, 0x2000, 0x422008, 0x40000])
+        qt.writel(lcd + 0x400, 0x2000 | 30)             # brightness +30
+        w, h, pix = shot()
+        g = pix(100, 100)
+        check('brightness +30: grey ~ +35', all(160 <= c <= 172 for c in g),
+              True)
+        qt.writel(lcd + 0x400, 0x2000 | 0x80 | 30)      # -30
+        w, h, pix = shot()
+        check('brightness -30 (sign bit 7): darker',
+              all(90 <= c <= 102 for c in pix(100, 100)), True)
+        qt.writel(lcd + 0x400, 0x0000)                  # saturation 0
+        w, h, pix = shot()
+        r = pix(600, 100)
+        check('saturation 0: red is grey', max(r) - min(r) <= 2, True)
+        qt.writel(lcd + 0x400, 0x2000)
+        qt.writel(lcd + 0x404, 0x4000 | 32 << 8)        # cos -1: CbCr negated
+        w, h, pix = shot()
+        r = pix(600, 100)
+        check('hue cos -32 (bit 14): red turns cyan-ish', (r[0] < 60,
+              r[1] > 60, r[2] > 60), (True, True, True))
+        qt.writel(lcd + 0x404, 0x2000)
+        # contrast slope 8 (x2) about 128: offset |8*128-512| = 512, bit 12
+        qt.writel(lcd + 0x40C, 8 << 16 | 1 << 12 | 512)
+        w, h, pix = shot()
+        check('contrast slope 8: grey 132 stays ~mid, red\'s luma down '
+              '(G, B clipped 0)', (all(120 <= c <= 150 for c in
+                                       pix(100, 100)), pix(600, 100)[1]),
+              (True, 0))
+        qt.writel(lcd + 0x40C, 0x40000)
+        # gamma: inverted R table, on BT.656 not applied
+        for k in range(0, 256, 4):
+            qt.writel(lcd + 0x600 + k, (255 - k) | (254 - k) << 8 |
+                      (253 - k) << 16 | (252 - k) << 24)
+        w, h, pix = shot()
+        check('gamma not on the BT.656 output', pix(600, 100), (255, 0, 0))
+        qt.writel(lcd + 0x000, (qt.readl(lcd) & ~(1 << 13)) | 1 << 1)
+        qt.writel(lcd + 0x100, 720 // 16 - 1)
+        qt.writel(lcd + 0x104, 479)
+        w, h, pix = shot()
+        check('gamma on the RGB output: red\'s R inverted, G B as is',
+              pix(600, 100), (0, 0, 0))
+        for k in range(0, 256, 4):
+            qt.writel(lcd + 0x600 + k, k | (k + 1) << 8 | (k + 2) << 16 |
+                      (k + 3) << 24)
+        cvbs_mode(qt, lcd, False)
+        # the cursor: 32x32, colour 2 = red (81, 90, 240), colour 3 white;
+        # line 0: pixel 0 colour 2, pixel 1 colour 3 ([31:30], [29:28]),
+        # right half's pixel 16 colour 2; line 17: pixel 0 colour 3
+        qt.writel(lcd + 0x1208, 81 << 16 | 90 << 8 | 240)
+        qt.writel(lcd + 0x120C, 235 << 16 | 128 << 8 | 128)
+        qt.writel(lcd + 0x1300, 0xB0000000)
+        qt.writel(lcd + 0x1340, 0x80000000)
+        qt.writel(lcd + 0x1384, 0xC0000000)
+        qt.writel(lcd + 0x1200, 1 << 29 | 1 << 28 | 50 << 16 | 40)
+        w, h, pix = shot()
+        check('cursor: FEATURE bit 12 clear, not shown', pix(50, 40), grey)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 12)
+        w, h, pix = shot()
+        check('cursor 32x32 at x 50, y 40: colour 2, colour 3, '
+              'transparent; the right half; line 17 (0x1384)',
+              (pix(50, 40), pix(51, 40), pix(52, 40), pix(66, 40),
+               pix(50, 57)),
+              ((255, 0, 0), (255, 255, 255), grey, (255, 0, 0),
+               (255, 255, 255)))
+        qt.writel(lcd + 0x1200, 1 << 28 | 50 << 16 | 40)  # 12x16: a line a word
+        w, h, pix = shot()
+        check('cursor 12x16: line 1 from 0x1304 (none), line 0 as is',
+              (pix(50, 40), pix(50, 41)), ((255, 0, 0), grey))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 12))
+        # YUV420 on image 0: Y 81, Cb 90, Cr 240 (red) planar, bases
+        # 0x018 / 0x01C / 0x020
+        yb, ub, vb = fb + 0x100000, fb + 0x180000, fb + 0x1A0000
+        qt.write(yb, bytes([81]) * 720 * 480)
+        qt.write(ub, bytes([90]) * 360 * 240)
+        qt.write(vb, bytes([240]) * 360 * 240)
+        qt.writel(lcd + 0x018, yb)
+        qt.writel(lcd + 0x01C, ub)
+        qt.writel(lcd + 0x020, vb)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 3 | 1 << 2)
+        frame()
+        w, h, pix = shot()
+        r = pix(300, 300)
+        check('YUV420 planar image 0: red', (r[0] > 240, r[1] < 15,
+                                             r[2] < 15), (True, True, True))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(3 << 2))
+        qt.writel(lcd + 0x018, fb)
+        qt.writel(lcd + 0x01C, 0)
+        qt.writel(lcd + 0x020, 0)
+        # POP: image 0 (grey | red) in the top left quarter at half size,
+        # image 1 (RGB565 green) in the top right
+        fb1 = fb + 0x200000
+        qt.write(fb1, struct.pack('<H', 0x07E0) * 720 * 480)
+        qt.writel(lcd + 0x024, fb1)
+        qt.writel(lcd + 0x318, 4 | 4 << 4)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 7)
+        frame()
+        w, h, pix = shot()
+        check('POP: image 0 halved top left (grey, red at x 50 / 300), '
+              'image 1 top right, quarters 3 / 4 empty',
+              (pix(50, 100), pix(300, 100), pix(500, 100), pix(100, 400)),
+              (grey, red, (0, 255, 0), (0, 0, 0)))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 7))
+        # the scaler: image 0 360x240 (its lines 360 pixels apart), grey
+        # | red, to 720x480
+        small = fb + 0x300000
+        qt.write(small, (struct.pack('<H', 0x8410) * 180 +
+                         struct.pack('<H', 0xF800) * 180) * 240)
+        qt.writel(lcd + 0x018, small)
+        for o, v in [(0x1100, 360), (0x1104, 240), (0x1108, 720),
+                     (0x110C, 480)]:
+            qt.writel(lcd + o, v)
+        qt.writel(lcd + 0x000, qt.readl(lcd) | 1 << 5)
+        frame()
+        w, h, pix = shot()
+        check('scaler: 360x240 doubled to 720x480 (grey to x 359, red '
+              'from 360, down to line 479)',
+              (pix(100, 100), pix(359, 10), pix(360, 10), pix(719, 479)),
+              (grey, grey, red, red))
+        qt.writel(lcd + 0x000, qt.readl(lcd) & ~(1 << 5))
+        qt.writel(lcd + 0x018, fb)
+        # TVE100 plug detection, the vendor's sequence
+        qt.cmd('irq_intercept_out /machine/tve100 sysbus-irq')
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) & ~7)
+        qt.writel(tve + 0x54, 1)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x30)
+        qt.writel(tve + 0x6C, 2)
+        qt.writel(tve + 0x4C, 1)
+        check('armed, fw_op_en clear: no plug-in status',
+              (qt.readl(tve + 0x50), qt.irqs.get(0, False)), (0, False))
+        qt.writel(tve + 0x44, qt.readl(tve + 0x44) | 3)    # DAC off
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 2)    # fw_op_en
+        check('fw_op_en with the CVBS DAC off: nothing',
+              qt.readl(tve + 0x50), 0)
+        qt.writel(tve + 0x44, qt.readl(tve + 0x44) & ~3)   # DAC on
+        check('DAC on, a TV on the cable: plug-in status, the interrupt',
+              (qt.readl(tve + 0x50), qt.irqs.get(0, False)), (1, True))
+        qt.writel(tve + 0x50, 1)
+        check('0x50 is not write-1-to-clear', qt.readl(tve + 0x50), 1)
+        qt.writel(tve + 0x4C, 0)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x10)
+        check('cleared through 0x40 bit 4 -- and latched again (the TV is '
+              'still there), the line down (masked)',
+              (qt.readl(tve + 0x50), qt.readl(tve + 0x40) & 0x30,
+               qt.irqs.get(0, False)), (1, 0, False))
+        # plugged in: the vendor watches for plug-out with hw_op_en
+        qt.writel(tve + 0x40, (qt.readl(tve + 0x40) & ~7) | 1)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x30)
+        qt.writel(tve + 0x4C, 2)
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 4)
+        check('watching, TV in: no plug-out', qt.readl(tve + 0x50) & 2, 0)
+        monitor(mon, 'qom-set /machine/tve100 cvbs-plugged off')
+        check('the TV unplugged (qom-set): plug-out status, the interrupt',
+              (qt.readl(tve + 0x50) & 2, qt.irqs.get(0, False)), (2, True))
+        monitor(mon, 'qom-set /machine/tve100 cvbs-plugged on')
+        qt.writel(tve + 0x40, qt.readl(tve + 0x40) | 0x20)
+        check('back in: plug-out cleared stays clear',
+              (qt.readl(tve + 0x50) & 2, qt.irqs.get(0, False)), (0, False))
+    finally:
+        qt.close()
+
+
 NA51068_DEC = 0xFCB00000
+
+
+def yuv2rgb_601(y, u, v):
+    """nvt-lcd300's / nvt-lcd210's BT.601 limited-range conversion"""
+    c, d, e = y - 16, u - 128, v - 128
+
+    def cl(x):
+        return 0 if x < 0 else 255 if x > 255 else x
+    return (cl((298 * c + 409 * e + 128) >> 8),
+            cl((298 * c - 100 * d - 208 * e + 128) >> 8),
+            cl((298 * c + 516 * d + 128) >> 8))
+
+
+# the vendor flcd300's defaults (dev_construct()): Y gamma on, its curve
+LCD310_GM_IDX = [0x0c0a0800, 0x100f0e0d, 0x14131211, 0x1c181615, 0xa4000017]
+LCD310_GM_LUT = [0x003f001f, 0x0080005f, 0x00c100a1, 0x010000e1, 0x02000180,
+                 0x03000280, 0x05000400, 0x07000600, 0x09000800, 0x0b000a00,
+                 0x0d000c00, 0x0e000d80, 0x0e800e3f, 0x0f000ec1, 0x0f800f3f,
+                 0x0fff0fc1]
+LCD310_RGB2YUV = [0, 0, 256 | 2048 << 16, 2048, 1032 | 201 << 16,
+                  526 | (-596 & 0xFFFF) << 16, 899 | (-303 & 0xFFFF) << 16,
+                  (-754 & 0xFFFF) | (-145 & 0xFFFF) << 16, 899]
+LCD310_YUV2RGB = [0xf800ff00, 0xf800, 0, 0, 0xfcdd0950, 0x0950f97f, 0x1023,
+                  0x0950, 0x0cc5]
+
+
+def test_lcd310_iq_cursor(qemu, machine, lcd, ram, tmp):
+    """LCD310's colour pipeline on channels 0 / 1 (YUV adjust, Y gamma,
+    the CSCs) and the hardware cursor (0x700, colours 0x704.., the 64x64
+    4-bit image at 0xE000), as the vendor flcd300 and open_flcd300-drv
+    program them"""
+    print('%s: LCD310 colour pipeline and hardware cursor' % machine)
+    mon = os.path.join(tmp, machine + '-iq.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    pl0, pl1, w, h = ram + 0x1000000, ram + 0x1100000, 160, 64
+    ppm = os.path.join(tmp, machine + '-iq.ppm')
+    try:
+        # channel 0: RGB888 160x64, left half grey 128, right half red;
+        # channel 1: RGB888 32x16 blue at (120, 40)
+        qt.write(pl0, b''.join(struct.pack('<I', 0x808080 if x < 80 else
+                                           0xFF0000)
+                               for y in range(h) for x in range(w)))
+        qt.write(pl1, struct.pack('<I', 0x0000FF) * 32 * 16)
+        for o, v in [(0x004, h << 16 | w), (0x010, pl0),
+                     (0x018, h << 16 | w), (0x02C, h << 16 | w),
+                     (0x034, 1 << 31 | 2), (0x1E4, 0),
+                     (0x038, pl1), (0x040, 16 << 16 | 32),
+                     (0x054, 16 << 16 | 32), (0x05C, 1 << 31 | 2),
+                     (0x1E8, 40 << 16 | 120), (0x190, 0x24),
+                     (0x808, 44 << 16 | w), (0x810, 5 << 16 | h),
+                     (0x800, 0x00090083)]:
+            qt.writel(lcd + o, v)
+
+        def shot():
+            return screendump_head(mon, ppm, None)[2]
+        pix = shot()
+        base = (pix(20, 10), pix(100, 10), pix(130, 45))
+        check('reset: grey, red, the blue channel 1 exact',
+              base, ((128, 128, 128), (255, 0, 0), (0, 0, 255)))
+        # the vendor's defaults: YUV adjust off (contrast 128, saturation
+        # 128), Y gamma on with its curve, the CSCs: pixels unchanged
+        for n in (0, 1):
+            qt.writel(lcd + 0x300 + 0x14 * n, 0x00800000)
+            qt.writel(lcd + 0x30C + 0x14 * n, 0x80808080)
+            qt.writel(lcd + 0x310 + 0x14 * n, 0x8080)
+            for i, v in enumerate(LCD310_GM_IDX):
+                qt.writel(lcd + 0x340 + 0x14 * n + 4 * i, v)
+            for i, v in enumerate(LCD310_GM_LUT):
+                qt.writel(lcd + 0x380 + 0x40 * n + 4 * i, v)
+            for i, v in enumerate(LCD310_RGB2YUV):
+                qt.writel(lcd + 0xB0 + 0x28 * n + 4 * i, v)
+        qt.writel(lcd + 0x368, 3)
+        for i, v in enumerate(LCD310_YUV2RGB):
+            qt.writel(lcd + 0x814 + 4 * i, v)
+        qt.writel(lcd + 0x838, 3)
+        pix = shot()
+        check('the vendor\'s defaults (gamma curve, CSCs): unchanged',
+              (pix(20, 10), pix(100, 10), pix(130, 45)), base)
+        # brightness +40 on channel 0 only: grey 128 -> Y 126 + 40 -> 175
+        qt.writel(lcd + 0x300, 0x00800000 | 40 << 8 | 1)
+        pix = shot()
+        g = pix(20, 10)
+        check('channel 0 brightness +40: grey 128 -> ~175, channel 1 as is',
+              (max(abs(c - 175) for c in g) <= 2, pix(130, 45)),
+              (True, (0, 0, 255)))
+        # contrast 64 (half), mode 0: Y towards 128; red's Y 81 -> 104,
+        # its chroma kept: (255, ~27, ~26)
+        qt.writel(lcd + 0x300, 0x00400000 | 2)
+        r = shot()(100, 10)
+        check('contrast 0.5: red\'s Y 81 -> 104, chroma kept: (255, ~27, ~26)',
+              (r[0], 20 <= r[1] <= 34, 19 <= r[2] <= 33), (255, True, True))
+        # saturation 0 in every sector: grey
+        qt.writel(lcd + 0x300, 0x00800000 | 4)
+        qt.writel(lcd + 0x30C, 0)
+        qt.writel(lcd + 0x310, 0)
+        r = shot()(100, 10)
+        check('saturation 0: red becomes grey (Y 81 -> 76)',
+              max(r) - min(r) <= 2 and abs(r[0] - 76) <= 3, True)
+        # hue +60 degrees in every sector: CbCr turned from red's angle to
+        # yellow's (the direction is the model's choice)
+        qt.writel(lcd + 0x30C, 0x80808080)
+        qt.writel(lcd + 0x310, 0x8080)
+        qt.writel(lcd + 0x304, 0x3C3C3C3C)
+        qt.writel(lcd + 0x308, 0x3C3C)
+        r = shot()(100, 10)
+        check('hue +60 in every sector: red turns yellow-ish (G up, B low)',
+              (r[1] > 100, r[2] < 60), (True, True))
+        qt.writel(lcd + 0x304, 0)
+        qt.writel(lcd + 0x308, 0)
+        qt.writel(lcd + 0x300, 0x00800000)
+        # Y gamma: every point 4095 -> white
+        for i in range(16):
+            qt.writel(lcd + 0x380 + 4 * i, 0x0FFF0FFF)
+        r = shot()
+        check('Y gamma all 4095: channel 0 white-ish luma (grey -> 255)',
+              r(20, 10), (255, 255, 255))
+        qt.writel(lcd + 0x368, 2)                   # channel 0 gamma off
+        pix = shot()
+        check('0x368 bit 0 off: exact again', (pix(20, 10), pix(100, 10)),
+              base[:2])
+        # the hardware cursor: colour 1 green, colour 3 white; the image's
+        # first line: pixel 0 colour 1, pixel 1 colour 3 (the high nibble)
+        qt.writel(lcd + 0x704, 145 << 16 | 54 << 8 | 34)
+        qt.writel(lcd + 0x70C, 235 << 16 | 128 << 8 | 128)
+        qt.write(lcd + 0xE000, bytes([0x31]) + bytes(31))
+        qt.write(lcd + 0xE000 + 5 * 32, bytes([0x11] * 4) + bytes(28))
+        qt.writel(lcd + 0x700, 20 << 16 | 50)
+        pix = shot()
+        check('cursor off (bit 31 clear): nothing', pix(50, 20), base[0])
+        qt.writel(lcd + 0x700, 1 << 31 | 20 << 16 | 50)
+        pix = shot()
+        check('cursor at (50, 20): pixel 0 green, pixel 1 white, 2 '
+              'transparent', (pix(50, 20), pix(51, 20), pix(52, 20)),
+              ((0, 255, 1), (255, 255, 255), base[0]))
+        check('line 5: pixels 0..7 green, 8 transparent, (49, 25) not',
+              (pix(57, 25), pix(58, 25), pix(49, 25)),
+              ((0, 255, 1), base[0], base[0]))
+        qt.writel(lcd + 0x700, 1 << 31 | 60 << 16 | 158)
+        pix = shot()
+        check('clipped at the screen\'s right edge (x 158, 159 only)',
+              (pix(158, 60), pix(159, 60)), ((0, 255, 1), (255, 255, 255)))
+    finally:
+        qt.close()
+
+
+def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
+    """LCD310's write-back (0x53C..0x568) as the vendor flcd300 and
+    open_flcd300 program it: the desktop through SDO1 into a buffer at
+    each frame end, 4:2:2 (U Y0 V Y1) or 4:2:0, placed in a larger
+    buffer, cropped, or the screen itself; then the vendor's HD -> CVBS
+    mirror: LCD210 showing that buffer"""
+    print('%s: LCD310 write-back, mirrored on LCD210' % machine)
+    mon = os.path.join(tmp, machine + '-wb.mon')
+    qt = QTest(qemu, machine,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+    na51103 = machine != 'nt98323'
+    pl, wb, wb2 = ram + 0x1000000, ram + 0x1100000, ram + 0x1200000
+    dw, dh = 64, 32
+    try:
+        # channel 0: a 64x32 4:2:0 picture whose samples all differ
+        Y = [[(x * 3 + y * 7) & 0xFF for x in range(dw)] for y in range(dh)]
+        C = [[(x * 5 + y * 11 + 64) & 0xFF for x in range(dw)]
+             for y in range(dh // 2)]
+        qt.write(pl, bytes(v for r in Y for v in r))
+        qt.write(pl + dw * dh, bytes(v for r in C for v in r))
+        for o, v in [(0x004, dh << 16 | dw), (0x008, 16 << 4),
+                     (0x00C, (128 << 4) << 16 | 128 << 4),
+                     (0x010, pl), (0x014, pl + dw * dh),
+                     (0x018, dh << 16 | dw), (0x02C, dh << 16 | dw),
+                     (0x034, 1 << 31 | 9), (0x1E4, 0),
+                     (0x808, 44 << 16 | dw), (0x810, 5 << 16 | dh),
+                     (0x800, 0x00090083)]:
+            qt.writel(lcd + o, v)
+        # SDO1 half size into a 40x20 buffer at (4, 2), 4:2:2
+        qt.write(wb, b'\xAA' * 40 * 20 * 2)
+        regs = [(0x51C, 16 << 16 | 32), (0x540, 2 << 16 | 4),
+                (0x544, 20 << 16 | 40), (0x548, wb), (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x558, 0), (0x564, 40 * 2 // 4)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.writel(lcd + 0x1AC, 0xFF)
+        qt.step(20 * 1000 * 1000)
+        check('write-back: frame end (0x1A4 bit 5), no FIFO error (bit 6)',
+              qt.readl(lcd + 0x1A4) & 0x60, 0x20)
+
+        def uyvy_row(oy, x0, n, src):
+            """the 4:2:2 bytes the picture's row oy holds from x0, n wide"""
+            out = bytearray()
+            for ox in range(x0, x0 + n):
+                sx, sy = src(ox, oy)
+                ux, uy = src(ox & ~1, oy)
+                out += bytes([C[uy // 2][(ux & ~1) + (ox & 1)], Y[sy][sx]])
+            return bytes(out)
+
+        def half(ox, oy):
+            return ox * 2, oy * 2
+        check('4:2:2: picture row 0 at buffer row 2, from byte 8: the '
+              'desktop at half size, U Y0 V Y1, exact samples',
+              qt.read(wb + 2 * 80 + 8, 64), uyvy_row(0, 0, 32, half))
+        check('picture row 15 (desktop row 30)',
+              qt.read(wb + 17 * 80 + 8, 64), uyvy_row(15, 0, 32, half))
+        check('the buffer around the picture is left alone',
+              (qt.read(wb + 80, 80), qt.read(wb + 5 * 80, 8),
+               qt.read(wb + 5 * 80 + 72, 8)),
+              (b'\xAA' * 80, b'\xAA' * 8, b'\xAA' * 8))
+
+        # channel 1 over it: ARGB1555 8x8 at (8, 4), the left half alpha 0,
+        # the right half red: written back through BT.601
+        argb = pl + 0x10000
+        qt.write(argb, (struct.pack('<H', 0x7C00) * 4 +
+                        struct.pack('<H', 0xFC00) * 4) * 8)
+        for o, v in [(0x038, argb), (0x040, 8 << 16 | 8), (0x044, 0),
+                     (0x04C, 0), (0x054, 8 << 16 | 8),
+                     (0x05C, 1 << 31 | 1), (0x1E8, 4 << 16 | 8)]:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        row = qt.read(wb + (2 + 3) * 80 + (4 + 4) * 2, 8)
+        check('ARGB1555 over it: alpha 0 shows channel 0, red as BT.601 '
+              '(Y 82, Cb 90, Cr 240)',
+              (row[:4], row[4:]),
+              (uyvy_row(3, 4, 2, half), bytes([90, 82, 240, 82])))
+        qt.writel(lcd + 0x05C, 0)
+
+        if na51103:
+            # 4:2:0: Y at 0x548, CbCr at 0x550, line offsets in words
+            qt.write(wb2, b'\xAA' * 40 * 20 * 2)
+            for o, v in [(0x558, 1), (0x548, wb2), (0x550, wb2 + 0x1000),
+                         (0x564, 10), (0x568, 10)]:
+                qt.writel(lcd + o, v)
+            qt.step(20 * 1000 * 1000)
+            check('4:2:0: Y row 0 at (4, 2)', qt.read(wb2 + 2 * 40 + 4, 32),
+                  bytes(Y[0][x * 2] for x in range(32)))
+            check('CbCr row 1 (buffer rows 2, 3) from the even pixels',
+                  qt.read(wb2 + 0x1000 + 1 * 40 + 4, 32),
+                  bytes(v for x in range(0, 32, 2)
+                        for v in (C[0][x * 2], C[0][x * 2 + 1])))
+            check('nothing past the picture\'s width on its rows',
+                  qt.read(wb2 + 2 * 40 + 36, 4), b'\xAA' * 4)
+            qt.writel(lcd + 0x558, 0)
+            qt.writel(lcd + 0x548, wb)
+            qt.writel(lcd + 0x564, 20)
+
+        # the SDO1 crop (0x500 bit 5): x 16 width 32, y 8 height 16, 1:1
+        qt.writel(lcd + 0x534, 32 << 16 | 16)
+        qt.writel(lcd + 0x538, 16 << 16 | 8)
+        qt.writel(lcd + 0x500, qt.readl(lcd + 0x500) | 1 << 5)
+        qt.step(20 * 1000 * 1000)
+
+        def crop(ox, oy):
+            return 16 + ox, 8 + oy
+        check('SDO1 crop (0x534 / 0x538): the desktop from (16, 8), 1:1',
+              qt.read(wb + 2 * 80 + 8, 64), uyvy_row(0, 0, 32, crop))
+        qt.writel(lcd + 0x500, qt.readl(lcd + 0x500) & ~(1 << 5))
+
+        # the timing generator's picture (0x53C bit 4): the 64x32 screen,
+        # cut to what fits from (4, 2): 36x18
+        qt.writel(lcd + 0x53C, 1 | 1 << 4 | 16 << 8)
+        qt.step(20 * 1000 * 1000)
+
+        def full(ox, oy):
+            return ox, oy
+        check('source VTC (0x53C bit 4): the screen, cut to the buffer',
+              qt.read(wb + 3 * 80 + 8, 72), uyvy_row(1, 0, 36, full))
+
+        # timing generator off: no frames, nothing written
+        qt.writel(lcd + 0x53C, 1 | 16 << 8)
+        qt.write(wb, b'\x55' * 40 * 20 * 2)
+        qt.writel(lcd + 0x800, 0x00090082)
+        qt.step(40 * 1000 * 1000)
+        check('timing generator off: nothing written',
+              qt.read(wb + 2 * 80 + 8, 16), b'\x55' * 16)
+        qt.writel(lcd + 0x800, 0x00090083)
+
+        # a 4:2:2 channel (format 8): Cb Y0 Cr Y1 (the SDK's fmt_swap 0,
+        # CbYCrY), written back 1:1 to the same bytes; with control bit 30
+        # (fmt_swap) the plane is Y0 Cb Y1 Cr
+        uyvy = bytes((x * 7 + y * 13 + 1) & 0xFF for y in range(dh)
+                     for x in range(dw * 2))
+        qt.write(pl, uyvy)
+        qt.write(wb, b'\xAA' * dw * dh * 2)
+        regs = [(0x034, 1 << 31 | 8), (0x024, 0), (0x51C, dh << 16 | dw),
+                (0x540, 0), (0x544, dh << 16 | dw), (0x548, wb),
+                (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x558, 0), (0x564, dw * 2 // 4)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        check('4:2:2 channel (format 8) written back 1:1: the same bytes '
+              '(Cb Y0 Cr Y1 both ways)', qt.read(wb, dw * dh * 2), uyvy)
+        qt.writel(lcd + 0x034, 1 << 31 | 1 << 30 | 8)
+        qt.step(20 * 1000 * 1000)
+        swapped = bytes(uyvy[(i & ~3) + (1, 0, 3, 2)[i & 3]]
+                        for i in range(len(uyvy)))
+        check('control bit 30 (fmt_swap): the plane read as Y0 Cb Y1 Cr',
+              qt.read(wb, dw * dh * 2), swapped)
+        qt.write(pl, bytes([90, 81, 240, 81]) * (dw * dh // 2))  # red, swapped
+        hd = os.path.join(tmp, machine + '-wb-422.ppm')
+        size, px = screendump_ppm(mon, hd, dw * dh * 3)
+        check('on the screen: Y0 Cb Y1 Cr bytes 90 81 240 81 are not red',
+              tuple(px[0:3]) != yuv2rgb_601(81, 90, 240), True)
+        qt.writel(lcd + 0x034, 1 << 31 | 8)
+        size, px = screendump_ppm(mon, hd.replace('422', '422b'), dw * dh * 3)
+        check('and as Cb Y0 Cr Y1 (bit 30 clear) they are',
+              tuple(px[0:3]), yuv2rgb_601(81, 90, 240))
+        qt.writel(lcd + 0x034, 1 << 31 | 9)
+        qt.writel(lcd + 0x024, 0)
+
+        # the mirror: four colour quadrants written back at 720x480 4:2:2,
+        # LCD210 (NTSC BT.656) showing that buffer as image 0's UYVY
+        quad = [(81, 90, 240), (145, 54, 34), (41, 240, 110), (235, 128, 128)]
+        Yq = bytes(quad[(x >= 32) + 2 * (y >= 16)][0]
+                   for y in range(dh) for x in range(dw))
+        Cq = bytes(quad[(x >= 32) + 2 * (y >= 8)][1 + (x & 1)]
+                   for y in range(dh // 2) for x in range(dw))
+        qt.write(pl, Yq + Cq)
+        regs = [(0x51C, 480 << 16 | 720), (0x540, 0),
+                (0x544, 480 << 16 | 720), (0x548, wb2),
+                (0x53C, 1 | 16 << 8)]
+        if na51103:
+            regs += [(0x564, 360), (0x568, 0)]
+        for o, v in regs:
+            qt.writel(lcd + o, v)
+        qt.step(20 * 1000 * 1000)
+        qt.writel(lcd2 + 0x018, wb2)
+        qt.writel(lcd2 + 0x318, 8)                      # image 0 UYVY
+        cvbs_mode(qt, lcd2, False)
+        ppm = os.path.join(tmp, machine + '-wb-cvbs.ppm')
+        w, h, pix = screendump_head(mon, ppm, 'lcd210')
+        want = [yuv2rgb_601(*q) for q in quad]
+        check('HD -> CVBS: LCD210 (720x480) shows the write-back: red, '
+              'green, blue, white quadrants',
+              (w, h, pix(100, 100), pix(600, 100), pix(100, 400),
+               pix(600, 400)), (720, 480) + tuple(want))
+        hd = os.path.join(tmp, machine + '-wb-hd.ppm')
+        size, px = screendump_ppm(mon, hd, dw * dh * 3)
+        check('the same quadrants on LCD310\'s own screen (64x32)',
+              (size, tuple(px[(8 * dw + 8) * 3:(8 * dw + 8) * 3 + 3]),
+               tuple(px[(24 * dw + 56) * 3:(24 * dw + 56) * 3 + 3])),
+              (b'64 32', want[0], want[3]))
+    finally:
+        qt.close()
+
+
+def test_osg_drawing(qt, osg, pic, name):
+    """The OSG's graphics and mosaics (nvt-engine work=osg) as kdrv_osg
+    programs them, by single fire: ARGB1555 with its two alpha steps and
+    the colour key, ARGB8888's own alpha, a 4-bit palette picture, RGB to
+    YCbCr through CST0..2; mosaics of 8x8 blocks on 4:2:0 and 4:2:2"""
+    print('%s: OSG graphics and mosaics' % name)
+    tw, th = 32, 16
+    img = pic + 0x10000
+    cst = (0x000F4B26, 0x0041D5EA, 0x00F5C941)
+
+    def s8(v):
+        return v - 256 if v & 0x80 else v
+
+    def yuv(r, g, b):
+        out = []
+        for i, c in enumerate(cst):
+            v = s8(c & 0xFF) * r + s8(c >> 8 & 0xFF) * g + \
+                s8(c >> 16 & 0xFF) * b
+            out.append(max(0, min(255, ((v + 64) >> 7) + (128 if i else 0))))
+        return out
+
+    def mix(pix, col, w):
+        return (col * w + pix * (256 - w)) >> 8
+
+    def fire(glb, regs):
+        for o, v in regs + [(0x040, cst[0]), (0x044, cst[1]),
+                            (0x048, cst[2]), (0x344, 0)]:
+            qt.writel(osg + o, v)
+        qt.writel(osg + 0x000, 0x60001 | 1 << 3 | glb)
+        qt.step(5 * 1000 * 1000)
+        ok = qt.readl(osg + 0x70) & 1
+        qt.writel(osg + 0x70, 1)
+        return ok
+
+    def target(i420):
+        qt.write(pic, bytes([0x10] * tw * th) + bytes([0x80] * (tw * th // 2))
+                 if i420 else bytes([0x80, 0x10]) * tw * th)
+
+    def graph(gtype, gw, gh, x, y, dsp1, glb=0, i420=True, extra=()):
+        return fire(gtype << 26 | (1 << 13 if i420 else 0) | glb,
+                    [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+                     (0x01C, gh << 16 | gw), (0x020, y << 16 | x),
+                     (0x024, dsp1)] + list(extra))
+
+    red, green = yuv(255, 0, 0), yuv(0, 255, 0)
+    # ARGB1555 8x2 at (4, 2): red with A 0 (background step 0), red,
+    # green, blue (the colour key: blue); foreground step 7 (opaque)
+    target(True)
+    qt.write(img, struct.pack('<8H', 0x7C00, 0x7C00, 0xFC00, 0xFC00,
+                              0x83E0, 0x83E0, 0x801F, 0x801F) * 2)
+    done = graph(0, 8, 2, 4, 2, 7 << 4, 1 << 23, extra=[(0x060, 0x0000FF)])
+    check('OSG graphic ARGB1555: done; A 0 at background step 0 left '
+          'alone, red and green opaque through CST, keyed blue left alone',
+          (done, qt.read(pic + 2 * tw + 4, 8)),
+          (1, bytes([0x10, 0x10, red[0], red[0], green[0], green[0],
+                     0x10, 0x10])))
+    check('its 4:2:0 chroma: each pair\'s even pixel, on the even line',
+          qt.read(pic + tw * th + tw + 4, 8),
+          bytes([0x80, 0x80, red[1], red[2], green[1], green[2],
+                 0x80, 0x80]))
+    check('the odd line has no chroma row of its own (row 1 is lines 2, 3)',
+          qt.read(pic + tw * th + 2 * tw + 4, 4), b'\x80' * 4)
+    # background step 4 (half) for A 0, foreground 2 (a quarter) for A 1
+    target(True)
+    graph(0, 8, 2, 4, 2, 2 << 4 | 4)
+    check('ARGB1555: A 0 at the background step (4/8), A 1 at the '
+          'foreground one (2/8)', qt.read(pic + 2 * tw + 4, 4),
+          bytes([mix(0x10, red[0], 128)] * 2 + [mix(0x10, red[0], 64)] * 2))
+    # ARGB8888: its own alpha (0x80: 129/256); alpha 0 untouched
+    target(True)
+    qt.write(img, struct.pack('<4I', 0x80FF0000, 0xFFFF0000, 0x00FF0000,
+                              0xFF00FF00))
+    graph(1, 4, 1, 8, 4, 0)
+    check('ARGB8888: alpha 0x80 half, 0xFF opaque, 0 left alone',
+          qt.read(pic + 4 * tw + 8, 4),
+          bytes([mix(0x10, red[0], 129), red[0], 0x10, green[0]]))
+    # 4 bits a pixel, the low nibble first, through PAL0..15 (B G R A):
+    # entry 0 transparent, 1 white, 2 red
+    target(True)
+    qt.write(img, bytes([0x10, 0x02, 0x21, 0x00]))
+    graph(4, 8, 1, 0, 6, 0, extra=[(0x300, 0), (0x304, 0xFFFFFFFF),
+                                   (0x308, 0xFFFF0000)])
+    white = yuv(255, 255, 255)
+    check('4-bit palette: low nibble first, entry 0 transparent',
+          qt.read(pic + 6 * tw, 8),
+          bytes([0x10, white[0], red[0], 0x10, white[0], red[0], 0x10,
+                 0x10]))
+    # a 4:2:2 target (Cb Y0 Cr Y1): an opaque red ARGB1555 pair
+    target(False)
+    qt.write(img, struct.pack('<2H', 0xFC00, 0xFC00))
+    graph(0, 2, 1, 2, 1, 7 << 4, i420=False)
+    check('4:2:2 target: Cb Y0 Cr Y1 of the pair',
+          qt.read(pic + (tw + 2) * 2, 4),
+          bytes([red[1], red[0], red[2], red[0]]))
+    # an SCE target (GLB bit 11): drawn through the nvt-sce.h stand-in the
+    # capture, VPEs and encoders keep SCE pictures in (lines at
+    # sce_pitch(tw), each kept in sce_line(tw) bytes, the CbCr th on): the
+    # rows read back as the plain rows drawn, packed and stretched again
+    sp = sce_pitch(tw)
+    qt.write(pic, sce_picture(bytes([0x10] * tw * th) +
+                              bytes([0x80] * (tw * th // 2)), tw, th, 0x55))
+    qt.write(img, struct.pack('<4H', 0xFC00, 0xFC00, 0xFC00, 0xFC00))
+    graph(0, 2, 2, 4, 2, 7 << 4, 1 << 11)
+    py = bytearray([0x10] * tw)
+    py[4:6] = bytes([red[0]] * 2)
+    pc = bytearray([0x80] * tw)
+    pc[4:6] = bytes(red[1:3])
+    yl = qt.read(pic + 2 * sp, sce_line(tw))
+    cl = qt.read(pic + sp * th + sp, sce_line(tw))
+    check('SCE 4:2:0 target: the row drawn into the stand-in (pixels 4, 5 '
+          'and the pair of 4 red)', (yl, cl),
+          (sce_pack(bytes(py)), sce_pack(bytes(pc), True)))
+    check('SCE 4:2:0 target: read back, the red at 4..5',
+          (sce_unpack(yl, tw)[4:6], sce_unpack(cl, tw, True)[4:6]),
+          (bytes([red[0]] * 2), bytes(red[1:3])))
+    check('SCE 4:2:0 target: nothing past the stand-in\'s line',
+          qt.read(pic + 2 * sp + sce_line(tw), sp - sce_line(tw)),
+          b'\x55' * (sp - sce_line(tw)))
+
+    # mosaic: 8x8 blocks from (8, 0), 16x8, on a 4:2:0 ramp
+    Y = [(x + 16 * y) & 0xFF for y in range(th) for x in range(tw)]
+    C = [(x * 3 + y * 5) & 0xFF for y in range(th // 2) for x in range(tw)]
+    qt.write(pic, bytes(Y + C))
+    done = fire(2 << 7 | 1 << 13,
+                [(0x010, pic), (0x00C, th), (0x014, tw),
+                 (0x01C, 8 << 16 | 16), (0x020, 8), (0x024, 7 << 4)])
+
+    def avg(v):
+        return (sum(v) + len(v) // 2) // len(v)
+    by = [avg([Y[y * tw + x] for y in range(8) for x in range(b, b + 8)])
+          for b in (8, 16)]
+    cb = [avg([C[y * tw + x] for y in range(4) for x in range(b, b + 8, 2)])
+          for b in (8, 16)]
+    cr = [avg([C[y * tw + x + 1] for y in range(4)
+               for x in range(b, b + 8, 2)]) for b in (8, 16)]
+    check('OSG mosaic 8x8 (4:2:0): done; each block its Y average',
+          (done, qt.read(pic + 3 * tw + 6, 20)),
+          (1, bytes(Y[3 * tw + 6:3 * tw + 8]) + bytes([by[0]] * 8) +
+           bytes([by[1]] * 8) + bytes(Y[3 * tw + 24:3 * tw + 26])))
+    check('and its Cb / Cr averages', qt.read(pic + tw * th + tw + 8, 16),
+          bytes([cb[0], cr[0]] * 4 + [cb[1], cr[1]] * 4))
+    check('below the window: untouched', qt.read(pic + 8 * tw + 8, 4),
+          bytes(Y[8 * tw + 8:8 * tw + 12]))
+    # 16x16 blocks at half alpha on 4:2:2, the window 12x4 (a part block)
+    P = bytes((x * 7 + y * 3) & 0xFF for y in range(th) for x in range(tw * 2))
+    qt.write(pic, P)
+    fire(2 << 7, [(0x010, pic), (0x00C, th), (0x014, tw),
+                  (0x01C, 4 << 16 | 12), (0x020, 2 << 16 | 4),
+                  (0x024, 4 << 4 | 1 << 20)])
+    ys = [P[y * tw * 2 + (x & ~1) * 2 + (3 if x & 1 else 1)]
+          for y in range(2, 6) for x in range(4, 16)]
+    cbs = [P[y * tw * 2 + x * 2] for y in range(2, 6) for x in range(4, 16, 2)]
+    crs = [P[y * tw * 2 + x * 2 + 2] for y in range(2, 6)
+           for x in range(4, 16, 2)]
+    a = avg(ys)
+    got = qt.read(pic + 3 * tw * 2 + 4 * 2, 4)
+    o = 3 * tw * 2 + 4 * 2
+    check('mosaic 16x16 at alpha 4/8 on 4:2:2, a block cut by the window: '
+          'its samples\' average, half over each',
+          got, bytes([(avg(cbs) * 4 + P[o] * 4) // 8,
+                      (a * 4 + P[o + 1] * 4) // 8,
+                      (avg(crs) * 4 + P[o + 2] * 4) // 8,
+                      (a * 4 + P[o + 3] * 4) // 8]))
+
+
+def mb422_untile(mb, w, h):
+    """packed 4:2:2 (Cb Y0 Cr Y1) from YUV422 MB: tiles of 16x16 pixels,
+    32 bytes by 16 rows (512), raster order (nvt-engine's PIC_MB)"""
+    out = bytearray(w * h * 2)
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w * 2 + tx * 32
+                out[o:o + 32] = mb[ty * w * 32 + tx * 512 + r * 32:][:32]
+    return bytes(out)
+
+
+def mb422_tile(raw, w, h):
+    """YUV422 MB from packed 4:2:2 (mb422_untile's inverse)"""
+    out = bytearray(len(raw))
+    for ty in range(h // 16):
+        for tx in range(w // 16):
+            for r in range(16):
+                o = (ty * 16 + r) * w * 2 + tx * 32
+                out[ty * w * 32 + tx * 512 + r * 32:
+                    ty * w * 32 + tx * 512 + r * 32 + 32] = raw[o:o + 32]
+    return bytes(out)
+
+
+def test_osg_mb(qt, osg, pic, name, ll_hi):
+    """The OSG on macroblock-scan targets (GLB [15:14], nvt-engine's
+    PIC_MB: YUV420 MB as NA51068's JPEG source, YUV422 MB as packed
+    tiles) and the rotation pass (list command 0x3, GLB [4] single fire):
+    a graphic turned 90 / 270 degrees through the ROT work buffer"""
+    print('%s: OSG on MB targets, the rotation pass' % name)
+    tw, th = 32, 32
+    img, wb, ll = pic + 0x10000, pic + 0x20000, pic + 0x30000
+    raw = pic + 0x40000
+    cst = (0x000F4B26, 0x0041D5EA, 0x00F5C941)
+    rnd = random.Random(31)
+    base = bytes(rnd.randrange(256) for _ in range(tw * th * 3 // 2))
+    base422 = bytes(rnd.randrange(256) for _ in range(tw * th * 2))
+
+    def fire(glb, regs, rot_pass=False):
+        for o, v in regs + [(0x040, cst[0]), (0x044, cst[1]),
+                            (0x048, cst[2])]:
+            qt.writel(osg + o, v)
+        if rot_pass:
+            qt.writel(osg + 0x000, 0x60001 | 1 << 3 | 1 << 4 | glb)
+            qt.step(5 * 1000 * 1000)
+            qt.writel(osg + 0x70, 1)
+        qt.writel(osg + 0x000, 0x60001 | 1 << 3 | glb)
+        qt.step(5 * 1000 * 1000)
+        ok = qt.readl(osg + 0x70) & 1
+        qt.writel(osg + 0x70, 1)
+        return ok
+
+    def both(glb, regs, i420=True):
+        """the job on a raster target and on an MB one: (raster, MB
+        untiled)"""
+        f = 1 << 13 if i420 else 0
+        n = tw * th * 3 // 2 if i420 else tw * th * 2
+        qt.write(raw, base if i420 else base422)
+        fire(glb | f, [(0x010, raw), (0x00C, th), (0x014, tw)] + regs)
+        a = qt.read(raw, n)
+        qt.write(pic, mb_tile(base, tw, th) if i420 else
+                 mb422_tile(base422, tw, th))
+        fire(glb | f | 1 << 14, [(0x010, pic), (0x00C, th), (0x014, tw)] +
+             regs)
+        b = qt.read(pic, n)
+        return a, mb_untile(b, tw, th) if i420 else mb422_untile(b, tw, th)
+
+    a, b = both(1 << 7, [(0x01C, 6 << 16 | 20), (0x020, 9 << 16 | 6),
+                         (0x028, 0x50A060B0), (0x024, 5 << 4)])
+    check('OSG MB target (GLB [15:14] 1): a mask across tiles is the raster '
+          'mask in YUV420 MB (luma 16x16, CbCr 16x8 tiles)',
+          (b == a, a != base), (True, True))
+    a, b = both(1 << 7, [(0x01C, 6 << 16 | 20), (0x020, 9 << 16 | 6),
+                         (0x028, 0x50A060B0), (0x024, 7 << 4 | 1 << 16)],
+                i420=False)
+    check('a hollow mask on a YUV422 MB target (packed pairs in 16x16-pixel '
+          'tiles of 512 bytes): the raster one, tiled',
+          (b == a, a != base422), (True, True))
+    a, b = both(2 << 7, [(0x01C, 16 << 16 | 24), (0x020, 8 << 16 | 4),
+                         (0x024, 7 << 4)])
+    check('a mosaic (8x8 blocks) on YUV420 MB: the raster mosaic, tiled',
+          (b == a, a != base), (True, True))
+    gw, gh = 6, 4
+    gpix = [0xFF000000 | rnd.randrange(1 << 24) for _ in range(gw * gh)]
+    gpix[3] = 0x00123456                    # a transparent pixel
+    qt.write(img, struct.pack('<%dI' % (gw * gh), *gpix))
+    a, b = both(1 << 26, [(0x018, img), (0x01C, gh << 16 | gw),
+                          (0x020, 10 << 16 | 12), (0x024, 7 << 4)])
+    check('an ARGB8888 graphic on YUV420 MB (no rotation): the raster one, '
+          'tiled', (b == a, a != base), (True, True))
+
+    # turned graphics: ROT_MODE 3 (90 degrees clockwise) and 2 (270), by
+    # a list (writes, 0x3 the rotation pass, 0x2 the blend, the end)
+    def turned(rot):
+        """the graphic turned: (w, h, pixels) as drawn"""
+        out = []
+        for v in range(gw):
+            for u in range(gh):
+                x, y = (v, gh - 1 - u) if rot == 3 else (gw - 1 - v, u)
+                out.append(gpix[y * gw + x])
+        return gh, gw, out
+
+    def ow(o, v):
+        return struct.pack('<II', v, 0x8000F000 | o)
+    for rot, deg in ((3, '90 (clockwise)'), (2, '270')):
+        dw, dh, tp = turned(rot)
+        # the reference: the host-turned graphic drawn unturned on raster
+        qt.write(img + 0x1000, struct.pack('<%dI' % (dw * dh), *tp))
+        qt.write(raw, base)
+        fire(1 << 26 | 1 << 13, [(0x010, raw), (0x00C, th), (0x014, tw),
+                                 (0x018, img + 0x1000),
+                                 (0x01C, dh << 16 | dw),
+                                 (0x020, 6 << 16 | 20), (0x024, 7 << 4)])
+        want = qt.read(raw, tw * th * 3 // 2)
+        qt.write(pic, mb_tile(base, tw, th))
+        qt.write(wb, b'\xEE' * 1024)
+        glb = 0x50003 | 1 << 26 | 1 << 13 | rot << 14
+        lst = (ow(0x000, glb) + ow(0x010, pic) + ow(0x00C, th) +
+               ow(0x014, tw) + ow(0x018, img) + ow(0x01C, gh << 16 | gw) +
+               ow(0x020, 6 << 16 | 20) + ow(0x024, 7 << 4) +
+               ow(0x040, cst[0]) + ow(0x044, cst[1]) + ow(0x048, cst[2]) +
+               ow(0x050, wb) + struct.pack('<II', 0, 0x30000000) +
+               struct.pack('<II', 0, 0x20000000) + struct.pack('<II', 0, 0))
+        qt.write(ll, lst)
+        if ll_hi:
+            qt.writel(osg + ll_hi, 0)
+        qt.writel(osg + 0x030, ll)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(osg + 0x70, 1)
+        got = mb_untile(qt.read(pic, tw * th * 3 // 2), tw, th)
+        blk = struct.unpack('<%dI' % (16 * dh), qt.read(wb, 4 * 16 * dh))
+        check('OSG ROT_MODE %d: the rotation pass (0x3) writes the graphic '
+              'turned %s into ROT (16x16 blocks, ARGB8888 4 bytes)' %
+              (rot, deg), [blk[v * 16 + u] for v in range(dh)
+                           for u in range(dw)], tp)
+        check('and the blend draws it from there on the MB target: the '
+              'host-turned graphic, %dx%d' % (dw, dh), got, want)
+    # single fire: GLB [4] + FIRE the rotation pass, FIRE the blend
+    qt.write(pic, mb_tile(base, tw, th))
+    qt.write(wb, b'\xEE' * 1024)
+    fire(1 << 26 | 1 << 13 | 3 << 14,
+         [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+          (0x01C, gh << 16 | gw), (0x020, 6 << 16 | 20), (0x024, 7 << 4),
+          (0x050, wb)], rot_pass=True)
+    dw, dh, tp = turned(3)
+    qt.write(img + 0x1000, struct.pack('<%dI' % (dw * dh), *tp))
+    qt.write(raw, base)
+    fire(1 << 26 | 1 << 13, [(0x010, raw), (0x00C, th), (0x014, tw),
+                             (0x018, img + 0x1000), (0x01C, dh << 16 | dw),
+                             (0x020, 6 << 16 | 20), (0x024, 7 << 4)])
+    check('OSG single fire: GLB [4] + FIRE (the rotation pass), then FIRE '
+          '(the blend): the turned graphic',
+          mb_untile(qt.read(pic, tw * th * 3 // 2), tw, th),
+          qt.read(raw, tw * th * 3 // 2))
+    # a palette graphic keeps its indexes in the buffer, a byte each
+    qt.write(img, bytes([0x21, 0x03]))          # 4 x 1, 4 bits: 1 2 3 0
+    qt.write(pic, mb_tile(base, tw, th))
+    qt.write(wb, b'\xEE' * 64)
+    fire(4 << 26 | 1 << 13 | 2 << 14,
+         [(0x010, pic), (0x00C, th), (0x014, tw), (0x018, img),
+          (0x01C, 1 << 16 | 4), (0x020, 0 << 16 | 0), (0x024, 0),
+          (0x300, 0), (0x304, 0xFFFFFFFF), (0x308, 0xFFFF0000),
+          (0x30C, 0xFF00FF00), (0x050, wb)], rot_pass=True)
+    check('OSG ROT_MODE 2, a 4-bit palette graphic 4x1: the buffer holds '
+          'its indexes turned 270 (a column, bottom to top)',
+          [qt.read(wb + 16 * v, 1)[0] for v in range(4)], [0, 3, 2, 1])
 
 
 def test_nt98323_dec(qemu):
@@ -6010,6 +8704,352 @@ def test_nt98323_dec(qemu):
               True)
         qt.writel(NA51068_DEC + 0x28DC, 0)
         check('and dropped with it', na51068_pending(qt, 27), False)
+    finally:
+        qt.close()
+
+
+
+def fake_ipcam():
+    """qemu-boot/fake-ipcam.py: its synthetic H.264 (H264Pattern)."""
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(
+        __file__)), '../../qemu-boot'))
+    import importlib
+    sys.dont_write_bytecode = True
+    return importlib.import_module('fake-ipcam')
+
+
+def qemu_log(qt):
+    """What QEMU logged so far (-d guest_errors goes to its stderr)."""
+    return open(os.path.join(qt.dir, 'qemu.err')).read()
+
+
+def test_h26xdec_check_h264(qemu, machine, dec):
+    """The decoder checks an H.264 job's register image against its access
+    unit (nvt-h26xdec-check.c): the picture size, sequence and picture
+    words, the POC, the reference table and list against the stream's
+    decoded pictures.  A wrong word ends the job with 0x103C bit 2 (error)
+    instead of done and 0x1098 = 0x80000000 | the offset."""
+    print('%s: H.264 register image checked against the bitstream'
+          % machine)
+    qt = QTest(qemu, machine, ['-d', 'guest_errors'])
+    cam = fake_ipcam()
+    ll, desc, bs, tbl, lst = (0x01000000, 0x01010000, 0x01020000,
+                              0x01030000, 0x01031000)
+    frames = [0x01100000 + 0x10000 * i for i in range(8)]
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(au, out, poc, refs=(), muts=()):
+        """One picture as open_h26xdec programs it: out the buffer index,
+        refs the table entries (buffer index, poc) list 0 names in order."""
+        y = frames[out]
+        qt.write(bs, au)
+        qt.write(desc, struct.pack('<III', 1, bs, len(au)))
+        ents = [(frames[r], p) for r, p in refs] or [(y, poc)]
+        t = b''
+        for i in range(16):
+            a, p = ents[min(i, len(ents) - 1)]
+            t += struct.pack('<5I', p, p, a >> 3, (a + 64 * 48) >> 3,
+                             (a + 0x8000) >> 3)
+        qt.write(tbl, t)
+        qt.write(lst, bytes(range(len(refs))) + bytes(0x6C - len(refs)))
+        regs = {0x1004: 3 << 4 | 2 << 20, 0x1008: 64 << 16 | 64,
+                0x100C: 0xA009, 0x1010: 0x20, 0x1014: 0, 0x101C: poc,
+                0x1020: poc, 0x1024: tbl, 0x1028: lst, 0x102C: desc,
+                0x1030: len(au), 0x1040: y, 0x1044: y + 64 * 48,
+                0x1048: y + 0x8000, 0x180C: 0}
+        regs.update(muts)
+        qt.write(ll, cmd(0xC, 0, ll + 8) +
+                 b''.join(cmd(0, o, v) for o, v in regs.items()) +
+                 cmd(0, 0x103C, 0xFF) + cmd(0, 0x1000, 2) +
+                 cmd(0xC, 0, 0xFFFFFFF0))
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        r = (qt.readl(dec + 0x103C) & 0x1F, qt.readl(dec + 0x1098))
+        qt.writel(dec + 0x103C, 0x1F)
+        qt.writel(dec + 0x1848, 1)
+        return r
+
+    try:
+        gen = cam.H264Pattern(64, 48)
+        idr, p1, p2 = (gen.picture()[0] for _ in range(3))
+        ok = (1, 0)
+        check('an IDR whose words match its SPS / PPS: done',
+              job(idr, 0, 0), ok)
+        check('a P picture naming the IDR (POC 2, frame_num 1): done',
+              job(p1, 1, 2, [(0, 0)]), ok)
+        check('the next P with POC 6 (the stream says 4): an error, 0x1098 '
+              'names 0x101C', job(p2, 2, 6, [(1, 2)]),
+              (4, 0x80000000 | 0x101C))
+        check('and it is logged', 'top field order count: 0x6, the '
+              'bitstream gives 0x4' in qemu_log(qt), True)
+        check('a new IDR (a stream of its own) is fine again',
+              job(idr, 3, 0), ok)
+        check('its P naming a picture the stream never decoded (the table '
+              'entry at another buffer)', job(p1, 4, 2, [(5, 0)]),
+              (4, 0x80000000 | 0x1028))
+        job(idr, 3, 0)
+        check('a P written over the buffer of its own reference',
+              job(p1, 3, 2, [(3, 0)]), (4, 0x80000000 | 0x1040))
+        check('an IDR with the width 5 MBs (the SPS says 4)',
+              job(idr, 0, 0, muts={0x1004: 4 << 4 | 2 << 20}),
+              (4, 0x80000000 | 0x1004))
+        check('an IDR with POC type 0 in the sequence word (the SPS: 2)',
+              job(idr, 0, 0, muts={0x100C: 0xA001}),
+              (4, 0x80000000 | 0x100C))
+        check('an IDR with CABAC on in the picture word (the PPS: CAVLC)',
+              job(idr, 0, 0, muts={0x1010: 0x21}),
+              (4, 0x80000000 | 0x1010))
+        check('an IDR whose descriptor length 0x1030 is not its pieces\'',
+              job(idr, 0, 0, muts={0x1030: len(idr) + 4}),
+              (4, 0x80000000 | 0x1030))
+        check('the stream goes on from the last good IDR: its P is done',
+              job(p1, 1, 2, [(0, 0)]), ok)
+    finally:
+        qt.close()
+
+
+
+class Rbsp:
+    """Exp-Golomb reader over a NAL unit's payload (emulation removed)."""
+
+    def __init__(self, data):
+        out, z = bytearray(), 0
+        for b in data:
+            if z >= 2 and b == 3:
+                z = 0
+                continue
+            z = z + 1 if b == 0 else 0
+            out.append(b)
+        self.d, self.p = bytes(out), 0
+
+    def u(self, n):
+        v = 0
+        for _ in range(n):
+            v = v << 1 | (self.d[self.p >> 3] >> (7 - (self.p & 7)) & 1)
+            self.p += 1
+        return v
+
+    def ue(self):
+        z = 0
+        while not self.u(1):
+            z += 1
+        return (1 << z) - 1 + self.u(z)
+
+    def se(self):
+        k = self.ue()
+        return (k + 1) // 2 if k & 1 else -(k // 2)
+
+
+def hevc_nals(au):
+    """(type, payload after the 2-byte header) of each NAL unit."""
+    out, i = [], 0
+    while True:
+        i = au.find(b'\x00\x00\x01', i)
+        if i < 0:
+            return out
+        j = au.find(b'\x00\x00\x01', i + 3)
+        j = len(au) if j < 0 else j
+        out.append(((au[i + 3] >> 1) & 0x3F, au[i + 5:j]))
+        i += 3
+
+
+def hevc_st_rps(r, idx, sets):
+    """st_ref_pic_set(idx) of an SPS: its delta POCs (negative, positive)."""
+    if idx and r.u(1):                  # inter_ref_pic_set_prediction
+        ref = sets[idx - 1]
+        sign, absd = r.u(1), r.ue() + 1
+        drps = -absd if sign else absd
+        deltas = ref[0] + ref[1]
+        out = []
+        for j in range(len(deltas) + 1):
+            used = r.u(1)
+            use = used or r.u(1)
+            d = (deltas[j] if j < len(deltas) else 0) + drps
+            if use and d:
+                out.append(d)
+        return (sorted([d for d in out if d < 0], reverse=True),
+                sorted(d for d in out if d > 0))
+    nn, np_ = r.ue(), r.ue()
+    neg, pos, poc = [], [], 0
+    for _ in range(nn):
+        poc -= r.ue() + 1
+        neg.append(poc)
+        r.u(1)
+    poc = 0
+    for _ in range(np_):
+        poc += r.ue() + 1
+        pos.append(poc)
+        r.u(1)
+    return neg, pos
+
+
+def hevc_intra_words(au):
+    """The register image words of an H.265 IDR (no references, no tiles,
+    no scaling lists): x265's SPS / PPS parsed as nvt-h26xdec-check.c's
+    reading of docs/h26xdec-h265.md says."""
+    sps = pps = None
+    for t, d in hevc_nals(au):
+        if t == 33:
+            sps = Rbsp(d)
+        elif t == 34:
+            pps = Rbsp(d)
+    r = sps
+    r.u(4)
+    maxsub = r.u(3)
+    r.u(1)
+    r.u(8 + 32 + 4 + 32 + 12 + 8)
+    assert maxsub == 0
+    r.ue()
+    assert r.ue() == 1                  # 4:2:0
+    w, h = r.ue(), r.ue()
+    if r.u(1):
+        [r.ue() for _ in range(4)]
+    r.ue()
+    r.ue()
+    mpl = r.ue()
+    r.u(1)                              # sub-layer ordering: one layer
+    r.ue(), r.ue(), r.ue()
+    min_cb, diff_cb, min_tb, diff_tb = r.ue(), r.ue(), r.ue(), r.ue()
+    dinter, dintra = r.ue(), r.ue()
+    assert not r.u(1)                   # no scaling lists
+    amp, sao, pcm = r.u(1), r.u(1), r.u(1)
+    assert not pcm
+    nst = r.ue()
+    sets = []
+    for i in range(nst):
+        sets.append(hevc_st_rps(r, i, sets))
+    ltp = r.u(1)
+    nlt = 0
+    if ltp:
+        nlt = r.ue()
+        for _ in range(nlt):
+            r.u(mpl + 4)
+            r.u(1)
+    tmvp, sis = r.u(1), r.u(1)
+    q = pps
+    q.ue()
+    q.ue()
+    dep, outf, extra = q.u(1), q.u(1), q.u(3)
+    sdh, cabi = q.u(1), q.u(1)
+    l0, l1, qp = q.ue(), q.ue(), q.se()
+    cip, tskip, cuqp = q.u(1), q.u(1), q.u(1)
+    cudepth = q.ue() if cuqp else 0
+    cb, cr = q.se(), q.se()
+    slcqo, wp, wbp, tqb, tiles, wpp = (q.u(1) for _ in range(6))
+    assert not tiles
+    lfs = q.u(1)
+    dfc = q.u(1)
+    dfo = dfd = beta = tc = 0
+    if dfc:
+        dfo, dfd = q.u(1), q.u(1)
+        if not dfd:
+            beta, tc = q.se(), q.se()
+    log2ctb = min_cb + 3 + diff_cb
+    ctb = 1 << log2ctb
+    pic = ((w + ctb - 1) // ctb) * ((h + ctb - 1) // ctb)
+    return {0x004: w | h << 16,
+            0x00C: min_cb | (log2ctb - 3) << 4 | min_tb << 8 |
+            (min_tb + diff_tb) << 12 | dinter << 24 | dintra << 28,
+            0x014: (qp & 0x3F) | tskip << 6 | cuqp << 7 | cudepth << 8 |
+            slcqo << 11 | (cb & 0x1F) << 12 | (cr & 0x1F) << 20 |
+            ((qp >> 6) & 1) << 25,
+            0x018: wp | wbp << 1 | outf << 2 | tqb << 3 | dep << 4 |
+            wpp << 5 | tiles << 7,
+            0x088: lfs << 1 | dfc << 2 | dfo << 3 | dfd << 4 |
+            (beta & 0xF) << 8 | (tc & 0xF) << 12,
+            0x0D0: (pic - 1).bit_length() if pic > 1 else 0,
+            0x0F4: pic - 1,
+            0x0FC: (cb & 0x1F) | (cr & 0x1F) << 5 | sis << 10 | extra << 11,
+            0x010: amp | sao << 1 | ltp << 3 | tmvp << 4 | sdh << 5 |
+            cabi << 6 | cip << 7 | (l0 & 0xF) << 8 | (l1 & 0xF) << 12 |
+            nst << 16 | nlt << 24 | 1 << 30,
+            '_w': w, '_h': h, '_ctb': ctb, '_mpl': mpl}
+
+
+def test_h26xdec_check_h265(qemu, machine, dec):
+    """The H.265 image check: an x265 IDR as the drivers program it (its
+    SPS / PPS words in both stages, POC 0, no references) is done; a wrong
+    size, POC, CTB count or a reference list on a picture without
+    references makes 0x211C name the word."""
+    print('%s: H.265 register image checked against the bitstream' % machine)
+    if not shutil.which('ffmpeg'):
+        print('  no ffmpeg, skipped')
+        return
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'lavfi', '-i',
+                        'testsrc=size=128x64:rate=25', '-frames:v', '1',
+                        '-pix_fmt', 'yuv420p', '-c:v', 'libx265',
+                        '-x265-params', 'log-level=error', '-f', 'hevc',
+                        '-'], capture_output=True)
+    if r.returncode or not r.stdout:
+        print('  no libx265 in ffmpeg, skipped')
+        return
+    au = r.stdout
+    wd = hevc_intra_words(au)
+    qt = QTest(qemu, machine, ['-d', 'guest_errors'])
+    ll, tbl, bs, rpic, rl, y = (0x01000000, 0x01010000, 0x01020000,
+                                0x01030000, 0x01031000, 0x01100000)
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(muts=(), rlist=bytes(24)):
+        qt.write(bs, au)
+        qt.write(tbl, struct.pack('<5I', 1, bs, len(au), 0, 0))
+        qt.write(rpic, bytes(256))
+        qt.write(rl, rlist)
+        img = {0x004: wd[0x004], 0x008: 1 | (wd['_mpl'] & 0xF) << 4,
+               0x00C: wd[0x00C],
+               0x010: wd[0x010],
+               0x014: wd[0x014], 0x018: wd[0x018], 0x088: wd[0x088],
+               0x0D0: wd[0x0D0], 0x0D4: 0, 0x0F4: wd[0x0F4],
+               0x0FC: wd[0x0FC], 0x098: rpic, 0x09C: rl}
+        xs = [(wd['_w'] + wd['_ctb'] - 1) // wd['_ctb'] * wd['_ctb'] >> 4] * 32
+        ys = [(wd['_h'] + wd['_ctb'] - 1) // wd['_ctb'] * wd['_ctb'] >> 4] * 64
+        for i in range(11):
+            img[0x01C + 4 * i] = sum((xs[3 * i + k] & 0x1FF) << (9 * k)
+                                     for k in range(3) if 3 * i + k < 32)
+        for i in range(16):
+            img[0x048 + 4 * i] = sum((ys[4 * i + k] & 0xFF) << (8 * k)
+                                     for k in range(4))
+        lst = cmd(0xC, 0, ll + 8)
+        for base in (0x2000, 0x2800):
+            for off, val in img.items():
+                lst += cmd(0, base + off, val)
+        poc = dict(muts).pop('poc', 0)
+        lst += cmd(0, 0x2094, tbl) + cmd(0, 0x288C, poc) + \
+            cmd(0, 0x28B8, y) + cmd(0, 0x28BC, y + 128 * 64) + \
+            cmd(0, 0x28C0, 256 << 16 | 256) + cmd(0, 0x20EC, len(au))
+        for off, val in muts:
+            if off != 'poc':
+                lst += cmd(0, off, val)
+        lst += cmd(0, 0x2000, 0xE) + cmd(0, 0x2800, 6) + \
+            cmd(0xC, 0, 0xFFFFFFF0)
+        qt.write(ll, lst)
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        e = qt.readl(dec + 0x211C)
+        qt.writel(dec + 0x2800, 0x10000)
+        qt.writel(dec + 0x2000, 0x10000)
+        return e
+
+    try:
+        check('an x265 IDR, its words as the drivers program them: no error '
+              'in 0x211C', job(), 0)
+        check('the width one CTB wider in BIN 0x004: 0x211C names it',
+              job([(0x2804, wd[0x004] + wd['_ctb'])]), 0x80000000 | 0x2804)
+        check('POC 1 for the IDR (BIN 0x08C)', job([('poc', 1)]),
+              0x80000000 | 0x288C)
+        check('the CTB count 0x0F4 one short in AD',
+              job([(0x20F4, wd[0x0F4] - 1)]), 0x80000000 | 0x20F4)
+        check('a picture without references whose list names entry 1',
+              job(rlist=b'\x01' + bytes(23)), 0x80000000 | 0x289C)
+        check('and it is logged', 'list 0 slot 0 of a picture without '
+              'references' in qemu_log(qt), True)
+        check('the IDR right again: no error', job(), 0)
     finally:
         qt.close()
 
@@ -6081,6 +9121,409 @@ def test_nt98323_dei321(qemu):
         qt.writel(d + 0x01C, 5)         # the ISR's write-back
         check('DEI321: status written back, line low',
               (qt.readl(d + 0x01C), qt.irqs.get(0)), (0, False))
+    finally:
+        qt.close()
+
+
+NA51068_TSE = 0xFE6E0000
+
+
+def ts_packet(pid, cc, payload=None, afc=1, aflen=0, sync=0x47, tei=False,
+              fill=0):
+    """One 188-byte transport-stream packet: header, an adaptation field
+    of aflen bytes (afc 2 / 3), the payload (filler bytes by default)."""
+    head = bytes([sync, (0x80 if tei else 0) | pid >> 8, pid & 0xFF,
+                  afc << 4 | (cc & 0xF)])
+    body = b''
+    if afc & 2:
+        body += bytes([aflen]) + bytes([0xFF] * aflen)
+    room = 188 - 4 - len(body)
+    if payload is None:
+        payload = bytes((fill + i) & 0xFF for i in range(max(room, 0)))
+    return (head + body + payload)[:188].ljust(188, b'\xff')
+
+
+def ts_payload(pkt):
+    afc = pkt[3] >> 4 & 3
+    if not afc & 1:
+        return b''
+    return pkt[5 + pkt[4]:] if afc & 2 else pkt[4:]
+
+
+def test_nt98323_tse(qemu):
+    """NA51068's TS demuxer the way nvt_tse.ko drives it: PID filters,
+    payloads to per-filter outputs, input and output block lists fed from
+    the interrupt, continuity / TEI / sync / adaptation errors."""
+    print('nt98323: TSE (TS demuxer): filters, block lists, errors')
+    qt = QTest(qemu, 'nt98323', [])
+    t = NA51068_TSE
+    try:
+        qt.cmd('irq_intercept_out /machine/tse sysbus-irq')
+        check('TSE: the sync byte 0x47 out of reset', qt.readl(t + 0x18),
+              0x47)
+
+        def filt(n, pid, en=True, mode=False, cc=0):
+            qt.writel(t + 0x100 + 4 * n, pid | en << 16 | mode << 17 |
+                      cc << 24)
+
+        def out(n, addr, size):
+            qt.writel(t + 0x180 + 4 * n, addr)
+            qt.writel(t + 0x200 + 4 * n, size)
+
+        def start(addr, size, last=True, en0=1, en1=0, errs=0):
+            for r in (0x88, 0x8C, 0xB0, 0xB4, 0xB8, 0xBC, 0xD0):
+                qt.writel(t + r, 0xFFFFFFFF)
+            for r in (0xA0, 0xA4, 0xA8, 0xAC, 0xC0):
+                qt.writel(t + r, errs)
+            qt.writel(t + 0x40, addr)
+            qt.writel(t + 0x50, size)
+            qt.writel(t + 0x84, en1)
+            qt.writel(t + 0x80, en0)
+            qt.writel(t + 0x00, 1 | last << 1)
+
+        src, o0, o1 = 0x1000000, 0x1100000, 0x1200000
+        # 1. one block, two filters, PIDs 0x100 / 0x101 alternating, a
+        #    third PID nobody wants
+        pkts = [ts_packet((0x100, 0x101, 0x1FFF)[i % 3], i // 3, fill=i * 3)
+                for i in range(9)]
+        qt.write(src, b''.join(pkts))
+        for a in (o0, o1):
+            qt.write(a, b'\0' * 2048)
+        filt(0, 0x100)
+        filt(1, 0x101)
+        out(0, o0, 2048)
+        out(1, o1, 2048)
+        start(src, len(pkts) * 188)
+        check('TSE: running (OP_CTRL START) until the engine has worked',
+              (qt.readl(t) & 1, qt.irqs.get(0, False)), (1, False))
+        qt.step(100000)
+        want0 = b''.join(ts_payload(p) for p in pkts[0::3])
+        want1 = b''.join(ts_payload(p) for p in pkts[1::3])
+        check('TSE: complete (INTSTS0 bit 0), the line up, START clear',
+              (qt.readl(t + 0x88), qt.irqs.get(0), qt.readl(t) & 1),
+              (1, True, 0))
+        check('TSE: filter 0 got the payloads of PID 0x100 in order',
+              qt.read(o0, len(want0) + 4), want0 + b'\0' * 4)
+        check('TSE: filter 1 those of PID 0x101',
+              qt.read(o1, len(want1)), want1)
+        check('TSE: OUT_TOTAL 0 / 1: 3 x 184 bytes',
+              (qt.readl(t + 0x280), qt.readl(t + 0x284)), (552, 552))
+        check('TSE: FILTER [31:28]: the last continuity counters (2), no '
+              'errors', (qt.readl(t + 0x100) >> 28, qt.readl(t + 0x104) >> 28,
+                         qt.readl(t + 0xB0)), (2, 2, 0))
+        qt.writel(t + 0x88, 1)
+        check('TSE: complete written back, the line low',
+              qt.irqs.get(0), False)
+
+        # 2. the input in three blocks split inside packets, the output
+        #    of filter 0 in blocks of 256 / 200 / the rest, fed as the
+        #    ISR feeds them
+        pkts = [ts_packet(0x100, i, fill=i * 5) for i in range(6)]
+        data = b''.join(pkts)
+        blocks = [(src, 400), (src + 0x10000, 500),
+                  (src + 0x20000, len(data) - 900)]
+        pos = 0
+        for a, n in blocks:
+            qt.write(a, data[pos:pos + n])
+            pos += n
+        outs = [(o0, 256), (o0 + 0x1000, 200), (o0 + 0x2000, 4096)]
+        filt(1, 0x101, en=False)
+        out(0, *outs[0])
+        start(blocks[0][0], blocks[0][1], last=False, en0=3, en1=1)
+        events, nin, nout, totals = [], 1, 1, []
+        for _ in range(40):
+            qt.step(100000)
+            s0, s1 = qt.readl(t + 0x88), qt.readl(t + 0x8C)
+            if s1 & 1:
+                totals.append(qt.readl(t + 0x280))
+                qt.writel(t + 0x8C, 1)
+                out(0, *outs[nout])
+                nout += 1
+                qt.writel(t + 0x14, 1)
+                events.append('full')
+            if s0 & 2:
+                qt.writel(t + 0x88, 2)
+                qt.writel(t + 0x40, blocks[nin][0])
+                qt.writel(t + 0x50, blocks[nin][1])
+                last = nin == len(blocks) - 1
+                if last:
+                    qt.writel(t + 0x80, 1)
+                qt.writel(t + 0x00, qt.readl(t) | 0x10 | last << 1)
+                nin += 1
+                events.append('in')
+            if s0 & 1:
+                events.append('done')
+                break
+        want = b''.join(ts_payload(p) for p in pkts)
+        got = b''.join(qt.read(a, n) for a, n in outs)
+        check('TSE: two input ends, two outputs full, then complete',
+              (events.count('in'), events.count('full'), events[-1]),
+              (2, 2, 'done'))
+        check('TSE: a full block holds its limit (OUT_TOTAL 256, 200)',
+              totals, [256, 200])
+        check('TSE: the payloads run on across the input and output blocks',
+              got[:len(want)], want)
+        check('TSE: OUT_TOTAL of the last block, the rest',
+              qt.readl(t + 0x280), len(want) - 456)
+
+        # 3. adaptation fields, a block filled exactly, the counter of a
+        #    packet without payload
+        pkts = [ts_packet(0x100, 0, afc=3, aflen=10, fill=1),
+                ts_packet(0x100, 0, afc=2, aflen=183),
+                ts_packet(0x100, 1, afc=3, aflen=0, fill=2),
+                ts_packet(0x100, 2, fill=3)]
+        want = b''.join(ts_payload(p) for p in pkts)
+        qt.write(src, b''.join(pkts))
+        out(0, o1, len(want))
+        start(src, 4 * 188, en1=1)
+        qt.step(100000)
+        check('TSE: payloads after the adaptation fields, none from an '
+              'adaptation-only packet', qt.read(o1, len(want)), want)
+        check('TSE: an exactly filled block completes, no full, no error',
+              (qt.readl(t + 0x88), qt.readl(t + 0x8C), qt.readl(t + 0x280),
+               qt.readl(t + 0xB0)), (1, 0, len(want), 0))
+
+        # 4. errors, each flagged for its filter and the packet dropped
+        filt(1, 0x101)
+        out(1, o1 + 0x1000, 4096)
+        pkts = [ts_packet(0x100, 0, fill=10),
+                ts_packet(0x100, 1, sync=0x48),
+                ts_packet(0x101, 0, tei=True),
+                ts_packet(0x101, 1, afc=0),
+                ts_packet(0x100, 1, afc=3, aflen=190),
+                ts_packet(0x100, 3, fill=20),        # 2 is missing
+                ts_packet(0x101, 5, fill=30)]
+        qt.write(src, b''.join(pkts))
+        out(0, o0, 4096)
+        start(src, len(pkts) * 188, errs=0x3)
+        qt.step(100000)
+        check('TSE: sync byte error (INTSTS4) for filter 0',
+              qt.readl(t + 0xB8), 1)
+        check('TSE: transport error (INTSTS3) and adaptation control 0 '
+              '(INTSTS5) for filter 1', (qt.readl(t + 0xB4),
+                                         qt.readl(t + 0xBC)), (2, 2))
+        check('TSE: adaptation length error (INTSTS6) for filter 0',
+              qt.readl(t + 0xD0), 1)
+        check('TSE: continuity error (INTSTS2) for filter 0 only (filter 1 '
+              'starts at its first good packet)', qt.readl(t + 0xB0), 1)
+        check('TSE: only the good packets\' payloads are kept',
+              (qt.readl(t + 0x280), qt.readl(t + 0x284),
+               qt.read(o0, 368) == ts_payload(pkts[0]) + ts_payload(pkts[5])),
+              (368, 184, True))
+        check('TSE: an enabled error raises the line', qt.irqs.get(0), True)
+        for r in (0x88, 0xB0, 0xB4, 0xB8, 0xBC, 0xD0):
+            qt.writel(t + r, 0xFFFFFFFF)
+        check('TSE: written back, the line low', qt.irqs.get(0), False)
+
+        # 5. the continuity mode: the first counter checked against [27:24]
+        filt(0, 0x100, mode=True, cc=4)
+        filt(1, 0x101, mode=True, cc=7)
+        qt.write(src, ts_packet(0x100, 4) + ts_packet(0x101, 6))
+        start(src, 2 * 188)
+        qt.step(100000)
+        check('TSE: continuity mode: 4 expected and seen, 7 expected and 6 '
+              'seen', (qt.readl(t + 0xB0), qt.readl(t + 0x104) >> 28), (2, 6))
+    finally:
+        qt.close()
+
+
+def dei_model(T, B, RT, RB, w, h, glb, fmt, die, a8, b4, v70):
+    """The model's deinterlace (nvt_dei_job): destination rows, and the
+    fields after TMNR.  T, B, RT, RB: lists of 2 w-byte rows (4:2:2)."""
+    T, B = [bytearray(r) for r in T], [bytearray(r) for r in B]
+    ref = RT is not None
+    if glb & 1 and ref:
+        k = v70 >> 24 & 0xF
+        for cur, rf in ((T, RT), (B, RB)):
+            for r in range(len(cur)):
+                for i in range(2 * w):
+                    thr = (v70 & 0xFF if i & 1 else
+                           (v70 >> 16) & 0xFF if i & 2 else (v70 >> 8) & 0xFF)
+                    d = rf[r][i] - cur[r][i]
+                    if thr and abs(d) < thr:
+                        q = d * k * (thr - abs(d))
+                        cur[r][i] += int(q / (thr * (k + 1)))
+    spdi, tmndi = bool(glb & 2), bool(glb & 4)
+    bob = not die & 1 << 17 and (spdi or tmndi) and bool(die & 1 << 16)
+    weave = not bob and (not (spdi or tmndi) or bool(die & 1 << 17) or
+                         not die & 0x3FF)
+    md_th, smd_th, ela_l = a8 >> 16 & 0xFF, a8 >> 8 & 0xFF, b4 >> 8 & 0xFF
+    n = (h + 1) // 2
+
+    def px(row, x, c):
+        return row[min(max(x, 0), w - 1) * 2 + c]
+
+    def interp(u, d, x):
+        best, bd = 0, abs(px(u, x, 1) - px(d, x, 1))
+        if spdi and bd > ela_l:
+            for k in (-1, 1):
+                diff = abs(px(u, x - k, 1) - px(d, x + k, 1))
+                if diff < bd:
+                    bd, best = diff, k
+        return (px(u, x - best, 1) + px(d, x + best, 1) + 1) // 2
+    out = []
+    for r in range(h):
+        k = r // 2
+        u, d, bo = T[k], T[min(k + 1, n - 1)], B[k]
+        if not r & 1 or weave:
+            out.append(bytes(bo if r & 1 else u))
+            continue
+        line = bytearray(2 * w)
+        for x in range(0, w, 2):
+            mv = [False, False]
+            for c in range(2):
+                i = (x + c) * 2 + 1
+                comb = abs(bo[i] - (u[i] + d[i] + 1) // 2) - abs(u[i] - d[i]) // 2
+                if bob:
+                    mv[c] = True
+                elif tmndi and ref:
+                    mv[c] = (abs(bo[i] - RB[k][i]) > md_th or
+                             abs(u[i] - RT[k][i]) > md_th or
+                             bool(die & 8) and comb > smd_th)
+                else:
+                    mv[c] = comb > md_th
+                line[i] = interp(u, d, x + c) if mv[c] else bo[i]
+            for c in (0, 2):
+                i = x * 2 + c
+                line[i] = (u[i] + d[i] + 1) // 2 if mv[0] or mv[1] else bo[i]
+        out.append(bytes(line))
+    return out, T, B
+
+
+def dei_pixel_tests(qt, d, irq, name, ll_hi):
+    """The deinterlace and TMNR of an engine with the DEI321 register file
+    (NA51068's DEI321, NA51103's DEI), as the drivers program them."""
+    w, fh = 64, 8
+    h = 2 * fh
+    top, bot, rtop, rbot, wtop, wbot, dst, ll = (
+        0x1000000, 0x1100000, 0x1200000, 0x1300000, 0x1400000, 0x1500000,
+        0x1600000, 0x1700000)
+
+    def frame_px(x, y):
+        """A progressive picture: a linear ramp, Cb by the line."""
+        return [0x50 + y, (x + 2 * y) & 0xFF, 0x90, (x + 1 + 2 * y) & 0xFF]
+
+    def field(f, block=None):
+        rows = []
+        for r in range(fh):
+            y = 2 * r + f
+            row = bytearray()
+            for x in range(0, w, 2):
+                row += bytes(frame_px(x, y))
+            if block and block[2] <= r < block[3]:
+                for x in range(block[0], block[1]):
+                    row[x * 2 + 1] = 0xEB
+            rows.append(bytes(row))
+        return rows
+
+    def put(a, rows):
+        qt.write(a, b''.join(rows))
+
+    def job(glb, fmt=0, die=0, a8=0x0A2828, b4=0x143C, v70=0x030C0C14, ref=False):
+        regs = [(0x004, glb), (0x008, fmt), (0x070, v70), (0x0A4, die),
+                (0x0A8, a8), (0x0B4, b4),
+                (0x110, fh << 16 | w), (0x114, fh << 16 | w), (0x118, 0),
+                (0x11C, fh << 16 | w), (0x120, fh << 16 | w), (0x124, 0),
+                (0x128, fh << 16 | w), (0x12C, fh << 16 | w), (0x130, 0),
+                (0x134, h << 16 | w), (0x138, h << 16 | w), (0x13C, 0),
+                (0x150, top), (0x154, bot),
+                (0x158, rtop if ref else 0), (0x15C, rbot if ref else 0),
+                (0x160, wtop if ref else 0), (0x164, wbot if ref else 0),
+                (0x178, dst), (0x17C, 0)]
+        if ll_hi:
+            regs += [(0x1D0 + 4 * i, 0) for i in range(12)]
+        qt.write(dst, bytes(w * h * 2))
+        qt.write(ll, dei321_cmds(regs))
+        qt.writel(d + 0x01C, 5)
+        qt.writel(d + 0x180, ll)
+        if ll_hi:
+            qt.writel(d + 0x200, 0)
+        qt.writel(d + 0x000, 0x80000000)
+        qt.step(2000000)
+        qt.writel(d + 0x01C, 5)
+        return [qt.read(dst + y * w * 2, w * 2) for y in range(h)]
+
+    prog = [bytes(sum((frame_px(x, y) for x in range(0, w, 2)), []))
+            for y in range(h)]
+    blk = (16, 32, 2, 5)                # x 16..31, bottom rows 2..4
+    T, B = field(0), field(1, blk)
+    put(top, T)
+    put(bot, B)
+    DIE = 0x3FF
+    got = job(0x0A, die=DIE)
+    check('%s: motion-adaptive: the static ramp woven, the block the bottom '
+          'field alone has interpolated away: the progressive picture' % name,
+          got == prog, True)
+    check('%s: the same as the model\'s reference' % name,
+          got == dei_model(T, B, None, None, w, h, 0x0A, 0, DIE, 0x0A2828,
+                           0x143C, 0)[0], True)
+    got = job(0x0A, die=DIE | 1 << 17)
+    check('%s: all static: a weave, the block in the odd rows' % name,
+          (got[5][16 * 2 + 1], got[5][15 * 2 + 1], got[4] == prog[4]),
+          (0xEB, prog[5][15 * 2 + 1], True))
+    got = job(0x0A, die=1 << 16)
+    check('%s: all motion: bob, the last odd row its top row (no row below)'
+          % name, (got[1:h - 1] == prog[1:h - 1], got[h - 1] == prog[h - 2]),
+          (True, True))
+    # ELA: a steep edge, the diagonal neighbours
+    rng = random.Random(6)
+    T = [bytes(rng.randrange(256) for _ in range(2 * w)) for _ in range(fh)]
+    B = [bytes(rng.randrange(256) for _ in range(2 * w)) for _ in range(fh)]
+    put(top, T)
+    put(bot, B)
+    for glb, die in ((0x0A, 1 << 16), (0x0A, DIE), (0x0C, DIE)):
+        got = job(glb, die=die)
+        check('%s: random fields, 0x004 %#x, 0x0A4 %#x: the model\'s ELA / '
+              'motion masks' % (name, glb, die), got ==
+              dei_model(T, B, None, None, w, h, glb, 0, die, 0x0A2828, 0x143C,
+                        0)[0], True)
+    # temporal DI: a static block with vertical detail stays woven
+    T, B = field(0), field(1, blk)
+    put(top, T)
+    put(bot, B)
+    put(rtop, T)
+    put(rbot, B)
+    got = job(0x0C | 0x2, die=DIE & ~8, ref=True)
+    check('%s: temporal DI, the reference the same picture: nothing moves, '
+          'the static block woven' % name,
+          (got[5][16 * 2 + 1], got == [T[y // 2] if y % 2 == 0 else B[y // 2]
+                                       for y in range(h)]), (0xEB, True))
+    got = job(0x0C | 0x2, die=DIE, ref=True)
+    check('%s: temporal DI with the strong-motion detector: the block\'s comb '
+          'above its threshold, interpolated' % name, got == prog, True)
+    # TMNR: toward a noisy reference, the result to the write reference
+    rng = random.Random(7)
+    RT = [bytes(max(0, min(255, b + rng.randrange(-30, 31))) for b in r) for r in T]
+    RB = [bytes(max(0, min(255, b + rng.randrange(-30, 31))) for b in r) for r in B]
+    put(rtop, RT)
+    put(rbot, RB)
+    qt.write(wtop, bytes(fh * w * 2))
+    qt.write(wbot, bytes(fh * w * 2))
+    got = job(0x01 | 0x08, fmt=1, ref=True)
+    out, FT, FB = dei_model(T, B, RT, RB, w, h, 0x09, 1, 0, 0x0A2828, 0x143C,
+                            0x030C0C14)
+    check('%s: TMNR (Y / Cb / Cr variance 20 / 12 / 12, k 3): the woven '
+          'fields filtered toward the reference' % name,
+          (got == out, out != [T[y // 2] if y % 2 == 0 else B[y // 2]
+                               for y in range(h)]), (True, True))
+    check('%s: TMNR result written to the write reference' % name,
+          (qt.read(wtop, fh * w * 2) == b''.join(FT),
+           qt.read(wbot, fh * w * 2) == b''.join(FB)), (True, True))
+
+
+def test_dei_pixels(qemu, qemu_aarch64):
+    print('nt98323: DEI321 pixels: weave, motion-adaptive, bob, ELA, TMNR')
+    qt = QTest(qemu, 'nt98323', [])
+    try:
+        dei_pixel_tests(qt, NA51068_DEI321, None, 'DEI321', False)
+    finally:
+        qt.close()
+    if not os.path.exists(qemu_aarch64):
+        return
+    print('nt98331: DEI (kdrv_dei) pixels')
+    qt = QTest(qemu_aarch64, 'nt98331')
+    try:
+        dei_pixel_tests(qt, 0x2F0610000, None, 'DEI', True)
     finally:
         qt.close()
 
@@ -6799,6 +10242,117 @@ def monitor(sock_path, line):
     return out
 
 
+def ddc_nvt_i2c(qt, base, offset, n):
+    """n EDID bytes from offset over nvt-i2c (NA51103): the word offset
+    written, then a read; None when 0x50 does not answer."""
+    sts = i2c_write(qt, 0x50, [offset], base=base)
+    if sts & I2C_BERR:
+        return None
+    sts, data = i2c_read(qt, 0x50, n, base=base)
+    return data
+
+
+def ddc_ftiic(qt, base, offset, n):
+    """The same over FTIIC010 (NA51068)."""
+    if ftiic_byte(qt, 0xA0, start=True, base=base) & 0x40:
+        return None
+    ftiic_byte(qt, offset, base=base)
+    if ftiic_byte(qt, 0xA1, start=True, base=base) & 0x40:
+        return None
+    out = b''
+    for i in range(n):
+        ftiic_byte(qt, nak=i == n - 1, stop=i == n - 1, base=base)
+        out += bytes([qt.readl(base + 0x0C) & 0xFF])
+    return out
+
+
+def test_hdmi_hotplug(qemu, machine, hdmi, ddc_read, plugged, tmp):
+    """nvt-hdmi's monitor: hotplug and edid set at run time (HMP qom-set),
+    the status and interrupt bits nvt_hdmi20 takes, the EDID on the DDC
+    bus (nvt-hdmi-ddc at 0x50) answering only while a monitor is in, a
+    swap dropping hotplug for 200 ms"""
+    print('%s: HDMI hotplug and EDID (nvt-hdmi, nvt-hdmi-ddc)' % machine)
+    mon = os.path.join(tmp, machine + '-hdmi.mon')
+    qt = QTest(qemu, machine, ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+
+    def hpd():
+        return qt.readl(hdmi) >> 13 & 3
+
+    def edid(n=128, offset=0):
+        return ddc_read(qt, offset, n)
+
+    def edid_ok(b):
+        return b is not None and b[:8] == bytes([0] + [0xFF] * 6 + [0]) and \
+            sum(b[:128]) & 0xFF == 0
+
+    try:
+        qt.cmd('irq_intercept_out /machine/hdmi sysbus-irq')
+        check('at reset: hotplug %s' % ('on' if plugged else 'off'),
+              hpd(), 3 if plugged else 0)
+        check('the DDC answers only with a monitor in',
+              edid_ok(edid()), plugged)
+        monitor(mon, 'qom-set /machine/hdmi hotplug off')
+        qt.writel(hdmi + 0x20, 0xFF)
+        qt.writel(hdmi + 0x24, 6)                   # hotplug, receiver sense
+        check('unplugged: bits 13 / 14 clear, no DDC',
+              (hpd(), edid()), (0, None))
+        monitor(mon, 'qom-set /machine/hdmi edid hdmi-1080p')
+        check('a new EDID while out: no interrupt',
+              (qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)), (0, False))
+        monitor(mon, 'qom-set /machine/hdmi hotplug on')
+        check('plugged in: bits 13 / 14, interrupt bits 1 and 2, the line',
+              (hpd(), qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)),
+              (3, 6, True))
+        qt.writel(hdmi + 0x20, 6)
+        check('written 1 to clear: the line drops',
+              (qt.readl(hdmi + 0x20) & 6, qt.irqs.get(0, False)), (0, False))
+        b = edid(256)
+        check('hdmi-1080p: two blocks, both checksums', (edid_ok(b),
+              b and b[126], b and sum(b[128:]) & 0xFF), (True, 1, 0))
+        dtd = b[54:72]
+        check('its preferred timing 1920x1080, 148.5 MHz',
+              (dtd[2] | (dtd[4] >> 4) << 8, dtd[5] | (dtd[7] >> 4) << 8,
+               dtd[0] | dtd[1] << 8), (1920, 1080, 14850))
+        check('the CEA block: VIC 16 native first, the HDMI VSDB',
+              (b[128], b[132] >> 5, b[133], bytes(b[134 + (b[132] & 31) - 1:
+                                                     134 + (b[132] & 31) + 3])),
+              (2, 2, 0x80 | 16, bytes([0x65, 0x03, 0x0C, 0x00])))
+        monitor(mon, 'qom-set /machine/hdmi edid dvi-1024x768')
+        check('another monitor while plugged in: hotplug drops at once, '
+              'with the interrupt', (hpd(), qt.readl(hdmi + 0x20) & 4,
+                                     edid()), (0, 4, None))
+        qt.writel(hdmi + 0x20, 6)
+        qt.step(199 * 1000 * 1000)
+        check('still out at 199 ms', hpd(), 0)
+        qt.step(2 * 1000 * 1000)
+        check('back at 200 ms, the interrupt again', (hpd(),
+              qt.readl(hdmi + 0x20) & 4, qt.irqs.get(0, False)), (3, 4, True))
+        b = edid()
+        dtd = b[54:72]
+        check('dvi-1024x768: one block, 1024x768, no extension',
+              (edid_ok(b), b[126], dtd[2] | (dtd[4] >> 4) << 8,
+               dtd[5] | (dtd[7] >> 4) << 8), (True, 0, 1024, 768))
+        qt.writel(hdmi + 0x20, 6)
+        monitor(mon, 'qom-set /machine/hdmi edid none')
+        qt.step(300 * 1000 * 1000)
+        check('edid none: plugged in, DDC silent', (hpd(), edid()),
+              (3, None))
+        monitor(mon, 'qom-set /machine/hdmi edid qemu')
+        qt.step(300 * 1000 * 1000)
+        b = edid()
+        dtd = b[54:72]
+        check('edid qemu: QEMU\'s generated EDID, 1280x800 preferred',
+              (edid_ok(b), dtd[2] | (dtd[4] >> 4) << 8,
+               dtd[5] | (dtd[7] >> 4) << 8), (True, 1280, 800))
+        out = monitor(mon, 'qom-set /machine/hdmi edid foo')
+        check('an unknown EDID is refused', 'Error' in out, True)
+        monitor(mon, 'qom-set /machine/hdmi hotplug off')
+        check('unplugged again: interrupt bit 2', (hpd(),
+              qt.readl(hdmi + 0x20) & 4), (0, 4))
+    finally:
+        qt.close()
+
+
 def test_imx415_power(qemu, tmp):
     """OpenIPC/firmware#1889: the XM IVG-N8S IMX415 answers only with XCLR
     (S_GPIO 1) high and its INCK gate (CLK_EN0 bit 2) open, and keeps that
@@ -6988,10 +10542,98 @@ def test_loader_models(qemu, tmp):
         qt.close()
 
 
+def ddr_phy(qt, phy):
+    """page select, a lane's gate (position coarse * 16 + ((fine - 13) &
+    15)), a register of the paged PHY at phy"""
+    def page(n):
+        qt.writel(phy + 0x3F8, n)
+
+    def gate(lane, pos):
+        coarse, fine = pos >> 4, ((pos & 15) + 13) & 15
+        sh = lane % 2 * 4
+        page(2)
+        r = phy + (0xBB + lane // 2) * 4
+        qt.writel(r, (qt.readl(r) & ~(0xF << sh)) | coarse << sh)
+        page(0)
+        r = phy + (0xD2 + lane // 2) * 4
+        qt.writel(r, (qt.readl(r) & ~(0xF << sh)) | fine << sh)
+
+    def reg(p, n):
+        page(p)
+        return qt.readl(phy + 4 * n)
+    return page, gate, reg
+
+
+def test_ddr_window(qemu, qemu_aarch64):
+    """nvt-ddrc's results follow its good window (gate-lo / gate-hi): QSEN
+    matches and finds its edge inside it, psdk passes when there is one,
+    the testers fail when a trained lane is outside it; an empty window is
+    DRAM that cannot be read back."""
+    print('nvt-ddrc: the good window, and a failing DRAM')
+    if os.path.exists(qemu_aarch64):
+        qt = QTest(qemu_aarch64, 'nt98332',
+                   ['-global', 'nvt-ddrc.gate-lo=0x20',
+                    '-global', 'nvt-ddrc.gate-hi=0x40'])
+        try:
+            page, gate, reg = ddr_phy(qt, 0x2F00E8000)
+            gate(0, 0x28)
+            got = (reg(3, 0x71), reg(0, 0xB6) & 1)
+            gate(0, 0x30)
+            got += (reg(3, 0x71), reg(0, 0xB6) & 1)
+            gate(0, 0x58)
+            got += (reg(3, 0x71),)
+            check('NA51103, window 0x20..0x40: matched at 0x28 (level 1) '
+                  'and 0x30 (level 0, past the middle), not at 0x58', got,
+                  (0xFF, 1, 0xFF, 0, 0))
+            check('lane 0 trained at 0x58: the tester fails',
+                  qt.readl(0x2F00A80A0) & 3, 2)
+            gate(0, 0x38)
+            check('at 0x38: it passes', qt.readl(0x2F00A80A0) & 3, 1)
+        finally:
+            qt.close()
+        qt = QTest(qemu_aarch64, 'nt98332',
+                   ['-global', 'nvt-ddrc.gate-lo=0x100',
+                    '-global', 'nvt-ddrc.gate-hi=0'])
+        try:
+            page, gate, reg = ddr_phy(qt, 0x2F00E8000)
+            matched = []
+            for pos in range(0, 0x100, 8):
+                gate(0, pos)
+                matched.append(reg(3, 0x71))
+            check('NA51103, no window: nothing ever matches',
+                  sorted(set(matched)), [0])
+            check('psdk: 0x01 not 0x78, error counts, 0x06 bit 7 set',
+                  (reg(3, 0x01), reg(3, 0x02), reg(3, 0x06) & 0x80),
+                  (0, 0xFF, 0x80))
+            check('the tester fails', qt.readl(0x2F00A80A0) & 3, 2)
+        finally:
+            qt.close()
+    for extra, good in (([], True), (['-global', 'nvt-ddrc.gate-lo=0x100',
+                                      '-global', 'nvt-ddrc.gate-hi=0'],
+                                     False)):
+        qt = QTest(qemu, 'nt98323', extra)
+        try:
+            page, gate, reg = ddr_phy(qt, 0xFC408000)
+            page(3)
+            qt.writel(0xFC408000, 3)
+            check('NA51068 (%s): psdk %s' %
+                  ('default' if good else 'no window',
+                   'passes' if good else 'fails'),
+                  (reg(3, 0x00) & 0x80, reg(3, 0x01), reg(3, 0x02)),
+                  (0x80, 0x78, 0) if good else (0x80, 0, 0xFF))
+            check('NA51068: QSEN\'s burst read-back of the pattern 0xAA %s'
+                  % ('echoed' if good else 'not echoed'),
+                  [reg(3, r) for r in range(0x70, 0x74)],
+                  [0xFF, 0, 0xFF, 0] if good else [0] * 4)
+        finally:
+            qt.close()
+
+
 def test_na51103_loader_models(qt):
     """NA51103's real-loader models: QSEN's per-lane compare and gate level,
-    the DRAM arbiters' testers, the 64-bit read of the BL31 entry."""
-    print('nt98332: QSEN read-gate training, DRAM testers, TOP 64-bit')
+    the per-lane sweep (psdk), the DRAM arbiters' testers following the
+    trained lanes, the 64-bit read of the BL31 entry."""
+    print('nt98332: QSEN read-gate training, psdk, DRAM testers, TOP 64-bit')
     phy = 0x2F00E8000
     def page(n):
         qt.writel(phy + 0x3F8, n)
@@ -7019,10 +10661,25 @@ def test_na51103_loader_models(qt):
     page(3)
     check('QSEN: past the edge, still matched, the level 0',
           (qt.readl(phy + 0x79 * 4), b6), (0xFF, 0))
+    # lanes 0 and 1 trained (their compares read): both in the window
+    gate(0, 5, 5)
     for base in (0x2F00A0000, 0x2F0110000, 0x2F0510000):
         qt.writel(base + 0x805C, 7)
         check('DRAM tester at 0x%X: started, done and passed' % base,
               (qt.readl(base + 0x805C), qt.readl(base + 0x80A0) & 3), (0, 1))
+    gate(0, 0xC, 5)
+    check('a trained lane left outside the window (0xC8): the tester fails',
+          qt.readl(0x2F00A0000 + 0x80A0) & 3, 2)
+    gate(0, 5, 5)
+    check('back inside: it passes', qt.readl(0x2F00A0000 + 0x80A0) & 3, 1)
+    page(3)
+    qt.writel(phy + 0x00, 3)
+    check('psdk (page 3 0x00 [1:0]): done, 0x01 = 0x78, no errors, 0x06 '
+          'bit 7 clear', (qt.readl(phy) & 0x80, qt.readl(phy + 4),
+                          [qt.readl(phy + 4 * r) for r in range(2, 6)],
+                          qt.readl(phy + 6 * 4) & 0x80),
+          (0x80, 0x78, [0] * 4, 0))
+    page(0)
     qt.writel(0x2F0011200, 0x01F00000)
     qt.writel(0x2F0011204, 0x2)
     check('TOP 0x1200: one 64-bit load reads both words',
@@ -7177,6 +10834,194 @@ def test_na51103_hwcopy(qt):
           (1, 0, True, 0, 0, False))
 
 
+def jpeg_segments(jpg):
+    """DQT (zig-zag), DHT by class | id, SOS component tables, DRI and
+    where the scan starts"""
+    q, dht, comps, pos, dri = {}, {}, [], 2, 0
+    while pos < len(jpg):
+        m, ln = jpg[pos + 1], int.from_bytes(jpg[pos + 2:pos + 4], 'big')
+        seg = jpg[pos + 4:pos + 2 + ln]
+        if m == 0xDB:
+            o = 0
+            while o < len(seg):
+                q[seg[o] & 3] = seg[o + 1:o + 65]
+                o += 65
+        elif m == 0xC4:
+            o = 0
+            while o < len(seg):
+                n = sum(seg[o + 1:o + 17])
+                dht[seg[o]] = (list(seg[o + 1:o + 17]),
+                               list(seg[o + 17:o + 17 + n]))
+                o += 17 + n
+        elif m == 0xC0:
+            comps = [seg[6 + 3 * i + 2] for i in range(seg[5])]
+        elif m == 0xDD:
+            dri = int.from_bytes(seg[:2], 'big')
+        elif m == 0xDA:
+            sel = [(seg[2 + 2 * i] >> 4, seg[2 + 2 * i] & 15)
+                   for i in range(seg[0])]
+            return q, dht, comps, sel, dri, pos + 2 + ln
+        pos += 2 + ln
+    raise ValueError('no SOS')
+
+
+def na51103_jpg_dec(qt, J, jpg, src, out, swap=False, corrupt=None):
+    """open_kdrv_jpg's jpg_dec_program (the vendor's decode sequence)"""
+    q, dht, comps, sel, dri, hdr = jpeg_segments(jpg)
+    w = int.from_bytes(jpg[jpg.index(b'\xff\xc0') + 7:][:2], 'big')
+    h = int.from_bytes(jpg[jpg.index(b'\xff\xc0') + 5:][:2], 'big')
+    stride, rows = (w + 63) & ~63, (h + 15) & ~15
+    qt.write(src, jpg)
+    cfg = 0x80114000
+    for off, v in ((0x04, cfg), (0x18, 0), (0x1C, 0x3F), (0x20, 1),
+                   (0x3C, 0x20), (0x84, 0)):
+        qt.writel(J + off, v)
+    tabs = {}
+    for t in range(2):
+        tabs[('ac', t)] = dht[0x10 | sel[t][1]]
+        tabs[('dc', t)] = dht[sel[t][0]]
+    qt.writel(J + 0x10, 0x100000)
+    qt.writel(J + 0x10, 0x118000)
+    for cls, n in (('ac', 162), ('dc', 12)):
+        for t in range(2):
+            v = (tabs[(cls, t)][1] + [0] * n)[:n]
+            for i in range(0, n, 2):
+                qt.writel(J + 0x14, v[i] | v[i + 1] << 16)
+    qt.writel(J + 0x10, 0x110000)
+    bm = []
+    for key in (('ac', 0), ('dc', 0), ('ac', 1), ('dc', 1)):
+        bits = tabs[key][0]
+        base, mn, idx, code = [], [], 0, 0
+        for i in range(16):
+            mn.append(code & 0xFF)
+            base.append(idx & 0xFF)
+            idx += bits[i]
+            code = (code + bits[i]) << 1
+        bm.append((base, mn))
+    if corrupt == 'mincode':
+        bm[0][1][3] ^= 0x40
+    for sel_, k in ((0x4000, 0), (0x2000, 1)):
+        qt.writel(J + 0x10, 0x110000 | sel_)
+        for t in range(4):
+            v = bm[t][k]
+            for i in range(0, 16, 4):
+                qt.writel(J + 0x14, int.from_bytes(bytes(v[i:i + 4]), 'little'))
+        qt.writel(J + 0x10, 0x110000)
+    qt.writel(J + 0x10, 0x010000)
+    qt.writel(J + 0x10, 0x100000)
+    qt.writel(J + 0x10, 0x111000)
+    for t in range(2):
+        v = q[comps[t]]
+        for i in range(0, 64, 4):
+            qt.writel(J + 0x14, int.from_bytes(v[i:i + 4], 'little'))
+    qt.writel(J + 0x10, 0x110000)
+    qt.writel(J + 0x10, 0x010000)
+    cfg = (cfg & ~(0xF << 15)) | 3 << 16 | 1 << 14
+    qt.writel(J + 0x04, cfg)
+    mw, mh = (w + 15) >> 4, (h + 15) >> 4
+    qt.writel(J + 0x28, (mw - 1) | (mh - 1) << 16)
+    qt.writel(J + 0x2C, mw * mh - 1)
+    qt.writel(J + 0x54, out)
+    qt.writel(J + 0x58, out + stride * rows)
+    if dri:
+        qt.writel(J + 0x0C, dri - 1)
+        cfg |= 2
+        qt.writel(J + 0x04, cfg)
+    n = len(jpg) - hdr
+    if corrupt == 'short':
+        n //= 3
+        qt.write(src + hdr + n, b'\xff\xd9')       # EOI a third of the way
+    qt.writel(J + 0x44, max(256, (n + 0x203) & ~0xFF))
+    qt.writel(J + 0x40, src + hdr)
+    qt.writel(J + 0xC4, 0x100)
+    qt.writel(J + 0x60, stride - 1)
+    qt.writel(J + 0x64, stride - 1)
+    cfg |= (1 << 19 | 1 << 25 if swap else 0) | 1 << 25
+    qt.writel(J + 0x04, cfg)
+    qt.writel(J + 0x3C, 0x20)
+    qt.writel(J + 0x18, 0x1D)
+    qt.writel(J + 0x04, cfg | 1)
+    qt.writel(J + 0x00, 8)                          # software reset
+    qt.writel(J + 0x00, 1)
+    qt.step(2 * 1000 * 1000)
+    return w, h, stride, rows
+
+
+def test_na51103_jpeg_decode(qt):
+    """NA51103's JPEG codec decoding (CFG bit 0), programmed as the vendor's
+    kdrv_jpg.ko / open_kdrv_jpg do, against PIL"""
+    print('nt98332: JPEG decode')
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('  SKIP: JPEG decode (no Python PIL)')
+        return
+    J, SRC, OUT, gic = 0x2F0320000, 0x2400000, 0x2500000, 0x2FFF01000
+    qt.writel(gic + 0x100 + (32 + 17) // 32 * 4, 1 << (32 + 17) % 32)
+
+    def picture(w, h, **kw):
+        im = Image.new('YCbCr', (w, h))
+        im.putdata([(16 + x * 3 + y, 100 + x - y // 2,
+                     90 + y * 2 - x // 2) for y in range(h)
+                    for x in range(w)])
+        b = io.BytesIO()
+        im.save(b, 'JPEG', quality=85, subsampling=2, **kw)
+        return b.getvalue()
+
+    def compare(jpg, w, h, stride, rows, swap=False):
+        y = qt.read(OUT, stride * rows)
+        uv = qt.read(OUT + stride * rows, stride * rows // 2)
+        ref = Image.open(io.BytesIO(jpg))
+        ref.draft('YCbCr', ref.size)                # libjpeg's YCbCr, no RGB
+        ry, rcb, rcr = ref.convert('YCbCr').split()
+        dy = [abs(y[r * stride + x] - ry.getpixel((x, r)))
+              for r in range(h) for x in range(w)]
+        cb, cr = (1, 0) if swap else (0, 1)
+        dc = [max(abs(uv[r * stride + 2 * x + cb] - rcb.getpixel((2 * x, 2 * r))),
+                  abs(uv[r * stride + 2 * x + cr] - rcr.getpixel((2 * x, 2 * r))))
+              for r in range(h // 2) for x in range(w // 2)]
+        return sum(dy) / len(dy), max(dy), max(dc)
+
+    jpg = picture(40, 24)
+    qt.write(OUT, bytes([0xEE]) * 0x4000)
+    w, h, stride, rows = na51103_jpg_dec(qt, J, jpg, SRC, OUT)
+    check('decode 40x24 4:2:0: frame end, SPI 17, ACT clear',
+          (qt.readl(J + 0x1C) & 0x1F, na51103_pending(qt, 17),
+           qt.readl(J) & 1), (1, True, 0))
+    mean, worst, worst_c = compare(jpg, w, h, stride, rows)
+    # libjpeg's integer IDCT rounds differently from the model's; its fancy
+    # upsampling puts chroma between the samples
+    check('Y as libjpeg (PIL) decodes it, within 1; CbCr within 4',
+          (mean < 0.1, worst <= 1, worst_c <= 4), (True, True, True))
+    check('the MCU padding is written (row 31, column 47), the stride gap not',
+          (qt.read(OUT + 31 * stride + 47, 1) != b'\xee',
+           qt.read(OUT + 48, 1)), (True, b'\xee'))
+    check('BS_CODECLEN counts bits', qt.readl(J + 0x4C) % 8, 0)
+    qt.writel(J + 0x1C, 0x3F)
+    check('INT_STA write-1-clears, SPI 17 drops', na51103_pending(qt, 17),
+          False)
+    # restart markers, CrCb output (jpeg_dec_uv_swap)
+    jpg = picture(64, 48, restart_marker_blocks=2)
+    w, h, stride, rows = na51103_jpg_dec(qt, J, jpg, SRC, OUT, swap=True)
+    mean, worst, worst_c = compare(jpg, w, h, stride, rows, swap=True)
+    check('DRI 2 + uv swap: frame end, CrCb as libjpeg decodes',
+          (qt.readl(J + 0x1C) & 0x1F, mean < 0.1, worst <= 1, worst_c <= 4),
+          (1, True, True, True))
+    qt.writel(J + 0x1C, 0x3F)
+    # a mincode table that does not match the base indexes: decode error
+    na51103_jpg_dec(qt, J, jpg, SRC, OUT, corrupt='mincode')
+    check('inconsistent mincode: decode error (bit 2), no frame end',
+          (qt.readl(J + 0x1C) & 0x1F, na51103_pending(qt, 17)), (4, True))
+    qt.writel(J + 0x1C, 0x3F)
+    # data cut short: the buffer's end before the last MCU
+    na51103_jpg_dec(qt, J, picture(128, 96), SRC, OUT, corrupt='short')
+    check('a third of the scan: buffer end (bit 3)',
+          qt.readl(J + 0x1C) & 0x1F, 8)
+    qt.writel(J + 0x1C, 0x3F)
+    qt.writel(J + 0x04, 0x80134000)                 # back to encode
+
+
 def test_na51103_venc(qt):
     """NA51103's H.26x encoder (nvt-media "venc"): two jobs from one link
     list, as kdrv_venc's h26xEnc_wrapLLCmd builds them -- registers from
@@ -7220,6 +11065,432 @@ def test_na51103_venc(qt):
     qt.step(2 * 1000 * 1000)
     check('a direct start (no list): finish, the report at 0xD14',
           (qt.readl(v + 0x004) & 1, qt.readl(v + 0xD2C)), (1, 64))
+
+
+class VencBits:
+    """An RBSP, MSB first, with the Exp-Golomb codes."""
+    def __init__(self):
+        self.v, self.n = 0, 0
+
+    def u(self, v, n):
+        self.v, self.n = self.v << n | (v & ((1 << n) - 1)), self.n + n
+        return self
+
+    def ue(self, v):
+        n = (v + 1).bit_length()
+        return self.u(0, n - 1).u(v + 1, n)
+
+    def se(self, v):
+        return self.ue(2 * v - 1 if v > 0 else -2 * v)
+
+    def align(self, bit):
+        while self.n % 8:
+            self.u(bit, 1)
+        return self
+
+    def trailing(self):
+        return self.u(1, 1).align(0)
+
+    def bytes(self):
+        return self.v.to_bytes(self.n // 8, 'big')
+
+
+def venc_nal(hdr, rbsp):
+    """A NAL unit: start code, header, the RBSP with prevention bytes."""
+    out, zeros = bytearray(b'\0\0\0\1' + hdr), 0
+    for c in rbsp:
+        if zeros >= 2 and c <= 3:
+            out.append(3)
+            zeros = 0
+        zeros = zeros + 1 if not c else 0
+        out.append(c)
+    return bytes(out)
+
+
+# NA51103's parameter sets and slice headers as open_kdrv_venc writes them
+# (venc_hdr.c), for a 320x240 picture: H.264 High, CABAC, 8x8 transform,
+# deblocking on but not across slices; H.265 Main, CTB 64, SAO, TMVP, CU QP
+# delta at 16x16, one short-term set (the picture before)
+def venc_avc_seq(mbw, mbh, nref=1):
+    sps = VencBits().u(100, 8).u(0, 8).u(30, 8).ue(0).ue(1).ue(0).ue(0).u(0, 2)
+    sps.ue(4).ue(0).ue(4).ue(nref).u(1, 1).ue(mbw - 1).ue(mbh - 1)
+    sps.u(1, 1).u(1, 1).u(0, 1).u(0, 1).trailing()
+    pps = VencBits().ue(0).ue(0).u(1, 1).u(0, 1).ue(0).ue(0).ue(0).u(0, 1)
+    pps.u(0, 2).se(0).se(0).se(0).u(1, 1).u(0, 1).u(0, 1)
+    pps.u(1, 1).u(0, 1).se(0).trailing()
+    return venc_nal(b'\x67', sps.bytes()) + venc_nal(b'\x68', pps.bytes())
+
+
+def venc_avc_slice(n, first_mb, qp, slices, fn=None, ref=True, mod=None):
+    """Picture n's slice; frame_num fn (n), a reference or not, and with
+    mod a list modification to the picture abs_diff_pic_num_minus1 + 1
+    back."""
+    idr = n == 0
+    b = VencBits().ue(first_mb).ue(7 if idr else 5).ue(0)
+    b.u(n if fn is None else fn, 8)
+    if idr:
+        b.ue(0)
+    b.u(2 * n, 8)
+    if not idr:
+        b.u(0, 1)                       # no override
+        if mod is None:
+            b.u(0, 1)
+        else:
+            b.u(1, 1).ue(0).ue(mod).ue(3)
+    if ref:
+        b.u(0, 1)                       # sliding window / no output, ...
+        if idr:
+            b.u(0, 1)                   # ... long_term_reference_flag
+    if not idr:
+        b.ue(0)                         # cabac_init_idc
+    b.se(qp - 26).ue(2 if slices > 1 else 0).se(0).se(0).align(1)
+    return venc_nal(b'\x65' if idr else b'\x61' if ref else b'\x01',
+                    b.bytes())
+
+
+def venc_hevc_ptl(b):
+    b.u(0, 2).u(0, 1).u(1, 5)
+    for j in range(32):
+        b.u(j in (1, 2), 1)
+    b.u(0, 4).u(0, 32).u(0, 11).u(0, 1).u(90, 8)
+
+
+def venc_hevc_seq(w, h, sets=1):
+    vps = VencBits().u(0, 4).u(1, 1).u(1, 1).u(0, 6).u(0, 3).u(1, 1).u(0xFFFF, 16)
+    venc_hevc_ptl(vps)
+    vps.u(1, 1).ue(0).ue(0).ue(0).u(0, 6).ue(0).u(0, 1).u(0, 1).trailing()
+    sps = VencBits().u(0, 4).u(0, 3).u(1, 1)
+    venc_hevc_ptl(sps)
+    sps.ue(0).ue(1).ue(w).ue(h).u(1, 1).ue(0).ue(0).ue(0).ue(0)
+    sps.ue(0).ue(0).ue(4).u(1, 1).ue(0).ue(0).ue(0)
+    sps.ue(1).ue(2).ue(0).ue(2).ue(0).ue(1)
+    sps.u(0, 1).u(0, 1).u(1, 1).u(0, 1)            # scaling, AMP, SAO, PCM
+    sps.ue(sets).ue(1).ue(0).ue(0).u(1, 1)         # set 0: POC - 1
+    if sets > 1:
+        sps.u(0, 1).ue(1).ue(0).ue(1).u(1, 1)     # set 1: POC - 2
+    sps.u(0, 1).u(1, 1).u(1, 1).u(0, 1).u(0, 1).trailing()
+    pps = VencBits().ue(0).ue(0).u(0, 1).u(0, 1).u(0, 3).u(0, 1).u(0, 1)
+    pps.ue(0).ue(0).se(0).u(0, 1).u(0, 1).u(1, 1).ue(2).se(0).se(0)
+    pps.u(0, 6).u(0, 1).u(1, 1).u(1, 1).u(0, 1).se(0).se(0)
+    pps.u(0, 1).u(0, 1).ue(0).u(0, 1).u(0, 1).trailing()
+    return (venc_nal(b'\x40\x01', vps.bytes()) + venc_nal(b'\x42\x01', sps.bytes()) +
+            venc_nal(b'\x44\x01', pps.bytes()))
+
+
+def venc_hevc_slice(n, qp, addr=0, abits=0, rps=None, ref=True):
+    """Picture n's slice segment at CTB addr (abits bits), with rps the
+    SPS set's index (of two), TRAIL_N if not ref."""
+    idr = n == 0
+    b = VencBits().u(not addr, 1)
+    if idr:
+        b.u(0, 1)
+    b.ue(0)
+    if addr:
+        b.u(addr, abits)
+    b.ue(2 if idr else 1)
+    if not idr:
+        b.u(n, 8).u(1, 1)               # POC, the SPS's set
+        if rps is not None:
+            b.u(rps, 1)
+        b.u(1, 1)                       # TMVP
+    b.u(1, 1).u(1, 1)                   # SAO luma, chroma
+    if not idr:
+        b.u(0, 1).ue(3)
+    b.se(qp - 26).u(1, 1).u(0, 1).se(0).se(0).trailing()
+    return venc_nal(b'\x26\x01' if idr else b'\x02\x01' if ref else
+                    b'\x00\x01', b.bytes())
+
+
+def venc_source(n, w, h):
+    """Picture n: a gradient, a bright box moving 6 pixels a picture, and
+    chroma ramps; NV12."""
+    y = bytearray((x * 160 // w + r * 64 // h + 16) for r in range(h)
+                  for x in range(w))
+    for r in range(64, 112):
+        o = r * w + 40 + 6 * n
+        y[o:o + 48] = bytes([235]) * 48
+    uv = bytearray()
+    for r in range(h // 2):
+        for x in range(w // 2):
+            uv += bytes([96 + x * 64 // (w // 2), 160 - r * 64 // (h // 2)])
+    return bytes(y), bytes(uv)
+
+
+def venc_codes(qemu, prop):
+    out = subprocess.run([qemu, '-M', 'none', '-device', 'nvt-media,help'],
+                         capture_output=True, text=True).stdout
+    return any(prop + '=' in line and 'read-only, on:' in line
+               for line in out.splitlines())
+
+
+def venc_psnr(a, b):
+    se = sum((x - y) * (x - y) for x, y in zip(a, b))
+    return 99.0 if not se else 10 * math.log10(255 * 255 * len(a) / se)
+
+
+def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
+    """NA51103's H.26x encoder coding pictures (x264 / x265): an IDR and
+    two P pictures of a moving source each, H.264 in two slices of MB rows,
+    under the parameter sets and slice headers open_kdrv_venc writes; the
+    stream decodes (ffmpeg) to pictures close to the source.  Then both
+    again from a compressed (SCE) source as the drivers program HDAL's
+    YUV420 SCE buffers: FUNC_CFG bits 2 / 3, line offsets of 3/4 of the
+    width, the chroma that many lines down; the buffer holds the picture
+    in the nvt-sce.h stand-in both chips' captures write (the machines set
+    sce-standin), which comes out as the picture it stands for.  standin
+    (NA51068's nt98323, the encoder at v): the SCE cases only."""
+    print('%s: H.26x encoder pictures' % ('nt98323' if standin else 'nt98332'))
+    w, h, qp, n = 320, 240, 26, 3
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    have = shutil.which('ffmpeg')
+    for h264, sce in (((True, True), (False, True)) if standin else
+                      ((True, False), (False, False), (True, True),
+                       (False, True))):
+        name, prop = ('H.264', 'x264') if h264 else ('H.265', 'x265')
+        name += ' SCE' if sce else ''
+        lofs = w * 3 // 4 if sce else w
+        if not venc_codes(qemu, prop):
+            print('  %s: built without %s, skipped' % (name, prop))
+            continue
+        stream = b''
+        frames = []
+        for k in range(n):
+            y, uv = venc_source(k, w, h)
+            sy = src + k * 0x20000
+            if sce:
+                frames.append(sce_round_trip(y + uv, w, h))
+                qt.write(sy, sce_picture(y + uv, w, h))
+            else:
+                frames.append(y + uv)
+                qt.write(sy, y)
+                qt.write(sy + w * h, uv)
+            if h264:
+                mbw, mbh = w // 16, h // 16
+                heads = [venc_avc_slice(k, i * 8 * mbw, qp, 2)
+                         for i in range(2)]
+                seq = venc_avc_seq(mbw, mbh) if k == 0 else b''
+            else:
+                heads = [venc_hevc_slice(k, qp), b'\0']
+                seq = venc_hevc_seq(w, h) if k == 0 else b''
+            heads[0] = seq + heads[0]
+            words, at = [len(heads)], hdr
+            for x in heads:
+                qt.write(at, x)
+                words += [at, len(x) | (8 << 28)]
+                at += (len(x) + 3) & ~3
+            qt.write(lst, struct.pack('<%dI' % len(words), *words))
+            regs = {0x024: sy, 0x028: sy + lofs * h,
+                    0x02C: rec + (k & 1) * 0x40000,
+                    0x034: rec + (~k & 1) * 0x40000,
+                    0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                    0x084: (lofs // 4) << 16 | lofs // 4,
+                    0x0A0: (1 if h264 else 0) | (0xC if sce else 0),
+                    0x0A8: h << 16 | w,
+                    0x0B4: 0x10 | (k > 0)}     # reconstruction out, P
+            for off, val in regs.items():
+                qt.writel(v + off, val)
+            qt.writel(v + 0x004, 0xFFFFFFFF)
+            qt.writel(v + 0x000, 0x100)
+            for _ in range(500):            # the encoder runs in a thread
+                qt.step(1000 * 1000)
+                if qt.readl(v + 0x004) & 0x1001:
+                    break
+                time.sleep(0.01)
+            ln = qt.readl(v + 0xD2C)
+            pic = qt.read(bs, ln)
+            types = [(c >> 1) & 0x3F if not h264 else c & 0x1F
+                     for c in (pic[i + 3] for i in range(len(pic) - 3)
+                               if pic[i:i + 3] == b'\0\0\1')]
+            check('%s picture %d: finish, length in the report and the NAL '
+                  'list, the driver\'s parameter sets, coded slices' %
+                  (name, k),
+                  (qt.readl(v + 0x004) & 0x1001,
+                   struct.unpack('<I', qt.read(nl, 4))[0] == ln,
+                   pic.startswith(seq), types),
+                  (1, True, True,
+                   ([7, 8] if h264 else [32, 33, 34]) * (k == 0) +
+                   ([1 if k else 5] * 2 if h264 else [1 if k else 19])))
+            stream += pic
+        # a P picture whose reference no picture of the stream was coded
+        # into: no encoder holds it, a filler NAL unit takes the slice
+        # data's place
+        qt.writel(v + 0x034, rec + 0x80000)
+        qt.writel(v + 0x004, 0xFFFFFFFF)
+        qt.writel(v + 0x000, 0x100)
+        for _ in range(500):
+            qt.step(1000 * 1000)
+            if qt.readl(v + 0x004) & 0x1001:
+                break
+            time.sleep(0.01)
+        check('%s: a reference never coded into: a filler NAL unit' % name,
+              qt.read(bs, 6).hex(),
+              '000000010cff' if h264 else '000000014c01')
+        if not have:
+            print('  %s: no ffmpeg, decoding skipped' % name)
+            continue
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-f',
+                            'h264' if h264 else 'hevc', '-i', '-',
+                            '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                           input=stream, capture_output=True)
+        fs = w * h * 3 // 2
+        out = [r.stdout[i:i + fs] for i in range(0, len(r.stdout), fs)]
+        ps = [round(venc_psnr(o[:w * h], f[:w * h]), 1)
+              for o, f in zip(out, frames)]
+        pc = [round(venc_psnr(o[w * h:], f[w * h:]), 1)
+              for o, f in zip(out, frames)]
+        print('  %s: %d bytes, luma PSNR %s, chroma %s' %
+              (name, len(stream), ps, pc))
+        check('%s: every picture decodes, luma and chroma within 35 dB of '
+              'the source' % name,
+              (len(out), r.stderr.strip()[:200], min(ps + pc + [99]) >= 35),
+              (n, b'', True))
+
+
+def venc_code(qt, v, regs, heads, bs, hdr, lst):
+    """One picture through NA51103's encoder: the slice headers into the
+    BSDMA list, the registers, start; its bytes."""
+    words, at = [len(heads)], hdr
+    for x in heads:
+        qt.write(at, x)
+        words += [at, len(x) | (8 << 28)]
+        at += (len(x) + 3) & ~3
+    qt.write(lst, struct.pack('<%dI' % len(words), *words))
+    for off, val in regs.items():
+        qt.writel(v + off, val)
+    qt.writel(v + 0x004, 0xFFFFFFFF)
+    qt.writel(v + 0x000, 0x100)
+    for _ in range(500):                # the encoder runs in a thread
+        qt.step(1000 * 1000)
+        if qt.readl(v + 0x004) & 0x1001:
+            break
+        time.sleep(0.01)
+    return qt.read(bs, qt.readl(v + 0xD2C))
+
+
+def venc_decode(name, stream, frames, w, h, h264, nmin=35):
+    """ffmpeg the stream; every picture within nmin dB of its source."""
+    if not shutil.which('ffmpeg'):
+        print('  %s: no ffmpeg, decoding skipped' % name)
+        return
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f',
+                        'h264' if h264 else 'hevc', '-i', '-',
+                        '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                       input=stream, capture_output=True)
+    fs = w * h * 3 // 2
+    out = [r.stdout[i:i + fs] for i in range(0, len(r.stdout), fs)]
+    ps = [round(venc_psnr(o[:w * h], f[:w * h]), 1)
+          for o, f in zip(out, frames)]
+    pc = [round(venc_psnr(o[w * h:], f[w * h:]), 1)
+          for o, f in zip(out, frames)]
+    print('  %s: %d bytes, luma PSNR %s, chroma %s' %
+          (name, len(stream), ps, pc))
+    check('%s: every picture decodes, luma and chroma within %d dB of the '
+          'source' % (name, nmin),
+          (len(out), r.stderr.strip()[:200], min(ps + pc + [99]) >= nmin),
+          (len(frames), b'', True))
+
+
+def test_na51103_venc_refs(qt, qemu):
+    """Pictures whose reference is not the picture before, as
+    open_kdrv_venc's temporal layers make them, and H.265 in several
+    slices: x264 / x265 code them for real, and the streams decode to the
+    moving source.
+      H.264, three layers: picture k (k % 4) 0 refers to frame buffer A
+    and records into it, 1 refers to A and records nothing (PIC bit 4
+    off, nal_ref_idc 0), 2 refers to A and records into B, 3 refers to B,
+    nothing; two references (the 0 pictures list A first).
+      H.265, two layers: odd pictures refer to A, record nothing
+    (TRAIL_N, the set POC - 1), even ones refer to A and record into it
+    (the set POC - 2).
+    Both once with the model rebuilding an encoder at the reference from
+    the pictures since the IDR (and x264 forgetting a picture nothing
+    refers to), once with h26x-rebuild=off: a picture whose reference no
+    encoder holds is coded intra by an encoder set up afresh, which then
+    holds it -- no history needed.
+      H.265 slice split, plain P: a slice a CTB row (the last 48 lines):
+    x265's own slices, inter coded; two CTB rows a slice: a slice an
+    x265, intra."""
+    print('nt98332: H.26x encoder: layered references, H.265 slices')
+    sizes = {}
+    for case in ('avc3', 'hevc2', 'hevc-rows1', 'hevc-rows2'):
+        sizes[case] = venc_refs_case(qt, qemu, case)
+    q2 = QTest(qemu, 'nt98332', ['-global', 'nvt-media.h26x-rebuild=off'])
+    try:
+        for case in ('avc3', 'hevc2'):
+            sizes[case + '-intra'] = venc_refs_case(
+                q2, qemu, case, ' (h26x-rebuild=off)')
+    finally:
+        q2.close()
+    if all(sizes.get(c) for c in ('hevc-rows1', 'hevc-rows2')):
+        check('H.265 slices of a CTB row coded inter: P pictures under a '
+              'third of the intra-coded two-row slices\'',
+              sizes['hevc-rows1'][1] * 3 < sizes['hevc-rows2'][1], True)
+    for c in ('avc3', 'hevc2'):
+        if sizes.get(c) and sizes.get(c + '-intra'):
+            check('%s with h26x-rebuild=off: larger (more intra pictures)' % c,
+                  sizes[c + '-intra'][0] > sizes[c][0], True)
+
+
+def venc_refs_case(qt, qemu, case, suffix=''):
+    """One of test_na51103_venc_refs's streams; (bytes, P picture bytes)"""
+    v = 0x2F0500000
+    w, h, qp, n = 320, 240, 26, 9
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    fa, fb = rec, rec + 0x40000
+    h264 = case == 'avc3'
+    name = {'avc3': 'H.264 three layers', 'hevc2': 'H.265 two layers',
+            'hevc-rows1': 'H.265 four slices of a CTB row',
+            'hevc-rows2': 'H.265 two slices of two CTB rows'}[case] + suffix
+    if not venc_codes(qemu, 'x264' if h264 else 'x265'):
+        print('  %s: built without the encoder, skipped' % name)
+        return None
+    stream, frames, coded, pbytes = b'', [], [], 0
+    for k in range(n):
+        y, uv = venc_source(k, w, h)
+        frames.append(y + uv)
+        sy = src + k * 0x20000
+        qt.write(sy, y)
+        qt.write(sy + w * h, uv)
+        if case == 'avc3':
+            lay = k % 4
+            ref = fb if lay == 3 else fa
+            out = None if lay in (1, 3) else fb if lay == 2 else fa
+            heads = [venc_avc_slice(k, 0, qp, 1, fn=(k + 1) // 2,
+                                    ref=out is not None,
+                                    mod=1 if k and not lay else None)]
+            seq = venc_avc_seq(w // 16, h // 16, 2) if k == 0 else b''
+        elif case == 'hevc2':
+            ref, out = fa, (fa if k % 2 == 0 else None)
+            heads = [venc_hevc_slice(k, qp, rps=None if k == 0 else
+                                     (0 if k % 2 else 1),
+                                     ref=out is not None), b'\0']
+            seq = venc_hevc_seq(w, h, 2) if k == 0 else b''
+        else:
+            ref, out = (fa, fb) if k % 2 else (fb, fa)
+            rows = 1 if case == 'hevc-rows1' else 2
+            heads = [venc_hevc_slice(k, qp, addr=5 * r, abits=5)
+                     for r in range(0, 4, rows)] + [b'\0']
+            seq = venc_hevc_seq(w, h) if k == 0 else b''
+        heads[0] = seq + heads[0]
+        regs = {0x024: sy, 0x028: sy + w * h,
+                0x02C: out or fa, 0x034: ref,
+                0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                0x084: (w // 4) << 16 | w // 4,
+                0x0A0: 1 if h264 else 0, 0x0A8: h << 16 | w,
+                0x0B4: (0x10 if out else 0) | (k > 0)}
+        pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+        types = [(c >> 1) & 0x3F if not h264 else c & 0x1F
+                 for c in (pic[i + 3] for i in range(len(pic) - 3)
+                           if pic[i:i + 3] == b'\0\0\1')]
+        coded.append(all(t not in (12, 38) for t in types))
+        stream += pic
+        pbytes += len(pic) if k else 0
+    check('%s: %d pictures, every one coded (no filler NAL unit)' %
+          (name, n), coded, [True] * n)
+    venc_decode(name, stream, frames, w, h, h264)
+    return len(stream), pbytes
 
 
 def test_na51103_ir(qemu, tmp):
@@ -7525,21 +11796,54 @@ def run(args, tmp):
         test_nt98331_a32(args.qemu_aarch64, tmp)
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
+        test_na51103_dai(args.qemu_aarch64, tmp)
+        test_na51103_dai_txlb(args.qemu_aarch64, tmp)
+        test_na51103_dai_tx2(args.qemu_aarch64, tmp)
+        test_na51103_dai_migration(args.qemu_aarch64, tmp)
+        test_na51103_arb(args.qemu_aarch64, tmp)
+        test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
+        test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_na51103_wdt(args.qemu_aarch64)
+        test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
+                  0, tmp)
+        test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
+                              0x2F0820000, 0, tmp)
+        test_lcd310_iq_cursor(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0,
+                              tmp)
+        test_lcd210_features(args.qemu_aarch64, 'nt98332', 0x2F0820000,
+                             0x2F0840000, 0, tmp)
+        # the DDC: I2C 3 (the tree's id 3, i2c4@f01f0000)
+        test_hdmi_hotplug(args.qemu_aarch64, 'nt98332', 0x2F0880000,
+                          lambda qt, o, n: ddc_nvt_i2c(qt, 0x2F01F0000, o, n),
+                          False, tmp)
         qt = QTest(args.qemu_aarch64, 'nt98332')
         try:
             test_na51103_gpio(qt)
             test_nt98332_dec(qt)
             test_nt98332_vpe(qt)
+            test_vpe_16x2(qt)
             test_na51103_vp_engines(qt)
+            test_osg_drawing(qt, 0x2F0300000, 0x01600000, 'nt98332')
+            test_osg_mb(qt, 0x2F0300000, 0x01600000, 'nt98332', 0x340)
+            test_na51103_vpe_pixels(qt)
             test_na51103_age(qt)
             test_na51103_loader_models(qt)
             test_na51103_hwcopy(qt)
+            test_na51103_jpeg_decode(qt)
             test_na51103_venc(qt)
+            test_na51103_venc_pictures(qt, args.qemu_aarch64)
+            test_na51103_venc_refs(qt, args.qemu_aarch64)
         finally:
             qt.close()
     else:
         print('nt98332: %s not built, skipped' % args.qemu_aarch64)
+    qt = QTest(args.qemu, 'nt98323')
+    try:
+        test_na51103_venc_pictures(qt, args.qemu, 0xFC603000, True)
+    finally:
+        qt.close()
 
     test_uart_rx_after_fifo_reset(args.qemu, tmp)
     test_fdt(args.qemu, tmp)
@@ -7549,11 +11853,33 @@ def run(args, tmp):
     test_nt98323_periph(args.qemu, tmp)
     test_nt98323_eeprom_buses(args.qemu)
     test_nt98323_display(args.qemu, tmp)
+    test_lcd310_iq_cursor(args.qemu, 'nt98323', NA51068_LCD, 0, tmp)
+    test_hdmi_hotplug(args.qemu, 'nt98323', NA51068_HDMI,
+                      lambda qt, o, n: ddc_ftiic(qt, NA51068_I2C0 + 3 * 0x20000,
+                                                 o, n), True, tmp)
+    test_cvbs(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0, tmp)
+    test_lcd210_features(args.qemu, 'nt98323', 0xFDB00000, 0xFAD00000, 0,
+                         tmp)
+    test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
+                          tmp)
     test_nt98323_dec(args.qemu)
+    test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
+    test_h26xdec_check_h265(args.qemu, 'nt98323', NA51068_DEC)
     test_nt98323_audio(args.qemu, tmp)
     test_nt98323_dma_bounds(args.qemu, tmp)
     test_nt98323_vpe321(args.qemu)
+    test_nt98323_vpe321_pixels(args.qemu)
+    test_nt98323_vpe321_more(args.qemu)
+    qt = QTest(args.qemu, 'nt98323')
+    try:
+        test_osg_drawing(qt, 0xFD100000, 0x01600000, 'nt98323')
+        test_osg_mb(qt, 0xFD100000, 0x01600000, 'nt98323', 0)
+    finally:
+        qt.close()
     test_nt98323_dei321(args.qemu)
+    test_nt98323_tse(args.qemu)
+    test_ddr_window(args.qemu, args.qemu_aarch64)
+    test_dei_pixels(args.qemu, args.qemu_aarch64)
     test_nt98323_gm2d(args.qemu, tmp)
     test_adc_thermal(args.qemu, tmp)
     test_migration(args.qemu, tmp)

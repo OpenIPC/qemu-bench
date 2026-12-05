@@ -42,8 +42,9 @@
  * A decode reads the job's bitstream -- a whole Annex-B access unit, from
  * the {count, {address, length}...} block 0x102C points at, every piece in
  * order (a bitstream that wrapped its ring buffer comes in two); for
- * H.265, 0x2094's block points at the first slice and gives the buffer's
- * size (see nvt_hevc_prefix()) -- and, built with
+ * H.265, 0x2094's block points at the first slice in 512 KiB pieces, the
+ * data bounded by 0x20EC (eced_max_dec_len; see nvt_hevc_prefix()) -- and,
+ * built with
  * libavcodec, decodes it and writes the picture to 0x1040 (Y) and 0x1044
  * (UV interleaved), at the strides in 0x1008 ([15:0] Y, [31:16] UV).
  * Each picture goes to the buffers of the job whose packet coded it (the
@@ -51,11 +52,11 @@
  * display order, held back for reordering, while the hardware writes a
  * job's own picture when the job ends, so a picture libavcodec holds is
  * made by replaying the packets since the last IRAP into a fresh decoder
- * and draining it. With hevc-16x2=on, H.265 with a line offset in 0x28C0
- * is written as the NA51103 hardware's 16x2 tiles
- * (nvt_h26xdec_put_tiled()); off (the default), raster, which is what the
- * VPE model (nvt-engine scaler=on) reads back for the vendor firmware's
- * single-channel view.  With
+ * and draining it. With hevc-16x2=on (the default), H.265 with a line
+ * offset in 0x28C0 is written as the NA51103 hardware's 16x2 tiles
+ * (nvt_h26xdec_put_tiled()), which the VPE reads as its source format 7
+ * ("420HEVC"; NA51068's VPE321: 6) for the vendor firmware's
+ * single-channel view; off, raster.  With
  * 0x1894 bit 0 set it also writes the reduced copy the preview windows
  * scale from: 1 / 2^[11:8] of the width and 1 / 2^[15:12] of the height
  * (half each way as the NVR sets it), to 0x1898, its width the stride and
@@ -64,6 +65,18 @@
  * decoder per picture size keeps the streams apart.  Without libavcodec
  * jobs complete with nothing written.  trace=on logs each list, every
  * access and the bitstream's head.
+ *
+ * check=on (the default; not on NA51090) checks every job's register
+ * image against its access unit before it decodes it
+ * (nvt-h26xdec-check.c: the sequence / picture words, the POC, the
+ * reference tables and lists against the stream's decoded pictures, the
+ * scaling matrices, the slice-related lengths).  A job whose image the
+ * bitstream contradicts fails as the drivers see a failed picture: H.264
+ * with 0x103C bit 2 (error) instead of bit 0 (done) and 0x1098 =
+ * 0x80000000 | the window offset of the first word found wrong (bit 31 is
+ * this model's); H.265 with AD's error register 0x211C = 0x80000000 |
+ * that offset.  What was wrong is logged (-d guest_errors).  The picture
+ * is still decoded and written.
  *
  * na51090=on is NA51090's layout (its h26xdec.ko v0.1.45): the list
  * wrapper at 0x8000; H.264 in two stages like H.265's, AD at 0x6000 and
@@ -102,6 +115,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "hw/misc/nvt-h26xdec-check.h"
 
 #ifdef NVT_H26XDEC_LIBAVCODEC
 #include <libavcodec/avcodec.h>
@@ -133,6 +147,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtH26xDecState, NVT_H26XDEC)
 #define CTRL_START          2
 #define CTRL_DONE           (1u << 16)
 #define H264_INT_DONE       1
+#define H264_INT_ERROR      4
+#define H264_ERR_STATUS     0x1098
+#define HEVC_AD_ERR         0x211C
+#define CHECK_FAILED        0x80000000u     /* + the offset found wrong */
 
 #define H264_SIZE           0x1004
 #define H264_STRIDE         0x1008
@@ -196,7 +214,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtH26xDecState, NVT_H26XDEC)
 #define LL_FINAL            0xFFFFFFF0u
 #define LL_MAX_CMDS         65536
 
-#ifdef NVT_H26XDEC_LIBAVCODEC
 /* Where each codec's job keeps what the model reads. */
 typedef struct NvtDecRegs {
     uint32_t bs_desc, size, stride, out_y, out_uv, sub_ctrl, sub_y;
@@ -226,6 +243,7 @@ static const NvtDecRegs nvt_hevc_regs_90 = {
     true,
 };
 
+#ifdef NVT_H26XDEC_LIBAVCODEC
 /*
  * A job whose picture libavcodec has not returned yet: the registers it
  * was started with (where its picture goes), until the picture comes.
@@ -291,6 +309,8 @@ struct NvtH26xDecState {
     bool na51090;
     bool na51068;
     bool hevc_16x2;                     /* H.265 output as 16x2 tiles */
+    bool check;                         /* check the register images */
+    NvtDecCheck *chk;                   /* not migrated: from the IRAPs */
     uint32_t ll_base;
 };
 
@@ -327,6 +347,79 @@ static void nvt_h26xdec_dump(NvtH26xDecState *s, const char *what, hwaddr a)
     }
     qemu_log("nvt-h26xdec: job %u %s @%08" HWADDR_PRIx ": %s\n", s->jobs,
              what, a, hex);
+}
+
+/* The NAL unit type of the unit whose header starts at p. */
+static int nvt_hevc_nal_type(const uint8_t *p)
+{
+    return (p[0] >> 1) & 0x3F;
+}
+
+/*
+ * The H.265 job points at the picture's first slice, past the parameter
+ * sets the driver has parsed, and gives its buffer's size rather than the
+ * picture's.  The access unit is stored whole, so the units just before
+ * the slice -- up to the previous picture's slice -- are this picture's
+ * VPS, SPS, PPS and SEI.  Returns where they start, at most
+ * HEVC_PS_MAX bytes back; the slice itself when there are none.
+ */
+static hwaddr nvt_hevc_prefix(hwaddr slice)
+{
+    uint8_t buf[HEVC_PS_MAX];
+    size_t n = MIN(slice, (hwaddr)HEVC_PS_MAX);
+    hwaddr start = slice;
+    size_t end = n;
+    ssize_t i;
+
+    if (!n) {
+        return slice;
+    }
+    address_space_read(&address_space_memory, slice - n,
+                       MEMTXATTRS_UNSPECIFIED, buf, n);
+    for (i = (ssize_t)n - 4; i >= 0; i--) {
+        int t;
+
+        if (buf[i] || buf[i + 1] || buf[i + 2] != 1 || i + 4 >= end) {
+            continue;
+        }
+        t = nvt_hevc_nal_type(buf + i + 3);
+        if (t < 32 || t > 40) {
+            break;                      /* the previous picture, or junk */
+        }
+        start = slice - n + i;
+        end = i;
+    }
+    return start;
+}
+
+/*
+ * How much of the buffer at p is the picture: its first slice and any
+ * further slices of the same picture, up to the next unit that is not.
+ */
+static size_t nvt_hevc_au_len(const uint8_t *p, size_t len)
+{
+    size_t i, first = 0;
+
+    /* past the parameter sets and SEI an access unit may start with */
+    for (i = 0; i + 4 < len; i++) {
+        if (!p[i] && !p[i + 1] && p[i + 2] == 1 &&
+            nvt_hevc_nal_type(p + i + 3) < 32) {
+            first = i;
+            break;
+        }
+    }
+    for (i = first + 3; i + 5 < len; i++) {
+        int t;
+
+        if (p[i] || p[i + 1] || p[i + 2] != 1) {
+            continue;
+        }
+        t = nvt_hevc_nal_type(p + i + 3);
+        if (t >= 32 || (p[i + 5] & 0x80)) {
+            return i;                   /* first_slice_segment_in_pic_flag */
+        }
+    }
+    return len;
 }
 
 #ifdef NVT_H26XDEC_LIBAVCODEC
@@ -419,9 +512,14 @@ static NvtDecCtx *nvt_h26xdec_ctx(NvtH26xDecState *s, uint32_t key,
  * H.265 on NA51103 writes 16x2 tiles: a "line" (the line offset in 0x28C0,
  * [15:0] Y, [31:16] UV) holds two picture rows, as 32-byte tiles of 16
  * bytes of the upper row then 16 of the lower, left to right; UV the same
- * with Cb/Cr pairs. The byte order inside a tile is this model's (the
- * vendor driver never converts the format); open_h26xdec's tests read it
- * back the same way.
+ * with Cb/Cr pairs, UV at the driver's 0x28BC (Y + the 64-aligned width x
+ * the 64-aligned height). The reader is the VPE: kflow_vpe turns the
+ * buffer type (0x13) into kdrv_vpe's "420HEVC", source format 7 in 0x008
+ * [12:10] (VPE321: 6); it is given the base, the aligned size (a height
+ * that is a multiple of 4) and crops at even x / y, and finds the bytes
+ * itself, so no driver gives away the order inside a tile: that is this
+ * model's, and nvt-engine reads it back the same way (as open_h26xdec's
+ * tests do).
  */
 static void nvt_h26xdec_put_tiled(hwaddr base, uint32_t line_ofs,
                                   const uint8_t *const *rows, int nrows,
@@ -634,79 +732,6 @@ static void nvt_h26xdec_put_extw(NvtH26xDecState *s, AVFrame *f)
     }
 }
 
-/* The NAL unit type of the unit whose header starts at p. */
-static int nvt_hevc_nal_type(const uint8_t *p)
-{
-    return (p[0] >> 1) & 0x3F;
-}
-
-/*
- * The H.265 job points at the picture's first slice, past the parameter
- * sets the driver has parsed, and gives its buffer's size rather than the
- * picture's.  The access unit is stored whole, so the units just before
- * the slice -- up to the previous picture's slice -- are this picture's
- * VPS, SPS, PPS and SEI.  Returns where they start, at most
- * HEVC_PS_MAX bytes back; the slice itself when there are none.
- */
-static hwaddr nvt_hevc_prefix(hwaddr slice)
-{
-    uint8_t buf[HEVC_PS_MAX];
-    size_t n = MIN(slice, (hwaddr)HEVC_PS_MAX);
-    hwaddr start = slice;
-    size_t end = n;
-    ssize_t i;
-
-    if (!n) {
-        return slice;
-    }
-    address_space_read(&address_space_memory, slice - n,
-                       MEMTXATTRS_UNSPECIFIED, buf, n);
-    for (i = (ssize_t)n - 4; i >= 0; i--) {
-        int t;
-
-        if (buf[i] || buf[i + 1] || buf[i + 2] != 1 || i + 4 >= end) {
-            continue;
-        }
-        t = nvt_hevc_nal_type(buf + i + 3);
-        if (t < 32 || t > 40) {
-            break;                      /* the previous picture, or junk */
-        }
-        start = slice - n + i;
-        end = i;
-    }
-    return start;
-}
-
-/*
- * How much of the buffer at p is the picture: its first slice and any
- * further slices of the same picture, up to the next unit that is not.
- */
-static size_t nvt_hevc_au_len(const uint8_t *p, size_t len)
-{
-    size_t i, first = 0;
-
-    /* past the parameter sets and SEI an access unit may start with */
-    for (i = 0; i + 4 < len; i++) {
-        if (!p[i] && !p[i + 1] && p[i + 2] == 1 &&
-            nvt_hevc_nal_type(p + i + 3) < 32) {
-            first = i;
-            break;
-        }
-    }
-    for (i = first + 3; i + 5 < len; i++) {
-        int t;
-
-        if (p[i] || p[i + 1] || p[i + 2] != 1) {
-            continue;
-        }
-        t = nvt_hevc_nal_type(p + i + 3);
-        if (t >= 32 || (p[i + 5] & 0x80)) {
-            return i;                   /* first_slice_segment_in_pic_flag */
-        }
-    }
-    return len;
-}
-
 /* Whether the access unit starts a new sequence (IDR, or an H.265 IRAP). */
 static bool nvt_h26xdec_is_irap(const uint8_t *p, size_t len, bool hevc)
 {
@@ -829,79 +854,20 @@ static void nvt_h26xdec_replay(NvtH26xDecState *s, const NvtDecRegs *rs,
     avcodec_free_context(&c);
 }
 
-static void nvt_h26xdec_decode(NvtH26xDecState *s, const NvtDecRegs *rs)
+static void nvt_h26xdec_decode(NvtH26xDecState *s, const NvtDecRegs *rs,
+                               const uint8_t *au, size_t len)
 {
-    uint32_t desc[1 + 2 * 64];
     NvtDecCtx *d;
     NvtDecPending *own = NULL;
-    hwaddr start, first;
-    size_t len = 0, pre = 0, off;
-    uint32_t n, i;
+    uint32_t i;
     int64_t pts;
 
-    /*
-     * The bitstream block: {count, {address, length}[count]}. The pieces
-     * are read in order (a bitstream that wrapped its ring buffer comes in
-     * two); contiguous pieces read as one range.
-     */
-    address_space_read(&address_space_memory, *reg(s, rs->bs_desc),
-                       MEMTXATTRS_UNSPECIFIED, desc, sizeof(desc));
-    n = le32_to_cpu(desc[0]);
-    n = MIN(MAX(n, 1), 64);
-    for (i = 0; i < n; i++) {
-        desc[1 + 2 * i] = le32_to_cpu(desc[1 + 2 * i]);
-        desc[2 + 2 * i] = le32_to_cpu(desc[2 + 2 * i]);
-        if (!desc[2 + 2 * i] || len + desc[2 + 2 * i] > BS_MAX) {
-            break;
-        }
-        len += desc[2 + 2 * i];
-    }
-    n = i;
-    if (!n) {
-        return;
-    }
-    /* NA51068's H.265 pieces are 512 KiB each: the access unit's own length */
-    if (rs->hevc && s->na51068 && *reg(s, HEVC_AU_LEN) &&
-        *reg(s, HEVC_AU_LEN) != UINT32_MAX && *reg(s, HEVC_AU_LEN) < len) {
-        size_t left = *reg(s, HEVC_AU_LEN);
-
-        for (i = 0; i < n && left; i++) {
-            desc[2 + 2 * i] = MIN(desc[2 + 2 * i], left);
-            left -= desc[2 + 2 * i];
-        }
-        n = i;
-        len = *reg(s, HEVC_AU_LEN);
-    }
     d = nvt_h26xdec_ctx(s, *reg(s, rs->size), *reg(s, rs->bs_desc),
                         rs->hevc);
-    if (!d) {
+    if (!d || av_new_packet(s->pkt, len) < 0) {
         return;
     }
-    first = desc[1];
-    /* NA51068's block starts at the access unit: nothing before it */
-    start = rs->hevc && !s->na51068 ? nvt_hevc_prefix(first) : first;
-    pre = first - start;
-    if (av_new_packet(s->pkt, len + pre) < 0) {
-        return;
-    }
-    address_space_read(&address_space_memory, start, MEMTXATTRS_UNSPECIFIED,
-                       s->pkt->data, pre);
-    for (off = pre, i = 0; i < n; i++) {
-        address_space_read(&address_space_memory, desc[1 + 2 * i],
-                           MEMTXATTRS_UNSPECIFIED, s->pkt->data + off,
-                           desc[2 + 2 * i]);
-        off += desc[2 + 2 * i];
-    }
-    len += pre;
-    if (rs->hevc) {
-        len = pre + nvt_hevc_au_len(s->pkt->data + pre, len - pre);
-        av_shrink_packet(s->pkt, len);
-    }
-    if (s->trace) {
-        qemu_log("nvt-h26xdec: job %u %s %u bytes at %08" HWADDR_PRIx
-                 " (%u pieces)\n", s->jobs, rs->hevc ? "H.265" : "H.264",
-                 (unsigned)len, start, n);
-    }
+    memcpy(s->pkt->data, au, len);
 
     /* the packets since the last IRAP, for replays */
     if (nvt_h26xdec_is_irap(s->pkt->data, len, rs->hevc)) {
@@ -949,10 +915,112 @@ static void nvt_h26xdec_decode(NvtH26xDecState *s, const NvtDecRegs *rs)
 }
 #endif
 
+/*
+ * The job's access unit, as the bitstream block it was given reads: the
+ * block is {count, {address, length}[count]}, the pieces read in order (a
+ * bitstream that wrapped its ring buffer comes in two); for H.265 on
+ * NA51103 with the parameter sets in front of the first slice (see
+ * nvt_hevc_prefix()) and up to the picture's last slice.  NULL when there
+ * is none.
+ */
+static uint8_t *nvt_h26xdec_read_au(NvtH26xDecState *s, const NvtDecRegs *rs,
+                                    size_t *plen)
+{
+    uint32_t desc[1 + 2 * 64];
+    hwaddr start, first;
+    size_t len = 0, pre, off;
+    uint32_t n, i;
+    uint8_t *au;
+
+    address_space_read(&address_space_memory, *reg(s, rs->bs_desc),
+                       MEMTXATTRS_UNSPECIFIED, desc, sizeof(desc));
+    n = le32_to_cpu(desc[0]);
+    n = MIN(MAX(n, 1), 64);
+    for (i = 0; i < n; i++) {
+        desc[1 + 2 * i] = le32_to_cpu(desc[1 + 2 * i]);
+        desc[2 + 2 * i] = le32_to_cpu(desc[2 + 2 * i]);
+        if (!desc[2 + 2 * i] || len + desc[2 + 2 * i] > BS_MAX) {
+            break;
+        }
+        len += desc[2 + 2 * i];
+    }
+    n = i;
+    if (!n) {
+        return NULL;
+    }
+    /*
+     * H.265's pieces are 512 KiB each: the data ends at eced_max_dec_len
+     * (AD 0x0EC, the access unit's size as user space gave it), not at
+     * whatever follows the access unit in memory
+     */
+    if (rs->hevc && *reg(s, HEVC_AU_LEN) &&
+        *reg(s, HEVC_AU_LEN) != UINT32_MAX && *reg(s, HEVC_AU_LEN) < len) {
+        size_t left = *reg(s, HEVC_AU_LEN);
+
+        for (i = 0; i < n && left; i++) {
+            desc[2 + 2 * i] = MIN(desc[2 + 2 * i], left);
+            left -= desc[2 + 2 * i];
+        }
+        n = i;
+        len = *reg(s, HEVC_AU_LEN);
+    }
+    first = desc[1];
+    /* NA51068's block starts at the access unit: nothing before it */
+    start = rs->hevc && !s->na51068 ? nvt_hevc_prefix(first) : first;
+    pre = first - start;
+    au = g_malloc(len + pre);
+    address_space_read(&address_space_memory, start, MEMTXATTRS_UNSPECIFIED,
+                       au, pre);
+    for (off = pre, i = 0; i < n; i++) {
+        address_space_read(&address_space_memory, desc[1 + 2 * i],
+                           MEMTXATTRS_UNSPECIFIED, au + off, desc[2 + 2 * i]);
+        off += desc[2 + 2 * i];
+    }
+    len += pre;
+    if (rs->hevc) {
+        len = pre + nvt_hevc_au_len(au + pre, len - pre);
+    }
+    if (s->trace) {
+        qemu_log("nvt-h26xdec: job %u %s %u bytes at %08" HWADDR_PRIx
+                 " (%u pieces)\n", s->jobs, rs->hevc ? "H.265" : "H.264",
+                 (unsigned)len, start, n);
+    }
+    *plen = len;
+    return au;
+}
+
+/*
+ * A job starts: its access unit is checked against the register image
+ * (nvt-h26xdec-check.c; not on NA51090, whose words differ), then
+ * decoded.  Returns the offset of the first register the check found
+ * wrong, 0 none.
+ */
+static uint32_t nvt_h26xdec_job(NvtH26xDecState *s, const NvtDecRegs *rs)
+{
+    size_t len = 0;
+    g_autofree uint8_t *au = nvt_h26xdec_read_au(s, rs, &len);
+    uint32_t bad = 0;
+
+    if (!au) {
+        return 0;
+    }
+    if (s->check && !s->na51090) {
+        bad = rs->hevc ?
+            nvt_dec_check_h265(s->chk, s->regs, au, len, s->na51068) :
+            nvt_dec_check_h264(s->chk, s->regs, au, len);
+    }
+#ifdef NVT_H26XDEC_LIBAVCODEC
+    nvt_h26xdec_decode(s, rs, au, len);
+#endif
+    return bad;
+}
+
 /* A register write from the list, with the effect it has on the core. */
 static void nvt_h26xdec_ll_write(NvtH26xDecState *s, uint32_t off,
                                  uint32_t val)
 {
+    uint32_t bad;
+
     if (off >= DEC_SIZE) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-h26xdec: list write to 0x%x, "
                       "outside the decoder\n", off);
@@ -985,9 +1053,7 @@ static void nvt_h26xdec_ll_write(NvtH26xDecState *s, uint32_t off,
                          bs[0], bs[1], bs[2]);
                 nvt_h26xdec_dump(s, "bs", bs[1]);
             }
-#ifdef NVT_H26XDEC_LIBAVCODEC
-            nvt_h26xdec_decode(s, &nvt_h264_regs_90);
-#endif
+            nvt_h26xdec_job(s, &nvt_h264_regs_90);
             return;
         }
     }
@@ -1033,18 +1099,25 @@ static void nvt_h26xdec_ll_write(NvtH26xDecState *s, uint32_t off,
                      bs[0], bs[1], bs[2]);
             nvt_h26xdec_dump(s, "bs", bs[1]);
         }
-#ifdef NVT_H26XDEC_LIBAVCODEC
-        nvt_h26xdec_decode(s, &nvt_h264_regs);
-#endif
-        *reg(s, H264_INT_FLG) |= H264_INT_DONE;
+        *reg(s, H264_ERR_STATUS) = 0;
+        bad = nvt_h26xdec_job(s, &nvt_h264_regs);
+        if (bad) {
+            /* the register image contradicts the bitstream: an error */
+            *reg(s, H264_ERR_STATUS) = CHECK_FAILED | bad;
+            *reg(s, H264_INT_FLG) |= H264_INT_ERROR;
+        } else {
+            *reg(s, H264_INT_FLG) |= H264_INT_DONE;
+        }
     }
     /* BIN is the last stage the H.265 list starts, its registers all set */
     if (off == HEVC_BIN_CTRL && (val & CTRL_START)) {
         s->hevc_job = true;
-#ifdef NVT_H26XDEC_LIBAVCODEC
-        nvt_h26xdec_decode(s, s->na51090 ? &nvt_hevc_regs_90 :
-                           &nvt_hevc_regs);
-#endif
+        *reg(s, HEVC_AD_ERR) = 0;
+        bad = nvt_h26xdec_job(s, s->na51090 ? &nvt_hevc_regs_90 :
+                              &nvt_hevc_regs);
+        if (bad) {
+            *reg(s, HEVC_AD_ERR) = CHECK_FAILED | bad;
+        }
     }
 }
 
@@ -1244,6 +1317,7 @@ static void nvt_h26xdec_reset(DeviceState *dev)
     s->ll_ok = false;
     s->h264_job = false;
     s->h264_irq = false;
+    nvt_dec_check_reset(s->chk);
     qemu_irq_lower(s->irq);
 }
 
@@ -1253,6 +1327,7 @@ static void nvt_h26xdec_init(Object *obj)
 
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_h26xdec_done, s);
+    s->chk = nvt_dec_check_new();
 #ifdef NVT_H26XDEC_LIBAVCODEC
     s->pkt = av_packet_alloc();
     s->frame = av_frame_alloc();
@@ -1273,8 +1348,10 @@ static const Property nvt_h26xdec_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtH26xDecState, trace, false),
     DEFINE_PROP_BOOL("na51090", NvtH26xDecState, na51090, false),
     DEFINE_PROP_BOOL("na51068", NvtH26xDecState, na51068, false),
-    /* off: H.265 pictures raster, which the VPE model reads */
-    DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, false),
+    /* the VPE reads them as its format 7 (VPE321: 6); off: raster */
+    DEFINE_PROP_BOOL("hevc-16x2", NvtH26xDecState, hevc_16x2, true),
+    /* the register image against the bitstream (nvt-h26xdec-check.c) */
+    DEFINE_PROP_BOOL("check", NvtH26xDecState, check, true),
 };
 
 /*

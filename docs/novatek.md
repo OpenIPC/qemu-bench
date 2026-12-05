@@ -195,7 +195,10 @@ Three tests cover the timer:
 ## Device notes
 
 - **`nvt-wdt`.** Every CTRL write must carry the key `0x5A96` in [31:16]. The
-  count runs at 12 MHz / 1024 up to `(MSB << 12) | 0xFFF`, and expiry either
+  count runs at 12 MHz / 1024 (its `prescaler` property; NA51090 / NA51103
+  count at 12 MHz / 2048, their `plat-*/wdt_reg.h` `WDT_SOURCE_CLOCK`, and
+  their machines set 2048, or the kernel's 80 s default expires after 40)
+  up to `(MSB << 12) | 0xFFF`, and expiry either
   interrupts or resets. A write of 1 to MANUAL (`+0x0C`) resets at once
   while the watchdog is enabled; the kernel's restart hook uses it. The
   driver is a module (`na51055_wdt.ko`).
@@ -753,11 +756,18 @@ The boot, on Xiongmai's NBD80N36RA-KL dump, step by step:
   `0xD2`/`0xD3`) gate delay. It reads the MPR compare (page 3
   `0x70 + 8 × lane`..`+3`) and the gate's sampled level (page 0 `0xB6` bit
   `2 × lane`), looking for the window where the pattern matches and then
-  for the level's 1-to-0 edge inside it. The model matches across
-  positions `0x48`..`0xB8` with the edge at `0x80`;
+  for the level's 1-to-0 edge inside it. The model matches across the
+  good window (below), `0x48`..`0xB8` by default, the edge in its middle
+  (`0x80`);
+- psdk, the per-lane PHY sweep: started with page 3 `0x00` [1:0], done
+  at bit 7 there; a lane is good when page 3 `0x01` reads `0x78`,
+  `0x02`..`0x05` (its error counts) 0 and `0x06` bit 7 is clear
+  (without it the loader printed "psdk fail" for every lane and went on);
 - the DRAM arbiters' testers at `0xF00A8000`, `0xF0118000` and
   `0xF0518000` (the loader's `hvyload` check, `tester`): start bits at
-  `+0x5C`, status at `+0xA0` (bit 0 passed);
+  `+0x5C`, status at `+0xA0`, bit 0 passed, bit 1 failed: a tester
+  fails while a lane QSEN trained (whose compare the loader read) has
+  its gate outside the window;
 - the A53's 64-bit IMPLEMENTATION DEFINED registers on the boot core
   (CPUECTLR's SMPEN), as zero;
 - the boot core's L2CTLR counts the two A53s, and the loader sets up one
@@ -767,9 +777,24 @@ The boot, on Xiongmai's NBD80N36RA-KL dump, step by step:
   boot core stops, and the A53s come up in AArch64 at EL3 at 0. The
   trampoline reads the entry with one 64-bit load (TOP takes it as two),
   and each core jumps to BL31;
-- the real BL31 (v2.2) sets up the GIC (secure) and the TZASC, answers
-  PSCI, and enters U-Boot at EL2. Linux brings CPU1 up with PSCI CPU_ON
+- the real BL31 (v2.2) sets up the GIC (secure) and the TZASC (the DRAM
+  arbiter's protection of its own 1 MiB, see
+  [DRAM protection](#dram-protection-bl31s-tzasc)), answers PSCI, and
+  enters U-Boot at EL2. Linux brings CPU1 up with PSCI CPU_ON
   and runs the NVR application.
+
+The window is `nvt-ddrc`'s `gate-lo` / `gate-hi` (`-global
+nvt-ddrc.gate-lo=0x20`; positions coarse × 16 + ((fine − 13) & 15)).
+NA51090's QSEN and psdk follow it the same way (its window `0x14..0x15`,
+where its loader leaves the gate), and NA51068's PHY (the same "673c"
+PHY, its loader's QSEN and psdk being NA51090's). An empty window
+(`gate-lo` > `gate-hi`) is DRAM that does not read back: psdk fails, QSEN
+matches nowhere, the testers fail. The boards' loaders then stop after
+"psdk fail" / "qsenk fail" (NT98331's FW98331A, NT98332's FW98332A);
+NA51068's SDK loader prints "psdk fail" and goes on. With the default
+window the loaders the U-Boot ports carry (NT98331 / NT98332 / NT98321
+/ NT98323) and the NBD80N36RA's train without a failure, print `HVYOK`
+and reach U-Boot.
 
 The firmware's first boot saves `osmem` to the environment and restarts
 itself; the restart runs the loader again. The loader reaches BL31 in
@@ -1327,13 +1352,23 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   them from its own copy. So a decoder always sees the driver's
   parameter sets, and real slices must fit them.
 
-  When pkg-config finds x264 / x265 at build time, each stream (keyed by
-  its BSDMA list) gets an encoder set up to match the driver's parameter
-  sets in everything the slice data depends on. The encoder's own headers
-  are parsed and checked against the driver's before it is used.
-  - **H.264:** the driver's slice header goes out unchanged. x264 is made
-    to code at its slice QP and deblocking. In CRF mode the forced QP is
-    exact; in CQP mode x264 would clamp it.
+  When pkg-config finds x264 / x265 at build time (meson features `x264`
+  / `x265`, auto: `configure -Dx264=disabled` builds without, `enabled`
+  insists; nvt-media's read-only `x264` / `x265` properties say which),
+  each stream (keyed by its BSDMA list) gets an encoder set up to match
+  the driver's parameter sets in everything the slice data depends on.
+  The encoder's own headers are parsed and checked against the driver's
+  before it is used.
+  - **H.264:** the driver's slice header goes out up to its deblocking
+    syntax, then x264's. x264 is made to code at its slice QP and
+    deblocking. In CRF mode the forced QP is exact; in CQP mode x264
+    would clamp it. x264 has no `disable_deblocking_filter_idc` 2 (no
+    filtering across slice edges), which a driver writes for a picture of
+    several slices; the decoder must filter as x264 did, or its reference
+    would drift from x264's.
+  - **Several H.264 slices** of whole MB rows (NA51103's slice split): x264
+    codes the picture in slices of the same MBs (`slice_max_mbs`), each
+    under the driver's slice of the same first MB.
   - **H.265:** the slice header is built from two sources.
     - From the driver's: NAL type, POC and reference set.
     - From x265's: slice type, QP, SAO, deblocking and merge candidates.
@@ -1341,7 +1376,86 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
       runs in CRF with a small AQ strength, the picture QP still forced.
 
   The source is NV12 at `0x024` / `0x028`, with the line offsets in words
-  at `0x084`, padded to the coded size.
+  at `0x084`, padded to the coded size. `FUNC_CFG` `[10:9]` 1 / 2 (NA51103's
+  rotation) turn it a quarter counter-clockwise / clockwise: the source is
+  the coded picture transposed. 3 is not modelled (filler).
+
+  A compressed (SCE) source, `FUNC_CFG` bits 2 / 3 (what the NA51103 /
+  NA51068 drivers set for HDAL's YUV420 SCE buffers, whose line offsets
+  are 3/4 of the width: Sofia's 960x1080 streams come at 720), is read
+  from the `nvt-sce.h` stand-in the capture writes on both chips' machines
+  (`nvt-media` `sce-standin`): each line kept, resampled, in
+  `ALIGN32(w) * 3 / 4` bytes at the line offsets and stretched back.
+  Without `sce-standin` it is read as the plain picture it stands for
+  (lines of 4/3 of the line offset rounded down to 32, the chroma as many
+  of those lines below the luma as `0x028` is compressed lines below
+  `0x024`). Novatek's compression itself is not modelled.
+
+  **References.** The driver's slice headers decide which picture the
+  decoder refers to; the engine reads it from the frame buffer at `0x034`.
+  With temporal layers or a long-term reference that is not always the
+  picture before. The model follows a stream's pictures since its IDR:
+  - the frame buffer each was reconstructed into (`0x02C`), unless
+    `PIC_CFG` (`0x0B4`) bit 4 is off: nothing refers to that picture
+    (NA51103 / NA51068; NA51089's engine has every picture written);
+  - the picture each referred to.
+
+  A picture is coded by a whole-picture encoder whose own reference is
+  the picture in the buffer at `0x034`; a stream keeps up to three. When
+  none is at that picture -- or coding on the only one would lose a
+  reference the stream may come back to (its parameter sets allow more
+  than the last reference: H.264 more than one reference frame, H.265
+  several short-term sets or long-term pictures) -- the model takes,
+  in this order:
+  - a rebuild: an encoder opened again and fed the IDR and each
+    reference since, from their kept sources at their QPs. x264 and x265
+    are deterministic, so its reference is, bit for bit, the decoder's.
+    Bounded: 64 pictures, sources up to 24 Mi luma samples a stream, a
+    rebuild coding at most 8 Mi samples again (four 1080p pictures);
+  - else an encoder set up afresh that codes the picture as its first,
+    intra: an I slice under the driver's header (H.264: the driver's
+    fields without the P-only ones -- reference count, list
+    modification, `cabac_init_idc`; H.265: the driver's POC, reference
+    set and long-term pictures). That decodes as the picture whatever
+    the reference, and the encoder is then at it, so the next pictures
+    referring to it are inter coded again. No history is needed: long
+    layered streams code on, more pictures intra.
+    `-global nvt-media.h26x-rebuild=off` always takes this way (tests).
+
+  - x264 invalidates a picture nothing refers to once coded
+    (`x264_encoder_invalidate_reference`, a DPB of two): its encoder
+    stays at the reference, so two H.264 layers never rebuild.
+  - x265 has no such call: an H.265 picture nothing refers to is coded
+    on a rebuilt encoder, or intra.
+  - Such H.265 streams code without temporal MV prediction, whose scaling
+    follows POCs that x265, fed a chain, does not have. The driver's
+    long-term pictures go into the slice header as written.
+
+  **H.265 slices.** The driver's slice split cuts whole CTB rows and
+  does not filter across slices (`loop_filter_across_slices` off).
+  - A slice a CTB row (the last may be shorter than a CTB): one x265
+    codes the picture in its own slices, inter. x265 makes several
+    slices only with wavefronts (`entropy_coding_sync`), which the
+    driver's PPS lacks; in a slice of one row no row starts within the
+    slice, so neither the CABAC synchronisation nor
+    `end_of_subset_one_bit` happens and the data decodes under the
+    driver's PPS. Wavefronts need an x265 thread pool (one thread here);
+    x265 then holds each picture back until the next comes, so the
+    model flushes it out. x265 filters across its slices, the driver
+    does not: these streams code without deblocking and SAO, and the
+    slice headers say so. The model checks that x265 kept wavefronts
+    (it drops them without a thread pool) and otherwise codes as below.
+  - Slices of several rows: each decodes like a picture of its rows --
+    intra prediction, CABAC, deblocking and SAO all stop at its edges --
+    so, like a tile column, each gets an x265 of its rows and goes out
+    intra, an I slice under the driver's header. Inter prediction would
+    reach across the slices, and x265's own slices of several rows carry
+    wavefront syntax the driver's PPS does not have. A last slice
+    shorter than a CTB (x265's smallest picture) is filler here.
+
+  The slice data is filler, not coded, where the encoders cannot follow
+  the driver: a reference no picture of the stream was coded into;
+  other slice or tile layouts; a direct source.
 
   **Tiled H.265.** At 2880x1620 the driver codes H.265 in tile columns:
   - one row of two columns, 1472 and 1408 pixels;
@@ -1370,10 +1484,12 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   Without the libraries, every slice is a filler NAL unit, which decoders
   skip; on an IDR the sequence header still goes in front. The same
   happens for a stream the encoders cannot match:
-  - several slices without tiles, or tiles in rows or not one slice per
-    column, or filtered across;
-  - a compressed or direct-from-IME source;
-  - a reference that is not the previous picture.
+  - several slices without tiles other than of whole CTB rows (H.265;
+    of several rows, the last a CTB at least) or of whole MB rows
+    (H.264), or tiles in rows or not one slice per column, or filtered
+    across;
+  - a direct-from-IME source;
+  - a reference no picture of the stream was coded into.
 
   Such a stream stays filler until its next IDR. So does every stream
   after a migration, since the encoders are host state. A real picture
@@ -2541,7 +2657,7 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | SATA 0 / 1 (AHCI) | `0xF9E00000` / `0xF9F00000`, PHY `0xFDC00000` / `0xFDD00000` | 15 / 16 | `sysbus-ahci`, PHY storage |
 | Ethernet MAC 0 / 1 | `0xFCC00000` / `0xFCD00000` | 59 / 60 | `nvt-eqos` |
 | FTGPIO010 0..3 (pins 0 / 32 / 64 / 96) | `0xFE400000` / `0xFE420000` / `0xFE440000` / `0xFE640000` | 31 / 54 / 55 / 87 | `nvt-ftgpio010`, `/machine/gpio0..3` |
-| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; 24C02s at `0x50` on buses 0 and 2 (`eeprom-buses`) |
+| FTIIC010 0..5 | `0xFE300000` + `0x20000` n | 21 / 36 / 63 / 66 / 86 / 19 | `nvt-ftiic010`; a 24C02 at `0x50` on bus 0 (`eeprom-buses`) |
 | FTDMAC030 | `0xFCA00000` | 14 | `nvt-ftdmac030`, 8 channels |
 | SDHCI (SD 3.0) | `0xFA600000`, vendor registers from `+0x100` | 64 | `generic-sdhci`, vendor storage; `-drive if=sd` |
 | USB 2.0 host 0 / 1 | `0xF9100000` / `0xF9200000`, PHY `0xFCF00000` / `0xFD000000` | 61 / 62 | `nvt-usb` (FOTG200), PHY storage |
@@ -2557,10 +2673,11 @@ board trees `cfg_98321_*` / `cfg_98323_*`, and the register-map PDF.
 | H.264 / H.265 decoder | `0xFCB00000`, 16 KiB | 27 | `nvt-h26xdec`, `na51068=on`, `hevc-16x2=on`, `/machine/h26xdec` |
 | Audio SSP0 / SSP1 / SSP2 / SSP6 (FTSSP010, I2S/TDM) | `0xFA300000` / `0xFA320000` / `0xFE500000` / `0xFE4C0000` | | `nvt-ftssp010`, `/machine/ssp0..6`; `audio-out=<prefix>` writes `<prefix>-ssp<n>.raw` |
 | FTDMAC020 0 / 1 (audio record) | `0xFA100000` / `0xFA200000` | | `nvt-ftdmac020`, `/machine/dma200`, `dma201` |
-| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | QEMU's `i2c-ddc` |
+| HDMI monitor's EDID | I2C 3 (`0xFE360000`), `0x50` | | `nvt-hdmi-ddc` (see "HDMI hotplug and EDID") |
 | VPE321 (scaler) | `0xFE2A0000` | 4 | `nvt-engine` `work=vpe321`, `/machine/vpe321` |
 | OSG | `0xFD100000` | 23 | `nvt-engine` `work=osg` (NA51103's engine), `/machine/osg` |
 | DEI321 (deinterlacer) | `0xFD800000` | 18 | `nvt-engine` (list format 0, `work=dei`), `/machine/dei321` |
+| TSE (TS demuxer) | `0xFE6E0000` | 13 | `nvt-tse`, `/machine/tse` |
 
 The capture block is NA51103's VCAP316 model (see the NT98332 section)
 in NA51068's per-channel layout, which `vcap316_common.ko` 0.2.12 and
@@ -2570,7 +2687,9 @@ MD region, target crop, DMA, MD DMA and border blocks up by `0x40`
 (`+0xA8`, `+0xC8`, `+0x178`, `+0x1D0`, `+0x1F0`, `+0x230`, `+0x240`);
 LL_CUR / LL_NEXT are at `+0x260` / `+0x268`; the window and its LLI SRAM
 end at `0x18000`; the capability reads 16 mask windows. Frames are the
-model's test pattern, motion detection its moving square.
+model's test-pattern camera through each path's pipeline, motion
+detection its block statistics (see
+[Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
 `qemu/tests/test-nvt-vcap316.py` runs its link-list and MD checks on
 `nt98323` and `nt98321` too.
 
@@ -2605,12 +2724,48 @@ work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
 
 The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
 `0x1C` bits 0 and 2 set at the end, written back to clear, the line high
-while they are) and weaves each job's two fields into its destination (4:2:2
-or 4:2:0 raster; no motion detection or TMNR): the open drivers'
-`docs/dei321.md`. `-global nvt-engine.trace=on` logs every list command.
+while they are) and deinterlaces each job's two fields into its
+destination (4:2:2 or 4:2:0 raster) -- weave, motion-adaptive or bob --
+with TMNR against the read reference when programmed (the open drivers'
+`docs/dei321.md`; see
+[Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)). `-global nvt-engine.trace=on` logs every list command.
+
+The TSE ("TS MUXER/TS DEMUXER/HWCOPY Engine Integration", only its
+demuxer on this chip: `nvt_tse.ko`, OpenIPC's `open_nvt_tse`) is
+`nvt-tse`, its registers from the SDK's `tse_reg.h` and what it does from
+the vendor's `tse.o` (`tse_demux_start`, `tsde_isr`, `tse_demux_end`):
+
+- `OP_CTRL` (`0x00`) START takes the input block (`0x40` / `0x50`, word
+  aligned) and each enabled filter's output block (`0x180` / `0x200` +
+  4 n); bit 1 says the input block is the list's last. 188-byte packets
+  may be split anywhere between input blocks.
+- A packet's PID picks the enabled filters with that PID (`0x100` + 4 n:
+  [12:0] PID, bit 16 enable); each gets the payload after the adaptation
+  field appended to its output, `OUT_TOTAL` (`0x280` + 4 n) counting.
+- The end of an input block that is not the last raises "input end"
+  (`INTSTS0` bit 1) and the engine waits for `OP_CTRL` INPUT_RELOAD (bit
+  4) with the next block in `0x40` / `0x50`. An output with no room for the
+  next byte raises "full" (`INTSTS1` bit n) and waits for `OUTRELOAD`
+  (`0x14`) bit n, the next block in its registers; `OUT_TOTAL` starts
+  again from 0. So a block is filled to its limit, which is what the
+  vendor ISR's arithmetic expects. The end of the last block raises
+  "complete" (`INTSTS0` bit 0).
+- A bad sync byte (`0x18` [7:0]), the transport error bit,
+  adaptation_field_control 0 or an adaptation field longer than the packet
+  drop the packet and set the filter's bit in `INTSTS4` / `3` / `5` / `6`
+  (`0xB8` / `0xB4` / `0xBC` / `0xD0`, the vendor ISR's SYNC / TEI / ADAP /
+  ADAP-LEN). A continuity counter out of sequence sets `INTSTS2`
+  (`0xB0`, CONT) and the payload is kept; the first packet's counter is
+  checked against `FILTER` [27:24] when bit 17 says so, and [31:28] keeps
+  the last one. Enables `0x80` / `0x84` / `0xA0..0xAC` / `0xC0`.
+
+The adaptation flag (`0x18` [15:8], "the adaptation flag checking
+value") is stored only: what the engine compares it with is not known.
+`test-novatek.py` drives it as the drivers do, and `open_nvt_tse`'s
+`w demux` in the guest checks its output byte for byte.
 
 What is left reads as zero and shows under `-d unimp`: the media blocks
-(LCD210, TVE100, the DSP, CNN and TSE). A boot of the SDK kernel with
+(the DSP and CNN). A boot of the SDK kernel with
 every driver below enabled
 logs no unimplemented access outside them.
 
@@ -2641,7 +2796,12 @@ codes the picture from the local DMA's Y / CbCr addresses (`0x10500` /
 `0x10510`), the Y row offset (`0x20434`), the MCU counts and rotation
 (`0x200A4`), the restart interval (`0x200A8`) and the quantisation the
 driver loaded (column by column, row by row when rotating), with the
-standard Huffman tables -- which are all the vendor loads. Frame done is
+standard Huffman tables -- which are all the vendor loads. With
+`0x200A4` bit 29 (MB scan; the vendor's encode always sets it, ORing
+`0x38000000`) the source is YUV420 MB: NV12 with the luma in tiles of
+16x16 bytes and the CbCr in tiles of 16x8, raster order, a row of tiles
+16 / 8 times the row offset -- what NA51068's kflow_videoenc takes for
+JPEG (format `0x12`) and the VPE321 writes for it. Frame done is
 `0x20098` bit 25 (bit 27 when the buffer at `0x20078` / size `0x20430`
 is too small), enabled by `0x20094` bit 9 / 11.
 
@@ -2665,7 +2825,10 @@ not decode. The vendor's kdrv_jpg.ko, run on the machine, decodes through
 it to the same pixels as open_kdrv_jpg.
 [opennovatek](https://github.com/OpenIPC/opennovatek)'s `open_h26xenc` and
 `open_kdrv_jpg` (NA51068) run their selftests and the encode path end to
-end (usr_proc, em, kflow_videoenc) on both machines.
+end (usr_proc, em, kflow_videoenc) on both machines. The pictures are
+NA51089's model's (`nvt-h26x.c`): real with x264 / x265 built in, which
+the selftests' logged streams show when decoded (`venc_psnr.py`, run by
+opennovatek's `qemu-boot.sh`).
 
 ### VPE321, the scaler
 
@@ -2681,10 +2844,66 @@ tables): every enabled output (0x500 + 0x80 r, r >= 2 at 0xC00), column
 by column (0x800 + 0x20 k; the output's at 0x600 + 0x100 r), nearest
 neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and NV12 (UV after Y) sources and
 outputs, the window around the result in the background palette entry,
-the hole left alone. Not modelled: rotation, the compressed (SCE),
-16x16-tile and HEVC formats, the noise filters, sharpening, masks and
-motion detection; the multi-column phase (`sca_hstep_oft`) is ignored,
-so column seams can be a pixel off.
+the hole left alone. Before the scale each column's part of the source
+goes through rotation and flips, range conversion, edge smoothing, MRNR,
+TMNR, sharpening and the privacy masks: see
+[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). SCE (the
+compressed format the NVRs' live views and main streams take from the
+capture, in buffers HDAL sizes at 3/4 of the plain picture) is kept in the
+`nvt-sce.h` stand-in on both chips: each line resampled (nearest) into
+`ALIGN32(w) * 3 / 4` bytes at HDAL's SCE line offset, the CbCr lines after
+the luma ones. `nvt-vcap316` writes its 4:2:0 SCE outputs so, both VPEs
+read an SCE source (NA51103's format 3, VPE321's `0x008` [8]) and a TMNR
+reference with `0x008` [6] so and write SCE outputs / copies (and a TMNR
+reference with `0x008` [7]) so, the OSG draws on an SCE target through
+it, and the H.26x encoders read SCE sources so (`FUNC_CFG` bits 2 / 3).
+`qemu/tests/nvt-live-frame.py` checks a screendump of such a live view
+(the AHB80N04R-MH-V3's: a 1280x1024 SCE frame on the 1600x1200 desktop)
+against the capture's pattern pixel by pixel, band by band, so a frame
+torn between pictures or line pitches fails (`--self-test` builds torn
+ones).
+Macroblock scan (`+0x04` [9:8 + 2 d] = 1 for a copy; source formats 1 and
+5) is read and written in its layout: YUV420 MB (the
+JPEG encoder's source; Y in 16x16 tiles, CbCr in 16x8) and YUV422 MB
+(packed pairs in 16x16-pixel tiles, the model's reading). Source format 6
+(H.265) is the decoder's 16x2 tiles, as `nvt-h26xdec` writes them on
+this machine. Motion detection and bitmap masks: see
+[VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323). Not modelled: the
+H.264 decoder's source format 7 (MCP100), tiles values 2 / 3; the
+multi-column phase (`sca_hstep_oft`) is ignored, so column seams can be
+a pixel off.
+
+### YUV420 MB (16x16 tiles)
+
+HDAL's `HD_VIDEO_PXLFMT_YUV420_MB` (em / vpd buffer type `0x12`,
+`KDRV_BUFTYPE_YUV420_MB`, kflow_vpe's `DES_TYPE_YUV420_MB`) is NV12
+stored in macroblock tiles. For a buffer W pixels wide (the line offset,
+a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
+= W x H x 3 / 2):
+
+- Luma, from the buffer's start: 16x16 tiles of 256 bytes, each its 16
+  rows of 16 bytes in order; the tiles in raster order, a row of tiles
+  W x 16 bytes. Pixel (x, y) is at
+  `(y / 16) * W * 16 + (x / 16) * 256 + (y % 16) * 16 + x % 16`.
+- Chroma, from W x H on: CbCr interleaved as in NV12 (Cb at even, Cr at
+  odd bytes), a chroma line for two luma lines, in 16x8 tiles of 128
+  bytes -- 8 chroma lines of 16 bytes, the CbCr of a 16x16 luma tile --
+  in raster order, a row of tiles W x 8 bytes. Chroma line c (luma lines
+  2c and 2c + 1), byte x (x even: Cb of pixels x, x + 1) is at
+  `W * H + (c / 8) * W * 8 + (x / 16) * 128 + (c % 8) * 16 + x % 16`.
+
+So a 16x16 macroblock is two contiguous blocks: 256 bytes of luma, 128 of
+CbCr. Who uses it here: NA51068's VPE321 reads a source so (source
+format 5) and writes an output copy so when the copy's `+0x04` [9:8 + 2 d]
+is 1 (`nvt-engine`, `pic_off()` in `nvt-vpe-pix.c.inc`); NA51068's JPEG
+encoder reads its source so when FRAMEINFO1 (`0x200A4`) bit 29 is set --
+which the vendor always sets -- with Y / CbCr at `0x10500` / `0x10510`
+and W in `0x20434` (`nvt-media` `jpg68_source`); the kflow_videoenc of
+NA51068 takes only this format for JPEG. `test-novatek.py`'s `mb_tile()`
+/ `mb_untile()` convert from / to NV12. 4:2:2 MB (VPE321 source format 1)
+is the model's reading, packed pairs in 16x16-pixel tiles; the H.265
+decoder's 16x2 tiles (buffer type `0x13`) are described with the
+decoder.
 
 ### Clocks and timers
 
@@ -2817,10 +3036,213 @@ sleeps on the interrupt:
 
 The EVB's buses are empty, so a 24C02 (QEMU's `at24c-eeprom`) sits at
 `0x50` on bus 0. `echo 24c02 0x50 > /sys/bus/i2c/devices/i2c-0/new_device`
-binds the kernel's at24 to it. Xiongmai's NT9832x DVR firmware looks for its
-EEPROM at `0x50` on bus 2, so a second, separate 24C02 sits there.
-`eeprom-buses=` is the mask of buses that have one (default `0x5`, buses 0
-and 2; `0x1` is the EVB's bus 0 alone).
+binds the kernel's at24 to it. `eeprom-buses=` is the mask of buses that
+have one (default `0x1`); bit 2 puts an AT24C08 on bus 2, where Xiongmai's
+`at24c.ko` looks -- for experiments: the boards fit none (see "Xiongmai's
+board chips" below).
+
+### The NBD80N32RA-KL-V3's App on OpenIPC's kernel and the open modules
+
+The board boots from a copy of its dump through its own loader and U-Boot
+(`flash-file=`, no `-kernel`), with only the romfs (flash `0x50000`, 4 MiB)
+rebuilt: the stock root file system with `boot/uImage` OpenIPC's 5.10
+kernel (zImage in an uncompressed-kernel uImage at `0x8000`, which U-Boot's
+`loadromfs` / `squashfsload` / `nvt_boot` boot as they do the vendor's) and
+opennovatek's `open_*.ko` loaded in the order and with the parameters of
+`/usr/etc/loadpublic` and `Load_NT98332`. Everything else (loader, U-Boot,
+HWID, usr, custom, logo) is the dump's.
+
+- **Memory.** XmServices_Mgr saves `osmem=0x11800000` on its first boot
+  (then reboots once); U-Boot makes `memory` 0x11800000 and
+  `hdal-memory/media` 0x11800000 + 0x2E800000. Both are 2 MiB aligned, so
+  the 5.10 kernel takes them as they are (unlike the AHB80N04R-MH-V3's
+  0x7300000). Seed the environment (flash `0x40000`) with
+  `qemu-boot/uboot-env.py --offset 0x40000 --uboot-at 0x10000 copy.bin
+  xmuart=0 osmem=0x11800000 ethaddr=00:0b:3f:00:00:01`.
+- **`/proc/xm/xminfo`.** The stock rcS mounts usr, custom, logo and mtd by
+  its `xmboot_sys` / `romfs_index`; Xiongmai's kernel builds it from the
+  `/chosen` `xm_bootargs` U-Boot writes. OpenIPC's has none, so the romfs
+  loads opennovatek's `open_XmInfo.ko` first.
+- **The network.** The App's address is a static 192.168.1.10 (and DHCP
+  once it has asked "DHCP take effect now?", which defaults to yes): user
+  networking on 192.168.1.0/24 with `dhcpstart=192.168.1.10`. Use
+  `restrict=on`: unrestricted, the App reaches Xiongmai's cloud
+  (`*.secu100.net`, `3.68.5.131:6501`) within minutes, with the board's
+  serial number. NetIP (TCP 34567) is reachable through a `hostfwd`.
+- **A camera.** `qemu-boot/fake-ipcam.py` on the host, relayed to
+  192.168.1.20:554 by a `guestfwd` (`cmd:` form, one `--relay` per
+  connection), as for the NBD80N36RA-KL above. The channel is set over
+  NetIP as a CMS does it: `NetWork.RemoteDeviceV3[ch]` with `Enable`,
+  `ConnType` `SINGLE`, `SingleConnId` `0x00000001` (1-based: the App
+  connects `Decoder[SingleConnId - 1]`, and 0 is never connected, without
+  a word in the log) and one decoder `{"Protocol": "RTSP", "IPAddress":
+  "192.168.1.20", "Port": 554, "MainRtspUrl": "rtsp://192.168.1.20:554/main",
+  "SubRtspUrl": "rtsp://192.168.1.20:554/sub", ...}`: for RTSP the App
+  takes the URLs as they are and refuses ones without `rtsp://` ("the rtsp
+  format is error"). The protocol names are `TCP` (NetIP), `ONVIF`,
+  `RTSP`, `TCP-ipv6`, ...; an unknown one reads back as `N1`.
+- **What is on screen.** The App decodes a channel only while its window is
+  on the current split page (`startDecoder chl[n] [s=.., e=..], error!`
+  otherwise), and the first-boot wizard, which runs again on every boot
+  until it is finished, changes the split (25, 16, 6 windows) and its page,
+  which `SplitMode` keeps across boots. Channel 0 is on every split's first
+  page. The output is HDMI 1280×1024 (the App's otype 13).
+- With the open modules the camera's picture shows in its window, the
+  decoder (`nvt-h26xdec`, H.264 from fake-ipcam) and LCD310 running at the
+  camera's 10 fps, with no reboot in 20 minutes; the stock modules on the
+  same flash show the same.
+
+### Xiongmai's board chips
+
+What the four Xiongmai boards on this die carry, from the driver lines in
+their firmware (`usr/lib/modules.tar.lzma`: `insmod extdrv/at24c.ko`,
+`rtc_BM.ko`, `fvideo.ko`; `es8310.ko` in place of `fvideo.ko`, commented
+out, on the NVR) and the buses the vendor's per-chip builds use
+(opennovatek `include/xm/xm68_plan.h`):
+
+| | NT98321: AHB80N04R-MH, AHB88N04R-LM | NT98323: AHB80N16T-LM-V2 | NT98323: NBD80N32RA-KL |
+|---|---|---|---|
+| EEPROM | none (`at24c.ko` probes I2C 2, 0x50 and fails) | same | same |
+| BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
+| AHD decoders (`nvp6158`, NVP6158C) | I2C 1, one at 0x30 (4-channel DVRs) | I2C 0, 0x30..0x33 | none |
+| ES8310 codec (`es8310`) | none | none | GPIO 20 / 21, 0x10 |
+
+The decoder addresses are those the vendor `fvideo` builds reserve; the
+boards' Sofia probes NVP6158 / 6168 and TP28xx parts. The AHB80N16T-LM-V2
+and NBD80N32RA-KL trees are identical, so the board is a machine option:
+
+| Option | Values | Default |
+|---|---|---|
+| `board=` | nt98321: `ahb80n04r-mh`, `ahb88n04r-lm`; nt98323: `ahb80n16t-lm-v2`, `nbd80n32ra-kl`; `none` | the first |
+| `ext-rtc=` | `bm8563`, `rsm4337` (`rsm4337.c`, a DS1337 at 0x68: control, status, alarms), `none` | `bm8563` |
+| `es8310=` | `on`, `off` | on for `nbd80n32ra-kl` |
+| `ahd=` | `nvp6158c`, `nvp6158`, `nvp6168c`, `nvp6168` (one per address), `tp2830` (one, 0x44), `none` | `nvp6158c` on the AHB boards |
+| `ahd-cameras=` | the decoders' inputs with a camera, bit 4 * chip + input | 1: chip 0's input 0, VCAP channel 0 |
+| `ahd-xcap=` | which decoder port feeds each XCAP pad (below) | 0: the board's |
+| `eeprom-buses=` bit 2 | an AT24C08 on I2C 2 (experiments) | off |
+| `eeprom-file=` | a 1 KiB image for that AT24C08 | a synthetic licence block |
+
+**No EEPROM.** The firmware loads `at24c.ko` (NA51103: `XmE2prom.ko`) on
+every board, but the boards fit no EEPROM: the driver finds no chip and
+does not load, and Sofia's `libXMcrypto` takes the hardware information
+from the crypto HWID in the SPI NOR flash. With an EEPROM present the
+NA51068 Sofia took the CPU for a HI3520DV400 with 240 video inputs; with
+none it falls back to the flash HWID and works. So the EEPROM is off by
+default and only there for experiments with the drivers.
+
+#### AHD capture (AHB boards)
+
+The decoders feed the capture block: `nvt-vcap316`'s `ahd`, `ahd1` ..
+`ahd3` links are chips 0..3, and VCAP channel 4 *v* + *n* is what the
+decoder port wired to the pad VI *v* selects sends in time slot *n* (in
+the 2-channel TDM modes, `VI_CTRL` [2:0] 2 `2CH_DUALEDGE` or 3 `2CH_MUX`,
+the VI's channels are 0 and 2: time slots 0 and 1). An NVP6158 port in
+4-mux (its nibble of bank 1 `0xC8` / `0xC9` = 8) sends slot 0 from the
+low nibble of `0xC0 + 2 * port`, slot 1 from the low nibble of `0xC1 + 2
+* port`, slots 2 / 3 from their high nibbles: the order the
+AHB80N16T-LM-V2's and the AHB88N04R-LM's Sofia assume in their channel
+tables. Otherwise (2-mux, the AHB80N04R-MH) slots 0 / 1 are the low and
+high nibble of `0xC0 + 2 * port`. A
+camera's picture is the model's pattern with Cb `0x40 + (4 * chip +
+input) * 8 + path * 2`; a slot without a camera, a VI on a BT.1120 pair or
+on a pad without a decoder captures black (Y 0x10, Cb / Cr 0x80). How the
+pieces are set:
+
+- **Decoder ports.** The AHB80N16T-LM-V2's Sofia (its flash HWID: CPU
+  type NVT98323, 16 VI channels; libfvideo `NVP6158_OUTMODE` 15, "1080N or
+  720P MUX=4") programs all four NVP6158Cs alike: every port 4-mux with
+  its four inputs (bank 1 `0xC0 + 2 * port` = `0x98`, `0xBA`, the 1080N
+  codes 8 + input: slots 0..3 = inputs 0, 2, 1, 3; its channel table
+  takes input 2 from VCAP channel 1), `0xC8` / `0xC9` `0x08` / `0x88`, clocks
+  `0xCC + port` = `0x57`, and `0xCA` = `0x22` after each: only port 1
+  (VPORT B) drives its pins. So chip *k*'s port 1 is taken to feed XCAP
+  *k* (`ahd-xcap`: a byte a pad, `chip << 4 | port`, `0xFF` none;
+  NT98323 AHB `0x31211101`). The AHB80N04R-MH's stock Sofia (run under
+  qemu from its flash: HWID NVT98321, 4 VI channels,
+  `NVP6158_OUTMODE` 11, 1080p 2-mux) uses its one NVP6158C: ports 1 and 2 enabled (`0xCA` = `0x66`), each 2-mux
+  (`0xC8` / `0xC9` = `0x22`; `0xC2` / `0xC3` = `0x10`: port 1 inputs 0,
+  1; `0xC4` / `0xC5` = `0x32`: port 2 inputs 2, 3), VI 0 and VI 1 in
+  2CH_DUALEDGE (`VI_CTRL` `0x80042`) on their own pads (TOP `0xC0` = 0),
+  channels 0 / 2 and 4 / 6 at 1080p, `0x647C` = `0xE3E3`; a camera on
+  input 2 is its app channel 0, on input 0 app channel 2, and its HDAL
+  capture paths run channels 4, 6, 0, 2. So port 1 is on XCAP 0 and
+  port 2 on XCAP 1: the MH's `0xFFFF0201`. The board fits that one
+  decoder (a 4-channel DVR): nothing answers at 0x31, and Sofia's probe
+  finds 4 channels. The AHB88N04R-LM is a 4-channel DVR with one NVP6158C too: its Sofia (on an
+  image with a HWID for the board, below) sets up port 1 in 4-mux, as the
+  AHB80N16T-LM-V2's on each chip: `0xFFFFFF01`. The model follows the slot
+  registers and the VI's TDM mode as written, so a driver that maps
+  other inputs to a slot moves the camera.
+- **Input mux.** Which pad a VI takes is TOP `0xC0` (`TOP_VCAP_MUX`, a
+  nibble a VI; the kernel's `pinmux_config_vcapint`, which the capture
+  driver sets from `HOST_INIT`'s `vi_src`): 0 the VI's own XCAP *v*, 1
+  XCAP 0 for VI 2 and XCAP 1 for VI 3, 2..4 the BT.1120 pairs. The VCAP
+  register `0x647C`'s port-1 clock / data bits and `VI_CTRL`'s TDM mode
+  say which port and slot a channel takes (see "Capture and deinterlace
+  pixel work"); `0x6478` and the clock delay / invert / data swap bits
+  are pad timing, no effect on the picture.
+- **Cameras.** `ahd-cameras` sets each chip's `cameras` (its no-video
+  mask `0xA8` and format codes, which libfvideo polls); the format is
+  `-global nvp6158.format=` (0x31 AHD 1080p25).
+
+`board=nbd80n32ra-kl` or `ahd=none` leaves the links out: every channel is
+then its own pattern, as before. Note that `board=` defaults to the AHB
+boards, so an NVR run on `nt98323` wants `board=nbd80n32ra-kl`.
+
+The stock Sofia reads its hardware ID (CPU type, channel counts) from
+`/dev/at24c16` first: with the experimental AT24C08 (`eeprom-buses=` bit
+2) and its synthetic block it takes the CPU for a HI3520DV400 with 240 VI
+channels and programs the decoders for that. With no EEPROM (the default)
+it falls back to the HWID in the flash dump (0x9FC00) and drives them as
+above. These boards carry no EEPROM (their owner confirmed it).
+
+**AHB88N04R-LM.** Its 8 MiB flash has no `fdt` partition: the loader
+partition holds the loader, then the board's tree packed as BCL1 LZ
+(algorithm 9) at flash `0xE7B4`, which the loader unpacks to
+`/nvt_memory_cfg/fdt` (`FW98321A`, 128 MiB of DDR, Linux `0x5000000`).
+Its Sofia reads the HWID 1 KiB below the env, at flash `0x2FC00` (the
+16 MiB boards' `0x9FC00` sits there too). The HWID in the owner's dump
+belongs to another device: it decodes cleanly, but as master chip 31
+(an XM8536E), production model `0x11A`, 10 video and no audio channels,
+and the board's Sofia refuses it ("System CPU type[16] or [18] is not
+maching saved CPU type[31]") and sets up no analog channel. The
+emulated image that runs it uses an edited HWID, made from the pristine
+dump in the run harness: master chip 16 (NT98321), production model
+`0x10B`, 4 video and 4 audio channels, every other field as decoded,
+re-encoded in the same block format at `0x2FC00`. The model is the one
+this firmware's Sofia carries its own HVR channel defaults for, and its
+libfvideo lists with the NT9832x AHB DVRs; its model-to-board table
+names `0xEF` .. `0xF2` and `0x106` as other boards (AHB80N04R-MH,
+AHB80N08R-LME / -GS, AHB80N04R-GS, AHB80N08R-LM). Neither HWID is in
+this repository. The LM's Sofia then drives its one NVP6158C (0x30) in
+4-mux on port 1 (XCAP 0), and its vcap316 build (0.2.11) is older than
+the other boards' (0.2.12): its HDAL fills ioctl structures of version
+`0x202`.
+
+With the AHB80N16T-LM-V2's stock Sofia (HDAL of Nov 2021) on the open
+modules (OpenIPC/opennovatek `na51068-ahd-fixes`) the decoders' camera
+reaches the LCD's video plane: capture channel 0 (path 0, SCE) -> VPE321
+-> the 16-way split on LCD channel 0.
+
+The ES8310's I2C is bit-banged: QEMU's bitbang I2C bridge (`gpio_i2c`) on
+FTGPIO010 bank 0 lines 20 / 21, whose `pull-up` property makes them open
+drain (released, an input pin's output line is high; the drivers drive a
+line low as an output 0 and release it as an input). `es8310` is the
+register file of `hw/audio/rk-es8311.c` without the ES8311's ID
+registers. When asked for, `at24c08` (`hw/misc/at24c-blocks.c`) is one chip on four
+addresses whose sequential read runs across its 256-byte blocks (QEMU's
+`at24c-eeprom` is one address). Its default contents are a synthetic
+block in the layout Xiongmai's `libXMcrypto` checks
+(`CryptoDecryptFlashData`): `d2 d4` (the vendor driver's probe
+signature); four 64-byte blocks at 24, 312, 600 and 888, each followed by
+8 check bytes (the first 8 of its MD5, or its CRC-32, over the block with
+one byte less one) and, 128 bytes on, a copy as `~(b ^ 0x5A)`; bytes
+28..33 swapped with 889, 891, .. 899; and the CRC-32 of bytes 0..1019 at
+1020. It passes those checks and unpacks to 128 bytes of placeholder text
+(the first 32 of each block): no real board's hardware ID, MAC or licence,
+so Sofia's licence logic still finds nothing it knows. Filler is a fixed
+pseudo-random stream. Writes are not saved; `eeprom-file=` loads a 1 KiB
+image instead.
 
 The **FTDMAC030** (`ftdmac030.c`) runs a channel to the end of its chain
 when `CTRL` bit 16 is set. Each block is the channel registers, or a
@@ -2983,21 +3405,100 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
   key (`0x150` + 8n) makes a channel's pixels of one colour transparent.
   `-display` / `screendump` show it.
 - The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
-  `hotplug=on`, a monitor plugged in (status bits 12-14 set), the PHY's
-  registers storage. `trace=on` logs each write under `-d unimp`, as
+  `hotplug=on`, a monitor plugged in (status bits 12-14 set; it can be
+  pulled out and swapped at run time, see "HDMI hotplug and EDID"), the
+  PHY's registers storage. `trace=on` logs each write under `-d unimp`, as
   `nvt-cg.trace=on` and `nvt-lcd300.trace=on` do; with them the SDK's
   boot logo's HDMI PHY writes were recorded for OpenIPC's own HDMI start
   (OpenIPC/u-boot `openipc-novatek`, `drivers/video/novatek/nvt_hdmi.c`).
-- LCD210 (`0xFDB00000`) and the TVE100 / DAC block (`0xFAD00000`) are
-  unimplemented windows (reads zero, `-d unimp`); before, nothing was
-  mapped at `0xFD000000`-`0xFDFFFFFF` or `0xFAD00000`, and accesses there
-  were not even logged.
+- LCD210 (`0xFDB00000`, SPI 12) and the TVE100 / DAC block
+  (`0xFAD00000`, SPI 33): `nvt-lcd210` / `nvt-tve100`, the CVBS path
+  (see "CVBS: LCD210 and TVE100" below); its picture is the second
+  console.
+
+### The NBD80N32RA-KL's Sofia (an NVR with an IP camera)
+
+Xiongmai's NBD80N32RA-KL is a 32-channel NVR on NT98323 (512 MiB, the
+AHB80N16T-LM-V2's tree, 16 MiB SPI NOR). Its stock Sofia (Feb 2022) runs
+on OpenIPC's open NA51068 modules (opennovatek `drivers/na51068`, with
+OpenIPC's 4.9.118 kernel built with `INITIAL_JIFFIES` 0), booted the
+board's way: `-M nt98323,board=nbd80n32ra-kl,flash-file=` a scratch copy
+of the dump, `-m 512M`, the dump's loader and U-Boot. Only the U-Boot
+environment (flash `0xA0000`) is changed:
+
+- `xmuart=0` (the console);
+- `bootargs` with the root on SD partition 3 (the stock root and `/usr`,
+  squashfs) and `init=` the harness's init;
+- `bootcmd`: the stock logo (`run loadlogo`), then `sf read` of the `fdt`
+  partition and `bootm` of the kernel uImage that a `-device loader` put
+  at `0x10000000`. U-Boot sets `mem=` from `osmem` and moves
+  `/hdal-memory` in the tree.
+
+There is no `xmauto`, as on the board: U-Boot's default `XmAuto=1` starts
+the watchdog (`nvt-wdt`, "NovaWdt_Start nSecs :88") and the services
+start the application. The init does what the stock `rcS` does: it mounts
+the flash's `web`, `custom` and `logo` squashfs and the jffs2 `mtd`
+partition at `/mnt/mtd`, loads the modules in `vg_boot.sh`'s order with
+its parameters, starts `WdtMonitor`, `routedaemon`, `dogtest`,
+`timecheck` and `netinit`, and runs `dvrHelper /lib/modules
+/usr/sbin/SofiaRun.sh 127.0.0.1 9578 1`. `dvrHelper` takes `xmauto` from
+the flash environment: `xmauto=0` there keeps it from starting the
+application ("do not auto to start app"). Its read of `/proc/xm/xminfo`
+fails on the vendor 4.9 kernel too ("Get xmauto Fialed, xmauto = 1,
+res:-1"), so this kernel needs no `xminfo`. The dump's `mtd` partition is
+all zeros, so the first boot erases it and mounts an empty jffs2, as the
+stock `rcS` does.
+
+The HWID is the board's own, at the stock place: one block at flash
+`0x9FC00`, 1 KiB below the environment. It decodes cleanly to CPU type
+18 (NT98323), production model `0x117` (the NBD80N32RA-KL in Sofia's
+model table), 32 video channels and 1 audio channel. On its first boot
+Sofia writes `osmem=0x12000000` into the environment and reboots through
+the watchdog. It needs the watchdog for that: without `/dev/watchdog`
+("wdt_fd < 0") it does not reboot. From the second boot on, Linux has
+288 MiB. The GUI is on the LCD310 at 1280x1024: a 6x6 split for the 32
+channels, with the stock "no storage device" notice, since no disk is
+fitted.
+
+**The IP camera.** `qemu-boot/fake-ipcam.py` stands in for it. The
+server runs on the host:
+
+    fake-ipcam.py --http 5680 --rtsp 5654 --advertise 192.168.1.20
+
+The guest reaches it through a `guestfwd` on a restricted user network.
+The stock application calls Xiongmai's cloud with the board's serial, so
+the network must give it no way out:
+
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,dns=192.168.1.3,restrict=on,\
+    guestfwd=tcp:192.168.1.20:554-cmd:python3 qemu-boot/fake-ipcam.py --relay 5654,\
+    hostfwd=tcp:127.0.0.1:34640-192.168.1.10:34567
+
+Sofia keeps its default address, 192.168.1.10. A CMS gives it the camera
+over NetIP (TCP 34567): `NetWork.RemoteDeviceV3[0]` enabled with one
+decoder, protocol RTSP, `MainRtspUrl` / `SubRtspUrl` full `rtsp://`
+URLs, `ConnType` SINGLE and `SingleConnId` 1 (the decoders count from 1).
+Sofia saves this in the jffs2 settings, so later cold boots show the
+camera. The split view decodes the 640x360 H.264 sub stream into 720x576
+backgrounds through the H.26x decoder (`nvt-h26xdec`, `na51068=on`) and
+the VPE into channel 0's tile.
+
+**GPIO reads.** Sofia reads its GPIO inputs through `/dev/gpio_ctrl`.
+The vendor's 4.9 kernel takes `0xC004DC00` (request), `0x4004DF00`
+(output), `0xC004DE00` (read), `0xC004DD00` (request, then input when the
+value is 0, else output) and `0x4004DB00` (input). OpenIPC's 4.9 kernel
+has the Novatek SDK's `drivers/gpio/gpioioctl.c`, where that `0xDD`
+command is `_IOW` (`0x4004DD00`) and `0xDB` does not exist. So every
+`gpio_readbit` of Sofia's fails with `EINVAL` ("misc/gpio.c(234)
+[gpio_readbit_83XX]", about 50 a second on the console). The live view
+does not need these reads, but the stock firmware on its own kernel shows
+none of these errors: the kernel's driver needs the vendor's numbers.
 
 ### Not modelled on NT98323
 
-- The media engines: TSE, LCD210 and the TV encoder (CVBS), the DSP and
-  CNN; LCD310's scaler filters, blending and colour conversions (planes are scaled by
-  nearest pixel, placed and stacked in mixer order, alpha is on/off).
+- The media engines: the DSP and CNN; LCD310's scaler filters and
+  blending (planes are scaled by nearest pixel, placed and stacked in
+  mixer order, alpha is on/off); its colour blocks are approximated, its
+  contrast enhancement and sharpness not applied (see "Display").
 - Peripheral DMA handshakes other than the flash controller's (other
   FTDMAC030 slave transfers run as memory to memory), I2C slave mode and SMBus timeouts, GPIO debounce, IR raw
   timing (frames arrive decoded), and the PWM's pattern and repeat modes
@@ -3045,12 +3546,12 @@ The map is that firmware's own device tree; the machine builds none.
 | I2C 1..4 | `0x2_F01C0000` / `…1D0000` / `…1E0000` / `…1F0000` | 41 / 42 / 60 / 50 | `nvt-i2c`, empty buses |
 | Crypto / hash / RSA | `0x2_F0640000` / `…650000` / `…660000` | 79 / 46 / 48 | `nvt-crypto`, `nvt-hash`, `nvt-rsa` |
 | Thermal | `0x2_F0890000` | | `nvt-thermal`: trim 231 (`default_trim`), step 1319 |
-| OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks drawn |
+| OSG | `0x2_F0300000` | 10 | `nvt-engine` `work=osg`: lists and single jobs, masks, graphics and mosaics drawn |
 | JPEG codec | `0x2_F0320000` | 17 | `nvt-media` `jpg`, NA51089's |
 | Hardware copy | `0x2_F0330000` | 70 | `nvt-hwcopy` |
-| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, test-pattern frames |
+| Video capture (VCAP316) | `0x2_F0700000` | 4 | `nvt-vcap316`: sync tick, LLI engine, crop / mask / scaler / MD on a test-pattern camera |
 | H.26x encoder | `0x2_F0500000` | 7 | `nvt-media` `venc` (NA51090: and `…A00000`, 8) |
-| DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine`: link lists complete (NA51090: and `…620000`, 21) |
+| DEI (deinterlacer) | `0x2_F0610000` | 6 | `nvt-engine` `work=dei`: deinterlace, TMNR (NA51090's `…620000`, 21: lists complete) |
 | SSCA / AGE (2D) | `0x2_F0310000` / `…3A0000` | 74 / 16 | `nvt-engine`: SSCA scales (`work=ssca`); AGE copies, converts, rotates, fills, blends (`work=age`) |
 | IR remote | `0x2_F0130000` | 25 | `nvt-ir`; `qom-set /machine/ir frame=…` |
 | SPI NOR controller | `0x2_F0180000` | 29 | `nvt-flash` |
@@ -3062,7 +3563,8 @@ The map is that firmware's own device tree; the machine builds none.
 | OTP | `0x2_F0630000` | | `nvt-otp` |
 | SATA (AHCI) ×2 | `0x2_F0680000` / `…690000` (glue `…6C0000` / `…6D0000`, PHY `…6E0000` / `…6F0000`) | 13 / 14 | `sysbus-ahci`, storage |
 | LCD300 | `0x2_F0800000` | 18 | `nvt-lcd300` |
-| LCD200 (CVBS) | `0x2_F0820000` | | storage |
+| LCD210 (CVBS, VGA) | `0x2_F0820000` | 20 | `nvt-lcd210` |
+| TVE100 (TV encoder, DACs) | `0x2_F0840000` | 51 | `nvt-tve100` |
 | HDMI TX | `0x2_F0880000` | 52 | `nvt-hdmi` |
 | DAI (audio) ×5 | `0x2_F0850000`, `…860000`, `…220000`, `…230000`, `…870000` | 15, 34..37 | `nvt-dai` |
 | GIC-400 | `0x2_FFF01000` (dist), `0x2_FFF02000` (CPU) | | `arm_gic`, security extensions |
@@ -3097,6 +3599,49 @@ start the way BL31 leaves them (`irq_reset_nonsecure`).
 `-kernel Image -dtb fdt.dtb` boots a kernel directly, with the firmware's
 device tree (required; it is not built here).
 
+### DRAM protection (BL31's "TZASC")
+
+BL31 prints `TZASC config: 0x00100000@0x01f00000 (RW/N) Ree`: it keeps
+the normal world out of its own MiB, which the tree reserves (`atf@`,
+`no-map`). The unit is the DRAM arbiter's address-range protection
+(`nvt_arb@f0080000`, SPI 33), whose code BL31 shares with the vendor
+`ddr_arb.ko` (`arb_enable_wp`, `arb_isr`, its `dram_protect` help). The
+model is `nvt-arb` (`hw/misc/nvt-arb.c`, `/machine/nvt-arb`):
+
+| Offset | Register |
+|---|---|
+| `0x190` / `0x194` | INT_EN / INT_STS (write 1 to clear): bit p an access outside set 5's range by port p, bit 8 + p one inside an IN set's |
+| `0x440` + 8 n, `+4` | set n's DMA channel mask, channels 0..31 / 32..63 (0 CPU_S, 1 CPU_NS) |
+| `0x48C` | set n's level at [4n + 1 : 4n] (set 5 at [21:20]): 0 WP, 1 WD (write protect / detect), 2 RP, 3 RD |
+| `0x490` + 8 n, `+4` | IN set n's (0..4) first and last byte |
+| `0x4B8` / `0x4BC` | the OUT set's (5): it watches everything outside |
+| `0x4D0` / `0x4D4` | byte p: the IN sets port p's access hit |
+| `0x4E0` + 8 p, `+4` | port p's offending address, its channel within the port [4:0] |
+
+BL31 uses sets 2 (WP) and 3 (RP) with CPU_NS over `0x01F00000..0x01FFFFFF`
+and leaves INT_EN off. The model knows two requesters: secure CPU
+accesses are channel 0, non-secure ones channel 1 (port 0); device DMA
+is not told apart and never checked. A protected access is not done and
+answers with a bus error that the CPU takes as a synchronous external
+abort, although the board otherwise ignores bus errors (QEMU's
+`ignore_memory_transaction_failures`; the device sets `MEMTX_FAULT`,
+`qemu/patches/0033`). A detected one is done. Both are logged, and
+interrupt when INT_EN says so (the vendor ISR panics). The rest of the
+arbiter reads as zero as before, apart from the priorities and grant
+counts, which keep what is written.
+
+The DRAM sits behind the device's IOMMU region: pages no set watches for
+a requester translate straight to the DRAM, the rest to a region that
+checks each access, mapped at `0x40_0000_0000` in the system address
+space (TCG looks an I/O page up in the CPU's own address space, so a CPU
+with another one, the loader's boot core, would get the wrong region: it
+runs only in the secure world, which nothing protects against). With no
+set programmed (the stand-in, `-kernel`, the AArch32 boards) nothing
+changes. `test_na51103_arb` runs a program on an AArch32 core in secure
+SVC that programs the sets, then reads and writes from the normal world;
+the NBD80N36RA dump boots through BL31 to Linux (PSCI, both CPUs) with
+no access logged.
+
 ### U-Boot environment
 
 The environment is 64 KiB at flash `0x50000` (CRC32 + `key=value`). A
@@ -3130,6 +3675,124 @@ buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
 numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
 
+There is no codec and no host audio; the samples go to and come from
+files and a tone, as on NA51068's FTSSP010s:
+
+- `-M nt98331,audio-out=PREFIX`: each TX ch 0 buffer that completes
+  (with TX2 through the mixer, below) is appended to `PREFIX-dai<n>.raw` (*n* = 0..4 in the tree's order, the
+  HDAL's playback engine 0x700*n*; 4 is HDMI), as the guest laid it out (16-bit little-endian, the device's
+  channels interleaved);
+- `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
+  TDM slot *k* (multi-channel buffer *k*) at F × (*k* + 1) Hz, amplitude
+  0x2000, sampled at the nominal 8 kHz with its phase running on across
+  buffers.
+
+The two paths the vendor module has code for but its kflow never uses
+for playback are there too (the file header has the details):
+
+- **TX2** (TX ch 1: CTRL bits 5 / 13, `+0x120` / `+0x130`, done in
+  INTSTATUS bit 1, no per-DMA bit; EXACT from the `dai_*` layer) runs on
+  TX1's clock. What it sounds like is APPROXIMATE / INFERRED from
+  CONFIG bit 9's name (TX mixer) and the GPL `dai_debug()`'s "Playback
+  Mixer output": with bit 9 the output -- `audio-out`'s file and the
+  loopback -- is TX1 + TX2, 16-bit sample by sample, saturating (TX2 alone
+  while TX1 is idle); without it TX2 completes its buffers but is not
+  heard.
+- **TXLB** (TX loopback record, the HDAL's engines 0x6010..0x6013;
+  `+0x180` / `+0x190`, `+0x188` in use; INTSTATUS2 `+0x2C` / INTEN2
+  `+0x24`: bit 0 done, 4 load, 8 stop). EXACT, from `aud_record_txlb()`:
+  CTRL bit 7 rising takes the buffer and raises the raw load bit the
+  driver polls before it queues the second buffer and sets bit 15.
+  APPROXIMATE: while bits 7 and 15 are set, each buffer completes after
+  its nominal duration (FMTCFG2 bit 11 clear, stereo: half of it, each
+  sample a left / right pair); bit 15 falling raises the stop bit. INFERRED:
+  what it records is the DAI's output as `audio-out` gets it, through a
+  64 KiB FIFO filled while the loopback runs -- a TX buffer goes in when
+  the TX clock takes it, a playback stopped mid-buffer takes back what it
+  did not play -- and silence when nothing plays. The DMA playing a
+  buffer again when the driver queued nothing new is heard too, until the
+  driver stops it.
+
+The loopback's clock and FIFO travel in a migration subsection sent only
+while it runs, as the tone's phase does: the stream stays at version 1.
+
+### AHD receiver (AHB80N04R-MH-V3)
+
+Xiongmai's NT98331 DVR (AHB80N04R-MH-V3) takes its four analog cameras
+(AHD / TVI / CVI / CVBS) through a decoder chip on the I2C controller at
+`0xF01D0000` (`/dev/i2c-1`): `XmVideo.ko g_I2C=1` gives user space
+`/dev/fvideodev`, and the App's statically linked AD driver (libfvideo,
+the same Nextchip / Techpoint code as the XM8520D Sofia's) probes it:
+
+| Order | 8-bit address | Probe | Answers |
+|---|---|---|---|
+| 1 | 0x88 | `0x40` = 0, read `0xFF`, `0xFD` | 0x3000 TP2830, 0x3100 TP2831, 0x3600 / 0x3601 TP2836(B), 0x3700 / 0x3701 TP2837(B) |
+| 2 | 0x60, 0x62 .. 0x6E | `0xFF` (bank) = 0, read `0xF4` | 0xA0 NVP6158C, 0xA1 NVP6158, 0xC0 NVP6168C, 0xC1 NVP6168 |
+
+Four channels a chip; nothing answering leaves the driver table empty and
+the App calls a NULL pointer after `Fvideo_Set_Register: Register
+operation to default error`. The firmware supports both families and
+names neither; the AHB80N04R-MH-V3 carries an NVP6158C (confirmed by the
+board's owner), which is what `ahd=auto` puts there.
+
+`ahd=` (the `nt98331` / `nt98332` machine) puts one there: `nvp6158c`,
+`nvp6158`, `nvp6168c`, `nvp6168` (the `nvp6158` model at 0x30 with that
+ID) or `tp2830` (at 0x44); `none`; `auto` (default) is an NVP6158C when
+the board's tree (`-dtb`, or the flash's) routes the 27 MHz reference
+clock out (`/top/extclk` pinmux non-zero; XmVideo sets `extclk` /
+`extclk2` to 27 MHz for the decoder): the AHB80N04R-MH-V3's does, the
+NVRs' do not. `ahd-cameras` (default 1) is the channels with a camera;
+their format is the model's `format` (`-global nvp6158.format=0x30`;
+default 0x31, AHD 1080p25). The model is `hw/i2c/nvp6158.c`: banked
+registers that read back, bank 0 `0xA8` the no-video mask, bank 0x13
+`0xF0 + ch` and bank `5 + ch` `0xF0` the format code (0xFF without a
+camera), which libfvideo's `nvp6158_AutoDetection` polls.
+
+The capture follows it (`nvt-vcap316`'s `ahd` link): VCAP channel *ch*
+is what the receiver's port *ch* / 4 sends in time slot *ch* % 4 (bank 1
+`0xC0 + 2 * port`, as the driver programs it; a TP2830's `0xF6 + port`
+for slots 0 / 1 and `0x50 + port` for slots 2 / 3, a nibble each, as the
+App's Techpoint output setup writes them: 1-mux `0x00 0x11 0x22 0x33`,
+2-mux `0x10 0x10 0x23 0x23`, 4-mux `0x10` each and `0xB2`), the camera's
+pattern, or black when that slot carries no camera. Which receiver port the board
+wires to which VI port is not known; port *n* is taken to feed VI *n*
+(`nvt-vcap316`'s `xcap` default). `ahd=auto` goes by `board=` (auto: the
+tree, see "Xiongmai's board chips"). NA51068's AHB boards: "AHD capture"
+in the NT98323 section.
+
+The App sizes its analog channels from Xiongmai's crypto HWID
+(libXMcrypto `get_dvr_hwinfo`: 129 / 130 `VI_CHN_NUM_HOST_CHIP`, 33
+`PRODUCTION_MODEL`). libXMcrypto tries `/dev/at24c16` first (absent on
+these boards: "CryptoCreate Open Crypto Failed"), then reads the HWID
+from the SPI NOR: the `/proc/mtd` partition named `boot`, at offset
+(`/sbin/envext`, 0x60000) / 2 - 0x400 = 0x2FC00, a block starting
+`0xD2 0xD4` that it decrypts. It reads no flash ID or OTP. So boot with
+a copy of the dump as `flash-file=` and the board's own layout on the
+command line, as U-Boot passes it (`/sbin/env_mtdparts`:
+`mtdparts=spi_nor.0:0x10000(loader),0x40000(boot),0x400000(romfs),0x850000(usr),0x2C0000(custom),0x20000(logo),0x80000(mtd)`):
+`boot` starts at flash 0x10000 and the HWID block is at flash 0x3FC00.
+The App then reports four VI channels. Its capture layer (libXmCap)
+takes its chip type and channel counts from
+`/var/xmdvr_json_product_parameters`, which XmServices_Mgr writes, so run
+the App as the board does, through `XmServices_Mgr /usr/sbin/AppRun.sh
+/mnt/mtd/Config/`. That service keeps U-Boot's environment in the last
+64 KiB of `boot` (flash 0x40000), which the dump carries zeroed: unless
+its `bootargs` equals `/sbin/env_mtdparts`, the service rewrites it and
+reboots, every boot. Seed it (`bootargs` from `/sbin/env_mtdparts`,
+`osmem=0x7300000`, CRC32 first) in the scratch copy (the App itself saves
+that value on its first boot). With four channels the HDAL pool the App lays
+out is 0x8741000 bytes, past the tree's `hdal-memory` (0x1200000 at
+0x6E00000), which U-Boot resizes from `osmem` on the board: booted from the
+flash with that environment, its `fdt_fixup_memory_banks()` makes `memory`
+0x7300000 and `hdal-memory/media` 0x7300000 + 0x8D00000 (osmem to the end of
+DDR) and passes `mem=0x7300000`; the vendor 4.19 kernel takes it. OpenIPC's
+5.10 kernel stops with "os mem start and end address must 0x200000
+alignment" (and then the same for the HDAL block), so with `-kernel` give the
+tree the nearest 2 MiB-aligned split: `memory` 0x7200000 and `media`
+0x7200000 + 0x8E00000 (Linux MemTotal 98720 kB; a tree with `memory`
+0x6C00000 and the pool from 0x6E00000 gives it 92624 kB). The App also needs a kernel with `INITIAL_JIFFIES` 0 (OpenIPC
+opennovatek `drivers/na51103/README.md`).
+
 ### HDAL engines (`nvt-engine`)
 
 The HDAL's engines are fired the same way: a job, often a link list of
@@ -3158,7 +3821,24 @@ read with Ghidra.
   - software reset at `0x00` bit 3.
 
   NA51103 adds address bits 35:32 at `0xC8` / `0xCC`, which DRAM below
-  4 GiB leaves 0.
+  4 GiB leaves 0. CFG (`0x04`) bit 19 reads the source CrCb.
+
+  **Decode** (CFG bit 0, the vendor's `jpeg_dec_trigger` /
+  `jpeg_set_decode_hufftabhw`): the driver parses the header and loads
+  the tables through the LUT port (`0x10` / `0x14`) -- select 8 the
+  symbols, two a word in [7:0] / [23:16] (luma AC 162, chroma AC 162,
+  luma DC 12, chroma DC 12), select 4 the base index and select 2 the low
+  8 bits of the mincode of each code length (luma AC, luma DC, chroma AC,
+  chroma DC, four words each), select 1 the quantisation as for encode.
+  The model rebuilds the code lengths from the base indexes (checked
+  against the mincodes), decodes the scan at `0x40` (up to EOI or
+  `0x44` bytes) with `jpeg-dec.c` and writes NV12 at `0x54` / `0x58` with
+  the line offsets (CFG bit 19: CrCb), restart interval from CFG bit 1 /
+  `0x0C`. Frame end with `0x4C` the bits read; tables or data that do not
+  decode raise bit 2 (decode error), data that ends before the last MCU
+  bit 3 (buffer end). 4:2:0 only, no scaling, cropping or DC output.
+  `test-novatek.py` checks it against libjpeg (PIL) within 1; open_kdrv_jpg
+  decodes baseline 4:2:0 on it, falling back to its software decoder.
 - **Hardware copy** (`kdrv_hwcopy`, `nvt-hwcopy`). `0x04` [1:0] picks the
   job: linear set, block set, linear copy or block copy.
   - Source and destination addresses are at `0x40` / `0x48`, with bits
@@ -3174,8 +3854,9 @@ read with Ghidra.
   The driver's own self-test (`emu_hwcopy_auto`) fixes these semantics,
   and the qtest repeats it.
 - **Video capture** (`vcap316_common.ko`, OpenIPC's `open_vcap316`;
-  `nvt-vcap316`). No video input: the model is the register file, the
-  timers and the link-list engine, enough for the driver to capture.
+  `nvt-vcap316`). The register file, the timers, the link-list engine and
+  each path's pixel pipeline on a test-pattern camera (see
+  [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
   - The interrupt is the sync tick: `0x664C` bit 16 every
     (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
     SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
@@ -3183,37 +3864,37 @@ read with Ghidra.
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
-  - Frames: every 1/25 s (property `fps`), for each channel enabled in
-    `0x6408` (with `0x6404` bit 24) and each path, the frame loaded at the
-    previous boundary completes and the next loads. Loading runs the
+  - Frames: each channel enabled in `0x6408` (with `0x6404` bit 24) runs
+    at its input's rate (below); at a frame end the frames in flight
+    complete and every path loads its next. Loading runs the
     commands of the 8-byte slots at `0x10000` from `LL_NEXT`
     (`ch*0x240 + 0x238 + path*2`, the slot's offset): UPDATE is a write
     with byte enables, NEXT_CMD jumps, STATUS0/1 are remembered,
     NEXT_LLI becomes `LL_NEXT` and ends the frame's list, NULL (its
     masked write clears the path's SUBCH halfword) parks the path.
-  - A completed frame writes a test pattern at the DMA addresses (YUV422
-    UYVY, or YUV420 with CbCr at `UVOFS`; the width from `DMA_W`, the
-    lines from the target crop, `DMA_SKIP` after each line, two fields
-    at `ADDR0` / `ADDR1` for interlaced input): Y = (x + y) & 0xFF,
-    Cb = 0x40 + ch * 8 + path * 2, Cr = the frame counter. It overwrites
-    the STATUS0 slot (ready, frame mode, the counter; ch/path, measured
-    width) and STATUS1 (the timestamp; ch/path, DMA done, height) and
-    sets `0x663C` bit ch. A path stop bit (`0x6410`) drops a frame in
-    flight.
-  - Border extension (SUBCH bit 14): `EXT_V` / `EXT_H` (`+0x200` /
-    `+0x204` a path) put palette colour (`0x6300`) lines and pixels around
-    the pattern; `DMA_W` is then the whole width. Interlaced YUV420 writes
-    each field's Y and CbCr from `ADDR0` / `ADDR1`.
-  - Motion detection (`0x6438` bit ch): the channel's frames carry a 32x32
-    square of inverted luma moving 32 pixels right a frame; each frame end
-    writes the EVT map (`+0x1F8`, 64-byte rows, 2 bits a MB of the
-    `+0x138` / `+0x13C` region) with 3 for the MBs the square covers now or
-    covered in the previous frame, the GAU trailer word (frame count),
-    STATUS1 bits 13 / 16 / 21 and `0x6630` / `0x6634`; `0x643C` restarts
-    it. Property `tamper=on` adds STATUS1 bit 18 and `0x662C`.
-  - Not modelled: the MD algorithm itself, the scaler and mask pixel work
-    (the pattern comes at the output size), the pattern generator's
-    output, measure, VI errors.
+  - A completed frame overwrites the STATUS0 slot (ready, frame mode,
+    the counter; ch/path, measured width) and STATUS1 (the timestamp;
+    ch/path, DMA done, height, the MD bits) and sets `0x663C` bit ch. A
+    path stop bit (`0x6410`) drops a frame in flight.
+  - The camera: Y = (x + y) & 0xFF, Cb = 0x40 + camera * 8 + path * 2,
+    Cr = the frame counter (with an AHD receiver, `ahd=`: the camera its
+    time slot carries, or black for none; see "AHD receiver"); with
+    motion detection on, a 32x32 white square (Y 0xEB) moving 32 pixels
+    right a frame. Each path crops, masks, scales, crops again, adds its
+    border and writes YUV422 UYVY or YUV420 (CbCr at `UVOFS`) with
+    `DMA_SKIP` after each line.
+  - Tamper and scene change come from the picture (see "Capture and
+    deinterlace pixel work"): the camera can be covered (black) or
+    fogged (flat grey) at run time, `qom-set /machine/vcap cover` /
+    `fog` (a bit a camera; also `-global nvt-vcap316.cover=`).
+  - Not modelled: the pattern generator's output, measure, VI errors,
+    DPCM (SCE) compression.
+  - Migration: the section stays at version 1 (the old frame timer is
+    loaded and unused); the channels' timers and their field / MD state
+    are the `nvt-vcap316/vi` subsection, the MD frame's (time period,
+    scene change / tamper bits, the camera states) `nvt-vcap316/md`,
+    both sent while capture is on, so a stream from before them loads
+    (its channels run on from reset's timers).
 
   `qemu/tests/test-nvt-vcap316.py` drives it the way the driver does.
 - **OSG** (`kdrv_osg`, `nvt-engine` `work=osg`, `ll-format` 2).
@@ -3233,8 +3914,37 @@ read with Ghidra.
   back to clear. Masks (GLB [8:7] = 1) are drawn on raster targets:
   4:2:0 semi-planar (GLB [13]) or 4:2:2 packed Cb Y0 Cr Y1, the window
   `0x1C` at `0x20`, the colour `0x28`, `0x24` [6:4] the alpha in eighths
-  (7 opaque), [16] hollow with a [18:17] 2..8-pixel border. Graphics,
-  mosaics and MB / SCE targets only complete.
+  (7 opaque), [16] hollow with a [18:17] 2..8-pixel border. Graphics
+  (GLB [8:7] = 0) are drawn too: the picture at `0x18` (`0x1C` its size,
+  `0x20` its place), GLB [28:26] its format: ARGB1555 (the A bit picks
+  the foreground or background alpha step, `0x24` [6:4] / [2:0]),
+  ARGB8888 and 1/2/4-bit palette pictures (`0x300..`, B G R A, the
+  lowest bits of a byte first) with their own 8-bit alpha, the colour
+  key `0x60` (GLB [23], [2] compares alpha), RGB to YCbCr through
+  `0x40..0x48` (the driver's BT.601 weights / 128). Mosaics (GLB [8:7]
+  = 2): blocks of 8 << `0x24` [21:20] from the window's corner, each its
+  samples' rounded average, at the alpha step. The masks are exact; the
+  graphic's alpha and chroma sampling (each pair's even pixel, on the
+  even line) and the mosaic's averaging are the model's reading, not
+  checked against silicon. An SCE 4:2:0 target (GLB [11]) is drawn
+  through the `nvt-sce.h` stand-in the capture, VPE and encoder models
+  keep SCE pictures in. MB targets (GLB [15:14] 1..3) are drawn in macroblock scan,
+  the layout the VPE321's MB copies and NA51068's JPEG encoder use
+  (YUV420 MB: Y in 16x16 tiles of 256 bytes, CbCr in 16 x 8 tiles of 128,
+  raster order; YUV422 MB: the packed pairs of 16x16 pixels as tiles of
+  32 bytes x 16 rows). A graphic on an MB target with ROT_MODE 3 / 2 is
+  drawn turned 90 degrees clockwise / 270 (`0x1C` its size unturned, the
+  window `0x1C`'s height wide at `0x20`), through the rotation pass as
+  kdrv_osg programs it: the list's `0x3…` (or GLB [4] with FIRE) writes
+  the graphic turned into the work buffer `0x50` (16x16 blocks of 256
+  pixels in raster order, a pixel 2 / 4 bytes or its palette index in a
+  byte: within the 512 / 1024 / 256..1024 bytes a block
+  `osg_drv_uti_cal_rot_buf_size` allocates), and the blend (`0x2…`, or
+  FIRE) draws from it. NA51068's kdrv_osg runs the pass for every graphic
+  on an MB target (ROT_MODE 1: the buffer holds it unturned). The 4:2:2 MB
+  layout, the two directions and the buffer's layout are the model's
+  reading (no consumer reads them back otherwise); the tiling of a 4:2:0
+  target is exact to the JPEG encoder's.
 
 - **DEI** (`kdrv_dei`, `nvt-engine`). The VPE's interface at other
   offsets:
@@ -3248,6 +3958,10 @@ read with Ghidra.
     `0x200` directly and the rest through the list; nothing at
     `0x00C`..`0x018`; the open driver's `docs/dei.md`), so the line
     follows the status alone.
+  - The register file is the DEI321's (`work=dei`): each job (each
+    "next" and the end) deinterlaces and denoises, with the high address
+    bits at `0x1D0 + 4 n`; see
+    [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323).
 - **SSCA** (`kdrv_ssca`, `nvt-engine` `work=ssca`).
   - The list's address is at `0xAC`, bits 35:32 in `0xA8` [31:28]
     (`ll-hi-shift` 28), and `CTRL` bit 8 fires it (bit 1 a single job).
@@ -3363,6 +4077,19 @@ read with Ghidra.
 
     The model codes a picture at its job's op 2, and raises finish (`0x004`
     bit 0) after the last job, or buffer full (bit 12).
+  - **Pictures** are NA51089's (`nvt-h26x.c`): with x264 / x265 built in,
+    real slices under the driver's parameter sets and slice headers (its
+    BSDMA list, as on NA51089), else filler slices. The driver
+    (opennovatek's `open_kdrv_venc`) writes the whole access unit's
+    headers -- SPS / PPS (VPS) on an IDR, a slice header for each slice --
+    and the engine appends the slice data; the bitstream length goes to the
+    report (`0xD14` + `0x18`) and the NAL length list (`0x068`). The qtest
+    codes three pictures of a moving source each way under the open
+    driver's headers (H.264 in two slices) and decodes them with ffmpeg
+    (luma PSNR about 51 dB at QP 26). opennovatek's `venc_selftest` /
+    `venc_e2e` log their pictures (`dump_bs`), and its `venc_psnr.py`
+    decodes them against their source; temporal-layer / long-term
+    streams stay filler.
 
 The U-Boot boot logo ("load jpeg err." on the NBD80N36RA-KL dump) is a
 software decoder (`nvt_logo/jpg.c`), not this engine. That dump's logo
@@ -3385,14 +4112,191 @@ LCD300 scans out with the video. Two things the vendor driver depends on:
 Three input channels, `0x28` apart from `+0x10`: video (YUV 4:2:0, chroma
 plane at `+0x04`), the GUI (ARGB1555, alpha bit opaque) and a 64×64 cursor
 (2 bits a pixel through the palette, keyed with the colour key);
-control at `+0x24` (bit 31 enable, [3:0] format), sizes at `+0x08`/`+0x1C`.
+control at `+0x24` (bit 31 enable, [3:0] format, bit 30 the byte order:
+the SDK's `fmt_swap`, clear in both vendors' drivers, so YUV 4:2:2 (format
+8) is Cb Y0 Cr Y1, as the write-back writes it and LCD210 reads it; set,
+Y0 Cb Y1 Cr, and RGBA for the ARGB formats), sizes at `+0x08`/`+0x1C`.
 The output size is `+0x04`; the application picks 1280×1024. The model
 composes the enabled channels on the QEMU console;
 `-global nvt-lcd300.trace=on` logs the register writes.
 
+**Write-back** (`0x53C..0x568`, the vendor `flcd300-drv`'s
+`dev_output_scaler1()` / `dev_setting_write_back()`, the same block on
+NA51068): at each frame end, before the frame interrupt, the desktop
+scaled by the second output scaler (SDO1: `0x51C` its size, the crop at
+`0x534` / `0x538` with `0x500` bit 5) or, with `0x53C` bit 4, the
+screen itself, goes to memory: `0x53C` bit 0 on, `0x540` the picture's
+place in the buffer, `0x544` the buffer's size, `0x548` its address
+(`0x550` the CbCr plane), `0x558` the format (0 YUV 4:2:2 U Y0 V Y1, as
+LCD210 reads it; 1 4:2:0; 2 compressed, not written), `0x564` / `0x568`
+the line offsets in words. The vendor uses it to mirror the HD output on
+the CVBS one: LCD210 shows the buffer (`LCD300_IOC_SET_FHD_WB`, or
+`SET_WBADDR_EX` with a ring of buffers and a shared index). YUV channels'
+samples go through unchanged, RGB ones through BT.601. Nothing is
+written while the timing generator is off.
+
+**Colour pipeline** (planes 0 and 1: the vendor flcd300's per-plane blocks,
+`dev_construct()` / its tasklet, the IQ proc files and
+`LCD300_IOC_SET_IQ` / `SET_HUESAT` / `SET_YGAMMA`; field layouts and
+defaults EXACT, the arithmetic APPROXIMATE): the channel CSC (`0x0B0` +
+0x28n, RGB to YUV, rows Y/Cb/Cr, columns G/B/R, 2048ths on 12-bit
+samples), YUV adjust (`0x300` + 0x14n: brightness, contrast about 128
+with its shadow / highlight modes, hue and saturation of six colour
+sectors), the Y gamma (`0x340` + 0x14n indexes and splits, `0x380` +
+0x40n the 32 points, `0x368` bit n), the screen's CSC (`0x814..0x838`).
+A channel whose blocks change nothing keeps its exact pixels -- the
+reset state and the vendor's defaults, whose gamma curve rounds to
+identity on 8-bit samples; otherwise its pixels go RGB to YUV through its
+CSC, brightness, contrast, gamma, hue / saturation (sectors centred on
+BT.601's red, yellow, green, cyan, blue, magenta, interpolated), and back
+through the screen's CSC; the write-back takes the adjusted samples.
+Contrast enhancement (`0x204` + 0x18n) and sharpness (`0x600..0x6E0`)
+are storage.
+
+**Hardware cursor** (EXACT from the vendor's `LCD300_IOC_SET_IOCURSOR`
+handler, a `struct fb_cursor`, and the SDK's `test_lcd_cur`; Sofia moves
+and shows it with `set = FB_CUR_SETPOS`): `0x700` [11:0] x, [27:16] y of
+the image's top left, bit 31 on; `0x704 + 4k` colour k + 1 as
+Y << 16 | Cb << 8 | Cr; `0xE000` a 64x64 image at 4 bits a pixel, 32
+bytes a line. Pixel value 0 transparent and the low nibble the first
+pixel are INFERRED. It is drawn over the screen after the output scaler
+(NA51068's driver scales the position by SDO0's ratio), not into the
+write-back.
+
 `nvt-hdmi` gives the TX what it polls: "clock stable" (`+0x00` bit 12) and
-the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). Hotplug reads
-0, so the drivers skip EDID; the output shows regardless.
+the mute handshake (`+0x88` bit 10 follows `+0x1B0` bit 4). On NA51103
+no monitor is plugged in at reset (`hotplug` off), so the drivers skip
+EDID; the output shows regardless. Plugging one in is below.
+
+### HDMI hotplug and EDID
+
+`nvt-hdmi` (`/machine/hdmi` on both chips) has a monitor that can come
+and go while the guest runs:
+
+- `hotplug` (on / off; `-global nvt-hdmi.hotplug=on` at start, HMP
+  `qom-set /machine/hdmi hotplug off` at run time) is the cable. Status
+  bits 13 (hotplug) and 14 (receiver sense) follow it and each change
+  raises interrupt bits 2 and 1 (`+0x20` status, write 1 to clear;
+  `+0x24` enable). EXACT as the vendor's `nvt_hdmi20.ko` reads them:
+  `hdmi_isr()` takes bit 2 with bit 13 low as an unplug, its polling
+  thread (`hdmitx_check_hotplug()`: `(+0x00 & 0x3FFF) >> 13`, every 50 ms)
+  finds the plug-in. The receiver-sense timing of a real link is
+  APPROXIMATE (it follows hotplug).
+- `edid` picks the monitor: `hdmi-1080p`, `hdmi-720p`, `hdmi-2160p30`
+  (HDMI sinks: the preferred mode's detailed timing, a CEA-861 block
+  with their VICs, the first native, and the HDMI vendor block),
+  `dvi-1024x768` (one block: a DVI monitor), `qemu` (QEMU's generated
+  EDID, 1280x800 preferred; the default, as `i2c-ddc` served before) or
+  `none` (the monitor does not answer DDC). Set while plugged in it is a
+  monitor swap: hotplug drops for 200 ms (virtual time) and comes back,
+  an interrupt each way.
+- The EDID is on the DDC bus both vendors' modules use,
+  `i2c_get_adapter(3)`: NA51068's I2C 3 (`0xFE360000`), NA51103's tree id
+  3 (`i2c4@f01f0000`), where `nvt-hdmi-ddc` (an I2C slave at `0x50`,
+  linked to `nvt-hdmi`) answers word-offset reads while a monitor with
+  an EDID is in, and NAKs otherwise. No E-DDC segment pointer (`0x30`):
+  the EDIDs are two blocks at most.
+
+The cable and the monitor migrate in a subsection sent only when they
+differ from reset. opennovatek's `tests/hdmi_selftest` drives all of it
+through the smoke harness's `=== qom` requests; `test-novatek.py`'s
+`test_hdmi_hotplug` checks the bits, the interrupt, the swap's 200 ms and
+the EDIDs over I2C on nt98323 and nt98332.
+
+### CVBS: LCD210 and TVE100
+
+NA51103 and NA51068 have a second display path: LCD210 (the SDK's
+"lcd200", a Faraday FTLCDC210; NA51103 `0x2_F0820000` SPI 20, NA51068
+`0xFDB00000` SPI 12) sends BT.656 to the TV encoder or parallel RGB to the
+VGA DAC; TVE100 (NA51103 `0x2_F0840000` SPI 51, NA51068 `0xFAD00000` SPI
+33) is the encoder and both video DACs. `hw/display/nvt-lcd210.c` has
+both (`/machine/lcd210`, `/machine/tve100`), with the registers as the
+vendor's `flcd200-*` / `nvt_tve100` modules and opennovatek's
+`open_flcd200-*` / `open_nvt_tve100` program them (the file's header has
+the map).
+
+LCD210's picture is a console of its own, after LCD310's (which stays the
+default): `screendump file.ppm lcd210` (QOM id `lcd210`), or the second
+display in a `-display` that shows several. In BT.656 it is what the TV
+shows: 720×480 or 720×576 by TVE100's standard (`0x00` [1:0]: 0 NTSC, 2
+PAL), black while LCD210 is off, the CVBS DAC is powered down (`0x44`
+bits 0-1, `/dev/tve100`'s `TV_DEV_SET_EN 0`), the encoder is in reset or
+sends black, or LCD210's frames (`0x208` [23:12]: 525 or 625 lines) are
+the other standard's; `OUTPUT_CTRL` bit 5 sends blue, `TEST_CTRL` mode 2
+the plug detection's flat level. In RGB it is the VGA DAC's picture from
+LCD210 (`DAC_TOP_CTRL` source 0, the four VGA DAC parts on) at the desk
+size. Reset leaves the DACs powered: the boards load `nvt_tve100` with
+plug detection off, and then neither NA51103's vendor module nor any
+App powers the CVBS DAC.
+
+The desk is image 0 (`0x100` [7:0] + 1 sixteen-pixel units by `0x104`
+[11:0] + 1 lines), with sub pictures 1 and 2 (`FEATURE` [11:10]) placed
+by `0x304`/`0x30C` (x << 16 | y) and sized by `0x308`/`0x310` (w << 16 |
+h), their lines their width apart; stacked by the priorities in `0x314`
+(two bits an image, higher on top). Formats (`0x318`, four bits an
+image): 1/2/4/8 bits a pixel through the palette (`0xA00`, RGB565 two a
+word; index 0 transparent), RGB565, RGB888 in 32 bits, ARGB8888,
+RGB555 / ARGB1555 / RGB444 (code 7 and the variant in [25+2n:24+2n]),
+YUV422 UYVY; image 0 is YUV422 while `FEATURE` bit 3 is set, and takes
+`PANEL_PARAM` [2:0]'s bits a pixel while its field in `0x318` is 0 (the
+vendor U-Boot sets only that). Alpha is on/off; the colour key (`0x320`,
+bit 24) keys both sub pictures, `0x324` sub picture 2 again; a blended
+sub picture (`FEATURE` [9:8] at least its number) is mixed with what is
+below by its weight, `0x300` [7:0] for sub picture 1 and [15:8] for 2
+(255 opaque; the vendor's flcd200-pip writes `0x00FF` at load, Sofia
+`0xFFFF`). `FEATURE` bit 14 shows the pattern generator's eight colour
+bars -- what the NBD80N32RA-KL U-Boot puts on CVBS (`FEATURE` 0x26001). The frame interrupt
+(`0x010` bit 2, mask `0x008`, write-1 clear `0x00C`) comes at 30 / 25 Hz
+in BT.656 and 60 in RGB.
+
+Frame bases (`0x018` + 0xC n, image 0's Cb / Cr at `0x01C` / `0x020`)
+are taken at the start of a frame (the frame interrupt's tick) while
+LCD210 runs, at once while it is off or as it starts: a base written
+mid-frame shows from the next frame. The vendor writes them from its
+frame-done handler with no strobe (EXACT); when the hardware takes them
+is INFERRED (Faraday's "next base" latch).
+
+Colour management (`0x400..0x40C`; the field layouts EXACT from the
+vendor's `pip_set_iq()` and `flcd200-drv` proc files, see the file's
+header): brightness (sign / magnitude), saturation in 32nds, hue as a
+(cos, sin) pair in 32nds, contrast as a slope in quarters with the
+offset that keeps mid grey, on the picture in YCbCr -- the arithmetic
+APPROXIMATE; sharpness (`0x408`) is not applied. Reset is the vendor's
+defaults (`0x2000`, `0x2000`, `0x422008`, `0x40000`), which change
+nothing. Gamma: `0x600` / `0x700` / `0x800`, 256 entries each, applied
+on the RGB / VGA output only, as the vendor loads its near-identity
+table only there (EXACT); reset identity.
+
+The hardware cursor (`FEATURE` bit 12; the vendor's `dev_cursor()`):
+`0x1200` [27:16] x, [11:0] y, bit 29 32x32 (else 12x16); `0x1204..0x120C`
+colours 1..3 in YCbCr; the 32x32 2-bit image in four 16-line halves at
+`0x1300` / `0x1340` / `0x1380` / `0x13C0` (EXACT); the pixel order (the
+first in a word's top bits), value 0 transparent and the 12x16 layout
+INFERRED. Drawn last, over the desk.
+
+Never used by either vendor, modelled as the FTLCDC210 suggests
+(INFERRED): YUV420 (`FEATURE` bits 2 and 3, image 0 planar), POP
+(`FEATURE` bit 7, images 0..3 halved into the desk's quarters), the
+scaler (`FEATURE` bit 5, a `0x1100` x `0x1104` picture scaled to `0x1108`
+x `0x110C`).
+
+TVE100's CVBS plug detection (EXACT as the vendor's `nvt_tve100.ko`
+drives it: `plug_in_init()`, its interrupt handler and plug task):
+`0x40` bit 1 arms the firmware's plug-in check, bit 2 the hardware's
+plug-out watch, bits 4 / 5 clear their status (`0x50`, not
+write-1-to-clear); `0x4C` the interrupt enables. A TV is on the cable by
+default; `cvbs-plugged` (settable at run time: HMP `qom-set
+/machine/tve100 cvbs-plugged off`) pulls it out. The plug-in status
+latches while a TV is there, the check is armed and the CVBS DAC is
+powered (the vendor powers it for 100 us around each arming), the
+plug-out status while none is and the watch is armed. The comparator
+behind them is not modelled; the picture does not depend on the cable.
+
+Not modelled: sharpness, LCD210's underrun / bus-error interrupts.
+`trace=on` on either logs its register writes. `test-novatek.py`'s
+`test_lcd210_features` checks colour management, gamma, the cursor,
+YUV420, POP, the scaler and the plug detection's sequence (nt98332,
+nt98323); `test_cvbs` the frame-base latch.
 
 ### USB and SATA
 
@@ -3501,13 +4405,59 @@ pieces in order: open_h26xdec gives a bitstream that wrapped its ring
 buffer as two.
 
 NA51103's H.265 output is 16x2 tiles at a line offset of twice the
-width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). With `hevc-16x2=on`
-(`-global nvt-h26xdec.hevc-16x2=on`) the model writes that: each line two
-picture rows, as 32-byte tiles of 16 bytes of the upper row then 16 of the
-lower (the byte order inside a tile is the model's; the vendor driver
-never converts the format), UV the same with Cb/Cr pairs. Off, the
-default, H.265 stays raster, which the VPE model reads back for the
-single-channel view.
+width (`+0x28C0`, `[15:0]` Y, `[31:16]` UV). The model writes that
+(`hevc-16x2`, on by default; off: raster): each line two picture rows, as
+32-byte tiles of 16 bytes of the upper row then 16 of the lower, UV the
+same with Cb/Cr pairs at the driver's UV address. Who reads the tiles
+settles it as far as software can: not the kernel drivers (h26xdec.ko
+and kflow_videodec never convert or dump a picture; the LCD300, OSG,
+encoders and JPEG take no such format) but the VPE -- kflow_vpe turns
+buffer type 0x13 into kdrv_vpe's "420HEVC", hardware source format 7
+(`0x008` [12:10]); it is given the base, the background size (64-aligned:
+kflow_videodec refuses other H.265 sizes; kdrv_vpe's alignment table
+wants a height that is a multiple of 4 for this format) and crops at even
+x / y, and works out the addresses itself. NA51068's VPE321 has the same
+type (6). So the byte order inside a tile is in no driver: it is the
+model's (approximate), and the VPE model reads formats 7 / 6 back the
+same way, so the vendor firmware's single-channel view goes through the
+tiles as on the hardware.
+
+The H.265 data the bitstream table points at (512 KiB pieces from the
+first slice) ends at AD's `0x0EC` (eced_max_dec_len), on both chips.
+
+#### The register image checked against the bitstream
+
+The hardware parses slice headers and data itself; software gives it the
+words it derives from the same bitstream. With `check` (on by default;
+not on NA51090) the model parses each job's access unit itself
+(`nvt-h26xdec-check.c`: parameter sets, the first slice header), keeps
+each stream's decoded pictures (their buffers, POC, marking) and checks:
+
+| Codec | Words | Kind |
+|---|---|---|
+| H.264 | `0x1004` size, `0x100C` sequence, `0x1010` / `0x1014` picture words (the fields of open_h26xdec's `docs/h26xdec.md`), `0x1008` line offsets against the width, `0x1030` the descriptor's length, `0x180C` from the list block | exact |
+| H.264 | `0x101C` / `0x1020` top / bottom POC (8.2.1, types 0, 1, 2; MMCO 5) | exact |
+| H.264 | the reference table `0x1024` and lists `0x1028`: each active entry of lists 0 / 1 (initialisation 8.2.4.2, modification 8.2.4.3; marking 8.2.5: sliding window, MMCO 1..6, long-term) names the table entry with that picture's top / bottom POC, Y / UV / co-located buffers and long-term bit | exact (the table's layout as `docs/h26xdec.md` reads the vendor) |
+| H.264 | `0x1018` the 224-byte scaling matrix, when the SPS or PPS has one (fall-back rules A / B, defaults) | the coded (zig-zag) order is the driver's reading, unverified |
+| H.265 | `0x004`..`0x018`, `0x088`, `0x0F4`, `0x0FC`, tile boundaries (low bits in AD and BIN, bit 8 of the rows, bit 9 on NA51103), `0x0D0` (slice address length, the slice's RPS sizes, inter-RPS `NumDeltaPocs`, long-term counts), `0x0D4` | exact (the fields of `docs/h26xdec-h265.md`; NA51068's `0x010` [31:30] not looked at) |
+| H.265 | BIN `0x08C` POC (8.3.1); the picture table `0x098` and lists `0x09C`: RefPicListTemp0 / 1 of the RPS (8.3.2, inter-RPS prediction, long-term by LSB or full POC) over 16 slots, each slot's table entry with that picture's POC, MV, Y, UV; the long-term and POC ≤ current flags | exact |
+| H.265 | BIN `0x0C4` the 1000-byte scaling table, when scaling lists are on (PPS, SPS or default lists, DC values) | the coded order is the driver's reading, unverified |
+| Both | the picture is not written over one of its references | exact |
+
+A job whose image the bitstream contradicts fails as the drivers see a
+failed picture: H.264 with `0x103C` bit 2 (error) and not bit 0 (done),
+`0x1098` = `0x80000000 | offset` of the first word found wrong; H.265
+with AD's error register `0x211C` the same. The mismatch is logged
+(`-d guest_errors`); the picture is still decoded. Streams are told
+apart by their references (the open driver keeps its tables in one
+buffer for every channel): a job belongs to the stream that holds the
+buffer its list's first entry names as a reference, an IDR (H.265 IDR,
+BLA) starts a stream, a picture without references continues the last
+one. A stream is checked from its IDR / IRAP on; a `frame_num` gap
+without gaps allowed, a field picture or a reference not decoded stops
+the reference checks until the next one. Not checked: words the
+bitstream does not decide (buffers, SRAM offsets, interrupt enables,
+watchdog, the reduced copy, the MC cache word).
 
 The reduced copy's layout is this model's choice: its stride is its width
 and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
@@ -3524,8 +4474,10 @@ one column of one):
   the processed part's rows (`0x020` [12:0] from, `0x01C` [13:0] high)
   are read: 1920×1080 of the decoder's 1088-line buffer;
 - per output r (`0x500 + 0x80 r`, those with bit 0 set; output 0 when
-  none is, as in the NVR's lists), the frame at `0x360 + 8 r` (`+0x0C`
-  its size, its UV after its Y), the window in it: `+0x50` × `+0x08` at x
+  none is, as in the NVR's lists, NV12), the frame at `0x360 + 8 r`
+  (`+0x0C` its size, its UV after its Y; [13:11] its format: 0 packed
+  4:2:2, 2 NV12, 3 / 4 SCE in the `nvt-sce.h` stand-in, 5 "420HEVC", NV12 in 16x2
+  tiles), the window in it: `+0x50` × `+0x08` at x
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
@@ -3533,11 +4485,15 @@ one column of one):
 - `0x008` says which: `0xC00` scales a reduced copy into a preview
   window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
-  stream). With bits 12:10 clear, the job fills the window with the
+  stream), `0x1C00` an H.265 picture in the decoder's 16x2 tiles (read
+  as tiles: a "line" of two rows, 32-byte tiles of 16 bytes of each).
+  With bits 12:10 clear, the job fills the window with the
   background colour `0x260` instead. That is how the NVR clears empty
   tiles to black; without it the frames read as all-zero YUV, i.e. green.
   (A 4:2:2 source is format 0 too; the model does not tell it from a
-  fill.) `0x008` [27] / [28] flip it.
+  fill.) `0x008` [5:4] turns it, [27] / [28] flip it, and `0x004` turns
+  on sharpening, MRNR, TMNR and the privacy masks: see
+  [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323).
 
 Until now the model read `0x800` [15:0] as the source stride, `0x30C` /
 `0x364` as UV addresses ("0: after Y"), masked sizes to 12 bits and did
@@ -3637,14 +4593,16 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
 - **Through the real loader** an intact U-Boot (OpenIPC's ARMv7 nt98331
   build, put in the dump's first 256 KiB) reaches its prompt: the loader's
   own LZMA decoder takes about 30 s under TCG to unpack it.
-- **The two dumps' own U-Boot does not unpack.** Their LZMA stream at
-  `0x10000` runs 152 KiB, past `0x2FC00`, where the dumps hold Xiongmai's
-  1 KiB HWID block (`d2d4…`, `a5` fill; at the same address on the
-  HiSilicon DVR dumps). The stream is good up to that point (U-Boot's
-  first `0x4A370` bytes of `0x669E8`) and garbage after it, in Python's
-  decoder as in the loader, which then decodes garbage until its 256 KiB
-  are used up. Whether the boards keep the block there and their loader
-  copes, or the dumps were stamped with it, cannot be told from the dumps.
+- **The AHB80N04R-MH-V3's U-Boot is whole.** Its LZMA stream at
+  `0x10000` runs 152 KiB and decodes to all `0x669E8` bytes; Xiongmai's
+  1 KiB HWID block (`d2d4…`, `a5` fill) is past it, at flash `0x3FC00`
+  (`boot` + `0x2FC00`). A first copy of that dump had the block at flash
+  `0x2FC00`, over U-Boot (whose stream then went bad after `0x4A370`
+  bytes): a bad dump, replaced. The NBD80N32RA-KL-V3 dump had the same
+  fault and was replaced too: in the new one U-Boot's stream decodes whole
+  (`0x66858` bytes, ending at flash `0x3601D`) and the HWID block is at
+  flash `0x3FC00`, where XmServices_Mgr decrypts it ("ID(Encr): 0x0217
+  (NBD80N32RA-KL-V3)", "DSP chip: NT98332(5)").
 - **The vendor kernel** boots with `-kernel` (the uImage's zImage from the
   romfs), the loader's tree as `-dtb` with `xm_bootargs`' `XmUart:0`, and
   the U-Boot's bootargs: root on `mtdblock2`, both CPUs come up ("smp:
@@ -3656,28 +4614,275 @@ an ARMv7 4.19.148. The blocks are at `0xF0000000`, the GIC at
   ("bl_core2_reset", after writing `0xFF80000` to TOP+0x1204) through a
   register that is not known yet.
 
+### Xiongmai's board chips
+
+The chips the open Xiongmai drivers (opennovatek `drivers/na51103`:
+`XmE2prom`, `XmPse`, `XmLT8612C`, `XmEs8310`, `XmRtc`, `XmDs18b20`;
+`docs/board-peripherals.md` there) talk to. Most sit on GPIO-bit-banged
+I2C (`XmGpioI2c`, the ES8310's i2c-algo-bit): QEMU's bitbang I2C bridge on
+two `nvt-gpio` pins listed in its `pull-up` property. Those pins are open
+drain: released (an input), the pin's `out` line is high and its pad reads
+high until the bus pulls it low; driven, it is an output 0.
+
+| Pins / bus | Chip | QOM type |
+|---|---|---|
+| P_GPIO20 / 21 | AT24C08, 0x50..0x53 | `at24c08` |
+| P_GPIO8 / 9 | ES8310, 0x10 | `es8310` |
+| P_GPIO8 / 9 | LT8619C 0x32 + NVP6201 0x33 | `lt8619c`, `nvp6201` |
+| P_GPIO8 / 9 | IP808AR / TME7628R, 0x74 | `ip808ar`, `tme7628r` |
+| E_GPIO13 | DS18B20 (1-Wire) | `ds18b20` |
+| nvt-i2c `ext-rtc-bus` (2) | BM8563 0x51 / RSM4337 0x68 | `pcf8563` / `rsm4337` |
+
+The chips' reset pins are wired to the GPIOs their drivers pulse, with
+board pull-ups (a chip runs until its pin is driven low): J_GPIO3 the PSE
+(XmPse `g_aRest`), P_GPIO2 the LT8619C and E_GPIO12 the NVP6201
+(XmLT8612C), P_GPIO26 the AHD receiver (XmVideo `g_aResetGpio`). While
+its pin is low a chip does not acknowledge its address and its registers
+go back to their power-on values.
+
+The RSM4337 (`rsm4337`) follows the DS1337 data sheet: BCD time with a
+12 / 24-hour bit and a century bit, a day register of its own advancing at
+midnight, two alarms with mask bits and DY/DT setting A1F / A2F (GPIO
+outputs INTA, SQW/INTB per INTCN / A1IE / A2IE), control 0x18 at power-on,
+EOSC stopping the clock and setting OSF, the time read through a buffer
+latched at START / STOP / pointer wrap. `battery=off` starts it as at its
+first power-up (OSF set, 2000-01-01).
+
+Which board has which, from its firmware and its owner: both load
+`XmE2prom.ko g_aSCL=2,20 g_aSDA=2,21` (`/usr/etc/loadpublic`), but neither
+fits an EEPROM (the module finds none; the HWID is in the SPI NOR, as on
+NT98323 above); the NVR loads
+`XmEs8310.ko`, the DVR ships it unloaded; `XmPse.ko` is only in the DVR's
+firmware (and the open drivers' README calls the board a PoE DVR);
+`XmLT8612C.ko` and `XmDs18b20.ko` ship on both and nothing loads them;
+`XmRtc.ko g_I2C=2` is commented out on both. So:
+
+| Option | Values | AHB80N04R-MH-V3 | NBD80N32RA-KL-V3 |
+|---|---|---|---|
+| `board=` | `ahb80n04r-mh-v3`, `nbd80n32ra-kl-v3`, `none`, `auto` | | |
+| `eeprom=` | `on`, `off` (experiments) | off | off |
+| `es8310=` | `on`, `off` | off | on |
+| `pse=` | `ip808ar`, `tme7628r`, `none` | `ip808ar` | none |
+| `hdmi-rx=` | `on`, `off` | off | off |
+| `ds18b20=` | `on`, `off` | off | off |
+| `ext-rtc=` | `bm8563`, `rsm4337`, `none` (bus `ext-rtc-bus=`, default 2) | none | none |
+| `eeprom-file=` | a 1 KiB image | synthetic | synthetic |
+
+`board=auto` (the default) goes by the tree (`-dtb`, or the flash's): the
+DVR's routes the 27 MHz extclk out for its AHD receiver
+(`/top@f0010000/extclk` pinmux non-zero), the NVR's does not. Without a
+tree there is no board and no chip unless an option asks for it.
+
+- `at24c08`: as on NT98323 above (the synthetic licence block passes
+  libXMcrypto's checks).
+- `ip808ar`: register 0x00 bit 6 pages; page 1 0x01 system mode (property
+  `mode`, default 1 manual), 0x03-04 revision 0x808A, 0x90+p state (0 off,
+  4 detecting, 15 powered), 0x98+p control; page 0 current / voltage drop
+  / temperature per port and the 52 V supply. A port is powered when on
+  (auto mode: always) and `pd-ports` (default port 0) has a powered device
+  on it, drawing `pd-ma` (120 mA). `tme7628r`: revision 0xD0 at 0x2C,
+  modes at 0x1F, detection / class per port, power good, measurements in
+  its units.
+- `lt8619c`: banks by 0xFF; chip ID 0x16 0x04 at bank 0x60; the EDID port
+  at bank 0x80 0x90 does not advance; 0xA3 = 0x77 loads the HDCP keys at
+  once (0xC0 bit 3). `-global lt8619c.input=on` puts a 1080p60 HDMI
+  source on it (TMDS clock, PLL lock, AVI, measured timing); otherwise no
+  clock. `nvp6201`: banked storage.
+- `ds18b20`: times the master's low pulses on the virtual clock: a reset
+  is 480 us or more, a write 0 45 us or more (halfway between the 6 and
+  60 us a master means: the 10 us or more its code takes around each
+  edge under TCG adds to both). It answers presence and read-0 slots by
+  pulling the line, held until the master samples it (`sample-hold`: the
+  board wires `nvt-gpio`'s `read` strobe of the pin's bank, high around
+  each read of its DATA word, so a master that is slow or descheduled
+  still finds the pulse) or its next falling edge. Skip / Read / Match
+  ROM, Convert T (at once), Read / Write Scratchpad with CRC; +85 degC
+  until the first conversion, then `millicelsius` (25000).
+  Without `-icount` the virtual clock is the host's, so a vCPU thread
+  descheduled inside a slot stretches its pulse. With `sched=auto` (on
+  unless `-icount` or qtest) the model reads that thread's run-queue wait
+  from `/proc` (schedstat `run_delay`) and takes it off the pulse; a
+  write pulse that had such a wait and is still short may be a 0 whose
+  `udelay()` was cut short by the jump of the clock, so the recovery after
+  it decides (a 1's is the long part of its slot). Stalls it cannot see
+  (the vCPU waiting for QEMU's lock while the main loop is descheduled:
+  milliseconds on a loaded host) can stretch a slot past 480 us; in the
+  middle of a transaction such a low is left open until the master shows
+  what it was. While the sensor replies, a sample within 30 us of letting
+  go is a read slot's, a later one a reset's presence check (the
+  presence pulse starts then, just before the read: the `read` strobe
+  rises before the DATA word is read and falls after); otherwise any
+  sample is a presence check; a next slot within 300 us makes it a write
+  slot, its recovery giving the bit. A write 1 stretched past 45 us still
+  reads as a 0, which the scratchpad's CRC catches (XmDs18b20 reads it up
+  to three times). On a host running twice as many busy loops as it has
+  CPUs, nt98331 read 96-97 of 100 scratchpads at the first try (the
+  model before: 16-28) and the stock driver 150 of 150 temperatures, twice.
+  `sched-file` stands in for `/proc`
+  (the qtest), `trace=on` logs every pulse and decision.
+- `es8310`, `pcf8563`: the RV11xx boards' models (`hw/audio/rk-es8311.c`,
+  `hw/rtc/rk-pcf8563.c`), built for NOVATEK too.
+
+`qemu/tests/test-nvt-board-chips.py` drives every chip the way the drivers
+do (bit-banged through the GPIO registers, the 1-Wire slots on
+`clock_step`, and with the master's thread descheduled through
+`sched-file`), and NT98323's.
+
+### VPE pixel work (NT98332 and NT98323)
+
+NA51103's VPE (`scaler=on`) and NA51068's VPE321 (`work=vpe321`) share
+the register layout of their pre-scaler blocks (`0x130..0x27C`,
+`0xA00..`), and the model (`hw/misc/nvt-vpe-pix.c.inc`) does them the
+same way: each job (each column of one) reads the part of the source it
+processes into Y, Cb and Cr planes at full resolution (a pair's chroma
+repeated over its pixels), runs the blocks on it, and the scaler then
+samples it for every output, an output pair's chroma from its even
+pixel (VPE321: Cb from the even, Cr from the odd one).
+
+Novatek's algorithms are not documented. What the drivers program is
+modelled in two kinds:
+
+| Block | Registers | Kind | The model |
+|---|---|---|---|
+| Rotation, flips | `0x008` [5:4] (2 clockwise, 3 counter-clockwise), [27] V, [28] H | exact | Both engines see the whole source turned and flipped, and the processed rows (`0x020`, `0x01C`), the columns (`0x800`, VPE321 `0x800 + 0x20 k`) and the crops are in that picture: vpe321_drv computes them so, and NA51103's kdrv_vpe (`vpe_eng_column_sca_config`) gives an H flip's crop x as W − (x + w), a V flip's y as H − (y + h), a turned crop in the turned picture, and plans the columns there left to right (`vpe_eng_get_in_column_info`), so a flipped job of several columns is the mirror of the whole window. 1 is logged and ignored. |
+| Privacy masks | `0x004` [15:8], `0xA00` mosaic block w / h, `0xA08 + 0x24 k` window, four lines at `+4 + 8 j` ([15:0] a, [31:16] b, `+8` [29:0] c, signed) | exact (in the engine picture's coordinates) | A pixel is inside when its four lines, taken at the pixel's centre (2(ax + by + c) + a + b), all have the same sign: NA51103's kflow orders the corners clockwise, NA51068's vendor kflow counter-clockwise; either way a rectangle (x0, y0)..(x1, y1) covers [x0, x1) × [y0, y1). Area [9:8]: 0 inside, 1 outside, 2 the outline (inside pixels next to an outside one). [6:4] the palette entry, or with [1:0] (VPE321's `mask_did`) a mosaic: the mean of the block (grid from the picture's origin, the block's pixels within the job), rounded. Alpha [24:16]: 256 − alpha (kdrv_vpe writes `256 - alpha`; NA51068's vendor kflow_vpe hands vpe321_drv `256 - alpha`, recorded under the stock 4.9 stack); out = (m·α + p·(256 − α) + 128) / 256. Window 0 first; the first window that hits a pixel paints it. Coordinates: the engine's turned / flipped picture's. The per-line "outside" bits are not used. |
+| Bitmap masks (VPE321) | `0x004` [6] the default bitmap, `0xA00` [2:1] its method (`mask_bitmap_did`), [4:3] `bitmap_step`; `0xA04` the map's width / height in entries; `0x338` the map; a window's [3:2] (`mask_bitmap`: 1 HIT_PAL, 2 HIT_MAP) | approximate (register use exact, the map's format the model's) | kflow_vpe's `mask_data_transform_process` programs these (step 0..3 for a ratio of the processed width to the map's of ≤ 2, 4, 8, 16), so an entry covers a 2^(1 + step) square. The model reads the map as 2 bits an entry, 16 to a little-endian word, rows of width / 4 bytes (the MD maps' layout; kflow wants the width a multiple of 16): 0 not hit, 1..3 hit. A window with HIT_PAL masks only its hit pixels, in its own colour (or mosaic); HIT_MAP in the palette entry the map gives. The default bitmap de-identifies the hit pixels no window took: method 0 the entry's palette colour, 1 mosaic, opaque. |
+| TMNR reference | `0x008` [2] read (unless `0x238` [0]), [0] write; NA51103 `0x310` / `0x318`, VPE321 `0x308` / `0x30C`; `0x018` write size; `0x804` reference x ([12:0] read, [28:16] write), `0x020` [28:16] / `0x024` read / write y; the write crop (NA51103 `0x808` with [31], VPE321 column `+8`) | exact | The reference picture is the source's size and format on NA51103 (the flow's reference is the previous source), `0x014`'s size in the format `0x008` [15:13] (4 NV12) on VPE321; the filtered part goes to the reference-write picture. |
+| TMNR filter | `0x170` [0] Y, [1] chroma, [3] centre weight zero (2D), [7:6] blur; `0x174` k1 / k2 (Y, C); `0x17C` 3D / 2D strengths; `0x200` / `0x224` [7:0] | approximate | Each pixel moves toward the reference's by s / (s + 16) of the difference (s the 3D strength: 8 a third, 16 half) times the motion factor (1 up to k1, 0 from k2) times the 3D LUT's weight (below); then toward the mean of its 3×3 neighbours within the 2D LUT's first threshold plus its noise level / 8 by the 2D strength the same way (the centre left out of Y's mean with [3]). Y's difference is taken on 3×3 means with a blur strength. |
+| TMNR noise model, 3D LUT | `0x180 + 8 b` y_channel[b].std [31:16], `0x1C0` / `0x1E0 + 4 b` cb / cr std; `0x20C` lut_y_3d1_th, `0x218` lut_y_3d2_th, `0x230` lut_c_3d_th | approximate | A pixel's difference is taken in units of its band's (value >> 5) noise std: d · 64 / std (no model when 0), for the motion factor and the LUT. The LUT: thresholds `0x20C` (bytes) on that, weights `0x218` (Y) / `0x230` (chroma), linear between the points, the first weight 1. Base / coefficients and the chroma means are not used. |
+| TMNR dithering | `0x178` [4], [7:5] / [10:8] / [13:11] Y / Cb / Cr bits; seeds `0x228` / `0x22C` (Y odd / even rows), `0x23C` (chroma) | approximate | The 3D blend is rounded with random fractions in its lowest bits (a 32-bit xorshift from each seed) instead of truncated: a result differs by at most 1, the same seeds give the same picture. |
+| TMNR false-colour suppression | `0x234` [0], [7:4] strength, [15:8] threshold | approximate | Where Y's edge (\|dx\| + \|dy\| of the centred differences) is above the threshold, Cb and Cr move toward 128 by strength / 16. |
+| TMNR motion buffers | NA51103 `0x320` / `0x328`, VPE321 `0x314` / `0x318` (read / write) | approximate (the layout follows the drivers' sizes) | 32 bytes per band of 8 rows (the drivers size them ⌈h / 8⌉ · 32 a column; VPE321 column k at k · that), a bit per 8x8 block, LSB first: written set where the block's mean normalised Y difference is above k1; a block set in the buffer read (the previous frame's) takes half the 3D weight. |
+| Sharpening | `0x240..0x25C` | approximate | Unsharp mask on Y: d = pixel − 3×3 binomial blur, cut by `coring_th` + noise curve(level) · `noise_level` / 256; edge weight w = (\|dx\| + \|dy\| − `edge_weight_th`) · `edge_weight_gain` / 64, clamped to 0..255; strength from `flat_sharp_str` (w 0) to the edge strengths (`str1` blending to `str2` as w grows); the pixel moves by d · strength / 8, at most `bright_halo_clip` up and `dark_halo_clip` down. `blend_inv_gamma`, the weight source and the tune-out output are not modelled. |
+| MRNR | `0x130` / `0x138` [25:16], `0x140..0x14F`, `0x168` | approximate | Y: each pixel moves toward the mean of itself and its 8 neighbours at distance 1 that differ by at most the threshold of its level (byte [pixel >> 5] of `0x140..0x147`, / 4) by `0x168` [3:0] / 15; then at distance 2 with `0x148..0x14F` and [7:4]. Cb / Cr: distance 1, the edge-detection thresholds / 4, [23:20]. The luma edge-detection tables are not used. |
+| Edge smoothing (VPE321) | `0x004` [1], `0x3D0..0x3D8` | approximate | Gradients across the four directions; the largest is the edge energy. Below `edeng_th_lo`, or with less than `edi_th` between the largest and smallest, the pixel stays; else it moves by ew / 32 (`ew_lo` + (energy − lo) · `ew_slope` / 8, at most `ew_hi`) toward the 5-tap [fa fb fc fb fa] / 16 along the smallest gradient, the edge. A straight horizontal, vertical or diagonal edge is left as it is, a staircase is smoothed. vpe321_drv (as the vendor's) writes these registers only with sharpening on. |
+| Pipe order (VPE321) | `0x3C0` [3:0] sharpening, [11:8] MRNR, [19:16] TMNR | exact | The blocks run in the order of their positions; 15 (`PIPE_NULL`) takes a block out. Edge smoothing runs first, the masks last. NA51103 always runs MRNR, TMNR, sharpening. |
+| Range conversion | `0x008` [21:20] the source, an output's control [9:8] | approximate | 2: full to limited range (Y 16 + 219/255, chroma 16 + 224/255, rounded), 3 back; the source's before the blocks, an output's on its scaled pixels (not the background). With MRNR on, vpe321_drv converts the source to TV range and every output back (the vendor's), which costs a bit of precision. |
+
+VPE321's motion detection (`0x004` [5]) follows kflow_vpe's programming
+(`md_data_transform_process`, `md_main_job_process`, the open
+`kflow_vpe`; under this model's engine trace the stock kflow_vpe 1.1.19 +
+vpe321_drv and the open ones write the same MD lists): windows of 16 or 32 (`0x280` [31]), `md_win_width_num`
+(`0x024` [23:16]) across, `md_win_y_num` (`0x028` [23:16]) rows from
+`md_win_y`; column k holds `md_win_x_num` of them from `md_win_x`
+(`0x80C + 0x20 k`). Exact: the register use, the maps' layout as the
+vendor's kflow and library read them (per column a block of 32 bytes ×
+rows, column c at c · 32 · rows, 2 bits a window, 16 to a little-endian
+word; the event map at `0x324`, a copy at `0x328` with
+`md_evt_duplicate` 2; the level map `0x334`, a window's level 0..3
+picking `md_lv[l]` at `0x28C + 0x10 l`), the event bits' polarity (1:
+no event; the vendor's `vendor_md_get_result` inverts the bit), window row
+r in row slot r + 1 (both vendor readers take row r from min(r + 1,
+rows − 1)), and the status bits `0x400` [8] tamper / [9] scene change.
+Approximate (the model's): the statistics buffer (`0x32C` read, `0x330`
+written; 32 bytes a window: a tag, the background's mean luma and
+texture × 16) and the tests: first frame or `md_clr` (`0x008` [23]; the
+vendor's vpe321_drv never writes it, a traced kflow `PARAM_RST` included)
+learns, no event; a difference event when |m − mean| · 4 >
+`lum_diff_th` or the texture changed by more than `tex_diff_th` / 4
+where textured (`tex_th`); a learning event when |m − mean| · 4 >
+`gm_md2_th`; the background learns on `md2_upd_on` jobs by `alpha` /
+32768 (`one_min_alpha` the rest); tamper when more than
+`md_tamper_edg_th` % of the windows lost their texture (type 0) or
+`md_tamper_avg_th` % are darker than `md_tamper_avg_tex` (type 1); a
+scene change when more than `md_scene_change_th` % have a difference
+event.
+
+The tile formats: NA51103's 16×2 H.265 source (format 7) and output
+("420HEVC", 5) are read and written as the decoder's tiles, VPE321's
+macroblock-scan sources and copies in their layout (see the VPE321
+section). Not modelled: the TMNR noise estimate and its info buffer,
+small-vibration suppression, residue avoidance, the noise model's base
+and coefficients.
+Pattern images (NA51103's `SET_PATTERN_IMAGE` / `_SEL`) are kflow's: it
+swaps the job's source, the engine sees an ordinary job. Holes (PIP) are
+the result region's hole, left unwritten, as before.
+
+Tests: `test-novatek.py` checks each block on both chips (rotations,
+flips and masks against host-side pictures, a flipped job of two
+columns; TMNR toward the reference
+by strength and not where the picture moved, its reference write, the
+noise model, the LUT, dithering, false colour, the motion buffers;
+tiled sources and outputs; VPE321's bitmap masks and motion detection;
+sharpening monotonic in strength with flat parts kept; MRNR; edge
+smoothing; the pipe's null mode; range conversion). In the guest,
+opennovatek's `vpe_selftest pixels=1` and `vpe321_selftest pixels=2`
+put the same through the open kdrv drivers.
+
+### Capture and deinterlace pixel work (NT98331 and NT98323)
+
+The capture (`nvt-vcap316`, NA51103 and `na51068=on`) and the
+deinterlacer (`nvt-engine` `work=dei`: NA51103's DEI and NA51068's DEI321,
+one register file) do the pixel work their drivers program. Geometry --
+what goes where, which registers say so -- follows the drivers (OpenIPC
+opennovatek `docs/vcap316-hw.md`, `docs/vcap316-68.md`, `docs/dei.md`,
+`docs/dei321.md`); Novatek's filters and the MD algorithm are not
+documented, so those are approximations of what the parameters name.
+
+| Block | Registers | Kind | The model |
+|---|---|---|---|
+| VI timing | `VI_CH_CFG` [4], `VI_CH_SIZE` | exact (the rate) | A channel's frame rate is its input standard's: interlaced 240 / 480 lines a field NTSC (30 frames, 60 fields), 288 / 576 PAL (25 / 50); else the AHD camera's format (the receiver's: NVP6158 `format` 0x?0 30, 0x?1 25; TP2830 25), else the `fps` property (25). An interlaced channel captures a field at a time: field 0's lines at its field period (to `ADDR0`), field 1 and the frame end at the next (to `ADDR1`); a path whose `ADDR1` is `ADDR0` takes field 0 only. Each channel has its own clock. |
+| VI pre-scale | `VI_CH_CFG` [17:16], [18] | exact | The camera is the wider picture: 1 a 2:1 average, 2 a 2:1 skip, 3 a 4:1 skip, DS2 a further 2:1 skip. |
+| Source crop | `+0x68` / `+0x6C` a path (NA51068 `+0xA8`) | exact | x, y, width, height in the VI's picture, field lines when interlaced; 0 sizes (a list that never set them): the picture from the origin. |
+| Privacy masks | `+0x28 + 8 w` (8 windows, NA51068 16) | exact | MASK_X [11:0] / [27:16] x start / end, [14:12] palette colour; MASK_Y [11:0] / [27:16] y start / end (field lines), [14:12] alpha, [31:28] the paths. In the source's coordinates, before the scaler, window 0 first; an x end of 0 is no window. Alpha 0..7 is 0, 25, 37.5, 50, 62.5, 75, 87.5, 100 % of the colour: out = (src (8 − a) + colour a + 4) / 8 for a = 0, 2, 3 .. 8 eighths, on Y, Cb and Cr. |
+| Scaler geometry | `SD_OUT` (`+0x08` a path), `SD_STEP`, SUBCH bit 0 | exact | The crop scaled to `SD_OUT` (bypassed by SUBCH bit 0 or an `SD_OUT` of 0); output pixel x samples the crop at x · step / 4096 (4.12, `SD_STEP` [15:0] / [31:16]; 0: (src − 1) · 4096 / (out − 1)). |
+| Scaler filter | `SD_HCOEF` / `SD_VCOEF` | approximate | The symmetric 7-tap c0 c1 c2 c3 c2 c1 c0 of the rule's coefficients (10-bit signed, normalised by their sum), then linear interpolation between the two nearest filtered samples. `SD_CTRL` (algorithms, map select, phase), `SD_DIV` and `SD_AVG` are not used. Chroma is scaled at full resolution, a pair's from its even pixel. |
+| Target crop, border, DMA | `TC_X` / `TC_Y`, `EXT_V` / `EXT_H`, `DMA_*` | exact | The target crop of the scaled picture, the palette border around it, `DMA_W` pixels a line (YUV422 UYVY, or YUV420 with a CbCr row from each field's even luma rows), `DMA_SKIP` after each line. |
+| Range conversion | `TC_Y` [31:30] | approximate | 2: to 16..235 (chroma 16..240), 3: back to 0..255, on the picture (not the border). |
+| MD: what is computed | `+0x138` / `+0x13C` region, `0x14C` output mode, LVL / EVT / GAU (`+0x1F0..+0x1FC`) | exact | Per MB of the region, at its LVL level (2 bits a MB, 64-byte rows), on the field the output mode picks (3: every second frame): EVT bit 1 the frame-difference event, bit 0 the learning (background model) event, active low (0 the event, 1 none: the vendor's `vendor_md_get_result()` -- libvendor_cv, statically in NA51103's App and NA51068's Sofia -- returns `~(byte >> (md_type + 2 (x & 3))) & 1` of the 64-byte rows); the GAU trailer word counts MD frames; `0x643C` restarts (no previous frame, new models). Scene change: STATUS1 bit 17, `0x6628`; tamper: STATUS1 bit 18, `0x662C`. |
+| MD: difference events | `+0x140` DxDy, `+0x144` [11:8] time period, the level's GM_MD2 (`+0xC` [17:6]) | approximate | Every period-th MD frame (0 as 1; vcap_md.c's default 10), the MB's mean absolute difference from the MD frame of the update before, × 16 (sum · DxDy / 512), above GM_MD2 ("md threshold for difference base"); the bits hold in between. The SDK names these; the measure is the model's. |
+| MD: learning events | `+0x140` [30:16] TBG, the level's alpha / one minus alpha, model update, TB, sigma, TG, prune, luma / texture thresholds, texture ratio, init weight | approximate | The parameters are those of Zivkovic's adaptive Gaussian mixture, as the SDK's `vcap_md.h` describes them (TB / TG "the threshold on the squared Mahalanobis distance", sigma "the initial standard deviation for the newly generated components", prune "−(alpha · CT) · 8191 / 256", TBG 29490 = 0.9 in Q15): per MB, up to three Gaussians of its mean luma in GAU (32 bytes: components' weight Q15, mean · 16, variance · 16; the texture model; counts). A component decays by one minus alpha and loses prune / 32; the first within TG of the sample takes it (+ alpha, mean and variance move by alpha / weight); the sample is background when a component it is within TB of comes before the weights reach TBG; no taker starts a component (the initial weight, variance sigma², replacing the lightest); variances stay in [4, 5 sigma²]. Foreground when not background and at least the luma threshold from the nearest background mean, or by the texture test (differs by more than the texture difference, the larger above the texture threshold, min · 128 < ratio · max). Model update set: a foreground MB's models do not learn. More foreground MBs than the scene-change share (/ 256): every model starts again. The arithmetic (fixed point, component count, the variance limits) is the model's. |
+| Tamper | `+0x144` [16] type, `+0x148` thresholds | approximate | Intensity-based: the MBs whose mean Y is under the average threshold ([23:16], "Y value less than"); edge-based: those whose edge strength -- the luma differences between the MB's mean and its right and lower neighbours' -- is under the edge threshold ([7:0], "edge strength"); tamper when they are at least the window threshold ([31:24] / [15:8]) in 128ths of the region (over 128: off, as the SDK says). The camera's ramp has edges (16 + 16 a 16-pixel MB; the default threshold 30) and light, so nothing fires by default; a covered camera (`cover`, black) fires both types, a fogged one (`fog`, flat Y 0x80) the edge type. What the hardware measures inside a window is not known. |
+| VI ports, time slots | `VI_CTRL` [2:0] TDM, NA51068 `0x647C` port-1 bits | exact (the mapping) | Bypass and 4-channel mux: channel 4v + n is slot n of port 0's pad; 2CH_DUALEDGE: 4v port 0 (slot 0, the rising edge), 4v + 2 port 1 latching the falling edge (slot 1) when it runs on its own clock (`0x647C` bits 1, 6; else the rising edge, slot 0, again); 2CH_MUX: 4v / 4v + 2 slots 0 / 1 of port 0; 2CH_2P_BYPASS, 4CH_2P_MUX, the 3-channel mixes: channels 4v + 2 / + 3 from port 1's slots, port 1 reading the pair's other pad with `0x647C` bits 2, 5 (the high byte), else port 0's. The bit meanings are the vendor's `vcap_plat_vi_init` (`plat_na51068.o`): BT.656 sets 1, 5, 6, 1CH_2P_DUP none, BT.1120 2, 5. NA51103's input mux (`0x6208`) is not modelled: port 1 on its own clock, BT.1120 with its high byte. |
+| BT.1120 pairs | `VI_CH_CFG` [2:0] 1 / 7, TOP `0xC0` 2..4 | exact (the routing) | TOP's BT.1120 values put port 0 on the pair's first pad (XCAP 0 + 1 for VI 0 / 1, 2 + 3 for VI 2 / 3); a BT.1120 channel needs the high byte (NA51068: `0x647C` bits 2, 5; else black). The AHD receivers send BT.656, so with them a BT.1120 channel is black; without a receiver link it is the channel's pattern. |
+| DEI geometry | `0x008` [3:2] / [5:4] / [8], `0x110..0x13C`, `0x150 + 4 n` (NA51103 bits 35:32 at `0x1D0 + 4 n`) | exact | Fields from the top / bottom addresses (type 0 two planes, 1 interleaved lines), window x and y (field rows) in the buffer's width; destination row 2k the top field's row k, 2k + 1 the bottom's; 4:2:2 raster, or 4:2:0 (CbCr from the even rows at buffer w · h); channels 0 / 1 (`0x004` [3] / [4]); the read / write references at their own windows. Compressed and MB destinations are not drawn. |
+| DEI: weave / bob / motion-adaptive | `0x004` [1] / [2], `0x0A4`, `0x0A8`, `0x0B4` | approximate | Weave without spatial or temporal DI, with all static (`0x0A4` [17]) or with no detector ([9:0]) on; bob with all motion ([16]); otherwise a bottom pixel moves when its comb, \|b − (u + d) / 2\| − \|u − d\| / 2, exceeds the motion threshold `0x0A8` [23:16] -- with temporal DI and a read reference, when it or the top pixel above differ from the reference's by more (or, with the strong-motion detector [3], the comb exceeds `0x0A8` [15:8]). A moving pixel is interpolated from the top rows: edge-directed (of −1, 0, +1 the closest pair; vertical while its difference is at most the ELA low threshold `0x0B4` [15:8]) with spatial DI, vertical with temporal alone; its pair's chroma vertically. |
+| TMNR | `0x004` [0], `0x008` [0], `0x070` | approximate | With a read reference, each byte moves toward the reference's by d · k / (k + 1) · (var − \|d\|) / var while \|d\| < var (Y / Cb / Cr variance, k `0x070` [27:24]); the filtered fields are what is deinterlaced, and with `0x008` [0] they go to the write reference. GMM, PMMB, colour key, FCS, DPR, the motion buffers and the boundary rows are not modelled. |
+
+Tests: `test-nvt-vcap316.py` checks the scaled path against the same
+filter computed on the host, the masks (alpha, order, per path, NA51068's
+windows past 8), the target crop, the pre-scale and range, the field
+timing and the frame rates (PAL, NTSC, the AHD camera's format), and the
+MD events frame by frame (difference, learning, ghosts, levels, alpha,
+scene change, restart, output mode 3); `test-novatek.py` the capture's
+migration (version 1, the subsection while capturing, frames after a
+load). `test-novatek.py` deinterlaces on
+both chips: weave, motion-adaptive (a progressive picture comes back),
+all static, all motion, random fields against the host's version, temporal
+DI with a reference, TMNR and its reference write. In the guest,
+opennovatek's `vcap_selftest` (scaled and masked frames, MD events from
+the moving square, levels) and `dei_selftest` / `di_selftest pixels=1`
+put the same through the open drivers.
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
   every NA51103 map instantiates it), but neither NVR has a capture
   input: NT98332's firmware loads no VCAP driver, and NT98633's never
-  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the NV12 scale (crops, columns,
-  outputs, flips), not rotation, sharpening or noise reduction. The OSG
-  draws masks only, the SSCA scales without filters, the AGE copies,
+  reaches the hardware (NT98633 has no VCAP model). The VPE does the fill and the scale (crops, columns,
+  outputs, flips, rotation, 16x2 tiles) with approximations of its filters (see
+  [VPE pixel work](#vpe-pixel-work-nt98332-and-nt98323)). The OSG
+  draws masks, graphics and mosaics on raster (and SCE, through its stand-in) and
+  macroblock-scan pictures, graphics turned by its rotation pass,
+  the SSCA scales without filters, the AGE copies,
   converts, rotates, fills and blends (no gradients, colour keys or
-  dithering), and the DEI only completes its jobs: there is no
-  deinterlacing. Their drivers only set
+  dithering), and the DEI deinterlaces (an approximate filter, see
+  [Capture and deinterlace pixel work](#capture-and-deinterlace-pixel-work-nt98331-and-nt98323)).
+  Their drivers only set
   them up at boot, and live view, the single-channel view, recording and
   playback use none of them.
 - The encoder's coding is NA51089's (`nvt-h26x.c`; with x264 / x265 built
-  in, real pictures). The firmware never encodes on these boots, so only
-  the qtest's list jobs drive it.
+  in, real pictures). The firmware never encodes on these boots; the
+  qtest's list jobs and its coded pictures (the open driver's headers,
+  decoded by ffmpeg) drive it, and opennovatek's selftests on Linux.
 - The decoder's own picture formats beyond what is described above.
-- Audio content (RX is silence, TX is dropped), HDMI hotplug / EDID, the
-  CVBS output (LCD200, TVE100), the LCD300's cursor and colour pipeline.
-- DDR training's real results (the read-gate window and the DRAM
-  testers always pass) and secure-world memory protection: nothing
-  blocks the normal world from secure memory.
+- A codec or host audio behind the DAIs (recording is silence or the
+  `tone-hz` tone, playback goes to `audio-out=` files, at the nominal
+  rate); LCD310's contrast enhancement and sharpness, LCD210's
+  sharpness.
+- The DDR PHY's other trainings (write levelling, read / write eye,
+  Vref): their done flags read as set and their results as stored; the
+  DRAM itself never fails, whatever the window says.
 
 ## NT98633 (NA51090)
 
@@ -3891,8 +5096,9 @@ disk (`SnapFromVdec`). None of these boots ran it.
 
 ### Not modelled on NT98633
 
-- DDR training's real results (all of the above always pass) and the
-  TZASC BL31 programs.
+- DDR training beyond QSEN, psdk and the testers (which follow the good
+  window), and the TZASC BL31 programs: `nvt-arb` is NA51103's, NA51090's
+  arbiter is not known to share its layout.
 - The USB 3 device side (FOTG330), PCIe, the IR remote, and the media
   engines NT98332 lacks too.
 - The decoder's compressed reduced copy (a stand-in, above). The encoder

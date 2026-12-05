@@ -229,12 +229,14 @@ typedef struct XmSoCConfig {
 /*
  * An AHD receiver as the DVR VI sees it: which camera (0..3, -1 none) its
  * video port vport sends in time slot slot of its multiplex, as the
- * driver programmed it.
+ * driver programmed it; and the cameras' frame rate (fps, 0 unknown), from
+ * the format the receiver detects.
  */
 #define TYPE_XM_AHD "xm-ahd"
 typedef struct XmAhdClass {
     InterfaceClass parent;
     int (*camera)(Object *obj, int vport, int slot);
+    int (*fps)(Object *obj);            /* optional */
 } XmAhdClass;
 DECLARE_CLASS_CHECKERS(XmAhdClass, XM_AHD, TYPE_XM_AHD)
 

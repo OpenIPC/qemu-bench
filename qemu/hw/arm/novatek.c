@@ -22,12 +22,14 @@
 #include "hw/arm/machines-qom.h"
 #include "hw/arm/novatek.h"
 #include "hw/arm/nvt-bootrom.h"
+#include "hw/arm/xiongmai.h"
 #include "hw/boards.h"
 #include "hw/cpu/cluster.h"
 #include "hw/loader.h"
 #include "elf.h"
 #include "hw/char/serial-mm.h"
 #include "hw/i2c/i2c.h"
+#include "hw/i2c/bitbang_i2c.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
@@ -41,6 +43,7 @@
 #include "hw/arm/nvt-lzma.h"
 #include "hw/sysbus.h"
 #include "net/net.h"
+#include "qobject/qlist.h"
 #include "system/address-spaces.h"
 #include "system/block-backend.h"
 #include "system/blockdev.h"
@@ -501,6 +504,7 @@ struct NvtMachineState {
     MachineState parent_obj;
 
     char *flash_file;
+    char *audio_out;            /* NA51103: prefix of the DAIs' TX files */
     bool real_loader;
     bool rom_fallback;
     bool rom_fast;
@@ -510,7 +514,14 @@ struct NvtMachineState {
     char *sensor;
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
+    char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
+    uint8_t ahd_cameras;        /* its channels with a camera, a bit each */
     NvtFlashState *flash;
+    /* NA51103: Xiongmai's board chips (nvt_xm_chips()); NULL is auto */
+    char *board;
+    char *xm_eeprom, *xm_eeprom_file, *xm_es8310, *xm_hdmi_rx, *xm_ds18b20;
+    char *xm_pse, *xm_rtc;
+    uint8_t xm_rtc_bus;
 };
 
 static const NvtSoCConfig *nvt_config;
@@ -1487,6 +1498,25 @@ static int nvt_flash_node(const void *fdt, bool nand)
     return node;
 }
 
+void nvt_cvbs_create(MachineState *machine, hwaddr lcd, qemu_irq lcd_irq,
+                     hwaddr tve, qemu_irq tve_irq)
+{
+    DeviceState *t = qdev_new("nvt-tve100");
+    DeviceState *l = qdev_new("nvt-lcd210");
+
+    object_property_add_child(OBJECT(machine), "tve100", OBJECT(t));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(t), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(t), 0, tve, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(t), 0, tve_irq);
+
+    l->id = g_strdup("lcd210");         /* screendump file lcd210 */
+    object_property_set_link(OBJECT(l), "tve", OBJECT(t), &error_fatal);
+    object_property_add_child(OBJECT(machine), "lcd210", OBJECT(l));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(l), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(l), 0, lcd, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(l), 0, lcd_irq);
+}
+
 void nvt_flash_boot(NvtFlashState *flash, uint64_t ram_size, bool a64)
 {
     g_autofree uint8_t *fdt = NULL;
@@ -2217,6 +2247,20 @@ static void nvt_machine_set_flash_file(Object *obj, const char *value,
     s->flash_file = g_strdup(value);
 }
 
+static char *nvt_machine_get_audio_out(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->audio_out);
+}
+
+static void nvt_machine_set_audio_out(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NvtMachineState *s = NVT_MACHINE(obj);
+
+    g_free(s->audio_out);
+    s->audio_out = g_strdup(value);
+}
+
 static char *nvt_machine_get_sensor(Object *obj, Error **errp)
 {
     return g_strdup(NVT_MACHINE(obj)->sensor);
@@ -2314,6 +2358,8 @@ static void nvt_machine_set_rtc_crystal(Object *obj, bool value, Error **errp)
 static void nvt_machine_instance_init(Object *obj)
 {
     NVT_MACHINE(obj)->real_loader = true;
+    NVT_MACHINE(obj)->xm_rtc_bus = 2;   /* loadpublic's XmRtc g_I2C=2 */
+    NVT_MACHINE(obj)->ahd_cameras = 1;
 }
 
 static void nvt_machine_class_init(ObjectClass *oc, const void *data)
@@ -2361,6 +2407,13 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "flash-jedec",
         "JEDEC ID the flash answers with; default a Winbond W25Q (NOR) or "
         "W25N (NAND) of the image's size");
+    object_class_property_add_str(oc, "audio-out",
+        nvt_machine_get_audio_out, nvt_machine_set_audio_out);
+    object_class_property_set_description(oc, "audio-out",
+        "NA51103: prefix of the files the DAIs' playback goes to "
+        "(<prefix>-dai<n>.raw, n = 0..4, the kdrv engine 0x700n; as the "
+        "guest laid it out); "
+        "-global nvt-dai.tone-hz=F makes their recording a tone");
     object_class_property_add_str(oc, "sensor",
         nvt_machine_get_sensor, nvt_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
@@ -2919,6 +2972,10 @@ struct NvtA64Map {
     NvtA64Blk venc2;                    /* a second H.26x encoder, or 0 */
     bool media_na51090;                 /* the decoder, VPE: NA51090 layouts */
     bool vcap;                          /* the capture block (nvt-vcap316) */
+    bool xm_board_chips;                /* Xiongmai's (nvt_xm_chips()) */
+    bool lcd210;                        /* LCD210 + TVE100 (nvt-lcd210.c) */
+    hwaddr arb;                         /* the DRAM arbiter (nvt-arb.c) */
+    int irq_arb;
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -2975,10 +3032,11 @@ static const NvtA64Engine na51103_engines[] = {
      * at 0x180, bits 35:32 at 0x200, then CTRL bit 31 (bit 30 a single
      * job); 0x1C the status, bit 0 frame done, bit 2 list done, written
      * back to clear.  The VPE's command format.  No interrupt enable
-     * (neither driver writes one), no pixel work. */
+     * (neither driver writes one).  The deinterlace and TMNR (work=dei,
+     * the DEI321's register file). */
     { "nvt-dei", NA51103_IO(0x00610000), 0x1000, 6,
       0x000, 0xC0000000, 0x01C, 0x000, 0x5, 0x180, 0x80000000, false,
-      0x200, 0xFFC },
+      0x200, 0xFFC, 0, 0, 0, "dei" },
     /* kdrv_ssca (ssca_eng_trig_ll_hw_reg / _isr_hw_reg): the list's
      * address at 0xAC, bits 35:32 in 0xA8 [31:28], CTRL bit 8 fires it
      * (bit 1 a single job); 0x0C the status, bits 31 / 30 the list and
@@ -3020,7 +3078,6 @@ static const hwaddr na51103_testers[] = {
 static const NvtA64Bank na51103_regbanks[] = {
     { "nvt-ddrc",   NA51103_IO(0x00000000), 0x10000 },
     { "nvt-pad",    NA51103_PAD_BASE,       0x10000 },
-    { "nvt-lcd200", NA51103_IO(0x00820000), 0x10000 },
     { "nvt-usb-phy", NA51103_IO(0x004E0000), 0x1000 },
     { "nvt-usb-phy2", NA51103_IO(0x004F0000), 0x1000 },
 };
@@ -3145,6 +3202,9 @@ static const NvtA64Map na51103_map = {
     .ddrc = NVT_A64_LIST(na51103_ddrc),
     .banks = NVT_A64_LIST(na51103_regbanks),
     .vcap = true,
+    .xm_board_chips = true,
+    .lcd210 = true,
+    .arb = NA51103_IO(0x00080000), .irq_arb = 33,   /* nvt_arb@f0080000 */
 };
 
 /*
@@ -3613,6 +3673,399 @@ static uint64_t nvt_dtb_linux_mem(const char *dtb)
     return base ? 0 : size;
 }
 
+/*
+ * The chips around Xiongmai's NA51103 NVR/DVR boards, which the open
+ * XmE2prom / XmPse / XmLT8612C / XmEs8310 / XmRtc / XmDs18b20 drivers
+ * (OpenIPC/opennovatek drivers/na51103, docs/board-peripherals.md) and
+ * Sofia reach.  Most sit on GPIO-bit-banged I2C buses (XmGpioI2c, the
+ * ES8310's i2c-algo-bit): QEMU's bitbang I2C bridge on two nvt-gpio pins
+ * with board pull-ups (the drivers release a line by making it an input).
+ *
+ *   P_GPIO20/21 (SCL/SDA)  AT24C08, 0x50..0x53: XM's 1 KiB licence block
+ *   P_GPIO8/9              ES8310 (0x10; 0x11 on the "big" variant),
+ *                          LT8619C (0x32) + NVP6201 (0x33), PSE (0x74)
+ *   E_GPIO13               DS18B20 (1-Wire)
+ *   I2C n (nvt-i2c)        BM8563 (0x51) / RSM4337 (0x68): XmRtc g_I2C
+ *
+ * and the reset pins (active low, pulled up on the board: a chip runs
+ * until its driver drives the pin low) the drivers pulse:
+ *
+ *   J_GPIO3                the PSE (XmPse g_aRest)
+ *   P_GPIO2                the LT8619C (XmLT8612C)
+ *   E_GPIO12               the NVP6201 (XmLT8612C, high at ioctl 1)
+ *   P_GPIO26               the AHD receiver (XmVideo g_aResetGpio)
+ *
+ * Which board has which (the AHB80N04R-MH-V3 DVR is the tree that routes
+ * the 27 MHz extclk out for its AHD receiver, the NVR's does not):
+ *
+ *   chip       AHB80N04R-MH-V3            NBD80N32RA-KL-V3
+ *   EEPROM     no (loadpublic loads       no
+ *              XmE2prom, which finds
+ *              none: the HWID is in NOR)
+ *   ES8310     no (shipped, not loaded)   yes (loadpublic loads it)
+ *   PSE        IP808AR (XmPse.ko is in    no (not shipped)
+ *              its firmware only)
+ *   LT8619C    no (shipped, never loaded) no
+ *   RTC        no (XmRtc g_I2C=2 is       no
+ *              commented out)
+ *   DS18B20    no (never loaded)          no
+ *
+ * Each is a machine option; "auto" is the board's.
+ */
+#define NA51103_PIN_J(n)        (0x20 + (n))
+#define NA51103_PIN_P(n)        (0x40 + (n))
+#define NA51103_PIN_E(n)        (0x60 + (n))
+#define NA51103_EEPROM_SCL      NA51103_PIN_P(20)
+#define NA51103_EEPROM_SDA      NA51103_PIN_P(21)
+#define NA51103_GI2C_SCL        NA51103_PIN_P(8)
+#define NA51103_GI2C_SDA        NA51103_PIN_P(9)
+#define NA51103_DS18B20_DQ      NA51103_PIN_E(13)
+#define NA51103_PSE_RST         NA51103_PIN_J(3)
+#define NA51103_LT8619C_RST     NA51103_PIN_P(2)
+#define NA51103_NVP6201_RST     NA51103_PIN_E(12)
+#define NA51103_AHD_RST         NA51103_PIN_P(26)
+
+typedef enum {
+    NVT_XM_BOARD_NONE,          /* no tree: no board to go by */
+    NVT_XM_BOARD_AHB,           /* AHB80N04R-MH-V3 (NT98331) */
+    NVT_XM_BOARD_NBD,           /* NBD80N32RA-KL-V3 (NT98332) */
+} NvtXmBoard;
+
+typedef struct NvtXmChips {
+    bool eeprom, es8310, hdmi_rx, ds18b20;
+    const NvtAhdChip *ahd;      /* the DVR's AHD receiver, or NULL */
+    const char *pse;            /* QOM type or NULL */
+    const char *rtc;            /* QOM type or NULL */
+    uint8_t rtc_addr;
+} NvtXmChips;
+
+static bool nvt_fdt_routes_extclk(const void *fdt, uint32_t len)
+{
+    const fdt32_t *pm;
+    int node, plen;
+
+    if (!fdt || len < sizeof(struct fdt_header) || fdt_check_header(fdt) ||
+        fdt_totalsize(fdt) > len) {
+        return false;
+    }
+    node = fdt_path_offset(fdt, "/top@f0010000/extclk");
+    pm = node < 0 ? NULL : fdt_getprop(fdt, node, "pinmux", &plen);
+    return pm && plen == 4 && fdt32_to_cpu(*pm) != 0;
+}
+
+static NvtXmBoard nvt_xm_board(MachineState *machine)
+{
+    NvtMachineState *nms = NVT_MACHINE(machine);
+    g_autofree void *dtb = NULL;
+    uint32_t len = 0;
+    int size;
+
+    if (nms->board && strcmp(nms->board, "auto")) {
+        if (!g_ascii_strcasecmp(nms->board, "ahb80n04r-mh-v3")) {
+            return NVT_XM_BOARD_AHB;
+        }
+        if (!g_ascii_strcasecmp(nms->board, "nbd80n32ra-kl-v3")) {
+            return NVT_XM_BOARD_NBD;
+        }
+        if (!strcmp(nms->board, "none")) {
+            return NVT_XM_BOARD_NONE;
+        }
+        error_report("novatek: board=%s: auto, none, ahb80n04r-mh-v3 or "
+                     "nbd80n32ra-kl-v3", nms->board);
+        exit(1);
+    }
+    if (machine->dtb) {
+        dtb = load_device_tree(machine->dtb, &size);
+        len = dtb ? size : 0;
+    } else if (nms->flash_file) {
+        dtb = nvt_flash_board_fdt(nms->flash, &len);
+    }
+    if (!dtb) {
+        return NVT_XM_BOARD_NONE;
+    }
+    return nvt_fdt_routes_extclk(dtb, len) ? NVT_XM_BOARD_AHB
+                                           : NVT_XM_BOARD_NBD;
+}
+
+/* on / off / auto (the board's) */
+bool nvt_xm_onoff(const char *name, const char *v, bool board)
+{
+    if (!v || !strcmp(v, "auto")) {
+        return board;
+    }
+    if (!strcmp(v, "on")) {
+        return true;
+    }
+    if (!strcmp(v, "off")) {
+        return false;
+    }
+    error_report("novatek: %s=%s: auto, on or off", name, v);
+    exit(1);
+}
+
+/* the PSE: auto, none, ip808ar, tme7628r */
+static const char *nvt_xm_pse_type(const char *v, bool board)
+{
+    if (!v || !strcmp(v, "auto")) {
+        return board ? "ip808ar" : NULL;
+    }
+    if (!strcmp(v, "none")) {
+        return NULL;
+    }
+    if (!strcmp(v, "ip808ar") || !strcmp(v, "tme7628r")) {
+        return v;
+    }
+    error_report("novatek: pse=%s: auto, none, ip808ar or tme7628r", v);
+    exit(1);
+}
+
+/*
+ * The external RTC: auto, none, bm8563 (QEMU type pcf8563, 0x51), rsm4337
+ * (rsm4337.c, a DS1337 compatible at 0x68)
+ */
+const char *nvt_xm_rtc_type(const char *v, const char *board, uint8_t *addr)
+{
+    if (!v || !strcmp(v, "auto")) {
+        v = board;
+    }
+    if (!v || !strcmp(v, "none")) {
+        return NULL;
+    }
+    if (!strcmp(v, "bm8563")) {
+        *addr = 0x51;
+        return "pcf8563";
+    }
+    if (!strcmp(v, "rsm4337")) {
+        *addr = 0x68;
+        return "rsm4337";
+    }
+    error_report("novatek: ext-rtc=%s: auto, none, bm8563 or rsm4337", v);
+    exit(1);
+}
+
+static void nvt_xm_chips(MachineState *machine, NvtXmChips *xc)
+{
+    NvtMachineState *nms = NVT_MACHINE(machine);
+    NvtXmBoard b = nvt_xm_board(machine);
+
+    memset(xc, 0, sizeof(*xc));
+    /* no board has one: the hardware ID is the crypto HWID in the NOR */
+    xc->eeprom = nvt_xm_onoff("eeprom", nms->xm_eeprom, false);
+    xc->es8310 = nvt_xm_onoff("es8310", nms->xm_es8310,
+                              b == NVT_XM_BOARD_NBD);
+    xc->hdmi_rx = nvt_xm_onoff("hdmi-rx", nms->xm_hdmi_rx, false);
+    xc->ahd = nvt_ahd_chip(nms->ahd, b == NVT_XM_BOARD_AHB);
+    xc->ds18b20 = nvt_xm_onoff("ds18b20", nms->xm_ds18b20, false);
+    xc->pse = nvt_xm_pse_type(nms->xm_pse, b == NVT_XM_BOARD_AHB);
+    xc->rtc = nvt_xm_rtc_type(nms->xm_rtc, NULL, &xc->rtc_addr);
+}
+
+/* a QOM type a board chip needs, which another family's Kconfig builds */
+void nvt_need_type(const char *opt, const char *type)
+{
+    if (!object_class_by_name(type)) {
+        error_report("novatek: %s: this QEMU has no %s model", opt, type);
+        exit(1);
+    }
+}
+
+/*
+ * The AHD receivers of Xiongmai's DVRs (ahd=), shared with
+ * novatek-na51068.c: the AHD/TVI/CVI/CVBS decoders whose BT.656 ports
+ * feed VCAP316.  The App's / Sofia's AD driver (libfvideo, the same
+ * Nextchip / Techpoint code as the XM8520D Sofia's) reaches them through
+ * /dev/fvideodev and probes Techpoint parts at 0x88 first (0x40 = 0; 0xFF,
+ * 0xFD: 0x3000 TP2830, 0x3100 TP2831, 0x3600 / 0x3601 TP2836(B), 0x3700 /
+ * 0x3701 TP2837(B)), then Nextchip ones at 0x60, 0x62, .. 0x6E (bank 0xFF
+ * = 0; 0xF4: 0xA0 NVP6158C, 0xA1 NVP6158, 0xC0 NVP6168C, 0xC1 NVP6168),
+ * four channels a chip.  The models are the Xiongmai DVR ones (nvp6158.c,
+ * tp2830.c).  Chip k of a board sits at the part's address + k; a
+ * Techpoint part is one chip.
+ */
+static const NvtAhdChip nvt_ahd_chips[] = {
+    { "nvp6158c", "nvp6158", 0x30, 0xA0 },
+    { "nvp6158",  "nvp6158", 0x30, 0xA1 },
+    { "nvp6168c", "nvp6158", 0x30, 0xC0 },
+    { "nvp6168",  "nvp6158", 0x30, 0xC1 },
+    { "tp2830",   "tp2830",  0x44, -1 },
+};
+
+/* ahd=: none (NULL), auto (board: "nvp6158c", or none) or a part */
+const NvtAhdChip *nvt_ahd_chip(const char *v, bool board)
+{
+    int n;
+
+    if (!v || !strcmp(v, "auto")) {
+        v = board ? "nvp6158c" : "none";
+    }
+    if (!strcmp(v, "none")) {
+        return NULL;
+    }
+    for (n = 0; n < ARRAY_SIZE(nvt_ahd_chips); n++) {
+        if (!strcmp(v, nvt_ahd_chips[n].name)) {
+            nvt_need_type("ahd", nvt_ahd_chips[n].type);
+            return &nvt_ahd_chips[n];
+        }
+    }
+    error_report("novatek: ahd=%s: auto, none, nvp6158c, nvp6158, nvp6168c, "
+                 "nvp6168 or tp2830", v);
+    exit(1);
+}
+
+/* chip k of part c on bus, the machine's child "name"; cameras: a bit each */
+Object *nvt_ahd_create(Object *parent, const char *name, I2CBus *bus,
+                       const NvtAhdChip *c, int k, uint8_t cameras)
+{
+    DeviceState *dev = DEVICE(i2c_slave_new(c->type, c->addr + k));
+
+    if (c->id >= 0) {
+        qdev_prop_set_uint8(dev, "id", c->id);
+    }
+    qdev_prop_set_uint8(dev, "cameras", cameras);
+    object_property_add_child(parent, name, OBJECT(dev));
+    i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+    return OBJECT(dev);
+}
+
+/*
+ * A bit-banged I2C bus on two GPIO pins with pull-ups: gpio's output
+ * lines "out" (NULL: unnamed) carry what the SoC drives, its inputs "in"
+ * take the bus's SDA back.
+ */
+I2CBus *nvt_gpio_i2c_create(Object *parent, const char *name,
+                            DeviceState *gpio, const char *out,
+                            const char *in, int scl, int sda)
+{
+    DeviceState *bb = qdev_new(TYPE_GPIO_I2C);
+
+    object_property_add_child(parent, name, OBJECT(bb));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(bb), &error_fatal);
+    qdev_connect_gpio_out_named(gpio, out, scl,
+                                qdev_get_gpio_in(bb, BITBANG_I2C_SCL));
+    qdev_connect_gpio_out_named(gpio, out, sda,
+                                qdev_get_gpio_in(bb, BITBANG_I2C_SDA));
+    qdev_connect_gpio_out(bb, 0, qdev_get_gpio_in_named(gpio, in, sda));
+    return (I2CBus *)qdev_get_child_bus(bb, "i2c");
+}
+
+/*
+ * Xiongmai's board EEPROM, an AT24C08 (at24c08: 0x50..0x53, the block in
+ * the low address bits), holding the board's 1 KiB image ("file") or a
+ * synthetic licence block of the shape libXMcrypto reads (no owner data).
+ */
+void nvt_xm_eeprom_create(I2CBus *bus, const char *file)
+{
+    I2CSlave *ee = i2c_slave_new("at24c08", 0x50);
+
+    if (file) {
+        qdev_prop_set_string(DEVICE(ee), "file", file);
+    } else {
+        qdev_prop_set_bit(DEVICE(ee), "xm-licence", true);
+    }
+    i2c_slave_realize_and_unref(ee, bus, &error_fatal);
+}
+
+static void nvt_a64_xm_chips(MachineState *machine, const NvtXmChips *xc,
+                             DeviceState *gpio, DeviceState **i2c)
+{
+    NvtMachineState *nms = NVT_MACHINE(machine);
+    Object *mo = OBJECT(machine);
+    I2CBus *bus = NULL;
+    DeviceState *dev;
+
+    if (xc->eeprom) {
+        nvt_xm_eeprom_create(nvt_gpio_i2c_create(mo, "xm-eeprom-i2c", gpio,
+                                                 "out", "in",
+                                                 NA51103_EEPROM_SCL,
+                                                 NA51103_EEPROM_SDA),
+                             nms->xm_eeprom_file);
+    }
+    if (xc->es8310 || xc->hdmi_rx || xc->pse) {
+        bus = nvt_gpio_i2c_create(mo, "xm-gpio-i2c", gpio, "out", "in",
+                                  NA51103_GI2C_SCL, NA51103_GI2C_SDA);
+    }
+    if (xc->es8310) {
+        nvt_need_type("es8310", "es8310");
+        dev = DEVICE(i2c_slave_new("es8310", 0x10));
+        object_property_add_child(mo, "xm-es8310", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+    }
+    if (xc->hdmi_rx) {
+        dev = DEVICE(i2c_slave_new("lt8619c", 0x32));
+        object_property_add_child(mo, "xm-lt8619c", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_LT8619C_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
+        dev = DEVICE(i2c_slave_new("nvp6201", 0x33));
+        object_property_add_child(mo, "xm-nvp6201", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_NVP6201_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
+    }
+    if (xc->pse) {
+        dev = DEVICE(i2c_slave_new(xc->pse, 0x74));
+        object_property_add_child(mo, "xm-pse", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_PSE_RST,
+                                    qdev_get_gpio_in_named(dev, "reset", 0));
+    }
+    if (xc->rtc) {
+        if (nms->xm_rtc_bus >= ARRAY_SIZE(na51103_i2c)) {
+            error_report("novatek: ext-rtc-bus=%u: the I2C buses are 0..%zu",
+                         nms->xm_rtc_bus, ARRAY_SIZE(na51103_i2c) - 1);
+            exit(1);
+        }
+        nvt_need_type("ext-rtc", xc->rtc);
+        dev = DEVICE(i2c_slave_new(xc->rtc, xc->rtc_addr));
+        object_property_add_child(mo, "xm-ext-rtc", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev),
+            (I2CBus *)qdev_get_child_bus(i2c[nms->xm_rtc_bus], "i2c"),
+            &error_fatal);
+    }
+    if (xc->ds18b20) {
+        dev = qdev_new("ds18b20");
+        qdev_prop_set_bit(dev, "sample-hold", true);
+        object_property_add_child(mo, "xm-ds18b20", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        qdev_connect_gpio_out_named(gpio, "out", NA51103_DS18B20_DQ,
+                                    qdev_get_gpio_in_named(dev, "dq", 0));
+        qdev_connect_gpio_out_named(dev, "dq-drive", 0,
+            qdev_get_gpio_in_named(gpio, "in", NA51103_DS18B20_DQ));
+        /* the master sampling the line: its bank's DATA word read */
+        qdev_connect_gpio_out_named(gpio, "read", NA51103_DS18B20_DQ / 32,
+                                    qdev_get_gpio_in_named(dev, "sample", 0));
+    }
+}
+
+/* nvt-gpio's "pull-up" pins: the buses in use and the chips' reset pins */
+static void nvt_a64_xm_pull_ups(DeviceState *gpio, const NvtXmChips *xc)
+{
+    QList *pins = qlist_new();
+
+    if (xc->eeprom) {
+        qlist_append_int(pins, NA51103_EEPROM_SCL);
+        qlist_append_int(pins, NA51103_EEPROM_SDA);
+    }
+    if (xc->es8310 || xc->hdmi_rx || xc->pse) {
+        qlist_append_int(pins, NA51103_GI2C_SCL);
+        qlist_append_int(pins, NA51103_GI2C_SDA);
+    }
+    if (xc->ds18b20) {
+        qlist_append_int(pins, NA51103_DS18B20_DQ);
+    }
+    if (xc->pse) {
+        qlist_append_int(pins, NA51103_PSE_RST);
+    }
+    if (xc->hdmi_rx) {
+        qlist_append_int(pins, NA51103_LT8619C_RST);
+        qlist_append_int(pins, NA51103_NVP6201_RST);
+    }
+    if (xc->ahd) {
+        qlist_append_int(pins, NA51103_AHD_RST);
+    }
+    qdev_prop_set_array(gpio, "pull-up", pins);
+}
+
 static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
 {
     NvtMachineState *nms = NVT_MACHINE(machine);
@@ -3622,10 +4075,12 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     /* the A53s; one more CPU slot is the real loader's boot core */
     unsigned int smp_cpus = MIN(machine->smp.cpus, m->a53s);
     qemu_irq pic[NA51103_NUM_SPI];
-    DeviceState *gic, *dev;
+    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb;
+    NvtXmChips xc;
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
     Object *clusters[1] = { NULL };
+    Object *ahd = NULL;
     bool rom, a32;
     int n, i;
 
@@ -3707,7 +4162,28 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         na51103_boot_core(machine);
     }
 
-    memory_region_add_subregion(sysmem, 0, machine->ram);
+    /*
+     * The DRAM, through the arbiter's address-range protection when the
+     * die has the model (BL31's "TZASC"): its IOMMU region in the DRAM's
+     * place, the DRAM behind it.
+     */
+    arb = NULL;
+    if (m->arb) {
+        arb = qdev_new("nvt-arb");
+        object_property_set_link(OBJECT(arb), "dram", OBJECT(machine->ram),
+                                 &error_fatal);
+        object_property_add_child(OBJECT(machine), "nvt-arb", OBJECT(arb));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(arb), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(arb), 0, m->arb, 1);
+        memory_region_add_subregion(sysmem, 0,
+                                    sysbus_mmio_get_region(
+                                        SYS_BUS_DEVICE(arb), 1));
+        sysbus_mmio_map(SYS_BUS_DEVICE(arb), 2,
+                        object_property_get_uint(OBJECT(arb), "check-base",
+                                                 &error_fatal));
+    } else {
+        memory_region_add_subregion(sysmem, 0, machine->ram);
+    }
     create_unimplemented_device("nvt-periph", NA51103_IO(0),
                                 NA51103_PERIPH_SIZE);
 
@@ -3764,6 +4240,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     for (n = 0; n < NA51103_NUM_SPI; n++) {
         pic[n] = qdev_get_gpio_in(gic, n);
     }
+    if (arb) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(arb), 0, pic[m->irq_arb]);
+    }
 
     dev = qdev_new("nvt-top");
     qdev_prop_set_uint32(dev, "chip-id", c->chip_id);
@@ -3781,11 +4260,18 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     dev = qdev_new("nvt-gpio");
     object_property_add_child(OBJECT(machine), "nvt-gpio", OBJECT(dev));
     qdev_prop_set_uint8(dev, "layout", 1);
+    if (m->xm_board_chips) {
+        nvt_xm_chips(machine, &xc);
+        nvt_a64_xm_pull_ups(dev, &xc);
+    }
+    gpio = dev;
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_GPIO_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51103_IRQ_GPIO]);
 
     dev = qdev_new("nvt-wdt");
+    /* plat-na51103 / na51090 wdt_reg.h: WDT_SOURCE_CLOCK 12 MHz >> 11 */
+    qdev_prop_set_uint32(dev, "prescaler", 2048);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->wdt, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[m->irq_wdt]);
@@ -3822,8 +4308,19 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[m->hrtimers[n].irq]);
     }
     for (n = 0; n < ARRAY_SIZE(na51103_i2c); n++) {
-        sysbus_create_simple("nvt-i2c", na51103_i2c[n].base,
-                             pic[na51103_i2c[n].irq]);
+        i2c[n] = sysbus_create_simple("nvt-i2c", na51103_i2c[n].base,
+                                      pic[na51103_i2c[n].irq]);
+    }
+    if (m->xm_board_chips) {
+        nvt_a64_xm_chips(machine, &xc, gpio, i2c);
+        if (xc.ahd && m->vcap) {
+            /* XmVideo.ko g_I2C=1 */
+            ahd = nvt_ahd_create(OBJECT(machine), "ahd-chip",
+                    (I2CBus *)qdev_get_child_bus(i2c[1], "i2c"), xc.ahd, 0,
+                    nms->ahd_cameras);
+            qdev_connect_gpio_out_named(gpio, "out", NA51103_AHD_RST,
+                qdev_get_gpio_in_named(DEVICE(ahd), "reset", 0));
+        }
     }
     for (n = 0; n < 3; n++) {
         sysbus_create_simple(m->crypto[n].type, m->crypto[n].base,
@@ -3841,6 +4338,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_uint32(dev, "phy-offset", 0x8000);
         qdev_prop_set_bit(dev, "qsen-match", true);
         qdev_prop_set_bit(dev, "na51090", m->a53s == 4);
+        qdev_prop_set_bit(dev, "psdk", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, m->ddrc[n], 1);
     }
@@ -3959,6 +4457,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     if (m->vcap) {
         dev = qdev_new("nvt-vcap316");
         object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+        if (ahd && object_dynamic_cast(ahd, TYPE_XM_AHD)) {
+            object_property_set_link(OBJECT(dev), "ahd", ahd, &error_fatal);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00700000),
                                 1);
@@ -3988,6 +4489,8 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         dev = qdev_new("nvt-media");
         qdev_prop_set_string(dev, "engine", "venc");
         qdev_prop_set_uint32(dev, "size", 0x8000);
+        /* SCE sources: the stand-in nvt-vcap316 writes (nvt-sce.h) */
+        qdev_prop_set_bit(dev, "sce-standin", true);
         object_property_add_child(OBJECT(machine), n ? "venc2" : "venc",
                                   OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -3996,7 +4499,27 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
 
     dev = sysbus_create_simple("nvt-lcd300", NA51103_IO(0x00800000), pic[18]);
-    sysbus_create_simple("nvt-hdmi", NA51103_IO(0x00880000), pic[52]);
+    dev = qdev_new("nvt-hdmi");
+    object_property_add_child(OBJECT(machine), "hdmi", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00880000));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[52]);
+    {
+        /*
+         * the monitor's EDID: nvt_hdmi20.ko's DDC is i2c_get_adapter(3),
+         * the tree's i2c4@f01f0000 (id 3)
+         */
+        I2CSlave *ddc = i2c_slave_new("nvt-hdmi-ddc", 0x50);
+
+        object_property_set_link(OBJECT(ddc), "hdmi", OBJECT(dev),
+                                 &error_fatal);
+        i2c_slave_realize_and_unref(ddc, (I2CBus *)qdev_get_child_bus(
+                                    i2c[3], "i2c"), &error_fatal);
+    }
+    if (m->lcd210) {
+        nvt_cvbs_create(machine, NA51103_IO(0x00820000), pic[20],
+                        NA51103_IO(0x00840000), pic[51]);
+    }
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51090", m->media_na51090);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
@@ -4063,8 +4586,17 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
 
     for (n = 0; n < ARRAY_SIZE(na51103_dais); n++) {
-        sysbus_create_simple("nvt-dai", na51103_dais[n].base,
-                             pic[na51103_dais[n].irq]);
+        DeviceState *dai = qdev_new("nvt-dai");
+
+        if (nms->audio_out && *nms->audio_out) {
+            g_autofree char *f = g_strdup_printf("%s-dai%d.raw",
+                                                 nms->audio_out, n);
+
+            qdev_prop_set_string(dai, "tx-file", f);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dai), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dai), 0, na51103_dais[n].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dai), 0, pic[na51103_dais[n].irq]);
     }
 
     for (n = 0; n < m->n_uarts; n++) {
@@ -4135,8 +4667,145 @@ static void nvt_machine_set_aarch32(Object *obj, Visitor *v,
     visit_type_OnOffAuto(v, name, &NVT_MACHINE(obj)->aarch32, errp);
 }
 
+/* the board-chip options: strings, NULL until set ("auto") */
+#define NVT_XM_STR_PROP(field)                                              \
+    static char *nvt_machine_get_##field(Object *obj, Error **errp)         \
+    {                                                                       \
+        const char *v = NVT_MACHINE(obj)->field;                            \
+        return g_strdup(v ? v : "auto");                                    \
+    }                                                                       \
+    static void nvt_machine_set_##field(Object *obj, const char *value,     \
+                                        Error **errp)                       \
+    {                                                                       \
+        g_free(NVT_MACHINE(obj)->field);                                    \
+        NVT_MACHINE(obj)->field = g_strdup(value);                          \
+    }
+
+NVT_XM_STR_PROP(board)
+NVT_XM_STR_PROP(xm_eeprom)
+NVT_XM_STR_PROP(xm_es8310)
+NVT_XM_STR_PROP(xm_hdmi_rx)
+NVT_XM_STR_PROP(xm_ds18b20)
+NVT_XM_STR_PROP(xm_pse)
+NVT_XM_STR_PROP(xm_rtc)
+
+static char *nvt_machine_get_xm_eeprom_file(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->xm_eeprom_file);
+}
+
+static void nvt_machine_set_xm_eeprom_file(Object *obj, const char *value,
+                                           Error **errp)
+{
+    g_free(NVT_MACHINE(obj)->xm_eeprom_file);
+    NVT_MACHINE(obj)->xm_eeprom_file = g_strdup(value);
+}
+
+static void nvt_machine_get_xm_rtc_bus(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->xm_rtc_bus, errp);
+}
+
+static void nvt_machine_set_xm_rtc_bus(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->xm_rtc_bus, errp);
+}
+
+static void nvt_xm_class_props(ObjectClass *oc)
+{
+    static const struct {
+        const char *name;
+        char *(*get)(Object *, Error **);
+        void (*set)(Object *, const char *, Error **);
+        const char *desc;
+    } p[] = {
+        { "board", nvt_machine_get_board, nvt_machine_set_board,
+          "Xiongmai board whose chips to model: ahb80n04r-mh-v3 (NT98331 "
+          "DVR), nbd80n32ra-kl-v3 (NT98332 NVR), none; auto (default): "
+          "from the tree (-dtb or the flash's), the DVR's routes extclk out" },
+        { "eeprom", nvt_machine_get_xm_eeprom, nvt_machine_set_xm_eeprom,
+          "AT24C08 EEPROM on GPIO-I2C P_GPIO20/21, for experiments (on, "
+          "off; auto: off -- the boards have none, their HWID is in the "
+          "SPI NOR)" },
+        { "es8310", nvt_machine_get_xm_es8310, nvt_machine_set_xm_es8310,
+          "ES8310 codec at 0x10 on GPIO-I2C P_GPIO8/9 (on, off; auto: the "
+          "NVR); -global es8310.address=0x11 for the other variant" },
+        { "hdmi-rx", nvt_machine_get_xm_hdmi_rx, nvt_machine_set_xm_hdmi_rx,
+          "LT8619C HDMI receiver + NVP6201 on GPIO-I2C P_GPIO8/9 (on, off; "
+          "auto: off, on neither board); -global lt8619c.input=on: a "
+          "1080p60 source" },
+        { "ds18b20", nvt_machine_get_xm_ds18b20, nvt_machine_set_xm_ds18b20,
+          "DS18B20 thermometer on 1-Wire E_GPIO13 (on, off; auto: off)" },
+        { "pse", nvt_machine_get_xm_pse, nvt_machine_set_xm_pse,
+          "PoE PSE at 0x74 on GPIO-I2C P_GPIO8/9: ip808ar, tme7628r, none; "
+          "auto: an IP808AR on the DVR" },
+        { "ext-rtc", nvt_machine_get_xm_rtc, nvt_machine_set_xm_rtc,
+          "external RTC on I2C ext-rtc-bus: bm8563, rsm4337, none; auto: "
+          "none" },
+        { "eeprom-file", nvt_machine_get_xm_eeprom_file,
+          nvt_machine_set_xm_eeprom_file,
+          "1 KiB image the EEPROM holds (default: a synthetic licence "
+          "block in libXMcrypto's layout, no real board's data)" },
+    };
+    int n;
+
+    for (n = 0; n < ARRAY_SIZE(p); n++) {
+        object_class_property_add_str(oc, p[n].name, p[n].get, p[n].set);
+        object_class_property_set_description(oc, p[n].name, p[n].desc);
+    }
+    object_class_property_add(oc, "ext-rtc-bus", "uint8",
+                              nvt_machine_get_xm_rtc_bus,
+                              nvt_machine_set_xm_rtc_bus, NULL, NULL);
+    object_class_property_set_description(oc, "ext-rtc-bus",
+        "nvt-i2c bus of ext-rtc (default 2: loadpublic's XmRtc g_I2C=2)");
+}
+
+static char *nvt_machine_get_ahd(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->ahd ? NVT_MACHINE(obj)->ahd : "auto");
+}
+
+static void nvt_machine_set_ahd(Object *obj, const char *value, Error **errp)
+{
+    g_free(NVT_MACHINE(obj)->ahd);
+    NVT_MACHINE(obj)->ahd = g_strdup(value);
+}
+
+static void nvt_machine_get_ahd_cameras(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->ahd_cameras, errp);
+}
+
+static void nvt_machine_set_ahd_cameras(Object *obj, Visitor *v,
+                                        const char *name, void *opaque,
+                                        Error **errp)
+{
+    visit_type_uint8(v, name, &NVT_MACHINE(obj)->ahd_cameras, errp);
+}
+
 static void nvt_a64_class_props(ObjectClass *oc)
 {
+    object_class_property_add_str(oc, "ahd", nvt_machine_get_ahd,
+                                  nvt_machine_set_ahd);
+    object_class_property_set_description(oc, "ahd",
+        "NA51103: the AHD receiver on I2C 1 (auto, none, nvp6158c, nvp6158, "
+        "nvp6168c, nvp6168, tp2830); auto (default): an NVP6158C on the "
+        "AHB80N04R-MH-V3 (board=, or a tree that routes the 27 MHz extclk "
+        "out)");
+    object_class_property_add(oc, "ahd-cameras", "uint8",
+                              nvt_machine_get_ahd_cameras,
+                              nvt_machine_set_ahd_cameras, NULL, NULL);
+    object_class_property_set_description(oc, "ahd-cameras",
+        "the AHD receiver's channels with a camera, a bit each (default 1: "
+        "channel 0); the format is the model's (-global nvp6158.format=, "
+        "0x31 AHD 1080p25)");
+
     object_class_property_add(oc, "aarch32", "OnOffAuto",
                               nvt_machine_get_aarch32,
                               nvt_machine_set_aarch32, NULL, NULL);
@@ -4164,6 +4833,9 @@ static void nvt_a64_class_props(ObjectClass *oc)
         mc->alias = config.alias;                                    \
         if (config.a64->aarch32) {                                   \
             nvt_a64_class_props(OBJECT_CLASS(mc));                   \
+        }                                                            \
+        if (config.a64->xm_board_chips) {                            \
+            nvt_xm_class_props(OBJECT_CLASS(mc));                    \
         }                                                            \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \

@@ -1,0 +1,40 @@
+tcg: a device's MEMTX_FAULT reaches the CPU on boards that ignore failures
+
+Boards that set ignore_memory_transaction_failures (the Novatek and
+HiSilicon machines here, whose unimplemented windows must stay RAZ/WI)
+never see a bus error from any device.  A memory protection unit has to
+make the CPU take an external abort there too: let a device's response
+carry MEMTX_FAULT for that.  No device that does not set it changes.
+
+---
+diff --git a/include/exec/memattrs.h b/include/exec/memattrs.h
+index 52ee955..ba2b65f 100644
+--- a/include/exec/memattrs.h
++++ b/include/exec/memattrs.h
+@@ -88,6 +88,12 @@ QEMU_BUILD_BUG_ON(sizeof(MemTxAttrs) > 8);
+ #define MEMTX_ERROR             (1U << 0) /* device returned an error */
+ #define MEMTX_DECODE_ERROR      (1U << 1) /* nothing at that address */
+ #define MEMTX_ACCESS_ERROR      (1U << 2) /* access denied */
++/*
++ * With an error bit: the device asks the CPU to take the error even on a
++ * board that ignores memory transaction failures (a protection unit's
++ * denial, where the unimplemented rest of the board answers RAZ/WI).
++ */
++#define MEMTX_FAULT             (1U << 3)
+ typedef uint32_t MemTxResult;
+ 
+ #endif
+diff --git a/accel/tcg/cputlb.c b/accel/tcg/cputlb.c
+index fd1606c..56c35bf 100644
+--- a/accel/tcg/cputlb.c
++++ b/accel/tcg/cputlb.c
+@@ -1290,7 +1325,7 @@ static void io_failed(CPUState *cpu, CPUTLBEntryFull *full, vaddr addr,
+                       unsigned size, MMUAccessType access_type, int mmu_idx,
+                       MemTxResult response, uintptr_t retaddr)
+ {
+-    if (!cpu->ignore_memory_transaction_failures
++    if ((!cpu->ignore_memory_transaction_failures || (response & MEMTX_FAULT))
+         && cpu->cc->tcg_ops->do_transaction_failed) {
+         hwaddr physaddr = full->phys_addr | (addr & ~TARGET_PAGE_MASK);
+ 
+

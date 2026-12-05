@@ -94,6 +94,7 @@ python3 qemu/tests/test-hisi-pwm.py        # PWM on every family: clock gate, ra
 python3 qemu/tests/test-hisi-timer-clk-sel.py  # Hi3520D SP804 clock: 3 MHz until SC_CTRL TIMERENxOV
 python3 qemu/tests/test-hisi-vdec.py       # NVR decoders: DV100 VDH / SCD / VGS, 3520DV200 VEDU / VPSS
 python3 qemu/tests/test-nvt-vcap316.py     # nt98331 capture: sync tick, LLI frames, border, MD (aarch64 binary)
+python3 qemu/tests/test-nvt-board-chips.py # Xiongmai NA51103 / NA51068 board chips over bit-banged I2C / 1-Wire
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
                                            # 8290 encoder; test-ak-isp.py, the ISP2 and the EV300's
@@ -586,8 +587,11 @@ test pattern through IME's YUV to JPEG (`hw/misc/nvt-pixel.c`), and the
 graphics and ISE engines compute each job from their register file
 (`hw/misc/nvt-gfx.c`). The H.26x driver writes every parameter set
 and slice header itself; with x264 / x265 found by pkg-config at build
-time (CI has neither) `hw/misc/nvt-h26x.c` codes slices that fit them,
-and otherwise writes filler slices. Audio is `hw/misc/nvt-audio.c` (DAI +
+time (meson features `x264` / `x265`, auto; CI installs libx264-dev /
+libx265-dev, and every job running qemu-system-arm needs their runtime
+libraries) `hw/misc/nvt-h26x.c` codes slices that fit them, and
+otherwise writes filler slices. NA51103 / NA51068 (nvt-media `venc`)
+use the same code. Audio is `hw/misc/nvt-audio.c` (DAI +
 EAC). No register in either holds the sample rate; it comes from CG (PLL7
 and the 0x38 dividers, 256 x fs). The address / size registers queue the
 next buffer, and STOP follows the channel enable (CTRL bits 12..15),
@@ -684,8 +688,14 @@ U-Boot (writing the missing `ModelConfig.mk`, LZ-packing with the SDK's
 `bfc`), the 4.9.118 kernel, the tree and a 32 MiB `nor.bin`; `--nand` the NT98321 NAND EVB and
 a 128 MiB `nand.bin`; `--test-drivers` the drivers the SDK leaves off. NA51068-only models:
 `hw/gpio/nvt-ftgpio010.c`, `hw/i2c/nvt-ftiic010.c`, `hw/dma/nvt-ftdmac030.c`,
-`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal; 24C02s on I2C 0 and 2, `eeprom-buses=`,
-bus 2 for Xiongmai's firmware); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
+`hw/misc/nvt-na51068-misc.c` (PWM, IR, thermal; a 24C02 on I2C 0, `eeprom-buses=`);
+Xiongmai's board chips per `board=` (no EEPROM: the boards fit none, their HWID is
+in the SPI NOR, and Sofia misreads the board if one answers; `eeprom-buses=` bit 2
+adds an AT24C08 for experiments; BM8563 `pcf8563`, NVP6158C decoders, the NVR's ES8310 on
+bit-banged GPIO 20/21: `docs/novatek.md`, "Xiongmai's board chips"). The AHB
+boards' decoders feed `nvt-vcap316` (links `ahd`..`ahd3`; chip k's port 1 on
+XCAP k, `ahd-xcap=`; TOP 0xC0 picks a VI's pad; `ahd-cameras=` bit 4k+n:
+"AHD capture"); reused: `nvt-rtc`, `nvt-usb`, `nvt-crypto`,
 `nvt-hash` (with `iv-reversed`, which NA51055 needs too), `nvt-rsa`, `generic-sdhci`.
 `nt98533` (NS02501, `docs/novatek.md#nt98533-ns02501`) is NA51089's
 peripherals at the same addresses around two Cortex-A32s (a Cortex-A7
@@ -720,11 +730,21 @@ the QSEN level / gate; the trampoline's mailboxes in the core communicator
 at 0x2_F0160000); `-smp 4` / `loader=off`: the stand-in.
 The ROM's table stubs live at 0x7C00 (loaders scribble on 0x10 / 0x100),
 and its lzma_inflate returns the unpacked length.
+Xiongmai's V3 board chips (`board=`, auto from the tree: the DVR routes
+extclk out) sit on QEMU's bitbang I2C bridge over `nvt-gpio` pins with
+`pull-up` (open drain): ES8310 /
+LT8619C + NVP6201 / IP808AR or TME7628R (P_GPIO8/9), DS18B20 (E_GPIO13),
+BM8563 / RSM4337 on nvt-i2c (`eeprom=`, `es8310=`, `hdmi-rx=`, `pse=`,
+`ds18b20=`, `ext-rtc=`; `docs/novatek.md`, "Xiongmai's board chips"). The
+boards fit no EEPROM (HWID in the SPI NOR): `eeprom=` (AT24C08 on
+P_GPIO20/21) is off by default, for experiments.
 Do not edit the vendor device tree from machine code; board settings go in
 the U-Boot environment in the image (`qemu-boot/uboot-env.py`). Its media
 blocks are `nvt-engine` instances (fire, run the link list, report done; no
 pixels), `nvt-dai`, `nvt-lcd300` (CTRL bit 31 is an update request the
-frame clears; the driver writes nothing while it is set) and `nvt-hdmi`.
+frame clears; the driver writes nothing while it is set) and `nvt-hdmi`;
+the CVBS path, LCD210 and TVE100, is `nvt-lcd210` / `nvt-tve100` (also on
+NA51068), the second console (`screendump f.ppm lcd210`).
 Its decoder (`nvt-h26xdec`) runs h26xdec.ko's link lists and decodes H.264
 and H.265 with libavcodec when pkg-config finds it (H.265 has its own
 banks at 0x2000/0x2800, and 0x211C is an error register, not a done
@@ -732,7 +752,10 @@ flag); the VPE instance of `nvt-engine` has
 `scaler=on` and scales the decoder's reduced pictures into the preview
 windows, and its full ones into the single-channel view. An XM530 camera
 on a `-netdev socket,mcast=` LAN is the video source (`docs/novatek.md`,
-"Camera video").
+"Camera video"). The AHB80N04R-MH-V3 DVR's AHD receiver is
+`ahd=` (auto: an NVP6158C on I2C 1 on the AHB board: `board=`, or a tree that routes extclk out;
+`hw/i2c/nvp6158.c`, shared with the XM8520D), and `nvt-vcap316` captures
+the camera its port time slots carry (`docs/novatek.md`, "AHD receiver").
 
 ### Boot paths
 

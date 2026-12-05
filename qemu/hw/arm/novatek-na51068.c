@@ -15,14 +15,14 @@
  * PL310, the clock generator, TOP and PAD, the four UARTs, the FTTMR010,
  * the watchdog, the OTP, the RTC and the hash / crypto / RSA engines
  * (NA51055's blocks, models shared with novatek.c), four FTGPIO010 banks,
- * six FTIIC010s (a 24C02 on the first), the FTDMAC030, the SDHCI, both
+ * six FTIIC010s (EEPROMs on I2C 0 and 2), the FTDMAC030, the SDHCI, both
  * USB 2.0 hosts (nvt-usb), both SATA hosts (QEMU's AHCI), both MACs
  * (nvt-eqos), the SPI020 flash controller (nvt-flash's engine, NOR or
  * NAND), the PWM, IR receiver and thermal sensor
  * (hw/misc/nvt-na51068-misc.c), the bus glue as storage, the second
  * core's release word, and the display path a boot logo uses: LCD310
  * (nvt-lcd300, vtc=on) and the HDMI transmitter (nvt-hdmi, a monitor
- * plugged in, its EDID on I2C 3 as QEMU's i2c-ddc), the video capture
+ * plugged in, its EDID on I2C 3 through nvt-hdmi-ddc), the video capture
  * block (nvt-vcap316, na51068=on: a test pattern a frame, motion
  * detection), the encoders: the H.26x encoder's codec (nvt-media
  * "venc", NA51103's engine generation) and the FTMCP100 JPEG codec
@@ -31,9 +31,10 @@
  * on the two nvt-ftdmac020s and the FTDMAC030), and the HDAL media
  * engines the open video-process drivers use (nvt-engine): the VPE321
  * scaler (work=vpe321), the OSG, the DEI321 deinterlacer, and the GM2D
- * 2D engine with the SSCA scaler.  What is left is the other media
- * blocks (LCD210, TVE100, DSP, CNN, TSE): their windows read as zero
- * and are logged under -d unimp.
+ * 2D engine with the SSCA scaler, and the CVBS path: LCD210 and the
+ * TVE100 (nvt-lcd210.c), and the TS demuxer (nvt-tse).  What is left is
+ * the other media blocks (DSP, CNN): their windows read as zero and are
+ * logged under -d unimp.
  */
 
 #include "qemu/osdep.h"
@@ -43,10 +44,10 @@
 #include "qemu/units.h"
 #include "hw/arm/boot.h"
 #include "hw/arm/novatek.h"
+#include "hw/arm/xiongmai.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
-#include "hw/display/i2c-ddc.h"
 #include "hw/i2c/i2c.h"
 #include "hw/ide/ahci.h"
 #include "hw/ide/ahci-sysbus.h"
@@ -83,6 +84,8 @@
 #define NA51068_IRQ_VPE321      4
 #define NA51068_DEI321_BASE     0xFD800000  /* dei321@fd800000 */
 #define NA51068_IRQ_DEI321      18
+#define NA51068_TSE_BASE        0xFE6E0000  /* tse@fe6e0000, SPI 13 */
+#define NA51068_IRQ_TSE         13
 #define NA51068_GM2D_BASE       0xFAA00000  /* gm2d@faa00000, SPI 22 */
 #define NA51068_IRQ_GM2D        22
 #define NA51068_SSCA_BASE       0xFD500000  /* ssca@fd500000, SPI 28 */
@@ -97,8 +100,8 @@ static const struct {
 } na51068_windows[] = {
     { "na51068-periph1", 0xFA000000, 0x00A00000 },
     { "na51068-periph2", 0xFC000000, 0x01000000 },
-    { "na51068-periph3", 0xFD000000, 0x01000000 },  /* LCD210, ... */
-    { "na51068-tve",     0xFAD00000, 0x00100000 },  /* TVE100, the DACs */
+    { "na51068-periph3", 0xFD000000, 0x01000000 },
+    { "na51068-tve",     0xFAD00000, 0x00100000 },  /* around TVE100 */
     { "na51068-periph",  0xFE000000, 0x00D00000 },
     { "na51068-media",   0xF8000000, 0x01C00000 },  /* DSP, VCAP, SATA, USB */
 };
@@ -229,6 +232,10 @@ static const struct {
 #define NA51068_IRQ_OSG         23
 #define NA51068_LCD300_BASE     0xFDA00000  /* LCD310 in the data sheet */
 #define NA51068_IRQ_LCD300      10
+#define NA51068_LCD210_BASE     0xFDB00000  /* lcd200@fdb00000, SPI 12 */
+#define NA51068_IRQ_LCD210      12
+#define NA51068_TVE_BASE        0xFAD00000  /* tve100@0, SPI 33 */
+#define NA51068_IRQ_TVE         33
 /* the codecs: h26xenc@fc600000 (its codec 0x3000 in), jpg@fac00000 */
 #define NA51068_VENC_BASE       0xFC603000
 #define NA51068_IRQ_VENC        7
@@ -314,11 +321,14 @@ static void na51068_audio(MachineState *machine, qemu_irq *pic,
 }
 #define NA51068_EEPROM_ADDR     0x50        /* a 24C02 on I2C 0 and 2 */
 /*
- * The buses a 24C02 sits on, a mask (eeprom-buses=): bus 0 for the SDK's
- * tests and its at24 binding, bus 2 where Xiongmai's NT9832x DVR firmware
- * looks for its EEPROM (I2C 2, 0x50).  Each is a chip of its own.
+ * The buses an EEPROM sits on, a mask (eeprom-buses=): bus 0 a 24C02 for
+ * the SDK's tests and its at24 binding; bus 2, where Xiongmai's firmware
+ * looks (at24c.ko), an AT24C08 for experiments only.  The Xiongmai boards
+ * fit none -- their hardware ID is the crypto HWID in the SPI NOR, and
+ * Sofia misreads the board when an EEPROM answers --, so bus 0 alone by
+ * default.
  */
-#define NA51068_EEPROM_BUSES    ((1 << 0) | (1 << 2))
+#define NA51068_EEPROM_BUSES    (1 << 0)
 
 /*
  * The two MACs ("nvt,synopsys_eth", drivers/net/ethernet/novatek/na51068):
@@ -415,12 +425,243 @@ static void na51068_set_flash_file(Object *obj, const char *value,
     na51068_flash_file = g_strdup(value);
 }
 
+/*
+ * Xiongmai's boards on this die and the chips around them, as their
+ * firmware loads drivers for them (vg_boot.sh / load-modules.sh in
+ * usr/lib/modules.tar.lzma: insmod extdrv/at24c.ko, rtc_BM.ko, fvideo.ko
+ * on the AHB DVRs, es8310.ko in place of fvideo.ko on the NBD NVR) and
+ * where the per-chip driver builds put them (opennovatek
+ * include/xm/xm68_plan.h):
+ *
+ *                     NT98321 (AHB80N04R-MH,  NT98323 (AHB80N16T-LM-V2,
+ *                              AHB88N04R-LM)           NBD80N32RA-KL)
+ *   EEPROM            none: at24c.ko looks at I2C 2, 0x50 and finds
+ *                     nothing (the HWID is in the SPI NOR); eeprom-buses=
+ *                     bit 2 puts an AT24C08 there for experiments
+ *   BM8563 RTC        I2C 0, 0x51             I2C 1, 0x51
+ *   AHD decoders      I2C 1, 0x30 (one:       I2C 0, 0x30..0x33 (AHB)
+ *                     4-channel DVRs)
+ *   ES8310 codec      -                       NBD: GPIO 20 / 21, 0x10
+ *
+ * The decoders are NVP61xx (fvideo's "nvp61xx_rstb"; the boards' Sofia
+ * probes NVP6158 / 6168 and TP28xx), at the addresses the vendor fvideo
+ * builds reserve.  The AHB80N16T-LM-V2's and the NBD80N32RA-KL's trees are
+ * identical, so the board is a machine option (board=), not read from
+ * the tree.
+ */
+#define NA51068_STR_PROP(var)                                               \
+    static char *var##_get(Object *obj, Error **errp)                       \
+    {                                                                       \
+        return g_strdup(var ? var : "auto");                                \
+    }                                                                       \
+    static void var##_set(Object *obj, const char *value, Error **errp)     \
+    {                                                                       \
+        g_free(var);                                                        \
+        var = g_strdup(value);                                              \
+    }
+
+/*
+ * The decoders' video ports on the BT.656 pads (nvt-vcap316 "xcap", a byte
+ * a pad: chip << 4 | port).  The AHB80N16T-LM-V2's Sofia (libfvideo,
+ * NVP6158_OUTMODE 3: 4-mux 1080N) programs every NVP6158C alike: each port
+ * sends its four inputs (bank 1 0xC0 + 2 * port = 0x98, 0xBA: slots 0..3
+ * inputs 0, 2, 1, 3, nvp6158.c) and enables port 1 (VPORT B) only (0xCA =
+ * 0x22); so chip k's port 1 feeds XCAP k, VI k's four channels.
+ * The AHB80N04R-MH's Sofia (NVP6158_OUTMODE 11, CAPTURE_SIZE_5M_N) drives
+ * its four cameras through chip 0 alone: ports 1 and 2 in 2-mux (bank 1
+ * 0xC2 / 0xC3 = 0x10: inputs 0 / 1; 0xC4 / 0xC5 = 0x32: inputs 2 / 3),
+ * 0xCA = 0x66 (VPORT B and C), and captures them on VI 0 / 1 channels 0 and
+ * 2 (2CH_DUALEDGE on their own pads, TOP 0xC0 = 0, port 1 on its own clock,
+ * 0x647C = 0xE3E3); its channel table (ad ch 0 = VCAP channel 0, ad 2 = 4)
+ * puts port 1 on XCAP 0 and port 2 on XCAP 1.  The board, a 4-channel DVR,
+ * fits that one decoder: nothing answers at 0x31.  The AHB88N04R-LM is a
+ * 4-channel DVR with one decoder too: its Sofia (on an image with a HWID
+ * for the board) sets up 0x30's port 1 in 4-mux (as the AHB80N16T-LM-V2's
+ * chips) on XCAP 0.
+ */
+#define XCAP_MH     0xFFFF0201
+#define XCAP_LM     0xFFFFFF01
+#define XCAP_323    0x31211101
+
+typedef struct {
+    const char *name;
+    bool ahd;                   /* AHD decoders (fvideo) */
+    bool es8310;                /* the codec (es8310) */
+    uint32_t xcap;              /* nvt-vcap316 "xcap": decoder ports on XCAP */
+    int ahd_chips;              /* decoders fitted, 0: the SoC's video_chips */
+} Na51068Board;
+
+static const Na51068Board na51068_boards_321[] = {
+    { "ahb80n04r-mh", true, false, XCAP_MH, 1 },
+    { "ahb88n04r-lm", true, false, XCAP_LM, 1 },
+};
+
+static const Na51068Board na51068_boards_323[] = {
+    { "ahb80n16t-lm-v2", true, false, XCAP_323, 0 },
+    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF, 0 },
+};
+
 typedef struct {
     const char *desc;
     uint32_t chip_id;
     uint64_t ram_size_default;
     uint64_t linux_mem;         /* the tree's /memory; the rest is HDAL's */
+    const Na51068Board *boards; /* the first is the default */
+    const char *board_names;    /* for the option's description */
+    unsigned n_boards;
+    int video_bus, video_chips; /* the AHD decoders' bus, how many */
+    int rtc_bus;
 } Na51068SoCConfig;
+
+#define NA51068_ES8310_SCL      20  /* Linux GPIO, bank 0 */
+#define NA51068_ES8310_SDA      21
+#define NA51068_XM_EEPROM_BUS   2
+
+static char *na51068_board, *na51068_eeprom_file, *na51068_rtc;
+static char *na51068_es8310, *na51068_ahd;
+static uint32_t na51068_ahd_cameras = 1;    /* chip k's camera n: bit 4k + n */
+static uint32_t na51068_ahd_xcap;           /* 0: the board's */
+
+static void na51068_u32_prop(Object *obj, Visitor *v, const char *name,
+                             void *opaque, Error **errp)
+{
+    visit_type_uint32(v, name, opaque, errp);
+}
+
+NA51068_STR_PROP(na51068_board)
+NA51068_STR_PROP(na51068_rtc)
+NA51068_STR_PROP(na51068_es8310)
+NA51068_STR_PROP(na51068_ahd)
+
+static char *na51068_eeprom_file_get(Object *obj, Error **errp)
+{
+    return g_strdup(na51068_eeprom_file);
+}
+
+static void na51068_eeprom_file_set(Object *obj, const char *value,
+                                    Error **errp)
+{
+    g_free(na51068_eeprom_file);
+    na51068_eeprom_file = g_strdup(value);
+}
+
+static void na51068_board_props(ObjectClass *oc, const char *boards)
+{
+    static const struct {
+        const char *name;
+        char *(*get)(Object *, Error **);
+        void (*set)(Object *, const char *, Error **);
+        const char *desc;
+    } p[] = {
+        { "ext-rtc", na51068_rtc_get, na51068_rtc_set,
+          "external RTC on I2C 0 (NT98321) / 1 (NT98323): bm8563, rsm4337, "
+          "none; auto: a BM8563 (rtc_BM) on every board" },
+        { "es8310", na51068_es8310_get, na51068_es8310_set,
+          "ES8310 codec at 0x10 on GPIO-I2C GPIO 20/21 (on, off; auto: the "
+          "NBD80N32RA-KL); -global es8310.address=0x11 for the other strap" },
+        { "ahd", na51068_ahd_get, na51068_ahd_set,
+          "AHD decoders on I2C 1 at 0x30 (NT98321, one) / I2C 0 at "
+          "0x30..0x33 (NT98323): nvp6158c, nvp6158, nvp6168c, nvp6168, "
+          "tp2830 (one, 0x44), none; auto: NVP6158Cs on the AHB DVRs" },
+        { "eeprom-file", na51068_eeprom_file_get, na51068_eeprom_file_set,
+          "1 KiB image the AT24C08 on I2C 2 holds (default: a synthetic "
+          "licence block in libXMcrypto's layout, no real board's "
+          "data)" },
+    };
+    g_autofree char *desc = g_strdup_printf("Xiongmai board whose chips to "
+                                            "model: %s, none; auto: the "
+                                            "first", boards);
+    int n;
+
+    object_class_property_add_str(oc, "board", na51068_board_get,
+                                  na51068_board_set);
+    object_class_property_set_description(oc, "board", desc);
+    for (n = 0; n < ARRAY_SIZE(p); n++) {
+        object_class_property_add_str(oc, p[n].name, p[n].get, p[n].set);
+        object_class_property_set_description(oc, p[n].name, p[n].desc);
+    }
+    object_class_property_add(oc, "ahd-cameras", "uint32",
+                              na51068_u32_prop, na51068_u32_prop, NULL,
+                              &na51068_ahd_cameras);
+    object_class_property_set_description(oc, "ahd-cameras",
+        "the AHD decoders' inputs with a camera: bit 4 * chip + channel "
+        "(default 1: chip 0's channel 0, VCAP channel 0); the format is "
+        "the model's (-global nvp6158.format=, 0x31 AHD 1080p25)");
+    object_class_property_add(oc, "ahd-xcap", "uint32", na51068_u32_prop,
+                              na51068_u32_prop, NULL, &na51068_ahd_xcap);
+    object_class_property_set_description(oc, "ahd-xcap",
+        "which decoder port feeds each BT.656 pad XCAP 0..3: a byte a pad, "
+        "chip << 4 | port, 0xFF none (default 0: the board's; chip k's "
+        "port 1 on XCAP k, the AHB80N04R-MH's chip 0 ports 1 / 2 on XCAP "
+        "0 / 1)");
+}
+
+static const Na51068Board *na51068_find_board(const Na51068SoCConfig *c)
+{
+    unsigned n;
+
+    if (!na51068_board || !strcmp(na51068_board, "auto")) {
+        return &c->boards[0];
+    }
+    for (n = 0; n < c->n_boards; n++) {
+        if (!g_ascii_strcasecmp(na51068_board, c->boards[n].name)) {
+            return &c->boards[n];
+        }
+    }
+    if (!strcmp(na51068_board, "none")) {
+        return NULL;
+    }
+    error_report("na51068: board=%s: auto, none, %s or %s", na51068_board,
+                 c->boards[0].name, c->boards[1].name);
+    exit(1);
+}
+
+static const Na51068Board *na51068_board_chips(MachineState *machine,
+                                               const Na51068SoCConfig *c,
+                                               DeviceState **gpio,
+                                               DeviceState **i2c,
+                                               Object **ahd_chips)
+{
+    const Na51068Board *b = na51068_find_board(c);
+    Object *mo = OBJECT(machine);
+    I2CBus *bus;
+    DeviceState *dev;
+    const NvtAhdChip *ahd;
+    const char *rtc;
+    uint8_t addr = 0;
+    int k, chips;
+
+    rtc = nvt_xm_rtc_type(na51068_rtc, b ? "bm8563" : NULL, &addr);
+    if (rtc) {
+        nvt_need_type("ext-rtc", rtc);
+        dev = DEVICE(i2c_slave_new(rtc, addr));
+        object_property_add_child(mo, "xm-ext-rtc", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev),
+            (I2CBus *)qdev_get_child_bus(i2c[c->rtc_bus], "i2c"),
+            &error_fatal);
+    }
+    if (nvt_xm_onoff("es8310", na51068_es8310, b && b->es8310)) {
+        nvt_need_type("es8310", "es8310");
+        bus = nvt_gpio_i2c_create(mo, "xm-gpio-i2c", gpio[0], NULL, NULL,
+                                  NA51068_ES8310_SCL, NA51068_ES8310_SDA);
+        dev = DEVICE(i2c_slave_new("es8310", 0x10));
+        object_property_add_child(mo, "xm-es8310", OBJECT(dev));
+        i2c_slave_realize_and_unref(I2C_SLAVE(dev), bus, &error_fatal);
+    }
+    ahd = nvt_ahd_chip(na51068_ahd, b && b->ahd);
+    if (!ahd) {
+        return b;
+    }
+    bus = (I2CBus *)qdev_get_child_bus(i2c[c->video_bus], "i2c");
+    chips = ahd->id < 0 ? 1 : b && b->ahd_chips ? b->ahd_chips : c->video_chips;
+    for (k = 0; k < chips; k++) {
+        g_autofree char *name = g_strdup_printf("ahd-chip[%d]", k);
+
+        ahd_chips[k] = nvt_ahd_create(mo, name, bus, ahd, k,
+                                      na51068_ahd_cameras >> (k * 4) & 0xF);
+    }
+    return b;
+}
 
 /*
  * The EVBs: NT98323 with DDR4 4 Gb x 1 (cfg_98323_DDR4_4GX1_NOR_EVB:
@@ -433,6 +674,12 @@ static const Na51068SoCConfig nt98323_soc = {
     .chip_id            = 0,
     .ram_size_default   = 512 * MiB,
     .linux_mem          = 0x0C000000,   /* nvt-na51068-mem-tbl.dtsi */
+    .boards             = na51068_boards_323,
+    .board_names        = "ahb80n16t-lm-v2 (default), nbd80n32ra-kl",
+    .n_boards           = ARRAY_SIZE(na51068_boards_323),
+    .video_bus          = 0,
+    .video_chips        = 4,
+    .rtc_bus            = 1,
 };
 
 /*
@@ -444,6 +691,12 @@ static const Na51068SoCConfig nt98321_soc = {
     .chip_id            = 0,
     .ram_size_default   = 512 * MiB,
     .linux_mem          = 0x0A000000,   /* nvt-na51068-mem-tbl.dtsi */
+    .boards             = na51068_boards_321,
+    .board_names        = "ahb80n04r-mh (default), ahb88n04r-lm",
+    .n_boards           = ARRAY_SIZE(na51068_boards_321),
+    .video_bus          = 1,
+    .video_chips        = 2,
+    .rtc_bus            = 0,
 };
 
 /*
@@ -493,6 +746,10 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     unsigned int smp_cpus = machine->smp.cpus;
     qemu_irq pic[NA51068_NUM_IRQ - 32];
     DeviceState *mp, *dev, *flash;
+    DeviceState *gpio[ARRAY_SIZE(na51068_gpio)];
+    DeviceState *i2c[ARRAY_SIZE(na51068_i2c)];
+    Object *ahd_chips[4] = { NULL };
+    const Na51068Board *board;
     SysBusDevice *mpbus;
     ARMCPU *cpu[2];
     int n;
@@ -631,6 +888,13 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         dev = qdev_new("nvt-ftgpio010");
         snprintf(name, sizeof(name), "gpio%d", n);
         object_property_add_child(OBJECT(machine), name, OBJECT(dev));
+        if (n == 0) {
+            /* the ES8310's bit-banged I2C (open drain, pulled up) */
+            qdev_prop_set_uint32(dev, "pull-up",
+                                 1u << NA51068_ES8310_SCL |
+                                 1u << NA51068_ES8310_SDA);
+        }
+        gpio[n] = dev;
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, na51068_gpio[n].base,
                                 1);
@@ -647,7 +911,13 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, na51068_i2c[n].base,
                                 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[na51068_i2c[n].irq]);
-        if (na51068_eeprom_buses & (1u << n)) {
+        i2c[n] = dev;
+        if (n == NA51068_XM_EEPROM_BUS &&
+            (na51068_eeprom_buses & (1u << n))) {
+            /* an AT24C08 where at24c.ko looks (not on the boards) */
+            nvt_xm_eeprom_create((I2CBus *)qdev_get_child_bus(dev, "i2c"),
+                                 na51068_eeprom_file);
+        } else if (na51068_eeprom_buses & (1u << n)) {
             I2CSlave *ee = i2c_slave_new("at24c-eeprom",
                                          NA51068_EEPROM_ADDR);
 
@@ -655,12 +925,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             i2c_slave_realize_and_unref(ee, (I2CBus *)qdev_get_child_bus(
                                         dev, "i2c"), &error_fatal);
         }
-        if (n == NA51068_HDMI_DDC_BUS) {
-            /* the monitor behind HDMI answers EDID reads (QEMU's default) */
-            i2c_slave_create_simple((I2CBus *)qdev_get_child_bus(dev, "i2c"),
-                                    TYPE_I2CDDC, 0x50);
-        }
     }
+    board = na51068_board_chips(machine, c, gpio, i2c, ahd_chips);
 
     dev = qdev_new("nvt-ftdmac030");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -810,8 +1076,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
 
     /*
      * The display path: LCD310 (the SDK's "lcd300") scans out over the
-     * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210 and
-     * the TVE100 (CVBS) stay in the unimplemented windows.
+     * VGA DAC and the HDMI transmitter; a monitor is on HDMI.  LCD210
+     * and the TVE100 (CVBS) come after it: theirs is the second console.
      */
     dev = qdev_new("nvt-lcd300");
     qdev_prop_set_bit(dev, "vtc", true);
@@ -826,6 +1092,18 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_HDMI_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_HDMI]);
+    {
+        /* the monitor's EDID on the DDC bus, while it is plugged in */
+        I2CSlave *ddc = i2c_slave_new("nvt-hdmi-ddc", 0x50);
+
+        object_property_set_link(OBJECT(ddc), "hdmi", OBJECT(dev),
+                                 &error_fatal);
+        i2c_slave_realize_and_unref(ddc, (I2CBus *)qdev_get_child_bus(
+                                    i2c[NA51068_HDMI_DDC_BUS], "i2c"),
+                                    &error_fatal);
+    }
+    nvt_cvbs_create(machine, NA51068_LCD210_BASE, pic[NA51068_IRQ_LCD210],
+                    NA51068_TVE_BASE, pic[NA51068_IRQ_TVE]);
 
     /*
      * The video capture block (vcap316_common.ko): NA51103's VCAP316
@@ -835,6 +1113,21 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-vcap316");
     qdev_prop_set_bit(dev, "na51068", true);
     object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
+    /* the AHD decoders' ports on the XCAP pads; TOP 0xC0 picks a VI's pad */
+    qdev_prop_set_uint64(dev, "top-mux", NA51068_TOP_BASE + 0xC0);
+    if (na51068_ahd_xcap) {
+        qdev_prop_set_uint32(dev, "xcap", na51068_ahd_xcap);
+    } else if (board) {
+        qdev_prop_set_uint32(dev, "xcap", board->xcap);
+    }
+    for (n = 0; n < ARRAY_SIZE(ahd_chips); n++) {
+        static const char *const links[] = { "ahd", "ahd1", "ahd2", "ahd3" };
+
+        if (ahd_chips[n] && object_dynamic_cast(ahd_chips[n], TYPE_XM_AHD)) {
+            object_property_set_link(OBJECT(dev), links[n], ahd_chips[n],
+                                     &error_fatal);
+        }
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VCAP_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_VCAP]);
@@ -849,6 +1142,8 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-media");
     qdev_prop_set_string(dev, "engine", "venc");
     qdev_prop_set_uint32(dev, "size", 0x2000);
+    /* SCE sources: the stand-in nvt-vcap316 / VPE321 write (nvt-sce.h) */
+    qdev_prop_set_bit(dev, "sce-standin", true);
     object_property_add_child(OBJECT(machine), "venc", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VENC_BASE, 1);
@@ -902,6 +1197,13 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_DEI321_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_DEI321]);
 
+    /* The TS demuxer (nvt_tse.ko; hw/misc/nvt-tse.c) */
+    dev = qdev_new("nvt-tse");
+    object_property_add_child(OBJECT(machine), "tse", OBJECT(dev));
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_TSE_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[NA51068_IRQ_TSE]);
+
     /*
      * 2D graphics (the open driver's docs/gm2d.md): the GM2D, whose
      * command lists also program the SSCA scaler beside it; the SSCA is
@@ -942,6 +1244,10 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         qdev_prop_set_bit(dev, "phy-pages", true);
         qdev_prop_set_uint32(dev, "phy-offset", 0x8000);
         qdev_prop_set_bit(dev, "vref-strobe", true);
+        /* the PHY's per-lane sweep and QSEN are NA51090's */
+        qdev_prop_set_bit(dev, "psdk", true);
+        qdev_prop_set_bit(dev, "qsen-match", true);
+        qdev_prop_set_bit(dev, "na51090", true);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0,
                                 n ? 0xFD600000 : 0xFC400000, 1);
@@ -1033,9 +1339,11 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
             "uint32", na51068_get_eeprom_buses,                      \
             na51068_set_eeprom_buses, NULL, NULL);                   \
         object_class_property_set_description(OBJECT_CLASS(mc),      \
-            "eeprom-buses", "I2C buses with a 24C02 at 0x50, a mask "\
-            "(default 0x5: bus 0, the SDK's, and bus 2, where "      \
-            "Xiongmai's firmware looks)");                           \
+            "eeprom-buses", "I2C buses with an EEPROM at 0x50, a "  \
+            "mask (default 0x1): bus 0 a 24C02, the SDK's; bus 2 an " \
+            "AT24C08 where Xiongmai's at24c.ko looks (0x50..0x53, "  \
+            "eeprom-file), which the boards do not fit");            \
+        na51068_board_props(OBJECT_CLASS(mc), config.board_names);   \
     }                                                                \
     DEFINE_MACHINE_ARM(namestr, tag##_machine_init)
 

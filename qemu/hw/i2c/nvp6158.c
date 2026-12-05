@@ -1,6 +1,8 @@
 /*
  * Nextchip NVP6158C four-channel AHD receiver, as the Xiongmai DVR Sofia
- * (nvp6158_* in its statically linked AD driver) finds and polls it.
+ * (nvp6158_* in its statically linked AD driver) finds and polls it; the
+ * NT98331 DVR's App (libfvideo, the same driver) does the same through
+ * /dev/fvideodev.
  *
  * A banked register file: register 0xFF selects the bank, every bank holds
  * 256 bytes that read back what was written, except the status registers
@@ -24,6 +26,11 @@
  * 1080p30, 0x21 720p25, 0x20 720p30.  A channel without a camera reads
  * 0xFF there and its 0xA8 bit set.
  *
+ * GPIO input "reset" is the chip's active-low reset pin (XmVideo's
+ * g_aResetGpio, P_GPIO26 on the NA51103 DVR: low 10 ms, then high): while
+ * it is low the chip does not answer on the bus and its registers return
+ * to their power-on values.  Unconnected, the chip runs.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -46,6 +53,7 @@ struct Nvp6158State {
     uint8_t regs[NVP_BANKS][256];
     uint8_t bank, ptr;
     bool have_ptr;
+    bool held;                  /* the reset pin low */
     uint8_t id, format, cameras;
     uint32_t logged;            /* accesses logged under -d unimp so far */
 };
@@ -55,7 +63,9 @@ struct Nvp6158State {
 static void nvp6158_log(Nvp6158State *s, const char *op, uint8_t reg,
                         uint8_t v)
 {
-    if (s->logged < NVP_LOG_MAX) {
+    /* the video ports' set-up (bank 1 0xC0..0xCF) always: the capture's */
+    if (s->logged < NVP_LOG_MAX ||
+        (s->bank == 1 && reg >= 0xC0 && reg <= 0xCF && op[0] == 'w')) {
         s->logged++;
         qemu_log_mask(LOG_UNIMP, "nvp6158@0x%02x: %s bank 0x%02x reg 0x%02x "
                       "= 0x%02x\n", I2C_SLAVE(s)->address, op, s->bank, reg,
@@ -109,6 +119,9 @@ static int nvp6158_event(I2CSlave *i2c, enum i2c_event event)
 {
     Nvp6158State *s = NVP6158(i2c);
 
+    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset: no acknowledge */
+    }
     if (event == I2C_START_SEND) {
         s->have_ptr = false;
     }
@@ -163,22 +176,67 @@ static void nvp6158_reset(DeviceState *dev)
     s->have_ptr = false;
 }
 
+/* the reset pin: low holds the chip in reset */
+static void nvp6158_set_reset(void *opaque, int n, int level)
+{
+    Nvp6158State *s = opaque;
+
+    s->held = !level;
+    if (s->held) {
+        nvp6158_reset(DEVICE(s));
+    }
+}
+
+static void nvp6158_init(Object *obj)
+{
+    qdev_init_gpio_in_named(DEVICE(obj), nvp6158_set_reset, "reset", 1);
+}
+
 /*
- * Bank 1 0xC0 + 2 * port (+1): the port's time slots, a nibble each, low
- * first; 0..3 / 8..0xB a channel (the 8s for the 960-wide 2-mux modes).
+ * The cameras a port sends, slot by slot (the capture's stream index in
+ * the port's multiplex): bank 1 0xC0 + 2 * port and 0xC1 + 2 * port hold
+ * a nibble a slot, 0..3 / 8..0xB a channel (the 8s for the 1080N /
+ * 960-wide modes); the port's multiplex is its nibble of 0xC8 / 0xC9 (low
+ * port 0 / 2, high port 1 / 3: 8 4-mux, 2 2-mux). In 4-mux the slots are
+ * the low nibble of 0xC0 + 2p, the low one of 0xC1 + 2p, then their high
+ * nibbles: the order the AHB80N16T-LM-V2's and the AHB88N04R-LM's Sofia
+ * assume (0x98 / 0xBA, inputs 0, 2, 1, 3; their channel tables take input
+ * 2 from VCAP channel 1). Otherwise (2-mux: the AHB80N04R-MH's 0x10 /
+ * 0x32, inputs 0 / 1 and 2 / 3) slots 0 / 1 are the low and high nibble
+ * of 0xC0 + 2p.
  */
 static int nvp6158_camera(Object *obj, int vport, int slot)
 {
     Nvp6158State *s = NVP6158(obj);
-    uint8_t v;
+    uint8_t v, mux;
     int ch;
 
     if (vport < 0 || vport > 3 || slot < 0 || slot > 3) {
         return -1;
     }
-    v = s->regs[1][0xC0 + 2 * vport + slot / 2] >> (4 * (slot & 1)) & 0xF;
+    mux = s->regs[1][0xC8 + vport / 2] >> (4 * (vport & 1)) & 0xF;
+    if (mux == 8) {
+        v = s->regs[1][0xC0 + 2 * vport + (slot & 1)] >> (4 * (slot >> 1));
+    } else {
+        v = s->regs[1][0xC0 + 2 * vport + slot / 2] >> (4 * (slot & 1));
+    }
+    v &= 0xF;
     ch = v & 3;
     return (v & 4) || !(s->cameras & (1 << ch)) ? -1 : ch;
+}
+
+/* the format code's low nibble: 0 a 30 fps format, 1 a 25 fps one */
+static int nvp6158_fps(Object *obj)
+{
+    Nvp6158State *s = NVP6158(obj);
+
+    switch (s->format & 0xF) {
+    case 0:
+        return 30;
+    case 1:
+        return 25;
+    }
+    return 0;
 }
 
 static const Property nvp6158_props[] = {
@@ -198,12 +256,14 @@ static void nvp6158_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, nvp6158_reset);
     device_class_set_props(dc, nvp6158_props);
     XM_AHD_CLASS(klass)->camera = nvp6158_camera;
+    XM_AHD_CLASS(klass)->fps = nvp6158_fps;
 }
 
 static const TypeInfo nvp6158_info = {
     .name = TYPE_NVP6158,
     .parent = TYPE_I2C_SLAVE,
     .instance_size = sizeof(Nvp6158State),
+    .instance_init = nvp6158_init,
     .class_init = nvp6158_class_init,
     .interfaces = (const InterfaceInfo[]) {
         { TYPE_XM_AHD },

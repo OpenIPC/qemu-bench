@@ -35,6 +35,16 @@
  * GPIO lines, by pin number: "in" 0..255 drive the pads of input pins;
  * "out" 0..255 are the pad drivers, the latch while a pin is an output
  * and low while it is an input.
+ *
+ * "pull-up" lists the pins with a pull-up on the board, the open-drain
+ * lines (bit-banged I2C, 1-Wire) whose drivers release a line by making
+ * the pin an input: such a pin's "out" line is high while it is an input,
+ * so it carries what the SoC puts on the wire (low or released), and its
+ * pad reads high until something drives its "in" line low.
+ *
+ * "read" 0..7 go high just before the CPU reads a bank's DATA word and low
+ * after it: the moment the SoC samples those pads, for a device that
+ * drives a line until then (or starts to).
  */
 
 #include "qemu/osdep.h"
@@ -144,8 +154,12 @@ struct NvtGpioState {
     MemoryRegion iomem;
     qemu_irq irq;
     qemu_irq out[NVT_GPIO_PINS];
+    qemu_irq read[NVT_GPIO_BANKS];      /* a bank's pads sampled */
     uint8_t layout;
     const NvtGpioLayout *l;
+    uint32_t n_pull_up;
+    uint8_t *pull_up_pins;
+    uint32_t pull_up[NVT_GPIO_BANKS];   /* from pull_up_pins */
 
     uint32_t latch[NVT_GPIO_BANKS];
     uint32_t dir[NVT_GPIO_BANKS];
@@ -196,6 +210,28 @@ static bool nvt_gpio_is_sts(NvtGpioState *s, hwaddr offset)
     return false;
 }
 
+/*
+ * The "out" lines: the latch of an output pin, low for an input, high for
+ * an input with a board pull-up (released).
+ */
+static void nvt_gpio_drive(NvtGpioState *s)
+{
+    int b, n;
+
+    for (b = 0; b < NVT_GPIO_BANKS; b++) {
+        const uint32_t drive = (s->latch[b] & s->dir[b]) |
+                               (s->pull_up[b] & ~s->dir[b]);
+        const uint32_t changed = drive ^ s->driven[b];
+
+        s->driven[b] = drive;
+        for (n = 0; n < 32; n++) {
+            if (changed & (1u << n)) {
+                qemu_set_irq(s->out[b * 32 + n], (drive >> n) & 1);
+            }
+        }
+    }
+}
+
 /* Latch interrupt status from pad changes, then drive outputs. */
 static void nvt_gpio_update(NvtGpioState *s)
 {
@@ -229,17 +265,9 @@ static void nvt_gpio_update(NvtGpioState *s)
     }
 
     for (b = 0; b < NVT_GPIO_BANKS; b++) {
-        const uint32_t drive = s->latch[b] & s->dir[b];
-        const uint32_t changed = drive ^ s->driven[b];
-
         s->pad[b] = level[b];
-        s->driven[b] = drive;
-        for (n = 0; n < 32; n++) {
-            if (changed & (1u << n)) {
-                qemu_set_irq(s->out[b * 32 + n], (drive >> n) & 1);
-            }
-        }
     }
+    nvt_gpio_drive(s);
     nvt_gpio_update_irq(s);
 }
 
@@ -265,9 +293,17 @@ static uint64_t nvt_gpio_read(void *opaque, hwaddr offset, unsigned size)
     NvtGpioState *s = opaque;
     int bank;
 
+    uint32_t v;
+
     switch (nvt_gpio_array(s, offset, &bank)) {
     case ARR_DATA:
-        return bank < NVT_GPIO_BANKS ? nvt_gpio_level(s, bank) : 0;
+        if (bank >= NVT_GPIO_BANKS) {
+            return 0;
+        }
+        qemu_irq_raise(s->read[bank]);
+        v = nvt_gpio_level(s, bank);
+        qemu_irq_lower(s->read[bank]);
+        return v;
     case ARR_DIR:
         return bank < NVT_GPIO_BANKS ? s->dir[bank] : 0;
     case ARR_SET:
@@ -341,19 +377,16 @@ static void nvt_gpio_set_input(void *opaque, int line, int level)
 static void nvt_gpio_reset(DeviceState *dev)
 {
     NvtGpioState *s = NVT_GPIO(dev);
-    int n;
 
-    /* Every pin comes out of reset an input: release what was driven. */
-    for (n = 0; n < NVT_GPIO_PINS; n++) {
-        if (s->driven[n / 32] & (1u << (n % 32))) {
-            qemu_irq_lower(s->out[n]);
-        }
-    }
-    memset(s->driven, 0, sizeof(s->driven));
+    /*
+     * Every pin comes out of reset an input: release what was driven
+     * (a pin with a pull-up goes, or stays, high).
+     */
     memset(s->latch, 0, sizeof(s->latch));
     memset(s->dir, 0, sizeof(s->dir));
     memset(s->regs, 0, sizeof(s->regs));
     memcpy(s->pad, s->input, sizeof(s->pad));
+    nvt_gpio_drive(s);
     qemu_irq_lower(s->irq);
 }
 
@@ -368,21 +401,31 @@ static void nvt_gpio_init(Object *obj)
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_in_named(dev, nvt_gpio_set_input, "in", NVT_GPIO_PINS);
     qdev_init_gpio_out_named(dev, s->out, "out", NVT_GPIO_PINS);
+    qdev_init_gpio_out_named(dev, s->read, "read", NVT_GPIO_BANKS);
 }
 
 static void nvt_gpio_realize(DeviceState *dev, Error **errp)
 {
     NvtGpioState *s = NVT_GPIO(dev);
+    uint32_t n;
 
     if (s->layout >= ARRAY_SIZE(nvt_gpio_layouts)) {
         error_setg(errp, "nvt-gpio: no layout %u", s->layout);
         return;
     }
     s->l = &nvt_gpio_layouts[s->layout];
+    for (n = 0; n < s->n_pull_up; n++) {
+        const unsigned pin = s->pull_up_pins[n];
+
+        s->pull_up[pin / 32] |= 1u << (pin % 32);
+        s->input[pin / 32] |= 1u << (pin % 32);    /* released: high */
+    }
 }
 
 static const Property nvt_gpio_properties[] = {
     DEFINE_PROP_UINT8("layout", NvtGpioState, layout, NVT_GPIO_LAYOUT_NA51089),
+    DEFINE_PROP_ARRAY("pull-up", NvtGpioState, n_pull_up, pull_up_pins,
+                      qdev_prop_uint8, uint8_t),
 };
 
 /* NA51103's interrupt words past 0x100, which NA51089 does not have */

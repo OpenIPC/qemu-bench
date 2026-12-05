@@ -1,5 +1,6 @@
 /*
- * Novatek NA51089 H.26x encoder: the pictures.
+ * Novatek H.26x encoder (NA51089, and NA51103 / NA51068 through
+ * nvt-media's venc): the pictures.
  *
  * The vendor driver (kdrv_h26x, nvt_vdocdc: closed objects) writes every
  * parameter set and every slice header itself.  It hands the header bytes
@@ -12,14 +13,32 @@
  * and takes from its own copy.  So whatever the picture's slice data,
  * the stream a decoder sees has the driver's parameter sets.
  *
- * With x264 / x265 (pkg-config, at build time) the picture is coded for
- * real: an encoder per stream is set up to match the driver's parameter
- * sets in everything slice data depends on, which its own headers are
- * checked against, and its slice data goes out under a slice header that
- * fits the driver's.  For H.264 that is the driver's own header, the
- * encoder made to use its QP and deblocking; for H.265 a header built
- * from the driver's (NAL type, POC, reference set) and the encoder's
- * (slice type, QP, SAO, deblocking, merge candidates).
+ * With x264 / x265 (pkg-config, at build time; meson options x264 / x265)
+ * the picture is coded for real: an encoder per stream is set up to match
+ * the driver's parameter sets in everything slice data depends on, which
+ * its own headers are checked against, and its slice data goes out under
+ * a slice header that fits the driver's.  For H.264 that is the driver's
+ * own header up to its deblocking syntax, the encoder made to use its QP,
+ * then the encoder's deblocking (x264 has no "not across slice edges",
+ * which the driver asks for in a picture of several slices: the decoder
+ * must filter as the encoder did); for H.265 a header built from the
+ * driver's (NAL type, POC, reference set) and the encoder's (slice type,
+ * QP, SAO, deblocking, merge candidates).  An H.264 picture of several
+ * slices of whole MB rows (NA51103's slice split) is coded in slices of
+ * the same MBs (x264's slice_max_mbs).
+ *
+ * The source is NV12 at the source registers; with FUNC_CFG [10:9] 1 / 2
+ * (NA51103's rotation) it is the picture turned a quarter counter-
+ * clockwise / clockwise, so it is read transposed.  A compressed (SCE)
+ * source, FUNC_CFG bits 2 / 3 (the drivers set both for HDAL's YUV420
+ * SCE buffers, whose line offsets are 3/4 of the width), is read as the
+ * plain picture it stands for: lines of 4/3 of the line offset rounded
+ * down to 32 (960 pixels for 720), the chroma as many of those lines
+ * below the luma as SRC_C is compressed lines below SRC_Y.  With
+ * nvt_h26x_set_sce_standin() (the NA51068 and NA51103 machines, whose
+ * captures and VPEs keep SCE pictures in HDAL's 3/4 buffers) it is the
+ * nvt-sce.h stand-in instead: each line at the line offsets, kept in
+ * ((w + 31) & ~31) * 3 / 4 bytes, stretched back.
  *
  * Tiled H.265 (the 2880x1620 stream: a row of tile columns, a slice for
  * each, nothing filtered across) is coded a column at a time, each by an
@@ -29,9 +48,17 @@
  * The encoders run in a worker thread; the main loop reads the job and
  * writes the result.
  *
+ * Pictures that refer to other than the picture before (temporal layers,
+ * long-term references) are coded against the picture the driver names:
+ * an encoder is rebuilt at it, or the picture coded intra by a fresh one
+ * that then holds it (enc_plan).  H.265 in slices of a CTB row is coded
+ * in x265's own slices, inter; in slices of several rows slice by slice,
+ * intra (hevc_slices_rows).
+ *
  * Otherwise -- no encoder built in, a stream the encoders cannot match
- * (other slice or tile layouts, SVC / long-term references), or a buffer
- * too small -- the slice is a filler NAL unit, which decoders skip.
+ * (other slice or tile layouts, a reference never coded into), or a
+ * buffer too small -- the slice is a filler NAL unit, which decoders
+ * skip.
  *
  * Registers (h26x_reg.h; h264Enc_wrapPicCfg / h265Enc_wrapSeqCfg):
  *   0x024 / 0x028  source Y / CbCr (NV12; FUNC_CFG bit 17 swaps CbCr)
@@ -40,9 +67,13 @@
  *   0x06C          BSDMA list
  *   0x070 / 0x07C  bitstream buffer and its size
  *   0x084          source line offsets, words: Y [15:0], C [31:16]
- *   0x0A0          FUNC_CFG: bit 0 H.264; bits 2 / 3 compressed source,
+ *   0x0A0          FUNC_CFG: bit 0 H.264; bits 2 / 3 compressed (SCE)
+ *                  luma / chroma: the plain picture, see above,
+ *                  [10:9] rotation (1 a quarter turn counter-clockwise,
+ *                  2 clockwise: the source is the picture transposed),
  *                  bits 20 / 21 direct from IME
  *   0x0A8          the picture's width [15:0] and height [31:16]
+ *   0x0B4          PIC_CFG: bit 4 reconstruction out (with rec_flag)
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -53,12 +84,17 @@
 #include "system/dma.h"
 #include "block/thread-pool.h"
 #include "hw/misc/nvt-h26x.h"
+#include "hw/misc/nvt-sce.h"
 
 #ifdef NVT_H26X_X264
 #include <x264.h>
 #endif
 #ifdef NVT_H26X_X265
+/* x265.h tests macros it does not define */
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wundef"
 #include <x265.h>
+#pragma GCC diagnostic pop
 #endif
 
 #define R(off)              (regs[(off) / 4])
@@ -74,11 +110,15 @@
 #define H26X_SRC_LOFS       0x084
 #define H26X_FUNC_CFG       0x0A0
 #define H26X_SEQ_CFG        0x0A8
+#define H26X_PIC_CFG        0x0B4
 
 #define FUNC_H264           (1u << 0)
-#define FUNC_SRC_COMPRESS   (3u << 2)
+#define FUNC_SRC_SCE_Y      (1u << 2)
+#define FUNC_SRC_SCE_C      (1u << 3)
+#define FUNC_SRC_ROTATE     (3u << 9)
 #define FUNC_SRC_CBCR_SWAP  (1u << 17)
 #define FUNC_SRC_DIRECT     (3u << 20)
+#define PIC_REC_OUT         (1u << 4)
 
 #define H26X_STREAMS        4
 #define H26X_REGS           64      /* what a picture reads: 0x000..0x0FC */
@@ -289,6 +329,7 @@ typedef struct {
     bool valid, separate_planes, frame_mbs_only, poc_always_zero, scaling;
     unsigned profile, chroma_format, depth_luma, depth_chroma;
     unsigned log2_max_frame_num, poc_type, log2_max_poc_lsb;
+    unsigned num_ref_frames;
     unsigned mb_w, mb_h;
 } AvcSps;
 
@@ -303,6 +344,11 @@ typedef struct {
     unsigned nal_ref_idc, nal_type, first_mb, slice_type, num_ref;
     unsigned cabac_init_idc, deblock_idc;
     int qp, alpha, beta;
+    size_t type_bit, type_end;  /* slice_type */
+    size_t p_bit, p_end;        /* P only: reference count, list modification */
+    size_t mark_bit, mark_end;  /* dec_ref_pic_marking() */
+    size_t qp_bit;              /* slice_qp_delta */
+    size_t db_bit;              /* where the deblocking syntax starts */
     size_t data_bit;            /* where slice_data() starts */
 } AvcSlice;
 
@@ -346,7 +392,7 @@ static bool avc_sps_parse(AvcSps *s, const uint8_t *p, size_t len)
             br_se(&b);
         }
     }
-    br_ue(&b);
+    s->num_ref_frames = br_ue(&b);
     br_skip(&b, 1);
     s->mb_w = br_ue(&b) + 1;
     s->mb_h = br_ue(&b) + 1;
@@ -407,7 +453,9 @@ static bool avc_slice_parse(AvcSlice *sl, const AvcSps *sps,
     sl->nal_ref_idc = nal_ref_idc;
     sl->nal_type = nal_type;
     sl->first_mb = br_ue(&b);
+    sl->type_bit = b.pos;
     sl->slice_type = br_ue(&b) % 5;
+    sl->type_end = b.pos;
     br_ue(&b);
     if (sps->separate_planes) {
         br_skip(&b, 2);
@@ -437,6 +485,7 @@ static bool avc_slice_parse(AvcSlice *sl, const AvcSps *sps,
         return false;                   /* B, SP, SI */
     }
     sl->num_ref = sl->slice_type == AVC_P ? pps->num_ref_l0 : 0;
+    sl->p_bit = b.pos;
     if (sl->slice_type == AVC_P) {
         if (br_u(&b, 1)) {
             sl->num_ref = br_ue(&b) + 1;
@@ -453,6 +502,7 @@ static bool avc_slice_parse(AvcSlice *sl, const AvcSps *sps,
             return false;
         }
     }
+    sl->p_end = sl->mark_bit = b.pos;
     if (nal_ref_idc) {
         if (nal_type == 5) {
             br_skip(&b, 2);
@@ -467,10 +517,13 @@ static bool avc_slice_parse(AvcSlice *sl, const AvcSps *sps,
             }
         }
     }
+    sl->mark_end = b.pos;
     if (pps->cabac && sl->slice_type != AVC_I) {
         sl->cabac_init_idc = br_ue(&b);
     }
+    sl->qp_bit = b.pos;
     sl->qp = pps->init_qp + br_se(&b);
+    sl->db_bit = b.pos;
     if (pps->deblocking_ctrl) {
         sl->deblock_idc = br_ue(&b);
         if (sl->deblock_idc != 1) {
@@ -493,6 +546,7 @@ typedef struct {
     unsigned chroma_format, width, height, depth_luma, depth_chroma;
     unsigned log2_max_poc_lsb, log2_min_cb, log2_ctb, log2_min_tb;
     unsigned log2_max_tb, depth_inter, depth_intra, num_rps;
+    unsigned num_lt_sps;                /* num_long_term_ref_pics_sps */
     uint8_t rps_count[HEVC_MAX_RPS];    /* NumDeltaPocs */
 } HevcSps;
 
@@ -516,6 +570,7 @@ typedef struct {
     bool no_output_prior, rps_from_sps, tmvp, sao_luma, sao_chroma;
     bool cabac_init, deblocking_disabled;
     int qp, beta, tc, cb_qp_offset, cr_qp_offset;
+    size_t lt_bit, lt_end;      /* the long-term pictures' syntax */
     size_t data_bit;
 } HevcSlice;
 
@@ -639,6 +694,10 @@ static bool hevc_sps_parse(HevcSps *s, const uint8_t *p, size_t len)
     s->long_term = br_u(&b, 1);
     if (s->long_term) {
         n = br_ue(&b);
+        if (n > 32) {
+            return false;
+        }
+        s->num_lt_sps = n;
         for (i = 0; i < n && !b.err; i++) {
             br_skip(&b, s->log2_max_poc_lsb + 1);
         }
@@ -770,9 +829,29 @@ static bool hevc_slice_parse(HevcSlice *sl, const HevcSps *sps,
         } else if (sps->num_rps > 1) {
             sl->rps_idx = br_u(&b, ceil_log2(sps->num_rps));
         }
+        sl->lt_bit = b.pos;
         if (sps->long_term) {
-            return false;
+            unsigned nsps = 0, npics;
+
+            if (sps->num_lt_sps) {
+                nsps = br_ue(&b);
+            }
+            npics = br_ue(&b);
+            if (nsps > sps->num_lt_sps || npics > 16) {
+                return false;
+            }
+            for (i = 0; i < nsps + npics && !b.err; i++) {
+                if (i < nsps) {
+                    br_skip(&b, ceil_log2(sps->num_lt_sps));
+                } else {
+                    br_skip(&b, sps->log2_max_poc_lsb + 1);
+                }
+                if (br_u(&b, 1)) {      /* delta_poc_msb_present_flag */
+                    br_ue(&b);
+                }
+            }
         }
+        sl->lt_end = b.pos;
         if (sps->tmvp) {
             sl->tmvp = br_u(&b, 1);
         }
@@ -838,14 +917,53 @@ static bool hevc_slice_parse(HevcSlice *sl, const HevcSps *sps,
 /* ---- the streams ---- */
 
 #define H26X_MAX_SLICES     8
+#define H26X_POOL           3           /* whole-picture encoders a stream */
+#define H26X_HIST           64          /* pictures remembered since the IDR */
+#define H26X_HIST_SAMPLES   (24u << 20) /* their sources kept, luma samples */
+#define H26X_REPLAY_SAMPLES (8u << 20)  /* a rebuild codes at most these */
+#define H26X_FBS            8           /* frame buffers followed */
+
+/*
+ * A picture since the IDR, for the reference it can be: its own reference
+ * (the picture before it in its chain) and frame buffer, and -- in a
+ * stream whose pictures may refer to other than the picture before
+ * (temporal layers, long-term references) -- its source and QP, to code
+ * the chain again.
+ */
+typedef struct {
+    int32_t id;                 /* picture number since the IDR, -1 free */
+    int32_t parent;             /* the picture it refers to, -1 the IDR */
+    int qp;
+    uint8_t *y, *uv;            /* the source; NULL when not kept */
+} H26xNode;
 
 typedef struct {
     uint32_t key;               /* BSDMA list address: one per encoder */
     bool used;
     bool h264;
     bool broken;                /* not encoding until the next IDR */
-    bool tiled;                 /* intra, one encoder per tile column */
-    uint32_t last_rec;          /* the previous picture's reconstruction */
+    bool tiled;                 /* intra, an encoder per tile column / row */
+    bool rows;                  /* ... per H.265 slice of whole CTB rows */
+    bool rows_ok;               /* every slice at least a CTB tall (x265) */
+    bool wpp;                   /* H.265, a slice a CTB row: x265's slices */
+    unsigned nslices;
+    bool keep;                  /* keep the pictures' sources (rebuilds) */
+    bool no_tmvp;               /* H.265: no temporal MV prediction */
+    int db_idc, db_alpha, db_beta;  /* H.264: the IDR's deblocking */
+    /*
+     * Not tiled: enc[k] (k < nenc) is a whole-picture encoder whose last
+     * reference picture is at[k] (-1 none), used last at use[k].  Its
+     * slice data refers to that picture.
+     */
+    int32_t at[H26X_POOL];
+    uint32_t use[H26X_POOL];
+    uint32_t uses;
+    int32_t next_id;            /* the next picture's number */
+    H26xNode hist[H26X_HIST];   /* by id % H26X_HIST */
+    struct {
+        uint32_t addr;          /* the reconstruction's luma address */
+        int32_t id;             /* the picture there */
+    } fb[H26X_FBS];
     GByteArray *seq;            /* the driver's parameter sets, as written */
     AvcSps asps;                /* the driver's parameter sets */
     AvcPps apps;
@@ -858,14 +976,20 @@ typedef struct {
     unsigned nenc;              /* encoders: 1, or one per tile column */
     void *enc[H26X_MAX_SLICES];
     void *param[H26X_MAX_SLICES];   /* x265's, for its pictures */
+    unsigned slice_mbs;         /* H.264: MBs a slice, 0 for one a picture */
     unsigned col_x[H26X_MAX_SLICES];    /* each encoder's columns */
     unsigned col_w[H26X_MAX_SLICES];
-    uint64_t pts;
+    unsigned row_y[H26X_MAX_SLICES];    /* ... and rows */
+    unsigned row_h[H26X_MAX_SLICES];
+    uint64_t pts[H26X_MAX_SLICES];
     unsigned w, h;              /* the coded size */
 } H26xStream;
 
 struct NvtH26x {
     H26xStream st[H26X_STREAMS];
+    bool rec_flag;              /* PIC_CFG bit 4: the picture is a reference */
+    bool sce_standin;           /* an SCE source is the nvt-sce.h stand-in */
+    bool no_rebuild;            /* code intra rather than rebuild */
     unsigned victim;
     unsigned gen;               /* bumped by a reset, voiding a running job */
     bool busy;                  /* a job is with the worker */
@@ -874,30 +998,56 @@ struct NvtH26x {
     struct H26xWork *queued;    /* a picture started meanwhile */
 };
 
+static void enc_close(H26xStream *st, unsigned i)
+{
+    if (st->enc[i]) {
+#ifdef NVT_H26X_X264
+        if (st->h264) {
+            x264_encoder_close(st->enc[i]);
+        }
+#endif
+#ifdef NVT_H26X_X265
+        if (!st->h264) {
+            x265_encoder_close(st->enc[i]);
+        }
+#endif
+        st->enc[i] = NULL;
+    }
+#ifdef NVT_H26X_X265
+    if (st->param[i]) {
+        x265_param_free(st->param[i]);
+        st->param[i] = NULL;
+    }
+#endif
+    st->pts[i] = 0;
+    if (i < H26X_POOL) {
+        st->at[i] = -1;
+    }
+}
+
+/* forget the pictures since the IDR */
+static void hist_clear(H26xStream *st)
+{
+    unsigned i;
+
+    for (i = 0; i < H26X_HIST; i++) {
+        g_free(st->hist[i].y);
+        g_free(st->hist[i].uv);
+        st->hist[i] = (H26xNode) { .id = -1, .parent = -1 };
+    }
+    memset(st->fb, 0, sizeof(st->fb));
+    for (i = 0; i < H26X_FBS; i++) {
+        st->fb[i].id = -1;
+    }
+    st->next_id = 0;
+}
+
 static void stream_close(H26xStream *st)
 {
     unsigned i;
 
     for (i = 0; i < H26X_MAX_SLICES; i++) {
-        if (st->enc[i]) {
-#ifdef NVT_H26X_X264
-            if (st->h264) {
-                x264_encoder_close(st->enc[i]);
-            }
-#endif
-#ifdef NVT_H26X_X265
-            if (!st->h264) {
-                x265_encoder_close(st->enc[i]);
-            }
-#endif
-            st->enc[i] = NULL;
-        }
-#ifdef NVT_H26X_X265
-        if (st->param[i]) {
-            x265_param_free(st->param[i]);
-            st->param[i] = NULL;
-        }
-#endif
+        enc_close(st, i);
     }
     st->nenc = 0;
 }
@@ -905,15 +1055,47 @@ static void stream_close(H26xStream *st)
 static void stream_drop(H26xStream *st)
 {
     stream_close(st);
+    hist_clear(st);
     if (st->seq) {
         g_byte_array_free(st->seq, true);
     }
     memset(st, 0, sizeof(*st));
+    hist_clear(st);
+}
+
+bool nvt_h26x_codes(bool h264)
+{
+#ifdef NVT_H26X_X264
+    if (h264) {
+        return true;
+    }
+#endif
+#ifdef NVT_H26X_X265
+    if (!h264) {
+        return true;
+    }
+#endif
+    return false;
 }
 
 NvtH26x *nvt_h26x_new(void)
 {
     return g_new0(NvtH26x, 1);
+}
+
+void nvt_h26x_set_rec_flag(NvtH26x *h, bool on)
+{
+    h->rec_flag = on;
+}
+
+void nvt_h26x_set_sce_standin(NvtH26x *h, bool on)
+{
+    h->sce_standin = on;
+}
+
+void nvt_h26x_set_rebuild(NvtH26x *h, bool on)
+{
+    h->no_rebuild = !on;
 }
 
 static void drop_streams(NvtH26x *h)
@@ -1014,11 +1196,17 @@ typedef struct {
     const uint8_t *y, *uv;      /* NV12, Cb first, w bytes a line */
     unsigned w, h;
     bool idr;
+    bool nonref;                /* nothing refers to it (x264: invalidated) */
     int qp;
 } H26xPicture;
 
 #ifdef NVT_H26X_X264
-static bool enc264_open(H26xStream *st, const AvcSlice *sl)
+/*
+ * Encoder k.  One reference (the last valid one), a DPB of two: a
+ * picture nothing refers to is invalidated once coded, so the encoder's
+ * reference stays the picture before it.
+ */
+static bool enc264_open(H26xStream *st, unsigned k)
 {
     x264_param_t p;
 
@@ -1031,11 +1219,13 @@ static bool enc264_open(H26xStream *st, const AvcSlice *sl)
     p.i_csp = X264_CSP_NV12;
     p.i_threads = 1;
     p.b_sliced_threads = 0;
+    p.i_slice_max_mbs = st->slice_mbs;  /* the driver's rows of MBs */
     p.i_lookahead_threads = 1;
     p.i_sync_lookahead = 0;
     p.rc.i_lookahead = 0;
     p.i_bframe = 0;
     p.i_frame_reference = 1;
+    p.i_dpb_size = 2;
     p.i_keyint_max = X264_KEYINT_MAX_INFINITE;
     p.i_scenecut_threshold = 0;
     p.b_intra_refresh = 0;
@@ -1044,9 +1234,9 @@ static bool enc264_open(H26xStream *st, const AvcSlice *sl)
     p.analyse.i_weighted_pred = X264_WEIGHTP_NONE;
     p.analyse.b_psy = 0;
     p.analyse.i_chroma_qp_offset = st->apps.chroma_qp_offset;
-    p.b_deblocking_filter = sl->deblock_idc != 1;
-    p.i_deblocking_filter_alphac0 = sl->alpha;
-    p.i_deblocking_filter_beta = sl->beta;
+    p.b_deblocking_filter = st->db_idc != 1;
+    p.i_deblocking_filter_alphac0 = st->db_alpha;
+    p.i_deblocking_filter_beta = st->db_beta;
     /*
      * The QP is forced each picture.  Not with constant QP: x264 clamps
      * that to the range its I / P / B offsets span around the constant.
@@ -1067,13 +1257,13 @@ static bool enc264_open(H26xStream *st, const AvcSlice *sl)
                                  "baseline") < 0) {
         return false;
     }
-    st->enc[0] = x264_encoder_open(&p);
-    st->nenc = 1;
-    return st->enc[0];
+    st->enc[k] = x264_encoder_open(&p);
+    st->pts[k] = 0;
+    return st->enc[k];
 }
 
 /* the encoder's parameter sets against the driver's */
-static bool enc264_matches(H26xStream *st)
+static bool enc264_matches(H26xStream *st, unsigned k)
 {
     x264_nal_t *nal;
     int n, i;
@@ -1082,7 +1272,7 @@ static bool enc264_matches(H26xStream *st)
 
     memset(sps, 0, sizeof(*sps));
     memset(pps, 0, sizeof(*pps));
-    if (x264_encoder_headers(st->enc[0], &nal, &n) < 0) {
+    if (x264_encoder_headers(st->enc[k], &nal, &n) < 0) {
         return false;
     }
     for (i = 0; i < n; i++) {
@@ -1114,11 +1304,13 @@ static bool enc264_matches(H26xStream *st)
            !pps->weighted_pred && !st->apps.weighted_pred;
 }
 
-static GByteArray *enc264_picture(H26xStream *st, const H26xPicture *pic)
+static GByteArray *enc264_picture(H26xStream *st, unsigned k,
+                                  const H26xPicture *pic)
 {
     x264_picture_t in, out;
     x264_nal_t *nal;
     int n, i;
+    GByteArray *a = NULL;
 
     x264_picture_init(&in);
     in.img.i_csp = X264_CSP_NV12;
@@ -1129,25 +1321,30 @@ static GByteArray *enc264_picture(H26xStream *st, const H26xPicture *pic)
     in.img.i_stride[1] = pic->w;
     in.i_type = pic->idr ? X264_TYPE_IDR : X264_TYPE_P;
     in.i_qpplus1 = pic->qp + 1;
-    in.i_pts = st->pts++;
-    if (x264_encoder_encode(st->enc[0], &nal, &n, &in, &out) <= 0) {
+    in.i_pts = st->pts[k]++;
+    if (x264_encoder_encode(st->enc[k], &nal, &n, &in, &out) <= 0) {
         return NULL;
     }
+    if (pic->nonref &&
+        x264_encoder_invalidate_reference(st->enc[k], in.i_pts) < 0) {
+        return NULL;
+    }
+    /* the picture's slices, in order, each with its start code */
     for (i = 0; i < n; i++) {
         if (nal[i].i_type == NAL_SLICE || nal[i].i_type == NAL_SLICE_IDR) {
-            GByteArray *a = g_byte_array_new();
-
+            if (!a) {
+                a = g_byte_array_new();
+            }
             g_byte_array_append(a, nal[i].p_payload, nal[i].i_payload);
-            return a;
         }
     }
-    return NULL;
+    return a;
 }
 #endif
 
 #ifdef NVT_H26X_X265
-/* encoder k, for a picture w pixels wide */
-static bool enc265_open(H26xStream *st, unsigned k, unsigned w)
+/* encoder k, for a picture of w x h pixels */
+static bool enc265_open(H26xStream *st, unsigned k, unsigned w, unsigned h)
 {
     x265_param *p = x265_param_alloc();
     bool ok = false;
@@ -1157,15 +1354,25 @@ static bool enc265_open(H26xStream *st, unsigned k, unsigned w)
     }
     p->logLevel = X265_LOG_NONE;
     p->sourceWidth = w;
-    p->sourceHeight = st->h;
+    p->sourceHeight = h;
     p->internalCsp = X265_CSP_I420;
     p->fpsNum = 30;
     p->fpsDenom = 1;
     p->frameNumThreads = 1;
-    p->bEnableWavefront = 0;
+    /*
+     * A slice a CTB row (see hevc_slices_rows): x265's own slices, which
+     * it makes only with wavefronts, which need a thread pool (one
+     * thread).  x265 then holds a picture back until the next comes:
+     * enc265_picture flushes each out.
+     */
+    p->bEnableWavefront = st->wpp;
+    if (st->wpp && x265_param_parse(p, "pools", "1") < 0) {
+        goto out;
+    }
     p->lookaheadDepth = 0;
     p->bframes = 0;
     p->maxNumReferences = 1;
+    p->maxSlices = st->wpp ? st->nslices : 1;
     p->keyframeMax = INT_MAX;
     p->keyframeMin = 1;
     p->scenecutThreshold = 0;
@@ -1176,7 +1383,6 @@ static bool enc265_open(H26xStream *st, unsigned k, unsigned w)
     p->bEmitHRDSEI = 0;
     p->decodedPictureHashSEI = 0;
     p->bEnableAccessUnitDelimiters = 0;
-    p->maxSlices = 1;
     p->maxCUSize = 1u << st->hsps.log2_ctb;
     p->minCUSize = 1u << st->hsps.log2_min_cb;
     p->maxTUSize = 1u << st->hsps.log2_max_tb;
@@ -1188,10 +1394,19 @@ static bool enc265_open(H26xStream *st, unsigned k, unsigned w)
     p->bEnableTransformSkip = st->hpps.transform_skip;
     p->bEnableConstrainedIntra = st->hpps.constrained_intra;
     p->bEnableStrongIntraSmoothing = st->hsps.strong_intra;
-    p->bEnableSAO = st->hsps.sao;
-    p->bEnableTemporalMvp = st->hsps.tmvp;
+    /*
+     * A stream whose pictures refer to other than the picture before: no
+     * temporal MV prediction, whose scaling follows the POCs x265 does
+     * not have.
+     */
+    /*
+     * x265's slices: the driver does not filter across them, which x265
+     * does not follow -- neither deblocking nor SAO, the headers say so
+     */
+    p->bEnableSAO = st->hsps.sao && !st->wpp;
+    p->bEnableTemporalMvp = st->hsps.tmvp && !st->no_tmvp;
     p->bEnableWeightedPred = 0;
-    p->bEnableLoopFilter = !st->hpps.deblocking_disabled;
+    p->bEnableLoopFilter = !st->hpps.deblocking_disabled && !st->wpp;
     p->deblockingFilterBetaOffset = st->hpps.beta;
     p->deblockingFilterTCOffset = st->hpps.tc;
     p->cbQpOffset = st->hpps.cb_qp_offset;
@@ -1214,7 +1429,15 @@ static bool enc265_open(H26xStream *st, unsigned k, unsigned w)
         p->rc.aqMode = X265_AQ_NONE;
     }
     st->enc[k] = x265_encoder_open(p);
+    st->pts[k] = 0;
     ok = st->enc[k];
+    if (ok && st->wpp) {
+        /* without its thread pool x265 drops wavefronts, and the slices */
+        x265_param q;
+
+        x265_encoder_parameters(st->enc[k], &q);
+        ok = q.bEnableWavefront && q.maxSlices == st->nslices;
+    }
 out:
     if (ok) {
         st->param[k] = p;
@@ -1224,8 +1447,9 @@ out:
     return ok;
 }
 
-/* encoder k's parameter sets against the driver's, for w pixels */
-static bool enc265_matches(H26xStream *st, unsigned k, unsigned w)
+/* encoder k's parameter sets against the driver's, for w x h pixels */
+static bool enc265_matches(H26xStream *st, unsigned k, unsigned w,
+                           unsigned h)
 {
     const HevcSps *d = &st->hsps, *sps = &st->ehsps[k];
     const HevcPps *q = &st->hpps, *pps = &st->ehpps[k];
@@ -1254,7 +1478,7 @@ static bool enc265_matches(H26xStream *st, unsigned k, unsigned w)
     }
     return sps->valid && pps->valid &&
            sps->chroma_format == d->chroma_format &&
-           sps->width == w && sps->height == d->height &&
+           sps->width == w && sps->height == h &&
            sps->depth_luma == d->depth_luma &&
            sps->depth_chroma == d->depth_chroma &&
            sps->log2_min_cb == d->log2_min_cb && sps->log2_ctb == d->log2_ctb &&
@@ -1273,7 +1497,9 @@ static bool enc265_matches(H26xStream *st, unsigned k, unsigned w)
            pps->cb_qp_offset == q->cb_qp_offset &&
            pps->cr_qp_offset == q->cr_qp_offset &&
            pps->transquant_bypass == q->transquant_bypass &&
-           !pps->tiles && pps->entropy_sync == q->entropy_sync &&
+           !pps->tiles &&
+           (pps->entropy_sync == q->entropy_sync ||
+            (st->wpp && !q->entropy_sync)) &&
            !pps->weighted_pred && !q->weighted_pred &&
            pps->log2_merge_level == q->log2_merge_level &&
            !q->lists_mod;
@@ -1285,6 +1511,7 @@ static GByteArray *enc265_picture(H26xStream *st, unsigned k,
     x265_picture *in = x265_picture_alloc();
     x265_nal *nal;
     uint32_t n = 0, i;
+    int r;
     unsigned cw = pic->w / 2, ch = pic->h / 2, x, y;
     g_autofree uint8_t *u = g_malloc(cw * ch), *v = g_malloc(cw * ch);
     GByteArray *a = NULL;
@@ -1306,13 +1533,19 @@ static GByteArray *enc265_picture(H26xStream *st, unsigned k,
     in->stride[2] = cw;
     in->sliceType = pic->idr ? X265_TYPE_IDR : X265_TYPE_P;
     in->forceqp = pic->qp + 1;
-    in->pts = st->pts++;
-    if (x265_encoder_encode(st->enc[k], &nal, &n, in, NULL) > 0) {
+    in->pts = st->pts[k]++;
+    r = x265_encoder_encode(st->enc[k], &nal, &n, in, NULL);
+    if (!r && st->wpp) {
+        r = x265_encoder_encode(st->enc[k], &nal, &n, NULL, NULL);
+    }
+    if (r > 0) {
+        /* the picture's slices, in order, each with its start code */
         for (i = 0; i < n; i++) {
             if (nal[i].type < 32) {
-                a = g_byte_array_new();
+                if (!a) {
+                    a = g_byte_array_new();
+                }
                 g_byte_array_append(a, nal[i].payload, nal[i].sizeBytes);
-                break;
             }
         }
     }
@@ -1525,6 +1758,8 @@ static bool hevc_tiles_fit(H26xStream *st, const H26xJob *job)
         g_byte_array_free(g_steal_pointer(&drv), true);
         st->col_x[i] = x * ctb;
         st->col_w[i] = MIN(w * ctb, st->hsps.width - x * ctb);
+        st->row_y[i] = 0;
+        st->row_h[i] = st->hsps.height;
         if (st->col_w[i] & 15) {
             return false;
         }
@@ -1540,12 +1775,14 @@ static bool hevc_tiles_addressed(const H26xStream *st, const H26xJob *job)
     g_autoptr(GByteArray) drv = NULL;
     HevcSlice sl;
 
+    unsigned wctbs = DIV_ROUND_UP(st->hsps.width, ctb);
+
     if (job->n != st->nenc) {
         return false;
     }
     for (i = 0; i < job->n; i++) {
         if (!job_hevc_slice(st, job, i, &sl, &drv) ||
-            sl.address != st->col_x[i] / ctb) {
+            sl.address != st->row_y[i] / ctb * wctbs + st->col_x[i] / ctb) {
             return false;
         }
         g_byte_array_free(g_steal_pointer(&drv), true);
@@ -1554,26 +1791,110 @@ static bool hevc_tiles_addressed(const H26xStream *st, const H26xJob *job)
 }
 
 /*
- * Set the stream's encoders up at an IDR, in the worker; false if they
- * cannot match the driver's stream.
+ * An H.264 picture's slices: the same number of MBs each but the last,
+ * as x264 makes them with slice_max_mbs (the driver's slices of whole MB
+ * rows are).  The MBs a slice, 0 for one slice; -1 for another layout.
  */
-static bool stream_open(H26xStream *st, const H26xJob *job)
+static int avc_slice_mbs(const H26xStream *st, const H26xJob *job)
 {
-    unsigned k;
+    unsigned total = st->asps.mb_w * st->asps.mb_h, n = 0, i;
+    g_autoptr(GByteArray) drv = NULL;
+    AvcSlice sl;
 
-    stream_close(st);
-    st->pts = 0;
-#ifdef NVT_H26X_X264
-    if (st->h264) {
-        g_autoptr(GByteArray) drv = NULL;
-        AvcSlice sl;
+    for (i = 0; i < job->n; i++) {
+        if (!job_avc_slice(st, job, i, &sl, &drv)) {
+            return -1;
+        }
+        g_byte_array_free(g_steal_pointer(&drv), true);
+        if (i == 1) {
+            n = sl.first_mb;
+        }
+        if (sl.first_mb != i * n || (i && !n)) {
+            return -1;
+        }
+    }
+    return job->n == 1 ? 0 :
+           (job->n - 1) * n < total && job->n * n >= total ? (int)n : -1;
+}
 
-        if (!job_avc_slice(st, job, 0, &sl, &drv) || !enc264_open(st, &sl)) {
+/*
+ * An H.265 picture of several slices without tiles the encoders can make:
+ * each slice whole rows of CTBs (the driver's slice split), not filtered
+ * across (loop_filter_across_slices off), no wavefronts.  Sets the
+ * stream's rows and how they are coded:
+ *  - wpp: a slice a CTB row (the last may be shorter): one x265's slices.
+ *    x265 makes several slices only with wavefronts (entropy_coding_sync),
+ *    which the driver's PPS lacks -- but in a slice of one row nothing of
+ *    them shows: no row starts within a slice, so neither the CABAC
+ *    synchronisation nor end_of_subset_one_bit happens, and x265's slice
+ *    data, inter coded, decodes as the driver's PPS says.  x265's
+ *    maxSlices cuts a row a slice when there are as many slices as rows.
+ *    Without deblocking and SAO, which the driver's headers then switch
+ *    off: x265 would filter across the slices, the driver does not.
+ *  - else (rows_ok, every slice a CTB tall at least: x265's smallest
+ *    picture) a slice decodes as a picture of its rows would -- intra
+ *    prediction, CABAC, deblocking and SAO stop at its edges -- and,
+ *    like a tile column, gets an x265 of its own, intra (inter
+ *    prediction would reach across the slices).  Also the fallback when
+ *    x265 has no thread pool for wavefronts.
+ */
+static bool hevc_slices_rows(H26xStream *st, const H26xJob *job)
+{
+    unsigned ctb = 1u << st->hsps.log2_ctb;
+    unsigned wctbs = DIV_ROUND_UP(st->hsps.width, ctb);
+    unsigned hctbs = DIV_ROUND_UP(st->hsps.height, ctb), i, y, next;
+    g_autoptr(GByteArray) drv = NULL;
+    HevcSlice sl;
+
+    if (st->hpps.lf_across_slices || st->hpps.entropy_sync ||
+        job->n > H26X_MAX_SLICES) {
+        return false;
+    }
+    for (i = 0; i < job->n; i++) {
+        if (!job_hevc_slice(st, job, i, &sl, &drv)) {
             return false;
         }
-        if (!enc264_matches(st)) {
+        g_byte_array_free(g_steal_pointer(&drv), true);
+        if (sl.address % wctbs || (i == 0) != (sl.address == 0) ||
+            (i && sl.address / wctbs <= st->row_y[i - 1] / ctb)) {
+            return false;
+        }
+        st->col_x[i] = 0;
+        st->col_w[i] = st->hsps.width;
+        st->row_y[i] = sl.address / wctbs * ctb;
+    }
+    st->rows_ok = true;
+    for (i = 0; i < job->n; i++) {
+        y = st->row_y[i] / ctb;
+        next = i + 1 < job->n ? st->row_y[i + 1] / ctb : hctbs;
+        if (next <= y || next > hctbs) {
+            return false;
+        }
+        st->row_h[i] = MIN(next * ctb, st->hsps.height) - y * ctb;
+        if (st->row_h[i] & 15) {
+            return false;
+        }
+        st->rows_ok &= st->row_h[i] >= ctb;
+    }
+    st->wpp = job->n == hctbs;
+    return st->wpp || st->rows_ok;
+}
+
+/*
+ * Encoder k (whole pictures) or tile column k's, opened and checked
+ * against the driver's parameter sets.
+ */
+static bool enc_open(H26xStream *st, unsigned k)
+{
+    enc_close(st, k);
+#ifdef NVT_H26X_X264
+    if (st->h264) {
+        if (!enc264_open(st, k)) {
+            return false;
+        }
+        if (!enc264_matches(st, k)) {
             unimp_once("x264 cannot match the driver's H.264 parameter sets");
-            stream_close(st);
+            enc_close(st, k);
             return false;
         }
         return true;
@@ -1581,48 +1902,176 @@ static bool stream_open(H26xStream *st, const H26xJob *job)
 #endif
 #ifdef NVT_H26X_X265
     if (!st->h264) {
-        for (k = 0; k < (st->tiled ? job->n : 1); k++) {
-            unsigned w = st->tiled ? st->col_w[k] : st->w;
+        unsigned w = st->tiled ? st->col_w[k] : st->w;
+        unsigned h = st->tiled ? st->row_h[k] : st->h;
 
-            st->nenc = k + 1;
-            if (!enc265_open(st, k, w)) {
-                stream_close(st);
-                return false;
-            }
-            if (!enc265_matches(st, k, w)) {
-                unimp_once("x265 cannot match the driver's H.265 "
-                           "parameter sets");
-                stream_close(st);
-                return false;
-            }
+        if (!enc265_open(st, k, w, h)) {
+            enc_close(st, k);
+            return false;
+        }
+        if (!enc265_matches(st, k, w, h)) {
+            unimp_once("x265 cannot match the driver's H.265 parameter sets");
+            enc_close(st, k);
+            return false;
         }
         return true;
     }
 #endif
-    (void)k;
     unimp_once(st->h264 ? "built without x264" : "built without x265");
     return false;
 }
 
-/* the source picture, padded to the coded size */
+/*
+ * Set the stream's encoders up at an IDR, in the worker; false if they
+ * cannot match the driver's stream.
+ */
+static bool stream_open(H26xStream *st, const H26xJob *job)
+{
+    unsigned k, n;
+
+    stream_close(st);
+    if (st->wpp && !enc_open(st, 0)) {
+        /* no wavefronts here: a slice a picture of its own, if it can be */
+        unimp_once("x265 without wavefronts: slices of a CTB row coded "
+                   "intra, each on its own");
+        st->wpp = false;
+        if (!st->rows_ok) {
+            return false;
+        }
+        st->rows = st->tiled = true;
+    }
+    if (st->wpp) {
+        st->nenc = 1;
+        return true;
+    }
+    n = st->tiled ? job->n : 1;
+    for (k = 0; k < n; k++) {
+        st->nenc = k + 1;
+        if (!enc_open(st, k)) {
+            stream_close(st);
+            return false;
+        }
+    }
+    return true;
+}
+
+/*
+ * A rotated source (FUNC_CFG [10:9]: 1 a quarter turn counter-clockwise,
+ * 2 clockwise): the plane of the picture, dw x dh samples of px bytes
+ * (CbCr: pairs), olofs bytes a line, from the source's of dh x dw, slofs
+ * bytes a line.
+ */
+static void rotate_plane(uint8_t *out, size_t olofs, const uint8_t *src,
+                         size_t slofs, unsigned dw, unsigned dh, unsigned rot,
+                         unsigned px)
+{
+    unsigned x, y, sx, sy, k;
+
+    for (y = 0; y < dh; y++) {
+        for (x = 0; x < dw; x++) {
+            sx = rot == 2 ? y : dh - 1 - y;
+            sy = rot == 2 ? dw - 1 - x : x;
+            for (k = 0; k < px; k++) {
+                out[y * olofs + x * px + k] = src[sy * slofs + sx * px + k];
+            }
+        }
+    }
+}
+
+/*
+ * The plain line an SCE line offset stands for: 4 pixels for every 3
+ * bytes, rounded down to 32 (HDAL's SCE line is 3/4 of the width rounded
+ * up to 32, then to 16: 720 for 960, 272 for 352).
+ */
+static unsigned sce_plain_line(unsigned lofs)
+{
+    return (lofs * 4 / 3) & ~31u;
+}
+
+/*
+ * Row r of a source plane: n plain bytes, from the plain line or (sce)
+ * from its nvt-sce.h stand-in of a pw-byte line
+ */
+static bool read_row(hwaddr a, uint8_t *row, unsigned n, bool sce,
+                     unsigned pw, bool chroma)
+{
+    g_autofree uint8_t *pk = NULL, *pl = NULL;
+
+    if (!sce) {
+        return dma_memory_read(&address_space_memory, a, row, n,
+                               MEMTXATTRS_UNSPECIFIED) == MEMTX_OK;
+    }
+    pk = g_malloc(nvt_sce_line(pw) + 2);
+    pl = g_malloc(pw + 2);
+    if (dma_memory_read(&address_space_memory, a, pk, nvt_sce_line(pw),
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        return false;
+    }
+    nvt_sce_unpack(pk, pw, pl, chroma);
+    memcpy(row, pl, MIN(n, pw));
+    return true;
+}
+
+/* the source picture, rotated as asked, padded to the coded size */
 static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
-                        uint8_t *y, uint8_t *uv)
+                        uint8_t *y, uint8_t *uv, bool standin)
 {
     uint32_t size = R(H26X_SEQ_CFG), lofs = R(H26X_SRC_LOFS);
+    uint32_t func = R(H26X_FUNC_CFG);
     unsigned dw = MIN(size & 0xFFFF, w), dh = MIN(size >> 16, h);
     unsigned ylofs = (lofs & 0xFFFF) * 4, clofs = (lofs >> 16) * 4, r, x;
-    bool swap = R(H26X_FUNC_CFG) & FUNC_SRC_CBCR_SWAP;
+    unsigned rot = (func & FUNC_SRC_ROTATE) >> 9;
+    unsigned sw = rot ? dh : dw, sh = rot ? dw : dh;    /* the source's */
+    bool swap = func & FUNC_SRC_CBCR_SWAP;
+    hwaddr src_y = R(H26X_SRC_Y), src_c = R(H26X_SRC_C);
+    g_autofree uint8_t *sy = NULL, *suv = NULL;
 
-    if (dw < 2 || dh < 2 || ylofs < dw || clofs < dw) {
+    bool sce_y = standin && (func & FUNC_SRC_SCE_Y);
+    bool sce_c = standin && (func & FUNC_SRC_SCE_C);
+
+    if (!standin && (func & FUNC_SRC_SCE_C)) {
+        /* the plain chroma: as many plain lines down as compressed ones */
+        unsigned yl = func & FUNC_SRC_SCE_Y ? sce_plain_line(ylofs) : ylofs;
+
+        if (!ylofs || src_c < src_y) {
+            return false;
+        }
+        src_c = src_y + (src_c - src_y) / ylofs * yl;
+        clofs = sce_plain_line(clofs);
+    }
+    if (!standin && (func & FUNC_SRC_SCE_Y)) {
+        ylofs = sce_plain_line(ylofs);
+    }
+    if (dw < 2 || dh < 2 || (rot && ((dw | dh) & 1)) ||
+        ylofs < (sce_y ? nvt_sce_line(sw) : sw) ||
+        clofs < (sce_c ? nvt_sce_line(sw) : sw)) {
         return false;
+    }
+    if (rot) {
+        /* the source, then turned into the top left of the picture */
+        sy = g_malloc((size_t)sw * sh);
+        suv = g_malloc((size_t)sw * sh / 2);
+        for (r = 0; r < sh; r++) {
+            if (!read_row(src_y + (hwaddr)r * ylofs, sy + (size_t)r * sw, sw,
+                          sce_y, sw, false)) {
+                return false;
+            }
+        }
+        for (r = 0; r < sh / 2; r++) {
+            if (!read_row(src_c + (hwaddr)r * clofs, suv + (size_t)r * sw, sw,
+                          sce_c, sw, true)) {
+                return false;
+            }
+        }
+        rotate_plane(y, w, sy, sw, dw, dh, rot, 1);
+        rotate_plane(uv, w, suv, sw, dw / 2, dh / 2, rot, 2);
     }
     for (r = 0; r < h; r++) {
         uint8_t *row = y + (size_t)r * w;
 
         if (r < dh) {
-            if (dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_Y) + (hwaddr)r * ylofs, row, dw,
-                                MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            if (!rot && !read_row(src_y + (hwaddr)r * ylofs, row, dw, sce_y,
+                                  dw, false)) {
                 return false;
             }
         } else {
@@ -1634,10 +2083,8 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
         uint8_t *row = uv + (size_t)r * w;
 
         if (r < (dh + 1) / 2) {
-            if (dma_memory_read(&address_space_memory,
-                                R(H26X_SRC_C) + (hwaddr)r * clofs, row,
-                                dw & ~1u, MEMTXATTRS_UNSPECIFIED) !=
-                MEMTX_OK) {
+            if (!rot && !read_row(src_c + (hwaddr)r * clofs, row, dw & ~1u,
+                                  sce_c, dw, true)) {
                 return false;
             }
         } else {
@@ -1663,18 +2110,26 @@ static bool read_source(const uint32_t *regs, unsigned w, unsigned h,
  * The encoder's slice data under the slice header that goes out: for
  * H.264 the driver's, for H.265 one built from the driver's and the
  * encoder's.  Appends the NAL to out; false if they do not fit together.
+ *
+ * H.264: driver slice i over the encoder's slice at *pos in enc (each of
+ * x264's slices the same MBs as the driver's).  The driver's header goes
+ * out up to its deblocking syntax, then the encoder's: the decoder must
+ * filter as the encoder did for its reference to be the encoder's -- x264
+ * has no disable_deblocking_filter_idc 2 (slice edges left alone), which
+ * the driver writes for a picture of several slices.
  */
-static bool splice_avc(H26xStream *st, const H26xJob *job,
-                       const uint8_t *enc, size_t enc_len, GByteArray *out)
+static bool splice_avc(H26xStream *st, const H26xJob *job, unsigned i,
+                       const uint8_t *enc, size_t enc_len, size_t *pos,
+                       bool intra, GByteArray *out)
 {
     g_autoptr(GByteArray) drv = NULL, er = NULL;
     AvcSlice ds, es;
     BitWriter w = { .a = g_byte_array_new() };
-    size_t pos = 0, s, e, stop;
-    uint8_t nh = job->slice[0]->data[0];
+    size_t s, e, stop;
+    uint8_t nh = job->slice[i]->data[0];
 
-    if (!job_avc_slice(st, job, 0, &ds, &drv) ||
-        !nal_next(enc, enc_len, &pos, &s, &e)) {
+    if (!job_avc_slice(st, job, i, &ds, &drv) ||
+        !nal_next(enc, enc_len, pos, &s, &e)) {
         goto fail;
     }
     er = nal_rbsp(enc + s + 1, e - s - 1);
@@ -1683,32 +2138,50 @@ static bool splice_avc(H26xStream *st, const H26xJob *job,
         goto fail;
     }
     /*
-     * x264 turns deblocking off where it would change nothing (QP plus
-     * twice the smaller offset at most 15: indexA / indexB give zero
-     * thresholds; chroma's QP is no higher without a positive chroma
-     * offset), so the driver's "on" is the same there.
+     * The deblocking that goes out is x264's.  It is on where the
+     * driver's is (x264 is set up from the driver's first slice), except
+     * where it would change nothing, which x264 leaves off (QP plus twice
+     * the smaller offset at most 15).
      */
-    if (es.deblock_idc == 1 && ds.deblock_idc == 0 &&
-        ds.qp + 2 * MIN(ds.alpha, ds.beta) <= 15 &&
-        st->apps.chroma_qp_offset <= 0 && st->apps.chroma_qp_offset2 <= 0) {
-        es.deblock_idc = 0;
-        es.alpha = ds.alpha;
-        es.beta = ds.beta;
-    }
-    if (ds.slice_type != es.slice_type || ds.qp != es.qp ||
-        ds.num_ref != es.num_ref || ds.cabac_init_idc != es.cabac_init_idc ||
-        ds.deblock_idc != es.deblock_idc ||
-        (ds.deblock_idc != 1 && (ds.alpha != es.alpha ||
-                                 ds.beta != es.beta)) ||
-        ds.first_mb || es.first_mb) {
+    if ((intra ? es.slice_type != AVC_I :
+                 ds.slice_type != es.slice_type ||
+                 ds.num_ref != es.num_ref ||
+                 ds.cabac_init_idc != es.cabac_init_idc) ||
+        ds.qp != es.qp || (ds.deblock_idc == 1 && es.deblock_idc != 1) ||
+        ds.first_mb != es.first_mb) {
         goto fail;
     }
     stop = rbsp_stop_bit(er->data, er->len);
     if (stop < es.data_bit) {
         goto fail;
     }
-    /* the driver's header up to where it ends, alignment ones included */
-    bw_copy(&w, drv->data, 0, ds.data_bit);
+    if (intra) {
+        /*
+         * An I slice under the driver's P header: its fields but the
+         * slice type (7: I), without the P-only syntax (reference
+         * count, list modification, cabac_init_idc)
+         */
+        bw_copy(&w, drv->data, 0, ds.type_bit);
+        bw_ue(&w, 7);
+        bw_copy(&w, drv->data, ds.type_end, ds.p_bit);
+        bw_copy(&w, drv->data, ds.mark_bit, ds.mark_end);
+        bw_copy(&w, drv->data, ds.qp_bit, ds.db_bit);
+    } else {
+        /* the driver's header up to its deblocking syntax, the encoder's */
+        bw_copy(&w, drv->data, 0, ds.db_bit);
+    }
+    if (st->apps.deblocking_ctrl) {
+        bw_ue(&w, es.deblock_idc);
+        if (es.deblock_idc != 1) {
+            bw_se(&w, es.alpha);
+            bw_se(&w, es.beta);
+        }
+    }
+    if (st->apps.cabac) {
+        while (w.have) {
+            bw_u(&w, 1, 1);             /* cabac_alignment_one_bit */
+        }
+    }
     bw_copy(&w, er->data, es.data_bit, stop);
     bw_trailing(&w);
     nal_put(out, &nh, 1, w.a->data, w.a->len);
@@ -1726,28 +2199,29 @@ fail:
  */
 static bool splice_hevc(H26xStream *st, const H26xJob *job, unsigned i,
                         unsigned k, const uint8_t *enc, size_t enc_len,
-                        GByteArray *out)
+                        size_t *pos, bool intra, GByteArray *out)
 {
     const HevcSps *sps = &st->hsps;
     const HevcPps *pps = &st->hpps;
     g_autoptr(GByteArray) drv = NULL, er = NULL;
     HevcSlice ds, es;
     BitWriter w = { .a = g_byte_array_new() };
-    size_t pos = 0, s, e, stop;
+    size_t s, e, stop;
     const uint8_t *nh = job->slice[i]->data;
     unsigned ctbs = DIV_ROUND_UP(sps->width, 1u << sps->log2_ctb) *
                     DIV_ROUND_UP(sps->height, 1u << sps->log2_ctb);
 
     if (!job_hevc_slice(st, job, i, &ds, &drv) ||
         (!ds.rps_from_sps && !job->idr) ||
-        !nal_next(enc, enc_len, &pos, &s, &e) || e - s < 3) {
+        !nal_next(enc, enc_len, pos, &s, &e) || e - s < 3) {
         goto fail;
     }
     er = nal_rbsp(enc + s + 2, e - s - 2);
     if (!hevc_slice_parse(&es, &st->ehsps[k], &st->ehpps[k],
                           (enc[s] >> 1) & 0x3F, er->data, er->len) ||
-        (st->tiled ? es.slice_type != HEVC_I :
-                     es.slice_type != ds.slice_type) ||
+        (intra ? es.slice_type != HEVC_I :
+                 es.slice_type != ds.slice_type) ||
+        es.address != (st->tiled ? 0 : ds.address) ||
         (es.slice_type == HEVC_P && es.num_ref != 1) ||
         (es.cabac_init && !pps->cabac_init) ||
         ((es.cb_qp_offset || es.cr_qp_offset) && !pps->slice_chroma_qp) ||
@@ -1780,8 +2254,10 @@ static bool splice_hevc(H26xStream *st, const H26xJob *job, unsigned i,
         if (sps->num_rps > 1) {
             bw_u(&w, ds.rps_idx, ceil_log2(sps->num_rps));
         }
+        /* the driver's long-term pictures */
+        bw_copy(&w, drv->data, ds.lt_bit, ds.lt_end);
         if (sps->tmvp) {
-            bw_u(&w, st->tiled ? 0 : es.tmvp, 1);
+            bw_u(&w, intra ? 0 : es.tmvp, 1);
         }
     }
     if (sps->sao) {
@@ -1873,8 +2349,16 @@ typedef struct H26xWork {
     bool open;                  /* the worker sets the encoders up first */
     uint32_t bsout, room, nal_len, size;
     uint8_t *y, *uv;            /* the source, the coded size */
+    bool kept;                  /* ... which the stream's history owns */
     int qp[H26X_MAX_SLICES];
-    GByteArray *enc[H26X_MAX_SLICES];   /* each encoder's slice */
+    GByteArray *enc[H26X_MAX_SLICES];   /* each encoder's slices */
+    /* not tiled: the encoder, the chain it is rebuilt from first (IDR first) */
+    unsigned inst;
+    int32_t replay[H26X_HIST];
+    unsigned nreplay;
+    bool intra;                 /* coded intra by an encoder set up afresh */
+    int32_t id;                 /* the picture's number since the IDR */
+    bool nonref;                /* nothing refers to it */
     bool ok;
     NvtH26xDone *done;
     void *opaque;
@@ -1890,12 +2374,67 @@ static void work_free(struct H26xWork *wk)
             g_byte_array_free(wk->enc[i], true);
         }
     }
-    g_free(wk->y);
-    g_free(wk->uv);
+    if (!wk->kept) {
+        g_free(wk->y);
+        g_free(wk->uv);
+    }
     g_free(wk);
 }
 
-/* the worker: open the encoders at an IDR, then code the picture */
+/* a picture through encoder k: its slices */
+static GByteArray *enc_picture(H26xStream *st, unsigned k,
+                               const H26xPicture *pic)
+{
+#ifdef NVT_H26X_X264
+    if (st->h264) {
+        return enc264_picture(st, k, pic);
+    }
+#endif
+#ifdef NVT_H26X_X265
+    if (!st->h264) {
+        return enc265_picture(st, k, pic);
+    }
+#endif
+    return NULL;
+}
+
+/*
+ * Encoder k rebuilt at the end of a chain of pictures: the IDR and each
+ * reference after it, coded again from their sources at their QPs.  The
+ * encoders are deterministic, so its reference is then, bit for bit,
+ * what the decoder holds for the chain's last picture.
+ */
+static bool enc_rebuild(H26xStream *st, unsigned k, const int32_t *chain,
+                        unsigned n)
+{
+    unsigned i;
+
+    if (!enc_open(st, k)) {
+        return false;
+    }
+    st->nenc = MAX(st->nenc, k + 1);
+    for (i = 0; i < n; i++) {
+        const H26xNode *nd = &st->hist[chain[i] % H26X_HIST];
+        H26xPicture pic = {
+            .y = nd->y, .uv = nd->uv, .w = st->w, .h = st->h,
+            .idr = i == 0, .qp = nd->qp,
+        };
+        GByteArray *a = enc_picture(st, k, &pic);
+
+        if (!a) {
+            enc_close(st, k);
+            return false;
+        }
+        g_byte_array_free(a, true);
+        st->at[k] = chain[i];
+    }
+    return true;
+}
+
+/*
+ * The worker: open the encoders at an IDR (or rebuild the one at the
+ * picture's reference), then code the picture.
+ */
 static int work_encode(void *opaque)
 {
     H26xWork *wk = opaque;
@@ -1905,40 +2444,61 @@ static int work_encode(void *opaque)
     if (wk->open && !stream_open(st, &wk->job)) {
         return 0;
     }
-    for (k = 0; k < st->nenc; k++) {
-        g_autofree uint8_t *cy = NULL, *cuv = NULL;
+    if (!st->tiled) {
         H26xPicture pic = {
             .y = wk->y, .uv = wk->uv, .w = st->w, .h = st->h,
-            .idr = wk->job.idr || st->tiled, .qp = wk->qp[k],
+            .idr = wk->job.idr, .nonref = wk->nonref && st->h264,
+            .qp = wk->qp[0],
         };
 
-        if (st->tiled) {
-            /* this encoder's columns, a picture of their own */
-            x = st->col_x[k];
-            pic.w = st->col_w[k];
-            cy = g_malloc((size_t)pic.w * st->h);
-            cuv = g_malloc((size_t)pic.w * st->h / 2);
-            for (r = 0; r < st->h; r++) {
-                memcpy(cy + (size_t)r * pic.w, wk->y + (size_t)r * st->w + x,
-                       pic.w);
+        k = wk->inst;
+        if (wk->nreplay && !enc_rebuild(st, k, wk->replay, wk->nreplay)) {
+            return 0;
+        }
+        if (wk->intra) {
+            if (!enc_open(st, k)) {
+                return 0;
             }
-            for (r = 0; r < st->h / 2; r++) {
-                memcpy(cuv + (size_t)r * pic.w,
-                       wk->uv + (size_t)r * st->w + x, pic.w);
-            }
-            pic.y = cy;
-            pic.uv = cuv;
+            st->nenc = MAX(st->nenc, k + 1);
+            pic.idr = true;
+            pic.nonref = false;
         }
-#ifdef NVT_H26X_X264
-        if (st->h264) {
-            wk->enc[k] = enc264_picture(st, &pic);
+        wk->enc[0] = enc_picture(st, k, &pic);
+        if (!wk->enc[0]) {
+            enc_close(st, k);
+            return 0;
         }
-#endif
-#ifdef NVT_H26X_X265
-        if (!st->h264) {
-            wk->enc[k] = enc265_picture(st, k, &pic);
+        st->use[k] = ++st->uses;
+        /* x264 invalidated a picture nothing refers to: at its reference */
+        if (!pic.nonref) {
+            st->at[k] = wk->id;
         }
-#endif
+        wk->ok = true;
+        return 0;
+    }
+    for (k = 0; k < st->nenc; k++) {
+        g_autofree uint8_t *cy = NULL, *cuv = NULL;
+        /* this encoder's columns / rows, an intra picture of their own */
+        H26xPicture pic = {
+            .w = st->col_w[k], .h = st->row_h[k], .idr = true,
+            .qp = wk->qp[k],
+        };
+        unsigned y0 = st->row_y[k];
+
+        x = st->col_x[k];
+        cy = g_malloc((size_t)pic.w * pic.h);
+        cuv = g_malloc((size_t)pic.w * pic.h / 2);
+        for (r = 0; r < pic.h; r++) {
+            memcpy(cy + (size_t)r * pic.w,
+                   wk->y + (size_t)(y0 + r) * st->w + x, pic.w);
+        }
+        for (r = 0; r < pic.h / 2; r++) {
+            memcpy(cuv + (size_t)r * pic.w,
+                   wk->uv + (size_t)(y0 / 2 + r) * st->w + x, pic.w);
+        }
+        pic.y = cy;
+        pic.uv = cuv;
+        wk->enc[k] = enc_picture(st, k, &pic);
         if (!wk->enc[k]) {
             return 0;
         }
@@ -1952,6 +2512,7 @@ static void work_assemble(H26xWork *wk, GByteArray *out)
 {
     H26xStream *st = wk->st;
     unsigned i;
+    size_t pos = 0;                     /* the next of encoder 0's slices */
     bool ok = wk->ok;
 
     if (ok && wk->job.seq) {
@@ -1959,14 +2520,23 @@ static void work_assemble(H26xWork *wk, GByteArray *out)
     }
     for (i = 0; ok && i < wk->job.n; i++) {
         if (wk->h264) {
-            ok = splice_avc(st, &wk->job, wk->enc[0]->data, wk->enc[0]->len,
-                            out);
-        } else {
-            unsigned k = st->tiled ? i : 0;
+            ok = splice_avc(st, &wk->job, i, wk->enc[0]->data,
+                            wk->enc[0]->len, &pos, wk->intra, out);
+        } else if (st->tiled) {
+            size_t tpos = 0;
 
-            ok = splice_hevc(st, &wk->job, i, k, wk->enc[k]->data,
-                             wk->enc[k]->len, out);
+            ok = splice_hevc(st, &wk->job, i, i, wk->enc[i]->data,
+                             wk->enc[i]->len, &tpos, true, out);
+        } else {
+            ok = splice_hevc(st, &wk->job, i, wk->inst, wk->enc[0]->data,
+                             wk->enc[0]->len, &pos, wk->intra, out);
         }
+    }
+    if (ok && !st->tiled) {
+        size_t s, e;
+
+        /* and the encoder made no more slices than the driver */
+        ok = !nal_next(wk->enc[0]->data, wk->enc[0]->len, &pos, &s, &e);
     }
     if (!ok) {
         if (wk->ok) {
@@ -2045,9 +2615,228 @@ static void work_done(void *opaque, int ret)
     }
 }
 
+/* ---- the pictures a stream's references can be ---- */
+
+/* the picture whose reconstruction is at addr, -1 */
+static int32_t fb_find(const H26xStream *st, uint32_t addr)
+{
+    unsigned i;
+
+    for (i = 0; i < H26X_FBS; i++) {
+        if (st->fb[i].id >= 0 && st->fb[i].addr == addr) {
+            return st->fb[i].id;
+        }
+    }
+    return -1;
+}
+
+static void fb_set(H26xStream *st, uint32_t addr, int32_t id)
+{
+    unsigned i, v = 0;
+
+    for (i = 0; i < H26X_FBS; i++) {
+        if (st->fb[i].id >= 0 && st->fb[i].addr == addr) {
+            break;
+        }
+    }
+    if (i == H26X_FBS) {
+        /* a free entry, else the one holding the oldest picture */
+        for (i = 0; i < H26X_FBS; i++) {
+            if (st->fb[i].id < 0) {
+                break;
+            }
+            if (st->fb[i].id < st->fb[v].id) {
+                v = i;
+            }
+        }
+        i = i < H26X_FBS ? i : v;
+    }
+    st->fb[i].addr = addr;
+    st->fb[i].id = id;
+}
+
+static bool fb_live(const H26xStream *st, int32_t id)
+{
+    unsigned i;
+
+    for (i = 0; i < H26X_FBS; i++) {
+        if (st->fb[i].id == id) {
+            return true;
+        }
+    }
+    return id < 0;
+}
+
+/*
+ * Picture id into the history, its source kept if the stream may need it
+ * (the history then owns wk's source).  Over H26X_HIST_SAMPLES the
+ * oldest sources go, first those no picture in a frame buffer descends
+ * from.
+ */
+static void hist_add(H26xStream *st, H26xWork *wk, int32_t id, int32_t parent)
+{
+    H26xNode *nd = &st->hist[id % H26X_HIST];
+    size_t pic = (size_t)st->w * st->h, total = 0;
+    bool needed[H26X_HIST] = { false };
+    unsigned i, pass;
+    int32_t c;
+
+    g_free(nd->y);
+    g_free(nd->uv);
+    *nd = (H26xNode) { .id = id, .parent = parent, .qp = wk->qp[0] };
+    if (!st->keep) {
+        return;
+    }
+    nd->y = wk->y;
+    nd->uv = wk->uv;
+    wk->kept = true;
+    for (i = 0; i < H26X_HIST; i++) {
+        total += st->hist[i].y ? pic : 0;
+    }
+    if (total <= H26X_HIST_SAMPLES) {
+        return;
+    }
+    for (i = 0; i < H26X_FBS; i++) {
+        for (c = st->fb[i].id; c >= 0 && st->hist[c % H26X_HIST].id == c &&
+             !needed[c % H26X_HIST]; c = st->hist[c % H26X_HIST].parent) {
+            needed[c % H26X_HIST] = true;
+        }
+    }
+    for (pass = 0; pass < 2 && total > H26X_HIST_SAMPLES; pass++) {
+        while (total > H26X_HIST_SAMPLES) {
+            H26xNode *old = NULL;
+
+            for (i = 0; i < H26X_HIST; i++) {
+                if (st->hist[i].y && st->hist[i].id != id &&
+                    (pass || !needed[i]) &&
+                    (!old || st->hist[i].id < old->id)) {
+                    old = &st->hist[i];
+                }
+            }
+            if (!old) {
+                break;
+            }
+            g_free(old->y);
+            g_free(old->uv);
+            old->y = old->uv = NULL;
+            total -= pic;
+        }
+    }
+}
+
+/*
+ * The chain of references from the IDR to picture id (IDR first), if
+ * every one's source is kept and coding them again stays within
+ * H26X_REPLAY_SAMPLES; its length, or 0.
+ */
+static unsigned hist_chain(const H26xStream *st, int32_t id, int32_t *chain)
+{
+    unsigned n = 0, i;
+    int32_t c;
+
+    for (c = id; c >= 0; c = st->hist[c % H26X_HIST].parent) {
+        const H26xNode *nd = &st->hist[c % H26X_HIST];
+
+        if (n == H26X_HIST || nd->id != c || !nd->y ||
+            (uint64_t)(n + 1) * st->w * st->h > H26X_REPLAY_SAMPLES) {
+            return 0;
+        }
+        chain[n++] = c;
+    }
+    if (!n || chain[n - 1] != 0) {
+        return 0;
+    }
+    for (i = 0; i < n / 2; i++) {
+        c = chain[i];
+        chain[i] = chain[n - 1 - i];
+        chain[n - 1 - i] = c;
+    }
+    return n;
+}
+
+/*
+ * An encoder to set up afresh: one not open yet, else one at a picture no
+ * frame buffer holds, else the one used longest ago (not one at keep)
+ */
+static unsigned enc_victim(const H26xStream *st, int32_t keep)
+{
+    unsigned k, v = H26X_POOL;
+
+    for (k = 0; k < H26X_POOL; k++) {
+        if (!st->enc[k]) {
+            return k;
+        }
+    }
+    for (k = 0; k < H26X_POOL; k++) {
+        if (st->at[k] != keep && !fb_live(st, st->at[k])) {
+            return k;
+        }
+    }
+    for (k = 0; k < H26X_POOL; k++) {
+        if (st->at[k] != keep && (v == H26X_POOL || st->use[k] < st->use[v])) {
+            v = k;
+        }
+    }
+    return v == H26X_POOL ? 0 : v;
+}
+
+/*
+ * The whole-picture encoder for a picture referring to picture ref (the
+ * picture is in the history and the frame buffers already):
+ *  - one whose reference ref is -- unless coding the picture on it would
+ *    lose the only encoder at a ref that stays in a frame buffer and may
+ *    be referred to again (the parameter sets allow more than the last
+ *    reference; x265: any picture not reconstructed over it; x264: one
+ *    reconstructed into another buffer, a picture nothing refers to
+ *    being invalidated);
+ *  - else one rebuilt at ref from the pictures since the IDR, while their
+ *    sources are kept and the rebuild stays within its budget;
+ *  - else (wk->intra) one set up afresh that codes the picture as its
+ *    first, intra: an I slice under the driver's header, which decodes
+ *    as the picture whatever the reference; the encoder is then at it.
+ */
+static void enc_plan(H26xStream *st, H26xWork *wk, int32_t ref)
+{
+    unsigned k, n = 0, at = 0;
+    bool keep;
+
+    wk->nreplay = 0;
+    wk->intra = false;
+    for (k = 0; k < st->nenc && k < H26X_POOL; k++) {
+        if (st->enc[k] && st->at[k] == ref) {
+            at = n++ ? at : k;
+        }
+    }
+    /*
+     * Only a stream whose parameter sets allow references other than the
+     * last (st->keep) can come back to ref once a later picture is one
+     */
+    keep = st->keep && fb_live(st, ref) && (!st->h264 || !wk->nonref);
+    if (n && (!keep || n > 1)) {
+        wk->inst = at;
+        return;
+    }
+    wk->inst = enc_victim(st, n ? ref : -1);
+    wk->nreplay = wk->h->no_rebuild ? 0 : hist_chain(st, ref, wk->replay);
+    if (!wk->nreplay) {
+        wk->intra = true;
+    }
+}
+
 /*
  * The main loop's part: the driver's headers, the stream, the source.
  * True if the picture goes to the worker.
+ *
+ * A stream not tiled follows its pictures as references: the frame
+ * buffer each was reconstructed into (REC_Y; with rec_flag only when
+ * PIC_CFG bit 4 says it is written: a picture nothing refers to, in
+ * temporal layers, writes none) and the picture it referred to.  A
+ * picture is coded by an encoder whose reference is the picture in the
+ * frame buffer at REF_Y -- what the driver's slice header makes the
+ * decoder's -- and one is rebuilt there when none is (temporal layers,
+ * long-term references).  x264 invalidates a picture nothing refers to
+ * once coded and stays at its reference; x265 cannot, so an x265 stream
+ * of layers rebuilds an encoder for most pictures.
  */
 static bool work_setup(H26xWork *wk)
 {
@@ -2055,13 +2844,19 @@ static bool work_setup(H26xWork *wk)
     NvtH26x *h = wk->h;
     H26xStream *st;
     unsigned i;
+    int32_t ref = -1;
+    bool rec;
 
     if (!job_read(regs, wk->h264, &wk->job)) {
         unimp_once("no slice header list");
         return false;
     }
-    if (R(H26X_FUNC_CFG) & (FUNC_SRC_COMPRESS | FUNC_SRC_DIRECT)) {
-        unimp_once("a compressed or direct source");
+    if (R(H26X_FUNC_CFG) & FUNC_SRC_DIRECT) {
+        unimp_once("a direct source");
+        return false;
+    }
+    if ((R(H26X_FUNC_CFG) & FUNC_SRC_ROTATE) == FUNC_SRC_ROTATE) {
+        unimp_once("rotation 3");
         return false;
     }
     st = wk->st = stream_get(h, R(H26X_BSDMA), wk->h264);
@@ -2085,33 +2880,66 @@ static bool work_setup(H26xWork *wk)
             }
         }
         st->broken = true;              /* until the encoders are up */
+        hist_clear(st);
         if (st->h264) {
             st->w = st->asps.mb_w * 16;
             st->h = st->asps.mb_h * 16;
             st->tiled = false;
+            st->rows = false;
+            /* x264 can rebuild a picture it invalidated: layers of two */
+            st->keep = st->asps.num_ref_frames > 1;
         } else {
             st->w = st->hsps.width;
             st->h = st->hsps.height;
             st->tiled = st->hpps.tiles;
+            st->rows = !st->tiled && wk->job.n > 1;
+            st->wpp = false;
+            st->keep = st->hsps.num_rps > 1 || st->hsps.long_term;
+            st->no_tmvp = st->keep;
         }
         if (!st->w || !st->h || st->w > 8192 || st->h > 8192 ||
             (st->w | st->h) & 15) {
             return false;
         }
-        if (st->tiled ? !hevc_tiles_fit(st, &wk->job) : wk->job.n != 1) {
+        if (st->tiled ? !hevc_tiles_fit(st, &wk->job) :
+            st->h264 ? avc_slice_mbs(st, &wk->job) < 0 :
+            st->rows && !hevc_slices_rows(st, &wk->job)) {
             unimp_once(st->tiled ? "a tile layout the encoders cannot make" :
                        "a picture of several slices");
             return false;
         }
+        st->rows &= !st->wpp;
+        st->tiled |= st->rows;
+        st->nslices = wk->job.n;
+        st->slice_mbs = st->h264 ? avc_slice_mbs(st, &wk->job) : 0;
+        if (st->h264) {
+            g_autoptr(GByteArray) drv = NULL;
+            AvcSlice sl;
+
+            if (!job_avc_slice(st, &wk->job, 0, &sl, &drv)) {
+                return false;
+            }
+            st->db_idc = sl.deblock_idc;
+            st->db_alpha = sl.alpha;
+            st->db_beta = sl.beta;
+        }
         wk->open = true;
+        wk->inst = 0;
     } else if (st->broken || !st->nenc ||
                (st->tiled ? !hevc_tiles_addressed(st, &wk->job) :
-                wk->job.n != 1 || R(H26X_REF_Y) != st->last_rec)) {
-        /* the decoder's reference is not the encoder's */
+                st->h264 ? avc_slice_mbs(st, &wk->job) != (int)st->slice_mbs :
+                wk->job.n != st->nslices)) {
         st->broken = true;
         return false;
+    } else if (!st->tiled) {
+        ref = fb_find(st, R(H26X_REF_Y));
+        if (ref < 0) {
+            unimp_once("a reference no picture of the stream was coded "
+                       "into");
+            st->broken = true;
+            return false;
+        }
     }
-    st->last_rec = R(H26X_REC_Y);
     for (i = 0; i < wk->job.n; i++) {
         if (!job_qp(st, &wk->job, i, &wk->qp[i])) {
             st->broken = true;
@@ -2120,9 +2948,21 @@ static bool work_setup(H26xWork *wk)
     }
     wk->y = g_malloc((size_t)st->w * st->h);
     wk->uv = g_malloc((size_t)st->w * st->h / 2);
-    if (!read_source(regs, st->w, st->h, wk->y, wk->uv)) {
+    if (!read_source(regs, st->w, st->h, wk->y, wk->uv, wk->h->sce_standin)) {
         st->broken = true;
         return false;
+    }
+    if (!st->tiled) {
+        rec = !h->rec_flag || (R(H26X_PIC_CFG) & PIC_REC_OUT);
+        wk->id = st->next_id++;
+        wk->nonref = !rec;
+        hist_add(st, wk, wk->id, ref);
+        if (rec) {
+            fb_set(st, R(H26X_REC_Y), wk->id);
+        }
+        if (!wk->job.idr) {
+            enc_plan(st, wk, ref);
+        }
     }
     /* coming back as it should, it clears this */
     st->broken = false;

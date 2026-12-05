@@ -249,12 +249,15 @@ cp qemu/include/hw/misc/nvt-md.h    "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/nvt-ive.h   "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/nvt-cg.h    "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/nvt-h26x.h  "$QEMU_DIR/include/hw/misc/"
+cp qemu/include/hw/misc/nvt-h26xdec-check.h "$QEMU_DIR/include/hw/misc/"
+cp qemu/include/hw/misc/nvt-sce.h   "$QEMU_DIR/include/hw/misc/"
 cp qemu/hw/misc/nvt-dai.c           "$QEMU_DIR/hw/misc/"
-cp qemu/hw/misc/nvt-engine.c        "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/nvt-engine.c qemu/hw/misc/nvt-vpe-pix.c.inc "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-gm2d.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-hdmi.c          "$QEMU_DIR/hw/misc/"
-cp qemu/hw/misc/nvt-h26xdec.c       "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/nvt-h26xdec.c qemu/hw/misc/nvt-h26xdec-check.c "$QEMU_DIR/hw/misc/"
 cp qemu/hw/display/nvt-lcd300.c     "$QEMU_DIR/hw/display/"
+cp qemu/hw/display/nvt-lcd210.c     "$QEMU_DIR/hw/display/"
 cp qemu/hw/display/nvt-ide.c        "$QEMU_DIR/hw/display/"
 cp qemu/hw/display/nvt-dsi.c        "$QEMU_DIR/hw/display/"
 cp qemu/hw/timer/nvt-timer.c        "$QEMU_DIR/hw/timer/"
@@ -270,10 +273,17 @@ cp qemu/hw/misc/nvt-adc.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-ddrc.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-gzip.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-hwcopy.c        "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/nvt-tse.c           "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/nvt-arb.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-vcap316.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/nvt-ir.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/gpio/nvt-gpio.c          "$QEMU_DIR/hw/gpio/"
 cp qemu/hw/rtc/nvt-rtc.c            "$QEMU_DIR/hw/rtc/"
+cp qemu/hw/rtc/rsm4337.c            "$QEMU_DIR/hw/rtc/"
+# Xiongmai's NA51103 / NA51068 board chips: PoE PSE, HDMI receiver, 1-Wire
+cp qemu/hw/misc/poe-pse.c qemu/hw/misc/lt8619c.c qemu/hw/misc/ds18b20.c \
+   qemu/hw/misc/at24c-blocks.c \
+                                    "$QEMU_DIR/hw/misc/"
 cp qemu/hw/ssi/nvt-flash.c          "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/ssi/nvt-spi.c            "$QEMU_DIR/hw/ssi/"
 cp qemu/hw/sd/nvt-sdio.c            "$QEMU_DIR/hw/sd/"
@@ -1026,10 +1036,12 @@ config NOVATEK
     select USB_XHCI_SYSBUS
     select SSI
     select DDC
+    select BITBANG_I2C
+    select DS1338
 KCONFIG
     echo "  hw/arm/Kconfig: added NOVATEK"
 else
-    for sym in A9MPCORE ARM_GIC PL310 PTIMER SERIAL_MM UNIMP HISI_MISC SD USB_EHCI_SYSBUS HISI_I2C AHCI_SYSBUS SDHCI AT24C USB_XHCI_SYSBUS SSI DDC; do
+    for sym in A9MPCORE ARM_GIC PL310 PTIMER SERIAL_MM UNIMP HISI_MISC SD USB_EHCI_SYSBUS HISI_I2C AHCI_SYSBUS SDHCI AT24C USB_XHCI_SYSBUS SSI DDC BITBANG_I2C DS1338; do
         if ! sed -n '/^config NOVATEK$/,/^$/p' "$QEMU_DIR/hw/arm/Kconfig" | \
                 grep -q "select $sym\$"; then
             sed -i "/^config NOVATEK\$/,/^\$/{/depends on TCG \&\& ARM\$/a\\    select $sym
@@ -1038,11 +1050,22 @@ else
         fi
     done
 fi
-for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c; do
+for f in misc/nvt-top misc/nvt-cg misc/nvt-wdt misc/nvt-otp misc/nvt-pwm misc/nvt-crypto misc/nvt-hash misc/nvt-rsa misc/nvt-media misc/nvt-pixel misc/nvt-gfx misc/nvt-ai misc/nvt-md misc/nvt-ive misc/nvt-audio misc/nvt-dai misc/nvt-engine misc/nvt-hdmi display/nvt-lcd300 display/nvt-lcd210 display/nvt-ide display/nvt-dsi timer/nvt-timer timer/nvt-fttmr010 timer/nvt-hrtimer gpio/nvt-ftgpio010 i2c/nvt-ftiic010 dma/nvt-ftdmac030 dma/nvt-ftdmac020 ssi/nvt-ftssp010 misc/nvt-na51068-misc misc/nvt-adc misc/nvt-ddrc misc/nvt-hwcopy misc/nvt-h26xdec-check misc/nvt-tse misc/nvt-arb misc/nvt-vcap316 misc/nvt-ir gpio/nvt-gpio rtc/nvt-rtc ssi/nvt-flash ssi/nvt-spi sd/nvt-sdio net/nvt-eqos usb/nvt-usb i2c/nvt-i2c misc/poe-pse misc/lt8619c misc/ds18b20 misc/at24c-blocks rtc/rsm4337; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"
         echo "  hw/${f%/*}/meson.build: added ${f#*/}.c"
+    fi
+done
+# The board chips Xiongmai's Novatek boards share with other families: the
+# BM8563 (pcf8563) and ES8310 (es8311.c) of the RV11xx boards, built for
+# NOVATEK as well (a source set takes a file once, whichever symbol adds it)
+for f in rtc/rk-pcf8563 audio/rk-es8311; do
+    if ! grep -q "CONFIG_NOVATEK', if_true: files('${f#*/}.c')" \
+            "$QEMU_DIR/hw/${f%/*}/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('${f#*/}.c'))" \
+            >> "$QEMU_DIR/hw/${f%/*}/meson.build"
+        echo "  hw/${f%/*}/meson.build: ${f#*/}.c for NOVATEK too"
     fi
 done
 # NA51068's GM2D
@@ -1054,10 +1077,28 @@ fi
 # The H.26x engine codes its pictures with x264 / x265 when pkg-config
 # finds them, and writes filler slices when it does not (nvt-h26x.c).
 # (The defines reach every system_ss file; only nvt-h26x.c looks.)
+# Two meson features, auto by default: configure -Dx264=disabled builds
+# without one even when it is installed, -Dx264=enabled insists on it.
+if ! grep -q "^option('x264'" "$QEMU_DIR/meson_options.txt"; then
+    cat >> "$QEMU_DIR/meson_options.txt" <<'MESON'
+option('x264', type : 'feature', value : 'auto',
+       description: 'libx264: Novatek H.264 encoder pictures (nvt-h26x)')
+option('x265', type : 'feature', value : 'auto',
+       description: 'libx265: Novatek H.265 encoder pictures (nvt-h26x)')
+MESON
+    echo "  meson_options.txt: added x264, x265"
+fi
+# A tree from before the options looks the libraries up unconditionally.
+if grep -q "^nvt_x26\([45]\) = dependency('x26[45]', required: false)$" \
+        "$QEMU_DIR/hw/misc/meson.build"; then
+    sed -i "s/^nvt_x26\([45]\) = dependency('x26\([45]\)', required: false)$/nvt_x26\1 = dependency('x26\2', required: get_option('x26\2'))/" \
+        "$QEMU_DIR/hw/misc/meson.build"
+    echo "  hw/misc/meson.build: x264 / x265 follow their options"
+fi
 if ! grep -q "'nvt-h26x.c'" "$QEMU_DIR/hw/misc/meson.build"; then
     cat >> "$QEMU_DIR/hw/misc/meson.build" <<'MESON'
-nvt_x264 = dependency('x264', required: false)
-nvt_x265 = dependency('x265', required: false)
+nvt_x264 = dependency('x264', required: get_option('x264'))
+nvt_x265 = dependency('x265', required: get_option('x265'))
 nvt_h26x = [files('nvt-h26x.c')]
 if nvt_x264.found()
   nvt_h26x += [nvt_x264, declare_dependency(compile_args: '-DNVT_H26X_X264')]

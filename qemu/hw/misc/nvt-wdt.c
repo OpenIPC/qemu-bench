@@ -13,15 +13,20 @@
  *   0x80 REC       reset counters, 0x84 UDATA user word
  *
  * The count runs at 12 MHz / 1024 up to (MSB << 12) | 0xFFF, so the
- * driver's (t * 11718) >> 12 gives a t-second timeout.  The kernel's
+ * driver's (t * 11718) >> 12 gives a t-second timeout.  NA51090 / NA51103
+ * (and the other plat-xxx wdt_reg.h with WDT_SOURCE_CLOCK 12 MHz >> 11) count
+ * at half that, 12 MHz / 2048: their machines set "prescaler" to 2048, or
+ * the kernel's 80 s default would expire after 40.  The kernel's
  * restart hook (plat-na51089/reset.c) writes 0x5a960112, 0x5a960113 and
  * then MANUAL = 1: that manual reset is how "reboot" leaves the guest.
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/ptimer.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -45,7 +50,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtWdtState, NVT_WDT)
 #define STS_EN          (1u << 30)
 #define STS_EXPIRED     (1u << 31)
 
-#define WDT_FREQ        (12000000 / 1024)
+#define WDT_CLOCK       12000000
 
 struct NvtWdtState {
     SysBusDevice parent_obj;
@@ -57,6 +62,7 @@ struct NvtWdtState {
     uint32_t sts;
     uint32_t rec;
     uint32_t udata;
+    uint32_t prescaler;     /* 12 MHz / this: 1024, or 2048 on NA51103 */
 };
 
 static uint32_t nvt_wdt_limit(NvtWdtState *s)
@@ -196,7 +202,11 @@ static void nvt_wdt_realize(DeviceState *dev, Error **errp)
 
     s->ptimer = ptimer_init(nvt_wdt_expired, s, PTIMER_POLICY_LEGACY);
     ptimer_transaction_begin(s->ptimer);
-    ptimer_set_freq(s->ptimer, WDT_FREQ);
+    if (s->prescaler != 1024 && s->prescaler != 2048) {
+        error_setg(errp, "nvt-wdt: prescaler must be 1024 or 2048");
+        return;
+    }
+    ptimer_set_freq(s->ptimer, WDT_CLOCK / s->prescaler);
     ptimer_transaction_commit(s->ptimer);
 }
 
@@ -214,10 +224,15 @@ static const VMStateDescription vmstate_nvt_wdt = {
     }
 };
 
+static const Property nvt_wdt_properties[] = {
+    DEFINE_PROP_UINT32("prescaler", NvtWdtState, prescaler, 1024),
+};
+
 static void nvt_wdt_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, nvt_wdt_properties);
     dc->realize = nvt_wdt_realize;
     device_class_set_legacy_reset(dc, nvt_wdt_reset);
     dc->vmsd = &vmstate_nvt_wdt;
