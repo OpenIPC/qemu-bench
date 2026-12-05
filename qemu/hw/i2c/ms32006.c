@@ -815,6 +815,13 @@ static int ingenic_ms32006_post_load(void *opaque, int version_id)
         m->done = 0;
         m->queued = 0;
         m->lost = 0;
+        /*
+         * that model paused a run under a stop bit; this one drops the
+         * run at the stop write, which a loaded stream never makes
+         */
+        if (ms_stopped(s, i)) {
+            ms_drop_run(s, i);
+        }
     }
     if (coil) {
         if (coil != IRCUT_MASK) {
