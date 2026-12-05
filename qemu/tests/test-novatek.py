@@ -11435,18 +11435,25 @@ def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
     YUV420 SCE buffers: FUNC_CFG bits 2 / 3, line offsets of 3/4 of the
     width, the chroma that many lines down; the buffer holds the picture
     in the nvt-sce.h stand-in both chips' captures write (the machines set
-    sce-standin), which comes out as the picture it stands for.  standin
-    (NA51068's nt98323, the encoder at v): the SCE cases only."""
+    sce-standin), which comes out as the picture it stands for.  And H.264
+    from the source as the chips hold HDAL's YUV420, chroma pairs Cr first
+    (NV21, crcb()), with FUNC_CFG bit 17 -- the SDK's SourceCbCrIv, "0:
+    CbCr, 1: CrCb", which the drivers set: it decodes to the right
+    colours.  standin (NA51068's nt98323, the encoder at v): the SCE cases
+    only."""
     print('%s: H.26x encoder pictures' % ('nt98323' if standin else 'nt98332'))
     w, h, qp, n = 320, 240, 26, 3
     src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
                                   0x2700000, 0x2710000, 0x2720000)
     have = shutil.which('ffmpeg')
-    for h264, sce in (((True, True), (False, True)) if standin else
-                      ((True, False), (False, False), (True, True),
-                       (False, True))):
+    for h264, sce, iv in (((True, True, False), (False, True, False))
+                          if standin else
+                          ((True, False, False), (False, False, False),
+                           (True, True, False), (False, True, False),
+                           (True, False, True))):
         name, prop = ('H.264', 'x264') if h264 else ('H.265', 'x265')
         name += ' SCE' if sce else ''
+        name += ' CrCb (FUNC_CFG bit 17)' if iv else ''
         lofs = w * 3 // 4 if sce else w
         if not venc_codes(qemu, prop):
             print('  %s: built without %s, skipped' % (name, prop))
@@ -11462,7 +11469,7 @@ def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
             else:
                 frames.append(y + uv)
                 qt.write(sy, y)
-                qt.write(sy + w * h, uv)
+                qt.write(sy + w * h, crcb(uv) if iv else uv)
             if h264:
                 mbw, mbh = w // 16, h // 16
                 heads = [venc_avc_slice(k, i * 8 * mbw, qp, 2)
@@ -11483,7 +11490,8 @@ def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
                     0x034: rec + (~k & 1) * 0x40000,
                     0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
                     0x084: (lofs // 4) << 16 | lofs // 4,
-                    0x0A0: (1 if h264 else 0) | (0xC if sce else 0),
+                    0x0A0: (1 if h264 else 0) | (0xC if sce else 0) |
+                           (1 << 17 if iv else 0),
                     0x0A8: h << 16 | w,
                     0x0B4: 0x10 | (k > 0)}     # reconstruction out, P
             for off, val in regs.items():
