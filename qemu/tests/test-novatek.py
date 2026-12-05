@@ -8846,6 +8846,89 @@ def test_h26xdec_check_h264(qemu, machine, dec):
 
 
 
+def test_nt98332_dec_sub(qemu):
+    """NA51103's reduced copy (0x1894..0x18A0) as h26xdec.ko programs it:
+    the ratio code in [11:8] (0 1/4, 1 1/2), bit 12 compressed (the
+    nvt-sce.h stand-in the VPE reads as its source format 3), Y / UV at
+    0x1898 / 0x189C, line offsets in 0x18A0."""
+    print('nt98332: the decoder\'s reduced copy')
+    if not h26xdec_decodes(qemu):
+        print('  skipped: built without libavcodec')
+        return
+    qt = QTest(qemu, 'nt98332', ['-d', 'guest_errors',
+                                 '-global', 'nvt-h26xdec.check=off'])
+    dec = NA51103_DEC
+    ll, desc, bs, pic, sub = (0x01000000, 0x01010000, 0x01020000,
+                              0x01100000, 0x01200000)
+    suv = sub + 0x8000
+    idr = fake_ipcam().H264Pattern(64, 48).picture()[0]
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(ctrl, stride):
+        qt.write(sub, b'\xEE' * 0x10000)
+        qt.write(bs, idr)
+        qt.write(desc, struct.pack('<III', 1, bs, len(idr)))
+        regs = {0x1004: 3 << 4 | 2 << 20, 0x1008: 64 << 16 | 64,
+                0x102C: desc, 0x1030: len(idr), 0x1040: pic,
+                0x1044: pic + 64 * 48, 0x1894: ctrl, 0x1898: sub,
+                0x189C: suv, 0x18A0: stride}
+        qt.write(ll, cmd(0xC, 0, ll + 8) +
+                 b''.join(cmd(0, o, v) for o, v in regs.items()) +
+                 cmd(0, 0x103C, 0xFF) + cmd(0, 0x1000, 2) +
+                 cmd(0xC, 0, 0xFFFFFFF0))
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(dec + 0x103C, 0x1F)
+        qt.writel(dec + 0x1848, 1)
+
+    def pack(row, units, b):
+        """nvt-sce.h: stand-in unit i holds plain unit ceil(i * W / N)."""
+        w = len(row) // b
+        return b''.join(row[min(-(-i * w // units), w - 1) * b:][:b]
+                        for i in range(units))
+
+    try:
+        job(0x101, 48)
+        y = qt.read(pic, 64 * 48)
+        c = qt.read(pic + 64 * 48, 64 * 24)
+        half = [bytes(y[128 * r + 2 * x] for x in range(32))
+                for r in range(24)]
+        chalf = [b''.join(c[128 * r + 4 * x:][:2] for x in range(16))
+                 for r in range(12)]
+        check('1/2 (0x101): 32x24 of the 64x48 picture at the line offset '
+              '0x18A0 gives, nothing past its width',
+              b''.join(qt.read(sub + 48 * r, 48) for r in range(24)),
+              b''.join(h + b'\xEE' * 16 for h in half))
+        check('its UV at 0x189C, 12 rows of 16 pairs',
+              b''.join(qt.read(suv + 48 * r, 32) for r in range(12)),
+              b''.join(chalf))
+        check('and no 25th row', qt.read(sub + 48 * 24, 48), b'\xEE' * 48)
+        job(0x1101, 32)
+        check('compressed (bit 12): each row the 24-byte stand-in of '
+              'nvt_sce_line(32), line offset 32',
+              b''.join(qt.read(sub + 32 * r, 32) for r in range(24)),
+              b''.join(pack(h, 24, 1) + b'\xEE' * 8 for h in half))
+        check('its UV rows the stand-in of 16 pairs in 12, at 0x189C',
+              b''.join(qt.read(suv + 32 * r, 32) for r in range(12)),
+              b''.join(pack(h, 12, 2) + b'\xEE' * 8 for h in chalf))
+        job(0x001, 32)
+        check('1/4 (code 0): 16x12',
+              qt.read(sub, 17) + qt.read(sub + 32 * 11, 1) +
+              qt.read(sub + 32 * 12, 1),
+              bytes(y[4 * x] for x in range(16)) + b'\xEE' +
+              bytes([y[64 * 44]]) + b'\xEE')
+        job(0x101, 16)
+        check('a line offset short of the copy\'s width: nothing written',
+              qt.read(sub, 32), b'\xEE' * 32)
+        check('and it is logged', 'line offsets 16 / 16, short of 32'
+              in qemu_log(qt), True)
+    finally:
+        qt.close()
+
+
 class Rbsp:
     """Exp-Golomb reader over a NAL unit's payload (emulation removed)."""
 
@@ -11838,6 +11921,7 @@ def run(args, tmp):
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_nt98332_dec_sub(args.qemu_aarch64)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
         test_cvbs(args.qemu_aarch64, 'nt98332', 0x2F0820000, 0x2F0840000,
