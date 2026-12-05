@@ -1176,6 +1176,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51068", true);
     qdev_prop_set_bit(dev, "hevc-16x2", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_H26XDEC_BASE, 1);
