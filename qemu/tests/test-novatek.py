@@ -8763,9 +8763,11 @@ def test_h26xdec_check_h264(qemu, machine, dec):
     def cmd(op, off, val):
         return struct.pack('<II', (op << 28) | off, val)
 
-    def job(au, out, poc, refs=(), muts=()):
-        """One picture as open_h26xdec programs it: out the buffer index,
-        refs the table entries (buffer index, poc) list 0 names in order."""
+    def job(au, out, poc, refs=(), muts=(), old_poc=False):
+        """One picture as the vendor h26xdec programs it: out the buffer
+        index, refs the table entries (buffer index, poc) list 0 names in
+        order; an entry's POC word is top | bottom << 16 (old_poc: top and
+        bottom in words 0 and 1, as open_h26xdec writes them)."""
         y = frames[out]
         qt.write(bs, au)
         qt.write(desc, struct.pack('<III', 1, bs, len(au)))
@@ -8773,7 +8775,8 @@ def test_h26xdec_check_h264(qemu, machine, dec):
         t = b''
         for i in range(16):
             a, p = ents[min(i, len(ents) - 1)]
-            t += struct.pack('<5I', p, p, a >> 3, (a + 64 * 48) >> 3,
+            w0, w1 = (p, p) if old_poc else (p // 2, p & 0xFFFF | p << 16)
+            t += struct.pack('<5I', w0, w1, a >> 3, (a + 64 * 48) >> 3,
                              (a + 0x8000) >> 3)
         qt.write(tbl, t)
         qt.write(lst, bytes(range(len(refs))) + bytes(0x6C - len(refs)))
@@ -8830,6 +8833,14 @@ def test_h26xdec_check_h264(qemu, machine, dec):
               (4, 0x80000000 | 0x1030))
         check('the stream goes on from the last good IDR: its P is done',
               job(p1, 1, 2, [(0, 0)]), ok)
+        check('the next P naming it with the POC word: done',
+              job(p2, 2, 4, [(1, 2)]), ok)
+        job(idr, 3, 0)
+        job(p1, 4, 2, [(3, 0)])
+        check('the same P with the POCs in words 0 / 1 (open_h26xdec\'s '
+              'layout): an error, 0x1098 names 0x1024',
+              job(p2, 5, 4, [(4, 2)], old_poc=True),
+              (4, 0x80000000 | 0x1024))
     finally:
         qt.close()
 
