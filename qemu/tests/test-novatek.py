@@ -7515,19 +7515,21 @@ def test_nt98323_display(qemu, tmp):
             return tuple(px[(y * 320 + x) * 3:(y * 320 + x) * 3 + 3])
         check('timing generator on: plane 0 RGB888, red left, blue right',
               (pixel(40, 120), pixel(280, 120)), ((255, 0, 0), (0, 0, 255)))
-        # NV12 3 pixels wide: a CbCr row is 4 bytes (the last pair whole),
-        # so row 1 (lines 2, 3) starts 4 bytes in: red / green, then blue
+        # 4:2:0 3 pixels wide: a chroma row is 4 bytes (the last pair
+        # whole), so row 1 (lines 2, 3) starts 4 bytes in: red / green, then
+        # blue; the pairs (Cb, Cr) Cr first, as NA51068 holds them (crcb())
         red, green, blue = (90, 240), (54, 34), (240, 110)
         qt.write(fb, bytes([128] * 12))
-        qt.write(fb + 0x100, bytes(red + green + blue + blue))
+        qt.write(fb + 0x100, crcb(bytes(red + green + blue + blue)))
         qt.writel(NA51068_LCD + 0x014, fb + 0x100)
         qt.writel(NA51068_LCD + 0x018, 4 << 16 | 3)
         qt.writel(NA51068_LCD + 0x034, 1 << 31 | 9)
-        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-nv12.ppm'),
+        size, px = screendump_ppm(mon, os.path.join(tmp, 'lcd-nv21.ppm'),
                                   320 * 240 * 3)
         def hue(p):
             return max(range(3), key=lambda i: p[i])
-        check('NV12, odd width: CbCr rows a rounded-up width apart',
+        check('4:2:0 (NV21), odd width: chroma rows a rounded-up width '
+              'apart, the right colours',
               [hue(pixel(x, y)) for y in (0, 2) for x in (0, 2)],
               [0, 1, 2, 2])
         # palette formats (as both chips' vendor flcd300 programs them):
@@ -8174,7 +8176,8 @@ def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
     pl, wb, wb2 = ram + 0x1000000, ram + 0x1100000, ram + 0x1200000
     dw, dh = 64, 32
     try:
-        # channel 0: a 64x32 4:2:0 picture whose samples all differ
+        # channel 0: a 64x32 4:2:0 picture whose samples all differ, its
+        # chroma pairs Cr first as both chips hold them (crcb())
         Y = [[(x * 3 + y * 7) & 0xFF for x in range(dw)] for y in range(dh)]
         C = [[(x * 5 + y * 11 + 64) & 0xFF for x in range(dw)]
              for y in range(dh // 2)]
@@ -8207,7 +8210,9 @@ def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
             for ox in range(x0, x0 + n):
                 sx, sy = src(ox, oy)
                 ux, uy = src(ox & ~1, oy)
-                out += bytes([C[uy // 2][(ux & ~1) + (ox & 1)], Y[sy][sx]])
+                # U (even ox) is the pair's second byte, V its first
+                out += bytes([C[uy // 2][(ux & ~1) + 1 - (ox & 1)],
+                              Y[sy][sx]])
             return bytes(out)
 
         def half(ox, oy):
@@ -8248,7 +8253,8 @@ def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
             qt.step(20 * 1000 * 1000)
             check('4:2:0: Y row 0 at (4, 2)', qt.read(wb2 + 2 * 40 + 4, 32),
                   bytes(Y[0][x * 2] for x in range(32)))
-            check('CbCr row 1 (buffer rows 2, 3) from the even pixels',
+            check('chroma row 1 (buffer rows 2, 3) from the even pixels, '
+                  'Cr first as channel 0\'s',
                   qt.read(wb2 + 0x1000 + 1 * 40 + 4, 32),
                   bytes(v for x in range(0, 32, 2)
                         for v in (C[0][x * 2], C[0][x * 2 + 1])))
@@ -8329,7 +8335,7 @@ def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
         quad = [(81, 90, 240), (145, 54, 34), (41, 240, 110), (235, 128, 128)]
         Yq = bytes(quad[(x >= 32) + 2 * (y >= 16)][0]
                    for y in range(dh) for x in range(dw))
-        Cq = bytes(quad[(x >= 32) + 2 * (y >= 8)][1 + (x & 1)]
+        Cq = bytes(quad[(x >= 32) + 2 * (y >= 8)][2 - (x & 1)]   # Cr Cb
                    for y in range(dh // 2) for x in range(dw))
         qt.write(pl, Yq + Cq)
         regs = [(0x51C, 480 << 16 | 720), (0x540, 0),
