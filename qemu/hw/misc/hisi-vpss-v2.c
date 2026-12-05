@@ -126,6 +126,29 @@ static const V2Layout v2_layouts[] = {
         { 0x010, 0x0b8, 0x0bc, 0x0c0, -1 },
         { 0x014, 0x0c4, 0x0c8, 0x0d0, -1 },
     } },
+    /*
+     * Hi3536CV100 (hi3536c_vpss.ko's VPSS_HAL_*, 0x13110000, SPI 37): the
+     * CV200's MMIO (0x2fc the first node, 0x300 START, 0x304 status, 0x308
+     * clear; VPSS_DRV_IsWrongInt as there) but the node's ID at 0x0f4 and
+     * its mask at 0x0fc.  The source's size at 0x00c (SetSrcImgSize), its
+     * Y / C / strides at 0x02c / 0x030 / 0x034 (SetCurAddr; 0x024 / 0x028
+     * are compression headers).  The HAL's jump tables take the channels
+     * out of order: channel 0 size 0x0b8, picture 0x0c4..0x0cc; 1: 0x0a0,
+     * 0x0a4..0x0ac; 2: 0x070, 0x074..0x07c; 3: 0x088, 0x08c..0x094.
+     * Channel 0's enable is CTRL (0x000, VPSS_HAL_SetCtrl) bit 0 (vigil's
+     * nodes: 0x00002001, the 640x360 picture in channel 0, each channel's
+     * own control word 0); which bits the others take was not seen: they
+     * run when their picture has an address (en -1).  A source VDEC gave
+     * in 64x16 tiles (0x020 bit 6) is hisi-vdec's stand-in, lines at the
+     * stride 0x034 says, so it is read as any other.
+     */
+    [2] = { 0x0f4, 0x0fc, V2_NEXT, V2_START, V2_INT_STATUS, V2_INT_CLR,
+            V2_INT_RAW, 0x00c, 0x02c, 0x030, 0x034, 0x000, {
+        { 0x0b8, 0x0c4, 0x0c8, 0x0cc, 0 },
+        { 0x0a0, 0x0a4, 0x0a8, 0x0ac, -1 },
+        { 0x070, 0x074, 0x078, 0x07c, -1 },
+        { 0x088, 0x08c, 0x090, 0x094, -1 },
+    } },
 };
 
 #define v2_chn (s->lay->chn)

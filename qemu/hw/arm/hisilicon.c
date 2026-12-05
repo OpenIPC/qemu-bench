@@ -4881,6 +4881,13 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * only bits 6 / 10 set, a 128 MiB NAND dump probed as SPI NOR,
      * found nothing, and `nand read` had no device. */
     .sysstat_nand_strap = 1u << 8,
+    /* Its NVRs' SPI NAND: a Winbond W25N01GV (64 spare bytes a page).  The
+     * vendor U-Boots' tables have no GigaDevice GD5F (the hisi-fmc
+     * default): Dahua's NVR2XXX-W-4KS2 and another vendor's 2018 U-Boot
+     * found no NAND and called through an empty mtd op.  Both list the
+     * W25N01GV, as the SDK's does. */
+    .fmc_nand_jedec     = 0xEFAA21,
+    .fmc_nand_oob_size  = 64,
 
     .dma_base           = 0x10060000,       /* hi3536c.dtsi hidmac */
     .dma_type           = "hisi-regbank",
@@ -4941,15 +4948,15 @@ static const HisiSoCConfig hi3536cv100_soc = {
     /* GPIO0..13: 14 PL061 banks at 0x12150000, 64 KiB apart -- the base
      * table in Dahua's hi3536c U-Boot (NVR2XXX-W-4KS2 V3.216, dh_gpio).
      * Neither the vendor nor the OpenIPC hi3536c.dtsi has GPIO nodes, so
-     * the shared interrupt is not from a source: SPI 31 is one this
-     * machine leaves free.  GPIO13_5 is the reset button on Dahua's
+     * the shared interrupt is not from a source: SPI 44 is one neither
+     * tree uses (31, first picked, is the VEDU's).  GPIO13_5 is the reset button on Dahua's
      * NVR2X-4KS3 board, active low: read as 0 for the whole autoboot
      * countdown, U-Boot erases the config partitions and resets, again
      * and again.  Pulled high, as the board's pull-up has it. */
     .gpio_base          = 0x12150000,
     .gpio_stride        = 0x10000,
     .gpio_count         = 14,
-    .gpio_irq           = 31,
+    .gpio_irq           = 44,
     .gpio_input_high    = { [13] = 1u << 5 },
 
     /* VOU: hi3536c.dtsi vou@13020000, interrupts <0 30 4> (OpenIPC
@@ -4974,6 +4981,28 @@ static const HisiSoCConfig hi3536cv100_soc = {
     .aiao_base          = 0x13140000,
     .aiao_irq           = 40,
     .aiao_clk_hz        = 500000000,
+    /* VDEC: hi3536c.dtsi vdec@13100000, "vdm" <0 21 4>, "scd" <0 23 4>
+     * (SCD window at +0xc000); hi3536c_vfmw.ko is the DV100's HAL
+     * (VDMHAL / H264HAL / HEVCHAL_V400R001), so hisi-vdec runs it as is.
+     * Its resets are CRG 0xe8 bits 8 (VDH), 10 (SCD), 11 (global), each
+     * acknowledged in CRG 0x158 (bits 10, 9, 11): VDMHAL_V400R001_ResetVdm,
+     * ResetSCD, ResetGlb poll there. */
+    .vdec_irq           = 21,
+    .vdec_scd_irq       = 23,
+    .crg_rst_sta_offset = 0x158,
+    .crg_rst_sta        = { 0xe8 << 16 | 8 << 8 | 10, 0xe8 << 16 | 10 << 8 | 9,
+                            0xe8 << 16 | 11 << 8 | 11 },
+    /* VGS: hi3536c.dtsi vgs@13080000, <0 35 4>; hi3536c_vgs.ko's
+     * VGS_HAL_* use the DV100's registers (node ID 0xf4, mask 0xfc, next
+     * 0x2fc, START 0x300, status 0x304, clear 0x308): layout 1. */
+    .vgs_irq            = 35,
+    .vgs_layout         = 1,
+    /* VPSS: hi3536c.dtsi vpss@13110000, "vpss0" <0 37 4>.  Unlike the
+     * DV100's, a node engine of its own (hi3536c_vpss.ko's VPSS_HAL_*;
+     * the VGS takes only the tasks VPSS_COMM_SubmitVgsNode hands it):
+     * hisi-vpss-v2 layout 2. */
+    .vpss_v2_irq        = 37,
+    .vpss_v2_layout     = 2,
 
     /*
      * The U-Boot first stage (the vendor's start.S, lowlevel_init_v300.c
@@ -4983,14 +5012,15 @@ static const HisiSoCConfig hi3536cv100_soc = {
      * start_ddr_training() sets the CPU and core voltages on PWM0/1 (SVB),
      * starts the PHY's hardware training (PHY INITCTRL, DDRC +0xc004, which
      * clears when it is done) and waits for the DMC's self-refresh status
-     * (DDRC +0x294 bit 0).
+     * (DDRC +0x294 bit 0).  CRG 0x158 holds the VDEC's reset
+     * acknowledgements above too, in bits 9..11.
      */
     .crg_pll_lock_offset = 0x158,
     .crg_pll_lock_bits  = 0xff,
     .crg_sel_sta        = { 0x50 },     /* CRG21 reads back CRG20 */
     .reg_presets        = { { 0x12118294, 0x00000001 } },
 
-    .num_regbanks       = 11,
+    .num_regbanks       = 14,
     .regbanks           = {
         { "hisi-dmac",       0x10060000, 0x1000  },
         { "hisi-cipher",     0x11030000, 0x10000 },
@@ -5000,6 +5030,9 @@ static const HisiSoCConfig hi3536cv100_soc = {
         { "hisi-vou",        0x13020000, 0x10000 },
         { "hisi-jpgd",       0x13070000, 0x10000 },
         { "hisi-tde",        0x13050000, 0x10000 },
+        { "hisi-vdec",       0x13100000, 0x10000 },
+        { "hisi-vgs",        0x13080000, 0x10000 },
+        { "hisi-vpss",       0x13110000, 0x10000 },
         { "hisi-gmac1",      0x100a1000, 0x1000  },  /* HIGMAC1 stub
                                                        — DT ethernet@100a1000,
                                                        responds 0 so the
@@ -6455,6 +6488,22 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->fmc_flash_cs && fmc_type && !strcmp(fmc_type, "hisi-sfc350") &&
             object_property_get_uint(OBJECT(fmc), "flash-cs", NULL) == 0xff) {
             qdev_prop_set_uint8(fmc, "flash-cs", c->fmc_flash_cs);
+        }
+        /*
+         * The SoC's boards' SPI NAND, unless -global hisi-fmc.nand-jedec
+         * chose one (globals are set when the device is created, so they
+         * read back here); its spare size with it, unless -global
+         * hisi-fmc.nand-oob-size moved that off the default (128).
+         */
+        if (c->fmc_nand_jedec &&
+            (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc")) &&
+            object_property_get_uint(OBJECT(fmc), "nand-jedec", NULL) == 0) {
+            qdev_prop_set_uint32(fmc, "nand-jedec", c->fmc_nand_jedec);
+            if (object_property_get_uint(OBJECT(fmc), "nand-oob-size",
+                                         NULL) == 128) {
+                qdev_prop_set_uint32(fmc, "nand-oob-size",
+                                     c->fmc_nand_oob_size);
+            }
         }
 
         /*

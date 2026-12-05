@@ -51,8 +51,15 @@
  *                      at once: decoded pictures need none)
  *   0x008 BASIC_CFG0   [19:0] macroblocks - 1
  *   0x00c BASIC_CFG1   [3:0] standard; bit 29 set: the picture goes out as
- *                      lines (VDEC's VIDEO_FORMAT_LINEAR, the default), else
- *                      in the vendor's tiles, which are not modelled
+ *                      lines (VDEC's VIDEO_FORMAT_LINEAR, the DV100's
+ *                      default), else in the vendor's 64x16 tiles
+ *                      (VIDEO_FORMAT_TILE_64x16, the CV100's default:
+ *                      YSTRIDE then strides a row of tiles, 16 lines).
+ *                      Tiles are not modelled: such a picture is written as
+ *                      lines too, YSTRIDE / 16 apart -- a stand-in, not
+ *                      the silicon's layout: hisi-vpss-v2 (CV100) reads a
+ *                      tiled source as these lines (its stride register
+ *                      says the line's); hisi-vgs still skips one
  *   0x010 AVM_ADDR     the picture message: H.264 word 9, H.265 word 63
  *                      point at the first slice message
  *   0x014 VAM_ADDR     the report ("up message"), four words per slice:
@@ -267,6 +274,7 @@ struct HisiVdecState {
     uint32_t regs[VDEC_SIZE / 4];
     bool scd_pending;
     bool repair;                /* the VDH job is a repair */
+    bool tiles_logged;          /* the tiled stand-in said once */
     uint32_t vdh_jobs, scd_jobs, pictures;
     VdecRing ring[VDEC_RINGS];
     uint32_t tick;
@@ -879,13 +887,14 @@ static void hisi_vdec_vdh_run(HisiVdecState *s)
         }
         return;
     }
-    if (!(*reg(s, VDH_CFG1) & VDH_CFG1_LINEAR)) {
+    if (!(*reg(s, VDH_CFG1) & VDH_CFG1_LINEAR) && !s->tiles_logged) {
         qemu_log_mask(LOG_UNIMP, "hisi-vdec: tiled output (CFG1 %08x) is "
-                      "not modelled, picture not written\n",
+                      "written as lines, the models' stand-in\n",
                       *reg(s, VDH_CFG1));
-        return;
+        s->tiles_logged = true;
     }
 
+    /* lines: YSTRIDE is a line's 16 times over, linear or a tile row */
     hisi_vdec_decode(s, r, hevc, addr, n, *reg(s, VDH_YSTADDR),
                      *reg(s, VDH_YSTADDR) + *reg(s, VDH_UVOFFSET),
                      *reg(s, VDH_YSTRIDE) / 16);

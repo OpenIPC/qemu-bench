@@ -14,6 +14,12 @@ board would.  U-Boot comes from --uboot, or is unpacked from the flash at
 xmuart=0 keeps the console on:
 
     qemu-boot/uboot-env.py nor.bin xmuart=0
+
+Xiongmai's Hi3536C NVRs (NBD8025R-PL) keep the env at 0x40000 and a
+u-boot-z whose LZMA body starts at 0x4a00:
+
+    qemu-boot/uboot-env.py --offset 0x40000 --size 0x10000 --uboot-at 0x4a00 \
+        nor.bin xmuart=0 xmauto=1
 """
 import argparse
 import lzma
