@@ -16,7 +16,7 @@ mean [35:24], beta [47:36], conv bias [59:48]), a 16-bit bias slot a set
 without BN, the 16-bit saturation after the eltwise-out scale, the leaky
 slope, 8-bit outputs rounded a second time; max pooling, the eltwise add,
 scale-up, deconvolution and a two-job list (a depthwise layer's shape).
-NUE2's YUV 4:2:0 to planar BGR with scaling and the mean is checked
+NUE2's YUV 4:2:0 (NV12, NV21) to planar BGR with scaling and the mean is checked
 against its documented assumptions (hw/misc/nvt-ai.c).  The idle bits
 kdrv_ai polls: CNN 0x214 bit 16, NUE2 0x0F0 bit 31, NUE 0x1AC bit 15.
 
@@ -467,6 +467,13 @@ def test_nue2(qt):
     print('nvt-ai103: NUE2')
     nue2 = Eng(qt, NUE2, 73, 0x03C, 0x040, 0x014)
     check('idle (0x0F0 bit 31)', bool(nue2.r(0x0F0) & 1 << 31), True)
+    nue2_yuv(nue2, qt, False)
+    nue2_yuv(nue2, qt, True)
+
+
+def nue2_yuv(nue2, qt, nv21):
+    """YUV 4:2:0 to BGR, scaled, minus the mean; NV21 (YUV mode 1, bit 21):
+    V before U in the chroma plane."""
     rng = random.Random(7)
     iw, ih, ow, oh = 16, 12, 6, 5
     yp = bytes(rng.randrange(256) for _ in range(iw * ih))
@@ -481,8 +488,8 @@ def test_nue2(qt):
         row = []
         for x in range(iw):
             Y = yp[y * iw + x]
-            u = uv[(y // 2) * iw + (x & ~1)] - 128
-            v = uv[(y // 2) * iw + (x | 1)] - 128
+            u = uv[(y // 2) * iw + (x & ~1) + nv21] - 128
+            v = uv[(y // 2) * iw + (x & ~1) + (not nv21)] - 128
             row.append((clamp8(Y + ((359 * v + 128) >> 8)),
                         clamp8(Y - ((88 * u + 183 * v + 128) >> 8)),
                         clamp8(Y + ((454 * u + 128) >> 8))))
@@ -506,19 +513,20 @@ def test_nue2(qt):
                 out.append(max(-128, min(127, v)))
         refs.append(out)
     regs = {
-        0x004: 1 | 2 | 1 << 14, 0x008: a_y, 0x00C: a_uv,
+        0x004: 1 | 2 | 1 << 14 | nv21 << 21, 0x008: a_y, 0x00C: a_uv,
         0x018: a_o[0], 0x01C: a_o[1], 0x020: a_o[2],
         0x024: iw, 0x028: iw, 0x030: ow, 0x034: ow, 0x038: ow,
         0x044: iw | ih << 16, 0x058: ow | oh << 16, 0x05C: 1 | 1 << 16,
         0x060: mean[0] | mean[1] << 8 | mean[2] << 16,
     }
     st, irq = nue2.run(prog(regs) + [0])
-    check('YUV 4:2:0 16x12 -> BGR 6x5 - mean: list end, SPI 73',
+    fmt = 'NV21' if nv21 else 'NV12'
+    check('%s 16x12 -> BGR 6x5 - mean: list end, SPI 73' % fmt,
           (bool(st & 1 << 8), irq), (True, True))
     for oc, name in enumerate('BGR'):
         got = list(struct.unpack('<%db' % (ow * oh),
                                  qt.read(a_o[oc], ow * oh)))
-        check('output %d (%s), signed' % (oc, name), got, refs[oc])
+        check('%s output %d (%s), signed' % (fmt, oc, name), got, refs[oc])
 
 
 def test_nue(qt):

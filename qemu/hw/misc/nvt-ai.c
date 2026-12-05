@@ -492,15 +492,21 @@ static uint8_t clamp8(int v)
  * model writes R, G, B to outputs 0, 1, 2; NA51103's B, G, R, which is
  * what its models' mean coefficients say (coefficient 0 is ImageNet's
  * blue mean, 104, in the stock App's face detector) and what puts the
- * colours in the order the first convolution reads them.
+ * colours in the order the first convolution reads them.  NA51103's
+ * function register has a YUV mode (bits 21..23): 1 is NV21, V before U
+ * in the chroma plane (the NT9832x SDK's kflow_ai_builtin.c sets it for
+ * "YUV420_NV21" input, and the AHB80N04R-MH-V3's libvendor_ai for its
+ * pictures); the other values are not known.
  */
 typedef struct {
     uint32_t wmask, hmask, max;
-    bool bgr;
+    bool bgr, yuv_mode;
 } Nue2Var;
 
-static const Nue2Var nue2_na51089 = { 0x7FF, 0xFFF, 2048, false };
-static const Nue2Var nue2_na51103 = { 0x1FFF, 0x1FFF, 8192, true };
+static const Nue2Var nue2_na51089 = { 0x7FF, 0xFFF, 2048, false, false };
+static const Nue2Var nue2_na51103 = { 0x1FFF, 0x1FFF, 8192, true, true };
+
+#define NUE2_YUV_MODE(f)    (((f) >> 21) & 7)
 
 static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
                      const Nue2Var *nv)
@@ -519,9 +525,10 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
     g_autofree uint8_t *rgb = NULL, *mean = NULL, *line = NULL;
     g_autofree uint8_t *uvl = NULL, *outl = NULL;
     uint32_t x, y;
+    unsigned yuv_mode = nv->yuv_mode ? NUE2_YUV_MODE(func) : 0;
 
     if ((func & NUE2_UNSUPPORTED) || (fmt != 0 && fmt != 3) ||
-        (fmt == 0) != !!(func & NUE2_YUV2RGB)) {
+        (fmt == 0) != !!(func & NUE2_YUV2RGB) || yuv_mode > 1) {
         qemu_log_mask(LOG_UNIMP, "nvt-ai: NUE2 function 0x%x\n", func);
         return;
     }
@@ -547,8 +554,8 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
                 return;
             }
             for (x = 0; x < iw; x++) {
-                int yy = line[x], u = uvl[x & ~1u] - 128;
-                int v = uvl[x | 1] - 128;
+                int yy = line[x], u = uvl[(x & ~1u) | yuv_mode] - 128;
+                int v = uvl[(x & ~1u) | !yuv_mode] - 128;
 
                 /* full-range BT.601 */
                 dst[3 * x] = clamp8(yy + ((359 * v + 128) >> 8));
