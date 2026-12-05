@@ -15,7 +15,7 @@
 # environment as on a camera. Four changes to the root, and only these:
 # root's password is 12345 (an unclaimed camera streams nothing, and is
 # claimed here as the Ingenic twin's test claims it), majestic.yaml turns
-# the 640x360 second stream on and logs at debug level, S31codec sets the
+# the second stream on at its automatic size and logs at debug level, S31codec sets the
 # main stream's codec (--codec) after the first-boot customizer, which
 # sets its own (the PE3020-W's: H.264), and rc.local mirrors
 # the syslog, where majestic logs, to the console the checks read.
@@ -24,6 +24,9 @@
 #   - majestic reaches the first frame ("anyka: first frame") and never
 #     logs "Cannot start SDK" or a stuck encoder ("no encoder interrupt");
 #   - the settings schema offers the codecs the encoder has, and no other;
+#   - the second stream, left at its automatic size, is the largest of the
+#     frame's shape the sub channel takes: 640x360 on the EV200, whose sub
+#     scaler is 640 wide (OpenIPC/majestic#424), 800x448 on the EV300;
 #   - the main stream is in the codec asked for, by ffprobe (H.264 on the
 #     EV200 whatever is asked: its 8290 has no HEVC);
 #   - 50 pictures of each RTSP stream decode, by ffmpeg's own count, with
@@ -131,6 +134,12 @@ esac
 # the EV200's 8290 has no HEVC, the EV300's Allegro core has both
 # (OpenIPC/majestic#417). Asked for H.265 on the EV200, majestic puts the
 # saved value back to its default and streams H.264.
+# The second stream's automatic size: the EV200's sub channel is 640 wide, so
+# its 16:9 frame is 640x360 there; elsewhere 800x448 (OpenIPC/majestic#424)
+case $SOC in
+ev200) SUB_AUTO=640x360 ;;
+*) SUB_AUTO=800x448 ;;
+esac
 case $SOC in
 ev200) OFFERED=h264
        if [ "$CODEC" = h265 ]; then PROBED=h264; fi ;;
@@ -187,7 +196,6 @@ system:
   logLevel: debug
 video1:
   enabled: true
-  size: 640x360
 jpeg:
   enabled: true
 nightMode:
@@ -549,6 +557,13 @@ codecs_offered() {
     [ "$got" = "$OFFERED" ] ||
         { echo "    (video0.codec offers '${got:-nothing}', not '$OFFERED')"; return 1; }
 }
+sub_auto() {
+    local got
+    got=$(timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/stream=1")
+    [ "$got" = "$SUB_AUTO" ] ||
+        { echo "    (second stream at its automatic size: '${got:-nothing}', not $SUB_AUTO)"; return 1; }
+}
 no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
@@ -562,6 +577,7 @@ if [ $fail = 0 ]; then
     check "main stream is $PROBED" main_codec
     check 'main stream decodes (50 pictures)' decodes stream=0
     check 'second stream decodes (50 pictures)' decodes stream=1
+    check "second stream's automatic size is $SUB_AUTO" sub_auto
     check '/image.jpg is a JPEG of the main stream' snapshot
     check 'the ISP reports its exposure (isp_again on /metrics)' reports_exposure
     check 'day under the default light' night_becomes 0 60

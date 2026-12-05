@@ -128,6 +128,10 @@
  * driver) is not applied; nor are the other
  * statistics (AWB, AF, 3D-NR motion), which stay zero.
  *
+ * The EV200's sub channel is at most 640 pixels wide (its scaler's line
+ * buffer): wider, and the core completes no more frames, as the V3089-V2 did
+ * (OpenIPC/majestic#424).
+ *
  * Not modelled: the image processing itself, the 3D-NR reference reads and
  * writes, OSD, channel 3
  * (EV300's driver turns it off with a frame-control byte of 0; anything else
@@ -239,7 +243,7 @@ struct AkIspState {
     uint32_t fps;
     bool ev300;
     DeviceState *sensor;
-    bool warned_crop, warned_sensor, warned_ctrl, warned_ch3;
+    bool warned_crop, warned_sensor, warned_ctrl, warned_ch3, warned_sub;
     /*
      * "stuck-busy", fault injection (qom-set while the guest runs, not
      * migrated): STATUS bit 14, ISP_UNDER_WORKING, reads set, as for a core
@@ -839,6 +843,28 @@ static void ak_isp_frame(void *opaque)
         s->cur = n;
     }
 
+    /*
+     * EV200: the sub channel's scaler line buffer is 640 pixels.  A wider
+     * sub picture (enabled for this buffer) is not scaled: the core stops
+     * completing frames, and stays so (OpenIPC/majestic#424: 800x448 on a
+     * V3089-V2 stalled the ISP until a reboot; the stock libplat_vi refuses
+     * a sub channel wider than 640).
+     */
+    if (!s->ev300 && (sub_enables(s) & (1u << s->cur)) &&
+        channel_on(s, 1)) {
+        uint32_t sw, sh;
+
+        channel_size(s, true, &sw, &sh);
+        if (sw > 640) {
+            if (!s->warned_sub) {
+                qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: EV200 sub channel "
+                              "%ux%u is wider than its 640-pixel scaler: no "
+                              "frames\n", sw, sh);
+                s->warned_sub = true;
+            }
+            return;
+        }
+    }
     pattern_prepare(s, fw);
     ak_isp_light_frame(s);
     if (write_channel(s, s->cur, false, fw, fh)) {

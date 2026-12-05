@@ -20,7 +20,8 @@ driver (branch anyka-ak3918ev300 of OpenIPC's kernel, release b0956f0):
   - the table is fetched at REG_UPDATE, not when the frame is written;
   - UV_MODE clear gives I420 at the U and V addresses;
   - a sensor held in reset, or never set up, sends no frames;
-  - EV200: enables in GEN_CTRL, its smaller table, I420;
+  - EV200: enables in GEN_CTRL, its smaller table, I420, and a sub channel
+    no wider than its 640-pixel scaler;
   - the AE statistics beside each frame (the raw histogram and its sum the
     in-kernel 3A reads, OpenIPC/majestic#420), at each buffer's address,
     and the picture, lit by "light" x the sensor's rows / VTS x gain.
@@ -424,6 +425,20 @@ def main():
         got = q.readl(0x08000000 + 0x0C)
         check(got == 0x60 << 4,
               'EV200: DAC divider 0x60 kept, its valid bit cleared (0x%x)' % got)
+
+        # the sub channel's 640-pixel scaler (OpenIPC/majestic#424)
+        for sw, sh, frames in ((640, 360, True), (800, 448, False)):
+            q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21)     # stopped
+            t.size(True, sw, sh)
+            t.load(q)
+            q.writel(ISP + REG_UPDATE, 1)
+            q.writel(ISP + STATUS, 0xffff)
+            q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21 | ISP_ENABLE)
+            step(q, 1000000000 // 15 + 1000)
+            got = q.readl(ISP + STATUS) & 1
+            check(bool(got) == frames, 'EV200: a %dx%d sub channel %s' % (
+                sw, sh, 'completes frames' if frames
+                else 'is wider than the scaler: no frames'))
     finally:
         q.close()
 
