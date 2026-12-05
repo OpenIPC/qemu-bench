@@ -875,9 +875,11 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
     unsigned st = 1u << extract32(conv0, 4, 2), kw, kh, hkw, hkh;
     unsigned sacc = extract32(conv0, 20, 3);
     unsigned pt, pb, pl, pr, ph, pw, s, c, ky, kx, oy, ox;
+    uint32_t xmax, chunk;
     size_t nw;
     g_autofree uint8_t *wb = NULL;
     g_autofree int32_t *xp = NULL;
+    g_autofree int32_t *acc = NULL;
 
     if (sel >= ARRAY_SIZE(cnn_ker) || st > 4 || !sets ||
         (sacc && !cv->shift_acc)) {
@@ -926,37 +928,56 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
             }
         }
     }
+    /*
+     * Products accumulate in 32 bits, as many input channels at a time as
+     * cannot overflow (|weight| <= 2048, |input| <= xmax), then go into the
+     * 64-bit sums: exact, and the inner loop vectorises.
+     */
+    for (c = 0, xmax = 1; c < (unsigned)in->c * ph * pw; c++) {
+        xmax = MAX(xmax, (uint32_t)abs(xp[c]));
+    }
+    chunk = MAX(1u, (uint32_t)(INT32_MAX / (2048ull * xmax * kh * kw)));
+    acc = g_new(int32_t, (size_t)out->h * out->w);
     out->v = g_new0(int64_t, (size_t)out->c * out->h * out->w);
     for (s = 0; s < sets; s++) {
         int64_t *o = out->v + (size_t)s * out->h * out->w;
+        unsigned c0;
 
-        for (c = 0; c < in->c; c++) {
-            const int32_t *ip = xp + (size_t)c * ph * pw;
+        for (c0 = 0; c0 < in->c; c0 += chunk) {
+            size_t i, n = (size_t)out->h * out->w;
 
-            for (ky = 0; ky < kh; ky++) {
-                for (kx = 0; kx < kw; kx++) {
-                    int32_t w = cnn_w12(wb, (((size_t)s * in->c + c) * kh +
-                                             ky) * kw + kx);
+            memset(acc, 0, n * sizeof(*acc));
+            for (c = c0; c < in->c && c < c0 + chunk; c++) {
+                const int32_t *ip = xp + (size_t)c * ph * pw;
 
-                    if (!w) {
-                        continue;
-                    }
-                    for (oy = 0; oy < out->h; oy++) {
-                        const int32_t *row = ip + (size_t)(oy * st + ky) * pw +
-                                             kx;
-                        int64_t *orow = o + (size_t)oy * out->w;
+                for (ky = 0; ky < kh; ky++) {
+                    for (kx = 0; kx < kw; kx++) {
+                        int32_t w = cnn_w12(wb, (((size_t)s * in->c + c) * kh +
+                                                 ky) * kw + kx);
 
-                        if (st == 1) {
-                            for (ox = 0; ox < out->w; ox++) {
-                                orow[ox] += (int64_t)w * row[ox];
-                            }
-                        } else {
-                            for (ox = 0; ox < out->w; ox++) {
-                                orow[ox] += (int64_t)w * row[ox * st];
+                        if (!w) {
+                            continue;
+                        }
+                        for (oy = 0; oy < out->h; oy++) {
+                            const int32_t *row = ip + (size_t)(oy * st + ky) *
+                                                 pw + kx;
+                            int32_t *arow = acc + (size_t)oy * out->w;
+
+                            if (st == 1) {
+                                for (ox = 0; ox < out->w; ox++) {
+                                    arow[ox] += w * row[ox];
+                                }
+                            } else {
+                                for (ox = 0; ox < out->w; ox++) {
+                                    arow[ox] += w * row[ox * st];
+                                }
                             }
                         }
                     }
                 }
+            }
+            for (i = 0; i < n; i++) {
+                o[i] += acc[i];
             }
         }
     }
