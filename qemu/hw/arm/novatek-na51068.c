@@ -1090,6 +1090,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
      */
     dev = qdev_new("nvt-lcd300");
     qdev_prop_set_bit(dev, "vtc", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "lcd300", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_LCD300_BASE, 1);

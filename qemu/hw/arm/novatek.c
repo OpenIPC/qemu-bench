@@ -4730,7 +4730,11 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e.irq]);
     }
 
-    dev = sysbus_create_simple("nvt-lcd300", NA51103_IO(0x00800000), pic[18]);
+    dev = qdev_new("nvt-lcd300");
+    qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00800000));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[18]);
     dev = qdev_new("nvt-hdmi");
     object_property_add_child(OBJECT(machine), "hdmi", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
