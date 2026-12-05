@@ -48,6 +48,10 @@
 #     0 (the tuning's night style), /night/off brings it back, and both
 #     streams survive the switches (OpenIPC/majestic#423), and image.mirror
 #     survives them, though a style reloads the ISP's orientation;
+#   - EV200 (OpenIPC/majestic#425): audio.volume sets the codec's analog
+#     microphone gain live, and a software boost above 50; the ADC's DC
+#     offset is there in /audio.pcm until
+#     audio.vqe's high-pass takes it out, and its AGC lifts a quiet mic;
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419).
@@ -476,6 +480,125 @@ sys.stdout.buffer.write(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math
     hz=$(tone_hz "$WORK/dac.raw" 2 8000)
     near "$hz" 440 || { echo "    (the DAC played ${hz:-nothing} Hz, not 440)"; return 1; }
 }
+# The microphone's level and DC (OpenIPC/majestic#425): two seconds of
+# /audio.pcm, raw s16le mono at 8 kHz; prints "MEAN AC_RMS_DBFS"
+pcm_stats() {
+    curl -s -m 4 -u root:12345 -o "$WORK/pcm.raw" "http://127.0.0.1:$HTTP/audio.pcm"
+    python3 - "$WORK/pcm.raw" <<'PY'
+import math, struct, sys
+d = open(sys.argv[1], 'rb').read()
+n = len(d) // 2
+s = struct.unpack('<%dh' % n, d[:2 * n])[-16000:]
+if len(s) < 8000:
+    print('0 -999')
+    sys.exit()
+m = sum(s) / len(s)
+r = math.sqrt(sum((v - m) ** 2 for v in s) / len(s))
+print('%d %.1f' % (round(m), 20 * math.log10(max(r, 1) / 32767)))
+PY
+}
+cfg() {
+    curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
+        -d "$1" "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
+}
+# waitlog COUNT_BEFORE PATTERN: until PATTERN appears past COUNT_BEFORE lines
+waitlog() {
+    for _ in $(seq 60); do
+        [ "$(grep -ac -- "$2" "$CON")" -gt "$1" ] && return 0
+        sleep 1
+    done
+    return 1
+}
+L50=
+# audio.volume, live: up to 50 the codec's analog gain, 50 being 7 of 7 (the
+# kernel's own) and 25 being 4, three steps of 3.4 dB down (the twin's model
+# of them); above 50, up to +12 dB in software, so 75 is +6 dB
+mic_gain() {
+    local m l n
+    read -r m L50 <<<"$(pcm_stats)"
+    n=$(grep -ac 'microphone level 25: analog gain 4 of 7' "$CON")
+    cfg '{"audio":{"volume":25}}'
+    waitlog "$n" 'microphone level 25: analog gain 4 of 7' ||
+        { echo "    (no live microphone level 25)"; return 1; }
+    sleep 1
+    read -r m l <<<"$(pcm_stats)"
+    python3 -c "import sys; d = $L50 - $l; sys.exit(0 if 8.7 < d < 11.7 else 1)" ||
+        { echo "    (volume 50: $L50 dBFS, 25: $l dBFS)"; return 1; }
+    n=$(grep -ac 'microphone level 75: +6.0 dB in software' "$CON")
+    cfg '{"audio":{"volume":75}}'
+    waitlog "$n" 'microphone level 75: +6.0 dB in software' ||
+        { echo "    (no live microphone level 75)"; return 1; }
+    sleep 1
+    read -r m l <<<"$(pcm_stats)"
+    python3 -c "import sys; d = $l - $L50; sys.exit(0 if 4.5 < d < 6.5 else 1)" ||
+        { echo "    (volume 50: $L50 dBFS, 75: $l dBFS)"; return 1; }
+}
+# and the boost raises the sound, not the offset: at 100 without audio.vqe
+# the -630 would be -2500 multiplied as it came; it is taken out first. The
+# tone is at -9 dBFS, so +12 dB saturates it: it rises, but by less
+boost_no_dc() {
+    local m l n
+    n=$(grep -ac 'microphone level 100: +12.0 dB in software' "$CON")
+    cfg '{"audio":{"volume":100}}'
+    waitlog "$n" 'microphone level 100: +12.0 dB in software' ||
+        { echo "    (no live microphone level 100)"; return 1; }
+    sleep 2
+    read -r m l <<<"$(pcm_stats)"
+    [ "${m#-}" -le 40 ] || { echo "    (DC $m at volume 100)"; return 1; }
+    python3 -c "import sys; d = $l - $L50; sys.exit(0 if 6 < d < 12.5 else 1)" ||
+        { echo "    (volume 50: $L50 dBFS, 100: $l dBFS)"; return 1; }
+}
+# the ADC's offset, -630 at gain 7 on a V3089-V2: there without audio.vqe
+adc_dc_raw() {
+    local m l
+    cfg '{"audio":{"volume":50}}'
+    sleep 2
+    read -r m l <<<"$(pcm_stats)"
+    [ "$m" -le -560 ] && [ "$m" -ge -700 ] ||
+        { echo "    (DC $m, not about -630)"; return 1; }
+}
+# audio.vqe with the high-pass alone: the offset goes, the tone stays
+vqe_hpf() {
+    local m l n
+    n=$(grep -ac 'Audio VQE in software' "$CON")
+    cfg '{"audio":{"vqe":true,"hpf":true,"anr":false,"agc":false}}'
+    waitlog "$n" 'Audio VQE in software' ||
+        { echo "    (majestic never started the VQE)"; return 1; }
+    sleep 2
+    read -r m l <<<"$(pcm_stats)"
+    [ "${m#-}" -le 20 ] || { echo "    (DC $m after the high-pass)"; return 1; }
+    python3 -c "import sys; sys.exit(0 if abs($l - $L50) < 1.0 else 1)" ||
+        { echo "    (the tone: $l dBFS, $L50 before)"; return 1; }
+}
+# and its AGC brings a quiet microphone up: volume 0 is 7 steps (23.8 dB)
+# down; at most +20 dB back, toward -6 dBFS
+vqe_agc() {
+    local m quiet loud n
+    cfg '{"audio":{"volume":0}}'
+    sleep 3
+    read -r m quiet <<<"$(pcm_stats)"
+    n=$(grep -ac 'Audio VQE in software' "$CON")
+    cfg '{"audio":{"agc":true,"agcTargetLevel":-6,"agcMaxGain":20,"agcNoiseFloor":-42}}'
+    waitlog "$n" 'Audio VQE in software' ||
+        { echo "    (majestic never restarted the VQE)"; return 1; }
+    sleep 6
+    read -r m loud <<<"$(pcm_stats)"
+    cfg '{"audio":{"vqe":false,"volume":50}}'
+    python3 -c "import sys; d = $loud - $quiet; sys.exit(0 if 15 < d < 21 else 1)" ||
+        { echo "    (volume 0: $quiet dBFS, with the AGC: $loud dBFS)"; return 1; }
+}
+# and with no card, a live level is nothing to set rather than a failure:
+# saving one must not rebuild the pipeline, which could not grow a codec
+volume_no_rebuild() {
+    local r n
+    r=$(grep -ac 'live setter could not carry the change' "$CON")
+    n=$(grep -ac 'applied without rebuilding the pipeline' "$CON")
+    cfg '{"audio":{"volume":30}}'
+    waitlog "$n" 'applied without rebuilding the pipeline' ||
+        { echo "    (audio.volume 30 was not applied live)"; return 1; }
+    [ "$(grep -ac 'live setter could not carry the change' "$CON")" = "$r" ] ||
+        { echo "    (the save rebuilt the pipeline)"; return 1; }
+}
 audio_refused() {
     grep -aq 'Audio is enabled but did not start' "$CON" &&
         ! grep -aq 'Audio in from' "$CON"
@@ -595,10 +718,16 @@ if [ $fail = 0 ]; then
     if [ "$SOC" = ev200 ]; then
         check 'the microphone: the stream carries the 1 kHz the ADC hears' mic_tone
         check 'the speaker: /play_audio reaches the DAC at 440 Hz' speaker_tone
+        check 'audio.volume live: 25 is 10 dB under 50 (codec), 75 6 dB over (software)' mic_gain
+        check 'audio.volume 100: the software boost leaves the DC offset out' boost_no_dc
+        check "the ADC's DC offset is there without audio.vqe" adc_dc_raw
+        check 'audio.vqe high-pass: the offset goes, the tone stays' vqe_hpf
+        check 'audio.vqe AGC: a quiet microphone comes up 15-20 dB' vqe_agc
     else
         # the PE3020-W's device tree disables the codec: the card refuses
         check 'no codec on this board: audio refused, video goes on' audio_refused
         check 'and the main stream still decodes' decodes stream=0
+        check 'audio.volume saved live: no rebuild for a codec that is not there' volume_no_rebuild
     fi
     check '/night/on: the picture goes grey' night_grey
     check '/night/off: the colour comes back' day_colour
