@@ -948,12 +948,12 @@ the chip-ID read (address write, repeated START, read), writes and reads
 that span two chunks, a NACK and its STOP, and the `i2cdetect` quick
 write.
 
-## Reolink E340 (`board=reolink-566sd664m5mp`)
+## Reolink E340 (`board=reolink-ipc-566sd664m5mp`)
 
-`-M nt98566,board=reolink-566sd664m5mp` is the Reolink E340, named by its
-hardware ID. It sets `sensor=os05a10`, `ptz=ms32006` and `lens=an41908`
-(an explicit `sensor=`, `ptz=` or `lens=`, `none` included, overrides
-them) and releases the reset key.
+`-M nt98566,board=reolink-ipc-566sd664m5mp` is the Reolink E340, named by its
+hardware ID, IPC_566SD664M5MP. It sets `sensor=os05a10`, `ptz=ms32006` and
+`lens=an41908` (an explicit `sensor=`, `ptz=` or `lens=`, `none` included,
+overrides them) and releases the reset key.
 The default is `board=none`, and only nt98566 has the option.
 
 The reset key is DSI_GPIO 1 (pin 225), active low behind a pull-up, so

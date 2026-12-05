@@ -87,7 +87,7 @@ plays the vendor drivers (docs/novatek.md):
     nothing on the bus without the option; the stock start-up writes
     reading back; a focus and a zoom burst started by VD_FZ on DSI_GPIO 3
     and timed by INTCT and the start-point waits; an end stop;
-  - board=reolink-566sd664m5mp: the reset key on DSI_GPIO 1 released and
+  - board=reolink-ipc-566sd664m5mp: the reset key on DSI_GPIO 1 released and
     the pan / tilt and lens chips attached, none of it without the option;
   - nvt-spi, the way spi-na51055.c drives it: the SPI_EN and SPICS_VALUE
     read-backs nvt_spi_setup() loops on, the "cs" line, the mode strobes
@@ -10813,8 +10813,8 @@ def test_ptz_option(qemu, qemu_aarch64):
 
 
 def test_board_e340(qemu, tmp):
-    print('board=reolink-566sd664m5mp')
-    for board, key in (('', 0), (',board=reolink-566sd664m5mp', 1)):
+    print('board=reolink-ipc-566sd664m5mp')
+    for board, key in (('', 0), (',board=reolink-ipc-566sd664m5mp', 1)):
         mon = os.path.join(tmp, 'board-mon.sock')
         qt = QTest(qemu, 'nt98566' + board,
                    ['-qmp', 'unix:%s,server=on,wait=off' % mon])

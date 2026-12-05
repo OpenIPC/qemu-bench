@@ -100,7 +100,7 @@
 #define NVT_D_GPIO(n)       (0x80 + (n))    /* nvt-gpio.h D_GPIO() */
 #define NVT_S_GPIO(n)       (0x40 + (n))    /* nvt-gpio.h S_GPIO() */
 #define NVT_DSI_GPIO(n)     (0xE0 + (n))    /* nvt-gpio.h DSI_GPIO() */
-#define NVT_BOARD_E340      "reolink-566sd664m5mp"
+#define NVT_BOARD_E340      "reolink-ipc-566sd664m5mp"
 /* CLK_EN0 bit 2, the SIE MCLK gate (na51089-clk.c "f0c00000.siemck") */
 #define NVT_CG_SIEMCLK      2
 #define NVT_IRQ_ARB         33
