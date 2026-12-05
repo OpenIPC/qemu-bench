@@ -264,8 +264,7 @@ static void ftmac_phy_reset(GmFtmac110State *s)
     memset(s->phy, 0, sizeof(s->phy));
     s->phy[0] = 0x3100;                 /* autonegotiate, 100, full */
     s->phy[1] = 0x782D;                 /* complete, link up */
-    s->phy[2] = 0x0181;
-    s->phy[3] = 0xB8A0;
+    /* the ID registers read 0 on a camera (u-boot issue #273) */
     s->phy[4] = 0x01E1;
     s->phy[5] = 0x45E1;
 }
@@ -312,14 +311,17 @@ static void ftmac_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     case R_PHYCR:
         if (val & PHYCR_READ) {
-            /* the one internal PHY, whatever the address */
+            /* the one internal PHY, at address 1; nothing else answers */
             uint32_t reg = extract32(val, 21, 5);
+            uint16_t data = extract32(val, 16, 5) == 1 ? s->phy[reg] : 0xFFFF;
 
-            val = (val & 0xFFFF0000u & ~PHYCR_READ) | s->phy[reg];
+            val = (val & 0xFFFF0000u & ~PHYCR_READ) | data;
         } else if (val & PHYCR_WRITE) {
             uint32_t reg = extract32(val, 21, 5);
 
-            if (reg == 0 && (s->regs[R_PHYWDATA / 4] & 0x8000)) {
+            if (extract32(val, 16, 5) != 1) {
+                /* no PHY there */
+            } else if (reg == 0 && (s->regs[R_PHYWDATA / 4] & 0x8000)) {
                 ftmac_phy_reset(s);
             } else if (reg == 0 || reg == 4 || reg >= 16) {
                 s->phy[reg] = s->regs[R_PHYWDATA / 4] & ~0x0200;
