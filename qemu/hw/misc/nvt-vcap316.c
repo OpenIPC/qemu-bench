@@ -1117,10 +1117,24 @@ static void sd_plane(const uint8_t *src, uint32_t cw, uint32_t chh,
 {
     int hs = 2 * (hc[0] + hc[1] + hc[2]) + hc[3];
     int vs = 2 * (vc[0] + vc[1] + vc[2]) + vc[3];
-    g_autofree int *lp = g_new(int, cw);
-    g_autofree uint8_t *hb = g_malloc((size_t)pw * chh);
+    size_t n = (size_t)cw * chh;
+    g_autofree int *lp = NULL;
+    g_autofree uint8_t *hb = NULL;
     uint32_t x, y;
 
+    /*
+     * A flat plane (a channel without video, a covered or fogged lens, the
+     * chroma of the pattern) comes out as it went in: the low-pass of equal
+     * pixels is that pixel (its taps sum to its divisor) and so is the
+     * interpolation between two of them. Not filtered, to keep a capture of
+     * several such channels from filling the main loop.
+     */
+    if (n && !memcmp(src, src + 1, n - 1)) {
+        memset(dst, src[0], (size_t)pw * ph);
+        return;
+    }
+    lp = g_new(int, cw);
+    hb = g_malloc((size_t)pw * chh);
     for (y = 0; y < chh; y++) {
         const uint8_t *line = src + (size_t)y * cw;
 
