@@ -758,25 +758,42 @@ layout (`0x00804306`, `ft_veu_core_init_mem()`), answered 0; the driver
 does not check the answer.
 
 The five numbers are the VEU's lines (SPI 4-6), SPI 9 and SPI 0: the ARC
-takes the VEU's interrupts, and the ARM hears of a finished frame from it.
-`enc.ko` maps hwirq 41 (SPI 9) for `hhe_handle_irq`, which reads PMU
-0x1DC, acts on bits 30, 7 and 0 (bit 0 a frame done), and writes the word
-back to 0x1D8 with those three cleared (`0x1` is acknowledged with `0`).
-On `ftc203` the VEU's frame done therefore sets bit 0 of that PMU word
-(`fh-v200-veu` `done-via-arc`, `fh-pmu` `veu-done-reg`), which drives
-SPI 9 while any of the three bits is set; the mailbox at 0xE7080000 keeps
-the boot and ping answers. SPI 9 is the VPU's line on FH8652, but the
-FT-C203 kernel has no `vpu.ko`: its `isp.ko` holds the VPU and requests
-SPI 7 (the ISP) and the loop buffers' 15 and 22, so on `ftc203` the VPU's
-own line is left unconnected.
+runs the VEU, and the ARM talks to it through two PMU words. FH8652's driver
+writes each job (0x3C0 bytes) into the VEU's RAM at 0xE70C7500 and rings its
+mailbox; FT-C203's `hhe_sync_fw_cfg()` copies it to DDR instead, to a buffer
+whose address it handed the ARC in `0x00804306`, and when the ARC calls back
+(`HEVC_CB`) `hhe_kickoff_fw()` writes 0 and then `0x10000` to PMU 0x1D8.
+`hhe_handle_irq`, on hwirq 41 (SPI 9), reads PMU 0x1DC, acts on bits 30, 7
+and 0 (bit 0 a frame done), and writes what it read back to 0x1D8 with
+those three cleared (`0x1` is acknowledged with `0`).
 
-The FT-C203 application still waits for its first picture in vain ("wait
-pic_start fail", `isp.ko` ioctl `0x40046906`). FH8652's `isp.ko` wakes that
-wait from its ISPP handler on the frame start, which the twin raises on
-SPI 7; FT-C203's single ISP handler (`isp_interrupt`, which also calls the
-VPU's) evidently decides differently what fired. If its load script turns
-on `cirbuf_on` as FH8652's does, its 1920x1080 stream also needs the loop
-buffer below.
+On `ftc203` the ARC stand-in (`fh-xbus`) keeps that address. Bit 16 written
+to 0x1D8 (`fh-pmu` `veu-done-reg`, "veu-kick") makes it copy the job into
+the VEU's RAM and ring the VEU, as FH8652's driver does; when the VEU is
+done (`fh-v200-veu` `done-via-arc`) it copies the job, with its results,
+back to DDR and sets 0x1DC bit 0, which drives SPI 9 while any of the three
+bits is set. A write to 0x1D8 takes out of 0x1DC the bits it leaves clear.
+Where FT-C203's driver reads the NAL table from is not known; it stays in
+the VEU's RAM. The mailbox at 0xE7080000 keeps the boot and ping answers.
+
+SPI 9 is the VPU's line on FH8652, but the FT-C203 kernel has no `vpu.ko`:
+its `isp.ko` holds the VPU and requests SPI 7 alone for the ISP (plus the
+loop buffers' 15 and 22, and the MIPI wrapper's 18). `isp_interrupt` reads
+one cause word, ISPP+0x04, and writes what it read back: bit 16 is the
+picture start the application's "wait pic_start" (ioctl `0x40046906`)
+sleeps on, bit 17 the VPU (`vpu_hook_interrupt`), bits 1 and 0 statistics.
+On `ftc203` (`fh-v200-isp` `ft-cause`) the ISPP's frame start sets bit 16
+and the VPU's interrupt, which has no line of its own there, sets bit 17 on
+its rising edge; both drive SPI 7, and no frame end is posted in ISPP+0x08,
+as nothing there takes one. Bits 1 and 0 are not modelled.
+
+The ISPP runs once ISPP+0x10 bit 0 and ISPP+0x48 bit 0 are set, as the
+FH885xV200 SDK's `Isp_PkgEnable` sets them. After FT-C203's first "wait
+pic_start fail" both read 0, so it starts the ISP some other way, not yet
+known. `-global fh-v200-isp.trace=on` prints every write the driver makes
+to the ISP, with the virtual time, which shows how. The stock application
+also turns the loop buffer on (`cirbuf_on` to `/proc/driver/vpu`) for its
+1920x1080 main stream, which needs the handshake below.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the

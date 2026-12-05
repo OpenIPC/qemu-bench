@@ -37,8 +37,10 @@ vendor drivers (docs/fullhan.md):
   - fh8852v100: its chip IDs, the timer clock the PMU's divider sets (the
     kernel's 50 MHz), and a flash read on GPIO 54 drained by the AHB DMAC
     on handshake 2 through a descriptor list;
-  - ftc203: a VEU frame done comes from PMU 0x1DC on SPI 9, acknowledged
-    at 0x1D8; fh8652 keeps it in the VEU's mailbox.
+  - ftc203: the ARC runs a VEU job the ARM staged in DDR when PMU 0x1D8
+    bit 16 rings it, copies the result back, and says so in PMU 0x1DC bit 0
+    on SPI 9, acknowledged at 0x1D8; the ISP's picture start and the VPU
+    come as bits 16 and 17 of ISPP+0x04; fh8652 keeps the mailbox.
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
@@ -895,33 +897,101 @@ def test_fh8652(qemu):
         qt.close()
 
 
+def xb_boot_venc(qt):
+    """Boot the ARC625 stand-in and open its "v_venc" vbus channel."""
+    qt.writel(PMU + 0x078, ~(1 << 22) & 0xFFFFFFFF)
+    qt.writel(PMU + 0x2010, 0)
+    qt.writel(PMU + 0x078, 0xFFFFFFFF)
+    qt.writel(PMU + 0x2010, 0x10)
+    qt.step(3000000)
+    qt.writel(PMU + 0x1F0, 0)
+    xb_send(qt, 0x10000000, 1,
+            struct.pack('<II', 0, 1) + b'v_venc'.ljust(20, b'\0'))
+    qt.step(100000)
+    return struct.unpack_from('<I', xb_recv(qt)[0][2], 4)[0]
+
+
 def test_ftc203_veu_done(qemu):
-    """FT-C203's enc.ko takes a VEU frame done from the ARC625: PMU 0x1DC
-    bit 0 on SPI 9, acknowledged by writing the word back to 0x1D8 with
-    bits 30, 7 and 0 cleared (hhe_handle_irq(), OpenIPC/qemu-bench#427)."""
-    print('ftc203: a VEU frame done through the PMU')
+    """FT-C203's enc.ko leaves the VEU to the ARC625 (OpenIPC/qemu-bench#427):
+    it stages its job in DDR, at the address 0x00804306 gave, rings the ARC
+    with bit 16 of PMU 0x1D8, and takes the frame done from PMU 0x1DC bit 0
+    on SPI 9, acknowledged by writing the word back to 0x1D8 with bits 30, 7
+    and 0 cleared."""
+    print('ftc203: a VEU job through the ARC and the PMU')
     qt = QTest(qemu, 'ftc203')
-    VEU = 0xE7080000
+    VEU, RAM, JOB = 0xE7080000, 0xE70C7500, 0xA1000000
     try:
+        ch = xb_boot_venc(qt)
+        mem = struct.pack('<I', JOB) + bytes(124)
+        xb_send(qt, 0x10000000, 2,
+                struct.pack('<III', ch, 4, 0x00804306) + mem)
+        qt.step(100000)
+        xb_recv(qt)
         qt.cmd('irq_intercept_out /machine/pmu veu-irq')
         qt.writel(VEU + 0x18, 0xFFFFFFFF)
-        # an empty job: the VEU refuses it as an overflow, and is done
-        qt.writel(VEU + 0x14, 1)
+        # an empty job, marked: the VEU refuses it as an overflow, and is done
+        qt.write(JOB, bytes(0x3BC) + b'\x5a\x5a\x5a\x5a')
+        qt.writel(PMU + 0x1D8, 0)                      # hhe_kickoff_fw()
+        qt.writel(PMU + 0x1D8, 0x10000)
+        check('the job in the VEU\'s RAM', qt.readl(RAM + 0x3BC), 0x5A5A5A5A)
+        check('not done yet', qt.readl(PMU + 0x1DC), 0)
         qt.step(2000000)
         check('0x1DC bit 0', qt.readl(PMU + 0x1DC), 1)
-        check('not in the mailbox', qt.readl(VEU + 0x00) & 1, 0)
         check('SPI 9 up', qt.irq, 1)
+        check('not in the mailbox', qt.readl(VEU + 0x00) & 1, 0)
+        check('the result back in DDR (overflow, F+0x264)',
+              qt.readl(JOB + 0x264), 1)
         st = qt.readl(PMU + 0x1DC)
         qt.writel(PMU + 0x1D8, st & ~0x40000081 & 0xFFFFFFFF)
         check('acknowledged at 0x1D8', qt.readl(PMU + 0x1DC), 0)
         check('SPI 9 down', qt.irq, 0)
+        qt.writel(PMU + 0x1D8, 0)
+        qt.writel(PMU + 0x1D8, 0x10000)
+        qt.step(2000000)
+        check('the next job sets it again', qt.readl(PMU + 0x1DC), 1)
+        # the VEU's own doorbell, rung by someone else, is not the ARC's job
+        qt.writel(PMU + 0x1D8, 0)
         qt.writel(VEU + 0x14, 1)
         qt.step(2000000)
-        check('the next frame sets it again', qt.readl(PMU + 0x1DC), 1)
+        check('a job the ARC did not start says nothing', qt.readl(PMU + 0x1DC),
+              0)
+    finally:
+        qt.close()
+
+    print('ftc203: the ISP\'s and the VPU\'s events in ISPP+0x04')
+    qt = QTest(qemu, 'ftc203')
+    ISPP, VPU, PKG = 0xE8400000, 0xEC000000, 0xA1000000
+    try:
+        qt.cmd('irq_intercept_out /machine/isp sysbus-irq')
+        qt.writel(ISPP + 0x10, 1)
+        qt.writel(ISPP + 0x48, 1)
+        qt.step(50000000)
+        check('picture start is bit 16', qt.readl(ISPP + 0x04), 0x10000)
+        check('SPI 7 up', qt.irq, 1)
+        qt.writel(ISPP + 0x04, 0x10000)
+        check('written back, it clears', qt.readl(ISPP + 0x04), 0)
+        check('SPI 7 down', qt.irq, 0)
+        qt.step(25000000)
+        check('no frame end in ISPP+0x08', qt.readl(ISPP + 0x08) & (1 << 11),
+              0)
+        qt.writel(ISPP + 0x10, 0)                      # the ISPP off again
+        qt.step(50000000)
+        qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
+        qt.write(PKG, struct.pack('<IIIIII', 0x8100003C, PKG,
+                                  0x82000022, 1, 0, 0x01000025) +
+                 struct.pack('<I', (35 << 16) | 63))
+        qt.writel(VPU + 0x0C, 0x101)
+        qt.writel(VPU + 0x0F0, PKG)
+        qt.writel(VPU + 0x04, 0x01010019)
+        qt.step(100000)
+        check('the VPU is bit 17', qt.readl(ISPP + 0x04), 0x20000)
+        qt.writel(ISPP + 0x04, 0x20000)
+        check('written back, it clears', qt.readl(ISPP + 0x04), 0)
     finally:
         qt.close()
     print('fh8652: a VEU frame done in the mailbox, as before')
     qt = QTest(qemu, 'fh8652')
+    VEU = 0xE7080000
     try:
         qt.writel(VEU + 0x18, 0xFFFFFFFF)
         qt.writel(VEU + 0x14, 1)

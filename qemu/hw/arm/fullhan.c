@@ -111,8 +111,10 @@ typedef struct FhSoCConfig {
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
     int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
-    int veu_arc_irq;            /* FT-C203: a VEU frame done through the
-                                 * ARC, PMU 0x1D8 / 0x1DC; 0: the mailbox */
+    int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
+                                 * 0x1D8 / 0x1DC, its frame done on this
+                                 * IRQ, and the ISP's and VPU's events in
+                                 * one cause word; 0: FH8652's way */
     int isp_irq;                /* fh-isp + fh-csi, FH8626V100's; 0: none */
     int pae_irq;                /* fh-pae, FH8626V100's H.264; 0: none */
     int jpeg_irq;               /* fh-jpeg, FH8626V100's; 0: none */
@@ -272,11 +274,12 @@ static const FhSoCConfig fh8658_soc = {
  * stock application drives an SC2336P (its configuration names it; the
  * APP partition also carries SC231HAI tables).
  *
- * Its enc.ko hands the VEU's interrupts to the ARC625 and takes a finished
- * frame from PMU 0x1DC on GIC SPI 9 (hwirq 41), acknowledging it at 0x1D8
- * (OpenIPC/qemu-bench#427).  That is FH8652's VPU line, but nothing in the
- * FT-C203 kernel asks for the VPU there: its isp.ko holds the VPU and
- * requests the loop buffers' 15 and 22 and the ISP's 7 only.
+ * Its enc.ko leaves the VEU to the ARC625: it rings it at PMU 0x1D8 and
+ * takes a finished frame from PMU 0x1DC on GIC SPI 9 (hwirq 41), where the
+ * ARC runs the job it staged in DDR (OpenIPC/qemu-bench#427).  That is
+ * FH8652's VPU line, but the FT-C203 kernel has no vpu.ko: its isp.ko holds
+ * the VPU and requests the loop buffers' 15 and 22 and the ISP's 7 only,
+ * and reads the ISP's and the VPU's events from one cause word.
  */
 static const FhSoCConfig ftc203_soc = {
     FH865X_COMMON,
@@ -795,7 +798,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     MemoryRegion *sram = g_new(MemoryRegion, 1);
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
-    DeviceState *pmu, *dmac, *dev, *flash, *sensor = NULL;
+    DeviceState *pmu, *dmac, *dev, *flash, *sensor = NULL, *xbus = NULL;
     DeviceState *gpio[2], *spi[3];
     Object *cpuobj;
     int n;
@@ -891,7 +894,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                          0xC0000000ULL - a));
             memory_region_add_subregion(sysmem, a, alias);
         }
-        dev = qdev_new("fh-xbus");
+        dev = xbus = qdev_new("fh-xbus");
         object_property_add_child(OBJECT(machine), "xbus", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         qdev_connect_gpio_out_named(pmu, "arc-run", 0,
@@ -922,14 +925,18 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 0, 0xEC000000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 1, 0xE7400000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 2, 0xE8700000);
-        if (c->veu_arc_irq != 9) {
-            sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0, fh_irq(fms, 9));
-        }
         dev = qdev_new("fh-v200-isp");
         object_property_add_child(OBJECT(machine), "isp", OBJECT(dev));
         object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
                                  &error_fatal);
+        qdev_prop_set_bit(dev, "ft-cause", c->veu_arc_irq != 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        if (c->veu_arc_irq) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0,
+                               qdev_get_gpio_in_named(dev, "vpu-irq", 0));
+        } else {
+            sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0, fh_irq(fms, 9));
+        }
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8400000);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0xE8500000);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 7));
@@ -944,7 +951,13 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         qdev_prop_set_bit(dev, "done-via-arc", c->veu_arc_irq != 0);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
+            /* the ARC between the ARM's PMU words and the VEU */
+            assert(xbus);
+            qdev_connect_gpio_out_named(pmu, "veu-kick", 0,
+                qdev_get_gpio_in_named(xbus, "veu-kick", 0));
             qdev_connect_gpio_out_named(dev, "arc-done", 0,
+                qdev_get_gpio_in_named(xbus, "veu-done", 0));
+            qdev_connect_gpio_out_named(xbus, "arm-veu-done", 0,
                 qdev_get_gpio_in_named(pmu, "veu-done", 0));
             qdev_connect_gpio_out_named(pmu, "veu-irq", 0,
                                         fh_irq(fms, c->veu_arc_irq));

@@ -37,13 +37,15 @@
  * the address of the firmware's sysinfo first and its doorbell after
  * ("arc-db-mask" 0xFFFFFFFF), and the ARM's IRQ is up while it is non-zero.
  *
- * FT-C203 ("veu-done-reg" 0x1D8): its enc.ko leaves the VEU's interrupts to
- * the ARC625 and takes a finished frame from a PMU word on GIC SPI 9
- * (hhe_handle_irq(), OpenIPC/qemu-bench#427).  It reads the word at 0x1DC,
- * acts on bits 30, 7 and 0 -- bit 0 a frame done -- and writes it back to
- * 0x1D8 with those three cleared, which is the word's new value.  A pulse on
- * "veu-done" (hw/misc/fh-v200-veu.c "done-via-arc") sets bit 0, and
- * "veu-irq" is up while any of the three is set.
+ * FT-C203 ("veu-done-reg" 0x1D8; OpenIPC/qemu-bench#427): its enc.ko leaves
+ * the VEU to the ARC625 and talks to it through two PMU words.  0x1D8 is
+ * the ARM's: bit 16 rings the ARC to start a job (hhe_kickoff_fw() writes 0,
+ * then 0x10000), which pulses "veu-kick" (hw/misc/fh-xbus.c).  0x1DC is the
+ * ARC's, read on GIC SPI 9 (hhe_handle_irq()): bits 30, 7 and 0, bit 0 a
+ * frame done, set by a pulse on "veu-done"; "veu-irq" is up while any of
+ * the three is set.  The driver acknowledges by writing what it read to
+ * 0x1D8 with those three cleared, so a write there takes out of 0x1DC each
+ * of them it leaves clear.
  *
  * The clock tree the kernels compute (mach-fh/clock.c).  On FH8632 and
  * FH8626V100 ("pll-scheme" 2) the timers run from PLL1 = 24 MHz * M / N /
@@ -101,6 +103,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPmuState, FH_PMU)
 #define PMU_DB_TO_ARC       0x1E4
 #define PMU_DB_TO_ARM       0x1F0
 #define PMU_VEU_CAUSES      0x40000081u
+#define PMU_VEU_KICK        (1u << 16)
 #define PMU_ARC_CTRL        0x2010
 #define PMU_ARC_CTRL_RUN    (1u << 4)
 #define PMU_PTSLO           0x22C
@@ -123,6 +126,7 @@ struct FhPmuState {
     uint32_t arc_db_mask;
     qemu_irq tmr_reset;
     qemu_irq veu_irq;
+    qemu_irq veu_kick;
     uint32_t veu_done_reg;
     Clock *tmr_clk;
     uint32_t regs[FH_PMU_SIZE / 4];
@@ -213,7 +217,7 @@ static void fh_pmu_update_arc(FhPmuState *s)
     qemu_set_irq(s->arc_irq, !!(s->regs[PMU_DB_TO_ARM >> 2] & s->arc_db_mask));
 }
 
-/* FT-C203's frame-done word: written at veu_done_reg, read 4 above it */
+/* FT-C203's frame-done word, the ARC's, 4 above the ARM's veu_done_reg */
 static uint32_t *fh_pmu_veu_word(FhPmuState *s)
 {
     return &s->regs[(s->veu_done_reg + 4) >> 2];
@@ -294,9 +298,13 @@ static void fh_pmu_write(void *opaque, hwaddr off, uint64_t val,
         return;
     }
     s->regs[off >> 2] = val;
-    if (s->veu_done_reg &&
-        (off == s->veu_done_reg || off == s->veu_done_reg + 4)) {
-        *fh_pmu_veu_word(s) = val;
+    if (s->veu_done_reg && off == s->veu_done_reg) {
+        *fh_pmu_veu_word(s) &= val | ~PMU_VEU_CAUSES;
+        fh_pmu_update_veu(s);
+        if (val & PMU_VEU_KICK) {
+            qemu_irq_pulse(s->veu_kick);
+        }
+    } else if (s->veu_done_reg && off == s->veu_done_reg + 4) {
         fh_pmu_update_veu(s);
     }
     if (off == PMU_CLK_DIV5 || off == fh_pmu_sys_pll(s) ||
@@ -389,6 +397,7 @@ static void fh_pmu_init(Object *obj)
     qdev_init_gpio_out_named(DEVICE(obj), &s->arc_irq, "arc-irq", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->tmr_reset, "tmr-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->veu_irq, "veu-irq", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->veu_kick, "veu-kick", 1);
     qdev_init_gpio_in_named(DEVICE(obj), fh_pmu_veu_done, "veu-done", 1);
     s->tmr_clk = qdev_init_clock_out(DEVICE(obj), "tmr-clk");
 }
