@@ -1057,6 +1057,7 @@ qemu-boot/
 ├── run-nt98562.sh               # Novatek NT98562/NT98566: OpenIPC on NOR, or FLASH= image
 ├── nvtpack2flash.py             # Novatek NVTPACK (FW9856xA.bin) -> raw NOR / NAND image
 ├── run-nt98332.sh               # Novatek NT98332: NVR NOR image, GUI, mouse, SATA
+├── run-nt98332-a64.sh           # NT98332 in AArch64 (NBD80N36RA-KL-V3), restricted network
 ├── run-xm530-camera.sh          # XM530 + OpenIPC as a camera on the NT98332's QEMU LAN
 ├── uboot-env.py                 # Write a U-Boot env (defaults + settings) into a flash image
 ├── run-fullhan.sh               # Fullhan: boot a NOR image (dump or OpenIPC) on any fh* machine

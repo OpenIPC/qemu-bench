@@ -4859,6 +4859,35 @@ opennovatek's `vcap_selftest` (scaled and masked frames, MD events from
 the moving square, levels) and `dei_selftest` / `di_selftest pixels=1`
 put the same through the open drivers.
 
+### NA51103 in AArch64 with OpenIPC's kernel: the NBD80N36RA-KL-V3
+
+The NBD80N36RA-KL-V3 (NT98332G, 1 GB) runs the die in AArch64 throughout:
+its loader starts BL31 (PSCI through SMC, reserved at `0x1F00000`) and an
+AArch64 U-Boot, whose `loadromfs` reads `boot/uImage` from the romfs
+(`0x60000`, 5.25 MiB) and boots it with `booti` (an LZMA'd arm64 Image in
+a uImage, "compression type 3", copied to `0x0`). Layout
+(`/sbin/env_mtdparts`): `0x20000(loader),0x40000(boot),0x540000(romfs),
+0x700000(usr),0x2C0000(custom),0x20000(logo),0x80000(mtd)`; the
+environment is at `0x50000` (valid in the dump, `osmem=0x15e00000`) and
+Xiongmai's HWID block 1 KiB below it, at `0x4FC00` (`boot` + `0x2FC00`),
+where XmServices_Mgr decodes it ("ID(Encr): 0x0217(NBD80N36RA-KL-V3)",
+"DSP chip: NT98332G(5)"). `qemu-boot/run-nt98332-a64.sh` runs it with a
+restricted network (the App calls Xiongmai's cloud otherwise).
+
+OpenIPC's Linux 5.10 (`novatek-na51103`, `na51103_a64_evb_defconfig_nor_release`
+with `FORCE_MAX_ZONEORDER=10`) built for arm64 boots in the stock kernel's
+place from the romfs: both CPUs through PSCI, the generic timer, the UARTs,
+SPI NOR with the board's seven partitions, Ethernet, both EHCI and both
+SATA ports. With opennovatek's `drivers/na51103` modules built for AArch64
+(`open_*.ko` in the stock `Load_NT98332G` order and parameters) the stock
+64-bit App reaches its GUI and shows IP cameras (`fake-ipcam.py` relayed at
+`192.168.1.20`..`.25`, one address per channel: the App joins channels of
+one address into one device): the screen matches the stock firmware's
+pixel for pixel outside the cameras' changing counters and the modal
+dialogs. The same kernel and modules also run the 32-bit NBD80N32RA-KL-V3
+App (its rootfs, usr and custom in this board's partitions, booted by this
+board's loader and U-Boot) through `compat_ioctl`.
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
