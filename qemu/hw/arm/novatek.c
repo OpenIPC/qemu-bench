@@ -1845,6 +1845,18 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     int n;
 
     nvt_config = c;
+    /*
+     * DDR starts at 0 and the peripherals at 0xF0000000; more RAM than fits
+     * below them would sit under the registers, and the device tree's
+     * one-cell sizes (memory, hdal-memory, nvt_memory_cfg/dram) would wrap.
+     */
+    if (machine->ram_size > NVT_PERIPH_BASE) {
+        error_report("novatek: %" PRIu64 " MiB of RAM runs into the "
+                     "peripherals at 0x%x: at most %u MiB",
+                     machine->ram_size / MiB, NVT_PERIPH_BASE,
+                     (unsigned)(NVT_PERIPH_BASE / MiB));
+        exit(1);
+    }
     nvt_linux_mem = machine->ram_size >= c->ram_size_default ? c->linux_mem :
                     MIN(c->sdk_linux_mem, machine->ram_size);
 

@@ -6155,6 +6155,20 @@ def test_fdt(qemu, tmp):
     check('-m 64: nvt_memory_cfg/dram says 64 MB, as on an NT98562',
           (find_nodes(small, ['dram'])[0] > 0, cells(0, 0x04000000) in small),
           (True, True))
+
+    # one-cell sizes: RAM ends at most where the peripherals start
+    subprocess.run([qemu, '-M', 'nt98562', '-m', '3840M',
+                    '-machine', 'dumpdtb=' + dtb, '-kernel', kernel,
+                    '-display', 'none', '-nodefaults'],
+                   capture_output=True, timeout=30)
+    check('-m 3840M: RAM up to the peripherals, dram 0xF0000000',
+          cells(0, 0xF0000000) in open(dtb, 'rb').read(), True)
+    r = subprocess.run([qemu, '-M', 'nt98562', '-m', '4G', '-kernel', kernel,
+                        '-display', 'none', '-nodefaults'],
+                       capture_output=True, timeout=30)
+    check('-m 4G: refused, it runs into the peripherals',
+          (r.returncode != 0, b'runs into the peripherals' in r.stderr),
+          (True, True))
     check('-m 64: the SDK split, Linux 30 MB, the media pool the rest',
           (find_nodes(small, ['hdal-memory'])[0] > 0,
            cells(0, 0x01E00000) in small,
