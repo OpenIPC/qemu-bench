@@ -60,9 +60,13 @@
  * what it read back to acknowledge it: bit 16 the picture start (what the
  * "wait pic_start" ioctl sleeps on), bit 17 the VPU (its vpu_hook_interrupt;
  * that kernel has no vpu.ko and the VPU no line of its own, so the VPU's
- * interrupt comes in on "vpu-irq" and its rising edge sets the bit).  Bits 1
- * and 0 (statistics) are not modelled.  There no frame end is posted, as
- * nothing there takes one from ISPP+0x08.  Its isp.ko does not touch
+ * interrupt comes in on "vpu-irq" and its rising edge sets the bit), bit 0
+ * the frame end (its statistics path, which wakes the "wait pic_end" ioctl:
+ * without it the stock application timed out there).  As on the other
+ * machines a frame waits for the guest to take the last one's events, the
+ * end among them, and a pause drops an end not yet posted.  Bit 1 is not
+ * modelled, and no frame end is posted in ISPP+0x08, as nothing there takes
+ * one.  Its isp.ko does not touch
  * ISPP+0x10 / +0x48 either: isp_driver_start_isp() writes 5 to ISPP+0x34
  * and then its control word to ISPP+0x100, and the pause writes 0 to
  * +0x100 and 4 to +0x34, so the frame clock runs while bit 0 of both is
@@ -129,6 +133,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define ST_START        (1u << 0)
 #define P_ST_END        (1u << 11)
 #define F_ST_END        (1u << 6)
+#define CAUSE_END       (1u << 0)
 #define CAUSE_START     (1u << 16)
 #define CAUSE_VPU       (1u << 17)
 
@@ -162,6 +167,7 @@ struct FhV200IspState {
     HisiSceneState *scene;
     bool vpu_irq;               /* FT-C203: the VPU's line, as last seen */
     bool vpu_cause;             /* FT-C203: its rising edge, not yet taken */
+    bool end_cause;             /* FT-C203: a frame end, not yet taken */
 
     uint32_t fps;
     bool ft_cause;
@@ -172,7 +178,7 @@ static void isp_update(FhV200IspState *s)
 {
     if (s->ft_cause) {
         qemu_set_irq(s->irq_p, (s->ispp[P_STATUS / 4] & ST_START) ||
-                               s->vpu_cause);
+                               s->vpu_cause || s->end_cause);
     } else {
         qemu_set_irq(s->irq_p, !!s->ispp[P_STATUS / 4]);
     }
@@ -220,6 +226,10 @@ static bool isp_frame_busy(FhV200IspState *s)
     if (timer_pending(&s->end_timer) || s->ispp[P_STATUS / 4] ||
         timer_pending(&s->b_start) || timer_pending(&s->b_end) ||
         s->ispf[B_STATUS / 4] || s->vpu_busy) {
+        return true;
+    }
+    /* FT-C203: an end the guest has not taken yet, or two would be one */
+    if (s->ft_cause && s->end_cause) {
         return true;
     }
     /*
@@ -313,6 +323,11 @@ static void isp_frame_end(void *opaque)
         return;
     }
     if (s->ft_cause) {
+        /* a pause between the start and the end ends nothing */
+        if (isp_on(s)) {
+            s->end_cause = true;
+            isp_update(s);
+        }
         return;
     }
     s->ispp[P_STATUS / 4] |= P_ST_END;
@@ -439,7 +454,8 @@ static uint64_t ispp_read(void *opaque, hwaddr off, unsigned size)
     }
     if (off == P_CAUSE && s->ft_cause) {
         return (s->ispp[P_STATUS / 4] & ST_START ? CAUSE_START : 0) |
-               (s->vpu_cause ? CAUSE_VPU : 0);
+               (s->vpu_cause ? CAUSE_VPU : 0) |
+               (s->end_cause ? CAUSE_END : 0);
     }
     if (off == P_FT_RST_ACK && s->ft_cause) {
         return s->ispp[off / 4] | (s->ispp[P_FT_RST / 4] & 2);
@@ -471,6 +487,9 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (val & CAUSE_VPU) {
             s->vpu_cause = false;
         }
+        if (val & CAUSE_END) {
+            s->end_cause = false;
+        }
         isp_update(s);
         return;
     }
@@ -486,6 +505,14 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->ispp[off / 4] = val;
+    if (s->ft_cause && (off == P_FT_RUN || off == P_FT_CTRL) && !isp_on(s)) {
+        /*
+         * The pause ends the frame under way: an end still waiting for
+         * its start to be taken is not posted after a resume.  Causes
+         * already posted stay for the guest to take.
+         */
+        timer_del(&s->end_timer);
+    }
     if (s->ft_cause ? off == P_FT_RUN || off == P_FT_CTRL
                     : off == P_RUN || off == P_INPUT) {
         isp_maybe_run(s);
@@ -564,6 +591,7 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->held_since = 0;
     s->kick_due = 0;
     s->vpu_cause = false;
+    s->end_cause = false;
     s->stalled = false;
     isp_update(s);
 }
@@ -635,7 +663,7 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -649,6 +677,7 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_BOOL(stalled, FhV200IspState),
         VMSTATE_BOOL_V(vpu_irq, FhV200IspState, 3),
         VMSTATE_BOOL_V(vpu_cause, FhV200IspState, 3),
+        VMSTATE_BOOL_V(end_cause, FhV200IspState, 4),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),
