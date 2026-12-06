@@ -298,9 +298,18 @@ struct HisiViState {
 static uint32_t vi_cap_status(HisiViState *s)
 {
     if (s->gen == 5) {
+        /*
+         * FE's bit is what FE lets out: its status under its own mask, as
+         * V4 below. The driver leaves that mask 0 until the ISP is up
+         * (majestic's takes seconds) and the VI ISR does not service FE
+         * without it, so an unmasked bit held SPI 65 high from the first
+         * frame: ~100000 spurious interrupts, "irq 52: nobody cared", the
+         * capture interrupt disabled, and the guest starved meanwhile.
+         */
         return (s->cap[CAP_WCH_INT(0) / 4] ? V5_CAP_INT_WCH0 : 0) |
                (s->cap[CAP_WCH_INT(1) / 4] ? V5_CAP_INT_WCH0 << 1 : 0) |
-               (s->cap[CAP_FE_INT(0) / 4] ? V5_CAP_INT_FE0 : 0);
+               ((s->cap[CAP_FE_INT(0) / 4] & s->cap[CAP_FE_INT_MASK(0) / 4]) ?
+                V5_CAP_INT_FE0 : 0);
     }
     /*
      * Pipe 0's summary bit (CAP_INT bit 8) stands for the write channel's
