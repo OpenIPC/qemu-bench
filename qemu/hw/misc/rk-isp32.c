@@ -90,7 +90,12 @@
  * statistics, at the same registers as above (the v2x driver reads them
  * all from registers, at every FRAME, and clears the done flags of all
  * but the last pass); the last also ends the MI paths -- MP_FRAME, or
- * MPFBC_FRAME (MI bit 31) with the FBC encoder on (0x18c0 bit 0).
+ * MPFBC_FRAME (MI bit 31) with the FBC encoder on (0x18c0 bit 0), and
+ * SP_FRAME with the self path on.  The newer driver (v01.06.02, the one
+ * rkaiq v1.0x67 runs on) needs the last: with rkaiq's TNR motion
+ * detection on ("send_fbcgain"), the bridge hands a frame on only paired
+ * with that frame's self path buffer, the FBCG gain picture rkaiq reads,
+ * so without SP_FRAME the ISPP never got a frame.
  * There is no frame clock: the driver's next trigger follows the frame
  * ends.  The MP buffers are the bridge's to the ISPP, which draws its own
  * pictures (rk-ispp.c), so nothing is written to them.
@@ -853,6 +858,7 @@ static void rk_isp32_readback_tick(RkIsp32State *s)
     }
     if (!s->in_frame) {
         rk_isp32_latch_mp(s);
+        rk_isp32_latch_sp(s);
         REG(s, R_ISP_RIS) |= ISP_V_START;
         s->in_frame = true;
     } else {
@@ -865,6 +871,9 @@ static void rk_isp32_readback_tick(RkIsp32State *s)
                 mi |= MI_MPFBC_FRAME;
             } else if (REG(s, R_MI_CTRL_SHD) & MI_SHD_MP_OUT) {
                 mi |= MI_MP_FRAME;
+            }
+            if (REG(s, R_MI_CTRL_SHD) & MI_SHD_SP_OUT) {
+                mi |= MI_SP_FRAME;          /* not drawn: rkaiq's FBCG */
             }
             s->frame++;
             REG(s, R_MI_RIS) |= mi;

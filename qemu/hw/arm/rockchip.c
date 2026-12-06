@@ -582,6 +582,7 @@ static const RkSoCConfig rv1103b_soc = {
     .mpidr_base     = 0xf00,                                            \
     .spi_nand       = true,                                             \
     .boot_fit       = true,                                             \
+    .psci           = true,         /* with -kernel: no OP-TEE to run */ \
     .periph_base    = 0xFE000000,                                       \
     .periph_size    = 0xFFFF0000 - 0xFE000000,                          \
     .gic_base       = 0xFEFF0000,                                       \
@@ -727,6 +728,8 @@ struct RkMachineState {
     char *tb_isp;               /* "ADDR:CAMS[:STRIDE]": the MCU's ISP heads */
     char *gc6160;               /* "CLK:DATA": the motor driver's GPIOs */
     char *wifi;                 /* the SDIO slot's Wi-Fi: "ws73" */
+    bool gmac_phy_set;          /* gmac-phy= given: the board's PHY address */
+    uint8_t gmac_phy;
     int gc_clk, gc_data;        /* parsed, Linux GPIO numbers; -1 none */
     uint64_t tb_addr;
     uint32_t tb_cams, tb_stride;
@@ -801,6 +804,20 @@ static void rk_machine_set_usb_otg(Object *obj, const char *value,
     }
     g_free(s->usb_otg);
     s->usb_otg = g_strdup(value);
+}
+
+static void rk_machine_set_gmac_phy(Object *obj, const char *value,
+                                    Error **errp)
+{
+    RkMachineState *s = RK_MACHINE(obj);
+    uint64_t v;
+
+    if (qemu_strtou64(value, NULL, 0, &v) < 0 || v > 31) {
+        error_setg(errp, "gmac-phy: an MDIO address, 0..31");
+        return;
+    }
+    s->gmac_phy = v;
+    s->gmac_phy_set = true;
 }
 
 static char *rk_machine_get_gpio_high(Object *obj, Error **errp)
@@ -2178,7 +2195,8 @@ static void rk_create_tail(RkMachineState *s, const RkSoCConfig *c)
     dev = qdev_new("axera-eqos");
     /* with the Wi-Fi the default -nic is the chip's: wlan0 is the net */
     qemu_configure_nic_device(dev, !s->wifi || !*s->wifi, NULL);
-    qdev_prop_set_uint8(dev, "phy-addr", c->gmac_phy);
+    qdev_prop_set_uint8(dev, "phy-addr",
+                        s->gmac_phy_set ? s->gmac_phy : c->gmac_phy);
     qdev_prop_set_uint8(dev, "snps-ver", 0x42);
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
@@ -2217,7 +2235,13 @@ static void rk_create_tail(RkMachineState *s, const RkSoCConfig *c)
                 qdev_get_gpio_in(DEVICE(object_resolve_path_component(
                                      OBJECT(s), "gpio0")), 2));
         } else if (di) {
-            DeviceState *card = qdev_new(TYPE_SD_CARD);
+            /*
+             * Slot 2 is the eMMC's: an eMMC there, not an SD card, which the
+             * vendor devicetrees' eMMC nodes refuse (no-sd, no-sdio) and
+             * which never answers the eMMC's CMD1, so the kernel waited
+             * for the root device forever.
+             */
+            DeviceState *card = qdev_new(i == 2 ? TYPE_EMMC : TYPE_SD_CARD);
 
             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
                                     &error_fatal);
@@ -2240,7 +2264,7 @@ static void rockchip_common_init(MachineState *machine, const RkSoCConfig *c)
     SysBusDevice *sbd;
     Object *cpuobj, *cpus[4];
     int i, ncpu;
-    bool spi_nand;
+    bool spi_nand, qemu_psci;
 
     if (s->flash_file) {
         GError *gerr = NULL;
@@ -2255,6 +2279,12 @@ static void rockchip_common_init(MachineState *machine, const RkSoCConfig *c)
     }
     rk_machine_tb_from_meta(s, img, img_len);
 
+    /*
+     * QEMU's PSCI stands in for the secure firmware only where none runs:
+     * an RV1126 boots OP-TEE from flash, which needs the secure world, and
+     * only a -kernel boot has no OP-TEE to answer the kernel's SMCs.
+     */
+    qemu_psci = c->psci && machine->kernel_filename;
     ncpu = machine->smp.cpus;
     for (i = 0; i < ncpu; i++) {
         cpus[i] = object_new(machine->cpu_type);
@@ -2266,7 +2296,7 @@ static void rockchip_common_init(MachineState *machine, const RkSoCConfig *c)
             object_property_set_int(cpus[i], "mp-affinity",
                                     c->mpidr_base + i, &error_abort);
         }
-        if (c->psci) {
+        if (qemu_psci) {
             /*
              * No secure world to run: PSCI calls (SMC) go to QEMU, as
              * they would go to OP-TEE, and Linux boots non-secure.
@@ -2276,7 +2306,7 @@ static void rockchip_common_init(MachineState *machine, const RkSoCConfig *c)
             object_property_set_bool(cpus[i], "has_el2", false,
                                      &error_abort);
         }
-        if (i && !c->psci) {
+        if (i && !qemu_psci) {
             /* powered up by the firmware's PSCI, not from reset */
             object_property_set_bool(cpus[i], "start-powered-off", true,
                                      &error_abort);
@@ -2546,7 +2576,17 @@ static void rockchip_common_init(MachineState *machine, const RkSoCConfig *c)
 
     binfo.ram_size = machine->ram_size;
     binfo.loader_start = RK_DDR_BASE;
-    if (c->psci) {
+    if (qemu_psci) {
+        /*
+         * -kernel on a part whose PSCI is OP-TEE's (RV1126): with no OP-TEE
+         * loaded, QEMU's PSCI answers the kernel's SMCs, and Linux starts
+         * non-secure, where OP-TEE leaves it on the camera; QEMU's GIC puts
+         * every interrupt in group 1 for a non-secure Linux boot.  Booted
+         * secure instead, QEMU drops its PSCI (it would target the boot EL),
+         * the second core's PSCI CPU_ON has nothing to answer it, and the
+         * smpboot stub lands on the kernel's bootloader stub at DRAM 0.
+         * From flash, OP-TEE is loaded and owns SMC, so this stays off.
+         */
         binfo.psci_conduit = QEMU_PSCI_CONDUIT_SMC;
     } else {
         /*
@@ -2632,6 +2672,11 @@ static void rk_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "scene",
         "A YUV4MPEG2 (4:2:0) recording the cameras see, looped, in place "
         "of the test pattern");
+    object_class_property_add_str(oc, "gmac-phy", NULL,
+                                  rk_machine_set_gmac_phy);
+    object_class_property_set_description(oc, "gmac-phy",
+        "MDIO address of the board's Ethernet PHY, where it is not the "
+        "machine's own board's (the MBK-IP4510A RV1109 has it at 1)");
     object_class_property_add_str(oc, "gpio-high",
         rk_machine_get_gpio_high, rk_machine_set_gpio_high);
     object_class_property_set_description(oc, "gpio-high",
