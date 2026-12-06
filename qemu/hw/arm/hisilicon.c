@@ -3017,6 +3017,9 @@ static const HisiSoCConfig hi3516cv608_soc = {
     .name               = "hi3516cv608",
     .desc               = "HiSilicon Hi3516CV608 (Cortex-A7 MP2, ~CV610)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
+    /* hi3516cv608.dtsi armv7-timer clock-frequency: QEMU's default
+     * CNTFRQ (62.5 MHz) under it ran the guest's clock 2.6x fast */
+    .arch_timer_freq    = 24000000,
     .soc_id             = HISI_SOC_ID_CV608,
     .gzip_base          = 0x170F0000,    /* V5 emar HW gzip (vendor platform.h) */
     /* 64 MiB on-chip DDR2 (512Mb).  Kernel gets 32 MiB, vendor mmz.ko
@@ -3130,6 +3133,9 @@ static const HisiSoCConfig hi3516cv610_soc = {
     .name               = "hi3516cv610",
     .desc               = "HiSilicon Hi3516CV610 (Cortex-A7 MP2)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
+    /* hi3516cv610.dtsi armv7-timer clock-frequency: QEMU's default
+     * CNTFRQ (62.5 MHz) under it ran the guest's clock 2.6x fast */
+    .arch_timer_freq    = 24000000,
     .soc_id             = HISI_SOC_ID_CV610,
     .gzip_base          = 0x170F0000,    /* V5 emar HW gzip (vendor platform.h) */
     /* 128 MiB on-chip DDR3/3L (1Gb) on CV610-20S/20G.  Kernel gets 32 MiB,
@@ -3240,6 +3246,8 @@ static const HisiSoCConfig hi3516cv613_soc = {
     .name               = "hi3516cv613",
     .desc               = "HiSilicon Hi3516CV613 (Cortex-A7 MP2, ~CV610)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a7"),
+    /* as cv610 (hi3516cv610.dtsi armv7-timer clock-frequency) */
+    .arch_timer_freq    = 24000000,
     .soc_id             = HISI_SOC_ID_CV613,
     .gzip_base          = 0x170F0000,    /* V5 emar HW gzip (vendor platform.h) */
     /* CV613 is the 4K-capable V5 die (no public datasheet); follow CV610-20S.
