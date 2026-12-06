@@ -2451,15 +2451,22 @@ static void nvt_machine_add_ptz(ObjectClass *oc)
         "its head and IR-cut filter, as on the Reolink E340); default none");
 }
 
-static char *nvt_machine_get_board(Object *obj, Error **errp);
 static void nvt_machine_set_board(Object *obj, const char *value,
                                   Error **errp);
+
+/* NA51103's getter reads an unset board as "auto", which nt98566 refuses */
+static char *nvt_machine_get_camera_board(Object *obj, Error **errp)
+{
+    const char *v = NVT_MACHINE(obj)->board;
+
+    return g_strdup(v ? v : "none");
+}
 
 /* The Reolink E340, by its hardware ID */
 static void nvt_machine_add_board(ObjectClass *oc)
 {
     object_class_property_add_str(oc, "board",
-        nvt_machine_get_board, nvt_machine_set_board);
+        nvt_machine_get_camera_board, nvt_machine_set_board);
     object_class_property_set_description(oc, "board",
         "Camera board (none, " NVT_BOARD_E340 ": the Reolink E340, its "
         "reset key released, sensor=os05a10, ptz=ms32006 and "

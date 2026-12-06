@@ -10825,6 +10825,9 @@ def test_board_e340(qemu, tmp):
             check('nt98566%s: reset key, ptz and lens chips' % board,
                   (qt.readl(GPIO + 0x1C) >> 1 & 1, chips),
                   (key, [bool(key)] * 2))
+            check('nt98566%s: board reads back as a value it takes' % board,
+                  qmp(mon, 'qom-get', path='/machine', property='board'),
+                  'reolink-ipc-566sd664m5mp' if key else 'none')
         finally:
             qt.close()
         os.unlink(mon)
