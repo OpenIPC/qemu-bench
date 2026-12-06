@@ -62,7 +62,9 @@
  * that kernel has no vpu.ko and the VPU no line of its own, so the VPU's
  * interrupt comes in on "vpu-irq" and its rising edge sets the bit), bit 0
  * the frame end (its statistics path, which wakes the "wait pic_end" ioctl:
- * without it the stock application timed out there).  Bit 1 is not
+ * without it the stock application timed out there).  As on the other
+ * machines a frame waits for the guest to take the last one's events, the
+ * end among them, and a pause drops an end not yet posted.  Bit 1 is not
  * modelled, and no frame end is posted in ISPP+0x08, as nothing there takes
  * one.  Its isp.ko does not touch
  * ISPP+0x10 / +0x48 either: isp_driver_start_isp() writes 5 to ISPP+0x34
@@ -224,6 +226,10 @@ static bool isp_frame_busy(FhV200IspState *s)
     if (timer_pending(&s->end_timer) || s->ispp[P_STATUS / 4] ||
         timer_pending(&s->b_start) || timer_pending(&s->b_end) ||
         s->ispf[B_STATUS / 4] || s->vpu_busy) {
+        return true;
+    }
+    /* FT-C203: an end the guest has not taken yet, or two would be one */
+    if (s->ft_cause && s->end_cause) {
         return true;
     }
     /*
@@ -499,6 +505,14 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->ispp[off / 4] = val;
+    if (s->ft_cause && (off == P_FT_RUN || off == P_FT_CTRL) && !isp_on(s)) {
+        /*
+         * The pause ends the frame under way: an end still waiting for
+         * its start to be taken is not posted after a resume.  Causes
+         * already posted stay for the guest to take.
+         */
+        timer_del(&s->end_timer);
+    }
     if (s->ft_cause ? off == P_FT_RUN || off == P_FT_CTRL
                     : off == P_RUN || off == P_INPUT) {
         isp_maybe_run(s);

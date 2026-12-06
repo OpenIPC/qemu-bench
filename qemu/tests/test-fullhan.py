@@ -983,6 +983,16 @@ def test_ftc203_veu_done(qemu):
             qt.writel(ISPP + 0x04, cause)          # as isp_interrupt does
         return n
 
+    def starts_left(ms):
+        # picture starts in MS, taken without touching a pending end
+        n = 0
+        for _ in range(ms // 5):
+            qt.step(5000000)
+            if qt.readl(ISPP + 0x04) & 0x10000:
+                n += 1
+                qt.writel(ISPP + 0x04, 0x10000)
+        return n
+
     try:
         qt.cmd('irq_intercept_out /machine/isp sysbus-irq')
         qt.writel(ISPP + 0x10, 1)                      # FH885xV200's gates:
@@ -1034,6 +1044,32 @@ def test_ftc203_veu_done(qemu):
         qt.writel(ISPP + 0x100, 0)
         qt.step(50000000)
         check('paused before the end: none', qt.readl(ISPP + 0x04) & 1, 0)
+        qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
+        # paused with the start not yet taken, resumed, then taken: the end
+        # of the frame the pause cut is not posted
+        qt.writel(ISPP + 0x100, 5)
+        for _ in range(30):
+            qt.step(2000000)
+            if qt.readl(ISPP + 0x04) & 0x10000:
+                break
+        qt.writel(ISPP + 0x100, 0)
+        qt.step(30000000)
+        qt.writel(ISPP + 0x100, 5)
+        qt.writel(ISPP + 0x04, 0x10000)
+        qt.step(3000000)
+        check('the cut frame\'s end is not posted after a resume',
+              qt.readl(ISPP + 0x04) & 1, 0)
+        # an end left untaken holds the next frame, as on the other machines
+        for _ in range(30):
+            qt.step(2000000)
+            if qt.readl(ISPP + 0x04) & 1:
+                break
+        qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04) & ~1)
+        check('an end left untaken holds the next start', starts_left(200), 0)
+        qt.writel(ISPP + 0x04, 1)
+        check('taken, the frames come again', starts(200) > 0, True)
+        qt.writel(ISPP + 0x100, 0)
+        qt.step(50000000)
         qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
         qt.write(PKG, struct.pack('<IIIIII', 0x8100003C, PKG,
                                   0x82000022, 1, 0, 0x01000025) +
