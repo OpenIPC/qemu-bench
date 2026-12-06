@@ -20,7 +20,11 @@ driver (branch anyka-ak3918ev300 of OpenIPC's kernel, release b0956f0):
   - the table is fetched at REG_UPDATE, not when the frame is written;
   - UV_MODE clear gives I420 at the U and V addresses;
   - a sensor held in reset, or never set up, sends no frames;
-  - EV200: enables in GEN_CTRL, its smaller table, I420.
+  - EV200: enables in GEN_CTRL, its smaller table, I420, and a sub channel
+    no wider than its 640-pixel scaler;
+  - the AE statistics beside each frame (the raw histogram and its sum the
+    in-kernel 3A reads, OpenIPC/majestic#420), at each buffer's address,
+    and the picture, lit by "light" x the sensor's rows / VTS x gain.
 
     python3 qemu/tests/test-ak-isp.py [--qemu PATH]
 """
@@ -129,6 +133,101 @@ def f37_window(q, w, h):
     sensor_write(q, 0x24, (w // 2) & 0xff)
     sensor_write(q, 0x25, h & 0xff)
     sensor_write(q, 0x26, (h >> 8) << 4 | (w // 2) >> 8)
+
+
+STATS = DDR + 0x00300000        # a buffer's statistics: 257 words
+STAT_WORDS = 257
+
+
+def stat_addr(lay, t, n, a):        # _isp_vo_set_stat_addr()
+    if n == 0:
+        t.put(lay.blk5 + 4 * (34 if lay.ev300 else 31), a)
+    else:
+        t.put(4 * ((58 if lay.ev300 else 49) + n - 1), a)
+
+
+def f37_exposure(q, lines, vts, gain_reg):
+    """pCus_SetAEUSecs / pCus_SetFPS / pCus_SetAEGain"""
+    sensor_write(q, 0x22, vts & 0xff)
+    sensor_write(q, 0x23, vts >> 8)
+    sensor_write(q, 0x01, lines & 0xff)
+    sensor_write(q, 0x02, lines >> 8)
+    sensor_write(q, 0x00, gain_reg)
+
+
+def lit_luma(y, k):
+    """The model's luma for pattern luma y lit by k (its header)."""
+    v = min(max((y - 16) / 219.0, 0.0), 1.0) ** 2.2 * k
+    return 16 + int(219 * min(v, 1.0) ** (1 / 2.2) + 0.5)
+
+
+def gamma_words(lut):
+    """ak_isp_vp_set_rgb_gamma_attr(): nodes 1..128, r | g << 10 | b << 20"""
+    return [lut[i] | lut[i] << 10 | lut[i] << 20 for i in range(1, 129)]
+
+
+def hlg_lut():
+    """majestic's isp.hdr curve: the HLG OETF of 0.72 x^1.6 (cinema_curve.c)"""
+    import math
+    a, b = 0.17883277, 1 - 4 * 0.17883277
+    c = 0.5 - a * math.log(4 * a)
+    out = []
+    for i in range(129):
+        e = 0.72 * (i / 128) ** 1.6
+        y = math.sqrt(3 * e) if e <= 1 / 12 else a * math.log(12 * e - b) + c
+        out.append(max(0, min(1023, round(y * 1023))))
+    return out
+
+
+def gamma_luma(y, k, lut):
+    """The model's luma for pattern luma y lit by k through the table's curve"""
+    v = min(min(max((y - 16) / 219.0, 0.0), 1.0) ** 2.2 * k, 1.0)
+    p = v * 128
+    i = min(int(p), 127)
+    out = (lut[i] + (lut[i + 1] - lut[i]) * (p - i)) / 1023.0
+    return 16 + int(219 * min(max(out, 0.0), 1.0) + 0.5)
+
+
+def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False):
+    """One EV300 frame under \"light\" and that exposure: the statistics of
+    buffer 1 (count, sum), main Y row 0, and buffer 2's statistics after a
+    second frame."""
+    lay = Layout(True)
+    q = QTest(qemu, 'ak3918ev300', ['-global', 'ak-isp.light=%d' % light])
+    try:
+        t = Table(lay)
+        t.crop(0, 0, W, H)
+        t.size(False, W, H)
+        t.frame_ctrl(0x0000FF)
+        for n in range(2):
+            t.buffer(n, BUF[n], BUF[n] + W * H * 3 // 2)
+            stat_addr(lay, t, n, STATS + n * 0x1000)
+        if effect:                  # ak_isp_vp_set_effect_attr()
+            ya, yb, uva, uvb = effect
+            blk3 = lay.blk4 - 168
+            t.put(blk3 + 40 * 4, ya | (yb & 0xFF) << 8 | (uva & 0x1FF) << 16)
+            t.put(blk3 + 41 * 4, uvb & 0x1FF)
+        if lut:
+            off = (272 if lay.ev300 else 236) + 208 + 512
+            for i, w in enumerate(gamma_words(lut)):
+                t.put(off + 4 * i, w)
+        t.load(q)
+        q.write(STATS, b'\xaa' * 0x2000)
+        f37_window(q, W, H)
+        f37_exposure(q, lines, vts, gain_reg)
+        q.writel(ISP + DMA_TABLE, TABLE)
+        q.writel(ISP + REG_UPDATE, 1)
+        q.writel(ISP + INTEN, 1 << 31 | 1 << 30 | 1)
+        q.writel(ISP + GEN_CTRL, UV_MODES | ISP_ENABLE)
+        step(q)
+        w1 = struct.unpack('<%dI' % STAT_WORDS, q.read(STATS, 4 * STAT_WORDS))
+        y = q.read(BUF[0], W) if not uv else q.read(BUF[0] + W * H, W)
+        step(q)
+        w2 = struct.unpack('<%dI' % STAT_WORDS,
+                           q.read(STATS + 0x1000, 4 * STAT_WORDS))
+        return (sum(w1[:256]), w1[256]), y, (sum(w2[:256]), w2[256])
+    finally:
+        q.close()
 
 
 def step(q, ns=FRAME_NS + 1000):
@@ -318,8 +417,83 @@ def main():
               'EV200: I420 U plane')
         check(q.read(BUF[0] + W * H * 3 // 2, SW) == expect_bars(SW),
               'EV200: sub Y')
+
+        # the codec's clock dividers (sysctrl 0x0C): bit 29 is the DAC
+        # divider's "valid" and reads back 0; bits 11:4 are the divider, so
+        # bit 9 is data (16 kHz at 400 MHz, OSR 256: divider 0x60)
+        q.writel(0x08000000 + 0x0C, 1 << 29 | 0x60 << 4)
+        got = q.readl(0x08000000 + 0x0C)
+        check(got == 0x60 << 4,
+              'EV200: DAC divider 0x60 kept, its valid bit cleared (0x%x)' % got)
+
+        # the sub channel's 640-pixel scaler (OpenIPC/majestic#424)
+        for sw, sh, frames in ((640, 360, True), (800, 448, False)):
+            q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21)     # stopped
+            t.size(True, sw, sh)
+            t.load(q)
+            q.writel(ISP + REG_UPDATE, 1)
+            q.writel(ISP + STATUS, 0xffff)
+            q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21 | ISP_ENABLE)
+            step(q, 1000000000 // 15 + 1000)
+            got = q.readl(ISP + STATUS) & 1
+            check(bool(got) == frames, 'EV200: a %dx%d sub channel %s' % (
+                sw, sh, 'completes frames' if frames
+                else 'is wider than the scaler: no frames'))
     finally:
         q.close()
+
+    # ---- the light: AE statistics and the picture -----------------------
+    samples = (H // 4) * (W // 4)
+    full, y_full, full2 = lit_frame(a.qemu, 100, 1125, 1125, 0x00)
+    check(full[0] == samples,
+          'statistics: a histogram of every 4th pixel of every 4th row '
+          '(%d counted, %d sampled)' % (full[0], samples))
+    check(0 < full[1] <= 255 * samples,
+          'statistics: word 256 is the sum of the levels (mean %.1f)'
+          % (full[1] / samples))
+    # the second frame's block has moved and its counter has ticked
+    check(full2[0] == samples and abs(full2[1] / full[1] - 1) < 0.05,
+          "statistics: buffer 2's at block 1 word 58 (mean %.1f)"
+          % (full2[1] / samples))
+    check(y_full == expect_bars(W),
+          'light 100, a whole frame of rows at 1x: the bars as they are')
+    quarter, y_quarter, _ = lit_frame(a.qemu, 25, 1125, 1125, 0x00)
+    check(abs(quarter[1] / full[1] - 0.25) < 0.01,
+          'light 25: the mean AE meters is a quarter (%.3f)'
+          % (quarter[1] / full[1]))
+    check(y_quarter == bytes(lit_luma(c, 0.25) for c in y_full),
+          'light 25: the picture is lit a quarter as brightly')
+    half, _, _ = lit_frame(a.qemu, 100, 562, 1125, 0x00)
+    check(abs(half[1] / full[1] - 0.5) < 0.01,
+          'half the rows: half the level (%.3f)' % (half[1] / full[1]))
+    gained, y_gained, _ = lit_frame(a.qemu, 100, 562, 1125, 0x10)
+    check(abs(gained[1] / full[1] - 562 / 562.5) < 0.01,
+          'half the rows at 2x gain: the level of a whole frame (%.3f)'
+          % (gained[1] / full[1]))
+    dark, y_dark, _ = lit_frame(a.qemu, 1, 1125, 1125, 0x00)
+    check(dark[1] / samples < 3 and max(y_dark) < 60,
+          'light 1 at 1x: a dark picture AE has to find gain for '
+          '(mean %.2f, brightest luma %d)' % (dark[1] / samples, max(y_dark)))
+
+    # ---- the table's RGB gamma shapes the picture ------------------------
+    linear = [round(i * 1023 / 128) for i in range(129)]
+    _, y_lin, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, linear)
+    check(y_lin == bytes(gamma_luma(c, 1.0, linear) for c in y_full),
+          'a straight-line RGB gamma: the picture is the linear level')
+    hlg = hlg_lut()
+    _, y_hlg, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, hlg)
+    check(y_hlg == bytes(gamma_luma(c, 1.0, hlg) for c in y_full),
+          "majestic's HLG curve in the table: the picture follows it")
+    check(y_hlg != y_full, 'and it is not the SDR picture')
+
+    # ---- the YUV effect: a night style's grey ---------------------------
+    _, uv_none, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True)
+    _, uv_day, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 0, 64, 0), uv=True)
+    _, uv_night, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(70, 0, 0, 0), uv=True)
+    check(uv_day == uv_none and len(set(uv_none)) > 1,
+          'the day effect (64, 0, 64, 0): the colours as they are')
+    check(set(uv_night) == {128},
+          'the night effect (uv_a 0): no chroma, a grey picture')
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

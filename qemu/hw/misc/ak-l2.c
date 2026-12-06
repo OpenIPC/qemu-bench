@@ -27,7 +27,8 @@
  *   0x8C  UART buffers 8-15: 16+n clear; bit 3 with 2:0 / 7:4 forces the
  *         status of common buffer (2:0) to (7:4) (l2_set_status())
  *   0x90 / 0x94  BUFASSIGN: 3 bits a device, the common buffer it uses
- *   0x9C  interrupt enables: 9+n buffer n DMA done, 0 fraction DMA done
+ *   0x9C  interrupt enables: 9+n buffer n DMA done (a level while the
+ *         buffer is not busy), 0 fraction DMA done (latched)
  *   0xA0  BUFSTAT1        0xA8  BUFSTAT2 (UART buffers, always 0 here)
  *
  * Code runs from L2 memory at boot (the EV330 mask ROM loads its first
@@ -74,9 +75,26 @@
 /* The L2 DMA master reaches DDR with 30 address bits. */
 #define AK_DDR_BASE         0x80000000u
 
+/*
+ * A buffer's interrupt is a level: raised while its enable (INTEN 9+n) is
+ * set and its DMA is not busy (DMAREQ 24+n clear).  plat-anyka/l2.c sets the
+ * enable after the DMAREQ write that starts the transfer, and its handler
+ * clears it, so a DMA that finished before the enable (a playback period
+ * into an empty buffer goes at once) still interrupts, and no other read of
+ * DMAREQ can take a completion away.  ak_pcm is the first user of buffer
+ * interrupts (the SPI and MCI paths poll).  The fraction DMA keeps its latch,
+ * which the handler's DMAREQ read acknowledges.
+ */
 static void ak_l2_update_irq(AkL2State *s)
 {
-    qemu_set_irq(s->irq, s->irq_pending);
+    bool level = s->irq_pending;
+    int n;
+
+    for (n = 0; n < AK_L2_COMBUF_NUM && !level; n++) {
+        level = (s->regs[R_INTEN] & INTEN_BUF(n)) &&
+                !(s->regs[R_DMAREQ] & DMAREQ_BUF(n));
+    }
+    qemu_set_irq(s->irq, level);
 }
 
 static void ak_l2_update_romd(AkL2State *s)
@@ -183,10 +201,7 @@ static bool ak_l2_dma_step(AkL2State *s, int n)
     b->mem_blk = (b->mem_blk + 1) % AK_L2_COMBUF_BLOCKS;
     b->dma_addr += AK_L2_BLOCK;
     if (!--b->dma_left) {
-        s->regs[R_DMAREQ] &= ~DMAREQ_BUF(n);
-        if (s->regs[R_INTEN] & INTEN_BUF(n)) {
-            s->irq_pending = true;
-        }
+        s->regs[R_DMAREQ] &= ~DMAREQ_BUF(n);   /* the level: update_irq */
     }
     return true;
 }
@@ -341,7 +356,7 @@ static uint64_t ak_l2_ctrl_read(void *opaque, hwaddr offset, unsigned size)
     }
     switch (offset / 4) {
     case R_DMAREQ:
-        /* The interrupt handler's one read: it acknowledges. */
+        /* The interrupt handler's one read acknowledges a fraction DMA. */
         if (s->irq_pending) {
             s->irq_pending = false;
             ak_l2_update_irq(s);

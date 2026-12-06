@@ -70,7 +70,7 @@ appended DTB.
 | Address | Block | Model |
 |---|---|---|
 | `0x00000000` | mask ROM, 32 KiB | synthetic ROM (below) |
-| `0x08000000` | system control: chip ID, PLLs, clock gates, resets, the interrupt controller, timers, watchdog, RTC link, EV330 eFuse, SAR-ADC1 samples (`ain0` / `ain1` / `bat` in millivolts at the pin, default 3000 on AIN0/AIN1, settable with `qom-set` while the guest runs; see below) | `ak-sysctrl` |
+| `0x08000000` | system control: chip ID, PLLs, clock gates, resets, the interrupt controller, timers, watchdog, RTC link, EV330 eFuse, SAR-ADC1 samples (`ain0` / `ain1` / `bat` in millivolts at the pin, default 3000 on AIN0/AIN1, settable with `qom-set /machine/sysctrl ain0 <mV>` while the guest runs; see below) | `ak-sysctrl` |
 | `0x20000000` | ISP / VI (interrupt 1) | EV200 and AK3918EV300 `ak-isp`, others storage |
 | `0x20020000` | video encoder: EV200 a Hantro 8290 (H.264, JPEG; interrupt 2), EV300 an Allegro core (registers from `+0x8000`; interrupt 2) | EV200 `ak-h8290`, EV300 `ingenic-avpu` (`anyka`), others storage |
 | `0x20100000` / `0x20108000` | MCI0 / MCI1; `-drive if=sd` is the TF slot: MCI0, but MCI1 on the EV300L and AV100 (their DTs put the card on mmc1, pads 31-36, power GPIO 50) | `ak-mci` |
@@ -333,7 +333,28 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   the table says, which on EV300 is `main + w * h * 3 / 2`, outside the
   V4L2 buffer, at the size `VIDIOC_S_PARM` raw `{1, w, h}` set (none: not
   written); on EV300 a sensor that has not been set up or is held in reset
-  sends no frames. Not modelled: statistics (the 3A reads zeros), 3D-NR,
+  sends no frames.
+
+  The light: the OpenIPC kernels run the 3A themselves on the statistics
+  the core writes beside each frame, and the model writes the part AE
+  reads (the raw-green histogram and its sum) at each buffer's statistics
+  address. The scene is lit as the sensor's exposure says: level = 255 x
+  reflectance x `light` / 100 x rows / VTS x gain, and the picture is lit
+  the same way, so a dark scene is a dark picture. `light` is the ISP's,
+  in percent, and can be set while the guest runs:
+  `qom-set /machine/isp light 1` covers the lens, `light 100` lights it
+  again. That is how `test-anyka-majestic.sh` checks automatic day/night
+  from the exposure state (OpenIPC/majestic#420). The sensor models must
+  decode the gain their driver writes; the SC1345's is the SC2310's
+  layout. Where the table carries an RGB gamma (config memory block 2,
+  after register blocks 1 and 2 and config block 1), the picture's luma is
+  green's curve of the lit level, so the tuning's look and majestic's
+  `isp.hdr: hlg` show (OpenIPC/majestic#419). The YUV effect (register
+  block 3 words 40 / 41: Y and chroma gain and offset, 64 = 1x) is applied
+  too, once a tuning has written it, so a night style's `uv_a` 0 is a grey
+  picture (OpenIPC/majestic#423). Not modelled: the Y gamma
+  after it, the ISP's own digital gain, the AWB / AF / 3D-NR statistics
+  (zeros), 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
@@ -541,13 +562,42 @@ try a fix before it ships. The Anyka twins need `-nic user` without
   hostfwd=tcp::41080-192.168.1.88:80`, the camera's nginx answers from the
   host; a `filter-dump` capture shows ARP and the whole TCP exchange.
 
+## Audio
+
+On the EV200 and the AK3918EV300 the kernel's `ak_pcm` ALSA card ("ADDA")
+works end to end (OpenIPC/majestic#418):
+
+- `ak-adda` (0x20110000) is the codec. It takes its rate from the system
+  controller's clocks:
+  - DAC = PLL / (div + 1) / OSR
+  - ADC = PLL / (div + 1) / 256
+
+  The divider "valid" bits there now self-clear on every part, as the
+  codec driver polls them.
+- The ADC fills its L2 common buffer with a sine of `tone-hz` (1000 by
+  default, 0 for silence; `qom-set /machine/adda tone-hz 440`), or with
+  `-global ak-adda.adc-source=FILE` (raw s16le mono, looped).
+- The DAC drains its buffer at its rate into
+  `-global ak-adda.dac-sink=FILE` (raw s16le stereo).
+- `ak-l2` raises a buffer's interrupt as a level, while its enable is set
+  and its DMA is not busy. The kernel sets the enable after starting the
+  transfer, so a playback period that went into an empty buffer at once
+  still interrupts, and no DMAREQ read loses one. `ak_pcm` is the first
+  user of these interrupts; SPI and MCI poll.
+- The PE3020-W's device tree disables the codec, so there the card
+  refuses the open (ENODEV), as on the camera.
+
+`test-anyka-majestic.sh` checks that RTSP carries the ADC's 1 kHz and that
+`/play_audio`'s 440 Hz reaches the DAC.
+
 ## Not modelled
 
-The MCI's L2 DMA data path, the ISP's image processing and statistics
-(EV200's and AK3918EV300's frames are `ak-isp`; the other parts' ISP is
-storage), the EV330 video encoder (EV200's is `ak-h8290`, EV300's
-`ingenic-avpu`), audio
-codec, SAR ADC. Only the EV200 and the AK3918EV300 have a sensor on I2C
+The MCI's L2 DMA data path, the ISP's image processing and all but its AE
+statistics (EV200's and AK3918EV300's frames and AE statistics are
+`ak-isp`; the other parts' ISP is storage), the EV330 video encoder
+(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the codec's analog side
+and the audio codec on the parts other than the EV200 and the AK3918EV300.
+Only the EV200 and the AK3918EV300 have a sensor on I2C
 (`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
 input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
 `ak-apb` catch-all (reads 0): the vendor modules probe and map them but no

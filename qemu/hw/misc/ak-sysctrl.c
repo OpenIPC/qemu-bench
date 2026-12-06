@@ -64,7 +64,7 @@
 #include "qom/object.h"
 #include "system/runstate.h"
 
-#define TYPE_AK_SYSCTRL "ak-sysctrl"
+#include "hw/misc/ak-sysctrl.h"
 OBJECT_DECLARE_SIMPLE_TYPE(AkSysctrlState, AK_SYSCTRL)
 
 #define AK_SYSCTRL_SIZE     0x8000
@@ -152,6 +152,10 @@ typedef struct AkTimer {
     ptimer_state *ptimer;
     uint32_t load;
     uint32_t ctrl2;
+    uint32_t feeds;             /* every FEED, counted */
+    uint32_t exp_feeds;         /* feeds at the last expiry */
+    uint32_t read_feeds;        /* feeds when CTRL2 last read as expired */
+    bool read_expired;          /* ... and no CLEAR since */
 } AkTimer;
 
 struct AkSysctrlState {
@@ -254,6 +258,7 @@ static void ak_timer_tick(void *opaque)
     AkTimer *t = opaque;
 
     t->ctrl2 |= TMR_STATUS;
+    t->exp_feeds = t->feeds;
     if (TMR_MODE(t->ctrl2) == TMR_MODE_ONESHOT) {
         ptimer_stop(t->ptimer);
     }
@@ -279,8 +284,28 @@ static void ak_timer_write_ctrl2(AkTimer *t, uint32_t val)
     /* The expired flag is the timer's; CLEAR and FEED are commands. */
     t->ctrl2 = (val & ~(TMR_CLEAR | TMR_FEED | TMR_STATUS)) |
                (old & TMR_STATUS);
+    /*
+     * CLEAR acknowledges the expiry the driver read, not one after it. The
+     * kernel's handler (ak_timer.c) reads CTRL2, runs the clockevent
+     * handler -- which programs the next one-shot with a FEED -- and only
+     * then writes back what it read with CLEAR. On the chip that window is
+     * a few instructions against a minimum delta of many more. Here the
+     * virtual clock runs on host time while the vCPU may not, so on a busy
+     * host the new one-shot could expire inside the window and the CLEAR
+     * wiped it: no tick ever again, and the guest idled in WFI for good
+     * (a whole board wedged, about one run in ten under load).
+     * So when the driver read the flag, then fed a new count, and that
+     * count has expired since, the CLEAR is the old expiry's and the new
+     * one stays pending. Any other CLEAR clears, as on the chip.
+     */
     if (val & TMR_CLEAR) {
-        t->ctrl2 &= ~TMR_STATUS;
+        if (!t->read_expired || (int32_t)(t->exp_feeds - t->read_feeds) <= 0) {
+            t->ctrl2 &= ~TMR_STATUS;
+        }
+        t->read_expired = false;
+    }
+    if (val & TMR_FEED) {
+        t->feeds++;
     }
     if ((val & TMR_FEED) || ((val ^ old) & TMR_EN)) {
         ak_timer_start(t);
@@ -414,6 +439,10 @@ static uint64_t ak_sysctrl_read(void *opaque, hwaddr offset, unsigned size)
             return t->load;
         }
         if (offset == base + 4) {
+            if (t->ctrl2 & TMR_STATUS) {
+                t->read_expired = true;
+                t->read_feeds = t->feeds;
+            }
             return t->ctrl2;
         }
     }
@@ -487,8 +516,17 @@ static void ak_sysctrl_write(void *opaque, hwaddr offset, uint64_t val,
         return;
     case R_SPI0_CLK:
     case R_HS_CLK:
-        /* EV300L: SD ADC / SPI0 / SD DAC divider "valid" bits */
-        s->regs[offset / 4] = s->clk_v2 ? val & ~CLK_V2_DIV_VLD : val;
+        /*
+         * Divider "valid" bits, bits 29 / 19 / 9: the new divider takes at
+         * once and the bit reads back 0. EV300L: SD ADC / SPI0 / SD DAC.
+         * EV200 / EV300 / EV330: the codec's (ak39_codec.c): 0x0C bit 29 the
+         * DAC's, 0x10 bits 29 / 19 / 9 the ADC2 HCLK / DAC HCLK / ADC2
+         * dividers. The driver polls each until it clears, and without
+         * that gave up before enabling the DAC ("set da clk reg fail").
+         * There 0x0C bits 11:4 are the DAC's divider, so bit 9 is data.
+         */
+        s->regs[offset / 4] = val & ~(offset / 4 == R_SPI0_CLK && !s->clk_v2
+                                      ? (1u << 29) : CLK_V2_DIV_VLD);
         return;
     case R_PERI_PLL2:
         if (s->clk_v2) {
@@ -681,12 +719,16 @@ static const Property ak_sysctrl_properties[] = {
 
 static const VMStateDescription vmstate_ak_timer = {
     .name = "ak-sysctrl-timer",
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_PTIMER(ptimer, AkTimer),
         VMSTATE_UINT32(load, AkTimer),
         VMSTATE_UINT32(ctrl2, AkTimer),
+        VMSTATE_UINT32_V(feeds, AkTimer, 2),
+        VMSTATE_UINT32_V(exp_feeds, AkTimer, 2),
+        VMSTATE_UINT32_V(read_feeds, AkTimer, 2),
+        VMSTATE_BOOL_V(read_expired, AkTimer, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -758,6 +800,13 @@ static const TypeInfo ak_sysctrl_info = {
 static void ak_sysctrl_register_types(void)
 {
     type_register_static(&ak_sysctrl_info);
+}
+
+uint32_t ak_sysctrl_reg(DeviceState *dev, unsigned offset)
+{
+    AkSysctrlState *s = AK_SYSCTRL(dev);
+
+    return offset / 4 < AK_SYSCTRL_NREGS ? s->regs[offset / 4] : 0;
 }
 
 type_init(ak_sysctrl_register_types)
