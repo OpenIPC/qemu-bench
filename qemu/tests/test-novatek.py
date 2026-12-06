@@ -70,6 +70,19 @@ plays the vendor drivers (docs/novatek.md):
     its ID 53 05 41 at 0x300A and its second ID 1c 05 0a 01 at 0x6000,
     the one nvt_sen_os05a10.ko probes, and an OS04A10 reading 53 04 41
     and zeros at 0x6000;
+  - ms32006 (ptz=ms32006), the pan / tilt stepper driver of the Reolink
+    E340 on I2C 2, with the order of writes its stock firmware uses: no
+    answer without the option; reads that do not auto-increment and the
+    two-byte status reads at 0x8B / 0x8D that do; the start-up sequence
+    and the idle row; a pan and a tilt run timed by the step period and
+    the reference clock, the run bit and the running flag clearing
+    themselves, the 12-bit step counter, both directions (tilt wired the
+    other way round), a run queued behind the one going, the stop bits,
+    steps lost at an end stop, the travel set by -global; SP2_CLK as that
+    reference: its rate from the divider, and a dormant chip with the gate closed, the pad not routed or the pad a
+    GPIO, then recovery; the IR-cut coil pulse, both coil bits and a coil
+    left on (guest errors); the head keeping its place across a machine
+    reset; a run continuing across a migration;
   - nvt-spi, the way spi-na51055.c drives it: the SPI_EN and SPICS_VALUE
     read-backs nvt_spi_setup() loops on, the "cs" line, the mode strobes
     not sticking, a
@@ -10344,6 +10357,439 @@ def test_spi_migration(qemu, tmp):
             qt.close()
 
 
+# ---- ms32006 -----------------------------------------------------------------
+
+PTZ = '/machine/ptz-chip'
+PTZ_ADDR = 0x10
+MS_STEP_600 = 195 * 128 * 1000000000 // 15000000    # ns a step, speed 600
+
+
+def ms_wr(qt, reg, val):
+    """One SMBus block write of a byte, as the vendor code sends it."""
+    stream = bytes([PTZ_ADDR << 1, reg, val])
+    return i2c_chunk(qt, 3, int.from_bytes(stream, 'little'), start=True,
+                     stop=True, base=I2C2)
+
+
+def ms_rd(qt, reg, n=1):
+    """The register number, a repeated START, n bytes."""
+    sts = i2c_chunk(qt, 2, PTZ_ADDR << 1 | reg << 8, start=True, base=I2C2)
+    if sts & I2C_BERR:
+        i2c_chunk(qt, 1, stop=True, base=I2C2)
+        return None
+    out = b''
+    remain = n + 1
+    first = True
+    while remain:
+        k = min(remain, 4)
+        remain -= k
+        i2c_chunk(qt, k, (PTZ_ADDR << 1 | 1) if first else None,
+                  start=first, stop=not remain, nack=not remain, base=I2C2)
+        data = qt.readl(I2C2 + 0x10).to_bytes(4, 'little')
+        out += data[1 if first else 0:k]
+        first = False
+    return out[0] if n == 1 else out
+
+
+def ms_row(qt):
+    return ' '.join('%02x' % ms_rd(qt, r) for r in range(16))
+
+
+def ms_init(qt):
+    """ms32006_init() of the stock firmware: reset, motor type, speed 600
+    and bit 7 of the period's high byte for each motor."""
+    ms_wr(qt, 0, 0x00)
+    ms_wr(qt, 0, 0x01)
+    qt.step(50 * 1000 * 1000)
+    ms_wr(qt, 0, ms_rd(qt, 0) | 0x80)
+    for lo in (1, 5):
+        ms_wr(qt, lo, 0xC3)
+        ms_wr(qt, lo + 1, ms_rd(qt, lo + 1) & 0xC0)
+        ms_wr(qt, lo + 1, ms_rd(qt, lo + 1) | 0x80)
+    ms_wr(qt, 0, ms_rd(qt, 0) | 0x80)
+
+
+def ms_go(qt, motor, direction, count, speed=600):
+    """_ms32006_move(): period, count, arm and direction, then the run
+    bit by read-modify-write."""
+    base = 1 + 4 * motor
+    period = (15000000 // speed) >> 7
+    ms_wr(qt, base, period & 0xFF)
+    ms_wr(qt, base + 1, (ms_rd(qt, base + 1) & 0xC0) | (period >> 8))
+    ms_wr(qt, base + 2, count & 0xFF)
+    ms_wr(qt, base + 3, 0x80 | (0x40 if direction else 0) | (count >> 8))
+    ms_wr(qt, 0, ms_rd(qt, 0) | 0x81)
+    ms_wr(qt, 9, ms_rd(qt, 9) | (0x40 if motor else 0x80))
+
+
+def ms_clock(qt, gate=True, pad=True, gpio=False, div=0x13):
+    """SP2_CLK: PLL6 over div + 1, its gate, and D_GPIO4's function."""
+    qt.writel(CG + 0x24, 3 << 10)
+    qt.writel(CG + 0x40, div << 24)
+    en = qt.readl(CG + 0x74) & ~(1 << 30)
+    qt.writel(CG + 0x74, en | (int(gate) << 30))
+    qt.writel(TOP + 0x18, (3 << 10) if pad else 0)
+    qt.writel(TOP + 0xD0, (1 << 4) if gpio else 0)
+
+
+def test_ptz(qemu, tmp):
+    print('ms32006 (ptz=ms32006)')
+    qt = QTest(qemu, 'nt98566')
+    try:
+        qt.writel(I2C2 + 0x00, I2C_INTR_ALL)
+        check('no ptz= option: nothing at 0x10 on I2C 2', ms_rd(qt, 0) is None,
+              True)
+    finally:
+        qt.close()
+
+    gmon = os.path.join(tmp, 'ptz-global.sock')
+    qt = QTest(qemu, 'nt98566,ptz=ms32006',
+               ['-qmp', 'unix:%s,server=on,wait=off' % gmon,
+                '-global', 'ms32006.travel-a=18000',
+                '-global', 'ms32006.travel-b=3000'])
+    try:
+        check('-global sets the travel, and the head starts in its middle',
+              tuple(qmp(gmon, 'qom-get', path=PTZ, property=p)
+                    for p in ('travel-a', 'travel-b', 'pos-a', 'pos-b')),
+              (18000, 3000, 9000, 1500))
+    finally:
+        qt.close()
+
+    mon = os.path.join(tmp, 'ptz-mon.sock')
+    hmp = os.path.join(tmp, 'ptz-hmp.sock')
+    mig = os.path.join(tmp, 'ptz.mig')
+    args = ['-qmp', 'unix:%s,server=on,wait=off' % mon,
+            '-monitor', 'unix:%s,server=on,wait=off' % hmp,
+            '-d', 'guest_errors', '-qtest-log', '/dev/null']
+    qt = QTest(qemu, 'nt98566,ptz=ms32006', args)
+    get = lambda prop: qmp(mon, 'qom-get', path=PTZ, property=prop)
+    pos = lambda: (get('pos-a'), get('pos-b'))
+    ms = 1000 * 1000
+    try:
+        qt.writel(I2C2 + 0x00, I2C_INTR_ALL)
+        check('the head starts mid-travel', pos(), (3680, 620))
+
+        # no reference clock yet: the pad is not routed
+        check('it answers without its clock', ms_rd(qt, 0), 0)
+        ms_init(qt)
+        check('no clock: writes are stored, the status bytes read 0',
+              ms_row(qt), '81 c3 80 00 00 c3 80 00 00 00 00 00 00 00 00 00')
+        ms_go(qt, 0, 0, 120)
+        check('no clock: the run bit reads back clear', ms_rd(qt, 9), 0)
+        qt.step(300 * ms)
+        check('and nothing moved', pos(), (3680, 620))
+
+        ms_clock(qt)
+        ms_init(qt)
+        check('with SP2_CLK on D_GPIO4, the stock idle row', ms_row(qt),
+              '81 c3 80 78 80 c3 80 00 00 00 21 80 00 80 00 00')
+        check('16 bytes read at register 0: no auto-increment',
+              ms_rd(qt, 0, 16), b'\x81' * 16)
+        check('4 bytes at register 1 likewise', ms_rd(qt, 1, 4), b'\xc3' * 4)
+        ms_wr(qt, 3, 0x2C)
+        check('bit 7 of the register number increments: 0x83 reads 3, 4',
+              ms_rd(qt, 0x83, 2), b'\x2c\x80')
+
+        # pan: 120 steps at speed 600, 1.664 ms a step
+        ms_go(qt, 0, 0, 120)
+        check('pan run: the run bit is set', ms_rd(qt, 9), 0x80)
+        check('status 0x90, counter 0', ms_rd(qt, 0x8B, 2), b'\x90\x00')
+        qt.step(20 * ms)
+        check('20 ms on: 12 steps counted', ms_rd(qt, 0x8B, 2), b'\x90\x0c')
+        check('direction 0 moves pan up from 3680', pos(), (3692, 620))
+        check('the tilt status stays idle', ms_rd(qt, 0x8D, 2), b'\x80\x00')
+        qt.step(119 * MS_STEP_600 - 20 * ms)
+        check('one step short of the end: still running',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)), (0x80, b'\x90\x77'))
+        qt.step(MS_STEP_600)
+        check('120 steps take 199.68 ms: run bit and running flag clear',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)), (0, b'\x80\x78'))
+        check('pan at 3800', pos(), (3800, 620))
+        qt.step(100 * ms)
+        check('and it stays there', pos(), (3800, 620))
+
+        ms_go(qt, 0, 1, 300)
+        qt.step(300 * MS_STEP_600)
+        check('direction 1 moves pan down; the counter is 12 bits',
+              (pos(), ms_rd(qt, 0x8B, 2)), ((3500, 620), b'\x81\x2c'))
+
+        # tilt at speed 400: period 292, 0x24 and 0x81 with bit 7 kept
+        ms_go(qt, 1, 1, 60, speed=400)
+        check('speed 400: registers 5 and 6', (ms_rd(qt, 5), ms_rd(qt, 6)),
+              (0x24, 0x81))
+        check('tilt run: bit 6, status 0x90', (ms_rd(qt, 9), ms_rd(qt, 0x0D)),
+              (0x40, 0x90))
+        step = 292 * 128 * 1000000000 // 15000000
+        qt.step(30 * step)
+        check('half way: tilt direction 1 moves up', pos(), (3500, 650))
+        qt.step(30 * step)
+        check('60 steps at speed 400 take 149.5 ms',
+              (pos(), ms_rd(qt, 9), ms_rd(qt, 0x8D, 2)),
+              ((3500, 680), 0, b'\x80\x3c'))
+        ms_go(qt, 1, 0, 80, speed=400)
+        qt.step(80 * step)
+        check('tilt direction 0 moves down', pos(), (3500, 600))
+
+        # both at once
+        ms_go(qt, 0, 0, 100)
+        ms_wr(qt, 5, 0xC3)
+        ms_wr(qt, 6, 0x80)
+        ms_wr(qt, 7, 10)
+        ms_wr(qt, 8, 0xC0)
+        ms_wr(qt, 9, 0x40)                  # the tilt bit alone
+        check('both run bits', ms_rd(qt, 9), 0xC0)
+        qt.step(50 * ms)
+        check('the shorter run ends first', ms_rd(qt, 9), 0x80)
+        qt.step(150 * ms)
+        check('both done', (pos(), ms_rd(qt, 9)), ((3600, 610), 0))
+
+        # a move as the stock firmware starts it: 20 steps at speed 600,
+        # and the rest written at once, at speed 1200, to follow them
+        step2 = 97 * 128 * 1000000000 // 15000000
+        ms_go(qt, 0, 0, 20)
+        ms_go(qt, 0, 0, 100, speed=1200)
+        check('a run written during a run is queued: status 0xD0',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)), (0x80, b'\xd0\x00'))
+        qt.step(19 * MS_STEP_600 + MS_STEP_600 // 2)
+        check('the first run keeps its own speed', ms_rd(qt, 0x8B, 2),
+              b'\xd0\x13')
+        qt.step(MS_STEP_600 // 2 + 10 * step2)
+        check('then the queued one runs: status 0x90, a new count',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2), pos()[0]),
+              (0x80, b'\x90\x0a', 3630))
+        qt.step(90 * step2)
+        check('both runs done: 120 steps',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2), pos()[0]),
+              (0, b'\x80\x64', 3720))
+        ms_go(qt, 0, 1, 120)
+        qt.step(120 * MS_STEP_600)
+
+        # _ms32006_stop(): the stop bit, a run of no steps, the bit off
+        ms_go(qt, 0, 0, 20)
+        ms_go(qt, 0, 0, 4075, speed=1200)
+        qt.step(20 * MS_STEP_600 + 100 * step2)
+        ms_wr(qt, 0, 0x85)
+        check('a jog stopped 120 steps in: the stop bit ends the run',
+              (pos()[0], ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)),
+              (3720, 0, b'\x80\x64'))
+        ms_wr(qt, 9, 0x80)
+        check('and holds the motor while it is set', ms_rd(qt, 9), 0)
+        ms_wr(qt, 3, 0)
+        ms_wr(qt, 4, 0x80)
+        ms_wr(qt, 0, 0x81)
+        ms_wr(qt, 9, ms_rd(qt, 9) | 0x80)
+        check('a run of no steps clears the counter',
+              (ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)), (0, b'\x80\x00'))
+        qt.step(500 * ms)
+        check('the head stays where it stopped', pos(), (3720, 610))
+        ms_go(qt, 0, 0, 30)
+        ms_wr(qt, 0, 0x83)
+        qt.step(30 * MS_STEP_600)
+        check('the other stop bit leaves this motor alone',
+              (pos()[0], ms_rd(qt, 0)), (3750, 0x83))
+        ms_wr(qt, 0, 0x81)
+        ms_go(qt, 0, 1, 150)
+        qt.step(150 * MS_STEP_600)
+        ms_wr(qt, 3, 50)
+        ms_wr(qt, 4, 0x00)
+        ms_wr(qt, 9, 0x80)
+        check('a run without the arm bit does not start', ms_rd(qt, 9), 0)
+
+        # end stops: the chip runs the full count, the head does not
+        qmp(mon, 'qom-set', path=PTZ, property='pos-a', value=100)
+        ms_go(qt, 0, 1, 300)
+        qt.step(300 * MS_STEP_600)
+        check('300 steps toward 0 from 100: stopped at 0, 200 lost',
+              (pos()[0], get('lost-a')), (0, 200))
+        check('the chip counted all 300', ms_rd(qt, 0x8B, 2), b'\x81\x2c')
+        qmp(mon, 'qom-set', path=PTZ, property='pos-a', value=7300)
+        ms_go(qt, 0, 0, 100)
+        qt.step(100 * MS_STEP_600)
+        check('and the far stop is 7360', (pos()[0], get('lost-a')),
+              (7360, 40))
+        qmp(mon, 'qom-set', path=PTZ, property='pos-b', value=1200)
+        ms_go(qt, 1, 1, 100)
+        qt.step(100 * MS_STEP_600)
+        check('tilt stops at 1240', (pos()[1], get('lost-b')), (1240, 60))
+        err = qmp(mon, 'qom-set', path=PTZ, property='pos-b', value=1241)
+        check('a position outside the travel is refused', 'desc' in err, True)
+        qmp(mon, 'qom-set', path=PTZ, property='pos-a', value=3680)
+        qmp(mon, 'qom-set', path=PTZ, property='pos-b', value=620)
+
+        # the reference clock sets the step time
+        ms_clock(qt, div=0x27)                      # 7.5 MHz
+        ms_go(qt, 0, 0, 100)
+        qt.step(100 * MS_STEP_600)
+        check('at 7.5 MHz the same run is half done', (pos()[0], ms_rd(qt, 9)),
+              (3730, 0x80))
+        qt.step(100 * MS_STEP_600)
+        check('and done after twice the time', (pos()[0], ms_rd(qt, 9)),
+              (3780, 0))
+        ms_clock(qt)
+
+        # the gate closed mid-run, then a start with it closed
+        ms_go(qt, 0, 1, 100)
+        qt.step(50 * MS_STEP_600)
+        ms_clock(qt, gate=False)
+        check('the clock gated mid-run: the run is dropped',
+              (pos()[0], ms_rd(qt, 9), ms_rd(qt, 0x0B) & 0x10), (3730, 0, 0))
+        check('register 0x0A reads 0, the status byte keeps bit 7',
+              (ms_rd(qt, 0x0A), ms_rd(qt, 0x0B) & 0x80), (0, 0x80))
+        ms_go(qt, 0, 1, 100)
+        check('gate closed (CG 0x74 bit 30): run bit clear at once',
+              ms_rd(qt, 9), 0)
+        qt.step(300 * ms)
+        check('nothing moved', pos(), (3730, 620))
+        ms_init(qt)
+        check('a reset without the clock leaves the status bytes 0',
+              ms_row(qt), '81 c3 80 64 c0 c3 80 64 c0 00 00 00 00 00 00 00')
+        ms_clock(qt, pad=False)
+        ms_init(qt)
+        ms_go(qt, 1, 1, 50)
+        qt.step(300 * ms)
+        check('gate open, pad not SP2_CLK (TOP 0x18 [11:10]): dormant',
+              (ms_rd(qt, 9), ms_rd(qt, 0x0A), ms_rd(qt, 0x0D), pos()),
+              (0, 0, 0, (3730, 620)))
+        ms_clock(qt, gpio=True)
+        ms_go(qt, 1, 1, 50)
+        qt.step(300 * ms)
+        check('pad function set but D_GPIO4 a GPIO (TOP 0xD0 bit 4): dormant',
+              (ms_rd(qt, 9), ms_rd(qt, 0x0A), pos()), (0, 0, (3730, 620)))
+        ms_clock(qt)
+        ms_init(qt)
+        check('the clock back and the chip set up again: idle row',
+              ms_row(qt), '81 c3 80 64 c0 c3 80 32 c0 00 21 80 00 80 00 00')
+        ms_go(qt, 1, 1, 50)
+        check('and it runs', ms_rd(qt, 9), 0x40)
+        qt.step(50 * MS_STEP_600)
+        check('tilt up 50', (pos(), ms_rd(qt, 9)), ((3730, 670), 0))
+
+        # the IR-cut coil: one bit for about 300 ms, then 0
+        check('filter position unknown at first',
+              (get('ircut'), get('ircut-pos')), ('off', 'unknown'))
+        ms_wr(qt, 9, 0x08)
+        qt.step(300 * ms)
+        check('bit 3: the day coil, energised for 300 ms so far',
+              (get('ircut'), get('ircut-pos'), get('ircut-on-ms'),
+               ms_rd(qt, 9)), ('day', 'day', 300, 0x08))
+        ms_wr(qt, 9, 0x00)
+        check('coil off, the filter stays, the pulse was 300 ms',
+              (get('ircut'), get('ircut-pos'), get('ircut-last-ms'),
+               get('ircut-on-ms')), ('off', 'day', 300, 0))
+        ms_wr(qt, 9, 0x04)
+        ms_go(qt, 0, 0, 10)
+        check('bit 2: night; a run started meanwhile keeps the coil bit',
+              (get('ircut'), ms_rd(qt, 9)), ('night', 0x84))
+        qt.step(380 * ms)
+        ms_wr(qt, 9, 0x00)
+        check('night pulse done, two pulses so far',
+              (get('ircut-pos'), get('ircut-last-ms'), get('ircut-pulses'),
+               pos()[0]), ('night', 380, 2, 3740))
+        errlog = os.path.join(qt.dir, 'qemu.err')
+        check('no guest error so far', 'ms32006' in open(errlog).read(),
+              False)
+        ms_wr(qt, 9, 0x0C)
+        check('both coil bits: the filter stays, a guest error',
+              (get('ircut'), get('ircut-pos'),
+               'both IR-cut coil bits' in open(errlog).read()),
+              ('both', 'night', True))
+        ms_wr(qt, 9, 0x00)
+        ms_wr(qt, 9, 0x08)
+        qt.step(999 * ms)
+        check('a coil on for 999 ms: nothing logged',
+              'energised' in open(errlog).read(), False)
+        qt.step(2 * ms)
+        check('past 1 s: a guest error',
+              'coil (day) has been energised for 1000 ms' in
+              open(errlog).read(), True)
+        ms_wr(qt, 9, 0x00)
+
+        # a machine reset: the chip forgets, the head does not
+        ms_go(qt, 0, 0, 4000)
+        qt.step(1000 * MS_STEP_600)
+        monitor(hmp, 'system_reset')
+        qt.writel(I2C2 + 0x00, I2C_INTR_ALL)
+        check('machine reset mid-run: registers clear, the head stays put',
+              (ms_row(qt), pos(), get('ircut-pos')),
+              ('00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00',
+               (4740, 670), 'day'))
+
+        # migration mid-run
+        ms_clock(qt)
+        ms_init(qt)
+        ms_go(qt, 0, 1, 4000)
+        ms_go(qt, 0, 0, 500)
+        now = int(qt.cmd('clock_step %d' % (1000 * MS_STEP_600)).split()[1])
+        ms_wr(qt, 9, 0x04)                  # raw, as the stock IR-cut code
+        check('before migrating: 1000 of 4000 steps, a run queued behind '
+              'them, the night coil on',
+              (pos(), ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)),
+              ((3740, 670), 0x84, b'\xd3\xe8'))
+        monitor(hmp, 'migrate file:' + mig)
+        for _ in range(100):
+            if 'completed' in monitor(hmp, 'info migrate'):
+                break
+            time.sleep(0.05)
+    finally:
+        qt.close()
+    for p in (mon, hmp):
+        os.unlink(p)
+    qt = QTest(qemu, 'nt98566,ptz=ms32006', args + ['-incoming', 'file:' + mig])
+    try:
+        for _ in range(100):
+            if 'running' in monitor(hmp, 'info status'):
+                break
+            time.sleep(0.05)
+        qt.cmd('clock_set %d' % now)                # qtest's clock restarts
+        check('migrated mid-run: position, run bit, counter, coil',
+              (pos(), ms_rd(qt, 9), ms_rd(qt, 0x8B, 2), get('ircut'),
+               get('ircut-pos')),
+              ((3740, 670), 0x84, b'\xd3\xe8', 'night', 'night'))
+        check('the reference clock is still there', ms_rd(qt, 0x0A), 0x21)
+        qt.step(500 * MS_STEP_600)
+        errlog = os.path.join(qt.dir, 'qemu.err')
+        check('the run goes on at the same rate; the coil on for 832 ms',
+              (pos(), get('ircut-on-ms'), 'energised' in open(errlog).read()),
+              ((3240, 670), 832, False))
+        qt.step(2499 * MS_STEP_600)
+        check('to one step before its end', (pos(), ms_rd(qt, 9)),
+              ((741, 670), 0x84))
+        qt.step(MS_STEP_600)
+        check('it ends on time and the queued run starts',
+              (pos(), ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)),
+              ((740, 670), 0x84, b'\x90\x00'))
+        qt.step(500 * MS_STEP_600)
+        check('and runs its 500 steps the other way',
+              (pos(), ms_rd(qt, 9), ms_rd(qt, 0x8B, 2)),
+              ((1240, 670), 0x04, b'\x81\xf4'))
+        check('the coil timer came along: a guest error past 1 s',
+              'energised' in open(errlog).read(), True)
+        ms_wr(qt, 9, 0x00)
+        ms_clock(qt, gate=False)
+        ms_go(qt, 0, 0, 10)
+        check('and the clock path still follows the gate', ms_rd(qt, 9), 0)
+    finally:
+        qt.close()
+    os.unlink(mig)
+
+
+def test_ptz_option(qemu, qemu_aarch64):
+    """ptz= on the machines that cannot attach the head"""
+    print('ptz= outside the NT9856x machines')
+    for q, m in ((qemu, 'nt98533'), (qemu, 'nt98528'),
+                 (qemu_aarch64, 'nt98332')):
+        if not os.path.exists(q):
+            continue
+        try:
+            out = subprocess.run([q, '-M', m + ',ptz=ms32006', '-display',
+                                  'none', '-nodefaults'],
+                                 capture_output=True, text=True, timeout=10)
+            refused = out.returncode == 1 and 'ptz' in out.stderr
+        except subprocess.TimeoutExpired:
+            refused = False                     # it started without one
+        check('%s,ptz=ms32006 is refused' % m, refused, True)
+
+
 def imx415_answers(qt):
     """ipcinfo's probe: the sensor's 7-bit 0x1A, an empty write."""
     sts = i2c_chunk(qt, 2, 0x1A << 1, start=True, stop=True)
@@ -11912,6 +12358,8 @@ def run(args, tmp):
         print('nt98566')
         check('same die, same chip ID', qt.readl(TOP + 0xF0) >> 16, 0x7021)
         check('no card: C_GPIO 9 high', qt.readl(GPIO + 0x00) >> 9 & 1, 1)
+        check('SP2_CLK gate (CLK_EN1 bit 30) closed out of reset, the rest '
+              'open', qt.readl(CG + 0x74), 0xBFFFFFFF)
     finally:
         qt.close()
 
@@ -12022,6 +12470,8 @@ def run(args, tmp):
     test_migration(args.qemu, tmp)
     test_spi_migration(args.qemu, tmp)
     test_imx415_power(args.qemu, tmp)
+    test_ptz(args.qemu, tmp)
+    test_ptz_option(args.qemu, args.qemu_aarch64)
     test_rtc_no_crystal(args.qemu, args.qemu_aarch64)
 
     print('%d failure(s)' % failures)
