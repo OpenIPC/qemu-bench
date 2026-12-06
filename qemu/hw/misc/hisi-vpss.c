@@ -126,6 +126,24 @@ typedef struct VpssChnRegs {
     hwaddr size, ctrl, addr, stride;
 } VpssChnRegs;
 
+/*
+ * A channel's picture below the frame-number band, as last drawn.  Drawing
+ * it is a gamma lookup and a colour conversion per pixel in doubles: at
+ * hi3516cv610's 2560x1440 that was over half of what the main loop did per
+ * frame, under the BQL, and the guest's vCPU got under a tenth of a host
+ * core while majestic streamed.  While the scene and the frame's look
+ * (level, tint, white balance) stand still every frame draws it the same,
+ * so it is drawn again only when one of them changes; the bytes written
+ * are the same either way.
+ */
+typedef struct VpssPicCache {
+    int w, h;
+    bool half;
+    uint32_t gen;
+    double level, tint[3], wb[3];
+    uint8_t *y, *vu;            /* the rows as written, w bytes each */
+} VpssPicCache;
+
 static const VpssChnRegs vpss_chn_v4[VPSS_CHN] = {
     { 0x44c, 0x450, 0x468, 0x488 },
     { 0x4a0, 0x4a4, 0x4b0, 0x4d0 },
@@ -168,6 +186,7 @@ struct HisiVpssState {
     bool trace;
     uint8_t gen;                /* 4: Hi3516EV200 family, 5: Hi3516CV610 */
     HisiSceneState *scene;      /* what the pictures show */
+    VpssPicCache pic[VPSS_CHN]; /* each channel's picture, as last drawn */
 };
 
 static void vpss_update_irq(HisiVpssState *s)
@@ -189,39 +208,90 @@ static bool vpss_running(HisiVpssState *s)
  * of luma are written while they fit before the chroma plane (a
  * compressed channel's buffer is smaller than a linear picture).
  */
-static void vpss_paint(HisiVpssState *s, uint32_t ya, uint32_t ca,
+/* the channel's picture for this frame's scene and look (VpssPicCache) */
+static VpssPicCache *vpss_pic(HisiVpssState *s, int c, int w, int h,
+                              bool half)
+{
+    VpssPicCache *p = &s->pic[c];
+    const int step = half ? 2 : 1;
+    const uint32_t gen = hisi_scene_generation(s->scene);
+    double tint[3], wb[3];
+    const double level = hisi_scene_get_frame(s->scene, tint, wb);
+    const float *grid;
+    g_autofree uint8_t *line = NULL;
+    int r;
+
+    if (p->y && p->w == w && p->h == h && p->half == half && p->gen == gen &&
+        p->level == level && !memcmp(p->tint, tint, sizeof(tint)) &&
+        !memcmp(p->wb, wb, sizeof(wb))) {
+        return p;
+    }
+    if (!p->y || p->w != w || p->h != h || p->half != half) {
+        g_free(p->y);
+        g_free(p->vu);
+        p->y = g_malloc0((size_t)w * DIV_ROUND_UP(h, step));
+        p->vu = g_malloc0((size_t)w * DIV_ROUND_UP(h / 2, step) + 2);
+        p->w = w;
+        p->h = h;
+        p->half = half;
+    }
+    p->gen = gen;
+    p->level = level;
+    memcpy(p->tint, tint, sizeof(tint));
+    memcpy(p->wb, wb, sizeof(wb));
+    grid = hisi_scene_grid(s->scene, w, h);
+    line = g_malloc(w + 1);
+    for (r = 0; r < h; r += step) {
+        if (r >= h / 12) {
+            hisi_scene_display_row(s->scene, grid + (size_t)r * w * 3, w,
+                                   p->y + (size_t)(r / step) * w, NULL);
+        }
+    }
+    for (r = 0; r < h / 2; r += step) {
+        if (2 * r >= h / 12) {
+            hisi_scene_display_row(s->scene, grid + (size_t)2 * r * w * 3,
+                                   w & ~1, line,
+                                   p->vu + (size_t)(r / step) * w);
+        }
+    }
+    return p;
+}
+
+static void vpss_paint(HisiVpssState *s, int c, uint32_t ya, uint32_t ca,
                        int stride, int w, int h, uint32_t n, bool half)
 {
     const int sq = MAX(w / 16, 1), step = half ? 2 : 1;
-    const float *grid = s->scene ? hisi_scene_grid(s->scene, w, h) : NULL;
+    const VpssPicCache *p = s->scene ? vpss_pic(s, c, w, h, half) : NULL;
     g_autofree uint8_t *line = g_malloc(MAX(stride, w) + 1);
     g_autofree uint8_t *vu = g_malloc(w + 2);
     int r, x;
 
     for (r = 0; r < h; r += step) {
+        const uint8_t *row = line;
+
         if (r < h / 12) {
             for (x = 0; x < w; x++) {
                 line[x] = (n >> (15 - MIN(x / sq, 15))) & 1 ? 235 : 16;
             }
-        } else if (grid) {
-            hisi_scene_display_row(s->scene, grid + (size_t)r * w * 3, w,
-                                   line, NULL);
+        } else if (p) {
+            row = p->y + (size_t)(r / step) * w;
         } else {
             memset(line, 126, w);
         }
         dma_memory_write(&address_space_memory,
-                         ya + (uint64_t)(r / step) * stride, line, w,
+                         ya + (uint64_t)(r / step) * stride, row, w,
                          MEMTXATTRS_UNSPECIFIED);
     }
     for (r = 0; r < h / 2; r += step) {
-        if (2 * r < h / 12 || !grid) {
+        const uint8_t *row = vu;
+
+        if (2 * r < h / 12 || !p) {
             memset(vu, 128, w & ~1);
         } else {
-            hisi_scene_display_row(s->scene, grid + (size_t)2 * r * w * 3,
-                                   w & ~1, line, vu);
+            row = p->vu + (size_t)(r / step) * w;
         }
         dma_memory_write(&address_space_memory,
-                         ca + (uint64_t)(r / step) * stride, vu, w & ~1,
+                         ca + (uint64_t)(r / step) * stride, row, w & ~1,
                          MEMTXATTRS_UNSPECIFIED);
     }
 }
@@ -343,7 +413,7 @@ static void vpss_frame(void *opaque)
     }
     for (c = 0; c < VPSS_CHN; c++) {
         if (out[c].w && out[c].stride >= out[c].w) {
-            vpss_paint(s, out[c].ya, out[c].ca, out[c].stride, out[c].w,
+            vpss_paint(s, c, out[c].ya, out[c].ca, out[c].stride, out[c].w,
                        out[c].h, s->frame, out[c].cmp);
         }
     }
