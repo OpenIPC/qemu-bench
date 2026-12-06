@@ -27,7 +27,11 @@
  * derives as cpu_clk / 8 and U-Boot as get_cpu_clk() / 8.  QEMU's
  * a9mpcore ticks both at a fixed 100 MHz, so PLL8 is reset to 800 MHz
  * (ratio 0x855555) rather than the silicon's 960 MHz (0xA00000): with
- * the real rate every delay and jiffy would run 20% slow.
+ * the real rate every delay and jiffy would run 20% slow.  With
+ * "keep-pll8", which the NT9856x machines set, writes to its ratio are
+ * dropped for the same reason, as stock U-Boots set the tree's 960 MHz
+ * before starting Linux.  NS02501 and NA51103 also use layout 0, but
+ * their timers do not run from PLL8, and on NA51103 0x4420 is PLL0.
  *
  * "layout" picks where the PLL ratio registers are -- the one thing the
  * NT9852x die moves (plat-na51055/cg-reg.h; the NT9852x kernel's
@@ -85,6 +89,7 @@ struct NvtCgState {
     qemu_irq clk_en[CG_CLK_EN_LINES];
     uint8_t layout;
     uint32_t sleep_reg;
+    bool keep_pll8;
     bool trace;
 };
 
@@ -281,6 +286,11 @@ static void nvt_cg_write(void *opaque, hwaddr offset, uint64_t val,
         offset <= CG51068_PLL16_RATE2) {
         return;
     }
+    /* NA51089's PLL8 stays at 800 MHz (see the top of this file). */
+    if (s->keep_pll8 && s->layout == CG_LAYOUT_NA51089 &&
+        offset >= 0x4420 && offset <= 0x4428) {
+        return;
+    }
     s->regs[offset / 4] = val;
     if (s->layout == CG_LAYOUT_NA51068) {
         return;
@@ -404,6 +414,7 @@ static const VMStateDescription vmstate_nvt_cg = {
 static const Property nvt_cg_properties[] = {
     DEFINE_PROP_UINT8("layout", NvtCgState, layout, 0),
     DEFINE_PROP_UINT32("sleep-reg", NvtCgState, sleep_reg, CG_SLEEP_MODE),
+    DEFINE_PROP_BOOL("keep-pll8", NvtCgState, keep_pll8, false),
     DEFINE_PROP_BOOL("trace", NvtCgState, trace, false),
 };
 
