@@ -55,6 +55,25 @@
  * The reset handshakes (ISPP+0x130 bit 28, ISPF+0x94 bit 0)
  * always read done.
  *
+ * FT-C203 ("ft-cause"; OpenIPC/qemu-bench#427) has one ISP interrupt, SPI
+ * 7, and its isp.ko reads one combined cause word at ISPP+0x04 and writes
+ * what it read back to acknowledge it: bit 16 the picture start (what the
+ * "wait pic_start" ioctl sleeps on), bit 17 the VPU (its vpu_hook_interrupt;
+ * that kernel has no vpu.ko and the VPU no line of its own, so the VPU's
+ * interrupt comes in on "vpu-irq" and its rising edge sets the bit).  Bits 1
+ * and 0 (statistics) are not modelled.  There no frame end is posted, as
+ * nothing there takes one from ISPP+0x08.  Its isp.ko does not touch
+ * ISPP+0x10 / +0x48 either: isp_driver_start_isp() writes 5 to ISPP+0x34
+ * and then its control word to ISPP+0x100, and the pause writes 0 to
+ * +0x100 and 4 to +0x34, so the frame clock runs while bit 0 of both is
+ * set (the stock trace passes through 5 / 0 and 4 / 0 in its reset
+ * recovery before 5 / 5).  isp_core_reset() sets ISPP+0x40 bit 1 and polls
+ * ISPP+0x44 bit 1, which reads done.
+ *
+ * "trace" prints every guest write to stderr with the virtual time, which is
+ * how a driver whose sources are not to hand shows the order it programs the
+ * block in.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -80,7 +99,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define ISPP_REGS       0x4000
 #define ISPF_REGS       0xA000
 
+#define P_CAUSE         0x004       /* FT-C203: the combined cause word */
 #define P_STATUS        0x008
+#define P_FT_RUN        0x034       /* FT-C203: 5 start, 4 pause */
+#define P_FT_RST        0x040       /* FT-C203: bit 1 the core reset */
+#define P_FT_RST_ACK    0x044       /* FT-C203: bit 1 it is done */
+#define P_FT_CTRL       0x100       /* FT-C203: the control word, 0 paused */
 #define P_RUN           0x010
 #define P_INPUT         0x048
 #define P_PICSIZE       0x08C
@@ -105,6 +129,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define ST_START        (1u << 0)
 #define P_ST_END        (1u << 11)
 #define F_ST_END        (1u << 6)
+#define CAUSE_START     (1u << 16)
+#define CAUSE_VPU       (1u << 17)
 
 #define PASS_START_NS   (100 * SCALE_US)
 #define PASS_NS         (4 * SCALE_MS)
@@ -134,13 +160,22 @@ struct FhV200IspState {
     int64_t kick_due;           /* direct: the front end ended, no back-end
                                  * kick yet -- since when, else 0 */
     HisiSceneState *scene;
+    bool vpu_irq;               /* FT-C203: the VPU's line, as last seen */
+    bool vpu_cause;             /* FT-C203: its rising edge, not yet taken */
 
     uint32_t fps;
+    bool ft_cause;
+    bool trace;
 };
 
 static void isp_update(FhV200IspState *s)
 {
-    qemu_set_irq(s->irq_p, !!s->ispp[P_STATUS / 4]);
+    if (s->ft_cause) {
+        qemu_set_irq(s->irq_p, (s->ispp[P_STATUS / 4] & ST_START) ||
+                               s->vpu_cause);
+    } else {
+        qemu_set_irq(s->irq_p, !!s->ispp[P_STATUS / 4]);
+    }
     qemu_set_irq(s->irq_f,
                  !!(s->ispf[F_STATUS / 4] | s->ispf[B_STATUS / 4]));
 }
@@ -157,6 +192,9 @@ static int64_t isp_period(FhV200IspState *s)
 
 static bool isp_on(FhV200IspState *s)
 {
+    if (s->ft_cause) {
+        return (s->ispp[P_FT_RUN / 4] & 1) && (s->ispp[P_FT_CTRL / 4] & 1);
+    }
     return (s->ispp[P_RUN / 4] & 1) && (s->ispp[P_INPUT / 4] & 1);
 }
 
@@ -272,6 +310,9 @@ static void isp_frame_end(void *opaque)
     FhV200IspState *s = opaque;
 
     if (isp_hold(s, &s->end_timer, s->ispp[P_STATUS / 4] & ST_START)) {
+        return;
+    }
+    if (s->ft_cause) {
         return;
     }
     s->ispp[P_STATUS / 4] |= P_ST_END;
@@ -396,14 +437,41 @@ static uint64_t ispp_read(void *opaque, hwaddr off, unsigned size)
     if (off == P_RST_ACK) {
         return s->ispp[off / 4] | (1u << 28);
     }
+    if (off == P_CAUSE && s->ft_cause) {
+        return (s->ispp[P_STATUS / 4] & ST_START ? CAUSE_START : 0) |
+               (s->vpu_cause ? CAUSE_VPU : 0);
+    }
+    if (off == P_FT_RST_ACK && s->ft_cause) {
+        return s->ispp[off / 4] | (s->ispp[P_FT_RST / 4] & 2);
+    }
     return s->ispp[off / 4];
+}
+
+static void isp_trace(FhV200IspState *s, const char *blk, hwaddr off,
+                      uint64_t val)
+{
+    if (s->trace) {
+        fprintf(stderr, "fh-v200-isp %" PRId64 " us: W %s+0x%04x = 0x%08x\n",
+                isp_now() / SCALE_US, blk, (unsigned)off, (uint32_t)val);
+    }
 }
 
 static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     FhV200IspState *s = opaque;
 
+    isp_trace(s, "ISPP", off, val);
     if (off >= ISPP_REGS) {
+        return;
+    }
+    if (off == P_CAUSE && s->ft_cause) {
+        if (val & CAUSE_START) {
+            s->ispp[P_STATUS / 4] &= ~ST_START;
+        }
+        if (val & CAUSE_VPU) {
+            s->vpu_cause = false;
+        }
+        isp_update(s);
         return;
     }
     switch (off) {
@@ -418,7 +486,8 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->ispp[off / 4] = val;
-    if (off == P_RUN || off == P_INPUT) {
+    if (s->ft_cause ? off == P_FT_RUN || off == P_FT_CTRL
+                    : off == P_RUN || off == P_INPUT) {
         isp_maybe_run(s);
     }
 }
@@ -440,6 +509,7 @@ static void ispf_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     FhV200IspState *s = opaque;
 
+    isp_trace(s, "ISPF", off, val);
     if (off >= ISPF_REGS) {
         return;
     }
@@ -493,6 +563,7 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->running = false;
     s->held_since = 0;
     s->kick_due = 0;
+    s->vpu_cause = false;
     s->stalled = false;
     isp_update(s);
 }
@@ -500,6 +571,18 @@ static void fh_v200_isp_reset(DeviceState *dev)
 static void isp_vpu_busy(void *opaque, int n, int level)
 {
     FH_V200_ISP(opaque)->vpu_busy = level;
+}
+
+/* FT-C203: the VPU's interrupt, latched as cause bit 17 on its rising edge */
+static void isp_vpu_irq(void *opaque, int n, int level)
+{
+    FhV200IspState *s = opaque;
+
+    if (level && !s->vpu_irq) {
+        s->vpu_cause = true;
+    }
+    s->vpu_irq = level;
+    isp_update(s);
 }
 
 static void fh_v200_isp_init(Object *obj)
@@ -517,6 +600,7 @@ static void fh_v200_isp_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_f);
     qdev_init_gpio_out_named(DEVICE(obj), &s->vpu_frame, "vpu-frame", 1);
     qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_busy, "vpu-busy", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_irq, "vpu-irq", 1);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
                              (Object **)&s->scene,
                              qdev_prop_allow_set_link_before_realize,
@@ -537,6 +621,10 @@ static void fh_v200_isp_realize(DeviceState *dev, Error **errp)
 
 static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_UINT32("fps", FhV200IspState, fps, 25),
+    /* FT-C203's one interrupt and combined cause word at ISPP+0x04 */
+    DEFINE_PROP_BOOL("ft-cause", FhV200IspState, ft_cause, false),
+    /* every guest write to stderr */
+    DEFINE_PROP_BOOL("trace", FhV200IspState, trace, false),
 };
 
 static int fh_v200_isp_post_load(void *opaque, int version_id)
@@ -547,7 +635,7 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -559,6 +647,8 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_INT64(kick_due, FhV200IspState),
         VMSTATE_BOOL(vpu_busy, FhV200IspState),
         VMSTATE_BOOL(stalled, FhV200IspState),
+        VMSTATE_BOOL_V(vpu_irq, FhV200IspState, 3),
+        VMSTATE_BOOL_V(vpu_cause, FhV200IspState, 3),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),

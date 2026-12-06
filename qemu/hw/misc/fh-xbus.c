@@ -41,7 +41,11 @@
  * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table,
  * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.
  * FT-C203's enc.ko also registers and unregisters the encoder's interrupt
- * lines with the ARC (0x00144307 / 0x00144308, five words each).  The
+ * lines with the ARC (0x00144307 / 0x00144308, five words each) and hands
+ * it 128 bytes of the encoder's memory layout (0x00804306,
+ * ft_veu_core_init_mem(); the driver does not look at the answer), the
+ * first word the DDR address of its 0x3C0-byte job ("FT-C203's encoder",
+ * below).  The
  * last three compute tables in DDR for blocks modelled here at their own
  * interfaces, which read no such tables; they answer 0, and the CTU table
  * then sends "HEVC_CB" back, as the firmware's does when it finishes one.
@@ -78,6 +82,7 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
+#include "system/dma.h"
 
 #define TYPE_FH_XBUS "fh-xbus"
 OBJECT_DECLARE_SIMPLE_TYPE(FhXbusState, FH_XBUS)
@@ -159,6 +164,11 @@ struct FhXbusState {
     QEMUTimer guard_timer;
     bool crashed;
 
+    /* FT-C203's encoder: its job in DDR, and whether the VEU has it */
+    uint32_t veu_job;
+    uint32_t veu_nal;
+    bool veu_busy;
+    qemu_irq veu_done;
 };
 
 static uint32_t xb_ld(hwaddr a)
@@ -337,6 +347,20 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
         case 0x00A04302:
         case 0x00304301:
             break;
+        case 0x00804306:
+            /*
+             * FT-C203's hhe_sys_init(): ft_veu_core_init_mem(), 128 bytes
+             * from its control block (+0x60): word 0 the DDR address of the
+             * job it stages for the ARC, word 8 that of the NAL table it
+             * reads the results from; answered 0, the data as sent.
+             */
+            if (len >= 16) {
+                s->veu_job = ldl_le_p(pl + 12);
+            }
+            if (len >= 12 + 0x24) {
+                s->veu_nal = ldl_le_p(pl + 12 + 0x20);
+            }
+            break;
         case 0x00144307:
         case 0x00144308:
             /*
@@ -363,6 +387,71 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
     if (hevc_cb) {
         xb_vbus_send(s, "HEVC_CB");
     }
+}
+
+/* ---- FT-C203's encoder (OpenIPC/qemu-bench#427) ----
+ *
+ * FT-C203's enc.ko leaves the VEU to the ARC.  It copies a job -- the
+ * 0x3C0-byte structure FH8652's driver writes into the VEU's RAM itself --
+ * to DDR, at the address it gave in 0x00804306, and when the ARC calls back
+ * ("HEVC_CB") rings it by writing bit 16 to PMU 0x1D8 ("veu-kick", hw/misc/
+ * fh-pmu.c).  The ARC hands the job to the VEU as FH8652's driver does
+ * (into 0xE70C7500, doorbell 0xE7080014 bit 0); when the VEU is done
+ * ("veu-done" in, hw/misc/fh-v200-veu.c "done-via-arc") it copies the job,
+ * now with its results, back to DDR, with the NAL table (0xE70C7B00) to
+ * the DDR buffer for it at word 8 of 0x00804306's data, and tells the ARM
+ * in PMU 0x1DC bit 0 ("arm-veu-done").
+ */
+#define XB_VEU_JOB      0xE70C7500
+#define XB_VEU_JOB_SIZE 0x3C0
+#define XB_VEU_DOORBELL 0xE7080014
+#define XB_VEU_NALTAB   0xE70C7B00
+#define XB_VEU_NALTAB_SIZE 0x100
+
+static void xb_veu_kick(void *opaque, int n, int level)
+{
+    FhXbusState *s = opaque;
+    uint8_t job[XB_VEU_JOB_SIZE];
+
+    if (!level || s->crashed) {
+        return;
+    }
+    if (!s->veu_job) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "fh-xbus: VEU kicked before 0x00804306 gave its job\n");
+        return;
+    }
+    dma_memory_read(&address_space_memory, s->veu_job, job, sizeof(job),
+                    MEMTXATTRS_UNSPECIFIED);
+    dma_memory_write(&address_space_memory, XB_VEU_JOB, job, sizeof(job),
+                     MEMTXATTRS_UNSPECIFIED);
+    s->veu_busy = true;
+    address_space_stl_le(&address_space_memory, XB_VEU_DOORBELL, 1,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
+}
+
+static void xb_veu_done(void *opaque, int n, int level)
+{
+    FhXbusState *s = opaque;
+    uint8_t job[XB_VEU_JOB_SIZE];
+
+    if (!level || !s->veu_busy) {
+        return;
+    }
+    s->veu_busy = false;
+    dma_memory_read(&address_space_memory, XB_VEU_JOB, job, sizeof(job),
+                    MEMTXATTRS_UNSPECIFIED);
+    dma_memory_write(&address_space_memory, s->veu_job, job, sizeof(job),
+                     MEMTXATTRS_UNSPECIFIED);
+    if (s->veu_nal) {
+        uint8_t tab[XB_VEU_NALTAB_SIZE];
+
+        dma_memory_read(&address_space_memory, XB_VEU_NALTAB, tab,
+                        sizeof(tab), MEMTXATTRS_UNSPECIFIED);
+        dma_memory_write(&address_space_memory, s->veu_nal, tab, sizeof(tab),
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    qemu_irq_pulse(s->veu_done);
 }
 
 /* ---- audio (module 1) ----
@@ -963,6 +1052,9 @@ static void fh_xbus_reset(DeviceState *dev)
     s->running = false;
     s->booted = false;
     s->chan_open = 0;
+    s->veu_job = 0;
+    s->veu_nal = 0;
+    s->veu_busy = false;
     timer_del(&s->boot_timer);
     timer_del(&s->rx_timer);
     xb_audio_stop(s);
@@ -988,6 +1080,9 @@ static void fh_xbus_init(Object *obj)
 
     qdev_init_gpio_in_named(dev, xb_run, "run", 1);
     qdev_init_gpio_in_named(dev, xb_kick, "kick", 1);
+    qdev_init_gpio_in_named(dev, xb_veu_kick, "veu-kick", 1);
+    qdev_init_gpio_in_named(dev, xb_veu_done, "veu-done", 1);
+    qdev_init_gpio_out_named(dev, &FH_XBUS(obj)->veu_done, "arm-veu-done", 1);
 }
 
 static const VMStateDescription vmstate_xb_ac = {
@@ -1040,7 +1135,7 @@ static int fh_xbus_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_xbus = {
     .name = TYPE_FH_XBUS,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = fh_xbus_post_load,
     .fields = (const VMStateField[]) {
@@ -1070,6 +1165,9 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_TIMER(ao_timer, FhXbusState),
         VMSTATE_TIMER(wait_timer, FhXbusState),
         VMSTATE_TIMER(guard_timer, FhXbusState),
+        VMSTATE_UINT32_V(veu_job, FhXbusState, 2),
+        VMSTATE_UINT32_V(veu_nal, FhXbusState, 2),
+        VMSTATE_BOOL_V(veu_busy, FhXbusState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
