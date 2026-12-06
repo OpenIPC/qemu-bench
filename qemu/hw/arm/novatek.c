@@ -69,6 +69,7 @@
 #define NVT_ETH_BASE        0xF02B0000
 #define NVT_USB_BASE        0xF0600000
 #define NVT_OTP_BASE        0xF0660000
+#define NVT_RNG_BASE        0xF0680000
 #define NVT_PWM_BASE        0xF0210000
 #define NVT_DAI_BASE        0xF0630000
 #define NVT_IDE_BASE        0xF0800000
@@ -1150,6 +1151,12 @@ static void *nvt_build_fdt(const struct arm_boot_info *info, int *size)
     qemu_fdt_setprop_cells(fdt, "/nvt_otp@f0660000", "reg", NVT_OTP_BASE,
                            0x70);
 
+    /* nvt-rng.c finds its gate under the name f0680000.rng. */
+    qemu_fdt_add_subnode(fdt, "/rng@f0680000");
+    qemu_fdt_setprop_string(fdt, "/rng@f0680000", "compatible",
+                            "nvt,nvt_rng");
+    qemu_fdt_setprop_cells(fdt, "/rng@f0680000", "reg", NVT_RNG_BASE, 0x100);
+
     /* ehci-na51089.c (CONFIG_USB_EHCI_HCD_NVTIVOT); FOTG200's device
      * side, nvt,fotg200_udc, is not modelled. */
     path = "/nvt_usb2host@f0600000";
@@ -1970,6 +1977,7 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0, pic[NVT_IRQ_GPIO]);
 
     sysbus_create_simple("nvt-otp", NVT_OTP_BASE, NULL);
+    sysbus_create_simple("nvt-rng", NVT_RNG_BASE, NULL);
     sysbus_create_simple("nvt-timer", NVT_TIMER_BASE, pic[NVT_IRQ_TIMER]);
     for (n = 0; n < ARRAY_SIZE(nvt_media); n++) {
         const NvtMediaWin *win = nvt_media_wins(n);
