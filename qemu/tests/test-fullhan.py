@@ -39,8 +39,11 @@ vendor drivers (docs/fullhan.md):
     on handshake 2 through a descriptor list;
   - ftc203: the ARC runs a VEU job the ARM staged in DDR when PMU 0x1D8
     bit 16 rings it, copies the result back, and says so in PMU 0x1DC bit 0
-    on SPI 9, acknowledged at 0x1D8; the ISP's picture start and the VPU
-    come as bits 16 and 17 of ISPP+0x04; fh8652 keeps the mailbox.
+    on SPI 9, acknowledged at 0x1D8, the NAL table copied to its own DDR
+    buffer; the ISP runs while ISPP+0x34 and +0x100 both have bit 0 set
+    (5 / 5), at one clock across pauses, its core reset reads done at
+    +0x44, and its picture start and the VPU come as bits 16 and 17 of
+    ISPP+0x04; fh8652 keeps the mailbox.
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
@@ -919,10 +922,12 @@ def test_ftc203_veu_done(qemu):
     and 0 cleared."""
     print('ftc203: a VEU job through the ARC and the PMU')
     qt = QTest(qemu, 'ftc203')
-    VEU, RAM, JOB = 0xE7080000, 0xE70C7500, 0xA1000000
+    VEU, RAM, JOB, NALT = 0xE7080000, 0xE70C7500, 0xA1000000, 0xA1001000
     try:
         ch = xb_boot_venc(qt)
-        mem = struct.pack('<I', JOB) + bytes(124)
+        # hhe_ctrl+0x60: the job's address at word 0, the NAL table's at 8
+        mem = struct.pack('<I', JOB) + bytes(28) + struct.pack('<I', NALT) + \
+            bytes(92)
         xb_send(qt, 0x10000000, 2,
                 struct.pack('<III', ch, 4, 0x00804306) + mem)
         qt.step(100000)
@@ -931,6 +936,7 @@ def test_ftc203_veu_done(qemu):
         qt.writel(VEU + 0x18, 0xFFFFFFFF)
         # an empty job, marked: the VEU refuses it as an overflow, and is done
         qt.write(JOB, bytes(0x3BC) + b'\x5a\x5a\x5a\x5a')
+        qt.write(0xE70C7B00, b'NALTABLE')              # what the VEU left
         qt.writel(PMU + 0x1D8, 0)                      # hhe_kickoff_fw()
         qt.writel(PMU + 0x1D8, 0x10000)
         check('the job in the VEU\'s RAM', qt.readl(RAM + 0x3BC), 0x5A5A5A5A)
@@ -941,6 +947,8 @@ def test_ftc203_veu_done(qemu):
         check('not in the mailbox', qt.readl(VEU + 0x00) & 1, 0)
         check('the result back in DDR (overflow, F+0x264)',
               qt.readl(JOB + 0x264), 1)
+        check('the NAL table at its DDR address', qt.read(NALT, 8),
+              b'NALTABLE')
         st = qt.readl(PMU + 0x1DC)
         qt.writel(PMU + 0x1D8, st & ~0x40000081 & 0xFFFFFFFF)
         check('acknowledged at 0x1D8', qt.readl(PMU + 0x1DC), 0)
@@ -958,23 +966,59 @@ def test_ftc203_veu_done(qemu):
     finally:
         qt.close()
 
-    print('ftc203: the ISP\'s and the VPU\'s events in ISPP+0x04')
+    print('ftc203: the ISP started and paused at ISPP+0x34 / +0x100, its '
+          'events in ISPP+0x04')
     qt = QTest(qemu, 'ftc203')
     ISPP, VPU, PKG = 0xE8400000, 0xEC000000, 0xA1000000
+
+    def starts(ms):
+        # picture starts seen in MS, each taken and acknowledged at once
+        n = 0
+        for _ in range(ms // 5):
+            qt.step(5000000)
+            if qt.readl(ISPP + 0x04) & 0x10000:
+                n += 1
+                qt.writel(ISPP + 0x04, 0x10000)
+        return n
+
     try:
         qt.cmd('irq_intercept_out /machine/isp sysbus-irq')
-        qt.writel(ISPP + 0x10, 1)
-        qt.writel(ISPP + 0x48, 1)
+        qt.writel(ISPP + 0x10, 1)                      # FH885xV200's gates:
+        qt.writel(ISPP + 0x48, 1)                      # not FT-C203's
+        check('ISPP+0x10 / +0x48 start nothing', starts(200), 0)
+        qt.writel(ISPP + 0x40, 2)                      # isp_core_reset()
+        check('the core reset reads done at +0x44', qt.readl(ISPP + 0x44) & 2,
+              2)
+        qt.writel(ISPP + 0x34, 5)
+        qt.writel(ISPP + 0x100, 0)
+        check('5 / 0 (reset recovery) starts nothing', starts(200), 0)
+        qt.writel(ISPP + 0x100, 4)
+        check('5 / 4 starts nothing', starts(200), 0)
+        qt.writel(ISPP + 0x100, 5)
         qt.step(50000000)
-        check('picture start is bit 16', qt.readl(ISPP + 0x04), 0x10000)
+        check('5 / 5: picture start is bit 16', qt.readl(ISPP + 0x04),
+              0x10000)
         check('SPI 7 up', qt.irq, 1)
         qt.writel(ISPP + 0x04, 0x10000)
         check('written back, it clears', qt.readl(ISPP + 0x04), 0)
         check('SPI 7 down', qt.irq, 0)
-        qt.step(25000000)
         check('no frame end in ISPP+0x08', qt.readl(ISPP + 0x08) & (1 << 11),
               0)
-        qt.writel(ISPP + 0x10, 0)                      # the ISPP off again
+        n = starts(1000)
+        check('25 a second', 24 <= n <= 26, True)
+        qt.writel(ISPP + 0x100, 0)                     # the pause
+        qt.writel(ISPP + 0x34, 4)
+        qt.step(50000000)
+        qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
+        check('paused, none', starts(200), 0)
+        qt.writel(ISPP + 0x34, 5)                      # and on again, twice
+        qt.writel(ISPP + 0x100, 5)
+        qt.writel(ISPP + 0x100, 0)
+        qt.writel(ISPP + 0x100, 5)
+        n = starts(1000)
+        check('resumed: one clock, not two (%d a second)' % n, 24 <= n <= 26,
+              True)
+        qt.writel(ISPP + 0x100, 0)
         qt.step(50000000)
         qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
         qt.write(PKG, struct.pack('<IIIIII', 0x8100003C, PKG,

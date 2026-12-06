@@ -62,7 +62,13 @@
  * that kernel has no vpu.ko and the VPU no line of its own, so the VPU's
  * interrupt comes in on "vpu-irq" and its rising edge sets the bit).  Bits 1
  * and 0 (statistics) are not modelled.  There no frame end is posted, as
- * nothing there takes one from ISPP+0x08.
+ * nothing there takes one from ISPP+0x08.  Its isp.ko does not touch
+ * ISPP+0x10 / +0x48 either: isp_driver_start_isp() writes 5 to ISPP+0x34
+ * and then its control word to ISPP+0x100, and the pause writes 0 to
+ * +0x100 and 4 to +0x34, so the frame clock runs while bit 0 of both is
+ * set (the stock trace passes through 5 / 0 and 4 / 0 in its reset
+ * recovery before 5 / 5).  isp_core_reset() sets ISPP+0x40 bit 1 and polls
+ * ISPP+0x44 bit 1, which reads done.
  *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
@@ -95,6 +101,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 
 #define P_CAUSE         0x004       /* FT-C203: the combined cause word */
 #define P_STATUS        0x008
+#define P_FT_RUN        0x034       /* FT-C203: 5 start, 4 pause */
+#define P_FT_RST        0x040       /* FT-C203: bit 1 the core reset */
+#define P_FT_RST_ACK    0x044       /* FT-C203: bit 1 it is done */
+#define P_FT_CTRL       0x100       /* FT-C203: the control word, 0 paused */
 #define P_RUN           0x010
 #define P_INPUT         0x048
 #define P_PICSIZE       0x08C
@@ -182,6 +192,9 @@ static int64_t isp_period(FhV200IspState *s)
 
 static bool isp_on(FhV200IspState *s)
 {
+    if (s->ft_cause) {
+        return (s->ispp[P_FT_RUN / 4] & 1) && (s->ispp[P_FT_CTRL / 4] & 1);
+    }
     return (s->ispp[P_RUN / 4] & 1) && (s->ispp[P_INPUT / 4] & 1);
 }
 
@@ -428,6 +441,9 @@ static uint64_t ispp_read(void *opaque, hwaddr off, unsigned size)
         return (s->ispp[P_STATUS / 4] & ST_START ? CAUSE_START : 0) |
                (s->vpu_cause ? CAUSE_VPU : 0);
     }
+    if (off == P_FT_RST_ACK && s->ft_cause) {
+        return s->ispp[off / 4] | (s->ispp[P_FT_RST / 4] & 2);
+    }
     return s->ispp[off / 4];
 }
 
@@ -470,7 +486,8 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->ispp[off / 4] = val;
-    if (off == P_RUN || off == P_INPUT) {
+    if (s->ft_cause ? off == P_FT_RUN || off == P_FT_CTRL
+                    : off == P_RUN || off == P_INPUT) {
         isp_maybe_run(s);
     }
 }

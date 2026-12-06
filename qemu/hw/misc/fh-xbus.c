@@ -166,6 +166,7 @@ struct FhXbusState {
 
     /* FT-C203's encoder: its job in DDR, and whether the VEU has it */
     uint32_t veu_job;
+    uint32_t veu_nal;
     bool veu_busy;
     qemu_irq veu_done;
 };
@@ -349,12 +350,15 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
         case 0x00804306:
             /*
              * FT-C203's hhe_sys_init(): ft_veu_core_init_mem(), 128 bytes
-             * from its control block (+0x60), whose first word is the DDR
-             * address of the job it stages for the ARC; answered 0, the
-             * data as sent.
+             * from its control block (+0x60): word 0 the DDR address of the
+             * job it stages for the ARC, word 8 that of the NAL table it
+             * reads the results from; answered 0, the data as sent.
              */
             if (len >= 16) {
                 s->veu_job = ldl_le_p(pl + 12);
+            }
+            if (len >= 12 + 0x24) {
+                s->veu_nal = ldl_le_p(pl + 12 + 0x20);
             }
             break;
         case 0x00144307:
@@ -394,13 +398,15 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
  * fh-pmu.c).  The ARC hands the job to the VEU as FH8652's driver does
  * (into 0xE70C7500, doorbell 0xE7080014 bit 0); when the VEU is done
  * ("veu-done" in, hw/misc/fh-v200-veu.c "done-via-arc") it copies the job,
- * now with its results, back to DDR and tells the ARM in PMU 0x1DC bit 0
- * ("arm-veu-done").  Where that driver reads the NAL table is not known; it
- * stays in the VEU's RAM.
+ * now with its results, back to DDR, with the NAL table (0xE70C7B00) to
+ * the DDR buffer for it at word 8 of 0x00804306's data, and tells the ARM
+ * in PMU 0x1DC bit 0 ("arm-veu-done").
  */
 #define XB_VEU_JOB      0xE70C7500
 #define XB_VEU_JOB_SIZE 0x3C0
 #define XB_VEU_DOORBELL 0xE7080014
+#define XB_VEU_NALTAB   0xE70C7B00
+#define XB_VEU_NALTAB_SIZE 0x100
 
 static void xb_veu_kick(void *opaque, int n, int level)
 {
@@ -437,6 +443,14 @@ static void xb_veu_done(void *opaque, int n, int level)
                     MEMTXATTRS_UNSPECIFIED);
     dma_memory_write(&address_space_memory, s->veu_job, job, sizeof(job),
                      MEMTXATTRS_UNSPECIFIED);
+    if (s->veu_nal) {
+        uint8_t tab[XB_VEU_NALTAB_SIZE];
+
+        dma_memory_read(&address_space_memory, XB_VEU_NALTAB, tab,
+                        sizeof(tab), MEMTXATTRS_UNSPECIFIED);
+        dma_memory_write(&address_space_memory, s->veu_nal, tab, sizeof(tab),
+                         MEMTXATTRS_UNSPECIFIED);
+    }
     qemu_irq_pulse(s->veu_done);
 }
 
@@ -1039,6 +1053,7 @@ static void fh_xbus_reset(DeviceState *dev)
     s->booted = false;
     s->chan_open = 0;
     s->veu_job = 0;
+    s->veu_nal = 0;
     s->veu_busy = false;
     timer_del(&s->boot_timer);
     timer_del(&s->rx_timer);
@@ -1151,6 +1166,7 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_TIMER(wait_timer, FhXbusState),
         VMSTATE_TIMER(guard_timer, FhXbusState),
         VMSTATE_UINT32_V(veu_job, FhXbusState, 2),
+        VMSTATE_UINT32_V(veu_nal, FhXbusState, 2),
         VMSTATE_BOOL_V(veu_busy, FhXbusState, 2),
         VMSTATE_END_OF_LIST()
     }
