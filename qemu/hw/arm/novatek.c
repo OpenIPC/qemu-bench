@@ -100,6 +100,7 @@
 #define NVT_D_GPIO(n)       (0x80 + (n))    /* nvt-gpio.h D_GPIO() */
 #define NVT_S_GPIO(n)       (0x40 + (n))    /* nvt-gpio.h S_GPIO() */
 #define NVT_DSI_GPIO(n)     (0xE0 + (n))    /* nvt-gpio.h DSI_GPIO() */
+#define NVT_BOARD_E340      "reolink-ipc-566sd664m5mp"
 /* CLK_EN0 bit 2, the SIE MCLK gate (na51089-clk.c "f0c00000.siemck") */
 #define NVT_CG_SIEMCLK      2
 #define NVT_IRQ_ARB         33
@@ -1860,6 +1861,22 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     int n;
 
     nvt_config = c;
+    if (nms->board && !strcmp(nms->board, NVT_BOARD_E340)) {
+        /* An explicit sensor=, ptz= or lens=, none included, still wins. */
+        if (!nms->sensor) {
+            nms->sensor = g_strdup("os05a10");
+        }
+        if (!nms->ptz) {
+            nms->ptz = g_strdup("ms32006");
+        }
+        if (!nms->lens) {
+            nms->lens = g_strdup("an41908");
+        }
+    } else if (nms->board && strcmp(nms->board, "none")) {
+        error_report("novatek: board=%s: %s or none", nms->board,
+                     NVT_BOARD_E340);
+        exit(1);
+    }
     /*
      * DDR starts at 0 and the peripherals at 0xF0000000; more RAM than fits
      * below them would sit under the registers, and the device tree's
@@ -1985,6 +2002,13 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(gpio), 0, NVT_GPIO_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0, pic[NVT_IRQ_GPIO]);
+    /*
+     * The E340's reset key, DSI_GPIO 1, is active low behind a pull-up.
+     * Its U-Boot erases the "para" (settings) partition when it reads 0.
+     */
+    if (nms->board && !strcmp(nms->board, NVT_BOARD_E340)) {
+        qemu_set_irq(qdev_get_gpio_in_named(gpio, "in", NVT_DSI_GPIO(1)), 1);
+    }
 
     sysbus_create_simple("nvt-otp", NVT_OTP_BASE, NULL);
     sysbus_create_simple("nvt-rng", NVT_RNG_BASE, NULL);
@@ -2427,6 +2451,28 @@ static void nvt_machine_add_ptz(ObjectClass *oc)
         "its head and IR-cut filter, as on the Reolink E340); default none");
 }
 
+static void nvt_machine_set_board(Object *obj, const char *value,
+                                  Error **errp);
+
+/* NA51103's getter reads an unset board as "auto", which nt98566 refuses */
+static char *nvt_machine_get_camera_board(Object *obj, Error **errp)
+{
+    const char *v = NVT_MACHINE(obj)->board;
+
+    return g_strdup(v ? v : "none");
+}
+
+/* The Reolink E340, by its hardware ID */
+static void nvt_machine_add_board(ObjectClass *oc)
+{
+    object_class_property_add_str(oc, "board",
+        nvt_machine_get_camera_board, nvt_machine_set_board);
+    object_class_property_set_description(oc, "board",
+        "Camera board (none, " NVT_BOARD_E340 ": the Reolink E340, its "
+        "reset key released, sensor=os05a10, ptz=ms32006 and "
+        "lens=an41908); default none");
+}
+
 static char *nvt_machine_get_lens(Object *obj, Error **errp)
 {
     return g_strdup(NVT_MACHINE(obj)->lens);
@@ -2633,6 +2679,9 @@ type_init(nvt_machine_register_types)
         mc->default_cpus = nvt_num_cpus(&config);                    \
         nvt_machine_add_ptz(OBJECT_CLASS(mc));                       \
         nvt_machine_add_lens(OBJECT_CLASS(mc));                      \
+        if (&config == &nt98566_soc) {                               \
+            nvt_machine_add_board(OBJECT_CLASS(mc));                 \
+        }                                                            \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \
                             tag##_class_init, false,                  \

@@ -87,6 +87,8 @@ plays the vendor drivers (docs/novatek.md):
     nothing on the bus without the option; the stock start-up writes
     reading back; a focus and a zoom burst started by VD_FZ on DSI_GPIO 3
     and timed by INTCT and the start-point waits; an end stop;
+  - board=reolink-ipc-566sd664m5mp: the reset key on DSI_GPIO 1 released and
+    the pan / tilt and lens chips attached, none of it without the option;
   - nvt-spi, the way spi-na51055.c drives it: the SPI_EN and SPICS_VALUE
     read-backs nvt_spi_setup() loops on, the "cs" line, the mode strobes
     not sticking, a
@@ -10810,6 +10812,33 @@ def test_ptz_option(qemu, qemu_aarch64):
           out.returncode == 1 and 'travel-ab' in out.stderr, True)
 
 
+def test_board_e340(qemu, tmp):
+    print('board=reolink-ipc-566sd664m5mp')
+    e340 = ',board=reolink-ipc-566sd664m5mp'
+    # options, reset key, ptz and lens chips, board and sensor read back
+    for opts, key, chips, board, sensor in (
+            ('', 0, [False, False], 'none', ''),
+            (e340, 1, [True, True], e340[7:], 'os05a10'),
+            (e340 + ',ptz=none,lens=none', 1, [False, False], e340[7:],
+             'os05a10')):
+        mon = os.path.join(tmp, 'board-mon.sock')
+        qt = QTest(qemu, 'nt98566' + opts,
+                   ['-qmp', 'unix:%s,server=on,wait=off' % mon])
+        try:
+            got = [isinstance(qmp(mon, 'qom-get', path=p, property='type'),
+                              str)
+                   for p in ('/machine/ptz-chip', '/machine/lens-chip')]
+            check('nt98566%s: reset key, ptz and lens chips' % opts,
+                  (qt.readl(GPIO + 0x1C) >> 1 & 1, got), (key, chips))
+            check('nt98566%s: board and sensor read back' % opts,
+                  (qmp(mon, 'qom-get', path='/machine', property='board'),
+                   qmp(mon, 'qom-get', path='/machine', property='sensor')),
+                  (board, sensor))
+        finally:
+            qt.close()
+        os.unlink(mon)
+
+
 def imx415_answers(qt):
     """ipcinfo's probe: the sensor's 7-bit 0x1A, an empty write."""
     sts = i2c_chunk(qt, 2, 0x1A << 1, start=True, stop=True)
@@ -12609,6 +12638,7 @@ def run(args, tmp):
     test_ptz(args.qemu, tmp)
     test_ptz_option(args.qemu, args.qemu_aarch64)
     test_lens(args.qemu, tmp)
+    test_board_e340(args.qemu, tmp)
     test_rtc_no_crystal(args.qemu, args.qemu_aarch64)
 
     print('%d failure(s)' % failures)
