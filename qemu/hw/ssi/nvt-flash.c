@@ -1330,10 +1330,11 @@ static char *nvt_nand_sizes(void)
 }
 
 /*
- * Which flash an image of len bytes is: a NOR of a power of two from 1 to
- * 32 MiB, or the part "jedec" names, or else the first NAND part whose
- * data, with or without the OOB, is len bytes.  *part is the NAND part,
- * NULL for a NOR.
+ * Which flash an image of len bytes is.  When "jedec" names a NAND part,
+ * it is that part or nothing, so a NOR-sized image is refused.  Otherwise
+ * it is a NOR of a power of two from 1 to 32 MiB, or else the first NAND
+ * part whose data, with or without the OOB, is len bytes.  *part is the
+ * NAND part, NULL for a NOR.
  */
 static bool nvt_flash_geometry(NvtFlashState *s, uint64_t len,
                                const NvtNandPart **part)
@@ -1343,7 +1344,7 @@ static bool nvt_flash_geometry(NvtFlashState *s, uint64_t len,
 
     *part = NULL;
     s->file_oob = false;
-    if (len >= 1 * MiB && len <= 32 * MiB && !(len & (len - 1))) {
+    if (!named && len >= 1 * MiB && len <= 32 * MiB && !(len & (len - 1))) {
         s->nand = false;
         s->size = len;
         s->array_size = len;

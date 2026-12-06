@@ -2430,7 +2430,7 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
         nvt_machine_get_flash_jedec, nvt_machine_set_flash_jedec, NULL, NULL);
     object_class_property_set_description(oc, "flash-jedec",
         "JEDEC ID the flash answers with; default a Winbond W25Q (NOR) or "
-        "W25N (NAND) of the image's size");
+        "the SPI NAND of the image's size (docs/novatek.md lists them)");
     object_class_property_add_str(oc, "audio-out",
         nvt_machine_get_audio_out, nvt_machine_set_audio_out);
     object_class_property_set_description(oc, "audio-out",
