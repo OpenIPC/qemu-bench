@@ -784,10 +784,13 @@ loop buffers' 15 and 22, and the MIPI wrapper's 18). `isp_interrupt` reads
 one cause word, ISPP+0x04, and writes what it read back: bit 16 is the
 picture start the application's "wait pic_start" (ioctl `0x40046906`)
 sleeps on, bit 17 the VPU (`vpu_hook_interrupt`), bits 1 and 0 statistics.
-On `ftc203` (`fh-v200-isp` `ft-cause`) the ISPP's frame start sets bit 16
-and the VPU's interrupt, which has no line of its own there, sets bit 17 on
-its rising edge; both drive SPI 7, and no frame end is posted in ISPP+0x08,
-as nothing there takes one. Bits 1 and 0 are not modelled.
+On `ftc203` (`fh-v200-isp` `ft-cause`) the ISPP's frame start sets bit 16,
+its frame end bit 0, and the VPU's interrupt, which has no line of its own
+there, sets bit 17 on its rising edge; all drive SPI 7, and no frame end is
+posted in ISPP+0x08, as nothing there takes one. Bit 0 is the path that
+wakes the application's "wait pic_end": without it a stock boot timed out
+there twice in 55 s, with it never (OpenIPC/qemu-bench#427). A pause
+between a start and its end posts no end. Bit 1 is not modelled.
 
 The FT-C203 driver never writes ISPP+0x10 or +0x48, the gates the
 FH885xV200 SDK's `Isp_PkgEnable` sets (a stock boot traced with
@@ -801,6 +804,15 @@ runs while bit 0 of both is set, and one clock carries on across a pause.
 reads done. The stock application also turns the loop buffer on
 (`cirbuf_on` to `/proc/driver/vpu`) for its 1920x1080 main stream, which
 needs the handshake below.
+
+With those, a stock boot gets its pictures started (86 in 55 s) and
+`FT_VENC_StartRecvPic(0)` returns 0, but no frame reaches the encoder: the
+ISP's frame callback stays empty, the loop blocks are given their geometry
+and never started, and no job is submitted. FT-C203 never writes the ISPF /
+ISPB block, whose back-end kick is what hands the twin's VPU its frame on
+the other machines, so how FT-C203 feeds its VPU is still to find out.
+`-global fh-v200-vpu.trace=on` prints every write to the VPU (0xEC000000)
+and its loop blocks (0xE7400000, 0xE8700000) with the virtual time.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the

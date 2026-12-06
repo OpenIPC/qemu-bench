@@ -42,8 +42,9 @@ vendor drivers (docs/fullhan.md):
     on SPI 9, acknowledged at 0x1D8, the NAL table copied to its own DDR
     buffer; the ISP runs while ISPP+0x34 and +0x100 both have bit 0 set
     (5 / 5), at one clock across pauses, its core reset reads done at
-    +0x44, and its picture start and the VPU come as bits 16 and 17 of
-    ISPP+0x04; fh8652 keeps the mailbox.
+    +0x44, and its picture start, frame end and the VPU come as bits 16, 0
+    and 17 of ISPP+0x04, a pause before the end posting none; fh8652 keeps
+    the mailbox.
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
@@ -976,9 +977,10 @@ def test_ftc203_veu_done(qemu):
         n = 0
         for _ in range(ms // 5):
             qt.step(5000000)
-            if qt.readl(ISPP + 0x04) & 0x10000:
+            cause = qt.readl(ISPP + 0x04)
+            if cause & 0x10000:
                 n += 1
-                qt.writel(ISPP + 0x04, 0x10000)
+            qt.writel(ISPP + 0x04, cause)          # as isp_interrupt does
         return n
 
     try:
@@ -1002,6 +1004,11 @@ def test_ftc203_veu_done(qemu):
         qt.writel(ISPP + 0x04, 0x10000)
         check('written back, it clears', qt.readl(ISPP + 0x04), 0)
         check('SPI 7 down', qt.irq, 0)
+        qt.step(25000000)
+        check('the frame end is bit 0', qt.readl(ISPP + 0x04) & 0x10001, 1)
+        check('SPI 7 up for it', qt.irq, 1)
+        qt.writel(ISPP + 0x04, 1)
+        check('written back, it clears', qt.readl(ISPP + 0x04) & 1, 0)
         check('no frame end in ISPP+0x08', qt.readl(ISPP + 0x08) & (1 << 11),
               0)
         n = starts(1000)
@@ -1018,8 +1025,15 @@ def test_ftc203_veu_done(qemu):
         n = starts(1000)
         check('resumed: one clock, not two (%d a second)' % n, 24 <= n <= 26,
               True)
+        # paused between a start and its end: no end
+        for _ in range(20):
+            qt.step(2000000)
+            if qt.readl(ISPP + 0x04) & 0x10000:
+                break
+        qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
         qt.writel(ISPP + 0x100, 0)
         qt.step(50000000)
+        check('paused before the end: none', qt.readl(ISPP + 0x04) & 1, 0)
         qt.writel(ISPP + 0x04, qt.readl(ISPP + 0x04))
         qt.write(PKG, struct.pack('<IIIIII', 0x8100003C, PKG,
                                   0x82000022, 1, 0, 0x01000025) +

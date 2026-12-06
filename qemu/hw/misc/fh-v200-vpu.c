@@ -40,6 +40,10 @@
  * latency, can take longer than one, so the ISP holds its next frame
  * until this line drops.
  *
+ * "trace" prints every guest write to the VPU and both loop blocks to
+ * stderr with the virtual time: FT-C203's isp.ko, which holds its VPU
+ * driver, feeds it in a way not yet known (OpenIPC/qemu-bench#427).
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -112,7 +116,19 @@ struct FhV200VpuState {
     uint32_t frames;
     HisiSceneState *scene;
     VpuPic pic[3];
+    bool trace;
 };
+
+/* "trace": every guest write to stderr, with the virtual time */
+static void vpu_trace(FhV200VpuState *s, const char *blk, hwaddr off,
+                      uint64_t val)
+{
+    if (s->trace) {
+        fprintf(stderr, "fh-v200-vpu %" PRId64 " us: W %s+0x%04x = 0x%08x\n",
+                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / SCALE_US, blk,
+                (unsigned)off, (uint32_t)val);
+    }
+}
 
 static void vpu_update(FhV200VpuState *s)
 {
@@ -465,6 +481,7 @@ static void vpu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     FhV200VpuState *s = opaque;
 
+    vpu_trace(s, "VPU", off, val);
     switch (off) {
     case R_STATUS:
         s->regs[R_STATUS / 4] &= ~val;
@@ -511,19 +528,51 @@ static const MemoryRegionOps vpu_ops = {
     .valid.max_access_size = 4,
 };
 
-static uint64_t loop_read(void *opaque, hwaddr off, unsigned size)
+/* the loop blocks: [0] to the VEU (0xE7400000), [1] to the JPEG engine */
+static uint64_t loop_read(FhV200VpuState *s, int i, hwaddr off)
 {
-    return ((uint32_t *)opaque)[off / 4];
+    return s->loop[i][off / 4];
 }
 
-static void loop_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+static void loop_write(FhV200VpuState *s, int i, hwaddr off, uint64_t val)
 {
-    ((uint32_t *)opaque)[off / 4] = off == 0x0C ? 0 : val;
+    vpu_trace(s, i ? "LOOPJPG" : "LOOPVEU", off, val);
+    s->loop[i][off / 4] = off == 0x0C ? 0 : val;
 }
 
-static const MemoryRegionOps loop_ops = {
-    .read = loop_read,
-    .write = loop_write,
+static uint64_t loop_veu_read(void *opaque, hwaddr off, unsigned size)
+{
+    return loop_read(opaque, 0, off);
+}
+
+static void loop_veu_write(void *opaque, hwaddr off, uint64_t val,
+                           unsigned size)
+{
+    loop_write(opaque, 0, off, val);
+}
+
+static uint64_t loop_jpg_read(void *opaque, hwaddr off, unsigned size)
+{
+    return loop_read(opaque, 1, off);
+}
+
+static void loop_jpg_write(void *opaque, hwaddr off, uint64_t val,
+                           unsigned size)
+{
+    loop_write(opaque, 1, off, val);
+}
+
+static const MemoryRegionOps loop_veu_ops = {
+    .read = loop_veu_read,
+    .write = loop_veu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+static const MemoryRegionOps loop_jpg_ops = {
+    .read = loop_jpg_read,
+    .write = loop_jpg_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
     .valid.max_access_size = 4,
@@ -549,9 +598,9 @@ static void fh_v200_vpu_init(Object *obj)
 
     memory_region_init_io(&s->iomem, obj, &vpu_ops, s, TYPE_FH_V200_VPU,
                           VPU_SIZE);
-    memory_region_init_io(&s->loop_veu, obj, &loop_ops, s->loop[0],
+    memory_region_init_io(&s->loop_veu, obj, &loop_veu_ops, s,
                           "fh-v200-vpu.loop-veu", LOOP_SIZE);
-    memory_region_init_io(&s->loop_jpg, obj, &loop_ops, s->loop[1],
+    memory_region_init_io(&s->loop_jpg, obj, &loop_jpg_ops, s,
                           "fh-v200-vpu.loop-jpeg", LOOP_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_mmio(sbd, &s->loop_veu);
@@ -595,6 +644,11 @@ static const VMStateDescription vmstate_fh_v200_vpu = {
     }
 };
 
+static const Property fh_v200_vpu_props[] = {
+    /* every guest write to the VPU and its loop blocks, to stderr */
+    DEFINE_PROP_BOOL("trace", FhV200VpuState, trace, false),
+};
+
 static void fh_v200_vpu_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -602,6 +656,7 @@ static void fh_v200_vpu_class_init(ObjectClass *oc, const void *data)
     dc->realize = fh_v200_vpu_realize;
     dc->vmsd = &vmstate_fh_v200_vpu;
     device_class_set_legacy_reset(dc, fh_v200_vpu_reset);
+    device_class_set_props(dc, fh_v200_vpu_props);
 }
 
 static const TypeInfo fh_v200_vpu_info = {
