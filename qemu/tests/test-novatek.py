@@ -10814,20 +10814,26 @@ def test_ptz_option(qemu, qemu_aarch64):
 
 def test_board_e340(qemu, tmp):
     print('board=reolink-ipc-566sd664m5mp')
-    for board, key in (('', 0), (',board=reolink-ipc-566sd664m5mp', 1)):
+    e340 = ',board=reolink-ipc-566sd664m5mp'
+    # options, reset key, ptz and lens chips, board and sensor read back
+    for opts, key, chips, board, sensor in (
+            ('', 0, [False, False], 'none', ''),
+            (e340, 1, [True, True], e340[7:], 'os05a10'),
+            (e340 + ',ptz=none,lens=none', 1, [False, False], e340[7:],
+             'os05a10')):
         mon = os.path.join(tmp, 'board-mon.sock')
-        qt = QTest(qemu, 'nt98566' + board,
+        qt = QTest(qemu, 'nt98566' + opts,
                    ['-qmp', 'unix:%s,server=on,wait=off' % mon])
         try:
-            chips = [isinstance(qmp(mon, 'qom-get', path=p, property='type'),
-                                str)
-                     for p in ('/machine/ptz-chip', '/machine/lens-chip')]
-            check('nt98566%s: reset key, ptz and lens chips' % board,
-                  (qt.readl(GPIO + 0x1C) >> 1 & 1, chips),
-                  (key, [bool(key)] * 2))
-            check('nt98566%s: board reads back as a value it takes' % board,
-                  qmp(mon, 'qom-get', path='/machine', property='board'),
-                  'reolink-ipc-566sd664m5mp' if key else 'none')
+            got = [isinstance(qmp(mon, 'qom-get', path=p, property='type'),
+                              str)
+                   for p in ('/machine/ptz-chip', '/machine/lens-chip')]
+            check('nt98566%s: reset key, ptz and lens chips' % opts,
+                  (qt.readl(GPIO + 0x1C) >> 1 & 1, got), (key, chips))
+            check('nt98566%s: board and sensor read back' % opts,
+                  (qmp(mon, 'qom-get', path='/machine', property='board'),
+                   qmp(mon, 'qom-get', path='/machine', property='sensor')),
+                  (board, sensor))
         finally:
             qt.close()
         os.unlink(mon)
