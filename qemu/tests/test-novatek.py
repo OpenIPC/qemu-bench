@@ -10778,20 +10778,29 @@ def test_ptz(qemu, tmp):
 
 
 def test_ptz_option(qemu, qemu_aarch64):
-    """ptz= on the machines that cannot attach the head"""
-    print('ptz= outside the NT9856x machines')
-    for q, m in ((qemu, 'nt98533'), (qemu, 'nt98528'),
-                 (qemu_aarch64, 'nt98332')):
-        if not os.path.exists(q):
-            continue
-        try:
-            out = subprocess.run([q, '-M', m + ',ptz=ms32006', '-display',
-                                  'none', '-nodefaults'],
-                                 capture_output=True, text=True, timeout=10)
-            refused = out.returncode == 1 and 'ptz' in out.stderr
-        except subprocess.TimeoutExpired:
-            refused = False                     # it started without one
-        check('%s,ptz=ms32006 is refused' % m, refused, True)
+    """ptz= and lens= on the machines that cannot attach the head or lens"""
+    print('ptz= and lens= outside the NT9856x machines')
+    for opt in ('ptz=ms32006', 'lens=an41908'):
+        for q, m in ((qemu, 'nt98533'), (qemu, 'nt98528'),
+                     (qemu_aarch64, 'nt98332')):
+            if not os.path.exists(q):
+                continue
+            try:
+                out = subprocess.run([q, '-M', m + ',' + opt, '-display',
+                                      'none', '-nodefaults'],
+                                     capture_output=True, text=True,
+                                     timeout=10)
+                refused = (out.returncode == 1 and
+                           opt.split('=')[0] in out.stderr)
+            except subprocess.TimeoutExpired:
+                refused = False                 # it started without one
+            check('%s,%s is refused' % (m, opt), refused, True)
+    out = subprocess.run([qemu, '-M', 'nt98566,lens=an41908', '-global',
+                          'an41908.travel-ab=3000000000', '-display', 'none',
+                          '-nodefaults'],
+                         capture_output=True, text=True, timeout=10)
+    check('an41908 travel-ab above INT32_MAX is refused',
+          out.returncode == 1 and 'travel-ab' in out.stderr, True)
 
 
 def imx415_answers(qt):

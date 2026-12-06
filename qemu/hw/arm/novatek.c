@@ -2160,7 +2160,8 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
      * an41908.travel-ab=... overrides it.  "zoom" and "focus" name the two
      * positions, and the lens starts mid-travel.
      */
-    if (nms->lens && !strcmp(nms->lens, "an41908") && spi1) {
+    if (nms->lens && !strcmp(nms->lens, "an41908") && spi1 &&
+        !c->na51055) {
         DeviceState *d = qdev_new("an41908");
         Object *o = OBJECT(d);
 
@@ -2440,6 +2441,16 @@ static void nvt_machine_set_lens(Object *obj, const char *value,
     s->lens = g_strdup(value);
 }
 
+/* lens= is read by novatek_common_init() alone, as ptz= is */
+static void nvt_machine_add_lens(ObjectClass *oc)
+{
+    object_class_property_add_str(oc, "lens",
+        nvt_machine_get_lens, nvt_machine_set_lens);
+    object_class_property_set_description(oc, "lens",
+        "Zoom / focus lens (none, an41908: the lens driver on SPI 1 with "
+        "VD_FZ on DSI_GPIO 3, as on the Reolink E340); default none");
+}
+
 static void nvt_machine_get_flash_jedec(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -2583,11 +2594,6 @@ static void nvt_machine_class_init(ObjectClass *oc, const void *data)
         nvt_machine_get_sensor, nvt_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "Image sensor on I2C 0 (none, sc401ai, sc501ai, imx415); default none");
-    object_class_property_add_str(oc, "lens",
-        nvt_machine_get_lens, nvt_machine_set_lens);
-    object_class_property_set_description(oc, "lens",
-        "Zoom / focus lens (none, an41908: the lens driver on SPI 1 with "
-        "VD_FZ on DSI_GPIO 3, as on the Reolink E340); default none");
     object_class_property_add_bool(oc, "rtc-crystal",
         nvt_machine_get_rtc_crystal, nvt_machine_set_rtc_crystal);
     object_class_property_set_description(oc, "rtc-crystal",
@@ -2626,6 +2632,7 @@ type_init(nvt_machine_register_types)
         mc->max_cpus = nvt_num_cpus(&config);                        \
         mc->default_cpus = nvt_num_cpus(&config);                    \
         nvt_machine_add_ptz(OBJECT_CLASS(mc));                       \
+        nvt_machine_add_lens(OBJECT_CLASS(mc));                      \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, NVT_MACHINE, NvtMachineState,   \
                             tag##_class_init, false,                  \

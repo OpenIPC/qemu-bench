@@ -333,6 +333,12 @@ static void an41908_realize(SSIPeripheral *dev, Error **errp)
         error_setg(errp, "an41908: oscin must be set");
         return;
     }
+    /* the step loop compares positions as int32_t */
+    if (s->travel[0] > INT32_MAX || s->travel[1] > INT32_MAX) {
+        error_setg(errp, "an41908: travel-ab and travel-cd must be at most "
+                   "%d", INT32_MAX);
+        return;
+    }
     qdev_init_gpio_in_named(DEVICE(dev), an41908_vd, "vd-fz", 1);
 }
 
