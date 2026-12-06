@@ -102,6 +102,19 @@ def gen5(q, check):
     q.writel(CAP + 0x20000 + 0xf0, 0xffffffff)
     check(q.readl(CAP + 0xf4) == 0,
           'VI: top status clears with the blocks (0x%x)' % q.readl(CAP + 0xf4))
+
+    # FE's mask 0, as the driver leaves it until the ISP is up: FE's frame
+    # stays in its own status but does not reach the top (SPI 65), which an
+    # ISR that will not service FE yet would otherwise take forever
+    q.writel(CAP + 0x20000 + 0xf8, 0)
+    q.cmd('clock_step %d' % FRAME_NS)
+    top, fe = q.readl(CAP + 0xf4), q.readl(CAP + 0x20000 + 0xf0)
+    check(fe & 0x101 and top & 0x100 and not top & 0x10000,
+          'VI: masked FE (0x%x) stays out of the top status (0x%x)'
+          % (fe, top))
+    q.writel(CAP + 0x10000 + 0xf0, 0xffffffff)
+    q.writel(CAP + 0x20000 + 0xf0, 0xffffffff)
+    q.writel(CAP + 0x20000 + 0xf8, 0x128)
     q.writel(PROC + 0x310, 0xffffffff & ~0x10000)
     check(q.readl(PROC + 0x314) == 0, 'VI_PROC: cleared')
 
