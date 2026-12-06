@@ -274,18 +274,25 @@ short last buffer to 4 KiB, as on silicon. Smaller writes are PIO programs.
 The 566 boards (`cfg_566_IPCAM1_EVB`) boot from SPI NAND on the same
 controller, which `spinand.c` (kernel and U-Boot) switches to NAND mode:
 `MODULE0` bit 19 (`nand_type`) set, bit 20 (`spi_flash_type`) clear. A
-`flash-file` of 128 or 256 MiB makes the flash a Winbond W25N01GV or
-W25N02KV: ID `EF AA 21` / `22`, 2 KiB pages with 64 bytes of OOB, 128 KiB
-blocks, both in the drivers' ID tables. The image is either the data alone,
-with the OOB kept in memory as erased, or every page followed by its OOB
-(2112 bytes a page). The chip is modelled at the SPI byte level. It has a
-2112-byte cache register, PAGE DATA READ (`0x13`), the cache reads
+`flash-file` with one of these lengths is a SPI NAND. It is the part
+`flash-jedec` names, or else the first part in the table with its length.
+
+| Part               | `flash-jedec` | Data only | With OOB | OOB |
+|--------------------|---------------|-----------|----------|-----|
+| FORESEE F35SQA512M | `0xCD7000`    | 64 MiB    | 66 MiB   | 64  |
+| Winbond W25N01GV   | `0xEFAA21`    | 128 MiB   | 132 MiB  | 64  |
+| Winbond W25N02KV   | `0xEFAA22`    | 256 MiB   | 264 MiB  | 64  |
+
+All of them have 2 KiB pages and 128 KiB blocks. The image is either the
+data alone, with the OOB kept in memory as erased, or every page followed by
+its OOB (2112 bytes a page). The chip is modelled at the SPI byte level. It
+has a 2112-byte cache register, PAGE DATA READ (`0x13`), the cache reads
 (`0x03`/`0x0B`/`0x3B`/`0x6B`: column, dummy, data) and the program loads,
 which AND into the page as NAND does. PROGRAM EXECUTE (`0x10`) and BLOCK
 ERASE (`0xD8`) need WEL. The feature registers are GET/SET FEATURE at
-A0/B0/C0. B0 resets to `0x18` (ECC-E, BUF), so the drivers pick on-die
-ECC, and the status never reports an ECC error. Block protection (A0) is
-storage only.
+A0/B0/C0. B0 resets to `0x18` (ECC-E, BUF), so the drivers pick on-die ECC,
+and the status never reports an ECC error. Block protection (A0) is storage
+only.
 
 In NAND mode the controller changes how some operations go out on the bus,
 which the drivers rely on:
@@ -326,12 +333,11 @@ drivers' register sequences against both image formats in CI.
 
 ### NAND boot on every machine
 
-Every Novatek machine takes a 128 or 256 MiB `flash-file=` as SPI NAND
-(a W25N01GV / W25N02KV by default). The loader stand-in then reads the
-tree from block 2 and `partition_uboot` from the tree's `nand` node, and
-SHMINFO tells U-Boot it booted from SPI NAND. `test-novatek.py`
-(`test_nand_stand_in`) checks that on all six machines. What has booted
-from NAND:
+Every Novatek machine takes a 64, 128 or 256 MiB `flash-file=` as SPI NAND
+(the parts above). The loader stand-in then reads the tree from block 2 and
+`partition_uboot` from the tree's `nand` node, and SHMINFO tells U-Boot it
+booted from SPI NAND. `test-novatek.py` (`test_nand_stand_in`) checks that
+on all six machines. What has booted from NAND:
 
 | Machine | Firmware | Result |
 |---|---|---|

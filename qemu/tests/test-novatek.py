@@ -3521,6 +3521,13 @@ def test_boot_rom(qemu, tmp):
     refused(bad, 'a BCL1 header declaring 3.75 GiB is refused')
     open(bad, 'wb').write(b'\xff' * (100 << 20))
     refused(bad, 'a 100 MiB image, neither NOR nor NAND, is refused')
+    out = subprocess.run([qemu, '-M', 'nt98566,flash-file=' + blank +
+                          ',flash-jedec=0xCD7000',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check('an 8 MiB image under a NAND flash-jedec is refused',
+          out.returncode == 1 and 'does not fit flash-jedec' in out.stderr,
+          True)
 
     # BCL1 algorithm 11, as "bfc c lzma" writes it: an LZMA "alone"
     # stream with the unpacked size filled in.
