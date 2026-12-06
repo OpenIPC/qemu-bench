@@ -63,6 +63,10 @@ static void hisi_imx335_reset_regs(HisiIMX335State *s)
      * tells an IMX335 at 0x1A by reading 0x3302 == 0x32. */
     s->regs[0x3302 - IMX335_REG_BASE] = 0x32;
     s->regs[0x3303 - IMX335_REG_BASE] = 0x00;
+    /* LANEMODE, power-on 3 (four lanes).  Rockchip's kernel driver
+     * (drivers/media/i2c/imx335.c) reads it as the chip ID and refuses
+     * anything but 0x03 ("Unexpected sensor id(000000)"). */
+    s->regs[0x3A01 - IMX335_REG_BASE] = 0x03;
 }
 
 static int hisi_imx335_event(I2CSlave *i2c, enum i2c_event event)

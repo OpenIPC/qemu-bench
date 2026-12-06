@@ -270,6 +270,40 @@ The test passes eight milestones in about 7 s:
 5. UBIFS root is mounted.
 6. init and its scripts run.
 
+#### A camera's own kernel (`-kernel`), as OpenIPC/majestic#427 runs it
+
+An eMMC camera's loaders cannot be booted here (the SPL stand-in reads
+the FIT from `flash-file=` and reports SPI NAND), but its kernel and
+devicetree can be:
+
+```
+qemu-system-arm -M rv1109,sensor=imx335,gmac-phy=1 -m 512 \
+    -kernel zImage -dtb rk-kernel.dtb \
+    -append "console=ttyFIQ0 root=/dev/mmcblk0p6 rootfstype=ext4 rw rootwait" \
+    -drive if=sd,index=2,file=emmc.img,format=raw -nic user,...
+```
+
+- With `-kernel` there is no OP-TEE, so QEMU's PSCI stands in for it
+  (`psci` in the SoC config, applied only to a `-kernel` boot): the
+  CPUs have no EL3, Linux starts non-secure as OP-TEE leaves it, and
+  the second core comes up through PSCI CPU_ON. From flash, OP-TEE
+  needs the secure world and none of this applies. Without it the
+  bootloader stub and the secondary cores' stub collided at DRAM 0.
+- `emmc.img` here is the camera's GPT (`gpt.img` from its dump) on a
+  sparse 8 GiB file, with the root filesystem written at its
+  partition's LBA.
+- The IMX335 model answers `0x3A01` (LANEMODE, 3 out of reset), which
+  Rockchip's imx335 driver reads as the chip ID.
+- That camera's kernel (4.19.111 #120, rkisp/rkispp v01.06.02) and
+  rkaiq v1.0x67.3 run the TNR's motion detection in rkaiq: the bridge
+  passes the ISP's frame to the ISPP only paired with the same frame's
+  self path buffer (FBCG, the gain picture rkaiq reads). The ISP's read
+  back therefore also ends the self path (`MI_SP_FRAME`), undrawn.
+  Without it, `/proc/rkispp0` counted no input at all.
+- Checked: OpenIPC's rv1109 rootfs with majestic's `rv1126` build
+  streams H.265 main (2592x1944, `rkispp_scale0`) and sub (704x576,
+  `rkispp_scale1`) over RTSP, and `/image.jpg` (`rkispp_m_bypass`).
+
 ### RV1103B / RV1106B (`rv1103b`)
 
 A newer die with its peripherals at `0x20000000`, from the vendor kernel's
@@ -498,6 +532,10 @@ Machine options besides the flash:
     runs both of the G2's cameras.
 - `-drive if=sd,index=0` is the SD card, `index=1` an SDIO slot and
   `index=2` an eMMC.
+  - Slot 2 holds QEMU's `emmc` card, not an SD card. The vendor
+    devicetrees' eMMC nodes say `no-sd`/`no-sdio`, and an SD card never
+    answers the eMMC's CMD1, so the kernel waited for its root device
+    forever.
   - The vendor kernel writes with BYTCNT 0: an undefined-length transfer
     (DW MSHC databook), with the IDMAC chain setting the length and a
     CMD12 ending it on the card. The shared MSHC model (`hisi-himci`)
@@ -505,6 +543,12 @@ Machine options besides the flash:
   - Now the XM R5 App formats a card in its own WFS layout on the first
     boot (768 MiB recordings + 256 MiB snapshots on a 1 GiB image) and
     records to it after that. A blank image is enough; it ignores FAT.
+
+- `gmac-phy=N`: the MDIO address of the board's Ethernet PHY, where it
+  is not the machine's own board's. The MBK-IP4510A RV1109 has its RMII
+  PHY at 1, the `rv1109` machine's board at 0. With the wrong one,
+  stmmac says "MDIO device at address 1 is missing" and `eth0` never
+  comes up.
 
 `flash-file=` is the camera's whole SPI NOR. Erases and programs are written
 back to it, so boot a copy. The flash is QEMU's m25p80, chosen by image size:
