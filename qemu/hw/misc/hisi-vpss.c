@@ -584,10 +584,23 @@ static void hisi_vpss_init(Object *obj)
                              OBJ_PROP_LINK_STRONG);
 }
 
+/* the channels' pictures dropped: the next frame draws them afresh */
+static void vpss_pic_free(HisiVpssState *s)
+{
+    int c;
+
+    for (c = 0; c < VPSS_CHN; c++) {
+        g_free(s->pic[c].y);
+        g_free(s->pic[c].vu);
+    }
+    memset(s->pic, 0, sizeof(s->pic));
+}
+
 static void hisi_vpss_reset(DeviceState *dev)
 {
     HisiVpssState *s = HISI_VPSS(dev);
 
+    vpss_pic_free(s);
     timer_del(s->timer);
     timer_del(s->phase_timer);
     s->phase = 0;
@@ -629,11 +642,17 @@ static void hisi_vpss_class_init(ObjectClass *klass, const void *data)
     dc->realize = hisi_vpss_realize;
 }
 
+static void hisi_vpss_finalize(Object *obj)
+{
+    vpss_pic_free(HISI_VPSS(obj));
+}
+
 static const TypeInfo hisi_vpss_info = {
     .name          = TYPE_HISI_VPSS,
     .parent        = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(HisiVpssState),
     .instance_init = hisi_vpss_init,
+    .instance_finalize = hisi_vpss_finalize,
     .class_init    = hisi_vpss_class_init,
 };
 
