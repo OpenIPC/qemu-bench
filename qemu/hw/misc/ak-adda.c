@@ -43,8 +43,12 @@
  * last of its eight blocks has gone, and raises the buffer's interrupt:
  * one per 512-byte ALSA period.
  *
- * Not modelled: the analog front end (mic / line-in gains, routes,
- * headphone), mute, U8 samples, and the CPU data path.
+ * What the ADC hears goes through the microphone gain the kernel's "Mic
+ * Capture Volume" sets, 3.4 dB a step with 7 at the level given, and gets the
+ * ADC's DC offset, "adc-dc" at gain 7 (-630, a V3089-V2's), scaled with it.
+ *
+ * Not modelled: line-in, routes, the headphone gain (the DAC sink is the
+ * digital samples), mute, U8 samples, and the CPU data path.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -78,6 +82,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkAddaState, AK_ADDA)
 #define SYS_DAC_CLK         0x0C
 #define SYS_ADC_CLK         0x10
 #define SYS_DAC_OSR         0x70
+#define SYS_ANALOG_CTRL2    0xA0        /* ANALOG_CTRL_REG2 */
+#define MIC_GAIN(v)         (((v) >> 15) & 7)
 #define DAC_CLK_EN          (1u << 28)
 #define ADC2_CLK_EN         (1u << 8)
 
@@ -103,6 +109,7 @@ struct AkAddaState {
     FILE *src_f;
     uint32_t tone_hz;
     uint32_t phase;             /* of the tone: 2^32 is one turn */
+    int32_t adc_dc;             /* the ADC's offset at MIC_GAIN 7 */
 };
 
 static double ak_adda_pll(AkAddaState *s)
@@ -166,6 +173,26 @@ static void ak_adda_dac_tick(void *opaque)
     ak_adda_arm(s->dac_timer, rate, DAC_FRAMES);
 }
 
+/*
+ * The analog front end, on what the ADC hears: the microphone preamp's gain
+ * (ANALOG_CTRL_REG2 bits 17:15, which the kernel's "Mic Capture Volume" sets)
+ * and the ADC's DC offset, which comes before the gain and grows with it.
+ * Measured on a V3089-V2 (OpenIPC/majestic#425): 6 -> 7 is +3.4 dB, and the
+ * offset -427 -> -630.  The other steps are taken as the same 3.4 dB; 7, the
+ * kernel's default, is the level the samples are given at.
+ */
+static void ak_adda_front_end(AkAddaState *s, int16_t *pcm)
+{
+    unsigned g = MIC_GAIN(ak_sysctrl_reg(s->sysctrl, SYS_ANALOG_CTRL2));
+    double k = pow(10.0, (double)((int)g - 7) * 3.4 / 20.0);
+
+    for (int i = 0; i < ADC_FRAMES; i++) {
+        long v = lround(((double)pcm[i] + s->adc_dc) * k);
+
+        pcm[i] = v > 32767 ? 32767 : (v < -32768 ? -32768 : (int16_t)v);
+    }
+}
+
 static void ak_adda_fill(AkAddaState *s, int16_t *pcm, double rate)
 {
     if (s->src_f) {
@@ -187,6 +214,7 @@ static void ak_adda_fill(AkAddaState *s, int16_t *pcm, double rate)
         while (got < ADC_FRAMES) {
             pcm[got++] = 0;
         }
+        ak_adda_front_end(s, pcm);
         return;
     }
     {
@@ -199,6 +227,7 @@ static void ak_adda_fill(AkAddaState *s, int16_t *pcm, double rate)
             s->phase += step;
         }
     }
+    ak_adda_front_end(s, pcm);
 }
 
 static void ak_adda_adc_tick(void *opaque)
@@ -364,6 +393,7 @@ static const Property ak_adda_props[] = {
                      DeviceState *),
     DEFINE_PROP_STRING("dac-sink", AkAddaState, dac_sink),
     DEFINE_PROP_STRING("adc-source", AkAddaState, adc_source),
+    DEFINE_PROP_INT32("adc-dc", AkAddaState, adc_dc, -630),
 };
 
 static void ak_adda_class_init(ObjectClass *oc, const void *data)
