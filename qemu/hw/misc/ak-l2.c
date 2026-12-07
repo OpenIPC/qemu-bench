@@ -24,8 +24,10 @@
  *   0x84  fraction DMA DDR address (bits 27:0, DDR bits 29:28 in 31:30)
  *   0x88  buffer 0-7: bit n DMA enable, 8+n direction (1 = DDR to L2),
  *         16+n buffer enable, 24+n clear (self-clearing)
- *   0x8C  UART buffers 8-15: 16+n clear; bit 3 with 2:0 / 7:4 forces the
- *         status of common buffer (2:0) to (7:4) (l2_set_status())
+ *   0x8C  UART buffers 8-15: 16+n clear (the UART's ring starts again at
+ *         0: ak_l2_uart_cleared(), which the AV130's ak-uart2 asks); bit 3
+ *         with 2:0 / 7:4 forces the status of common buffer (2:0) to (7:4)
+ *         (l2_set_status())
  *   0x90 / 0x94  BUFASSIGN: 3 bits a device, the common buffer it uses
  *   0x9C  interrupt enables: 9+n buffer n DMA done (a level while the
  *         buffer is not busy), 0 fraction DMA done (latched)
@@ -121,6 +123,14 @@ static void ak_l2_clear(AkL2State *s, int n)
 uint8_t *ak_l2_mem(AkL2State *s)
 {
     return memory_region_get_ram_ptr(&s->mem);
+}
+
+bool ak_l2_uart_cleared(AkL2State *s, int n)
+{
+    bool was = s->uart_cleared & (1u << n);
+
+    s->uart_cleared &= ~(1u << n);
+    return was;
 }
 
 void ak_l2_register_client(AkL2State *s, AkL2PumpFn pump, void *opaque)
@@ -424,6 +434,7 @@ static void ak_l2_ctrl_write(void *opaque, hwaddr offset, uint64_t val,
             s->buf[val & 7].status = MIN((val >> 4) & 0xF,
                                          AK_L2_COMBUF_BLOCKS);
         }
+        s->uart_cleared |= (val >> 16) & 0xFF;
         s->regs[R_CONBUF8_15] = val & ~0x00FF0000u;
         break;
     case R_BUFSTAT1:
@@ -457,6 +468,7 @@ static void ak_l2_reset(DeviceState *dev)
         s->buf[n].dma_left = 0;
     }
     s->irq_pending = false;
+    s->uart_cleared = 0;
     ak_l2_update_romd(s);
     ak_l2_update_irq(s);
 }

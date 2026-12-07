@@ -37,7 +37,9 @@
  *   - wide FIFO reads take the bytes in order;
  *   - reset cancels transfers and clears every endpoint; detaching stops
  *     a device's scheduled completions too;
- *   - a device on the port blocks migration (none of it is in the stream).
+ *   - a device on the port blocks migration (none of it is in the stream);
+ *   - a NAK is retried by the core, not reported, until the endpoint's NAK
+ *     limit runs out (musb_nak_retry()).
  */
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
@@ -334,6 +336,7 @@ struct MUSBEndPoint {
     MUSBState *musb;
     USBCallback *delayed_cb[2];
     QEMUTimer *intv_timer[2];
+    int64_t nak_since[2];   /* first NAK of the run being retried, or 0 */
 };
 
 struct MUSBState {
@@ -400,6 +403,7 @@ void musb_reset(MUSBState *s)
             ep->type[dir] = 0;
             ep->interval[dir] = 0;
             ep->timeout[dir] = 0;
+            ep->nak_since[dir] = 0;
             /* EP0's FIFO is fixed at 0; the others start there until set. */
             ep->buf[dir] = s->buf;
             ep->fifolen[dir] = 0;
@@ -658,6 +662,50 @@ static void musb_cb_tick1(void *opaque)
 
 #define musb_cb_tick    (dir ? musb_cb_tick1 : musb_cb_tick0)
 
+/* A frame of the device's speed, in microframes: 1 high speed, else 8. */
+static int musb_frame_uframes(MUSBEndPoint *ep, int dir)
+{
+    int idx = ep->epnum && dir;
+
+    return (ep->type[idx] >> 6) == 1 ? 1 : 8;
+}
+
+/*
+ * Whether the core asks again after a NAK rather than reporting it.  An
+ * interrupt endpoint is polled at its interval for as long as REQPKT
+ * stands.  For bulk and control the interval register is the NAK limit
+ * (TXINTERVAL / RXINTERVAL, NAKLIMIT0 on EP0): m in 2..16 gives up after
+ * 2^(m-1) frames (microframes at high speed) of NAKs and raises the NAK
+ * timeout with the endpoint's interrupt, and 0 or 1 never gives up -- the
+ * core goes on sending the token with no interrupt at all, which is the
+ * case a driver that waits for one forgets (OpenIPC/linux#382: akotg's
+ * bulk IN, RXINTERVAL 0).  Isochronous endpoints do not retry.
+ */
+static bool musb_nak_retry(MUSBEndPoint *ep, int dir)
+{
+    int idx = ep->epnum && dir;
+    int ttype = ep->epnum ? (ep->type[idx] >> 4) & 3 : 0;
+    int m = ep->interval[idx];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t frame = musb_frame_uframes(ep, dir) * (NANOSECONDS_PER_SECOND /
+                                                    8000);
+
+    if (ep->interrupt[dir]) {
+        return true;
+    }
+    if (ttype == USB_ENDPOINT_XFER_ISOC) {
+        return false;
+    }
+    if (!ep->nak_since[dir]) {
+        ep->nak_since[dir] = now;
+    }
+    if (m < 2 || now - ep->nak_since[dir] < ((int64_t)1 << (m - 1)) * frame) {
+        return true;
+    }
+    ep->nak_since[dir] = 0;
+    return false;
+}
+
 static void musb_schedule_cb(USBPort *port, USBPacket *packey)
 {
     MUSBPacket *p = container_of(packey, MUSBPacket, p);
@@ -666,7 +714,12 @@ static void musb_schedule_cb(USBPort *port, USBPacket *packey)
     int timeout = 0;
 
     if (ep->status[dir] == USB_RET_NAK)
-        timeout = ep->timeout[dir];
+        /*
+         * An interrupt endpoint is asked again at its interval; bulk and
+         * control in the next (micro)frame (musb_nak_retry()).
+         */
+        timeout = ep->interrupt[dir] ? MAX(ep->timeout[dir], 1)
+                                     : musb_frame_uframes(ep, dir);
     else if (ep->interrupt[dir])
         timeout = 8;
     else {
@@ -791,6 +844,16 @@ static void musb_tx_packet_complete(USBPacket *packey, void *opaque)
     int epnum = ep->epnum;
     MUSBState *s = ep->musb;
 
+    if (ep->status[0] == USB_RET_NAK && musb_nak_retry(ep, 0)) {
+        /* TXPKTRDY stays set: the core sends the packet again */
+        musb_packet(s, ep, epnum, packey->pid, packey->iov.size,
+                    musb_tx_packet_complete, 0);
+        return;
+    }
+    if (ep->status[0] != USB_RET_NAK) {
+        ep->nak_since[0] = 0;
+    }
+
     ep->fifostart[0] = 0;
     ep->fifolen[0] = 0;
 #ifdef CLEAR_NAK
@@ -823,13 +886,8 @@ static void musb_tx_packet_complete(USBPacket *packey, void *opaque)
     }
 
     if (ep->status[0] == USB_RET_NAK) {
+        /* the NAK limit ran out (musb_nak_retry()) */
         ep->status[0] = 0;
-
-        /* NAK timeouts are only generated in Bulk transfers and
-         * Data-errors in Isochronous.  */
-        if (ep->interrupt[0]) {
-            return;
-        }
 
         if (epnum)
             ep->csr[0] |= MGC_M_TXCSR_H_NAKTIMEOUT;
@@ -871,6 +929,16 @@ static void musb_rx_packet_complete(USBPacket *packey, void *opaque)
     int epnum = ep->epnum;
     MUSBState *s = ep->musb;
 
+    if (ep->status[1] == USB_RET_NAK && musb_nak_retry(ep, 1)) {
+        /* REQPKT stays set: the core sends the IN token again */
+        musb_packet(s, ep, epnum, USB_TOKEN_IN, packey->iov.size,
+                    musb_rx_packet_complete, 1);
+        return;
+    }
+    if (ep->status[1] != USB_RET_NAK) {
+        ep->nak_since[1] = 0;
+    }
+
     ep->fifostart[1] = 0;
     ep->fifolen[1] = 0;
 
@@ -900,15 +968,11 @@ static void musb_rx_packet_complete(USBPacket *packey, void *opaque)
     }
 
     if (ep->status[1] == USB_RET_NAK) {
+        /*
+         * The NAK limit ran out (musb_nak_retry()): NAK timeout on bulk,
+         * data error on isochronous -- the same bit.
+         */
         ep->status[1] = 0;
-
-        /* NAK timeouts are only generated in Bulk transfers and
-         * Data-errors in Isochronous.  */
-        if (ep->interrupt[1]) {
-            musb_packet(s, ep, epnum, USB_TOKEN_IN,
-                        packey->iov.size, musb_rx_packet_complete, 1);
-            return;
-        }
 
         ep->csr[1] |= MGC_M_RXCSR_DATAERROR;
         if (!epnum)
@@ -1087,6 +1151,7 @@ static void musb_ep_frame_cancel(MUSBEndPoint *ep, int dir)
 {
     if (ep->intv_timer[dir])
         timer_del(ep->intv_timer[dir]);
+    ep->nak_since[dir] = 0;
 }
 
 /* Bus control */

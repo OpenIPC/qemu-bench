@@ -42,6 +42,18 @@ script plays the vendor drivers (docs/anyka.md):
     polled, the device named by FADDR; GET_DESCRIPTOR, SET_ADDRESS with
     its status stage reaching the device, and the descriptor again at the
     new address (OpenIPC/firmware#2962);
+  - a break on the line (telnet IAC BREAK): ak-uart puts a NUL in its L2
+    ring with RX error and timeout raised (OpenIPC/linux#383); ak-uart2
+    raises its break status (OpenIPC/linux#384); a burst longer than the
+    ring is held back until the driver reads where the ring got to;
+  - ak3918av130's UART receiving into its L2 ring as the kernel's
+    ak_uartv2.c sets it up: the count since the last threshold, the
+    threshold event, the ring and count started again by an L2 clear and
+    by turning the threshold off;
+  - ak3918ev200's USB host (akotg's core on interrupt 18): a bulk IN the
+    device NAKs is asked again, with no interrupt, for as long as REQPKT
+    stands and the NAK limit is 0 (OpenIPC/linux#382), and a limit runs
+    out into the NAK timeout;
   - outside qtest: a flash image smaller than an erase block is refused,
     machine state migrates to a file and back on five- and ten-timer
     parts, and a file-backed flash blocks migration.
@@ -1087,6 +1099,188 @@ def test_av130_usb(qemu):
         qt.close()
 
 
+def telnet_serial():
+    """A telnet chardev for serial 0, and a function that connects to it."""
+    s = socket.socket()
+    s.bind(('127.0.0.1', 0))
+    port = s.getsockname()[1]
+    s.close()
+    args = ['-chardev', 'socket,id=u0,host=127.0.0.1,port=%d,server=on,'
+            'wait=off,telnet=on' % port, '-serial', 'chardev:u0']
+
+    def connect():
+        c = socket.create_connection(('127.0.0.1', port))
+        time.sleep(0.3)                     # QEMU's telnet negotiation
+        return c
+    return args, connect
+
+
+def poll(fn, want, tries=50):
+    for _ in range(tries):
+        got = fn()
+        if got == want:
+            break
+        time.sleep(0.05)
+    return got
+
+
+def test_uart_break(qemu, path):
+    print('ak-uart: a break, and a burst longer than the RX ring')
+    args, connect = telnet_serial()
+    qt = QTest(qemu, 'ak3918ev300,flash-file=%s' % path, args)
+    try:
+        ring = L2MEM + 0x1080
+        qt.writel(UART0 + 0x00, (1 << 29) | (1 << 30))  # RX state, ring at 0
+        qt.writel(UART0 + 0x0C, (1 << 31) | 4)          # receive, threshold 4
+        qt.writel(UART0 + 0x04, (1 << 22) | (1 << 23))  # timeout, error IRQs
+        c = connect()
+        c.sendall(b'ab')
+        pos = poll(lambda: qt.readl(UART0 + 0x08) >> 13 & 0x7F, 2)
+        check('two bytes in the ring', (pos, qt.readb(ring), qt.readb(ring + 1)),
+              (2, ord('a'), ord('b')))
+        check('no RX error for plain bytes', qt.readl(UART0 + 0x04) >> 3 & 1, 0)
+        qt.writel(UART0 + 0x04, (1 << 22) | (1 << 23) | (1 << 2))
+        c.sendall(b'\xff\xf3')                          # IAC BREAK
+        pos = poll(lambda: qt.readl(UART0 + 0x08) >> 13 & 0x7F, 3)
+        check('a break: a NUL in the ring, RX error and timeout raised',
+              (pos, qt.readb(ring + 2), qt.readl(UART0 + 0x04) >> 2 & 3),
+              (3, 0, 3))
+        qt.writel(UART0 + 0x04, (1 << 22) | (1 << 23) | (1 << 2) | (1 << 3))
+        check('RX error is write-1-to-clear', qt.readl(UART0 + 0x04) >> 3 & 1, 0)
+        # 200 bytes at once: the ring is 128, so the model must hold the
+        # rest back until the driver has read DATA (and copies the ring)
+        data = bytes((0x30 + i % 64) for i in range(200))
+        c.sendall(data)
+        time.sleep(0.5)
+        start = pos
+        got = b''
+        held = None
+        for _ in range(200):
+            now = qt.readl(UART0 + 0x08) >> 13 & 0x7F
+            n = (now - pos) % 128
+            if held is None:
+                held = (now - start) % 128
+            got += bytes(qt.readb(ring + (pos + i) % 128) for i in range(n))
+            pos = now
+            if len(got) >= len(data):
+                break
+            time.sleep(0.05)
+        check('a burst: at most half the ring before the driver reads DATA',
+              held <= 64, True)
+        check('... and every byte of it arrives, in order', got, data)
+        c.close()
+    finally:
+        qt.close()
+
+
+def test_av130_uart_l2(qemu):
+    print('ak3918av130: UART RX into L2 memory, as ak_uartv2.c sets it up')
+    args, connect = telnet_serial()
+    qt = QTest(qemu, 'ak3918av130', args)
+    try:
+        uart, ring, intc = 0x20130000, L2MEM + 0x1080, AV130_INTC
+        qt.writel(intc + 0x04, 1 << 10)                 # UART0 unmasked
+        qt.writel(L2 + 0x8C, 1 << 17)                   # clear UART0's RX
+        qt.writel(uart + 0x04, 63)                      # threshold off
+        qt.writel(uart + 0x04, (1 << 31) | 63)          # 64, on
+        qt.writel(uart + 0x1C, 1 << 17)                 # RX into L2
+        qt.writel(uart + 0x30, (1 << 31) | 0x280)       # RX timeout on
+        qt.writel(uart + 0x20, (1 << 8) | (1 << 9) | (1 << 10))
+        qt.writel(uart + 0x00, (1 << 25) | (1 << 26) | (1 << 27))
+        c = connect()
+        c.sendall(b'hi')
+        n = poll(lambda: qt.readl(uart + 0x04) >> 16 & 0x3FF, 2)
+        check('two bytes counted in 27:16, in the ring, FIFO empty',
+              (n, qt.readb(ring), qt.readb(ring + 1),
+               qt.readl(uart + 0x38) >> 16 & 0x3FF),
+              (2, ord('h'), ord('i'), 0))
+        check('RX timeout, no threshold yet, on interrupt 10',
+              (qt.readl(uart + 0x18) >> 8 & 5, qt.readl(intc + 0x08) >> 10 & 1),
+              (4, 1))
+        qt.writel(uart + 0x18, (1 << 8) | (1 << 10))   # the driver is told
+        check('the RX events are events: cleared, the line drops',
+              (qt.readl(uart + 0x18) >> 8 & 5, qt.readl(intc + 0x08) >> 10 & 1),
+              (0, 0))
+        burst = bytes(range(0x40, 0x40 + 70))
+        c.sendall(burst)
+        n = poll(lambda: qt.readl(uart + 0x18) >> 8 & 1, 1)
+        held = qt.readl(uart + 0x04) >> 16 & 0x3FF
+        check('64 bytes on: the threshold event, the count starts again',
+              (n, held), (1, 2))
+        qt.writel(uart + 0x18, (1 << 8) | (1 << 10))
+        n = poll(lambda: qt.readl(uart + 0x04) >> 16 & 0x3FF, 8)
+        check('the rest once told, the ring wrapping at 128',
+              (n, bytes(qt.readb(ring + (2 + i) % 128) for i in range(70))),
+              (8, burst))
+        qt.writel(uart + 0x18, (1 << 8) | (1 << 10))
+        qt.writel(uart + 0x04, 63)                      # threshold off ...
+        check('turning the threshold off starts the count again',
+              qt.readl(uart + 0x04) >> 16 & 0x3FF, 0)
+        qt.writel(uart + 0x04, (1 << 31) | 63)
+        qt.writel(L2 + 0x8C, 1 << 17)                   # ... the L2 clear
+        c.sendall(b'\xff\xf3')                          # IAC BREAK
+        n = poll(lambda: qt.readl(uart + 0x04) >> 16 & 0x3FF, 1)
+        check('a break: status 9 on interrupt 10, its NUL at the ring\'s 0',
+              (n, qt.readl(uart + 0x18) >> 9 & 1,
+               qt.readl(intc + 0x08) >> 10 & 1, qt.readb(ring)),
+              (1, 1, 1, 0))
+        qt.writel(uart + 0x18, 1 << 9)
+        check('break status is write-1-to-clear',
+              qt.readl(uart + 0x18) >> 9 & 1, 0)
+        c.close()
+    finally:
+        qt.close()
+
+
+def test_ev200_usb_nak(qemu):
+    print('ak3918ev200: USB host on 18; a NAKed bulk IN is retried '
+          'silently while the NAK limit is 0 (OpenIPC/linux#382)')
+    qt = QTest(qemu, 'ak3918ev200',
+               ['-netdev', 'user,id=un', '-device',
+                'usb-net,netdev=un,port=1'])
+    try:
+        qt.writeb(USB + 0x01, 0x21)             # POWER: HSENAB | SUSPENDM
+        qt.writeb(USB + 0x0B, 0xF7)
+        qt.writeb(USB + 0x60, 1)                # session
+        check('connect on interrupt 18', qt.readl(SYSCTRL + 0x4C) >> 18 & 1, 1)
+        qt.readb(USB + 0x0A)
+        qt.writeb(USB + 0x01, 0x29)             # bus reset
+        qt.writeb(USB + 0x01, 0x21)
+        qt.writeb(USB + 0x00, 0)
+        ok, desc = usb_get_device_descriptor(qt)
+        check('usb-net enumerates over EP0 (0525:a4a2)', (ok, desc[8:12]),
+              (True, b'\x25\x05\xa2\xa4'))
+        for setup in ([0, 5, 5, 0, 0, 0, 0, 0],         # SET_ADDRESS 5
+                      [0, 9, 1, 0, 0, 0, 0, 0],         # SET_CONFIGURATION 1
+                      [1, 11, 1, 0, 1, 0, 0, 0]):       # data iface alt 1
+            usb_ep0(qt, setup, 0x0A)
+            usb_ep0(qt, csr0=0x60)
+            usb_ep0(qt, csr0=0x00)
+            qt.writeb(USB + 0x00, 5)
+        qt.writew(USB + 0x08, 1 << 1)           # INTRRXE: EP1
+        qt.writeb(USB + 0x0E, 1)                # INDEX 1: the bulk IN
+        qt.writeb(USB + 0x1C, 0x62)             # high speed, bulk, EP 2
+        qt.writew(USB + 0x14, 512)
+        qt.writeb(USB + 0x1D, 0)                # RXINTERVAL: no NAK limit
+        qt.readw(USB + 0x04)
+        qt.writeb(USB + 0x16, 0x20)             # RXCSR: REQPKT
+        qt.step(50 * 1000000)
+        check('NAK limit 0: no interrupt in 50 ms, REQPKT still set',
+              (qt.readw(USB + 0x04), qt.readb(USB + 0x16) & 0x28,
+               qt.readl(SYSCTRL + 0x4C) >> 18 & 1), (0, 0x20, 0))
+        qt.writeb(USB + 0x16, 0x10)             # FLUSHFIFO (what dequeue does)
+        qt.step(50 * 1000000)
+        check('flushed: REQPKT gone, and nothing reported after',
+              (qt.readb(USB + 0x16) & 0x20, qt.readw(USB + 0x04)), (0, 0))
+        qt.writeb(USB + 0x1D, 4)                # 2^3 microframes
+        qt.writeb(USB + 0x16, 0x20)
+        qt.step(5 * 1000000)
+        check('NAK limit 4 at high speed: NAK timeout (DATAERROR) on INTRRX',
+              (qt.readw(USB + 0x04), qt.readb(USB + 0x16) & 0x08), (2, 0x08))
+    finally:
+        qt.close()
+
+
 def sfc_bank(qt, n, op, iface, length=0, addr=0, mask=0, match=0):
     b = SFC + 0x200 + 0x40 * n
     qt.writel(b + 0x00, op)
@@ -1230,6 +1424,9 @@ def main():
     test_av100(args.qemu, tmp)
     test_av130(args.qemu, tmp)
     test_av130_usb(args.qemu)
+    test_uart_break(args.qemu, path)
+    test_av130_uart_l2(args.qemu)
+    test_ev200_usb_nak(args.qemu)
     test_rejections_and_migration(args.qemu, tmp, path)
     print('%s: %d failure(s)' % ('FAIL' if failures else 'PASS', failures))
     sys.exit(1 if failures else 0)

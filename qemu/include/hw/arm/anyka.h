@@ -65,6 +65,11 @@ typedef struct AkSoCConfig {
     /* EV200: the Hantro 8290 video encoder at 0x20020000 (ak-h8290) */
     bool        venc_h8290;
     /*
+     * The USB core is a MUSB host (hcd-musb behind ak-usb) on interrupts
+     * 18 (core) and 19 (DMA), the DTs' usb@20200000: AV130, EV200
+     */
+    bool        usb_host;
+    /*
      * AnyCloud39EV300: the Allegro core at 0x20020000, the same encoder IP
      * (and the same Allegro control software, run on the CPU by the SDK's
      * libakv_encode) as the Ingenic AVPU, so it is the ingenic-avpu model

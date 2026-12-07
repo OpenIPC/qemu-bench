@@ -49,8 +49,8 @@
 #define AK_AV130_MAC_BASE   0x20240000      /* ethernet@0x20240000 */
 #define AK_AV130_INTC_BASE  0x21100000
 #define AK_AV130_IRQ_SYSCTRL 3              /* top bit: bank 1, SYSCTRL */
-#define AK_AV130_IRQ_USB     18             /* the DT's usb@20200000: */
-#define AK_AV130_IRQ_USB_DMA 19             /*   <0x12 0>, <0x13 0> */
+#define AK_IRQ_USB          18              /* the DTs' usb@20200000: */
+#define AK_IRQ_USB_DMA      19              /*   <0x12 0>, <0x13 0> */
 #define AK_AV130_L2_VA      0xF1000000      /* the kernel's AK_VA_L2MEM */
 #define AK_L2_MEM_BASE      0x48000000
 #define AK_DDR_BASE         0x80000000
@@ -107,6 +107,7 @@ static const AkSoCConfig ak3918ev200_soc = {
     .default_sensor     = "sc1345",
     .sensor_reset_gpio  = -1,
     .venc_h8290         = true,
+    .usb_host           = true,
 };
 
 /* AnyCloud39EV300: mach-ak39 cpu.c AKCPU_VALUE for all three parts. */
@@ -241,6 +242,7 @@ static const AkSoCConfig ak3918av130_soc = {
     .aspen              = true,
     .av100              = true,
     .av130              = true,
+    .usb_host           = true,
 };
 
 static const AkSoCConfig ak3918av100x_soc = {
@@ -630,14 +632,12 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         if (c->av130) {
             /* the AV130's FIFO UART (ak-uart.c, ak-uart2) */
             dev = qdev_new("ak-uart2");
-            qdev_prop_set_chr(dev, "chardev", serial_hd(n));
         } else {
             dev = qdev_new("ak-uart");
-            qdev_prop_set_chr(dev, "chardev", serial_hd(n));
-            qdev_prop_set_uint32(dev, "index", n);
-            object_property_set_link(OBJECT(dev), "l2", OBJECT(l2),
-                                     &error_fatal);
         }
+        qdev_prop_set_chr(dev, "chardev", serial_hd(n));
+        qdev_prop_set_uint32(dev, "index", n);
+        object_property_set_link(OBJECT(dev), "l2", OBJECT(l2), &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base[n]);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -769,20 +769,22 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                              qdev_get_gpio_in(irqc, 22));
     }
     /*
-     * The AV130's USB is a MUSB host (hw/usb/hcd-musb.c behind ak-usb), so
-     * a -device on its bus is what the vendor's ak_hcd enumerates.  The
-     * other parts keep the empty port: their interrupt numbers are not
-     * known, and their nightly twins must not change.
+     * The USB core: a MUSB host (hw/usb/hcd-musb.c behind ak-usb) where the
+     * part's interrupts are known -- the AV130's DT and the EV200's
+     * (anycloud_ak39ev330_common.dtsi, which the EV200's includes) both put
+     * usb@20200000 on 18 and its DMA on 19 -- so a -device on its bus is
+     * what ak_hcd (AV130) or akotg (EV200, plat-anyka/usb-hc.c) enumerates.
+     * The other parts keep the empty port.
      */
     dev = qdev_new("ak-usb");
-    qdev_prop_set_bit(dev, "host", c->av130);
+    qdev_prop_set_bit(dev, "host", c->usb_host);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_USB_BASE);
-    if (c->av130) {
+    if (c->usb_host) {
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           qdev_get_gpio_in(irqc, AK_AV130_IRQ_USB));
+                           qdev_get_gpio_in(irqc, AK_IRQ_USB));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
-                           qdev_get_gpio_in(irqc, AK_AV130_IRQ_USB_DMA));
+                           qdev_get_gpio_in(irqc, AK_IRQ_USB_DMA));
     }
     sysbus_create_simple("ak-ddrc", AK_DDRC_BASE, NULL);
     dev = sysbus_create_simple("ak-gpio", AK_GPIO_BASE,
