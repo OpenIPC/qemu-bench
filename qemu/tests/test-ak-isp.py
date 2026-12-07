@@ -193,7 +193,7 @@ STAT_ALL = 771 + 16 * 16 + 5 + 40   # through the AWB zones (16 MD rows)
 
 
 def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False,
-              wb=None, weights=None):
+              wb=None, weights=None, weights2=None, mode2=1):
     """One EV300 frame under \"light\" and that exposure: the statistics of
     buffer 1 (count, sum), main Y row 0 (or the UV row 0), and buffer 2's
     statistics after a second frame.  wb is (r, g, b) gains, 256 = 1x;
@@ -239,6 +239,13 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
                                       q.read(STATS, 4 * STAT_ALL))
         w1 = LAST_STATS[:STAT_WORDS]
         y = q.read(BUF[0], W) if not uv else q.read(BUF[0] + W * H, W)
+        if weights2:                # new weights, loaded with REG_UPDATE mode2
+            blk2 = 272 if lay.ev300 else 236
+            for j in range(16):
+                t.put(blk2 + (3 + j) * 4,
+                      sum(weights2[i][j] << (4 * i) for i in range(8)))
+            t.load(q)
+            q.writel(ISP + REG_UPDATE, mode2)
         step(q)
         w2 = struct.unpack('<%dI' % STAT_WORDS,
                            q.read(STATS + 0x1000, 4 * STAT_WORDS))
@@ -536,12 +543,18 @@ def main():
 
     # ---- white balance gains (OpenIPC/majestic#443) ---------------------
     _, uv_unity, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
-                               wb=(256, 256, 256))
-    check(uv_unity == uv_none, 'WB 1x each: the colours as they are')
+                               wb=(413, 256, 310))
+    check(uv_unity == uv_none,
+          'WB at the sensor\'s balance (wb-r 413, wb-b 310): the colours as they are')
+    _, uv_flat, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
+                              wb=(256, 256, 256))
+    check(uv_flat[1] < 120,
+          'WB 1x each: a daylight sensor\'s grey loses its red (Cb %d, Cr %d)'
+          % (uv_flat[0], uv_flat[1]))
     _, uv_red, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
                              wb=(600, 256, 256))
     # the first bar is white (180, 128, 128): a red gain pushes Cr up
-    check(uv_red[1] > 150 and uv_red[0] < 128,
+    check(uv_red[1] > 140 and uv_red[0] < 128,
           'WB R 600: the white bar turns red (Cb %d, Cr %d)'
           % (uv_red[0], uv_red[1]))
     _, uv_blue, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
@@ -568,8 +581,9 @@ def main():
     zones = [awb[4 * z:4 * z + 4] for z in range(10)]
     r, g, b, n = zones[0]
     check(n > 0 and all(z == zones[0] for z in zones) and
-          abs(r / g - 1) < 0.02 and abs(b / g - 1) < 0.02,
-          'AWB: the grey samples in every zone, R = G = B (%d samples)' % n)
+          abs(r / g - 256 / 413) < 0.02 and abs(b / g - 256 / 310) < 0.02,
+          'AWB: the grey samples in every zone, raw R / G = 256 / 413 and B / G '
+          '= 256 / 310, the sensor\'s response (%d samples)' % n)
     left = [[15 if j < 6 else 0 for j in range(16)] for i in range(8)]
     lit_frame(a.qemu, 100, 1125, 1125, 0x00, weights=left)
     raw = LAST_STATS[:257]
@@ -580,6 +594,18 @@ def main():
     check(raw[256] / sum(raw[:256]) != full[1] / samples,
           'and the metered mean moves (%.1f against %.1f)'
           % (raw[256] / sum(raw[:256]), full[1] / samples))
+
+    right = [[15 if j >= 10 else 0 for j in range(16)] for i in range(8)]
+    _, _, least = lit_frame(a.qemu, 100, 1125, 1125, 0x00, weights=left,
+                            weights2=right, mode2=4)
+    _, _, alll = lit_frame(a.qemu, 100, 1125, 1125, 0x00, weights=left,
+                           weights2=right, mode2=1)
+    rcols = sum(1 for i in range(W // 4) if i * 4 * 16 // W >= 10)
+    check(least[0] == 15 * cols * (H // 4),
+          'new zone weights and a MODE_LEAST load: still metered with the '
+          'old ones (OpenIPC/linux#392)')
+    check(alll[0] == 15 * rcols * (H // 4),
+          'a MODE_ALL load: the new ones')
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

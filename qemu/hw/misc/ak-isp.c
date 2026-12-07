@@ -43,9 +43,10 @@
  * Most of the ISP's configuration is not in MMIO at all but in that register
  * table, which the core fetches by DMA when REG_UPDATE is written.  The model
  * fetches the whole table at every REG_UPDATE write, whatever the mode bit
- * (ALL / MOST / LEAST): what the core leaves out in the smaller modes is not
- * known, and the driver programs every word this model reads before a
- * MODE_ALL load.  A table written but never loaded is not seen.  The words
+ * (ALL / MOST / LEAST), but for the AE zone weights, which only a MODE_ALL
+ * load (bit 0) takes, as an EV200 showed (OpenIPC/linux#392): what else the
+ * core leaves out in the smaller modes is not known, and the driver
+ * programs every word this model reads before a MODE_ALL load.  A table written but never loaded is not seen.  The words
  * it reads are the ones that say where a frame comes from and goes to:
  *
  *   block 1 word 0 / 1    the crop (CUT) window on the sensor frame: x 0..12,
@@ -125,7 +126,8 @@
  * green's curve, so the tuning's look and majestic's HLG curve
  * (OpenIPC/majestic#419) both show; the Y gamma after it is not applied.
  * The white balance gains and the YUV effect are applied to the picture
- * (ak_isp_wb_frame(), ak_isp_effect_row()), and the statistics carry the
+ * (ak_isp_wb_frame(), ak_isp_effect_row()) -- the sensor has a daylight
+ * colour response, which "wb-r" / "wb-b" balance -- and the statistics carry the
  * zone-weighted raw histogram, the RGB and Y histograms and AWB sums
  * (ak_isp_write_stats()).  The ISP's own digital gain (which the driver
  * folds into the black level's gains) is not applied: the model has no
@@ -264,7 +266,8 @@ struct AkIspState {
     uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
     double lin[256];            /* pattern luma -> reflectance */
     double rgb_lin[256];        /* full-range R, G or B -> linear */
-    bool wb_on;                 /* the WB gains are not all 1x */
+    bool wb_on;                 /* the WB gains do not balance the sensor */
+    uint32_t wb_r, wb_b;        /* "wb-r" / "wb-b": the gains that do */
     uint8_t wb_lut[3][256];     /* R, G, B through their WB gain */
 
     /* source=: a Y4M recording played in place of the test pattern */
@@ -678,27 +681,36 @@ static void rgb_to_yuv(const int rgb[3], uint8_t yuv[3])
  * register block 5 words 22 / 23, R in 22's 11:0, G in its 27:16, B in
  * 23's 11:0, 256 = 1x.  The driver writes them every AWB period, from
  * AK_ISP_SET_MWB in manual mode (wb_type 0) and from its AWB otherwise.
- * The model's sensor sees a grey as grey -- its raw R, G and B are the
- * pattern's -- so 1x each is a neutral picture and a gain tints it, as
- * (600, 256, 256) turned an EV200's grey scene red (R 171.6, G 100.3, B 99.3
- * against 96.5 each at 256).  The gains act on the linear light, before
- * the gamma.  A table with none written leaves the colour alone.  The
- * offsets in 23 / 24 are not applied.
+ *
+ * The sensor has a colour response: its raw red and blue are weaker than
+ * its green under daylight, by the gains "wb-r" and "wb-b" (256 = 1x) that
+ * balance them -- 413 and 310 by default, the daylight gains the EV200
+ * nightly's SC1345 tuning clamps its AWB to (AK_ISP_AWB_EX_ATTR), and of
+ * the order an AK3918EV200 settled on in daylight (527, 256, 475).  With a
+ * neutral sensor the driver's AWB found 1x and its colour-temperature
+ * clamp pushed that up to 413 / 310, which tinted every picture.  So the
+ * picture is the pattern's colour x gain / balance on linear light, before
+ * the gamma: the balancing gains leave it as it is, (600, 256, 256) makes
+ * grey red, and 1x each takes its red away, as on a daylight sensor.  A table
+ * with no gains written leaves the colour alone.  The offsets in 23 / 24
+ * are not applied.
  */
 static void ak_isp_wb_frame(AkIspState *s)
 {
     uint32_t w22 = tbl_word(s, s->l->blk5 + 22 * 4);
     uint32_t w23 = tbl_word(s, s->l->blk5 + 23 * 4);
     uint32_t g[3] = { w22 & 0xFFF, (w22 >> 16) & 0xFFF, w23 & 0xFFF };
+    double k[3] = { g[0] / (double)MAX(s->wb_r, 1), g[1] / 256.0,
+                    g[2] / (double)MAX(s->wb_b, 1) };
 
     s->wb_on = (g[0] | g[1] | g[2]) &&
-               (g[0] != 256 || g[1] != 256 || g[2] != 256);
+               (g[0] != s->wb_r || g[1] != 256 || g[2] != s->wb_b);
     if (!s->wb_on) {
         return;
     }
     for (int c = 0; c < 3; c++) {
         for (int v = 0; v < 256; v++) {
-            double l = MIN(s->rgb_lin[v] * g[c] / 256.0, 1.0);
+            double l = MIN(s->rgb_lin[v] * k[c], 1.0);
 
             s->wb_lut[c][v] = lround(255 * pow(l, 1 / 2.2));
         }
@@ -775,12 +787,12 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * picture's luma as written, the light, the gamma and the YUV effect
  * applied.
  *
- * AWB: the model's sensor sees grey as grey (ak_isp_wb_frame()), and which
- * colour temperature window a pixel falls in is not modelled: every
- * sample the pattern holds as grey (chroma within 12 of 128), neither black
- * nor clipped, is counted in all ten zones with its linear raw R, G and B
- * (10 bits).  So the driver's grey world finds 1x gains, and auto white
- * balance leaves a grey scene grey.
+ * AWB: which colour temperature window a pixel falls in is not modelled:
+ * every sample the pattern holds as grey (chroma within 12 of 128),
+ * neither black nor clipped, is counted in all ten zones with its linear
+ * raw R, G and B (10 bits), red and blue as weak as the sensor's response
+ * (ak_isp_wb_frame()).  So the driver's grey world finds the gains that
+ * balance the sensor, and auto white balance leaves a grey scene grey.
  */
 static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                                uint32_t fh)
@@ -835,6 +847,9 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                 for (int c = 0; c < 3; c++) {
                     l[c] = MIN(s->rgb_lin[rgb[c]] * lit, 1.0);
                 }
+                /* the sensor's raw: red and blue weaker (ak_isp_wb_frame()) */
+                l[0] *= 256.0 / MAX(s->wb_r, 1);
+                l[2] *= 256.0 / MAX(s->wb_b, 1);
                 if (l[1] > 0.02 && l[0] < 0.98 && l[1] < 0.98 &&
                     l[2] < 0.98) {
                     for (int c = 0; c < 3; c++) {
@@ -1148,7 +1163,22 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
         return;
     case REG_UPDATE:
         if (val & UPDATE_LOAD) {
+            /*
+             * The AE zone weights (register block 2 words 3..18) are
+             * fetched by a MODE_ALL load (bit 0) only: an AK3918EV200
+             * kept metering with the old weights after AK_ISP_SET_WEIGHT
+             * until something asked for a whole-table load
+             * (OpenIPC/linux#392).  The rest of what the smaller loads
+             * leave out is not known, and they fetch everything else.
+             */
+            uint32_t zw = s->ev300 ? 272 : 236;
+            uint8_t keep[16 * 4];
+
+            memcpy(keep, s->table + zw + 3 * 4, sizeof(keep));
             ak_isp_load_table(s);
+            if (!(val & 1)) {
+                memcpy(s->table + zw + 3 * 4, keep, sizeof(keep));
+            }
         }
         /* the load bits clear themselves; EV300's MIPI fields stay */
         s->regs[off / 4] = s->ev300 ? val & UPDATE_MIPI : 0;
@@ -1277,6 +1307,8 @@ static const VMStateDescription ak_isp_vmstate = {
 
 static const Property ak_isp_props[] = {
     DEFINE_PROP_UINT32("fps", AkIspState, fps, 15),
+    DEFINE_PROP_UINT32("wb-r", AkIspState, wb_r, 413),
+    DEFINE_PROP_UINT32("wb-b", AkIspState, wb_b, 310),
     DEFINE_PROP_BOOL("ev300", AkIspState, ev300, false),
     DEFINE_PROP_STRING("source", AkIspState, source),
     DEFINE_PROP_LINK("sensor", AkIspState, sensor, TYPE_DEVICE,

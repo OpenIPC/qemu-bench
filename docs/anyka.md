@@ -361,8 +361,11 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   64 = 1x) is applied too, once a tuning has written it, so a night
   style's `uv_a` 0 is a grey picture (OpenIPC/majestic#423) and
   majestic's hue and saturation show (#442). The white balance gains
-  (block 5 words 22 / 23, 256 = 1x) tint the picture on linear light; the
-  model's sensor sees grey as grey, so 1x is neutral (#443). Beside the
+  (block 5 words 22 / 23, 256 = 1x) act on linear light against the
+  sensor's daylight colour response, which `-global ak-isp.wb-r` / `wb-b`
+  set as the gains that balance it (413 / 310, where the nightly SC1345
+  tuning clamps its AWB): those leave grey grey, (600, 256, 256) makes it
+  red, 1x each greenish (#443). Beside the
   raw histogram the statistics carry the RGB histogram, the picture's Y
   histogram (`AK_ISP_GET_Y_HIST_STAT`, majestic's `image.tuning`) and
   AWB sums of the grey samples in all ten colour-temperature zones, and
