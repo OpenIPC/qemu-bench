@@ -514,6 +514,55 @@ password at the first login, and its watchdog reboots the board when
 majestic stops: change its settings with `cli -s` (or its API, which saves
 `/etc/majestic.yaml`) and boot the copy again.
 
+#### Scripted sessions on a camera's own flash
+
+A camera that has been set up already -- its owner past the first login --
+can be dumped whole (`dd` of `/dev/mtd0`, `/dev/mtd1` and the `firmware`
+partition, concatenated) and booted here with its own U-Boot, environment
+and overlay. `qemu-boot/sstar-shell.py` logs into such a copy and runs a
+script of steps against it, rebooting as often as the steps ask:
+
+```bash
+SSTAR_SHELL_PASSWORD=... python3 qemu-boot/sstar-shell.py --image dump.bin \
+    --serve ./files --sensor imx415 \
+    "boot" \
+    "sh:curl -s http://10.0.2.2:8000/update.tgz -o /tmp/u.tgz; ls -la /tmp/u.tgz" \
+    "detach:sysupgrade --archive=/tmp/u.tgz" "boot" \
+    "altboot" "boot"
+```
+
+`--serve` puts a directory on `http://10.0.2.2:8000/` for the guest; `boot`
+prints what the kernel said about the boot that just happened; `altboot`
+runs U-Boot's `altbootcmd` by hand -- OpenIPC's FAILSAFE boot -- since the boot
+counter of the older OpenIPC U-Boot builds does not advance here, so two
+failed boots do not reach it. The image is copied, never written.
+
+What it works around, and what to know when reading its results:
+
+- **Input typed while the board is busy right after boot can be lost** --
+  the password, or a command's Enter. The login is retried from its prompt,
+  and a command that does not start within 20 s gets its Enter again.
+- **Stopping majestic can oops in its detection thread** (`Unable to handle
+  kernel paging request`, process `npuDetect`) and leave a zombie with
+  vendor threads behind, which then holds up `reboot` and `sysupgrade`. The
+  script stops it and waits before each; a hang or a zombie *after a stop*
+  says nothing about the camera, where the same stop is clean.
+- **The emulated sensors are imx415 and imx335.** A dump from a camera with
+  another sensor starts no pipeline, and its media heap stays nearly free;
+  `fw_setenv sensor imx415` and a reboot give it a 4K pipeline that
+  allocates as on hardware.
+- **`sysupgrade --archive` run detached sometimes stops before writing**;
+  run in the foreground it completes. Compare the flash image's
+  `firmware` partition with the archive's `firmware.bin` to tell which.
+- **The overlay is jffs2, which cannot rename a file of the squashfs
+  below it** ("Invalid argument"); overwrite it instead, and keep large
+  copies off it -- it is a few MB.
+- **U-Boot's `bootargs` take one command of at most 16 arguments**, and
+  OpenIPC's stock command line already uses 15 of them: one word more
+  (anything in `extras`) breaks the FAILSAFE boot, and two break the normal
+  one, with no kernel output. That is the real U-Boot, not the model; test
+  command-line changes here, through `altboot` too, before a camera.
+
 infinity6c's driver (`codec40`) queues pictures: sixteen 256-byte pages in
 memory, each an image of registers `0x100`-`0x1FF`, named by `0x16C` at
 `INIT_VPU`, with the host's index in `0x1F8` and the firmware's in `0x1F4`. A
