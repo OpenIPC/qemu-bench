@@ -268,7 +268,7 @@ struct AkIspState {
     double rgb_lin[256];        /* full-range R, G or B -> linear */
     bool wb_on;                 /* the WB gains do not balance the sensor */
     uint32_t wb_r, wb_b;        /* "wb-r" / "wb-b": the gains that do */
-    uint8_t wb_lut[3][256];     /* R, G, B through their WB gain */
+    int32_t wb_m[3][3];         /* the WB stage on YUV, 4096 = 1 */
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
@@ -654,26 +654,14 @@ static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
     }
 }
 
-/* BT.601 limited range YUV to full-range RGB, and back */
+/* BT.601 limited range YUV to full-range RGB, in integers */
 static void yuv_to_rgb(int y, int cb, int cr, int rgb[3])
 {
-    double l = 1.164 * (y - 16);
+    int c = 298 * (y - 16) + 128, d = cb - 128, e = cr - 128;
 
-    rgb[0] = MIN(MAX(lround(l + 1.596 * (cr - 128)), 0), 255);
-    rgb[1] = MIN(MAX(lround(l - 0.392 * (cb - 128) - 0.813 * (cr - 128)),
-                     0), 255);
-    rgb[2] = MIN(MAX(lround(l + 2.017 * (cb - 128)), 0), 255);
-}
-
-static void rgb_to_yuv(const int rgb[3], uint8_t yuv[3])
-{
-    double r = rgb[0], g = rgb[1], b = rgb[2];
-
-    yuv[0] = MIN(MAX(lround(16 + 0.257 * r + 0.504 * g + 0.098 * b), 0), 255);
-    yuv[1] = MIN(MAX(lround(128 - 0.148 * r - 0.291 * g + 0.439 * b), 0),
-                 255);
-    yuv[2] = MIN(MAX(lround(128 + 0.439 * r - 0.368 * g - 0.071 * b), 0),
-                 255);
+    rgb[0] = MIN(MAX((c + 409 * e) >> 8, 0), 255);
+    rgb[1] = MIN(MAX((c - 100 * d - 208 * e) >> 8, 0), 255);
+    rgb[2] = MIN(MAX((c + 516 * d) >> 8, 0), 255);
 }
 
 /*
@@ -689,14 +677,27 @@ static void rgb_to_yuv(const int rgb[3], uint8_t yuv[3])
  * the order an AK3918EV200 settled on in daylight (527, 256, 475).  With a
  * neutral sensor the driver's AWB found 1x and its colour-temperature
  * clamp pushed that up to 413 / 310, which tinted every picture.  So the
- * picture is the pattern's colour x gain / balance on linear light, before
- * the gamma: the balancing gains leave it as it is, (600, 256, 256) makes
- * grey red, and 1x each takes its red away, as on a daylight sensor.  A table
- * with no gains written leaves the colour alone.  The offsets in 23 / 24
- * are not applied.
+ * picture is the pattern's colour x gain / balance on linear light: the
+ * balancing gains leave it as it is, (600, 256, 256) makes grey red, and 1x
+ * each takes its red away, as on a daylight sensor.  A table with no gains
+ * written leaves the colour alone.  The offsets in 23 / 24 are not applied.
+ *
+ * The pattern's gamma is a power law, so a gain k on linear light is k ^
+ * (1 / 2.2) on the gamma-coded R, G and B, and the whole stage is one 3 x 3
+ * matrix on YUV (to RGB, scaled, back), applied in 12-bit fixed point: a
+ * 1080p picture at 25 fps through per-pixel floating point starved the
+ * guest.  What that gives up is the clipping of a channel pushed past
+ * white before it goes back to YUV.
  */
 static void ak_isp_wb_frame(AkIspState *s)
 {
+    static const double to_rgb[3][3] = {
+        { 1.164, 0, 1.596 }, { 1.164, -0.392, -0.813 }, { 1.164, 2.017, 0 },
+    };
+    static const double to_yuv[3][3] = {
+        { 0.257, 0.504, 0.098 }, { -0.148, -0.291, 0.439 },
+        { 0.439, -0.368, -0.071 },
+    };
     uint32_t w22 = tbl_word(s, s->l->blk5 + 22 * 4);
     uint32_t w23 = tbl_word(s, s->l->blk5 + 23 * 4);
     uint32_t g[3] = { w22 & 0xFFF, (w22 >> 16) & 0xFFF, w23 & 0xFFF };
@@ -708,11 +709,14 @@ static void ak_isp_wb_frame(AkIspState *s)
     if (!s->wb_on) {
         return;
     }
-    for (int c = 0; c < 3; c++) {
-        for (int v = 0; v < 256; v++) {
-            double l = MIN(s->rgb_lin[v] * k[c], 1.0);
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            double m = 0;
 
-            s->wb_lut[c][v] = lround(255 * pow(l, 1 / 2.2));
+            for (int c = 0; c < 3; c++) {
+                m += to_yuv[i][c] * pow(k[c], 1 / 2.2) * to_rgb[c][j];
+            }
+            s->wb_m[i][j] = lround(m * 4096);
         }
     }
 }
@@ -723,17 +727,16 @@ static void ak_isp_wb_row(AkIspState *s, uint32_t n)
         return;
     }
     for (uint32_t i = 0; i < n; i++) {
-        int rgb[3];
-        uint8_t yuv[3];
+        int v[3] = { s->src[0][i] - 16, s->src[1][i] - 128,
+                     s->src[2][i] - 128 };
+        static const int base[3] = { 16, 128, 128 };
 
-        yuv_to_rgb(s->src[0][i], s->src[1][i], s->src[2][i], rgb);
         for (int c = 0; c < 3; c++) {
-            rgb[c] = s->wb_lut[c][rgb[c]];
+            int o = base[c] + ((s->wb_m[c][0] * v[0] + s->wb_m[c][1] * v[1] +
+                                s->wb_m[c][2] * v[2] + 2048) >> 12);
+
+            s->src[c][i] = MIN(MAX(o, 0), 255);
         }
-        rgb_to_yuv(rgb, yuv);
-        s->src[0][i] = yuv[0];
-        s->src[1][i] = yuv[1];
-        s->src[2][i] = yuv[2];
     }
 }
 
@@ -783,7 +786,7 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * zone alike.
  *
  * The RGB histogram is a guess at what it counts: the brightest of R, G
- * and B after the white balance, linear.  The Y histogram is the main
+ * and B, linear.  The Y histogram is the main
  * picture's luma as written, the light, the gamma and the YUV effect
  * applied.
  *
@@ -853,18 +856,13 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                 if (l[1] > 0.02 && l[0] < 0.98 && l[1] < 0.98 &&
                     l[2] < 0.98) {
                     for (int c = 0; c < 3; c++) {
-                        awb[c] += lround(1023 * l[c]);
+                        awb[c] += (uint32_t)(1023 * l[c] + 0.5);
                     }
                     awb[3]++;
                 }
             }
-            if (s->wb_on) {
-                for (int c = 0; c < 3; c++) {
-                    rgb[c] = s->wb_lut[c][rgb[c]];
-                }
-            }
             uint32_t m = MAX(rgb[0], MAX(rgb[1], rgb[2]));
-            m = MIN(lround(255 * s->rgb_lin[m] * lit), 255);
+            m = MIN((uint32_t)(255 * s->rgb_lin[m] * lit + 0.5), 255);
             rgbh[m]++;
             rgbh[256] += m;
         }

@@ -52,6 +52,12 @@
 #     microphone gain live, and a software boost above 50; the ADC's DC
 #     offset is there in /audio.pcm until
 #     audio.vqe's high-pass takes it out, and its AGC lifts a quiet mic;
+#   - OpenIPC/majestic#438: /api/v1/pinmux has the EV200's 79 pads;
+#   - #442: image.saturation and luminance are live on the ISP's YUV effect;
+#   - #443: isp.exposure / aGain / ispGain cap the AE and give it back when
+#     cleared; isp.awbMode manual with a red gain turns the picture red;
+#   - #444, on an EV200 kernel with ak-venc's V4L2_CID_ROTATE: image.rotate
+#     90 stands both streams and the snapshot on end, and turns them back;
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419).
@@ -691,6 +697,89 @@ no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
 
+# stat KEY: one signalstats average of /image.jpg (YAVG, VAVG, SATAVG)
+stat() {
+    curl -s -m 60 -u root:12345 -o "$WORK/stat.jpg" "http://127.0.0.1:$HTTP/image.jpg" &&
+        ffmpeg -nostdin -v error -i "$WORK/stat.jpg" -vf signalstats,metadata=print:file=- \
+            -f null - 2>/dev/null | sed -n "s/.*$1=\([0-9]*\).*/\1/p" | head -1
+}
+image_live() {      # image_live QUERY: POST /api/v1/image, then a frame or two
+    curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/api/v1/image?$1"
+    sleep 3
+}
+schema() {
+    curl -s -m 60 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/config.schema.json"
+}
+# The pad map from ipctool's tables (OpenIPC/majestic#438): the EV200's 79
+pins_mapped() {
+    local got
+    got=$(curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/pinmux" |
+        jq -r '"\(.have) \(.pads | length)"')
+    [ "$got" = "true 79" ] ||
+        { echo "    (/api/v1/pinmux: have, pads = '${got:-nothing}')"; return 1; }
+}
+# image.contrast, hue, saturation, luminance on the ISP's YUV effect, live
+# (OpenIPC/majestic#442): saturation 0 is grey, 50 the colour again, and
+# luminance 75 lifts the picture 50 codes
+picture_live() {
+    local live s0 s1 y0 y1
+    live=$(schema | jq -r '[.properties.image.properties | .contrast, .hue,
+        .saturation, .luminance | .["x-live"]] | all')
+    [ "$live" = true ] || { echo "    (image.* are not all live)"; return 1; }
+    image_live saturation=0; s0=$(stat SATAVG)
+    image_live saturation=50; s1=$(stat SATAVG)
+    y0=$(stat YAVG); image_live luminance=75; y1=$(stat YAVG)
+    image_live luminance=50
+    [ "${s0:-99}" -le 1 ] && [ "${s1:-0}" -ge 10 ] &&
+        [ $((${y1:-0} - ${y0:-0})) -ge 30 ] ||
+        { echo "    (saturation 0 / 50: ${s0:-?} / ${s1:-?}; luma at luminance 50 / 75: ${y0:-?} / ${y1:-?})"; return 1; }
+}
+# isp.exposure and isp.aGain cap the AE (OpenIPC/majestic#443): a tenth of
+# a millisecond at 1x cannot light the scene, and cleared they give the
+# tuning's limits back. Majestic keeps the ceiling to one of the tuning's
+# exposure steps at the least (the kernel divides by it), which is 10 ms on
+# the PE3020-W's JX-F37 tuning: a quarter darker is what is asked.
+ae_capped() {
+    local y0 y1 y2
+    y0=$(stat YAVG)
+    cfg '{"isp":{"exposure":0.1,"aGain":1,"ispGain":1}}'; sleep 6; y1=$(stat YAVG)
+    cfg '{"isp":{"exposure":null,"aGain":null,"ispGain":null}}'; sleep 10; y2=$(stat YAVG)
+    [ "${y1:-255}" -lt $((${y0:-0} * 3 / 4)) ] && [ "${y2:-0}" -gt $((${y0:-0} * 3 / 4)) ] ||
+        { echo "    (luma: ${y0:-?}, capped ${y1:-?}, cleared ${y2:-?})"; return 1; }
+}
+# isp.awbMode manual with a red gain against green: the picture turns red
+wb_manual() {
+    local v0 v1
+    v0=$(stat VAVG)
+    cfg '{"isp":{"awbMode":"manual","awbGains":"3,1"}}'; sleep 4; v1=$(stat VAVG)
+    cfg '{"isp":{"awbMode":"auto","awbGains":null}}'; sleep 4
+    [ "${v1:-0}" -ge $((${v0:-255} + 8)) ] ||
+        { echo "    (Cr: auto ${v0:-?}, manual R 3 ${v1:-?})"; return 1; }
+}
+# Corridor mode (OpenIPC/majestic#444), where the kernel's ak-venc can turn
+# the picture (V4L2_CID_ROTATE, OpenIPC/linux#394): the streams and the
+# snapshot stand on end, and turn back
+dims() {
+    timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
+        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/$1"
+}
+turned() {
+    local m s j
+    cfg '{"image":{"rotate":"90"}}'
+    waitfor 'video0 720x1280' || true
+    sleep 5
+    m=$(dims stream=0); s=$(dims stream=1)
+    curl -s -m 60 -u root:12345 -o "$WORK/rot.jpg" "http://127.0.0.1:$HTTP/image.jpg"
+    j=$(ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$WORK/rot.jpg")
+    cfg '{"image":{"rotate":"0"}}'
+    sleep 10
+    [ "$m $s $j" = "720x1280 360x640 720x1280" ] ||
+        { echo "    (turned: main $m, sub $s, snapshot $j)"; return 1; }
+}
+can_turn() {
+    [ "$(schema | jq -r '.properties.image.properties.rotate != null')" = true ]
+}
+
 echo "$SOC: $NAME"
 check 'boots to the login prompt' waitfor 'login:'
 [ $fail = 0 ] && check 'majestic gets the first frame' waitfor 'anyka: first frame'
@@ -734,6 +823,16 @@ if [ $fail = 0 ]; then
     check 'and both streams still decode' decodes stream=0
     check '...the second too' decodes stream=1
     check 'image.mirror stays through a night and back' mirror_at_night
+    [ "$SOC" = ev200 ] && check "/api/v1/pinmux: the 79 pads of ipctool's EV200 table" pins_mapped
+    check 'image.saturation and luminance live on the YUV effect' picture_live
+    check 'isp.exposure / aGain / ispGain cap the AE, and cleared give it back' ae_capped
+    check 'isp.awbMode manual, isp.awbGains 3,1: the picture turns red' wb_manual
+    if [ "$SOC" = ev200 ] && can_turn; then
+        check 'image.rotate 90: 720x1280, 360x640 and a 720x1280 snapshot' turned
+        check 'and back: the main stream decodes' decodes stream=0
+    elif [ "$SOC" = ev200 ]; then
+        echo "  (image.rotate not offered: this kernel's ak-venc has no V4L2_CID_ROTATE)"
+    fi
     check 'SDR: the stream carries no HLG label' sdr_labelled
     check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
     check 'still no SDK or encoder error' no_sdk_error
