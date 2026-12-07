@@ -269,10 +269,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   reconstructed into the other, so the driver's store rotation matters as
   on silicon. JPEG: `jpeg-enc.c`'s 4:2:0 scan with the quantisers from
   swreg64..95, Annex K tables, EOI. Input I420 (or NV12), height not a
-  multiple of 16 through the bottom overfill. Not modelled: the core's
+  multiple of 16 through the bottom overfill. Input rotation (swreg15
+  [1:0], 1 = 90 degrees clockwise, 2 = anticlockwise; OpenIPC/linux#394's
+  `V4L2_CID_ROTATE`): the core reads and pads in the input's geometry and
+  codes the turned picture, padding included, so a clockwise turn of a
+  height that is not a multiple of 16 puts the overfill down the left
+  edge, as on silicon. Not modelled: the core's
   own rate control (MAD QP adjustment, checkpoints, ROI: the frame is
   coded at the initial QP), the clock gate / soft reset (the id reads
-  regardless), slices, restart markers, rotation, RGB input.
+  regardless), slices, restart markers, RGB input.
   `-global ak-h8290.dump-dir=DIR` keeps each job. `qemu/tests/test-ak-h8290.py`
   plays the driver under qtest and decodes the result with ffmpeg.
 - **EV300 video encoder** (`ingenic-avpu` with `anyka`, reg-base
@@ -351,11 +356,21 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   after register blocks 1 and 2 and config block 1), the picture's luma is
   green's curve of the lit level, so the tuning's look and majestic's
   `isp.hdr: hlg` show (OpenIPC/majestic#419). The YUV effect (register
-  block 3 words 40 / 41: Y and chroma gain and offset, 64 = 1x) is applied
-  too, once a tuning has written it, so a night style's `uv_a` 0 is a grey
-  picture (OpenIPC/majestic#423). Not modelled: the Y gamma
-  after it, the ISP's own digital gain, the AWB / AF / 3D-NR statistics
-  (zeros), 3D-NR,
+  block 3 words 40 / 41: Y gain and offset, and the chroma as a scaled
+  rotation, `uv_a` = s cos t and `uv_b` = s sin t turning the hue by -t,
+  64 = 1x) is applied too, once a tuning has written it, so a night
+  style's `uv_a` 0 is a grey picture (OpenIPC/majestic#423) and
+  majestic's hue and saturation show (#442). The white balance gains
+  (block 5 words 22 / 23, 256 = 1x) tint the picture on linear light; the
+  model's sensor sees grey as grey, so 1x is neutral (#443). Beside the
+  raw histogram the statistics carry the RGB histogram, the picture's Y
+  histogram (`AK_ISP_GET_Y_HIST_STAT`, majestic's `image.tuning`) and
+  AWB sums of the grey samples in all ten colour-temperature zones, and
+  the raw histogram is weighted by the 8 x 16 AE zone weights (block 2
+  words 3..18), so `AK_ISP_SET_WEIGHT` moves AE. Not modelled: the Y gamma
+  after the effect, the ISP's own digital gain (the model has no black
+  level for it to scale), the colour-temperature windows, the AF / 3D-NR
+  statistics, 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists

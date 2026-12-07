@@ -188,10 +188,17 @@ def gamma_luma(y, k, lut):
     return 16 + int(219 * min(max(out, 0.0), 1.0) + 0.5)
 
 
-def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False):
+LAST_STATS = []                 # lit_frame()'s buffer 1 statistics, whole
+STAT_ALL = 771 + 16 * 16 + 5 + 40   # through the AWB zones (16 MD rows)
+
+
+def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False,
+              wb=None, weights=None):
     """One EV300 frame under \"light\" and that exposure: the statistics of
-    buffer 1 (count, sum), main Y row 0, and buffer 2's statistics after a
-    second frame."""
+    buffer 1 (count, sum), main Y row 0 (or the UV row 0), and buffer 2's
+    statistics after a second frame.  wb is (r, g, b) gains, 256 = 1x;
+    weights the 8 x 16 AE zone weights.  LAST_STATS holds buffer 1's
+    statistics through the AWB zones."""
     lay = Layout(True)
     q = QTest(qemu, 'ak3918ev300', ['-global', 'ak-isp.light=%d' % light])
     try:
@@ -207,6 +214,14 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
             blk3 = lay.blk4 - 168
             t.put(blk3 + 40 * 4, ya | (yb & 0xFF) << 8 | (uva & 0x1FF) << 16)
             t.put(blk3 + 41 * 4, uvb & 0x1FF)
+        if wb:                      # ak_isp_updata_wb_gain()
+            t.put(lay.blk5 + 22 * 4, wb[0] | wb[1] << 16)
+            t.put(lay.blk5 + 23 * 4, wb[2])
+        if weights:                 # ak_isp_vp_set_zone_weight()
+            blk2 = 272 if lay.ev300 else 236
+            for j in range(16):
+                t.put(blk2 + (3 + j) * 4,
+                      sum(weights[i][j] << (4 * i) for i in range(8)))
         if lut:
             off = (272 if lay.ev300 else 236) + 208 + 512
             for i, w in enumerate(gamma_words(lut)):
@@ -220,7 +235,9 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
         q.writel(ISP + INTEN, 1 << 31 | 1 << 30 | 1)
         q.writel(ISP + GEN_CTRL, UV_MODES | ISP_ENABLE)
         step(q)
-        w1 = struct.unpack('<%dI' % STAT_WORDS, q.read(STATS, 4 * STAT_WORDS))
+        LAST_STATS[:] = struct.unpack('<%dI' % STAT_ALL,
+                                      q.read(STATS, 4 * STAT_ALL))
+        w1 = LAST_STATS[:STAT_WORDS]
         y = q.read(BUF[0], W) if not uv else q.read(BUF[0] + W * H, W)
         step(q)
         w2 = struct.unpack('<%dI' % STAT_WORDS,
@@ -494,6 +511,75 @@ def main():
           'the day effect (64, 0, 64, 0): the colours as they are')
     check(set(uv_night) == {128},
           'the night effect (uv_a 0): no chroma, a grey picture')
+
+    # ---- the YUV effect's chroma is a rotation (OpenIPC/majestic#442) ----
+    def turned(row, uva, uvb):
+        out = bytearray(row)
+        for i in range(0, len(row), 2):
+            cb, cr = row[i] - 128, row[i + 1] - 128
+            out[i] = max(0, min(255, 128 + int((uva * cb + uvb * cr) / 64)))
+            out[i + 1] = max(0, min(255, 128 + int((uva * cr - uvb * cb) / 64)))
+        return bytes(out)
+    _, uv_hue, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00,
+                             effect=(64, 0, 32, 55), uv=True)
+    check(uv_hue == turned(uv_none, 32, 55) and uv_hue != uv_none,
+          'hue: (uv_a, uv_b) = (32, 55) turns the chroma 60 degrees, '
+          'Cb\' = (uv_a Cb + uv_b Cr) / 64, Cr\' = (uv_a Cr - uv_b Cb) / 64')
+    _, uv_sat, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00,
+                             effect=(64, 0, 128, 0), uv=True)
+    check(uv_sat == turned(uv_none, 128, 0),
+          'saturation: uv_a 128 doubles the chroma, uv_b 0 keeps the hue')
+    _, y_con, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00,
+                            effect=(32, 40, 64, 0))
+    check(y_con == bytes(min(255, c * 32 // 64 + 40) for c in y_full),
+          'luma: Y x y_a / 64 + y_b')
+
+    # ---- white balance gains (OpenIPC/majestic#443) ---------------------
+    _, uv_unity, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
+                               wb=(256, 256, 256))
+    check(uv_unity == uv_none, 'WB 1x each: the colours as they are')
+    _, uv_red, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
+                             wb=(600, 256, 256))
+    # the first bar is white (180, 128, 128): a red gain pushes Cr up
+    check(uv_red[1] > 150 and uv_red[0] < 128,
+          'WB R 600: the white bar turns red (Cb %d, Cr %d)'
+          % (uv_red[0], uv_red[1]))
+    _, uv_blue, _ = lit_frame(a.qemu, 100, 1125, 1125, 0x00, uv=True,
+                              wb=(256, 256, 600))
+    check(uv_blue[0] > 150 and uv_blue[1] < 128,
+          'WB B 600: the white bar turns blue (Cb %d, Cr %d)'
+          % (uv_blue[0], uv_blue[1]))
+
+    # ---- statistics: Y histogram, AWB, AE zone weights -------------------
+    lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 0, 64, 0))
+    yh = LAST_STATS[514:771]
+    mean0 = yh[256] / max(1, sum(yh[:256]))
+    check(sum(yh[:256]) == samples and 16 <= mean0 <= 235,
+          'Y histogram at word 514: every sample, sum at 770 (mean %.1f)'
+          % mean0)
+    lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 30, 64, 0))
+    yh = LAST_STATS[514:771]
+    mean1 = yh[256] / max(1, sum(yh[:256]))
+    check(25 < mean1 - mean0 <= 30,
+          'and it is the picture: y_b +30 moves its mean %.1f' % (mean1 - mean0))
+    rgbh = LAST_STATS[257:514]
+    check(sum(rgbh[:256]) == samples, 'RGB histogram at word 257')
+    awb = LAST_STATS[771 + 256 + 5:]
+    zones = [awb[4 * z:4 * z + 4] for z in range(10)]
+    r, g, b, n = zones[0]
+    check(n > 0 and all(z == zones[0] for z in zones) and
+          abs(r / g - 1) < 0.02 and abs(b / g - 1) < 0.02,
+          'AWB: the grey samples in every zone, R = G = B (%d samples)' % n)
+    left = [[15 if j < 6 else 0 for j in range(16)] for i in range(8)]
+    lit_frame(a.qemu, 100, 1125, 1125, 0x00, weights=left)
+    raw = LAST_STATS[:257]
+    cols = sum(1 for i in range(W // 4) if i * 4 * 16 // W < 6)
+    check(sum(raw[:256]) == 15 * cols * (H // 4),
+          'AE zone weights: a sample counts its zone\'s weight times, 0 not '
+          'at all (%d)' % sum(raw[:256]))
+    check(raw[256] / sum(raw[:256]) != full[1] / samples,
+          'and the metered mean moves (%.1f against %.1f)'
+          % (raw[256] / sum(raw[:256]), full[1] / samples))
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])
