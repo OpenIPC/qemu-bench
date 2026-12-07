@@ -704,8 +704,16 @@ static void ak_isp_wb_frame(AkIspState *s)
     double k[3] = { g[0] / (double)MAX(s->wb_r, 1), g[1] / 256.0,
                     g[2] / (double)MAX(s->wb_b, 1) };
 
+    /*
+     * Within 2% of the balance is the balance: the driver's AWB settles a
+     * code or two either side of it (412 / 309 on the EV300 twin), a shift
+     * no picture measurement here can see, and leaving the stage off then
+     * keeps a 1080p frame from paying for it.
+     */
     s->wb_on = (g[0] | g[1] | g[2]) &&
-               (g[0] != s->wb_r || g[1] != 256 || g[2] != s->wb_b);
+               (abs((int)g[0] - (int)s->wb_r) * 50 > (int)s->wb_r ||
+                abs((int)g[1] - 256) * 50 > 256 ||
+                abs((int)g[2] - (int)s->wb_b) * 50 > (int)s->wb_b);
     if (!s->wb_on) {
         return;
     }
@@ -772,9 +780,11 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  *   then 5 AF words (not written) and 10 AWB colour temperature zones of
  *                    R, G, B and pixel count
  *
- * Sampled at every fourth pixel of every fourth row of the sensor frame.
- * What the core counts is not known; the means are what the 3A read, and
- * a sample has the same means.
+ * Sampled at every fourth pixel of every fourth row of the sensor frame for
+ * the raw histogram, and every eighth of every eighth for the rest, which
+ * kept a 1080p frame at 25 fps from costing the guest its timing.  What
+ * the core counts is not known; the means are what the 3A read, and a
+ * sample has the same means.
  *
  * The raw histogram is weighted by the AE zone weights (OpenIPC/majestic
  * #443), an 8 x 16 grid over the frame, 4 bits each, that
@@ -794,8 +804,11 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * every sample the pattern holds as grey (chroma within 12 of 128),
  * neither black nor clipped, is counted in all ten zones with its linear
  * raw R, G and B (10 bits), red and blue as weak as the sensor's response
- * (ak_isp_wb_frame()).  So the driver's grey world finds the gains that
- * balance the sensor, and auto white balance leaves a grey scene grey.
+ * (ak_isp_wb_frame()), each sample counted as the 64 pixels it stands for:
+ * the driver's AWB stays put below its tuning's pixel count, and a count of
+ * samples kept the EV300 twin's at its seed gains.  So the driver's grey
+ * world finds the gains that balance the sensor, and auto white balance
+ * leaves a grey scene grey.
  */
 static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                                uint32_t fh)
@@ -841,6 +854,9 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
 
             raw[v] += k;
             raw[256] += v * k;
+            if ((y | (i * 4)) & 4) {
+                continue;       /* the rest on every 8th pixel and row */
+            }
 
             yuv_to_rgb(s->src[0][i], s->src[1][i], s->src[2][i], rgb);
             if (abs(s->src[1][i] - 128) <= 12 &&
@@ -855,10 +871,13 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                 l[2] *= 256.0 / MAX(s->wb_b, 1);
                 if (l[1] > 0.02 && l[0] < 0.98 && l[1] < 0.98 &&
                     l[2] < 0.98) {
+                    /* a sample stands for the 8 x 8 pixels around it:
+                     * the driver holds the count against its tuning's
+                     * total_cnt_thresh, so it has to be in pixels */
                     for (int c = 0; c < 3; c++) {
-                        awb[c] += (uint32_t)(1023 * l[c] + 0.5);
+                        awb[c] += 64 * (uint32_t)(1023 * l[c] + 0.5);
                     }
-                    awb[3]++;
+                    awb[3] += 64;
                 }
             }
             uint32_t m = MAX(rgb[0], MAX(rgb[1], rgb[2]));
@@ -866,11 +885,14 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
             rgbh[m]++;
             rgbh[256] += m;
         }
+        if (y & 4) {
+            continue;
+        }
         /* the picture's luma, as write_picture() makes it */
         ak_isp_wb_row(s, fw / 4);
         ak_isp_light_row(s, fw / 4, false);
         ak_isp_effect_row(s, fw / 4, false);
-        for (uint32_t i = 0; i < fw / 4; i++) {
+        for (uint32_t i = 0; i < fw / 4; i += 2) {
             yh[s->src[0][i]]++;
             yh[256] += s->src[0][i];
         }

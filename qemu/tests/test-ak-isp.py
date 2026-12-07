@@ -567,16 +567,17 @@ def main():
     lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 0, 64, 0))
     yh = LAST_STATS[514:771]
     mean0 = yh[256] / max(1, sum(yh[:256]))
-    check(sum(yh[:256]) == samples and 16 <= mean0 <= 235,
-          'Y histogram at word 514: every sample, sum at 770 (mean %.1f)'
-          % mean0)
+    coarse = ((H + 7) // 8) * ((W // 4 + 1) // 2)
+    check(sum(yh[:256]) == coarse and 16 <= mean0 <= 235,
+          'Y histogram at word 514: every 8th pixel and row, sum at 770 '
+          '(mean %.1f)' % mean0)
     lit_frame(a.qemu, 100, 1125, 1125, 0x00, effect=(64, 30, 64, 0))
     yh = LAST_STATS[514:771]
     mean1 = yh[256] / max(1, sum(yh[:256]))
     check(25 < mean1 - mean0 <= 30,
           'and it is the picture: y_b +30 moves its mean %.1f' % (mean1 - mean0))
     rgbh = LAST_STATS[257:514]
-    check(sum(rgbh[:256]) == samples, 'RGB histogram at word 257')
+    check(sum(rgbh[:256]) == coarse, 'RGB histogram at word 257')
     awb = LAST_STATS[771 + 256 + 5:]
     zones = [awb[4 * z:4 * z + 4] for z in range(10)]
     r, g, b, n = zones[0]
