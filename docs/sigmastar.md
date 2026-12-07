@@ -526,12 +526,16 @@ script of steps against it, rebooting as often as the steps ask:
 SSTAR_SHELL_PASSWORD=... python3 qemu-boot/sstar-shell.py --image dump.bin \
     --serve ./files --sensor imx415 \
     "boot" \
-    "sh:curl -s http://10.0.2.2:8000/update.tgz -o /tmp/u.tgz; ls -la /tmp/u.tgz" \
+    "sh:curl -s http://10.0.2.100:8000/update.tgz -o /tmp/u.tgz; ls -la /tmp/u.tgz" \
     "detach:sysupgrade --archive=/tmp/u.tgz" "boot" \
     "altboot" "boot"
 ```
 
-`--serve` puts a directory on `http://10.0.2.2:8000/` for the guest; `boot`
+Root's password comes from `SSTAR_SHELL_PASSWORD` or a prompt, never the
+command line. The guest has no network but `--serve`'s directory, at
+`http://10.0.2.100:8000/` -- a camera's own firmware is not let out -- unless
+`--open-net` is given. Each run gets a directory of its own (0700) under
+`--work`, with the flash copy and the console log, printed as it starts. `boot`
 prints what the kernel said about the boot that just happened; `altboot`
 runs U-Boot's `altbootcmd` by hand -- OpenIPC's FAILSAFE boot -- since the boot
 counter of the older OpenIPC U-Boot builds does not advance here, so two

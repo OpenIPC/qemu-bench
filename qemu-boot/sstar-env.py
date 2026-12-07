@@ -86,14 +86,18 @@ def parse_env(data, start, i=None):
     anything else that is not name=value means this was not the table."""
     end = data.find(b"\0\0", start if i is None else i)
     env = {}
+    skipped = False
     for kv in data[start:end].split(b"\0"):
         if b"=" not in kv:
             if re.fullmatch(rb"[A-Za-z0-9_.]+", kv):
+                skipped = True
                 continue
             return None
         k, v = kv.split(b"=", 1)
         env[k] = v
-    return env if len(env) >= 3 else None
+    # having skipped a bare name, ask for a table's worth of name=value to
+    # trust it; a run of plain assignments is taken however short
+    return env if env and (not skipped or len(env) >= 3) else None
 
 
 def main():
