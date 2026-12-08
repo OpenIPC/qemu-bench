@@ -4919,6 +4919,24 @@ def test_nt98332_vpe(qt):
     check('the row above it untouched', qt.read(dst + fw * fh + fw + 8, 2),
           crcb(b'\x40\x80'))
 
+    # the vendor kdrv_vpe's videoproc pattern job: the picture scaled to
+    # the result region (0x550 its width) and put there, x 8 of a window
+    # 16 wide at the frame's left (as 960 of 1920): the window's left half
+    # is left alone
+    qt.write(src, bytes(range(32)))
+    qt.write(src + 32, b'\x11\x22' * 8)
+    job(frame + [(0x0008, 0), (0x0260, 0x00804010),
+                 (0x0550, fw), (0x0508, fh)])
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x001C, 0),
+                 (0x0308, src), (0x0800, 8), (0x0550, 4), (0x0508, 2),
+                 (0x0554, 16 << 16), (0x0510, 4 << 16),
+                 (0x0558, 4 << 16 | 8), (0x0514, 2 << 16)])
+    check('a picture in a result region at x 8 of a 16-wide window: there, '
+          'scaled to the region',
+          (qt.read(dst, 12), qt.read(dst + fw + 8, 4)),
+          (b'\x10' * 8 + bytes([0, 2, 4, 6]), bytes([16, 18, 20, 22])))
+    job([(0x0554, 0), (0x0510, 0), (0x0558, 0), (0x0514, 0)])
+
 
 
 

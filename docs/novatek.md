@@ -4855,7 +4855,13 @@ one column of one):
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
-  entry;
+  entry. The scaled picture goes to the result region, which is where in
+  the window it lands: the vendor `kdrv_vpe` scales to the region and
+  places it by it (its videoproc pattern: a 960x540 picture at x 960 of a
+  1920x1080 window, `0x550` 960, `0x554` width 1920 at x 0, `0x558` x 960
+  width 960); `open_kdrv_vpe` scales to the window and leaves the region
+  all of it. The model put the picture at the window's x and took the
+  region as a mask on it, so the vendor's pattern landed at x 0;
 - `0x008` says which: `0xC00` scales a (compressed) reduced copy into a
   preview window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main

@@ -200,10 +200,14 @@
  *          +0x08 [13:0] the scaled height; +0x0C the frame, [13:0] width
  *          (the line offset), [29:16] height; +0x10 [12:0] the window's y;
  *          +0x14 / +0x58 the result region in the window (y, height /
- *          [10:0] x, [27:16] width; 0: all of it); +0x18 / +0x5C a hole
- *          not written (same layout); +0x1C / +0x60 the scaler's input
- *          crop in the column's part (0: all of it); +0x50 [11:0] the
- *          column's scaled width; +0x54 [12:0] its x in the frame
+ *          [10:0] x, [27:16] width; 0: all of it): where the scaled
+ *          picture goes in it (the vendor kdrv_vpe scales to the region,
+ *          open_kdrv_vpe to the window, the region all of it), written
+ *          only there; +0x18 / +0x5C a hole in the window not written
+ *          (same layout); +0x1C / +0x60 the scaler's input crop in the
+ *          column's part (0: all of it); +0x50 [11:0] the column's
+ *          scaled width; +0x54 [12:0] its window's x in the frame,
+ *          [27:16] its width; +0x10 [29:16] the window's height
  *
  * So a crop is the column's x and width, the processed part's y and
  * height, and the outputs' input crops; a column job writes its part of
@@ -577,10 +581,15 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     g_autofree bool *keep = NULL, *ckeep = NULL;
     uint8_t lut[2][256];
 
+    uint32_t ww = (rd(s, o + 0x54) >> 16) & 0xFFF;
+    uint32_t wh = (rd(s, o + 0x10) >> 16) & 0x3FFF;
+
     if (!dw) {
-        dw = (rd(s, o + 0x54) >> 16) & 0xFFF;
+        dw = ww;
     }
-    if (!dw || !dh || !fw || !fh || !dp.base || wx + dw > fw || wy + dh > fh) {
+    ww = ww ? ww : dw;
+    wh = wh ? wh : dh;
+    if (!dw || !dh || !fw || !fh || !dp.base || wx + ww > fw || wy + wh > fh) {
         return;
     }
     if (fmt == 1 || fmt > 5) {
@@ -588,7 +597,17 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
                       s->name, r, fmt);
         return;
     }
-    sub_rect(&rx, &ry, &rw, &rh, dw, dh);
+    /*
+     * The result region is where in the window the scaled picture goes:
+     * the vendor kdrv_vpe scales to it (0x550 = its width) and places it
+     * by it (a 960-wide pattern at x 960 of a 1920 window); open_kdrv_vpe
+     * scales to the window and leaves the region the whole of it.  The
+     * picture is written only inside the region, the hole (window
+     * coordinates too) left alone.
+     */
+    sub_rect(&rx, &ry, &rw, &rh, ww, wh);
+    rw = MIN(rw, dw);
+    rh = MIN(rh, dh);
     if (!pw || !ph) {
         px = py = pw = ph = 0;
     }
@@ -601,15 +620,13 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     cv = g_malloc(dw + 2);
     keep = g_malloc0(dw + 2);
     ckeep = g_malloc0(dw + 2);
-    for (y = 0; y < dh; y++) {
-        for (x = 0; x < dw; x++) {
+    for (y = 0; y < rh; y++) {
+        for (x = 0; x < rw; x++) {
             /* a pair's chroma from its even pixel, which keeps it */
             uint32_t xe = x & ~1u;
 
-            keep[x] = !in_rect(x, y, rx, ry, rw, rh) ||
-                      in_rect(x, y, px, py, pw, ph);
-            ckeep[x] = !in_rect(xe, y, rx, ry, rw, rh) ||
-                       in_rect(xe, y, px, py, pw, ph);
+            keep[x] = in_rect(rx + x, ry + y, px, py, pw, ph);
+            ckeep[x] = in_rect(rx + xe, ry + y, px, py, pw, ph);
             if (!b) {
                 yv[x] = bg & 0xFF;
                 cv[x] = (bg >> (8 * vpe_pic_cplane(&dp, x))) & 0xFF;
@@ -619,7 +636,8 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
             cv[x] = lut[1][VB(b, vpe_pic_cplane(&dp, x), kx + xe * kw / dw,
                               ky + y * kh / dh)];
         }
-        vpe_put_row(&dp, wy + y, wx, wx + dw, yv, cv, keep, ckeep);
+        vpe_put_row(&dp, wy + ry + y, wx + rx, wx + rx + rw, yv, cv, keep,
+                    ckeep);
     }
 }
 
