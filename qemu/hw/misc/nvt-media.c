@@ -2321,6 +2321,9 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
         nvt_h26x_set_rec_flag(s->h26x, s->engine->timer == venc_done);
         nvt_h26x_set_rebuild(s->h26x, s->h26x_rebuild);
         nvt_h26x_set_sce_standin(s->h26x, s->sce_standin);
+        /* NA51103 / NA51068's engine draws its OSD (0x400..0xAD0) */
+        nvt_h26x_set_osd(s->h26x, s->engine->timer == venc_done &&
+                                  s->size >= 0xAD4);
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_media_timer, s);
     memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_media_ops, s,

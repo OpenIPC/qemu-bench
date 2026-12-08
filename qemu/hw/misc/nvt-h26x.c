@@ -60,6 +60,44 @@
  * buffer too small -- the slice is a filler NAL unit, which decoders
  * skip.
  *
+ * OSD (nvt_h26x_set_osd(): NA51103's and NA51068's engine) is blended
+ * into the source before it is coded, so the reconstruction and every
+ * later reference hold it, as the engine draws while it fetches.  The
+ * words, from the vendor kdrv_venc (h26xEnc_wrapOsgWinCfg / _OsgInitCfg /
+ * _MaskWinCfg, h26xenc_set_osg_win_param) and the open driver's
+ * docs/h26x-enc.md, which writes the same:
+ *   0x0A4 bit 31     ChromaAlpha: the chroma is blended too (else luma)
+ *   0x400            masks: bit 3 any on, bits 4 + i mask i on, the
+ *                    mosaic block [23:16] wide, [31:24] high
+ *   0x404 + 36 i     mask i: [1:0] mosaic (else solid), [6:4] its palette
+ *                    entry, [8:7] the area (0 inside, 1 outside, 2 the
+ *                    edge), [24:16] the source's weight of 256 (the
+ *                    driver writes 256 - ... for HDAL's alpha); then four
+ *                    edges a x + b y + c (+4: a [15:0], b [31:16], +8:
+ *                    c [29:0], all signed), inside where all are >= 0
+ *   0x524 + 4 p      mask palette: Y [7:0], the first chroma byte the
+ *                    source holds [15:8], the second [23:16] (the driver
+ *                    swaps them with FUNC_CFG bit 17)
+ *   0x600 + 36 i     OSD window i (0..7; later ones on top): +0 bit 0 on,
+ *                    bit 1 colour key, [3:2] 0 graphic / 1 a solid box,
+ *                    [6:4] format (0 ARGB1555, 1 ARGB8888, 2 ARGB4444,
+ *                    3 RGB565, 4..6 1 / 2 / 4-bit index), bit 7 the key
+ *                    compares alpha; +4 the graphic; +8 width [12:0],
+ *                    height [28:16]; +12 x [12:0], y [28:16]; +16 the
+ *                    alpha for a pixel's alpha bit 0 [7:0] / 1 [15:8]
+ *                    (the global alpha of the other formats), the line
+ *                    offset in words [31:19]; +20 the box's Cb, Y0, Cr,
+ *                    Y1; +32 the colour key, B G R A
+ *   0xA88..0xA90     RGB to Y / Cb / Cr: signed weights of R [7:0],
+ *                    G [15:8], B [23:16] in 128ths (Cb and Cr + 128)
+ *   0xA94 + 4 p      the index formats' palette, B G R A
+ * The blending is the model's reading, not checked against the silicon:
+ * out = (osd w + src (256 - w) + 128) >> 8, w = a + (a >> 7) for an 8-bit
+ * alpha (ARGB4444 and the palette's alpha scaled by the window's), the
+ * channels widened by repeating their top bits; a pair's chroma from its
+ * left pixel; a mosaic block the rounded mean of its samples from the
+ * picture's corner; masks before the windows.
+ *
  * Registers (h26x_reg.h; h264Enc_wrapPicCfg / h265Enc_wrapSeqCfg):
  *   0x024 / 0x028  source Y / CbCr (NV12; FUNC_CFG bit 17 swaps CbCr)
  *   0x02C / 0x034  reconstruction / reference Y
@@ -122,6 +160,13 @@
 
 #define H26X_STREAMS        4
 #define H26X_REGS           64      /* what a picture reads: 0x000..0x0FC */
+#define H26X_FUNC_CFG1      0x0A4
+#define FUNC1_CHROMA_ALPHA  (1u << 31)
+#define OSD_BASE            0x400   /* masks, OSD windows, RGB matrix */
+#define OSD_END             0xAD4   /* the palette's last word + 4 */
+#define OSD_WORDS           ((OSD_END - OSD_BASE) / 4)
+#define OSD_WINS            8
+#define MASK_WINS           8
 #define H26X_MAX_HDR        4096
 #define H26X_FILLER_LEN     64
 
@@ -990,6 +1035,7 @@ struct NvtH26x {
     bool rec_flag;              /* PIC_CFG bit 4: the picture is a reference */
     bool sce_standin;           /* an SCE source is the nvt-sce.h stand-in */
     bool no_rebuild;            /* code intra rather than rebuild */
+    bool osd;                   /* blend the OSD windows and masks in */
     unsigned victim;
     unsigned gen;               /* bumped by a reset, voiding a running job */
     bool busy;                  /* a job is with the worker */
@@ -1091,6 +1137,11 @@ void nvt_h26x_set_rec_flag(NvtH26x *h, bool on)
 void nvt_h26x_set_sce_standin(NvtH26x *h, bool on)
 {
     h->sce_standin = on;
+}
+
+void nvt_h26x_set_osd(NvtH26x *h, bool on)
+{
+    h->osd = on;
 }
 
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on)
@@ -2339,11 +2390,292 @@ static void encode_filler(bool h264, const H26xJob *job, GByteArray *out)
 
 /* ---- the work: set up in the main loop, coded in a worker ---- */
 
+/* ---- OSD and masks (see the header) ---- */
+
+#define OSD(off)            (osd[((off) - OSD_BASE) / 4])
+
+static uint8_t clamp8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/* blend v over *p with weight w of 256 */
+static void blend(uint8_t *p, int v, int w)
+{
+    *p = (v * w + *p * (256 - w) + 128) >> 8;
+}
+
+/* the bytes of a graphic's row its first n pixels take */
+static unsigned osd_row_bytes(unsigned type, unsigned n)
+{
+    return type == 1 ? 4 * n : type < 4 ? 2 * n :
+           (n * (1u << (type - 4)) + 7) / 8;
+}
+
+/* a graphic pixel as 8-bit B, G, R and alpha; false if it is not there */
+static bool osd_pixel(const uint8_t *row, unsigned x, unsigned type,
+                      const uint32_t *osd, uint8_t bgra[4])
+{
+    uint32_t v, k;
+
+    switch (type) {
+    case 0:                                 /* ARGB1555 */
+        v = lduw_le_p(row + 2 * x);
+        bgra[0] = (v & 0x1F) << 3 | (v & 0x1F) >> 2;
+        bgra[1] = (v >> 5 & 0x1F) << 3 | (v >> 5 & 0x1F) >> 2;
+        bgra[2] = (v >> 10 & 0x1F) << 3 | (v >> 10 & 0x1F) >> 2;
+        bgra[3] = v >> 15 ? 255 : 0;
+        return true;
+    case 1:                                 /* ARGB8888 */
+        stl_le_p(bgra, ldl_le_p(row + 4 * x));
+        return true;
+    case 2:                                 /* ARGB4444 */
+        v = lduw_le_p(row + 2 * x);
+        bgra[0] = (v & 0xF) * 17;
+        bgra[1] = (v >> 4 & 0xF) * 17;
+        bgra[2] = (v >> 8 & 0xF) * 17;
+        bgra[3] = (v >> 12 & 0xF) * 17;
+        return true;
+    case 3:                                 /* RGB565 */
+        v = lduw_le_p(row + 2 * x);
+        bgra[0] = (v & 0x1F) << 3 | (v & 0x1F) >> 2;
+        bgra[1] = (v >> 5 & 0x3F) << 2 | (v >> 5 & 0x3F) >> 4;
+        bgra[2] = (v >> 11 & 0x1F) << 3 | (v >> 11 & 0x1F) >> 2;
+        bgra[3] = 255;
+        return true;
+    case 4: case 5: case 6: {               /* 1 / 2 / 4-bit index */
+        unsigned bits = 1u << (type - 4);
+        unsigned bit = x * bits;
+
+        k = (row[bit / 8] >> (8 - bits - bit % 8)) & ((1u << bits) - 1);
+        stl_le_p(bgra, OSD(0xA94 + 4 * k));
+        return true;
+    }
+    }
+    return false;
+}
+
+/* the RGB matrix's row r (0 Y, 1 Cb, 2 Cr) on a B, G, R pixel */
+static uint8_t osd_rgb(const uint32_t *osd, int r, const uint8_t *bgra)
+{
+    uint32_t m = OSD(0xA88 + 4 * r);
+    int v = (int8_t)m * bgra[2] + (int8_t)(m >> 8) * bgra[1] +
+            (int8_t)(m >> 16) * bgra[0];
+
+    return clamp8(((v + 64) >> 7) + (r ? 128 : 0));
+}
+
+static int32_t sext(uint32_t v, unsigned bits)
+{
+    return (int32_t)(v << (32 - bits)) >> (32 - bits);
+}
+
+/* whether (x, y) is inside mask i's four edges */
+static bool mask_inside(const uint32_t *osd, unsigned i, int x, int y)
+{
+    hwaddr b = 0x404 + 36 * i;
+    int k;
+
+    for (k = 0; k < 4; k++) {
+        uint32_t ab = OSD(b + 4 + 8 * k), c = OSD(b + 8 + 8 * k);
+        int64_t v = (int64_t)sext(ab, 16) * x + (int64_t)sext(ab >> 16, 16) * y +
+                    sext(c, 30);
+
+        if (v < 0) {
+            return false;
+        }
+    }
+    return true;
+}
+
+static bool mask_hit(const uint32_t *osd, unsigned i, int x, int y)
+{
+    uint32_t m = OSD(0x404 + 36 * i);
+    bool in = mask_inside(osd, i, x, y);
+
+    switch (m >> 7 & 3) {
+    case 0:
+        return in;
+    case 1:
+        return !in;
+    case 2:                                 /* the edge: inside, a side out */
+        return in && (!mask_inside(osd, i, x - 1, y) ||
+                      !mask_inside(osd, i, x + 1, y) ||
+                      !mask_inside(osd, i, x, y - 1) ||
+                      !mask_inside(osd, i, x, y + 1));
+    }
+    return false;
+}
+
+static void osd_masks(const uint32_t *osd, bool swap, bool chroma,
+                      unsigned w, unsigned dw, unsigned dh,
+                      uint8_t *y, uint8_t *uv)
+{
+    uint32_t g = OSD(0x400);
+    unsigned bw = g >> 16 & 0xFF ?: 16, bh = g >> 24 ?: 16, i, px, py;
+
+    if (!(g & 8)) {
+        return;
+    }
+    for (i = 0; i < MASK_WINS; i++) {
+        uint32_t m = OSD(0x404 + 36 * i);
+        uint32_t pal = OSD(0x524 + 4 * (m >> 4 & 7));
+        int keep = MIN(m >> 16 & 0x1FF, 256), cw = 256 - keep;
+        bool mosaic = m & 3;
+        /* the palette's chroma bytes in the source's order, NV12 here */
+        uint8_t cb = swap ? pal >> 16 : pal >> 8, cr = swap ? pal >> 8 : pal >> 16;
+
+        if (!(g & (1u << (4 + i)))) {
+            continue;
+        }
+        for (py = 0; py < dh && !mosaic; py++) {
+            for (px = 0; px < dw; px++) {
+                if (!mask_hit(osd, i, px, py)) {
+                    continue;
+                }
+                blend(&y[(size_t)py * w + px], pal & 0xFF, cw);
+                if (chroma && !(px & 1) && !(py & 1)) {
+                    uint8_t *c = &uv[(size_t)(py / 2) * w + px];
+
+                    blend(&c[0], cb, cw);
+                    blend(&c[1], cr, cw);
+                }
+            }
+        }
+        if (mosaic) {
+            unsigned x0, y0, sx, sy;
+
+            for (y0 = 0; y0 < dh; y0 += bh) {
+                for (x0 = 0; x0 < dw; x0 += bw) {
+                    unsigned x1 = MIN(x0 + bw, dw), y1 = MIN(y0 + bh, dh);
+                    unsigned sum = 0, n = 0, csum[2] = { 0, 0 }, cn = 0;
+                    uint8_t mean, cmean[2];
+
+                    for (sy = y0; sy < y1; sy++) {
+                        for (sx = x0; sx < x1; sx++) {
+                            sum += y[(size_t)sy * w + sx];
+                            n++;
+                            if (!(sx & 1) && !(sy & 1)) {
+                                csum[0] += uv[(size_t)(sy / 2) * w + sx];
+                                csum[1] += uv[(size_t)(sy / 2) * w + sx + 1];
+                                cn++;
+                            }
+                        }
+                    }
+                    mean = (sum + n / 2) / n;
+                    cmean[0] = cn ? (csum[0] + cn / 2) / cn : 128;
+                    cmean[1] = cn ? (csum[1] + cn / 2) / cn : 128;
+                    for (sy = y0; sy < y1; sy++) {
+                        for (sx = x0; sx < x1; sx++) {
+                            if (!mask_hit(osd, i, sx, sy)) {
+                                continue;
+                            }
+                            y[(size_t)sy * w + sx] = mean;
+                            if (chroma && !(sx & 1) && !(sy & 1)) {
+                                uv[(size_t)(sy / 2) * w + sx] = cmean[0];
+                                uv[(size_t)(sy / 2) * w + sx + 1] = cmean[1];
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+static void osd_windows(const uint32_t *osd, bool chroma, unsigned w,
+                        unsigned dw, unsigned dh, uint8_t *y, uint8_t *uv)
+{
+    unsigned i;
+
+    for (i = 0; i < OSD_WINS; i++) {
+        hwaddr b = 0x600 + 36 * i;
+        uint32_t c0 = OSD(b), wh = OSD(b + 8), xy = OSD(b + 12);
+        uint32_t al = OSD(b + 16), key = OSD(b + 32);
+        unsigned ww = wh & 0x1FFF, wht = wh >> 16 & 0x1FFF;
+        unsigned x0 = xy & 0x1FFF, y0 = xy >> 16 & 0x1FFF;
+        unsigned type = c0 >> 4 & 7, mode = c0 >> 2 & 3;
+        unsigned lofs = (al >> 19) * 4, r, x;
+        hwaddr gaddr = OSD(b + 4);
+        g_autofree uint8_t *row = NULL;
+
+        if (!(c0 & 1) || !ww || !wht || x0 + ww > dw || y0 + wht > dh ||
+            mode > 1 || (mode == 0 && (!gaddr || !lofs || type > 6))) {
+            continue;
+        }
+        if (mode == 0) {
+            row = g_malloc(lofs);
+        }
+        for (r = 0; r < wht; r++) {
+            if (row) {
+                dma_memory_read(&address_space_memory, gaddr + (hwaddr)r * lofs,
+                                row, lofs, MEMTXATTRS_UNSPECIFIED);
+            }
+            for (x = 0; x < ww; x++) {
+                unsigned px = x0 + x, py = y0 + r;
+                uint8_t bgra[4], yv, cb, cr;
+                int a;
+
+                if (mode == 1) {
+                    uint32_t col = OSD(b + 20);
+
+                    yv = px & 1 ? col >> 24 : col >> 8;
+                    cb = col;
+                    cr = col >> 16;
+                    a = al >> 8 & 0xFF;
+                } else {
+                    if (osd_row_bytes(type, x + 1) > lofs ||
+                        !osd_pixel(row, x, type, osd, bgra)) {
+                        continue;
+                    }
+                    if ((c0 & 2) && bgra[0] == (key & 0xFF) &&
+                        bgra[1] == (key >> 8 & 0xFF) &&
+                        bgra[2] == (key >> 16 & 0xFF) &&
+                        (!(c0 & 0x80) || bgra[3] == key >> 24)) {
+                        continue;               /* the colour key */
+                    }
+                    if (type == 0) {
+                        a = bgra[3] ? al >> 8 & 0xFF : al & 0xFF;
+                    } else {
+                        a = bgra[3] * (al >> 8 & 0xFF) / 255;
+                    }
+                    yv = osd_rgb(osd, 0, bgra);
+                    cb = osd_rgb(osd, 1, bgra);
+                    cr = osd_rgb(osd, 2, bgra);
+                }
+                a += a >> 7;
+                blend(&y[(size_t)py * w + px], yv, a);
+                if (chroma && !(px & 1) && !(py & 1)) {
+                    uint8_t *c = &uv[(size_t)(py / 2) * w + px];
+
+                    blend(&c[0], cb, a);
+                    blend(&c[1], cr, a);
+                }
+            }
+        }
+    }
+}
+
+/*
+ * The OSD and masks over the source (NV12, w wide), in the coded
+ * picture's dw x dh: masks first, then the windows.
+ */
+static void osd_apply(const uint32_t *osd, uint32_t func, uint32_t func1,
+                      unsigned w, unsigned dw, unsigned dh,
+                      uint8_t *y, uint8_t *uv)
+{
+    bool chroma = func1 & FUNC1_CHROMA_ALPHA;
+
+    osd_masks(osd, func & FUNC_SRC_CBCR_SWAP, chroma, w, dw, dh, y, uv);
+    osd_windows(osd, chroma, w, dw, dh, y, uv);
+}
+
 typedef struct H26xWork {
     NvtH26x *h;
     H26xStream *st;
     unsigned gen;
     uint32_t regs[H26X_REGS];   /* as they were when the picture started */
+    uint32_t osd[OSD_WORDS];    /* 0x400..: OSD and masks (osd on) */
     H26xJob job;
     bool h264;
     bool open;                  /* the worker sets the encoders up first */
@@ -2952,6 +3284,11 @@ static bool work_setup(H26xWork *wk)
         st->broken = true;
         return false;
     }
+    if (h->osd) {
+        osd_apply(wk->osd, R(H26X_FUNC_CFG), R(H26X_FUNC_CFG1), st->w,
+                  MIN(R(H26X_SEQ_CFG) & 0xFFFF, st->w),
+                  MIN(R(H26X_SEQ_CFG) >> 16, st->h), wk->y, wk->uv);
+    }
     if (!st->tiled) {
         rec = !h->rec_flag || (R(H26X_PIC_CFG) & PIC_REC_OUT);
         wk->id = st->next_id++;
@@ -2989,6 +3326,9 @@ void nvt_h26x_encode(NvtH26x *h, const uint32_t *regs, NvtH26xDone *done,
     H26xWork *wk = g_new0(H26xWork, 1);
 
     memcpy(wk->regs, regs, sizeof(wk->regs));
+    if (h->osd) {
+        memcpy(wk->osd, regs + OSD_BASE / 4, sizeof(wk->osd));
+    }
     regs = wk->regs;
     wk->h = h;
     wk->gen = h->gen;

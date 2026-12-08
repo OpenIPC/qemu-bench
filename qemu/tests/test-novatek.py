@@ -12531,6 +12531,98 @@ def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
               (n, b'', True))
 
 
+def test_na51103_venc_osd(qt, qemu, v=0x2F0500000):
+    """NA51103's encoder draws its OSD and privacy masks into the picture
+    it codes (nvt-h26x.c, nvt_h26x_set_osd): an ARGB1555 graphic 64x32 at
+    (16, 16), red and green halves, the window's alpha for the pixels'
+    alpha bit 255 (HDAL's alpha 7), through the RGB-to-YUV rows the
+    drivers write; a solid mask in palette entry 1 (Y 0xA0, Cb 0x30,
+    Cr 0x50) over (96..159, 16..63), the source's weight 0; a mosaic of
+    16x16 blocks over (176..271, 16..111) -- what hdal-enc -S sets up.  The
+    H.264 stream decodes (ffmpeg) to those colours, the rest of the
+    picture to the source."""
+    print('nt98332: H.26x encoder OSD and masks')
+    if not venc_codes(qemu, 'x264') or not shutil.which('ffmpeg'):
+        print('  built without x264 or no ffmpeg, skipped')
+        return
+    w, h, qp = 320, 240, 20
+    src, rec, bs, hdr, lst, nl, gfx = (0x2000000, 0x2200000, 0x2600000,
+                                       0x2700000, 0x2710000, 0x2720000,
+                                       0x2730000)
+    y = bytes((2 * x + r) & 0xFF for r in range(h) for x in range(w))
+    uv = bytes([128]) * (w * h // 2)
+    qt.write(src, y)
+    qt.write(src + w * h, uv)
+    qt.write(gfx, b''.join(struct.pack('<H', 0xFC00 if x < 32 else 0x83E0)
+                           for _ in range(32) for x in range(64)))
+
+    def edges(x0, y0, x1, y1):          # inside: x0 <= x <= x1, y0 <= y <= y1
+        out = []
+        for a, b, c in ((1, 0, -x0), (-1, 0, x1), (0, 1, -y0), (0, -1, y1)):
+            out += [(a & 0xFFFF) | (b & 0xFFFF) << 16,
+                    (c & 0x3FFFFFFF) | 1 << 30]
+        return out
+
+    osd = {0x0A4: 1 << 31,                          # ChromaAlpha
+           0x400: 1 << 1 | 8 | 3 << 4 | 16 << 16 | 16 << 24,
+           0x524 + 4: 0xA0 | 0x30 << 8 | 0x50 << 16,
+           0x600: 1, 0x604: gfx, 0x608: 32 << 16 | 64, 0x60C: 16 << 16 | 16,
+           0x610: (128 // 4) << 19 | 255 << 8,
+           0xA88: 38 | 75 << 8 | 15 << 16,
+           0xA8C: (-22 & 0xFF) | (-43 & 0xFF) << 8 | 65 << 16,
+           0xA90: 65 | (-55 & 0xFF) << 8 | (-11 & 0xFF) << 16}
+    for i, (word, e) in enumerate(((1 << 4, edges(96, 16, 159, 63)),
+                                   (1, edges(176, 16, 271, 111)))):
+        b = 0x404 + 36 * i
+        osd[b] = word
+        for k, x in enumerate(e):
+            osd[b + 4 + 4 * k] = x
+    for off, val in osd.items():
+        qt.writel(v + off, val)
+    mbw, mbh = w // 16, h // 16
+    heads = [venc_avc_seq(mbw, mbh) + venc_avc_slice(0, 0, qp, 1)]
+    regs = {0x024: src, 0x028: src + w * h, 0x02C: rec, 0x034: rec + 0x40000,
+            0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+            0x084: (w // 4) << 16 | w // 4, 0x0A0: 1, 0x0A8: h << 16 | w,
+            0x0B4: 0x10}
+    pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+    for off in osd:                     # off again for the next tests
+        qt.writel(v + off, 0)
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'h264', '-i', '-',
+                        '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                       input=pic, capture_output=True)
+    o = r.stdout
+    if len(o) < w * h * 3 // 2:
+        check('the OSD picture decodes', (len(o), r.stderr[:200]),
+              (w * h * 3 // 2, b''))
+        return
+
+    def yuv(x, yy):
+        c = w * h + (yy // 2) * w + (x & ~1)
+        return o[yy * w + x], o[c], o[c + 1]
+
+    def near(a, b, t=8):
+        return all(abs(p - q) <= t for p, q in zip(a, b))
+
+    got = {'red': yuv(28, 30), 'green': yuv(64, 30), 'mask': yuv(128, 40),
+           'source': yuv(200, 150)}
+    want = {'red': (76, 84, 255), 'green': (149, 42, 18),
+            'mask': (0xA0, 0x30, 0x50),
+            'source': ((400 + 150) & 0xFF, 128, 128)}
+    check('the graphic\'s red and green halves, the solid mask in palette '
+          '1, the source elsewhere (Y, Cb, Cr within 8)',
+          [(k, near(got[k], want[k]), got[k]) for k in sorted(got)],
+          [(k, True, got[k]) for k in sorted(got)])
+    blocks = []
+    for by in (16, 32, 96):
+        for bx in (176, 208, 256):
+            vals = [o[(by + j) * w + bx + i] for j in range(2, 14)
+                    for i in range(2, 14)]
+            blocks.append(max(vals) - min(vals))
+    check('the mosaic: each 16x16 block flat (the source ramps 2 a pixel, '
+          '1 a line)', max(blocks) <= 6, True)
+
+
 def venc_code(qt, v, regs, heads, bs, hdr, lst):
     """One picture through NA51103's encoder: the slice headers into the
     BSDMA list, the registers, start; its bytes."""
@@ -13025,6 +13117,7 @@ def run(args, tmp):
             test_na51103_jpeg_decode(qt)
             test_na51103_venc(qt)
             test_na51103_venc_pictures(qt, args.qemu_aarch64)
+            test_na51103_venc_osd(qt, args.qemu_aarch64)
             test_na51103_venc_refs(qt, args.qemu_aarch64)
         finally:
             qt.close()

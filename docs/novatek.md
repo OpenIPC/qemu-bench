@@ -4419,6 +4419,20 @@ read with Ghidra.
     `venc_e2e` log their pictures (`dump_bs`), and its `venc_psnr.py`
     decodes them against their source; temporal-layer / long-term
     streams stay filler.
+  - **OSD and privacy masks** (NA51103's and NA51068's engine): the
+    picture's OSD windows (`0x600` + 36 *i*, 8 of them: an ARGB1555 /
+    ARGB4444 / RGB565 / ARGB8888 / index graphic or a solid box, its
+    alpha for the pixels' alpha bit, a colour key), the RGB-to-YUV rows
+    (`0xA88`..`0xA90`) and the masks (`0x400`, `0x404` + 36 *i*: four
+    edges, a palette entry at `0x524`, or a mosaic) are blended into the
+    source before it is coded, as `hd_videoenc` stamps and masks set them
+    up (`h26xEnc_wrapOsgWinCfg` / `_MaskWinCfg`; the words in
+    `nvt-h26x.c`'s header). The reconstruction and later references hold
+    them, as the engine draws while it fetches. The blend
+    ((osd w + src (256 - w) + 128) >> 8), a pair's chroma from its left
+    pixel, the mosaic's block means and masks under the windows are the
+    model's reading, not checked against the silicon. The qtest
+    `test_na51103_venc_osd` decodes a stamp, a solid mask and a mosaic.
 
 The U-Boot boot logo ("load jpeg err." on the NBD80N36RA-KL dump) is a
 software decoder (`nvt_logo/jpg.c`), not this engine. That dump's logo

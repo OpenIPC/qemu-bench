@@ -37,6 +37,13 @@ void nvt_h26x_set_rec_flag(NvtH26x *h, bool on);
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on);
 
 /*
+ * NA51103 / NA51068's engine: the OSD windows and privacy masks of the
+ * picture registers from 0x400 (regs must reach 0xAD4) are blended into
+ * the source before it is coded (default off).
+ */
+void nvt_h26x_set_osd(NvtH26x *h, bool on);
+
+/*
  * NA51068: a compressed (SCE) source is the nvt-sce.h stand-in its
  * capture and VPE321 write (default off: NA51103's plain picture).
  */
