@@ -782,6 +782,24 @@ turned() {
     [ "$up / $back" = "720x1280 360x640 720x1280 / 1280x720 640x360 1280x720" ] ||
         { echo "    (rotate 90: $up; rotate 0: $back)"; return 1; }
 }
+# The picture keys over a rebuild: the tuning is loaded again, and the keys
+# have to be put back over it (image.rotate is the rebuild at hand)
+kept_over_rebuild() {
+    local y0 y1 y2
+    y0=$(stat YAVG)
+    cfg '{"image":{"luminance":90}}'; sleep 4; y1=$(stat YAVG)
+    local n0 i
+    n0=$(grep -ac 'video0 720x1280' "$CON")
+    cfg '{"image":{"rotate":"90"}}'
+    for i in $(seq 1 90); do
+        [ "$(grep -ac 'video0 720x1280' "$CON")" -gt "$n0" ] && break
+        sleep 1
+    done
+    sleep 8; y2=$(stat YAVG)
+    cfg '{"image":{"rotate":"0","luminance":null}}'; sleep 10
+    [ "${y1:-0}" -ge $((${y0:-255} + 30)) ] && [ "${y2:-0}" -ge $((${y1:-255} - 8)) ] ||
+        { echo "    (luma: $y0, luminance 90 $y1, after the rebuild $y2)"; return 1; }
+}
 can_turn() {
     [ "$(schema | jq -r '.properties.image.properties.rotate != null')" = true ]
 }
@@ -835,6 +853,7 @@ if [ $fail = 0 ]; then
     check 'isp.awbMode manual, isp.awbGains 3,1: the picture turns red' wb_manual
     if [ "$SOC" = ev200 ] && can_turn; then
         check 'image.rotate 90: 720x1280, 360x640 and a 720x1280 snapshot, and 0 turns them back' turned
+        check 'image.luminance stays through a pipeline rebuild' kept_over_rebuild
         check 'and back: the main stream decodes' decodes stream=0
     elif [ "$SOC" = ev200 ]; then
         echo "  (image.rotate not offered: this kernel's ak-venc has no V4L2_CID_ROTATE)"
