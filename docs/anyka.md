@@ -74,6 +74,7 @@ appended DTB.
 | `0x20000000` | ISP / VI (interrupt 1) | EV200 and AK3918EV300 `ak-isp`, others storage |
 | `0x20020000` | video encoder: EV200 a Hantro 8290 (H.264, JPEG; interrupt 2), EV300 an Allegro core (registers from `+0x8000`; interrupt 2) | EV200 `ak-h8290`, EV300 `ingenic-avpu` (`anyka`), others storage |
 | `0x20100000` / `0x20108000` | MCI0 / MCI1; `-drive if=sd` is the TF slot: MCI0, but MCI1 on the EV300L and AV100 (their DTs put the card on mmc1, pads 31-36, power GPIO 50) | `ak-mci` |
+| `0x201B0000` | EV300L / AV100: MCI2, the SDIO Wi-Fi slot (interrupt 22), empty | `ak-mci` |
 | `0x20110000` / `0x20118000` | DAC / ADC | storage |
 | `0x20120000` / `0x20128000` | SPI0 (boot NOR) / SPI1 | `ak-spi`, `ak-spinor` |
 | `0x20130000` / `0x20138000` | UART0 / UART1 (UART2 at `0x201A0000`, interrupt 24, on the EV300L and AV100) | `ak-uart` |
@@ -601,9 +602,12 @@ Only the EV200 and the AK3918EV300 have a sensor on I2C
 (`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
 input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
 `ak-apb` catch-all (reads 0): the vendor modules probe and map them but no
-frames flow. The second L2 buffer (`0x201A8000` / `0x58000000`) and the
-third MCI (`mmc2` at `0x201B0000`, SDIO Wi-Fi) are likewise unmodelled and
-disabled on the single-sensor boards.
+frames flow. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
+unmodelled and disabled on the single-sensor boards. The third MCI (`mmc2` at
+`0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is an `ak-mci` with nothing
+in it: OpenIPC's `ak3918av100-demb` leaves it enabled, and unmodelled, every
+command its driver sent waited out the driver's timeout, which held boot up
+for minutes.
 
 ## Building an AV100 flash image
 

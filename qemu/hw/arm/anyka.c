@@ -754,6 +754,17 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         }
     }
     /*
+     * MCI2 (mmc2@201B0000 in the EV300L and AV100 device trees, interrupt
+     * 22): the SDIO Wi-Fi slot, empty.  The controller is on the silicon
+     * whether or not a module is fitted, and with none a command ends in a
+     * timeout status at once; unmodelled, every command waited out the
+     * driver's own timeout and the console filled with them.
+     */
+    if (c->aspen && !c->av130) {
+        sysbus_create_simple("ak-mci", 0x201B0000,
+                             qdev_get_gpio_in(irqc, 22));
+    }
+    /*
      * The AV130's USB is a MUSB host (hw/usb/hcd-musb.c behind ak-usb), so
      * a -device on its bus is what the vendor's ak_hcd enumerates.  The
      * other parts keep the empty port: their interrupt numbers are not
