@@ -201,7 +201,8 @@ def test_tick_and_timers(v):
     check('DMA stop requests answered', v.r(0x6618) & 0x40404, 0x40404)
     v.w(0x6618, 0x40404)
     v.w(0x6404, 0)
-    check('capability', v.r(0x67DC), 0x00401044 if NA68 else 0x00400844)
+    check('capability: 4 VIs, mask windows, every path scales (bits 7:4)',
+          v.r(0x67DC), 0x004010F4 if NA68 else 0x004008F4)
 
 
 def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,

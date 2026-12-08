@@ -1941,8 +1941,16 @@ static uint64_t nvt_vcap316_read(void *opaque, hwaddr off, unsigned size)
         v = 0;
         break;
     case HW_CAPABILITY:
-        /* 4 VIs, 8 (NA51068: 16) mask windows, 4 scalers */
-        v = s->na51068 ? 0x00401044 : 0x00400844;
+        /*
+         * [23:20] 4 VIs, [12:8] 8 (NA51068: 16) mask windows, [7:4] the
+         * paths that scale, a bit each: all four, [3:0] 4 scalers.  The
+         * vendor vcap316_common's vcap_dev_config_hw_capability keeps
+         * [7:4] and its LLI tasklet refuses a path's job whose output
+         * size differs from its input ("ch#%d-p%d not support scalling")
+         * unless the path's bit is set: with 0x4 there (path 2 only) the
+         * stock AHB80N04R-MH-V3 App's p0 / p1 got no frames.
+         */
+        v = s->na51068 ? 0x004010F4 : 0x004008F4;
         break;
     default:
         v = *reg(s, off & ~3);

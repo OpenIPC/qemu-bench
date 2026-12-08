@@ -4217,6 +4217,12 @@ read with Ghidra.
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
+  - `0x67DC` (capability, read once by the vendor
+    `vcap_dev_config_hw_capability`) reads 4 VIs in bits 23:20, the
+    mask windows in 12:8, a bit a path that scales in 7:4 (all four) and
+    4 scalers in 3:0. The vendor LLI tasklet keeps bits 7:4 and refuses a
+    path's job whose output size differs from its input unless the path's
+    bit is set ("ch#N-pP not support scalling").
   - Frames: each channel enabled in `0x6408` (with `0x6404` bit 24) runs
     at its input's rate (below); at a frame end the frames in flight
     complete and every path loads its next. Loading runs the
