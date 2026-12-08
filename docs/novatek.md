@@ -4213,7 +4213,10 @@ read with Ghidra.
   - The interrupt is the sync tick: `0x664C` bit 16 every
     (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
     SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
-    `0x6718` clear when written with 1.
+    `0x6718` clear when written with 1. Only `0x6600..0x665C` have masks
+    (`0x6500..0x655C`, all that the vendor `vcap_dev_set_reg_default`
+    sets) and can raise SPI 4; the words above are polled, among them
+    `0x6668` / `0x666C`, which the vendor update lists set.
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.

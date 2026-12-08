@@ -430,6 +430,22 @@ def test_lli(v):
           (v.qt.read(A[12], 4), v.r(0x663C) >> 12 & 1,
            v.qt.read(A[4], 1) != b'\xee', v.r(0x663C) >> 4 & 1),
           (b'\xee' * 4, 0, True, 1))
+
+    # the vendor tasklet's update lists also write 1 << ch to 0x6668 /
+    # 0x666C; with the 24 masks 0x6500..0x655C all set (as the vendor
+    # driver leaves them) that holds no interrupt: only 0x6600..0x665C have
+    # masks (the stock AHB80N04R-MH-V3 App sat in the IRQ handler for good)
+    for m in range(0x6500, 0x6560, 4):
+        v.w(m, 0xFFFFFFFF)
+    frame_list(v, 4, 0, 0x130, 0x140, 0x121, 0x122, A[4], 0, 0, 0x0002,
+               16, 2)
+    v.slot(0x143, 1 << 4, ctrl_reg(2, 4, 0xF, 0x6668))
+    v.slot(0x144, 0, ctrl_ptr(4, 4, 0, LLI + 0x122 * 8))
+    v.step_until(lambda: v.rw16(4 * STRIDE + L(0x238)) == 0x122 * 8)
+    check('an update list sets 0x6668: polled, SPI %d stays low' % SPI,
+          (v.r(0x6668), v.pending()), (1 << 4, False))
+    v.w(0x6668, 0xFFFFFFFF)
+    v.step(2 * FRAME_NS)
     v.w(0x6408, 1 << ch)
 
 

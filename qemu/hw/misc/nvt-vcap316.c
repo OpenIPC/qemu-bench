@@ -22,8 +22,10 @@
  *   0x06458  timestamp divider: 0x6704 counts at 12 MHz / (n + 1)
  *   0x0645C  timestamp preset
  *   0x06468  sync divider: a tick (0x664C bit 16) every (n + 1) / 12 MHz
- *   0x06500  status masks, 1 = masked; SPI 4 = any flag & ~mask
+ *   0x06500  status masks 0x6500..0x655C, 1 = masked; SPI 4 = any
+ *            flag 0x6600..0x665C & ~its mask
  *   0x06600  status flags, write 1 to clear (0x6600..0x667C, 0x6718);
+ *            those from 0x6660 have no mask and raise no interrupt
  *            0x663C bit ch: a frame of channel ch ended
  *   0x10000  LLI SRAM: 0xE00 slots {DATA, CTRL}; CTRL [31:29] opcode
  *            (0 NULL, 1 STATUS0, 2 UPDATE, 3 STATUS1, 4 NEXT_LLI,
@@ -259,6 +261,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtVcap316State, NVT_VCAP316)
 #define MASK_BASE           0x6500
 #define FLAG_BASE           0x6600
 #define FLAG_END            0x667C
+#define FLAG_IRQ_END        0x665C      /* the last flag with a mask */
 #define FLAG_DMA            0x6618
 #define FLAG_DMA_STOPPED    0x00040404
 #define FLAG_FRAME_END      0x663C
@@ -406,7 +409,14 @@ static void vcap_update_irq(NvtVcap316State *s)
     uint32_t pending = 0;
     hwaddr i;
 
-    for (i = 0; i <= FLAG_END - FLAG_BASE; i += 4) {
+    /*
+     * 24 masks pair with the flags 0x6600..0x665C (vendor
+     * vcap_dev_set_reg_default masks exactly 0x6500..0x655C).  The words
+     * above -- measure done, 0x6668 / 0x666C which the vendor LLI update
+     * lists set, the LL id -- are polled only: taken as sources with the
+     * unwritten 0x6560.. masks they held SPI 4 high for good.
+     */
+    for (i = 0; i <= FLAG_IRQ_END - FLAG_BASE; i += 4) {
         pending |= *reg(s, FLAG_BASE + i) & ~*reg(s, MASK_BASE + i);
     }
     qemu_set_irq(s->irq, pending != 0);
