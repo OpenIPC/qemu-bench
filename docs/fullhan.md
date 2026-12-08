@@ -1,4 +1,4 @@
-# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `ftc203`, `fh885xv100`, `fh8626v100`, `fh8632`)
+# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `ftc203`, `fh8626v200`, `fh885xv100`, `fh8626v100`, `fh8632`)
 
 Fullhan's IP-camera SoCs. Every generation keeps one memory map -- DDR at
 `0xA0000000` and mostly DesignWare peripherals behind Fullhan's own PMU --
@@ -13,6 +13,7 @@ controller and numbering, and a few blocks.
 | FH885xV200 | FH8852V200, FH8856V200, FH8858V200 | SDK `FH885XV200_IPC_V1.1.0` (+ FP13), dumps of an FH8852V200 and an FH8856V200 camera, OpenIPC `fh8852v200` | 4.9.129 (board files) | ROM loads U-Boot |
 | FH865x | FH8652, FH8656, FH8658 | the FH885xV200 SDK's `#ifdef`s and chip-ID table, an FH8652 camera dump | 4.9.129 (board files, Cortex-A7) | ROM loads a ramboot (DDR sizing), it loads U-Boot |
 | FT-C203 | FT-C203W (Wyze Window Cam) | the stock 4.9.129 kernel's tables and modules, worked through in OpenIPC/qemu-bench#427 | 4.9.129 (board file `FT_C203S`, Cortex-A7) | ROM loads a ramboot, it loads U-Boot, both signed and AES-encrypted |
+| FH8626V200 | FH8626V200 (the FT-C203 die) | a Yoosee / Gwell SC-B3's `/proc` and U-Boot reads (OpenIPC/firmware#3149); peterheinrich-zhaw/cleanFirmwarePoC, an open loader, U-Boot and Linux for a Tuya ZS2031-T | 4.9.129 stock (board file); 6.18 open (device tree) | ROM loads the 2nd stage into SRAM, it loads U-Boot |
 | FH885x V100 | FH8852, FH8856 | SDK `FH8856_IPC_V1.2.0`, an FH8852 camera dump, OpenIPC `fh8852v100` | 3.0.8 | ROM loads U-Boot (dumps) or a ramboot (SDK images) |
 | FH8626V100 | FH8626V100 | a camera dump only (its kernel's kallsyms, IKCONFIG and resource tables) | 3.0.8 | ROM loads U-Boot |
 | FH8632 | FH8632, FH8632v2 (mach `FH8833`) | SDK `FH8632_IPC_V1.0` + FP62 patch | 3.0.8 | ROM loads an SPL, it loads U-Boot |
@@ -29,6 +30,7 @@ controller and numbering, and a few blocks.
 | `fh8652` | Cortex-A7 | 64 MB² | GIC-400 at `0x30000000` | AXI | `0x20031601`, 0x33C = `0xC` | dump |
 | `fh8656` / `fh8658` | Cortex-A7 | 128 MB² | GIC-400 | AXI | `0x20031601`, `0x8` / `0x4` | —¹ |
 | `ftc203` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x10003` | `-kernel`⁴ |
+| `fh8626v200` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x004 = `0x8503`, 0x33C not known⁵ | open firmware |
 | `fh8852v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0xC` | dump, OpenIPC |
 | `fh8856v100` | ARM1176JZF-S | 128 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0x7840D` | dump³, OpenIPC |
 | `fh8626v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x18112301` | dump |
@@ -38,6 +40,10 @@ controller and numbering, and a few blocks.
 
 ⁴ The camera's ramboot and U-Boot are encrypted for its eFuse key (see
 "The mask ROM" below), so its stock kernel runs with `-kernel`.
+
+⁵ The stock kernel prints `CHIP: FH8626V200` from a table keyed on the
+package word, which no firmware at hand reads; it stays 0 until a stock
+dump shows the table.
 
 ³ A Vatilon PB1 (board IF56N), sold as "FH8856V200": its U-Boot drives the
 AHB DMAC and its kernel is 3.0.8 (`FH8856 board init`), so it is this
@@ -151,6 +157,12 @@ FH865x marked FT-C203W).
 The stand-in puts a `ldr pc, [pc, #-4]` and the entry at 0 and fills the
 rest of the ROM with ones: FH8632's U-Boot prints before `serial_init()` has
 set its UART pointer, so through a NULL one, polling "USR" at 0x7C.
+
+Having read the NOR, the ROM leaves the flash's select (a port A GPIO,
+`flash_cs_gpio`) an output, driven high. A flash boot starts `fh-gpio` that
+way (its `porta-dr` / `porta-ddr` properties): the open FH8626V200 loader
+only writes the data bit, and an input reads high, which would never select
+the flash.
 
 ### U-Boot
 
@@ -579,6 +591,10 @@ a done bit per operation in STATUS0; blank fuses. FH865x's ramboot reads it.
   channels (descriptor write-back, EOL / last / short-packet halts, BNA,
   silent NAK retries, interrupt channels run in the frames their FrameList
   entry names) -- what `fh_otg` needs.
+- `0034-m25p80-puya-p25q64h-xmc-xm25qh64c.patch`: the two NORs FH8626V200
+  boards carry. The open firmware's loader and U-Boot (`SPI_FLASH_PUYA`
+  only) stop on any other ID. XMC's `0x20 0x40` / `0x20 0x70` parts take
+  the Winbond command set, not Micron's configuration registers.
 
 ## FH885xV200: the media stack and majestic
 
@@ -839,6 +855,83 @@ channel at a window from 0xA0000000 (loop +0x14 / +0x18) that the loop block
 "last block" interrupts (15 / 22) hand them over. That handshake is not
 modelled: the VPU leaves such a channel unpainted (0xA0000000 is the
 kernel's memory), and the channel submits no jobs.
+
+## FH8626V200: the FT-C203 die, and an open firmware
+
+`fh8626v200` is the FT-C203 die under Fullhan's own name
+(OpenIPC/firmware#3149). The issue's evidence comes from a Yoosee / Gwell
+SC-B3 running its stock 4.9.129 kernel:
+
+- every GIC SPI its `/proc/interrupts` lists is FT-C203's, the VEU's frame
+  done from the ARC on SPI 9 (`veu-sw-irq`) included;
+- every base its `/proc/iomem` lists is FT-C203's;
+- its U-Boot reads the GIC at `0x30001000` / `0x30002000`;
+- on a Tuya ZS2031-T board, PMU `0x000` reads `0x20102801` and `0x004`
+  reads `0x00008503`.
+
+So the machine is `FH865X_COMMON` with FT-C203's identity and ARC-run VEU.
+`sensor=` defaults to `sc2336` (SC-B3, pid `0xCB3A` at `0x30`). The NOR
+defaults to an XMC XM25QH64C (`0x204017`); the ZS2031-T board needs
+`flash-type=p25q64h`, a Puya P25Q64SH (`0x856017`). QEMU patch 0034 adds
+both parts, and treats XMC's `0x20 0x40` IDs as Winbond-like, not Micron.
+
+peterheinrich-zhaw/cleanFirmwarePoC (GPLv3) is an open firmware for the
+part, and `qemu-boot/build-fh8626v200-open.sh` builds its 8 MiB image at a
+pinned commit. It boots on the twin like this:
+
+- The ROM stand-in loads its 2nd stage (record "ram", type 0x10) into SRAM
+  `0x10008000`.
+- The 2nd stage reads U-Boot 2026.07 over SPI0 to `0xA0000000`.
+- U-Boot reads the chip ID and `bootz`s Linux 6.18 with an appended device
+  tree and a BusyBox initramfs.
+- Linux takes its tick from the Cortex-A7's generic timer: the crystal's
+  24 MHz, which `fullhan.c` sets as `cntfrq` on every Cortex-A7 die. Its
+  PPIs come wired by the MPCore block. The stock kernels use the DW timers
+  instead.
+- U-Boot's own delays read the DW timer at an assumed 50 MHz (`timer.c`:
+  "verify"). The PMU gives the 1 MHz the stock kernels report for
+  `tmr0_clk`, so its 2 s countdown would take 100 s. The test stops it
+  with a key.
+
+Its camera driver, `fh8626-camera`, runs the ISP and the VPU in the ISP's
+window without the vendor modules or the ARC. `fh-v200-isp`'s `window`
+mode (set by this machine) answers it as follows:
+
+- The core resets (ISPP `+0x40` bits 0 then 1) read done at `+0x44`.
+- `+0x08` is a write-only interrupt enable. With bit 1 set, each frame end
+  posts cause bit 1 (ISPF END) in `+0x04` on SPI 7. Bits 0, 16 and 17 keep
+  FT-C203's behaviour, unmasked; its `isp.ko` never writes `+0x08`.
+- Channel 0 (`+0x30` bit 20) is painted as NV12 when the frame ends:
+  - The image is the scene (`hw/misc/fh-v200-pic.h`, shared with
+    `fh-v200-vpu`), with the frame number along the top.
+  - The channel's 0x38-byte block at `0xF00` is laid out like the VPU's at
+    `0x1000`, and the VI window is at `+0x04` / `+0x0C`.
+  - It goes to the Y / CbCr addresses at `0x1350` / `0x1354` with the
+    strides at `0x1358`, as they were latched at the frame's start. The
+    driver points the channel at the next buffer from its ISPF END handler.
+- Each frame is lit as the SC2336 exposed it (rows × gain × the scene's
+  `light`), through the white balance at `+0x570` / `+0x574` (B, G / G, R;
+  `0x200` = 1.0). The frame clock is the sensor's.
+
+The driver's AE and AWB measure the NV12 frames themselves, so they close
+the loop on the scene. In `qemu-boot/test-fh8626v200-boot.sh` they settle
+at their target luma (110) with neutral chroma at 28 fps with no frame
+dropped. When QMP triples the scene's light, AE brings the picture back to
+110 with a shorter exposure (48 → 15 rows). MJPEG through `fh-v200-jpeg`,
+which fits the driver as it is, gives a 1920x1088 JPEG of the scene.
+
+Not covered yet:
+
+- The stock Yoosee / Gwell firmware: no dump was at hand. Its modules are
+  FT-C203's kind (`xbus_rpc`, `media_process`, `isp`, `enc`, `jpeg`, `bgm`,
+  `nna`), so it should meet FT-C203's state: pictures start, but no frame
+  reaches the encoder.
+- The PMU's package word at `0x33C`.
+- The PWM at `0xF0400000` (SPI 36), the two stepper units at
+  `0xF0E00000` / `0xF0F00000` (SPI 34 / 35), the MIPI wrapper, CSI-2
+  host and D-PHY at `0xF1000000` / `0xF1100000` / `0xF1700000`, and the
+  NNA. All of these read as zero. The open firmware's steppers, IR-cut and
+  LEDs are plain GPIOs.
 
 ## Not modelled
 

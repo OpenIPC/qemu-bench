@@ -46,6 +46,13 @@ vendor drivers (docs/fullhan.md):
     and 17 of ISPP+0x04, a pause before the end posting none; fh8652 keeps
     the mailbox.
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
+  - fh8626v200 (the FT-C203 die): its XM25QH64C, or a P25Q64H with
+    flash-type=, on GPIO 6, which a flash boot leaves an output as the
+    mask ROM does; the ISP as the open fh8626-camera driver drives it --
+    both core resets read done at +0x44, ISPF END (cause bit 1) only once
+    enabled at +0x08, channel 0's NV12 from the VPU in the ISP window at
+    the address latched at the frame's start, lit by the SC2336's
+    exposure and the white balance at +0x570 / +0x574;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
     timer clock: 10 MHz from reset (the vendor kernel), 50 MHz once
@@ -1239,6 +1246,149 @@ def test_ftc203_raw_audio(qemu):
         qt.close()
 
 
+def test_fh8626v200(qemu, tmp):
+    """FH8626V200: the flash parts and the open fh8626-camera driver's ISP
+    (peterheinrich-zhaw/cleanFirmwarePoC, OpenIPC/firmware#3149)."""
+    print('fh8626v200: the NOR on GPIO 6, as the mask ROM leaves it')
+    path = os.path.join(tmp, 'flash-v200.bin')
+    make_image(path)
+    for extra, jedec in (('', 0x204017), (',flash-type=p25q64h', 0x856017)):
+        qt = QTest(qemu, 'fh8626v200,flash-file=%s%s' % (path, extra))
+        try:
+            if not extra:
+                check('GPIO 6 an output, high', (qt.readl(GPIO0 + 0x04),
+                      qt.readl(GPIO0 + 0x00)) == (1 << 6, 1 << 6), True)
+                # the open loader only writes the data bit
+                qt.writel(GPIO0 + 0x00, 0)
+                rx = spi_txrx(qt, [0x9F, 0, 0, 0])
+                qt.writel(GPIO0 + 0x00, 1 << 6)
+            else:
+                spi_cs(qt, True)
+                rx = spi_txrx(qt, [0x9F, 0, 0, 0])
+                spi_cs(qt, False)
+            check('JEDEC ID %s' % (extra[1:] or '(default, XM25QH64C)'),
+                  (rx[1] << 16) | (rx[2] << 8) | rx[3], jedec)
+        finally:
+            qt.close()
+    qt = QTest(qemu, 'fh8626v200')
+    try:
+        check('no flash boot: GPIO 6 an input', qt.readl(GPIO0 + 0x04), 0)
+        check('sensor: SC2336 (the default) at 0x30, chip ID',
+              i2c_xfer(qt, 0x30, [0x31, 0x07], 2), [0xCB, 0x3A])
+    finally:
+        qt.close()
+
+    print('fh8626v200: the ISP and the VPU in its window, as the open '
+          'fh8626-camera driver drives them')
+    ISPP = 0xE8400000
+    W, H = 64, 32
+    Y0, Y1 = 0xA1000000, 0xA1100000
+    qt = QTest(qemu, 'fh8626v200')
+
+    def frame_end(limit_ms=200):
+        # frames until ISPF END, every cause taken as fh_cam_irq() does
+        for _ in range(limit_ms):
+            qt.step(1000000)
+            cause = qt.readl(ISPP + 0x04)
+            if cause:
+                qt.writel(ISPP + 0x04, cause)
+            if cause & 2:
+                return True
+        return False
+
+    def mean_y(addr):
+        body = qt.read(addr + W * 4, W * (H - 4))
+        return sum(body) / len(body)
+
+    def mean_vu(addr):
+        c = qt.read(addr + W * H + W * 2, W * (H // 2 - 2))
+        return (sum(c[1::2]) / (len(c) // 2), sum(c[0::2]) / (len(c) // 2))
+
+    def sensor(reg, val):
+        i2c_xfer(qt, 0x30, [reg >> 8, reg & 0xFF, val], 0)
+
+    try:
+        qt.cmd('irq_intercept_out /machine/isp sysbus-irq')
+        sensor(0x0100, 1)                            # streaming
+        for bit in (0, 1):                           # fh_cam_isp_reset()
+            qt.writel(ISPP + 0x40, qt.readl(ISPP + 0x40) | 1 << bit)
+            check('core reset bit %d reads done at +0x44' % bit,
+                  qt.readl(ISPP + 0x44) >> bit & 1, 1)
+        # channel 0, W x H, 1:1 (fh_cam_isp_start())
+        qt.writel(ISPP + 0xF04, (W - 1) << 16 | (W - 1))
+        qt.writel(ISPP + 0xF0C, (H // 2 - 1) << 16 | (H - 1))
+        for i in range(4):
+            qt.writel(ISPP + 0xF2C + 4 * i, 1 << 20)
+        qt.writel(ISPP + 0xF08, W - 1)
+        qt.writel(ISPP + 0xF10, H - 1)
+        qt.writel(ISPP + 0x1358, W << 16 | W)
+        qt.writel(ISPP + 0x1350, Y0)
+        qt.writel(ISPP + 0x1354, Y0 + W * H)
+        qt.writel(ISPP + 0x30, 0x0086DF83 | 1 << 20)
+        qt.write(Y0, bytes(W * H * 3 // 2))
+        qt.writel(ISPP + 0x100, 4)
+        qt.writel(ISPP + 0x34, 5)
+        qt.writel(ISPP + 0x100, 5)
+        check('ISPF END not enabled: no bit 1', frame_end(150), False)
+        check('and nothing painted', qt.read(Y0 + W * 4, 16), bytes(16))
+        qt.writel(ISPP + 0x04, 0xFFFFFFFF)
+        qt.writel(ISPP + 0x08, 2)
+        qt.step(1000)
+        check('+0x08 reads nothing', qt.readl(ISPP + 0x08), 0)
+        check('enabled: ISPF END is bit 1', frame_end(), True)
+        top = qt.read(Y0, W)
+        check('the frame number along the top', set(top) <= {16, 235}, True)
+        check('the scene below it', 16 < mean_y(Y0) < 235, True)
+        # a buffer switched during a frame: that frame keeps the address
+        # latched at its start, the next one takes the new
+        qt.write(Y1, bytes(W * H * 3 // 2))
+        qt.write(Y0 + W * 4, b'\x01' * 16)
+        for _ in range(200):
+            qt.step(1000000)
+            cause = qt.readl(ISPP + 0x04)
+            qt.writel(ISPP + 0x04, cause)
+            if cause & 0x10000:
+                break
+        qt.writel(ISPP + 0x1350, Y1)
+        qt.writel(ISPP + 0x1354, Y1 + W * H)
+        frame_end()
+        check('the frame under way still went to the old buffer',
+              qt.read(Y0 + W * 4, 16) != b'\x01' * 16 and
+              qt.read(Y1 + W * 4, 16) == bytes(16), True)
+        frame_end()
+        check('the next one to the new', mean_y(Y1) > 16, True)
+        # the sensor's exposure lights the frame (rows in half rows
+        # 0x3E00-02, latched at a frame start), and the white balance
+        lum = []
+        for rows in (40, 160):
+            raw = 2 * rows
+            sensor(0x3E00, raw >> 12 & 0xF)
+            sensor(0x3E01, raw >> 4 & 0xFF)
+            sensor(0x3E02, (raw & 0xF) << 4)
+            for _ in range(3):
+                frame_end()
+            lum.append(mean_y(Y1))
+        check('4x the exposure: brighter (%.0f -> %.0f)' % tuple(lum),
+              lum[1] > lum[0] + 10, True)
+        vu = []
+        for r in (0x200, 0x400):
+            qt.writel(ISPP + 0x570, 0x200 << 16 | 0x200)
+            qt.writel(ISPP + 0x574, r << 16 | 0x200)
+            for _ in range(2):
+                frame_end()
+            vu.append(mean_vu(Y1)[0])
+        check('red gain 2x: Cr up (%.0f -> %.0f)' % tuple(vu),
+              vu[1] > vu[0] + 5, True)
+        qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
+        qt.writel(ISPP + 0x100, 0)
+        qt.writel(ISPP + 0x34, 4)
+        qt.step(100000000)
+        qt.writel(ISPP + 0x04, 0xFFFFFFFF)
+        check('stopped: SPI 7 down', qt.irq, 0)
+    finally:
+        qt.close()
+
+
 def test_sd_late_cmd_done(qemu):
     """A command completes after the CMD write, in the silicon's order: the
     response (CD) first, the data (DTO) after it.  The Wyze Window Cam's
@@ -2116,6 +2266,7 @@ MACHINES = (
     ('fh8656', 0x20031601, 0x33C, 0x8),
     ('fh8658', 0x20031601, 0x33C, 0x4),
     ('ftc203', 0x20102801, 0x33C, 0x00010003),
+    ('fh8626v200', 0x20102801, 0x004, 0x00008503),
     ('fh8852v100', 0x17092901, 0x004, 0xC),
     ('fh8856v100', 0x17092901, 0x004, 0x7840D),
     ('fh8626v100', 0x18112301, None, None),
@@ -2190,6 +2341,7 @@ def main():
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
+    test_fh8626v200(args.qemu, tmp)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)
     test_fh8626_arc(args.qemu)

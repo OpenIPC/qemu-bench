@@ -112,6 +112,7 @@ typedef struct FhSoCConfig {
     int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
     bool raw_audio;             /* fh-xbus: FT-C20X's pool and raw mic ring */
+    bool isp_window;            /* fh-v200-isp "window": FH8626V200 */
     int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
                                  * 0x1D8 / 0x1DC, its frame done on this
                                  * IRQ, and the ISP's and VPU's events in
@@ -146,6 +147,7 @@ typedef struct FhSoCConfig {
     int spi_dma_rx[3];          /* DMAC handshake numbers */
     int spi_dma_tx[3];
     int flash_cs_gpio;
+    const char *flash_type;     /* the board's 8 MiB NOR; NULL: w25q64 */
     int num_i2c;
     hwaddr i2c_base[3];
     int i2c_irq[3];
@@ -293,6 +295,36 @@ static const FhSoCConfig ftc203_soc = {
     .sensor             = "sc2336p",
     .veu_arc_irq        = 9,
     .raw_audio          = true,
+};
+
+/*
+ * FH8626V200 (OpenIPC/firmware#3149): the FT-C203 die under Fullhan's own
+ * name.  A Yoosee / Gwell SC-B3's stock 4.9.129 kernel shows every GIC SPI
+ * FT-C203's board file has -- the VEU's frame done from the ARC on SPI 9
+ * ("veu-sw-irq") included -- and the same MMIO bases, and its U-Boot reads
+ * the GIC at 0x30001000 / 0x30002000.  PMU 0x000 reads 0x20102801 and
+ * 0x004 0x00008503 on a Tuya ZS2031-T board (peterheinrich-zhaw/
+ * cleanFirmwarePoC, an open loader, U-Boot and Linux for the part).  The
+ * package word at 0x33C, which the stock kernel's chip table must match
+ * to print "CHIP: FH8626V200", is not known yet: neither firmware at hand
+ * reads it, so it is left 0 until a stock dump shows the table.
+ *
+ * The SC-B3 fits an SC2336 (pid 0xCB3A at 0x30) and an XMC XM25QH64C; the
+ * ZS2031-T board a Puya P25Q64SH (flash-type=p25q64h).  The open firmware's
+ * Linux takes its tick from the Cortex-A7's generic timer at 24 MHz, the
+ * crystal, as its device tree says (CNTFRQ itself reads 0 on the board).
+ */
+static const FhSoCConfig fh8626v200_soc = {
+    FH865X_COMMON,
+    .desc               = "Fullhan FH8626V200 (Cortex-A7, 64 MB DDR)",
+    .ram_size_default   = 64 * MiB,
+    .chip_id            = 0x20102801,
+    .ip_ver             = 0x00008503,
+    .ddr_mbit           = 512,
+    .sensor             = "sc2336",
+    .flash_type         = "xm25qh64c",
+    .veu_arc_irq        = 9,
+    .isp_window         = true,
 };
 
 /*
@@ -722,7 +754,8 @@ static const char *fh_flash_type(gsize len)
     }
 }
 
-static DeviceState *fh_create_flash(FhMachineState *fms, BusState *bus,
+static DeviceState *fh_create_flash(FhMachineState *fms,
+                                    const FhSoCConfig *c, BusState *bus,
                                     gsize img_len)
 {
     DeviceState *dev;
@@ -743,6 +776,9 @@ static DeviceState *fh_create_flash(FhMachineState *fms, BusState *bus,
     } else if (di) {
         blk = blk_by_legacy_dinfo(di);
         img_len = blk_getlength(blk);
+    }
+    if (!type && c->flash_type && (!img_len || img_len == 8 * MiB)) {
+        type = c->flash_type;
     }
     if (!type) {
         type = fh_flash_type(img_len);
@@ -801,6 +837,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
     DeviceState *pmu, *dmac, *dev, *flash, *sensor = NULL, *xbus = NULL;
+    DeviceState *v200_isp = NULL;
     DeviceState *gpio[2], *spi[3];
     Object *cpuobj;
     int n;
@@ -821,6 +858,12 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     if (c->gic_base) {
         object_property_set_int(cpuobj, "reset-cbar", c->gic_base,
                                 &error_abort);
+        /*
+         * The generic timer counts the 24 MHz crystal (the open FH8626V200
+         * kernel's tick; the stock kernels use the DW timers), its PPIs
+         * wired by the MPCore block.
+         */
+        object_property_set_uint(cpuobj, "cntfrq", 24000000, &error_abort);
     }
     qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
 
@@ -932,11 +975,12 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 0, 0xEC000000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 1, 0xE7400000);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 2, 0xE8700000);
-        dev = qdev_new("fh-v200-isp");
+        dev = v200_isp = qdev_new("fh-v200-isp");
         object_property_add_child(OBJECT(machine), "isp", OBJECT(dev));
         object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
                                  &error_fatal);
         qdev_prop_set_bit(dev, "ft-cause", c->veu_arc_irq != 0);
+        qdev_prop_set_bit(dev, "window", c->isp_window);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
             sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0,
@@ -1039,6 +1083,17 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         static const hwaddr base[2] = { 0xF0300000, 0xF4000000 };
 
         gpio[n] = qdev_new("fh-gpio");
+        if (img && !machine->kernel_filename && c->flash_cs_gpio / 32 == n) {
+            /*
+             * A ROM that has read the NOR leaves its select an output,
+             * deasserted: the open FH8626V200 loader only writes its data
+             * bit (OpenIPC/firmware#3149).
+             */
+            uint32_t bit = 1u << (c->flash_cs_gpio % 32);
+
+            qdev_prop_set_uint32(gpio[n], "porta-dr", bit);
+            qdev_prop_set_uint32(gpio[n], "porta-ddr", bit);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio[n]), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(gpio[n]), 0, base[n]);
         sysbus_connect_irq(SYS_BUS_DEVICE(gpio[n]), 0,
@@ -1098,6 +1153,11 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         }
     }
 
+    if (c->isp_window && v200_isp && sensor) {
+        /* its frames are lit as the sensor exposes them */
+        object_property_set_link(OBJECT(v200_isp), "sensor", OBJECT(sensor),
+                                 &error_fatal);
+    }
     if (c->isp_irq) {
         /*
          * The CSI-2 receiver and the ISP (with the VPU in its window),
@@ -1177,7 +1237,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, c->usb_irq));
 
     /* The boot NOR, its select a GPIO through SPI0's cs-gpio. */
-    flash = fh_create_flash(fms, qdev_get_child_bus(spi[0], "ssi"), img_len);
+    flash = fh_create_flash(fms, c, qdev_get_child_bus(spi[0], "ssi"),
+                            img_len);
     qdev_connect_gpio_out_named(spi[0], SSI_GPIO_CS, 0,
                                 qdev_get_gpio_in_named(flash, SSI_GPIO_CS, 0));
     qdev_connect_gpio_out(gpio[c->flash_cs_gpio / 32], c->flash_cs_gpio % 32,
@@ -1213,8 +1274,9 @@ static void fh_machine_class_init(ObjectClass *oc, const void *data)
         fh_machine_get_sensor, fh_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "Image sensor on I2C 0 (none, gc4653, gc2053, gc2063, gc2083, gc2093, "
-        "gc1054, mis2006, mis4001, f37); default: gc4653 on FH885xV200, gc2063 on "
-        "FH865x, gc2053 on the V100 dies and FH8626V100, none on FH8632");
+        "gc1054, mis2006, mis4001, f37, sc2336, sc2336p); default: gc4653 on "
+        "FH885xV200, gc2063 on FH865x, sc2336p on FT-C203, sc2336 on "
+        "FH8626V200, gc2053 on the V100 dies and FH8626V100, none on FH8632");
 }
 
 static const TypeInfo fh_machine_info = {
@@ -1256,6 +1318,7 @@ DEFINE_FH_MACHINE("fh8652", fh8652, fh8652_soc)
 DEFINE_FH_MACHINE("fh8656", fh8656, fh8656_soc)
 DEFINE_FH_MACHINE("fh8658", fh8658, fh8658_soc)
 DEFINE_FH_MACHINE("ftc203", ftc203, ftc203_soc)
+DEFINE_FH_MACHINE("fh8626v200", fh8626v200, fh8626v200_soc)
 DEFINE_FH_MACHINE("fh8852v100", fh8852v100, fh8852v100_soc)
 DEFINE_FH_MACHINE("fh8856v100", fh8856v100, fh8856v100_soc)
 DEFINE_FH_MACHINE("fh8626v100", fh8626v100, fh8626v100_soc)

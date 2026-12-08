@@ -15,7 +15,7 @@ desk. Vendor families covered:
 - **Novatek** NT9856x, NT9852x, NT98532/NT98533, NT9832x, NT98332 and NT98633
 - **Allwinner** V831 / V833
 - **Fullhan** FH8852 / FH8856 (V100 and V200), FH8858V200, FH865x,
-  FH8626V100, FH8632
+  FH8626V100, FH8626V200, FH8632
 - **Grain Media** GM8126, GM8135S, GM8136, GM8136S
 - **Ambarella** S3L
 - **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1) and T40, T41 (XBurst2) —
@@ -25,11 +25,11 @@ The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
 
 Builds three QEMU targets:
-- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 29 SigmaStar (Cortex-A7, or `max` for the A32 and A35 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 4 Fullhan FH865x / FT-C203 (Cortex-A7) + 4 Grain Media GM8126 / GM813x (FA626TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
+- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 29 SigmaStar (Cortex-A7, or `max` for the A32 and A35 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 5 Fullhan FH865x / FT-C203 / FH8626V200 (Cortex-A7) + 4 Grain Media GM8126 / GM813x (FA626TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 2 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (144 total)
+## Supported Machines (145 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -394,6 +394,7 @@ SquashFS root from the NOR. See [docs/allwinner-cam.md](docs/allwinner-cam.md).
 | `fh8652` | Cortex-A7, 64 MB in package | GIC-400 | 4.9.129 vendor | yes |
 | `fh8656` / `fh8658` | Cortex-A7, 128 MB in package | GIC-400 | — | —¹ |
 | `ftc203` | Cortex-A7, 64 MB (Wyze Window Cam's FT-C203W) | GIC-400 | 4.9.129 vendor (`-kernel`) | partly² |
+| `fh8626v200` | Cortex-A7, 64 MB in package (the FT-C203 die) | GIC-400 | open firmware's Linux 6.18 | yes³ |
 | `fh8852v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
 | `fh8856v100` | ARM1176JZF-S, 128 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
 | `fh8626v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC 4.19 | yes |
@@ -411,7 +412,10 @@ Flash writes go back to the file. OpenIPC's `fh8852v200`, `fh8852v100` and
 `fh8856v100` releases boot on the vendor U-Boot, which can also fetch them
 over TFTP and write them itself, as on a camera, (`qemu-boot/fh-openipc-flash.sh`) or
 with `-kernel` (`qemu-boot/test-fullhan-boot.sh`) to a login prompt with a
-DHCP lease; OpenIPC's `fh8626v100` boots that way too, its ARC600
+DHCP lease; the open FH8626V200 firmware boots from its own NOR image through
+its loader and U-Boot 2026.07 to Linux 6.18, whose V4L2 camera driver's AE
+and AWB converge on the twin's scene (`qemu-boot/test-fh8626v200-boot.sh`);
+OpenIPC's `fh8626v100` boots that way too, its ARC600
 (`fh-arc`) runs OpenIPC's RPMsg echo firmware for the kernel's remoteproc,
 and its CSI, ISP and VPU (`fh-csi`, `fh-isp`) stream frames and statistics
 to OpenIPC's media drivers from a synthetic scene, enough for `fh8626-3ad`'s
@@ -427,6 +431,11 @@ ISP, encoders) and audio (the ARC's) are not modelled. Map, boot chain and devic
 machine's chip IDs its media modules load (the reporter's runs in
 OpenIPC/qemu-bench#427); its ramboot and U-Boot are encrypted for the SoC's
 eFuse key, so a flash boot cannot run them.
+
+³ peterheinrich-zhaw/cleanFirmwarePoC's loader, U-Boot and Linux, from its
+8 MiB NOR image (`qemu-boot/build-fh8626v200-open.sh`), camera included
+(OpenIPC/firmware#3149). The stock Yoosee / Gwell firmware is not yet tested:
+no dump was at hand.
 
 ### Grain Media GM813x family (`qemu-system-arm`)
 
@@ -906,7 +915,7 @@ qemu/
 ├── hw/timer/fh-timer.c          # DW APB timers (clocked by the PMU)
 ├── hw/timer/fh-pts.c            # FH8632 PTS counter (its clocksource)
 ├── hw/char/fh-uart.c            # DW APB UART: 16550 + USR
-├── hw/gpio/fh-gpio.c            # DW APB GPIO (the flash's chip select)
+├── hw/gpio/fh-gpio.c            # DW APB GPIO (the flash's chip select, left an output by the ROM)
 ├── hw/ssi/fh-spi.c              # DW SSI + Fullhan SPIC (swap, data window)
 ├── hw/dma/fh-axi-dmac.c         # DW AXI DMAC (FH885xV200 / FH865x)
 ├── hw/dma/fh-ahb-dmac.c         # DW AHB DMAC (older dies)

@@ -394,6 +394,14 @@ channels must follow the FrameList or a hub's status endpoint storms.
 OpenIPC has no Fullhan bootloader: `qemu-boot/fh-openipc-flash.sh` puts a
 release on a dump's vendor U-Boot; CI boots it with `-kernel`
 (`test-fullhan-boot.sh`).
+`fh8626v200` is the FT-C203 die (OpenIPC/firmware#3149). peterheinrich-zhaw/cleanFirmwarePoC's
+open loader, U-Boot 2026.07 and Linux 6.18 boot it from their NOR image
+(`build-fh8626v200-open.sh`, `test-fh8626v200-boot.sh`, local). That Linux
+ticks on the generic timer (`cntfrq` 24 MHz on every Cortex-A7 die). Its V4L2
+driver runs the VPU inside the ISP window, `fh-v200-isp` `window`: cause bit 1
+is ISPF END, enabled at +0x08, and channel 0 is painted as NV12 lit by the
+sensor's exposure. A flash boot leaves the NOR's GPIO select an output, as the
+ROM does; the loader only writes its data bit.
 
 Ingenic T10/T20/T21/T23/T30/T31/T40/T41 (`hw/mips/ingenic.c`,
 `docs/ingenic.md`) are the one MIPS family, in `qemu-system-mipsel`, one

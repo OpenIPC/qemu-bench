@@ -74,6 +74,30 @@
  * recovery before 5 / 5).  isp_core_reset() sets ISPP+0x40 bit 1 and polls
  * ISPP+0x44 bit 1, which reads done.
  *
+ * FH8626V200, the FT-C203 die ("window"; OpenIPC/firmware#3149), as the
+ * open fh8626-camera driver (peterheinrich-zhaw/cleanFirmwarePoC, Linux
+ * 6.18) drives it without the vendor modules: the VPU in the ISPP window
+ * gives channel 0 straight to DDR, and the driver takes each frame on
+ * cause bit 1, ISPF END.
+ *   - ISPP+0x08 is the interrupt enable (write-only), bit 1 ISPF END; the
+ *     driver writes 0 before it starts and 2 after.  Bits 0, 16 and 17
+ *     keep FT-C203's behaviour above, unmasked: its isp.ko never writes
+ *     the register.
+ *   - isp_reset() sets ISPP+0x40 bit 0, then bit 1, each polled in +0x44.
+ *   - Channel 0: enable ISPP+0x30 bit 20, its 0x38-byte block at 0xF00
+ *     laid out as the VPU's at 0x1000 (output size +0x08 / +0x10, phase
+ *     +0x14 / +0x20, step +0x2C / +0x34), the VI window +0x04 / +0x0C
+ *     (W - 1, H - 1 in the low halves), Y and CbCr at 0x1350 / 0x1354,
+ *     their strides at 0x1358 (Y low half, C high).  The addresses are
+ *     latched at the frame's start -- the driver points the channel at the
+ *     next buffer from the ISPF END handler -- and the frame is painted as
+ *     NV12 at its end, before bit 1 is posted.
+ *   - The frame is lit as the sensor ("sensor" link) exposed it: white's
+ *     level is rows x gain x the scene's light, through the white balance
+ *     at ISPP+0x570 ([15:0] B, [31:16] G) and +0x574 ([15:0] G, [31:16]
+ *     R), 0x200 = 1.0.  The driver's AE and AWB run on the NV12 itself, so
+ *     they close the loop on the scene.  The frame clock is the sensor's.
+ *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
  * block in.
@@ -88,6 +112,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/i2c/image-sensor.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "hw/misc/hisi-scene.h"
@@ -95,6 +120,7 @@
 #include "qapi/error.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
+#include "fh-v200-pic.h"
 
 #define TYPE_FH_V200_ISP "fh-v200-isp"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
@@ -109,6 +135,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define P_FT_RST        0x040       /* FT-C203: bit 1 the core reset */
 #define P_FT_RST_ACK    0x044       /* FT-C203: bit 1 it is done */
 #define P_FT_CTRL       0x100       /* FT-C203: the control word, 0 paused */
+#define P_WIN_VPU       0x030       /* window: bit 20 + c channel c on */
+#define P_WIN_CHN       0xF00       /* window: channel 0's block */
+#define P_WB_BG         0x570       /* window: WB [15:0] B, [31:16] G */
+#define P_WB_GR         0x574       /* window: WB [15:0] G, [31:16] R */
+#define P_WIN_Y         0x1350
+#define P_WIN_C         0x1354
+#define P_WIN_STRIDE    0x1358      /* Y [15:0], C [31:16] */
 #define P_RUN           0x010
 #define P_INPUT         0x048
 #define P_PICSIZE       0x08C
@@ -134,6 +167,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define P_ST_END        (1u << 11)
 #define F_ST_END        (1u << 6)
 #define CAUSE_END       (1u << 0)
+#define CAUSE_FEND      (1u << 1)   /* window: ISPF END */
 #define CAUSE_START     (1u << 16)
 #define CAUSE_VPU       (1u << 17)
 
@@ -168,9 +202,18 @@ struct FhV200IspState {
     bool vpu_irq;               /* FT-C203: the VPU's line, as last seen */
     bool vpu_cause;             /* FT-C203: its rising edge, not yet taken */
     bool end_cause;             /* FT-C203: a frame end, not yet taken */
+    bool fend_cause;            /* window: ISPF END, not yet taken */
+    uint32_t int_en;            /* window: ISPP+0x08 */
+    bool win_on;                /* window: channel 0, latched at the start */
+    uint32_t win_y, win_c;
+    uint32_t win_frames;
+    uint32_t expo_lines, expo_gain;     /* window: the sensor, last frame */
+    FhV200Pic win_pic;
+    Object *sensor;
 
     uint32_t fps;
     bool ft_cause;
+    bool window;
     bool trace;
 };
 
@@ -178,7 +221,8 @@ static void isp_update(FhV200IspState *s)
 {
     if (s->ft_cause) {
         qemu_set_irq(s->irq_p, (s->ispp[P_STATUS / 4] & ST_START) ||
-                               s->vpu_cause || s->end_cause);
+                               s->vpu_cause || s->end_cause ||
+                               s->fend_cause);
     } else {
         qemu_set_irq(s->irq_p, !!s->ispp[P_STATUS / 4]);
     }
@@ -193,7 +237,9 @@ static int64_t isp_now(void)
 
 static int64_t isp_period(FhV200IspState *s)
 {
-    return NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+    int64_t ns = s->window ? image_sensor_frame_ns(s->sensor) : 0;
+
+    return ns > 0 ? ns : NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
 }
 
 static bool isp_on(FhV200IspState *s)
@@ -229,7 +275,7 @@ static bool isp_frame_busy(FhV200IspState *s)
         return true;
     }
     /* FT-C203: an end the guest has not taken yet, or two would be one */
-    if (s->ft_cause && s->end_cause) {
+    if (s->ft_cause && (s->end_cause || s->fend_cause)) {
         return true;
     }
     /*
@@ -267,6 +313,73 @@ static void isp_measure(FhV200IspState *s)
     s->ispp[P_MEAS_FRM / 4] = hts * vts - 1;
 }
 
+/*
+ * window: the frame as the sensor exposed it (one frame late on a part
+ * without frame timing, as the write lands during the frame before) and
+ * the white balance the driver has in the ISP; channel 0's buffer.
+ */
+static void isp_window_start(FhV200IspState *s)
+{
+    ImageSensorExposure e = { 0 };
+    uint32_t lines = s->expo_lines, gain = s->expo_gain;
+    double tint[3], g[3], light;
+    uint32_t bg = s->ispp[P_WB_BG / 4], gr = s->ispp[P_WB_GR / 4];
+    int c;
+
+    s->win_on = s->ispp[P_WIN_VPU / 4] & (1u << 20);
+    s->win_y = s->ispp[P_WIN_Y / 4];
+    s->win_c = s->ispp[P_WIN_C / 4];
+    if (!s->scene) {
+        return;
+    }
+    hisi_scene_frame_begin(s->scene);
+    light = hisi_scene_light(s->scene, tint);
+    if (!image_sensor_exposure(s->sensor, &e)) {
+        e.lines = 0;
+    }
+    if (image_sensor_frame_start(s->sensor) || !lines) {
+        lines = e.lines;
+        gain = e.gain;
+    }
+    s->expo_lines = e.lines;
+    s->expo_gain = e.gain;
+    g[0] = extract32(gr, 16, 16);
+    g[1] = extract32(bg, 16, 16);
+    g[2] = extract32(bg, 0, 16);
+    for (c = 0; c < 3; c++) {
+        g[c] = g[c] ? g[c] / 0x200 : 1.0;
+    }
+    hisi_scene_set_frame_gains(s->scene,
+                               lines ? (double)lines * (gain ?: 1024) /
+                                       1024 * light : 32768,
+                               tint, g);
+}
+
+/* window: channel 0's frame to the buffer latched at its start, as NV12 */
+static void isp_window_paint(FhV200IspState *s)
+{
+    const uint32_t *R = &s->ispp[P_WIN_CHN / 4];
+    uint32_t stride = s->ispp[P_WIN_STRIDE / 4];
+    uint32_t geom[FH_PIC_GEOM] = {
+        [FH_PIC_VISIZE] = extract32(R[0x04 / 4], 0, 12) |
+                          extract32(R[0x0C / 4], 0, 12) << 16,
+        [FH_PIC_PHX] = R[0x14 / 4], [FH_PIC_PHY] = R[0x20 / 4],
+        [FH_PIC_STX] = R[0x2C / 4], [FH_PIC_STY] = R[0x34 / 4],
+    };
+    int w = (extract32(R[0x08 / 4], 0, 12) + 1) & ~1;
+    int h = (extract32(R[0x10 / 4], 0, 12) + 1) & ~1;
+    FhV200Pic *p;
+
+    if (!s->win_on || !s->win_y || w < 2 || h < 2) {
+        return;
+    }
+    p = fh_v200_pic_update(&s->win_pic, s->scene, s->win_frames++, geom,
+                           w, h);
+    fh_v200_write_nv12(s->win_y, extract32(stride, 0, 16) ?: w, s->win_c,
+                       extract32(stride, 16, 16) ?: w, w, h, p->y, p->cb,
+                       p->cr);
+}
+
 static void isp_frame(void *opaque)
 {
     FhV200IspState *s = opaque;
@@ -289,7 +402,9 @@ static void isp_frame(void *opaque)
         s->kick_due = 0;
     }
     s->held_since = 0;
-    if (s->scene) {
+    if (s->window) {
+        isp_window_start(s);
+    } else if (s->scene) {
         double tint[3];
 
         /* the light's own tint, balanced out as a settled AWB would */
@@ -326,6 +441,10 @@ static void isp_frame_end(void *opaque)
         /* a pause between the start and the end ends nothing */
         if (isp_on(s)) {
             s->end_cause = true;
+            if (s->window && (s->int_en & CAUSE_FEND)) {
+                isp_window_paint(s);
+                s->fend_cause = true;
+            }
             isp_update(s);
         }
         return;
@@ -455,10 +574,15 @@ static uint64_t ispp_read(void *opaque, hwaddr off, unsigned size)
     if (off == P_CAUSE && s->ft_cause) {
         return (s->ispp[P_STATUS / 4] & ST_START ? CAUSE_START : 0) |
                (s->vpu_cause ? CAUSE_VPU : 0) |
+               (s->fend_cause ? CAUSE_FEND : 0) |
                (s->end_cause ? CAUSE_END : 0);
     }
     if (off == P_FT_RST_ACK && s->ft_cause) {
-        return s->ispp[off / 4] | (s->ispp[P_FT_RST / 4] & 2);
+        /* each reset request (bit 1 FT-C203's core, bit 0 too) is done */
+        return s->ispp[off / 4] | (s->ispp[P_FT_RST / 4] & 3);
+    }
+    if (off == P_STATUS && s->window) {
+        return 0;               /* the enables read as nothing */
     }
     return s->ispp[off / 4];
 }
@@ -490,7 +614,14 @@ static void ispp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (val & CAUSE_END) {
             s->end_cause = false;
         }
+        if (val & CAUSE_FEND) {
+            s->fend_cause = false;
+        }
         isp_update(s);
+        return;
+    }
+    if (off == P_STATUS && s->window) {
+        s->int_en = val;
         return;
     }
     switch (off) {
@@ -592,6 +723,11 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->kick_due = 0;
     s->vpu_cause = false;
     s->end_cause = false;
+    s->fend_cause = false;
+    s->int_en = 0;
+    s->win_on = false;
+    s->win_y = s->win_c = 0;
+    s->expo_lines = s->expo_gain = 0;
     s->stalled = false;
     isp_update(s);
 }
@@ -633,6 +769,10 @@ static void fh_v200_isp_init(Object *obj)
                              (Object **)&s->scene,
                              qdev_prop_allow_set_link_before_realize,
                              OBJ_PROP_LINK_STRONG);
+    /* window: the sensor, which the machine creates after the ISP */
+    object_property_add_link(obj, "sensor", TYPE_DEVICE, &s->sensor,
+                             object_property_allow_set_link,
+                             OBJ_PROP_LINK_STRONG);
 }
 
 static void fh_v200_isp_realize(DeviceState *dev, Error **errp)
@@ -651,6 +791,8 @@ static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_UINT32("fps", FhV200IspState, fps, 25),
     /* FT-C203's one interrupt and combined cause word at ISPP+0x04 */
     DEFINE_PROP_BOOL("ft-cause", FhV200IspState, ft_cause, false),
+    /* FH8626V200: the VPU in the ISPP window, ISPF END on cause bit 1 */
+    DEFINE_PROP_BOOL("window", FhV200IspState, window, false),
     /* every guest write to stderr */
     DEFINE_PROP_BOOL("trace", FhV200IspState, trace, false),
 };
@@ -663,7 +805,7 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 2,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -678,6 +820,14 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_BOOL_V(vpu_irq, FhV200IspState, 3),
         VMSTATE_BOOL_V(vpu_cause, FhV200IspState, 3),
         VMSTATE_BOOL_V(end_cause, FhV200IspState, 4),
+        VMSTATE_BOOL_V(fend_cause, FhV200IspState, 5),
+        VMSTATE_UINT32_V(int_en, FhV200IspState, 5),
+        VMSTATE_BOOL_V(win_on, FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_y, FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_c, FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_frames, FhV200IspState, 5),
+        VMSTATE_UINT32_V(expo_lines, FhV200IspState, 5),
+        VMSTATE_UINT32_V(expo_gain, FhV200IspState, 5),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),
