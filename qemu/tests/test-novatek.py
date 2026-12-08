@@ -4240,6 +4240,79 @@ def test_na51103_dai_vendor(qemu, tmp):
           out, struct.pack('<%dh' % m, *pcm))
 
 
+def test_na51103_dai_formats(qemu, tmp):
+    """nvt-dai: the single RX buffer (0x140 / 0x150) while the vendor's TX1
+    holds multi-channel 0 records into its own buffer, not the playback
+    one; TX2 alone completes at its own FMTCFG0 half's rate; a 32-bit
+    stereo record holds one tone step a frame, in both channels' top 16
+    bits."""
+    print('nt98332: nvt-dai single RX with TX1 on channel 0, TX2\'s format, '
+          'record samples')
+    qt = QTest(qemu, 'nt98332', ['-global', 'nvt-dai.tone-hz=500'])
+    dai = NA51103_DAI0
+
+    def tone(i):
+        return int(0x2000 * math.sin(2 * math.pi * 500 * (i / 8000.0)))
+    try:
+        # TX1 on multi-channel 0 (the vendor's), the single RX buffer on
+        tx, rx, n = 0x1000000, 0x1010000, 400   # 50 ms of 16-bit mono
+        pcm = struct.pack('<%dh' % n, *[(i * 37) % 3000 for i in range(n)])
+        qt.write(tx, pcm)
+        qt.write(rx, bytes(2 * n))
+        qt.writel(dai + 0x200, tx)
+        qt.writel(dai + 0x210, n // 2)
+        qt.writel(dai + 0x140, rx)
+        qt.writel(dai + 0x150, n // 2)
+        qt.writel(dai + 0x00, 0x10)             # TX ch 0 DMA: channel 0's
+        qt.writel(dai + 0x00, 0x5050)           # + RX DMA, both on
+        qt.step(55 * 1000 * 1000)
+        check('single RX with TX1 on channel 0: the tone in the RX buffer, '
+              'the playback buffer as it was',
+              (qt.read(rx, 2 * n) == struct.pack(
+                  '<%dh' % n, *[tone(i) for i in range(n)]),
+               qt.read(tx, 2 * n) == pcm), (True, True))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        qt.writel(dai + 0x210, 0)
+
+        # TX2 alone, 32-bit stereo (FMTCFG0 [31:16]); TX1's half 16-bit
+        # mono: 640 bytes are 10 ms at 8 kHz (TX1's format: 40 ms)
+        qt.writel(dai + 0x10, (2 << 8) << 16)
+        qt.writel(dai + 0x120, tx)
+        qt.writel(dai + 0x130, 640 // 4)
+        qt.writel(dai + 0x00, 0x2020)
+        qt.step(9 * 1000 * 1000)
+        early = qt.readl(dai + 0x28) & 2
+        qt.step(2 * 1000 * 1000)
+        check('TX2 alone, 32-bit stereo: 640 bytes done after 10 ms, not '
+              'before', (early, qt.readl(dai + 0x28) & 2), (0, 2))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0x10, 0)
+
+        # a 32-bit stereo single RX record: 100 frames, 800 bytes
+        qt.writel(dai + 0x14, 2 << 8)
+        qt.write(rx, bytes(800))
+        qt.writel(dai + 0x150, 800 // 4)
+        qt.writel(dai + 0x00, 0x4040)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<200I', qt.read(rx, 800))
+        first = qt.readl(dai + 0x00)
+        qt.writel(dai + 0x00, 0)
+        t0 = None
+        for k in range(8000):                   # where the tone's phase is
+            if all(got[2 * i] == got[2 * i + 1] ==
+                   (tone(k + i) & 0xFFFF) << 16 for i in range(100)):
+                t0 = k
+                break
+        check('32-bit stereo record: a tone step a frame, both channels, '
+              'in the top 16 bits', (t0 is not None, first & 0x40), (True,
+                                                                     0x40))
+    finally:
+        qt.close()
+
+
 def test_na51103_dai_sessions_rate(qemu, tmp):
     """nvt-dai: the receiver stops with its DMA (the vendor's record stop
     writes only RX DMA off, CTRL 0x4041 -> 0x4001, and its next record
@@ -13515,6 +13588,7 @@ def run(args, tmp):
         test_na51103_dai_sessions_rate(args.qemu_aarch64, tmp)
         test_na51103_dai_txlb(args.qemu_aarch64, tmp)
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
+        test_na51103_dai_formats(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
         test_na51103_arb_windows(args.qemu_aarch64, tmp)

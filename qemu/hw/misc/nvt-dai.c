@@ -303,9 +303,19 @@ static int64_t buf_period_ns(uint32_t len, uint64_t bps)
                DAI_MIN_PERIOD_NS);
 }
 
-static uint64_t tx_bps(NvtDaiState *s)
+/* TX n's (TX1 0, TX2 1) bytes a second: FMTCFG0's half of it */
+static uint64_t tx_bps(NvtDaiState *s, int n)
 {
-    return fmt_bps(s, *reg(s, DAI_TXFMT) & 0xFFFF);
+    return fmt_bps(s, (*reg(s, DAI_TXFMT) >> (16 * n)) & 0xFFFF);
+}
+
+/*
+ * Whether a record mask (rx_channels()) is the single RX buffer: channel
+ * 0 alone with no multi-channel buffer 0, or with that one TX1's.
+ */
+static bool rx_single(NvtDaiState *s, uint32_t mask)
+{
+    return mask == 1 && (s->ch0_tx || !buf_bytes(s, DAI_RXM_SIZE(0)));
 }
 
 /* a record buffer: a multi-channel one holds one slot, mono */
@@ -313,8 +323,7 @@ static uint64_t rx_bps(NvtDaiState *s, uint32_t mask)
 {
     uint32_t fmt = *reg(s, DAI_RXFMT) & 0xFFFF;
 
-    if (mask == 1 && !buf_bytes(s, DAI_RXM_SIZE(0)) &&
-        buf_bytes(s, DAI_RX_SIZE(0))) {
+    if (rx_single(s, mask)) {
         return fmt_bps(s, fmt);
     }
     return (uint64_t)dai_fs(s) * (FMT_PCMLEN(fmt) == 2 ? 4 : 2);
@@ -371,8 +380,7 @@ static void nvt_dai_rx_load(NvtDaiState *s)
     *reg(s, DAI_RX_CUR(0)) = *reg(s, DAI_RX_ADDR(0));
     *reg(s, DAI_RX_CUR(1)) = *reg(s, DAI_RX_ADDR(1));
     *reg(s, DAI_CH_STS_LOAD) |= rx_bits(s, mask ? mask : 1);
-    if (!(mask & ~1u) && buf_bytes(s, DAI_RX_SIZE(0)) &&
-        !buf_bytes(s, DAI_RXM_SIZE(0))) {
+    if (rx_single(s, mask ? mask : 1) && buf_bytes(s, DAI_RX_SIZE(0))) {
         *reg(s, DAI_STS0) |= STS0_RX_LOAD;  /* the single RX buffer's */
     }
 }
@@ -409,25 +417,41 @@ static void nvt_dai_tx_load(NvtDaiState *s)
     }
 }
 
-/* Fill an RX buffer of channel k: the tone, or silence without one. */
-static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
+/*
+ * Fill an RX buffer of channel k: the tone, or silence without one, in
+ * the record format (RXFMT): 16- or 32-bit samples (the tone in the top
+ * 16 bits), stereo frames (both channels the tone) for the single RX
+ * buffer when the format says so; one tone step a frame.
+ */
+static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len,
+                    bool single)
 {
-    int16_t buf[2048];
+    uint8_t buf[4096];
+    uint32_t fmt = *reg(s, DAI_RXFMT) & 0xFFFF;
+    uint32_t bytes = FMT_PCMLEN(fmt) == 2 ? 4 : 2;
+    uint32_t ch = !single || !fmt || (fmt & FMT_DRAM_MONO) ||
+                  (fmt & 3) >= 2 ? 1 : 2;
+    uint32_t frame = bytes * ch;
     int slot = MAX(k - rx_first(s), 0);
     uint32_t fs = dai_fs(s);
 
     while (len) {
-        uint32_t n = MIN(len, sizeof(buf)), i;
+        uint32_t n = MIN(len, sizeof(buf) / frame * frame), i, c;
 
-        for (i = 0; i < n / 2; i++) {
+        memset(buf, 0, n);
+        for (i = 0; i + frame <= n; i += frame) {
             double t = (double)s->rx_phase[k]++ / fs;
+            int16_t v = s->tone_hz ?
+                (int16_t)(0x2000 * sin(2 * M_PI * s->tone_hz * (slot + 1) *
+                                       t)) : 0;
 
-            buf[i] = s->tone_hz ?
-                cpu_to_le16((int16_t)(0x2000 * sin(2 * M_PI * s->tone_hz *
-                                                   (slot + 1) * t))) : 0;
-        }
-        if (n & 1) {
-            ((uint8_t *)buf)[n - 1] = 0;
+            for (c = 0; c < ch; c++) {
+                if (bytes == 4) {
+                    stl_le_p(buf + i + c * 4, (uint32_t)(uint16_t)v << 16);
+                } else {
+                    stw_le_p(buf + i + c * 2, v);
+                }
+            }
         }
         dma_memory_write(&address_space_memory, addr, buf, n,
                          MEMTXATTRS_UNSPECIFIED);
@@ -552,7 +576,7 @@ static void tx_cut(NvtDaiState *s)
     if (left <= 0) {
         return;
     }
-    bytes = muldiv64(left, tx_bps(s), NANOSECONDS_PER_SECOND) & ~1ull;
+    bytes = muldiv64(left, tx_bps(s, 0), NANOSECONDS_PER_SECOND) & ~1ull;
     s->lb_count -= MIN(bytes, s->lb_count);
 }
 
@@ -566,6 +590,9 @@ static uint32_t rx_len(NvtDaiState *s, uint32_t mask)
     uint32_t len = 0;
     int k;
 
+    if (rx_single(s, mask)) {
+        return buf_bytes(s, DAI_RX_SIZE(0));
+    }
     for (k = 0; k < DAI_RXM_CHANNELS; k++) {
         if (mask & (1u << k)) {
             len = MAX(len, buf_bytes(s, DAI_RXM_SIZE(k)));
@@ -602,14 +629,17 @@ static void nvt_dai_rx_tick(void *opaque)
     if (!rx_running(s) || !len) {
         return;
     }
-    for (k = 0; k < DAI_RXM_CHANNELS; k++) {
-        if (mask & (1u << k)) {
-            rx_fill(s, k, *reg(s, DAI_RXM_ADDR(k)),
-                    buf_bytes(s, DAI_RXM_SIZE(k)));
+    if (rx_single(s, mask)) {
+        /* the single RX buffer (multi-channel 0, if any, is TX1's) */
+        rx_fill(s, 0, *reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)),
+                true);
+    } else {
+        for (k = 0; k < DAI_RXM_CHANNELS; k++) {
+            if (mask & (1u << k)) {
+                rx_fill(s, k, *reg(s, DAI_RXM_ADDR(k)),
+                        buf_bytes(s, DAI_RXM_SIZE(k)), false);
+            }
         }
-    }
-    if (mask == 1 && !buf_bytes(s, DAI_RXM_SIZE(0))) {
-        rx_fill(s, 0, *reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)));
     }
     *reg(s, DAI_STS0) |= STS0_RX_DONE;
     *reg(s, DAI_CH_STS_DONE) |= rx_bits(s, mask);
@@ -619,17 +649,35 @@ static void nvt_dai_rx_tick(void *opaque)
               buf_period_ns(len, rx_bps(s, mask)));
 }
 
+/*
+ * The TX tick's period: the longest buffer, in time, of the transmitters
+ * that play (each at its own FMTCFG0 half); 0 when none does.
+ */
+static int64_t tx_period_ns(NvtDaiState *s)
+{
+    int64_t ns = 0;
+    int n;
+
+    for (n = 0; n < 2; n++) {
+        if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
+            (tx_channels(s) & (1u << n))) {
+            ns = MAX(ns, buf_period_ns(buf_bytes(s, TX_SIZE(s, n)),
+                                       tx_bps(s, n)));
+        }
+    }
+    return ns;
+}
+
 static void nvt_dai_tx_tick(void *opaque)
 {
     NvtDaiState *s = opaque;
-    uint32_t mask = 0, len = 0;
+    uint32_t mask = 0;
     int n;
 
     for (n = 0; n < 2; n++) {
         if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
             (tx_channels(s) & (1u << n))) {
             mask |= STS0_TX_DONE(n);
-            len = MAX(len, buf_bytes(s, TX_SIZE(s, n)));
         }
     }
     if (!mask) {
@@ -645,27 +693,21 @@ static void nvt_dai_tx_tick(void *opaque)
     /* the next ones play from now on */
     tx_output(s, tx_playing(s), false, true);
     nvt_dai_update_irq(s);
-    timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              buf_period_ns(len, tx_bps(s)));
+    if (tx_period_ns(s)) {
+        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  tx_period_ns(s));
+    }
 }
 
 /* Start the TX clock: a running transmitter with a buffer to play. */
 static void nvt_dai_tx_arm(NvtDaiState *s)
 {
-    uint32_t len = 0;
-    int n;
+    int64_t ns = tx_period_ns(s);
 
-    for (n = 0; n < 2; n++) {
-        if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
-            (tx_channels(s) & (1u << n))) {
-            len = MAX(len, buf_bytes(s, TX_SIZE(s, n)));
-        }
-    }
-    if (len && !timer_pending(s->tx_timer)) {
+    if (ns && !timer_pending(s->tx_timer)) {
         /* the clock starts: the buffers in use play from now on */
         tx_output(s, tx_playing(s), false, true);
-        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  buf_period_ns(len, tx_bps(s)));
+        timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
     }
 }
 
