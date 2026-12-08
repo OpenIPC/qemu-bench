@@ -22,8 +22,9 @@
  * EQFRM_LEN which triggers immediate DMA read + qemu_send_packet().
  *
  * RX: guest pushes buffer DMA addresses via IQ_ADDR writes into a
- * 64-entry ring.  When a packet arrives, we pop a buffer, DMA-write
- * the payload, set IQFRM_DES (length + 4 for FCS), and raise IRQ.
+ * ring as deep as QLEN_SET's RX depth.  When a packet arrives, we pop a
+ * buffer, DMA-write the payload, set IQFRM_DES (length + 4 for FCS), and
+ * raise IRQ.
  *
  * MDIO: integrated PHY stub at address 1 presenting standard MII
  * registers.  Reports 100 Mbps full-duplex link permanently up.
@@ -138,6 +139,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiFemacState, HISI_FEMAC)
 #define RX_RING_SIZE            64
 
 /*
+ * QLEN_SET bits 13:8: how many RX buffer addresses the MAC's address queue
+ * holds.  The MAC has one 64-entry FIFO, which the driver splits between
+ * the two queues: Linux's hisi_femac.c gives RX 52 and TX 12; the vendor
+ * U-Boot drivers (femac, hisfv300, sfv300) give RX 1.
+ */
+#define QLEN_RXQ_DEPTH_SHIFT    8
+#define QLEN_RXQ_DEPTH_MASK     0x3f
+
+/*
  * MAC_SET bits 10:0 hold the largest frame the MAC will deliver
  * (hisi_femac.c: MAX_FRAME_SIZE_MASK GENMASK(10, 0)), and the driver both
  * programs it and sizes every posted RX buffer to the same MAX_FRAME_SIZE.
@@ -204,6 +214,18 @@ struct HisiFemacState {
     /* Periodic RX poll timer for polled (non-IRQ) drivers like U-Boot */
     QEMUTimer *rx_poll_timer;
 };
+
+/*
+ * The RX depth the driver programmed.  0 is a QLEN_SET nobody wrote (the
+ * register tests post buffers without it): the whole ring, as before.
+ */
+static uint32_t hisi_femac_rxq_depth(HisiFemacState *s)
+{
+    uint32_t depth = (s->qlen_set >> QLEN_RXQ_DEPTH_SHIFT) &
+                     QLEN_RXQ_DEPTH_MASK;
+
+    return depth ? depth : RX_RING_SIZE;
+}
 
 static void hisi_femac_update_irq(HisiFemacState *s)
 {
@@ -432,8 +454,18 @@ static ssize_t hisi_femac_receive(NetClientState *nc, const uint8_t *buf,
 {
     HisiFemacState *s = qemu_get_nic_opaque(nc);
 
+    /*
+     * No buffer posted: 0, which tells the net layer to keep the frame
+     * and stop offering until qemu_flush_queued_packets() (an IQ_ADDR
+     * write).  -1 drops it.  This is reached, despite can_receive, when
+     * the queue is flushed: the flush hands over every queued frame
+     * without asking can_receive between them, so with one buffer posted
+     * the second frame of a burst came here and was lost -- a TFTP block
+     * behind the ICMP replies to the network console's broadcasts, which
+     * slirp's TFTP server never sends again.
+     */
     if (s->rx_ring_count == 0) {
-        return -1;
+        return 0;
     }
 
     /*
@@ -449,7 +481,7 @@ static ssize_t hisi_femac_receive(NetClientState *nc, const uint8_t *buf,
      * hisi-gmac already bounds its RX this way -- its descriptors carry a
      * buffer length, so it had something obvious to check against.
      *
-     * Drop it as the MAC does, and report the frame consumed: returning -1
+     * Drop it as the MAC does, and report the frame consumed: returning 0
      * means "no room right now", and the net layer would re-offer the same
      * oversized frame forever, wedging the queue behind it.
      */
@@ -530,10 +562,10 @@ static uint64_t hisi_femac_read(void *opaque, hwaddr offset, unsigned size)
         /* TX_CNT_INUSE (bits 5:0) = 0 (instant completion),
          * RX_PKT_CNT   (bits 13:8) = pending RX descriptors in FIFO,
          * BIT_TX_READY  (bit 24) always set,
-         * BIT_RX_READY  (bit 25) set if ring has room for buffers */
+         * BIT_RX_READY  (bit 25) set if the RX queue has room for a buffer */
         return ADDRQ_TX_READY |
                ((s->iqfrm_des_count & 0x3F) << 8) |
-               ((s->rx_ring_count < RX_RING_SIZE) ? (1 << 25) : 0);
+               ((s->rx_ring_count < hisi_femac_rxq_depth(s)) ? (1 << 25) : 0);
     case REG_RX_COE_CTRL:
         return s->rx_coe_ctrl;
     case REG_U_MAC_TX_IPGCTRL:
@@ -628,8 +660,21 @@ static void hisi_femac_write(void *opaque, hwaddr offset, uint64_t val,
         s->fc_level = val;
         break;
     case REG_IQ_ADDR:
-        /* Push RX buffer address into ring */
-        if (s->rx_ring_count < RX_RING_SIZE) {
+        /*
+         * Push RX buffer address into ring, if the RX queue has room.  A
+         * full queue drops the address, as RX_READY said it would.
+         *
+         * The vendor U-Boot drivers program a depth of 1 and post
+         * net_rx_packets[0] at every poll without looking at RX_READY.
+         * Taking each of those posts let up to 64 copies of that address
+         * pile up, so a frame that arrived while U-Boot was still working
+         * on the previous one was DMA'd over it: a TFTP block got the
+         * bytes of the ICMP reply to the network console's broadcast that
+         * the block's own progress mark had sent.  At depth 1 the MAC has
+         * no buffer while the driver handles a frame, and the next one
+         * waits in the backend's queue until the driver posts again.
+         */
+        if (s->rx_ring_count < hisi_femac_rxq_depth(s)) {
             s->rx_ring[s->rx_ring_tail] = val;
             s->rx_ring_tail = (s->rx_ring_tail + 1) % RX_RING_SIZE;
             s->rx_ring_count++;

@@ -21,6 +21,25 @@ empty one to be meaningful -- sharing an instance made the DMA check pass on
 the unfixed build, because the frame landed in a buffer left over from the
 register half rather than in the one under test.
 
+A third instance checks the RX queue against the vendor U-Boot drivers,
+which program a depth of 1 (QLEN_SET bits 13:8) and post their one buffer
+at every poll without looking at RX_READY:
+
+  - the model took every post, so up to 64 copies of the buffer piled up,
+    and a frame that arrived while U-Boot still worked on the previous one
+    was DMA'd over it.  A post to a full queue is now dropped.
+  - the model returned -1 when a frame came with no buffer posted.  That
+    is "drop" to the net layer, and it does come with none: flushing the
+    queue hands over every queued frame without asking can_receive between
+    them.  So of two frames queued together, the second was lost.  slirp
+    queues two whenever it answers twice at once -- a TFTP block and an
+    ICMP reply -- and its TFTP server never sends a lost block again.
+
+The frames for that are slirp's ARP replies: it answers each request at
+once, inside the transmit, and with no buffer posted both replies wait in
+the queue together.  A socket backend cannot do that: it stops reading
+after one frame is queued.
+
     python3 qemu/tests/test-hisi-femac-reset.py [--qemu PATH]
 """
 import argparse, os, socket, sys, time
@@ -34,7 +53,11 @@ FEMAC = 0x10090000
 RAM = 0x80000000
 
 MAC_SET = FEMAC + 0x0210
+QLEN_SET = FEMAC + 0x0344
+IQFRM_DES = FEMAC + 0x0354
 IQ_ADDR = FEMAC + 0x0358
+EQ_ADDR = FEMAC + 0x0360
+EQFRM_LEN = FEMAC + 0x0364
 ADDRQ_STAT = FEMAC + 0x036C
 GLB_SOFT_RESET = FEMAC + 0x1308
 GLB_IRQ_RAW = FEMAC + 0x1338
@@ -164,6 +187,70 @@ def dma_checks(qemu, check):
         host.close()
 
 
+# slirp's default network: the guest 10.0.2.15, the host 10.0.2.2.
+GUEST_MAC = b'\x52\x54\x00\x12\x34\x56'
+ARP_REQUEST = (b'\xff' * 6 + GUEST_MAC + b'\x08\x06' +
+               b'\x00\x01\x08\x00\x06\x04\x00\x01' + GUEST_MAC +
+               bytes([10, 0, 2, 15]) + b'\x00' * 6 + bytes([10, 0, 2, 2]))
+ARP_REQUEST += b'\x00' * (60 - len(ARP_REQUEST))
+TX_BUF = RAM + 0x0102_0000
+
+
+def rxq_checks(qemu, check):
+    """RX depth 1, as the vendor U-Boot drivers program it."""
+    q = QTest(qemu, MACHINE, extra=('-nic', 'user,model=hisi-femac'))
+    bufs = [RAM + 0x0103_0000 + i * 0x1000 for i in range(5)]
+    try:
+        q.writel(MAC_SET, 1600)
+        q.writel(QLEN_SET, (1 << 8) | 1)       # RX depth 1, TX depth 1
+        q.write(TX_BUF, ARP_REQUEST)
+        for b in bufs:
+            q.write(b, SENTINEL)
+
+        def arp():                              # slirp answers inside the write
+            q.writel(EQ_ADDR, TX_BUF)
+            q.writel(EQFRM_LEN, len(ARP_REQUEST) + 4)
+
+        def got_reply(b, wait):
+            if not wait_until_written(q, b, wait):
+                return False
+            f = q.read(b, 42)
+            return f[12:14] == b'\x08\x06' and f[20:22] == b'\x00\x02'
+
+        def done():                             # what the driver does with a frame
+            q.readl(IQFRM_DES)
+            q.writel(GLB_IRQ_RAW, IRQ_RX_RDY | IRQ_MULTI_RXRDY)
+
+        # Two replies queued together, no buffer posted.
+        arp()
+        arp()
+        q.writel(IQ_ADDR, bufs[0])
+        check(got_reply(bufs[0], 5.0),
+              'control: the first queued ARP reply lands in the posted buffer')
+        done()
+        q.writel(IQ_ADDR, bufs[1])
+        check(got_reply(bufs[1], 5.0),
+              'the second reply queued with it is kept for the next buffer')
+        done()
+
+        # A full queue takes no more buffers.
+        q.writel(IQ_ADDR, bufs[2])
+        check(not (q.readl(ADDRQ_STAT) & ADDRQ_RX_READY),
+              'one buffer posted fills a queue of depth 1 (RX_READY clear)')
+        q.writel(IQ_ADDR, bufs[3])              # dropped: the queue is full
+        arp()
+        check(got_reply(bufs[2], 5.0), 'the next reply lands in that buffer')
+        done()
+        arp()
+        check(not wait_until_written(q, bufs[3], 1.0),
+              'no DMA into a buffer posted to a full queue')
+        q.writel(IQ_ADDR, bufs[4])
+        check(got_reply(bufs[4], 5.0),
+              'that reply waits for the next buffer posted')
+    finally:
+        q.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default=os.path.join(os.path.dirname(__file__),
@@ -178,8 +265,10 @@ def main():
 
     register_checks(a.qemu, check)
     dma_checks(a.qemu, check)
+    rxq_checks(a.qemu, check)
 
-    print('=== %s: hisi-femac soft reset ===' % ('FAIL' if fails else 'PASS'))
+    print('=== %s: hisi-femac soft reset and RX queue ===' %
+          ('FAIL' if fails else 'PASS'))
     return 1 if fails else 0
 
 
