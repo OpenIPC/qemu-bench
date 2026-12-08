@@ -4483,7 +4483,11 @@ read with Ghidra.
     (luma PSNR about 51 dB at QP 26). opennovatek's `venc_selftest` /
     `venc_e2e` log their pictures (`dump_bs`), and its `venc_psnr.py`
     decodes them against their source; temporal-layer / long-term
-    streams stay filler.
+    streams stay filler. The model follows 16 streams at once (keyed by
+    their BSDMA list), each with its own encoders; a stream it had to
+    drop codes filler slices until its next IDR. (Four were too few for
+    the stock AHB80N04R-MH-V3 App's nine or more.) An x265 encoder takes
+    about 55 MB at 1080p, 27 MB at 720p, 13 MB at D1.
   - **OSD and privacy masks** (NA51103's and NA51068's engine): the
     picture's OSD windows (`0x600` + 36 *i*, 8 of them: an ARGB1555 /
     ARGB4444 / RGB565 / ARGB8888 / index graphic or a solid box, its

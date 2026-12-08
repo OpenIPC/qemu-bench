@@ -12959,6 +12959,53 @@ def test_na51103_venc_refs(qt, qemu):
                   sizes[c + '-intra'][0] > sizes[c][0], True)
 
 
+def test_na51103_venc_streams(qt, qemu):
+    """Six H.264 streams coded in turn, picture by picture (as the stock
+    AHB80N04R-MH-V3 App's nine or more are): each keeps its encoder, so
+    every P picture is coded for real and every stream decodes.  With
+    four stream slots the streams evicted each other and their P pictures
+    were filler slices."""
+    print('nt98332: H.26x encoder: six streams in turn')
+    if not venc_codes(qemu, 'x264'):
+        print('  built without x264, skipped')
+        return
+    v, w, h, qp, n, ns = 0x2F0500000, 128, 112, 26, 3, 6
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    streams = [b''] * ns
+    frames = [[] for _ in range(ns)]
+    coded = []
+    for k in range(n):
+        for s in range(ns):
+            y, uv = venc_source(k + s % 3, w, h)
+            frames[s].append(y + uv)
+            sy = src + (s * n + k) * 0x8000
+            qt.write(sy, y)
+            qt.write(sy + w * h, uv)
+            fa = rec + s * 0x20000
+            out, ref = (fa, fa + 0x10000) if k % 2 == 0 else \
+                       (fa + 0x10000, fa)
+            heads = [venc_avc_slice(k, 0, qp, 1)]
+            if k == 0:
+                heads[0] = venc_avc_seq(w // 16, h // 16) + heads[0]
+            regs = {0x024: sy, 0x028: sy + w * h, 0x02C: out, 0x034: ref,
+                    0x068: nl, 0x06C: lst + s * 0x400, 0x070: bs,
+                    0x07C: 0x40000, 0x084: (w // 4) << 16 | w // 4,
+                    0x0A0: 1, 0x0A8: h << 16 | w, 0x0B4: 0x10 | (k > 0)}
+            pic = venc_code(qt, v, regs, heads, bs, hdr + s * 0x400,
+                            lst + s * 0x400)
+            types = [c & 0x1F for c in (pic[i + 3] for i in
+                                         range(len(pic) - 3)
+                                         if pic[i:i + 3] == b'\0\0\1')]
+            coded.append(12 not in types)
+            streams[s] += pic
+    check('six streams, three pictures each, coded in turn: no filler '
+          'slice', coded, [True] * (n * ns))
+    for s in range(ns):
+        venc_decode('stream %d of six' % s, streams[s], frames[s], w, h,
+                    True)
+
+
 def venc_refs_case(qt, qemu, case, suffix=''):
     """One of test_na51103_venc_refs's streams; (bytes, P picture bytes)"""
     v = 0x2F0500000
@@ -13372,6 +13419,7 @@ def run(args, tmp):
             test_na51103_venc_pictures(qt, args.qemu_aarch64)
             test_na51103_venc_osd(qt, args.qemu_aarch64)
             test_na51103_venc_refs(qt, args.qemu_aarch64)
+            test_na51103_venc_streams(qt, args.qemu_aarch64)
         finally:
             qt.close()
     else:

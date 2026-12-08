@@ -158,7 +158,14 @@
 #define FUNC_SRC_DIRECT     (3u << 20)
 #define PIC_REC_OUT         (1u << 4)
 
-#define H26X_STREAMS        4
+/*
+ * Streams followed at once, each with its encoders (an x265 for 1080p
+ * takes about 55 MB, D1 13 MB, 720p 27 MB): the stock AHB80N04R-MH-V3
+ * App codes nine or more at once (four 1080p mains, four D1 subs, a 720p
+ * mosaic), which four slots made evict each other until each stream's
+ * pictures after an IDR were filler slices.
+ */
+#define H26X_STREAMS        16
 #define H26X_REGS           64      /* what a picture reads: 0x000..0x0FC */
 #define H26X_FUNC_CFG1      0x0A4
 #define FUNC1_CHROMA_ALPHA  (1u << 31)
