@@ -5928,6 +5928,15 @@ def test_na51103_vpe_async(qemu):
     check('a fire is not done at once (status, SPI 3), the two are by '
           'their time', sa, [(0, False), (5, True)] * 6)
     check('as with async=off', sb, sa)
+    # the filters' rows in bands on threads (nvt-engine threads, 4 by
+    # default): one thread, and seven (uneven bands), the same bytes --
+    # the dither (odd cases) drawn first in the order one pass draws it
+    c, _ = vpe_async_jobs(qemu, ['-global', 'nvt-engine.threads=1'])
+    d, _ = vpe_async_jobs(qemu, ['-global', 'nvt-engine.threads=7'])
+    check('MRNR / TMNR / sharpening in bands of rows: threads 1, 4 and 7 '
+          'byte-identical in all six cases',
+          ([x == y for x, y in zip(c, a)], [x == y for x, y in zip(d, a)]),
+          ([True] * 6, [True] * 6))
 
 
 def test_na51103_age(qt):

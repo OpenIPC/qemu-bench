@@ -439,21 +439,23 @@ static uint8_t px_at(const uint8_t *p, uint32_t w, uint32_t h, int x, int y)
  * bright_halo_clip up and dark_halo_clip down (0x248 [23:16], [31:24]).
  * blend_inv_gamma and the edge weight source are not modelled.
  */
-static void vpe_sharpen(NvtEngineState *s, VpeBuf *b)
-{
-    uint32_t ew = rd(s, 0x240), st = rd(s, 0x244), cl = rd(s, 0x248);
-    int th = (ew >> 8) & 0xFF, gain = (ew >> 16) & 0xFF, nl = ew >> 24;
-    int e1 = st & 0xFF, e2 = (st >> 8) & 0xFF, fl = (st >> 16) & 0xFF;
-    int cor = cl & 0xFF, bright = (cl >> 16) & 0xFF, dark = cl >> 24;
+typedef struct VpeSharpen {
+    VpeBuf *b;
+    const uint8_t *y;           /* Y before */
+    int th, gain, nl, e1, e2, fl, cor, bright, dark;
     uint8_t curve[18];
-    g_autofree uint8_t *y = g_memdup2(b->c[0], (size_t)b->w * b->h);
+} VpeSharpen;
+
+static void vpe_sharpen_rows(void *opaque, uint32_t j0, uint32_t j1)
+{
+    const VpeSharpen *k = opaque;
+    VpeBuf *b = k->b;
+    const uint8_t *y = k->y, *curve = k->curve;
+    int th = k->th, gain = k->gain, nl = k->nl, e1 = k->e1, e2 = k->e2;
+    int fl = k->fl, cor = k->cor, bright = k->bright, dark = k->dark;
     uint32_t i, j;
 
-    for (i = 0; i < 17; i++) {
-        curve[i] = rd(s, 0x24C + (i & ~3u)) >> (8 * (i & 3));
-    }
-    curve[17] = curve[16];
-    for (j = 0; j < b->h; j++) {
+    for (j = j0; j < j1; j++) {
         for (i = 0; i < b->w; i++) {
             int c = px_at(y, b->w, b->h, i, j);
             int n = px_at(y, b->w, b->h, i, j - 1);
@@ -485,6 +487,25 @@ static void vpe_sharpen(NvtEngineState *s, VpeBuf *b)
     }
 }
 
+static void vpe_sharpen(NvtEngineState *s, VpeBuf *b)
+{
+    uint32_t ew = rd(s, 0x240), st = rd(s, 0x244), cl = rd(s, 0x248);
+    g_autofree uint8_t *y = g_memdup2(b->c[0], (size_t)b->w * b->h);
+    VpeSharpen k = {
+        .b = b, .y = y,
+        .th = (ew >> 8) & 0xFF, .gain = (ew >> 16) & 0xFF, .nl = ew >> 24,
+        .e1 = st & 0xFF, .e2 = (st >> 8) & 0xFF, .fl = (st >> 16) & 0xFF,
+        .cor = cl & 0xFF, .bright = (cl >> 16) & 0xFF, .dark = cl >> 24,
+    };
+    uint32_t i;
+
+    for (i = 0; i < 17; i++) {
+        k.curve[i] = rd(s, 0x24C + (i & ~3u)) >> (8 * (i & 3));
+    }
+    k.curve[17] = k.curve[16];
+    nvt_rows(s->threads, b->h, vpe_sharpen_rows, &k);
+}
+
 /* ---- MRNR (0x130..0x168) ---- */
 
 /*
@@ -494,22 +515,27 @@ static void vpe_sharpen(NvtEngineState *s, VpeBuf *b)
  * by at most its threshold, by str / 15.  thr[] holds a threshold per
  * level (the pixel >> 5) or one for all.
  */
-static void vpe_smooth(uint8_t *p, uint32_t w, uint32_t h, int dist,
-                       const uint8_t *thr, bool per_level, int str)
-{
-    g_autofree uint8_t *src = g_memdup2(p, (size_t)w * h);
+typedef struct VpeSmooth {
+    uint8_t *p;
+    const uint8_t *src;         /* the plane before */
+    uint32_t w, h;
+    int dist, str, no;
+    const uint8_t *thr;
+    bool per_level;
     ptrdiff_t off[8];
-    uint32_t i, j;
-    int dx, dy, k, no = 0;
+} VpeSmooth;
 
-    for (dy = -dist; dy <= dist; dy += dist) {
-        for (dx = -dist; dx <= dist; dx += dist) {
-            if (dx || dy) {
-                off[no++] = (ptrdiff_t)dy * w + dx;
-            }
-        }
-    }
-    for (j = 0; j < h; j++) {
+static void vpe_smooth_rows(void *opaque, uint32_t j0, uint32_t j1)
+{
+    const VpeSmooth *m = opaque;
+    uint8_t *p = m->p;
+    const uint8_t *src = m->src, *thr = m->thr;
+    const ptrdiff_t *off = m->off;
+    uint32_t w = m->w, h = m->h, i, j;
+    int dist = m->dist, str = m->str, no = m->no, dx, dy, k;
+    bool per_level = m->per_level;
+
+    for (j = j0; j < j1; j++) {
         bool rows = j >= (uint32_t)dist && j + dist < h;
 
         for (i = 0; i < w; i++) {
@@ -548,6 +574,25 @@ static void vpe_smooth(uint8_t *p, uint32_t w, uint32_t h, int dist,
     }
 }
 
+static void vpe_smooth(unsigned threads, uint8_t *p, uint32_t w,
+                       uint32_t h, int dist, const uint8_t *thr,
+                       bool per_level, int str)
+{
+    g_autofree uint8_t *src = g_memdup2(p, (size_t)w * h);
+    VpeSmooth m = { .p = p, .src = src, .w = w, .h = h, .dist = dist,
+                    .str = str, .thr = thr, .per_level = per_level };
+    int dx, dy;
+
+    for (dy = -dist; dy <= dist; dy += dist) {
+        for (dx = -dist; dx <= dist; dx += dist) {
+            if (dx || dy) {
+                m.off[m.no++] = (ptrdiff_t)dy * w + dx;
+            }
+        }
+    }
+    nvt_rows(threads, h, vpe_smooth_rows, &m);
+}
+
 /*
  * Edge-preserving smoothing in two layers: Y at distance 1 with the
  * thresholds 0x140..0x147 and strength 0x168 [3:0], then at distance 2
@@ -569,14 +614,14 @@ static void vpe_mrnr(NvtEngineState *s, VpeBuf *b)
         }
     }
     if (s1) {
-        vpe_smooth(b->c[0], b->w, b->h, 1, t[0], true, s1);
+        vpe_smooth(s->threads, b->c[0], b->w, b->h, 1, t[0], true, s1);
     }
     if (s2) {
-        vpe_smooth(b->c[0], b->w, b->h, 2, t[1], true, s2);
+        vpe_smooth(s->threads, b->c[0], b->w, b->h, 2, t[1], true, s2);
     }
     for (k = 1; sc && k < 3; k++) {
         tc = ((rd(s, k == 1 ? 0x130 : 0x138) >> 16) & 0x3FF) / 4;
-        vpe_smooth(b->c[k], b->w, b->h, 1, &tc, false, sc);
+        vpe_smooth(s->threads, b->c[k], b->w, b->h, 1, &tc, false, sc);
     }
 }
 
@@ -745,6 +790,110 @@ static int vpe_mean3(const uint8_t *p, uint32_t w, uint32_t h, int x, int y)
     return (sum + 4) / 9;
 }
 
+/* the 3D blend of a channel's rows: the work of vpe_tmnr() */
+typedef struct VpeTmnr3d {
+    uint8_t *p;                 /* the channel, blended in place */
+    const uint8_t *r;           /* the reference's */
+    const uint8_t *ry, *y0;     /* Y of the reference and before: blur */
+    const uint8_t *mprev;       /* the previous frame's motion bits */
+    const int *wtab;            /* the 3D weight of a normalised difference */
+    const uint8_t *dith;        /* each pixel's random fraction, or NULL */
+    const int *stdk;
+    uint32_t w, h;
+    bool blur;
+} VpeTmnr3d;
+
+static void vpe_tmnr_3d_rows(void *opaque, uint32_t y0, uint32_t y1)
+{
+    const VpeTmnr3d *t = opaque;
+    uint32_t x, y;
+
+    for (y = y0; y < y1; y++) {
+        for (x = 0; x < t->w; x++) {
+            size_t i = (size_t)y * t->w + x;
+            int c = t->p[i], r = t->r[i], d, w;
+            bool moved = (t->mprev[(y / 8) * 32 + x / 64] >> (x / 8 % 8)) & 1;
+
+            d = t->blur ? abs(vpe_mean3(t->ry, t->w, t->h, x, y) -
+                              vpe_mean3(t->y0, t->w, t->h, x, y)) :
+                abs(r - c);
+            w = t->wtab[vpe_tmnr_dn(d, t->stdk[(c >> 5) & 7])];
+            if (moved) {
+                w /= 2;
+            }
+            if (t->dith) {
+                int v = c * 256 + (r - c) * w + t->dith[i];
+
+                t->p[i] = clamp_u8(v >> 8);
+            } else {
+                t->p[i] = clamp_u8(c + (r - c) * w / 256);
+            }
+        }
+    }
+}
+
+/* the 2D filter of a channel's rows */
+typedef struct VpeTmnr2d {
+    uint8_t *p;
+    const uint8_t *cur;         /* the channel before */
+    const int *stdk;
+    uint32_t w, h;
+    int t2, s2;
+    bool wzero;
+} VpeTmnr2d;
+
+static void vpe_tmnr_2d_rows(void *opaque, uint32_t y0, uint32_t y1)
+{
+    const VpeTmnr2d *t = opaque;
+    const uint8_t *cur = t->cur;
+    uint32_t x, y, w = t->w, h = t->h;
+    int s2 = t->s2;
+    bool wzero = t->wzero;
+
+    for (y = y0; y < y1; y++) {
+        bool rows = y >= 1 && y + 1 < h;
+
+        for (x = 0; x < w; x++) {
+            const uint8_t *q = cur + (size_t)y * w + x;
+            int c = *q, dx, dy;
+            int lim = t->t2 + t->stdk[(c >> 5) & 7] / 8;
+            int sum = wzero ? 0 : c, m = wzero ? 0 : 1;
+
+            if (rows && x >= 1 && x + 1 < w) {
+                /* inside: the neighbours without clamping */
+                for (dy = -1; dy <= 1; dy++) {
+                    const uint8_t *r = q + (ptrdiff_t)dy * w;
+
+                    for (dx = -1; dx <= 1; dx++) {
+                        int v = r[dx];
+
+                        if ((dx || dy) && abs(v - c) <= lim) {
+                            sum += v;
+                            m++;
+                        }
+                    }
+                }
+            } else {
+                for (dy = -1; dy <= 1; dy++) {
+                    for (dx = -1; dx <= 1; dx++) {
+                        int v = px_at(cur, w, h, x + dx, y + dy);
+
+                        if ((dx || dy) && abs(v - c) <= lim) {
+                            sum += v;
+                            m++;
+                        }
+                    }
+                }
+            }
+            if (!m) {
+                continue;
+            }
+            sum = (sum + m / 2) / m;
+            t->p[(size_t)y * w + x] = clamp_u8(c + (sum - c) * s2 / (s2 + 16));
+        }
+    }
+}
+
 /*
  * Temporal noise reduction against a reference picture, per channel (Y
  * when 0x170 [0], Cb / Cr when [1]).
@@ -862,91 +1011,54 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
         }
         dbits = (dith & 0x10) ? MIN(dbits, 8) : 0;
         if (use_ref && s3) {
-            /* the 3D weight of each normalised difference, made once */
+            /*
+             * The 3D weight of each normalised difference, then the
+             * random fractions in the order the dither draws them (row by
+             * row, Y's odd and even rows and the chroma each from their
+             * own xorshift), so that bands of rows can blend apart.
+             */
             g_autofree int *wtab = g_new(int, VPE_TMNR_DN_MAX + 1);
+            g_autofree uint8_t *df = NULL;
+            VpeTmnr3d t3 = { .p = p, .r = ref.c[k], .ry = ref.c[0],
+                             .y0 = y0, .mprev = mprev, .wtab = wtab,
+                             .stdk = stdk, .w = b->w, .h = b->h,
+                             .blur = blur };
+            int d;
 
+            /* those a difference of 0..255 at the bands' noise levels makes */
             memset(wtab, 0xFF, sizeof(int) * (VPE_TMNR_DN_MAX + 1));
-            for (y = 0; y < b->h; y++) {
-                uint32_t *rnd = &seed[k ? 2 : y & 1];
+            for (b8 = 0; b8 < 8; b8++) {
+                for (d = 0; d < 256; d++) {
+                    int dn = vpe_tmnr_dn(d, stdk[b8]);
 
-                for (x = 0; x < b->w; x++) {
-                    size_t i = (size_t)y * b->w + x;
-                    int c = p[i], r = ref.c[k][i], d, dn, w;
-                    bool moved = (mprev[(y / 8) * 32 + x / 64] >>
-                                  (x / 8 % 8)) & 1;
-
-                    d = blur ? abs(vpe_mean3(ref.c[0], b->w, b->h, x, y) -
-                                   vpe_mean3(y0, b->w, b->h, x, y)) :
-                        abs(r - c);
-                    dn = vpe_tmnr_dn(d, stdk[(c >> 5) & 7]);
                     if (wtab[dn] < 0) {
                         wtab[dn] = vpe_tmnr_w(dn, k1, k2, s3) *
                                    vpe_tmnr_lut3(s, k, dn) / 256;
                     }
-                    w = wtab[dn];
-                    if (moved) {
-                        w /= 2;
-                    }
-                    if (dbits) {
-                        uint32_t f = (vpe_rnd(rnd) & ((1u << dbits) - 1)) <<
-                                     (8 - dbits);
-                        int v = c * 256 + (r - c) * w + (int)f;
-
-                        p[i] = clamp_u8(v >> 8);
-                    } else {
-                        p[i] = clamp_u8(c + (r - c) * w / 256);
-                    }
                 }
             }
+            if (dbits) {
+                df = g_malloc((size_t)b->w * b->h);
+                for (y = 0; y < b->h; y++) {
+                    uint32_t *rnd = &seed[k ? 2 : y & 1];
+
+                    for (x = 0; x < b->w; x++) {
+                        df[(size_t)y * b->w + x] =
+                            (vpe_rnd(rnd) & ((1u << dbits) - 1)) <<
+                            (8 - dbits);
+                    }
+                }
+                t3.dith = df;
+            }
+            nvt_rows(s->threads, b->h, vpe_tmnr_3d_rows, &t3);
         }
         if (s2) {
             g_autofree uint8_t *cur = g_memdup2(p, (size_t)b->w * b->h);
-            bool wzero = !k && (ctl & 8);
+            VpeTmnr2d t2d = { .p = p, .cur = cur, .stdk = stdk, .w = b->w,
+                              .h = b->h, .t2 = t2, .s2 = s2,
+                              .wzero = !k && (ctl & 8) };
 
-            for (y = 0; y < b->h; y++) {
-                bool rows = y >= 1 && y + 1 < b->h;
-
-                for (x = 0; x < b->w; x++) {
-                    const uint8_t *q = cur + (size_t)y * b->w + x;
-                    int c = *q, dx, dy;
-                    int lim = t2 + stdk[(c >> 5) & 7] / 8;
-                    int sum = wzero ? 0 : c, m = wzero ? 0 : 1;
-
-                    if (rows && x >= 1 && x + 1 < b->w) {
-                        /* inside: the neighbours without clamping */
-                        for (dy = -1; dy <= 1; dy++) {
-                            const uint8_t *r = q + (ptrdiff_t)dy * b->w;
-
-                            for (dx = -1; dx <= 1; dx++) {
-                                int v = r[dx];
-
-                                if ((dx || dy) && abs(v - c) <= lim) {
-                                    sum += v;
-                                    m++;
-                                }
-                            }
-                        }
-                    } else {
-                        for (dy = -1; dy <= 1; dy++) {
-                            for (dx = -1; dx <= 1; dx++) {
-                                int v = px_at(cur, b->w, b->h, x + dx,
-                                              y + dy);
-
-                                if ((dx || dy) && abs(v - c) <= lim) {
-                                    sum += v;
-                                    m++;
-                                }
-                            }
-                        }
-                    }
-                    if (!m) {
-                        continue;
-                    }
-                    sum = (sum + m / 2) / m;
-                    p[(size_t)y * b->w + x] =
-                        clamp_u8(c + (sum - c) * s2 / (s2 + 16));
-                }
-            }
+            nvt_rows(s->threads, b->h, vpe_tmnr_2d_rows, &t2d);
         }
     }
     /* this frame's motion: blocks whose mean normalised Y difference > k1 */

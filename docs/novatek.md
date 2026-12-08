@@ -4160,6 +4160,16 @@ inside its MMIO write holding the big lock, and the stock
 AHB80N04R-MH-V3 App's start-up had a vCPU in a VPE job in 56 of 88
 samples of every QEMU thread, the other vCPU and the main loop waiting.
 
+The MRNR, TMNR and sharpening filters of a job (both VPEs) work in bands
+of rows on threads of their own (`threads`, 4 by default; a band is 16
+rows at least): each output row comes from a copy of the plane before,
+and TMNR's dither fractions are drawn first, row by row from the
+xorshift each set of rows uses, as one pass draws them. Any number of
+threads writes the same bytes (`test_na51103_vpe_async`, threads 1, 4
+and 7). On the stock AHB80N04R-MH-V3 App the live view's 640x512 jobs
+had taken 13 ms of MRNR, 21 ms of TMNR and 3 ms of sharpening on one
+thread, and the VPE worker was 80-90% busy.
+
 ### JPEG, hardware copy, OSG, H.26x encoder
 
 These are the HDAL's support engines. The firmware sets them up at boot

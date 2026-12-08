@@ -386,6 +386,7 @@ struct NvtEngineState {
     bool uv_follows;
     bool nv21;                  /* 4:2:0 chroma pairs Cr first (NV21) */
     bool async;                 /* work=vpe: jobs on the worker thread */
+    uint32_t threads;           /* VPE filters: bands of rows at once */
     uint32_t jobs;
 
     /*
@@ -474,6 +475,7 @@ static void mem_write(hwaddr a, const void *buf, size_t len)
 }
 
 #include "hw/misc/nvt-sce.h"
+#include "hw/misc/nvt-rows.h"
 #include "nvt-vpe-pix.c.inc"
 
 /*
@@ -3155,6 +3157,7 @@ static const Property nvt_engine_properties[] = {
     DEFINE_PROP_BOOL("uv-follows", NvtEngineState, uv_follows, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtEngineState, nv21, false),
     DEFINE_PROP_BOOL("async", NvtEngineState, async, true),
+    DEFINE_PROP_UINT32("threads", NvtEngineState, threads, 4),
 };
 
 static const VMStateDescription vmstate_nvt_engine = {
