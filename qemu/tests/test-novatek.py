@@ -4164,6 +4164,82 @@ def test_na51103_dai(qemu, tmp):
           [0, 0, 0, 0])
 
 
+def test_na51103_dai_vendor(qemu, tmp):
+    """nvt-dai as the vendor nvt_audio.ko drives DAI0 / DAI1: TX1 through
+    multi-channel 0 (0x200 / 0x210, aud_playback_tx1 -> dai_set_rx_muti_ch
+    _dma_para channel 0), record slot n on channel n + 1 with its done bit
+    n + 1; the raw TX load bit 4 the DAI2..4 starts poll; I2SCONFIG's
+    ratio-match bit 12 for a slave."""
+    print('nt98332: nvt-dai, the vendor driver\'s TX1 on multi-channel 0')
+    prefix = os.path.join(tmp, 'nt98332-vaudio')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=500'])
+    dai = NA51103_DAI0
+    dai2 = 0x2F0220000
+    try:
+        n = 400                                 # samples a buffer, 50 ms
+        rec = (0x1000000, 0x1010000)
+        for j, buf in enumerate(rec):           # slots 0, 1: channels 1, 2
+            qt.writel(dai + 0x220 + 0x20 * j, buf)
+            qt.writel(dai + 0x230 + 0x20 * j, n // 2)
+        qt.writel(dai + 0x30, 0x7)              # TX1 + slots 0, 1 done
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        # playback: 480 samples (60 ms) of a ramp, queued on channel 0
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x200, buf)
+        qt.writel(dai + 0x210, m // 2)
+        qt.writel(dai + 0x00, 0x4040 | 0x10)    # TX ch 0 DMA
+        check('TX1 from channel 0: taken (0x208 in use, 0xC4 bit 0, '
+              'status 0 bit 4 raw load)',
+              (qt.readl(dai + 0x208), qt.readl(dai + 0xC4) & 1,
+               qt.readl(dai + 0x28) & 0x10), (buf, 1, 0x10))
+        qt.writel(dai + 0x00, 0x4040 | 0x1010)  # TX ch 0 on
+        qt.step(55 * 1000 * 1000)
+
+        def tone(f, i):
+            return int(0x2000 * math.sin(2 * math.pi * f * (i / 8000.0)))
+
+        for j, b in enumerate(rec):
+            got = struct.unpack('<%dh' % n, qt.read(b, 2 * n))
+            check('record slot %d (channel %d): %d Hz' %
+                  (j, j + 1, 500 * (j + 1)),
+                  got == tuple(tone(500 * (j + 1), i) for i in range(n)),
+                  True)
+        check('slots 0 and 1 done at bits 1 and 2, channel 0 not recorded '
+              'into', (qt.readl(dai + 0xC0) & 6,
+                       qt.read(buf, 2 * m) == struct.pack('<%dh' % m, *pcm)),
+              (6, True))
+        qt.step(10 * 1000 * 1000)
+        check('TX1 done after its 60 ms (status 0 bit 0, 0xC0 bit 0, '
+              'SPI 15)', (qt.readl(dai + 0x28) & 1, qt.readl(dai + 0xC0) & 1,
+                          na51103_pending(qt, 15)), (1, 1, True))
+        qt.writel(dai + 0x00, 0)
+
+        # DAI2: TX through 0x100, its start polls status 0 bit 4
+        qt.writel(dai2 + 0x100, buf)
+        qt.writel(dai2 + 0x110, m // 2)
+        qt.writel(dai2 + 0x00, 0x10)
+        check('DAI2: TX1 taking a buffer raises status 0 bit 4',
+              qt.readl(dai2 + 0x28) & 0x10, 0x10)
+        qt.writel(dai2 + 0x28, 0x10)
+        check('written back, it clears', qt.readl(dai2 + 0x28) & 0x10, 0)
+        qt.writel(dai2 + 0x00, 0)
+
+        # I2SCONFIG: a slave reads ratio match, a master as written
+        qt.writel(dai + 0x08, 0x31)
+        slave = qt.readl(dai + 0x08)
+        qt.writel(dai + 0x08, 0x30)
+        check('I2SCONFIG bit 12 (ratio match) reads 1 for a slave only',
+              (slave, qt.readl(dai + 0x08)), (0x1031, 0x30))
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    check('TX1 from channel 0 reached <prefix>-dai0.raw once, as played',
+          out, struct.pack('<%dh' % m, *pcm))
+
+
 def test_na51103_dai_txlb(qemu, tmp):
     """nvt-dai's TX loopback record (TXLB), as aud_record_txlb() runs it:
     the DMA enable takes 0x180/0x190 and raises the raw load bit
@@ -13075,6 +13151,7 @@ def run(args, tmp):
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
+        test_na51103_dai_vendor(args.qemu_aarch64, tmp)
         test_na51103_dai_txlb(args.qemu_aarch64, tmp)
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)

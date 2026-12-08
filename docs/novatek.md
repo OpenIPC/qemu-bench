@@ -3974,7 +3974,23 @@ watchdog (`gs`) took the media stack down. The model takes the queued
 buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 16-bit, RX buffers filled with silence. Registers are in the file header.
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
-numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
+numbering: bit 0 playback (TX ch 0), bit *n* + 1 record slot *n*.
+
+On DAI0 and DAI1 the vendor module plays through the multi-channel DMA:
+`aud_playback_tx1()` queues TX1's buffers on channel 0 (`+0x200` /
+`+0x210`, `+0x208` in use) and records slot *n* on channel *n* + 1
+(EXACT). A TX DMA enable (CTRL bit 4) with `+0x110` unset and `+0x210`
+set makes channel 0 TX1's until a reset; open_nvt_audio plays through
+`+0x100` and records slot *k* on channel *k*, which stays as it was.
+Before, the vendor stack's DAI0 playback never completed ("TX Wait for
+audio callback timeout"): the model played only `+0x100`. Also from the
+vendor's polls: TX1 / TX2 taking a buffer raise INTSTATUS bits 4 / 5 and
+the single RX buffer bit 6 (DAI2..4's TX start waited a second for bit
+4), and I2SCONFIG (`+0x08`) bit 12, "clock ratio match", reads 1 for a
+slave (bit 0): without it `aud_get_config_rx` / `_tx1` refuse an I2S
+slave and kflow_audio's FD_OPEN fails ("clk ratio not match", the
+AHB80N04R-MH-V3's 16-slot TDM DAI1). That a slave matches is INFERRED:
+there is no codec to give it other clocks.
 
 There is no codec and no host audio; the samples go to and come from
 files and a tone, as on NA51068's FTSSP010s:
@@ -3984,7 +4000,7 @@ files and a tone, as on NA51068's FTSSP010s:
   HDAL's playback engine 0x700*n*; 4 is HDMI), as the guest laid it out (16-bit little-endian, the device's
   channels interleaved);
 - `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
-  TDM slot *k* (multi-channel buffer *k*) at F × (*k* + 1) Hz, amplitude
+  TDM slot *k* at F × (*k* + 1) Hz, amplitude
   0x2000, sampled at the nominal 8 kHz with its phase running on across
   buffers.
 

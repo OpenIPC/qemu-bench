@@ -53,6 +53,30 @@
  *              guest laid it out -- is appended to this file (the
  *              machines' audio-out=)
  *
+ * The vendor nvt_audio.ko plays DAI0 and DAI1 (ids 0 / 1) through the
+ * multi-channel DMA, not 0x100: aud_playback_tx1() queues their TX1
+ * buffers with dai_set_rx_muti_ch_dma_para() channel 0 (0x200 / 0x210,
+ * 0x208 in use) and records slot n on channel n + 1 (EXACT; dai_isr()
+ * refills TX from channel 0's bit, record slot n from bit n + 1).  So a
+ * TX DMA (CTRL bit 4) that comes on while 0x110 is 0 and 0x210 holds a
+ * buffer makes channel 0 TX1's from then on (until a reset), and channel
+ * 0 is no record channel; open_nvt_audio plays through 0x100 / 0x110 and
+ * records slot k on channel k, which is left as it was.  The record done
+ * and load bits and the tones go by slot: slot n at bit n + 1 and
+ * tone-hz x (n + 1), whichever channel holds it.
+ *
+ * Raw load bits in status 0 (EXACT, the vendor's polls; names from the
+ * open driver's register map): TX1 / TX2 taking a buffer raise bit 4 /
+ * 5, the single RX buffer (0x140) bit 6.  dai_3/4/5_get_tx_config() --
+ * DAI2..4's TX start -- poll bit 4 for up to a second before they queue
+ * the second buffer.
+ *
+ * I2SCONFIG (0x08) bit 12, "clock ratio match", reads 1 while the DAI is
+ * a slave (bit 0): aud_get_config_rx / _tx1(5) refuse an I2S slave
+ * without it ("CKRatio Not Match", and kflow_audio's FD_OPEN fails: the
+ * AHB80N04R-MH-V3's DAI1, a 16-slot TDM slave).  A slave measures the
+ * clocks it is given; there is no codec here to give others (INFERRED).
+ *
  * TX2 (TX ch 1): the vendor module never uses it (every dai_* call passes
  * channel 0), but its dai_* layer has it: FMTCFG0 [31:16], CTRL bits 5 and
  * 13, 0x120/0x130, done in status 0 bit 1 (EXACT).  Its buffers complete
@@ -102,6 +126,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
 
 #define DAI_CTRL            0x00
 #define DAI_CONFIG          0x04
+#define DAI_I2SCONFIG       0x08
 #define DAI_FMT2            0x18
 #define DAI_INT_EN0         0x20
 #define DAI_INT_EN1         0x24
@@ -139,6 +164,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
 
 #define STS0_TX_DONE(n)     (1u << (n))
 #define STS0_RX_DONE        (1u << 2)
+#define STS0_TX_LOAD(n)     (1u << (4 + (n)))
+#define STS0_RX_LOAD        (1u << 6)
+#define I2S_SLAVE           (1u << 0)
+#define I2S_RATIO_MATCH     (1u << 12)
 #define STS1_LB_DONE        (1u << 0)
 #define STS1_LB_LOAD        (1u << 4)
 #define STS1_LB_STOP        (1u << 8)
@@ -162,6 +191,8 @@ struct NvtDaiState {
     uint8_t lb_fifo[DAI_LB_FIFO];
     uint32_t lb_head;
     uint32_t lb_count;
+
+    bool ch0_tx;                /* multi-channel 0 is TX1's (the vendor's) */
 
     uint32_t tone_hz;
     char *tx_file;
@@ -189,6 +220,29 @@ static uint32_t buf_bytes(NvtDaiState *s, hwaddr size_reg)
     return (*reg(s, size_reg) & DAI_SIZE_MASK) * 4;
 }
 
+/*
+ * TX ch n's register set: 0x100 + 0x20 n, or for TX1 multi-channel 0
+ * (0x200) once the vendor's driver played through it and 0x110 is unset.
+ * The address, in use and size are at +0, +8 and +0x10 in either.
+ */
+static hwaddr tx_set(NvtDaiState *s, int n)
+{
+    if (!n && s->ch0_tx && !buf_bytes(s, DAI_TX_SIZE(0))) {
+        return DAI_RXM_ADDR(0);
+    }
+    return DAI_TX_ADDR(n);
+}
+
+#define TX_ADDR(s, n)       (tx_set(s, n))
+#define TX_CUR(s, n)        (tx_set(s, n) + 8)
+#define TX_SIZE(s, n)       (tx_set(s, n) + 0x10)
+
+/* the first record channel: 0 when channel 0 records (open_nvt_audio) */
+static int rx_first(NvtDaiState *s)
+{
+    return s->ch0_tx || !buf_bytes(s, DAI_RXM_SIZE(0)) ? 1 : 0;
+}
+
 /* The time one buffer of len bytes takes at the nominal rate. */
 static int64_t buf_period_ns(uint32_t len)
 {
@@ -205,7 +259,7 @@ static uint32_t rx_channels(NvtDaiState *s)
     uint32_t mask = 0;
     int k;
 
-    for (k = 0; k < DAI_RXM_CHANNELS; k++) {
+    for (k = s->ch0_tx ? 1 : 0; k < DAI_RXM_CHANNELS; k++) {
         if (buf_bytes(s, DAI_RXM_SIZE(k))) {
             mask |= 1u << k;
         }
@@ -222,11 +276,21 @@ static uint32_t tx_channels(NvtDaiState *s)
     int n;
 
     for (n = 0; n < 2; n++) {
-        if ((ctrl & CTRL_TX_DMA(n)) && buf_bytes(s, DAI_TX_SIZE(n))) {
+        if ((ctrl & CTRL_TX_DMA(n)) && buf_bytes(s, TX_SIZE(s, n))) {
             mask |= 1u << n;
         }
     }
     return mask;
+}
+
+/*
+ * The per-DMA done / load bits of the record channels in mask: slot n
+ * (channel n + rx_first()) at bit n + 1.  The single RX buffer, mask 1
+ * with no multi-channel one, is slot 0.
+ */
+static uint32_t rx_bits(NvtDaiState *s, uint32_t mask)
+{
+    return rx_first(s) && (mask & ~1u) ? mask : mask << 1;
 }
 
 /* Take the queued buffers: the "in use" address follows, load done rises. */
@@ -236,7 +300,11 @@ static void nvt_dai_rx_load(NvtDaiState *s)
 
     *reg(s, DAI_RX_CUR(0)) = *reg(s, DAI_RX_ADDR(0));
     *reg(s, DAI_RX_CUR(1)) = *reg(s, DAI_RX_ADDR(1));
-    *reg(s, DAI_CH_STS_LOAD) |= (mask ? mask : 1) << 1;
+    *reg(s, DAI_CH_STS_LOAD) |= rx_bits(s, mask ? mask : 1);
+    if (!(mask & ~1u) && buf_bytes(s, DAI_RX_SIZE(0)) &&
+        !buf_bytes(s, DAI_RXM_SIZE(0))) {
+        *reg(s, DAI_STS0) |= STS0_RX_LOAD;  /* the single RX buffer's */
+    }
 }
 
 /* The TX channels that play: enabled, their DMA on, a buffer set up. */
@@ -257,9 +325,14 @@ static uint32_t tx_playing(NvtDaiState *s)
 static void nvt_dai_tx_load(NvtDaiState *s)
 {
     uint32_t mask = tx_channels(s);
+    int n;
 
-    *reg(s, DAI_TX_CUR(0)) = *reg(s, DAI_TX_ADDR(0));
-    *reg(s, DAI_TX_CUR(1)) = *reg(s, DAI_TX_ADDR(1));
+    for (n = 0; n < 2; n++) {
+        *reg(s, TX_CUR(s, n)) = *reg(s, TX_ADDR(s, n));
+        if (mask & (1u << n)) {
+            *reg(s, DAI_STS0) |= STS0_TX_LOAD(n);
+        }
+    }
     /* only TX ch 0 has a bit (0) in the per-DMA registers */
     if (!mask || (mask & 1)) {
         *reg(s, DAI_CH_STS_LOAD) |= 1;
@@ -270,6 +343,7 @@ static void nvt_dai_tx_load(NvtDaiState *s)
 static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
 {
     int16_t buf[2048];
+    int slot = MAX(k - rx_first(s), 0);
 
     while (len) {
         uint32_t n = MIN(len, sizeof(buf)), i;
@@ -279,7 +353,7 @@ static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
 
             buf[i] = s->tone_hz ?
                 cpu_to_le16((int16_t)(0x2000 * sin(2 * M_PI * s->tone_hz *
-                                                   (k + 1) * t))) : 0;
+                                                   (slot + 1) * t))) : 0;
         }
         if (n & 1) {
             ((uint8_t *)buf)[n - 1] = 0;
@@ -354,7 +428,7 @@ static void tx_output(NvtDaiState *s, uint32_t mask, bool to_file, bool to_lb)
     }
     for (n = 0; n < 2; n++) {
         if (mask & (1u << n)) {
-            len[n] = buf_bytes(s, DAI_TX_SIZE(n));
+            len[n] = buf_bytes(s, TX_SIZE(s, n));
             total = MAX(total, len[n]);
         }
     }
@@ -369,7 +443,7 @@ static void tx_output(NvtDaiState *s, uint32_t mask, bool to_file, bool to_lb)
                 continue;
             }
             memset(in, 0, sizeof(in));
-            dma_memory_read(&address_space_memory, *reg(s, DAI_TX_CUR(n)) + off,
+            dma_memory_read(&address_space_memory, *reg(s, TX_CUR(s, n)) + off,
                             in, MIN(c, len[n] - off), MEMTXATTRS_UNSPECIFIED);
             for (i = 0; i < c / 2; i++) {
                 int v = (int16_t)le16_to_cpu(out[i]) +
@@ -467,7 +541,7 @@ static void nvt_dai_rx_tick(void *opaque)
         rx_fill(s, 0, *reg(s, DAI_RX_ADDR(0)), buf_bytes(s, DAI_RX_SIZE(0)));
     }
     *reg(s, DAI_STS0) |= STS0_RX_DONE;
-    *reg(s, DAI_CH_STS_DONE) |= mask << 1;
+    *reg(s, DAI_CH_STS_DONE) |= rx_bits(s, mask);
     nvt_dai_rx_load(s);
     nvt_dai_update_irq(s);
     timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -484,7 +558,7 @@ static void nvt_dai_tx_tick(void *opaque)
         if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
             (tx_channels(s) & (1u << n))) {
             mask |= STS0_TX_DONE(n);
-            len = MAX(len, buf_bytes(s, DAI_TX_SIZE(n)));
+            len = MAX(len, buf_bytes(s, TX_SIZE(s, n)));
         }
     }
     if (!mask) {
@@ -513,7 +587,7 @@ static void nvt_dai_tx_arm(NvtDaiState *s)
     for (n = 0; n < 2; n++) {
         if ((*reg(s, DAI_CTRL) & CTRL_TX(n)) &&
             (tx_channels(s) & (1u << n))) {
-            len = MAX(len, buf_bytes(s, DAI_TX_SIZE(n)));
+            len = MAX(len, buf_bytes(s, TX_SIZE(s, n)));
         }
     }
     if (len && !timer_pending(s->tx_timer)) {
@@ -603,6 +677,10 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
     if (rise & CTRL_RX_DMA) {
         nvt_dai_rx_load(s);
     }
+    if ((rise & CTRL_TX_DMA(0)) && !buf_bytes(s, DAI_TX_SIZE(0)) &&
+        buf_bytes(s, DAI_RXM_SIZE(0))) {
+        s->ch0_tx = true;               /* the vendor's TX1, see the header */
+    }
     for (n = 0; n < 2; n++) {
         if (rise & CTRL_TX_DMA(n)) {
             nvt_dai_tx_load(s);
@@ -638,7 +716,11 @@ static uint64_t nvt_dai_read(void *opaque, hwaddr offset, unsigned size)
 {
     NvtDaiState *s = opaque;
 
-    return *reg(s, offset & ~3);
+    offset &= ~3;
+    if (offset == DAI_I2SCONFIG && (*reg(s, offset) & I2S_SLAVE)) {
+        return *reg(s, offset) | I2S_RATIO_MATCH;
+    }
+    return *reg(s, offset);
 }
 
 static void nvt_dai_write(void *opaque, hwaddr offset, uint64_t value,
@@ -673,6 +755,10 @@ static void nvt_dai_write(void *opaque, hwaddr offset, uint64_t value,
     case DAI_TX_SIZE(0):
     case DAI_TX_SIZE(1):
         nvt_dai_tx_arm(s);
+        break;
+    case DAI_RXM_SIZE(0):
+        nvt_dai_tx_arm(s);
+        nvt_dai_rx_arm(s);
         break;
     case DAI_RX_SIZE(0):
     case DAI_RX_SIZE(1):
@@ -718,6 +804,7 @@ static void nvt_dai_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->rx_phase, 0, sizeof(s->rx_phase));
     s->lb_head = s->lb_count = 0;
+    s->ch0_tx = false;
     qemu_irq_lower(s->irq);
 }
 
@@ -825,6 +912,23 @@ static const VMStateDescription vmstate_nvt_dai_txlb = {
     }
 };
 
+/* multi-channel 0 as TX1, in a subsection sent only once it is */
+static bool nvt_dai_ch0_tx_needed(void *opaque)
+{
+    return ((NvtDaiState *)opaque)->ch0_tx;
+}
+
+static const VMStateDescription vmstate_nvt_dai_ch0_tx = {
+    .name = TYPE_NVT_DAI "/ch0-tx",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_dai_ch0_tx_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(ch0_tx, NvtDaiState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_dai = {
     .name = TYPE_NVT_DAI,
     .version_id = 1,
@@ -838,6 +942,7 @@ static const VMStateDescription vmstate_nvt_dai = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvt_dai_rx_phase,
         &vmstate_nvt_dai_txlb,
+        &vmstate_nvt_dai_ch0_tx,
         NULL
     }
 };
