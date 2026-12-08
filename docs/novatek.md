@@ -4571,6 +4571,18 @@ the CVBS one: LCD210 shows the buffer (`LCD300_IOC_SET_FHD_WB`, or
 samples go through unchanged, RGB ones through BT.601. Nothing is
 written while the timing generator is off.
 
+The write-back runs off the vCPUs and the big lock (`async`, on by
+default): at the frame end the vsync timer takes a copy of the registers
+and a worker thread of the device composes and writes the frame; the
+frame interrupt follows when it is back, a few milliseconds after the
+60 Hz tick (the update request, `0x000` bit 31, drops at the tick, as
+the registers are taken). A frame end whose last write-back is still
+out is skipped. Under qtest the frame is waited for at its time, and a
+VM stop waits for the worker. `-global nvt-lcd300.async=off` does it in
+the timer; the two write the same bytes (`test_lcd300_async`, both
+chips). On the stock AHB80N04R-MH-V3 App the write-back had taken about
+6 ms of every vsync on the main loop, its largest user.
+
 **Colour pipeline** (planes 0 and 1: the vendor flcd300's per-plane blocks,
 `dev_construct()` / its tasklet, the IQ proc files and
 `LCD300_IOC_SET_IQ` / `SET_HUESAT` / `SET_YGAMMA`; field layouts and

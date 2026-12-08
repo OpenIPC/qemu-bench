@@ -54,6 +54,11 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
+#include "qemu/main-loop.h"
+#include "qemu/rcu.h"
+#include "qemu/thread.h"
 #include "ui/console.h"
 #include <math.h>
 
@@ -94,6 +99,23 @@ struct NvtLcd300State {
     bool wb_fmt_logged;
     bool vtc;
     bool nv21;                  /* YUV 4:2:0 chroma pairs Cr first */
+
+    /*
+     * async: a frame's write-back on the worker thread, from a copy of the
+     * registers as the frame ended.  lock guards work, done, busy_work and
+     * quit; the frame end is raised when the work is back.
+     */
+    bool async;
+    uint32_t gen;               /* a reset forgets the work out */
+    NvtLcd300State *work;       /* the frame queued, or NULL */
+    NvtLcd300State *done;       /* and back from the worker */
+    uint32_t work_gen;
+    bool inflight, busy_work, quit, started;
+    QemuThread worker;
+    QemuMutex lock;
+    QemuCond wake, idle;
+    QEMUBH *bh;
+    VMChangeStateEntry *vmse;
 };
 
 static uint32_t *reg(NvtLcd300State *s, hwaddr off)
@@ -107,17 +129,114 @@ static void nvt_lcd300_update_irq(NvtLcd300State *s)
 }
 
 static void nvt_lcd300_write_back(NvtLcd300State *s);
+static bool nvt_lcd300_wb_on(NvtLcd300State *s);
+
+/* the frame end once its write-back is in memory */
+static void nvt_lcd300_frame_end(NvtLcd300State *s)
+{
+    *reg(s, LCD_INT_STS) |= INT_FRAME_END;
+    nvt_lcd300_update_irq(s);
+}
+
+/* the write-back back from the worker */
+static void nvt_lcd300_work_back(void *opaque)
+{
+    NvtLcd300State *s = opaque, *v;
+    uint32_t gen;
+
+    qemu_mutex_lock(&s->lock);
+    v = s->done;
+    gen = s->work_gen;
+    s->done = NULL;
+    qemu_mutex_unlock(&s->lock);
+    if (!v) {
+        return;
+    }
+    g_free(v);
+    if (gen == s->gen && s->inflight) {
+        s->inflight = false;
+        nvt_lcd300_frame_end(s);
+    }
+}
+
+static void *nvt_lcd300_worker(void *opaque)
+{
+    NvtLcd300State *s = opaque, *v;
+
+    rcu_register_thread();      /* it reads and writes guest memory */
+    qemu_mutex_lock(&s->lock);
+    for (;;) {
+        while (!s->quit && !s->work) {
+            qemu_cond_wait(&s->wake, &s->lock);
+        }
+        if (s->quit) {
+            break;
+        }
+        v = s->work;
+        s->work = NULL;
+        s->busy_work = true;
+        qemu_mutex_unlock(&s->lock);
+
+        nvt_lcd300_write_back(v);
+
+        qemu_mutex_lock(&s->lock);
+        s->done = v;
+        s->busy_work = false;
+        qemu_cond_broadcast(&s->idle);
+        qemu_bh_schedule(s->bh);
+    }
+    qemu_mutex_unlock(&s->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+/* wait for the worker's frame, then take it back */
+static void nvt_lcd300_drain(NvtLcd300State *s)
+{
+    if (!s->started) {
+        return;
+    }
+    qemu_mutex_lock(&s->lock);
+    while (s->busy_work || s->work) {
+        qemu_cond_wait(&s->idle, &s->lock);
+    }
+    qemu_mutex_unlock(&s->lock);
+    nvt_lcd300_work_back(s);
+}
+
+static void nvt_lcd300_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        nvt_lcd300_drain(opaque);   /* RAM and registers saved with it */
+    }
+}
 
 static void nvt_lcd300_vsync(void *opaque)
 {
     NvtLcd300State *s = opaque;
 
-    nvt_lcd300_write_back(s);           /* the frame that ends, to memory */
-    *reg(s, LCD_CTRL) &= ~CTRL_UPDATE;
-    *reg(s, LCD_INT_STS) |= INT_FRAME_END;
-    nvt_lcd300_update_irq(s);
     timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               LCD_REFRESH_NS);
+    if (!s->started || !nvt_lcd300_wb_on(s)) {
+        nvt_lcd300_write_back(s);       /* the frame that ends, to memory */
+        *reg(s, LCD_CTRL) &= ~CTRL_UPDATE;
+        nvt_lcd300_frame_end(s);
+        return;
+    }
+    if (s->inflight) {
+        return;                         /* the last frame is still out */
+    }
+    /* the registers as the frame ends: the worker writes it back */
+    qemu_mutex_lock(&s->lock);
+    s->work = g_memdup2(s, sizeof(*s));
+    s->work_gen = s->gen;
+    qemu_cond_signal(&s->wake);
+    qemu_mutex_unlock(&s->lock);
+    s->inflight = true;
+    *reg(s, LCD_CTRL) &= ~CTRL_UPDATE;
+    if (qtest_enabled()) {
+        nvt_lcd300_drain(s);            /* a qtest's frame ends at its time */
+    }
 }
 
 /*
@@ -947,6 +1066,16 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
 #define WB_FMT_YUV422       0
 #define WB_FMT_YUV420       1
 
+/* a frame's write-back would write something */
+static bool nvt_lcd300_wb_on(NvtLcd300State *s)
+{
+    uint32_t size = *reg(s, LCD_WB_SIZE);
+
+    return (*reg(s, LCD_WB_CTRL) & WB_EN) &&
+           (*reg(s, LCD_VTC_CTRL) & VTC_EN) && *reg(s, LCD_WB_ADDR) &&
+           (size & 0x1FFF) && ((size >> 16) & 0x1FFF);
+}
+
 static void nvt_lcd300_write_back(NvtLcd300State *s)
 {
     uint32_t ctrl = *reg(s, LCD_WB_CTRL), fmt = *reg(s, LCD_WB_FMT) & 3;
@@ -1159,6 +1288,9 @@ static void nvt_lcd300_reset(DeviceState *dev)
     NvtLcd300State *s = NVT_LCD300(dev);
     int i;
 
+    nvt_lcd300_drain(s);
+    s->gen++;
+    s->inflight = false;
     memset(s->regs, 0, sizeof(s->regs));
     for (i = 0; i < ARRAY_SIZE(nvt_lcd300_pal_reset); i += 2) {
         *reg(s, LCD_PALETTE + i * 2) = nvt_lcd300_pal_reset[i] |
@@ -1178,6 +1310,16 @@ static void nvt_lcd300_realize(DeviceState *dev, Error **errp)
     s->vsync = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_lcd300_vsync, s);
     timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               LCD_REFRESH_NS);
+    if (s->async) {
+        qemu_mutex_init(&s->lock);
+        qemu_cond_init(&s->wake);
+        qemu_cond_init(&s->idle);
+        s->bh = qemu_bh_new(nvt_lcd300_work_back, s);
+        qemu_thread_create(&s->worker, "nvt-lcd300", nvt_lcd300_worker, s,
+                           QEMU_THREAD_DETACHED);
+        s->vmse = qemu_add_vm_change_state_handler(nvt_lcd300_vm_state, s);
+        s->started = true;
+    }
 }
 
 static void nvt_lcd300_init(Object *obj)
@@ -1194,6 +1336,7 @@ static const Property nvt_lcd300_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtLcd300State, trace, false),
     DEFINE_PROP_BOOL("vtc", NvtLcd300State, vtc, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtLcd300State, nv21, false),
+    DEFINE_PROP_BOOL("async", NvtLcd300State, async, true),
 };
 
 static const VMStateDescription vmstate_nvt_lcd300 = {

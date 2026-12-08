@@ -8691,6 +8691,77 @@ def test_lcd310_iq_cursor(qemu, machine, lcd, ram, tmp):
         qt.close()
 
 
+def lcd300_async_frames(qemu, machine, lcd, ram, extra):
+    """Write-back frames of a random desktop (channel 0 4:2:0, channel 1
+    ARGB1555 over it) through LCD300 with the given options: the 4:2:2
+    and the 4:2:0 buffers, and the frame-end status after each."""
+    r = random.Random(7)
+    pl, argb, wb, wb2 = (ram + 0x1000000, ram + 0x1010000, ram + 0x1100000,
+                         ram + 0x1200000)
+    dw, dh = 96, 64
+    na51103 = machine != 'nt98323'
+    qt = QTest(qemu, machine, extra)
+    out = []
+    try:
+        qt.write(pl, bytes(r.randrange(256) for _ in range(dw * dh * 3 // 2)))
+        qt.write(argb, b''.join(struct.pack('<H', r.randrange(65536))
+                                for _ in range(32 * 24)))
+        for o, v in [(0x004, dh << 16 | dw), (0x008, 16 << 4),
+                     (0x00C, (128 << 4) << 16 | 128 << 4),
+                     (0x010, pl), (0x014, pl + dw * dh),
+                     (0x018, dh << 16 | dw), (0x02C, dh << 16 | dw),
+                     (0x034, 1 << 31 | 9), (0x1E4, 0),
+                     (0x038, argb), (0x040, 24 << 16 | 32), (0x044, 0),
+                     (0x04C, 0), (0x054, 24 << 16 | 32),
+                     (0x05C, 1 << 31 | 1), (0x1E8, 9 << 16 | 21),
+                     (0x808, 44 << 16 | dw), (0x810, 5 << 16 | dh),
+                     (0x800, 0x00090083),
+                     (0x51C, 40 << 16 | 72), (0x540, 3 << 16 | 6),
+                     (0x544, 48 << 16 | 80), (0x548, wb),
+                     (0x53C, 1 | 16 << 8)]:
+            qt.writel(lcd + o, v)
+        if na51103:
+            qt.writel(lcd + 0x558, 0)
+            qt.writel(lcd + 0x564, 80 * 2 // 4)
+        qt.write(wb, b'\xAA' * 80 * 48 * 2)
+        for frame in range(3):
+            qt.writel(lcd + 0x1AC, 0xFF)
+            qt.step(20 * 1000 * 1000)
+            out.append((qt.readl(lcd + 0x1A4) & 0x20,
+                        qt.read(wb, 80 * 48 * 2)))
+            # the cursor of the next frame: channel 1 moved
+            qt.writel(lcd + 0x1E8, (9 + frame) << 16 | (21 + 3 * frame))
+        if na51103:
+            qt.write(wb2, b'\xAA' * 0x3000)
+            for o, v in [(0x558, 1), (0x548, wb2), (0x550, wb2 + 0x2000),
+                         (0x564, 20), (0x568, 20), (0x53C, 1 | 1 << 4 |
+                                                    16 << 8)]:
+                qt.writel(lcd + o, v)
+            qt.step(20 * 1000 * 1000)
+            out.append((qt.readl(lcd + 0x1A4) & 0x20,
+                        qt.read(wb2, 0x3000)))
+    finally:
+        qt.close()
+    return out
+
+
+def test_lcd300_async(qemu, machine, lcd, ram):
+    """LCD300's write-back on its worker thread (nvt-lcd300 async=on, the
+    default) writes the same bytes as in the vsync timer (async=off), and
+    the frame end comes with each frame."""
+    print('%s: LCD300 write-back off the big lock, the same bytes' % machine)
+    a = lcd300_async_frames(qemu, machine, lcd, ram, [])
+    b = lcd300_async_frames(qemu, machine, lcd, ram,
+                            ['-global', 'nvt-lcd300.async=off'])
+    check('async on and off: every frame\'s write-back (SDO1 4:2:2, the '
+          'screen 4:2:0) byte-identical, frame end set',
+          ([x == y for x, y in zip(a, b)], [x[0] for x in a]),
+          ([True] * len(b), [0x20] * len(b)))
+    check('the frames were written (most of the 0xAA fill gone) and '
+          'differ as channel 1 moves', (a[0][1].count(0xAA) < 3000,
+                                        a[0][1] != a[2][1]), (True, True))
+
+
 def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
     """LCD310's write-back (0x53C..0x568) as the vendor flcd300 and
     open_flcd300 program it: the desktop through SDO1 into a buffer at
@@ -13447,6 +13518,7 @@ def run(args, tmp):
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
                               0x2F0820000, 0, tmp)
+        test_lcd300_async(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0)
         test_lcd310_iq_cursor(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0,
                               tmp)
         test_lcd210_features(args.qemu_aarch64, 'nt98332', 0x2F0820000,
@@ -13503,6 +13575,7 @@ def run(args, tmp):
                          tmp)
     test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
                           tmp)
+    test_lcd300_async(args.qemu, 'nt98323', NA51068_LCD, 0)
     test_nt98323_dec(args.qemu)
     test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
     test_h26xdec_check_h265(args.qemu, 'nt98323', NA51068_DEC)
