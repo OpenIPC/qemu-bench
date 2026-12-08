@@ -224,6 +224,64 @@ typedef struct AkPicture {
     uint8_t *y, *cb, *cr;
 } AkPicture;
 
+/*
+ * Input rotation, swreg15[1:0] (OpenIPC/linux#394): 1 turns the picture
+ * 90 degrees clockwise, 2 90 degrees anticlockwise.  The core reads and
+ * pads in the input's geometry -- swreg14's macroblock counts, the
+ * overfill and the row length all describe the picture before it is
+ * turned -- and codes the turned one, (mbh x 16) wide and (mbw x 16) high.
+ * The overfill turns with it: rotated clockwise, the bottom rows' padding
+ * is down the left edge (a 640 x 360 picture, 8 rows of overfill, is coded
+ * 8 pixels in from the left, which the H.264 SPS crops and a JPEG cannot;
+ * the AK3918EV200 showed that offset on a 90-degree 360-line JPEG), and
+ * the right columns' padding along the bottom; anticlockwise, along the
+ * right and the top.  The padding is the picture's last row or column
+ * repeated (what silicon puts there is not known).  So the turned picture
+ * is handed on whole, padding included.
+ */
+static void ak_h8290_rotate_plane(const uint8_t *in, int w, int h, int W,
+                                  int H, int rot, uint8_t *out)
+{
+    /* in: w x h real, padded to W x H; out: H wide, W high */
+    for (int y = 0; y < W; y++) {
+        for (int x = 0; x < H; x++) {
+            int sx, sy;
+
+            if (rot == 1) {             /* clockwise */
+                sx = y;
+                sy = H - 1 - x;
+            } else {                    /* anticlockwise */
+                sx = W - 1 - y;
+                sy = x;
+            }
+            out[(size_t)y * H + x] = in[(size_t)MIN(sy, h - 1) * w +
+                                        MIN(sx, w - 1)];
+        }
+    }
+}
+
+static void ak_h8290_rotate(AkPicture *p, int rot)
+{
+    const int W = p->mbw * 16, H = p->mbh * 16;
+    uint8_t *y = g_malloc((size_t)W * H);
+    uint8_t *cb = g_malloc((size_t)W * H / 4);
+    uint8_t *cr = g_malloc((size_t)W * H / 4);
+
+    ak_h8290_rotate_plane(p->y, p->w, p->h, W, H, rot, y);
+    ak_h8290_rotate_plane(p->cb, p->w / 2, p->h / 2, W / 2, H / 2, rot, cb);
+    ak_h8290_rotate_plane(p->cr, p->w / 2, p->h / 2, W / 2, H / 2, rot, cr);
+    g_free(p->y);
+    g_free(p->cb);
+    g_free(p->cr);
+    p->y = y;
+    p->cb = cb;
+    p->cr = cr;
+    p->mbw = H / 16;
+    p->mbh = W / 16;
+    p->w = H;
+    p->h = W;
+}
+
 static bool ak_h8290_input(AkH8290State *s, const char *what, AkPicture *p)
 {
     const uint32_t enc = s->regs[R_ENC], img = s->regs[R_IN_IMG];
@@ -243,7 +301,7 @@ static bool ak_h8290_input(AkH8290State *s, const char *what, AkPicture *p)
                       "row %d\n", what, p->mbw, p->mbh, p->w, p->h, row);
         return false;
     }
-    if (fmt > 1 || IN_ROT(img)) {
+    if (fmt > 1 || IN_ROT(img) == 3) {
         qemu_log_mask(LOG_UNIMP, "ak-h8290: input format %d rotation %d\n",
                       fmt, IN_ROT(img));
         return false;
@@ -278,6 +336,9 @@ static bool ak_h8290_input(AkH8290State *s, const char *what, AkPicture *p)
                 p->cr[r * cw + i] = line[2 * i + 1];
             }
         }
+    }
+    if (IN_ROT(img)) {
+        ak_h8290_rotate(p, IN_ROT(img));
     }
     return true;
 }
@@ -375,7 +436,11 @@ static uint32_t ak_h8290_jpeg(AkH8290State *s)
         const int h = ENC_HEIGHT(s->regs[R_ENC]) * 16 -
                       IN_YFILL(s->regs[R_IN_IMG]);
 
-        jpeg_enc_header(f, w, h, ql, qc);
+        if (IN_ROT(s->regs[R_IN_IMG])) {
+            jpeg_enc_header(f, h, w, ql, qc);
+        } else {
+            jpeg_enc_header(f, w, h, ql, qc);
+        }
         g_byte_array_append(f, out + nrem, n - nrem);
         ak_h8290_dump(s, "jpg", f->data, f->len);
     }

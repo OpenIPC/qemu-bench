@@ -43,9 +43,10 @@
  * Most of the ISP's configuration is not in MMIO at all but in that register
  * table, which the core fetches by DMA when REG_UPDATE is written.  The model
  * fetches the whole table at every REG_UPDATE write, whatever the mode bit
- * (ALL / MOST / LEAST): what the core leaves out in the smaller modes is not
- * known, and the driver programs every word this model reads before a
- * MODE_ALL load.  A table written but never loaded is not seen.  The words
+ * (ALL / MOST / LEAST), but for the AE zone weights, which only a MODE_ALL
+ * load (bit 0) takes, as an EV200 showed (OpenIPC/linux#392): what else the
+ * core leaves out in the smaller modes is not known, and the driver
+ * programs every word this model reads before a MODE_ALL load.  A table written but never loaded is not seen.  The words
  * it reads are the ones that say where a frame comes from and goes to:
  *
  *   block 1 word 0 / 1    the crop (CUT) window on the sensor frame: x 0..12,
@@ -124,9 +125,14 @@
  * memory block 2), the picture's luma is that curve of the lit level,
  * green's curve, so the tuning's look and majestic's HLG curve
  * (OpenIPC/majestic#419) both show; the Y gamma after it is not applied.
- * The ISP's own digital gain (folded into its white balance gains by the
- * driver) is not applied; nor are the other
- * statistics (AWB, AF, 3D-NR motion), which stay zero.
+ * The white balance gains and the YUV effect are applied to the picture
+ * (ak_isp_wb_frame(), ak_isp_effect_row()) -- the sensor has a daylight
+ * colour response, which "wb-r" / "wb-b" balance -- and the statistics carry the
+ * zone-weighted raw histogram, the RGB and Y histograms and AWB sums
+ * (ak_isp_write_stats()).  The ISP's own digital gain (which the driver
+ * folds into the black level's gains) is not applied: the model has no
+ * black level to scale.  The AF and 3D-NR motion statistics are not
+ * written.
  *
  * The EV200's sub channel is at most 640 pixels wide (its scaler's line
  * buffer): wider, and the core completes no more frames, as the V3089-V2 did
@@ -259,6 +265,11 @@ struct AkIspState {
     bool shaped;                /* exposed, or a gamma in the table: ylut[] */
     uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
     double lin[256];            /* pattern luma -> reflectance */
+    double rgb_lin[256];        /* full-range R, G or B -> linear */
+    bool wb_on;                 /* the WB gains do not balance the sensor */
+    uint32_t wb_r, wb_b;        /* "wb-r" / "wb-b": the gains that do */
+    int32_t wb_m[3][3];         /* the WB stage on YUV, 4096 = 1 */
+    int32_t wb_lut[3][3][256];  /* wb_m[c][j] times each code of input j */
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
@@ -487,6 +498,32 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
     }
 }
 
+/*
+ * Which band of the test pattern sensor row @sy is in: rows of one band come
+ * out the same, columns and all (the moving block is the same columns on
+ * each of its rows), so a picture computes one row per band and writes it
+ * again for the rest.  -1 for a recording, whose rows all differ.  The
+ * tests mirror pattern_row()'s, in its order.
+ */
+static int pattern_band(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh)
+{
+    uint32_t by = fh / 3;
+
+    if (s->src_ok) {
+        return -1;
+    }
+    if (sy >= fh) {
+        return 0;                       /* past the frame: black */
+    }
+    if (sy >= fh - fh / 16) {
+        return 1;                       /* the cells */
+    }
+    if (sy >= by && sy < by + fh / 6) {
+        return 2;                       /* bars, and the block on them */
+    }
+    return sy < fh * 2 / 3 ? 3 : 4;     /* bars; the ramp */
+}
+
 /* Sensor row @sy, columns xmap[0..n), into src[] */
 static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
                         uint32_t n, unsigned step)
@@ -540,6 +577,7 @@ static void ak_isp_lin_init(AkIspState *s)
         double v = (y - 16) / 219.0;
 
         s->lin[y] = v <= 0 ? 0 : v >= 1 ? 1 : pow(v, 2.2);
+        s->rgb_lin[y] = pow(y / 255.0, 2.2);
     }
 }
 
@@ -602,13 +640,23 @@ static void ak_isp_light_frame(AkIspState *s)
 }
 
 /*
- * The YUV effect (OpenIPC/majestic#423), ak_isp_vp_set_effect_attr()'s
+ * The YUV effect (OpenIPC/majestic#423, #442), ak_isp_vp_set_effect_attr()'s
  * yuv_reg_41 / 42: register block 3 (the 168 bytes before block 4) words 40
  * and 41.  Y gain y_a in 7:0 and offset y_b in 15:8, chroma gain uv_a in
- * 24:16 (9 bits, signed) and offset uv_b in word 41's 8:0, gains 64 = 1x.
- * A tuning's night style takes the chroma away with uv_a 0, which is how an
- * infrared night is grey.  An empty word is a table no tuning has filled,
- * and leaves the picture alone (a uv_a of 0 there would grey everything).
+ * 24:16 (9 bits, signed) and uv_b in word 41's 8:0, gains 64 = 1x:
+ *
+ *     Y'  = Y x y_a / 64 + y_b
+ *     Cb' = (uv_a x Cb + uv_b x Cr) / 64      (Cb, Cr about 128)
+ *     Cr' = (uv_a x Cr - uv_b x Cb) / 64
+ *
+ * so uv_a and uv_b are a scaled rotation of the chroma plane: s cos t and
+ * s sin t turn the hue by -t and keep its saturation x s.  That is what an
+ * AK3918EV200 measured on /image.jpg (OpenIPC/majestic#442: (32, 55), 64 at
+ * 60 degrees, moved the hue from +59.1 to -0.4 degrees and left the
+ * saturation at 29.8 against 30.2; (0, 0) gave grey).  A tuning's night
+ * style takes the chroma away with uv_a 0, which is how an infrared night
+ * is grey.  An empty word is a table no tuning has filled, and leaves the
+ * picture alone (a uv_a of 0 there would grey everything).
  */
 static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
 {
@@ -623,11 +671,121 @@ static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
     for (uint32_t i = 0; i < n; i++) {
         s->src[0][i] = MIN(MAX(s->src[0][i] * ya / 64 + yb, 0), 255);
         if (chroma) {
-            for (int c = 1; c <= 2; c++) {
-                int v = 128 + (s->src[c][i] - 128) * uva / 64 + uvb;
+            int cb = s->src[1][i] - 128, cr = s->src[2][i] - 128;
+            int ncb = 128 + (uva * cb + uvb * cr) / 64;
+            int ncr = 128 + (uva * cr - uvb * cb) / 64;
 
-                s->src[c][i] = MIN(MAX(v, 0), 255);
+            s->src[1][i] = MIN(MAX(ncb, 0), 255);
+            s->src[2][i] = MIN(MAX(ncr, 0), 255);
+        }
+    }
+}
+
+/* BT.601 limited range YUV to full-range RGB, in integers */
+static void yuv_to_rgb(int y, int cb, int cr, int rgb[3])
+{
+    int c = 298 * (y - 16) + 128, d = cb - 128, e = cr - 128;
+
+    rgb[0] = MIN(MAX((c + 409 * e) >> 8, 0), 255);
+    rgb[1] = MIN(MAX((c - 100 * d - 208 * e) >> 8, 0), 255);
+    rgb[2] = MIN(MAX((c + 516 * d) >> 8, 0), 255);
+}
+
+/*
+ * The white balance gains (OpenIPC/majestic#443), ak_isp_updata_wb_gain():
+ * register block 5 words 22 / 23, R in 22's 11:0, G in its 27:16, B in
+ * 23's 11:0, 256 = 1x.  The driver writes them every AWB period, from
+ * AK_ISP_SET_MWB in manual mode (wb_type 0) and from its AWB otherwise.
+ *
+ * The sensor has a colour response: its raw red and blue are weaker than
+ * its green under daylight, by the gains "wb-r" and "wb-b" (256 = 1x) that
+ * balance them -- 413 and 310 by default, the daylight gains the EV200
+ * nightly's SC1345 tuning clamps its AWB to (AK_ISP_AWB_EX_ATTR), and of
+ * the order an AK3918EV200 settled on in daylight (527, 256, 475).  With a
+ * neutral sensor the driver's AWB found 1x and its colour-temperature
+ * clamp pushed that up to 413 / 310, which tinted every picture.  So the
+ * picture is the pattern's colour x gain / balance on linear light: the
+ * balancing gains leave it as it is, (600, 256, 256) makes grey red, and 1x
+ * each takes its red away, as on a daylight sensor.  A table with no gains
+ * written leaves the colour alone.  The offsets in 23 / 24 are not applied.
+ *
+ * The pattern's gamma is a power law, so a gain k on linear light is k ^
+ * (1 / 2.2) on the gamma-coded R, G and B, and the whole stage is one 3 x 3
+ * matrix on YUV (to RGB, scaled, back), applied in 12-bit fixed point: a
+ * 1080p picture at 25 fps through per-pixel floating point starved the
+ * guest.  What that gives up is the clipping of a channel pushed past
+ * white before it goes back to YUV.
+ */
+static void ak_isp_wb_frame(AkIspState *s)
+{
+    static const double to_rgb[3][3] = {
+        { 1.164, 0, 1.596 }, { 1.164, -0.392, -0.813 }, { 1.164, 2.017, 0 },
+    };
+    static const double to_yuv[3][3] = {
+        { 0.257, 0.504, 0.098 }, { -0.148, -0.291, 0.439 },
+        { 0.439, -0.368, -0.071 },
+    };
+    uint32_t w22 = tbl_word(s, s->l->blk5 + 22 * 4);
+    uint32_t w23 = tbl_word(s, s->l->blk5 + 23 * 4);
+    uint32_t g[3] = { w22 & 0xFFF, (w22 >> 16) & 0xFFF, w23 & 0xFFF };
+    double k[3] = { g[0] / (double)MAX(s->wb_r, 1), g[1] / 256.0,
+                    g[2] / (double)MAX(s->wb_b, 1) };
+
+    /*
+     * Within 2% of the balance is the balance: the driver's AWB settles a
+     * code or two either side of it (412 / 309 on the EV300 twin), a shift
+     * no picture measurement here can see, and leaving the stage off then
+     * keeps a 1080p frame from paying for it.
+     */
+    s->wb_on = (g[0] | g[1] | g[2]) &&
+               (abs((int)g[0] - (int)s->wb_r) * 50 > (int)s->wb_r ||
+                abs((int)g[1] - 256) * 50 > 256 ||
+                abs((int)g[2] - (int)s->wb_b) * 50 > (int)s->wb_b);
+    if (!s->wb_on) {
+        return;
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            double m = 0;
+
+            for (int c = 0; c < 3; c++) {
+                m += to_yuv[i][c] * pow(k[c], 1 / 2.2) * to_rgb[c][j];
             }
+            s->wb_m[i][j] = lround(m * 4096);
+        }
+    }
+    /*
+     * The same products by table: at 1080p the multiplies took about half
+     * of a host core, and the main loop, saturated, starved the guest's
+     * encoder (majestic: "no encoder interrupt for 3 s").
+     */
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            int base = j ? 128 : 16;
+
+            for (int v = 0; v < 256; v++) {
+                s->wb_lut[i][j][v] = s->wb_m[i][j] * (v - base);
+            }
+        }
+    }
+}
+
+static void ak_isp_wb_row(AkIspState *s, uint32_t n, bool chroma)
+{
+    static const int base[3] = { 16, 128, 128 };
+    int planes = chroma ? 3 : 1;     /* a luma row keeps only Y */
+
+    if (!s->wb_on) {
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        uint8_t y = s->src[0][i], u = s->src[1][i], v = s->src[2][i];
+
+        for (int c = 0; c < planes; c++) {
+            const int32_t (*l)[256] = s->wb_lut[c];
+            int o = base[c] + ((l[0][y] + l[1][u] + l[2][v] + 2048) >> 12);
+
+            s->src[c][i] = MIN(MAX(o, 0), 255);
         }
     }
 }
@@ -653,15 +811,64 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
 }
 
 /*
- * The AE statistics of buffer @buf (above): every fourth pixel of every
- * fourth row of the sensor frame.  What the core counts is not known; the
- * mean is what AE reads, and a sample has the same mean.
+ * The statistics of buffer @buf (above), in 32-bit words as the driver
+ * reads them (ak39_isp2_3a.c):
+ *
+ *   0..255, 256      raw green histogram, sum of the levels (AE meters it)
+ *   257..512, 513    RGB histogram, sum (AE's overexposure suppression)
+ *   514..769, 770    Y histogram of the picture, sum (AK_ISP_GET_Y_HIST_STAT)
+ *   771..            3D-NR motion, 16 words a row: 16 rows, or 24 on EV300
+ *                    when block 3 word 20 bit 31 says so -- not written
+ *   then 5 AF words (not written) and 10 AWB colour temperature zones of
+ *                    R, G, B and pixel count
+ *
+ * Sampled at every fourth pixel of every fourth row of the sensor frame for
+ * the raw histogram, and every eighth of every eighth for the rest, which
+ * kept a 1080p frame at 25 fps from costing the guest its timing.  What
+ * the core counts is not known; the means are what the 3A read, and a
+ * sample has the same means.
+ *
+ * The raw histogram is weighted by the AE zone weights (OpenIPC/majestic
+ * #443), an 8 x 16 grid over the frame, 4 bits each, that
+ * ak_isp_vp_set_zone_weight() writes into register block 2 words 3..18:
+ * column j in word 3 + j, row i in its bits 4i + 3..4i.  A sample counts
+ * as many times as its zone's weight, so a zone of 0 is not metered: on an
+ * EV200, weights 15 on the left six columns and 0 elsewhere moved AE's
+ * average from 60 to 49.  A table with no weight set at all meters every
+ * zone alike.  What silicon does with one is not known, and the driver
+ * never loads one: every tuning carries weights, and a table that is all
+ * zero is what the qtests and a driver that has not set them yet load.
+ *
+ * Everything here is taken on the crop (CUT) window, the part of the
+ * sensor's frame the core goes on to process, with the 8 x 16 zones laid
+ * over that window.
+ *
+ * The RGB histogram is a guess at what it counts: the brightest of R, G
+ * and B, linear.  The Y histogram is the main
+ * picture's luma as written, the light, the gamma and the YUV effect
+ * applied.
+ *
+ * AWB: which colour temperature window a pixel falls in is not modelled:
+ * every sample the pattern holds as grey (chroma within 12 of 128),
+ * neither black nor clipped, is counted in all ten zones with its linear
+ * raw R, G and B (10 bits), red and blue as weak as the sensor's response
+ * (ak_isp_wb_frame()), each sample counted as the 64 pixels it stands for:
+ * the driver's AWB stays put below its tuning's pixel count, and a count of
+ * samples kept the EV300 twin's at its seed gains.  So the driver's grey
+ * world finds the gains that balance the sensor, and auto white balance
+ * leaves a grey scene grey.
  */
 static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                                uint32_t fh)
 {
-    uint32_t hist[257] = { 0 };
+    uint32_t raw[257] = { 0 }, rgbh[257] = { 0 }, yh[257] = { 0 };
+    uint64_t awb[4] = { 0 };
+    uint8_t wgt[8][16];
     uint8_t out[257 * 4];
+    uint32_t blk2 = s->ev300 ? 272 : 236, blk3 = s->l->blk4 - 168;
+    uint32_t md_rows = s->ev300 && (tbl_word(s, blk3 + 20 * 4) >> 31) ?
+                       24 : 16;
+    bool any = false;
     hwaddr a = buf == 0 ?
         tbl_word(s, s->l->blk5 + s->l->r5_stat * 4) :
         tbl_word(s, (s->l->r1_stat + buf - 1) * 4);
@@ -669,23 +876,107 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     if (!a) {
         return;
     }
-    for (uint32_t x = 0; x < fw; x++) {
-        s->xmap[x] = x;
-    }
-    for (uint32_t y = 0; y < fh; y += 4) {
-        pattern_row(s, y, fw, fh, fw / 4, 4);
-        for (uint32_t i = 0; i < fw / 4; i++) {
-            uint32_t v = MIN(lround(255 * s->lin[s->src[0][i]] *
-                                    (s->exposed ? s->lit : 1)), 255);
+    for (int j = 0; j < 16; j++) {
+        uint32_t w = tbl_word(s, blk2 + (3 + j) * 4);
 
-            hist[v]++;
-            hist[256] += v;
+        for (int i = 0; i < 8; i++) {
+            wgt[i][j] = (w >> (4 * i)) & 0xF;
+            any |= wgt[i][j] != 0;
+        }
+    }
+    if (!any) {
+        memset(wgt, 1, sizeof(wgt));
+    }
+    /* the crop window; an empty one (no picture either) meters the frame */
+    uint32_t cut0 = tbl_word(s, 0), cut1 = tbl_word(s, 4);
+    uint32_t cx = cut0 & 0x1FFF, cy = (cut0 >> 16) & 0x1FFF;
+    uint32_t cw = MIN(cut1 & 0x1FFF, MAX_W), ch = (cut1 >> 16) & 0x1FFF;
+
+    if (!cw || !ch) {
+        cx = cy = 0;
+        cw = MIN(fw, MAX_W);
+        ch = fh;
+    }
+    for (uint32_t x = 0; x < cw; x++) {
+        s->xmap[x] = cx + x;
+    }
+    for (uint32_t y = 0; y < ch; y += 4) {
+        uint32_t zr = (uint64_t)y * 8 / ch;
+
+        pattern_row(s, cy + y, fw, fh, cw / 4, 4);
+        for (uint32_t i = 0; i < cw / 4; i++) {
+            double lit = s->exposed ? s->lit : 1;
+            uint32_t v = MIN(lround(255 * s->lin[s->src[0][i]] * lit), 255);
+            uint32_t k = wgt[zr][(uint64_t)i * 4 * 16 / cw];
+            int rgb[3];
+
+            raw[v] += k;
+            raw[256] += v * k;
+            if ((y | (i * 4)) & 4) {
+                continue;       /* the rest on every 8th pixel and row */
+            }
+
+            yuv_to_rgb(s->src[0][i], s->src[1][i], s->src[2][i], rgb);
+            if (abs(s->src[1][i] - 128) <= 12 &&
+                abs(s->src[2][i] - 128) <= 12) {
+                double l[3];
+
+                for (int c = 0; c < 3; c++) {
+                    l[c] = MIN(s->rgb_lin[rgb[c]] * lit, 1.0);
+                }
+                /* the sensor's raw: red and blue weaker (ak_isp_wb_frame()) */
+                l[0] *= 256.0 / MAX(s->wb_r, 1);
+                l[2] *= 256.0 / MAX(s->wb_b, 1);
+                if (l[1] > 0.02 && l[0] < 0.98 && l[1] < 0.98 &&
+                    l[2] < 0.98) {
+                    /* a sample stands for the 8 x 8 pixels around it:
+                     * the driver holds the count against its tuning's
+                     * total_cnt_thresh, so it has to be in pixels */
+                    for (int c = 0; c < 3; c++) {
+                        awb[c] += 64 * (uint32_t)(1023 * l[c] + 0.5);
+                    }
+                    awb[3] += 64;
+                }
+            }
+            uint32_t m = MAX(rgb[0], MAX(rgb[1], rgb[2]));
+            m = MIN((uint32_t)(255 * s->rgb_lin[m] * lit + 0.5), 255);
+            rgbh[m]++;
+            rgbh[256] += m;
+        }
+        if (y & 4) {
+            continue;
+        }
+        /* the picture's luma, as write_picture() makes it */
+        ak_isp_wb_row(s, cw / 4, false);
+        ak_isp_light_row(s, cw / 4, false);
+        ak_isp_effect_row(s, cw / 4, false);
+        for (uint32_t i = 0; i < cw / 4; i += 2) {
+            yh[s->src[0][i]]++;
+            yh[256] += s->src[0][i];
         }
     }
     for (int i = 0; i < 257; i++) {
-        stl_le_p(out + i * 4, hist[i]);
+        stl_le_p(out + i * 4, raw[i]);
     }
     dma_memory_write(&address_space_memory, a, out, sizeof(out),
+                     MEMTXATTRS_UNSPECIFIED);
+    for (int i = 0; i < 257; i++) {
+        stl_le_p(out + i * 4, rgbh[i]);
+    }
+    dma_memory_write(&address_space_memory, a + 257 * 4, out, sizeof(out),
+                     MEMTXATTRS_UNSPECIFIED);
+    for (int i = 0; i < 257; i++) {
+        stl_le_p(out + i * 4, yh[i]);
+    }
+    dma_memory_write(&address_space_memory, a + 514 * 4, out, sizeof(out),
+                     MEMTXATTRS_UNSPECIFIED);
+    for (int z = 0; z < 10; z++) {
+        for (int c = 0; c < 4; c++) {
+            stl_le_p(out + (z * 4 + c) * 4, MIN(awb[c], UINT32_MAX));
+        }
+    }
+    dma_memory_write(&address_space_memory,
+                     a + (771 + md_rows * 16 + 5) * 4, out, 40 * 4,
                      MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -721,26 +1012,50 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
     for (uint32_t x = 0; x < w; x++) {
         s->xmap[x] = cx + (uint64_t)(hflip ? w - 1 - x : x) * cw / w;
     }
+    /*
+     * The stages after the pattern are the same for every row of a frame,
+     * so a row in the band of the one before is the same row: src[] still
+     * holds it.  At 1080p computing every row took half of a host core on
+     * QEMU's main loop, which starved the guest on a busy host.
+     */
+    int band = -2;
+
     for (uint32_t y = 0; y < h; y++) {
-        pattern_row(s, cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h,
-                    fw, fh, w, 1);
-        ak_isp_light_row(s, w, false);
-        ak_isp_effect_row(s, w, false);
+        uint32_t sy = cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h;
+        int b = pattern_band(s, sy, fw, fh);
+
+        if (b < 0 || b != band) {
+            pattern_row(s, sy, fw, fh, w, 1);
+            ak_isp_wb_row(s, w, false);
+            ak_isp_light_row(s, w, false);
+            ak_isp_effect_row(s, w, false);
+            band = b;
+        }
         put_row(p->y + (hwaddr)y * w, s->src[0], w);
     }
     if (!p->u || (!nv12 && !p->v)) {
         return;
     }
+    band = -2;
     for (uint32_t y = 0; y < h / 2; y++) {
         uint32_t ry = vflip ? h / 2 - 1 - y : y;
+        uint32_t sy = cy + (uint64_t)ry * 2 * ch / h;
+        int b = pattern_band(s, sy, fw, fh);
+        bool again = b >= 0 && b == band;
 
-        pattern_row(s, cy + (uint64_t)ry * 2 * ch / h, fw, fh, w / 2, 2);
-        ak_isp_light_row(s, w / 2, true);
-        ak_isp_effect_row(s, w / 2, true);
+        if (!again) {
+            pattern_row(s, sy, fw, fh, w / 2, 2);
+            ak_isp_wb_row(s, w / 2, true);
+            ak_isp_light_row(s, w / 2, true);
+            ak_isp_effect_row(s, w / 2, true);
+            band = b;
+        }
         if (nv12) {
-            for (uint32_t x = 0; x < w / 2; x++) {
-                s->row[2 * x] = s->src[1][x];
-                s->row[2 * x + 1] = s->src[2][x];
+            if (!again) {
+                for (uint32_t x = 0; x < w / 2; x++) {
+                    s->row[2 * x] = s->src[1][x];
+                    s->row[2 * x + 1] = s->src[2][x];
+                }
             }
             put_row(p->u + (hwaddr)y * w, s->row, w / 2 * 2);
         } else {
@@ -867,6 +1182,7 @@ static void ak_isp_frame(void *opaque)
     }
     pattern_prepare(s, fw);
     ak_isp_light_frame(s);
+    ak_isp_wb_frame(s);
     if (write_channel(s, s->cur, false, fw, fh)) {
         status |= ST_MAIN_DONE;
         ak_isp_write_stats(s, s->cur, fw, fh);
@@ -947,7 +1263,22 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
         return;
     case REG_UPDATE:
         if (val & UPDATE_LOAD) {
+            /*
+             * The AE zone weights (register block 2 words 3..18) are
+             * fetched by a MODE_ALL load (bit 0) only: an AK3918EV200
+             * kept metering with the old weights after AK_ISP_SET_WEIGHT
+             * until something asked for a whole-table load
+             * (OpenIPC/linux#392).  The rest of what the smaller loads
+             * leave out is not known, and they fetch everything else.
+             */
+            uint32_t zw = s->ev300 ? 272 : 236;
+            uint8_t keep[16 * 4];
+
+            memcpy(keep, s->table + zw + 3 * 4, sizeof(keep));
             ak_isp_load_table(s);
+            if (!(val & 1)) {
+                memcpy(s->table + zw + 3 * 4, keep, sizeof(keep));
+            }
         }
         /* the load bits clear themselves; EV300's MIPI fields stay */
         s->regs[off / 4] = s->ev300 ? val & UPDATE_MIPI : 0;
@@ -1076,6 +1407,8 @@ static const VMStateDescription ak_isp_vmstate = {
 
 static const Property ak_isp_props[] = {
     DEFINE_PROP_UINT32("fps", AkIspState, fps, 15),
+    DEFINE_PROP_UINT32("wb-r", AkIspState, wb_r, 413),
+    DEFINE_PROP_UINT32("wb-b", AkIspState, wb_b, 310),
     DEFINE_PROP_BOOL("ev300", AkIspState, ev300, false),
     DEFINE_PROP_STRING("source", AkIspState, source),
     DEFINE_PROP_LINK("sensor", AkIspState, sensor, TYPE_DEVICE,

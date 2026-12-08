@@ -33,6 +33,21 @@
  * threshold status and nothing ever clears it there, so a read of DATA --
  * which is how both U-Boot and the kernel find the new bytes -- clears it
  * too; the kernel acknowledges it explicitly anyway.
+ *
+ * Bytes arrive here as fast as the chardev sends them, not at the line's
+ * baud rate, so the ring would be overrun by any burst the driver has not
+ * had the time to drain.  The model takes at most half a ring of bytes
+ * the driver has not yet been told about (it learns where the ring has got
+ * to by reading DATA, and copies up to there), and the chardev waits.
+ *
+ * A break on the line (the chardev's CHR_EVENT_BREAK: a telnet IAC BREAK,
+ * or QMP's "send-break") is what a UART samples when RX is held low past a
+ * stop bit: a 0x00 byte with a framing error.  It goes into the ring like
+ * any byte, and RX error (3) is raised with the timeout status, so the
+ * driver sees both in one interrupt -- the error, and the NUL to drop
+ * (OpenIPC/linux#383's ak_uart.c treats exactly that as BREAK and arms
+ * Magic SysRq).  This UART has no separate break status.  Nothing is
+ * latched while RX is off.
  */
 
 #include "qemu/osdep.h"
@@ -101,6 +116,7 @@ struct AkUartState {
     uint32_t stop;
     uint32_t rx_pos;        /* producer index in the RX ring */
     uint32_t rx_count;      /* bytes since the RX count was cleared */
+    uint32_t rx_untold;     /* bytes since the driver last read DATA */
     uint32_t index;
 };
 
@@ -136,7 +152,25 @@ static int ak_uart_can_receive(void *opaque)
 {
     AkUartState *s = opaque;
 
-    return (s->thresh & THRESH_RX_ON) ? AK_L2_UART_RX_SIZE / 4 : 0;
+    if (!(s->thresh & THRESH_RX_ON) ||
+        s->rx_untold >= AK_L2_UART_RX_SIZE / 2) {
+        return 0;
+    }
+    return MIN(AK_L2_UART_RX_SIZE / 4, AK_L2_UART_RX_SIZE / 2 - s->rx_untold);
+}
+
+static void ak_uart_receive(void *opaque, const uint8_t *buf, int size);
+
+static void ak_uart_event(void *opaque, QEMUChrEvent event)
+{
+    AkUartState *s = opaque;
+    static const uint8_t nul;
+
+    if (event != CHR_EVENT_BREAK || !(s->thresh & THRESH_RX_ON)) {
+        return;
+    }
+    s->conf2 |= CONF2_RX_ERR;
+    ak_uart_receive(s, &nul, 1);
 }
 
 static void ak_uart_receive(void *opaque, const uint8_t *buf, int size)
@@ -151,6 +185,7 @@ static void ak_uart_receive(void *opaque, const uint8_t *buf, int size)
         s->rx_pos = (s->rx_pos + 1) % AK_L2_UART_RX_SIZE;
     }
     s->rx_count += size;
+    s->rx_untold += size;
     s->conf2 |= CONF2_TIMEOUT;
     if (s->rx_count >= th) {
         s->conf2 |= CONF2_RX_TH;
@@ -171,6 +206,11 @@ static uint64_t ak_uart_read(void *opaque, hwaddr offset, unsigned size)
         if (s->conf2 & CONF2_RX_TH) {
             s->conf2 &= ~CONF2_RX_TH;
             ak_uart_update_irq(s);
+        }
+        if (s->rx_untold) {
+            /* the driver copies up to here next: room for more */
+            s->rx_untold = 0;
+            qemu_chr_fe_accept_input(&s->chr);
         }
         return s->rx_pos << 13;
     case R_THRESH:
@@ -198,6 +238,7 @@ static void ak_uart_write(void *opaque, hwaddr offset, uint64_t val,
         if (val & (CONF1_RX_CLR | CONF1_RXADDR_CLR)) {
             s->rx_pos = 0;
             s->rx_count = 0;
+            s->rx_untold = 0;
             s->conf2 &= ~(CONF2_TIMEOUT | CONF2_RX_TH | CONF2_RX_FULL);
         }
         break;
@@ -248,6 +289,7 @@ static void ak_uart_reset(DeviceState *dev)
     s->stop = 0;
     s->rx_pos = 0;
     s->rx_count = 0;
+    s->rx_untold = 0;
     ak_uart_update_irq(s);
 }
 
@@ -260,7 +302,7 @@ static void ak_uart_realize(DeviceState *dev, Error **errp)
         return;
     }
     qemu_chr_fe_set_handlers(&s->chr, ak_uart_can_receive, ak_uart_receive,
-                             NULL, NULL, s, NULL, true);
+                             ak_uart_event, NULL, s, NULL, true);
 }
 
 static void ak_uart_init(Object *obj)
@@ -288,7 +330,7 @@ static int ak_uart_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ak_uart = {
     .name = TYPE_AK_UART,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = ak_uart_post_load,
     .fields = (const VMStateField[]) {
@@ -298,6 +340,7 @@ static const VMStateDescription vmstate_ak_uart = {
         VMSTATE_UINT32(stop, AkUartState),
         VMSTATE_UINT32(rx_pos, AkUartState),
         VMSTATE_UINT32(rx_count, AkUartState),
+        VMSTATE_UINT32_V(rx_untold, AkUartState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -323,22 +366,45 @@ static const TypeInfo ak_uart_info = {
 
 /*
  * The AV130's UART ("anyka,ak3918av100plus-uart" in its U-Boot DT,
- * "anyka,ak3918av130-uart0" in the kernel's), a FIFO UART with a data
- * register, as its U-Boot driver and the AV130 SDK's kernel driver
- * (drivers/tty/serial/ak_uartv2.c) use it:
+ * "anyka,ak3918av130-uart0" in the kernel's), as its U-Boot driver
+ * (ak_serialv2.c) and the AV130 SDK's kernel driver (drivers/tty/serial/
+ * ak_uartv2.c) use it:
  *
  *   0x00  CFG: 25 enable, 26 / 27 RX / TX enable; 28 / 29 clear the RX /
  *         TX FIFO, self-clearing (the kernel waits on 28 at open)
- *   0x04  bit 31 set at init
+ *   0x04  RX threshold: 31 on, 11:0 the threshold less one; 27:16 the
+ *         bytes received since the last threshold (read only)
  *   0x0C  data: a write sends bits 23:16, a read takes the next received
  *         byte in 7:0
  *   0x14  baud divider (15:0) and fraction
  *   0x18  status: 0 TX threshold, 1 TX FIFO empty (always: sending is
- *         instant), 2 TX FIFO full (never); 8 RX threshold, 10 RX timeout,
- *         set while bytes wait and cleared once the FIFO is empty, and 17 TX end, set by a send; 3..18 are
- *         write-1-to-clear
+ *         instant), 2 TX FIFO full (never); 8 RX threshold, 9 break, 10 RX
+ *         timeout, 17 TX end, set by a send; 3..18 are write-1-to-clear
+ *   0x1C  17: received bytes go to L2 memory (below)
  *   0x20  interrupt enables, each at its status bit's position
- *   0x38  25:16 bytes received
+ *   0x30  31: RX timeout on, 15:0 its length (stored)
+ *   0x38  25:16 bytes in the RX FIFO
+ *
+ * Received bytes go one of two ways.  U-Boot reads them from the data
+ * register: a FIFO, whose RX threshold and timeout status stay raised
+ * while bytes wait.  The kernel sets 0x1C bit 17 instead, and the UART
+ * writes them into its 128-byte ring in L2 memory (UART n's at 0x1080 +
+ * 0x100 n, as on the older UARTs), where the driver copies them from.  It
+ * finds how far the UART got from the count in 0x04 and from how many RX
+ * threshold interrupts it has taken ("rxcount + rx_th_int_cnt * rx_th" --
+ * the core has no readable ring offset, the SDK's own comment says), so
+ * the count starts again at 0 at each threshold, and the threshold and
+ * timeout are events the driver clears, not levels.  Clearing the ring's
+ * L2 buffer (CONBUF8_15 bit 17 + 2n) starts the ring at 0; turning the
+ * threshold off (0x04 bit 31) starts the count at 0 -- the driver does
+ * both together when the port opens.  The model takes no more than one
+ * threshold's worth of bytes the driver has not yet been told about, so a
+ * chardev that sends faster than the guest drains loses nothing.
+ *
+ * A break on the line (CHR_EVENT_BREAK) raises the break status (9) with
+ * the 0x00 byte a UART samples from a held-low line, into whichever of the
+ * two the bytes go to (OpenIPC/linux#384 enables it as an interrupt and
+ * drops that NUL).
  */
 #define TYPE_AK_UART2 "ak-uart2"
 OBJECT_DECLARE_SIMPLE_TYPE(AkUart2State, AK_UART2)
@@ -351,19 +417,26 @@ struct AkUart2State {
     MemoryRegion iomem;
     CharFrontend chr;
     qemu_irq irq;
+    AkL2State *l2;
+    uint32_t index;
     uint32_t regs[0x40 / 4];
     uint8_t rx[AK_UART2_FIFO];
     uint32_t rx_head, rx_len;
+    /* L2 mode: the ring's next byte, the threshold count, bytes not told */
+    uint32_t ring_pos, th_count, untold;
 };
 
 #define AK_UART2_CFG_RX_CLR     (1u << 28)
 #define AK_UART2_CFG_TX_CLR     (1u << 29)
+#define AK_UART2_TH_ON          (1u << 31)
 #define AK_UART2_ST_TX_TH       (1u << 0)
 #define AK_UART2_ST_TX_EMPTY    (1u << 1)
 #define AK_UART2_ST_RX_TH       (1u << 8)
+#define AK_UART2_ST_BREAK       (1u << 9)
 #define AK_UART2_ST_RX_TIMEOUT  (1u << 10)
 #define AK_UART2_ST_TX_END      (1u << 17)
 #define AK_UART2_ST_W1C         0x0007FFF8u
+#define AK_UART2_ALT_DMA_RX     (1u << 17)
 
 /* Status: the sticky bits kept in regs[], and the levels. */
 static uint32_t ak_uart2_status(AkUart2State *s)
@@ -377,11 +450,58 @@ static void ak_uart2_update_irq(AkUart2State *s)
                             0x7FFFF));
 }
 
+static bool ak_uart2_to_l2(AkUart2State *s)
+{
+    return s->l2 && (s->regs[0x1C / 4] & AK_UART2_ALT_DMA_RX);
+}
+
 static int ak_uart2_can_receive(void *opaque)
 {
     AkUart2State *s = opaque;
 
+    if (ak_uart2_to_l2(s)) {
+        uint32_t room = s->untold < AK_L2_UART_RX_SIZE / 2 ?
+                        AK_L2_UART_RX_SIZE / 2 - s->untold : 0;
+
+        if (s->regs[0x04 / 4] & AK_UART2_TH_ON) {
+            /*
+             * The driver counts threshold crossings one interrupt at a
+             * time, from a single sticky status bit: a line at its baud
+             * rate never crosses twice before it is told.  So bytes come
+             * up to the next crossing, and while one is unacknowledged
+             * only up to the one after it.
+             */
+            uint32_t th = (s->regs[0x04 / 4] & 0xFFF) + 1;
+            uint32_t to_cross = th - MIN(s->th_count, th - 1);
+
+            room = MIN(room, (s->regs[0x18 / 4] & AK_UART2_ST_RX_TH) ?
+                             to_cross - 1 : to_cross);
+        }
+        return room;
+    }
     return AK_UART2_FIFO - s->rx_len;
+}
+
+/* Bytes into the L2 ring, counting towards the RX threshold */
+static void ak_uart2_ring(AkUart2State *s, const uint8_t *buf, int size)
+{
+    uint8_t *ring = ak_l2_mem(s->l2) + AK_L2_UART_RX(s->index);
+    uint32_t th = (s->regs[0x04 / 4] & 0xFFF) + 1;
+    int i;
+
+    if (ak_l2_uart_cleared(s->l2, 2 * s->index + 1)) {
+        s->ring_pos = 0;
+    }
+    for (i = 0; i < size; i++) {
+        ring[s->ring_pos] = buf[i];
+        s->ring_pos = (s->ring_pos + 1) % AK_L2_UART_RX_SIZE;
+        if ((s->regs[0x04 / 4] & AK_UART2_TH_ON) && ++s->th_count >= th) {
+            s->th_count = 0;
+            s->regs[0x18 / 4] |= AK_UART2_ST_RX_TH;
+        }
+    }
+    s->untold += size;
+    s->regs[0x18 / 4] |= AK_UART2_ST_RX_TIMEOUT;
 }
 
 static void ak_uart2_receive(void *opaque, const uint8_t *buf, int size)
@@ -389,11 +509,27 @@ static void ak_uart2_receive(void *opaque, const uint8_t *buf, int size)
     AkUart2State *s = opaque;
     int i;
 
-    for (i = 0; i < size && s->rx_len < AK_UART2_FIFO; i++) {
-        s->rx[(s->rx_head + s->rx_len++) % AK_UART2_FIFO] = buf[i];
+    if (ak_uart2_to_l2(s)) {
+        ak_uart2_ring(s, buf, size);
+    } else {
+        for (i = 0; i < size && s->rx_len < AK_UART2_FIFO; i++) {
+            s->rx[(s->rx_head + s->rx_len++) % AK_UART2_FIFO] = buf[i];
+        }
+        s->regs[0x18 / 4] |= AK_UART2_ST_RX_TH | AK_UART2_ST_RX_TIMEOUT;
     }
-    s->regs[0x18 / 4] |= AK_UART2_ST_RX_TH | AK_UART2_ST_RX_TIMEOUT;
     ak_uart2_update_irq(s);
+}
+
+static void ak_uart2_event(void *opaque, QEMUChrEvent event)
+{
+    AkUart2State *s = opaque;
+    static const uint8_t nul;
+
+    if (event != CHR_EVENT_BREAK) {
+        return;
+    }
+    s->regs[0x18 / 4] |= AK_UART2_ST_BREAK;
+    ak_uart2_receive(s, &nul, 1);
 }
 
 static uint64_t ak_uart2_read(void *opaque, hwaddr offset, unsigned size)
@@ -402,6 +538,8 @@ static uint64_t ak_uart2_read(void *opaque, hwaddr offset, unsigned size)
     uint8_t c;
 
     switch (offset) {
+    case 0x04:
+        return (s->regs[0x04 / 4] & ~0x0FFF0000u) | (s->th_count << 16);
     case 0x0C:
         if (!s->rx_len) {
             return 0;
@@ -438,6 +576,12 @@ static void ak_uart2_write(void *opaque, hwaddr offset, uint64_t val,
         }
         s->regs[0] = val & ~(AK_UART2_CFG_RX_CLR | AK_UART2_CFG_TX_CLR);
         break;
+    case 0x04:
+        if (!(val & AK_UART2_TH_ON)) {
+            s->th_count = 0;
+        }
+        s->regs[0x04 / 4] = val & ~0x0FFF0000u;
+        break;
     case 0x0C:
         c = val >> 16;
         qemu_chr_fe_write_all(&s->chr, &c, 1);
@@ -445,7 +589,13 @@ static void ak_uart2_write(void *opaque, hwaddr offset, uint64_t val,
         break;
     case 0x18:
         s->regs[0x18 / 4] &= ~((uint32_t)val & AK_UART2_ST_W1C);
-        if (s->rx_len) {
+        if (ak_uart2_to_l2(s)) {
+            if (val & (AK_UART2_ST_RX_TH | AK_UART2_ST_RX_TIMEOUT)) {
+                /* the driver is told: it copies the ring next */
+                s->untold = 0;
+                qemu_chr_fe_accept_input(&s->chr);
+            }
+        } else if (s->rx_len) {
             /* bytes still waiting raise the RX events again */
             s->regs[0x18 / 4] |= AK_UART2_ST_RX_TH | AK_UART2_ST_RX_TIMEOUT;
         }
@@ -476,6 +626,7 @@ static void ak_uart2_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[0x18 / 4] = AK_UART2_ST_TX_END;
     s->rx_head = s->rx_len = 0;
+    s->ring_pos = s->th_count = s->untold = 0;
     ak_uart2_update_irq(s);
 }
 
@@ -484,7 +635,7 @@ static void ak_uart2_realize(DeviceState *dev, Error **errp)
     AkUart2State *s = AK_UART2(dev);
 
     qemu_chr_fe_set_handlers(&s->chr, ak_uart2_can_receive, ak_uart2_receive,
-                             NULL, NULL, s, NULL, true);
+                             ak_uart2_event, NULL, s, NULL, true);
 }
 
 static void ak_uart2_init(Object *obj)
@@ -499,13 +650,16 @@ static void ak_uart2_init(Object *obj)
 
 static const Property ak_uart2_properties[] = {
     DEFINE_PROP_CHR("chardev", AkUart2State, chr),
+    DEFINE_PROP_LINK("l2", AkUart2State, l2, TYPE_AK_L2, AkL2State *),
+    DEFINE_PROP_UINT32("index", AkUart2State, index, 0),
 };
 
 static int ak_uart2_post_load(void *opaque, int version_id)
 {
     AkUart2State *s = opaque;
 
-    if (s->rx_head >= AK_UART2_FIFO || s->rx_len > AK_UART2_FIFO) {
+    if (s->rx_head >= AK_UART2_FIFO || s->rx_len > AK_UART2_FIFO ||
+        s->ring_pos >= AK_L2_UART_RX_SIZE) {
         return -EINVAL;
     }
     ak_uart2_update_irq(s);
@@ -514,7 +668,7 @@ static int ak_uart2_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ak_uart2 = {
     .name = TYPE_AK_UART2,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = ak_uart2_post_load,
     .fields = (const VMStateField[]) {
@@ -522,6 +676,9 @@ static const VMStateDescription vmstate_ak_uart2 = {
         VMSTATE_UINT8_ARRAY(rx, AkUart2State, AK_UART2_FIFO),
         VMSTATE_UINT32(rx_head, AkUart2State),
         VMSTATE_UINT32(rx_len, AkUart2State),
+        VMSTATE_UINT32_V(ring_pos, AkUart2State, 2),
+        VMSTATE_UINT32_V(th_count, AkUart2State, 2),
+        VMSTATE_UINT32_V(untold, AkUart2State, 2),
         VMSTATE_END_OF_LIST()
     }
 };

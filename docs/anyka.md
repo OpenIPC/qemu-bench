@@ -81,7 +81,7 @@ appended DTB.
 | `0x20140000` | L2 buffer controller | `ak-l2` |
 | `0x20150000`, `0x20190000`, `0x201A0000` | I2C 0 (1, 2 on EV330; EV300L: I2C 2 at `0x201C0000`, UART 2 at `0x201A0000`) | `ak-i2c` |
 | `0x20170000` | GPIO | `ak-gpio` |
-| `0x20200000` | USB 2.0 OTG (MUSB-style) | `ak-usb`: a MUSB host on the AV130 (`hcd-musb`), nothing plugged in elsewhere |
+| `0x20200000` | USB 2.0 OTG (MUSB-style) | `ak-usb`: a MUSB host on the AV130 and EV200 (`hcd-musb`), nothing plugged in elsewhere |
 | `0x20300000` | Ethernet: Synopsys GMAC, RMII PHY at MDIO 1 | `xm-dwmac` |
 | `0x21000000` | DDR2 controller | `ak-ddrc` |
 | `0x21100000` | EV300L / AV100: SPI0 (boot NOR), the old SPI0 register set plus `+0x20` RTIM and `+0x24` WORK_MODE | `ak-spi`, `ak-spinor` |
@@ -216,7 +216,16 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   128-byte ring at `+0x80`, and DATA_CONF bits 19:13 say where the next one
   goes. CONF2 bit 19 must be a live "transmitter idle" flag: the 3.4 kernel's
   `start_tx()` only enables the TX-done interrupt, and if `set_termios()`
-  had cleared a latched flag, getty would never print.
+  had cleared a latched flag, getty would never print. The chardev hands
+  bytes over far faster than 115200 baud, so the model takes no more than
+  half a ring the driver has not been told about (it is told by reading
+  DATA_CONF) and the chardev waits: a long line pasted at the shell used
+  to overrun the ring and arrive with its front missing. A **break**
+  (a telnet chardev's IAC BREAK) is a NUL byte in the ring with RX error
+  (CONF2 bit 3) and the timeout raised in the same interrupt, which is
+  what OpenIPC/linux#383's `ak_uart.c` takes for BREAK and Magic SysRq:
+  `-chardev socket,id=s0,host=127.0.0.1,port=N,server=on,telnet=on
+  -serial chardev:s0`, then IAC BREAK (`0xff 0xf3`) and the key.
 - **SPI** (`ak-spi`) is a byte-wise PIO master; the drivers shift opcode,
   address and dummy byte out as TX bytes. QEMU's m25p80 counts fast-read
   dummies in clock cycles for some vendors and not at all for GigaDevice, so
@@ -251,7 +260,21 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   the kernels' L2 DMA path for SD is not modelled yet.
 - **USB**: the vendor scripts load the host driver to look for a USB Wi-Fi
   dongle. As plain storage the block echoed the driver's bits back as
-  connect events and the hub layer retried forever.
+  connect events and the hub layer retried forever. On the EV200 the core
+  is a MUSB host, as on the AV130 below, on the interrupts the EV200's DT
+  gives it (`anycloud_ak39ev330_common.dtsi`: 18, DMA 19), and OpenIPC's
+  built-in `akotg` host driver (`drivers/usb/host/plat-anyka/usb-hc.c`)
+  enumerates what is plugged in: `-netdev user,id=un -device
+  usb-net,netdev=un,port=1` comes up as `usb0` through `cdc_ether` (built
+  in for the test; the nightly has it as a module). The other parts keep
+  the empty port. A NAK is retried by the core until the endpoint's NAK
+  limit runs out, as on silicon: `akotg` gives a bulk IN an RXINTERVAL of
+  0, which is no limit, so a device with nothing to send is asked again
+  every microframe and the CPU hears nothing -- the upstream model raised
+  a NAK timeout at the first NAK, which hid OpenIPC/linux#382 (an
+  `ifconfig usb0 down` within 20 ms of `up` hangs in
+  `usbnet_terminate_urbs()` for good; with the fix, 200 up/down cycles
+  run clean).
 - **EV200 video encoder** (`ak-h8290`): the Hantro 8290 that OpenIPC's
   in-kernel V4L2 mem2mem driver `ak-venc` drives (`8290 encoder at
   /dev/videoN, irq 2`); the register map is the driver's
@@ -269,10 +292,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   reconstructed into the other, so the driver's store rotation matters as
   on silicon. JPEG: `jpeg-enc.c`'s 4:2:0 scan with the quantisers from
   swreg64..95, Annex K tables, EOI. Input I420 (or NV12), height not a
-  multiple of 16 through the bottom overfill. Not modelled: the core's
+  multiple of 16 through the bottom overfill. Input rotation (swreg15
+  [1:0], 1 = 90 degrees clockwise, 2 = anticlockwise; OpenIPC/linux#394's
+  `V4L2_CID_ROTATE`): the core reads and pads in the input's geometry and
+  codes the turned picture, padding included, so a clockwise turn of a
+  height that is not a multiple of 16 puts the overfill down the left
+  edge, as on silicon. Not modelled: the core's
   own rate control (MAD QP adjustment, checkpoints, ROI: the frame is
   coded at the initial QP), the clock gate / soft reset (the id reads
-  regardless), slices, restart markers, rotation, RGB input.
+  regardless), slices, restart markers, RGB input.
   `-global ak-h8290.dump-dir=DIR` keeps each job. `qemu/tests/test-ak-h8290.py`
   plays the driver under qtest and decodes the result with ffmpeg.
 - **EV300 video encoder** (`ingenic-avpu` with `anyka`, reg-base
@@ -351,11 +379,24 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   after register blocks 1 and 2 and config block 1), the picture's luma is
   green's curve of the lit level, so the tuning's look and majestic's
   `isp.hdr: hlg` show (OpenIPC/majestic#419). The YUV effect (register
-  block 3 words 40 / 41: Y and chroma gain and offset, 64 = 1x) is applied
-  too, once a tuning has written it, so a night style's `uv_a` 0 is a grey
-  picture (OpenIPC/majestic#423). Not modelled: the Y gamma
-  after it, the ISP's own digital gain, the AWB / AF / 3D-NR statistics
-  (zeros), 3D-NR,
+  block 3 words 40 / 41: Y gain and offset, and the chroma as a scaled
+  rotation, `uv_a` = s cos t and `uv_b` = s sin t turning the hue by -t,
+  64 = 1x) is applied too, once a tuning has written it, so a night
+  style's `uv_a` 0 is a grey picture (OpenIPC/majestic#423) and
+  majestic's hue and saturation show (#442). The white balance gains
+  (block 5 words 22 / 23, 256 = 1x) act on linear light against the
+  sensor's daylight colour response, which `-global ak-isp.wb-r` / `wb-b`
+  set as the gains that balance it (413 / 310, where the nightly SC1345
+  tuning clamps its AWB): those leave grey grey, (600, 256, 256) makes it
+  red, 1x each greenish (#443). Beside the
+  raw histogram the statistics carry the RGB histogram, the picture's Y
+  histogram (`AK_ISP_GET_Y_HIST_STAT`, majestic's `image.tuning`) and
+  AWB sums of the grey samples in all ten colour-temperature zones, and
+  the raw histogram is weighted by the 8 x 16 AE zone weights (block 2
+  words 3..18), so `AK_ISP_SET_WEIGHT` moves AE. Not modelled: the Y gamma
+  after the effect, the ISP's own digital gain (the model has no black
+  level for it to scale), the colour-temperature windows, the AF / 3D-NR
+  statistics, 3D-NR,
   OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
@@ -429,13 +470,24 @@ blocks it drives are not the AV100's:
     `udelay` never returns and the kernel never ticks.
 - **UART** (`anyka,ak3918av100plus-uart` in the U-Boot DT,
   `anyka,ak3918av130-uart0` in the kernel's, at the old addresses): a FIFO
-  UART with a data register, not the L2-buffer UART (`ak-uart2` in
-  `hw/char/ak-uart.c`, from the SDK's `ak_serialv2.c` and `ak_uartv2.c`):
+  UART with a data register, which can also write what it receives into
+  the L2 ring the older UARTs use (`ak-uart2` in `hw/char/ak-uart.c`, from
+  the SDK's `ak_serialv2.c` and `ak_uartv2.c`):
   - `CFG` bits 28/29 clear the RX/TX FIFO and clear themselves; the
     kernel waits on 28 when the console opens.
-  - Status: TX empty (1) and TX end (17) after a send; RX threshold (8)
-    and timeout (10) while bytes wait. `0x20` enables each status bit as
-    an interrupt.
+  - Status: TX empty (1) and TX end (17) after a send; RX threshold (8),
+    break (9) and timeout (10). `0x20` enables each status bit as an
+    interrupt.
+  - U-Boot reads received bytes from the data register (`+0x0C`); the
+    threshold and timeout stay raised while bytes wait. The kernel sets
+    `+0x1C` bit 17 and copies them out of the 128-byte ring at L2
+    `0x1080 + 0x100 n` instead, finding how far the UART got from the
+    count in `+0x04` bits 27:16 (bytes since the last threshold event) and
+    the threshold events it has taken. Clearing the ring's L2 buffer
+    (`CONBUF8_15` bit 17 + 2n) starts the ring at 0; turning the threshold
+    off starts the count at 0. Without this the console took no input: the
+    driver read a count of 0, and copied nothing.
+  - A break raises status 9 with a NUL (OpenIPC/linux#384).
 - **SPI flash controller** `sfc@20120000` (`hw/ssi/ak-sfc.c`), where the
   older parts had SPI0: a list of command banks (`0x200 + 0x40 n`: opcode,
   address, mode, data, match mask / data, interface, lengths) that it runs
@@ -502,10 +554,13 @@ blocks it drives are not the AV100's:
   (`SYSCTRL +0xE4 = 0x55000009`, `+0xE8 = 0xAA000003`), whose reset
   boots the flash again. On the dump this is a loop: login, the
   device-ID step, a watchdog reset about every ten seconds.
-- **Seen, not fixed:** typed console input reaches OpenIPC's AV130
-  kernel only as the first byte. UART0's data register holds it, interrupt
-  10 stays masked, and the shell never answers. Scripted runs use
-  `init=` a script in the rootfs instead.
+- **OpenIPC's AV130 image** boots without a U-Boot of its own: its
+  uImage with `-kernel`, its rootfs at `0x250000` of an 8 MiB
+  `flash-file=`, and `-append 'console=ttySAK0,115200n8 root=/dev/mtdblock3
+  rootfstype=squashfs init=/init mem=64M memsize=64M
+  mtdparts=spi-nor:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)'`
+  (`ak3918av130-demb.dts`'s defaults). It reaches `login:` and takes
+  console input; `reboot` brings it back through the watchdog.
 - **Not modelled:** the crypto engine itself, the system controller's
   interrupt bank, and the XIP windows. The DT also has a data mover
   (`0x21120000`) and a remote processor (`0x21102000`).

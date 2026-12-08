@@ -2124,7 +2124,7 @@ jobs:
           --work "$RUNNER_TEMP/majestic" --night-adc --audio
 
   majestic-anyka:
-    name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }} (the Anyka nightly as released)
+    name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }} (majestic master on the Anyka nightly)
     needs: [select, build]
     if: fromJSON(needs.select.outputs.jobs)['majestic-anyka']
     runs-on: ubuntu-24.04
@@ -2183,15 +2183,29 @@ jobs:
               -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
           fi
 
+      # majestic as master builds it, from the S3 key majestic's release and
+      # build-one publish (the one OpenIPC/firmware's nightly takes its
+      # majestic from), so a check for a feature majestic has merged passes
+      # the day it merges rather than after the next firmware nightly.
+      - name: majestic master
+        run: |
+          mkdir -p "$RUNNER_TEMP/majestic-master"
+          curl -fsSL --retry 3 \
+            https://openipc.s3-eu-west-1.amazonaws.com/majestic.ak3918ev300.lite.master.tar.bz2 |
+            tar xj -C "$RUNNER_TEMP/majestic-master"
+          curl -fsSL --retry 3 \
+            https://openipc.s3-eu-west-1.amazonaws.com/majestic.ak3918ev300.lite.master.tar.meta || true
+
       # The latest nightly, claimed (root's password set, as the Ingenic
-      # test does), booted from its own U-Boot: majestic reaches the first
-      # frame, both RTSP streams decode 50 pictures and /image.jpg is the
-      # main stream's size.
+      # test does), booted from its own U-Boot with majestic master in it:
+      # majestic reaches the first frame, both RTSP streams decode 50
+      # pictures and /image.jpg is the main stream's size.
       - name: majestic, both streams and a snapshot
         timeout-minutes: 20
         run: >-
           bash qemu-boot/test-anyka-majestic.sh --soc ${{ matrix.soc }}
           --codec ${{ matrix.codec || 'h264' }}
+          --majestic "$RUNNER_TEMP/majestic-master/majestic-ak3918ev300/majestic"
           --work "$RUNNER_TEMP/anyka"
 
   boot-hi3516cv610:

@@ -524,6 +524,27 @@ def main():
         jpg = q.read(jdst, jn)
         check(jpg.startswith(jh), 'JPEG: the driver\'s header is intact')
         check(jpg.endswith(b'\xff\xd9'), 'JPEG: ends with the core\'s EOI (%d bytes)' % jn)
+
+        # input rotation (OpenIPC/linux#394): the registers keep the input's
+        # geometry, the driver's SOF0 the turned one
+        turned = {}
+        for rot in (1, 2):
+            jh = jpeg_header(H, W, lq, cq)
+            q.write(jdst, jh)
+            whole = len(jh) & ~7
+            r.set('ROT', rot)
+            r.set('OUT_BASE', jdst + whole)
+            r.set('LIMIT', (OUT_SIZE - whole) // 8)
+            rem, msb, lsb = remainder(jh)
+            r.set('REM_BITS', rem); r.set('REM_MSB', msb); r.set('REM_LSB', lsb)
+            r.write_frame(q)
+            q.cmd('clock_step 5000000')
+            s1 = q.readl(VENC + 4)
+            check(s1 & IRQ_LINE and s1 & IRQ_FRAME_RDY,
+                  'JPEG rotation %d: swreg1 0x%x' % (rot, s1))
+            q.writel(VENC + 4, s1 & ~IRQ_LINE)
+            turned[rot] = q.read(jdst, whole + (q.readl(VENC + 24 * 4) + 7) // 8)
+        r.set('ROT', 0)
     finally:
         q.close()
 
@@ -576,6 +597,31 @@ def main():
         check(psnr(jres.stdout[:W * H], y) > 30,
               'JPEG luma PSNR %.1f dB against the input (> 30)' %
               psnr(jres.stdout[:W * H], y))
+
+    # turned: clockwise, the 8 rows of overfill go down the left edge
+    y0 = pics[0][0]
+    pad = (H + 15) // 16 * 16
+    for rot, what in ((1, 'clockwise'), (2, 'anticlockwise')):
+        d = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'jpeg_pipe', '-i', '-',
+                            '-f', 'rawvideo', '-pix_fmt', 'yuvj420p', '-'],
+                           input=turned[rot], capture_output=True).stdout
+        if len(d) != fsz:
+            check(False, 'JPEG rotation %d decodes at %dx%d' % (rot, H, W))
+            continue
+        exp, got = bytearray(), bytearray()
+        for yy in range(W):             # the turned picture: H wide, W high
+            for xx in range(H):
+                if rot == 1:
+                    sy, sx = pad - 1 - xx, yy
+                else:
+                    sy, sx = xx, W - 1 - yy
+                if sy < H:
+                    exp.append(y0[sy * W + sx])
+                    got.append(d[yy * H + xx])
+        p = psnr(got, exp)
+        check(p > 30, 'JPEG turned %s: %dx%d, luma PSNR %.1f dB against the '
+              'input turned%s' % (what, H, W, p,
+                                  ', 8 px in from the left' if rot == 1 else ''))
 
     names = sorted(os.listdir(dump))
     h264s = [x for x in names if x.endswith('.h264')]

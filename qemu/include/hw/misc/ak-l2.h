@@ -69,6 +69,8 @@ struct AkL2State {
     int num_clients;
     bool running;
     bool rerun;
+    /* UART buffers 8-15 cleared through 0x8C, not yet seen by their UART */
+    uint8_t uart_cleared;
 };
 
 void ak_l2_register_client(AkL2State *s, AkL2PumpFn pump, void *opaque);
@@ -85,5 +87,10 @@ bool ak_l2_pop(AkL2State *s, int buf, uint8_t *data, int len);
 void ak_l2_kick(AkL2State *s);
 /* The SRAM, for peripherals with fixed rings in it (the UARTs). */
 uint8_t *ak_l2_mem(AkL2State *s);
+/*
+ * Whether UART buffer @n (0-7: UART n / 2's TX, then RX) was cleared
+ * through CONBUF8_15 since the last call: its ring starts again at 0.
+ */
+bool ak_l2_uart_cleared(AkL2State *s, int n);
 
 #endif /* HW_MISC_AK_L2_H */
