@@ -4378,6 +4378,18 @@ read with Ghidra.
     link lists (`h26xEnc_wrapLLCmd`). Source, reconstruction, bitstream,
     NAL list, `FUNC_CFG` and size are therefore where `nvt-h26x.c` reads
     them.
+  - **The window.** The tree's `venc@f0500000` (0x8000) is NA51068's
+    layout: a wrapper at 0 and the codec at `+0x3000`. The vendor
+    `kdrv_venc` (NBD80N32RA-KL-V3 and AHB80N04R-MH-V3 AArch32,
+    NBD80N36RA-KL-V3 AArch64) takes window + 0x3000 as the codec in
+    `h26x_open`; its `h26x_init_wrapper` writes `0x000` = 0x1000,
+    `0x014` = 0x1F, `0x020` = 0x1000 and polls nothing there. With the
+    codec modelled at 0 only, the vendor driver's starts went nowhere and
+    no vendor encode ever finished. The model's codec is at `+0x3000`;
+    `-M nt98331/nt98332,venc-alias=on` (the default) has it answer at 0
+    too, for opennovatek's `open_kdrv_venc` (up to `int-na51103-arm64`),
+    which drives it there; `venc-alias=off` puts storage for the wrapper
+    at 0, as on the chip. Offsets below are the codec's.
   - **Moved registers.** The interrupt enable is `0x020`, the image's
     first word. The report, in NA51089's order (length at `+0x18`), is at
     `0xD14`. `0xD08`, with `0xD00` [15:8] = 0, is the bitstream pointer:

@@ -12171,6 +12171,78 @@ def test_na51103_venc(qt):
           (qt.readl(v + 0x004) & 1, qt.readl(v + 0xD2C)), (1, 64))
 
 
+def test_na51103_venc_window(qemu):
+    """NA51103's encoder window as the vendor kdrv_venc drives it: the
+    wrapper at 0 (h26x_init_wrapper), the codec at +0x3000 (h26x_open,
+    h26x_setEncLLRegSet); with venc-alias=on (the default) the codec also
+    answers at 0, where open_kdrv_venc drives it."""
+    print('nt98332: H.26x encoder window: wrapper at 0, codec at +0x3000')
+    w, gic = 0x2F0500000, 0x2FFF01000
+    c = w + 0x3000
+    ll, dst, rep = 0x2300000, 0x2400000, 0x2500000
+    n = 32 + 7
+
+    def cmd(op, job, off, cnt):
+        return op << 28 | job << 20 | (off >> 2) << 8 | cnt
+
+    def vendor_job(qt):
+        # h26x_init_wrapper, then h26x_open's codec set-up
+        for off, val in ((0x000, 0x1000), (0x014, 0x1F), (0x020, 0x1000)):
+            qt.writel(w + off, val)
+        wrap = [qt.readl(w + off) for off in (0x000, 0x014, 0x020)]
+        qt.writel(c + 0x000, 0xB0000000)
+        qt.writel(c + 0x008, 0x32)
+        qt.writel(c + 0x014, 0x13881000)
+        qt.writel(c + 0x020, 0x12101701)
+        # one job: image words, the report out (list + 0xB10), the end
+        lst = [cmd(0, 0, 0, 0), cmd(1, 0, 0x20, 1), 0x10101701,
+               cmd(1, 0, 0x70, 4), dst, 0, 0, 0x10000,
+               cmd(2, 0, 0xD14, 0x55), rep, cmd(0xF, 0, 0, 0), 0]
+        qt.write(ll, struct.pack('<%dI' % len(lst), *lst))
+        qt.writel(gic + 0x100 + n // 32 * 4, 1 << n % 32)
+        # h26x_setEncLLRegSet
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 28)
+        qt.writel(c + 0x004, 0x11101711)
+        qt.writel(c + 0x008, qt.readl(c + 0x008) | 1 << 31)
+        qt.writel(c + 0x010, ll)
+        qt.writel(c + 0x014, (qt.readl(c + 0x014) & ~0xFF) | 1)
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 20 | 1 << 24)
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 8)
+        qt.step(5 * 1000 * 1000)
+        irq = bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32)
+        # h26xenc_int_handler: status read, written back, masked: exactly 1
+        st = qt.readl(c + 0x004)
+        qt.writel(c + 0x004, st)
+        return (wrap, st & qt.readl(c + 0x020), irq,
+                struct.unpack('<I', qt.read(rep + 0x18, 4))[0],
+                qt.read(dst, 5).hex())
+
+    qt = QTest(qemu, 'nt98332')
+    try:
+        wrap, st, irq, blen, bs = vendor_job(qt)
+        check('venc-alias=on: the vendor\'s job through +0x3000 finishes '
+              '(status & enable exactly 1, SPI 7), its report at the list\'s '
+              'address, the picture in its buffer',
+              (st, irq, blen, bs), (1, True, 64, '000000014c'))
+        check('and the wrapper writes read back (the codec\'s registers '
+              'there)', wrap, [0x1000, 0x1F, 0x1000])
+        check('the codec at 0 is the one at +0x3000 (open_kdrv_venc)',
+              (qt.readl(w + 0x010), qt.readl(w + 0xD2C)),
+              (qt.readl(c + 0x010), qt.readl(c + 0xD2C)))
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98332,venc-alias=off')
+    try:
+        wrap, st, irq, blen, bs = vendor_job(qt)
+        check('venc-alias=off: the same job finishes the same',
+              (st, irq, blen, bs), (1, True, 64, '000000014c'))
+        check('the wrapper keeps its words apart from the codec',
+              (wrap, qt.readl(w + 0x010), qt.readl(c + 0x020)),
+              ([0x1000, 0x1F, 0x1000], 0, 0x10101701))
+    finally:
+        qt.close()
+
+
 class VencBits:
     """An RBSP, MSB first, with the Exp-Golomb codes."""
     def __init__(self):
@@ -12920,6 +12992,7 @@ def run(args, tmp):
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_vpe_async(args.qemu_aarch64)
+        test_na51103_venc_window(args.qemu_aarch64)
         test_nt98332_dec_sub(args.qemu_aarch64)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
