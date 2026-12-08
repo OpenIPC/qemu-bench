@@ -4227,6 +4227,16 @@ read with Ghidra.
     (`0x6500..0x655C`, all that the vendor `vcap_dev_set_reg_default`
     sets) and can raise SPI 4; the words above are polled, among them
     `0x6668` / `0x666C`, which the vendor update lists set.
+  - The paths' pixel work runs off the vCPUs and the big lock (`async`,
+    on by default): at a field's end its timer takes a copy of the
+    registers and path state, and a worker thread of the device renders,
+    scales and writes the paths' lines; the frame end (STATUS slots,
+    `0x663C`, MD, the next loads) follows when the work is back, a few
+    milliseconds late -- the driver polls the flags at its sync tick. A
+    channel whose last frame is still out skips the next. Under qtest a
+    field's work is waited for at its time, and a VM stop waits for the
+    worker. `-global nvt-vcap316.async=off` does the work in the timer;
+    the two write the same bytes (test-nvt-vcap316's `test_async`).
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.

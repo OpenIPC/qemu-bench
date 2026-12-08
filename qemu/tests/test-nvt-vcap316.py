@@ -1601,6 +1601,35 @@ def test_tp2830_capture(qemu, qemu_arm):
     na51068(False)
 
 
+def test_async(qemu):
+    """The paths' pixel work on nvt-vcap316's worker (async=on, the
+    default) writes the same bytes as in the field's timer (async=off):
+    the link-list, MD and pipeline tests' frames (4:2:2, 4:2:0, SCE,
+    borders, interlaced fields, masks, scaling, range conversion), their
+    STATUS slots and MD buffers, run under each."""
+    global failures
+    print('nvt-vcap316: the pixel work off the big lock, the same bytes')
+    dumps = []
+    for extra in ([], ['-global', 'nvt-vcap316.async=off']):
+        qt = QTest(qemu, 'nt98331', extra)
+        try:
+            v = Vcap(qt)
+            test_tick_and_timers(v)
+            test_lli(v)
+            test_md(v)
+            test_pipeline(v)
+            dumps.append((qt.read(BUF, 0x80000),
+                          qt.read(V + LLI, 0x1000),
+                          [v.r(o) for o in range(0x6600, 0x6680, 4)]))
+        finally:
+            qt.close()
+    check('async on and off: frames and MD buffers (512 KiB), LLI slots, '
+          'flags byte-identical',
+          [dumps[0][k] == dumps[1][k] for k in range(3)], [True] * 3)
+    check('the frames were written (not all zero)',
+          dumps[0][0].count(0) < len(dumps[0][0]), True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default='./qemu-src/build/qemu-system-aarch64')
@@ -1645,6 +1674,7 @@ def main():
     test_ahd68(args.qemu_arm)
     test_ahd68_ports(args.qemu_arm)
     test_tp2830_capture(args.qemu, args.qemu_arm)
+    test_async(args.qemu)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 

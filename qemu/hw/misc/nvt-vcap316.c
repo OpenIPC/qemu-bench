@@ -223,6 +223,12 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
+#include "qemu/main-loop.h"
+#include "qemu/queue.h"
+#include "qemu/thread.h"
+#include "qemu/rcu.h"
 #include "hw/arm/xiongmai.h"
 #include "hw/misc/nvt-sce.h"
 
@@ -313,6 +319,8 @@ typedef struct VcapViTick {
     int ch;
 } VcapViTick;
 
+typedef struct VcapWork VcapWork;
+
 struct NvtVcap316State {
     SysBusDevice parent_obj;
 
@@ -360,6 +368,23 @@ struct NvtVcap316State {
     uint32_t ext_l[VCAP_CHS * VCAP_PATHS], ext_r[VCAP_CHS * VCAP_PATHS];
     uint32_t ext_t[VCAP_CHS * VCAP_PATHS], ext_b[VCAP_CHS * VCAP_PATHS];
     uint32_t ext_c[VCAP_CHS * VCAP_PATHS];
+
+    /*
+     * async: a field's pixel work on the worker thread.  lock guards todo,
+     * done, busy_work and quit; the picture caches belong to the worker
+     * while it runs (reset and VM stop wait for it first).
+     */
+    bool async;
+    uint32_t gen;                   /* a reset forgets work of other gens */
+    uint32_t inflight[VCAP_CHS];    /* fields submitted, not taken back */
+    QemuThread worker;
+    QemuMutex lock;
+    QemuCond wake, idle;
+    QSIMPLEQ_HEAD(, VcapWork) todo;
+    QSIMPLEQ_HEAD(, VcapWork) done;
+    bool busy_work, quit, started;
+    QEMUBH *bh;
+    VMChangeStateEntry *vmse;
 };
 
 /* a channel register, given by its NA51103 offset, in this chip's layout */
@@ -1839,78 +1864,49 @@ static void vcap_vi_arm(NvtVcap316State *s, int ch)
               NANOSECONDS_PER_SECOND / (vcap_fps(s, ch) * fields));
 }
 
-/* a field (interlaced) or frame of channel ch ends */
-static void vcap_vi_tick(void *opaque)
+/*
+ * A field's pixel work: the paths' lines into DDR, from a copy of the
+ * registers and path state as the field ended (view), on the worker or
+ * in the field's timer.
+ */
+struct VcapWork {
+    QSIMPLEQ_ENTRY(VcapWork) next;
+    NvtVcap316State *view;
+    VcapSrc v;
+    int ch, f;
+    uint32_t paths;             /* a bit a path written */
+    bool end;                   /* the frame ends: complete it when back */
+    uint32_t gen;
+    uint32_t *xmap, *ymap;      /* the picture source's maps (v's) */
+};
+
+static void vcap_work_run(NvtVcap316State *s, VcapWork *w)
 {
-    VcapViTick *t = opaque;
-    NvtVcap316State *s = t->s;
-    int ch = t->ch, p, i, f;
-    bool done = false, end;
-    Object *rx;
-    VcapSrc v = { 0 };
-    g_autofree uint32_t *xmap = NULL, *ymap = NULL;
-    uint32_t k;
+    NvtVcap316State *view = w->view;
+    int p, i;
 
-    if (!(*reg(s, GCTRL1) & GCTRL1_CAPTURE) || !(*reg(s, CH_EN) & (1u << ch))) {
-        s->field[ch] = 0;
-        vcap_vi_arm(s, ch);
-        return;
+    /* the picture caches are the device's: the worker keeps them */
+    if (view != s) {
+        memcpy(view->pic_cache, s->pic_cache, sizeof(s->pic_cache));
     }
-    v.cfg = vi_cfg(s, ch);
-    v.prog = vi_prog(s, ch);
-    v.n = s->frame_cnt[ch];
-    v.cam = vcap_camera(s, ch, &rx);
-    v.scene = vcap_scene(s, v.cam);
-    v.obj = md_on(s, ch) && v.cam >= 0;
-    f = v.prog ? 0 : s->field[ch] & 1;
-    if (s->pics[0]) {
-        uint32_t size = *reg(s, VI_CH_SIZE(ch)), h = (size >> 16) & 0x1FFF;
-
-        if (s->pics[1] && s->picture_period) {
-            /* the scene at the frame's first field: both fields show it */
-            int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
-                         (f ? NANOSECONDS_PER_SECOND / (vcap_fps(s, ch) * 2)
-                            : 0);
-
-            v.pic_i = (MAX(t0, 0) / (NANOSECONDS_PER_SECOND *
-                                      (int64_t)s->picture_period)) & 1;
-        }
-        v.pic = s->pics[v.pic_i];
-        v.pic_w = s->pic_w;
-        v.pic_h = s->pic_h;
-        v.vw = MAX(size & 0x1FFF, 1u);
-        v.fh = MAX(v.prog ? h : 2 * h, 1u);
-        xmap = g_new(uint32_t, v.vw);
-        ymap = g_new(uint32_t, v.fh);
-        for (k = 0; k < v.vw; k++) {
-            xmap[k] = MIN((uint64_t)k * s->pic_w / v.vw, s->pic_w - 1);
-        }
-        for (k = 0; k < v.fh; k++) {
-            ymap[k] = MIN((uint64_t)k * s->pic_h / v.fh, s->pic_h - 1) *
-                      s->pic_w;
-        }
-        v.xmap = xmap;
-        v.ymap = ymap;
-    }
-    end = v.prog || f == 1;
     for (p = 0; p < VCAP_PATHS; p++) {
-        i = ch * VCAP_PATHS + p;
-        if (!s->busy[i] || !(s->subch[i] & SUBCH_RUN) ||
-            (s->subch[i] & SUBCH_NO_DMA)) {
-            continue;
-        }
-        /* a field job (ADDR1 = ADDR0) takes the first field only */
-        if (v.prog || f == 0 || s->addr1[i] != s->addr0[i]) {
-            vcap_write_field(s, ch, p, i, &v, f);
+        i = w->ch * VCAP_PATHS + p;
+        if (w->paths & (1u << p)) {
+            vcap_write_field(view, w->ch, p, i, &w->v, w->f);
         }
     }
-    if (!end) {
-        s->field[ch] = 1;
-        vcap_vi_arm(s, ch);
-        return;
+    if (view != s) {
+        memcpy(s->pic_cache, view->pic_cache, sizeof(s->pic_cache));
     }
-    s->field[ch] = 0;
-    s->md_ran[ch] = md_on(s, ch) && vcap_md_frame(s, ch, &v);
+}
+
+/* the frame end once its fields are written */
+static void vcap_frame_end(NvtVcap316State *s, int ch, const VcapSrc *v)
+{
+    bool done = false;
+    int p;
+
+    s->md_ran[ch] = md_on(s, ch) && vcap_md_frame(s, ch, v);
     for (p = 0; p < VCAP_PATHS; p++) {
         if (s->busy[ch * VCAP_PATHS + p]) {
             vcap_complete(s, ch, p);
@@ -1924,6 +1920,194 @@ static void vcap_vi_tick(void *opaque)
         s->frame_cnt[ch]++;
     }
     vcap_update_irq(s);
+}
+
+static void vcap_work_free(VcapWork *w)
+{
+    g_free(w->view);
+    g_free(w->xmap);
+    g_free(w->ymap);
+    g_free(w);
+}
+
+/* the work back, in order: frame ends of this generation complete */
+static void vcap_work_back(void *opaque)
+{
+    NvtVcap316State *s = opaque;
+    VcapWork *w;
+
+    for (;;) {
+        qemu_mutex_lock(&s->lock);
+        w = QSIMPLEQ_FIRST(&s->done);
+        if (w) {
+            QSIMPLEQ_REMOVE_HEAD(&s->done, next);
+        }
+        qemu_mutex_unlock(&s->lock);
+        if (!w) {
+            return;
+        }
+        if (w->gen == s->gen) {
+            s->inflight[w->ch]--;
+            if (w->end) {
+                vcap_frame_end(s, w->ch, &w->v);
+            }
+        }
+        vcap_work_free(w);
+    }
+}
+
+static void *vcap_worker(void *opaque)
+{
+    NvtVcap316State *s = opaque;
+    VcapWork *w;
+
+    rcu_register_thread();      /* its DMA writes read the memory map */
+    qemu_mutex_lock(&s->lock);
+    for (;;) {
+        while (!s->quit && QSIMPLEQ_EMPTY(&s->todo)) {
+            qemu_cond_wait(&s->wake, &s->lock);
+        }
+        if (s->quit) {
+            break;
+        }
+        w = QSIMPLEQ_FIRST(&s->todo);
+        QSIMPLEQ_REMOVE_HEAD(&s->todo, next);
+        s->busy_work = true;
+        qemu_mutex_unlock(&s->lock);
+
+        vcap_work_run(s, w);
+
+        qemu_mutex_lock(&s->lock);
+        QSIMPLEQ_INSERT_TAIL(&s->done, w, next);
+        s->busy_work = false;
+        qemu_cond_broadcast(&s->idle);
+        qemu_bh_schedule(s->bh);
+    }
+    qemu_mutex_unlock(&s->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+/* wait for the worker to finish what it has, then take it back */
+static void vcap_drain(NvtVcap316State *s)
+{
+    if (!s->started) {
+        return;
+    }
+    qemu_mutex_lock(&s->lock);
+    while (s->busy_work || !QSIMPLEQ_EMPTY(&s->todo)) {
+        qemu_cond_wait(&s->idle, &s->lock);
+    }
+    qemu_mutex_unlock(&s->lock);
+    vcap_work_back(s);
+}
+
+static void vcap_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        vcap_drain(opaque);     /* RAM and registers saved with the work */
+    }
+}
+
+/* a field (interlaced) or frame of channel ch ends */
+static void vcap_vi_tick(void *opaque)
+{
+    VcapViTick *t = opaque;
+    NvtVcap316State *s = t->s;
+    int ch = t->ch, p, i, f;
+    bool end;
+    Object *rx;
+    VcapWork *w;
+
+    if (!(*reg(s, GCTRL1) & GCTRL1_CAPTURE) || !(*reg(s, CH_EN) & (1u << ch))) {
+        s->field[ch] = 0;
+        vcap_vi_arm(s, ch);
+        return;
+    }
+    if (s->inflight[ch]) {
+        /* the last frame's work is still out: this one is not captured */
+        vcap_vi_arm(s, ch);
+        return;
+    }
+    w = g_new0(VcapWork, 1);
+    w->ch = ch;
+    w->gen = s->gen;
+    w->v.cfg = vi_cfg(s, ch);
+    w->v.prog = vi_prog(s, ch);
+    w->v.n = s->frame_cnt[ch];
+    w->v.cam = vcap_camera(s, ch, &rx);
+    w->v.scene = vcap_scene(s, w->v.cam);
+    w->v.obj = md_on(s, ch) && w->v.cam >= 0;
+    f = w->v.prog ? 0 : s->field[ch] & 1;
+    if (s->pics[0]) {
+        uint32_t size = *reg(s, VI_CH_SIZE(ch)), h = (size >> 16) & 0x1FFF;
+        uint32_t k;
+
+        if (s->pics[1] && s->picture_period) {
+            /* the scene at the frame's first field: both fields show it */
+            int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                         (f ? NANOSECONDS_PER_SECOND / (vcap_fps(s, ch) * 2)
+                            : 0);
+
+            w->v.pic_i = (MAX(t0, 0) / (NANOSECONDS_PER_SECOND *
+                                         (int64_t)s->picture_period)) & 1;
+        }
+        w->v.pic = s->pics[w->v.pic_i];
+        w->v.pic_w = s->pic_w;
+        w->v.pic_h = s->pic_h;
+        w->v.vw = MAX(size & 0x1FFF, 1u);
+        w->v.fh = MAX(w->v.prog ? h : 2 * h, 1u);
+        w->xmap = g_new(uint32_t, w->v.vw);
+        w->ymap = g_new(uint32_t, w->v.fh);
+        for (k = 0; k < w->v.vw; k++) {
+            w->xmap[k] = MIN((uint64_t)k * s->pic_w / w->v.vw, s->pic_w - 1);
+        }
+        for (k = 0; k < w->v.fh; k++) {
+            w->ymap[k] = MIN((uint64_t)k * s->pic_h / w->v.fh,
+                             s->pic_h - 1) * s->pic_w;
+        }
+        w->v.xmap = w->xmap;
+        w->v.ymap = w->ymap;
+    }
+    w->f = f;
+    end = w->v.prog || f == 1;
+    w->end = end;
+    for (p = 0; p < VCAP_PATHS; p++) {
+        i = ch * VCAP_PATHS + p;
+        if (!s->busy[i] || !(s->subch[i] & SUBCH_RUN) ||
+            (s->subch[i] & SUBCH_NO_DMA)) {
+            continue;
+        }
+        /* a field job (ADDR1 = ADDR0) takes the first field only */
+        if (w->v.prog || f == 0 || s->addr1[i] != s->addr0[i]) {
+            w->paths |= 1u << p;
+        }
+    }
+    s->field[ch] = end ? 0 : 1;
+    if (!s->async || !w->paths) {
+        /* in the timer, as the field ends */
+        w->view = s;
+        if (w->paths) {
+            vcap_work_run(s, w);
+        }
+        if (end) {
+            vcap_frame_end(s, ch, &w->v);
+        }
+        w->view = NULL;
+        vcap_work_free(w);
+        vcap_vi_arm(s, ch);
+        return;
+    }
+    w->view = g_memdup2(s, sizeof(*s));
+    s->inflight[ch]++;
+    qemu_mutex_lock(&s->lock);
+    QSIMPLEQ_INSERT_TAIL(&s->todo, w, next);
+    qemu_cond_signal(&s->wake);
+    qemu_mutex_unlock(&s->lock);
+    if (qtest_enabled()) {
+        /* a qtest steps the clock: the frame ends at its time */
+        vcap_drain(s);
+    }
     vcap_vi_arm(s, ch);
 }
 
@@ -2053,6 +2237,9 @@ static void nvt_vcap316_reset(DeviceState *dev)
     NvtVcap316State *s = NVT_VCAP316(dev);
     int ch;
 
+    vcap_drain(s);
+    s->gen++;
+    memset(s->inflight, 0, sizeof(s->inflight));
     timer_del(s->tick);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->busy, 0, sizeof(s->busy));
@@ -2221,6 +2408,18 @@ static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
                           TYPE_NVT_VCAP316,
                           s->na51068 ? VCAP_REGS_68 : VCAP_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
+    if (s->async) {
+        qemu_mutex_init(&s->lock);
+        qemu_cond_init(&s->wake);
+        qemu_cond_init(&s->idle);
+        QSIMPLEQ_INIT(&s->todo);
+        QSIMPLEQ_INIT(&s->done);
+        s->bh = qemu_bh_new(vcap_work_back, s);
+        qemu_thread_create(&s->worker, "nvt-vcap", vcap_worker, s,
+                           QEMU_THREAD_DETACHED);
+        s->vmse = qemu_add_vm_change_state_handler(vcap_vm_state, s);
+        s->started = true;
+    }
 }
 
 static const Property nvt_vcap316_props[] = {
@@ -2236,6 +2435,7 @@ static const Property nvt_vcap316_props[] = {
     DEFINE_PROP_LINK("ahd3", NvtVcap316State, ahd[3], TYPE_XM_AHD, Object *),
     DEFINE_PROP_UINT32("xcap", NvtVcap316State, xcap, 0x03020100),
     DEFINE_PROP_UINT64("top-mux", NvtVcap316State, top_mux, 0),
+    DEFINE_PROP_BOOL("async", NvtVcap316State, async, true),
 };
 
 #define VCAP_PATH_ARRAY(f) \
