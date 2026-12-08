@@ -4540,6 +4540,37 @@ def test_na51103_arb(qemu, tmp):
         proc.wait()
 
 
+
+def test_na51103_arb_windows(qemu, tmp):
+    """nvt-arb's windows over the DRAM: a set whose mask names only a DMA
+    channel (no CPU_S / CPU_NS) gets none, as the model checks no other
+    requester; CPU_NS over the same range gets one, the OUT set two."""
+    print('nt98332: the DRAM arbiter\'s windows (nvt-arb)')
+    arb = 0x2F0080000
+    mon = os.path.join(tmp, 'arb-win-mon.sock')
+    qt = QTest(qemu, 'nt98332', ['-monitor', 'unix:%s,server,nowait' % mon])
+
+    def windows():
+        return len({ln.strip() for ln in monitor(mon, 'info mtree').split('\n')
+                    if 'nvt-arb-window' in ln})
+    try:
+        check('no set on: no window', windows(), 0)
+        qt.writel(arb + 0x498, 0x01F00000)      # IN set 1
+        qt.writel(arb + 0x49C, 0x01FFFFFF)
+        qt.writel(arb + 0x448, 1 << 5)          # channel 5 only
+        check('a set with a DMA channel only: no window', windows(), 0)
+        qt.writel(arb + 0x448, 1 << 5 | 1 << 1)
+        check('CPU_NS too: one window', windows(), 1)
+        qt.writel(arb + 0x448, 0)
+        qt.writel(arb + 0x4B8, 0x01000000)      # OUT set 5
+        qt.writel(arb + 0x4BC, 0x01FFFFFF)
+        qt.writel(arb + 0x46C, 1 << 7)          # channel 39 only
+        check('the OUT set with a DMA channel only: no window', windows(), 0)
+        qt.writel(arb + 0x468, 1)
+        check('with CPU_S: the DRAM below and above its range', windows(), 2)
+    finally:
+        qt.close()
+
 def vcap_sections(mig):
     """The nvt-vcap316 section's version_id, and whether the vi subsection
     (the channels' timers) is in the stream."""
@@ -12657,6 +12688,7 @@ def run(args, tmp):
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
+        test_na51103_arb_windows(args.qemu_aarch64, tmp)
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)

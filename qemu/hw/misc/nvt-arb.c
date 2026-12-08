@@ -32,12 +32,13 @@
  * so.  The DRAM is mapped as it is; the ranges the sets watch are
  * covered by windows onto an I/O region that checks each access and does
  * the allowed ones on the DRAM (MMIO 1, a container the board maps over
- * the DRAM with a higher priority; empty when no set is on).  The
- * windows change only when a set does, with the usual memory-map update
- * under the big lock -- not with IOMMU notifications into running TCG
- * code, which crashed vCPU threads now and then while BL31 set the
- * protection up.  A watched range is watched for every requester (a
- * secure access through it is checked and passes), so code run from it
+ * the DRAM with a higher priority; empty when no set with a CPU channel
+ * is on).  The windows change only when a set does, with the usual
+ * memory-map update under the big lock -- not with IOMMU notifications
+ * into running TCG code, which crashed vCPU threads now and then while
+ * BL31 set the protection up.  A watched range is watched for every requester (a
+ * secure access through it is checked and passes; device DMA through it
+ * is done as it is, 8 bytes at most an access), so code run from it
  * (BL31's own) runs one instruction a block, as TCG runs code from I/O;
  * the OUT set, when on, watches all the DRAM outside its range.
  *
@@ -81,6 +82,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtArbState, NVT_ARB)
 enum { LVL_WP, LVL_WD, LVL_RP, LVL_RD };
 
 #define ARB_WINS        (ARB_SETS + 1)  /* the OUT set may need two */
+#define ARB_CPU_CHS     3ULL            /* channels 0 CPU_S, 1 CPU_NS */
 #define ARB_PAGE        0x1000ULL
 
 struct NvtArbState {
@@ -171,8 +173,8 @@ static void arb_remap(NvtArbState *s)
 
     memory_region_transaction_begin();
     for (n = 0; n < ARB_SETS; n++) {
-        if (!arb_mask(s, n)) {
-            continue;
+        if (!(arb_mask(s, n) & ARB_CPU_CHS)) {
+            continue;                   /* it checks nothing the model has */
         }
         arb_range(s, n, &lo, &hi);
         if (n != ARB_OUT_SET) {

@@ -3918,14 +3918,21 @@ interrupt when INT_EN says so (the vendor ISR panics). The rest of the
 arbiter reads as zero as before, apart from the priorities and grant
 counts, which keep what is written.
 
-The DRAM sits behind the device's IOMMU region: pages no set watches for
-a requester translate straight to the DRAM, the rest to a region that
-checks each access, mapped at `0x40_0000_0000` in the system address
-space (TCG looks an I/O page up in the CPU's own address space, so a CPU
-with another one, the loader's boot core, would get the wrong region: it
-runs only in the secure world, which nothing protects against). With no
-set programmed (the stand-in, `-kernel`, the AArch32 boards) nothing
-changes. `test_na51103_arb` runs a program on an AArch32 core in secure
+The DRAM is mapped directly. Over it the board maps the arbiter's
+container (its MMIO 1, at DRAM address 0, a higher priority) holding up
+to seven windows, aliases of a region that checks each access and does
+the allowed ones on the DRAM: one over each IN set's range and, when the
+OUT set is on, one or two over all the DRAM outside its range, rounded
+out to pages. Only sets whose mask names a CPU channel (0 or 1) get a
+window, since the model checks no other requester. A change to a set
+moves, sizes or switches the windows in one memory transaction under the
+big lock (no IOMMU notifications into running TCG code, which crashed a
+vCPU thread now and then while BL31 set the protection up). Every access
+to a watched range goes through the checking region, but only CPU
+accesses are checked: device DMA there is done as it is, in accesses of
+at most 8 bytes. Code run from a watched range (BL31's own) runs one
+instruction a block, as TCG runs code from I/O. With no set programmed
+(the stand-in, `-kernel`, the AArch32 boards) nothing changes. `test_na51103_arb` runs a program on an AArch32 core in secure
 SVC that programs the sets, then reads and writes from the normal world;
 the NBD80N36RA dump boots through BL31 to Linux (PSCI, both CPUs) with
 no access logged.
