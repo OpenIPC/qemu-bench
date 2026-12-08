@@ -317,7 +317,8 @@ struct NvtVcap316State {
     uint32_t md_pscene[VCAP_CHS];   /* the reference frame's camera state */
     uint32_t field[VCAP_CHS];       /* interlaced: the field coming next */
     struct VcapMdCache *md_cache[VCAP_CHS]; /* not migrated: rebuilt */
-    struct VcapPicCache *pic_cache[VCAP_CHS * VCAP_PATHS]; /* likewise */
+    /* likewise; a path's, a field each (pic_cache_slot()) */
+    struct VcapPicCache *pic_cache[VCAP_CHS * VCAP_PATHS * 2];
     uint32_t regs[VCAP_SIZE / 4];
     uint32_t ts_base;           /* 0x6704 at ts_base_ns */
     int64_t ts_base_ns;
@@ -1174,14 +1175,47 @@ static void sd_plane(const uint8_t *src, uint32_t cw, uint32_t chh,
  * A path's luma is the same frame after frame for the test pattern without
  * the moving square and the privacy masks: only the pattern's chroma (flat:
  * the camera, the path and the frame counter) changes.  The luma is made
- * again only when a register it depends on changes.
+ * again only when a register it depends on changes.  Each field of a path
+ * has its own; a path the cache is not for drops its own; past
+ * PIC_CACHE_BYTES of cached planes a new picture is made each time.
  */
 #define PIC_KEY_WORDS       24
+#define PIC_CACHE_BYTES     (256u << 20)
 
 typedef struct VcapPicCache {
     uint32_t key[PIC_KEY_WORDS];
     Pic pc;
 } VcapPicCache;
+
+static VcapPicCache **pic_cache_slot(NvtVcap316State *s, int i, int f)
+{
+    return &s->pic_cache[i * 2 + (f & 1)];
+}
+
+static void pic_cache_drop(VcapPicCache **c)
+{
+    if (*c) {
+        pic_free(&(*c)->pc);
+        g_free(*c);
+        *c = NULL;
+    }
+}
+
+/* the bytes of the planes the caches hold */
+static size_t pic_cache_bytes(NvtVcap316State *s)
+{
+    size_t n = 0;
+    int i, k;
+
+    for (i = 0; i < ARRAY_SIZE(s->pic_cache); i++) {
+        for (k = 0; s->pic_cache[i] && k < 3; k++) {
+            if (s->pic_cache[i]->pc.p[k]) {
+                n += (size_t)s->pic_cache[i]->pc.w * s->pic_cache[i]->pc.h;
+            }
+        }
+    }
+    return n;
+}
 
 static void pic_cache_key(NvtVcap316State *s, int ch, int p, int i,
                           const VcapSrc *v, int f, uint32_t pw, uint32_t ph,
@@ -1248,24 +1282,30 @@ static bool vcap_picture(NvtVcap316State *s, int ch, int p, int i,
                          uint32_t pw, uint32_t ph, Pic *out)
 {
     uint32_t key[PIC_KEY_WORDS];
-    VcapPicCache *c = s->pic_cache[i];
+    VcapPicCache **slot = pic_cache_slot(s, i, f), *c = *slot;
     uint32_t tcy = *reg(s, CH(ch, 0x194 + p * 8));
 
     if (v->cam < 0 || v->scene || v->obj || vcap_path_masked(s, ch, p)) {
+        pic_cache_drop(slot);
         return vcap_picture_make(s, ch, p, i, v, f, cb, cr, pw, ph, out);
     }
     pic_cache_key(s, ch, p, i, v, f, pw, ph, key);
     if (!c || memcmp(c->key, key, sizeof(key))) {
-        if (!c) {
-            c = s->pic_cache[i] = g_new0(VcapPicCache, 1);
+        pic_cache_drop(slot);
+        if (pic_cache_bytes(s) + (size_t)pw * ph > PIC_CACHE_BYTES) {
+            return vcap_picture_make(s, ch, p, i, v, f, cb, cr, pw, ph, out);
         }
-        pic_free(&c->pc);
+        c = g_new0(VcapPicCache, 1);
         if (!vcap_picture_make(s, ch, p, i, v, f, cb, cr, pw, ph, &c->pc)) {
             g_free(c);
-            s->pic_cache[i] = NULL;
             return false;
         }
+        /* the luma is all it gives again */
+        g_free(c->pc.p[1]);
+        g_free(c->pc.p[2]);
+        c->pc.p[1] = c->pc.p[2] = NULL;
         memcpy(c->key, key, sizeof(key));
+        *slot = c;
     }
     pic_alloc(out, pw, ph);
     memcpy(out->p[0], c->pc.p[0], (size_t)pw * ph);
@@ -1888,12 +1928,8 @@ static void nvt_vcap316_reset(DeviceState *dev)
     for (ch = 0; ch < VCAP_CHS; ch++) {
         md_cache_free(&s->md_cache[ch]);
     }
-    for (ch = 0; ch < VCAP_CHS * VCAP_PATHS; ch++) {
-        if (s->pic_cache[ch]) {
-            pic_free(&s->pic_cache[ch]->pc);
-            g_free(s->pic_cache[ch]);
-            s->pic_cache[ch] = NULL;
-        }
+    for (ch = 0; ch < ARRAY_SIZE(s->pic_cache); ch++) {
+        pic_cache_drop(&s->pic_cache[ch]);
     }
     s->ts_base = 0;
     s->ts_base_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
