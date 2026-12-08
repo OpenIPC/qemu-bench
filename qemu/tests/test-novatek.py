@@ -4995,6 +4995,19 @@ def test_nt98332_vpe(qt):
           'scaled to the region',
           (qt.read(dst, 12), qt.read(dst + fw + 8, 4)),
           (b'\x10' * 8 + bytes([0, 2, 4, 6]), bytes([16, 18, 20, 22])))
+    # the same at x 9, an odd column: each chroma byte the plane its own
+    # column holds (Cb and Cr unequal), the bytes either side left alone
+    fill = crcb(b'\x40\x80')
+    job(frame + [(0x0008, 0), (0x0260, 0x00804010),
+                 (0x0550, fw), (0x0508, fh)])
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x001C, 0),
+                 (0x0308, src), (0x0800, 8), (0x0550, 4), (0x0508, 2),
+                 (0x0554, 16 << 16), (0x0510, 4 << 16),
+                 (0x0558, 4 << 16 | 9), (0x0514, 2 << 16)])
+    check('a result region at x 9: Y there, its chroma bytes by column',
+          (qt.read(dst + 8, 6), qt.read(dst + fw * fh + 8, 6)),
+          (bytes([0x10, 0, 2, 4, 6, 0x10]),
+           bytes([fill[0], 0x22, 0x11, 0x22, 0x11, fill[1]])))
     job([(0x0554, 0), (0x0510, 0), (0x0558, 0), (0x0514, 0)])
 
 
