@@ -18,6 +18,7 @@ On Xiongmai NVRs, xmuart=0 puts the kernel console on UART0
 import argparse
 import gzip
 import lzma
+import re
 import struct
 import sys
 import zlib
@@ -79,14 +80,24 @@ def find_env(data):
 
 
 def parse_env(data, start, i=None):
+    """The name=value strings from start up to the empty one. A bare name
+    among them -- OpenIPC's SigmaStar U-Boot has one, board_name, a string of
+    its own that the compiler placed inside the table's run -- is skipped;
+    anything else that is not name=value means this was not the table."""
     end = data.find(b"\0\0", start if i is None else i)
     env = {}
+    skipped = False
     for kv in data[start:end].split(b"\0"):
         if b"=" not in kv:
+            if re.fullmatch(rb"[A-Za-z0-9_.]+", kv):
+                skipped = True
+                continue
             return None
         k, v = kv.split(b"=", 1)
         env[k] = v
-    return env
+    # having skipped a bare name, ask for a table's worth of name=value to
+    # trust it; a run of plain assignments is taken however short
+    return env if env and (not skipped or len(env) >= 3) else None
 
 
 def main():
