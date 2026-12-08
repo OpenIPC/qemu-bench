@@ -3976,8 +3976,17 @@ Five DAIs, from the HDAL's `kdrv_audioio/nvt_audio.ko` (not stripped).
 After enabling a DMA the record and playback paths poll the "load done"
 status (`+0xC4` [19:0]) for a second; when it timed out, the HDAL's own
 watchdog (`gs`) took the media stack down. The model takes the queued
-buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
-16-bit, RX buffers filled with silence. Registers are in the file header.
+buffers on a DMA enable and completes them on a timer at the DAI's sample
+rate, RX buffers filled with silence. Registers are in the file header.
+A master DAI's rate is its clock over 256: PLL12 (368.64 MHz) over the
+CG's divider for it (`0x58` bytes 0..3 for the first four DAIs, `0x5C`
+byte 0 for the fifth; `clk_set_rate()` programs it: the vendor's 8 kHz
+I2S `0xB3`, 48 kHz HDMI `0x1D`); a slave's clocks come from the codec,
+which is not modelled, so it runs at the nominal 8 kHz the boards' codecs
+use. A buffer lasts as long as FMTCFG's format makes it (sample size,
+mono or stereo; a multi-channel record buffer holds one slot). Before, all
+of them ran at 8 kHz 16-bit mono: 48 kHz stereo HDMI played six times
+slower than real time and a stop could outwait the vendor's 5 s callback.
 
 The receiver stops with its DMA: CTRL bit 6 (RX DMA) going off takes bit
 14 (RX) off too. The vendor's record stop writes only bit 6 off (0x4041 ->
@@ -4013,7 +4022,7 @@ files and a tone, as on NA51068's FTSSP010s:
   channels interleaved);
 - `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
   TDM slot *k* at F × (*k* + 1) Hz, amplitude
-  0x2000, sampled at the nominal 8 kHz with its phase running on across
+  0x2000, sampled at the DAI's rate with its phase running on across
   buffers.
 
 The two paths the vendor module has code for but its kflow never uses

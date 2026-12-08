@@ -40,14 +40,16 @@
  * double-buffered: the driver queues the next one while the current one
  * runs, and each completion takes what is queued.  Here a DMA enable takes
  * the queued buffers at once (load done), and the buffers complete on a
- * timer at a nominal 8 kHz 16-bit mono per channel, the rate the vendor
- * boards record at; a completion uses the size registers as they are then
+ * timer at the DAI's sample rate (dai_fs(): a master's from its CG divider,
+ * a slave's the nominal 8 kHz the vendor boards' codecs run at) in the
+ * format FMTCFG gives (sample size, mono or stereo; a multi-channel record
+ * buffer one slot); a completion uses the size registers as they are then
  * (the drivers queue buffers of one size).  There is no codec behind it
  * and no host audio:
  *
  *   "tone-hz"  RX buffers are a tone, s16le, multi-channel buffer k at
  *              tone-hz x (k + 1) Hz (the single RX buffer at tone-hz),
- *              sampled at the nominal 8 kHz and amplitude 0x2000; the
+ *              sampled at the sample rate and amplitude 0x2000; the
  *              phase runs on across buffers.  0 (the default): silence
  *   "tx-file"  the DAI's output -- every TX buffer that completes, as the
  *              guest laid it out -- is appended to this file (the
@@ -117,6 +119,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "hw/misc/nvt-cg.h"
 #include <math.h>
 
 #define TYPE_NVT_DAI "nvt-dai"
@@ -173,7 +176,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtDaiState, NVT_DAI)
 #define STS1_LB_STOP        (1u << 8)
 
 #define DAI_SIZE_MASK       0x7FFFF     /* words */
-#define DAI_BYTES_PER_SEC   16000       /* 8 kHz, 16-bit, one channel */
+#define DAI_NOMINAL_FS      8000        /* a slave's, or without the CG */
+#define DAI_TXFMT           0x10        /* TX1 [15:0] */
+#define DAI_RXFMT           0x14
+#define FMT_PCMLEN(f)       (((f) >> 8) & 3)
 #define DAI_MIN_PERIOD_NS   (1 * SCALE_MS)
 #define DAI_LB_FIFO         0x10000     /* bytes of output for the loopback */
 
@@ -196,6 +202,8 @@ struct NvtDaiState {
 
     uint32_t tone_hz;
     char *tx_file;
+    DeviceState *cg;            /* the clock generator: the DAI clock */
+    uint32_t cg_dai;            /* which of its DAI dividers */
     FILE *tx_fp;
 };
 
@@ -243,11 +251,73 @@ static int rx_first(NvtDaiState *s)
     return s->ch0_tx || !buf_bytes(s, DAI_RXM_SIZE(0)) ? 1 : 0;
 }
 
-/* The time one buffer of len bytes takes at the nominal rate. */
-static int64_t buf_period_ns(uint32_t len)
+/*
+ * The sample rate: a master's clock is the CG's DAI clock, 256 x fs
+ * (nvt_cg_dai_clock(): PLL12 over the DAI's divider, what the drivers'
+ * clk_set_rate() programs -- the vendor's 8 kHz I2S 0xB3, 48 kHz HDMI
+ * 0x1D); a slave (I2SCONFIG bit 0) takes its clocks from the codec,
+ * which is not modelled: the nominal 8 kHz, as before without a CG.
+ */
+static uint32_t dai_fs(NvtDaiState *s)
 {
-    return MAX((int64_t)len * NANOSECONDS_PER_SECOND / DAI_BYTES_PER_SEC,
+    static const uint32_t rates[] = {
+        8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000,
+        96000,
+    };
+    uint64_t clk, fs;
+    uint32_t best = DAI_NOMINAL_FS, i;
+
+    if (!s->cg || (*reg(s, DAI_I2SCONFIG) & I2S_SLAVE)) {
+        return DAI_NOMINAL_FS;
+    }
+    clk = nvt_cg_dai_clock(s->cg, s->cg_dai);
+    fs = clk / 256;
+    if (fs < 7000 || fs > 100000) {
+        return DAI_NOMINAL_FS;          /* not a divider for audio */
+    }
+    for (i = 0; i < ARRAY_SIZE(rates); i++) {
+        if (llabs((int64_t)fs - rates[i]) < llabs((int64_t)fs - best)) {
+            best = rates[i];
+        }
+    }
+    return best;
+}
+
+/*
+ * Bytes a second a format field (FMTCFG: [1:0] sound mode, [9:8] sample
+ * size, bit 11 DRAM mono) moves at the sample rate; a field never written
+ * is 16-bit mono.
+ */
+static uint64_t fmt_bps(NvtDaiState *s, uint32_t fmt)
+{
+    uint32_t bytes = FMT_PCMLEN(fmt) == 2 ? 4 : 2;
+    uint32_t ch = !fmt || (fmt & FMT_DRAM_MONO) || (fmt & 3) >= 2 ? 1 : 2;
+
+    return (uint64_t)dai_fs(s) * bytes * ch;
+}
+
+/* The time a buffer of len bytes lasts at bps bytes a second. */
+static int64_t buf_period_ns(uint32_t len, uint64_t bps)
+{
+    return MAX((int64_t)muldiv64(len, NANOSECONDS_PER_SECOND, bps),
                DAI_MIN_PERIOD_NS);
+}
+
+static uint64_t tx_bps(NvtDaiState *s)
+{
+    return fmt_bps(s, *reg(s, DAI_TXFMT) & 0xFFFF);
+}
+
+/* a record buffer: a multi-channel one holds one slot, mono */
+static uint64_t rx_bps(NvtDaiState *s, uint32_t mask)
+{
+    uint32_t fmt = *reg(s, DAI_RXFMT) & 0xFFFF;
+
+    if (mask == 1 && !buf_bytes(s, DAI_RXM_SIZE(0)) &&
+        buf_bytes(s, DAI_RX_SIZE(0))) {
+        return fmt_bps(s, fmt);
+    }
+    return (uint64_t)dai_fs(s) * (FMT_PCMLEN(fmt) == 2 ? 4 : 2);
 }
 
 /*
@@ -344,12 +414,13 @@ static void rx_fill(NvtDaiState *s, int k, hwaddr addr, uint32_t len)
 {
     int16_t buf[2048];
     int slot = MAX(k - rx_first(s), 0);
+    uint32_t fs = dai_fs(s);
 
     while (len) {
         uint32_t n = MIN(len, sizeof(buf)), i;
 
         for (i = 0; i < n / 2; i++) {
-            double t = (double)s->rx_phase[k]++ / (DAI_BYTES_PER_SEC / 2);
+            double t = (double)s->rx_phase[k]++ / fs;
 
             buf[i] = s->tone_hz ?
                 cpu_to_le16((int16_t)(0x2000 * sin(2 * M_PI * s->tone_hz *
@@ -481,7 +552,7 @@ static void tx_cut(NvtDaiState *s)
     if (left <= 0) {
         return;
     }
-    bytes = muldiv64(left, DAI_BYTES_PER_SEC, NANOSECONDS_PER_SECOND) & ~1ull;
+    bytes = muldiv64(left, tx_bps(s), NANOSECONDS_PER_SECOND) & ~1ull;
     s->lb_count -= MIN(bytes, s->lb_count);
 }
 
@@ -517,7 +588,7 @@ static void nvt_dai_rx_arm(NvtDaiState *s)
 
     if (rx_running(s) && len && !timer_pending(s->rx_timer)) {
         timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  buf_period_ns(len));
+                  buf_period_ns(len, rx_bps(s, rx_channels(s))));
     }
 }
 
@@ -545,7 +616,7 @@ static void nvt_dai_rx_tick(void *opaque)
     nvt_dai_rx_load(s);
     nvt_dai_update_irq(s);
     timer_mod(s->rx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              buf_period_ns(len));
+              buf_period_ns(len, rx_bps(s, mask)));
 }
 
 static void nvt_dai_tx_tick(void *opaque)
@@ -575,7 +646,7 @@ static void nvt_dai_tx_tick(void *opaque)
     tx_output(s, tx_playing(s), false, true);
     nvt_dai_update_irq(s);
     timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-              buf_period_ns(len));
+              buf_period_ns(len, tx_bps(s)));
 }
 
 /* Start the TX clock: a running transmitter with a buffer to play. */
@@ -594,7 +665,7 @@ static void nvt_dai_tx_arm(NvtDaiState *s)
         /* the clock starts: the buffers in use play from now on */
         tx_output(s, tx_playing(s), false, true);
         timer_mod(s->tx_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  buf_period_ns(len));
+                  buf_period_ns(len, tx_bps(s)));
     }
 }
 
@@ -608,7 +679,7 @@ static bool lb_stereo(NvtDaiState *s)
 /* a loopback buffer of len bytes lasts as long as the output it holds */
 static int64_t lb_period_ns(NvtDaiState *s, uint32_t len)
 {
-    return buf_period_ns(lb_stereo(s) ? len / 2 : len);
+    return buf_period_ns(len, (uint64_t)dai_fs(s) * 2 * (lb_stereo(s) ? 2 : 1));
 }
 
 /* Take the queued loopback buffer: the "in use" address follows, load. */
@@ -861,6 +932,8 @@ static void nvt_dai_unrealize(DeviceState *dev)
 static const Property nvt_dai_properties[] = {
     DEFINE_PROP_UINT32("tone-hz", NvtDaiState, tone_hz, 0),
     DEFINE_PROP_STRING("tx-file", NvtDaiState, tx_file),
+    DEFINE_PROP_LINK("cg", NvtDaiState, cg, TYPE_DEVICE, DeviceState *),
+    DEFINE_PROP_UINT32("cg-dai", NvtDaiState, cg_dai, 0),
 };
 
 /*

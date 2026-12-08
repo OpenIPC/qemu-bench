@@ -4243,12 +4243,15 @@ def test_na51103_dai_vendor(qemu, tmp):
 def test_na51103_dai_sessions_rate(qemu, tmp):
     """nvt-dai: the receiver stops with its DMA (the vendor's record stop
     writes only RX DMA off, CTRL 0x4041 -> 0x4001, and its next record
-    start refuses while RX, bit 14, reads 1), so a second recording runs."""
-    print('nt98332: nvt-dai RX stop, two recordings')
+    start refuses while RX, bit 14, reads 1), so a second recording runs;
+    and a master DAI runs at the rate of its CG divider (PLL12 368.64 MHz
+    over 0x58 byte n + 1 = 256 fs: 0xB3 8 kHz, 0x1D 48 kHz), a slave at
+    the nominal 8 kHz."""
+    print('nt98332: nvt-dai RX stop, two recordings, the CG\'s sample rate')
     prefix = os.path.join(tmp, 'nt98332-rate')
     qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
                ['-global', 'nvt-dai.tone-hz=500'])
-    dai = NA51103_DAI0
+    dai, cg = NA51103_DAI0, 0x2F0020000
     try:
         n = 400
         buf = 0x1000000
@@ -4268,6 +4271,31 @@ def test_na51103_dai_sessions_rate(qemu, tmp):
         check('RX DMA off takes RX off (0x4001 reads 0x0001); the second '
               'recording records too', rec, [True, 1, True, 1])
 
+        # 48 kHz on DAI0 (divider 0x1D), stereo 16-bit: 1920 bytes = 10 ms
+        cgw = qt.readl(cg + 0x58)
+        qt.writel(cg + 0x58, (cgw & ~0xFF) | 0x1D)
+        qt.writel(dai + 0x10, 1 | 1 << 8)           # TX1 stereo, 16-bit
+        pcm = struct.pack('<960h', *[(i * 37) & 0x7FFF for i in range(960)])
+        qt.write(buf, pcm)
+        qt.writel(dai + 0x100, buf)
+        qt.writel(dai + 0x110, len(pcm) // 4)
+        qt.writel(dai + 0x00, 0x1011)
+        qt.step(9 * 1000 * 1000)
+        early = qt.readl(dai + 0x28) & 1
+        qt.step(2 * 1000 * 1000)
+        check('48 kHz stereo (CG 0x58 0x1D): a 1920-byte buffer is done '
+              'after 10 ms, not before', (early, qt.readl(dai + 0x28) & 1),
+              (0, 1))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        # the same as a slave: the nominal 8 kHz, 60 ms
+        qt.writel(dai + 0x08, 1)
+        qt.writel(dai + 0x00, 0x1011)
+        qt.step(55 * 1000 * 1000)
+        check('a slave (I2SCONFIG bit 0) at the nominal 8 kHz: not done '
+              'after 55 ms', qt.readl(dai + 0x28) & 1, 0)
+        qt.writel(dai + 0x00, 0)
+        qt.writel(cg + 0x58, cgw)
     finally:
         qt.close(graceful=True)
 

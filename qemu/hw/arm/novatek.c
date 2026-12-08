@@ -4305,7 +4305,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     /* the A53s; one more CPU slot is the real loader's boot core */
     unsigned int smp_cpus = MIN(machine->smp.cpus, m->a53s);
     qemu_irq pic[NA51103_NUM_SPI];
-    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb;
+    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb, *cg;
     NvtXmChips xc;
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
@@ -4479,6 +4479,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     qdev_prop_set_uint8(dev, "layout", m->cg_layout);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_CG_BASE, 1);
+    cg = dev;
 
     /* Twelve words per GPIO array, so DIR/SET/CLR at 0x30/0x60/0x90 */
     dev = qdev_new("nvt-gpio");
@@ -4903,6 +4904,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
 
             qdev_prop_set_string(dai, "tx-file", f);
         }
+        /* its clock: the CG's DAI divider n (the tree's order) */
+        object_property_set_link(OBJECT(dai), "cg", OBJECT(cg), &error_fatal);
+        qdev_prop_set_uint32(dai, "cg-dai", n);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dai), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dai), 0, na51103_dais[n].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dai), 0, pic[na51103_dais[n].irq]);
