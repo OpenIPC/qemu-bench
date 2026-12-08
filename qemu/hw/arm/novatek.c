@@ -4774,17 +4774,33 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         }
         dev = qdev_new("nvt-media");
         qdev_prop_set_string(dev, "engine", "venc");
-        qdev_prop_set_uint32(dev, "size", 0x8000 - codec);
+        /*
+         * the register file stays 0x8000 bytes, the size migration streams
+         * from before the move carry; its first 0x8000 - codec show at
+         * +codec
+         */
+        qdev_prop_set_uint32(dev, "size", 0x8000);
         /* SCE sources: the stand-in nvt-vcap316 writes (nvt-sce.h) */
         qdev_prop_set_bit(dev, "sce-standin", true);
         qdev_prop_set_bit(dev, "venc-fast", nms->venc_fast);
         object_property_add_child(OBJECT(machine), n ? "venc2" : "venc",
                                   OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e.base + codec, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e.irq]);
         if (!codec) {
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e.base, 1);
             continue;
+        }
+        {
+            MemoryRegion *at = g_new(MemoryRegion, 1);
+
+            memory_region_init_alias(at, OBJECT(machine),
+                                     n ? "venc2-codec" : "venc-codec",
+                                     sysbus_mmio_get_region(
+                                         SYS_BUS_DEVICE(dev), 0),
+                                     0, 0x8000 - codec);
+            memory_region_add_subregion_overlap(get_system_memory(),
+                                                e.base + codec, at, 1);
         }
         if (nms->venc_no_alias) {
             dev = qdev_new("hisi-regbank");

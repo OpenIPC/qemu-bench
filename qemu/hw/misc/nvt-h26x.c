@@ -2620,9 +2620,14 @@ static void osd_windows(const uint32_t *osd, bool chroma, unsigned w,
             row = g_malloc(lofs);
         }
         for (r = 0; r < wht; r++) {
-            if (row) {
-                dma_memory_read(&address_space_memory, gaddr + (hwaddr)r * lofs,
-                                row, lofs, MEMTXATTRS_UNSPECIFIED);
+            if (row && dma_memory_read(&address_space_memory,
+                                       gaddr + (hwaddr)r * lofs, row, lofs,
+                                       MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+                /* an unreadable row of the graphic is not drawn */
+                qemu_log_mask(LOG_GUEST_ERROR, "nvt-h26x: OSD window %u "
+                              "row %u at 0x%" HWADDR_PRIx " unreadable\n",
+                              i, r, gaddr + (hwaddr)r * lofs);
+                continue;
             }
             for (x = 0; x < ww; x++) {
                 unsigned px = x0 + x, py = y0 + r;
