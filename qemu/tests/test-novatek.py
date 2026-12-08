@@ -10322,7 +10322,7 @@ def test_nt98323_gm2d(qemu, tmp):
         qt.writel(NA51068_GICD + 0x100 + (gic_on // 32) * 4,
                   1 << (gic_on % 32))
         run(target(64, 32, 5, 2) +
-            [(0x2C, 0xFF345678), (0x04, 0x00010002), (0x24, 2 << 16 | 4),
+            [(0x2C, 0x345678FF), (0x04, 0x00010002), (0x24, 2 << 16 | 4),
              (0x28, 9 << 16 | 19), (0x80000020, 2), (0xC0000080, 0)])
         px = struct.unpack('<2048H', qt.read(tgt, 64 * 32 * 2))
         check('GM2D fill: corners in, neighbours out',
@@ -10333,6 +10333,28 @@ def test_nt98323_gm2d(qemu, tmp):
         check('GM2D: INTERRUPT = 2 acknowledges', na51068_pending(qt, 22),
               False)
         check('GM2D: STATUS idle', qt.readl(NA51068_GM2D + 0xFC), 0)
+
+        # DRAW_COLOR is RGBA: the SDK libgm2d's words for HDAL ARGB8888
+        # 0x80123456 (rotated left by 8) and ARGB1555 pixel 0x1F00 / 0x1F1F
+        # (channels << 3), its rect-8888-solid / rect-1555-solid /
+        # line-1555-slant lists
+        qt.write(tgt, bytes(64 * 32 * 4))
+        run(target(16, 4, 3, 4) +
+            [(0x2C, 0x12345680), (0x04, 0x00010002), (0x24, 0),
+             (0x28, 1 << 16 | 3), (0x80000020, 2), (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        argb8 = struct.unpack('<I', qt.read(tgt, 4))[0]
+        qt.write(tgt, bytes(64 * 32 * 2))
+        p1555 = []
+        for word in (0x38C00000, 0x38C0F800):
+            run(target(16, 4, 5, 2) +
+                [(0x2C, word), (0x04, 0x00010002), (0x24, 0),
+                 (0x28, 1 << 16 | 3), (0x80000020, 2), (0xC0000080, 0)])
+            qt.writel(NA51068_GM2D + 0xF8, 2)
+            p1555.append(struct.unpack('<H', qt.read(tgt, 2))[0])
+        check('GM2D: DRAW_COLOR read as RGBA8888 (SDK words 0x12345680, '
+              '0x38C00000, 0x38C0F800 -> ARGB8888 0x80123456, ARGB1555 '
+              '0x1F00, 0x1F1F)', (argb8, p1555), (0x80123456, [0x1F00, 0x1F1F]))
 
         # ARGB8888 16x8 source, rotation 1 with (0,0) at the bottom left
         qt.write(src, b''.join(struct.pack('<I', 0xFF000000 | y << 8 | x)

@@ -33,7 +33,7 @@
  *           CLIPMAX (0x18 / 0x1C, y << 16 | x, max exclusive); BLEND
  *           (0x04) DirectFB factors, [15:0] source, [31:16] destination
  *   DRAW_CMD 1 line, 2 filled rectangle, 3 pixel: STARTXY / ENDXY (0x24 /
- *           0x28, y << 16 | x, inclusive), COLOR (0x2C) ARGB8888
+ *           0x28, y << 16 | x, inclusive), COLOR (0x2C) RGBA8888
  *   BLIT_CMD [3:0] the source's format, [22:20] rotation, [24:23] /
  *           [26:25] horizontal / vertical scaling (any non-zero: scaled):
  *           source SRCADDR (0x34), SRCRESOL (0x38, h << 16 | w),
@@ -56,9 +56,12 @@
  * The GM813x's think2d (hw/display/gm-2d.c) is the same engine family;
  * this model differs where NA51068's library says otherwise: DSTADDR is
  * where source pixel (0, 0) lands (libgm2d moves it with the rotation;
- * gm-2d takes it as the box's top-left), DRAW_COLOR is ARGB8888 (libgm2d
- * passes the HDAL's ARGB colour through; gm-2d reads RGBA), and lists
- * also carry the SSCA's registers.
+ * gm-2d takes it as the box's top-left), and lists also carry the SSCA's
+ * registers.  DRAW_COLOR is RGBA8888, R in [31:24] and A in [7:0], as in
+ * gm-2d: the SDK's libgm2d, recorded through /proc/gm2d/dm_buf_flag,
+ * writes an HDAL ARGB8888 colour rotated left by 8 (0x80123456 ->
+ * 0x12345680) and an ARGB1555 one (its low 16 bits, a pixel) as that
+ * pixel's channels widened by << 3 (0x1F00 -> 0x38C00000).
  *
  * Not modelled: colour keys, the foreground colour, line styles, ROPs,
  * the shader registers, the YUV swap register 0x144 beyond the UYVY copy.
@@ -374,7 +377,7 @@ static void gm2d_draw(NvtGm2dState *s)
     uint32_t cmd = r32(s, R_DRAW_CMD), c = r32(s, R_COLOR);
     int x0 = r32(s, R_START) & 0xFFFF, y0 = r32(s, R_START) >> 16;
     int x1 = r32(s, R_END) & 0xFFFF, y1 = r32(s, R_END) >> 16;
-    uint8_t argb[4] = { c >> 24, c >> 16, c >> 8, c }, yuv[3];
+    uint8_t argb[4] = { c, c >> 24, c >> 16, c >> 8 }, yuv[3];  /* RGBA */
     Gm2dSurf t;
     int x, y;
 

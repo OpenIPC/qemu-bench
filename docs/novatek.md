@@ -3008,7 +3008,12 @@ runs libgm2d's command lists -- fills, lines, pixels, blits with
 rotation, scaling and format conversion -- and writes the SSCA's
 registers from them; the SSCA (`0xFD500000`, SPI 28, `nvt-engine`
 work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
-`docs/gm2d.md`).
+`docs/gm2d.md`). A draw's colour (`0x2C`) is RGBA8888, R in [31:24], A
+in [7:0], as the SDK's libgm2d writes it (its lists, recorded through
+`/proc/gm2d/dm_buf_flag`: HDAL ARGB8888 `0x80123456` as `0x12345680`,
+an ARGB1555 pixel `0x1F00` as `0x38C00000`); the model read it as ARGB
+before, so the SDK library's solid rectangles and lines came out in the
+wrong colours.
 
 The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
 `0x1C` bits 0 and 2 set at the end, written back to clear, the line high
