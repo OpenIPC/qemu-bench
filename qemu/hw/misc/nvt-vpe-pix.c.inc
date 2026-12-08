@@ -703,9 +703,9 @@ static int vpe_mean3(const uint8_t *p, uint32_t w, uint32_t h, int x, int y)
     int sum = 0, dx, dy;
 
     if (x >= 1 && y >= 1 && x + 1 < (int)w && y + 1 < (int)h) {
-        const uint8_t *q = p + (size_t)(y - 1) * w + x - 1;
+        for (dy = -1; dy <= 1; dy++) {
+            const uint8_t *q = p + (size_t)(y + dy) * w + x - 1;
 
-        for (dy = 0; dy < 3; dy++, q += w) {
             sum += q[0] + q[1] + q[2];
         }
         return (sum + 4) / 9;
