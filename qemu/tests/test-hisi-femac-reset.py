@@ -38,11 +38,14 @@ at every poll without looking at RX_READY:
 The frames for that are slirp's ARP replies: it answers each request at
 once, inside the transmit, and with no buffer posted both replies wait in
 the queue together.  A socket backend cannot do that: it stops reading
-after one frame is queued.
+after one frame is queued.  The requests ask for two different slirp
+addresses, the host and its DNS server, so each buffer is checked for the
+reply it should hold, not just for an ARP reply.  A QEMU built without
+slirp skips these checks.
 
     python3 qemu/tests/test-hisi-femac-reset.py [--qemu PATH]
 """
-import argparse, os, socket, sys, time
+import argparse, os, socket, subprocess, sys, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -187,49 +190,72 @@ def dma_checks(qemu, check):
         host.close()
 
 
-# slirp's default network: the guest 10.0.2.15, the host 10.0.2.2.
+# slirp's default network: the guest 10.0.2.15; slirp answers ARP for the
+# host, 10.0.2.2, and its DNS server, 10.0.2.3.
 GUEST_MAC = b'\x52\x54\x00\x12\x34\x56'
-ARP_REQUEST = (b'\xff' * 6 + GUEST_MAC + b'\x08\x06' +
-               b'\x00\x01\x08\x00\x06\x04\x00\x01' + GUEST_MAC +
-               bytes([10, 0, 2, 15]) + b'\x00' * 6 + bytes([10, 0, 2, 2]))
-ARP_REQUEST += b'\x00' * (60 - len(ARP_REQUEST))
+HOST, DNS = bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3])
+
+
+def arp_request(target):
+    f = (b'\xff' * 6 + GUEST_MAC + b'\x08\x06' +
+         b'\x00\x01\x08\x00\x06\x04\x00\x01' + GUEST_MAC +
+         bytes([10, 0, 2, 15]) + b'\x00' * 6 + target)
+    return f + b'\x00' * (60 - len(f))
+
+
+def is_arp_reply(frame, sender):
+    """An ARP reply (ethertype 0x0806, opcode 2) from sender."""
+    return (frame[12:14] == b'\x08\x06' and frame[20:22] == b'\x00\x02' and
+            frame[28:32] == sender)
+
+
+def has_slirp(qemu):
+    out = subprocess.run([qemu, '-M', 'none', '-netdev', 'help'],
+                         capture_output=True, text=True).stdout
+    return 'user' in out.split()
+
+
 TX_BUF = RAM + 0x0102_0000
 
 
 def rxq_checks(qemu, check):
     """RX depth 1, as the vendor U-Boot drivers program it."""
+    if not has_slirp(qemu):
+        print('skip RX queue checks: this QEMU has no slirp (-netdev user)')
+        return
     q = QTest(qemu, MACHINE, extra=('-nic', 'user,model=hisi-femac'))
     bufs = [RAM + 0x0103_0000 + i * 0x1000 for i in range(5)]
     try:
         q.writel(MAC_SET, 1600)
         q.writel(QLEN_SET, (1 << 8) | 1)       # RX depth 1, TX depth 1
-        q.write(TX_BUF, ARP_REQUEST)
         for b in bufs:
             q.write(b, SENTINEL)
 
-        def arp():                              # slirp answers inside the write
+        # slirp answers inside the transmit's register write
+        def arp(target):
+            req = arp_request(target)
+            q.write(TX_BUF, req)
             q.writel(EQ_ADDR, TX_BUF)
-            q.writel(EQFRM_LEN, len(ARP_REQUEST) + 4)
+            q.writel(EQFRM_LEN, len(req) + 4)
 
-        def got_reply(b, wait):
-            if not wait_until_written(q, b, wait):
-                return False
-            f = q.read(b, 42)
-            return f[12:14] == b'\x08\x06' and f[20:22] == b'\x00\x02'
+        def got_reply(b, sender, wait):
+            return (wait_until_written(q, b, wait) and
+                    is_arp_reply(q.read(b, 42), sender))
 
-        def done():                             # what the driver does with a frame
+        # what the driver does with a frame it took
+        def done():
             q.readl(IQFRM_DES)
             q.writel(GLB_IRQ_RAW, IRQ_RX_RDY | IRQ_MULTI_RXRDY)
 
         # Two replies queued together, no buffer posted.
-        arp()
-        arp()
+        arp(HOST)
+        arp(DNS)
         q.writel(IQ_ADDR, bufs[0])
-        check(got_reply(bufs[0], 5.0),
+        check(got_reply(bufs[0], HOST, 5.0),
               'control: the first queued ARP reply lands in the posted buffer')
         done()
         q.writel(IQ_ADDR, bufs[1])
-        check(got_reply(bufs[1], 5.0),
+        check(got_reply(bufs[1], DNS, 5.0),
               'the second reply queued with it is kept for the next buffer')
         done()
 
@@ -238,14 +264,15 @@ def rxq_checks(qemu, check):
         check(not (q.readl(ADDRQ_STAT) & ADDRQ_RX_READY),
               'one buffer posted fills a queue of depth 1 (RX_READY clear)')
         q.writel(IQ_ADDR, bufs[3])              # dropped: the queue is full
-        arp()
-        check(got_reply(bufs[2], 5.0), 'the next reply lands in that buffer')
+        arp(HOST)
+        check(got_reply(bufs[2], HOST, 5.0),
+              'the next reply lands in that buffer')
         done()
-        arp()
+        arp(DNS)
         check(not wait_until_written(q, bufs[3], 1.0),
               'no DMA into a buffer posted to a full queue')
         q.writel(IQ_ADDR, bufs[4])
-        check(got_reply(bufs[4], 5.0),
+        check(got_reply(bufs[4], DNS, 5.0),
               'that reply waits for the next buffer posted')
     finally:
         q.close()
