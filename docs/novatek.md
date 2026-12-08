@@ -3178,13 +3178,15 @@ a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
 - Chroma, from W x H on: the chroma pairs interleaved in the chip's order
   (NV21 on NA51068: Cr at even, Cb at odd bytes; see "YUV 4:2:0 chroma
   order"), a chroma line for two luma lines, in 16x8 tiles of 128
-  bytes -- 8 chroma lines of 16 bytes, the CbCr of a 16x16 luma tile --
+  bytes -- 8 chroma lines of 16 bytes, the chroma pairs of a 16x16 luma
+  tile --
   in raster order, a row of tiles W x 8 bytes. Chroma line c (luma lines
-  2c and 2c + 1), byte x (x even: Cb of pixels x, x + 1) is at
+  2c and 2c + 1), byte x (x even: the pair's first sample for pixels x,
+  x + 1, Cr with `yuv420-nv21` on NA51068, Cb with NV12) is at
   `W * H + (c / 8) * W * 8 + (x / 16) * 128 + (c % 8) * 16 + x % 16`.
 
 So a 16x16 macroblock is two contiguous blocks: 256 bytes of luma, 128 of
-CbCr. Who uses it here: NA51068's VPE321 reads a source so (source
+chroma pairs. Who uses it here: NA51068's VPE321 reads a source so (source
 format 5) and writes an output copy so when the copy's `+0x04` [9:8 + 2 d]
 is 1 (`nvt-engine`, `pic_off()` in `nvt-vpe-pix.c.inc`); NA51068's JPEG
 encoder reads its source so when FRAMEINFO1 (`0x200A4`) bit 29 is set --
