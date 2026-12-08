@@ -197,10 +197,22 @@ static void nvt_lcd300_drain(NvtLcd300State *s)
         return;
     }
     qemu_mutex_lock(&s->lock);
-    while (s->busy_work || s->work) {
-        qemu_cond_wait(&s->idle, &s->lock);
+    if (s->busy_work || s->work) {
+        /*
+         * without the big lock: the worker's DMA may reach an I/O region
+         * (a guest's address), which takes it
+         */
+        qemu_mutex_unlock(&s->lock);
+        bql_unlock();
+        qemu_mutex_lock(&s->lock);
+        while (s->busy_work || s->work) {
+            qemu_cond_wait(&s->idle, &s->lock);
+        }
+        qemu_mutex_unlock(&s->lock);
+        bql_lock();
+    } else {
+        qemu_mutex_unlock(&s->lock);
     }
-    qemu_mutex_unlock(&s->lock);
     nvt_lcd300_work_back(s);
 }
 
@@ -1066,14 +1078,18 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
 #define WB_FMT_YUV422       0
 #define WB_FMT_YUV420       1
 
-/* a frame's write-back would write something */
+/*
+ * a frame's write-back would write something (a format not modelled
+ * writes nothing: the frame ends in the timer, which logs it once)
+ */
 static bool nvt_lcd300_wb_on(NvtLcd300State *s)
 {
-    uint32_t size = *reg(s, LCD_WB_SIZE);
+    uint32_t size = *reg(s, LCD_WB_SIZE), fmt = *reg(s, LCD_WB_FMT) & 3;
 
     return (*reg(s, LCD_WB_CTRL) & WB_EN) &&
            (*reg(s, LCD_VTC_CTRL) & VTC_EN) && *reg(s, LCD_WB_ADDR) &&
-           (size & 0x1FFF) && ((size >> 16) & 0x1FFF);
+           (size & 0x1FFF) && ((size >> 16) & 0x1FFF) &&
+           (fmt == WB_FMT_YUV422 || fmt == WB_FMT_YUV420);
 }
 
 static void nvt_lcd300_write_back(NvtLcd300State *s)

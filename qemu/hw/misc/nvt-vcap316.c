@@ -1887,7 +1887,9 @@ static void vcap_work_run(NvtVcap316State *s, VcapWork *w)
 
     /* the picture caches are the device's: the worker keeps them */
     if (view != s) {
+        qemu_mutex_lock(&s->lock);
         memcpy(view->pic_cache, s->pic_cache, sizeof(s->pic_cache));
+        qemu_mutex_unlock(&s->lock);
     }
     for (p = 0; p < VCAP_PATHS; p++) {
         i = w->ch * VCAP_PATHS + p;
@@ -1896,7 +1898,9 @@ static void vcap_work_run(NvtVcap316State *s, VcapWork *w)
         }
     }
     if (view != s) {
+        qemu_mutex_lock(&s->lock);
         memcpy(s->pic_cache, view->pic_cache, sizeof(s->pic_cache));
+        qemu_mutex_unlock(&s->lock);
     }
 }
 
@@ -1989,16 +1993,37 @@ static void *vcap_worker(void *opaque)
 }
 
 /* wait for the worker to finish what it has, then take it back */
-static void vcap_drain(NvtVcap316State *s)
+/*
+ * Wait until the worker is done with its field (all: and with those
+ * queued), without the big lock: its DMA may reach an I/O region (a
+ * guest's address), which takes it.
+ */
+static void vcap_wait_worker(NvtVcap316State *s, bool all)
 {
     if (!s->started) {
         return;
     }
     qemu_mutex_lock(&s->lock);
-    while (s->busy_work || !QSIMPLEQ_EMPTY(&s->todo)) {
-        qemu_cond_wait(&s->idle, &s->lock);
+    if (s->busy_work || (all && !QSIMPLEQ_EMPTY(&s->todo))) {
+        qemu_mutex_unlock(&s->lock);
+        bql_unlock();
+        qemu_mutex_lock(&s->lock);
+        while (s->busy_work || (all && !QSIMPLEQ_EMPTY(&s->todo))) {
+            qemu_cond_wait(&s->idle, &s->lock);
+        }
+        qemu_mutex_unlock(&s->lock);
+        bql_lock();
+    } else {
+        qemu_mutex_unlock(&s->lock);
     }
-    qemu_mutex_unlock(&s->lock);
+}
+
+static void vcap_drain(NvtVcap316State *s)
+{
+    if (!s->started) {
+        return;
+    }
+    vcap_wait_worker(s, true);
     vcap_work_back(s);
 }
 
@@ -2098,9 +2123,9 @@ static void vcap_vi_tick(void *opaque)
         vcap_vi_arm(s, ch);
         return;
     }
-    w->view = g_memdup2(s, sizeof(*s));
     s->inflight[ch]++;
     qemu_mutex_lock(&s->lock);
+    w->view = g_memdup2(s, sizeof(*s));     /* the worker's fields too */
     QSIMPLEQ_INSERT_TAIL(&s->todo, w, next);
     qemu_cond_signal(&s->wake);
     qemu_mutex_unlock(&s->lock);
@@ -2191,6 +2216,8 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
         break;
     case GCTRL1:
         if (*reg(s, w) & GCTRL1_DMA_STOP) {
+            /* stopped: the fields out are written first, nothing after */
+            vcap_drain(s);
             *reg(s, FLAG_DMA) |= FLAG_DMA_STOPPED;
         }
         *reg(s, w) &= ~GCTRL1_SINGLE_FIRE;
@@ -2205,7 +2232,23 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
         break;
     case PATH_STOP0:
     case PATH_STOP1:
-        /* a stopped path drops the frame it has in flight */
+        /*
+         * a stopped path drops the frame it has in flight: its fields
+         * queued are not written, the one on the worker is waited for
+         */
+        if (s->started) {
+            VcapWork *q;
+
+            qemu_mutex_lock(&s->lock);
+            QSIMPLEQ_FOREACH(q, &s->todo, next) {
+                if (q->ch >= (w - PATH_STOP0) * 2 &&
+                    q->ch < (w - PATH_STOP0) * 2 + 8) {
+                    q->paths &= ~(*reg(s, w) >> ((q->ch % 8) * 4) & 0xF);
+                }
+            }
+            qemu_mutex_unlock(&s->lock);
+            vcap_wait_worker(s, false);
+        }
         for (ch = (w - PATH_STOP0) * 2; ch < (w - PATH_STOP0) * 2 + 8; ch++) {
             for (p = 0; p < VCAP_PATHS; p++) {
                 if (*reg(s, w) & (1u << ((ch % 8) * 4 + p))) {
