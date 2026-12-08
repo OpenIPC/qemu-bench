@@ -685,7 +685,8 @@ static bool musb_nak_retry(MUSBEndPoint *ep, int dir)
 {
     int idx = ep->epnum && dir;
     int ttype = ep->epnum ? (ep->type[idx] >> 4) & 3 : 0;
-    int m = ep->interval[idx];
+    /* NAKLIMIT is 2..16 (2^(m-1) frames); 0 / 1 turn the limit off */
+    int m = MIN(ep->interval[idx], 16);
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     int64_t frame = musb_frame_uframes(ep, dir) * (NANOSECONDS_PER_SECOND /
                                                     8000);
@@ -713,16 +714,16 @@ static void musb_schedule_cb(USBPort *port, USBPacket *packey)
     int dir = p->dir;
     int timeout = 0;
 
-    if (ep->status[dir] == USB_RET_NAK)
+    if (ep->status[dir] == USB_RET_NAK) {
         /*
          * An interrupt endpoint is asked again at its interval; bulk and
          * control in the next (micro)frame (musb_nak_retry()).
          */
         timeout = ep->interrupt[dir] ? MAX(ep->timeout[dir], 1)
                                      : musb_frame_uframes(ep, dir);
-    else if (ep->interrupt[dir])
+    } else if (ep->interrupt[dir]) {
         timeout = 8;
-    else {
+    } else {
         musb_cb_tick(ep);
         return;
     }
@@ -1394,6 +1395,15 @@ static void musb_ep_writeh(void *opaque, int ep, int addr, uint16_t value)
         }
 
         musb_ep_frame_cancel(&s->ep[ep], 0);
+        /*
+         * EP0's IN (control read) retries on the receive side's timer: a
+         * write that drops REQPKT or flushes the FIFO abandons that read,
+         * and a retry still armed must not complete it later.
+         */
+        if (!ep && (!(value & MGC_M_CSR0_H_REQPKT) ||
+                    (value & MGC_M_CSR0_FLUSHFIFO))) {
+            musb_ep_frame_cancel(&s->ep[0], 1);
+        }
 
         if ((ep && (value & MGC_M_TXCSR_FLUSHFIFO)) ||
                         (!ep && (value & MGC_M_CSR0_FLUSHFIFO))) {

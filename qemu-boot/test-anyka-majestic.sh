@@ -763,18 +763,24 @@ dims() {
     timeout -k 10 120 ffprobe -v error -rtsp_transport tcp -select_streams v \
         -show_entries stream=width,height -of csv=s=x:p=0 "$URL/$1"
 }
-turned() {
-    local m s j
-    cfg '{"image":{"rotate":"90"}}'
-    waitfor 'video0 720x1280' || true
-    sleep 5
+turn_sizes() {
     m=$(dims stream=0); s=$(dims stream=1)
     curl -s -m 60 -u root:12345 -o "$WORK/rot.jpg" "http://127.0.0.1:$HTTP/image.jpg"
     j=$(ffprobe -v error -show_entries stream=width,height -of csv=s=x:p=0 "$WORK/rot.jpg")
+    echo "$m $s $j"
+}
+turned() {
+    local m s j up back
+    cfg '{"image":{"rotate":"90"}}'
+    waitfor 'video0 720x1280' || true
+    sleep 5
+    up=$(turn_sizes)
+    # and back: the same three the camera's way round again
     cfg '{"image":{"rotate":"0"}}'
     sleep 10
-    [ "$m $s $j" = "720x1280 360x640 720x1280" ] ||
-        { echo "    (turned: main $m, sub $s, snapshot $j)"; return 1; }
+    back=$(turn_sizes)
+    [ "$up / $back" = "720x1280 360x640 720x1280 / 1280x720 640x360 1280x720" ] ||
+        { echo "    (rotate 90: $up; rotate 0: $back)"; return 1; }
 }
 can_turn() {
     [ "$(schema | jq -r '.properties.image.properties.rotate != null')" = true ]
@@ -828,7 +834,7 @@ if [ $fail = 0 ]; then
     check 'isp.exposure / aGain / ispGain cap the AE, and cleared give it back' ae_capped
     check 'isp.awbMode manual, isp.awbGains 3,1: the picture turns red' wb_manual
     if [ "$SOC" = ev200 ] && can_turn; then
-        check 'image.rotate 90: 720x1280, 360x640 and a 720x1280 snapshot' turned
+        check 'image.rotate 90: 720x1280, 360x640 and a 720x1280 snapshot, and 0 turns them back' turned
         check 'and back: the main stream decodes' decodes stream=0
     elif [ "$SOC" = ev200 ]; then
         echo "  (image.rotate not offered: this kernel's ak-venc has no V4L2_CID_ROTATE)"

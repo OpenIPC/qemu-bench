@@ -269,6 +269,7 @@ struct AkIspState {
     bool wb_on;                 /* the WB gains do not balance the sensor */
     uint32_t wb_r, wb_b;        /* "wb-r" / "wb-b": the gains that do */
     int32_t wb_m[3][3];         /* the WB stage on YUV, 4096 = 1 */
+    int32_t wb_lut[3][3][256];  /* wb_m[c][j] times each code of input j */
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
@@ -727,21 +728,36 @@ static void ak_isp_wb_frame(AkIspState *s)
             s->wb_m[i][j] = lround(m * 4096);
         }
     }
+    /*
+     * The same products by table: at 1080p the multiplies took about half
+     * of a host core, and the main loop, saturated, starved the guest's
+     * encoder (majestic: "no encoder interrupt for 3 s").
+     */
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            int base = j ? 128 : 16;
+
+            for (int v = 0; v < 256; v++) {
+                s->wb_lut[i][j][v] = s->wb_m[i][j] * (v - base);
+            }
+        }
+    }
 }
 
-static void ak_isp_wb_row(AkIspState *s, uint32_t n)
+static void ak_isp_wb_row(AkIspState *s, uint32_t n, bool chroma)
 {
+    static const int base[3] = { 16, 128, 128 };
+    int planes = chroma ? 3 : 1;     /* a luma row keeps only Y */
+
     if (!s->wb_on) {
         return;
     }
     for (uint32_t i = 0; i < n; i++) {
-        int v[3] = { s->src[0][i] - 16, s->src[1][i] - 128,
-                     s->src[2][i] - 128 };
-        static const int base[3] = { 16, 128, 128 };
+        uint8_t y = s->src[0][i], u = s->src[1][i], v = s->src[2][i];
 
-        for (int c = 0; c < 3; c++) {
-            int o = base[c] + ((s->wb_m[c][0] * v[0] + s->wb_m[c][1] * v[1] +
-                                s->wb_m[c][2] * v[2] + 2048) >> 12);
+        for (int c = 0; c < planes; c++) {
+            const int32_t (*l)[256] = s->wb_lut[c];
+            int o = base[c] + ((l[0][y] + l[1][u] + l[2][v] + 2048) >> 12);
 
             s->src[c][i] = MIN(MAX(o, 0), 255);
         }
@@ -792,8 +808,14 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * column j in word 3 + j, row i in its bits 4i + 3..4i.  A sample counts
  * as many times as its zone's weight, so a zone of 0 is not metered: on an
  * EV200, weights 15 on the left six columns and 0 elsewhere moved AE's
- * average from 60 to 49.  A table with no weight written meters every
- * zone alike.
+ * average from 60 to 49.  A table with no weight set at all meters every
+ * zone alike.  What silicon does with one is not known, and the driver
+ * never loads one: every tuning carries weights, and a table that is all
+ * zero is what the qtests and a driver that has not set them yet load.
+ *
+ * Everything here is taken on the crop (CUT) window, the part of the
+ * sensor's frame the core goes on to process, with the 8 x 16 zones laid
+ * over that window.
  *
  * The RGB histogram is a guess at what it counts: the brightest of R, G
  * and B, linear.  The Y histogram is the main
@@ -839,17 +861,27 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     if (!any) {
         memset(wgt, 1, sizeof(wgt));
     }
-    for (uint32_t x = 0; x < fw; x++) {
-        s->xmap[x] = x;
-    }
-    for (uint32_t y = 0; y < fh; y += 4) {
-        uint32_t zr = (uint64_t)y * 8 / fh;
+    /* the crop window; an empty one (no picture either) meters the frame */
+    uint32_t cut0 = tbl_word(s, 0), cut1 = tbl_word(s, 4);
+    uint32_t cx = cut0 & 0x1FFF, cy = (cut0 >> 16) & 0x1FFF;
+    uint32_t cw = MIN(cut1 & 0x1FFF, MAX_W), ch = (cut1 >> 16) & 0x1FFF;
 
-        pattern_row(s, y, fw, fh, fw / 4, 4);
-        for (uint32_t i = 0; i < fw / 4; i++) {
+    if (!cw || !ch) {
+        cx = cy = 0;
+        cw = MIN(fw, MAX_W);
+        ch = fh;
+    }
+    for (uint32_t x = 0; x < cw; x++) {
+        s->xmap[x] = cx + x;
+    }
+    for (uint32_t y = 0; y < ch; y += 4) {
+        uint32_t zr = (uint64_t)y * 8 / ch;
+
+        pattern_row(s, cy + y, fw, fh, cw / 4, 4);
+        for (uint32_t i = 0; i < cw / 4; i++) {
             double lit = s->exposed ? s->lit : 1;
             uint32_t v = MIN(lround(255 * s->lin[s->src[0][i]] * lit), 255);
-            uint32_t k = wgt[zr][(uint64_t)i * 4 * 16 / fw];
+            uint32_t k = wgt[zr][(uint64_t)i * 4 * 16 / cw];
             int rgb[3];
 
             raw[v] += k;
@@ -889,10 +921,10 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
             continue;
         }
         /* the picture's luma, as write_picture() makes it */
-        ak_isp_wb_row(s, fw / 4);
-        ak_isp_light_row(s, fw / 4, false);
-        ak_isp_effect_row(s, fw / 4, false);
-        for (uint32_t i = 0; i < fw / 4; i += 2) {
+        ak_isp_wb_row(s, cw / 4, false);
+        ak_isp_light_row(s, cw / 4, false);
+        ak_isp_effect_row(s, cw / 4, false);
+        for (uint32_t i = 0; i < cw / 4; i += 2) {
             yh[s->src[0][i]]++;
             yh[256] += s->src[0][i];
         }
@@ -957,7 +989,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
     for (uint32_t y = 0; y < h; y++) {
         pattern_row(s, cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h,
                     fw, fh, w, 1);
-        ak_isp_wb_row(s, w);
+        ak_isp_wb_row(s, w, false);
         ak_isp_light_row(s, w, false);
         ak_isp_effect_row(s, w, false);
         put_row(p->y + (hwaddr)y * w, s->src[0], w);
@@ -969,7 +1001,7 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
         uint32_t ry = vflip ? h / 2 - 1 - y : y;
 
         pattern_row(s, cy + (uint64_t)ry * 2 * ch / h, fw, fh, w / 2, 2);
-        ak_isp_wb_row(s, w / 2);
+        ak_isp_wb_row(s, w / 2, true);
         ak_isp_light_row(s, w / 2, true);
         ak_isp_effect_row(s, w / 2, true);
         if (nv12) {

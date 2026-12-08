@@ -528,7 +528,7 @@ static int ak_l2_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ak_l2 = {
     .name = TYPE_AK_L2,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = ak_l2_post_load,
     .fields = (const VMStateField[]) {
@@ -536,6 +536,7 @@ static const VMStateDescription vmstate_ak_l2 = {
         VMSTATE_STRUCT_ARRAY(buf, AkL2State, AK_L2_COMBUF_NUM, 1,
                              vmstate_ak_l2_buf, AkL2Buf),
         VMSTATE_BOOL(irq_pending, AkL2State),
+        VMSTATE_UINT8_V(uart_cleared, AkL2State, 2),
         VMSTATE_END_OF_LIST()
     }
 };

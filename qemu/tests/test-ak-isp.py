@@ -135,7 +135,8 @@ def f37_window(q, w, h):
     sensor_write(q, 0x26, (h >> 8) << 4 | (w // 2) >> 8)
 
 
-STATS = DDR + 0x00300000        # a buffer's statistics: 257 words
+STATS = DDR + 0x00300000        # a buffer's statistics, STAT_GAP apart
+STAT_GAP = 0x2000                # the whole record is 0x10c0 bytes
 STAT_WORDS = 257
 
 
@@ -193,22 +194,22 @@ STAT_ALL = 771 + 16 * 16 + 5 + 40   # through the AWB zones (16 MD rows)
 
 
 def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False,
-              wb=None, weights=None, weights2=None, mode2=1):
+              wb=None, weights=None, weights2=None, mode2=1, crop=None):
     """One EV300 frame under \"light\" and that exposure: the statistics of
     buffer 1 (count, sum), main Y row 0 (or the UV row 0), and buffer 2's
     statistics after a second frame.  wb is (r, g, b) gains, 256 = 1x;
-    weights the 8 x 16 AE zone weights.  LAST_STATS holds buffer 1's
-    statistics through the AWB zones."""
+    weights the 8 x 16 AE zone weights; crop (x, y, w, h) the CUT window.
+    LAST_STATS holds buffer 1's statistics through the AWB zones."""
     lay = Layout(True)
     q = QTest(qemu, 'ak3918ev300', ['-global', 'ak-isp.light=%d' % light])
     try:
         t = Table(lay)
-        t.crop(0, 0, W, H)
+        t.crop(*(crop or (0, 0, W, H)))
         t.size(False, W, H)
         t.frame_ctrl(0x0000FF)
         for n in range(2):
             t.buffer(n, BUF[n], BUF[n] + W * H * 3 // 2)
-            stat_addr(lay, t, n, STATS + n * 0x1000)
+            stat_addr(lay, t, n, STATS + n * STAT_GAP)
         if effect:                  # ak_isp_vp_set_effect_attr()
             ya, yb, uva, uvb = effect
             blk3 = lay.blk4 - 168
@@ -227,7 +228,7 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
             for i, w in enumerate(gamma_words(lut)):
                 t.put(off + 4 * i, w)
         t.load(q)
-        q.write(STATS, b'\xaa' * 0x2000)
+        q.write(STATS, b'\xaa' * (2 * STAT_GAP))
         f37_window(q, W, H)
         f37_exposure(q, lines, vts, gain_reg)
         q.writel(ISP + DMA_TABLE, TABLE)
@@ -248,7 +249,7 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
             q.writel(ISP + REG_UPDATE, mode2)
         step(q)
         w2 = struct.unpack('<%dI' % STAT_WORDS,
-                           q.read(STATS + 0x1000, 4 * STAT_WORDS))
+                           q.read(STATS + STAT_GAP, 4 * STAT_WORDS))
         return (sum(w1[:256]), w1[256]), y, (sum(w2[:256]), w2[256])
     finally:
         q.close()
@@ -585,6 +586,13 @@ def main():
           abs(r / g - 256 / 413) < 0.02 and abs(b / g - 256 / 310) < 0.02,
           'AWB: the grey samples in every zone, raw R / G = 256 / 413 and B / G '
           '= 256 / 310, the sensor\'s response (%d samples)' % n)
+    lit_frame(a.qemu, 100, 1125, 1125, 0x00, crop=(W // 2, 0, W // 2, H))
+    raw = LAST_STATS[:257]
+    check(sum(raw[:256]) == (W // 2 // 4) * (H // 4) and
+          raw[256] / sum(raw[:256]) != full[1] / samples,
+          'statistics on the crop window: half the frame, half the samples, '
+          'and its own mean (%.1f against %.1f)'
+          % (raw[256] / max(sum(raw[:256]), 1), full[1] / samples))
     left = [[15 if j < 6 else 0 for j in range(16)] for i in range(8)]
     lit_frame(a.qemu, 100, 1125, 1125, 0x00, weights=left)
     raw = LAST_STATS[:257]

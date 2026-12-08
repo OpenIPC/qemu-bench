@@ -460,8 +460,24 @@ static int ak_uart2_can_receive(void *opaque)
     AkUart2State *s = opaque;
 
     if (ak_uart2_to_l2(s)) {
-        return s->untold < AK_L2_UART_RX_SIZE / 2 ?
-               AK_L2_UART_RX_SIZE / 2 - s->untold : 0;
+        uint32_t room = s->untold < AK_L2_UART_RX_SIZE / 2 ?
+                        AK_L2_UART_RX_SIZE / 2 - s->untold : 0;
+
+        if (s->regs[0x04 / 4] & AK_UART2_TH_ON) {
+            /*
+             * The driver counts threshold crossings one interrupt at a
+             * time, from a single sticky status bit: a line at its baud
+             * rate never crosses twice before it is told.  So bytes come
+             * up to the next crossing, and while one is unacknowledged
+             * only up to the one after it.
+             */
+            uint32_t th = (s->regs[0x04 / 4] & 0xFFF) + 1;
+            uint32_t to_cross = th - MIN(s->th_count, th - 1);
+
+            room = MIN(room, (s->regs[0x18 / 4] & AK_UART2_ST_RX_TH) ?
+                             to_cross - 1 : to_cross);
+        }
+        return room;
     }
     return AK_UART2_FIFO - s->rx_len;
 }
@@ -653,16 +669,16 @@ static int ak_uart2_post_load(void *opaque, int version_id)
 static const VMStateDescription vmstate_ak_uart2 = {
     .name = TYPE_AK_UART2,
     .version_id = 2,
-    .minimum_version_id = 2,
+    .minimum_version_id = 1,
     .post_load = ak_uart2_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AkUart2State, 0x40 / 4),
         VMSTATE_UINT8_ARRAY(rx, AkUart2State, AK_UART2_FIFO),
         VMSTATE_UINT32(rx_head, AkUart2State),
         VMSTATE_UINT32(rx_len, AkUart2State),
-        VMSTATE_UINT32(ring_pos, AkUart2State),
-        VMSTATE_UINT32(th_count, AkUart2State),
-        VMSTATE_UINT32(untold, AkUart2State),
+        VMSTATE_UINT32_V(ring_pos, AkUart2State, 2),
+        VMSTATE_UINT32_V(th_count, AkUart2State, 2),
+        VMSTATE_UINT32_V(untold, AkUart2State, 2),
         VMSTATE_END_OF_LIST()
     }
 };
