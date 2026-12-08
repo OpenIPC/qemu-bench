@@ -44,6 +44,9 @@ while [ $# -gt 0 ]; do
     esac
 done
 [ -n "$DIR" ] || DIR=$(mktemp -d -t fh8626v200-open.XXXXXX)
+# absolute: the build runs from inside the checkout
+DIR=$(realpath -m "$DIR")
+[ -z "$OUT" ] || OUT=$(realpath -m "$OUT")
 
 if command -v arm-none-eabi-gcc >/dev/null; then
     CROSS=arm-none-eabi-
