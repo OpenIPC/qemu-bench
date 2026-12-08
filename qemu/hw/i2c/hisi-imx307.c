@@ -1,13 +1,14 @@
 /*
- * Sony IMX307 image sensor I2C stub.
+ * Sony IMX307 image sensor I2C stub, at 0x1A (7-bit), 16-bit register
+ * addresses, 8-bit data.  Registers hold what is written to them; out of
+ * reset they read 0, except the ones the drivers' probes check:
  *
- * Sofia (XiongMai) detects IMX307 by:
- *   1. Setting I2C addr 0x34 (8-bit) = 0x1A (7-bit slave addr)
- *   2. Reading reg 0x31DC (16-bit reg, 8-bit data)
- *   3. Checking (val & 6) == 4   (bit 2 set, bit 1 clear)
- *
- * Returning 0x04 at 0x31DC satisfies the probe.  All other registers
- * read back as 0xFF (uninitialized).
+ *   0x31DC = 0x04  Sofia (XiongMai): (val & 6) == 4
+ *   0x3004 = 0x10, 0x3009 = 0x01
+ *                  the MStar driver's Sensor_id_table
+ *                  (libdrv_ms_cus_imx307_MIPI.so)
+ *   0x301E = 0xB2  Rockchip's imx307.c: its chip ID (IMX307_REG_CHIP_ID
+ *                  there), without which its probe gives up
  *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
@@ -27,6 +28,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiIMX307State, HISI_IMX307)
 
 #define IMX307_REG_BASE  0x3000
 #define IMX307_REG_COUNT 0x1000
+#define IMX307_REG_CHIP_ID 0x301E   /* Rockchip imx307.c checks it for 0xB2 */
 
 struct HisiIMX307State {
     I2CSlave parent_obj;
@@ -44,8 +46,8 @@ static void hisi_imx307_reset_regs(HisiIMX307State *s)
     /* the MStar driver's Sensor_id_table (libdrv_ms_cus_imx307_MIPI.so) */
     s->regs[0x3004 - IMX307_REG_BASE] = 0x10;
     s->regs[0x3009 - IMX307_REG_BASE] = 0x01;
-    /* the chip ID Rockchip's imx307.c checks (IMX307_REG_CHIP_ID) */
-    s->regs[0x301E - IMX307_REG_BASE] = 0xB2;
+    /* Rockchip's imx307.c: its chip ID */
+    s->regs[IMX307_REG_CHIP_ID - IMX307_REG_BASE] = 0xB2;
 }
 
 static int hisi_imx307_event(I2CSlave *i2c, enum i2c_event event)
