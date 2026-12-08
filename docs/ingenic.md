@@ -340,6 +340,8 @@ Follow `sample_aes`, `sample_hash`, `sample_rsa`, `sample_dtrng`, `sample_des`, 
     -global gd5f1gq5ue.ecc-fail=4470,16190 -kernel uImage -initrd rootfs.squashfs ...
 ```
 
+- **Factory bad blocks (`bad-blocks=`)**: Marks listed blocks/ranges (block numbers, `186,1536-1537`) with the factory marker (`00` in OOB bytes `0`-`1` of pages `0` and `1`), keeps their image data, and fails program/erase on them (`P_FAIL`/`E_FAIL`), so a raw dump with bad blocks left in place boots with the guest's own bad-block skipping (`-global <part>.bad-blocks=...`). Without it every block is good. See `docs/rockchip.md` (RV1109).
+
 `gd5f1gq5ue` (`C8 51`, `GD5F1GQ5UEYIGR`, 136 MiB image size matching `gd5f1gq4ub`) is in Linux 3.10's table but absent from SPL and U-Boot, so it boots only via `-kernel` with `flash-type=`.
 
 ### SD/MMC controller (`ingenic-msc`)

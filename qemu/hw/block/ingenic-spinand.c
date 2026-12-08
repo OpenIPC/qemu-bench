@@ -47,8 +47,20 @@
  * The protection register comes up with the block-protect bits set (as
  * on the parts); with any of BP bits 6:3 set, program and erase fail
  * with P_FAIL / E_FAIL.  Every driver clears it first.  ECC is on-die
- * and sees no error of its own; the OOB is plain storage.  All blocks are
- * good: a blank part reads FF everywhere, bad-block markers included.
+ * and sees no error of its own; the OOB is plain storage.  Unless
+ * bad-blocks names some, all blocks are good: a blank part reads FF
+ * everywhere, bad-block markers included.
+ *
+ * bad-blocks = "b[-c][,...]" names factory bad blocks (block numbers,
+ * decimal or 0x hex; a byte offset is the block times page size times
+ * pages per block, 0x20000 on the 2 KiB parts).  Each gets the marker the
+ * drivers look for, 00 in the first two OOB bytes of its first and second
+ * page (Linux and U-Boot spinand read page 0's, Rockchip's rkflash
+ * sfc_nand the same 16 bits); the data stays as the image has it.  Program
+ * and erase of a bad block fail (P_FAIL / E_FAIL), so the marker stays.
+ * This is how a raw dump, made with the bad blocks left in place, boots
+ * with the bad-block skipping the camera's own loaders do: U-Boot's
+ * "mtd bad" lists the offsets.
  *
  * ecc-fail = "p[-q][,...]" names pages (absolute page numbers, decimal
  * or 0x hex) whose
@@ -137,6 +149,9 @@ struct SpiNandState {
     char *ecc_fail;         /* "p[-q][,...]" */
     uint32_t *ecc_ranges;    /* first, last; n_ecc_ranges pairs */
     uint32_t n_ecc_ranges;
+    char *bad_blocks;       /* "b[-c][,...]" */
+    uint32_t *bad_ranges;    /* first, last block; n_bad_ranges pairs */
+    uint32_t n_bad_ranges;
 
     const SpiNandPart *part;
     uint32_t page_size, oob_size, ppb;
@@ -221,16 +236,28 @@ static uint32_t spinand_column(SpiNandState *s, uint32_t col, bool read)
     return col & ((1u << s->col_bits) - 1);
 }
 
-static bool spinand_ecc_fails(SpiNandState *s, uint32_t row)
+static bool spinand_in_ranges(const uint32_t *r, uint32_t n, uint32_t v)
 {
     uint32_t i;
 
-    for (i = 0; i < s->n_ecc_ranges; i++) {
-        if (row >= s->ecc_ranges[2 * i] && row <= s->ecc_ranges[2 * i + 1]) {
+    for (i = 0; i < n; i++) {
+        if (v >= r[2 * i] && v <= r[2 * i + 1]) {
             return true;
         }
     }
     return false;
+}
+
+static bool spinand_ecc_fails(SpiNandState *s, uint32_t row)
+{
+    return spinand_in_ranges(s->ecc_ranges, s->n_ecc_ranges, row);
+}
+
+/* Whether the block holding page row is a bad block. */
+static bool spinand_bad(SpiNandState *s, uint32_t row)
+{
+    return spinand_in_ranges(s->bad_ranges, s->n_bad_ranges,
+                             (row % s->pages) / s->part->pages_per_block);
 }
 
 static void spinand_page_read(SpiNandState *s, uint32_t row)
@@ -245,12 +272,12 @@ static void spinand_page_read(SpiNandState *s, uint32_t row)
 }
 
 /*
- * One page number of ecc-fail at *p: decimal, or hex after 0x -- never
- * octal, so 010 is page 10. Digits are required: an empty end of a
- * range, a sign or a space is an error, not page 0.
+ * One page (ecc-fail) or block (bad-blocks) number at *p, below limit:
+ * decimal, or hex after 0x -- never octal, so 010 is 10. Digits are
+ * required: an empty end of a range, a sign or a space is an error, not 0.
  */
-static bool spinand_parse_page(const char **p, uint32_t pages,
-                               unsigned long *page)
+static bool spinand_parse_num(const char **p, uint32_t limit,
+                              unsigned long *num)
 {
     const char *digits = *p;
     int base = 10;
@@ -264,45 +291,71 @@ static bool spinand_parse_page(const char **p, uint32_t pages,
         return false;
     }
     errno = 0;
-    *page = strtoul(digits, &end, base);
+    *num = strtoul(digits, &end, base);
     *p = end;
-    return errno == 0 && *page < pages;
+    return errno == 0 && *num < limit;
 }
 
-/* ecc-fail: "p[-q][,p[-q]...]". */
-static bool spinand_parse_ecc_fail(SpiNandState *s, Error **errp)
+/*
+ * ecc-fail and bad-blocks: "n[-m][,n[-m]...]" into *ranges, n_ranges
+ * first / last pairs, each below limit.
+ */
+static bool spinand_parse_ranges(SpiNandState *s, const char *prop,
+                                 const char *str, const char *what,
+                                 uint32_t limit, uint32_t **ranges,
+                                 uint32_t *n_ranges, Error **errp)
 {
     gchar **items;
     int i;
 
-    if (!s->ecc_fail || !*s->ecc_fail) {
+    if (!str || !*str) {
         return true;
     }
-    items = g_strsplit(s->ecc_fail, ",", -1);
-    s->n_ecc_ranges = g_strv_length(items);
-    s->ecc_ranges = g_new(uint32_t, 2 * s->n_ecc_ranges);
+    items = g_strsplit(str, ",", -1);
+    *n_ranges = g_strv_length(items);
+    *ranges = g_new(uint32_t, 2 * *n_ranges);
     for (i = 0; items[i]; i++) {
         const char *p = items[i];
         unsigned long lo, hi;
-        bool ok = spinand_parse_page(&p, s->pages, &lo);
+        bool ok = spinand_parse_num(&p, limit, &lo);
 
         hi = lo;
         if (ok && *p == '-') {
             p++;
-            ok = spinand_parse_page(&p, s->pages, &hi);
+            ok = spinand_parse_num(&p, limit, &hi);
         }
         if (!ok || *p || hi < lo) {
-            error_setg(errp, "%s: ecc-fail: '%s' is not a page or a range "
-                       "of pages below %u", s->part->name, items[i],
-                       s->pages);
+            error_setg(errp, "%s: %s: '%s' is not a %s or a range "
+                       "of %ss below %u", s->part->name, prop, items[i],
+                       what, what, limit);
             g_strfreev(items);
             return false;
         }
-        s->ecc_ranges[2 * i] = lo;
-        s->ecc_ranges[2 * i + 1] = hi;
+        (*ranges)[2 * i] = lo;
+        (*ranges)[2 * i + 1] = hi;
     }
     g_strfreev(items);
     return true;
+}
+
+/*
+ * The factory marker of each bad block: 00 in the first two OOB bytes of
+ * its first two pages.  In the array only -- the file is written back by
+ * program and erase alone, and neither reaches a bad block.
+ */
+static void spinand_mark_bad(SpiNandState *s)
+{
+    uint32_t ppb = s->part->pages_per_block;
+    uint32_t i, b, pg;
+
+    for (i = 0; i < s->n_bad_ranges; i++) {
+        for (b = s->bad_ranges[2 * i]; b <= s->bad_ranges[2 * i + 1]; b++) {
+            for (pg = 0; pg < 2; pg++) {
+                memset(spinand_page(s, b * ppb + pg) + s->part->page_size,
+                       0x00, 2);
+            }
+        }
+    }
 }
 
 static void spinand_program(SpiNandState *s, uint32_t row)
@@ -318,7 +371,7 @@ static void spinand_program(SpiNandState *s, uint32_t row)
     }
     s->feat[FEAT_STATUS] &= ~ST_WEL;
     spinand_set_busy(s);
-    if (spinand_locked(s)) {
+    if (spinand_locked(s) || spinand_bad(s, row)) {
         s->feat[FEAT_STATUS] |= ST_PFAIL;
         return;
     }
@@ -341,7 +394,7 @@ static void spinand_erase(SpiNandState *s, uint32_t row)
     }
     s->feat[FEAT_STATUS] &= ~ST_WEL;
     spinand_set_busy(s);
-    if (spinand_locked(s)) {
+    if (spinand_locked(s) || spinand_bad(s, row)) {
         s->feat[FEAT_STATUS] |= ST_EFAIL;
         return;
     }
@@ -522,7 +575,11 @@ static void spinand_realize(SSIPeripheral *ss, Error **errp)
     const SpiNandPart *p = s->part;
     uint64_t data_size, raw_size;
 
-    if (!spinand_parse_ecc_fail(s, errp)) {
+    if (!spinand_parse_ranges(s, "ecc-fail", s->ecc_fail, "page", s->pages,
+                              &s->ecc_ranges, &s->n_ecc_ranges, errp) ||
+        !spinand_parse_ranges(s, "bad-blocks", s->bad_blocks, "block",
+                              p->blocks, &s->bad_ranges, &s->n_bad_ranges,
+                              errp)) {
         return;
     }
     data_size = (uint64_t)s->pages * p->page_size;
@@ -563,6 +620,7 @@ static void spinand_realize(SSIPeripheral *ss, Error **errp)
             return;
         }
     }
+    spinand_mark_bad(s);
     spinand_reset_state(s);
 }
 
@@ -600,6 +658,7 @@ static const Property spinand_props[] = {
     DEFINE_PROP_UINT32("dummy-clocks", SpiNandState, dummy_clocks,
                        DUMMY_CLOCKS),
     DEFINE_PROP_STRING("ecc-fail", SpiNandState, ecc_fail),
+    DEFINE_PROP_STRING("bad-blocks", SpiNandState, bad_blocks),
 };
 
 static const VMStateDescription vmstate_spinand = {
