@@ -59,6 +59,32 @@ the ID block with every loader before U-Boot, and its bad blocks. So:
   address byte; the kernel's rkflash sends 8 dummy cycles. So on this
   machine the SFC sends dummies as bytes (`rk-sfc,dummy-bytes`), and the
   NAND counts one transfer (`dummy-clocks=1`).
+- **Bad blocks (`bad-blocks=`):** a raw dump read with the bad blocks
+  left at their offsets (U-Boot `mtd read` in 16 MiB chunks around them,
+  0xFF in their place) boots as it is. The emulated part has no bad blocks
+  of its own, so it needs to be told which blocks to mark; otherwise the
+  camera's loaders read straight across them. Give the block numbers
+  (offset / 0x20000) that U-Boot's `mtd bad nand0` lists:
+  ```
+  qemu-system-arm -M rv1109,flash-file=copy.bin,sensor=imx335,gmac-phy=1 -m 512 \
+      -global gd5f2gq4ub.bad-blocks=186,1536-1537,2044-2045 ...
+  ```
+  - Each listed block reads the factory marker (00 in OOB bytes 0-1 of
+    pages 0 and 1), which is what Linux / U-Boot spinand and Rockchip's
+    rkflash `sfc_nand_check_bad_block` test; its data stays as in the image.
+  - Program and erase of a listed block fail (`P_FAIL` / `E_FAIL`), so
+    the marker stays.
+  - Only code that reads through the SFC sees the markers: the camera's
+    SPL, U-Boot and kernel. The machine's own boot stand-ins copy from the
+    image file and skip nothing: the ID block stand-in (the DDR blob and
+    SPL from the first blocks) and, for a dump without an ID block, the
+    SPL stand-in (the U-Boot FIT). Whatever they load must be intact at
+    the offsets they read, which it is on a dump whose bad blocks are
+    elsewhere (here: in `boot_a`, `system_b` and the last blocks).
+  - Checked on a Longse IPSCARL400 (RV1109, IMX335): bad block 186 is in
+    `boot_a`. With the list, the vendor U-Boot loads the kernel, and the
+    camera's firmware runs to its app with no error. Without it, U-Boot
+    stops at "Android boot failed, error -1".
 
 What OP-TEE and Linux need from the SoC, beyond the RV1106's models:
 
