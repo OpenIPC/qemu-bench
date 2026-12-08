@@ -507,6 +507,8 @@ static const Nue2Var nue2_na51089 = { 0x7FF, 0xFFF, 2048, false, false };
 static const Nue2Var nue2_na51103 = { 0x1FFF, 0x1FFF, 8192, true, true };
 
 #define NUE2_YUV_MODE(f)    (((f) >> 21) & 7)
+/* a job's pictures in host memory at most (a 4096x4096 in and out: 96 MiB) */
+#define NUE2_JOB_BYTES      (256u << 20)
 
 static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
                      const Nue2Var *nv)
@@ -536,6 +538,16 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
         ow > nv->max || oh > nv->max || (((iw | ih) & 1) && !fmt)) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: NUE2 %ux%u to %ux%u\n", iw,
                       ih, ow, oh);
+        return;
+    }
+    /* what the job holds at once: the input, the mean, the output's log */
+    if (((uint64_t)iw * ih + ((func & NUE2_SUB_EN) &&
+                              (func & NUE2_SUB_PLANAR) ? (uint64_t)sw * sh
+                                                       : 0) +
+         (uint64_t)ow * oh) * 3 > NUE2_JOB_BYTES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: NUE2 %ux%u to %ux%u: over "
+                      "the model's %u MiB a job, not run\n", iw, ih, ow, oh,
+                      NUE2_JOB_BYTES >> 20);
         return;
     }
     /* the input as interleaved RGB */

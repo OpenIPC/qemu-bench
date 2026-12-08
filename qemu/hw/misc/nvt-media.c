@@ -68,6 +68,7 @@ struct NvtMediaState {
     QEMUTimer *timer;           /* frame / job timing, for engines that run */
     uint32_t phase;             /* where in its frame or job the engine is */
     uint32_t ll_addr;           /* IPP: the linked list being worked through */
+    uint32_t ll_hi;             /* IPP: its address bits 35:32 (NA51103 CNN) */
     uint32_t frames;            /* SIE: frames captured, for the pattern */
     uint32_t direct_out;        /* direct mode: outputs this frame goes to */
     bool direct_frame;          /* direct mode: had this frame's start */
@@ -289,6 +290,7 @@ typedef struct {
     hwaddr ll_base;             /* the base bit-59 updates add, 0: none */
     hwaddr idle;                /* reads with bit 15 set (engine idle) */
     uint32_t idle_bits;         /* the idle bits there, 0: bit 15 */
+    hwaddr ll_hi;               /* the list's address bits 35:32, 0: none */
 } NvtIppParams;
 
 #define IPP_CTRL            0x00
@@ -372,7 +374,7 @@ static const NvtIppParams ipp_nue2_103 = {
 };
 static const NvtIppParams ipp_cnn_103 = {
     0x008, 0x00C, 0x040, 1u << 10, 1u << 8, 1u << 0, 1u << 1, 1u << 0,
-    1u << 9, 0x204, 0x214, 1u << 16,
+    1u << 9, 0x204, 0x214, 1u << 16, 0x254,    /* SAILL [3:0] */
 };
 
 /*
@@ -476,6 +478,7 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
     if (off == IPP_CTRL) {
         if (set & IPP_LL_FIRE) {
             s->ll_addr = *reg(s, p->ll_addr);
+            s->ll_hi = p->ll_hi ? *reg(s, p->ll_hi) & 0xF : 0;
             s->phase = 0;
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       IPP_JOB_NS);
@@ -506,7 +509,7 @@ typedef enum {
 static IppLlResult ipp_run_job(NvtMediaState *s)
 {
     const NvtIppParams *p = s->engine->opaque;
-    hwaddr addr = s->ll_addr;
+    hwaddr hi = (hwaddr)s->ll_hi << 32, addr = hi | s->ll_addr;
     uint64_t cmd;
     uint32_t off, mask, i, val;
     bool upd = false;
@@ -540,11 +543,12 @@ static IppLlResult ipp_run_job(NvtMediaState *s)
             upd = true;
             if ((cmd & IPP_UPD_FIRE) && p->ll_base) {
                 s->ll_addr = addr + 8;  /* the job's last: run it, go on */
+                s->ll_hi = (addr + 8) >> 32;
                 return IPP_LL_NEXT;
             }
             break;
         case IPP_CMD_NXTUPD:
-            addr = ((cmd >> 8) & 0xFFFFFFFF) - 8;
+            addr = (hi | ((cmd >> 8) & 0xFFFFFFFF)) - 8;
             break;
         case IPP_CMD_NXTLL:
             s->ll_addr = (cmd >> 8) & 0xFFFFFFFF;
@@ -2276,6 +2280,7 @@ static void nvt_media_reset(DeviceState *dev)
     ai_job_detach(s);           /* a job on the worker comes back void */
     s->ai_pending = 0;
     s->ive_done = 0;
+    s->ll_hi = 0;
     s->frames = 0;
     s->direct_out = 0;
     s->direct_frame = false;
@@ -2384,6 +2389,25 @@ static const VMStateDescription vmstate_nvt_media_jpg_dec = {
     }
 };
 
+/* an AI list above 4 GiB (NA51103's CNN) */
+static bool nvt_media_ll_hi_needed(void *opaque)
+{
+    NvtMediaState *s = opaque;
+
+    return s->ll_hi;
+}
+
+static const VMStateDescription vmstate_nvt_media_ll_hi = {
+    .name = TYPE_NVT_MEDIA "/ll-hi",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = nvt_media_ll_hi_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(ll_hi, NvtMediaState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
     .version_id = 7,
@@ -2416,6 +2440,7 @@ static const VMStateDescription vmstate_nvt_media = {
     },
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvt_media_jpg_dec,
+        &vmstate_nvt_media_ll_hi,
         NULL
     }
 };

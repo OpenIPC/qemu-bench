@@ -267,9 +267,11 @@ def cnn_conv_job(cnn, rng, name, C, H, W, sets, kersel, bn, act_reg, shacc,
                 ref.append(sat(v, True, out16))
     a_in, a_w = BUF, BUF + 0x40000
     a_b, a_o = BUF + 0x80000, BUF + 0xC0000
+    a_x = BUF + 0x100000        # at 0x034: a record the job must not read
     cnn.qt.write(a_in, planar(x, False, in_signed))
     cnn.qt.write(a_w, wbytes)
     cnn.qt.write(a_b, bias)
+    cnn.qt.write(a_x, bytes([0x5A] * len(bias)))
     cnn.qt.write(a_o, b'\xAA' * (sets * oh * ow * 2))
     es = 2 if out16 else 1
     mode = 1 << 12 | (1 << 8 if bn else 0) | (1 << 9 if act_reg is not None
@@ -277,7 +279,7 @@ def cnn_conv_job(cnn, rng, name, C, H, W, sets, kersel, bn, act_reg, shacc,
     io = (1 << 4 if in_signed else 0) | 1 << 6 | 1 << 8 | \
         (1 << 9 if out16 else 0)
     regs = {
-        0x010: a_in, 0x030: a_w, 0x034: a_b, 0x038: a_b, 0x044: a_o,
+        0x010: a_in, 0x030: a_w, 0x034: a_x, 0x038: a_b, 0x044: a_o,
         0x020: W, 0x024: W * H, 0x04C: ow * es, 0x050: ow * oh * es,
         0x05C: W | H << 12, 0x060: C | 1 << 12, 0x064: io,
         0x068: kersel | stride_sel << 4 | sets << 8 | shacc << 20,
@@ -534,7 +536,59 @@ def test_nue(qt):
     nue = Eng(qt, NUE, 72, 0x038, 0x03C, 0x024)
     check('idle (0x1AC bit 15)', bool(nue.r(0x1AC) & 1 << 15), True)
     st, irq = nue.run([upd(0x004, 0), 0])
-    check('an empty list ends (list end, no job)', bool(st & 1 << 8), True)
+    check('an empty list ends (list end, no job), SPI 72',
+          (bool(st & 1 << 8), irq), (True, True))
+
+
+def test_nue2_budget(qt):
+    """A job past the model's 256 MiB of pictures is not run: the list
+    ends, nothing is written."""
+    print('nvt-ai103: NUE2 over its memory budget')
+    nue2 = Eng(qt, NUE2, 73, 0x03C, 0x040, 0x014)
+    a_o = [BUF + 0x20000 + i * 0x1000 for i in range(3)]
+    for a in a_o:
+        qt.write(a, b'\xee' * 64)
+    n = 8000                            # 8000x8000 in and out: 366 MiB
+    regs = {
+        0x004: 1 | 2 | 1 << 14, 0x008: BUF, 0x00C: BUF + 0x10000,
+        0x018: a_o[0], 0x01C: a_o[1], 0x020: a_o[2],
+        0x024: n, 0x028: n, 0x030: n, 0x034: n, 0x038: n,
+        0x044: n | n << 16, 0x058: n | n << 16, 0x05C: 1 | 1 << 16,
+    }
+    st, irq = nue2.run(prog(regs) + [0])
+    check('%dx%d -> %dx%d: list end, SPI 73' % (n, n, n, n),
+          (bool(st & 1 << 8), irq), (True, True))
+    check('nothing written', [qt.read(a, 64) for a in a_o],
+          [b'\xee' * 64] * 3)
+
+
+def test_cnn_ll_high(qemu):
+    """NA51103's CNN takes a list's address bits 35:32 from SAILL (0x254):
+    with 1 there the list at 4 GiB + LL runs, not the one at LL."""
+    print('nvt-ai103: CNN list above 4 GiB (SAILL)')
+    qt = QTest(qemu, 'nt98332', ['-m', '5G'])
+    try:
+        cnn = Eng(qt, CNN, 75, 0x008, 0x00C, 0x040)
+        qt.write(LL, struct.pack('<Q', 7 << 61))            # broken
+        qt.write((1 << 32) + LL, ll_bytes([upd(0x004, 0), 0]))
+        for sai, want, name in ((0, 1 << 9, 'SAILL 0: the list at LL '
+                                 '(broken)'),
+                                (1, 1 << 8, 'SAILL 1: the list at 4 GiB + '
+                                 'LL (list end)')):
+            cnn.w(cnn.ints, 0xFFFFFFFF)
+            cnn.w(cnn.inte, 1 << 8 | 1 << 9)
+            cnn.w(0x254, sai)
+            cnn.w(cnn.ll, LL)
+            cnn.w(0x000, 1 << 28)
+            for _ in range(100):
+                qt.cmd('clock_step 1000000')
+                if cnn.r(cnn.ints) & (1 << 8 | 1 << 9):
+                    break
+            check(name, cnn.r(cnn.ints) & (1 << 8 | 1 << 9), want)
+            cnn.w(cnn.ints, 0xFFFFFFFF)
+            cnn.w(0x000, 0)
+    finally:
+        qt.close()
 
 
 def main():
@@ -550,8 +604,10 @@ def main():
             test_cnn(qt)
             test_nue2(qt)
             test_nue(qt)
+            test_nue2_budget(qt)
         finally:
             qt.close()
+    test_cnn_ll_high(args.qemu)
     print('%s' % ('FAILED: %d' % failures if failures else 'all passed'))
     sys.exit(1 if failures else 0)
 
