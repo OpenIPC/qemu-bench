@@ -5220,6 +5220,27 @@ who come and go:
     -global nvt-vcap316.picture=people.ppm \
     -global nvt-vcap316.picture-alt=empty.ppm -global nvt-vcap316.picture-period=120
 
+The stock AHB80N04R-MH-V3 App runs three networks: the person detector
+(pd) every round, the face detector (fd) on a channel where pd found
+people, and `face_blur` once on every face fd returns. `face_blur` is the
+statically linked vendor face library's face-quality ("clearness")
+network, not a privacy blur, and no setting turns it on or off: the App
+creates the library's handle with constants (`FdrCreated`: sensitivity
+2, the smallest face 364/8192 of the frame's shorter side, the largest
+8191/8192, clearness threshold 50), and sensitivity 2 is a score
+threshold of 0.5. So `face_blur` runs only on a scene with a frontal face
+fd scores 0.5 or more at about 47 pixels or more each way in a 1080-line
+frame. The faces of a scene built from OpenCV's `messi5` and
+`basketball1` at 600 lines are 50..70 pixels (17..23 at fd's 640x360
+input) and pass in no run on NV21 input; `basketball1` alone scaled to
+the 1080 lines (its facing man's face about 100 pixels) runs `face_blur`
+on every fd run (40 of 40 in two 300 s periods; a colour crop of `messi5`
+at 1080 lines between them: fd once, `face_blur` once). With
+the models' YUV420 NV12 (the detectors' chroma swapped) a crowd blob
+behind Messi scored 0.5 at the smallest size: that was what ran
+`face_blur` then, and the App's smart-capture thumbnails of that time
+are crops of the crowd.
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,
