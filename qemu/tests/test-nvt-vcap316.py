@@ -33,7 +33,7 @@ LL_CUR / LL_NEXT at +0x260 / +0x268, 16 mask windows in the capability).
 
     python3 qemu/tests/test-nvt-vcap316.py [--qemu PATH] [--qemu-arm PATH]
 """
-import argparse, json, os, shutil, socket, struct, sys, tempfile
+import argparse, json, os, shutil, socket, struct, sys, tempfile, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -672,6 +672,68 @@ def test_md_params(v):
     check('sigma 10: a new model\'s variance 100 (x 16)',
           struct.unpack('<H', v.qt.read(MD_GAU + 6, 2))[0], 100 * 16)
     v.w(0x6438, 0)
+
+
+def test_picture(qemu):
+    """picture= / picture-alt= / picture-period=: a P6 with a header comment
+    and maxval 127 (scaled to 255) and a black one; each interlaced frame
+    shows one scene in both fields, across a period boundary; capture on
+    with picture-alt sends the MD reference's scene (the "pic"
+    subsection)."""
+    print('nvt-vcap316: picture= scenes')
+    d = tempfile.mkdtemp()
+    white, black = os.path.join(d, 'w.ppm'), os.path.join(d, 'k.ppm')
+    open(white, 'wb').write(b'P6\n# a comment\n8 4\n# another\n127\n' +
+                            b'\x7f' * 8 * 4 * 3)
+    open(black, 'wb').write(b'P6 8 4 255\n' + b'\0' * 8 * 4 * 3)
+    mon, mig = os.path.join(d, 'qmp.sock'), os.path.join(d, 'vcap.mig')
+    qt = QTest(qemu, 'nt98331', [
+        '-global', 'nvt-vcap316.picture=' + white,
+        '-global', 'nvt-vcap316.picture-alt=' + black,
+        '-global', 'nvt-vcap316.picture-period=1',
+        '-qmp', 'unix:%s,server=on,wait=off' % mon])
+    try:
+        v = Vcap(qt)
+        ch, W, H = 1, 32, 4
+        b = ch * STRIDE
+        v.w(0x6010, 0)                      # VI0 ch1 interlaced, 64x8
+        v.w(0x6014, 4 << 16 | 64)
+        v.slot(0x40, 0, ctrl_reg(0, ch, 0x3, b))
+        v.ww16(b + L(0x238), 0x40 * 8)
+        v.ww16(b + L(0x230), 0x40 * 8)
+        v.w(0x6408, 1 << ch)
+        v.w(0x6404, 1 << 24)
+        F0, F1 = BUF, BUF + 0x1000
+        park, frames = 0x40, []
+        while len(frames) < 60:
+            v.qt.write(F0, b'\xee' * 0x200)
+            v.qt.write(F1, b'\xee' * 0x200)
+            frame_list(v, ch, 0, 0x00, 0x80, park, park + 1, F0, 0, 0,
+                       0x0002, W, H, addr1=F1)
+            v.w(0x663C, 0xFFFFFFFF)
+            v.step_until(lambda: v.rw16(b + L(0x238)) == (park + 1) * 8)
+            v.step_until(lambda: bool(v.r(0x663C) & 1 << ch))
+            frames.append(tuple(set(v.qt.read(a, W * 2 * H)[1::2])
+                                for a in (F0, F1)))
+            park = 0x40 + (park + 1 - 0x40) % 0x30
+        check('the first frame: the maxval-127 picture with comments, luma '
+              '255 in both fields', frames[0], ({255}, {255}))
+        check('both scenes seen over 60 frames (a period boundary)',
+              {f[0] == {255} for f in frames} | {f[0] == {0} for f in frames},
+              {True, False})
+        check('every frame: one scene in both fields, uniform',
+              [f for f in frames if f[0] != f[1] or len(f[0]) != 1], [])
+        qmp(mon, 'migrate', uri='file:' + mig)
+        for _ in range(200):
+            r = qmp(mon, 'query-migrate')
+            if r.get('status') in ('completed', 'failed'):
+                break
+            time.sleep(0.05)
+        check('capture on, picture-alt: the "pic" subsection sent',
+              b'nvt-vcap316/pic' in open(mig, 'rb').read(), True)
+    finally:
+        qt.close()
+        shutil.rmtree(d, ignore_errors=True)
 
 
 def test_tamper(qemu):
@@ -1560,6 +1622,7 @@ def main():
             qt.close()
     na51068(False)
     test_tamper(args.qemu)
+    test_picture(args.qemu)
     test_ahd_ids(args.qemu)
     test_ahd_capture(args.qemu)
     test_ahd68(args.qemu_arm)

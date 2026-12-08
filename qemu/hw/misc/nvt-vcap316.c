@@ -766,7 +766,7 @@ static bool md_learn(MdGau *g, const MdLevel *m, uint32_t tbg,
  * square touches a few MBs a frame, only those are computed from pixels.
  */
 typedef struct VcapMdCache {
-    uint32_t key[10];
+    uint32_t key[12];
     uint32_t *mean, *tex;
 } VcapMdCache;
 
@@ -899,7 +899,7 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     uint8_t row[64];
     MdLevel lv[4];
     VcapMdCache *mc;
-    uint32_t key[10];
+    uint32_t key[12];
     VcapSrc pv = *v;
     bool obj = v->obj && !v->scene, pobj, full;
 
@@ -956,6 +956,8 @@ static bool vcap_md_frame(NvtVcap316State *s, int ch, const VcapSrc *v)
     key[7] = xn;
     key[8] = yn;
     key[9] = v->scene | v->pic_i << 8;
+    key[10] = v->pic ? v->vw : 0;       /* the scene's sampling */
+    key[11] = v->pic ? v->fh : 0;
     mc = s->md_cache[ch];
     if (!mc || memcmp(mc->key, key, sizeof(key))) {
         md_cache_free(&s->md_cache[ch]);
@@ -1239,7 +1241,7 @@ static void sd_plane(const uint8_t *src, uint32_t cw, uint32_t chh,
  * own; past PIC_CACHE_BYTES of cached planes a new picture is made each
  * time.
  */
-#define PIC_KEY_WORDS       48
+#define PIC_KEY_WORDS       64      /* 27 + 16 mask windows * 2 */
 #define PIC_CACHE_BYTES     (256u << 20)
 
 typedef struct VcapPicCache {
@@ -1307,7 +1309,8 @@ static void pic_cache_key(NvtVcap316State *s, int ch, int p, int i,
     for (w = 0; w < 8; w++) {
         key[n++] = *reg(s, 0x6300 + w * 4);
     }
-    for (w = 0; w < nwin && n + 2 <= PIC_KEY_WORDS; w++) {
+    for (w = 0; w < nwin; w++) {
+        assert(n + 2 <= PIC_KEY_WORDS);
         key[n++] = *reg(s, cb + 0x28 + w * 8);
         key[n++] = *reg(s, cb + 0x2C + w * 8);
     }
@@ -1834,7 +1837,7 @@ static void vcap_vi_tick(void *opaque)
     int ch = t->ch, p, i, f;
     bool done = false, end;
     Object *rx;
-    VcapSrc v;
+    VcapSrc v = { 0 };
     g_autofree uint32_t *xmap = NULL, *ymap = NULL;
     uint32_t k;
 
@@ -1849,15 +1852,18 @@ static void vcap_vi_tick(void *opaque)
     v.cam = vcap_camera(s, ch, &rx);
     v.scene = vcap_scene(s, v.cam);
     v.obj = md_on(s, ch) && v.cam >= 0;
-    v.pic = NULL;
-    v.pic_i = 0;
+    f = v.prog ? 0 : s->field[ch] & 1;
     if (s->pics[0]) {
         uint32_t size = *reg(s, VI_CH_SIZE(ch)), h = (size >> 16) & 0x1FFF;
 
         if (s->pics[1] && s->picture_period) {
-            v.pic_i = (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
-                       (NANOSECONDS_PER_SECOND *
-                        (int64_t)s->picture_period)) & 1;
+            /* the scene at the frame's first field: both fields show it */
+            int64_t t0 = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
+                         (f ? NANOSECONDS_PER_SECOND / (vcap_fps(s, ch) * 2)
+                            : 0);
+
+            v.pic_i = (MAX(t0, 0) / (NANOSECONDS_PER_SECOND *
+                                      (int64_t)s->picture_period)) & 1;
         }
         v.pic = s->pics[v.pic_i];
         v.pic_w = s->pic_w;
@@ -1876,7 +1882,6 @@ static void vcap_vi_tick(void *opaque)
         v.xmap = xmap;
         v.ymap = ymap;
     }
-    f = v.prog ? 0 : s->field[ch] & 1;
     end = v.prog || f == 1;
     for (p = 0; p < VCAP_PATHS; p++) {
         i = ch * VCAP_PATHS + p;
@@ -2084,22 +2089,71 @@ static void nvt_vcap316_init(Object *obj)
     }
 }
 
-/* a P6 PPM as Y, Cb, Cr planes, full-range BT.601 (once); one size */
+/*
+ * A P6 header ("P6", width, height, maxval, '#' comments to the line's
+ * end between them, one white-space byte before the raster): the raster's
+ * offset in *at.
+ */
+static bool pnm_header(const char *d, gsize len, gsize *at, unsigned *w,
+                       unsigned *h, unsigned *max)
+{
+    unsigned *val[3] = { w, h, max };
+    gsize i = 2;
+    int k;
+
+    if (len < 2 || d[0] != 'P' || d[1] != '6') {
+        return false;
+    }
+    for (k = 0; k < 3; k++) {
+        uint64_t n = 0;
+
+        for (;;) {
+            if (i < len && d[i] == '#') {
+                while (i < len && d[i] != '\n' && d[i] != '\r') {
+                    i++;
+                }
+            } else if (i < len && g_ascii_isspace(d[i])) {
+                i++;
+            } else {
+                break;
+            }
+        }
+        if (i >= len || !g_ascii_isdigit(d[i])) {
+            return false;
+        }
+        while (i < len && g_ascii_isdigit(d[i]) && n <= 65536) {
+            n = n * 10 + (d[i++] - '0');
+        }
+        if (n > 65536) {
+            return false;
+        }
+        *val[k] = n;
+    }
+    if (i >= len || !g_ascii_isspace(d[i])) {
+        return false;
+    }
+    *at = i + 1;
+    return true;
+}
+
+/*
+ * A P6 PPM (8-bit: maxval up to 255, scaled to 255) as Y, Cb, Cr planes,
+ * full-range BT.601 (once); one size
+ */
 static bool vcap_pic_load(NvtVcap316State *s, const char *path,
                           uint8_t **planes, Error **errp)
 {
     g_autofree char *data = NULL;
-    gsize len;
+    gsize len, at = 0;
     unsigned w, h, max;
-    int at = 0;
     size_t plane, o;
     const uint8_t *rgb;
     uint8_t *pl;
 
     if (!g_file_get_contents(path, &data, &len, NULL) ||
-        sscanf(data, "P6 %u %u %u%n", &w, &h, &max, &at) != 3 ||
-        max != 255 || !w || !h || w > 8192 || h > 8192 ||
-        (gsize)at + 1 + (gsize)w * h * 3 > len) {
+        !pnm_header(data, len, &at, &w, &h, &max) ||
+        !max || max > 255 || !w || !h || w > 8192 || h > 8192 ||
+        at + (gsize)w * h * 3 > len) {
         error_setg(errp, "nvt-vcap316: picture %s is not an 8-bit P6 PPM",
                    path);
         return false;
@@ -2112,10 +2166,12 @@ static bool vcap_pic_load(NvtVcap316State *s, const char *path,
     s->pic_w = w;
     s->pic_h = h;
     plane = (size_t)w * h;
-    rgb = (const uint8_t *)data + at + 1;
+    rgb = (const uint8_t *)data + at;
     pl = g_malloc(plane * 3);
     for (o = 0; o < plane; o++) {
-        int r = rgb[3 * o], g = rgb[3 * o + 1], b = rgb[3 * o + 2];
+        int r = MIN(rgb[3 * o], max) * 255 / max;
+        int g = MIN(rgb[3 * o + 1], max) * 255 / max;
+        int b = MIN(rgb[3 * o + 2], max) * 255 / max;
 
         pl[o] = (77 * r + 150 * g + 29 * b + 128) >> 8;
         pl[plane + o] = MIN(MAX(((-43 * r - 85 * g + 128 * b + 128) >> 8) +
@@ -2210,6 +2266,25 @@ static const VMStateDescription vmstate_nvt_vcap316_md = {
     }
 };
 
+/* the MD reference frame's scene, with picture-alt */
+static bool vcap_pic_needed(void *opaque)
+{
+    NvtVcap316State *s = opaque;
+
+    return vcap_vi_needed(s) && s->pics[1];
+}
+
+static const VMStateDescription vmstate_nvt_vcap316_pic = {
+    .name = TYPE_NVT_VCAP316 "/pic",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = vcap_pic_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_ARRAY(md_ppic, NvtVcap316State, VCAP_CHS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_nvt_vcap316 = {
     .name = TYPE_NVT_VCAP316,
     .version_id = 1,
@@ -2242,6 +2317,7 @@ static const VMStateDescription vmstate_nvt_vcap316 = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_nvt_vcap316_vi,
         &vmstate_nvt_vcap316_md,
+        &vmstate_nvt_vcap316_pic,
         NULL
     }
 };
