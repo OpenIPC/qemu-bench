@@ -4108,6 +4108,21 @@ list at `+0x300`, status `+0x400`, enable `+0x404`. Without a completion the
 job manager's `em_putjob` timed out ("Scaler putjob not response!") and the
 HDAL panicked.
 
+The VPE's pixel work runs off the vCPUs and the big lock (`async`, on by
+default): the fire runs the list's register writes and keeps a copy of
+the registers at each job, and a worker thread of the engine scales,
+filters and writes the pictures, fire after fire in order. The fire
+completes at its time (1 ms, `delay-us`) or when its work is back if that
+is later; the drivers wait for the interrupt and time out only after
+seconds. Under qtest a job still running at its time is waited for there,
+and a VM stop (savevm, migration) waits for the worker, so the RAM and
+registers saved hold its result. `-global nvt-engine.async=off` does the
+work in the register write, as before; the two write the same bytes
+(test-novatek's `test_na51103_vpe_async`). Before, a vCPU did a VPE job
+inside its MMIO write holding the big lock, and the stock
+AHB80N04R-MH-V3 App's start-up had a vCPU in a VPE job in 56 of 88
+samples of every QEMU thread, the other vCPU and the main loop waiting.
+
 ### JPEG, hardware copy, OSG, H.26x encoder
 
 These are the HDAL's support engines. The firmware sets them up at boot

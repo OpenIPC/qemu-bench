@@ -5663,6 +5663,119 @@ def age_regs(dst, dfmt, dlofs, w, h, src1=None, src2=None, pat=None,
     return regs
 
 
+def vpe_async_jobs(qemu, extra):
+    """VPE jobs with every pre-scaler block on random pictures, through
+    nvt-engine with the given options; what each wrote, and the status
+    and the interrupt before and after each job's time."""
+    vpe, ll, ll2, src, dst = NA51103_VPE, 0x01100000, 0x01180000, \
+        0x01200000, 0x01400000
+    ref, refw, mtr, mtw = 0x01600000, 0x01700000, 0x01780000, 0x01790000
+    dst2 = 0x01800000
+    outs, sts = [], []
+
+    def lst(regs, nxt=None):
+        b = b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+        if nxt is None:
+            return b + struct.pack('<II', 0, 0)
+        # a "next": the job so far, then the list at nxt (16-aligned)
+        return b + struct.pack('<II', (nxt << 8) & 0xFFFFFFFF,
+                               0x20000000 | nxt >> 24)
+
+    qt = QTest(qemu, 'nt98332', extra)
+    try:
+        qt.writel(vpe + 0x404, 5)       # frame end, list end interrupt
+        for case in range(6):
+            r = random.Random(100 + case)
+            sw, sh = [(64, 32), (100, 50), (640, 360), (33, 17), (320, 180),
+                      (256, 64)][case]
+            y = bytes((x * 3 + yy * 5 + r.randrange(-40, 41)) & 0xFF
+                      for yy in range(sh) for x in range(sw))
+            uv = bytes(r.randrange(256) for _ in range(sw * sh // 2))
+            qt.write(src, y + uv)
+            qt.write(ref, bytes(r.randrange(256) for _ in range(sw * sh * 3 // 2)))
+            qt.write(mtr, bytes(r.randrange(256)
+                                for _ in range(32 * ((sh + 7) // 8))))
+            qt.write(dst, b'\xEE' * (sw * sh * 3 // 2))
+            qt.write(dst2, b'\xEE' * (sw * sh * 3 // 2))
+            regs = [(0x004, 0x38 | (r.randrange(2) << 8)),
+                    (0x008, 4 << 10 | 4 | 1 | r.randrange(2) << 24),
+                    (0x010, sh << 16 | sw), (0x01C, sw << 16 | sh),
+                    (0x020, 0), (0x308, src), (0x30C, 0),
+                    (0x500, 0xD | 2 << 11), (0x50C, sh << 16 | sw),
+                    (0x360, dst), (0x364, 0), (0x510, sh << 16),
+                    (0x550, sw // 2), (0x508, sh), (0x260, 0x804010),
+                    # MRNR
+                    (0x140, 0x20304050), (0x144, 0x60708090),
+                    (0x148, 0x10203040), (0x14C, 0x50607080),
+                    (0x130, 40 << 18), (0x138, 60 << 18),
+                    (0x168, 9 | 7 << 4 | 5 << 20),
+                    # TMNR
+                    (0x170, 3 | 8 | (case % 4) << 6),
+                    (0x174, 30 << 8 | 20 | 25 << 16 | 40 << 24),
+                    (0x17C, 16 | 12 << 8 | 6 << 16 | 9 << 24),
+                    (0x178, (case & 1) << 4 | 2 << 5 | 3 << 8 | 1 << 11),
+                    (0x200, 7), (0x224, 5),
+                    (0x20C, 4 | 8 << 8 | 12 << 16 | 16 << 24),
+                    (0x218, 200 | 150 << 8 | 100 << 16 | 50 << 24),
+                    (0x230, 220 | 180 << 8 | 90 << 16 | 30 << 24),
+                    (0x234, 1 | 8 << 4 | 30 << 8), (0x228, 0x1234),
+                    (0x22C, 0x5678), (0x23C, 0x9ABC),
+                    (0x310, ref), (0x318, refw), (0x320, mtr), (0x328, mtw),
+                    (0x018, sh << 16 | sw), (0x808, 1 << 31 | sw << 16),
+                    # sharpening
+                    (0x240, 20 << 24 | 30 << 16 | 10 << 8),
+                    (0x244, 40 << 16 | 20), (0x248, 3),
+                    # a privacy mask
+                    (0x900, 1 | 2 << 1), (0x904, 4 << 16 | 4),
+                    (0x908, 20 << 16 | 12)]
+            regs += [(0x180 + 8 * b, (b * 37 % 200) << 16) for b in range(8)]
+            half = sw // 2 & ~1
+            # two columns: the left half, a "next", the right half
+            col = [(0x800, half), (0x554, half << 16)]
+            col2 = [(0x800, half << 16 | (sw - half)),
+                    (0x550, (sw - half) // 2),
+                    (0x554, (sw - half) << 16 | half)]
+            qt.write(ll, lst(regs + col, ll + 0x8000))
+            qt.write(ll + 0x8000, lst(col2))
+            # and a second fire queued behind it, TMNR on the first's result
+            qt.write(ll2, lst([(0x310, refw), (0x318, refw + 0x80000),
+                               (0x360, dst2), (0x800, sw),
+                               (0x550, sw // 2), (0x554, sw << 16)]))
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            sts.append((qt.readl(vpe + 0x400) & 5, na51103_pending(qt, 3)))
+            qt.writel(vpe + 0x300, ll2)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            sts.append((qt.readl(vpe + 0x400) & 5, na51103_pending(qt, 3)))
+            qt.writel(vpe + 0x400, 5)
+            n = sw * sh * 3 // 2
+            outs.append(qt.read(dst, n) + qt.read(dst2, n) +
+                        qt.read(refw, n) + qt.read(refw + 0x80000, n) +
+                        qt.read(mtw, 32 * ((sh + 7) // 8)))
+    finally:
+        qt.close()
+    return outs, sts
+
+
+def test_na51103_vpe_async(qemu):
+    """NA51103's VPE jobs on nvt-engine's worker (async=on, the default)
+    write the same bytes as in the register write (async=off), and
+    complete at their time, not at the fire."""
+    print('nt98332: VPE jobs off the big lock, the same as in the write')
+    a, sa = vpe_async_jobs(qemu, [])
+    b, sb = vpe_async_jobs(qemu, ['-global', 'nvt-engine.async=off'])
+    check('six cases of two fires (two columns, then TMNR on the first\'s '
+          'reference), MRNR / TMNR / sharpening / a mask: the frames, '
+          'references and motion bits byte-identical',
+          [x == y for x, y in zip(a, b)], [True] * 6)
+    check('the jobs wrote (not the 0xEE fill)',
+          all(x[:64] != b'\xEE' * 64 for x in a), True)
+    check('a fire is not done at once (status, SPI 3), the two are by '
+          'their time', sa, [(0, False), (5, True)] * 6)
+    check('as with async=off', sb, sa)
+
+
 def test_na51103_age(qt):
     """The AGE's copy, conversion, rotation, fill and blending, from the
     registers kdrv_age writes (nvt-engine work=age)."""
@@ -12806,6 +12919,7 @@ def run(args, tmp):
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_na51103_vpe_async(args.qemu_aarch64)
         test_nt98332_dec_sub(args.qemu_aarch64)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
