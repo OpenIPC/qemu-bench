@@ -47,9 +47,10 @@
  * The protection register comes up with the block-protect bits set (as
  * on the parts); with any of BP bits 6:3 set, program and erase fail
  * with P_FAIL / E_FAIL.  Every driver clears it first.  ECC is on-die
- * and sees no error of its own; the OOB is plain storage.  Unless
- * bad-blocks names some, all blocks are good: a blank part reads FF
- * everywhere, bad-block markers included.
+ * and sees no error of its own; the OOB is plain storage.  The model
+ * adds no bad-block markers of its own: a blank part reads FF everywhere,
+ * markers included, and a data + OOB image shows the markers its OOB
+ * holds, but only blocks named in bad-blocks refuse program and erase.
  *
  * bad-blocks = "b[-c][,...]" names factory bad blocks (block numbers,
  * decimal or 0x hex; a byte offset is the block times page size times
@@ -60,7 +61,10 @@
  * and erase of a bad block fail (P_FAIL / E_FAIL), so the marker stays.
  * This is how a raw dump, made with the bad blocks left in place, boots
  * with the bad-block skipping the camera's own loaders do: U-Boot's
- * "mtd bad" lists the offsets.
+ * "mtd bad" lists the offsets.  Only code that reads through this device
+ * sees the markers; a machine's boot ROM stand-in that copies from the
+ * image file directly (the Rockchip ID block or SPL stand-in, the Ingenic
+ * SPL) does not skip anything.
  *
  * ecc-fail = "p[-q][,...]" names pages (absolute page numbers, decimal
  * or 0x hex) whose
@@ -293,6 +297,16 @@ static bool spinand_parse_num(const char **p, uint32_t limit,
     errno = 0;
     *num = strtoul(digits, &end, base);
     *p = end;
+    /*
+     * strtoul in base 16 takes a 0x of its own, so "0x0x1" would read as
+     * 1: everything it consumed must be a digit of the base.
+     */
+    for (; digits < end; digits++) {
+        if (base == 10 ? !g_ascii_isdigit(*digits)
+                       : !g_ascii_isxdigit(*digits)) {
+            return false;
+        }
+    }
     return errno == 0 && *num < limit;
 }
 

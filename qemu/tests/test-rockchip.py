@@ -2611,6 +2611,8 @@ def test_spinand_bad_blocks(qemu, tmp):
         f.write(uboot)
         f.seek(0x500000)                            # block 40
         f.write(b'BAD@0x500000...')
+        f.seek(0x501000)                            # block 40, page 2: FF,
+        f.write(b'\xff' * 16)                       # so a program would show
         f.seek(0x520000)                            # block 41
         f.write(b'GOOD@0x520000..')
     global SFC
@@ -2627,6 +2629,21 @@ def test_spinand_bad_blocks(qemu, tmp):
     def erase(row):
         sfc_cmd(qt, 0x06)                           # WRITE ENABLE
         sfc_cmd(qt, 0xd8, addr_bytes=3, length=0)
+        qt.writel(SFC + 0x104, row)
+        sfc_cmd(qt, 0x0f, addr_bytes=3, length=1)   # GET FEATURE C0
+        qt.writel(SFC + 0x104, 0xc00000)
+        return qt.readl(SFC + 0x108) & 0xff
+
+    def program(row, data):
+        """PROGRAM LOAD at column 0 (the column in the data phase), then
+        PROGRAM EXECUTE; the status after it."""
+        sfc_cmd(qt, 0x06)                           # WRITE ENABLE
+        buf = b'\x00\x00' + data
+        sfc_cmd(qt, 0x02, write=True, length=len(buf))
+        buf += b'\xff' * (-len(buf) % 4)
+        for i in range(0, len(buf), 4):
+            qt.writel(SFC + 0x108, struct.unpack_from('<I', buf, i)[0])
+        sfc_cmd(qt, 0x10, addr_bytes=3, length=0)
         qt.writel(SFC + 0x104, row)
         sfc_cmd(qt, 0x0f, addr_bytes=3, length=1)   # GET FEATURE C0
         qt.writel(SFC + 0x104, 0xc00000)
@@ -2656,6 +2673,13 @@ def test_spinand_bad_blocks(qemu, tmp):
         st = erase(41 * 64)
         check(not st & 4 and page_read(41 * 64, 0, 4) == b'\xff' * 4,
               'bad-blocks: a good block erases (status 0x%02x)' % st)
+        st = program(40 * 64 + 2, b'PROG')
+        check(st & 8 and page_read(40 * 64 + 2, 0, 4) == b'\xff' * 4,
+              'bad-blocks: program of a bad block fails, P_FAIL, the page '
+              'unchanged (status 0x%02x)' % st)
+        st = program(41 * 64 + 2, b'PROG')
+        check(not st & 8 and page_read(41 * 64 + 2, 0, 4) == b'PROG',
+              'bad-blocks: a good block programs (status 0x%02x)' % st)
     finally:
         SFC = saved
         qt.close()
@@ -2663,14 +2687,56 @@ def test_spinand_bad_blocks(qemu, tmp):
         f.seek(0x500000)
         check(f.read(15) == b'BAD@0x500000...',
               'bad-blocks: the image file is not written')
-    for bad in ('2048', '5-3', '0x', '1,,2'):
+        f.seek(0x501000)
+        check(f.read(4) == b'\xff' * 4,
+              'bad-blocks: nor is the refused program')
+
+    # A data + OOB image (2048 + 128 per page): the marker shows through
+    # the device on a listed block, and the file keeps its own OOB bytes.
+    raw = os.path.join(tmp, 'nand-oob.bin')
+    page, oob = 2048, 128
+    with open(raw, 'wb') as f:
+        f.truncate(131072 * (page + oob))
+        f.seek(0x400000)                            # the stand-in's FIT
+        f.write(fit)
+        f.seek(0x401000)
+        f.write(uboot)
+        for pg in (40 * 64, 40 * 64 + 1):
+            f.seek(pg * (page + oob) + page)
+            f.write(b'\xaa\xbb')
+    SFC = 0xFFC90000
+    qt = QTest(qemu, 'rv1109,flash-file=' + raw,
+               ['-global', 'gd5f2gq4ub.bad-blocks=40'])
+    try:
+        check(page_read(40 * 64, 0x800, 2) == b'\x00\x00' and
+              page_read(40 * 64 + 1, 0x800, 2) == b'\x00\x00',
+              'bad-blocks: data + OOB image, the marker through the device')
+        st = erase(40 * 64)
+        check(st & 4, 'bad-blocks: data + OOB image, erase refused '
+              '(status 0x%02x)' % st)
+    finally:
+        SFC = saved
+        qt.close()
+    with open(raw, 'rb') as f:
+        got = []
+        for pg in (40 * 64, 40 * 64 + 1):
+            f.seek(pg * (page + oob) + page)
+            got.append(f.read(2))
+    check(got == [b'\xaa\xbb'] * 2,
+          'bad-blocks: data + OOB image file keeps its OOB (%r)' % got)
+    os.unlink(raw)
+
+    for prop, bad in (('bad-blocks', '2048'), ('bad-blocks', '5-3'),
+                      ('bad-blocks', '0x'), ('bad-blocks', '1,,2'),
+                      ('bad-blocks', '0x0x1'), ('bad-blocks', '1-0x0x2'),
+                      ('ecc-fail', '0x0x1')):
         r = subprocess.run([qemu, '-M', 'rv1109,flash-file=' + nand,
-                            '-global', 'gd5f2gq4ub.bad-blocks=' + bad,
+                            '-global', 'gd5f2gq4ub.%s=%s' % (prop, bad),
                             '-display', 'none', '-nodefaults',
                             '-machine', 'accel=qtest', '-qtest', 'null'],
                            capture_output=True, text=True, timeout=30)
-        check(r.returncode != 0 and 'bad-blocks' in r.stderr,
-              'bad-blocks=%s is refused (%s)' % (bad, r.stderr.strip()[:80]))
+        check(r.returncode != 0 and prop in r.stderr,
+              '%s=%s is refused (%s)' % (prop, bad, r.stderr.strip()[:80]))
 
 
 def main():

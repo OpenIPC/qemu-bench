@@ -74,6 +74,13 @@ the ID block with every loader before U-Boot, and its bad blocks. So:
     rkflash `sfc_nand_check_bad_block` test; its data stays as in the image.
   - Program and erase of a listed block fail (`P_FAIL` / `E_FAIL`), so
     the marker stays.
+  - Only code that reads through the SFC sees the markers: the camera's
+    SPL, U-Boot and kernel. The machine's own boot stand-ins copy from the
+    image file and skip nothing: the ID block stand-in (the DDR blob and
+    SPL from the first blocks) and, for a dump without an ID block, the
+    SPL stand-in (the U-Boot FIT). Whatever they load must be intact at
+    the offsets they read, which it is on a dump whose bad blocks are
+    elsewhere (here: in `boot_a`, `system_b` and the last blocks).
   - Checked on a Longse IPSCARL400 (RV1109, IMX335): bad block 186 is in
     `boot_a`. With the list, the vendor U-Boot loads the kernel, and the
     camera's firmware runs to its app with no error. Without it, U-Boot
