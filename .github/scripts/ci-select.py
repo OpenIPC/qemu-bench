@@ -95,6 +95,7 @@ JOB_FAMILIES = {
     "majestic-ingenic": {"ingenic"},
     "majestic-anyka": {"anyka"},
     "majestic-fullhan": {"fullhan"},
+    "boot-fh8626v200-open": {"fullhan"},
     "boot-rockchip-openipc": {"rockchip"},
     "vtund-neo": {"hisilicon"},
     "wifi-xiongmai": {"xiongmai"},

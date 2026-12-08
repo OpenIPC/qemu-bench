@@ -50,9 +50,10 @@ vendor drivers (docs/fullhan.md):
     flash-type=, on GPIO 6, which a flash boot leaves an output as the
     mask ROM does; the ISP as the open fh8626-camera driver drives it --
     both core resets read done at +0x44, ISPF END (cause bit 1) only once
-    enabled at +0x08, channel 0's NV12 from the VPU in the ISP window at
-    the address latched at the frame's start, lit by the SC2336's
-    exposure and the white balance at +0x570 / +0x574;
+    enabled at +0x08 (the frames are written either way), channel 0's
+    NV12 from the VPU in the ISP window at the address latched at the
+    frame's start, and never outside RAM, lit by the SC2336's exposure and
+    the white balance at +0x570 / +0x574;
   - fh8626v100: the block resets at 0x04C, UART0 answering across its
     1 MB slot, SPI0 at 0xF0E00000 reading the flash's ID, and the
     timer clock: 10 MHz from reset (the vendor kernel), 50 MHz once
@@ -1330,7 +1331,8 @@ def test_fh8626v200(qemu, tmp):
         qt.writel(ISPP + 0x34, 5)
         qt.writel(ISPP + 0x100, 5)
         check('ISPF END not enabled: no bit 1', frame_end(150), False)
-        check('and nothing painted', qt.read(Y0 + W * 4, 16), bytes(16))
+        check('the frames are written all the same',
+              qt.read(Y0 + W * 4, 16) != bytes(16), True)
         qt.writel(ISPP + 0x04, 0xFFFFFFFF)
         qt.writel(ISPP + 0x08, 2)
         qt.step(1000)
@@ -1379,6 +1381,13 @@ def test_fh8626v200(qemu, tmp):
             vu.append(mean_vu(Y1)[0])
         check('red gain 2x: Cr up (%.0f -> %.0f)' % tuple(vu),
               vu[1] > vu[0] + 5, True)
+        # a buffer outside RAM is the guest's error: GPIO1's registers
+        # keep what they had
+        qt.writel(ISPP + 0x1350, 0xF4000000)
+        qt.writel(ISPP + 0x1354, 0xF4000000 + W * H)
+        for _ in range(2):
+            frame_end()
+        check('no frame into device registers', qt.readl(0xF4000000), 0)
         qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
         qt.writel(ISPP + 0x100, 0)
         qt.writel(ISPP + 0x34, 4)

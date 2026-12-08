@@ -396,7 +396,8 @@ release on a dump's vendor U-Boot; CI boots it with `-kernel`
 (`test-fullhan-boot.sh`).
 `fh8626v200` is the FT-C203 die (OpenIPC/firmware#3149). peterheinrich-zhaw/cleanFirmwarePoC's
 open loader, U-Boot 2026.07 and Linux 6.18 boot it from their NOR image
-(`build-fh8626v200-open.sh`, `test-fh8626v200-boot.sh`, local). That Linux
+(`build-fh8626v200-open.sh`, `test-fh8626v200-boot.sh`; CI job
+`boot-fh8626v200-open`, the image cached on the pinned commit). That Linux
 ticks on the generic timer (`cntfrq` 24 MHz on every Cortex-A7 die). Its V4L2
 driver runs the VPU inside the ISP window, `fh-v200-isp` `window`: cause bit 1
 is ISPF END, enabled at +0x08, and channel 0 is painted as NV12 lit by the

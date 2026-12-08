@@ -914,7 +914,9 @@ mode (set by this machine) answers it as follows:
   `0x200` = 1.0). The frame clock is the sensor's.
 
 The driver's AE and AWB measure the NV12 frames themselves, so they close
-the loop on the scene. In `qemu-boot/test-fh8626v200-boot.sh` they settle
+the loop on the scene. In `qemu-boot/test-fh8626v200-boot.sh` (CI job
+`boot-fh8626v200-open`, which builds the image once per pinned commit and
+caches it) they settle
 at their target luma (110) with neutral chroma at 28 fps with no frame
 dropped. When QMP triples the scene's light, AE brings the picture back to
 110 with a shorter exposure (48 → 15 rows). MJPEG through `fh-v200-jpeg`,

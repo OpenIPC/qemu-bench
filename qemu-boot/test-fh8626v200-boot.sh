@@ -76,6 +76,7 @@ proc = subprocess.Popen(
 deadline = time.time() + timeout
 failures = 0
 buf = b''
+pos = 0                         # how far wait() has consumed buf
 
 
 def check(what, ok, shown=''):
@@ -102,13 +103,14 @@ ser.settimeout(0.2)
 
 
 def wait(pattern, limit=120):
-    """Read the console until pattern (bytes regex) matches what is new."""
-    global buf
-    start = len(buf)
+    """Read the console until pattern (bytes regex) matches what earlier
+    waits have not consumed; consume up to the match."""
+    global buf, pos
     end = min(time.time() + limit, deadline)
     while time.time() < end:
-        m = re.search(pattern, buf[start:])
+        m = re.search(pattern, buf[pos:])
         if m:
+            pos += m.end()
             return m
         try:
             d = ser.recv(65536)
@@ -124,25 +126,33 @@ def wait(pattern, limit=120):
 
 def run(cmd, limit=300):
     """A shell command; its output up to the run-time-built marker."""
-    n = len(buf)
+    global pos
+    n = pos = len(buf)
     ser.sendall(cmd.encode() + b'; echo END-$((6*7))\r')
     m = wait(rb'\nEND-42\r?\n', limit)
     return buf[n:].decode('latin1') if m else None
 
 
 def qmp(cmd, **args):
+    """One QMP command, within the test's deadline."""
     s = connect(qmp_path)
-    f = s.makefile('rw')
-    f.readline()
-    for c in ({'execute': 'qmp_capabilities'},
-              dict(execute=cmd, arguments=args)):
-        f.write(json.dumps(c) + '\n')
-        f.flush()
-        while True:
-            r = json.loads(f.readline())
-            if 'return' in r or 'error' in r:
-                break
-    s.close()
+    s.settimeout(max(1.0, min(30.0, deadline - time.time())))
+    r = {'error': 'no answer'}
+    try:
+        f = s.makefile('rw')
+        f.readline()
+        for c in ({'execute': 'qmp_capabilities'},
+                  dict(execute=cmd, arguments=args)):
+            f.write(json.dumps(c) + '\n')
+            f.flush()
+            while True:
+                r = json.loads(f.readline())
+                if 'return' in r or 'error' in r:
+                    break
+    except (OSError, ValueError) as e:
+        r = {'error': str(e)}
+    finally:
+        s.close()
     return r
 
 
@@ -187,21 +197,23 @@ try:
           re.search(r'frames: 150, .*\(0 dropped\)', out) is not None)
     check('AE settled at its target luma 110',
           last is not None and abs(last[0] - 110) <= 12,
-          last and 'mean Y %d' % last[0])
+          'mean Y %d' % last[0] if last else 'no samples')
     check('AWB neutral', last is not None and abs(last[1]) <= 20 and
-          abs(last[2]) <= 20, last and 'Cb %+d Cr %+d' % last[1:3])
+          abs(last[2]) <= 20,
+          'Cb %+d Cr %+d' % last[1:3] if last else 'no samples')
 
     print('camera: three times the light (QMP), AE follows')
     r = qmp('qom-set', path='/machine/scene', property='light', value=1800)
     check('qom-set /machine/scene light 1800', 'return' in r)
     out = run('cam-grab -f nv12 -n 150', 400)
     s2 = samples(out)
-    check('over-exposed at first', bool(s2) and s2[0][0] > last[0] + 30,
-          s2 and 'mean Y %d' % s2[0][0])
+    both = bool(s2) and last is not None
+    check('over-exposed at first', both and s2[0][0] > last[0] + 30,
+          'mean Y %d' % s2[0][0] if s2 else 'no samples')
     check('and back at the target with a shorter exposure',
-          bool(s2) and abs(s2[-1][0] - 110) <= 12 and s2[-1][3] < last[3],
-          s2 and 'mean Y %d, exposure %d -> %d' % (s2[-1][0], last[3],
-                                                  s2[-1][3]))
+          both and abs(s2[-1][0] - 110) <= 12 and s2[-1][3] < last[3],
+          'mean Y %d, exposure %d -> %d' % (s2[-1][0], last[3], s2[-1][3])
+          if both else 'no samples')
 
     print('camera: MJPEG')
     out = run('cam-grab -f mjpeg -n 60 -o /tmp/f.jpg >/dev/null; '
@@ -212,14 +224,19 @@ try:
           b'\xff\xd8\xff\xd9', '%d bytes' % len(jpg))
     try:
         from PIL import Image
-        im = Image.open(io.BytesIO(jpg))
-        g = im.convert('L').resize((96, 54))
-        mean = sum(g.tobytes()) / (96 * 54)
-        check('decodes at 1920x1088, the scene at the AE target',
-              im.size == (1920, 1088) and abs(mean - 110) <= 25,
-              '%dx%d, mean %.0f' % (im.size[0], im.size[1], mean))
     except ImportError:
+        Image = None
         print('  SKIP: decoding (no PIL)')
+    if Image:
+        try:
+            im = Image.open(io.BytesIO(jpg))
+            g = im.convert('L').resize((96, 54))
+            mean = sum(g.tobytes()) / (96 * 54)
+            check('decodes at 1920x1088, the scene at the AE target',
+                  im.size == (1920, 1088) and abs(mean - 110) <= 25,
+                  '%dx%d, mean %.0f' % (im.size[0], im.size[1], mean))
+        except Exception as e:
+            check('decodes', False, e)
 finally:
     proc.kill()
     proc.wait()

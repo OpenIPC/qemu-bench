@@ -88,15 +88,18 @@
  *     laid out as the VPU's at 0x1000 (output size +0x08 / +0x10, phase
  *     +0x14 / +0x20, step +0x2C / +0x34), the VI window +0x04 / +0x0C
  *     (W - 1, H - 1 in the low halves), Y and CbCr at 0x1350 / 0x1354,
- *     their strides at 0x1358 (Y low half, C high).  The addresses are
- *     latched at the frame's start -- the driver points the channel at the
- *     next buffer from the ISPF END handler -- and the frame is painted as
- *     NV12 at its end, before bit 1 is posted.
+ *     their strides at 0x1358 (Y low half, C high).  Addresses and
+ *     strides are latched at the frame's start -- the driver points the
+ *     channel at the next buffer from the ISPF END handler -- and the
+ *     frame is painted as NV12 at its end, before bit 1 is posted, whether
+ *     or not bit 1 is enabled.
  *   - The frame is lit as the sensor ("sensor" link) exposed it: white's
  *     level is rows x gain x the scene's light, through the white balance
  *     at ISPP+0x570 ([15:0] B, [31:16] G) and +0x574 ([15:0] G, [31:16]
- *     R), 0x200 = 1.0.  The driver's AE and AWB run on the NV12 itself, so
- *     they close the loop on the scene.  The frame clock is the sensor's.
+ *     R), 0x200 = 1.0, all as they were at the frame's start (the
+ *     exposure the sensor latched then).  The driver's AE and AWB run on
+ *     the NV12 itself, so they close the loop on the scene.  The frame
+ *     clock is the sensor's.
  *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
@@ -108,6 +111,7 @@
  */
 
 #include "qemu/osdep.h"
+#include <math.h>
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -206,8 +210,12 @@ struct FhV200IspState {
     uint32_t int_en;            /* window: ISPP+0x08 */
     bool win_on;                /* window: channel 0, latched at the start */
     uint32_t win_y, win_c;
+    uint32_t win_ys, win_cs;    /* its Y / CbCr strides, latched with them */
     uint32_t win_frames;
     uint32_t expo_lines, expo_gain;     /* window: the sensor, last frame */
+    /* window: what lights the frame under way, latched at its start */
+    uint32_t look_lines, look_gain, look_light, look_r, look_b;
+    uint32_t look_bg, look_gr;
     FhV200Pic win_pic;
     Object *sensor;
 
@@ -314,52 +322,73 @@ static void isp_measure(FhV200IspState *s)
 }
 
 /*
- * window: the frame as the sensor exposed it (one frame late on a part
- * without frame timing, as the write lands during the frame before) and
- * the white balance the driver has in the ISP; channel 0's buffer.
+ * window: at a frame's start, channel 0's buffer and strides, and what
+ * lights the frame -- the exposure the sensor latched for it (on a part
+ * without frame timing, what it said during the frame before, when the
+ * write landed), the scene's light and the white balance in the ISP.
+ * Kept as the frame's own, so the picture painted at its end (and a
+ * migration in between) does not take later values.
  */
 static void isp_window_start(FhV200IspState *s)
 {
     ImageSensorExposure e = { 0 };
-    uint32_t lines = s->expo_lines, gain = s->expo_gain;
-    double tint[3], g[3], light;
-    uint32_t bg = s->ispp[P_WB_BG / 4], gr = s->ispp[P_WB_GR / 4];
-    int c;
+    uint32_t stride = s->ispp[P_WIN_STRIDE / 4];
+    double tint[3];
 
     s->win_on = s->ispp[P_WIN_VPU / 4] & (1u << 20);
     s->win_y = s->ispp[P_WIN_Y / 4];
     s->win_c = s->ispp[P_WIN_C / 4];
+    s->win_ys = extract32(stride, 0, 16);
+    s->win_cs = extract32(stride, 16, 16);
     if (!s->scene) {
         return;
     }
     hisi_scene_frame_begin(s->scene);
-    light = hisi_scene_light(s->scene, tint);
-    if (!image_sensor_exposure(s->sensor, &e)) {
-        e.lines = 0;
-    }
-    if (image_sensor_frame_start(s->sensor) || !lines) {
-        lines = e.lines;
-        gain = e.gain;
+    s->look_light = hisi_scene_light(s->scene, tint);
+    s->look_r = lround(tint[0] * 1000);
+    s->look_b = lround(tint[2] * 1000);
+    if (image_sensor_frame_start(s->sensor)) {
+        image_sensor_exposure(s->sensor, &e);
+        s->look_lines = e.lines;
+        s->look_gain = e.gain;
+    } else {
+        image_sensor_exposure(s->sensor, &e);
+        s->look_lines = s->expo_lines ?: e.lines;
+        s->look_gain = s->expo_lines ? s->expo_gain : e.gain;
     }
     s->expo_lines = e.lines;
     s->expo_gain = e.gain;
-    g[0] = extract32(gr, 16, 16);
-    g[1] = extract32(bg, 16, 16);
-    g[2] = extract32(bg, 0, 16);
+    s->look_bg = s->ispp[P_WB_BG / 4];
+    s->look_gr = s->ispp[P_WB_GR / 4];
+}
+
+/* window: the frame's look, as latched at its start, to the scene */
+static void isp_window_look(FhV200IspState *s)
+{
+    double tint[3] = { s->look_r / 1000.0, 1.0, s->look_b / 1000.0 };
+    double g[3] = { extract32(s->look_gr, 16, 16),
+                    extract32(s->look_bg, 16, 16),
+                    extract32(s->look_bg, 0, 16) };
+    double level = 32768;
+    int c;
+
     for (c = 0; c < 3; c++) {
         g[c] = g[c] ? g[c] / 0x200 : 1.0;
     }
-    hisi_scene_set_frame_gains(s->scene,
-                               lines ? (double)lines * (gain ?: 1024) /
-                                       1024 * light : 32768,
-                               tint, g);
+    if (s->look_lines) {
+        level = (double)s->look_lines * (s->look_gain ?: 1024) / 1024 *
+                s->look_light;
+    }
+    hisi_scene_set_frame_gains(s->scene, level, tint, g);
 }
 
-/* window: channel 0's frame to the buffer latched at its start, as NV12 */
+/*
+ * window: channel 0's frame to the buffer latched at its start, as NV12.
+ * The VPU writes whether or not its interrupt is enabled.
+ */
 static void isp_window_paint(FhV200IspState *s)
 {
     const uint32_t *R = &s->ispp[P_WIN_CHN / 4];
-    uint32_t stride = s->ispp[P_WIN_STRIDE / 4];
     uint32_t geom[FH_PIC_GEOM] = {
         [FH_PIC_VISIZE] = extract32(R[0x04 / 4], 0, 12) |
                           extract32(R[0x0C / 4], 0, 12) << 16,
@@ -373,11 +402,13 @@ static void isp_window_paint(FhV200IspState *s)
     if (!s->win_on || !s->win_y || w < 2 || h < 2) {
         return;
     }
+    if (s->scene) {
+        isp_window_look(s);
+    }
     p = fh_v200_pic_update(&s->win_pic, s->scene, s->win_frames++, geom,
                            w, h);
-    fh_v200_write_nv12(s->win_y, extract32(stride, 0, 16) ?: w, s->win_c,
-                       extract32(stride, 16, 16) ?: w, w, h, p->y, p->cb,
-                       p->cr);
+    fh_v200_write_nv12(s->win_y, s->win_ys ?: w, s->win_c, s->win_cs ?: w,
+                       w, h, p->y, p->cb, p->cr);
 }
 
 static void isp_frame(void *opaque)
@@ -441,9 +472,9 @@ static void isp_frame_end(void *opaque)
         /* a pause between the start and the end ends nothing */
         if (isp_on(s)) {
             s->end_cause = true;
-            if (s->window && (s->int_en & CAUSE_FEND)) {
+            if (s->window) {
                 isp_window_paint(s);
-                s->fend_cause = true;
+                s->fend_cause = s->int_en & CAUSE_FEND;
             }
             isp_update(s);
         }
@@ -727,7 +758,11 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->int_en = 0;
     s->win_on = false;
     s->win_y = s->win_c = 0;
+    s->win_ys = s->win_cs = 0;
+    s->win_frames = 0;
     s->expo_lines = s->expo_gain = 0;
+    s->look_lines = s->look_gain = s->look_light = 0;
+    s->look_r = s->look_b = s->look_bg = s->look_gr = 0;
     s->stalled = false;
     isp_update(s);
 }
@@ -828,6 +863,15 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_UINT32_V(win_frames, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_lines, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_gain, FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_ys, FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_cs, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_lines, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_gain, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_light, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_r, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_b, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_bg, FhV200IspState, 5),
+        VMSTATE_UINT32_V(look_gr, FhV200IspState, 5),
         VMSTATE_TIMER(frame_timer, FhV200IspState),
         VMSTATE_TIMER(end_timer, FhV200IspState),
         VMSTATE_TIMER(f_start, FhV200IspState),

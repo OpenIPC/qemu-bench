@@ -19,8 +19,11 @@
 #ifndef HW_MISC_FH_V200_PIC_H
 #define HW_MISC_FH_V200_PIC_H
 
+#include "qemu/log.h"
+#include "qemu/rcu.h"
 #include "hw/misc/hisi-scene.h"
 #include "system/address-spaces.h"
+#include "system/memory.h"
 #include "system/dma.h"
 
 #define FH_PIC_SCENE_MAX    2048
@@ -134,14 +137,40 @@ static inline FhV200Pic *fh_v200_pic_update(FhV200Pic *p,
     return p;
 }
 
-/* a planar picture to DDR as NV12, Y and CbCr lines ys / cs apart */
+/* whether [a, a + len) is RAM, all of it in one region */
+static inline bool fh_v200_is_ram(hwaddr a, hwaddr len)
+{
+    MemoryRegion *mr;
+    hwaddr xlat, l = len;
+
+    RCU_READ_LOCK_GUARD();
+    mr = address_space_translate(&address_space_memory, a, &xlat, &l, true,
+                                 MEMTXATTRS_UNSPECIFIED);
+    return memory_region_is_ram(mr) && !memory_region_is_rom(mr) && l >= len;
+}
+
+/*
+ * A planar picture to DDR as NV12, Y and CbCr lines ys / cs apart.  A
+ * plane that does not lie in RAM is the guest's error: nothing is written
+ * (a stray address would otherwise send the pixels to a device's
+ * registers).
+ */
 static inline void fh_v200_write_nv12(hwaddr ya, uint32_t ys, hwaddr ca,
                                       uint32_t cs, int w, int h,
                                       const uint8_t *y, const uint8_t *cb,
                                       const uint8_t *cr)
 {
-    g_autofree uint8_t *line = g_malloc(w);
+    g_autofree uint8_t *line = NULL;
     int r, x;
+
+    if (!fh_v200_is_ram(ya, (hwaddr)(h - 1) * ys + w) ||
+        !fh_v200_is_ram(ca, (hwaddr)(h / 2 - 1) * cs + w / 2 * 2)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200: NV12 %dx%d at 0x%" HWADDR_PRIx
+                      " / 0x%" HWADDR_PRIx " is not all in RAM, not written\n",
+                      w, h, ya, ca);
+        return;
+    }
+    line = g_malloc(w);
 
     for (r = 0; r < h; r++) {
         dma_memory_write(&address_space_memory, ya + (hwaddr)r * ys,

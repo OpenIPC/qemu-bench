@@ -49,15 +49,31 @@ command -v arm-linux-gnueabi-gcc >/dev/null || {
     exit 1
 }
 
-if [ ! -d "$DIR/src/.git" ]; then
-    git clone -q "$REPO" "$DIR/src"
+SRC=$DIR/src
+if [ ! -d "$SRC/.git" ]; then
+    git clone -q "$REPO" "$SRC"
 fi
-git -C "$DIR/src" fetch -q origin "$COMMIT" 2>/dev/null || true
-git -C "$DIR/src" checkout -q "$COMMIT"
+# a reused checkout builds the pinned revision and nothing else
+if [ -n "$(git -C "$SRC" status --porcelain --untracked-files=no)" ]; then
+    echo "$SRC has local changes; build in a fresh --dir" >&2
+    exit 1
+fi
+git -C "$SRC" fetch -q origin "$COMMIT" 2>/dev/null || true
+git -C "$SRC" checkout -q "$COMMIT"
+COMMIT=$(git -C "$SRC" rev-parse HEAD)
 
-cd "$DIR/src"
+# work/ and build/ are generated from the checkout's patches: prepared for
+# another revision, they go
+cd "$SRC"
+STAMP=$SRC/.prepared-for
+if [ -d work/linux/.git ] && [ "$(cat "$STAMP" 2>/dev/null)" != "$COMMIT" ]; then
+    rm -rf "$SRC/work" "$SRC/build"
+fi
 make fetch
-[ -d work/linux/.git ] || make prepare
+if [ ! -d work/linux/.git ]; then
+    make prepare
+    echo "$COMMIT" > "$STAMP"
+fi
 # the loader's Makefile takes CROSS, U-Boot's CROSS_COMPILE
 make -j1 CROSS="$CROSS" CROSS_COMPILE="$CROSS" JOBS="$JOBS"
 echo "$DIR/src/flash_image.bin"
