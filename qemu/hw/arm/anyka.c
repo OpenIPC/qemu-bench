@@ -755,10 +755,14 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
     /*
      * MCI2 (mmc2@201B0000 in the EV300L and AV100 device trees, interrupt
-     * 22): the SDIO Wi-Fi slot, empty.  The controller is on the silicon
-     * whether or not a module is fitted, and with none a command ends in a
-     * timeout status at once; unmodelled, every command waited out the
-     * driver's own timeout and the console filled with them.
+     * 22): the SDIO Wi-Fi slot, with no module in it.  The controller is
+     * part of the SoC, so it answers whether or not a module is fitted;
+     * with an empty slot no card answers a command, and a host reports a
+     * response timeout once the SD spec's N_CR (64 clocks, ~164 us at the
+     * 390 kHz probe clock) has passed -- which ak-mci's no-card path
+     * reports.  Without a device here the reads were the ak-apb
+     * catch-all's zeros, and ak_mci waited out its own software timeout on
+     * every command instead.
      */
     if (c->aspen && !c->av130) {
         sysbus_create_simple("ak-mci", 0x201B0000,

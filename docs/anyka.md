@@ -603,11 +603,15 @@ Only the EV200 and the AK3918EV300 have a sensor on I2C
 input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
 `ak-apb` catch-all (reads 0): the vendor modules probe and map them but no
 frames flow. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
-unmodelled and disabled on the single-sensor boards. The third MCI (`mmc2` at
-`0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is an `ak-mci` with nothing
-in it: OpenIPC's `ak3918av100-demb` leaves it enabled, and unmodelled, every
-command its driver sent waited out the driver's timeout, which held boot up
-for minutes.
+unmodelled; the single-sensor boards' device trees disable it.
+
+The third MCI (`mmc2` at `0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is
+an `ak-mci` with no card. OpenIPC's `ak3918av100-demb` enables it. Before it
+was modelled, its registers read as zeros, and `ak_mci` waited out its own
+software timeout on every command ("wait cmd request complete is timeout"),
+which held the boot up for minutes. That was the emulator's doing, not the
+board's. With an empty slot a host reports a response timeout after the SD
+spec's N_CR (64 clocks), which is what `ak-mci` does without a card.
 
 ## Building an AV100 flash image
 
