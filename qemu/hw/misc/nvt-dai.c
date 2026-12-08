@@ -674,6 +674,21 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
     uint32_t rise = val & ~old;
     int n;
 
+    /*
+     * The receiver stops with its DMA: RX DMA (bit 6) going off takes RX
+     * (bit 14) off too.  The vendor nvt_audio.ko's record stop, on the
+     * DMA-done interrupt of a stopping session, writes only bit 6 off
+     * (0x4041 -> 0x4001, then the same again); its next aud_record_rx
+     * refuses while bit 14 reads 1 ("already record", -66), so on the chip
+     * the bit drops by itself, or no second recording of a boot would run
+     * (INFERRED; the register file kept it and every later recording got
+     * nothing).  open_nvt_audio clears both bits itself.
+     */
+    if ((old & CTRL_RX_DMA) && !(val & CTRL_RX_DMA) && (val & CTRL_RX)) {
+        val &= ~CTRL_RX;
+        *reg(s, DAI_CTRL) = val;
+    }
+
     if (rise & CTRL_RX_DMA) {
         nvt_dai_rx_load(s);
     }

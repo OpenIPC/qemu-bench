@@ -4240,6 +4240,38 @@ def test_na51103_dai_vendor(qemu, tmp):
           out, struct.pack('<%dh' % m, *pcm))
 
 
+def test_na51103_dai_sessions_rate(qemu, tmp):
+    """nvt-dai: the receiver stops with its DMA (the vendor's record stop
+    writes only RX DMA off, CTRL 0x4041 -> 0x4001, and its next record
+    start refuses while RX, bit 14, reads 1), so a second recording runs."""
+    print('nt98332: nvt-dai RX stop, two recordings')
+    prefix = os.path.join(tmp, 'nt98332-rate')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=500'])
+    dai = NA51103_DAI0
+    try:
+        n = 400
+        buf = 0x1000000
+        rec = []
+        for session in range(2):
+            qt.writel(dai + 0x220, buf)
+            qt.writel(dai + 0x230, n // 2)
+            qt.writel(dai + 0x00, 0x41)             # RX DMA
+            qt.writel(dai + 0x00, 0x4041)           # RX on
+            qt.write(buf, bytes(2 * n))
+            qt.step(60 * 1000 * 1000)
+            rec.append(qt.read(buf, 2 * n) != bytes(2 * n))
+            qt.writel(dai + 0x00, 0x4001)           # the vendor's stop
+            rec.append(qt.readl(dai + 0x00))
+            qt.writel(dai + 0x28, 0xFFFFFFFF)
+            qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        check('RX DMA off takes RX off (0x4001 reads 0x0001); the second '
+              'recording records too', rec, [True, 1, True, 1])
+
+    finally:
+        qt.close(graceful=True)
+
+
 def test_na51103_dai_txlb(qemu, tmp):
     """nvt-dai's TX loopback record (TXLB), as aud_record_txlb() runs it:
     the DMA enable takes 0x180/0x190 and raises the raw load bit
@@ -13225,6 +13257,7 @@ def run(args, tmp):
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
         test_na51103_dai_vendor(args.qemu_aarch64, tmp)
+        test_na51103_dai_sessions_rate(args.qemu_aarch64, tmp)
         test_na51103_dai_txlb(args.qemu_aarch64, tmp)
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)

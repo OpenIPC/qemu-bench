@@ -3978,6 +3978,13 @@ status (`+0xC4` [19:0]) for a second; when it timed out, the HDAL's own
 watchdog (`gs`) took the media stack down. The model takes the queued
 buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
 16-bit, RX buffers filled with silence. Registers are in the file header.
+
+The receiver stops with its DMA: CTRL bit 6 (RX DMA) going off takes bit
+14 (RX) off too. The vendor's record stop writes only bit 6 off (0x4041 ->
+0x4001) and its next `aud_record_rx` refuses while bit 14 reads 1
+("already record"); with the bit kept, every recording after the first of
+a boot got nothing (INFERRED that the chip clears it; open_nvt_audio
+clears both itself).
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
 numbering: bit 0 playback (TX ch 0), bit *n* + 1 record slot *n*.
 
