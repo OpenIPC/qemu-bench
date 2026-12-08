@@ -5177,11 +5177,15 @@ kdrv_ai 01.04 shows of them (its register accesses):
 
 - the CNN is NA51089's `cnn_reg.h` datapath, with address bits 35:32 for
   each DMA address (0x240 SAI0, 0x244 SAI4, 0x248 SAI5, 0x24C SAI6, 0x250
-  SAI7, 0x254 SAILL, 0x258 SAO0, 0x25C SAO1, 0x260 list base) and the DMA
-  disable / idle moved to 0x214 (idle bit 16);
+  SAI7, 0x254 SAILL, 0x258 SAO0, 0x25C SAO1, 0x260 list base; a list
+  fired starts at 0x040 with SAILL's bits, and its next-list and
+  next-update commands stay in that 4 GiB) and the DMA disable / idle
+  moved to 0x214 (idle bit 16);
 - NUE is NA51089's (idle 0x1AC bit 15);
 - NUE2 is the NT98533 generation (`nue2_eng_int_reg.h`: 13-bit sizes;
-  idle 0x0F0 bit 31).
+  idle 0x0F0 bit 31). The model runs a job whose input, mean and output
+  pictures take at most 256 MiB (3 bytes a pixel each); a bigger one is
+  logged and not run.
 
 Lists run as on NA51089 (list address register, control bit 28, list end
 status bit 8, a broken list bit 9). The work is `nvt-ai.c`'s NA51103
@@ -5200,13 +5204,15 @@ mode 1 (function register bit 21, what the AHB80N04R-MH-V3's
 libvendor_ai sets for its pictures; the NT9832x SDK calls it NV21) reads
 V before U. That is the platform's own YUV420: the NT9832x SDK's
 `vendor_common.h` defines `HD_VIDEO_PXLFMT_YUV420` as NV21 there (NV12 on
-NT98533). qemu-bench's NA51103 / NA51068 capture, VPE, display and codec
-models all keep YUV420 as NV12 instead -- consistent with each other, so
-pictures look right, but in the App's detector input U and V come out
-swapped. `qemu/tests/test-nvt-ai103.py` checks the engines.
+NT98533). The nt98331 / nt98332 machines' capture and VPE hold YUV420 so
+too (`yuv420-nv21`, see [YUV 4:2:0 chroma
+order](#yuv-420-chroma-order-nv21-on-nt98323-and-nt98332)), so the VPE
+copies the App gives NUE2 in mode 1 come with their U and V where it reads
+them. `qemu/tests/test-nvt-ai103.py` checks the engines.
 
 For the detectors to look at something, `nvt-vcap316`'s `picture=FILE`
-(an 8-bit P6 PPM) replaces the capture's test pattern on every camera;
+(a P6 PPM, maxval up to 255, comments allowed in its header) replaces
+the capture's test pattern on every camera;
 with `picture-alt=FILE` (the same size) and `picture-period=N` the
 cameras show one for N seconds of virtual time, then the other: people
 who come and go:
