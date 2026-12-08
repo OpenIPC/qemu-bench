@@ -48,7 +48,8 @@ vendor drivers (docs/fullhan.md):
   - fh8652: the GIC-400 distributor where its kernel's init_irq maps it;
   - fh8626v200 (the FT-C203 die): its XM25QH64C, or a P25Q64H with
     flash-type=, on GPIO 6, which a flash boot leaves an output as the
-    mask ROM does; the ISP as the open fh8626-camera driver drives it --
+    mask ROM does, read in EEPROM mode the way upstream designware_spi
+    does it (the command queued with SER 0, the read started by SER); the ISP as the open fh8626-camera driver drives it --
     both core resets read done at +0x44, ISPF END (cause bit 1) only once
     enabled at +0x08 (the frames are written either way), channel 0's
     NV12 from the VPU in the ISP window at the address latched at the
@@ -1253,6 +1254,7 @@ def test_fh8626v200(qemu, tmp):
     print('fh8626v200: the NOR on GPIO 6, as the mask ROM leaves it')
     path = os.path.join(tmp, 'flash-v200.bin')
     make_image(path)
+    img = open(path, 'rb').read()
     for extra, jedec in (('', 0x204017), (',flash-type=p25q64h', 0x856017)):
         qt = QTest(qemu, 'fh8626v200,flash-file=%s%s' % (path, extra))
         try:
@@ -1269,6 +1271,25 @@ def test_fh8626v200(qemu, tmp):
                 spi_cs(qt, False)
             check('JEDEC ID %s' % (extra[1:] or '(default, XM25QH64C)'),
                   (rx[1] << 16) | (rx[2] << 8) | rx[3], jedec)
+            if extra:
+                # upstream designware_spi's EEPROM read: the command
+                # queued with SER 0 (here 1 ms apart, a host stall), the
+                # read started by SER -- not cut short by the drain time
+                qt.writel(SPI0 + 0x08, 0)
+                qt.writel(SPI0 + 0x00, 0x307)
+                qt.writel(SPI0 + 0x04, 3)
+                qt.writel(SPI0 + 0x08, 1)
+                qt.writel(SPI0 + 0x10, 0)
+                qt.writel(GPIO0 + 0x00, 0)
+                for b in (0x03, 0x10, 0x00, 0x10):
+                    qt.writel(SPI0 + 0x60, b)
+                    qt.step(1000000)
+                qt.writel(SPI0 + 0x10, 1)
+                got = bytes(qt.readl(SPI0 + 0x60) & 0xFF for _ in range(4))
+                qt.writel(SPI0 + 0x10, 0)
+                qt.writel(GPIO0 + 0x00, 1 << 6)
+                check('EEPROM read, command queued with SER 0', got,
+                      bytes(img[0x100010:0x100014]))
         finally:
             qt.close()
     qt = QTest(qemu, 'fh8626v200')

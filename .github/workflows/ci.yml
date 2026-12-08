@@ -2169,9 +2169,9 @@ jobs:
             bc bison flex libssl-dev libelf-dev cpio kmod rsync lzop lz4 zstd \
             pkg-config swig python3-dev python3-setuptools python3-pyelftools \
             libgnutls28-dev uuid-dev device-tree-compiler u-boot-tools
-          img=$(bash qemu-boot/build-fh8626v200-open.sh --dir "$RUNNER_TEMP/fh8626v200-open" | tail -1)
           mkdir -p fh8626v200-open
-          cp "$img" fh8626v200-open/flash_image.bin
+          bash qemu-boot/build-fh8626v200-open.sh --dir "$RUNNER_TEMP/fh8626v200-open" \
+            --out fh8626v200-open/flash_image.bin
 
       - name: Boot to BusyBox, stream NV12 / MJPEG, AE after a light change
         timeout-minutes: 10
