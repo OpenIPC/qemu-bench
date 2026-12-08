@@ -498,6 +498,32 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
     }
 }
 
+/*
+ * Which band of the test pattern sensor row @sy is in: rows of one band come
+ * out the same, columns and all (the moving block is the same columns on
+ * each of its rows), so a picture computes one row per band and writes it
+ * again for the rest.  -1 for a recording, whose rows all differ.  The
+ * tests mirror pattern_row()'s, in its order.
+ */
+static int pattern_band(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh)
+{
+    uint32_t by = fh / 3;
+
+    if (s->src_ok) {
+        return -1;
+    }
+    if (sy >= fh) {
+        return 0;                       /* past the frame: black */
+    }
+    if (sy >= fh - fh / 16) {
+        return 1;                       /* the cells */
+    }
+    if (sy >= by && sy < by + fh / 6) {
+        return 2;                       /* bars, and the block on them */
+    }
+    return sy < fh * 2 / 3 ? 3 : 4;     /* bars; the ramp */
+}
+
 /* Sensor row @sy, columns xmap[0..n), into src[] */
 static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
                         uint32_t n, unsigned step)
@@ -986,28 +1012,50 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
     for (uint32_t x = 0; x < w; x++) {
         s->xmap[x] = cx + (uint64_t)(hflip ? w - 1 - x : x) * cw / w;
     }
+    /*
+     * The stages after the pattern are the same for every row of a frame,
+     * so a row in the band of the one before is the same row: src[] still
+     * holds it.  At 1080p computing every row took half of a host core on
+     * QEMU's main loop, which starved the guest on a busy host.
+     */
+    int band = -2;
+
     for (uint32_t y = 0; y < h; y++) {
-        pattern_row(s, cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h,
-                    fw, fh, w, 1);
-        ak_isp_wb_row(s, w, false);
-        ak_isp_light_row(s, w, false);
-        ak_isp_effect_row(s, w, false);
+        uint32_t sy = cy + (uint64_t)(vflip ? h - 1 - y : y) * ch / h;
+        int b = pattern_band(s, sy, fw, fh);
+
+        if (b < 0 || b != band) {
+            pattern_row(s, sy, fw, fh, w, 1);
+            ak_isp_wb_row(s, w, false);
+            ak_isp_light_row(s, w, false);
+            ak_isp_effect_row(s, w, false);
+            band = b;
+        }
         put_row(p->y + (hwaddr)y * w, s->src[0], w);
     }
     if (!p->u || (!nv12 && !p->v)) {
         return;
     }
+    band = -2;
     for (uint32_t y = 0; y < h / 2; y++) {
         uint32_t ry = vflip ? h / 2 - 1 - y : y;
+        uint32_t sy = cy + (uint64_t)ry * 2 * ch / h;
+        int b = pattern_band(s, sy, fw, fh);
+        bool again = b >= 0 && b == band;
 
-        pattern_row(s, cy + (uint64_t)ry * 2 * ch / h, fw, fh, w / 2, 2);
-        ak_isp_wb_row(s, w / 2, true);
-        ak_isp_light_row(s, w / 2, true);
-        ak_isp_effect_row(s, w / 2, true);
+        if (!again) {
+            pattern_row(s, sy, fw, fh, w / 2, 2);
+            ak_isp_wb_row(s, w / 2, true);
+            ak_isp_light_row(s, w / 2, true);
+            ak_isp_effect_row(s, w / 2, true);
+            band = b;
+        }
         if (nv12) {
-            for (uint32_t x = 0; x < w / 2; x++) {
-                s->row[2 * x] = s->src[1][x];
-                s->row[2 * x + 1] = s->src[2][x];
+            if (!again) {
+                for (uint32_t x = 0; x < w / 2; x++) {
+                    s->row[2 * x] = s->src[1][x];
+                    s->row[2 * x + 1] = s->src[2][x];
+                }
             }
             put_row(p->u + (hwaddr)y * w, s->row, w / 2 * 2);
         } else {
