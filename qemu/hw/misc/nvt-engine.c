@@ -2337,12 +2337,15 @@ static void dei_put(hwaddr dst, uint32_t dbw, uint32_t dbh, uint32_t dx,
     }
     mem_write(dst + (hwaddr)row * dbw + dx, tmp, w);
     if (!(row & 1)) {
-        for (i = 0; i < w; i++) {
+        /* Cr first, an odd width's last pair has no Cr: not written */
+        uint32_t cw = crcb ? w & ~1u : w;
+
+        for (i = 0; i < cw; i++) {
             /* Cb, Cr (crcb: Cr, Cb) */
             tmp[i] = line[(i & ~1u) * 2 + ((i & 1) ^ crcb) * 2];
         }
         mem_write(dst + (hwaddr)dbw * dbh + (hwaddr)(row / 2) * dbw +
-                  (dx & ~1u), tmp, w);
+                  (dx & ~1u), tmp, cw);
     }
 }
 

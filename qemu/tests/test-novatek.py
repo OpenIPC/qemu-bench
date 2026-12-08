@@ -9502,6 +9502,31 @@ def test_nt98323_dei321(qemu):
         qt.writel(d + 0x01C, 5)         # the ISR's write-back
         check('DEI321: status written back, line low',
               (qt.readl(d + 0x01C), qt.irqs.get(0)), (0, False))
+
+        # an odd width (5) of the same frame, 4:2:2 then 4:2:0 out of an
+        # 8-wide destination: the last chroma pair has no Cr, its byte is
+        # left as it was
+        ow, dst3, dst4 = 5, 0x1600000, 0x1700000
+        qt.write(dst4, b'\xee' * (8 * 2 * fh * 2))
+        job3 = [(0x004, 0x0A), (0x008, 0x014), (0x110, 2 * fh << 16 | w),
+                (0x114, 2 * fh << 16 | w), (0x118, 0),
+                (0x134, 2 * fh << 16 | 8), (0x138, 2 * fh << 16 | ow),
+                (0x13C, 0), (0x150, frame), (0x154, frame + w * 2),
+                (0x178, dst3)]
+        job4 = [(r, 0x114 if r == 0x008 else dst4 if r == 0x178 else v)
+                for r, v in job3]
+        qt.write(ll, dei321_cmds(job3, ll + 0x200))
+        qt.write(ll + 0x200, dei321_cmds(job4))
+        qt.writel(d + 0x01C, 5)
+        qt.writel(d + 0x180, ll)
+        qt.writel(d + 0x000, 0x80000000)
+        qt.step(2000000)
+        line0 = qt.read(dst3, ow * 2)               # 4:2:2: Cb Y Cr Y Cb Y
+        uv = qt.read(dst4 + 8 * 2 * fh, 8)
+        check('DEI321: an odd width\'s 4:2:0 chroma, the pairs Cr first and '
+              'the last, Cr-less byte untouched',
+              (uv[:4], uv[4:]), (crcb(line0[0::2][:4]), b'\xee' * 4))
+        qt.writel(d + 0x01C, 5)
     finally:
         qt.close()
 
