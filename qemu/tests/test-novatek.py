@@ -12379,6 +12379,39 @@ def test_na51103_venc(qt):
     check('a direct start (no list): finish, the report at 0xD14',
           (qt.readl(v + 0x004) & 1, qt.readl(v + 0xD2C)), (1, 64))
 
+    # kdrv_venc's own layout: a job's report over the end of its list (the
+    # op 2 word, its address, the F and its next list are report words
+    # 4..7), and after the list a stale job the engine must not run
+    ll2, nxt2, out2, stale = 0x2600000, 0x2680000, 0x2700000, 0x2780000
+    def own(at, n, nx):
+        w = [cmd(0, n, 0, 0),
+             cmd(1, n, 0x20, 1), 1,
+             cmd(1, n, 0x70, 4), out2 + n * 0x10000, 0, 0, 0x10000]
+        r = at + 4 * len(w) - 0x10
+        w += [cmd(2, n, 0xD14, 0x55), r, cmd(0xF, n, 0, 0), nx]
+        qt.write(at, struct.pack('<%dI' % len(w), *w))
+        return r, r + 0x154
+    rep0, end0 = own(ll2, 0, nxt2)
+    rep1, _ = own(nxt2, 1, 0)
+    w = [cmd(0, 3, 0, 0),
+         cmd(1, 3, 0x70, 4), stale, 0, 0, 0x10000,
+         cmd(2, 3, 0xD14, 0x55), stale + 0x8000,
+         cmd(0xF, 3, 0, 0), 0]
+    qt.write(end0, struct.pack('<%dI' % len(w), *w))
+    qt.write(stale, b'\xee' * 8)
+    qt.writel(v + 0x004, 0xFFFFFFFF)
+    qt.writel(v + 0x010, ll2)
+    qt.writel(v + 0x014, 2)
+    qt.writel(v + 0x000, 0x100)
+    qt.step(5 * 1000 * 1000)
+    lens = [struct.unpack('<I', qt.read(r + 0x18, 4))[0] for r in (rep0, rep1)]
+    check('reports over their lists\' ends: both jobs, at job 1, BS_LEN 64',
+          (qt.readl(v + 0x004) & 1, qt.readl(v + 0x018),
+           qt.read(out2, 6).hex(), qt.read(out2 + 0x10000, 6).hex(), lens),
+          (1, 1, '000000014c01', '000000014c01', [64, 64]))
+    check('the stale job after the list not run',
+          qt.read(stale, 8), b'\xee' * 8)
+
 
 def test_na51103_venc_window(qemu):
     """NA51103's encoder window as the vendor kdrv_venc drives it: the

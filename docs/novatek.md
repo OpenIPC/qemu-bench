@@ -4456,7 +4456,11 @@ read with Ghidra.
     - op F ends the job, its next word the next job's list.
 
     The model codes a picture at its job's op 2, and raises finish (`0x004`
-    bit 0) after the last job, or buffer full (bit 12).
+    bit 0) after the last job, or buffer full (bit 12). The vendor
+    `kdrv_venc` puts each job's report over the end of its own list (the
+    op 2 word, its address, the F and its next list are report words
+    4..7), so the model reads a job's F and next list at its op 2, before
+    the report goes out, and ends the job with those.
   - **Pictures** are NA51089's (`nvt-h26x.c`): with x264 / x265 built in,
     real slices under the driver's parameter sets and slice headers (its
     BSDMA list, as on NA51089), else filler slices. The driver
