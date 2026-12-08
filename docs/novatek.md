@@ -3918,14 +3918,21 @@ interrupt when INT_EN says so (the vendor ISR panics). The rest of the
 arbiter reads as zero as before, apart from the priorities and grant
 counts, which keep what is written.
 
-The DRAM sits behind the device's IOMMU region: pages no set watches for
-a requester translate straight to the DRAM, the rest to a region that
-checks each access, mapped at `0x40_0000_0000` in the system address
-space (TCG looks an I/O page up in the CPU's own address space, so a CPU
-with another one, the loader's boot core, would get the wrong region: it
-runs only in the secure world, which nothing protects against). With no
-set programmed (the stand-in, `-kernel`, the AArch32 boards) nothing
-changes. `test_na51103_arb` runs a program on an AArch32 core in secure
+The DRAM is mapped directly. Over it the board maps the arbiter's
+container (its MMIO 1, at DRAM address 0, a higher priority) holding up
+to seven windows, aliases of a region that checks each access and does
+the allowed ones on the DRAM: one over each IN set's range and, when the
+OUT set is on, one or two over all the DRAM outside its range, rounded
+out to pages. Only sets whose mask names a CPU channel (0 or 1) get a
+window, since the model checks no other requester. A change to a set
+moves, sizes or switches the windows in one memory transaction under the
+big lock (no IOMMU notifications into running TCG code, which crashed a
+vCPU thread now and then while BL31 set the protection up). Every access
+to a watched range goes through the checking region, but only CPU
+accesses are checked: device DMA there is done as it is, in accesses of
+at most 8 bytes. Code run from a watched range (BL31's own) runs one
+instruction a block, as TCG runs code from I/O. With no set programmed
+(the stand-in, `-kernel`, the AArch32 boards) nothing changes. `test_na51103_arb` runs a program on an AArch32 core in secure
 SVC that programs the sets, then reads and writes from the normal world;
 the NBD80N36RA dump boots through BL31 to Linux (PSCI, both CPUs) with
 no access logged.
@@ -4640,9 +4647,12 @@ itself and hands each picture over as a link list of register writes:
 - The bitstream is a whole Annex-B access unit, at the `{count, address,
   length}` block `+0x102C` points at. The picture goes to `+0x1040` (Y) and
   `+0x1044` (UV interleaved) at the strides in `+0x1008`. With `+0x1894`
-  bit 0 set, a reduced copy follows: 1 / 2^[11:8] of the width and
-  1 / 2^[15:12] of the height (half each way here), at `+0x1898`. The
-  preview windows read that copy.
+  bit 0 set, a reduced copy follows: `[11:8]` its ratio per side of the
+  macroblock-aligned picture (0 1/4, 1 1/2, 2 5/8, 3 3/4), bit 12
+  compressed, Y at `+0x1898`, UV at `+0x189C`, line offsets in `+0x18A0`
+  (`[15:0]` Y, `[31:16]` UV). The NVR asks for half each way, compressed
+  (`0x1101`, line offset 480 for a 1280-wide stream). The preview windows
+  read that copy.
 
 H.265 jobs use their own banks, the list writing `+0x1800` = 0 where
 H.264's write 2:
@@ -4725,7 +4735,7 @@ each stream's decoded pictures (their buffers, POC, marking) and checks:
 |---|---|---|
 | H.264 | `0x1004` size, `0x100C` sequence, `0x1010` / `0x1014` picture words (the fields of open_h26xdec's `docs/h26xdec.md`), `0x1008` line offsets against the width, `0x1030` the descriptor's length, `0x180C` from the list block | exact |
 | H.264 | `0x101C` / `0x1020` top / bottom POC (8.2.1, types 0, 1, 2; MMCO 5) | exact |
-| H.264 | the reference table `0x1024` and lists `0x1028`: each active entry of lists 0 / 1 (initialisation 8.2.4.2, modification 8.2.4.3; marking 8.2.5: sliding window, MMCO 1..6, long-term) names the table entry with that picture's top / bottom POC, Y / UV / co-located buffers and long-term bit | exact (the table's layout as `docs/h26xdec.md` reads the vendor) |
+| H.264 | the reference table `0x1024` and lists `0x1028`: each active entry of lists 0 / 1 (initialisation 8.2.4.2, modification 8.2.4.3; marking 8.2.5: sliding window, MMCO 1..6, long-term) names the table entry with that picture's POC word (top POC in bits 15:0, bottom in 31:16, as the vendor h26xdec.ko's `H264DecModifyDPBFrmBuf` packs them; the entry's first word, a frame number there, is not looked at; open_h26xdec before its fix writes top and bottom as words 0 and 1, which passes too), Y / UV / co-located buffers and long-term bit | exact (both layouts) |
 | H.264 | `0x1018` the 224-byte scaling matrix, when the SPS or PPS has one (fall-back rules A / B, defaults) | the coded (zig-zag) order is the driver's reading, unverified |
 | H.265 | `0x004`..`0x018`, `0x088`, `0x0F4`, `0x0FC`, tile boundaries (low bits in AD and BIN, bit 8 of the rows, bit 9 on NA51103), `0x0D0` (slice address length, the slice's RPS sizes, inter-RPS `NumDeltaPocs`, long-term counts), `0x0D4` | exact (the fields of `docs/h26xdec-h265.md`; NA51068's `0x010` [31:30] not looked at) |
 | H.265 | BIN `0x08C` POC (8.3.1); the picture table `0x098` and lists `0x09C`: RefPicListTemp0 / 1 of the RPS (8.3.2, inter-RPS prediction, long-term by LSB or full POC) over 16 slots, each slot's table entry with that picture's POC, MV, Y, UV; the long-term and POC ≤ current flags | exact |
@@ -4747,10 +4757,16 @@ the reference checks until the next one. Not checked: words the
 bitstream does not decide (buffers, SRAM offsets, interrupt enables,
 watchdog, the reduced copy, the MC cache word).
 
-The reduced copy's layout is this model's choice: its stride is its width
-and its UV follows its Y. The driver's UV offset (`+0x189C`) is too short
-for a half-size copy at that stride. Only the VPE model reads the copy, so
-the two agree.
+The reduced copy is where the driver says, at its line offsets. A
+compressed one is HDAL's YUV420 SCE, which the VPE reads as its source
+format 3 (`0x008` = `0xC00`): the model stores it as the `nvt-sce.h`
+stand-in the capture and the VPE use, each row resampled to
+`nvt_sce_line(width)` bytes (480 for 640) -- the driver's line offset.
+(Before, the copy was written plain at its width as the stride, past the
+driver's UV offset and its buffer; after the VPE began to read format 3
+as the stand-in, the NVR's preview tiles of 720p and larger streams came
+out as stripes.) A line offset short of the copy is a guest error and
+nothing is written.
 
 The VPE (`nvt-engine` with `scaler=on`) does the window work from its
 list's registers, at every "next" and at the end of the list (a job, or
@@ -4770,8 +4786,8 @@ one column of one):
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
   entry;
-- `0x008` says which: `0xC00` scales a reduced copy into a preview
-  window, `0x1000` a full picture into the single-channel view (a
+- `0x008` says which: `0xC00` scales a (compressed) reduced copy into a
+  preview window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
   stream), `0x1C00` an H.265 picture in the decoder's 16x2 tiles (read
   as tiles: a "line" of two rows, 32-byte tiles of 16 bytes of each).

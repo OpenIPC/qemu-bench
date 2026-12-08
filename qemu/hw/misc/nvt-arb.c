@@ -29,14 +29,18 @@
  * done and answers with a bus error, so the CPU takes an external abort
  * (MEMTX_FAULT: qemu/patches/0033, as the board ignores other failures);
  * a detected one is done; both are logged and interrupt when INT_EN says
- * so.  The DRAM sits behind an IOMMU region (MMIO 1, mapped in its
- * place): pages no set watches for a requester translate straight to the
- * DRAM, the rest to an I/O region that checks each access (MMIO 2, mapped
- * by the board out of the way, "check-base").  That region is in the
- * system address space because TCG looks an I/O page's region up in the
- * CPU's address space: a CPU whose address space is not the system's
- * (NA51103's boot core, which never runs in the normal world) would find
- * the wrong one, so do not watch its accesses.
+ * so.  The DRAM is mapped as it is; the ranges the sets watch are
+ * covered by windows onto an I/O region that checks each access and does
+ * the allowed ones on the DRAM (MMIO 1, a container the board maps over
+ * the DRAM with a higher priority; empty when no set with a CPU channel
+ * is on).  The windows change only when a set does, with the usual
+ * memory-map update under the big lock -- not with IOMMU notifications
+ * into running TCG code, which crashed vCPU threads now and then while
+ * BL31 set the protection up.  A watched range is watched for every requester (a
+ * secure access through it is checked and passes; device DMA through it
+ * is done as it is, 8 bytes at most an access), so code run from it
+ * (BL31's own) runs one instruction a block, as TCG runs code from I/O;
+ * the OUT set, when on, watches all the DRAM outside its range.
  *
  * The arbiter's other registers (priorities, monitors, the loader's
  * set-up) read as zero and ignore writes, as before this model, apart
@@ -60,7 +64,6 @@
 
 #define TYPE_NVT_ARB "nvt-arb"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtArbState, NVT_ARB)
-#define TYPE_NVT_ARB_IOMMU "nvt-arb-iommu"
 
 #define ARB_SIZE        0x1000
 #define ARB_INT_EN      0x190
@@ -78,23 +81,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtArbState, NVT_ARB)
 
 enum { LVL_WP, LVL_WD, LVL_RP, LVL_RD };
 
-/* the requesters: IOMMU indexes, and their channels */
-enum { IDX_S, IDX_NS, IDX_DMA, IDX_N };
-static const int arb_idx_channel[IDX_N] = { 0, 1, -1 };
+#define ARB_WINS        (ARB_SETS + 1)  /* the OUT set may need two */
+#define ARB_CPU_CHS     3ULL            /* channels 0 CPU_S, 1 CPU_NS */
+#define ARB_PAGE        0x1000ULL
 
 struct NvtArbState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    IOMMUMemoryRegion upstream;
-    MemoryRegion check;
+    MemoryRegion over;          /* over the DRAM: the windows */
+    MemoryRegion check;         /* the checking I/O region, DRAM-sized */
+    MemoryRegion win[ARB_WINS];
     MemoryRegion *dram;
     AddressSpace dram_as;
-    uint64_t check_base;        /* where the board maps the check region */
     qemu_irq irq;
     uint32_t regs[ARB_SIZE / 4];
-    uint64_t block;             /* the largest translation: power of 2 */
-    uint64_t page;              /* the smallest */
 };
 
 static uint32_t *reg(NvtArbState *s, hwaddr off)
@@ -144,67 +145,55 @@ static void arb_update_irq(NvtArbState *s)
                             0xFFFFF));
 }
 
-/* The CPU TLBs and DMA mappings forget the old translations */
+/*
+ * A window onto the checking region over [lo, hi] of the DRAM, in pages;
+ * the windows are made once and only moved, sized and switched on or off.
+ */
+static void arb_window(NvtArbState *s, int *w, uint64_t lo, uint64_t hi)
+{
+    uint64_t size = memory_region_size(s->dram);
+
+    if (*w >= ARB_WINS || lo > hi || lo >= size) {
+        return;
+    }
+    lo &= ~(ARB_PAGE - 1);
+    hi = MIN(hi | (ARB_PAGE - 1), size - 1);
+    memory_region_set_size(&s->win[*w], hi - lo + 1);
+    memory_region_set_alias_offset(&s->win[*w], lo);
+    memory_region_set_address(&s->win[*w], lo);
+    memory_region_set_enabled(&s->win[*w], true);
+    (*w)++;
+}
+
+/* the windows over the ranges the sets watch now */
 static void arb_remap(NvtArbState *s)
 {
-    IOMMUTLBEvent event = {
-        .type = IOMMU_NOTIFIER_UNMAP,
-        .entry = {
-            .target_as = &s->dram_as,
-            .iova = 0,
-            .translated_addr = 0,
-            .addr_mask = s->block - 1,
-            .perm = IOMMU_NONE,
-        },
-    };
-    int i;
+    uint64_t size = memory_region_size(s->dram), lo, hi;
+    int n, w = 0;
 
-    for (i = 0; i < IDX_N; i++) {
-        memory_region_notify_iommu(&s->upstream, i, event);
-    }
-}
-
-static IOMMUTLBEntry arb_translate(IOMMUMemoryRegion *iommu, hwaddr addr,
-                                   IOMMUAccessFlags flags, int iommu_idx)
-{
-    NvtArbState *s = container_of(iommu, NvtArbState, upstream);
-    int ch = arb_idx_channel[iommu_idx];
-    uint64_t size = s->block, base;
-    bool watched = false;
-    int n;
-
-    /* the largest aligned block around addr that no set watches */
-    for (;;) {
-        base = addr & ~(size - 1);
-        watched = false;
-        for (n = 0; n < ARB_SETS && !watched; n++) {
-            watched = arb_watches(s, n, ch, base, size);
+    memory_region_transaction_begin();
+    for (n = 0; n < ARB_SETS; n++) {
+        if (!(arb_mask(s, n) & ARB_CPU_CHS)) {
+            continue;                   /* it checks nothing the model has */
         }
-        if (!watched || size <= s->page) {
-            break;
+        arb_range(s, n, &lo, &hi);
+        if (n != ARB_OUT_SET) {
+            arb_window(s, &w, lo, hi);
+        } else if (lo > hi) {
+            arb_window(s, &w, 0, size - 1);
+        } else {
+            if (lo) {
+                arb_window(s, &w, 0, lo - 1);
+            }
+            if (hi + 1 < size) {
+                arb_window(s, &w, hi + 1, size - 1);
+            }
         }
-        size >>= 1;
     }
-    return (IOMMUTLBEntry) {
-        .target_as = watched ? &address_space_memory : &s->dram_as,
-        .iova = base,
-        .translated_addr = watched ? s->check_base + base : base,
-        .addr_mask = size - 1,
-        .perm = IOMMU_RW,
-    };
-}
-
-static int arb_attrs_to_index(IOMMUMemoryRegion *iommu, MemTxAttrs attrs)
-{
-    if (attrs.unspecified) {
-        return IDX_DMA;
+    for (; w < ARB_WINS; w++) {
+        memory_region_set_enabled(&s->win[w], false);
     }
-    return attrs.secure ? IDX_S : IDX_NS;
-}
-
-static int arb_num_indexes(IOMMUMemoryRegion *iommu)
-{
-    return IDX_N;
+    memory_region_transaction_commit();
 }
 
 /*
@@ -384,20 +373,23 @@ static void nvt_arb_realize(DeviceState *dev, Error **errp)
     NvtArbState *s = NVT_ARB(dev);
     Object *obj = OBJECT(dev);
     uint64_t size;
+    int n;
 
     if (!s->dram) {
         error_setg(errp, "nvt-arb: the 'dram' link is not set");
         return;
     }
     size = memory_region_size(s->dram);
-    s->block = pow2ceil(size);
-    memory_region_init_iommu(&s->upstream, sizeof(s->upstream),
-                             TYPE_NVT_ARB_IOMMU, obj, "nvt-arb-dram", size);
-    sysbus_init_mmio(SYS_BUS_DEVICE(dev), MEMORY_REGION(&s->upstream));
-    s->page = memory_region_iommu_get_min_page_size(&s->upstream);
+    memory_region_init(&s->over, obj, "nvt-arb-over", size);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->over);
     memory_region_init_io(&s->check, obj, &arb_check_ops, s,
                           "nvt-arb-check", size);
-    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->check);
+    for (n = 0; n < ARB_WINS; n++) {
+        memory_region_init_alias(&s->win[n], obj, "nvt-arb-window",
+                                 &s->check, 0, ARB_PAGE);
+        memory_region_set_enabled(&s->win[n], false);
+        memory_region_add_subregion_overlap(&s->over, 0, &s->win[n], 0);
+    }
     address_space_init(&s->dram_as, s->dram, "nvt-arb-dram");
 }
 
@@ -431,8 +423,6 @@ static const VMStateDescription vmstate_nvt_arb = {
 static const Property nvt_arb_properties[] = {
     DEFINE_PROP_LINK("dram", NvtArbState, dram, TYPE_MEMORY_REGION,
                      MemoryRegion *),
-    DEFINE_PROP_UINT64("check-base", NvtArbState, check_base,
-                       0x4000000000ULL),
 };
 
 static void nvt_arb_class_init(ObjectClass *klass, const void *data)
@@ -446,15 +436,6 @@ static void nvt_arb_class_init(ObjectClass *klass, const void *data)
     device_class_set_props(dc, nvt_arb_properties);
 }
 
-static void nvt_arb_iommu_class_init(ObjectClass *klass, const void *data)
-{
-    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(klass);
-
-    imrc->translate = arb_translate;
-    imrc->attrs_to_index = arb_attrs_to_index;
-    imrc->num_indexes = arb_num_indexes;
-}
-
 static const TypeInfo nvt_arb_types[] = {
     {
         .name = TYPE_NVT_ARB,
@@ -462,10 +443,6 @@ static const TypeInfo nvt_arb_types[] = {
         .instance_size = sizeof(NvtArbState),
         .instance_init = nvt_arb_init,
         .class_init = nvt_arb_class_init,
-    }, {
-        .name = TYPE_NVT_ARB_IOMMU,
-        .parent = TYPE_IOMMU_MEMORY_REGION,
-        .class_init = nvt_arb_iommu_class_init,
     },
 };
 

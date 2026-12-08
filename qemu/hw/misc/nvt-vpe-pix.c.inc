@@ -471,25 +471,47 @@ static void vpe_smooth(uint8_t *p, uint32_t w, uint32_t h, int dist,
                        const uint8_t *thr, bool per_level, int str)
 {
     g_autofree uint8_t *src = g_memdup2(p, (size_t)w * h);
+    ptrdiff_t off[8];
     uint32_t i, j;
-    int dx, dy;
+    int dx, dy, k, no = 0;
 
+    for (dy = -dist; dy <= dist; dy += dist) {
+        for (dx = -dist; dx <= dist; dx += dist) {
+            if (dx || dy) {
+                off[no++] = (ptrdiff_t)dy * w + dx;
+            }
+        }
+    }
     for (j = 0; j < h; j++) {
+        bool rows = j >= (uint32_t)dist && j + dist < h;
+
         for (i = 0; i < w; i++) {
-            int c = src[(size_t)j * w + i], sum = c, n = 1;
+            const uint8_t *q = src + (size_t)j * w + i;
+            int c = *q, sum = c, n = 1;
             int t = thr[per_level ? c >> 5 : 0], avg;
 
-            for (dy = -dist; dy <= dist; dy += dist) {
-                for (dx = -dist; dx <= dist; dx += dist) {
-                    int v;
+            if (rows && i >= (uint32_t)dist && i + dist < w) {
+                for (k = 0; k < no; k++) {      /* inside: no clamping */
+                    int v = q[off[k]];
 
-                    if (!dx && !dy) {
-                        continue;
-                    }
-                    v = px_at(src, w, h, (int)i + dx, (int)j + dy);
                     if (abs(v - c) <= t) {
                         sum += v;
                         n++;
+                    }
+                }
+            } else {
+                for (dy = -dist; dy <= dist; dy += dist) {
+                    for (dx = -dist; dx <= dist; dx += dist) {
+                        int v;
+
+                        if (!dx && !dy) {
+                            continue;
+                        }
+                        v = px_at(src, w, h, (int)i + dx, (int)j + dy);
+                        if (abs(v - c) <= t) {
+                            sum += v;
+                            n++;
+                        }
                     }
                 }
             }
@@ -629,6 +651,9 @@ static int vpe_tmnr_dn(int d, int std)
     return std ? d * 64 / std : d;
 }
 
+/* the largest: a difference of 255 with a noise level of 1 */
+#define VPE_TMNR_DN_MAX     (255 * 64)
+
 /*
  * The 3D LUT: thresholds lut_y_3d1_th[4] (0x20C, bytes) on the
  * normalised difference, weights lut_y_3d2_th[4] (0x218) for Y and
@@ -677,6 +702,14 @@ static int vpe_mean3(const uint8_t *p, uint32_t w, uint32_t h, int x, int y)
 {
     int sum = 0, dx, dy;
 
+    if (x >= 1 && y >= 1 && x + 1 < (int)w && y + 1 < (int)h) {
+        for (dy = -1; dy <= 1; dy++) {
+            const uint8_t *q = p + (size_t)(y + dy) * w + x - 1;
+
+            sum += q[0] + q[1] + q[2];
+        }
+        return (sum + 4) / 9;
+    }
     for (dy = -1; dy <= 1; dy++) {
         for (dx = -1; dx <= 1; dx++) {
             sum += px_at(p, w, h, x + dx, y + dy);
@@ -792,12 +825,20 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
         uint8_t *p = b->c[k];
         bool blur = !k && ((ctl >> 6) & 3);
         uint32_t x, y;
+        int stdk[8], b8;
 
         if (!(ctl & (k ? 2 : 1))) {
             continue;
         }
+        for (b8 = 0; b8 < 8; b8++) {    /* the noise level of each band */
+            stdk[b8] = vpe_tmnr_std(s, k, b8 << 5);
+        }
         dbits = (dith & 0x10) ? MIN(dbits, 8) : 0;
         if (use_ref && s3) {
+            /* the 3D weight of each normalised difference, made once */
+            g_autofree int *wtab = g_new(int, VPE_TMNR_DN_MAX + 1);
+
+            memset(wtab, 0xFF, sizeof(int) * (VPE_TMNR_DN_MAX + 1));
             for (y = 0; y < b->h; y++) {
                 uint32_t *rnd = &seed[k ? 2 : y & 1];
 
@@ -810,9 +851,12 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
                     d = blur ? abs(vpe_mean3(ref.c[0], b->w, b->h, x, y) -
                                    vpe_mean3(y0, b->w, b->h, x, y)) :
                         abs(r - c);
-                    dn = vpe_tmnr_dn(d, vpe_tmnr_std(s, k, c));
-                    w = vpe_tmnr_w(dn, k1, k2, s3) * vpe_tmnr_lut3(s, k, dn) /
-                        256;
+                    dn = vpe_tmnr_dn(d, stdk[(c >> 5) & 7]);
+                    if (wtab[dn] < 0) {
+                        wtab[dn] = vpe_tmnr_w(dn, k1, k2, s3) *
+                                   vpe_tmnr_lut3(s, k, dn) / 256;
+                    }
+                    w = wtab[dn];
                     if (moved) {
                         w /= 2;
                     }
@@ -833,18 +877,38 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
             bool wzero = !k && (ctl & 8);
 
             for (y = 0; y < b->h; y++) {
+                bool rows = y >= 1 && y + 1 < b->h;
+
                 for (x = 0; x < b->w; x++) {
-                    int c = cur[(size_t)y * b->w + x], dx, dy;
-                    int lim = t2 + vpe_tmnr_std(s, k, c) / 8;
+                    const uint8_t *q = cur + (size_t)y * b->w + x;
+                    int c = *q, dx, dy;
+                    int lim = t2 + stdk[(c >> 5) & 7] / 8;
                     int sum = wzero ? 0 : c, m = wzero ? 0 : 1;
 
-                    for (dy = -1; dy <= 1; dy++) {
-                        for (dx = -1; dx <= 1; dx++) {
-                            int v = px_at(cur, b->w, b->h, x + dx, y + dy);
+                    if (rows && x >= 1 && x + 1 < b->w) {
+                        /* inside: the neighbours without clamping */
+                        for (dy = -1; dy <= 1; dy++) {
+                            const uint8_t *r = q + (ptrdiff_t)dy * b->w;
 
-                            if ((dx || dy) && abs(v - c) <= lim) {
-                                sum += v;
-                                m++;
+                            for (dx = -1; dx <= 1; dx++) {
+                                int v = r[dx];
+
+                                if ((dx || dy) && abs(v - c) <= lim) {
+                                    sum += v;
+                                    m++;
+                                }
+                            }
+                        }
+                    } else {
+                        for (dy = -1; dy <= 1; dy++) {
+                            for (dx = -1; dx <= 1; dx++) {
+                                int v = px_at(cur, b->w, b->h, x + dx,
+                                              y + dy);
+
+                                if ((dx || dy) && abs(v - c) <= lim) {
+                                    sum += v;
+                                    m++;
+                                }
                             }
                         }
                     }
@@ -861,7 +925,11 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
     /* this frame's motion: blocks whose mean normalised Y difference > k1 */
     if (use_ref && motw && bx <= 256) {
         uint32_t i, j, x, y;
+        int ystd[8];
 
+        for (k = 0; k < 8; k++) {
+            ystd[k] = vpe_tmnr_std(s, 0, k << 5);
+        }
         for (j = 0; j < by; j++) {
             for (i = 0; i < bx; i++) {
                 uint32_t sum = 0, n = 0;
@@ -871,7 +939,7 @@ static void vpe_tmnr(NvtEngineState *s, VpeBuf *b, const VpeTmnrRegs *t,
                         size_t q = (size_t)y * b->w + x;
 
                         sum += vpe_tmnr_dn(abs(ref.c[0][q] - y0[q]),
-                                           vpe_tmnr_std(s, 0, y0[q]));
+                                           ystd[(y0[q] >> 5) & 7]);
                         n++;
                     }
                 }

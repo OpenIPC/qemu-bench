@@ -18,8 +18,12 @@
  *   scaling matrix (coded order) when the SPS or PPS carries one, the
  *   reference frame table (0x1024) and lists (0x1028: the list after
  *   initialisation 8.2.4.2 and modification 8.2.4.3, its first
- *   num_ref_idx_active entries, each entry's {top, bottom POC, Y, UV,
- *   co-located} and long-term bit those of the picture the list names;
+ *   num_ref_idx_active entries, each entry's POC word (top POC in bits
+ *   15:0, bottom POC in 31:16, as the vendor h26xdec.ko's
+ *   H264DecModifyDPBFrmBuf packs them; the entry's first word, its frame
+ *   number by the vendor's tables, is not looked at; the two words top,
+ *   bottom that open_h26xdec writes before its fix pass too), Y, UV, co-located
+ *   and long-term bit those of the picture the list names;
  *   the marking 8.2.5 with sliding window, MMCO and long-term frames),
  *   0x180C from the list block, the descriptor's length in 0x1030, and
  *   that the picture is not written over one of its references.
@@ -1789,6 +1793,20 @@ static void h4_check_words(Chk *k, const uint32_t *regs, const H4Sps *s,
     }
 }
 
+/*
+ * A reference table entry's POCs: the vendor's word 1 (top POC in bits
+ * 15:0, bottom in 31:16; word 0 its frame number), or the two words 0 / 1
+ * that open_h26xdec up to its fix writes (top, bottom, 32 bits each).
+ */
+static bool h4_rpic_poc_ok(const uint32_t *t, const H4Pic *p)
+{
+    uint32_t w0 = le32_to_cpu(t[0]), w1 = le32_to_cpu(t[1]);
+
+    return ((int16_t)w1 == (int16_t)p->top &&
+            (int16_t)(w1 >> 16) == (int16_t)p->bot) ||
+           ((int32_t)w0 == p->top && (int32_t)w1 == p->bot);
+}
+
 uint32_t nvt_dec_check_h264(NvtDecCheck *c, const uint32_t *regs,
                             const uint8_t *au, size_t len)
 {
@@ -1949,12 +1967,11 @@ uint32_t nvt_dec_check_h264(NvtDecCheck *c, const uint32_t *regs,
                          p->frame_num, h4_pic_poc(p), e,
                          (ty & 0x7FFFFFFF) << 3, (tu & 0x7FFFFFFF) << 3,
                          (tc & 0x7FFFFFFF) << 3, p->y, p->uv, p->col);
-            } else if ((int32_t)le32_to_cpu(t[0]) != p->top ||
-                       (int32_t)le32_to_cpu(t[1]) != p->bot) {
+            } else if (!h4_rpic_poc_ok(t, p)) {
                 mismatch(&k, H4_RPIC, "list %d entry %u, table entry %u: "
                          "POC %d / %d, the picture's %d / %d", x, i, e,
-                         (int32_t)le32_to_cpu(t[0]),
-                         (int32_t)le32_to_cpu(t[1]), p->top, p->bot);
+                         (int16_t)le32_to_cpu(t[1]),
+                         (int16_t)(le32_to_cpu(t[1]) >> 16), p->top, p->bot);
             } else if (((ty >> 31) != p->lt) || ((tu >> 31) != p->lt) ||
                        ((tc >> 31) != p->lt)) {
                 mismatch(&k, H4_RPIC, "list %d entry %u, table entry %u: "

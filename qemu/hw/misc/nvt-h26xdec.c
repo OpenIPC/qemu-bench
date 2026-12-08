@@ -58,10 +58,10 @@
  * ("420HEVC"; NA51068's VPE321: 6) for the vendor firmware's
  * single-channel view; off, raster.  With
  * 0x1894 bit 0 set it also writes the reduced copy the preview windows
- * scale from: 1 / 2^[11:8] of the width and 1 / 2^[15:12] of the height
- * (half each way as the NVR sets it), to 0x1898, its width the stride and
- * its UV right after its Y.  That layout is this model's: nvt-engine's
- * scaler (the VPE) reads it back the same way.  One
+ * scale from (nvt_h26xdec_put_sub()): [11:8] its ratio per side, bit 12
+ * compressed, Y / UV at 0x1898 / 0x189C at the line offsets of 0x18A0.
+ * A compressed copy, which the VPE reads as its source format 3 (SCE),
+ * is the nvt-sce.h stand-in.  One
  * decoder per picture size keeps the streams apart.  Without libavcodec
  * jobs complete with nothing written.  trace=on logs each list, every
  * access and the bitstream's head.
@@ -116,6 +116,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "hw/misc/nvt-h26xdec-check.h"
+#include "hw/misc/nvt-sce.h"
 
 #ifdef NVT_H26XDEC_LIBAVCODEC
 #include <libavcodec/avcodec.h>
@@ -614,32 +615,25 @@ static void nvt_h26xdec_put_picture(NvtH26xDecState *s,
     }
 }
 
-/* The reduced copy: nearest neighbour, Y then UV interleaved. */
-static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
-                                AVFrame *f)
+/*
+ * NA51068's reduced copy: nearest neighbour, Y then UV interleaved, a half
+ * or a quarter each way (0x1894 bits 2 / 1; H.265 0x29D0 bits 16 / 17).
+ */
+static void nvt_h26xdec_put_sub68(NvtH26xDecState *s, const NvtDecRegs *rs,
+                                  AVFrame *f)
 {
     uint32_t ctrl = *reg(s, rs->sub_ctrl);
-    int sw = f->width >> ((ctrl >> 8) & 0xF);
-    int sh = f->height >> ((ctrl >> 12) & 0xF);
-    hwaddr y = *reg(s, rs->sub_y), uv = y + (hwaddr)sw * sh;
+    bool hq = rs->hevc ? (ctrl >> 16) & 1 : (ctrl >> 2) & 1;
+    bool vq = rs->hevc ? (ctrl >> 17) & 1 : (ctrl >> 1) & 1;
+    int sw = f->width >> (hq ? 2 : 1);
+    int sh = f->height >> (vq ? 2 : 1);
+    hwaddr y = *reg(s, rs->sub_y);
+    hwaddr uv = *reg(s, rs->hevc ? HEVC_SUB_UV : SUB_UV);
+    hwaddr stride = *reg(s, rs->hevc ? HEVC_SUB_STRIDE : SUB_STRIDE) & 0xFFFF;
     g_autofree uint8_t *line = NULL;
     int r, x;
 
-    hwaddr ystride = sw, cstride = sw;
-
-    if (s->na51068) {
-        bool hq = rs->hevc ? (ctrl >> 16) & 1 : (ctrl >> 2) & 1;
-        bool vq = rs->hevc ? (ctrl >> 17) & 1 : (ctrl >> 1) & 1;
-
-        sw = f->width >> (hq ? 2 : 1);
-        sh = f->height >> (vq ? 2 : 1);
-        uv = *reg(s, rs->hevc ? HEVC_SUB_UV : SUB_UV);
-        ystride = cstride = *reg(s, rs->hevc ? HEVC_SUB_STRIDE : SUB_STRIDE) & 0xFFFF;
-        if (ystride < (hwaddr)sw) {
-            return;
-        }
-    }
-    if (!(ctrl & 1) || sw < 2 || sh < 2 || !y) {
+    if (!(ctrl & 1) || sw < 2 || sh < 2 || !y || stride < (hwaddr)sw) {
         return;
     }
     line = g_malloc(sw);
@@ -649,7 +643,7 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
         for (x = 0; x < sw; x++) {
             line[x] = src[x * f->width / sw];
         }
-        dma_memory_write(&address_space_memory, y + r * ystride, line, sw,
+        dma_memory_write(&address_space_memory, y + r * stride, line, sw,
                          MEMTXATTRS_UNSPECIFIED);
     }
     for (r = 0; r < sh / 2; r++) {
@@ -661,8 +655,89 @@ static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
             line[2 * x] = f->data[1][sr * f->linesize[1] + sx];
             line[2 * x + 1] = f->data[2][sr * f->linesize[2] + sx];
         }
-        dma_memory_write(&address_space_memory, uv + r * cstride, line,
+        dma_memory_write(&address_space_memory, uv + r * stride, line,
                          sw & ~1, MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
+/*
+ * NA51103's reduced copy, as h26xdec.ko programs it (0x1894..0x18A0; H.265
+ * 0x29D0..0x29DC the same): bit 0 on, [11:8] the ratio per side of the
+ * macroblock-aligned picture (0 1/4, 1 1/2, 2 5/8, 3 3/4), bit 12
+ * compressed; Y at 0x1898, UV at 0x189C, line offsets 0x18A0 [15:0] (Y)
+ * and [31:16] (UV; 0: the Y one).  A compressed copy is HDAL's YUV420
+ * SCE, which the VPE reads as its source format 3: stored as the
+ * nvt-sce.h stand-in, the line offset the driver gives it.  Nearest
+ * neighbour; the rows past the picture repeat its last one.
+ */
+static void nvt_h26xdec_put_sub(NvtH26xDecState *s, const NvtDecRegs *rs,
+                                AVFrame *f)
+{
+    static const uint8_t eighths[] = { 2, 4, 5, 6 };
+    uint32_t ctrl = *reg(s, rs->sub_ctrl), code = (ctrl >> 8) & 0xF;
+    hwaddr y = *reg(s, rs->sub_y), uv = *reg(s, rs->sub_y + 4);
+    uint32_t ys = *reg(s, rs->sub_y + 8) & 0xFFFF;
+    uint32_t cs = *reg(s, rs->sub_y + 8) >> 16;
+    bool cmp = ctrl & (1u << 12);
+    uint32_t aw = ROUND_UP(f->width, 16), ah = ROUND_UP(f->height, 16);
+    uint32_t dw, dh, n, r, x;
+    g_autofree uint8_t *line = NULL, *pk = NULL;
+
+    if (s->na51068) {
+        nvt_h26xdec_put_sub68(s, rs, f);
+        return;
+    }
+    if (!(ctrl & 1)) {
+        return;
+    }
+    if (code >= ARRAY_SIZE(eighths)) {
+        qemu_log_mask(LOG_UNIMP, "nvt-h26xdec: reduced copy ratio code %u "
+                      "not modelled\n", code);
+        return;
+    }
+    dw = (aw * eighths[code] / 8) & ~1u;
+    dh = (ah * eighths[code] / 8) & ~1u;
+    n = cmp ? nvt_sce_line(dw) : dw;
+    cs = cs ? cs : ys;
+    if (!y || !uv || dw < 2 || dh < 2) {
+        return;
+    }
+    if (ys < n || cs < n) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-h26xdec: reduced copy %ux%u: "
+                      "line offsets %u / %u, short of %u\n", dw, dh, ys, cs, n);
+        return;
+    }
+    line = g_malloc(dw);
+    pk = g_malloc(n + 2);
+    for (r = 0; r < dh; r++) {
+        uint32_t sr = MIN(r * ah / dh, (uint32_t)f->height - 1);
+        const uint8_t *src = f->data[0] + sr * f->linesize[0];
+
+        for (x = 0; x < dw; x++) {
+            line[x] = src[MIN(x * aw / dw, (uint32_t)f->width - 1)];
+        }
+        if (cmp) {
+            nvt_sce_pack(line, dw, pk, false);
+        }
+        dma_memory_write(&address_space_memory, y + (hwaddr)r * ys,
+                         cmp ? pk : line, n, MEMTXATTRS_UNSPECIFIED);
+    }
+    for (r = 0; r < dh / 2; r++) {
+        uint32_t sr = MIN(r * ah / dh, (uint32_t)(f->height / 2) - 1);
+
+        for (x = 0; x < dw / 2; x++) {
+            uint32_t sx = MIN(x * aw / dw, (uint32_t)(f->width / 2) - 1);
+
+            line[2 * x] = f->data[1][sr * f->linesize[1] + sx];
+            line[2 * x + 1] = f->data[2][sr * f->linesize[2] + sx];
+        }
+        if (cmp) {
+            /* an odd stand-in line keeps its last byte: give it one */
+            pk[n - 1] = 0;
+            nvt_sce_pack(line, dw, pk, true);
+        }
+        dma_memory_write(&address_space_memory, uv + (hwaddr)r * cs,
+                         cmp ? pk : line, n, MEMTXATTRS_UNSPECIFIED);
     }
 }
 

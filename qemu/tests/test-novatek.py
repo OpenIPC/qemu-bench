@@ -4540,6 +4540,37 @@ def test_na51103_arb(qemu, tmp):
         proc.wait()
 
 
+
+def test_na51103_arb_windows(qemu, tmp):
+    """nvt-arb's windows over the DRAM: a set whose mask names only a DMA
+    channel (no CPU_S / CPU_NS) gets none, as the model checks no other
+    requester; CPU_NS over the same range gets one, the OUT set two."""
+    print('nt98332: the DRAM arbiter\'s windows (nvt-arb)')
+    arb = 0x2F0080000
+    mon = os.path.join(tmp, 'arb-win-mon.sock')
+    qt = QTest(qemu, 'nt98332', ['-monitor', 'unix:%s,server,nowait' % mon])
+
+    def windows():
+        return len({ln.strip() for ln in monitor(mon, 'info mtree').split('\n')
+                    if 'nvt-arb-window' in ln})
+    try:
+        check('no set on: no window', windows(), 0)
+        qt.writel(arb + 0x498, 0x01F00000)      # IN set 1
+        qt.writel(arb + 0x49C, 0x01FFFFFF)
+        qt.writel(arb + 0x448, 1 << 5)          # channel 5 only
+        check('a set with a DMA channel only: no window', windows(), 0)
+        qt.writel(arb + 0x448, 1 << 5 | 1 << 1)
+        check('CPU_NS too: one window', windows(), 1)
+        qt.writel(arb + 0x448, 0)
+        qt.writel(arb + 0x4B8, 0x01000000)      # OUT set 5
+        qt.writel(arb + 0x4BC, 0x01FFFFFF)
+        qt.writel(arb + 0x46C, 1 << 7)          # channel 39 only
+        check('the OUT set with a DMA channel only: no window', windows(), 0)
+        qt.writel(arb + 0x468, 1)
+        check('with CPU_S: the DRAM below and above its range', windows(), 2)
+    finally:
+        qt.close()
+
 def vcap_sections(mig):
     """The nvt-vcap316 section's version_id, and whether the vi subsection
     (the channels' timers) is in the stream."""
@@ -8901,9 +8932,12 @@ def test_h26xdec_check_h264(qemu, machine, dec):
     def cmd(op, off, val):
         return struct.pack('<II', (op << 28) | off, val)
 
-    def job(au, out, poc, refs=(), muts=()):
-        """One picture as open_h26xdec programs it: out the buffer index,
-        refs the table entries (buffer index, poc) list 0 names in order."""
+    def job(au, out, poc, refs=(), muts=(), old_poc=False, bad_poc=False):
+        """One picture as the vendor h26xdec programs it: out the buffer
+        index, refs the table entries (buffer index, poc) list 0 names in
+        order; an entry's POC word is top | bottom << 16 (old_poc: top and
+        bottom in words 0 and 1, as open_h26xdec writes them before its
+        fix; bad_poc: POC + 1 in both layouts)."""
         y = frames[out]
         qt.write(bs, au)
         qt.write(desc, struct.pack('<III', 1, bs, len(au)))
@@ -8911,7 +8945,10 @@ def test_h26xdec_check_h264(qemu, machine, dec):
         t = b''
         for i in range(16):
             a, p = ents[min(i, len(ents) - 1)]
-            t += struct.pack('<5I', p, p, a >> 3, (a + 64 * 48) >> 3,
+            q = p + 1 if bad_poc else p
+            w0, w1 = ((q, q) if old_poc else
+                      (q // 2, q & 0xFFFF | q << 16))
+            t += struct.pack('<5I', w0, w1, a >> 3, (a + 64 * 48) >> 3,
                              (a + 0x8000) >> 3)
         qt.write(tbl, t)
         qt.write(lst, bytes(range(len(refs))) + bytes(0x6C - len(refs)))
@@ -8968,9 +9005,111 @@ def test_h26xdec_check_h264(qemu, machine, dec):
               (4, 0x80000000 | 0x1030))
         check('the stream goes on from the last good IDR: its P is done',
               job(p1, 1, 2, [(0, 0)]), ok)
+        check('the next P naming it with the POC word: done',
+              job(p2, 2, 4, [(1, 2)]), ok)
+        job(idr, 3, 0)
+        job(p1, 4, 2, [(3, 0)])
+        check('the same P with the POCs in words 0 / 1 (open_h26xdec\'s '
+              'layout before its fix): done',
+              job(p2, 5, 4, [(4, 2)], old_poc=True), ok)
+        job(idr, 0, 0)
+        job(p1, 1, 2, [(0, 0)])
+        check('the same P with a wrong POC in the POC word: an error, '
+              '0x1098 names 0x1024',
+              job(p2, 2, 4, [(1, 2)], bad_poc=True),
+              (4, 0x80000000 | 0x1024))
+        job(idr, 3, 0)
+        job(p1, 4, 2, [(3, 0)])
+        check('the same P with a wrong POC in words 0 / 1: an error, '
+              '0x1098 names 0x1024',
+              job(p2, 5, 4, [(4, 2)], old_poc=True, bad_poc=True),
+              (4, 0x80000000 | 0x1024))
     finally:
         qt.close()
 
+
+
+def test_nt98332_dec_sub(qemu):
+    """NA51103's reduced copy (0x1894..0x18A0) as h26xdec.ko programs it:
+    the ratio code in [11:8] (0 1/4, 1 1/2), bit 12 compressed (the
+    nvt-sce.h stand-in the VPE reads as its source format 3), Y / UV at
+    0x1898 / 0x189C, line offsets in 0x18A0."""
+    print('nt98332: the decoder\'s reduced copy')
+    if not h26xdec_decodes(qemu):
+        print('  skipped: built without libavcodec')
+        return
+    qt = QTest(qemu, 'nt98332', ['-d', 'guest_errors',
+                                 '-global', 'nvt-h26xdec.check=off'])
+    dec = NA51103_DEC
+    ll, desc, bs, pic, sub = (0x01000000, 0x01010000, 0x01020000,
+                              0x01100000, 0x01200000)
+    suv = sub + 0x8000
+    idr = fake_ipcam().H264Pattern(64, 48).picture()[0]
+
+    def cmd(op, off, val):
+        return struct.pack('<II', (op << 28) | off, val)
+
+    def job(ctrl, stride):
+        qt.write(sub, b'\xEE' * 0x10000)
+        qt.write(bs, idr)
+        qt.write(desc, struct.pack('<III', 1, bs, len(idr)))
+        regs = {0x1004: 3 << 4 | 2 << 20, 0x1008: 64 << 16 | 64,
+                0x102C: desc, 0x1030: len(idr), 0x1040: pic,
+                0x1044: pic + 64 * 48, 0x1894: ctrl, 0x1898: sub,
+                0x189C: suv, 0x18A0: stride}
+        qt.write(ll, cmd(0xC, 0, ll + 8) +
+                 b''.join(cmd(0, o, v) for o, v in regs.items()) +
+                 cmd(0, 0x103C, 0xFF) + cmd(0, 0x1000, 2) +
+                 cmd(0xC, 0, 0xFFFFFFF0))
+        qt.writel(dec + 0x3004, ll)
+        qt.writel(dec + 0x3000, 2)
+        qt.step(5 * 1000 * 1000)
+        qt.writel(dec + 0x103C, 0x1F)
+        qt.writel(dec + 0x1848, 1)
+
+    def pack(row, units, b):
+        """nvt-sce.h: stand-in unit i holds plain unit ceil(i * W / N)."""
+        w = len(row) // b
+        return b''.join(row[min(-(-i * w // units), w - 1) * b:][:b]
+                        for i in range(units))
+
+    try:
+        job(0x101, 48)
+        y = qt.read(pic, 64 * 48)
+        c = qt.read(pic + 64 * 48, 64 * 24)
+        half = [bytes(y[128 * r + 2 * x] for x in range(32))
+                for r in range(24)]
+        chalf = [b''.join(c[128 * r + 4 * x:][:2] for x in range(16))
+                 for r in range(12)]
+        check('1/2 (0x101): 32x24 of the 64x48 picture at the line offset '
+              '0x18A0 gives, nothing past its width',
+              b''.join(qt.read(sub + 48 * r, 48) for r in range(24)),
+              b''.join(h + b'\xEE' * 16 for h in half))
+        check('its UV at 0x189C, 12 rows of 16 pairs',
+              b''.join(qt.read(suv + 48 * r, 32) for r in range(12)),
+              b''.join(chalf))
+        check('and no 25th row', qt.read(sub + 48 * 24, 48), b'\xEE' * 48)
+        job(0x1101, 32)
+        check('compressed (bit 12): each row the 24-byte stand-in of '
+              'nvt_sce_line(32), line offset 32',
+              b''.join(qt.read(sub + 32 * r, 32) for r in range(24)),
+              b''.join(pack(h, 24, 1) + b'\xEE' * 8 for h in half))
+        check('its UV rows the stand-in of 16 pairs in 12, at 0x189C',
+              b''.join(qt.read(suv + 32 * r, 32) for r in range(12)),
+              b''.join(pack(h, 12, 2) + b'\xEE' * 8 for h in chalf))
+        job(0x001, 32)
+        check('1/4 (code 0): 16x12',
+              qt.read(sub, 17) + qt.read(sub + 32 * 11, 1) +
+              qt.read(sub + 32 * 12, 1),
+              bytes(y[4 * x] for x in range(16)) + b'\xEE' +
+              bytes([y[64 * 44]]) + b'\xEE')
+        job(0x101, 16)
+        check('a line offset short of the copy\'s width: nothing written',
+              qt.read(sub, 32), b'\xEE' * 32)
+        check('and it is logged', 'line offsets 16 / 16, short of 32'
+              in qemu_log(qt), True)
+    finally:
+        qt.close()
 
 
 class Rbsp:
@@ -12549,9 +12688,11 @@ def run(args, tmp):
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
+        test_na51103_arb_windows(args.qemu_aarch64, tmp)
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_nt98332_dec_sub(args.qemu_aarch64)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
         test_na51103_cg(args.qemu_aarch64)
