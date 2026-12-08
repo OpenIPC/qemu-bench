@@ -522,6 +522,7 @@ struct NvtMachineState {
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
     bool venc_no_alias;         /* NA51103: venc-alias=off */
+    bool venc_fast;             /* venc-fast=on: P pictures filler */
     char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
     uint8_t ahd_cameras;        /* its channels with a camera, a bit each */
     NvtFlashState *flash;
@@ -4776,6 +4777,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_uint32(dev, "size", 0x8000 - codec);
         /* SCE sources: the stand-in nvt-vcap316 writes (nvt-sce.h) */
         qdev_prop_set_bit(dev, "sce-standin", true);
+        qdev_prop_set_bit(dev, "venc-fast", nms->venc_fast);
         object_property_add_child(OBJECT(machine), n ? "venc2" : "venc",
                                   OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -4976,6 +4978,16 @@ static void nvt_machine_set_venc_alias(Object *obj, bool value, Error **errp)
     NVT_MACHINE(obj)->venc_no_alias = !value;
 }
 
+static bool nvt_machine_get_venc_fast(Object *obj, Error **errp)
+{
+    return NVT_MACHINE(obj)->venc_fast;
+}
+
+static void nvt_machine_set_venc_fast(Object *obj, bool value, Error **errp)
+{
+    NVT_MACHINE(obj)->venc_fast = value;
+}
+
 static void nvt_machine_get_aarch32(Object *obj, Visitor *v,
                                     const char *name, void *opaque,
                                     Error **errp)
@@ -5137,6 +5149,14 @@ static void nvt_a64_class_props(ObjectClass *oc)
         "U-Boot and kernel, as Xiongmai's NT98331 / NT98332 V3 boards do); "
         "auto (default): when the flash's device tree names an _a32 U-Boot");
 
+    object_class_property_add_bool(oc, "venc-fast",
+                                   nvt_machine_get_venc_fast,
+                                   nvt_machine_set_venc_fast);
+    object_class_property_set_description(oc, "venc-fast",
+        "H.26x encoder: code the IDRs, every other picture filler data "
+        "(default off: every picture coded); for long runs of "
+        "firmware coding several 1080p streams, which the serial engine "
+        "cannot code at their rate");
     object_class_property_add_bool(oc, "venc-alias",
                                    nvt_machine_get_venc_alias,
                                    nvt_machine_set_venc_alias);

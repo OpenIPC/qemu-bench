@@ -13006,6 +13006,60 @@ def test_na51103_venc_streams(qt, qemu):
                     True)
 
 
+def test_na51103_venc_fast(qemu):
+    """-M venc-fast=on: the IDR coded for real, the P pictures after it
+    filler (a filler data NAL unit, no slice); the stream decodes to the
+    IDR.
+    Default (off): every picture coded (test_na51103_venc_streams)."""
+    print('nt98332: H.26x encoder: venc-fast=on')
+    if not venc_codes(qemu, 'x264'):
+        print('  built without x264, skipped')
+        return
+    qt = QTest(qemu, 'nt98332,venc-fast=on')
+    try:
+        v, w, h, qp, n = 0x2F0500000, 128, 112, 26, 4
+        src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                      0x2700000, 0x2710000, 0x2720000)
+        stream, frames, coded = b'', [], []
+        for k in range(n):
+            y, uv = venc_source(k, w, h)
+            frames.append(y + uv)
+            sy = src + k * 0x8000
+            qt.write(sy, y)
+            qt.write(sy + w * h, uv)
+            out, ref = (rec, rec + 0x10000) if k % 2 == 0 else \
+                       (rec + 0x10000, rec)
+            heads = [venc_avc_slice(k, 0, qp, 1)]
+            if k == 0:
+                heads[0] = venc_avc_seq(w // 16, h // 16) + heads[0]
+            regs = {0x024: sy, 0x028: sy + w * h, 0x02C: out, 0x034: ref,
+                    0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                    0x084: (w // 4) << 16 | w // 4, 0x0A0: 1,
+                    0x0A8: h << 16 | w, 0x0B4: 0x10 | (k > 0)}
+            pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+            types = [c & 0x1F for c in (pic[i + 3] for i in
+                                         range(len(pic) - 3)
+                                         if pic[i:i + 3] == b'\0\0\1')]
+            coded.append(12 not in types)
+            stream += pic
+    finally:
+        qt.close()
+    check('venc-fast=on: the IDR coded, the three P pictures filler',
+          coded, [True, False, False, False])
+    if shutil.which('ffmpeg'):
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'h264', '-i',
+                            '-', '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                           input=stream, capture_output=True)
+        fs = w * h * 3 // 2
+        out = [r.stdout[i:i + fs] for i in range(0, len(r.stdout), fs)]
+        check('it decodes without error: the IDR, its source within 35 dB '
+              '(the P pictures are filler data, no picture)',
+              (len(out), r.stderr.strip()[:200],
+               venc_psnr(out[0][:w * h], frames[0][:w * h]) >= 35 if out
+               else False),
+              (1, b'', True))
+
+
 def venc_refs_case(qt, qemu, case, suffix=''):
     """One of test_na51103_venc_refs's streams; (bytes, P picture bytes)"""
     v = 0x2F0500000
@@ -13422,6 +13476,7 @@ def run(args, tmp):
             test_na51103_venc_streams(qt, args.qemu_aarch64)
         finally:
             qt.close()
+        test_na51103_venc_fast(args.qemu_aarch64)
     else:
         print('nt98332: %s not built, skipped' % args.qemu_aarch64)
     qt = QTest(args.qemu, 'nt98323')

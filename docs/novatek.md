@@ -4498,6 +4498,20 @@ read with Ghidra.
     drop codes filler slices until its next IDR. (Four were too few for
     the stock AHB80N04R-MH-V3 App's nine or more.) An x265 encoder takes
     about 55 MB at 1080p, 27 MB at 720p, 13 MB at D1.
+  - **Throughput** and `venc-fast`: the engine codes one picture at a
+    time (the drivers' lists hold one job, the next list waits for the
+    interrupt), and x265 codes a 1080p P picture in about 80-120 ms
+    under TCG (an IDR 200-350 ms; the x265 thread pool, pmode and pme
+    do not shorten either without wavefronts). Four 1080p streams at
+    30 fps are out of reach: on the stock AHB80N04R-MH-V3 App (four
+    1080p mains, four D1 subs, a 720p mosaic) every stream ran at about
+    1.4 pictures a second, and the App's mosaic task timed out pulling
+    its stream. Every picture coded is the default. The machines' option
+    `venc-fast=on` (nt98331 / nt98332 and the NA51068 machines) codes
+    the IDRs for real and makes every other picture filler data (a
+    filler NAL unit, no slice: a decoder shows the IDRs) -- for long
+    stock-App runs, where the engine's rate matters more than the P
+    pictures' content (`test_na51103_venc_fast`).
   - **OSD and privacy masks** (NA51103's and NA51068's engine): the
     picture's OSD windows (`0x600` + 36 *i*, 8 of them: an ARGB1555 /
     ARGB4444 / RGB565 / ARGB8888 / index graphic or a solid box, its

@@ -1043,6 +1043,7 @@ struct NvtH26x {
     bool sce_standin;           /* an SCE source is the nvt-sce.h stand-in */
     bool no_rebuild;            /* code intra rather than rebuild */
     bool osd;                   /* blend the OSD windows and masks in */
+    bool fast;                  /* venc-fast: P pictures filler slices */
     unsigned victim;
     unsigned gen;               /* bumped by a reset, voiding a running job */
     bool busy;                  /* a job is with the worker */
@@ -1154,6 +1155,11 @@ void nvt_h26x_set_osd(NvtH26x *h, bool on)
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on)
 {
     h->no_rebuild = !on;
+}
+
+void nvt_h26x_set_fast(NvtH26x *h, bool on)
+{
+    h->fast = on;
 }
 
 static void drop_streams(NvtH26x *h)
@@ -3199,6 +3205,11 @@ static bool work_setup(H26xWork *wk)
         return false;
     }
     st = wk->st = stream_get(h, R(H26X_BSDMA), wk->h264);
+    if (h->fast && !wk->job.idr) {
+        /* venc-fast: IDRs coded, the pictures after them filler */
+        st->broken = true;
+        return false;
+    }
     if (wk->job.idr) {
         if (!wk->job.seq) {
             st->broken = true;

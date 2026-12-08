@@ -58,6 +58,7 @@ struct NvtMediaState {
     char *engine_name;
     uint32_t size;
     bool h26x_rebuild;          /* nvt-h26x: rebuild encoders at a reference */
+    bool venc_fast;             /* nvt-h26x: P pictures filler slices */
     bool sce_standin;           /* nvt-h26x: SCE sources are nvt-sce.h's */
     bool nv21;                  /* jpg68: 4:2:0 chroma pairs Cr first */
     bool trace;
@@ -2354,6 +2355,7 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
         s->h26x = nvt_h26x_new();
         nvt_h26x_set_rec_flag(s->h26x, s->engine->timer == venc_done);
         nvt_h26x_set_rebuild(s->h26x, s->h26x_rebuild);
+        nvt_h26x_set_fast(s->h26x, s->venc_fast);
         nvt_h26x_set_sce_standin(s->h26x, s->sce_standin);
         /* NA51103 / NA51068's engine draws its OSD (0x400..0xAD0) */
         nvt_h26x_set_osd(s->h26x, s->engine->timer == venc_done &&
@@ -2385,6 +2387,7 @@ static const Property nvt_media_properties[] = {
     DEFINE_PROP_UINT32("size", NvtMediaState, size, 0x1000),
     DEFINE_PROP_BOOL("trace", NvtMediaState, trace, false),
     DEFINE_PROP_BOOL("h26x-rebuild", NvtMediaState, h26x_rebuild, true),
+    DEFINE_PROP_BOOL("venc-fast", NvtMediaState, venc_fast, false),
     DEFINE_PROP_BOOL("sce-standin", NvtMediaState, sce_standin, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtMediaState, nv21, false),
     DEFINE_PROP_STRING("ai-dump", NvtMediaState, ai_dump),
