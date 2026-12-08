@@ -44,6 +44,8 @@ static void hisi_imx307_reset_regs(HisiIMX307State *s)
     /* the MStar driver's Sensor_id_table (libdrv_ms_cus_imx307_MIPI.so) */
     s->regs[0x3004 - IMX307_REG_BASE] = 0x10;
     s->regs[0x3009 - IMX307_REG_BASE] = 0x01;
+    /* the chip ID Rockchip's imx307.c checks (IMX307_REG_CHIP_ID) */
+    s->regs[0x301E - IMX307_REG_BASE] = 0xB2;
 }
 
 static int hisi_imx307_event(I2CSlave *i2c, enum i2c_event event)
