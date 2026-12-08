@@ -1759,6 +1759,7 @@ static void nvt_age_job(NvtEngineState *s)
     AgePic p1, p2, pd;
     AgeCsc c1, c2, co;
     uint32_t x, y, dx, dy;
+    g_autofree uint8_t *s2 = NULL;
 
     age_pic(s, &p1, src1 ? age_in_layout(s, 0x018) : AGE_L_NONE, 0x038,
             l1, h1);
@@ -1786,6 +1787,24 @@ static void nvt_age_job(NvtEngineState *s)
     age_csc(s, 0x024, &c1);
     age_csc(s, 0x06C, &c2);
     age_csc(s, 0x120, &co);
+    /*
+     * Source 2 as it is before the job writes: HDAL's blended copies
+     * (hd_gfx_copy with alpha) name the destination as source 2, and a
+     * 4:2:0 destination's chroma pair written for one pixel must not be
+     * read back as source 2 by the others of its 2x2 block, blended a
+     * second time.  The engine reads ahead of its writes.
+     */
+    if (pic2) {
+        s2 = g_malloc((size_t)dw * dh * 4);
+        for (dy = 0; dy < dh; dy++) {
+            for (dx = 0; dx < dw; dx++) {
+                uint8_t *q = s2 + ((size_t)dy * dw + dx) * 4;
+
+                memset(q, 0, 4);
+                age_get(&p2, dx, dy, q);
+            }
+        }
+    }
     for (dy = 0; dy < dh; dy++) {
         for (dx = 0; dx < dw; dx++) {
             uint8_t raw[4] = { 0 }, cs[3] = { 0 }, cd[3] = { 0 }, out[4];
@@ -1815,7 +1834,7 @@ static void nvt_age_job(NvtEngineState *s)
                 as = raw[3];
             }
             if (pic2) {
-                age_get(&p2, dx, dy, raw);
+                memcpy(raw, s2 + ((size_t)dy * dw + dx) * 4, 4);
                 age_apply(&c2, raw, cd);
                 ad = raw[3];
             } else if (pat) {

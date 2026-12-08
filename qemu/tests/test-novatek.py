@@ -5997,6 +5997,39 @@ def test_na51103_age(qt):
           '0x020 [31:24] / [23:16]', qt.read(d, 8),
           argb(0x11FF0000, 0x220000FF))
 
+    # hd_gfx_copy with alpha: ARGB1555 over a 4:2:0 picture that is both
+    # source 2 and the destination.  Source 2 is read before the job
+    # writes: the same bytes as blending over a copy of it into another
+    # picture (before, a pair's chroma written for one pixel was read
+    # back, and blended again, by the rest of its 2x2 block)
+    w, h = 8, 4
+    pic = bytes((x * 29 + y * 53) & 0xFF for y in range(h) for x in range(w))
+    # saturated colours: the conversions clamp, so a chroma read back
+    # changes the luma too
+    uv = bytes((0x10, 0xF0, 0xF0, 0x10)[(x + y) % 4] for y in range(h // 2)
+               for x in range(w))
+    qt.write(s1, b''.join(struct.pack('<H', (0xFC00, 0x03E0, 0x801F,
+                                             0x7FFF)[(x + 2 * y) % 4])
+                          for y in range(h) for x in range(w)))
+    outs = []
+    for inplace in (True, False):
+        dst = d if inplace else s2 + 0x1000
+        qt.write(d, pic)
+        qt.write(d + 0x100, uv)
+        qt.write(dst, pic)
+        qt.write(dst + 0x100, uv)
+        regs = age_regs([dst, dst + 0x100], 'NV12', [w, w], w, h,
+                        src1=('ARGB1555', [s1], [2 * w]),
+                        src2=('NV12', [d, d + 0x100], [w, w]),
+                        blend=(0, 0x45002300))
+        # alpha bit 0: 0 (source 2 shows), 1: 0xFF, as the HDAL copy's
+        run([(o, (v & 0xFFFF) | 0x00FF0000 if o == 0x020 else v)
+             for o, v in regs])
+        outs.append(qt.read(dst, w * h) + qt.read(dst + 0x100, w * h // 2))
+    check('AGE: ARGB1555 blended over the 4:2:0 picture it writes (alpha '
+          'bit 0 / 1: 0 / 0xFF): the same bytes as over a copy of it',
+          (outs[0] == outs[1], outs[0] != pic + uv), (True, True))
+
 
 # ---- nvt-eqos ----------------------------------------------------------
 

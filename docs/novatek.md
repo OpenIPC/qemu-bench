@@ -4380,7 +4380,12 @@ read with Ghidra.
     "src" (`0x10001000`), or "dst" (`0x01000100`) for a fill. `0x100`,
     `0x108`..`0x114` (blend options, constants) and the low bits of each
     factor byte are ignored. A 4:2:0 destination takes the chroma of
-    each 2 × 2 block's top-left pixel.
+    each 2 × 2 block's top-left pixel. Source 2 is read as it was before
+    the job writes: HDAL's blended copy (`hd_gfx_copy` with alpha) names
+    the destination as source 2, and a chroma pair written for a block's
+    first pixel is not read back for the other three (it was, and blended
+    them a second time: 629 of 3072 luma samples of the libhdal agent's
+    ARGB1555-over-YUV420 copy off on both stacks).
 - **IR remote** (`nvt-ir`; `nvt_ir_fr.c` in the NS02501 SDK kernel, which
   the NVRs' kernels carry):
   - `CTRL` at `0x00` (bit 0 enable, bit 7 repeat detect, [22:16] length);
