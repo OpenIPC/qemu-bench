@@ -447,8 +447,18 @@ static ssize_t hisi_gmac_receive(NetClientState *nc, const uint8_t *buf,
     if (!(s->port_en & BITS_RX_EN) || !s->desc_wr_rd_ena) {
         return -1;
     }
+    /*
+     * No free buffer: 0, which tells the net layer to keep the frame and
+     * stop offering until qemu_flush_queued_packets() (an RX_FQ_WR_ADDR
+     * write).  -1 drops it.  This is reached, despite can_receive, when
+     * the queue is flushed: the flush hands over every queued frame
+     * without asking can_receive between them, so when the driver had
+     * fewer buffers out than frames were queued -- slirp queues two at
+     * once when it answers twice, a TFTP block and an ICMP reply -- the
+     * rest were lost.
+     */
     if (s->rx_fq_rd == s->rx_fq_wr) {
-        return -1;
+        return 0;
     }
 
     /* Pop a descriptor from RX_FQ */

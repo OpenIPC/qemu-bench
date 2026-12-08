@@ -469,6 +469,15 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-femac-reset.py']
         run: python3 qemu/tests/test-hisi-femac-reset.py
 
+      # hisi-gmac: a frame that arrives with no free buffer has to wait for
+      # one.  The net layer drops it on -1, and flushing its queue offers
+      # every queued frame without asking can_receive, so a burst bigger
+      # than the posted buffers lost the rest: a TFTP block behind slirp's
+      # ICMP replies, which its TFTP server never sends again.
+      - name: GMAC keeps a frame until a buffer is free
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-gmac-rx.py']
+        run: python3 qemu/tests/test-hisi-gmac-rx.py
+
       # The Ambarella S3L models driven over qtest the way the vendor kernel
       # drives them: the scratchpad that names the pending line, timers,
       # the PLL rates, the I2C conversation with the OV4689, and NAND on
