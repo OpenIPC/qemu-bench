@@ -1,0 +1,34 @@
+m25p80: add Puya P25Q64H and XMC XM25QH64C SPI NOR
+
+Both are 8 MiB parts with 4 KiB and 32 KiB erases and the Winbond
+command set (fast-read dummy cycles, SR2 quad enable).  XMC shares
+manufacturer byte 0x20 with Micron, whose parts have their own
+configuration registers, and Micron's M45PE10 (0x204011) even shares
+XMC's memory type byte: so the XM25QH64C's whole ID, and nothing else
+of 0x20, takes the Winbond path.  The FH8626V200 cameras carry these two
+(OpenIPC/firmware#3149).
+
+---
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -372,3 +372,9 @@
+     { INFO("zb25vq64",     0x5e4017,      0,  64 << 10, 128, ER_4K | ER_32K) },
+     { INFO("zb25vq128",    0x5e4018,      0,  64 << 10, 256, ER_4K | ER_32K) },
++
++    /* Puya */
++    { INFO("p25q64h",      0x856017,      0,  64 << 10, 128, ER_4K | ER_32K) },
++
++    /* XMC */
++    { INFO("xm25qh64c",    0x204017,      0,  64 << 10, 128, ER_4K | ER_32K) },
+ };
+@@ -542,6 +548,10 @@
+     switch (s->pi->id[0]) {
+     case 0x20:
++        if (s->pi->id[1] == 0x40 && s->pi->id[2] == 0x17) {
++            return MAN_WINBOND;     /* XMC XM25QH64C, not a Micron part */
++        }
+         return MAN_NUMONYX;
+     case 0xEF:
+     case 0x5E:
++    case 0x85:
+         return MAN_WINBOND;

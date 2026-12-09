@@ -63,6 +63,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "fh-v200-tile.h"
+#include "fh-v200-pic.h"
 
 #define TYPE_FH_V200_VPU "fh-v200-vpu"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200VpuState, FH_V200_VPU)
@@ -91,18 +92,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200VpuState, FH_V200_VPU)
 
 #define START_NS        (50 * SCALE_US)
 #define DONE_NS         (1 * SCALE_MS)
-#define SCENE_MAX       2048
 
 enum { IDLE, STARTED, DONE_DUE };
-
-/* a channel's picture as last rendered, and what it was rendered from */
-typedef struct {
-    uint8_t *y, *cb, *cr;
-    int w, h;
-    uint32_t geom[5];           /* VI size, phase and step, x and y */
-    uint32_t gen;
-    double level, tint[3], wb[3];
-} VpuPic;
 
 struct FhV200VpuState {
     SysBusDevice parent_obj;
@@ -115,7 +106,7 @@ struct FhV200VpuState {
     int phase;
     uint32_t frames;
     HisiSceneState *scene;
-    VpuPic pic[3];
+    FhV200Pic pic[3];
     bool trace;
 };
 
@@ -191,123 +182,17 @@ static unsigned vpu_vomode(FhV200VpuState *s, int c)
 static const int vpu_en_bit[3] = { 17, 18, 24 };
 static const uint32_t vpu_out_base[3] = { 0xE034, 0xE100, 0xE300 };
 
-/*
- * The picture channel c delivers, planar 4:2:0 at its output size: the
- * scene through the VI window and the scale, the frame number on top.
- */
-static void vpu_render(FhV200VpuState *s, int c, int w, int h,
-                       uint8_t *y, uint8_t *cb, uint8_t *cr, int rows)
+/* channel c's picture for this frame (fh-v200-pic.h) */
+static FhV200Pic *vpu_pic(FhV200VpuState *s, int c, int w, int h)
 {
     const uint32_t *R = &s->regs[(0x1000 + 0x38 * c) / 4];
-    const int viw = extract32(s->regs[R_VISIZE / 4], 0, 12) + 1;
-    const int vih = extract32(s->regs[R_VISIZE / 4], 16, 12) + 1;
-    const int32_t phx = R[0x14 / 4], phy = R[0x20 / 4];
-    const uint32_t stx = R[0x2C / 4], sty = R[0x34 / 4];
-    const int gw = MIN(viw, SCENE_MAX), gh = MIN(vih, SCENE_MAX);
-    const float *grid = s->scene && rows > h / 12 ?
-                        hisi_scene_grid(s->scene, gw, gh) : NULL;
-    const int sq = MAX(w / 16, 1);
-    g_autofree float *row = g_new(float, (size_t)w * 3);
-    g_autofree uint8_t *vu = g_malloc(w + 2);
-    int ox, oy;
+    uint32_t geom[FH_PIC_GEOM] = {
+        [FH_PIC_VISIZE] = s->regs[R_VISIZE / 4],
+        [FH_PIC_PHX] = R[0x14 / 4], [FH_PIC_PHY] = R[0x20 / 4],
+        [FH_PIC_STX] = R[0x2C / 4], [FH_PIC_STY] = R[0x34 / 4],
+    };
 
-    for (oy = 0; oy < rows; oy++) {
-        int64_t sy = ((int64_t)phy + (int64_t)oy * sty) >> 20;
-        uint8_t *yl = y + (size_t)oy * w;
-
-        sy = MIN(MAX(sy, 0), vih - 1);
-        if (oy < h / 12) {
-            for (ox = 0; ox < w; ox++) {
-                yl[ox] = (s->frames >> (15 - MIN(ox / sq, 15))) & 1 ? 235 : 16;
-            }
-            memset(vu, 128, w);
-        } else if (grid) {
-            const float *g = grid + (size_t)(sy * gh / vih) * gw * 3;
-
-            for (ox = 0; ox < w; ox++) {
-                int64_t sx = ((int64_t)phx + (int64_t)ox * stx) >> 20;
-
-                sx = MIN(MAX(sx, 0), viw - 1);
-                memcpy(&row[ox * 3], &g[sx * gw / viw * 3], 3 * sizeof(float));
-            }
-            hisi_scene_display_row(s->scene, row, w, yl, vu);
-        } else {
-            memset(yl, 128, w);
-            memset(vu, 128, w);
-        }
-        if (!(oy & 1)) {
-            for (ox = 0; ox + 1 < w + 1 && ox / 2 < w / 2; ox += 2) {
-                cr[(oy / 2) * (w / 2) + ox / 2] = vu[ox];
-                cb[(oy / 2) * (w / 2) + ox / 2] = vu[ox + 1];
-            }
-        }
-    }
-}
-
-/*
- * Channel c's picture for this frame.  Rendering the scene is most of what a
- * frame costs here (tens of ms at 2560x1440), and at the sensor's rate it
- * took QEMU's main loop from the guest and the other models; it is redone
- * only when the scene, the frame's look or the channel's geometry changes,
- * and otherwise only the frame number along the top is.
- */
-static VpuPic *vpu_pic(FhV200VpuState *s, int c, int w, int h)
-{
-    const uint32_t *R = &s->regs[(0x1000 + 0x38 * c) / 4];
-    VpuPic *p = &s->pic[c];
-    uint32_t geom[5] = { s->regs[R_VISIZE / 4], R[0x14 / 4], R[0x20 / 4],
-                         R[0x2C / 4], R[0x34 / 4] };
-    double level = 0, tint[3] = { 0 }, wb[3] = { 0 };
-    uint32_t gen = 0;
-    bool fresh;
-
-    if (s->scene) {
-        level = hisi_scene_get_frame(s->scene, tint, wb);
-        gen = hisi_scene_generation(s->scene);
-    }
-    if (!p->y || p->w != w || p->h != h) {
-        g_free(p->y);
-        g_free(p->cb);
-        g_free(p->cr);
-        p->y = g_malloc((size_t)w * h);
-        p->cb = g_malloc((size_t)w * h / 4);
-        p->cr = g_malloc((size_t)w * h / 4);
-        p->w = w;
-        p->h = h;
-        fresh = true;
-    } else {
-        fresh = memcmp(p->geom, geom, sizeof(geom)) || p->gen != gen ||
-                p->level != level || memcmp(p->tint, tint, sizeof(tint)) ||
-                memcmp(p->wb, wb, sizeof(wb));
-    }
-    memcpy(p->geom, geom, sizeof(geom));
-    p->gen = gen;
-    p->level = level;
-    memcpy(p->tint, tint, sizeof(tint));
-    memcpy(p->wb, wb, sizeof(wb));
-    vpu_render(s, c, w, h, p->y, p->cb, p->cr, fresh ? h : h / 12);
-    return p;
-}
-
-static void vpu_write_nv12(hwaddr ya, uint32_t ys, hwaddr ca, uint32_t cs,
-                           int w, int h, const uint8_t *y, const uint8_t *cb,
-                           const uint8_t *cr)
-{
-    g_autofree uint8_t *line = g_malloc(w);
-    int r, x;
-
-    for (r = 0; r < h; r++) {
-        dma_memory_write(&address_space_memory, ya + (hwaddr)r * ys,
-                         y + (size_t)r * w, w, MEMTXATTRS_UNSPECIFIED);
-    }
-    for (r = 0; r < h / 2; r++) {
-        for (x = 0; x < w / 2; x++) {
-            line[2 * x] = cb[r * (w / 2) + x];
-            line[2 * x + 1] = cr[r * (w / 2) + x];
-        }
-        dma_memory_write(&address_space_memory, ca + (hwaddr)r * cs, line,
-                         w / 2 * 2, MEMTXATTRS_UNSPECIFIED);
-    }
+    return fh_v200_pic_update(&s->pic[c], s->scene, s->frames, geom, w, h);
 }
 
 static void vpu_write_tile(hwaddr ya, unsigned unit, int w, int h,
@@ -378,7 +263,7 @@ static void vpu_paint(FhV200VpuState *s)
         int h = extract32(R[0x10 / 4], 0, 12) + 1;
         unsigned mode;
         const uint8_t *y, *cb, *cr;
-        VpuPic *p;
+        FhV200Pic *p;
 
         if (!(s->regs[R_EN / 4] & (1u << vpu_en_bit[c])) || !O[0]) {
             continue;
@@ -401,12 +286,12 @@ static void vpu_paint(FhV200VpuState *s)
         if (fh_tile_unit(mode)) {
             vpu_write_tile(O[0], fh_tile_unit(mode), w, h, y, cb, cr);
         } else if (mode == 1) {
-            vpu_write_nv12(O[0], extract32(O[1], 0, 17), O[2],
-                           extract32(O[3], 0, 17), w, h, y, cb, cr);
+            fh_v200_write_nv12(O[0], extract32(O[1], 0, 17), O[2],
+                               extract32(O[3], 0, 17), w, h, y, cb, cr);
         } else if (mode == 0) {
             /* BLK: the twin's raster stand-in, pitches per line */
-            vpu_write_nv12(O[0], extract32(O[1], 0, 17) / 16, O[2],
-                           extract32(O[3], 0, 17) / 8, w, h, y, cb, cr);
+            fh_v200_write_nv12(O[0], extract32(O[1], 0, 17) / 16, O[2],
+                               extract32(O[3], 0, 17) / 8, w, h, y, cb, cr);
         } else {
             qemu_log_mask(LOG_UNIMP, "fh-v200-vpu: channel %d VO mode %u\n",
                           c, mode);

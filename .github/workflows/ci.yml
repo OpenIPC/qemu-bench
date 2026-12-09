@@ -2123,6 +2123,62 @@ jobs:
           bash qemu-boot/test-fullhan-majestic.sh
           --work "$RUNNER_TEMP/majestic" --night-adc --audio
 
+  # The open FH8626V200 firmware (peterheinrich-zhaw/cleanFirmwarePoC, its
+  # loader, U-Boot 2026.07 and Linux 6.18, OpenIPC/firmware#3149) from its
+  # NOR image on fh8626v200, and its V4L2 camera's AE / AWB on the twin's
+  # scene.  The image is built from the commit the build script pins and
+  # cached on the script, so a rebuild happens only when the pin moves.
+  boot-fh8626v200-open:
+    name: Boot the open FH8626V200 firmware (camera, AE / AWB)
+    needs: [select, build]
+    if: fromJSON(needs.select.outputs.jobs)['boot-fh8626v200-open']
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
+            python3-pil
+
+      - name: Download QEMU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-arm
+          path: qemu-src/build/
+
+      - name: Make QEMU executable
+        run: chmod +x qemu-src/build/qemu-system-arm
+
+      - name: Open firmware image cache
+        id: fwcache
+        uses: actions/cache@v4
+        with:
+          path: fh8626v200-open
+          key: fh8626v200-open-${{ hashFiles('qemu-boot/build-fh8626v200-open.sh') }}
+
+      - name: Build the open firmware image
+        if: steps.fwcache.outputs.cache-hit != 'true'
+        timeout-minutes: 60
+        run: |
+          sudo apt-get install -y --no-install-recommends \
+            build-essential gcc-arm-none-eabi binutils-arm-none-eabi \
+            gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross \
+            bc bison flex libssl-dev libelf-dev cpio kmod rsync lzop lz4 zstd \
+            pkg-config swig python3-dev python3-setuptools python3-pyelftools \
+            libgnutls28-dev uuid-dev device-tree-compiler u-boot-tools
+          mkdir -p fh8626v200-open
+          bash qemu-boot/build-fh8626v200-open.sh --dir "$RUNNER_TEMP/fh8626v200-open" \
+            --out fh8626v200-open/flash_image.bin
+
+      - name: Boot to BusyBox, stream NV12 / MJPEG, AE after a light change
+        timeout-minutes: 10
+        run: >-
+          bash qemu-boot/test-fh8626v200-boot.sh
+          --flash fh8626v200-open/flash_image.bin
+
   majestic-anyka:
     name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }} (majestic master on the Anyka nightly)
     needs: [select, build]
@@ -2507,6 +2563,7 @@ jobs:
       - majestic-ingenic
       - majestic-anyka
       - majestic-fullhan
+      - boot-fh8626v200-open
       - boot-rockchip-openipc
       - boot-hi3516cv610
       - boot-hi3516ev300-nand

@@ -41,6 +41,15 @@
  * where these drivers send one dummy byte.  The controller follows the
  * command from the select on and clocks a dummy byte as its 8 cycles.
  *
+ * EEPROM mode (TMOD 3) sends the command frames written to DR, then
+ * clocks CTRLR1 + 1 frames in once the TX FIFO runs dry: at the guest's
+ * next register access, or a moment after its last command frame.  Only
+ * once SER selects a slave, though -- upstream's designware_spi queues
+ * the command with SER 0 and starts the read by setting it, and a host
+ * stall between two address bytes must not end the command early (the
+ * open FH8626V200 U-Boot then read its kernel from the wrong offset now
+ * and then).
+ *
  * Frames move at once.  In RX-only mode writing DR starts the reception
  * of CTRLR1 + 1 frames; the RX FIFO is kept full from the flash as it is
  * read, so a DMA drains a whole transfer while its request line is up.
@@ -282,10 +291,16 @@ static void fh_spi_flush(FhSpiState *s)
     timer_del(s->eeprom_timer);
 }
 
-/* The command phase of an EEPROM read is over: clock the response in. */
+/*
+ * The command phase of an EEPROM read is over: clock the response in.
+ * Not while SER selects no slave: the transfer has not started, and the
+ * command waits in the TX FIFO.  Upstream's designware_spi (U-Boot,
+ * Linux's spi-mem path) fills it with SER 0 and starts the read by
+ * setting SER; the vendor drivers keep SER set throughout.
+ */
 static void fh_spi_eeprom_rx(FhSpiState *s)
 {
-    if (s->eeprom_cmd) {
+    if (s->eeprom_cmd && s->ser) {
         s->eeprom_cmd = false;
         timer_del(s->eeprom_timer);
         fh_spi_rx_fill(s);
@@ -325,8 +340,10 @@ static void fh_spi_dr_write(FhSpiState *s, uint32_t val)
         fh_spi_xfer_frame(s, val);
         s->rx_pending = s->ctrlr1 + 1;
         s->eeprom_cmd = true;
-        timer_mod(s->eeprom_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  FH_SPI_TX_DRAIN_NS);
+        if (s->ser) {
+            timer_mod(s->eeprom_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      FH_SPI_TX_DRAIN_NS);
+        }
         return;
     default:
         rx = fh_spi_xfer_frame(s, val);
@@ -468,6 +485,7 @@ static void fh_spi_write(void *opaque, hwaddr off, uint64_t val,
         break;
     case R_SER:
         s->ser = val;
+        fh_spi_eeprom_rx(s);    /* a command queued with no slave starts */
         break;
     case R_BAUDR:
         s->baudr = val & 0xFFFF;

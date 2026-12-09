@@ -24,6 +24,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -52,6 +53,8 @@ struct FhGpioState {
     uint32_t ls_sync;
     uint32_t edge;              /* latched edge interrupts, port A */
     uint32_t outlevel[2];       /* what the output lines last carried */
+    uint32_t dr_reset;          /* port A as a boot ROM leaves it */
+    uint32_t ddr_reset;
 };
 
 static uint32_t fh_gpio_pins(FhGpioState *s, int port)
@@ -168,8 +171,9 @@ static void fh_gpio_reset(DeviceState *dev)
 {
     FhGpioState *s = FH_GPIO(dev);
 
-    s->dr[0] = s->dr[1] = 0;
-    s->ddr[0] = s->ddr[1] = 0;
+    s->dr[0] = s->dr_reset;
+    s->ddr[0] = s->ddr_reset;
+    s->dr[1] = s->ddr[1] = 0;
     s->inten = s->intmask = s->inttype = s->intpol = s->intboth = 0;
     s->debounce = s->ls_sync = s->edge = 0;
     fh_gpio_update(s);
@@ -212,11 +216,23 @@ static const VMStateDescription vmstate_fh_gpio = {
     }
 };
 
+/*
+ * Port A's state at reset: what the mask ROM leaves when it has booted
+ * from the SPI NOR, whose select is a port A output.  FH8626V200's ROM
+ * leaves it an output, and the open FH8626V200 loader then only writes
+ * the data bit (OpenIPC/firmware#3149).
+ */
+static const Property fh_gpio_props[] = {
+    DEFINE_PROP_UINT32("porta-dr", FhGpioState, dr_reset, 0),
+    DEFINE_PROP_UINT32("porta-ddr", FhGpioState, ddr_reset, 0),
+};
+
 static void fh_gpio_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     device_class_set_legacy_reset(dc, fh_gpio_reset);
+    device_class_set_props(dc, fh_gpio_props);
     dc->vmsd = &vmstate_fh_gpio;
 }
 
