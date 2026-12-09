@@ -805,6 +805,23 @@ reads done. The stock application also turns the loop buffer on
 (`cirbuf_on` to `/proc/driver/vpu`) for its 1920x1080 main stream, which
 needs the handshake below.
 
+FT-C203's ARC firmware (`rtthread_arc_FT-C20X_v3.bin`, in the APP
+partition) keeps a larger audio pool than FH885xV200's: 0x9000 at
+0xBFFF5000, the AI and AO rings, a raw ring of 14 records of 0x520 at
++0x4000 and the swap buffer at +0x8800. The application reads the
+microphone from the raw ring: raw setup `0x01000018`, then
+`0x01008001`, which answers `{cmd, ret, the first record, the count}` with
+a whole batch or nothing. A record is a 0x20 header (the samples, 1,
+whether a second plane follows, a flag, the 64-bit PTS) and 10 ms of
+samples at +0x20. AI on clamps the batch to a third of the ring, and the
+writer keeps one record more than a batch free. `fh-xbus` `raw-audio`
+(on `ftc203`) answers all of that from the firmware's own handlers. Before
+it, `0x01008001` got its payload back with status 0, so the application
+read 320 bytes from address 0, its audio thread died, the process with
+it, and the watchdog rebooted the camera about 2.5 s after the encoder
+started. Both stock revisions (1.3.0.29 and 1.3.0.63) now run without a
+reboot.
+
 With those, a stock boot gets its pictures started (86 in 55 s) and
 `FT_VENC_StartRecvPic(0)` returns 0, but no frame reaches the encoder: the
 ISP's frame callback stays empty, the loop blocks are given their geometry
