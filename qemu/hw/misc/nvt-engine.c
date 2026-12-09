@@ -2714,8 +2714,11 @@ static void nvt_engine_work_submit(NvtEngineState *s)
     if (QSIMPLEQ_FIRST(&s->fires) == w) {
         timer_mod(s->timer, w->deadline);
     }
-    if (s->nfires > VPE_ASYNC_FIRES) {
-        /* a backlog (kdrv_vpe waits for each fire): let the worker catch up */
+    if (s->nfires > VPE_ASYNC_FIRES && !qemu_thread_is_self(&s->thread)) {
+        /*
+         * a backlog (kdrv_vpe waits for each fire): let the worker catch
+         * up -- unless this is the worker's own DMA into the registers
+         */
         nvt_engine_work_drain(s);
     }
     qemu_mutex_lock(&s->lock);
@@ -2740,7 +2743,7 @@ static void nvt_engine_work_reset(NvtEngineState *s)
         QSIMPLEQ_REMOVE_HEAD(&s->todo, next);
         w->back = true;                 /* not the worker's any more */
     }
-    if (s->busy) {
+    if (s->busy && !qemu_thread_is_self(&s->thread)) {
         /* the fire the worker is on writes guest RAM: wait for it */
         qemu_mutex_unlock(&s->lock);
         bql_unlock();

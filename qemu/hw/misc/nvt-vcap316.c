@@ -543,6 +543,7 @@ typedef struct VcapSrc {
     uint32_t pic_w, pic_h;
     uint32_t pic_i;             /* which scene (0 picture, 1 picture-alt) */
     uint32_t vw, fh;            /* the VI's width and the frame's lines */
+    uint32_t size;              /* VI_CH_SIZE as the field ended */
     const uint32_t *xmap;       /* VI pixel -> scene column (vw) */
     const uint32_t *ymap;       /* frame line -> scene row offset (fh) */
 } VcapSrc;
@@ -1756,11 +1757,12 @@ static void lli_slot_write(NvtVcap316State *s, uint32_t addr, uint32_t data,
     }
 }
 
-static void vcap_complete(NvtVcap316State *s, int ch, int p)
+/* the status words of the frame v describes (as its last field ended) */
+static void vcap_complete(NvtVcap316State *s, int ch, int p, const VcapSrc *v)
 {
     int i = ch * VCAP_PATHS + p;
-    uint32_t size = *reg(s, VI_CH_SIZE(ch));
-    bool prog = vi_prog(s, ch);
+    uint32_t size = v->size;
+    bool prog = v->prog;
 
     if (s->s0[i]) {
         lli_slot_write(s, s->s0[i],
@@ -1913,7 +1915,7 @@ static void vcap_frame_end(NvtVcap316State *s, int ch, const VcapSrc *v)
     s->md_ran[ch] = md_on(s, ch) && vcap_md_frame(s, ch, v);
     for (p = 0; p < VCAP_PATHS; p++) {
         if (s->busy[ch * VCAP_PATHS + p]) {
-            vcap_complete(s, ch, p);
+            vcap_complete(s, ch, p, v);
             done = true;
         }
     }
@@ -2000,7 +2002,8 @@ static void *vcap_worker(void *opaque)
  */
 static void vcap_wait_worker(NvtVcap316State *s, bool all)
 {
-    if (!s->started) {
+    if (!s->started || qemu_thread_is_self(&s->worker)) {
+        /* the worker's own DMA into these registers: it cannot wait */
         return;
     }
     qemu_mutex_lock(&s->lock);
@@ -2020,7 +2023,7 @@ static void vcap_wait_worker(NvtVcap316State *s, bool all)
 
 static void vcap_drain(NvtVcap316State *s)
 {
-    if (!s->started) {
+    if (!s->started || qemu_thread_is_self(&s->worker)) {
         return;
     }
     vcap_wait_worker(s, true);
@@ -2059,6 +2062,7 @@ static void vcap_vi_tick(void *opaque)
     w->gen = s->gen;
     w->v.cfg = vi_cfg(s, ch);
     w->v.prog = vi_prog(s, ch);
+    w->v.size = *reg(s, VI_CH_SIZE(ch));
     w->v.n = s->frame_cnt[ch];
     w->v.cam = vcap_camera(s, ch, &rx);
     w->v.scene = vcap_scene(s, w->v.cam);
@@ -2459,10 +2463,42 @@ static void nvt_vcap316_realize(DeviceState *dev, Error **errp)
         QSIMPLEQ_INIT(&s->done);
         s->bh = qemu_bh_new(vcap_work_back, s);
         qemu_thread_create(&s->worker, "nvt-vcap", vcap_worker, s,
-                           QEMU_THREAD_DETACHED);
+                           QEMU_THREAD_JOINABLE);
         s->vmse = qemu_add_vm_change_state_handler(vcap_vm_state, s);
         s->started = true;
     }
+}
+
+static void nvt_vcap316_unrealize(DeviceState *dev)
+{
+    NvtVcap316State *s = NVT_VCAP316(dev);
+    VcapWork *w;
+    int ch;
+
+    for (ch = 0; ch < VCAP_CHS; ch++) {
+        timer_del(s->vi_tick[ch]);
+    }
+    if (!s->started) {
+        return;
+    }
+    vcap_drain(s);
+    qemu_mutex_lock(&s->lock);
+    s->quit = true;
+    qemu_cond_signal(&s->wake);
+    qemu_mutex_unlock(&s->lock);
+    bql_unlock();
+    qemu_thread_join(&s->worker);
+    bql_lock();
+    while ((w = QSIMPLEQ_FIRST(&s->done))) {
+        QSIMPLEQ_REMOVE_HEAD(&s->done, next);
+        vcap_work_free(w);
+    }
+    qemu_del_vm_change_state_handler(s->vmse);
+    qemu_bh_delete(s->bh);
+    qemu_cond_destroy(&s->idle);
+    qemu_cond_destroy(&s->wake);
+    qemu_mutex_destroy(&s->lock);
+    s->started = false;
 }
 
 static const Property nvt_vcap316_props[] = {
@@ -2590,6 +2626,7 @@ static void nvt_vcap316_class_init(ObjectClass *klass, const void *data)
     device_class_set_legacy_reset(dc, nvt_vcap316_reset);
     device_class_set_props(dc, nvt_vcap316_props);
     dc->realize = nvt_vcap316_realize;
+    dc->unrealize = nvt_vcap316_unrealize;
     dc->vmsd = &vmstate_nvt_vcap316;
 }
 

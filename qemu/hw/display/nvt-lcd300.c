@@ -193,8 +193,8 @@ static void *nvt_lcd300_worker(void *opaque)
 /* wait for the worker's frame, then take it back */
 static void nvt_lcd300_drain(NvtLcd300State *s)
 {
-    if (!s->started) {
-        return;
+    if (!s->started || qemu_thread_is_self(&s->worker)) {
+        return;                 /* the worker's own DMA: it cannot wait */
     }
     qemu_mutex_lock(&s->lock);
     if (s->busy_work || s->work) {
@@ -1332,7 +1332,7 @@ static void nvt_lcd300_realize(DeviceState *dev, Error **errp)
         qemu_cond_init(&s->idle);
         s->bh = qemu_bh_new(nvt_lcd300_work_back, s);
         qemu_thread_create(&s->worker, "nvt-lcd300", nvt_lcd300_worker, s,
-                           QEMU_THREAD_DETACHED);
+                           QEMU_THREAD_JOINABLE);
         s->vmse = qemu_add_vm_change_state_handler(nvt_lcd300_vm_state, s);
         s->started = true;
     }
@@ -1366,11 +1366,39 @@ static const VMStateDescription vmstate_nvt_lcd300 = {
     },
 };
 
+static void nvt_lcd300_unrealize(DeviceState *dev)
+{
+    NvtLcd300State *s = NVT_LCD300(dev);
+
+    timer_del(s->vsync);
+    if (!s->started) {
+        return;
+    }
+    nvt_lcd300_drain(s);
+    qemu_mutex_lock(&s->lock);
+    s->quit = true;
+    qemu_cond_signal(&s->wake);
+    qemu_mutex_unlock(&s->lock);
+    bql_unlock();
+    qemu_thread_join(&s->worker);
+    bql_lock();
+    g_free(s->work);
+    g_free(s->done);
+    s->work = s->done = NULL;
+    qemu_del_vm_change_state_handler(s->vmse);
+    qemu_bh_delete(s->bh);
+    qemu_cond_destroy(&s->idle);
+    qemu_cond_destroy(&s->wake);
+    qemu_mutex_destroy(&s->lock);
+    s->started = false;
+}
+
 static void nvt_lcd300_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = nvt_lcd300_realize;
+    dc->unrealize = nvt_lcd300_unrealize;
     device_class_set_legacy_reset(dc, nvt_lcd300_reset);
     device_class_set_props(dc, nvt_lcd300_properties);
     dc->vmsd = &vmstate_nvt_lcd300;
