@@ -305,9 +305,10 @@ static const FhSoCConfig ftc203_soc = {
  * the GIC at 0x30001000 / 0x30002000.  PMU 0x000 reads 0x20102801 and
  * 0x004 0x00008503 on a Tuya ZS2031-T board (peterheinrich-zhaw/
  * cleanFirmwarePoC, an open loader, U-Boot and Linux for the part).  The
- * package word at 0x33C, which the stock kernel's chip table must match
- * to print "CHIP: FH8626V200", is not known yet: neither firmware at hand
- * reads it, so it is left 0 until a stock dump shows the table.
+ * package word at 0x33C is 0x00020003: the SC-B3's stock kernel's chip
+ * table (an owner's dump) lists FH8626V200 as chip 0x20102801, package
+ * 0x00020003 under mask 0x00FFFFFF, model 0x8626A200 -- and FT-C203's
+ * 0x00010003 there as FH8636.
  *
  * The SC-B3 fits an SC2336 (pid 0xCB3A at 0x30) and an XMC XM25QH64C; the
  * ZS2031-T board a Puya P25Q64SH (flash-type=p25q64h).  The open firmware's
@@ -320,6 +321,7 @@ static const FhSoCConfig fh8626v200_soc = {
     .ram_size_default   = 64 * MiB,
     .chip_id            = 0x20102801,
     .ip_ver             = 0x00008503,
+    .chip_info          = 0x00020003,
     .ddr_mbit           = 512,
     .sensor             = "sc2336",
     .flash_type         = "xm25qh64c",

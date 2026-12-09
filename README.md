@@ -434,8 +434,9 @@ eFuse key, so a flash boot cannot run them.
 
 ³ peterheinrich-zhaw/cleanFirmwarePoC's loader, U-Boot and Linux, from its
 8 MiB NOR image (`qemu-boot/build-fh8626v200-open.sh`), camera included
-(OpenIPC/firmware#3149). The stock Yoosee / Gwell firmware is not yet tested:
-no dump was at hand.
+(OpenIPC/firmware#3149). An SC-B3 owner's stock dump boots from flash to its
+Gwell application, which finds the SC2336; the camera then reboots after
+about 70 s, not yet looked into.
 
 ### Grain Media GM813x family (`qemu-system-arm`)
 

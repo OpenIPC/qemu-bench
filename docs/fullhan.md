@@ -30,7 +30,7 @@ controller and numbering, and a few blocks.
 | `fh8652` | Cortex-A7 | 64 MB² | GIC-400 at `0x30000000` | AXI | `0x20031601`, 0x33C = `0xC` | dump |
 | `fh8656` / `fh8658` | Cortex-A7 | 128 MB² | GIC-400 | AXI | `0x20031601`, `0x8` / `0x4` | —¹ |
 | `ftc203` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x10003` | `-kernel`⁴ |
-| `fh8626v200` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x004 = `0x8503`, 0x33C not known⁵ | open firmware |
+| `fh8626v200` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x20003`⁵ | dump, open firmware |
 | `fh8852v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0xC` | dump, OpenIPC |
 | `fh8856v100` | ARM1176JZF-S | 128 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0x7840D` | dump³, OpenIPC |
 | `fh8626v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x18112301` | dump |
@@ -41,9 +41,10 @@ controller and numbering, and a few blocks.
 ⁴ The camera's ramboot and U-Boot are encrypted for its eFuse key (see
 "The mask ROM" below), so its stock kernel runs with `-kernel`.
 
-⁵ The stock kernel prints `CHIP: FH8626V200` from a table keyed on the
-package word, which no firmware at hand reads; it stays 0 until a stock
-dump shows the table.
+⁵ From the stock kernel's chip table (an SC-B3 owner's dump, report
+r-7ewsfx47): chip `0x20102801`, package `0x00020003` under mask
+`0x00FFFFFF`, model `0x8626A200`. The same table lists FT-C203's package
+`0x00010003` as FH8636. PMU 0x004 reads `0x8503` on the boards.
 
 ³ A Vatilon PB1 (board IF56N), sold as "FH8856V200": its U-Boot drives the
 AHB DMAC and its kernel is 3.0.8 (`FH8856 board init`), so it is this
@@ -924,11 +925,15 @@ which fits the driver as it is, gives a 1920x1088 JPEG of the scene.
 
 Not covered yet:
 
-- The stock Yoosee / Gwell firmware: no dump was at hand. Its modules are
-  FT-C203's kind (`xbus_rpc`, `media_process`, `isp`, `enc`, `jpeg`, `bgm`,
-  `nna`), so it should meet FT-C203's state: pictures start, but no frame
-  reaches the encoder.
-- The PMU's package word at `0x33C`.
+- The stock Yoosee / Gwell firmware past its application's start. An SC-B3
+  owner's dump (report r-7ewsfx47) boots from flash through its unsigned
+  ramboot record and U-Boot 2010.06 to Linux 4.9.129, which prints
+  `CHIP: FH8626V200`. The Gwell application finds the SC2336
+  (`sensor [sc2336_mipi] connectd`), and then the camera reboots about
+  70 s after power-on, which is not yet looked into. Its ARC firmware,
+  `rtthread_arc.bin` (226036 bytes), is not the FT-C20X build, whose
+  raw-audio calls `fh-xbus` answers on `ftc203` (`raw_audio`), so this
+  machine leaves that off.
 - The PWM at `0xF0400000` (SPI 36), the two stepper units at
   `0xF0E00000` / `0xF0F00000` (SPI 34 / 35), the MIPI wrapper, CSI-2
   host and D-PHY at `0xF1000000` / `0xF1100000` / `0xF1700000`, and the
