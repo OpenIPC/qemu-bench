@@ -1469,6 +1469,9 @@ def test_ftc203_window(qemu):
         # luma size (h - 1 in 27:16) and the block on (+0x18 bit 31)
         qt.writel(LOOPVEU + 0x04, (H - 1) << 16 | (W - 1))
         qt.writel(LOOPVEU + 0x18, 0xC00006A0)
+        STAT = 0xA1200000
+        qt.write(STAT, bytes(0x4000))
+        qt.writel(ISPP + 0x4EC, STAT)                   # ispp_set_stat_addr()
         mark = b'kernel!!' * 8
         qt.write(LOOP, mark)
         qt.write(LOOP + 0x1FE000, mark)
@@ -1500,6 +1503,13 @@ def test_ftc203_window(qemu):
         check('and down', qt.irq, 0)
         check('the JPEG\'s block, off, says nothing',
               qt.readl(LOOPJPG + 0x14), 0)
+        glb = struct.unpack('<4096I', qt.read(STAT, 0x4000))
+        check('global statistics at ISPP+0x4EC: 256 windows of R, Gr, Gb, '
+              'B, a count of 256 each',
+              all(glb[i] == 256 for i in range(1, 4096, 4)), True)
+        check('sums lit (the vendor AE sees the scene)',
+              all(glb[i] == glb[i + 1] * glb[i + 2] and glb[i + 2] > 0
+                  for i in range(0, 4096, 4)), True)
         check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
               True)
         check('the loop window\'s DDR untouched',

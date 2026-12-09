@@ -895,6 +895,16 @@ FT-C203's VPU has no line of its own. With all of it, the stock
 application's channel 0 encodes: 1920x1080 High-profile H.264 that decodes
 without error, the twin's frame number rising along the top.
 
+The vendor AE runs on the ISP's global statistics, which the hardware
+DMAs at every frame end to the address in ISPP+0x4EC (`ispp_set_stat_addr()`
+points it 0x2030 into each 0x60C8-byte stat buffer): 16 x 16 windows of R,
+Gr, Gb and B, each {sum, cnt, max, min}, raw 12-bit before the white
+balance (the SDK's `GLOBE_STAT`). With nothing written there it read
+black and opened up to 7180 lines at 1x gain, and the picture clipped
+(mean luma about 220). The window now writes them from the scene at the
+exposure the frame is lit with, and the AE settles (mean luma about 64 on
+the default scene).
+
 Its parameter sets ask for the default scaling matrices: the SPS has
 `seq_scaling_matrix_present_flag` with every list absent (fall-back rule A,
 Default_4x4_Intra / _Inter), so a decoder weighs an intra DC by 6, not 16.

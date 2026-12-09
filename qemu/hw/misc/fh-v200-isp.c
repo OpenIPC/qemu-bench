@@ -99,8 +99,9 @@
  *     at ISPP+0x570 ([15:0] B, [31:16] G) and +0x574 ([15:0] G, [31:16]
  *     R), 0x200 = 1.0, all as they were at the frame's start (the
  *     exposure the sensor latched then).  The driver's AE and AWB run on
- *     the NV12 itself, so they close the loop on the scene.  The frame
- *     clock is the sensor's.
+ *     the NV12 itself, so they close the loop on the scene; the vendor
+ *     AE (FT-C203's) on the global statistics written to ISPP+0x4EC at
+ *     the frame's end.  The frame clock is the sensor's.
  *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
@@ -384,6 +385,9 @@ static void isp_window_start(FhV200IspState *s)
 }
 
 /* window: the frame's look, as latched at its start, to the scene */
+static void isp_window_stats(FhV200IspState *s, double level,
+                             const double tint[3]);
+
 static void isp_window_look(FhV200IspState *s)
 {
     double tint[3] = { s->look_r / 1000.0, 1.0, s->look_b / 1000.0 };
@@ -401,6 +405,53 @@ static void isp_window_look(FhV200IspState *s)
                 s->look_light;
     }
     hisi_scene_set_frame_gains(s->scene, level, tint, g);
+    isp_window_stats(s, level, tint);
+}
+
+/*
+ * window: the global statistics, DMAed at the frame's end to the address
+ * in ISPP+0x4EC (FT-C203's ispp_set_stat_addr(): +0x2030 into each
+ * 0x60C8-byte stat buffer): 16 x 16 windows of R, Gr, Gb, B, each {sum,
+ * cnt, max, min} (the SDK's GLOBE_STAT), raw 12-bit before the white
+ * balance, measured on the scene at the exposure the frame is lit with.
+ * The vendor AE runs on these; with nothing there it saw black and
+ * opened up to the slowest shutter it has.
+ */
+#define P_GLB_ADDR      0x4EC
+#define GLB_N           16
+#define GLB_CNT         256     /* pixels of a channel in a window */
+
+static void isp_window_stats(FhV200IspState *s, double level,
+                             const double tint[3])
+{
+    const uint32_t a = s->ispp[P_GLB_ADDR / 4];
+    const float *refl;
+    uint32_t *out;
+    int i, c;
+
+    if (!a || !s->scene ||
+        !fh_v200_is_ram(&address_space_memory, a, GLB_N * GLB_N * 64)) {
+        return;
+    }
+    refl = hisi_scene_grid(s->scene, GLB_N, GLB_N);
+    out = g_new(uint32_t, GLB_N * GLB_N * 16);
+    for (i = 0; i < GLB_N * GLB_N; i++) {
+        for (c = 0; c < 4; c++) {
+            const int k = c == 0 ? 0 : c == 3 ? 2 : 1;     /* R, G, G, B */
+            /* before the white balance: the raw Bayer channel */
+            double v = refl[i * 3 + k] * tint[k] * level / 16;
+            uint32_t raw = (uint32_t)MIN(MAX(v, 0), 4095);
+            uint32_t *w = &out[i * 16 + c * 4];
+
+            w[0] = cpu_to_le32(raw * GLB_CNT);
+            w[1] = cpu_to_le32(GLB_CNT);
+            w[2] = cpu_to_le32(raw);
+            w[3] = cpu_to_le32(raw);
+        }
+    }
+    dma_memory_write(&address_space_memory, a, out,
+                     GLB_N * GLB_N * 64, MEMTXATTRS_UNSPECIFIED);
+    g_free(out);
 }
 
 /* window: whether a channel's buffer is FT-C203's loop window */
