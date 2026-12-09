@@ -4308,7 +4308,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     ARMCPU *cpu[4];
     Object *clusters[1] = { NULL };
     Object *ahd = NULL;
-    bool rom, a32;
+    bool rom, a32, nv21;
     int n, i;
 
     nvt_a64_cores = m->a53s;
@@ -4622,6 +4622,15 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     sysbus_connect_irq(SYS_BUS_DEVICE(nms->flash), 0,
                        pic[NA51103_IRQ_FLASH]);
 
+    /*
+     * HDAL's YUV420 is NV21 on NA51103 as on NA51068 (the NT9832x SDK's
+     * vendor_common.h), and the engines with no order of their own write
+     * and read it so: the capture, the VPE, the OSG, the DEI, the H.26x
+     * decoder and the LCD300 (the encoder's SourceCbCrIv and the JPEG
+     * codec's uv swap say theirs; docs/novatek.md, "YUV 4:2:0 chroma
+     * order").  NA51090 keeps NV12: nothing of its SDK says otherwise.
+     */
+    nv21 = !m->media_na51090;
     for (n = 0; n < ARRAY_SIZE(na51103_engines) + m->n_engines; n++) {
         const NvtA64Engine *e = n < ARRAY_SIZE(na51103_engines)
                                 ? &na51103_engines[n]
@@ -4649,6 +4658,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         }
         qdev_prop_set_uint32(dev, "single-reg", e->single_reg);
         qdev_prop_set_uint32(dev, "single-mask", e->single_mask);
+        qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e->base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e->irq]);
@@ -4677,6 +4687,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
      */
     if (m->vcap) {
         dev = qdev_new("nvt-vcap316");
+        qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
         object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
         if (ahd && object_dynamic_cast(ahd, TYPE_XM_AHD)) {
             object_property_set_link(OBJECT(dev), "ahd", ahd, &error_fatal);
@@ -4719,7 +4730,11 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e.irq]);
     }
 
-    dev = sysbus_create_simple("nvt-lcd300", NA51103_IO(0x00800000), pic[18]);
+    dev = qdev_new("nvt-lcd300");
+    qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00800000));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[18]);
     dev = qdev_new("nvt-hdmi");
     object_property_add_child(OBJECT(machine), "hdmi", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -4743,6 +4758,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     }
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51090", m->media_na51090);
+    qdev_prop_set_bit(dev, "yuv420-nv21", nv21);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, NA51103_IO(0x00600000));

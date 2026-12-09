@@ -1040,6 +1040,14 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     qdev_prop_set_uint32(dev, "ll-hi-reg", 0x1FFC); /* 32-bit: none */
     qdev_prop_set_uint32(dev, "ll-off-mask", 0x1FFC);
     qdev_prop_set_string(dev, "work", "vpe321");
+    /*
+     * HDAL's YUV420 is NV21 on this chip (the NT9832x SDK's
+     * vendor_common.h): the engines with no order of their own -- VPE321,
+     * the OSG, DEI321, the capture, the decoder, the LCD310 and the JPEG
+     * codec -- hold 4:2:0 chroma Cr first (docs/novatek.md, "YUV 4:2:0
+     * chroma order")
+     */
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "vpe321", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VPE321_BASE, 1);
@@ -1067,6 +1075,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
     qdev_prop_set_uint32(dev, "ll-format", 2);
     qdev_prop_set_string(dev, "work", "osg");
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     qdev_prop_set_uint32(dev, "single-reg", 0x000);
     qdev_prop_set_uint32(dev, "single-mask", 0x8);
     object_property_add_child(OBJECT(machine), "osg", OBJECT(dev));
@@ -1081,6 +1090,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
      */
     dev = qdev_new("nvt-lcd300");
     qdev_prop_set_bit(dev, "vtc", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "lcd300", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_LCD300_BASE, 1);
@@ -1112,6 +1122,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
      */
     dev = qdev_new("nvt-vcap316");
     qdev_prop_set_bit(dev, "na51068", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "vcap", OBJECT(dev));
     /* the AHD decoders' ports on the XCAP pads; TOP 0xC0 picks a VI's pad */
     qdev_prop_set_uint64(dev, "top-mux", NA51068_TOP_BASE + 0xC0);
@@ -1152,6 +1163,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-media");
     qdev_prop_set_string(dev, "engine", "jpg68");
     qdev_prop_set_uint32(dev, "size", 0x100000);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "jpg", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_JPG_BASE, 1);
@@ -1165,6 +1177,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     dev = qdev_new("nvt-h26xdec");
     qdev_prop_set_bit(dev, "na51068", true);
     qdev_prop_set_bit(dev, "hevc-16x2", true);
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "h26xdec", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_H26XDEC_BASE, 1);
@@ -1192,6 +1205,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     qdev_prop_set_uint32(dev, "ll-hi-reg", 0x184);
     qdev_prop_set_uint32(dev, "ll-off-mask", 0xFFC);
     qdev_prop_set_string(dev, "work", "dei");
+    qdev_prop_set_bit(dev, "yuv420-nv21", true);
     object_property_add_child(OBJECT(machine), "dei321", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_DEI321_BASE, 1);

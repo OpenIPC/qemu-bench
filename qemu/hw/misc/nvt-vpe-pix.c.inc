@@ -24,8 +24,12 @@
  */
 
 /*
- * A picture in guest memory: NV12 (Y, then Cb Cr pairs at stride * h) or
- * packed 4:2:2 (Cb Y0 Cr Y1), either raster or in tiles:
+ * A picture in guest memory: 4:2:0 semi-planar (Y, then the chroma pairs
+ * at stride * h) or packed 4:2:2 (Cb Y0 Cr Y1), either raster or in
+ * tiles.  The 4:2:0 pairs are in the chip's order: Cb Cr (NV12), or Cr Cb
+ * (NV21) for crcb -- the engines' yuv420-nv21 (NA51068's and NA51103's,
+ * where HDAL's YUV420 is NV21; see nvt-engine.c) --, each swapped by its
+ * UV swap bit (uvswap).  The layouts:
  *
  *   PIC_MB     macroblock scan (YUV420 MB / YUV422 MB): 16x16 pixel tiles
  *              in raster order, each tile's rows one after another.  NV12:
@@ -51,8 +55,9 @@ enum { PIC_RASTER, PIC_MB, PIC_T16X2, PIC_SCE };
 typedef struct VpePic {
     hwaddr base;
     uint32_t stride, h;         /* line offset in pixels, rows */
-    bool nv12;                  /* else packed 4:2:2 Cb Y0 Cr Y1 */
-    bool uvswap;
+    bool nv12;                  /* 4:2:0 semi-planar, else packed 4:2:2 */
+    bool uvswap;                /* the UV swap bit: the other order */
+    bool crcb;                  /* 4:2:0: the chip's order is Cr Cb (NV21) */
     int tiles;                  /* PIC_RASTER, PIC_MB, PIC_T16X2, PIC_SCE */
 } VpePic;
 
@@ -175,12 +180,32 @@ static void vpe_buf_free(VpeBuf *b)
     }
 }
 
+/*
+ * Whether a picture's chroma pairs are Cr first in memory: a 4:2:0 one in
+ * the chip's order (crcb), either swapped by its UV swap bit; a 4:2:2 one
+ * (Cb Y0 Cr Y1) only by the swap bit.
+ */
+static bool vpe_pic_cr_first(const VpePic *p)
+{
+    return p->uvswap ^ (p->nv12 && p->crcb);
+}
+
+/*
+ * The plane (1 Cb, 2 Cr) whose sample goes to the chroma byte of pixel x
+ * of a picture's row, in the chip's order: what vpe_put_row()'s cv[] holds
+ */
+static int vpe_pic_cplane(const VpePic *p, uint32_t x)
+{
+    return 1 + ((x & 1) ^ (p->nv12 && p->crcb));
+}
+
 /* rows [y, y + b->h) and columns [x, x + b->w) of a picture into b */
 static void vpe_pic_read(const VpePic *p, uint32_t x, uint32_t y, VpeBuf *b)
 {
     uint32_t a = x & ~1u, n = ((x + b->w + 1) & ~1u) - a, i, j;
     g_autofree uint8_t *line = g_malloc(n * 2 + 2);
-    int cb = p->uvswap ? 2 : 1, cr = p->uvswap ? 1 : 2;
+    bool crf = vpe_pic_cr_first(p);
+    int cb = crf ? 2 : 1, cr = crf ? 1 : 2;
 
     for (j = 0; j < b->h; j++) {
         uint32_t row = y + j;
@@ -217,7 +242,8 @@ static void vpe_pic_write(const VpePic *p, uint32_t x, uint32_t y,
 {
     uint32_t a = x & ~1u, n = ((x + bw + 1) & ~1u) - a, i, j;
     g_autofree uint8_t *line = g_malloc(n * 2 + 2);
-    int cb = p->uvswap ? 2 : 1, cr = p->uvswap ? 1 : 2;
+    bool crf = vpe_pic_cr_first(p);
+    int cb = crf ? 2 : 1, cr = crf ? 1 : 2;
 
     for (j = 0; j < b->h; j++) {
         uint32_t row = y + j;
@@ -255,9 +281,10 @@ static void vpe_pic_write(const VpePic *p, uint32_t x, uint32_t y,
 
 /*
  * Writes the pixels [x0, x1) of row y of a picture (x0 even for 4:2:2's
- * pairs): Y from yv[], chroma from cv[] (Cb at even, Cr at odd x; for
- * NV12 only on even rows); keep[] marks the pixels left as they are,
- * ckeep[] (NULL: keep[]) the chroma bytes.
+ * pairs): Y from yv[], chroma from cv[] (the byte at x as the picture
+ * holds it, vpe_pic_cplane(): Cb at even and Cr at odd x but for a crcb
+ * 4:2:0 picture; 4:2:0 only on even rows); keep[] marks the pixels left
+ * as they are, ckeep[] (NULL: keep[]) the chroma bytes.
  */
 static void vpe_put_row(const VpePic *d, uint32_t y, uint32_t x0, uint32_t x1,
                         const uint8_t *yv, const uint8_t *cv,

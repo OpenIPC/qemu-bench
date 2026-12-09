@@ -93,6 +93,7 @@ struct NvtLcd300State {
     bool trace;
     bool wb_fmt_logged;
     bool vtc;
+    bool nv21;                  /* YUV 4:2:0 chroma pairs Cr first */
 };
 
 static uint32_t *reg(NvtLcd300State *s, hwaddr off)
@@ -136,7 +137,13 @@ static void nvt_lcd300_vsync(void *opaque)
  * chips' vendor flcd300 maps the HDAL's: 0 RGB565, 1 ARGB1555, 2 RGB888, 3
  * ARGB8888, 4..7 1/2/4/8 bits a pixel through the palette (the lowest bits of a
  * byte first), 8 YUV422 packed (Cb Y0 Cr Y1, the HDAL's YUV422_ONE "UYVY"; Y0
- * Cb Y1 Cr with bit 30), 9 YUV420 with chroma in its own plane.  Bit 30 also
+ * Cb Y1 Cr with bit 30), 9 YUV420 with chroma in its own plane (pairs Cb
+ * Cr, or Cr Cb with yuv420-nv21: the NA51068 / NA51103 machines' LCD300,
+ * whose channel 0 shows HDAL's YUV420, NV21 on those chips -- the NT9832x
+ * SDK's vendor_common.h -- with nothing in the driver to say so: the
+ * vendors' flcd300 sets no order for format 9, and the pictures it shows
+ * are the VPE's copies of the capture's, which the encoders read as CrCb).
+ * Bit 30 also
  * turns ARGB8888 / RGB888 into RGBA (alpha in [7:0]) and ARGB1555 into RGBA5551
  * (alpha in bit 0).  The palette RAM: 256 RGB565 entries, two a word from
  * 0xF000 (even in [15:0]); reset leaves entries 0..7 white, yellow, cyan,
@@ -445,10 +452,12 @@ static void nvt_lcd300_fetch(NvtLcd300State *s, int n, uint32_t fmt,
                            MEMTXATTRS_UNSPECIFIED, ctmp, ROUND_UP(w, 2));
         for (i = 0; i < nx; i++) {
             uint32_t x = xs[i];
+            /* the pair Cb Cr, or Cr Cb (yuv420-nv21) */
+            uint8_t u = ctmp[s->nv21 ? x | 1 : x & ~1];
+            uint8_t v = ctmp[s->nv21 ? x & ~1 : x | 1];
 
-            out[x] = rgb ? yuv2rgb(tmp[x], ctmp[x & ~1], ctmp[x | 1]) :
-                     0xFF000000;
-            yuv[x] = tmp[x] << 16 | ctmp[x & ~1] << 8 | ctmp[x | 1];
+            out[x] = rgb ? yuv2rgb(tmp[x], u, v) : 0xFF000000;
+            yuv[x] = tmp[x] << 16 | u << 8 | v;
         }
         native = true;
         break;
@@ -899,9 +908,10 @@ static void nvt_lcd300_scanout(NvtLcd300State *s, uint32_t *dst,
  *   0x544  [12:0] width, [28:16] height: the buffer (the "outer" size)
  *   0x548  the buffer (Y, or the packed picture); 0x550 the CbCr plane
  *   0x558  [1:0] the format (NA51103): 0 YUV 4:2:2 packed U Y0 V Y1 (as
- *          LCD210 reads it), 1 YUV 4:2:0, Y then CbCr interleaved (Cb
- *          first), 2 compressed (SCE, not written here).  NA51068's
- *          driver never writes it: 4:2:2.
+ *          LCD210 reads it), 1 YUV 4:2:0, Y then the chroma pairs (Cb
+ *          first, Cr with yuv420-nv21, as a video channel reads them), 2
+ *          compressed (SCE, not written here).  NA51068's driver never
+ *          writes it: 4:2:2.
  *   0x564 / 0x568  the Y / CbCr line offsets in 32-bit words (0: the
  *          buffer's width; NA51068 has neither)
  *
@@ -1052,8 +1062,9 @@ static void nvt_lcd300_write_back(NvtLcd300State *s)
             for (x = (lx & 1); x < nw; x += 2) {
                 uint32_t p = d.yuv[xm[x]];
 
-                c[n++] = (p >> 8) & 0xFF;
-                c[n++] = p & 0xFF;
+                /* Cb Cr, or Cr Cb (yuv420-nv21) */
+                c[n++] = (p >> (s->nv21 ? 0 : 8)) & 0xFF;
+                c[n++] = (p >> (s->nv21 ? 8 : 0)) & 0xFF;
             }
             address_space_write(&address_space_memory,
                                 ca + (hwaddr)(oy / 2) * cstride +
@@ -1182,6 +1193,7 @@ static void nvt_lcd300_init(Object *obj)
 static const Property nvt_lcd300_properties[] = {
     DEFINE_PROP_BOOL("trace", NvtLcd300State, trace, false),
     DEFINE_PROP_BOOL("vtc", NvtLcd300State, vtc, false),
+    DEFINE_PROP_BOOL("yuv420-nv21", NvtLcd300State, nv21, false),
 };
 
 static const VMStateDescription vmstate_nvt_lcd300 = {

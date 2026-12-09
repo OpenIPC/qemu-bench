@@ -3086,8 +3086,9 @@ codes the picture from the local DMA's Y / CbCr addresses (`0x10500` /
 driver loaded (column by column, row by row when rotating), with the
 standard Huffman tables -- which are all the vendor loads. With
 `0x200A4` bit 29 (MB scan; the vendor's encode always sets it, ORing
-`0x38000000`) the source is YUV420 MB: NV12 with the luma in tiles of
-16x16 bytes and the CbCr in tiles of 16x8, raster order, a row of tiles
+`0x38000000`) the source is YUV420 MB: 4:2:0 with the luma in tiles of
+16x16 bytes and the chroma pairs (Cr first: `yuv420-nv21`, see "YUV 4:2:0
+chroma order") in tiles of 16x8, raster order, a row of tiles
 16 / 8 times the row offset -- what NA51068's kflow_videoenc takes for
 JPEG (format `0x12`) and the VPE321 writes for it. Frame done is
 `0x20098` bit 25 (bit 27 when the buffer at `0x20078` / size `0x20430`
@@ -3106,8 +3107,9 @@ DC1, [14:12] AC1). An entry is 16 bits, two a word with the even one in
 (a leaf taking n more bits of the code) or the subtable's first entry (a
 pointer to an n-bit subtable). The model walks those tables back into
 code lengths, checks the code is the canonical one, and decodes the scan
-with the shared `jpeg-dec.c`; the picture goes out NV12 to the local
-DMA's addresses (`0x10500` Y, `0x10510` CbCr), a row the picture's width.
+with the shared `jpeg-dec.c`; the picture goes out NV12 (Cb first, as
+the vendor's decode reports it) to the local DMA's addresses (`0x10500` Y,
+`0x10510` CbCr), a row the picture's width.
 Frame done (bit 25), or a VLD error (bit 29) for tables or data that do
 not decode. The vendor's kdrv_jpg.ko, run on the machine, decodes through
 it to the same pixels as open_kdrv_jpg.
@@ -3130,8 +3132,8 @@ command. Each job is also scaled (`work=vpe321`, nvt-engine.c's header
 has the register layout, from the vendor module's register-definition
 tables): every enabled output (0x500 + 0x80 r, r >= 2 at 0xC00), column
 by column (0x800 + 0x20 k; the output's at 0x600 + 0x100 r), nearest
-neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and NV12 (UV after Y) sources and
-outputs, the window around the result in the background palette entry,
+neighbour, packed 4:2:2 (Cb Y0 Cr Y1) and 4:2:0 semi-planar (the chroma
+pairs after Y, NV21: see "YUV 4:2:0 chroma order") sources and outputs, the window around the result in the background palette entry,
 the hole left alone. Before the scale each column's part of the source
 goes through rotation and flips, range conversion, edge smoothing, MRNR,
 TMNR, sharpening and the privacy masks: see
@@ -3164,8 +3166,8 @@ a pixel off.
 ### YUV420 MB (16x16 tiles)
 
 HDAL's `HD_VIDEO_PXLFMT_YUV420_MB` (em / vpd buffer type `0x12`,
-`KDRV_BUFTYPE_YUV420_MB`, kflow_vpe's `DES_TYPE_YUV420_MB`) is NV12
-stored in macroblock tiles. For a buffer W pixels wide (the line offset,
+`KDRV_BUFTYPE_YUV420_MB`, kflow_vpe's `DES_TYPE_YUV420_MB`) is 4:2:0
+semi-planar stored in macroblock tiles. For a buffer W pixels wide (the line offset,
 a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
 = W x H x 3 / 2):
 
@@ -3173,22 +3175,25 @@ a multiple of 16) and H high (a multiple of 16; `FORMAT_SIZE_YUV420_MB`
   rows of 16 bytes in order; the tiles in raster order, a row of tiles
   W x 16 bytes. Pixel (x, y) is at
   `(y / 16) * W * 16 + (x / 16) * 256 + (y % 16) * 16 + x % 16`.
-- Chroma, from W x H on: CbCr interleaved as in NV12 (Cb at even, Cr at
-  odd bytes), a chroma line for two luma lines, in 16x8 tiles of 128
-  bytes -- 8 chroma lines of 16 bytes, the CbCr of a 16x16 luma tile --
+- Chroma, from W x H on: the chroma pairs interleaved in the chip's order
+  (NV21 on NA51068: Cr at even, Cb at odd bytes; see "YUV 4:2:0 chroma
+  order"), a chroma line for two luma lines, in 16x8 tiles of 128
+  bytes -- 8 chroma lines of 16 bytes, the chroma pairs of a 16x16 luma
+  tile --
   in raster order, a row of tiles W x 8 bytes. Chroma line c (luma lines
-  2c and 2c + 1), byte x (x even: Cb of pixels x, x + 1) is at
+  2c and 2c + 1), byte x (x even: the pair's first sample for pixels x,
+  x + 1, Cr with `yuv420-nv21` on NA51068, Cb with NV12) is at
   `W * H + (c / 8) * W * 8 + (x / 16) * 128 + (c % 8) * 16 + x % 16`.
 
 So a 16x16 macroblock is two contiguous blocks: 256 bytes of luma, 128 of
-CbCr. Who uses it here: NA51068's VPE321 reads a source so (source
+chroma pairs. Who uses it here: NA51068's VPE321 reads a source so (source
 format 5) and writes an output copy so when the copy's `+0x04` [9:8 + 2 d]
 is 1 (`nvt-engine`, `pic_off()` in `nvt-vpe-pix.c.inc`); NA51068's JPEG
 encoder reads its source so when FRAMEINFO1 (`0x200A4`) bit 29 is set --
 which the vendor always sets -- with Y / CbCr at `0x10500` / `0x10510`
 and W in `0x20434` (`nvt-media` `jpg68_source`); the kflow_videoenc of
 NA51068 takes only this format for JPEG. `test-novatek.py`'s `mb_tile()`
-/ `mb_untile()` convert from / to NV12. 4:2:2 MB (VPE321 source format 1)
+/ `mb_untile()` convert from / to raster 4:2:0. 4:2:2 MB (VPE321 source format 1)
 is the model's reading, packed pairs in 16x16-pixel tiles; the H.265
 decoder's 16x2 tiles (buffer type `0x13`) are described with the
 decoder.
@@ -3689,7 +3694,8 @@ What the SDK U-Boot's `bootlogo hdmi` and OpenIPC's `bootlogo` program:
   them: RGB565 (0), ARGB1555 (1), RGB888 in 32 bits (2), ARGB8888 (3),
   1/2/4/8 bits a pixel through the palette (4..7; the palette RAM is 256
   RGB565 entries two a word from `0xF000`, reset to white, yellow, cyan,
-  green, magenta, red, blue, black), YUV422 (8), NV12 (9); the colour
+  green, magenta, red, blue, black), YUV422 (8), YUV 4:2:0 (9, Cr first:
+  see "YUV 4:2:0 chroma order"); the colour
   key (`0x150` + 8n) makes a channel's pixels of one colour transparent.
   `-display` / `screendump` show it.
 - The HDMI transmitter (`0xFD900000`, SPI 8): `nvt-hdmi` with
@@ -4176,8 +4182,9 @@ read with Ghidra.
     time slot carries, or black for none; see "AHD receiver"); with
     motion detection on, a 32x32 white square (Y 0xEB) moving 32 pixels
     right a frame. Each path crops, masks, scales, crops again, adds its
-    border and writes YUV422 UYVY or YUV420 (CbCr at `UVOFS`) with
-    `DMA_SKIP` after each line.
+    border and writes YUV422 UYVY or YUV420 (the chroma pairs at `UVOFS`,
+    CrCb: see "YUV 4:2:0 chroma order") with `DMA_SKIP` after each
+    line.
   - Tamper and scene change come from the picture (see "Capture and
     deinterlace pixel work"): the camera can be covered (black) or
     fogged (flat grey) at run time, `qom-set /machine/vcap cover` /
@@ -4778,10 +4785,11 @@ one column of one):
   the processed part's rows (`0x020` [12:0] from, `0x01C` [13:0] high)
   are read: 1920×1080 of the decoder's 1088-line buffer;
 - per output r (`0x500 + 0x80 r`, those with bit 0 set; output 0 when
-  none is, as in the NVR's lists, NV12), the frame at `0x360 + 8 r`
+  none is, as in the NVR's lists, 4:2:0), the frame at `0x360 + 8 r`
   (`+0x0C` its size, its UV after its Y; [13:11] its format: 0 packed
-  4:2:2, 2 NV12, 3 / 4 SCE in the `nvt-sce.h` stand-in, 5 "420HEVC", NV12 in 16x2
-  tiles), the window in it: `+0x50` × `+0x08` at x
+  4:2:2, 2 4:2:0 semi-planar, 3 / 4 SCE in the `nvt-sce.h` stand-in, 5
+  "420HEVC", 4:2:0 in 16x2 tiles; 4:2:0 pairs Cr first, see "YUV 4:2:0
+  chroma order"), the window in it: `+0x50` × `+0x08` at x
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
@@ -5051,7 +5059,7 @@ modelled in two kinds:
 | Rotation, flips | `0x008` [5:4] (2 clockwise, 3 counter-clockwise), [27] V, [28] H | exact | Both engines see the whole source turned and flipped, and the processed rows (`0x020`, `0x01C`), the columns (`0x800`, VPE321 `0x800 + 0x20 k`) and the crops are in that picture: vpe321_drv computes them so, and NA51103's kdrv_vpe (`vpe_eng_column_sca_config`) gives an H flip's crop x as W − (x + w), a V flip's y as H − (y + h), a turned crop in the turned picture, and plans the columns there left to right (`vpe_eng_get_in_column_info`), so a flipped job of several columns is the mirror of the whole window. 1 is logged and ignored. |
 | Privacy masks | `0x004` [15:8], `0xA00` mosaic block w / h, `0xA08 + 0x24 k` window, four lines at `+4 + 8 j` ([15:0] a, [31:16] b, `+8` [29:0] c, signed) | exact (in the engine picture's coordinates) | A pixel is inside when its four lines, taken at the pixel's centre (2(ax + by + c) + a + b), all have the same sign: NA51103's kflow orders the corners clockwise, NA51068's vendor kflow counter-clockwise; either way a rectangle (x0, y0)..(x1, y1) covers [x0, x1) × [y0, y1). Area [9:8]: 0 inside, 1 outside, 2 the outline (inside pixels next to an outside one). [6:4] the palette entry, or with [1:0] (VPE321's `mask_did`) a mosaic: the mean of the block (grid from the picture's origin, the block's pixels within the job), rounded. Alpha [24:16]: 256 − alpha (kdrv_vpe writes `256 - alpha`; NA51068's vendor kflow_vpe hands vpe321_drv `256 - alpha`, recorded under the stock 4.9 stack); out = (m·α + p·(256 − α) + 128) / 256. Window 0 first; the first window that hits a pixel paints it. Coordinates: the engine's turned / flipped picture's. The per-line "outside" bits are not used. |
 | Bitmap masks (VPE321) | `0x004` [6] the default bitmap, `0xA00` [2:1] its method (`mask_bitmap_did`), [4:3] `bitmap_step`; `0xA04` the map's width / height in entries; `0x338` the map; a window's [3:2] (`mask_bitmap`: 1 HIT_PAL, 2 HIT_MAP) | approximate (register use exact, the map's format the model's) | kflow_vpe's `mask_data_transform_process` programs these (step 0..3 for a ratio of the processed width to the map's of ≤ 2, 4, 8, 16), so an entry covers a 2^(1 + step) square. The model reads the map as 2 bits an entry, 16 to a little-endian word, rows of width / 4 bytes (the MD maps' layout; kflow wants the width a multiple of 16): 0 not hit, 1..3 hit. A window with HIT_PAL masks only its hit pixels, in its own colour (or mosaic); HIT_MAP in the palette entry the map gives. The default bitmap de-identifies the hit pixels no window took: method 0 the entry's palette colour, 1 mosaic, opaque. |
-| TMNR reference | `0x008` [2] read (unless `0x238` [0]), [0] write; NA51103 `0x310` / `0x318`, VPE321 `0x308` / `0x30C`; `0x018` write size; `0x804` reference x ([12:0] read, [28:16] write), `0x020` [28:16] / `0x024` read / write y; the write crop (NA51103 `0x808` with [31], VPE321 column `+8`) | exact | The reference picture is the source's size and format on NA51103 (the flow's reference is the previous source), `0x014`'s size in the format `0x008` [15:13] (4 NV12) on VPE321; the filtered part goes to the reference-write picture. |
+| TMNR reference | `0x008` [2] read (unless `0x238` [0]), [0] write; NA51103 `0x310` / `0x318`, VPE321 `0x308` / `0x30C`; `0x018` write size; `0x804` reference x ([12:0] read, [28:16] write), `0x020` [28:16] / `0x024` read / write y; the write crop (NA51103 `0x808` with [31], VPE321 column `+8`) | exact | The reference picture is the source's size and format on NA51103 (the flow's reference is the previous source), `0x014`'s size in the format `0x008` [15:13] (4 4:2:0) on VPE321; the filtered part goes to the reference-write picture. |
 | TMNR filter | `0x170` [0] Y, [1] chroma, [3] centre weight zero (2D), [7:6] blur; `0x174` k1 / k2 (Y, C); `0x17C` 3D / 2D strengths; `0x200` / `0x224` [7:0] | approximate | Each pixel moves toward the reference's by s / (s + 16) of the difference (s the 3D strength: 8 a third, 16 half) times the motion factor (1 up to k1, 0 from k2) times the 3D LUT's weight (below); then toward the mean of its 3×3 neighbours within the 2D LUT's first threshold plus its noise level / 8 by the 2D strength the same way (the centre left out of Y's mean with [3]). Y's difference is taken on 3×3 means with a blur strength. |
 | TMNR noise model, 3D LUT | `0x180 + 8 b` y_channel[b].std [31:16], `0x1C0` / `0x1E0 + 4 b` cb / cr std; `0x20C` lut_y_3d1_th, `0x218` lut_y_3d2_th, `0x230` lut_c_3d_th | approximate | A pixel's difference is taken in units of its band's (value >> 5) noise std: d · 64 / std (no model when 0), for the motion factor and the LUT. The LUT: thresholds `0x20C` (bytes) on that, weights `0x218` (Y) / `0x230` (chroma), linear between the points, the first weight 1. Base / coefficients and the chroma means are not used. |
 | TMNR dithering | `0x178` [4], [7:5] / [10:8] / [13:11] Y / Cb / Cr bits; seeds `0x228` / `0x22C` (Y odd / even rows), `0x23C` (chroma) | approximate | The 3D blend is rounded with random fractions in its lowest bits (a 32-bit xorshift from each seed) instead of truncated: a result differs by at most 1, the same seeds give the same picture. |
@@ -5131,7 +5139,7 @@ documented, so those are approximations of what the parameters name.
 | Privacy masks | `+0x28 + 8 w` (8 windows, NA51068 16) | exact | MASK_X [11:0] / [27:16] x start / end, [14:12] palette colour; MASK_Y [11:0] / [27:16] y start / end (field lines), [14:12] alpha, [31:28] the paths. In the source's coordinates, before the scaler, window 0 first; an x end of 0 is no window. Alpha 0..7 is 0, 25, 37.5, 50, 62.5, 75, 87.5, 100 % of the colour: out = (src (8 − a) + colour a + 4) / 8 for a = 0, 2, 3 .. 8 eighths, on Y, Cb and Cr. |
 | Scaler geometry | `SD_OUT` (`+0x08` a path), `SD_STEP`, SUBCH bit 0 | exact | The crop scaled to `SD_OUT` (bypassed by SUBCH bit 0 or an `SD_OUT` of 0); output pixel x samples the crop at x · step / 4096 (4.12, `SD_STEP` [15:0] / [31:16]; 0: (src − 1) · 4096 / (out − 1)). |
 | Scaler filter | `SD_HCOEF` / `SD_VCOEF` | approximate | The symmetric 7-tap c0 c1 c2 c3 c2 c1 c0 of the rule's coefficients (10-bit signed, normalised by their sum), then linear interpolation between the two nearest filtered samples. `SD_CTRL` (algorithms, map select, phase), `SD_DIV` and `SD_AVG` are not used. Chroma is scaled at full resolution, a pair's from its even pixel. |
-| Target crop, border, DMA | `TC_X` / `TC_Y`, `EXT_V` / `EXT_H`, `DMA_*` | exact | The target crop of the scaled picture, the palette border around it, `DMA_W` pixels a line (YUV422 UYVY, or YUV420 with a CbCr row from each field's even luma rows), `DMA_SKIP` after each line. |
+| Target crop, border, DMA | `TC_X` / `TC_Y`, `EXT_V` / `EXT_H`, `DMA_*` | exact | The target crop of the scaled picture, the palette border around it, `DMA_W` pixels a line (YUV422 UYVY, or YUV420 with a row of chroma pairs, Cr first, from each field's even luma rows), `DMA_SKIP` after each line. |
 | Range conversion | `TC_Y` [31:30] | approximate | 2: to 16..235 (chroma 16..240), 3: back to 0..255, on the picture (not the border). |
 | MD: what is computed | `+0x138` / `+0x13C` region, `0x14C` output mode, LVL / EVT / GAU (`+0x1F0..+0x1FC`) | exact | Per MB of the region, at its LVL level (2 bits a MB, 64-byte rows), on the field the output mode picks (3: every second frame): EVT bit 1 the frame-difference event, bit 0 the learning (background model) event, active low (0 the event, 1 none: the vendor's `vendor_md_get_result()` -- libvendor_cv, statically in NA51103's App and NA51068's Sofia -- returns `~(byte >> (md_type + 2 (x & 3))) & 1` of the 64-byte rows); the GAU trailer word counts MD frames; `0x643C` restarts (no previous frame, new models). Scene change: STATUS1 bit 17, `0x6628`; tamper: STATUS1 bit 18, `0x662C`. |
 | MD: difference events | `+0x140` DxDy, `+0x144` [11:8] time period, the level's GM_MD2 (`+0xC` [17:6]) | approximate | Every period-th MD frame (0 as 1; vcap_md.c's default 10), the MB's mean absolute difference from the MD frame of the update before, × 16 (sum · DxDy / 512), above GM_MD2 ("md threshold for difference base"); the bits hold in between. The SDK names these; the measure is the model's. |
@@ -5139,7 +5147,7 @@ documented, so those are approximations of what the parameters name.
 | Tamper | `+0x144` [16] type, `+0x148` thresholds | approximate | Intensity-based: the MBs whose mean Y is under the average threshold ([23:16], "Y value less than"); edge-based: those whose edge strength -- the luma differences between the MB's mean and its right and lower neighbours' -- is under the edge threshold ([7:0], "edge strength"); tamper when they are at least the window threshold ([31:24] / [15:8]) in 128ths of the region (over 128: off, as the SDK says). The camera's ramp has edges (16 + 16 a 16-pixel MB; the default threshold 30) and light, so nothing fires by default; a covered camera (`cover`, black) fires both types, a fogged one (`fog`, flat Y 0x80) the edge type. What the hardware measures inside a window is not known. |
 | VI ports, time slots | `VI_CTRL` [2:0] TDM, NA51068 `0x647C` port-1 bits | exact (the mapping) | Bypass and 4-channel mux: channel 4v + n is slot n of port 0's pad; 2CH_DUALEDGE: 4v port 0 (slot 0, the rising edge), 4v + 2 port 1 latching the falling edge (slot 1) when it runs on its own clock (`0x647C` bits 1, 6; else the rising edge, slot 0, again); 2CH_MUX: 4v / 4v + 2 slots 0 / 1 of port 0; 2CH_2P_BYPASS, 4CH_2P_MUX, the 3-channel mixes: channels 4v + 2 / + 3 from port 1's slots, port 1 reading the pair's other pad with `0x647C` bits 2, 5 (the high byte), else port 0's. The bit meanings are the vendor's `vcap_plat_vi_init` (`plat_na51068.o`): BT.656 sets 1, 5, 6, 1CH_2P_DUP none, BT.1120 2, 5. NA51103's input mux (`0x6208`) is not modelled: port 1 on its own clock, BT.1120 with its high byte. |
 | BT.1120 pairs | `VI_CH_CFG` [2:0] 1 / 7, TOP `0xC0` 2..4 | exact (the routing) | TOP's BT.1120 values put port 0 on the pair's first pad (XCAP 0 + 1 for VI 0 / 1, 2 + 3 for VI 2 / 3); a BT.1120 channel needs the high byte (NA51068: `0x647C` bits 2, 5; else black). The AHD receivers send BT.656, so with them a BT.1120 channel is black; without a receiver link it is the channel's pattern. |
-| DEI geometry | `0x008` [3:2] / [5:4] / [8], `0x110..0x13C`, `0x150 + 4 n` (NA51103 bits 35:32 at `0x1D0 + 4 n`) | exact | Fields from the top / bottom addresses (type 0 two planes, 1 interleaved lines), window x and y (field rows) in the buffer's width; destination row 2k the top field's row k, 2k + 1 the bottom's; 4:2:2 raster, or 4:2:0 (CbCr from the even rows at buffer w · h); channels 0 / 1 (`0x004` [3] / [4]); the read / write references at their own windows. Compressed and MB destinations are not drawn. |
+| DEI geometry | `0x008` [3:2] / [5:4] / [8], `0x110..0x13C`, `0x150 + 4 n` (NA51103 bits 35:32 at `0x1D0 + 4 n`) | exact | Fields from the top / bottom addresses (type 0 two planes, 1 interleaved lines), window x and y (field rows) in the buffer's width; destination row 2k the top field's row k, 2k + 1 the bottom's; 4:2:2 raster, or 4:2:0 (the chroma pairs, Cr first, from the even rows at buffer w · h); channels 0 / 1 (`0x004` [3] / [4]); the read / write references at their own windows. Compressed and MB destinations are not drawn. |
 | DEI: weave / bob / motion-adaptive | `0x004` [1] / [2], `0x0A4`, `0x0A8`, `0x0B4` | approximate | Weave without spatial or temporal DI, with all static (`0x0A4` [17]) or with no detector ([9:0]) on; bob with all motion ([16]); otherwise a bottom pixel moves when its comb, \|b − (u + d) / 2\| − \|u − d\| / 2, exceeds the motion threshold `0x0A8` [23:16] -- with temporal DI and a read reference, when it or the top pixel above differ from the reference's by more (or, with the strong-motion detector [3], the comb exceeds `0x0A8` [15:8]). A moving pixel is interpolated from the top rows: edge-directed (of −1, 0, +1 the closest pair; vertical while its difference is at most the ELA low threshold `0x0B4` [15:8]) with spatial DI, vertical with temporal alone; its pair's chroma vertically. |
 | TMNR | `0x004` [0], `0x008` [0], `0x070` | approximate | With a read reference, each byte moves toward the reference's by d · k / (k + 1) · (var − \|d\|) / var while \|d\| < var (Y / Cb / Cr variance, k `0x070` [27:24]); the filtered fields are what is deinterlaced, and with `0x008` [0] they go to the write reference. GMM, PMMB, colour key, FCS, DPR, the motion buffers and the boundary rows are not modelled. |
 
@@ -5187,6 +5195,41 @@ put the same through the open drivers.
 - The DDR PHY's other trainings (write levelling, read / write eye,
   Vref): their done flags read as set and their results as stored; the
   DRAM itself never fails, whatever the window says.
+
+## YUV 4:2:0 chroma order: NV21 on NT98323 and NT98332
+
+HDAL's `HD_VIDEO_PXLFMT_YUV420` is semi-planar with its chroma pairs **Cr
+first (NV21)** on NA51068 and NA51103: the NT9832x SDK's
+`vendor_common.h` defines `VENDOR_COMMON_PXLFMT_YUV420_TYPE` as
+`VENDOR_YUV420SP_TYPE_NV21`, "it means 'HD_VIDEO_PXLFMT_YUV420' type in
+this platform" (NT98533's SDK says NV12 for its own). The models keep
+guest memory as the silicon would: each engine with no order of its own
+reads and writes Cr at the even byte, Cb at the odd one, behind a
+per-device property `yuv420-nv21` that the `nt98321` / `nt98323` and
+`nt98331` / `nt98332` machines set (not `nt98633`, NA51090). Engines whose
+registers name the order keep doing what the drivers ask. 4:2:2 is Cb Y0
+Cr Y1 (UYVY) throughout.
+
+| Engine (model) | Order | Evidence |
+|---|---|---|
+| H.26x encoder (`nvt-media` venc, `nvt-h26x.c`) | NV12, FUNC_CFG `0x0A0` bit 17 CrCb -- unchanged | SDK `h264enc_api.h` / `h265enc_api.h` `bSrcCbCrIv` "Source CbCr interleave (0 : CbCr, 1 : CrCb)"; the register map's encoder source "YUV420 with UV-pack (NV12 or NV21)". The drivers set it (`SourceCbCrIv` 1, opennovatek `kdrv_venc`), so the encoder reads NV21. |
+| JPEG, NA51103 (`nvt-media` jpg) | NV12, CFG `0x04` bit 19 CrCb -- unchanged | NA51089 SDK `jpeg_reg.h`: CFG bit 19 `src_uv_swap`; NA51103's `kdrv_jpg` sets it for encode and decode (`jpeg_enc_uv_swap` / `jpeg_dec_uv_swap` default 1). |
+| SSCA, AGE (`nvt-engine`) | as the format says -- unchanged | `420SP_UV` / `420SP_VU`, `Y_UV_420` / `Y_VU_420`. |
+| Capture (`nvt-vcap316`) | NV21 | No order bit; its 4:2:0 pictures go to the encoder (bit 17 set), the JPEG codec (bit 19 set) and, through the VPE with no swap, to NUE2 in its NV21 mode (the AHB80N04R-MH-V3 App, every picture) and the display. Its palette (borders, masks) is CrCbY. |
+| VPE, VPE321 (`nvt-engine` work=vpe / vpe321) | NV21; `0x008` [24] / [25] / [26] (source / TMNR reference read / write) swap it | `vendor_videoproc.h` `VENDOR_VIDEOPROC_FLAG_UV_SWAP` "uv swap when vproc getting yuv from decoder", which the SDK's `user_playback.c` sets for pictures it pulls from the decoder -- the software JPEG decoder's are CbCr (the vendor's, as opennovatek's `kdrv_jpgdec` keeps it); palette entries `0x260 + 4 n` are CrCbY (`vpe_palette.h`). |
+| OSG (`nvt-engine` work=osg) | NV21 on 4:2:0 targets | The drivers program its RGB->YCbCr rows as Y, Cb, Cr (`0x40..0x48`) and the mask colour as Cb / Cr whatever the target; on NV21 pictures the engine puts Cr first. |
+| DEI, DEI321 (`nvt-engine` work=dei) | NV21 4:2:0 destinations | Its 4:2:0 output is the encoder's and VPE's source. |
+| H.26x decoder (`nvt-h26xdec`, reduced copies and 16x2 tiles included) | NV21 | Bound playback (decoder -> VPE -> LCD310) runs with the VPE's swap bit clear on both stacks (the open `em` does not hand `src_type` to the VPE; the vendor's shows the stock NVR's colour bars right in QEMU on the 573df29 models, which honour that bit), so the decoder writes what the display reads. INFERRED from the platform order, not from the engine's registers. |
+| LCD310 (`nvt-lcd300`) channel YUV 4:2:0, write-back 4:2:0 | NV21 | The vendors' flcd300 set no order for format 9; the pictures it shows are the VPE's, which the encoders read as CrCb. |
+| JPEG, NA51068 (`nvt-media` jpg68) | NV21 source; decode output NV12 | FTMCP100 codes a pair's first byte as block 5, the second as block 6, with one table, and the vendor programs no order (MCUTIR `0xDD000900`); its source is VPE321's YUV420 MB copy of the capture: INFERRED from the platform order. Decoded pictures stay Cb first: the vendor reports them as its software decoder's (yuv_fmt 8, NV12; that decoder writes CbCr), and the SDK's `user_playback.c` sets the VPE's UV swap for pictures from the decoder. |
+| LCD210 | unchanged | Reads UYVY (the write-back's 4:2:2) or planar 4:2:0 (separate Cb / Cr addresses). |
+| NUE2 (`nvt-ai`, branch `novatek-npu`) | YUV mode 1 = NV21, set by the App | Unchanged: its input is now what the silicon's would be. |
+
+NA51089 / NA51055 (`nt9856x`, `nt9852x`: `nvt-ide`, the IPP, `nvt-ai`'s
+NA51089 path) and NA51090 (`nt98633`) keep NV12: their SDKs say nothing
+else (NT98533's says NV12). `test-novatek.py`'s `crcb()` and
+`test-nvt-vcap316.py`'s `pair()` give the chips' byte order in the tests;
+the NA51090 decoder check still expects NV12.
 
 ## NT98633 (NA51090)
 
