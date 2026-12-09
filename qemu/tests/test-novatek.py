@@ -4164,6 +4164,215 @@ def test_na51103_dai(qemu, tmp):
           [0, 0, 0, 0])
 
 
+def test_na51103_dai_vendor(qemu, tmp):
+    """nvt-dai as the vendor nvt_audio.ko drives DAI0 / DAI1: TX1 through
+    multi-channel 0 (0x200 / 0x210, aud_playback_tx1 -> dai_set_rx_muti_ch
+    _dma_para channel 0), record slot n on channel n + 1 with its done bit
+    n + 1; the raw TX load bit 4 the DAI2..4 starts poll; I2SCONFIG's
+    ratio-match bit 12 for a slave."""
+    print('nt98332: nvt-dai, the vendor driver\'s TX1 on multi-channel 0')
+    prefix = os.path.join(tmp, 'nt98332-vaudio')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=500'])
+    dai = NA51103_DAI0
+    dai2 = 0x2F0220000
+    try:
+        n = 400                                 # samples a buffer, 50 ms
+        rec = (0x1000000, 0x1010000)
+        for j, buf in enumerate(rec):           # slots 0, 1: channels 1, 2
+            qt.writel(dai + 0x220 + 0x20 * j, buf)
+            qt.writel(dai + 0x230 + 0x20 * j, n // 2)
+        qt.writel(dai + 0x30, 0x7)              # TX1 + slots 0, 1 done
+        qt.writel(dai + 0x00, 0x4040)           # RX DMA, RX on
+        # playback: 480 samples (60 ms) of a ramp, queued on channel 0
+        buf, m = 0x1020000, 480
+        pcm = [(i * 64) - 0x4000 for i in range(m)]
+        qt.write(buf, struct.pack('<%dh' % m, *pcm))
+        qt.writel(dai + 0x200, buf)
+        qt.writel(dai + 0x210, m // 2)
+        qt.writel(dai + 0x00, 0x4040 | 0x10)    # TX ch 0 DMA
+        check('TX1 from channel 0: taken (0x208 in use, 0xC4 bit 0, '
+              'status 0 bit 4 raw load)',
+              (qt.readl(dai + 0x208), qt.readl(dai + 0xC4) & 1,
+               qt.readl(dai + 0x28) & 0x10), (buf, 1, 0x10))
+        qt.writel(dai + 0x00, 0x4040 | 0x1010)  # TX ch 0 on
+        qt.step(55 * 1000 * 1000)
+
+        def tone(f, i):
+            return int(0x2000 * math.sin(2 * math.pi * f * (i / 8000.0)))
+
+        for j, b in enumerate(rec):
+            got = struct.unpack('<%dh' % n, qt.read(b, 2 * n))
+            check('record slot %d (channel %d): %d Hz' %
+                  (j, j + 1, 500 * (j + 1)),
+                  got == tuple(tone(500 * (j + 1), i) for i in range(n)),
+                  True)
+        check('slots 0 and 1 done at bits 1 and 2, channel 0 not recorded '
+              'into', (qt.readl(dai + 0xC0) & 6,
+                       qt.read(buf, 2 * m) == struct.pack('<%dh' % m, *pcm)),
+              (6, True))
+        qt.step(10 * 1000 * 1000)
+        check('TX1 done after its 60 ms (status 0 bit 0, 0xC0 bit 0, '
+              'SPI 15)', (qt.readl(dai + 0x28) & 1, qt.readl(dai + 0xC0) & 1,
+                          na51103_pending(qt, 15)), (1, 1, True))
+        qt.writel(dai + 0x00, 0)
+
+        # DAI2: TX through 0x100, its start polls status 0 bit 4
+        qt.writel(dai2 + 0x100, buf)
+        qt.writel(dai2 + 0x110, m // 2)
+        qt.writel(dai2 + 0x00, 0x10)
+        check('DAI2: TX1 taking a buffer raises status 0 bit 4',
+              qt.readl(dai2 + 0x28) & 0x10, 0x10)
+        qt.writel(dai2 + 0x28, 0x10)
+        check('written back, it clears', qt.readl(dai2 + 0x28) & 0x10, 0)
+        qt.writel(dai2 + 0x00, 0)
+
+        # I2SCONFIG: a slave reads ratio match, a master as written
+        qt.writel(dai + 0x08, 0x31)
+        slave = qt.readl(dai + 0x08)
+        qt.writel(dai + 0x08, 0x30)
+        check('I2SCONFIG bit 12 (ratio match) reads 1 for a slave only',
+              (slave, qt.readl(dai + 0x08)), (0x1031, 0x30))
+    finally:
+        qt.close(graceful=True)
+    out = open(prefix + '-dai0.raw', 'rb').read()
+    check('TX1 from channel 0 reached <prefix>-dai0.raw once, as played',
+          out, struct.pack('<%dh' % m, *pcm))
+
+
+def test_na51103_dai_formats(qemu, tmp):
+    """nvt-dai: the single RX buffer (0x140 / 0x150) while the vendor's TX1
+    holds multi-channel 0 records into its own buffer, not the playback
+    one; TX2 alone completes at its own FMTCFG0 half's rate; a 32-bit
+    stereo record holds one tone step a frame, in both channels' top 16
+    bits."""
+    print('nt98332: nvt-dai single RX with TX1 on channel 0, TX2\'s format, '
+          'record samples')
+    qt = QTest(qemu, 'nt98332', ['-global', 'nvt-dai.tone-hz=500'])
+    dai = NA51103_DAI0
+
+    def tone(i):
+        return int(0x2000 * math.sin(2 * math.pi * 500 * (i / 8000.0)))
+    try:
+        # TX1 on multi-channel 0 (the vendor's), the single RX buffer on
+        tx, rx, n = 0x1000000, 0x1010000, 400   # 50 ms of 16-bit mono
+        pcm = struct.pack('<%dh' % n, *[(i * 37) % 3000 for i in range(n)])
+        qt.write(tx, pcm)
+        qt.write(rx, bytes(2 * n))
+        qt.writel(dai + 0x200, tx)
+        qt.writel(dai + 0x210, n // 2)
+        qt.writel(dai + 0x140, rx)
+        qt.writel(dai + 0x150, n // 2)
+        qt.writel(dai + 0x00, 0x10)             # TX ch 0 DMA: channel 0's
+        qt.writel(dai + 0x00, 0x5050)           # + RX DMA, both on
+        qt.step(55 * 1000 * 1000)
+        check('single RX with TX1 on channel 0: the tone in the RX buffer, '
+              'the playback buffer as it was',
+              (qt.read(rx, 2 * n) == struct.pack(
+                  '<%dh' % n, *[tone(i) for i in range(n)]),
+               qt.read(tx, 2 * n) == pcm), (True, True))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        qt.writel(dai + 0x210, 0)
+
+        # TX2 alone, 32-bit stereo (FMTCFG0 [31:16]); TX1's half 16-bit
+        # mono: 640 bytes are 10 ms at 8 kHz (TX1's format: 40 ms)
+        qt.writel(dai + 0x10, (2 << 8) << 16)
+        qt.writel(dai + 0x120, tx)
+        qt.writel(dai + 0x130, 640 // 4)
+        qt.writel(dai + 0x00, 0x2020)
+        qt.step(9 * 1000 * 1000)
+        early = qt.readl(dai + 0x28) & 2
+        qt.step(2 * 1000 * 1000)
+        check('TX2 alone, 32-bit stereo: 640 bytes done after 10 ms, not '
+              'before', (early, qt.readl(dai + 0x28) & 2), (0, 2))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        qt.writel(dai + 0x10, 0)
+
+        # a 32-bit stereo single RX record: 100 frames, 800 bytes
+        qt.writel(dai + 0x14, 2 << 8)
+        qt.write(rx, bytes(800))
+        qt.writel(dai + 0x150, 800 // 4)
+        qt.writel(dai + 0x00, 0x4040)
+        qt.step(20 * 1000 * 1000)
+        got = struct.unpack('<200I', qt.read(rx, 800))
+        first = qt.readl(dai + 0x00)
+        qt.writel(dai + 0x00, 0)
+        t0 = None
+        for k in range(8000):                   # where the tone's phase is
+            if all(got[2 * i] == got[2 * i + 1] ==
+                   (tone(k + i) & 0xFFFF) << 16 for i in range(100)):
+                t0 = k
+                break
+        check('32-bit stereo record: a tone step a frame, both channels, '
+              'in the top 16 bits', (t0 is not None, first & 0x40), (True,
+                                                                     0x40))
+    finally:
+        qt.close()
+
+
+def test_na51103_dai_sessions_rate(qemu, tmp):
+    """nvt-dai: the receiver stops with its DMA (the vendor's record stop
+    writes only RX DMA off, CTRL 0x4041 -> 0x4001, and its next record
+    start refuses while RX, bit 14, reads 1), so a second recording runs;
+    and a master DAI runs at the rate of its CG divider (PLL12 368.64 MHz
+    over 0x58 byte n + 1 = 256 fs: 0xB3 8 kHz, 0x1D 48 kHz), a slave at
+    the nominal 8 kHz."""
+    print('nt98332: nvt-dai RX stop, two recordings, the CG\'s sample rate')
+    prefix = os.path.join(tmp, 'nt98332-rate')
+    qt = QTest(qemu, 'nt98332,audio-out=' + prefix,
+               ['-global', 'nvt-dai.tone-hz=500'])
+    dai, cg = NA51103_DAI0, 0x2F0020000
+    try:
+        n = 400
+        buf = 0x1000000
+        rec = []
+        for session in range(2):
+            qt.writel(dai + 0x220, buf)
+            qt.writel(dai + 0x230, n // 2)
+            qt.writel(dai + 0x00, 0x41)             # RX DMA
+            qt.writel(dai + 0x00, 0x4041)           # RX on
+            qt.write(buf, bytes(2 * n))
+            qt.step(60 * 1000 * 1000)
+            rec.append(qt.read(buf, 2 * n) != bytes(2 * n))
+            qt.writel(dai + 0x00, 0x4001)           # the vendor's stop
+            rec.append(qt.readl(dai + 0x00))
+            qt.writel(dai + 0x28, 0xFFFFFFFF)
+            qt.writel(dai + 0xC0, 0xFFFFFFFF)
+        check('RX DMA off takes RX off (0x4001 reads 0x0001); the second '
+              'recording records too', rec, [True, 1, True, 1])
+
+        # 48 kHz on DAI0 (divider 0x1D), stereo 16-bit: 1920 bytes = 10 ms
+        cgw = qt.readl(cg + 0x58)
+        qt.writel(cg + 0x58, (cgw & ~0xFF) | 0x1D)
+        qt.writel(dai + 0x10, 1 | 1 << 8)           # TX1 stereo, 16-bit
+        pcm = struct.pack('<960h', *[(i * 37) & 0x7FFF for i in range(960)])
+        qt.write(buf, pcm)
+        qt.writel(dai + 0x100, buf)
+        qt.writel(dai + 0x110, len(pcm) // 4)
+        qt.writel(dai + 0x00, 0x1011)
+        qt.step(9 * 1000 * 1000)
+        early = qt.readl(dai + 0x28) & 1
+        qt.step(2 * 1000 * 1000)
+        check('48 kHz stereo (CG 0x58 0x1D): a 1920-byte buffer is done '
+              'after 10 ms, not before', (early, qt.readl(dai + 0x28) & 1),
+              (0, 1))
+        qt.writel(dai + 0x00, 0)
+        qt.writel(dai + 0x28, 0xFFFFFFFF)
+        # the same as a slave: the nominal 8 kHz, 60 ms
+        qt.writel(dai + 0x08, 1)
+        qt.writel(dai + 0x00, 0x1011)
+        qt.step(55 * 1000 * 1000)
+        check('a slave (I2SCONFIG bit 0) at the nominal 8 kHz: not done '
+              'after 55 ms', qt.readl(dai + 0x28) & 1, 0)
+        qt.writel(dai + 0x00, 0)
+        qt.writel(cg + 0x58, cgw)
+    finally:
+        qt.close(graceful=True)
+
+
 def test_na51103_dai_txlb(qemu, tmp):
     """nvt-dai's TX loopback record (TXLB), as aud_record_txlb() runs it:
     the DMA enable takes 0x180/0x190 and raises the raw load bit
@@ -4842,6 +5051,37 @@ def test_nt98332_vpe(qt):
           crcb(b'\xbb\xaa\xbb\xaa'))
     check('the row above it untouched', qt.read(dst + fw * fh + fw + 8, 2),
           crcb(b'\x40\x80'))
+
+    # the vendor kdrv_vpe's videoproc pattern job: the picture scaled to
+    # the result region (0x550 its width) and put there, x 8 of a window
+    # 16 wide at the frame's left (as 960 of 1920): the window's left half
+    # is left alone
+    qt.write(src, bytes(range(32)))
+    qt.write(src + 32, b'\x11\x22' * 8)
+    job(frame + [(0x0008, 0), (0x0260, 0x00804010),
+                 (0x0550, fw), (0x0508, fh)])
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x001C, 0),
+                 (0x0308, src), (0x0800, 8), (0x0550, 4), (0x0508, 2),
+                 (0x0554, 16 << 16), (0x0510, 4 << 16),
+                 (0x0558, 4 << 16 | 8), (0x0514, 2 << 16)])
+    check('a picture in a result region at x 8 of a 16-wide window: there, '
+          'scaled to the region',
+          (qt.read(dst, 12), qt.read(dst + fw + 8, 4)),
+          (b'\x10' * 8 + bytes([0, 2, 4, 6]), bytes([16, 18, 20, 22])))
+    # the same at x 9, an odd column: each chroma byte the plane its own
+    # column holds (Cb and Cr unequal), the bytes either side left alone
+    fill = crcb(b'\x40\x80')
+    job(frame + [(0x0008, 0), (0x0260, 0x00804010),
+                 (0x0550, fw), (0x0508, fh)])
+    job(frame + [(0x0008, 0x1000), (0x0010, 4 << 16 | 8), (0x001C, 0),
+                 (0x0308, src), (0x0800, 8), (0x0550, 4), (0x0508, 2),
+                 (0x0554, 16 << 16), (0x0510, 4 << 16),
+                 (0x0558, 4 << 16 | 9), (0x0514, 2 << 16)])
+    check('a result region at x 9: Y there, its chroma bytes by column',
+          (qt.read(dst + 8, 6), qt.read(dst + fw * fh + 8, 6)),
+          (bytes([0x10, 0, 2, 4, 6, 0x10]),
+           bytes([fill[0], 0x22, 0x11, 0x22, 0x11, fill[1]])))
+    job([(0x0554, 0), (0x0510, 0), (0x0558, 0), (0x0514, 0)])
 
 
 
@@ -5663,6 +5903,128 @@ def age_regs(dst, dfmt, dlofs, w, h, src1=None, src2=None, pat=None,
     return regs
 
 
+def vpe_async_jobs(qemu, extra):
+    """VPE jobs with every pre-scaler block on random pictures, through
+    nvt-engine with the given options; what each wrote, and the status
+    and the interrupt before and after each job's time."""
+    vpe, ll, ll2, src, dst = NA51103_VPE, 0x01100000, 0x01180000, \
+        0x01200000, 0x01400000
+    ref, refw, mtr, mtw = 0x01600000, 0x01700000, 0x01780000, 0x01790000
+    dst2 = 0x01800000
+    outs, sts = [], []
+
+    def lst(regs, nxt=None):
+        b = b''.join(struct.pack('<II', v, 0x8F000000 | o) for o, v in regs)
+        if nxt is None:
+            return b + struct.pack('<II', 0, 0)
+        # a "next": the job so far, then the list at nxt (16-aligned)
+        return b + struct.pack('<II', (nxt << 8) & 0xFFFFFFFF,
+                               0x20000000 | nxt >> 24)
+
+    qt = QTest(qemu, 'nt98332', extra)
+    try:
+        qt.writel(vpe + 0x404, 5)       # frame end, list end interrupt
+        for case in range(6):
+            r = random.Random(100 + case)
+            sw, sh = [(64, 32), (100, 50), (640, 360), (33, 17), (320, 180),
+                      (256, 64)][case]
+            y = bytes((x * 3 + yy * 5 + r.randrange(-40, 41)) & 0xFF
+                      for yy in range(sh) for x in range(sw))
+            uv = bytes(r.randrange(256) for _ in range(sw * sh // 2))
+            qt.write(src, y + uv)
+            qt.write(ref, bytes(r.randrange(256) for _ in range(sw * sh * 3 // 2)))
+            qt.write(mtr, bytes(r.randrange(256)
+                                for _ in range(32 * ((sh + 7) // 8))))
+            qt.write(dst, b'\xEE' * (sw * sh * 3 // 2))
+            qt.write(dst2, b'\xEE' * (sw * sh * 3 // 2))
+            regs = [(0x004, 0x38 | (r.randrange(2) << 8)),
+                    (0x008, 4 << 10 | 4 | 1 | r.randrange(2) << 24),
+                    (0x010, sh << 16 | sw), (0x01C, sw << 16 | sh),
+                    (0x020, 0), (0x308, src), (0x30C, 0),
+                    (0x500, 0xD | 2 << 11), (0x50C, sh << 16 | sw),
+                    (0x360, dst), (0x364, 0), (0x510, sh << 16),
+                    (0x550, sw // 2), (0x508, sh), (0x260, 0x804010),
+                    # MRNR
+                    (0x140, 0x20304050), (0x144, 0x60708090),
+                    (0x148, 0x10203040), (0x14C, 0x50607080),
+                    (0x130, 40 << 18), (0x138, 60 << 18),
+                    (0x168, 9 | 7 << 4 | 5 << 20),
+                    # TMNR
+                    (0x170, 3 | 8 | (case % 4) << 6),
+                    (0x174, 30 << 8 | 20 | 25 << 16 | 40 << 24),
+                    (0x17C, 16 | 12 << 8 | 6 << 16 | 9 << 24),
+                    (0x178, (case & 1) << 4 | 2 << 5 | 3 << 8 | 1 << 11),
+                    (0x200, 7), (0x224, 5),
+                    (0x20C, 4 | 8 << 8 | 12 << 16 | 16 << 24),
+                    (0x218, 200 | 150 << 8 | 100 << 16 | 50 << 24),
+                    (0x230, 220 | 180 << 8 | 90 << 16 | 30 << 24),
+                    (0x234, 1 | 8 << 4 | 30 << 8), (0x228, 0x1234),
+                    (0x22C, 0x5678), (0x23C, 0x9ABC),
+                    (0x310, ref), (0x318, refw), (0x320, mtr), (0x328, mtw),
+                    (0x018, sh << 16 | sw), (0x808, 1 << 31 | sw << 16),
+                    # sharpening
+                    (0x240, 20 << 24 | 30 << 16 | 10 << 8),
+                    (0x244, 40 << 16 | 20), (0x248, 3),
+                    # a privacy mask
+                    (0x900, 1 | 2 << 1), (0x904, 4 << 16 | 4),
+                    (0x908, 20 << 16 | 12)]
+            regs += [(0x180 + 8 * b, (b * 37 % 200) << 16) for b in range(8)]
+            half = sw // 2 & ~1
+            # two columns: the left half, a "next", the right half
+            col = [(0x800, half), (0x554, half << 16)]
+            col2 = [(0x800, half << 16 | (sw - half)),
+                    (0x550, (sw - half) // 2),
+                    (0x554, (sw - half) << 16 | half)]
+            qt.write(ll, lst(regs + col, ll + 0x8000))
+            qt.write(ll + 0x8000, lst(col2))
+            # and a second fire queued behind it, TMNR on the first's result
+            qt.write(ll2, lst([(0x310, refw), (0x318, refw + 0x80000),
+                               (0x360, dst2), (0x800, sw),
+                               (0x550, sw // 2), (0x554, sw << 16)]))
+            qt.writel(vpe + 0x300, ll)
+            qt.writel(vpe + 0x000, 0x80000000)
+            sts.append((qt.readl(vpe + 0x400) & 5, na51103_pending(qt, 3)))
+            qt.writel(vpe + 0x300, ll2)
+            qt.writel(vpe + 0x000, 0x80000000)
+            qt.step(5 * 1000 * 1000)
+            sts.append((qt.readl(vpe + 0x400) & 5, na51103_pending(qt, 3)))
+            qt.writel(vpe + 0x400, 5)
+            n = sw * sh * 3 // 2
+            outs.append(qt.read(dst, n) + qt.read(dst2, n) +
+                        qt.read(refw, n) + qt.read(refw + 0x80000, n) +
+                        qt.read(mtw, 32 * ((sh + 7) // 8)))
+    finally:
+        qt.close()
+    return outs, sts
+
+
+def test_na51103_vpe_async(qemu):
+    """NA51103's VPE jobs on nvt-engine's worker (async=on, the default)
+    write the same bytes as in the register write (async=off), and
+    complete at their time, not at the fire."""
+    print('nt98332: VPE jobs off the big lock, the same as in the write')
+    a, sa = vpe_async_jobs(qemu, [])
+    b, sb = vpe_async_jobs(qemu, ['-global', 'nvt-engine.async=off'])
+    check('six cases of two fires (two columns, then TMNR on the first\'s '
+          'reference), MRNR / TMNR / sharpening / a mask: the frames, '
+          'references and motion bits byte-identical',
+          [x == y for x, y in zip(a, b)], [True] * 6)
+    check('the jobs wrote (not the 0xEE fill)',
+          all(x[:64] != b'\xEE' * 64 for x in a), True)
+    check('a fire is not done at once (status, SPI 3), the two are by '
+          'their time', sa, [(0, False), (5, True)] * 6)
+    check('as with async=off', sb, sa)
+    # the filters' rows in bands on threads (nvt-engine threads, 4 by
+    # default): one thread, and seven (uneven bands), the same bytes --
+    # the dither (odd cases) drawn first in the order one pass draws it
+    c, _ = vpe_async_jobs(qemu, ['-global', 'nvt-engine.threads=1'])
+    d, _ = vpe_async_jobs(qemu, ['-global', 'nvt-engine.threads=7'])
+    check('MRNR / TMNR / sharpening in bands of rows: threads 1, 4 and 7 '
+          'byte-identical in all six cases',
+          ([x == y for x, y in zip(c, a)], [x == y for x, y in zip(d, a)]),
+          ([True] * 6, [True] * 6))
+
+
 def test_na51103_age(qt):
     """The AGE's copy, conversion, rotation, fill and blending, from the
     registers kdrv_age writes (nvt-engine work=age)."""
@@ -5789,6 +6151,39 @@ def test_na51103_age(qt):
     check('ARGB1555 -> ARGB8888: 5 bits widened, alpha bit 0 / 1 = '
           '0x020 [31:24] / [23:16]', qt.read(d, 8),
           argb(0x11FF0000, 0x220000FF))
+
+    # hd_gfx_copy with alpha: ARGB1555 over a 4:2:0 picture that is both
+    # source 2 and the destination.  Source 2 is read before the job
+    # writes: the same bytes as blending over a copy of it into another
+    # picture (before, a pair's chroma written for one pixel was read
+    # back, and blended again, by the rest of its 2x2 block)
+    w, h = 8, 4
+    pic = bytes((x * 29 + y * 53) & 0xFF for y in range(h) for x in range(w))
+    # saturated colours: the conversions clamp, so a chroma read back
+    # changes the luma too
+    uv = bytes((0x10, 0xF0, 0xF0, 0x10)[(x + y) % 4] for y in range(h // 2)
+               for x in range(w))
+    qt.write(s1, b''.join(struct.pack('<H', (0xFC00, 0x03E0, 0x801F,
+                                             0x7FFF)[(x + 2 * y) % 4])
+                          for y in range(h) for x in range(w)))
+    outs = []
+    for inplace in (True, False):
+        dst = d if inplace else s2 + 0x1000
+        qt.write(d, pic)
+        qt.write(d + 0x100, uv)
+        qt.write(dst, pic)
+        qt.write(dst + 0x100, uv)
+        regs = age_regs([dst, dst + 0x100], 'NV12', [w, w], w, h,
+                        src1=('ARGB1555', [s1], [2 * w]),
+                        src2=('NV12', [d, d + 0x100], [w, w]),
+                        blend=(0, 0x45002300))
+        # alpha bit 0: 0 (source 2 shows), 1: 0xFF, as the HDAL copy's
+        run([(o, (v & 0xFFFF) | 0x00FF0000 if o == 0x020 else v)
+             for o, v in regs])
+        outs.append(qt.read(dst, w * h) + qt.read(dst + 0x100, w * h // 2))
+    check('AGE: ARGB1555 blended over the 4:2:0 picture it writes (alpha '
+          'bit 0 / 1: 0 / 0xFF): the same bytes as over a copy of it',
+          (outs[0] == outs[1], outs[0] != pic + uv), (True, True))
 
 
 # ---- nvt-eqos ----------------------------------------------------------
@@ -8382,6 +8777,77 @@ def test_lcd310_iq_cursor(qemu, machine, lcd, ram, tmp):
         qt.close()
 
 
+def lcd300_async_frames(qemu, machine, lcd, ram, extra):
+    """Write-back frames of a random desktop (channel 0 4:2:0, channel 1
+    ARGB1555 over it) through LCD300 with the given options: the 4:2:2
+    and the 4:2:0 buffers, and the frame-end status after each."""
+    r = random.Random(7)
+    pl, argb, wb, wb2 = (ram + 0x1000000, ram + 0x1010000, ram + 0x1100000,
+                         ram + 0x1200000)
+    dw, dh = 96, 64
+    na51103 = machine != 'nt98323'
+    qt = QTest(qemu, machine, extra)
+    out = []
+    try:
+        qt.write(pl, bytes(r.randrange(256) for _ in range(dw * dh * 3 // 2)))
+        qt.write(argb, b''.join(struct.pack('<H', r.randrange(65536))
+                                for _ in range(32 * 24)))
+        for o, v in [(0x004, dh << 16 | dw), (0x008, 16 << 4),
+                     (0x00C, (128 << 4) << 16 | 128 << 4),
+                     (0x010, pl), (0x014, pl + dw * dh),
+                     (0x018, dh << 16 | dw), (0x02C, dh << 16 | dw),
+                     (0x034, 1 << 31 | 9), (0x1E4, 0),
+                     (0x038, argb), (0x040, 24 << 16 | 32), (0x044, 0),
+                     (0x04C, 0), (0x054, 24 << 16 | 32),
+                     (0x05C, 1 << 31 | 1), (0x1E8, 9 << 16 | 21),
+                     (0x808, 44 << 16 | dw), (0x810, 5 << 16 | dh),
+                     (0x800, 0x00090083),
+                     (0x51C, 40 << 16 | 72), (0x540, 3 << 16 | 6),
+                     (0x544, 48 << 16 | 80), (0x548, wb),
+                     (0x53C, 1 | 16 << 8)]:
+            qt.writel(lcd + o, v)
+        if na51103:
+            qt.writel(lcd + 0x558, 0)
+            qt.writel(lcd + 0x564, 80 * 2 // 4)
+        qt.write(wb, b'\xAA' * 80 * 48 * 2)
+        for frame in range(3):
+            qt.writel(lcd + 0x1AC, 0xFF)
+            qt.step(20 * 1000 * 1000)
+            out.append((qt.readl(lcd + 0x1A4) & 0x20,
+                        qt.read(wb, 80 * 48 * 2)))
+            # the cursor of the next frame: channel 1 moved
+            qt.writel(lcd + 0x1E8, (9 + frame) << 16 | (21 + 3 * frame))
+        if na51103:
+            qt.write(wb2, b'\xAA' * 0x3000)
+            for o, v in [(0x558, 1), (0x548, wb2), (0x550, wb2 + 0x2000),
+                         (0x564, 20), (0x568, 20), (0x53C, 1 | 1 << 4 |
+                                                    16 << 8)]:
+                qt.writel(lcd + o, v)
+            qt.step(20 * 1000 * 1000)
+            out.append((qt.readl(lcd + 0x1A4) & 0x20,
+                        qt.read(wb2, 0x3000)))
+    finally:
+        qt.close()
+    return out
+
+
+def test_lcd300_async(qemu, machine, lcd, ram):
+    """LCD300's write-back on its worker thread (nvt-lcd300 async=on, the
+    default) writes the same bytes as in the vsync timer (async=off), and
+    the frame end comes with each frame."""
+    print('%s: LCD300 write-back off the big lock, the same bytes' % machine)
+    a = lcd300_async_frames(qemu, machine, lcd, ram, [])
+    b = lcd300_async_frames(qemu, machine, lcd, ram,
+                            ['-global', 'nvt-lcd300.async=off'])
+    check('async on and off: every frame\'s write-back (SDO1 4:2:2, the '
+          'screen 4:2:0) byte-identical, frame end set',
+          ([x == y for x, y in zip(a, b)], [x[0] for x in a]),
+          ([True] * len(b), [0x20] * len(b)))
+    check('the frames were written (most of the 0xAA fill gone) and '
+          'differ as channel 1 moves', (a[0][1].count(0xAA) < 3000,
+                                        a[0][1] != a[2][1]), (True, True))
+
+
 def test_lcd310_writeback(qemu, machine, lcd, lcd2, ram, tmp):
     """LCD310's write-back (0x53C..0x568) as the vendor flcd300 and
     open_flcd300 program it: the desktop through SDO1 into a buffer at
@@ -10133,7 +10599,7 @@ def test_nt98323_gm2d(qemu, tmp):
         qt.writel(NA51068_GICD + 0x100 + (gic_on // 32) * 4,
                   1 << (gic_on % 32))
         run(target(64, 32, 5, 2) +
-            [(0x2C, 0xFF345678), (0x04, 0x00010002), (0x24, 2 << 16 | 4),
+            [(0x2C, 0x345678FF), (0x04, 0x00010002), (0x24, 2 << 16 | 4),
              (0x28, 9 << 16 | 19), (0x80000020, 2), (0xC0000080, 0)])
         px = struct.unpack('<2048H', qt.read(tgt, 64 * 32 * 2))
         check('GM2D fill: corners in, neighbours out',
@@ -10144,6 +10610,28 @@ def test_nt98323_gm2d(qemu, tmp):
         check('GM2D: INTERRUPT = 2 acknowledges', na51068_pending(qt, 22),
               False)
         check('GM2D: STATUS idle', qt.readl(NA51068_GM2D + 0xFC), 0)
+
+        # DRAW_COLOR is RGBA: the SDK libgm2d's words for HDAL ARGB8888
+        # 0x80123456 (rotated left by 8) and ARGB1555 pixel 0x1F00 / 0x1F1F
+        # (channels << 3), its rect-8888-solid / rect-1555-solid /
+        # line-1555-slant lists
+        qt.write(tgt, bytes(64 * 32 * 4))
+        run(target(16, 4, 3, 4) +
+            [(0x2C, 0x12345680), (0x04, 0x00010002), (0x24, 0),
+             (0x28, 1 << 16 | 3), (0x80000020, 2), (0xC0000080, 0)])
+        qt.writel(NA51068_GM2D + 0xF8, 2)
+        argb8 = struct.unpack('<I', qt.read(tgt, 4))[0]
+        qt.write(tgt, bytes(64 * 32 * 2))
+        p1555 = []
+        for word in (0x38C00000, 0x38C0F800):
+            run(target(16, 4, 5, 2) +
+                [(0x2C, word), (0x04, 0x00010002), (0x24, 0),
+                 (0x28, 1 << 16 | 3), (0x80000020, 2), (0xC0000080, 0)])
+            qt.writel(NA51068_GM2D + 0xF8, 2)
+            p1555.append(struct.unpack('<H', qt.read(tgt, 2))[0])
+        check('GM2D: DRAW_COLOR read as RGBA8888 (SDK words 0x12345680, '
+              '0x38C00000, 0x38C0F800 -> ARGB8888 0x80123456, ARGB1555 '
+              '0x1F00, 0x1F1F)', (argb8, p1555), (0x80123456, [0x1F00, 0x1F1F]))
 
         # ARGB8888 16x8 source, rotation 1 with (0,0) at the bottom left
         qt.write(src, b''.join(struct.pack('<I', 0xFF000000 | y << 8 | x)
@@ -12057,6 +12545,111 @@ def test_na51103_venc(qt):
     check('a direct start (no list): finish, the report at 0xD14',
           (qt.readl(v + 0x004) & 1, qt.readl(v + 0xD2C)), (1, 64))
 
+    # kdrv_venc's own layout: a job's report over the end of its list (the
+    # op 2 word, its address, the F and its next list are report words
+    # 4..7), and after the list a stale job the engine must not run
+    ll2, nxt2, out2, stale = 0x2600000, 0x2680000, 0x2700000, 0x2780000
+    def own(at, n, nx):
+        w = [cmd(0, n, 0, 0),
+             cmd(1, n, 0x20, 1), 1,
+             cmd(1, n, 0x70, 4), out2 + n * 0x10000, 0, 0, 0x10000]
+        r = at + 4 * len(w) - 0x10
+        w += [cmd(2, n, 0xD14, 0x55), r, cmd(0xF, n, 0, 0), nx]
+        qt.write(at, struct.pack('<%dI' % len(w), *w))
+        return r, r + 0x154
+    rep0, end0 = own(ll2, 0, nxt2)
+    rep1, _ = own(nxt2, 1, 0)
+    w = [cmd(0, 3, 0, 0),
+         cmd(1, 3, 0x70, 4), stale, 0, 0, 0x10000,
+         cmd(2, 3, 0xD14, 0x55), stale + 0x8000,
+         cmd(0xF, 3, 0, 0), 0]
+    qt.write(end0, struct.pack('<%dI' % len(w), *w))
+    qt.write(stale, b'\xee' * 8)
+    qt.writel(v + 0x004, 0xFFFFFFFF)
+    qt.writel(v + 0x010, ll2)
+    qt.writel(v + 0x014, 2)
+    qt.writel(v + 0x000, 0x100)
+    qt.step(5 * 1000 * 1000)
+    lens = [struct.unpack('<I', qt.read(r + 0x18, 4))[0] for r in (rep0, rep1)]
+    check('reports over their lists\' ends: both jobs, at job 1, BS_LEN 64',
+          (qt.readl(v + 0x004) & 1, qt.readl(v + 0x018),
+           qt.read(out2, 6).hex(), qt.read(out2 + 0x10000, 6).hex(), lens),
+          (1, 1, '000000014c01', '000000014c01', [64, 64]))
+    check('the stale job after the list not run',
+          qt.read(stale, 8), b'\xee' * 8)
+
+
+def test_na51103_venc_window(qemu):
+    """NA51103's encoder window as the vendor kdrv_venc drives it: the
+    wrapper at 0 (h26x_init_wrapper), the codec at +0x3000 (h26x_open,
+    h26x_setEncLLRegSet); with venc-alias=on (the default) the codec also
+    answers at 0, where open_kdrv_venc drives it."""
+    print('nt98332: H.26x encoder window: wrapper at 0, codec at +0x3000')
+    w, gic = 0x2F0500000, 0x2FFF01000
+    c = w + 0x3000
+    ll, dst, rep = 0x2300000, 0x2400000, 0x2500000
+    n = 32 + 7
+
+    def cmd(op, job, off, cnt):
+        return op << 28 | job << 20 | (off >> 2) << 8 | cnt
+
+    def vendor_job(qt):
+        # h26x_init_wrapper, then h26x_open's codec set-up
+        for off, val in ((0x000, 0x1000), (0x014, 0x1F), (0x020, 0x1000)):
+            qt.writel(w + off, val)
+        wrap = [qt.readl(w + off) for off in (0x000, 0x014, 0x020)]
+        qt.writel(c + 0x000, 0xB0000000)
+        qt.writel(c + 0x008, 0x32)
+        qt.writel(c + 0x014, 0x13881000)
+        qt.writel(c + 0x020, 0x12101701)
+        # one job: image words, the report out (list + 0xB10), the end
+        lst = [cmd(0, 0, 0, 0), cmd(1, 0, 0x20, 1), 0x10101701,
+               cmd(1, 0, 0x70, 4), dst, 0, 0, 0x10000,
+               cmd(2, 0, 0xD14, 0x55), rep, cmd(0xF, 0, 0, 0), 0]
+        qt.write(ll, struct.pack('<%dI' % len(lst), *lst))
+        qt.writel(gic + 0x100 + n // 32 * 4, 1 << n % 32)
+        # h26x_setEncLLRegSet
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 28)
+        qt.writel(c + 0x004, 0x11101711)
+        qt.writel(c + 0x008, qt.readl(c + 0x008) | 1 << 31)
+        qt.writel(c + 0x010, ll)
+        qt.writel(c + 0x014, (qt.readl(c + 0x014) & ~0xFF) | 1)
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 20 | 1 << 24)
+        qt.writel(c + 0x000, qt.readl(c + 0x000) | 1 << 8)
+        qt.step(5 * 1000 * 1000)
+        irq = bool(qt.readl(gic + 0x200 + n // 32 * 4) & 1 << n % 32)
+        # h26xenc_int_handler: status read, written back, masked: exactly 1
+        st = qt.readl(c + 0x004)
+        qt.writel(c + 0x004, st)
+        return (wrap, st & qt.readl(c + 0x020), irq,
+                struct.unpack('<I', qt.read(rep + 0x18, 4))[0],
+                qt.read(dst, 5).hex())
+
+    qt = QTest(qemu, 'nt98332')
+    try:
+        wrap, st, irq, blen, bs = vendor_job(qt)
+        check('venc-alias=on: the vendor\'s job through +0x3000 finishes '
+              '(status & enable exactly 1, SPI 7), its report at the list\'s '
+              'address, the picture in its buffer',
+              (st, irq, blen, bs), (1, True, 64, '000000014c'))
+        check('and the wrapper writes read back (the codec\'s registers '
+              'there)', wrap, [0x1000, 0x1F, 0x1000])
+        check('the codec at 0 is the one at +0x3000 (open_kdrv_venc)',
+              (qt.readl(w + 0x010), qt.readl(w + 0xD2C)),
+              (qt.readl(c + 0x010), qt.readl(c + 0xD2C)))
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'nt98332,venc-alias=off')
+    try:
+        wrap, st, irq, blen, bs = vendor_job(qt)
+        check('venc-alias=off: the same job finishes the same',
+              (st, irq, blen, bs), (1, True, 64, '000000014c'))
+        check('the wrapper keeps its words apart from the codec',
+              (wrap, qt.readl(w + 0x010), qt.readl(c + 0x020)),
+              ([0x1000, 0x1F, 0x1000], 0, 0x10101701))
+    finally:
+        qt.close()
+
 
 class VencBits:
     """An RBSP, MSB first, with the Exp-Golomb codes."""
@@ -12346,6 +12939,105 @@ def test_na51103_venc_pictures(qt, qemu, v=0x2F0500000, standin=False):
               (n, b'', True))
 
 
+def test_na51103_venc_osd(qt, qemu, v=0x2F0500000):
+    """NA51103's encoder draws its OSD and privacy masks into the picture
+    it codes (nvt-h26x.c, nvt_h26x_set_osd): an ARGB1555 graphic 64x32 at
+    (16, 16), red and green halves, the window's alpha for the pixels'
+    alpha bit 255 (HDAL's alpha 7), through the RGB-to-YUV rows the
+    drivers write; a solid mask in palette entry 1 (Y 0xA0, Cb 0x30,
+    Cr 0x50) over (96..159, 16..63), the source's weight 0; a mosaic of
+    16x16 blocks over (176..271, 16..111) -- what hdal-enc -S sets up.  The
+    H.264 stream decodes (ffmpeg) to those colours, the rest of the
+    picture to the source."""
+    print('nt98332: H.26x encoder OSD and masks')
+    if not venc_codes(qemu, 'x264') or not shutil.which('ffmpeg'):
+        print('  built without x264 or no ffmpeg, skipped')
+        return
+    w, h, qp = 320, 240, 20
+    src, rec, bs, hdr, lst, nl, gfx = (0x2000000, 0x2200000, 0x2600000,
+                                       0x2700000, 0x2710000, 0x2720000,
+                                       0x2730000)
+    y = bytes((2 * x + r) & 0xFF for r in range(h) for x in range(w))
+    uv = bytes([128]) * (w * h // 2)
+    qt.write(src, y)
+    qt.write(src + w * h, uv)
+    qt.write(gfx, b''.join(struct.pack('<H', 0xFC00 if x < 32 else 0x83E0)
+                           for _ in range(32) for x in range(64)))
+
+    def edges(x0, y0, x1, y1):          # inside: x0 <= x <= x1, y0 <= y <= y1
+        out = []
+        for a, b, c in ((1, 0, -x0), (-1, 0, x1), (0, 1, -y0), (0, -1, y1)):
+            out += [(a & 0xFFFF) | (b & 0xFFFF) << 16,
+                    (c & 0x3FFFFFFF) | 1 << 30]
+        return out
+
+    osd = {0x0A4: 1 << 31,                          # ChromaAlpha
+           0x400: 1 << 1 | 8 | 7 << 4 | 16 << 16 | 16 << 24,
+           0x524 + 4: 0xA0 | 0x30 << 8 | 0x50 << 16,
+           0x600: 1, 0x604: gfx, 0x608: 32 << 16 | 64, 0x60C: 16 << 16 | 16,
+           0x610: (128 // 4) << 19 | 255 << 8,
+           0xA88: 38 | 75 << 8 | 15 << 16,
+           0xA8C: (-22 & 0xFF) | (-43 & 0xFF) << 8 | 65 << 16,
+           0xA90: 65 | (-55 & 0xFF) << 8 | (-11 & 0xFF) << 16}
+    # mask 2: a mosaic at the source's weight 256, fully transparent
+    for i, (word, e) in enumerate(((1 << 4, edges(96, 16, 159, 63)),
+                                   (1, edges(176, 16, 271, 111)),
+                                   (1 | 256 << 16, edges(192, 128, 271, 175)))):
+        b = 0x404 + 36 * i
+        osd[b] = word
+        for k, x in enumerate(e):
+            osd[b + 4 + 4 * k] = x
+    for off, val in osd.items():
+        qt.writel(v + off, val)
+    mbw, mbh = w // 16, h // 16
+    heads = [venc_avc_seq(mbw, mbh) + venc_avc_slice(0, 0, qp, 1)]
+    regs = {0x024: src, 0x028: src + w * h, 0x02C: rec, 0x034: rec + 0x40000,
+            0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+            0x084: (w // 4) << 16 | w // 4, 0x0A0: 1, 0x0A8: h << 16 | w,
+            0x0B4: 0x10}
+    pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+    for off in osd:                     # off again for the next tests
+        qt.writel(v + off, 0)
+    r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'h264', '-i', '-',
+                        '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                       input=pic, capture_output=True)
+    o = r.stdout
+    if len(o) < w * h * 3 // 2:
+        check('the OSD picture decodes', (len(o), r.stderr[:200]),
+              (w * h * 3 // 2, b''))
+        return
+
+    def yuv(x, yy):
+        c = w * h + (yy // 2) * w + (x & ~1)
+        return o[yy * w + x], o[c], o[c + 1]
+
+    def near(a, b, t=8):
+        return all(abs(p - q) <= t for p, q in zip(a, b))
+
+    got = {'red': yuv(28, 30), 'green': yuv(64, 30), 'mask': yuv(128, 40),
+           'source': yuv(200, 150)}
+    want = {'red': (76, 84, 255), 'green': (149, 42, 18),
+            'mask': (0xA0, 0x30, 0x50),
+            'source': ((400 + 150) & 0xFF, 128, 128)}
+    check('the graphic\'s red and green halves, the solid mask in palette '
+          '1, the source elsewhere (Y, Cb, Cr within 8)',
+          [(k, near(got[k], want[k]), got[k]) for k in sorted(got)],
+          [(k, True, got[k]) for k in sorted(got)])
+    blocks = []
+    for by in (16, 32, 96):
+        for bx in (176, 208, 256):
+            vals = [o[(by + j) * w + bx + i] for j in range(2, 14)
+                    for i in range(2, 14)]
+            blocks.append(max(vals) - min(vals))
+    check('the mosaic: each 16x16 block flat (the source ramps 2 a pixel, '
+          '1 a line)', max(blocks) <= 6, True)
+    clear = [max(vals) - min(vals) for vals in
+             ([o[(by + j) * w + bx + i] for j in range(2, 14)
+               for i in range(2, 14)] for by in (128, 144) for bx in (192, 240))]
+    check('a mosaic at the source\'s weight 256: the source shows through '
+          '(not flat)', min(clear) > 6, True)
+
+
 def venc_code(qt, v, regs, heads, bs, hdr, lst):
     """One picture through NA51103's encoder: the slice headers into the
     BSDMA list, the registers, start; its bytes."""
@@ -12429,6 +13121,107 @@ def test_na51103_venc_refs(qt, qemu):
         if sizes.get(c) and sizes.get(c + '-intra'):
             check('%s with h26x-rebuild=off: larger (more intra pictures)' % c,
                   sizes[c + '-intra'][0] > sizes[c][0], True)
+
+
+def test_na51103_venc_streams(qt, qemu):
+    """Six H.264 streams coded in turn, picture by picture (as the stock
+    AHB80N04R-MH-V3 App's nine or more are): each keeps its encoder, so
+    every P picture is coded for real and every stream decodes.  With
+    four stream slots the streams evicted each other and their P pictures
+    were filler slices."""
+    print('nt98332: H.26x encoder: six streams in turn')
+    if not venc_codes(qemu, 'x264'):
+        print('  built without x264, skipped')
+        return
+    v, w, h, qp, n, ns = 0x2F0500000, 128, 112, 26, 3, 6
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    streams = [b''] * ns
+    frames = [[] for _ in range(ns)]
+    coded = []
+    for k in range(n):
+        for s in range(ns):
+            y, uv = venc_source(k + s % 3, w, h)
+            frames[s].append(y + uv)
+            sy = src + (s * n + k) * 0x8000
+            qt.write(sy, y)
+            qt.write(sy + w * h, uv)
+            fa = rec + s * 0x20000
+            out, ref = (fa, fa + 0x10000) if k % 2 == 0 else \
+                       (fa + 0x10000, fa)
+            heads = [venc_avc_slice(k, 0, qp, 1)]
+            if k == 0:
+                heads[0] = venc_avc_seq(w // 16, h // 16) + heads[0]
+            regs = {0x024: sy, 0x028: sy + w * h, 0x02C: out, 0x034: ref,
+                    0x068: nl, 0x06C: lst + s * 0x400, 0x070: bs,
+                    0x07C: 0x40000, 0x084: (w // 4) << 16 | w // 4,
+                    0x0A0: 1, 0x0A8: h << 16 | w, 0x0B4: 0x10 | (k > 0)}
+            pic = venc_code(qt, v, regs, heads, bs, hdr + s * 0x400,
+                            lst + s * 0x400)
+            types = [c & 0x1F for c in (pic[i + 3] for i in
+                                         range(len(pic) - 3)
+                                         if pic[i:i + 3] == b'\0\0\1')]
+            coded.append(12 not in types)
+            streams[s] += pic
+    check('six streams, three pictures each, coded in turn: no filler '
+          'slice', coded, [True] * (n * ns))
+    for s in range(ns):
+        venc_decode('stream %d of six' % s, streams[s], frames[s], w, h,
+                    True)
+
+
+def test_na51103_venc_fast(qemu):
+    """-M venc-fast=on: the IDR coded for real, the P pictures after it
+    filler (a filler data NAL unit, no slice); the stream decodes to the
+    IDR.
+    Default (off): every picture coded (test_na51103_venc_streams)."""
+    print('nt98332: H.26x encoder: venc-fast=on')
+    if not venc_codes(qemu, 'x264'):
+        print('  built without x264, skipped')
+        return
+    qt = QTest(qemu, 'nt98332,venc-fast=on')
+    try:
+        v, w, h, qp, n = 0x2F0500000, 128, 112, 26, 4
+        src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                      0x2700000, 0x2710000, 0x2720000)
+        stream, frames, coded = b'', [], []
+        for k in range(n):
+            y, uv = venc_source(k, w, h)
+            frames.append(y + uv)
+            sy = src + k * 0x8000
+            qt.write(sy, y)
+            qt.write(sy + w * h, uv)
+            out, ref = (rec, rec + 0x10000) if k % 2 == 0 else \
+                       (rec + 0x10000, rec)
+            heads = [venc_avc_slice(k, 0, qp, 1)]
+            if k == 0:
+                heads[0] = venc_avc_seq(w // 16, h // 16) + heads[0]
+            regs = {0x024: sy, 0x028: sy + w * h, 0x02C: out, 0x034: ref,
+                    0x068: nl, 0x06C: lst, 0x070: bs, 0x07C: 0x40000,
+                    0x084: (w // 4) << 16 | w // 4, 0x0A0: 1,
+                    0x0A8: h << 16 | w, 0x0B4: 0x10 | (k > 0)}
+            pic = venc_code(qt, v, regs, heads, bs, hdr, lst)
+            types = [c & 0x1F for c in (pic[i + 3] for i in
+                                         range(len(pic) - 3)
+                                         if pic[i:i + 3] == b'\0\0\1')]
+            coded.append(12 not in types)
+            stream += pic
+    finally:
+        qt.close()
+    check('venc-fast=on: the IDR coded, the three P pictures filler',
+          coded, [True, False, False, False])
+    if shutil.which('ffmpeg'):
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'h264', '-i',
+                            '-', '-f', 'rawvideo', '-pix_fmt', 'nv12', '-'],
+                           input=stream, capture_output=True)
+        fs = w * h * 3 // 2
+        out = [r.stdout[i:i + fs] for i in range(0, len(r.stdout), fs)]
+        check('it decodes without error: the IDR, its source within 35 dB '
+              '(the P pictures are filler data, no picture)',
+              (len(out), r.stderr.strip()[:200],
+               venc_psnr(out[0][:w * h], frames[0][:w * h]) >= 35 if out
+               else False),
+              (1, b'', True))
 
 
 def venc_refs_case(qt, qemu, case, suffix=''):
@@ -12798,14 +13591,19 @@ def run(args, tmp):
         test_nt98332_handoff(args.qemu_aarch64, tmp)
         test_na51103_ir(args.qemu_aarch64, tmp)
         test_na51103_dai(args.qemu_aarch64, tmp)
+        test_na51103_dai_vendor(args.qemu_aarch64, tmp)
+        test_na51103_dai_sessions_rate(args.qemu_aarch64, tmp)
         test_na51103_dai_txlb(args.qemu_aarch64, tmp)
         test_na51103_dai_tx2(args.qemu_aarch64, tmp)
+        test_na51103_dai_formats(args.qemu_aarch64, tmp)
         test_na51103_dai_migration(args.qemu_aarch64, tmp)
         test_na51103_arb(args.qemu_aarch64, tmp)
         test_na51103_arb_windows(args.qemu_aarch64, tmp)
         test_vcap_migration(args.qemu_aarch64, tmp)
         test_nt98633(args.qemu_aarch64, tmp)
         test_h26xdec_check_h264(args.qemu_aarch64, 'nt98332', NA51103_DEC)
+        test_na51103_vpe_async(args.qemu_aarch64)
+        test_na51103_venc_window(args.qemu_aarch64)
         test_nt98332_dec_sub(args.qemu_aarch64)
         test_h26xdec_check_h265(args.qemu_aarch64, 'nt98332', NA51103_DEC)
         test_na51103_wdt(args.qemu_aarch64)
@@ -12814,6 +13612,7 @@ def run(args, tmp):
                   0, tmp)
         test_lcd310_writeback(args.qemu_aarch64, 'nt98332', 0x2F0800000,
                               0x2F0820000, 0, tmp)
+        test_lcd300_async(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0)
         test_lcd310_iq_cursor(args.qemu_aarch64, 'nt98332', 0x2F0800000, 0,
                               tmp)
         test_lcd210_features(args.qemu_aarch64, 'nt98332', 0x2F0820000,
@@ -12838,9 +13637,12 @@ def run(args, tmp):
             test_na51103_jpeg_decode(qt)
             test_na51103_venc(qt)
             test_na51103_venc_pictures(qt, args.qemu_aarch64)
+            test_na51103_venc_osd(qt, args.qemu_aarch64)
             test_na51103_venc_refs(qt, args.qemu_aarch64)
+            test_na51103_venc_streams(qt, args.qemu_aarch64)
         finally:
             qt.close()
+        test_na51103_venc_fast(args.qemu_aarch64)
     else:
         print('nt98332: %s not built, skipped' % args.qemu_aarch64)
     qt = QTest(args.qemu, 'nt98323')
@@ -12867,6 +13669,7 @@ def run(args, tmp):
                          tmp)
     test_lcd310_writeback(args.qemu, 'nt98323', NA51068_LCD, 0xFDB00000, 0,
                           tmp)
+    test_lcd300_async(args.qemu, 'nt98323', NA51068_LCD, 0)
     test_nt98323_dec(args.qemu)
     test_h26xdec_check_h264(args.qemu, 'nt98323', NA51068_DEC)
     test_h26xdec_check_h265(args.qemu, 'nt98323', NA51068_DEC)

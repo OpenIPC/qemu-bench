@@ -295,6 +295,30 @@ static uint32_t nvt_cg_sp2_hz(NvtCgState *s)
     return hz / ((s->regs[CG_PERI_CLK_DIV1 / 4] >> 24) + 1);
 }
 
+/*
+ * NA51103's DAIs (the NA51090 / NA51103 trees' clock drivers: each DAI's
+ * clock is PLL12, whose ratio is at 0x4720 / 24 / 28 as the others',
+ * over an 8-bit divider + 1: DAI0..3 in 0x58 bytes 0..3, the fifth in
+ * 0x5C byte 0).  PLL12 is 368.64 MHz (ratio 0x3D70A3) when nothing set it.
+ */
+#define CG_PLL12_RATE       0x4720
+#define CG_PLL12_RESET      0x3D70A3
+#define CG_DAI_DIV0         0x58
+#define CG_DAI_DIV1         0x5C
+
+uint64_t nvt_cg_dai_clock(DeviceState *dev, unsigned dai)
+{
+    NvtCgState *s = NVT_CG(dev);
+    uint64_t pll12 = nvt_cg_pll_hz(s, CG_PLL12_RATE);
+    uint32_t div = dai < 4 ? s->regs[CG_DAI_DIV0 / 4] >> (8 * dai)
+                           : s->regs[CG_DAI_DIV1 / 4];
+
+    if (!pll12) {
+        pll12 = 12000000ULL * CG_PLL12_RESET / 131072;
+    }
+    return pll12 / ((div & 0xFF) + 1);
+}
+
 static uint64_t nvt_cg_read(void *opaque, hwaddr offset, unsigned size)
 {
     NvtCgState *s = opaque;

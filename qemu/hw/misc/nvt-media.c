@@ -58,6 +58,7 @@ struct NvtMediaState {
     char *engine_name;
     uint32_t size;
     bool h26x_rebuild;          /* nvt-h26x: rebuild encoders at a reference */
+    bool venc_fast;             /* nvt-h26x: P pictures filler slices */
     bool sce_standin;           /* nvt-h26x: SCE sources are nvt-sce.h's */
     bool nv21;                  /* jpg68: 4:2:0 chroma pairs Cr first */
     bool trace;
@@ -102,6 +103,8 @@ struct NvtMediaState {
     uint32_t venc_dump_dst;
     uint32_t venc_bslen;
     bool venc_coding;
+    uint32_t venc_end;          /* the job's end command, read with op 2 */
+    uint32_t venc_next;         /* and its next list, 0: none */
     /* jpg68: the bits the driver put through the VLC before a frame */
     uint8_t jpg68_hdr[1024];
     uint32_t jpg68_hdr_bits;
@@ -1137,6 +1140,15 @@ static void h26x_reset(NvtMediaState *s)
  * A picture is coded at its job's op 2 (or op F without one); after the
  * last job (or a full buffer) INT is raised.  Without a list (0x010 0) a
  * start codes the registers as written.
+ *
+ * The vendor driver puts a job's report over the end of its own list: the
+ * op 2 word, its address and the F command and its next list are report
+ * words 4..7 (the report address is the op 2 word's minus 0x10).  The
+ * engine has them by then; the model reads the commands after an op 2
+ * through the F and its next word before the report goes out, and ends
+ * the job with those.  Read afterwards, the report's length made a job
+ * start and the walk went on through other lists, coding their stale jobs
+ * over their reports ("bitstream overflow: size -267386880").
  */
 #define VENC_LL_ADDR        0x010
 #define VENC_LL_JOBS        0x014
@@ -1163,6 +1175,21 @@ static uint32_t venc_ld(uint32_t addr)
 }
 
 static void venc_code(NvtMediaState *s);
+
+/* a job's F: the next job's list if the count has one */
+static void venc_job_end(NvtMediaState *s, uint32_t next)
+{
+    *reg(s, VENC_CUR_JOB) = s->venc_id;
+    s->ll_addr = s->phase > 1 ? next : 0;
+    s->phase = s->phase ? s->phase - 1 : 0;
+}
+
+/* at a job's op 2: its end command and next list, before the report */
+static void venc_fetch_end(NvtMediaState *s)
+{
+    s->venc_end = venc_ld(s->ll_addr);
+    s->venc_next = s->venc_end >> 28 == 0xF ? venc_ld(s->ll_addr + 4) : 0;
+}
 
 /*
  * Work through the list from ll_addr until a picture is to be coded (it
@@ -1199,6 +1226,7 @@ static void venc_run(NvtMediaState *s)
             s->venc_dump_dst = venc_ld(s->ll_addr + 4);
             s->ll_addr += 8;
             if (!s->venc_coding) {
+                venc_fetch_end(s);
                 venc_code(s);
                 return;
             }
@@ -1208,9 +1236,7 @@ static void venc_run(NvtMediaState *s)
                 venc_code(s);
                 return;
             }
-            *reg(s, VENC_CUR_JOB) = s->venc_id;
-            s->ll_addr = s->phase > 1 ? venc_ld(s->ll_addr + 4) : 0;
-            s->phase = s->phase ? s->phase - 1 : 0;
+            venc_job_end(s, venc_ld(s->ll_addr + 4));
             break;
         default:
             qemu_log_mask(LOG_GUEST_ERROR, "nvt-media venc: list command "
@@ -1250,6 +1276,15 @@ static void venc_finish(void *opaque, const NvtH26xResult *r)
 
         dma_memory_write(&address_space_memory, s->venc_dump_dst + 4 * i, &v,
                          4, MEMTXATTRS_UNSPECIFIED);
+    }
+    if (s->venc_dump_cnt && s->venc_end >> 28 == 0xF) {
+        /* the job ends as its list had it before the report */
+        venc_job_end(s, s->venc_next);
+        if (!s->ll_addr) {
+            *reg(s, H26X_INT_FLAG) |= H26X_INT_FINISH;
+            venc_update_irq(s);
+            return;
+        }
     }
     venc_run(s);
 }
@@ -2320,7 +2355,11 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
         s->h26x = nvt_h26x_new();
         nvt_h26x_set_rec_flag(s->h26x, s->engine->timer == venc_done);
         nvt_h26x_set_rebuild(s->h26x, s->h26x_rebuild);
+        nvt_h26x_set_fast(s->h26x, s->venc_fast);
         nvt_h26x_set_sce_standin(s->h26x, s->sce_standin);
+        /* NA51103 / NA51068's engine draws its OSD (0x400..0xAD0) */
+        nvt_h26x_set_osd(s->h26x, s->engine->timer == venc_done &&
+                                  s->size >= 0xAD4);
     }
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_media_timer, s);
     memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_media_ops, s,
@@ -2348,6 +2387,7 @@ static const Property nvt_media_properties[] = {
     DEFINE_PROP_UINT32("size", NvtMediaState, size, 0x1000),
     DEFINE_PROP_BOOL("trace", NvtMediaState, trace, false),
     DEFINE_PROP_BOOL("h26x-rebuild", NvtMediaState, h26x_rebuild, true),
+    DEFINE_PROP_BOOL("venc-fast", NvtMediaState, venc_fast, false),
     DEFINE_PROP_BOOL("sce-standin", NvtMediaState, sce_standin, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtMediaState, nv21, false),
     DEFINE_PROP_STRING("ai-dump", NvtMediaState, ai_dump),
@@ -2410,7 +2450,7 @@ static const VMStateDescription vmstate_nvt_media_ll_hi = {
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 7,
+    .version_id = 8,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -2436,6 +2476,8 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT8_ARRAY_V(jpg68_hdr, NvtMediaState, 1024, 7),
         VMSTATE_UINT32_V(jpg68_hdr_bits, NvtMediaState, 7),
         VMSTATE_UINT32_V(jpg68_skip, NvtMediaState, 7),
+        VMSTATE_UINT32_V(venc_end, NvtMediaState, 8),
+        VMSTATE_UINT32_V(venc_next, NvtMediaState, 8),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {

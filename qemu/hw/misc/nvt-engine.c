@@ -200,10 +200,14 @@
  *          +0x08 [13:0] the scaled height; +0x0C the frame, [13:0] width
  *          (the line offset), [29:16] height; +0x10 [12:0] the window's y;
  *          +0x14 / +0x58 the result region in the window (y, height /
- *          [10:0] x, [27:16] width; 0: all of it); +0x18 / +0x5C a hole
- *          not written (same layout); +0x1C / +0x60 the scaler's input
- *          crop in the column's part (0: all of it); +0x50 [11:0] the
- *          column's scaled width; +0x54 [12:0] its x in the frame
+ *          [10:0] x, [27:16] width; 0: all of it): where the scaled
+ *          picture goes in it (the vendor kdrv_vpe scales to the region,
+ *          open_kdrv_vpe to the window, the region all of it), written
+ *          only there; +0x18 / +0x5C a hole in the window not written
+ *          (same layout); +0x1C / +0x60 the scaler's input crop in the
+ *          column's part (0: all of it); +0x50 [11:0] the column's
+ *          scaled width; +0x54 [12:0] its window's x in the frame,
+ *          [27:16] its width; +0x10 [29:16] the window's height
  *
  * So a crop is the column's x and width, the processed part's y and
  * height, and the outputs' input crops; a column job writes its part of
@@ -275,6 +279,24 @@
  * so; tiles value 2 / 3 and the H.264 decoder's format 7 are not
  * modelled; the phase (+0x00 [30:16]) is ignored.
  *
+ * async=on (the default) runs the VPE's jobs (work=vpe, NA51103's layout)
+ * off the vCPUs and the big lock.  The fire takes the list's register
+ * writes at once, as before, and keeps a copy of the registers at each
+ * job of it ("next" / end, or the single fire); a worker thread of the
+ * engine's own then does the pixel work of the copies, one fire after
+ * the other in the order they came, reading and writing guest RAM as the
+ * synchronous model did (the worker never takes the big lock for RAM).
+ * The fire completes -- fire bits clear, done-bits set, the line up --
+ * at delay-us after the fire, as before, or when its work is back if
+ * that is later: kdrv_vpe (vendor and open) waits for the interrupt and
+ * times a job out only after seconds.  Under qtest the virtual clock
+ * moves only when the test says so; a job still running at its deadline
+ * is then waited for there, so a test sees the same bytes after the
+ * same clock_step as with async=off, which does the work in the
+ * register write as before.  A reset forgets fires not yet done; a stop
+ * of the VM (savevm, migration) waits for the worker and completes what
+ * it did, so the RAM and the registers saved hold it.
+ *
  * na51090=on is NA51090's kdrv_vpe, done as before from the list's final
  * registers: the window's width in 0x604 [28:16]
  * and its x in 0x604 [11:0], its y in 0x510 [12:0], 14-bit sizes, and
@@ -307,6 +329,12 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
+#include "qemu/thread.h"
+#include "qemu/main-loop.h"
+#include "qemu/queue.h"
+#include "qemu/rcu.h"
 
 #define TYPE_NVT_ENGINE "nvt-engine"
 OBJECT_DECLARE_SIMPLE_TYPE(NvtEngineState, NVT_ENGINE)
@@ -320,6 +348,8 @@ enum {
     WORK_VPE321,
     WORK_DEI,
 };
+
+typedef struct NvtEngineWork NvtEngineWork;
 
 struct NvtEngineState {
     SysBusDevice parent_obj;
@@ -356,7 +386,28 @@ struct NvtEngineState {
     bool na51090;
     bool uv_follows;
     bool nv21;                  /* 4:2:0 chroma pairs Cr first (NV21) */
+    bool async;                 /* work=vpe: jobs on the worker thread */
+    uint32_t threads;           /* VPE filters: bands of rows at once */
     uint32_t jobs;
+
+    /*
+     * async: the worker and its queues.  lock guards todo, done, busy and
+     * quit; the rest belongs to the main loop (the big lock).
+     */
+    QemuThread thread;
+    QemuMutex lock;
+    QemuCond wake;              /* todo has work, or quit */
+    QemuCond idle;              /* a fire's work is done */
+    QSIMPLEQ_HEAD(, NvtEngineWork) todo;
+    QSIMPLEQ_HEAD(, NvtEngineWork) done;
+    QSIMPLEQ_HEAD(, NvtEngineWork) fires;   /* not complete yet, in order */
+    bool busy;                  /* the worker is doing a fire's work */
+    bool quit;
+    QEMUBH *bh;                 /* done has work: take it back */
+    NvtEngineWork *collect;     /* the fire being taken, or NULL */
+    uint32_t nfires;            /* on fires */
+    uint32_t gen;               /* a reset forgets fires of other gens */
+    VMChangeStateEntry *vmse;
 };
 
 #define LL_OP_END           0x0
@@ -426,6 +477,7 @@ static void mem_write(hwaddr a, const void *buf, size_t len)
 }
 
 #include "hw/misc/nvt-sce.h"
+#include "hw/misc/nvt-rows.h"
 #include "nvt-vpe-pix.c.inc"
 
 /*
@@ -533,10 +585,15 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     g_autofree bool *keep = NULL, *ckeep = NULL;
     uint8_t lut[2][256];
 
+    uint32_t ww = (rd(s, o + 0x54) >> 16) & 0xFFF;
+    uint32_t wh = (rd(s, o + 0x10) >> 16) & 0x3FFF;
+
     if (!dw) {
-        dw = (rd(s, o + 0x54) >> 16) & 0xFFF;
+        dw = ww;
     }
-    if (!dw || !dh || !fw || !fh || !dp.base || wx + dw > fw || wy + dh > fh) {
+    ww = ww ? ww : dw;
+    wh = wh ? wh : dh;
+    if (!dw || !dh || !fw || !fh || !dp.base || wx + ww > fw || wy + wh > fh) {
         return;
     }
     if (fmt == 1 || fmt > 5) {
@@ -544,7 +601,17 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
                       s->name, r, fmt);
         return;
     }
-    sub_rect(&rx, &ry, &rw, &rh, dw, dh);
+    /*
+     * The result region is where in the window the scaled picture goes:
+     * the vendor kdrv_vpe scales to it (0x550 = its width) and places it
+     * by it (a 960-wide pattern at x 960 of a 1920 window); open_kdrv_vpe
+     * scales to the window and leaves the region the whole of it.  The
+     * picture is written only inside the region, the hole (window
+     * coordinates too) left alone.
+     */
+    sub_rect(&rx, &ry, &rw, &rh, ww, wh);
+    rw = MIN(rw, dw);
+    rh = MIN(rh, dh);
     if (!pw || !ph) {
         px = py = pw = ph = 0;
     }
@@ -557,25 +624,29 @@ static void nvt_vpe_out(NvtEngineState *s, int r, const VpeBuf *b,
     cv = g_malloc(dw + 2);
     keep = g_malloc0(dw + 2);
     ckeep = g_malloc0(dw + 2);
-    for (y = 0; y < dh; y++) {
-        for (x = 0; x < dw; x++) {
-            /* a pair's chroma from its even pixel, which keeps it */
-            uint32_t xe = x & ~1u;
+    for (y = 0; y < rh; y++) {
+        for (x = 0; x < rw; x++) {
+            /*
+             * a pair's chroma from its even pixel, which keeps it: the
+             * pairs and the byte's plane go by the column in the picture
+             * (the region may start at an odd one)
+             */
+            uint32_t xa = wx + rx + x;
+            uint32_t xe = MAX(xa & ~1u, wx + rx) - (wx + rx);
+            int cp = vpe_pic_cplane(&dp, xa);
 
-            keep[x] = !in_rect(x, y, rx, ry, rw, rh) ||
-                      in_rect(x, y, px, py, pw, ph);
-            ckeep[x] = !in_rect(xe, y, rx, ry, rw, rh) ||
-                       in_rect(xe, y, px, py, pw, ph);
+            keep[x] = in_rect(rx + x, ry + y, px, py, pw, ph);
+            ckeep[x] = in_rect(rx + xe, ry + y, px, py, pw, ph);
             if (!b) {
                 yv[x] = bg & 0xFF;
-                cv[x] = (bg >> (8 * vpe_pic_cplane(&dp, x))) & 0xFF;
+                cv[x] = (bg >> (8 * cp)) & 0xFF;
                 continue;
             }
             yv[x] = lut[0][VB(b, 0, kx + x * kw / dw, ky + y * kh / dh)];
-            cv[x] = lut[1][VB(b, vpe_pic_cplane(&dp, x), kx + xe * kw / dw,
-                              ky + y * kh / dh)];
+            cv[x] = lut[1][VB(b, cp, kx + xe * kw / dw, ky + y * kh / dh)];
         }
-        vpe_put_row(&dp, wy + y, wx, wx + dw, yv, cv, keep, ckeep);
+        vpe_put_row(&dp, wy + ry + y, wx + rx, wx + rx + rw, yv, cv, keep,
+                    ckeep);
     }
 }
 
@@ -1697,6 +1768,7 @@ static void nvt_age_job(NvtEngineState *s)
     AgePic p1, p2, pd;
     AgeCsc c1, c2, co;
     uint32_t x, y, dx, dy;
+    g_autofree uint8_t *s2 = NULL;
 
     age_pic(s, &p1, src1 ? age_in_layout(s, 0x018) : AGE_L_NONE, 0x038,
             l1, h1);
@@ -1724,6 +1796,24 @@ static void nvt_age_job(NvtEngineState *s)
     age_csc(s, 0x024, &c1);
     age_csc(s, 0x06C, &c2);
     age_csc(s, 0x120, &co);
+    /*
+     * Source 2 as it is before the job writes: HDAL's blended copies
+     * (hd_gfx_copy with alpha) name the destination as source 2, and a
+     * 4:2:0 destination's chroma pair written for one pixel must not be
+     * read back as source 2 by the others of its 2x2 block, blended a
+     * second time.  The engine reads ahead of its writes.
+     */
+    if (pic2) {
+        s2 = g_malloc((size_t)dw * dh * 4);
+        for (dy = 0; dy < dh; dy++) {
+            for (dx = 0; dx < dw; dx++) {
+                uint8_t *q = s2 + ((size_t)dy * dw + dx) * 4;
+
+                memset(q, 0, 4);
+                age_get(&p2, dx, dy, q);
+            }
+        }
+    }
     for (dy = 0; dy < dh; dy++) {
         for (dx = 0; dx < dw; dx++) {
             uint8_t raw[4] = { 0 }, cs[3] = { 0 }, cd[3] = { 0 }, out[4];
@@ -1753,7 +1843,7 @@ static void nvt_age_job(NvtEngineState *s)
                 as = raw[3];
             }
             if (pic2) {
-                age_get(&p2, dx, dy, raw);
+                memcpy(raw, s2 + ((size_t)dy * dw + dx) * 4, 4);
                 age_apply(&c2, raw, cd);
                 ad = raw[3];
             } else if (pat) {
@@ -2444,12 +2534,289 @@ static void nvt_dei_job(NvtEngineState *s)
     }
 }
 
+/* ---- asynchronous VPE jobs (async=on) ---- */
+
+/*
+ * One fire's work: a copy of the registers at each of its jobs, and the
+ * engine as the pixel work reads it (its settings -- name, size, NV21 --
+ * copied at the fire, its regs pointer set to each copy in turn).  It is
+ * on the main loop's list of fires from the fire until it completes, and
+ * meanwhile on the worker's todo, then done queue.
+ */
+struct NvtEngineWork {
+    QSIMPLEQ_ENTRY(NvtEngineWork) next;         /* todo / done */
+    QSIMPLEQ_ENTRY(NvtEngineWork) fire_next;    /* fires */
+    uint32_t gen;
+    bool back;                  /* the work is done (main loop) */
+    int64_t deadline;           /* QEMU_CLOCK_VIRTUAL: done at the earliest */
+    GPtrArray *jobs;            /* register copies, s->size bytes each */
+    NvtEngineState view;
+};
+
+static bool nvt_engine_is_async(NvtEngineState *s)
+{
+    return s->async && s->work_kind == WORK_VPE && !s->na51090;
+}
+
+static void nvt_engine_work_free(NvtEngineWork *w)
+{
+    g_ptr_array_free(w->jobs, true);
+    g_free(w);
+}
+
+static void *nvt_engine_worker(void *opaque)
+{
+    NvtEngineState *s = opaque;
+    NvtEngineWork *w;
+    guint i;
+
+    rcu_register_thread();              /* it reads and writes guest RAM */
+    qemu_mutex_lock(&s->lock);
+    for (;;) {
+        while (!s->quit && QSIMPLEQ_EMPTY(&s->todo)) {
+            qemu_cond_wait(&s->wake, &s->lock);
+        }
+        if (s->quit) {
+            break;
+        }
+        w = QSIMPLEQ_FIRST(&s->todo);
+        QSIMPLEQ_REMOVE_HEAD(&s->todo, next);
+        s->busy = true;
+        qemu_mutex_unlock(&s->lock);
+
+        for (i = 0; i < w->jobs->len; i++) {
+            w->view.regs = g_ptr_array_index(w->jobs, i);
+            nvt_vpe_job(&w->view);
+        }
+        w->view.regs = NULL;
+        g_ptr_array_set_size(w->jobs, 0);   /* the copies: done with */
+
+        qemu_mutex_lock(&s->lock);
+        QSIMPLEQ_INSERT_TAIL(&s->done, w, next);
+        s->busy = false;
+        qemu_cond_broadcast(&s->idle);
+        qemu_bh_schedule(s->bh);
+    }
+    qemu_mutex_unlock(&s->lock);
+    rcu_unregister_thread();
+    return NULL;
+}
+
+/*
+ * Complete the fires, in order, whose work is back and whose time has
+ * come; then wait for the next one's time if its work is back too (else
+ * its return calls this again; under qtest its time is when it is
+ * waited for, see nvt_engine_timer).
+ */
+static void nvt_engine_complete(NvtEngineState *s)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    NvtEngineWork *w;
+    bool any = false;
+
+    while ((w = QSIMPLEQ_FIRST(&s->fires)) && w->back && now >= w->deadline) {
+        QSIMPLEQ_REMOVE_HEAD(&s->fires, fire_next);
+        s->nfires--;
+        nvt_engine_work_free(w);
+        any = true;
+    }
+    if (any && !w) {
+        nvt_engine_done(s);
+    } else if (any) {
+        /* a later fire is still out: done, but the engine stays busy */
+        *reg(s, s->sts_reg) |= s->done_bits;
+        nvt_engine_update_irq(s);
+    }
+    if (w && (w->back || qtest_enabled())) {
+        timer_mod(s->timer, w->deadline);
+    }
+}
+
+/* the main loop: the work the worker has done */
+static void nvt_engine_work_back(void *opaque)
+{
+    NvtEngineState *s = opaque;
+    QSIMPLEQ_HEAD(, NvtEngineWork) done = QSIMPLEQ_HEAD_INITIALIZER(done);
+    NvtEngineWork *w;
+
+    qemu_mutex_lock(&s->lock);
+    QSIMPLEQ_CONCAT(&done, &s->done);
+    qemu_mutex_unlock(&s->lock);
+    while ((w = QSIMPLEQ_FIRST(&done))) {
+        QSIMPLEQ_REMOVE_HEAD(&done, next);
+        if (w->gen != s->gen) {
+            nvt_engine_work_free(w);    /* a fire from before a reset */
+        } else {
+            w->back = true;
+        }
+    }
+    nvt_engine_complete(s);
+}
+
+/* wait, without the big lock, until the worker has done all it was given */
+static void nvt_engine_work_drain(NvtEngineState *s)
+{
+    bql_unlock();
+    qemu_mutex_lock(&s->lock);
+    while (s->busy || !QSIMPLEQ_EMPTY(&s->todo)) {
+        qemu_cond_wait(&s->idle, &s->lock);
+    }
+    qemu_mutex_unlock(&s->lock);
+    bql_lock();
+    nvt_engine_work_back(s);
+}
+
+static void nvt_engine_timer(void *opaque)
+{
+    NvtEngineState *s = opaque;
+    NvtEngineWork *w = QSIMPLEQ_FIRST(&s->fires);
+
+    if (!nvt_engine_is_async(s) || !w) {
+        nvt_engine_done(s);
+        return;
+    }
+    if (!w->back && qtest_enabled()) {
+        nvt_engine_work_drain(s);       /* the test's clock: done in time */
+        return;
+    }
+    nvt_engine_complete(s);
+}
+
+/*
+ * At most VPE_ASYNC_FIRES fires out at once (a fire beyond waits for the
+ * worker, without the big lock) and VPE_ASYNC_JOBS register copies a fire
+ * (a list's jobs beyond are not run): host memory for the copies stays
+ * under 4 MiB a fire, 64 MiB in all.
+ */
+#define VPE_ASYNC_FIRES     16
+#define VPE_ASYNC_JOBS      1024
+
+/* a fire: the jobs its list (or the single fire) programs, then the work */
+static void nvt_engine_work_begin(NvtEngineState *s)
+{
+    NvtEngineWork *w = g_new0(NvtEngineWork, 1);
+
+    w->jobs = g_ptr_array_new_with_free_func(g_free);
+    s->collect = w;
+}
+
+static void nvt_engine_work_submit(NvtEngineState *s)
+{
+    NvtEngineWork *w = s->collect;
+
+    s->collect = NULL;
+    s->jobs++;
+    w->gen = s->gen;
+    w->deadline = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)s->delay_us * SCALE_US;
+    QSIMPLEQ_INSERT_TAIL(&s->fires, w, fire_next);
+    s->nfires++;
+    if (QSIMPLEQ_FIRST(&s->fires) == w) {
+        timer_mod(s->timer, w->deadline);
+    }
+    qemu_mutex_lock(&s->lock);
+    w->view = *s;               /* the settings; the worker's fields as well */
+    w->view.regs = NULL;
+    QSIMPLEQ_INSERT_TAIL(&s->todo, w, next);
+    qemu_cond_signal(&s->wake);
+    qemu_mutex_unlock(&s->lock);
+    if (s->nfires > VPE_ASYNC_FIRES && !qemu_thread_is_self(&s->thread)) {
+        /*
+         * a backlog (kdrv_vpe waits for each fire): let the worker catch
+         * up -- unless this is the worker's own DMA into the registers.
+         * The fire is on both lists first, so the order holds.
+         */
+        nvt_engine_work_drain(s);
+    }
+}
+
+/* a reset: fires not yet done are forgotten (work out comes back to none) */
+static void nvt_engine_work_reset(NvtEngineState *s)
+{
+    NvtEngineWork *w;
+
+    if (!s->bh) {
+        return;
+    }
+    s->gen++;
+    qemu_mutex_lock(&s->lock);
+    while ((w = QSIMPLEQ_FIRST(&s->todo))) {
+        QSIMPLEQ_REMOVE_HEAD(&s->todo, next);
+        w->back = true;                 /* not the worker's any more */
+    }
+    /*
+     * off the fire list before the big lock is let go: the ones still the
+     * worker's (busy, done) are freed when back, by their generation
+     */
+    while ((w = QSIMPLEQ_FIRST(&s->fires))) {
+        QSIMPLEQ_REMOVE_HEAD(&s->fires, fire_next);
+        if (w->back) {
+            nvt_engine_work_free(w);
+        }
+    }
+    s->nfires = 0;
+    if (s->busy && !qemu_thread_is_self(&s->thread)) {
+        /* the fire the worker is on writes guest RAM: wait for it */
+        qemu_mutex_unlock(&s->lock);
+        bql_unlock();
+        qemu_mutex_lock(&s->lock);
+        while (s->busy) {
+            qemu_cond_wait(&s->idle, &s->lock);
+        }
+        qemu_mutex_unlock(&s->lock);
+        bql_lock();
+    } else {
+        qemu_mutex_unlock(&s->lock);
+    }
+}
+
+static void nvt_engine_vm_state(void *opaque, bool running, RunState state)
+{
+    NvtEngineState *s = opaque;
+
+    if (!running) {
+        nvt_engine_work_drain(s);
+    }
+}
+
+/*
+ * Saving: the fires' work is in RAM (the VM stop drained the worker), but
+ * the stream has one timer, not the list of fires: they complete now.
+ */
+static int nvt_engine_pre_save(void *opaque)
+{
+    NvtEngineState *s = opaque;
+    NvtEngineWork *w;
+    bool any = false;
+
+    if (!s->bh) {
+        return 0;
+    }
+    nvt_engine_work_back(s);
+    while ((w = QSIMPLEQ_FIRST(&s->fires)) && w->back) {
+        QSIMPLEQ_REMOVE_HEAD(&s->fires, fire_next);
+        s->nfires--;
+        nvt_engine_work_free(w);
+        any = true;
+    }
+    if (any && !w) {
+        timer_del(s->timer);
+        nvt_engine_done(s);
+    }
+    return 0;
+}
+
 /* the job a list or a single fire has programmed */
 static void nvt_engine_job(NvtEngineState *s)
 {
     switch (s->work_kind) {
     case WORK_VPE:
-        if (!s->na51090) {
+        if (s->collect && s->collect->jobs->len >= VPE_ASYNC_JOBS) {
+            qemu_log_mask(LOG_GUEST_ERROR, "%s: over %u jobs in a fire, the "
+                          "rest not run\n", s->name, VPE_ASYNC_JOBS);
+        } else if (s->collect) {
+            g_ptr_array_add(s->collect->jobs, g_memdup2(s->regs, s->size));
+        } else if (!s->na51090) {
             nvt_vpe_job(s);
         }
         break;
@@ -2709,6 +3076,9 @@ static void nvt_engine_write(void *opaque, hwaddr offset, uint64_t value,
             *reg(s, list ? AGE_LL_STS : AGE_STS) |=
                 list ? AGE_LL_BUSY : AGE_STS_BUSY;
         }
+        if (nvt_engine_is_async(s)) {
+            nvt_engine_work_begin(s);
+        }
         if (list) {
             nvt_engine_run_ll(s);
             if (s->ll_active_reg) {
@@ -2720,7 +3090,11 @@ static void nvt_engine_write(void *opaque, hwaddr offset, uint64_t value,
         if (s->work_kind == WORK_VPE && s->na51090) {
             nvt_engine_scale_na51090(s);
         }
-        nvt_engine_start(s);
+        if (s->collect) {
+            nvt_engine_work_submit(s);
+        } else {
+            nvt_engine_start(s);
+        }
     } else if (s->single_mask && offset == s->single_reg &&
                (val & s->single_mask)) {
         if (s->work_kind == WORK_AGE) {
@@ -2751,6 +3125,7 @@ static void nvt_engine_reset(DeviceState *dev)
     NvtEngineState *s = NVT_ENGINE(dev);
 
     timer_del(s->timer);
+    nvt_engine_work_reset(s);
     memset(s->regs, 0, s->size);
     s->age_irq = false;
     s->osg_rot_valid = false;
@@ -2796,7 +3171,39 @@ static void nvt_engine_realize(DeviceState *dev, Error **errp)
     memory_region_init_io(&s->iomem, OBJECT(dev), &nvt_engine_ops, s,
                           s->name ? s->name : TYPE_NVT_ENGINE, s->size);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_engine_done, s);
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, nvt_engine_timer, s);
+    if (nvt_engine_is_async(s)) {
+        qemu_mutex_init(&s->lock);
+        qemu_cond_init(&s->wake);
+        qemu_cond_init(&s->idle);
+        QSIMPLEQ_INIT(&s->todo);
+        QSIMPLEQ_INIT(&s->done);
+        QSIMPLEQ_INIT(&s->fires);
+        s->bh = qemu_bh_new(nvt_engine_work_back, s);
+        s->vmse = qemu_add_vm_change_state_handler(nvt_engine_vm_state, s);
+        qemu_thread_create(&s->thread, s->name ? s->name : TYPE_NVT_ENGINE,
+                           nvt_engine_worker, s, QEMU_THREAD_JOINABLE);
+    }
+}
+
+static void nvt_engine_unrealize(DeviceState *dev)
+{
+    NvtEngineState *s = NVT_ENGINE(dev);
+
+    if (s->bh) {
+        qemu_mutex_lock(&s->lock);
+        s->quit = true;
+        qemu_cond_signal(&s->wake);
+        qemu_mutex_unlock(&s->lock);
+        qemu_thread_join(&s->thread);
+        nvt_engine_work_reset(s);
+        nvt_engine_work_back(s);        /* frees what came back */
+        qemu_del_vm_change_state_handler(s->vmse);
+        qemu_bh_delete(s->bh);
+        s->bh = NULL;
+    }
+    timer_free(s->timer);
+    g_free(s->regs);
 }
 
 static void nvt_engine_init(Object *obj)
@@ -2830,12 +3237,15 @@ static const Property nvt_engine_properties[] = {
     DEFINE_PROP_BOOL("na51090", NvtEngineState, na51090, false),
     DEFINE_PROP_BOOL("uv-follows", NvtEngineState, uv_follows, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtEngineState, nv21, false),
+    DEFINE_PROP_BOOL("async", NvtEngineState, async, true),
+    DEFINE_PROP_UINT32("threads", NvtEngineState, threads, 4),
 };
 
 static const VMStateDescription vmstate_nvt_engine = {
     .name = TYPE_NVT_ENGINE,
     .version_id = 3,
     .minimum_version_id = 1,
+    .pre_save = nvt_engine_pre_save,
     .fields = (const VMStateField[]) {
         VMSTATE_VBUFFER_UINT32(regs, NvtEngineState, 1, NULL, size),
         VMSTATE_TIMER_PTR(timer, NvtEngineState),
@@ -2850,6 +3260,7 @@ static void nvt_engine_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->realize = nvt_engine_realize;
+    dc->unrealize = nvt_engine_unrealize;
     device_class_set_legacy_reset(dc, nvt_engine_reset);
     device_class_set_props(dc, nvt_engine_properties);
     dc->vmsd = &vmstate_nvt_engine;

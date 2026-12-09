@@ -521,6 +521,17 @@ static char *na51068_board, *na51068_eeprom_file, *na51068_rtc;
 static char *na51068_es8310, *na51068_ahd;
 static uint32_t na51068_ahd_cameras = 1;    /* chip k's camera n: bit 4k + n */
 static uint32_t na51068_ahd_xcap;           /* 0: the board's */
+static bool na51068_venc_fast;              /* venc-fast=on */
+
+static bool na51068_venc_fast_get(Object *obj, Error **errp)
+{
+    return na51068_venc_fast;
+}
+
+static void na51068_venc_fast_set(Object *obj, bool value, Error **errp)
+{
+    na51068_venc_fast = value;
+}
 
 static void na51068_u32_prop(Object *obj, Visitor *v, const char *name,
                              void *opaque, Error **errp)
@@ -587,6 +598,11 @@ static void na51068_board_props(ObjectClass *oc, const char *boards)
         "the AHD decoders' inputs with a camera: bit 4 * chip + channel "
         "(default 1: chip 0's channel 0, VCAP channel 0); the format is "
         "the model's (-global nvp6158.format=, 0x31 AHD 1080p25)");
+    object_class_property_add_bool(oc, "venc-fast", na51068_venc_fast_get,
+                                   na51068_venc_fast_set);
+    object_class_property_set_description(oc, "venc-fast",
+        "H.26x encoder: code the IDRs, every other picture filler data "
+        "(default off: every picture coded)");
     object_class_property_add(oc, "ahd-xcap", "uint32", na51068_u32_prop,
                               na51068_u32_prop, NULL, &na51068_ahd_xcap);
     object_class_property_set_description(oc, "ahd-xcap",
@@ -1155,6 +1171,7 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
     qdev_prop_set_uint32(dev, "size", 0x2000);
     /* SCE sources: the stand-in nvt-vcap316 / VPE321 write (nvt-sce.h) */
     qdev_prop_set_bit(dev, "sce-standin", true);
+    qdev_prop_set_bit(dev, "venc-fast", na51068_venc_fast);
     object_property_add_child(OBJECT(machine), "venc", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51068_VENC_BASE, 1);

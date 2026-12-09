@@ -521,6 +521,8 @@ struct NvtMachineState {
     char *lens;
     bool no_rtc_crystal;
     OnOffAuto aarch32;          /* NA51103: the firmware's execution state */
+    bool venc_no_alias;         /* NA51103: venc-alias=off */
+    bool venc_fast;             /* venc-fast=on: P pictures filler */
     char *ahd;                  /* NA51103: the AHD receiver on I2C 1 */
     uint8_t ahd_cameras;        /* its channels with a camera, a bit each */
     NvtFlashState *flash;
@@ -4304,7 +4306,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     /* the A53s; one more CPU slot is the real loader's boot core */
     unsigned int smp_cpus = MIN(machine->smp.cpus, m->a53s);
     qemu_irq pic[NA51103_NUM_SPI];
-    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb;
+    DeviceState *gic, *dev, *gpio, *i2c[ARRAY_SIZE(na51103_i2c)], *arb, *cg;
     NvtXmChips xc;
     SysBusDevice *gicbus;
     ARMCPU *cpu[4];
@@ -4478,6 +4480,7 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     qdev_prop_set_uint8(dev, "layout", m->cg_layout);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, NA51103_CG_BASE, 1);
+    cg = dev;
 
     /* Twelve words per GPIO array, so DIR/SET/CLR at 0x30/0x60/0x90 */
     dev = qdev_new("nvt-gpio");
@@ -4744,24 +4747,78 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
      * The H.26x encoder ("nvt,venc", kdrv_venc): nvt-media's "venc", a
      * later revision of NA51089's engine that runs link lists (nvt-media.c)
      * and codes with nvt-h26x.c.  NA51090 has a second ("nvt,venc2").
+     *
+     * NA51103's window (the tree's 0x8000 at 0xF0500000) is NA51068's: a
+     * wrapper at 0 and the codec at +0x3000.  The vendor kdrv_venc (the
+     * NBD80N32RA-KL-V3's and AHB80N04R-MH-V3's AArch32 builds, the
+     * NBD80N36RA-KL-V3's AArch64 one) keeps window + 0x3000 as the codec
+     * in h26x_open and only initialises the wrapper (h26x_init_wrapper:
+     * 0x000 = 0x1000, 0x014 = 0x1F, 0x020 = 0x1000, read back for its log;
+     * nothing polls it), so the codec model sits at +0x3000.  The open
+     * driver (opennovatek's open_kdrv_venc, up to int-na51103-arm64)
+     * drives the codec at the window's start instead: venc-alias=on (the
+     * default) has the codec's registers answer there too, which the
+     * vendor's three wrapper writes leave as they found them (no start, no
+     * reset; the job count and interrupt enable the vendor writes again
+     * before each job).  venc-alias=off puts the wrapper there, storage,
+     * as on the chip.  NA51090's window stays as it was (codec at 0):
+     * its kdrv_venc has not been read.
      */
     for (n = 0; n < 2; n++) {
         NvtA64Blk e = n ? m->venc2
                         : (NvtA64Blk){ NA51103_IO(0x00500000), 7 };
+        hwaddr codec = m->media_na51090 ? 0 : 0x3000;
 
         if (!e.base) {
             continue;
         }
         dev = qdev_new("nvt-media");
         qdev_prop_set_string(dev, "engine", "venc");
+        /*
+         * the register file stays 0x8000 bytes, the size migration streams
+         * from before the move carry; its first 0x8000 - codec show at
+         * +codec
+         */
         qdev_prop_set_uint32(dev, "size", 0x8000);
         /* SCE sources: the stand-in nvt-vcap316 writes (nvt-sce.h) */
         qdev_prop_set_bit(dev, "sce-standin", true);
+        qdev_prop_set_bit(dev, "venc-fast", nms->venc_fast);
         object_property_add_child(OBJECT(machine), n ? "venc2" : "venc",
                                   OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e.base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e.irq]);
+        if (!codec) {
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e.base, 1);
+            continue;
+        }
+        {
+            MemoryRegion *at = g_new(MemoryRegion, 1);
+
+            memory_region_init_alias(at, OBJECT(machine),
+                                     n ? "venc2-codec" : "venc-codec",
+                                     sysbus_mmio_get_region(
+                                         SYS_BUS_DEVICE(dev), 0),
+                                     0, 0x8000 - codec);
+            memory_region_add_subregion_overlap(get_system_memory(),
+                                                e.base + codec, at, 1);
+        }
+        if (nms->venc_no_alias) {
+            dev = qdev_new("hisi-regbank");
+            qdev_prop_set_uint32(dev, "size", codec);
+            qdev_prop_set_string(dev, "name", "nvt-venc-wrapper");
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e.base, 1);
+        } else {
+            MemoryRegion *alias = g_new(MemoryRegion, 1);
+
+            memory_region_init_alias(alias, OBJECT(machine),
+                                     n ? "venc2-at-0" : "venc-at-0",
+                                     sysbus_mmio_get_region(
+                                         SYS_BUS_DEVICE(dev), 0),
+                                     0, codec);
+            memory_region_add_subregion_overlap(get_system_memory(), e.base,
+                                                alias, 1);
+        }
     }
 
     dev = qdev_new("nvt-lcd300");
@@ -4865,6 +4922,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
 
             qdev_prop_set_string(dai, "tx-file", f);
         }
+        /* its clock: the CG's DAI divider n (the tree's order) */
+        object_property_set_link(OBJECT(dai), "cg", OBJECT(cg), &error_fatal);
+        qdev_prop_set_uint32(dai, "cg-dai", n);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dai), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dai), 0, na51103_dais[n].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dai), 0, pic[na51103_dais[n].irq]);
@@ -4922,6 +4982,26 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
     if (!machine->kernel_filename && nms->flash_file && !rom) {
         nvt_flash_boot(nms->flash, machine->ram_size, !a32);
     }
+}
+
+static bool nvt_machine_get_venc_alias(Object *obj, Error **errp)
+{
+    return !NVT_MACHINE(obj)->venc_no_alias;
+}
+
+static void nvt_machine_set_venc_alias(Object *obj, bool value, Error **errp)
+{
+    NVT_MACHINE(obj)->venc_no_alias = !value;
+}
+
+static bool nvt_machine_get_venc_fast(Object *obj, Error **errp)
+{
+    return NVT_MACHINE(obj)->venc_fast;
+}
+
+static void nvt_machine_set_venc_fast(Object *obj, bool value, Error **errp)
+{
+    NVT_MACHINE(obj)->venc_fast = value;
 }
 
 static void nvt_machine_get_aarch32(Object *obj, Visitor *v,
@@ -5084,6 +5164,23 @@ static void nvt_a64_class_props(ObjectClass *oc)
         "NA51103: run the firmware in AArch32 on Cortex-A7s (loader, "
         "U-Boot and kernel, as Xiongmai's NT98331 / NT98332 V3 boards do); "
         "auto (default): when the flash's device tree names an _a32 U-Boot");
+
+    object_class_property_add_bool(oc, "venc-fast",
+                                   nvt_machine_get_venc_fast,
+                                   nvt_machine_set_venc_fast);
+    object_class_property_set_description(oc, "venc-fast",
+        "H.26x encoder: code the IDRs, every other picture filler data "
+        "(default off: every picture coded); for long runs of "
+        "firmware coding several 1080p streams, which the serial engine "
+        "cannot code at their rate");
+    object_class_property_add_bool(oc, "venc-alias",
+                                   nvt_machine_get_venc_alias,
+                                   nvt_machine_set_venc_alias);
+    object_class_property_set_description(oc, "venc-alias",
+        "NA51103: the H.26x encoder's codec registers (window + 0x3000, "
+        "where the vendor kdrv_venc drives them) also at the window's start, "
+        "where open_kdrv_venc drives them (default on); off: the wrapper "
+        "there, as on the chip");
 }
 
 #define DEFINE_NVT_A64_MACHINE(namestr, tag, config)                 \

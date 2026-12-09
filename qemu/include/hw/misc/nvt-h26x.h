@@ -37,6 +37,24 @@ void nvt_h26x_set_rec_flag(NvtH26x *h, bool on);
 void nvt_h26x_set_rebuild(NvtH26x *h, bool on);
 
 /*
+ * venc-fast (the machines' option, nvt-media's venc-fast): IDRs coded for
+ * real, every other picture filler data (no slice: decoders show the
+ * IDRs).
+ * The engine is serial and x265 codes a 1080p P picture in about
+ * 80..120 ms under TCG, so a firmware's several 1080p streams at 30 fps
+ * are out of reach with every picture coded; this trades the P pictures'
+ * content for throughput (long stock-App runs).
+ */
+void nvt_h26x_set_fast(NvtH26x *h, bool on);
+
+/*
+ * NA51103 / NA51068's engine: the OSD windows and privacy masks of the
+ * picture registers from 0x400 (regs must reach 0xAD4) are blended into
+ * the source before it is coded (default off).
+ */
+void nvt_h26x_set_osd(NvtH26x *h, bool on);
+
+/*
  * NA51068: a compressed (SCE) source is the nvt-sce.h stand-in its
  * capture and VPE321 write (default off: NA51103's plain picture).
  */

@@ -14,4 +14,7 @@
  */
 unsigned nvt_cg_audio_rate(DeviceState *cg);
 
+/* NA51103: DAI dai's clock in Hz (256 x fs for a master) */
+uint64_t nvt_cg_dai_clock(DeviceState *cg, unsigned dai);
+
 #endif

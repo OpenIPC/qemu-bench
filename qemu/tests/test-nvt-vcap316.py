@@ -201,7 +201,8 @@ def test_tick_and_timers(v):
     check('DMA stop requests answered', v.r(0x6618) & 0x40404, 0x40404)
     v.w(0x6618, 0x40404)
     v.w(0x6404, 0)
-    check('capability', v.r(0x67DC), 0x00401044 if NA68 else 0x00400844)
+    check('capability: 4 VIs, mask windows, every path scales (bits 7:4)',
+          v.r(0x67DC), 0x004010F4 if NA68 else 0x004008F4)
 
 
 def frame_list(v, ch, p, normal, upd, park, tail, addr, skip, uvofs, subch,
@@ -429,6 +430,22 @@ def test_lli(v):
           (v.qt.read(A[12], 4), v.r(0x663C) >> 12 & 1,
            v.qt.read(A[4], 1) != b'\xee', v.r(0x663C) >> 4 & 1),
           (b'\xee' * 4, 0, True, 1))
+
+    # the vendor tasklet's update lists also write 1 << ch to 0x6668 /
+    # 0x666C; with the 24 masks 0x6500..0x655C all set (as the vendor
+    # driver leaves them) that holds no interrupt: only 0x6600..0x665C have
+    # masks (the stock AHB80N04R-MH-V3 App sat in the IRQ handler for good)
+    for m in range(0x6500, 0x6560, 4):
+        v.w(m, 0xFFFFFFFF)
+    frame_list(v, 4, 0, 0x130, 0x140, 0x121, 0x122, A[4], 0, 0, 0x0002,
+               16, 2)
+    v.slot(0x143, 1 << 4, ctrl_reg(2, 4, 0xF, 0x6668))
+    v.slot(0x144, 0, ctrl_ptr(4, 4, 0, LLI + 0x122 * 8))
+    v.step_until(lambda: v.rw16(4 * STRIDE + L(0x238)) == 0x122 * 8)
+    check('an update list sets 0x6668: polled, SPI %d stays low' % SPI,
+          (v.r(0x6668), v.pending()), (1 << 4, False))
+    v.w(0x6668, 0xFFFFFFFF)
+    v.step(2 * FRAME_NS)
     v.w(0x6408, 1 << ch)
 
 
@@ -1584,6 +1601,35 @@ def test_tp2830_capture(qemu, qemu_arm):
     na51068(False)
 
 
+def test_async(qemu):
+    """The paths' pixel work on nvt-vcap316's worker (async=on, the
+    default) writes the same bytes as in the field's timer (async=off):
+    the link-list, MD and pipeline tests' frames (4:2:2, 4:2:0, SCE,
+    borders, interlaced fields, masks, scaling, range conversion), their
+    STATUS slots and MD buffers, run under each."""
+    global failures
+    print('nvt-vcap316: the pixel work off the big lock, the same bytes')
+    dumps = []
+    for extra in ([], ['-global', 'nvt-vcap316.async=off']):
+        qt = QTest(qemu, 'nt98331', extra)
+        try:
+            v = Vcap(qt)
+            test_tick_and_timers(v)
+            test_lli(v)
+            test_md(v)
+            test_pipeline(v)
+            dumps.append((qt.read(BUF, 0x80000),
+                          qt.read(V + LLI, 0x1000),
+                          [v.r(o) for o in range(0x6600, 0x6680, 4)]))
+        finally:
+            qt.close()
+    check('async on and off: frames and MD buffers (512 KiB), LLI slots, '
+          'flags byte-identical',
+          [dumps[0][k] == dumps[1][k] for k in range(3)], [True] * 3)
+    check('the frames were written (not all zero)',
+          dumps[0][0].count(0) < len(dumps[0][0]), True)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default='./qemu-src/build/qemu-system-aarch64')
@@ -1628,6 +1674,7 @@ def main():
     test_ahd68(args.qemu_arm)
     test_ahd68_ports(args.qemu_arm)
     test_tp2830_capture(args.qemu, args.qemu_arm)
+    test_async(args.qemu)
     print('%d failure(s)' % failures)
     sys.exit(1 if failures else 0)
 

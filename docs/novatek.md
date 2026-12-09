@@ -3008,7 +3008,12 @@ runs libgm2d's command lists -- fills, lines, pixels, blits with
 rotation, scaling and format conversion -- and writes the SSCA's
 registers from them; the SSCA (`0xFD500000`, SPI 28, `nvt-engine`
 work=ssca uv-follows=on, `/machine/ssca`) scales (the open driver's
-`docs/gm2d.md`).
+`docs/gm2d.md`). A draw's colour (`0x2C`) is RGBA8888, R in [31:24], A
+in [7:0], as the SDK's libgm2d writes it (its lists, recorded through
+`/proc/gm2d/dm_buf_flag`: HDAL ARGB8888 `0x80123456` as `0x12345680`,
+an ARGB1555 pixel `0x1F00` as `0x38C00000`); the model read it as ARGB
+before, so the SDK library's solid rectangles and lines came out in the
+wrong colours.
 
 The DEI321 runs dei321_drv's link lists (`0x180`, CTRL bit 31; STATUS
 `0x1C` bits 0 and 2 set at the end, written back to clear, the line high
@@ -3971,10 +3976,42 @@ Five DAIs, from the HDAL's `kdrv_audioio/nvt_audio.ko` (not stripped).
 After enabling a DMA the record and playback paths poll the "load done"
 status (`+0xC4` [19:0]) for a second; when it timed out, the HDAL's own
 watchdog (`gs`) took the media stack down. The model takes the queued
-buffers on a DMA enable and completes them on a timer at a nominal 8 kHz
-16-bit, RX buffers filled with silence. Registers are in the file header.
+buffers on a DMA enable and completes them on a timer at the DAI's sample
+rate, RX buffers filled with silence. Registers are in the file header.
+A master DAI's rate is its clock over 256: PLL12 (368.64 MHz) over the
+CG's divider for it (`0x58` bytes 0..3 for the first four DAIs, `0x5C`
+byte 0 for the fifth; `clk_set_rate()` programs it: the vendor's 8 kHz
+I2S `0xB3`, 48 kHz HDMI `0x1D`); a slave's clocks come from the codec,
+which is not modelled, so it runs at the nominal 8 kHz the boards' codecs
+use. A buffer lasts as long as FMTCFG's format makes it (sample size,
+mono or stereo; a multi-channel record buffer holds one slot). Before, all
+of them ran at 8 kHz 16-bit mono: 48 kHz stereo HDMI played six times
+slower than real time and a stop could outwait the vendor's 5 s callback.
+
+The receiver stops with its DMA: CTRL bit 6 (RX DMA) going off takes bit
+14 (RX) off too. The vendor's record stop writes only bit 6 off (0x4041 ->
+0x4001) and its next `aud_record_rx` refuses while bit 14 reads 1
+("already record"); with the bit kept, every recording after the first of
+a boot got nothing (INFERRED that the chip clears it; open_nvt_audio
+clears both itself).
 The per-DMA done/load registers (`+0xC0`, `+0xC4`) use the vendor ISR's
-numbering: bit 0 playback (TX ch 0), bit *k* + 1 record channel *k*.
+numbering: bit 0 playback (TX ch 0), bit *n* + 1 record slot *n*.
+
+On DAI0 and DAI1 the vendor module plays through the multi-channel DMA:
+`aud_playback_tx1()` queues TX1's buffers on channel 0 (`+0x200` /
+`+0x210`, `+0x208` in use) and records slot *n* on channel *n* + 1
+(EXACT). A TX DMA enable (CTRL bit 4) with `+0x110` unset and `+0x210`
+set makes channel 0 TX1's until a reset; open_nvt_audio plays through
+`+0x100` and records slot *k* on channel *k*, which stays as it was.
+Before, the vendor stack's DAI0 playback never completed ("TX Wait for
+audio callback timeout"): the model played only `+0x100`. Also from the
+vendor's polls: TX1 / TX2 taking a buffer raise INTSTATUS bits 4 / 5 and
+the single RX buffer bit 6 (DAI2..4's TX start waited a second for bit
+4), and I2SCONFIG (`+0x08`) bit 12, "clock ratio match", reads 1 for a
+slave (bit 0): without it `aud_get_config_rx` / `_tx1` refuse an I2S
+slave and kflow_audio's FD_OPEN fails ("clk ratio not match", the
+AHB80N04R-MH-V3's 16-slot TDM DAI1). That a slave matches is INFERRED:
+there is no codec to give it other clocks.
 
 There is no codec and no host audio; the samples go to and come from
 files and a tone, as on NA51068's FTSSP010s:
@@ -3984,8 +4021,8 @@ files and a tone, as on NA51068's FTSSP010s:
   HDAL's playback engine 0x700*n*; 4 is HDMI), as the guest laid it out (16-bit little-endian, the device's
   channels interleaved);
 - `-global nvt-dai.tone-hz=F`: recording is a tone instead of silence,
-  TDM slot *k* (multi-channel buffer *k*) at F × (*k* + 1) Hz, amplitude
-  0x2000, sampled at the nominal 8 kHz with its phase running on across
+  TDM slot *k* at F × (*k* + 1) Hz, amplitude
+  0x2000, sampled at the DAI's rate with its phase running on across
   buffers.
 
 The two paths the vendor module has code for but its kflow never uses
@@ -4108,6 +4145,31 @@ list at `+0x300`, status `+0x400`, enable `+0x404`. Without a completion the
 job manager's `em_putjob` timed out ("Scaler putjob not response!") and the
 HDAL panicked.
 
+The VPE's pixel work runs off the vCPUs and the big lock (`async`, on by
+default): the fire runs the list's register writes and keeps a copy of
+the registers at each job, and a worker thread of the engine scales,
+filters and writes the pictures, fire after fire in order. The fire
+completes at its time (1 ms, `delay-us`) or when its work is back if that
+is later; the drivers wait for the interrupt and time out only after
+seconds. Under qtest a job still running at its time is waited for there,
+and a VM stop (savevm, migration) waits for the worker, so the RAM and
+registers saved hold its result. `-global nvt-engine.async=off` does the
+work in the register write, as before; the two write the same bytes
+(test-novatek's `test_na51103_vpe_async`). Before, a vCPU did a VPE job
+inside its MMIO write holding the big lock, and the stock
+AHB80N04R-MH-V3 App's start-up had a vCPU in a VPE job in 56 of 88
+samples of every QEMU thread, the other vCPU and the main loop waiting.
+
+The MRNR, TMNR and sharpening filters of a job (both VPEs) work in bands
+of rows on threads of their own (`threads`, 4 by default; a band is 16
+rows at least): each output row comes from a copy of the plane before,
+and TMNR's dither fractions are drawn first, row by row from the
+xorshift each set of rows uses, as one pass draws them. Any number of
+threads writes the same bytes (`test_na51103_vpe_async`, threads 1, 4
+and 7). On the stock AHB80N04R-MH-V3 App the live view's 640x512 jobs
+had taken 13 ms of MRNR, 21 ms of TMNR and 3 ms of sharpening on one
+thread, and the VPE worker was 80-90% busy.
+
 ### JPEG, hardware copy, OSG, H.26x encoder
 
 These are the HDAL's support engines. The firmware sets them up at boot
@@ -4161,10 +4223,29 @@ read with Ghidra.
   - The interrupt is the sync tick: `0x664C` bit 16 every
     (`0x6468` + 1) / 12 MHz, held while `0x6400` bit 3 is set, raised on
     SPI 4 once `0x654C` bit 16 is unmasked. Flags `0x6600..0x667C` and
-    `0x6718` clear when written with 1.
+    `0x6718` clear when written with 1. Only `0x6600..0x665C` have masks
+    (`0x6500..0x655C`, all that the vendor `vcap_dev_set_reg_default`
+    sets) and can raise SPI 4; the words above are polled, among them
+    `0x6668` / `0x666C`, which the vendor update lists set.
+  - The paths' pixel work runs off the vCPUs and the big lock (`async`,
+    on by default): at a field's end its timer takes a copy of the
+    registers and path state, and a worker thread of the device renders,
+    scales and writes the paths' lines; the frame end (STATUS slots,
+    `0x663C`, MD, the next loads) follows when the work is back, a few
+    milliseconds late -- the driver polls the flags at its sync tick. A
+    channel whose last frame is still out skips the next. Under qtest a
+    field's work is waited for at its time, and a VM stop waits for the
+    worker. `-global nvt-vcap316.async=off` does the work in the timer;
+    the two write the same bytes (test-nvt-vcap316's `test_async`).
   - `0x6704` counts at 12 MHz / (`0x6458` + 1) from the `0x645C` preset
     (ms with the driver's divider). `0x6404` bit 28 (single fire) reads
     0; its DMA stop requests (bits 8..10) set `0x6618` bits 2/10/18.
+  - `0x67DC` (capability, read once by the vendor
+    `vcap_dev_config_hw_capability`) reads 4 VIs in bits 23:20, the
+    mask windows in 12:8, a bit a path that scales in 7:4 (all four) and
+    4 scalers in 3:0. The vendor LLI tasklet keeps bits 7:4 and refuses a
+    path's job whose output size differs from its input unless the path's
+    bit is set ("ch#N-pP not support scalling").
   - Frames: each channel enabled in `0x6408` (with `0x6404` bit 24) runs
     at its input's rate (below); at a frame end the frames in flight
     complete and every path loads its next. Loading runs the
@@ -4344,7 +4425,12 @@ read with Ghidra.
     "src" (`0x10001000`), or "dst" (`0x01000100`) for a fill. `0x100`,
     `0x108`..`0x114` (blend options, constants) and the low bits of each
     factor byte are ignored. A 4:2:0 destination takes the chroma of
-    each 2 × 2 block's top-left pixel.
+    each 2 × 2 block's top-left pixel. Source 2 is read as it was before
+    the job writes: HDAL's blended copy (`hd_gfx_copy` with alpha) names
+    the destination as source 2, and a chroma pair written for a block's
+    first pixel is not read back for the other three (it was, and blended
+    them a second time: 629 of 3072 luma samples of the libhdal agent's
+    ARGB1555-over-YUV420 copy off on both stacks).
 - **IR remote** (`nvt-ir`; `nvt_ir_fr.c` in the NS02501 SDK kernel, which
   the NVRs' kernels carry):
   - `CTRL` at `0x00` (bit 0 enable, bit 7 repeat detect, [22:16] length);
@@ -4363,6 +4449,18 @@ read with Ghidra.
     link lists (`h26xEnc_wrapLLCmd`). Source, reconstruction, bitstream,
     NAL list, `FUNC_CFG` and size are therefore where `nvt-h26x.c` reads
     them.
+  - **The window.** The tree's `venc@f0500000` (0x8000) is NA51068's
+    layout: a wrapper at 0 and the codec at `+0x3000`. The vendor
+    `kdrv_venc` (NBD80N32RA-KL-V3 and AHB80N04R-MH-V3 AArch32,
+    NBD80N36RA-KL-V3 AArch64) takes window + 0x3000 as the codec in
+    `h26x_open`; its `h26x_init_wrapper` writes `0x000` = 0x1000,
+    `0x014` = 0x1F, `0x020` = 0x1000 and polls nothing there. With the
+    codec modelled at 0 only, the vendor driver's starts went nowhere and
+    no vendor encode ever finished. The model's codec is at `+0x3000`;
+    `-M nt98331/nt98332,venc-alias=on` (the default) has it answer at 0
+    too, for opennovatek's `open_kdrv_venc` (up to `int-na51103-arm64`),
+    which drives it there; `venc-alias=off` puts storage for the wrapper
+    at 0, as on the chip. Offsets below are the codec's.
   - **Moved registers.** The interrupt enable is `0x020`, the image's
     first word. The report, in NA51089's order (length at `+0x18`), is at
     `0xD14`. `0xD08`, with `0xD00` [15:8] = 0, is the bitstream pointer:
@@ -4378,7 +4476,11 @@ read with Ghidra.
     - op F ends the job, its next word the next job's list.
 
     The model codes a picture at its job's op 2, and raises finish (`0x004`
-    bit 0) after the last job, or buffer full (bit 12).
+    bit 0) after the last job, or buffer full (bit 12). The vendor
+    `kdrv_venc` puts each job's report over the end of its own list (the
+    op 2 word, its address, the F and its next list are report words
+    4..7), so the model reads a job's F and next list at its op 2, before
+    the report goes out, and ends the job with those.
   - **Pictures** are NA51089's (`nvt-h26x.c`): with x264 / x265 built in,
     real slices under the driver's parameter sets and slice headers (its
     BSDMA list, as on NA51089), else filler slices. The driver
@@ -4391,7 +4493,39 @@ read with Ghidra.
     (luma PSNR about 51 dB at QP 26). opennovatek's `venc_selftest` /
     `venc_e2e` log their pictures (`dump_bs`), and its `venc_psnr.py`
     decodes them against their source; temporal-layer / long-term
-    streams stay filler.
+    streams stay filler. The model follows 16 streams at once (keyed by
+    their BSDMA list), each with its own encoders; a stream it had to
+    drop codes filler slices until its next IDR. (Four were too few for
+    the stock AHB80N04R-MH-V3 App's nine or more.) An x265 encoder takes
+    about 55 MB at 1080p, 27 MB at 720p, 13 MB at D1.
+  - **Throughput** and `venc-fast`: the engine codes one picture at a
+    time (the drivers' lists hold one job, the next list waits for the
+    interrupt), and x265 codes a 1080p P picture in about 80-120 ms
+    under TCG (an IDR 200-350 ms; the x265 thread pool, pmode and pme
+    do not shorten either without wavefronts). Four 1080p streams at
+    30 fps are out of reach: on the stock AHB80N04R-MH-V3 App (four
+    1080p mains, four D1 subs, a 720p mosaic) every stream ran at about
+    1.4 pictures a second, and the App's mosaic task timed out pulling
+    its stream. Every picture coded is the default. The machines' option
+    `venc-fast=on` (nt98331 / nt98332 and the NA51068 machines) codes
+    the IDRs for real and makes every other picture filler data (a
+    filler NAL unit, no slice: a decoder shows the IDRs) -- for long
+    stock-App runs, where the engine's rate matters more than the P
+    pictures' content (`test_na51103_venc_fast`).
+  - **OSD and privacy masks** (NA51103's and NA51068's engine): the
+    picture's OSD windows (`0x600` + 36 *i*, 8 of them: an ARGB1555 /
+    ARGB4444 / RGB565 / ARGB8888 / index graphic or a solid box, its
+    alpha for the pixels' alpha bit, a colour key), the RGB-to-YUV rows
+    (`0xA88`..`0xA90`) and the masks (`0x400`, `0x404` + 36 *i*: four
+    edges, a palette entry at `0x524`, or a mosaic) are blended into the
+    source before it is coded, as `hd_videoenc` stamps and masks set them
+    up (`h26xEnc_wrapOsgWinCfg` / `_MaskWinCfg`; the words in
+    `nvt-h26x.c`'s header). The reconstruction and later references hold
+    them, as the engine draws while it fetches. The blend
+    ((osd w + src (256 - w) + 128) >> 8), a pair's chroma from its left
+    pixel, the mosaic's block means and masks under the windows are the
+    model's reading, not checked against the silicon. The qtest
+    `test_na51103_venc_osd` decodes a stamp, a solid mask and a mosaic.
 
 The U-Boot boot logo ("load jpeg err." on the NBD80N36RA-KL dump) is a
 software decoder (`nvt_logo/jpg.c`), not this engine. That dump's logo
@@ -4436,6 +4570,18 @@ the CVBS one: LCD210 shows the buffer (`LCD300_IOC_SET_FHD_WB`, or
 `SET_WBADDR_EX` with a ring of buffers and a shared index). YUV channels'
 samples go through unchanged, RGB ones through BT.601. Nothing is
 written while the timing generator is off.
+
+The write-back runs off the vCPUs and the big lock (`async`, on by
+default): at the frame end the vsync timer takes a copy of the registers
+and a worker thread of the device composes and writes the frame; the
+frame interrupt follows when it is back, a few milliseconds after the
+60 Hz tick (the update request, `0x000` bit 31, drops at the tick, as
+the registers are taken). A frame end whose last write-back is still
+out is skipped. Under qtest the frame is waited for at its time, and a
+VM stop waits for the worker. `-global nvt-lcd300.async=off` does it in
+the timer; the two write the same bytes (`test_lcd300_async`, both
+chips). On the stock AHB80N04R-MH-V3 App the write-back had taken about
+6 ms of every vsync on the main loop, its largest user.
 
 **Colour pipeline** (planes 0 and 1: the vendor flcd300's per-plane blocks,
 `dev_construct()` / its tasklet, the IQ proc files and
@@ -4793,7 +4939,13 @@ one column of one):
   `+0x54` [12:0], y `+0x10` [12:0]; the scaler's input crop within the
   column (`+0x60` / `+0x1C`), the result region (`+0x58` / `+0x14`) and
   a hole (`+0x5C` / `+0x18`) in the window; [18:16] the fill's palette
-  entry;
+  entry. The scaled picture goes to the result region, which is where in
+  the window it lands: the vendor `kdrv_vpe` scales to the region and
+  places it by it (its videoproc pattern: a 960x540 picture at x 960 of a
+  1920x1080 window, `0x550` 960, `0x554` width 1920 at x 0, `0x558` x 960
+  width 960); `open_kdrv_vpe` scales to the window and leaves the region
+  all of it. The model put the picture at the window's x and took the
+  region as a mask on it, so the vendor's pattern landed at x 0;
 - `0x008` says which: `0xC00` scales a (compressed) reduced copy into a
   preview window, `0x1000` a full picture into the single-channel view (a
   double-click on a tile, which switches the channel to the main
@@ -5219,6 +5371,27 @@ who come and go:
 
     -global nvt-vcap316.picture=people.ppm \
     -global nvt-vcap316.picture-alt=empty.ppm -global nvt-vcap316.picture-period=120
+
+The stock AHB80N04R-MH-V3 App runs three networks: the person detector
+(pd) every round, the face detector (fd) on a channel where pd found
+people, and `face_blur` once on every face fd returns. `face_blur` is the
+statically linked vendor face library's face-quality ("clearness")
+network, not a privacy blur, and no setting turns it on or off: the App
+creates the library's handle with constants (`FdrCreated`: sensitivity
+2, the smallest face 364/8192 of the frame's shorter side, the largest
+8191/8192, clearness threshold 50), and sensitivity 2 is a score
+threshold of 0.5. So `face_blur` runs only on a scene with a frontal face
+fd scores 0.5 or more at about 47 pixels or more each way in a 1080-line
+frame. The faces of a scene built from OpenCV's `messi5` and
+`basketball1` at 600 lines are 50..70 pixels (17..23 at fd's 640x360
+input) and pass in no run on NV21 input; `basketball1` alone scaled to
+the 1080 lines (its facing man's face about 100 pixels) runs `face_blur`
+on every fd run (40 of 40 in two 300 s periods; a colour crop of `messi5`
+at 1080 lines between them: fd once, `face_blur` once). With
+the models' YUV420 NV12 (the detectors' chroma swapped) a crowd blob
+behind Messi scored 0.5 at the smallest size: that was what ran
+`face_blur` then, and the App's smart-capture thumbnails of that time
+are crops of the crowd.
 
 ### Not modelled on NT98332
 
