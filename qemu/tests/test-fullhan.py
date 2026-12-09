@@ -1409,6 +1409,16 @@ def test_fh8626v200(qemu, tmp):
         for _ in range(2):
             frame_end()
         check('no frame into device registers', qt.readl(0xF4000000), 0)
+        # RAM in DDR's first 4 MiB is RAM here: FT-C203's loop window is
+        # not this die's under the open driver
+        LOW = 0xA0100000
+        qt.write(LOW, bytes(W * H * 3 // 2))
+        qt.writel(ISPP + 0x1350, LOW)
+        qt.writel(ISPP + 0x1354, LOW + W * H)
+        for _ in range(2):
+            frame_end()
+        check('a buffer in DDR\'s first 4 MiB is written',
+              qt.read(LOW + W * 4, 16) != bytes(16), True)
         qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
         qt.writel(ISPP + 0x100, 0)
         qt.writel(ISPP + 0x34, 4)

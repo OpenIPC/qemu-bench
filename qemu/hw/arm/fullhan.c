@@ -113,6 +113,7 @@ typedef struct FhSoCConfig {
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
     bool raw_audio;             /* fh-xbus: FT-C20X's pool and raw mic ring */
     bool isp_window;            /* fh-v200-isp "window": FH8626V200 */
+    bool loop_window;           /* fh-v200-isp: FT-C203's loop window */
     int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
                                  * 0x1D8 / 0x1DC, its frame done on this
                                  * IRQ, and the ISP's and VPU's events in
@@ -296,6 +297,7 @@ static const FhSoCConfig ftc203_soc = {
     .veu_arc_irq        = 9,
     .raw_audio          = true,
     .isp_window         = true,
+    .loop_window        = true,
 };
 
 /*
@@ -984,6 +986,11 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                  &error_fatal);
         qdev_prop_set_bit(dev, "ft-cause", c->veu_arc_irq != 0);
         qdev_prop_set_bit(dev, "window", c->isp_window);
+        if (c->loop_window) {
+            /* FT-C203's loop buffer window: the 1080p stream's, in rows */
+            qdev_prop_set_uint32(dev, "loop-base", 0xA0000000);
+            qdev_prop_set_uint32(dev, "loop-size", 0x00400000);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
             sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0,

@@ -150,12 +150,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define WIN_CHN_STEP    0x38        /* their blocks, from P_WIN_CHN */
 #define WIN_BUF_STEP    0xC         /* their buffers, from P_WIN_Y */
 /*
- * window: FT-C203's loop buffer, the window a channel is pointed at when
- * the VEU takes it in rows instead of from DDR (its 1920x1080 main stream:
- * Y at 0xA0000000, CbCr at 0xA01FE000).  The DDR there is the kernel's.
+ * window: FT-C203's loop buffer ("loop-base" / "loop-size"), the window a
+ * channel is pointed at when the VEU takes it in rows instead of from DDR
+ * (its 1920x1080 main stream: Y at 0xA0000000, CbCr at 0xA01FE000).  The
+ * DDR there is the kernel's.  FH8626V200's open driver has none: there the
+ * same addresses are ordinary RAM.
  */
-#define WIN_LOOP_BASE   0xA0000000u
-#define WIN_LOOP_SIZE   0x00400000u
 #define P_RUN           0x010
 #define P_INPUT         0x048
 #define P_PICSIZE       0x08C
@@ -232,6 +232,7 @@ struct FhV200IspState {
     uint32_t fps;
     bool ft_cause;
     bool window;
+    uint32_t loop_base, loop_size;
     bool trace;
 };
 
@@ -398,9 +399,10 @@ static void isp_window_look(FhV200IspState *s)
 }
 
 /* window: whether a channel's buffer is FT-C203's loop window */
-static bool isp_window_loop(uint32_t a)
+static bool isp_window_loop(FhV200IspState *s, uint32_t a)
 {
-    return a >= WIN_LOOP_BASE && a - WIN_LOOP_BASE < WIN_LOOP_SIZE;
+    return s->loop_size && a >= s->loop_base &&
+           a - s->loop_base < s->loop_size;
 }
 
 /*
@@ -427,7 +429,8 @@ static void isp_window_paint(FhV200IspState *s)
         FhV200Pic *p;
 
         if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2 ||
-            isp_window_loop(s->win_y[c]) || isp_window_loop(s->win_c[c])) {
+            isp_window_loop(s, s->win_y[c]) ||
+            isp_window_loop(s, s->win_c[c])) {
             continue;
         }
         if (s->scene && !looked) {
@@ -861,6 +864,9 @@ static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_BOOL("ft-cause", FhV200IspState, ft_cause, false),
     /* FH8626V200: the VPU in the ISPP window, ISPF END on cause bit 1 */
     DEFINE_PROP_BOOL("window", FhV200IspState, window, false),
+    /* window: FT-C203's loop buffer window, never painted; size 0: none */
+    DEFINE_PROP_UINT32("loop-base", FhV200IspState, loop_base, 0),
+    DEFINE_PROP_UINT32("loop-size", FhV200IspState, loop_size, 0),
     /* every guest write to stderr */
     DEFINE_PROP_BOOL("trace", FhV200IspState, trace, false),
 };
@@ -874,8 +880,7 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
     .version_id = 6,
-    /* version 6 keeps each window channel's buffers, 5 channel 0's alone */
-    .minimum_version_id = 6,
+    .minimum_version_id = 2,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ispp, FhV200IspState, ISPP_REGS / 4),
@@ -891,14 +896,14 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_BOOL_V(end_cause, FhV200IspState, 4),
         VMSTATE_BOOL_V(fend_cause, FhV200IspState, 5),
         VMSTATE_UINT32_V(int_en, FhV200IspState, 5),
-        VMSTATE_BOOL_ARRAY_V(win_on, FhV200IspState, WIN_NCH, 6),
-        VMSTATE_UINT32_ARRAY_V(win_y, FhV200IspState, WIN_NCH, 6),
-        VMSTATE_UINT32_ARRAY_V(win_c, FhV200IspState, WIN_NCH, 6),
+        VMSTATE_BOOL_V(win_on[0], FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_y[0], FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_c[0], FhV200IspState, 5),
         VMSTATE_UINT32_V(win_frames, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_lines, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_gain, FhV200IspState, 5),
-        VMSTATE_UINT32_ARRAY_V(win_ys, FhV200IspState, WIN_NCH, 6),
-        VMSTATE_UINT32_ARRAY_V(win_cs, FhV200IspState, WIN_NCH, 6),
+        VMSTATE_UINT32_V(win_ys[0], FhV200IspState, 5),
+        VMSTATE_UINT32_V(win_cs[0], FhV200IspState, 5),
         VMSTATE_UINT32_V(look_lines, FhV200IspState, 5),
         VMSTATE_UINT32_V(look_gain, FhV200IspState, 5),
         VMSTATE_UINT32_V(look_light, FhV200IspState, 5),
@@ -912,6 +917,17 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_TIMER(f_end, FhV200IspState),
         VMSTATE_TIMER(b_start, FhV200IspState),
         VMSTATE_TIMER(b_end, FhV200IspState),
+        /* version 6: the window channels after channel 0 */
+        VMSTATE_BOOL_V(win_on[1], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_y[1], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_c[1], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_ys[1], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_cs[1], FhV200IspState, 6),
+        VMSTATE_BOOL_V(win_on[2], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_y[2], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_c[2], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_ys[2], FhV200IspState, 6),
+        VMSTATE_UINT32_V(win_cs[2], FhV200IspState, 6),
         VMSTATE_END_OF_LIST()
     }
 };

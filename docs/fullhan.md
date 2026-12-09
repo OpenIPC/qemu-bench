@@ -761,7 +761,7 @@ own identity. The stock kernel's `ft_get_chip_info()` table gives chip ID
 `0x20102801` and package `0x00010003` at 0x33C (mask `0x00FFFFFF`), model
 `0xC203A100`, which is what `ft_is_c203s()` tests. Gwell's stock kernel for
 the same die (`fh8626v200` below) names that package FH8636, model
-`0x8636A100`. Its `media_process.ko` accepts
+`0x8636A100`. Wyze's stock FT-C203 `media_process.ko` accepts
 chip IDs `0x20102801` and `0x21072701` only; on `fh8652` it stops at
 `Fail to Detect Chip info[0x20031601,0x0]`. The default sensor is `sc2336p`,
 the one the stock application names; the APP partition also carries
@@ -850,13 +850,13 @@ does (`fh-v200-isp` `window`, on `ftc203` too). A stock boot traced with
 0x38 c and its buffers at 0x1350 + 0xC c (Y, CbCr, strides):
 
 - channel 1, 640x360, to DDR in the media pool, its buffers moved on at
-  every frame end (cause bit 1, which `isp_interrupt` gives the VPU's
-  hook);
+  every frame end (cause bit 0, with bit 1, ISPF END, as FT-C203 enables
+  it; `isp_interrupt` gives bit 1 to the VPU's hook);
 - channel 0, 1920x1080, to Y 0xA0000000 and CbCr 0xA01FE000: the loop
   buffer's window, which the VEU takes in rows. The DDR there is the
   kernel's, and the model writes nothing to a channel pointed at it
-  (0xA0000000 to 4 MiB above); painting it took the kernel down within a
-  second.
+  (0xA0000000 to 4 MiB above, `fh-v200-isp` `loop-base` / `loop-size`,
+  set on `ftc203` only); painting it took the kernel down within a second.
 
 With those, the stock application starts its pictures and
 `FT_VENC_StartRecvPic(0)` returns 0, channel 1's frames land, but no job is
