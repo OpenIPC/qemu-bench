@@ -38,7 +38,8 @@
  * number back in word 1; {ch, 2 | 3} enables or disables it; {ch, 4, cmd,
  * data[cmd >> 16]} is a call.  media_process.ko opens "v_score" and
  * "v_venc" (its softcore) and calls four commands on them: 0x0004430A the
- * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table,
+ * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table
+ * (0x01A04305 on FT-C203, its settings longer),
  * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.
  * FT-C203's enc.ko also registers and unregisters the encoder's interrupt
  * lines with the ARC (0x00144307 / 0x00144308, five words each) and hands
@@ -349,9 +350,6 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
                 stl_le_p(pl + 12, SC_VERSION);
             }
             break;
-        case 0x017C4305:
-            hevc_cb = true;
-            break;
         case 0x00A04302:
         case 0x00304301:
             break;
@@ -368,6 +366,17 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             if (len >= 12 + 0x24) {
                 s->veu_nal = ldl_le_p(pl + 12 + 0x20);
             }
+            break;
+        case 0x017C4305:
+        case 0x01A04305:
+            /*
+             * A VEU CTU table, FT-C203's (hhe_kickoff_and_set_ctu_info(),
+             * per frame) with 0x1A0 bytes of picture and ROI settings: the
+             * firmware builds it and calls back, as media_process_no_sc.ko's
+             * softcore_gen_hhe_ctu_info() ends in ft_hevc_callback().  The
+             * VEU model takes no CTU table, so nothing is written.
+             */
+            hevc_cb = true;
             break;
         case 0x00144307:
         case 0x00144308:

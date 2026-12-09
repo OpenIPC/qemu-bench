@@ -115,6 +115,8 @@ struct FhV200VeuState {
     VeuChan chan[NCHAN];
     unsigned next_slot;
     char *dump_dir;
+    MemoryRegion *media_bus;    /* "media-bus": where it reads pictures */
+    AddressSpace media_as, *as;
 };
 
 static void veu_update(FhV200VeuState *s)
@@ -201,7 +203,7 @@ static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
         int tx;
 
         for (r = 0; r < ah / 4; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * stride,
+            dma_memory_read(s->as, ya + (hwaddr)r * stride,
                             row, stride, MEMTXATTRS_UNSPECIFIED);
             for (tx = 0; tx < aw / 64; tx++) {
                 fh_tile_unpack(row + tx * unit, unit,
@@ -230,12 +232,12 @@ static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
         }
     } else {
         for (r = 0; r < h; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * sw,
+            dma_memory_read(s->as, ya + (hwaddr)r * sw,
                             y + (size_t)r * w, MIN(w, sw),
                             MEMTXATTRS_UNSPECIFIED);
         }
         for (r = 0; r < h / 2; r++) {
-            dma_memory_read(&address_space_memory, ca + (hwaddr)r * sw,
+            dma_memory_read(s->as, ca + (hwaddr)r * sw,
                             uv + (size_t)r * w, MIN(w, sw),
                             MEMTXATTRS_UNSPECIFIED);
         }
@@ -558,6 +560,12 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->lambda);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_out_named(dev, &s->arc_done, "arc-done", 1);
+    if (s->media_bus) {
+        address_space_init(&s->media_as, s->media_bus, "fh-v200-veu.media");
+        s->as = &s->media_as;
+    } else {
+        s->as = &address_space_memory;
+    }
     timer_init_ns(&s->boot_timer, QEMU_CLOCK_VIRTUAL, veu_boot, s);
     timer_init_ns(&s->job_timer, QEMU_CLOCK_VIRTUAL, veu_job, s);
 }
@@ -599,6 +607,10 @@ static const Property fh_v200_veu_props[] = {
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
     /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
     DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
+    /* the bus it reads its pictures through, when not the system's
+     * (FT-C203's loop window, hw/arm/fullhan.c); the stream is DDR's */
+    DEFINE_PROP_LINK("media-bus", FhV200VeuState, media_bus,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
 };
 
 static void fh_v200_veu_class_init(ObjectClass *oc, const void *data)

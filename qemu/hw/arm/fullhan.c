@@ -969,6 +969,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
          * On FT-C203, IRQ 9 is the VEU's frame done, through the PMU.
          */
         DeviceState *scene = qdev_new("hisi-scene"), *vpu;
+        MemoryRegion *media_bus = NULL;
 
         object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
         qdev_realize_and_unref(scene, NULL, &error_fatal);
@@ -987,9 +988,34 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         qdev_prop_set_bit(dev, "ft-cause", c->veu_arc_irq != 0);
         qdev_prop_set_bit(dev, "window", c->isp_window);
         if (c->loop_window) {
-            /* FT-C203's loop buffer window: the 1080p stream's, in rows */
+            /*
+             * FT-C203's loop buffer window: the 1080p stream's, in rows.
+             * The VPU writes it and the VEU reads it at addresses the
+             * loop block (0xE7400000) maps onto a ring of rows in DDR;
+             * the CPU sees DDR there.  The twin writes and reads a frame
+             * at once, which a ring shorter than the frame cannot hold, so
+             * the two see a frame's worth of RAM in front of the DDR on a
+             * bus of their own.
+             */
+            MemoryRegion *bus = g_new(MemoryRegion, 1);
+            MemoryRegion *ddr = g_new(MemoryRegion, 1);
+            MemoryRegion *win = g_new(MemoryRegion, 1);
+
+            media_bus = bus;
+            memory_region_init(bus, NULL, "fh-media-bus",
+                               UINT64_MAX);
+            memory_region_init_alias(ddr, NULL, "fh-media-bus.sys",
+                                     get_system_memory(), 0, UINT64_MAX);
+            memory_region_add_subregion_overlap(bus, 0, ddr, 0);
+            memory_region_init_ram(win, NULL, "fh-loop-window",
+                                   0x00400000, &error_fatal);
+            memory_region_add_subregion_overlap(bus, 0xA0000000, win, 1);
             qdev_prop_set_uint32(dev, "loop-base", 0xA0000000);
             qdev_prop_set_uint32(dev, "loop-size", 0x00400000);
+            object_property_set_link(OBJECT(dev), "media-bus", OBJECT(bus),
+                                     &error_fatal);
+            object_property_set_link(OBJECT(dev), "loop-vpu", OBJECT(vpu),
+                                     &error_fatal);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
@@ -1006,10 +1032,16 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                     qdev_get_gpio_in_named(vpu, "frame", 0));
         qdev_connect_gpio_out_named(vpu, "busy", 0,
                                     qdev_get_gpio_in_named(dev, "vpu-busy", 0));
+        qdev_connect_gpio_out_named(vpu, "loop-irq", 0, fh_irq(fms, 15));
+        qdev_connect_gpio_out_named(vpu, "loop-irq", 1, fh_irq(fms, 22));
         /* the encoders: the VEU (its RAM, mailbox, top, lambda table) */
         dev = qdev_new("fh-v200-veu");
         object_property_add_child(OBJECT(machine), "veu", OBJECT(dev));
         qdev_prop_set_bit(dev, "done-via-arc", c->veu_arc_irq != 0);
+        if (media_bus) {
+            object_property_set_link(OBJECT(dev), "media-bus",
+                                     OBJECT(media_bus), &error_fatal);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
             /* the ARC between the ARM's PMU words and the VEU */

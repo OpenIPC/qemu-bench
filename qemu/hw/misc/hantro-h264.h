@@ -19,6 +19,14 @@ typedef struct H264Enc {
     /* for P pictures (h264_enc_frame_ref) */
     int num_ref_l0;             /* num_ref_idx_l0_default_active */
     bool weighted_pred, transform_8x8;
+    /*
+     * The 4x4 scaling lists in effect (raster order): intra Y, Cb, Cr,
+     * inter Y, Cb, Cr -- all 16 (flat) unless the SPS or PPS sends lists
+     * (7.4.2.1.1.1, fall-back rules A and B); seq_ws4 the SPS's own, which
+     * a PPS's absent lists fall back to.
+     */
+    uint8_t ws4[6][16], seq_ws4[6][16];
+    bool seq_scaling;           /* the SPS sent lists (rule B applies) */
     /* picture numbering across jobs */
     int frame_num, poc, idr_pic_id;
 } H264Enc;
@@ -151,6 +159,9 @@ H264Pic *h264_pic_new(int mbw, int mbh, const uint8_t *y, int ys,
                       const uint8_t *uv, int cs, const uint8_t *ry,
                       const uint8_t *ruv, int chroma_qp_offset,
                       bool transform_8x8_mode);
+/* the 4x4 scaling lists (as H264Enc.ws4) the picture's slices use; flat
+ * unless set */
+void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16]);
 size_t h264_pic_slice_cabac(H264Pic *pic, bool p_slice, int r0, int rows,
                             int qp, int cabac_init_idc, uint8_t *out,
                             size_t cap, H264PStats *st);

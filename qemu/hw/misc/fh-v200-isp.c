@@ -60,7 +60,8 @@
  * what it read back to acknowledge it: bit 16 the picture start (what the
  * "wait pic_start" ioctl sleeps on), bit 17 the VPU (its vpu_hook_interrupt;
  * that kernel has no vpu.ko and the VPU no line of its own, so the VPU's
- * interrupt comes in on "vpu-irq" and its rising edge sets the bit), bit 0
+ * interrupt comes in on "vpu-irq" and its rising edge sets the bit, as
+ * does the end of a frame the VPU wrote in the window), bit 0
  * the frame end (its statistics path, which wakes the "wait pic_end" ioctl:
  * without it the stock application timed out there).  As on the other
  * machines a frame waits for the guest to take the last one's events, the
@@ -98,8 +99,9 @@
  *     at ISPP+0x570 ([15:0] B, [31:16] G) and +0x574 ([15:0] G, [31:16]
  *     R), 0x200 = 1.0, all as they were at the frame's start (the
  *     exposure the sensor latched then).  The driver's AE and AWB run on
- *     the NV12 itself, so they close the loop on the scene.  The frame
- *     clock is the sensor's.
+ *     the NV12 itself, so they close the loop on the scene; the vendor
+ *     AE (FT-C203's) on the global statistics written to ISPP+0x4EC at
+ *     the frame's end.  The frame clock is the sensor's.
  *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
@@ -125,6 +127,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "fh-v200-pic.h"
+#include "fh-v200-vpu.h"
 
 #define TYPE_FH_V200_ISP "fh-v200-isp"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
@@ -153,8 +156,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
  * window: FT-C203's loop buffer ("loop-base" / "loop-size"), the window a
  * channel is pointed at when the VEU takes it in rows instead of from DDR
  * (its 1920x1080 main stream: Y at 0xA0000000, CbCr at 0xA01FE000).  The
- * DDR there is the kernel's.  FH8626V200's open driver has none: there the
- * same addresses are ordinary RAM.
+ * DDR there is the kernel's; the VPU and VEU reach the window through the
+ * loop block, so it is written through "media-bus" (hw/arm/fullhan.c) and
+ * the VPU's loop block ("loop-vpu") told.  FH8626V200's open driver has
+ * none: there the same addresses are ordinary RAM.
  */
 #define P_RUN           0x010
 #define P_INPUT         0x048
@@ -200,6 +205,9 @@ struct FhV200IspState {
     SysBusDevice parent_obj;
 
     MemoryRegion ispp_mr, ispf_mr;
+    MemoryRegion *media_bus;    /* "media-bus": what the VPU writes into */
+    AddressSpace media_as, *as;
+    Object *loop_vpu;           /* "loop-vpu": the loop window's blocks */
     qemu_irq irq_p, irq_f, vpu_frame;
     QEMUTimer frame_timer, end_timer;
     QEMUTimer f_start, f_end, b_start, b_end;
@@ -379,6 +387,9 @@ static void isp_window_start(FhV200IspState *s)
 }
 
 /* window: the frame's look, as latched at its start, to the scene */
+static void isp_window_stats(FhV200IspState *s, double level,
+                             const double tint[3]);
+
 static void isp_window_look(FhV200IspState *s)
 {
     double tint[3] = { s->look_r / 1000.0, 1.0, s->look_b / 1000.0 };
@@ -396,6 +407,53 @@ static void isp_window_look(FhV200IspState *s)
                 s->look_light;
     }
     hisi_scene_set_frame_gains(s->scene, level, tint, g);
+    isp_window_stats(s, level, tint);
+}
+
+/*
+ * window: the global statistics, DMAed at the frame's end to the address
+ * in ISPP+0x4EC (FT-C203's ispp_set_stat_addr(): +0x2030 into each
+ * 0x60C8-byte stat buffer): 16 x 16 windows of R, Gr, Gb, B, each {sum,
+ * cnt, max, min} (the SDK's GLOBE_STAT), raw 12-bit before the white
+ * balance, measured on the scene at the exposure the frame is lit with.
+ * The vendor AE runs on these; with nothing there it saw black and
+ * opened up to the slowest shutter it has.
+ */
+#define P_GLB_ADDR      0x4EC
+#define GLB_N           16
+#define GLB_CNT         256     /* pixels of a channel in a window */
+
+static void isp_window_stats(FhV200IspState *s, double level,
+                             const double tint[3])
+{
+    const uint32_t a = s->ispp[P_GLB_ADDR / 4];
+    const float *refl;
+    uint32_t *out;
+    int i, c;
+
+    if (!a || !s->scene ||
+        !fh_v200_is_ram(&address_space_memory, a, GLB_N * GLB_N * 64)) {
+        return;
+    }
+    refl = hisi_scene_grid(s->scene, GLB_N, GLB_N);
+    out = g_new(uint32_t, GLB_N * GLB_N * 16);
+    for (i = 0; i < GLB_N * GLB_N; i++) {
+        for (c = 0; c < 4; c++) {
+            const int k = c == 0 ? 0 : c == 3 ? 2 : 1;     /* R, G, G, B */
+            /* before the white balance: the raw Bayer channel */
+            double v = refl[i * 3 + k] * tint[k] * level / 16;
+            uint32_t raw = (uint32_t)MIN(MAX(v, 0), 4095);
+            uint32_t *w = &out[i * 16 + c * 4];
+
+            w[0] = cpu_to_le32(raw * GLB_CNT);
+            w[1] = cpu_to_le32(GLB_CNT);
+            w[2] = cpu_to_le32(raw);
+            w[3] = cpu_to_le32(raw);
+        }
+    }
+    dma_memory_write(&address_space_memory, a, out,
+                     GLB_N * GLB_N * 64, MEMTXATTRS_UNSPECIFIED);
+    g_free(out);
 }
 
 /* window: whether a channel's buffer is FT-C203's loop window */
@@ -408,8 +466,11 @@ static bool isp_window_loop(FhV200IspState *s, uint32_t a)
 /*
  * window: each channel's frame to the buffer latched at its start, as
  * NV12.  The VPU writes whether or not its interrupt is enabled.  A
- * channel pointed at the loop window is the loop buffer's to hand the VEU
- * in rows, which is not modelled: nothing is written there.
+ * channel pointed at the loop window is the loop buffer's to hand the VEU:
+ * it is written through "media-bus", where the window is RAM of its own
+ * (the CPU's DDR there is the kernel's), and the VPU's loop block
+ * ("loop-vpu") is told its rows are written, once they are; without a
+ * media bus it is not written.
  */
 static void isp_window_paint(FhV200IspState *s)
 {
@@ -428,10 +489,12 @@ static void isp_window_paint(FhV200IspState *s)
         int h = (extract32(R[0x10 / 4], 0, 12) + 1) & ~1;
         FhV200Pic *p;
 
-        if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2 ||
-            isp_window_loop(s, s->win_y[c]) ||
-            isp_window_loop(s, s->win_c[c])) {
+        if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2) {
             continue;
+        }
+        if ((isp_window_loop(s, s->win_y[c]) ||
+             isp_window_loop(s, s->win_c[c])) && !s->media_bus) {
+            continue;           /* not DDR: nothing to paint it into */
         }
         if (s->scene && !looked) {
             isp_window_look(s);
@@ -439,8 +502,13 @@ static void isp_window_paint(FhV200IspState *s)
         }
         p = fh_v200_pic_update(&s->win_pic[c], s->scene, s->win_frames, geom,
                                w, h);
-        fh_v200_write_nv12(s->win_y[c], s->win_ys[c] ?: w, s->win_c[c],
-                           s->win_cs[c] ?: w, w, h, p->y, p->cb, p->cr);
+        if (fh_v200_write_nv12(s->as, s->win_y[c], s->win_ys[c] ?: w,
+                               s->win_c[c], s->win_cs[c] ?: w, w, h,
+                               p->y, p->cb, p->cr) &&
+            isp_window_loop(s, s->win_y[c]) && s->loop_vpu) {
+            /* the loop buffer's: every row written, for its loop block */
+            fh_v200_vpu_loop_written(s->loop_vpu, s->win_y[c], h);
+        }
     }
     s->win_frames++;
 }
@@ -509,6 +577,15 @@ static void isp_frame_end(void *opaque)
             if (s->window) {
                 isp_window_paint(s);
                 s->fend_cause = s->int_en & CAUSE_FEND;
+                /*
+                 * The VPU in the window has done its frame: cause bit 17,
+                 * which FT-C203's isp.ko takes to vpu_hook_interrupt (the
+                 * frame's hand-off, the loop buffer's next write).
+                 */
+                if (s->ft_cause &&
+                    (s->win_on[0] || s->win_on[1] || s->win_on[2])) {
+                    s->vpu_cause = true;
+                }
             }
             isp_update(s);
         }
@@ -834,6 +911,10 @@ static void fh_v200_isp_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_p);
     sysbus_init_irq(sbd, &s->irq_f);
     qdev_init_gpio_out_named(DEVICE(obj), &s->vpu_frame, "vpu-frame", 1);
+    object_property_add_link(obj, "loop-vpu", TYPE_FH_V200_VPU,
+                             &s->loop_vpu,
+                             qdev_prop_allow_set_link_before_realize,
+                             OBJ_PROP_LINK_STRONG);
     qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_busy, "vpu-busy", 1);
     qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_irq, "vpu-irq", 1);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
@@ -843,6 +924,10 @@ static void fh_v200_isp_init(Object *obj)
     /* window: the sensor, which the machine creates after the ISP */
     object_property_add_link(obj, "sensor", TYPE_DEVICE, &s->sensor,
                              object_property_allow_set_link,
+                             OBJ_PROP_LINK_STRONG);
+    object_property_add_link(obj, "media-bus", TYPE_MEMORY_REGION,
+                             (Object **)&s->media_bus,
+                             qdev_prop_allow_set_link_before_realize,
                              OBJ_PROP_LINK_STRONG);
 }
 
@@ -856,6 +941,12 @@ static void fh_v200_isp_realize(DeviceState *dev, Error **errp)
     timer_init_ns(&s->f_end, QEMU_CLOCK_VIRTUAL, isp_f_end, s);
     timer_init_ns(&s->b_start, QEMU_CLOCK_VIRTUAL, isp_b_start, s);
     timer_init_ns(&s->b_end, QEMU_CLOCK_VIRTUAL, isp_b_end, s);
+    if (s->media_bus) {
+        address_space_init(&s->media_as, s->media_bus, "fh-v200-isp.media");
+        s->as = &s->media_as;
+    } else {
+        s->as = &address_space_memory;
+    }
 }
 
 static const Property fh_v200_isp_props[] = {
