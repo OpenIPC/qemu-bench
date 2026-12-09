@@ -1409,12 +1409,81 @@ def test_fh8626v200(qemu, tmp):
         for _ in range(2):
             frame_end()
         check('no frame into device registers', qt.readl(0xF4000000), 0)
+        # RAM in DDR's first 4 MiB is RAM here: FT-C203's loop window is
+        # not this die's under the open driver
+        LOW = 0xA0100000
+        qt.write(LOW, bytes(W * H * 3 // 2))
+        qt.writel(ISPP + 0x1350, LOW)
+        qt.writel(ISPP + 0x1354, LOW + W * H)
+        for _ in range(2):
+            frame_end()
+        check('a buffer in DDR\'s first 4 MiB is written',
+              qt.read(LOW + W * 4, 16) != bytes(16), True)
         qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
         qt.writel(ISPP + 0x100, 0)
         qt.writel(ISPP + 0x34, 4)
         qt.step(100000000)
         qt.writel(ISPP + 0x04, 0xFFFFFFFF)
         check('stopped: SPI 7 down', qt.irq, 0)
+    finally:
+        qt.close()
+
+
+def test_ftc203_window(qemu):
+    """FT-C203's isp.ko drives the VPU in the ISP's window too (#427): its
+    1920x1080 channel 0 points at the loop buffer's window (Y 0xA0000000,
+    CbCr 0xA01FE000), whose DDR is the kernel's, and its 640x360 channel 1
+    at a DDR buffer through the second block (0xF38) and buffers (0x135C /
+    0x1360 / 0x1364), enabled by ISPP+0x30 bit 21."""
+    print('ftc203: the VPU in the ISP window, channel 1 to DDR, the loop '
+          'window left alone')
+    ISPP = 0xE8400000
+    W, H = 64, 32
+    Y1, LOOP = 0xA1000000, 0xA0000000
+    qt = QTest(qemu, 'ftc203')
+    try:
+        i2c_xfer(qt, 0x30, [0x01, 0x00, 1], 0)          # streaming
+        blk = 0xF00 + 0x38                              # channel 1
+        qt.writel(ISPP + blk + 0x04, (W - 1) << 16 | (W - 1))
+        qt.writel(ISPP + blk + 0x0C, (H // 2 - 1) << 16 | (H - 1))
+        for i in range(4):
+            qt.writel(ISPP + blk + 0x2C + 4 * i, 1 << 20)
+        qt.writel(ISPP + blk + 0x08, W - 1)
+        qt.writel(ISPP + blk + 0x10, H - 1)
+        qt.writel(ISPP + 0x1364, W << 16 | W)
+        qt.writel(ISPP + 0x135C, Y1)
+        qt.writel(ISPP + 0x1360, Y1 + W * H)
+        # channel 0 at the loop window, sized as FT-C203's main stream
+        qt.writel(ISPP + 0xF04, 0x077F077F)
+        qt.writel(ISPP + 0xF0C, 0x021B0437)
+        qt.writel(ISPP + 0xF08, W - 1)
+        qt.writel(ISPP + 0xF10, H - 1)
+        qt.writel(ISPP + 0x1358, 0x07800780)
+        qt.writel(ISPP + 0x1350, LOOP)
+        qt.writel(ISPP + 0x1354, LOOP + 0x1FE000)
+        mark = b'kernel!!' * 8
+        qt.write(LOOP, mark)
+        qt.write(LOOP + 0x1FE000, mark)
+        qt.write(Y1, bytes(W * H * 3 // 2))
+        qt.writel(ISPP + 0x30, 0x0036DF83)              # FT-C203's value
+        qt.writel(ISPP + 0x34, 5)
+        qt.writel(ISPP + 0x100, 5)
+        ends = 0
+        for _ in range(300):
+            qt.step(1000000)
+            cause = qt.readl(ISPP + 0x04)
+            if cause:
+                qt.writel(ISPP + 0x04, cause)
+            if cause & 1:
+                ends += 1
+            if ends >= 2:
+                break
+        check('two frames ended', ends >= 2, True)
+        check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
+              True)
+        check('the loop window\'s DDR untouched',
+              (qt.read(LOOP, 64), qt.read(LOOP + 0x1FE000, 64)) == (mark, mark),
+              True)
     finally:
         qt.close()
 
@@ -2371,6 +2440,7 @@ def main():
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
+    test_ftc203_window(args.qemu)
     test_fh8626v200(args.qemu, tmp)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)

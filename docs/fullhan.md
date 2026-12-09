@@ -759,7 +759,9 @@ scene: 2931 pictures, I and P, all decodable, in a 160 s run.
 and interrupt of its board file is FH8652's, so it is `FH865X_COMMON` with its
 own identity. The stock kernel's `ft_get_chip_info()` table gives chip ID
 `0x20102801` and package `0x00010003` at 0x33C (mask `0x00FFFFFF`), model
-`0xC203A100`, which is what `ft_is_c203s()` tests. Its `media_process.ko` accepts
+`0xC203A100`, which is what `ft_is_c203s()` tests. Gwell's stock kernel for
+the same die (`fh8626v200` below) names that package FH8636, model
+`0x8636A100`. Wyze's stock FT-C203 `media_process.ko` accepts
 chip IDs `0x20102801` and `0x21072701` only; on `fh8652` it stops at
 `Fail to Detect Chip info[0x20031601,0x0]`. The default sensor is `sc2336p`,
 the one the stock application names; the APP partition also carries
@@ -839,14 +841,29 @@ it, and the watchdog rebooted the camera about 2.5 s after the encoder
 started. Both stock revisions (1.3.0.29 and 1.3.0.63) now run without a
 reboot.
 
-With those, a stock boot gets its pictures started (86 in 55 s) and
-`FT_VENC_StartRecvPic(0)` returns 0, but no frame reaches the encoder: the
-ISP's frame callback stays empty, the loop blocks are given their geometry
-and never started, and no job is submitted. FT-C203 never writes the ISPF /
-ISPB block, whose back-end kick is what hands the twin's VPU its frame on
-the other machines, so how FT-C203 feeds its VPU is still to find out.
-`-global fh-v200-vpu.trace=on` prints every write to the VPU (0xEC000000)
-and its loop blocks (0xE7400000, 0xE8700000) with the virtual time.
+FT-C203 never writes the VPU at 0xEC000000, nor the ISPF / ISPB block whose
+back-end kick hands the twin's VPU its frame on the other machines: its
+`isp.ko` drives the VPU in the ISP's window, as FH8626V200's open driver
+does (`fh-v200-isp` `window`, on `ftc203` too). A stock boot traced with
+`-global fh-v200-isp.trace=on` turns on two channels with ISPP+0x30 =
+`0x0036DF83`, bit 20 + c for channel c, each with its block at 0xF00 +
+0x38 c and its buffers at 0x1350 + 0xC c (Y, CbCr, strides):
+
+- channel 1, 640x360, to DDR in the media pool, its buffers moved on at
+  every frame end (cause bit 0, with bit 1, ISPF END, as FT-C203 enables
+  it; `isp_interrupt` gives bit 1 to the VPU's hook);
+- channel 0, 1920x1080, to Y 0xA0000000 and CbCr 0xA01FE000: the loop
+  buffer's window, which the VEU takes in rows. The DDR there is the
+  kernel's, and the model writes nothing to a channel pointed at it
+  (0xA0000000 to 4 MiB above, `fh-v200-isp` `loop-base` / `loop-size`,
+  set on `ftc203` only); painting it took the kernel down within a second.
+
+With those, the stock application starts its pictures and
+`FT_VENC_StartRecvPic(0)` returns 0, channel 1's frames land, but no job is
+submitted: the encoder channel it starts is channel 0, and the loop blocks
+are given their geometry but the handshake below is not modelled.
+`-global fh-v200-vpu.trace=on` prints every write to the loop blocks
+(0xE7400000, 0xE8700000) with the virtual time.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the
