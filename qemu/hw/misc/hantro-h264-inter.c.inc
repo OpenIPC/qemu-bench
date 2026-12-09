@@ -535,19 +535,21 @@ static void fdct4(const int *r, int stride, int out[16])
     }
 }
 
-static int quant_inter(int v, int qp, int cls, int extra)
+/* w: the scaling list's weight for the coefficient (16: flat) */
+static int quant_inter(int v, int qp, int cls, int extra, int w)
 {
     const int qbits = 15 + qp / 6 + extra;
-    const int a = (abs(v) * q_mf[qp % 6][cls] + ((1 << qbits) / 6)) >> qbits;
+    const int64_t mf = ((int64_t)q_mf[qp % 6][cls] * 16 + w / 2) / w;
+    const int a = (int)(((int64_t)abs(v) * mf + ((1 << qbits) / 6)) >> qbits);
 
     return v < 0 ? -a : a;
 }
 
-/* 8.5.12.1, flat scaling matrices: d for a coefficient other than a DC
- * that went through its own transform */
-static int dequant4(int c, int qp, int pos)
+/* 8.5.12.1: d for a coefficient other than a DC that went through its
+ * own transform; w its scaling list's weight (16: flat) */
+static int dequant4(int c, int qp, int pos, int w)
 {
-    const int ls = 16 * q_v[qp % 6][q_class(pos)];
+    const int ls = w * q_v[qp % 6][q_class(pos)];
 
     if (qp >= 24) {
         return (c * ls) << (qp / 6 - 4);
@@ -613,7 +615,8 @@ static void residual_mb(PPic *p, int mx, int my, const uint8_t py[256],
 
         fdct4(diff + by * 4 * 16 + bx * 4, 16, coef);
         for (i = 0; i < 16; i++) {
-            r->luma[b][i] = quant_inter(coef[i], qp, q_class(i), 0);
+            r->luma[b][i] = quant_inter(coef[i], qp, q_class(i), 0,
+                                        ws4(p->f.ws, 3, i));
             sum |= r->luma[b][i];
         }
         if (sum) {
@@ -662,7 +665,8 @@ static void residual_mb(PPic *p, int mx, int my, const uint8_t py[256],
             fdct4(cd + (b >> 1) * 4 * 8 + (b & 1) * 4, 8, coef);
             dc[b] = coef[0];
             for (i = 1; i < 16; i++) {
-                r->cac[comp][b][i] = quant_inter(coef[i], qpc, q_class(i), 0);
+                r->cac[comp][b][i] = quant_inter(coef[i], qpc, q_class(i), 0,
+                                                 ws4(p->f.ws, 4 + comp, i));
                 if (r->cac[comp][b][i]) {
                     r->cbp_chroma = 2;
                 }
@@ -673,7 +677,8 @@ static void residual_mb(PPic *p, int mx, int my, const uint8_t py[256],
                            dc[0] + dc[1] - dc[2] - dc[3],
                            dc[0] - dc[1] - dc[2] + dc[3] };
         for (i = 0; i < 4; i++) {
-            r->cdc[comp][i] = quant_inter(f[i], qpc, 0, 1);
+            r->cdc[comp][i] = quant_inter(f[i], qpc, 0, 1,
+                                          ws4(p->f.ws, 4 + comp, 0));
             if (r->cdc[comp][i] && !r->cbp_chroma) {
                 r->cbp_chroma = 1;
             }
@@ -692,14 +697,13 @@ static void recon_inter(PPic *p, int mx, int my, const uint8_t py[256],
                         const uint8_t pc[2][64], int qp, const PRes *r)
 {
     const int qpc = chroma_qp(qp, p->cqp);
-    const int lsc = 16 * q_v[qpc % 6][0];
     int d[16], b, i, comp;
 
     for (b = 0; b < 16; b++) {
         const int bx = b & 3, by = b >> 2;
 
         for (i = 0; i < 16; i++) {
-            d[i] = dequant4(r->luma[b][i], qp, i);
+            d[i] = dequant4(r->luma[b][i], qp, i, ws4(p->f.ws, 3, i));
         }
         idct4_add(d, p->f.y + (my * 16 + by * 4) * p->f.w + mx * 16 + bx * 4,
                   p->f.w, py + by * 4 * 16 + bx * 4, 16);
@@ -707,13 +711,15 @@ static void recon_inter(PPic *p, int mx, int my, const uint8_t py[256],
     for (comp = 0; comp < 2; comp++) {
         uint8_t *dst = comp ? p->f.cr : p->f.cb;
         const int *l = r->cdc[comp];
+        const int lsc = ws4(p->f.ws, 4 + comp, 0) * q_v[qpc % 6][0];
         const int f[4] = { l[0] + l[1] + l[2] + l[3], l[0] - l[1] + l[2] - l[3],
                            l[0] + l[1] - l[2] - l[3], l[0] - l[1] - l[2] + l[3] };
 
         for (b = 0; b < 4; b++) {
             d[0] = ((f[b] * lsc) << (qpc / 6)) >> 5;
             for (i = 1; i < 16; i++) {
-                d[i] = dequant4(r->cac[comp][b][i], qpc, i);
+                d[i] = dequant4(r->cac[comp][b][i], qpc, i,
+                                ws4(p->f.ws, 4 + comp, i));
             }
             idct4_add(d, dst + (my * 8 + (b >> 1) * 4) * (p->f.w / 2) +
                       mx * 8 + (b & 1) * 4, p->f.w / 2,
@@ -1286,7 +1292,7 @@ static void put_intra(PPic *p, Cabac *c, int mx, int my, PMb *me)
     }
     hadamard4(dc);
     for (i = 0; i < 16; i++) {
-        lev[i] = quant(dc[i] / 2, qp, 1);
+        lev[i] = quant(dc[i] / 2, qp, 1, ws4(f->ws, 0, 0));
     }
     for (comp = 0; comp < 2; comp++) {
         uint8_t *rp = comp ? f->cr : f->cb;
@@ -1308,7 +1314,8 @@ static void put_intra(PPic *p, Cabac *c, int mx, int my, PMb *me)
         cdc[comp][2] = w[0] + w[1] - w[2] - w[3];
         cdc[comp][3] = w[0] - w[1] - w[2] + w[3];
         for (i = 0; i < 4; i++) {
-            clev[comp][i] = quant(cdc[comp][i], qpc, 1);
+            clev[comp][i] = quant(cdc[comp][i], qpc, 1,
+                                  ws4(f->ws, 1 + comp, 0));
             chroma_nz |= clev[comp][i] != 0;
         }
     }
@@ -2283,6 +2290,7 @@ struct H264Pic {
     int nslices;
     int cqp;
     bool t8x8;
+    uint8_t ws4[6][16];             /* the 4x4 scaling lists; 0: flat */
 };
 
 H264Pic *h264_pic_new(int mbw, int mbh, const uint8_t *y, int ys,
@@ -2332,7 +2340,12 @@ static void pic_window(const H264Pic *pic, Frame *f, int r0, int rows)
                    .cr = pic->cr + (size_t)r0 * 8 * (w / 2),
                    .sy = pic->sy + (size_t)r0 * 16 * pic->sys,
                    .suv = pic->suv + (size_t)r0 * 8 * pic->scs,
-                   .sys = pic->sys, .scs = pic->scs };
+                   .sys = pic->sys, .scs = pic->scs, .ws = pic->ws4 };
+}
+
+void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16])
+{
+    memcpy(pic->ws4, ws4, sizeof(pic->ws4));
 }
 
 /* a slice of the picture, CABAC (cw NULL) or CAVLC into cw */

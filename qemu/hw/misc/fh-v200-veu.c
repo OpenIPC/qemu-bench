@@ -115,6 +115,8 @@ struct FhV200VeuState {
     VeuChan chan[NCHAN];
     unsigned next_slot;
     char *dump_dir;
+    MemoryRegion *media_bus;    /* "media-bus": what the VEU reads from */
+    AddressSpace media_as, *as;
 };
 
 static void veu_update(FhV200VeuState *s)
@@ -201,7 +203,7 @@ static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
         int tx;
 
         for (r = 0; r < ah / 4; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * stride,
+            dma_memory_read(s->as, ya + (hwaddr)r * stride,
                             row, stride, MEMTXATTRS_UNSPECIFIED);
             for (tx = 0; tx < aw / 64; tx++) {
                 fh_tile_unpack(row + tx * unit, unit,
@@ -230,12 +232,12 @@ static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
         }
     } else {
         for (r = 0; r < h; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * sw,
+            dma_memory_read(s->as, ya + (hwaddr)r * sw,
                             y + (size_t)r * w, MIN(w, sw),
                             MEMTXATTRS_UNSPECIFIED);
         }
         for (r = 0; r < h / 2; r++) {
-            dma_memory_read(&address_space_memory, ca + (hwaddr)r * sw,
+            dma_memory_read(s->as, ca + (hwaddr)r * sw,
                             uv + (size_t)r * w, MIN(w, sw),
                             MEMTXATTRS_UNSPECIFIED);
         }
@@ -291,7 +293,7 @@ static void veu_job(void *opaque)
     if (idr && hdr16) {
         g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
 
-        dma_memory_read(&address_space_memory, S, hb, (size_t)hdr16 * 16,
+        dma_memory_read(s->as, S, hb, (size_t)hdr16 * 16,
                         MEMTXATTRS_UNSPECIFIED);
         if (h265) {
             c->have_hevc = hevc_enc_parse_headers(&c->hevc, hb,
@@ -360,16 +362,16 @@ static void veu_job(void *opaque)
         if (sc == 3) {
             prefix[16 - lead - 1] = 0;
         }
-        dma_memory_write(&address_space_memory, P, prefix, 16,
+        dma_memory_write(s->as, P, prefix, 16,
                          MEMTXATTRS_UNSPECIFIED);
     }
-    dma_memory_write(&address_space_memory, P + 16, out + lead, payload,
+    dma_memory_write(s->as, P + 16, out + lead, payload,
                      MEMTXATTRS_UNSPECIFIED);
     pad = (16 - payload % 16) % 16;
     if (pad) {
         static const uint8_t zero[16];
 
-        dma_memory_write(&address_space_memory, P + 16 + payload, zero, pad,
+        dma_memory_write(s->as, P + 16 + payload, zero, pad,
                          MEMTXATTRS_UNSPECIFIED);
     }
     units = 1 + (payload + 15) / 16;
@@ -394,7 +396,7 @@ static void veu_job(void *opaque)
             if (idr && hdr16) {
                 g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
 
-                dma_memory_read(&address_space_memory, S, hb,
+                dma_memory_read(s->as, S, hb,
                                 (size_t)hdr16 * 16, MEMTXATTRS_UNSPECIFIED);
                 fwrite(hb, 1, (size_t)hdr16 * 16, fp);
             }
@@ -558,6 +560,12 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->lambda);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_out_named(dev, &s->arc_done, "arc-done", 1);
+    if (s->media_bus) {
+        address_space_init(&s->media_as, s->media_bus, "fh-v200-veu.media");
+        s->as = &s->media_as;
+    } else {
+        s->as = &address_space_memory;
+    }
     timer_init_ns(&s->boot_timer, QEMU_CLOCK_VIRTUAL, veu_boot, s);
     timer_init_ns(&s->job_timer, QEMU_CLOCK_VIRTUAL, veu_job, s);
 }
@@ -599,6 +607,10 @@ static const Property fh_v200_veu_props[] = {
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
     /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
     DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
+    /* the bus it reads through, when not the system's (FT-C203's loop
+     * window, hw/arm/fullhan.c) */
+    DEFINE_PROP_LINK("media-bus", FhV200VeuState, media_bus,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
 };
 
 static void fh_v200_veu_class_init(ObjectClass *oc, const void *data)

@@ -100,10 +100,76 @@ static size_t unescape(const uint8_t *in, size_t n, uint8_t *out)
     return o;
 }
 
+/* Table 7-3, in zigzag order */
+static const uint8_t default_4x4[2][16] = {
+    { 6, 13, 13, 20, 20, 20, 28, 28, 28, 28, 32, 32, 32, 37, 37, 42 },
+    { 10, 14, 14, 20, 20, 20, 24, 24, 24, 24, 27, 27, 27, 30, 30, 34 },
+};
+static const uint8_t zigzag4x4[16];
+
+/* scaling_list() (7.3.2.1.1.1) into a list in zigzag order; false when it
+ * says useDefaultScalingMatrixFlag */
+static bool scaling_list(BitReader *r, uint8_t *list, int size)
+{
+    int last = 8, next = 8, j;
+
+    for (j = 0; j < size; j++) {
+        if (next) {
+            next = (last + br_se(r) + 256) % 256;
+            if (j == 0 && next == 0) {
+                return false;
+            }
+        }
+        list[j] = next ? next : last;
+        last = list[j];
+    }
+    return true;
+}
+
+/*
+ * The SPS's (seq NULL: fall-back rule A) or a PPS's (rule B, against the
+ * SPS's lists) scaling matrices: n lists, the 4x4 ones into ws4 in raster
+ * order; the 8x8 ones are read past, as no macroblock here uses the 8x8
+ * transform.
+ */
+static void parse_scaling(BitReader *r, uint8_t ws4[6][16],
+                          const uint8_t seq[6][16], int n)
+{
+    uint8_t zz[16], l8[64];
+    int i, k;
+
+    for (i = 0; i < n; i++) {
+        const bool present = br_bit(r);
+
+        if (i >= 6) {
+            if (present) {
+                scaling_list(r, l8, 64);
+            }
+            continue;
+        }
+        if (present && scaling_list(r, zz, 16)) {
+            for (k = 0; k < 16; k++) {
+                ws4[i][zigzag4x4[k]] = zz[k];
+            }
+        } else if (present || (i % 3 == 0 && !seq)) {
+            /* Default_4x4_Intra / _Inter */
+            for (k = 0; k < 16; k++) {
+                ws4[i][zigzag4x4[k]] = default_4x4[i / 3][k];
+            }
+        } else if (i % 3 == 0) {
+            memcpy(ws4[i], seq[i], 16);
+        } else {
+            memcpy(ws4[i], ws4[i - 1], 16);
+        }
+    }
+}
+
 static void parse_sps(H264Enc *e, const uint8_t *rbsp, size_t n)
 {
     BitReader r = { rbsp, n, 0 };
     const int profile = br_bits(&r, 8);
+
+    memset(e->seq_ws4, 16, sizeof(e->seq_ws4));
 
     br_bits(&r, 16);                            /* constraints, level */
     br_ue(&r);                                  /* seq_parameter_set_id */
@@ -117,9 +183,10 @@ static void parse_sps(H264Enc *e, const uint8_t *rbsp, size_t n)
         br_ue(&r);
         br_bit(&r);
         if (br_bit(&r)) {                       /* scaling matrices */
-            e->unsupported = true;
+            parse_scaling(&r, e->seq_ws4, NULL, 8);
         }
     }
+    memcpy(e->ws4, e->seq_ws4, sizeof(e->ws4));
     e->log2_max_frame_num = br_ue(&r) + 4;
     e->poc_type = br_ue(&r);
     if (e->poc_type == 0) {
@@ -170,10 +237,11 @@ static void parse_pps(H264Enc *e, const uint8_t *rbsp, size_t n)
     br_bit(&r);                                 /* constrained_intra_pred */
     e->redundant_pic_cnt_present = br_bit(&r);
     e->transform_8x8 = false;
+    memcpy(e->ws4, e->seq_ws4, sizeof(e->ws4));
     if (pps_more_rbsp(&r)) {                    /* the High profile's part */
         e->transform_8x8 = br_bit(&r);
         if (br_bit(&r)) {                       /* pic_scaling_matrix */
-            e->unsupported = true;
+            parse_scaling(&r, e->ws4, e->seq_ws4, 6 + 2 * e->transform_8x8);
         }
     }
     e->have_pps = true;
@@ -647,6 +715,12 @@ static const int v00[6] = { 10, 11, 13, 14, 16, 18 };
 static const uint8_t zigzag4x4[16] = {
     0, 1, 4, 8, 5, 2, 3, 6, 9, 12, 13, 10, 7, 11, 14, 15,
 };
+
+/* LevelScale4x4's weight (8.5.9): a list's, or 16 (flat) */
+static inline int ws4(const uint8_t (*ws)[16], int list, int pos)
+{
+    return ws && ws[list][pos] ? ws[list][pos] : 16;
+}
 static const uint8_t qpc_table[22] = {
     29, 30, 31, 32, 32, 33, 34, 34, 35, 35, 36, 36, 37, 37, 37, 38, 38, 38,
     39, 39, 39, 39,
@@ -659,11 +733,13 @@ static int chroma_qp(int qp, int offset)
     return i < 30 ? i : qpc_table[i - 30];
 }
 
-static int quant(int v, int qp, int shift_extra)
+/* w: the scaling list's weight for the coefficient (16: flat) */
+static int quant(int v, int qp, int shift_extra, int w)
 {
     const int qbits = 15 + qp / 6 + shift_extra;
     const int f = (1 << qbits) / 3;                     /* intra rounding */
-    const int a = (abs(v) * mf00[qp % 6] + f) >> qbits;
+    const int64_t mf = ((int64_t)mf00[qp % 6] * 16 + w / 2) / w;
+    const int a = (int)(((int64_t)abs(v) * mf + f) >> qbits);
 
     return v < 0 ? -a : a;
 }
@@ -709,6 +785,7 @@ typedef struct Frame {
     uint8_t *y, *cb, *cr;           /* reconstruction */
     const uint8_t *sy, *suv;        /* source: NV12 */
     int sys, scs;
+    const uint8_t (*ws)[16];        /* the 4x4 scaling lists, NULL: flat */
 } Frame;
 
 static int pred16_dc(Frame *f, int mx, int my)
@@ -803,7 +880,7 @@ static void recon_mb(Frame *f, int mx, int my, int pred, const int lev[16],
         f16[i] = lev[i];
     }
     hadamard4(f16);
-    const int ls = 16 * v00[qp % 6];
+    const int ls = ws4(f->ws, 0, 0) * v00[qp % 6];
     for (by = 0; by < 4; by++) {
         for (bx = 0; bx < 4; bx++) {
             const int fv = f16[by * 4 + bx];
@@ -819,10 +896,10 @@ static void recon_mb(Frame *f, int mx, int my, int pred, const int lev[16],
             }
         }
     }
-    const int lsc = 16 * v00[qpc % 6];
     for (comp = 0; comp < 2; comp++) {
         uint8_t *rp = comp ? f->cr : f->cb;
         const int *l = clev[comp];
+        const int lsc = ws4(f->ws, 1 + comp, 0) * v00[qpc % 6];
         const int fc[4] = { l[0] + l[1] + l[2] + l[3], l[0] - l[1] + l[2] - l[3],
                             l[0] + l[1] - l[2] - l[3], l[0] - l[1] - l[2] + l[3] };
         for (i = 0; i < 4; i++) {
@@ -866,7 +943,7 @@ static void encode_mb(Frame *f, Cabac *c, BitWriter *cw, MbInfo *info,
     hadamard4(dc);
     for (i = 0; i < 16; i++) {
         dc[i] /= 2;                                     /* (H W H) / 2 */
-        lev[i] = quant(dc[i], qp, 1);
+        lev[i] = quant(dc[i], qp, 1, ws4(f->ws, 0, 0));
     }
 
     /* chroma: per-4x4 DC prediction, sums, 2x2 transform, quantise */
@@ -891,7 +968,8 @@ static void encode_mb(Frame *f, Cabac *c, BitWriter *cw, MbInfo *info,
         cdc[comp][2] = w[0] + w[1] - w[2] - w[3];
         cdc[comp][3] = w[0] - w[1] - w[2] + w[3];
         for (i = 0; i < 4; i++) {
-            clev[comp][i] = quant(cdc[comp][i], qpc, 1);
+            clev[comp][i] = quant(cdc[comp][i], qpc, 1,
+                                  ws4(f->ws, 1 + comp, 0));
             chroma_nz |= clev[comp][i] != 0;
         }
     }
@@ -995,7 +1073,7 @@ size_t h264_enc_frame(H264Enc *e, bool idr, int qp, int mbw, int mbh,
                       uint8_t *out, size_t cap)
 {
     Frame f = { .mbw = mbw, .mbh = mbh, .w = mbw * 16, .h = mbh * 16,
-                .sy = y, .suv = uv, .sys = ys, .scs = cs };
+                .sy = y, .suv = uv, .sys = ys, .scs = cs, .ws = e->ws4 };
     const size_t rbsp_cap = (size_t)mbw * mbh * 512 + 256;
     g_autofree uint8_t *rbsp = g_malloc0(rbsp_cap);
     g_autofree MbInfo *info = g_new0(MbInfo, mbw * mbh);
@@ -1220,7 +1298,7 @@ size_t h264_slice_i16dc_cavlc(int qp, int chroma_qp_offset, int mbw, int mbh,
                 }
             }
             hadamard4(dc);
-            lev[0] = quant(dc[0] / 2, qp, 1);
+            lev[0] = quant(dc[0] / 2, qp, 1, 16);
             lev[0] = MIN(MAX(lev[0], -2047), 2047);
 
             for (comp = 0; comp < 2; comp++) {
@@ -1236,7 +1314,7 @@ size_t h264_slice_i16dc_cavlc(int qp, int chroma_qp_offset, int mbw, int mbh,
                         }
                     }
                 }
-                clev[comp][0] = quant(s, qpc, 1);
+                clev[comp][0] = quant(s, qpc, 1, 16);
                 clev[comp][0] = MIN(MAX(clev[comp][0], -2047), 2047);
             }
             const int cbpc = clev[0][0] || clev[1][0];
@@ -1617,6 +1695,7 @@ size_t h264_enc_frame_ref(H264Enc *e, bool idr, bool p_slice, int qp,
     pic = h264_pic_new(mbw, mbh, y, ys, uv, cs, p_slice ? ry : NULL,
                        p_slice ? ruv : NULL, e->chroma_qp_offset,
                        e->transform_8x8);
+    h264_pic_set_scaling(pic, e->ws4);
     if (e->cabac) {
         while (w.bits) {
             bw_bits(&w, 1, 1);                          /* cabac_alignment */

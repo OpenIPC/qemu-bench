@@ -1434,14 +1434,18 @@ def test_ftc203_window(qemu):
     1920x1080 channel 0 points at the loop buffer's window (Y 0xA0000000,
     CbCr 0xA01FE000), whose DDR is the kernel's, and its 640x360 channel 1
     at a DDR buffer through the second block (0xF38) and buffers (0x135C /
-    0x1360 / 0x1364), enabled by ISPP+0x30 bit 21."""
-    print('ftc203: the VPU in the ISP window, channel 1 to DDR, the loop '
-          'window left alone')
-    ISPP = 0xE8400000
+    0x1360 / 0x1364), enabled by ISPP+0x30 bit 21.  A frame ends with the
+    VPU's done (cause bit 17), and a frame into the window is the loop
+    block's: its rows written (+0x14 bit 8, +0xC4) on SPI 15, which is what
+    hands it to the encoder."""
+    print('ftc203: the VPU in the ISP window, channel 1 to DDR, channel 0 to '
+          'the loop block, the CPU\'s DDR there left alone')
+    ISPP, LOOPVEU, LOOPJPG = 0xE8400000, 0xE7400000, 0xE8700000
     W, H = 64, 32
     Y1, LOOP = 0xA1000000, 0xA0000000
     qt = QTest(qemu, 'ftc203')
     try:
+        qt.cmd('irq_intercept_out /machine/vpu loop-irq')
         i2c_xfer(qt, 0x30, [0x01, 0x00, 1], 0)          # streaming
         blk = 0xF00 + 0x38                              # channel 1
         qt.writel(ISPP + blk + 0x04, (W - 1) << 16 | (W - 1))
@@ -1461,6 +1465,10 @@ def test_ftc203_window(qemu):
         qt.writel(ISPP + 0x1358, 0x07800780)
         qt.writel(ISPP + 0x1350, LOOP)
         qt.writel(ISPP + 0x1354, LOOP + 0x1FE000)
+        # its loop block, as vpu_loopbuf_init_cfg() leaves it: the window's
+        # luma size (h - 1 in 27:16) and the block on (+0x18 bit 31)
+        qt.writel(LOOPVEU + 0x04, (H - 1) << 16 | (W - 1))
+        qt.writel(LOOPVEU + 0x18, 0xC00006A0)
         mark = b'kernel!!' * 8
         qt.write(LOOP, mark)
         qt.write(LOOP + 0x1FE000, mark)
@@ -1468,7 +1476,7 @@ def test_ftc203_window(qemu):
         qt.writel(ISPP + 0x30, 0x0036DF83)              # FT-C203's value
         qt.writel(ISPP + 0x34, 5)
         qt.writel(ISPP + 0x100, 5)
-        ends = 0
+        ends = vpu = 0
         for _ in range(300):
             qt.step(1000000)
             cause = qt.readl(ISPP + 0x04)
@@ -1476,9 +1484,22 @@ def test_ftc203_window(qemu):
                 qt.writel(ISPP + 0x04, cause)
             if cause & 1:
                 ends += 1
+            if cause & 0x20000:
+                vpu += 1
             if ends >= 2:
                 break
         check('two frames ended', ends >= 2, True)
+        check('the VPU\'s done with each (cause bit 17)', vpu >= 2, True)
+        st = qt.readl(LOOPVEU + 0x14)
+        check('the loop block: its rows written (+0x14 bit 8)', st & 0x100,
+              0x100)
+        check('+0xC4 the rows', qt.readl(LOOPVEU + 0xC4), H)
+        check('its line (SPI 15) up', qt.irq, 1)
+        qt.writel(LOOPVEU + 0x14, st)                   # as the driver does
+        check('written back: cleared', qt.readl(LOOPVEU + 0x14) & 0xFF00, 0)
+        check('and down', qt.irq, 0)
+        check('the JPEG\'s block, off, says nothing',
+              qt.readl(LOOPJPG + 0x14), 0)
         check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
               True)
         check('the loop window\'s DDR untouched',
@@ -1486,6 +1507,128 @@ def test_ftc203_window(qemu):
               True)
     finally:
         qt.close()
+
+
+class Bits:
+    """An RBSP bit writer for the parameter sets the tests write."""
+    def __init__(self):
+        self.v, self.n = 0, 0
+
+    def u(self, v, n):
+        self.v, self.n = self.v << n | v, self.n + n
+
+    def ue(self, v):
+        v += 1
+        self.u(v, 2 * v.bit_length() - 1)
+
+    def se(self, v):
+        self.ue(2 * v - 1 if v > 0 else -2 * v)
+
+    def rbsp(self):
+        self.u(1, 1)
+        self.u(0, -self.n % 8)
+        return self.v.to_bytes(self.n // 8, 'big')
+
+
+def test_veu_scaling_lists(qemu):
+    """The parameter sets FT-C203's enc.ko writes (OpenIPC/qemu-bench#427)
+    are High profile with seq_scaling_matrix_present_flag and every list
+    absent: the default matrices of fall-back rule A, which a decoder
+    dequantises with (6 for an intra DC, not 16).  The VEU codes to them:
+    a flat picture decodes at its own level, an intra one and a P one."""
+    print('fh-v200-veu: H.264 with the default scaling lists')
+    ffmpeg = shutil.which('ffmpeg')
+    if not ffmpeg:
+        print('  SKIP: no ffmpeg')
+        return
+    VEU, F, NALT = 0xE7080000, 0xE70C7500, 0xE70C7B00
+    W, H, BASE = 64, 32, 0xA1000000
+    Y, C, STRM, KEY = BASE, BASE + 0x10000, BASE + 0x20000, BASE + 0x40000
+    sps = Bits()
+    sps.u(100, 8)                           # High
+    sps.u(0, 8)
+    sps.u(40, 8)
+    sps.ue(0)
+    sps.ue(1)                               # 4:2:0
+    sps.ue(0)
+    sps.ue(0)
+    sps.u(0, 1)
+    sps.u(1, 1)                             # seq_scaling_matrix_present
+    sps.u(0, 8)                             # ... every list absent
+    sps.ue(0)                               # log2_max_frame_num - 4
+    sps.ue(0)                               # POC type 0
+    sps.ue(0)
+    sps.ue(1)                               # one reference
+    sps.u(0, 1)
+    sps.ue(W // 16 - 1)
+    sps.ue(H // 16 - 1)
+    sps.u(1, 1)                             # frame_mbs_only
+    sps.u(1, 1)                             # direct_8x8_inference
+    sps.u(0, 1)
+    sps.u(0, 1)
+    pps = Bits()
+    pps.ue(0)
+    pps.ue(0)
+    pps.u(1, 1)                             # CABAC
+    pps.u(0, 1)
+    pps.ue(0)
+    pps.ue(0)
+    pps.ue(0)
+    pps.u(0, 3)
+    pps.se(0)
+    pps.se(0)
+    pps.se(0)
+    pps.u(1, 1)                             # deblocking control
+    pps.u(0, 2)
+    hdr = b'\0\0\0\1\x67' + sps.rbsp() + b'\0\0\0\1\x68' + pps.rbsp()
+    hdr += bytes(-len(hdr) % 16)
+    qt = QTest(qemu, 'fh8852v200')
+    tmp = tempfile.mkdtemp()
+    try:
+        qt.writel(VEU + 0x18, 0xFFFFFFFF)
+        qt.writel(VEU + 0x30, 0x10)
+        qt.writel(VEU + 0x30, 0)
+        qt.step(200000)
+        qt.writel(VEU + 0x00, 0xFFFFFFFF)
+        stream = hdr
+        for idr, level in ((True, 100), (False, 140)):
+            qt.write(Y, bytes([level]) * (W * H))
+            qt.write(C, bytes([128]) * (W * H // 2))
+            qt.write(STRM, hdr)
+            job = bytearray(0x3C0)
+            struct.pack_into('<HH', job, 0x40, W - 1, H - 1)
+            job[0x50] = 0x22 if idr else 0x02   # H.264, IDR / P
+            job[0x51] = 26
+            struct.pack_into('<III', job, 0x170, BASE >> 10, 0,
+                             (C - BASE) >> 10)
+            struct.pack_into('<I', job, 0x1D0, (KEY - BASE) >> 10)
+            struct.pack_into('<H', job, 0x1E8, W // 16)
+            struct.pack_into('<II', job, 0x250, len(hdr) // 16, 0x800)
+            struct.pack_into('<I', job, 0x360, (STRM - BASE) >> 10)
+            qt.write(F, bytes(job))
+            qt.writel(VEU + 0x14, 1)
+            qt.step(20000000)
+            done = qt.readl(VEU + 0x00) & 1
+            qt.writel(VEU + 0x00, 0xFFFFFFFF)
+            check('%s: done, no overflow' % ('IDR' if idr else 'P'),
+                  (done, qt.readl(F + 0x264)), (1, 0))
+            off, size = struct.unpack('<II', qt.read(NALT, 8))
+            stream += qt.read(BASE + off, size)
+        path = os.path.join(tmp, 'veu.h264')
+        with open(path, 'wb') as f:
+            f.write(stream)
+        r = subprocess.run([ffmpeg, '-v', 'error', '-f', 'h264', '-i', path,
+                            '-f', 'rawvideo', '-pix_fmt', 'gray', '-'],
+                           capture_output=True)
+        pics = [r.stdout[i:i + W * H] for i in range(0, len(r.stdout), W * H)]
+        means = [round(sum(p) / len(p)) for p in pics]
+        check('decodes cleanly, two pictures',
+              not r.stderr and len(pics) == 2, True)
+        check('at their own levels (100, 140)',
+              all(abs(m - v) <= 3 for m, v in zip(means, (100, 140))), True)
+    finally:
+        qt.close()
+        shutil.rmtree(tmp, ignore_errors=True)
 
 
 def test_sd_late_cmd_done(qemu):
@@ -2441,6 +2584,7 @@ def main():
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
     test_ftc203_window(args.qemu)
+    test_veu_scaling_lists(args.qemu)
     test_fh8626v200(args.qemu, tmp)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)

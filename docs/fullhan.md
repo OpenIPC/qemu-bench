@@ -853,17 +853,54 @@ does (`fh-v200-isp` `window`, on `ftc203` too). A stock boot traced with
   every frame end (cause bit 0, with bit 1, ISPF END, as FT-C203 enables
   it; `isp_interrupt` gives bit 1 to the VPU's hook);
 - channel 0, 1920x1080, to Y 0xA0000000 and CbCr 0xA01FE000: the loop
-  buffer's window, which the VEU takes in rows. The DDR there is the
-  kernel's, and the model writes nothing to a channel pointed at it
-  (0xA0000000 to 4 MiB above, `fh-v200-isp` `loop-base` / `loop-size`,
-  set on `ftc203` only); painting it took the kernel down within a second.
+  buffer's window (0xA0000000 to 4 MiB above, `fh-v200-isp` `loop-base` /
+  `loop-size`, set on `ftc203` only).
 
-With those, the stock application starts its pictures and
-`FT_VENC_StartRecvPic(0)` returns 0, channel 1's frames land, but no job is
-submitted: the encoder channel it starts is channel 0, and the loop blocks
-are given their geometry but the handshake below is not modelled.
-`-global fh-v200-vpu.trace=on` prints every write to the loop blocks
-(0xE7400000, 0xE8700000) with the virtual time.
+The VPU and the VEU see that window through the loop block (0xE7400000),
+which maps it onto a ring of rows in DDR (+0x30 / +0x34 the luma ring,
++0x40 / +0x44 the chroma's; +0x28 / +0x2C the window's Y and CbCr, +0x04 /
++0x08 its sizes, +0x18 bit 31 the block on). The CPU sees DDR there, the
+kernel's: painting it took the kernel down within a second. The twin paints
+and encodes a frame at once, which a ring of 640 rows cannot hold, so on
+`ftc203` the ISP's window and the VEU reach memory through a bus of their
+own (`fh-media-bus`, the `media-bus` link of both) on which 4 MiB of RAM
+(`fh-loop-window`) lies over the DDR at the window. The rings are not
+written.
+
+The hand-off, from a stock boot traced in gdb (`isp.ko` at its stable load
+address):
+
+1. Each frame end with a window channel on posts cause bit 17, the VPU's
+   done, and `vpu_hook_interrupt` arms the loop buffer
+   (`vpu_loopbuf_setstartwrset`: +0x60 the rows to wait for, a fifth of the
+   frame, `loopbuf_kickpct`).
+2. The loop block interrupts on SPI 15 (22 for the JPEG engine's block at
+   0xE8700000) with +0x14 bit 8, "the rows asked for are written", which
+   the driver writes back to clear; it reads +0xC4, the rows written so far.
+   The twin writes the frame at once, so its rows are all written: +0xC4 is
+   the window's height.
+3. `vpu_handle_loopbuf_irq` hands the frame to the encoder
+   (`vpu_send_loopbuf2veu`), and `enc.ko`'s `hhe_encode_frame` stages its
+   job (0x00804306) and asks the ARC for the frame's CTU table
+   (0x01A04305, 0x1A0 bytes of picture and ROI settings, the per-frame
+   kick). The ARC answers with "HEVC_CB", as `media_process_no_sc.ko`'s
+   `softcore_gen_hhe_ctu_info()` ends in `ft_hevc_callback()`, and the ARM
+   rings the VEU through the PMU as above.
+4. The VEU reads the window (F+0x174 / +0x178 = 0xA0000000 / 0xA01FE000,
+   NV12, stride 1920) through the media bus.
+
+`-global fh-v200-vpu.trace=on` prints every write to the loop blocks with
+the virtual time. Bit 17 drives SPI 7 like the ISP's own causes, since
+FT-C203's VPU has no line of its own. With all of it, the stock
+application's channel 0 encodes: 1920x1080 High-profile H.264 that decodes
+without error, the twin's frame number rising along the top.
+
+Its parameter sets ask for the default scaling matrices: the SPS has
+`seq_scaling_matrix_present_flag` with every list absent (fall-back rule A,
+Default_4x4_Intra / _Inter), so a decoder weighs an intra DC by 6, not 16.
+The shared H.264 coder (`hantro-h264.c`) takes the 4x4 lists from the SPS
+and PPS (rules A and B) and quantises and reconstructs with them; the 8x8
+lists are read past, as it never uses the 8x8 transform.
 
 Open on FH865x: the 1920x1080 stream. With `cirbuf_on` the load script
 gives channel 0 to the loop buffer. `vpu_loopbuf_init_cfg()` points the
