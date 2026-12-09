@@ -169,6 +169,8 @@ failures = 0
 def shown(v):
     if isinstance(v, (bool, str)):
         return v
+    if isinstance(v, tuple):
+        return '(' + ', '.join(hex(x) for x in v) + ')'
     if isinstance(v, (bytes, list)):
         return bytes(v)[:8].hex() + ('...' if len(v) > 8 else '')
     return hex(v)
@@ -1092,6 +1094,147 @@ def test_ftc203_veu_done(qemu):
         qt.step(2000000)
         check('mailbox bit 0', qt.readl(VEU + 0x00) & 1, 1)
         check('PMU 0x1DC untouched', qt.readl(PMU + 0x1DC), 0)
+    finally:
+        qt.close()
+
+
+def test_ftc203_raw_audio(qemu):
+    """FT-C20X's ARC (rtthread_arc_FT-C20X_v3.bin, OpenIPC/qemu-bench#427)
+    keeps a 0x9000 pool at 0xBFFF5000 and hands the application its
+    microphone as batches of 0x520-byte records from a raw ring at +0x4000:
+    raw setup 0x01000018, raw GetFrame 0x01008001."""
+    print('ftc203: FT-C20X raw microphone records')
+    qt = QTest(qemu, 'ftc203')
+    seq = [10]
+
+    def rpc(cmd, args=b'', wait=100000):
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', cmd, 0) + args)
+        qt.step(wait)
+        r = [p for t, _, p in xb_recv(qt) if t == 0x2B]
+        return r[0] if r else b''
+
+    try:
+        xb_boot_venc(qt)
+        r = rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        check('raw setup before Init refused', struct.unpack_from('<I', r, 4)[0],
+              0x80130006)
+        r = rpc(0x01000004)
+        check('Init: the pool at 0xBFFF5000, 0x9000 of it',
+              struct.unpack_from('<3I', r, 12), (0xBFFF5000, 0x9000, 0x800))
+        r = rpc(0x01000005, struct.pack('<7I', 0, 16000, 16, 0, 1, 640, 50))
+        check('AI 16 kHz, 640-sample periods', struct.unpack_from('<I', r, 4)[0],
+              0)
+        r = rpc(0x01000018, struct.pack('<4I', 1, 0, 2, 0))
+        check('a mode without the enable bit refused',
+              struct.unpack_from('<I', r, 4)[0], 0x80130009)
+        r = rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 3))
+        check('selector 3 refused', struct.unpack_from('<I', r, 4)[0],
+              0x80130009)
+        r = rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        check('raw setup, batch 2', struct.unpack_from('<I', r, 4)[0], 0)
+        r = rpc(0x01008001, wait=1000000)
+        check('GetFrame with AI off: none, at once',
+              struct.unpack_from('<3I', r, 4), (0x80130014, 0, 0))
+        rpc(0x01000006)                                  # AI on
+        r = rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        check('raw setup while AI runs refused',
+              struct.unpack_from('<I', r, 4)[0], 0x80130007)
+        r = rpc(0x01008001, wait=100000000)
+        st, addr, n = struct.unpack_from('<3I', r, 4)
+        check('a batch of two records', (st, addr, n), (0, 0xBFFF9000, 2))
+        hdr = struct.unpack('<8I', qt.read(addr, 32))
+        check('header: 160 samples, 1, no second plane',
+              hdr[:4], (160, 1, 0, 0))
+        pcm = struct.unpack('<160h', qt.read(addr + 0x20, 320))
+        check('the tone in the samples', max(pcm) > 4000 and min(pcm) < -4000,
+              True)
+        pts = []
+        for i in range(6):                  # across a 640-sample period
+            h = struct.unpack('<8I', qt.read(addr + i * 0x520, 32))
+            pts.append(h[4] | h[5] << 32)
+        check('records 10 ms apart across periods (%s)' %
+              [b - a for a, b in zip(pts, pts[1:])],
+              all(b - a == 10000 for a, b in zip(pts, pts[1:])), True)
+        r = rpc(0x01008001, wait=100000000)
+        check('the next batch starts two records on',
+              struct.unpack_from('<3I', r, 4), (0, 0xBFFF9000 + 2 * 0x520, 2))
+        qt.step(2000000000)                              # let the ring fill
+        got = []
+        for _ in range(4):
+            r = rpc(0x01008001)
+            got.append(struct.unpack_from('<I', r, 8)[0])
+        idx = [(a - 0xBFFF9000) // 0x520 for a in got]
+        check('after 2 s unread, batches still in order (%s)' % idx,
+              all(((b - a) % 14) == 2 for a, b in zip(idx, idx[1:])), True)
+        rpc(0x01000007)                                  # AI off
+        r = rpc(0x01000018, struct.pack('<4I', 1, 1, 9, 0))
+        rpc(0x01000006)
+        r = rpc(0x01008001, wait=100000000)
+        check('a batch of nine is clamped to four',
+              struct.unpack_from('<I', r, 12)[0], 4)
+
+        # a read waiting when AI stops and starts again is not the new run's
+        rpc(0x01000007)
+        rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        rpc(0x01000006)
+        seq[0] += 1
+        old = seq[0]
+        xb_send(qt, 0, old, struct.pack('<II', 0x01008001, 0))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', 0x01000007, 0))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', 0x01000006, 0))
+        qt.step(100000000)
+        reps = {struct.unpack_from('<I', p, 0)[0]: p
+                for t, _, p in xb_recv(qt) if t == 0x2B}
+        got = [p for p in reps.values()
+               if struct.unpack_from('<I', p, 0)[0] == 0x01008001]
+        check('a read from before the restart gets nothing',
+              str([struct.unpack_from('<3I', p, 4) for p in got]),
+              str([(0x80130014, 0, 0)]))
+
+        # 256-sample periods: 1.6 records each, carried over, none lost
+        rpc(0x01000007)
+        rpc(0x01000005, struct.pack('<7I', 0, 16000, 16, 0, 1, 256, 50))
+        rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        rpc(0x01000006)
+        r = rpc(0x01008001, wait=100000000)
+        st, addr, n = struct.unpack_from('<3I', r, 4)
+        check('256-sample periods still give batches', (st, n), (0, 2))
+        pts = []
+        for i in range(2):
+            h = struct.unpack('<8I', qt.read(addr + i * 0x520, 32))
+            pts.append(h[4] | h[5] << 32)
+        r = rpc(0x01008001, wait=100000000)
+        h = struct.unpack('<8I', qt.read(struct.unpack_from('<I', r, 8)[0], 32))
+        pts.append(h[4] | h[5] << 32)
+        check('their records 10 ms apart (%s)' %
+              [b - a for a, b in zip(pts, pts[1:])],
+              all(b - a == 10000 for a, b in zip(pts, pts[1:])), True)
+
+        # with AI off, a read is answered at once, even behind a blocked send
+        rpc(0x01000007)
+        rpc(0x01000005, struct.pack('<7I', 2, 16000, 16, 0, 1, 640, 50))
+        rpc(0x01000008)                                  # AO on
+        SRC = 0xA1200000
+        qt.write(SRC, bytes(2048))
+        for _ in range(4):                               # fill its 8 KiB
+            seq[0] += 1
+            xb_send(qt, 0, seq[0],
+                    struct.pack('<IIII', 0x01008002, 0, 2048, SRC))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<IIII', 0x01008002, 0, 2048, SRC))
+        seq[0] += 1
+        rd = seq[0]
+        xb_send(qt, 0, rd, struct.pack('<II', 0x01008001, 0))
+        qt.step(1000000)                                 # 1 ms
+        order = [(struct.unpack_from('<I', p, 0)[0], struct.unpack_from('<I', p, 4)[0])
+                 for t, _, p in xb_recv(qt) if t == 0x2B]
+        check('the idle read answered within 1 ms',
+              (0x01008001, 0x80130014) in order, True)
+        check('while the fifth send still waits for room',
+              [c for c, _ in order].count(0x01008002), 4)
     finally:
         qt.close()
 
@@ -2046,6 +2189,7 @@ def main():
     test_long_header(args.qemu, os.path.join(tmp, 'flash-long.bin'))
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
+    test_ftc203_raw_audio(args.qemu)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)
     test_fh8626_arc(args.qemu)

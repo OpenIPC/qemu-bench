@@ -111,6 +111,7 @@ typedef struct FhSoCConfig {
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
     int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
+    bool raw_audio;             /* fh-xbus: FT-C20X's pool and raw mic ring */
     int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
                                  * 0x1D8 / 0x1DC, its frame done on this
                                  * IRQ, and the ISP's and VPU's events in
@@ -291,6 +292,7 @@ static const FhSoCConfig ftc203_soc = {
     .ddr_mbit           = 512,
     .sensor             = "sc2336p",
     .veu_arc_irq        = 9,
+    .raw_audio          = true,
 };
 
 /*
@@ -896,6 +898,11 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         }
         dev = xbus = qdev_new("fh-xbus");
         object_property_add_child(OBJECT(machine), "xbus", OBJECT(dev));
+        if (c->raw_audio) {
+            /* FT-C20X's ARC keeps a 0x9000 pool, 0x4000 below V200's */
+            qdev_prop_set_bit(dev, "raw-audio", true);
+            qdev_prop_set_uint32(dev, "audio-addr", 0xBFFF5000);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         qdev_connect_gpio_out_named(pmu, "arc-run", 0,
                                     qdev_get_gpio_in_named(dev, "run", 0));
