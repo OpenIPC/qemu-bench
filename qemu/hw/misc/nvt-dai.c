@@ -83,7 +83,7 @@
  * channel 0), but its dai_* layer has it: FMTCFG0 [31:16], CTRL bits 5 and
  * 13, 0x120/0x130, done in status 0 bit 1 (EXACT).  Its buffers complete
  * on the TX clock with TX1's: both channels run on one tick, as long as the
- * longer buffer.  What is heard is INFERRED from the GPL dai_debug()'s
+ * longer buffer in time (each at its own FMTCFG0 half).  What is heard is INFERRED from the GPL dai_debug()'s
  * "Playback Mixer output" and CONFIG bit 9's name: with the mixer bit the
  * output is TX1 + TX2, s16le sample by sample, saturating, the shorter
  * buffer padded with silence (TX2 alone while TX1 is idle); without it
@@ -563,8 +563,10 @@ static void tx_output(NvtDaiState *s, uint32_t mask, bool to_file, bool to_lb)
  * The playback stops before the end of its buffers: what the loopback was
  * given but was not played yet is taken back (the end of the FIFO).
  */
-static void tx_cut(NvtDaiState *s)
+static void tx_cut(NvtDaiState *s, uint32_t old)
 {
+    /* what fed the FIFO: TX1 when it played, else TX2 (through the mixer) */
+    int n = (old & CTRL_TX(0)) ? 0 : 1;
     int64_t left;
     uint64_t bytes;
 
@@ -576,7 +578,7 @@ static void tx_cut(NvtDaiState *s)
     if (left <= 0) {
         return;
     }
-    bytes = muldiv64(left, tx_bps(s, 0), NANOSECONDS_PER_SECOND) & ~1ull;
+    bytes = muldiv64(left, tx_bps(s, n), NANOSECONDS_PER_SECOND) & ~1ull;
     s->lb_count -= MIN(bytes, s->lb_count);
 }
 
@@ -802,12 +804,13 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
         *reg(s, DAI_CTRL) = val;
     }
 
-    if (rise & CTRL_RX_DMA) {
-        nvt_dai_rx_load(s);
-    }
+    /* channel 0's owner first: a write enabling RX and TX DMA together */
     if ((rise & CTRL_TX_DMA(0)) && !buf_bytes(s, DAI_TX_SIZE(0)) &&
         buf_bytes(s, DAI_RXM_SIZE(0))) {
         s->ch0_tx = true;               /* the vendor's TX1, see the header */
+    }
+    if (rise & CTRL_RX_DMA) {
+        nvt_dai_rx_load(s);
     }
     for (n = 0; n < 2; n++) {
         if (rise & CTRL_TX_DMA(n)) {
@@ -834,7 +837,7 @@ static void nvt_dai_ctrl(NvtDaiState *s, uint32_t old, uint32_t val)
     if (val & (CTRL_TX(0) | CTRL_TX(1))) {
         nvt_dai_tx_arm(s);
     } else {
-        tx_cut(s);
+        tx_cut(s, old);
         timer_del(s->tx_timer);
     }
     nvt_dai_update_irq(s);

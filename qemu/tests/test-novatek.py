@@ -12972,15 +12972,17 @@ def test_na51103_venc_osd(qt, qemu, v=0x2F0500000):
         return out
 
     osd = {0x0A4: 1 << 31,                          # ChromaAlpha
-           0x400: 1 << 1 | 8 | 3 << 4 | 16 << 16 | 16 << 24,
+           0x400: 1 << 1 | 8 | 7 << 4 | 16 << 16 | 16 << 24,
            0x524 + 4: 0xA0 | 0x30 << 8 | 0x50 << 16,
            0x600: 1, 0x604: gfx, 0x608: 32 << 16 | 64, 0x60C: 16 << 16 | 16,
            0x610: (128 // 4) << 19 | 255 << 8,
            0xA88: 38 | 75 << 8 | 15 << 16,
            0xA8C: (-22 & 0xFF) | (-43 & 0xFF) << 8 | 65 << 16,
            0xA90: 65 | (-55 & 0xFF) << 8 | (-11 & 0xFF) << 16}
+    # mask 2: a mosaic at the source's weight 256, fully transparent
     for i, (word, e) in enumerate(((1 << 4, edges(96, 16, 159, 63)),
-                                   (1, edges(176, 16, 271, 111)))):
+                                   (1, edges(176, 16, 271, 111)),
+                                   (1 | 256 << 16, edges(192, 128, 271, 175)))):
         b = 0x404 + 36 * i
         osd[b] = word
         for k, x in enumerate(e):
@@ -13029,6 +13031,11 @@ def test_na51103_venc_osd(qt, qemu, v=0x2F0500000):
             blocks.append(max(vals) - min(vals))
     check('the mosaic: each 16x16 block flat (the source ramps 2 a pixel, '
           '1 a line)', max(blocks) <= 6, True)
+    clear = [max(vals) - min(vals) for vals in
+             ([o[(by + j) * w + bx + i] for j in range(2, 14)
+               for i in range(2, 14)] for by in (128, 144) for bx in (192, 240))]
+    check('a mosaic at the source\'s weight 256: the source shows through '
+          '(not flat)', min(clear) > 6, True)
 
 
 def venc_code(qt, v, regs, heads, bs, hdr, lst):

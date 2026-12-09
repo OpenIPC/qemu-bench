@@ -2583,10 +2583,13 @@ static void osd_masks(const uint32_t *osd, bool swap, bool chroma,
                             if (!mask_hit(osd, i, sx, sy)) {
                                 continue;
                             }
-                            y[(size_t)sy * w + sx] = mean;
+                            /* at the mask's weight, as a solid one */
+                            blend(&y[(size_t)sy * w + sx], mean, cw);
                             if (chroma && !(sx & 1) && !(sy & 1)) {
-                                uv[(size_t)(sy / 2) * w + sx] = cmean[0];
-                                uv[(size_t)(sy / 2) * w + sx + 1] = cmean[1];
+                                blend(&uv[(size_t)(sy / 2) * w + sx],
+                                      cmean[0], cw);
+                                blend(&uv[(size_t)(sy / 2) * w + sx + 1],
+                                      cmean[1], cw);
                             }
                         }
                     }
