@@ -5166,6 +5166,60 @@ opennovatek's `vcap_selftest` (scaled and masked frames, MD events from
 the moving square, levels) and `dei_selftest` / `di_selftest pixels=1`
 put the same through the open drivers.
 
+### AI engines (NA51103)
+
+NA51103's `ai@f0420000` node (`"nvt,kdrv_ai"`) names NUE `0xF0420000`
+(0x240, SPI 72), NUE2 `0xF0430000` (0x174, SPI 73) and CNN `0xF0400000`
+(0x280, SPI 75); the machine has them on both `nt98331` and `nt98332` as
+`nvt-media` engines `ai103-nue`, `ai103-nue2` and `ai103-cnn` (NA51090
+has its second VPE at `0xF0420000` and no AI node). What the boards'
+kdrv_ai 01.04 shows of them (its register accesses):
+
+- the CNN is NA51089's `cnn_reg.h` datapath, with address bits 35:32 for
+  each DMA address (0x240 SAI0, 0x244 SAI4, 0x248 SAI5, 0x24C SAI6, 0x250
+  SAI7, 0x254 SAILL, 0x258 SAO0, 0x25C SAO1, 0x260 list base; a list
+  fired starts at 0x040 with SAILL's bits, and its next-list and
+  next-update commands stay in that 4 GiB) and the DMA disable / idle
+  moved to 0x214 (idle bit 16);
+- NUE is NA51089's (idle 0x1AC bit 15);
+- NUE2 is the NT98533 generation (`nue2_eng_int_reg.h`: 13-bit sizes;
+  idle 0x0F0 bit 31). The model runs a job whose input, mean and output
+  pictures take at most 256 MiB (3 bytes a pixel each); a bigger one is
+  logged and not run.
+
+Lists run as on NA51089 (list address register, control bit 28, list end
+status bit 8, a broken list bit 9). The work is `nvt-ai.c`'s NA51103
+variants: the CNN follows the rules measured bit-exact on NA51089
+silicon (round half away from zero at every stage, `CONV_SHIFT_ACC`, BN's
+conv bias in [59:48], the 16-bit saturation after the eltwise-out scale,
+the double rounding of 8-bit outputs, a 12-bit leaky slope); NUE2 writes
+B, G, R to its outputs 0, 1, 2 -- what the stock App's models' mean
+coefficients say -- with NA51089's bilinear corner-to-corner scaling.
+Convolutions sum 32-bit partial products exactly; the stock App's person
+detector (75 layers, 3.2 GMAC) takes about 1 s of host time a picture,
+its face detector about 0.55 s. With OpenIPC's open_kdrv_ai /
+open_kflow_ai and tools/ai_run, both detectors' output tensors are
+byte-identical to a numpy implementation of the same rules. NUE2's YUV
+mode 1 (function register bit 21, what the AHB80N04R-MH-V3's
+libvendor_ai sets for its pictures; the NT9832x SDK calls it NV21) reads
+V before U. That is the platform's own YUV420: the NT9832x SDK's
+`vendor_common.h` defines `HD_VIDEO_PXLFMT_YUV420` as NV21 there (NV12 on
+NT98533). The nt98331 / nt98332 machines' capture and VPE hold YUV420 so
+too (`yuv420-nv21`, see [YUV 4:2:0 chroma
+order](#yuv-420-chroma-order-nv21-on-nt98323-and-nt98332)), so the VPE
+copies the App gives NUE2 in mode 1 come with their U and V where it reads
+them. `qemu/tests/test-nvt-ai103.py` checks the engines.
+
+For the detectors to look at something, `nvt-vcap316`'s `picture=FILE`
+(a P6 PPM, maxval up to 255, comments allowed in its header) replaces
+the capture's test pattern on every camera;
+with `picture-alt=FILE` (the same size) and `picture-period=N` the
+cameras show one for N seconds of virtual time, then the other: people
+who come and go:
+
+    -global nvt-vcap316.picture=people.ppm \
+    -global nvt-vcap316.picture-alt=empty.ppm -global nvt-vcap316.picture-period=120
+
 ### Not modelled on NT98332
 
 - VCAP (capture): NT98332 has the `nvt-vcap316` model (as on NT98331,

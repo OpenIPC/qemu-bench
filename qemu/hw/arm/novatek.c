@@ -3203,6 +3203,7 @@ struct NvtA64Map {
     bool lcd210;                        /* LCD210 + TVE100 (nvt-lcd210.c) */
     hwaddr arb;                         /* the DRAM arbiter (nvt-arb.c) */
     int irq_arb;
+    bool ai;                            /* NA51103's AI engines */
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -3432,6 +3433,7 @@ static const NvtA64Map na51103_map = {
     .xm_board_chips = true,
     .lcd210 = true,
     .arb = NA51103_IO(0x00080000), .irq_arb = 33,   /* nvt_arb@f0080000 */
+    .ai = true,
 };
 
 /*
@@ -4662,6 +4664,38 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, e->base, 1);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[e->irq]);
+    }
+
+    /*
+     * NA51103's AI engines ("nvt,kdrv_ai", kdrv_ai 01.04), in the node's
+     * order: NUE 0xF0420000 (SPI 72), NUE2 0xF0430000 (SPI 73), CNN
+     * 0xF0400000 (SPI 75).  nvt-media runs their link lists, nvt-ai.c
+     * their work (NA51103 variants: NUE2 the NT98533 generation, the CNN
+     * NA51089's with bits 35:32 of its addresses and the measured
+     * rounding).  NA51090 has its second VPE at 0xF0420000 instead.
+     */
+    if (m->ai) {
+        static const struct {
+            const char *engine;
+            hwaddr base;
+            uint32_t size;
+            int irq;
+        } ai[] = {
+            { "ai103-nue",  NA51103_IO(0x00420000), 0x240, 72 },
+            { "ai103-nue2", NA51103_IO(0x00430000), 0x174, 73 },
+            { "ai103-cnn",  NA51103_IO(0x00400000), 0x280, 75 },
+        };
+
+        for (n = 0; n < ARRAY_SIZE(ai); n++) {
+            dev = qdev_new("nvt-media");
+            qdev_prop_set_string(dev, "engine", ai[n].engine);
+            qdev_prop_set_uint32(dev, "size", ai[n].size);
+            object_property_add_child(OBJECT(machine), ai[n].engine,
+                                      OBJECT(dev));
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, ai[n].base, 1);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[ai[n].irq]);
+        }
     }
 
     /*
