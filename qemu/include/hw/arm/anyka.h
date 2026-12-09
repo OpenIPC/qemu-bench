@@ -69,6 +69,8 @@ typedef struct AkSoCConfig {
      * 18 (core) and 19 (DMA), the DTs' usb@20200000: AV130, EV200
      */
     bool        usb_host;
+    /* SPI0 has no IO2 / IO3 pads (the 80-pin EV200): a quad read reads them high */
+    bool        spi0_no_quad;
     /*
      * AnyCloud39EV300: the Allegro core at 0x20020000, the same encoder IP
      * (and the same Allegro control software, run on the CPU by the SDK's
