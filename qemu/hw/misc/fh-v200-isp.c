@@ -146,6 +146,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define P_WIN_Y         0x1350
 #define P_WIN_C         0x1354
 #define P_WIN_STRIDE    0x1358      /* Y [15:0], C [31:16] */
+#define WIN_NCH         3           /* window: channels c at bit 20 + c */
+#define WIN_CHN_STEP    0x38        /* their blocks, from P_WIN_CHN */
+#define WIN_BUF_STEP    0xC         /* their buffers, from P_WIN_Y */
+/*
+ * window: FT-C203's loop buffer, the window a channel is pointed at when
+ * the VEU takes it in rows instead of from DDR (its 1920x1080 main stream:
+ * Y at 0xA0000000, CbCr at 0xA01FE000).  The DDR there is the kernel's.
+ */
+#define WIN_LOOP_BASE   0xA0000000u
+#define WIN_LOOP_SIZE   0x00400000u
 #define P_RUN           0x010
 #define P_INPUT         0x048
 #define P_PICSIZE       0x08C
@@ -208,15 +218,15 @@ struct FhV200IspState {
     bool end_cause;             /* FT-C203: a frame end, not yet taken */
     bool fend_cause;            /* window: ISPF END, not yet taken */
     uint32_t int_en;            /* window: ISPP+0x08 */
-    bool win_on;                /* window: channel 0, latched at the start */
-    uint32_t win_y, win_c;
-    uint32_t win_ys, win_cs;    /* its Y / CbCr strides, latched with them */
+    bool win_on[WIN_NCH];       /* window: each channel, latched at start */
+    uint32_t win_y[WIN_NCH], win_c[WIN_NCH];
+    uint32_t win_ys[WIN_NCH], win_cs[WIN_NCH];  /* their strides, likewise */
     uint32_t win_frames;
     uint32_t expo_lines, expo_gain;     /* window: the sensor, last frame */
     /* window: what lights the frame under way, latched at its start */
     uint32_t look_lines, look_gain, look_light, look_r, look_b;
     uint32_t look_bg, look_gr;
-    FhV200Pic win_pic;
+    FhV200Pic win_pic[WIN_NCH];
     Object *sensor;
 
     uint32_t fps;
@@ -332,14 +342,19 @@ static void isp_measure(FhV200IspState *s)
 static void isp_window_start(FhV200IspState *s)
 {
     ImageSensorExposure e = { 0 };
-    uint32_t stride = s->ispp[P_WIN_STRIDE / 4];
     double tint[3];
+    int c;
 
-    s->win_on = s->ispp[P_WIN_VPU / 4] & (1u << 20);
-    s->win_y = s->ispp[P_WIN_Y / 4];
-    s->win_c = s->ispp[P_WIN_C / 4];
-    s->win_ys = extract32(stride, 0, 16);
-    s->win_cs = extract32(stride, 16, 16);
+    for (c = 0; c < WIN_NCH; c++) {
+        const uint32_t *B = &s->ispp[(P_WIN_Y + c * WIN_BUF_STEP) / 4];
+        uint32_t stride = B[(P_WIN_STRIDE - P_WIN_Y) / 4];
+
+        s->win_on[c] = s->ispp[P_WIN_VPU / 4] & (1u << (20 + c));
+        s->win_y[c] = B[0];
+        s->win_c[c] = B[(P_WIN_C - P_WIN_Y) / 4];
+        s->win_ys[c] = extract32(stride, 0, 16);
+        s->win_cs[c] = extract32(stride, 16, 16);
+    }
     if (!s->scene) {
         return;
     }
@@ -382,33 +397,49 @@ static void isp_window_look(FhV200IspState *s)
     hisi_scene_set_frame_gains(s->scene, level, tint, g);
 }
 
+/* window: whether a channel's buffer is FT-C203's loop window */
+static bool isp_window_loop(uint32_t a)
+{
+    return a >= WIN_LOOP_BASE && a - WIN_LOOP_BASE < WIN_LOOP_SIZE;
+}
+
 /*
- * window: channel 0's frame to the buffer latched at its start, as NV12.
- * The VPU writes whether or not its interrupt is enabled.
+ * window: each channel's frame to the buffer latched at its start, as
+ * NV12.  The VPU writes whether or not its interrupt is enabled.  A
+ * channel pointed at the loop window is the loop buffer's to hand the VEU
+ * in rows, which is not modelled: nothing is written there.
  */
 static void isp_window_paint(FhV200IspState *s)
 {
-    const uint32_t *R = &s->ispp[P_WIN_CHN / 4];
-    uint32_t geom[FH_PIC_GEOM] = {
-        [FH_PIC_VISIZE] = extract32(R[0x04 / 4], 0, 12) |
-                          extract32(R[0x0C / 4], 0, 12) << 16,
-        [FH_PIC_PHX] = R[0x14 / 4], [FH_PIC_PHY] = R[0x20 / 4],
-        [FH_PIC_STX] = R[0x2C / 4], [FH_PIC_STY] = R[0x34 / 4],
-    };
-    int w = (extract32(R[0x08 / 4], 0, 12) + 1) & ~1;
-    int h = (extract32(R[0x10 / 4], 0, 12) + 1) & ~1;
-    FhV200Pic *p;
+    bool looked = false;
+    int c;
 
-    if (!s->win_on || !s->win_y || w < 2 || h < 2) {
-        return;
+    for (c = 0; c < WIN_NCH; c++) {
+        const uint32_t *R = &s->ispp[(P_WIN_CHN + c * WIN_CHN_STEP) / 4];
+        uint32_t geom[FH_PIC_GEOM] = {
+            [FH_PIC_VISIZE] = extract32(R[0x04 / 4], 0, 12) |
+                              extract32(R[0x0C / 4], 0, 12) << 16,
+            [FH_PIC_PHX] = R[0x14 / 4], [FH_PIC_PHY] = R[0x20 / 4],
+            [FH_PIC_STX] = R[0x2C / 4], [FH_PIC_STY] = R[0x34 / 4],
+        };
+        int w = (extract32(R[0x08 / 4], 0, 12) + 1) & ~1;
+        int h = (extract32(R[0x10 / 4], 0, 12) + 1) & ~1;
+        FhV200Pic *p;
+
+        if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2 ||
+            isp_window_loop(s->win_y[c]) || isp_window_loop(s->win_c[c])) {
+            continue;
+        }
+        if (s->scene && !looked) {
+            isp_window_look(s);
+            looked = true;
+        }
+        p = fh_v200_pic_update(&s->win_pic[c], s->scene, s->win_frames, geom,
+                               w, h);
+        fh_v200_write_nv12(s->win_y[c], s->win_ys[c] ?: w, s->win_c[c],
+                           s->win_cs[c] ?: w, w, h, p->y, p->cb, p->cr);
     }
-    if (s->scene) {
-        isp_window_look(s);
-    }
-    p = fh_v200_pic_update(&s->win_pic, s->scene, s->win_frames++, geom,
-                           w, h);
-    fh_v200_write_nv12(s->win_y, s->win_ys ?: w, s->win_c, s->win_cs ?: w,
-                       w, h, p->y, p->cb, p->cr);
+    s->win_frames++;
 }
 
 static void isp_frame(void *opaque)
@@ -756,9 +787,11 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->end_cause = false;
     s->fend_cause = false;
     s->int_en = 0;
-    s->win_on = false;
-    s->win_y = s->win_c = 0;
-    s->win_ys = s->win_cs = 0;
+    memset(s->win_on, 0, sizeof(s->win_on));
+    memset(s->win_y, 0, sizeof(s->win_y));
+    memset(s->win_c, 0, sizeof(s->win_c));
+    memset(s->win_ys, 0, sizeof(s->win_ys));
+    memset(s->win_cs, 0, sizeof(s->win_cs));
     s->win_frames = 0;
     s->expo_lines = s->expo_gain = 0;
     s->look_lines = s->look_gain = s->look_light = 0;
@@ -840,8 +873,9 @@ static int fh_v200_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_v200_isp = {
     .name = TYPE_FH_V200_ISP,
-    .version_id = 5,
-    .minimum_version_id = 2,
+    .version_id = 6,
+    /* version 6 keeps each window channel's buffers, 5 channel 0's alone */
+    .minimum_version_id = 6,
     .post_load = fh_v200_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(ispp, FhV200IspState, ISPP_REGS / 4),
@@ -857,14 +891,14 @@ static const VMStateDescription vmstate_fh_v200_isp = {
         VMSTATE_BOOL_V(end_cause, FhV200IspState, 4),
         VMSTATE_BOOL_V(fend_cause, FhV200IspState, 5),
         VMSTATE_UINT32_V(int_en, FhV200IspState, 5),
-        VMSTATE_BOOL_V(win_on, FhV200IspState, 5),
-        VMSTATE_UINT32_V(win_y, FhV200IspState, 5),
-        VMSTATE_UINT32_V(win_c, FhV200IspState, 5),
+        VMSTATE_BOOL_ARRAY_V(win_on, FhV200IspState, WIN_NCH, 6),
+        VMSTATE_UINT32_ARRAY_V(win_y, FhV200IspState, WIN_NCH, 6),
+        VMSTATE_UINT32_ARRAY_V(win_c, FhV200IspState, WIN_NCH, 6),
         VMSTATE_UINT32_V(win_frames, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_lines, FhV200IspState, 5),
         VMSTATE_UINT32_V(expo_gain, FhV200IspState, 5),
-        VMSTATE_UINT32_V(win_ys, FhV200IspState, 5),
-        VMSTATE_UINT32_V(win_cs, FhV200IspState, 5),
+        VMSTATE_UINT32_ARRAY_V(win_ys, FhV200IspState, WIN_NCH, 6),
+        VMSTATE_UINT32_ARRAY_V(win_cs, FhV200IspState, WIN_NCH, 6),
         VMSTATE_UINT32_V(look_lines, FhV200IspState, 5),
         VMSTATE_UINT32_V(look_gain, FhV200IspState, 5),
         VMSTATE_UINT32_V(look_light, FhV200IspState, 5),

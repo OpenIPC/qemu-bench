@@ -295,6 +295,7 @@ static const FhSoCConfig ftc203_soc = {
     .sensor             = "sc2336p",
     .veu_arc_irq        = 9,
     .raw_audio          = true,
+    .isp_window         = true,
 };
 
 /*
