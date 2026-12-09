@@ -127,6 +127,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "fh-v200-pic.h"
+#include "fh-v200-vpu.h"
 
 #define TYPE_FH_V200_ISP "fh-v200-isp"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
@@ -157,8 +158,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
  * (its 1920x1080 main stream: Y at 0xA0000000, CbCr at 0xA01FE000).  The
  * DDR there is the kernel's; the VPU and VEU reach the window through the
  * loop block, so it is written through "media-bus" (hw/arm/fullhan.c) and
- * "loop-frame" pulsed.  FH8626V200's open driver has none: there the same
- * addresses are ordinary RAM.
+ * the VPU's loop block ("loop-vpu") told.  FH8626V200's open driver has
+ * none: there the same addresses are ordinary RAM.
  */
 #define P_RUN           0x010
 #define P_INPUT         0x048
@@ -206,7 +207,8 @@ struct FhV200IspState {
     MemoryRegion ispp_mr, ispf_mr;
     MemoryRegion *media_bus;    /* "media-bus": what the VPU writes into */
     AddressSpace media_as, *as;
-    qemu_irq irq_p, irq_f, vpu_frame, loop_frame;
+    Object *loop_vpu;           /* "loop-vpu": the loop window's blocks */
+    qemu_irq irq_p, irq_f, vpu_frame;
     QEMUTimer frame_timer, end_timer;
     QEMUTimer f_start, f_end, b_start, b_end;
     uint32_t ispp[ISPP_REGS / 4];
@@ -466,8 +468,9 @@ static bool isp_window_loop(FhV200IspState *s, uint32_t a)
  * NV12.  The VPU writes whether or not its interrupt is enabled.  A
  * channel pointed at the loop window is the loop buffer's to hand the VEU:
  * it is written through "media-bus", where the window is RAM of its own
- * (the CPU's DDR there is the kernel's), and "loop-frame" tells the VPU's
- * loop block its rows are written; without a media bus it is not written.
+ * (the CPU's DDR there is the kernel's), and the VPU's loop block
+ * ("loop-vpu") is told its rows are written, once they are; without a
+ * media bus it is not written.
  */
 static void isp_window_paint(FhV200IspState *s)
 {
@@ -499,12 +502,12 @@ static void isp_window_paint(FhV200IspState *s)
         }
         p = fh_v200_pic_update(&s->win_pic[c], s->scene, s->win_frames, geom,
                                w, h);
-        fh_v200_write_nv12(s->as, s->win_y[c], s->win_ys[c] ?: w,
-                           s->win_c[c], s->win_cs[c] ?: w, w, h,
-                           p->y, p->cb, p->cr);
-        if (isp_window_loop(s, s->win_y[c])) {
+        if (fh_v200_write_nv12(s->as, s->win_y[c], s->win_ys[c] ?: w,
+                               s->win_c[c], s->win_cs[c] ?: w, w, h,
+                               p->y, p->cb, p->cr) &&
+            isp_window_loop(s, s->win_y[c]) && s->loop_vpu) {
             /* the loop buffer's: every row written, for its loop block */
-            qemu_irq_pulse(s->loop_frame);
+            fh_v200_vpu_loop_written(s->loop_vpu, s->win_y[c], h);
         }
     }
     s->win_frames++;
@@ -908,7 +911,10 @@ static void fh_v200_isp_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq_p);
     sysbus_init_irq(sbd, &s->irq_f);
     qdev_init_gpio_out_named(DEVICE(obj), &s->vpu_frame, "vpu-frame", 1);
-    qdev_init_gpio_out_named(DEVICE(obj), &s->loop_frame, "loop-frame", 1);
+    object_property_add_link(obj, "loop-vpu", TYPE_FH_V200_VPU,
+                             &s->loop_vpu,
+                             qdev_prop_allow_set_link_before_realize,
+                             OBJ_PROP_LINK_STRONG);
     qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_busy, "vpu-busy", 1);
     qdev_init_gpio_in_named(DEVICE(obj), isp_vpu_irq, "vpu-irq", 1);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,

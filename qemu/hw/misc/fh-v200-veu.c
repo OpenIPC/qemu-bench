@@ -115,7 +115,7 @@ struct FhV200VeuState {
     VeuChan chan[NCHAN];
     unsigned next_slot;
     char *dump_dir;
-    MemoryRegion *media_bus;    /* "media-bus": what the VEU reads from */
+    MemoryRegion *media_bus;    /* "media-bus": where it reads pictures */
     AddressSpace media_as, *as;
 };
 
@@ -293,7 +293,7 @@ static void veu_job(void *opaque)
     if (idr && hdr16) {
         g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
 
-        dma_memory_read(s->as, S, hb, (size_t)hdr16 * 16,
+        dma_memory_read(&address_space_memory, S, hb, (size_t)hdr16 * 16,
                         MEMTXATTRS_UNSPECIFIED);
         if (h265) {
             c->have_hevc = hevc_enc_parse_headers(&c->hevc, hb,
@@ -362,16 +362,16 @@ static void veu_job(void *opaque)
         if (sc == 3) {
             prefix[16 - lead - 1] = 0;
         }
-        dma_memory_write(s->as, P, prefix, 16,
+        dma_memory_write(&address_space_memory, P, prefix, 16,
                          MEMTXATTRS_UNSPECIFIED);
     }
-    dma_memory_write(s->as, P + 16, out + lead, payload,
+    dma_memory_write(&address_space_memory, P + 16, out + lead, payload,
                      MEMTXATTRS_UNSPECIFIED);
     pad = (16 - payload % 16) % 16;
     if (pad) {
         static const uint8_t zero[16];
 
-        dma_memory_write(s->as, P + 16 + payload, zero, pad,
+        dma_memory_write(&address_space_memory, P + 16 + payload, zero, pad,
                          MEMTXATTRS_UNSPECIFIED);
     }
     units = 1 + (payload + 15) / 16;
@@ -396,7 +396,7 @@ static void veu_job(void *opaque)
             if (idr && hdr16) {
                 g_autofree uint8_t *hb = g_malloc((size_t)hdr16 * 16);
 
-                dma_memory_read(s->as, S, hb,
+                dma_memory_read(&address_space_memory, S, hb,
                                 (size_t)hdr16 * 16, MEMTXATTRS_UNSPECIFIED);
                 fwrite(hb, 1, (size_t)hdr16 * 16, fp);
             }
@@ -607,8 +607,8 @@ static const Property fh_v200_veu_props[] = {
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
     /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
     DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
-    /* the bus it reads through, when not the system's (FT-C203's loop
-     * window, hw/arm/fullhan.c) */
+    /* the bus it reads its pictures through, when not the system's
+     * (FT-C203's loop window, hw/arm/fullhan.c); the stream is DDR's */
     DEFINE_PROP_LINK("media-bus", FhV200VeuState, media_bus,
                      TYPE_MEMORY_REGION, MemoryRegion *),
 };

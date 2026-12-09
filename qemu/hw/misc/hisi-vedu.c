@@ -730,6 +730,7 @@ static size_t vedu_h264_picture(VeduChannel *c, bool *idr_io, int qp, int w,
     pic = h264_pic_new(mbw, mbh, y, mbw * 16, uv, mbw * 16,
                        p ? c->ref_y : NULL, p ? c->ref_uv : NULL,
                        e->chroma_qp_offset, false);
+    h264_pic_set_scaling(pic, e->ws4);
     if (e->cabac) {
         while (bw.bits % 8) {
             bw_bits(&bw, 1, 1);     /* cabac_alignment_one_bit */

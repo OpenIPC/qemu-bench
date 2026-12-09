@@ -730,6 +730,7 @@ static size_t h2_h264(XmH2State *s, uint8_t *out, size_t cap)
     pic = h264_pic_new(mbw, mbh, s->src, ys, s->src + (size_t)ys * h, cs,
                        ref ? ref->y : NULL, ref ? ref->uv : NULL,
                        e->chroma_qp_offset, ctl & 2);
+    h264_pic_set_scaling(pic, e->ws4);
     if (e->cabac) {
         bw_u(&bw, 1, 1);                    /* cabac_alignment_one_bits */
         while (bw.p & 7) {

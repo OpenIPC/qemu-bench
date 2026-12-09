@@ -29,8 +29,9 @@
  * macroblocks per row; the twin paints it as NV12 with those pitches over
  * 16 and 8, which is what its VEU and JPEG models read.  The loop
  * buffers to the VEU and JPEG (0xE7400000 / 0xE8700000, IRQ 15 / 22) take
- * a frame written into their window ("loop-frame", from FT-C203's ISP
- * window, hw/misc/fh-v200-isp.c) as every row written; a channel this VPU
+ * a frame written into their window (fh_v200_vpu_loop_written(), from
+ * FT-C203's ISP window, hw/misc/fh-v200-isp.c) as every row written; a
+ * channel this VPU
  * is pointed at the loop window with (FH865x's "cirbuf_on" main stream) is
  * not painted.
  *
@@ -66,8 +67,8 @@
 #include "system/dma.h"
 #include "fh-v200-tile.h"
 #include "fh-v200-pic.h"
+#include "fh-v200-vpu.h"
 
-#define TYPE_FH_V200_VPU "fh-v200-vpu"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200VpuState, FH_V200_VPU)
 
 #define VPU_SIZE        0x10000
@@ -420,14 +421,18 @@ static const MemoryRegionOps vpu_ops = {
 /*
  * The loop blocks: [0] to the VEU (0xE7400000, IRQ 15), [1] to the JPEG
  * engine (0xE8700000, IRQ 22).  +0x04 is the window's luma size (h-1 in
- * 27:16), +0x18 bit 31 the block on, +0x60 the rows (low half) at which
- * it interrupts, +0x14 15:8 the causes (write one to clear) and +0xC4 the
- * rows written so far: FT-C203's isp.ko (vpu_handle_loopbuf_irq) takes
- * cause bit 0, "the rows asked for are written", reads +0xC4 and hands the
- * frame to the encoder.  The twin writes a frame at once, so a frame into
- * the window ("loop-frame") is every row written.
+ * 27:16), +0x18 bit 31 the block on, +0x28 the window's luma address,
+ * +0x60 the rows (low half) at which it interrupts, +0x14 15:8 the causes
+ * (write one to clear) and +0xC4 the rows written so far: FT-C203's isp.ko
+ * (vpu_handle_loopbuf_irq) takes cause bit 0, "the rows asked for are
+ * written", reads +0xC4 and hands the frame to the encoder.  The twin
+ * writes a frame at once (fh_v200_vpu_loop_written()), its rows all
+ * written; +0x60 is in rows in the mode FT-C203 uses, and in coarser units
+ * (16 or 4 rows) in the others, never more than the rows.
  */
 #define LOOP_CTRL       0x18
+#define LOOP_WIN_Y      0x28
+#define LOOP_THRESHOLD  0x60
 #define LOOP_STATUS     0x14
 #define LOOP_ROWS       0xC4
 #define LOOP_ST_ROWS    (1u << 8)
@@ -438,18 +443,20 @@ static void loop_update(FhV200VpuState *s, int i)
                  !!(s->loop[i][LOOP_STATUS / 4] & 0xFF00));
 }
 
-static void vpu_loop_frame(void *opaque, int n, int level)
+void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows)
 {
-    FhV200VpuState *s = opaque;
+    FhV200VpuState *s = FH_V200_VPU(vpu);
     int i;
 
-    if (!level) {
-        return;
-    }
     for (i = 0; i < 2; i++) {
-        if (s->loop[i][LOOP_CTRL / 4] & (1u << 31)) {
-            s->loop[i][LOOP_ROWS / 4] =
-                extract32(s->loop[i][0x04 / 4], 16, 12) + 1;
+        const uint32_t *L = s->loop[i];
+
+        if (!(L[LOOP_CTRL / 4] & (1u << 31)) || L[LOOP_WIN_Y / 4] != ya) {
+            continue;
+        }
+        rows = MIN(rows, (int)extract32(L[0x04 / 4], 16, 12) + 1);
+        s->loop[i][LOOP_ROWS / 4] = rows;
+        if (extract32(L[LOOP_THRESHOLD / 4], 0, 16) <= rows) {
             s->loop[i][LOOP_STATUS / 4] |= LOOP_ST_ROWS;
             loop_update(s, i);
         }
@@ -549,7 +556,6 @@ static void fh_v200_vpu_init(Object *obj)
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_in_named(DEVICE(obj), vpu_frame, "frame", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->busy, "busy", 1);
-    qdev_init_gpio_in_named(DEVICE(obj), vpu_loop_frame, "loop-frame", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->loop_irq, "loop-irq", 2);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
                              (Object **)&s->scene,

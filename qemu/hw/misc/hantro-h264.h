@@ -26,6 +26,7 @@ typedef struct H264Enc {
      * a PPS's absent lists fall back to.
      */
     uint8_t ws4[6][16], seq_ws4[6][16];
+    bool seq_scaling;           /* the SPS sent lists (rule B applies) */
     /* picture numbering across jobs */
     int frame_num, poc, idr_pic_id;
 } H264Enc;

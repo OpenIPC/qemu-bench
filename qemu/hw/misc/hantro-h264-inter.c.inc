@@ -540,7 +540,8 @@ static int quant_inter(int v, int qp, int cls, int extra, int w)
 {
     const int qbits = 15 + qp / 6 + extra;
     const int64_t mf = ((int64_t)q_mf[qp % 6][cls] * 16 + w / 2) / w;
-    const int a = (int)(((int64_t)abs(v) * mf + ((1 << qbits) / 6)) >> qbits);
+    const int a = (int)MIN(((int64_t)abs(v) * mf + ((1 << qbits) / 6)) >>
+                           qbits, 2047);          /* CAVLC's escape */
 
     return v < 0 ? -a : a;
 }

@@ -66,12 +66,15 @@ static uint32_t br_bits(BitReader *r, int n)
     return v;
 }
 
+/* ue(v); a code longer than 32 bits (malformed) reads as UINT32_MAX */
 static uint32_t br_ue(BitReader *r)
 {
     int zeros = 0;
 
-    while (!br_bit(r) && zeros < 32) {
-        zeros++;
+    while (!br_bit(r)) {
+        if (++zeros >= 32) {
+            return UINT32_MAX;
+        }
     }
     return ((1u << zeros) - 1) + br_bits(r, zeros);
 }
@@ -108,14 +111,21 @@ static const uint8_t default_4x4[2][16] = {
 static const uint8_t zigzag4x4[16];
 
 /* scaling_list() (7.3.2.1.1.1) into a list in zigzag order; false when it
- * says useDefaultScalingMatrixFlag */
-static bool scaling_list(BitReader *r, uint8_t *list, int size)
+ * says useDefaultScalingMatrixFlag.  *bad on a delta outside -128..127 or
+ * past the end of the header. */
+static bool scaling_list(BitReader *r, uint8_t *list, int size, bool *bad)
 {
     int last = 8, next = 8, j;
 
     for (j = 0; j < size; j++) {
         if (next) {
-            next = (last + br_se(r) + 256) % 256;
+            const int32_t d = br_se(r);
+
+            if (d < -128 || d > 127 || r->pos > r->n * 8) {
+                *bad = true;
+                return false;
+            }
+            next = (last + d + 256) % 256;
             if (j == 0 && next == 0) {
                 return false;
             }
@@ -130,12 +140,13 @@ static bool scaling_list(BitReader *r, uint8_t *list, int size)
  * The SPS's (seq NULL: fall-back rule A) or a PPS's (rule B, against the
  * SPS's lists) scaling matrices: n lists, the 4x4 ones into ws4 in raster
  * order; the 8x8 ones are read past, as no macroblock here uses the 8x8
- * transform.
+ * transform.  False on a malformed list.
  */
-static void parse_scaling(BitReader *r, uint8_t ws4[6][16],
+static bool parse_scaling(BitReader *r, uint8_t ws4[6][16],
                           const uint8_t seq[6][16], int n)
 {
     uint8_t zz[16], l8[64];
+    bool bad = false;
     int i, k;
 
     for (i = 0; i < n; i++) {
@@ -143,11 +154,14 @@ static void parse_scaling(BitReader *r, uint8_t ws4[6][16],
 
         if (i >= 6) {
             if (present) {
-                scaling_list(r, l8, 64);
+                scaling_list(r, l8, 64, &bad);
+            }
+            if (bad) {
+                return false;
             }
             continue;
         }
-        if (present && scaling_list(r, zz, 16)) {
+        if (present && scaling_list(r, zz, 16, &bad)) {
             for (k = 0; k < 16; k++) {
                 ws4[i][zigzag4x4[k]] = zz[k];
             }
@@ -161,7 +175,11 @@ static void parse_scaling(BitReader *r, uint8_t ws4[6][16],
         } else {
             memcpy(ws4[i], ws4[i - 1], 16);
         }
+        if (bad) {
+            return false;
+        }
     }
+    return true;
 }
 
 static void parse_sps(H264Enc *e, const uint8_t *rbsp, size_t n)
@@ -170,20 +188,28 @@ static void parse_sps(H264Enc *e, const uint8_t *rbsp, size_t n)
     const int profile = br_bits(&r, 8);
 
     memset(e->seq_ws4, 16, sizeof(e->seq_ws4));
+    e->seq_scaling = false;
 
     br_bits(&r, 16);                            /* constraints, level */
     br_ue(&r);                                  /* seq_parameter_set_id */
     if (profile == 100 || profile == 110 || profile == 122 ||
         profile == 244 || profile == 44 || profile == 83 || profile == 86 ||
         profile == 118 || profile == 128) {
-        if (br_ue(&r) == 3) {                   /* chroma_format_idc */
+        const uint32_t chroma = br_ue(&r);    /* chroma_format_idc */
+
+        if (chroma == 3) {
             br_bit(&r);
+        }
+        if (chroma != 1) {                      /* 4:2:0 only here */
+            e->unsupported = true;
         }
         br_ue(&r);
         br_ue(&r);
         br_bit(&r);
-        if (br_bit(&r)) {                       /* scaling matrices */
-            parse_scaling(&r, e->seq_ws4, NULL, 8);
+        e->seq_scaling = br_bit(&r);            /* scaling matrices */
+        if (e->seq_scaling &&
+            !parse_scaling(&r, e->seq_ws4, NULL, chroma == 3 ? 12 : 8)) {
+            e->unsupported = true;
         }
     }
     memcpy(e->ws4, e->seq_ws4, sizeof(e->ws4));
@@ -240,8 +266,16 @@ static void parse_pps(H264Enc *e, const uint8_t *rbsp, size_t n)
     memcpy(e->ws4, e->seq_ws4, sizeof(e->ws4));
     if (pps_more_rbsp(&r)) {                    /* the High profile's part */
         e->transform_8x8 = br_bit(&r);
-        if (br_bit(&r)) {                       /* pic_scaling_matrix */
-            parse_scaling(&r, e->ws4, e->seq_ws4, 6 + 2 * e->transform_8x8);
+        /* pic_scaling_matrix: rule B against the SPS's lists when it
+         * sent them, else rule A */
+        if (br_bit(&r) &&
+            !parse_scaling(&r, e->ws4, e->seq_scaling ? e->seq_ws4 : NULL,
+                           6 + 2 * e->transform_8x8)) {
+            e->unsupported = true;
+        }
+        if (br_se(&r) != e->chroma_qp_offset) {
+            /* second_chroma_qp_index_offset: one offset for both here */
+            e->unsupported = true;
         }
     }
     e->have_pps = true;
@@ -739,7 +773,9 @@ static int quant(int v, int qp, int shift_extra, int w)
     const int qbits = 15 + qp / 6 + shift_extra;
     const int f = (1 << qbits) / 3;                     /* intra rounding */
     const int64_t mf = ((int64_t)mf00[qp % 6] * 16 + w / 2) / w;
-    const int a = (int)(((int64_t)abs(v) * mf + f) >> qbits);
+    /* at most what CAVLC's 12-bit level escape codes, at any suffix
+     * length: the decoder must see the level reconstructed here */
+    const int a = (int)MIN(((int64_t)abs(v) * mf + f) >> qbits, 2047);
 
     return v < 0 ? -a : a;
 }

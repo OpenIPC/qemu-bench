@@ -1469,6 +1469,12 @@ def test_ftc203_window(qemu):
         # luma size (h - 1 in 27:16) and the block on (+0x18 bit 31)
         qt.writel(LOOPVEU + 0x04, (H - 1) << 16 | (W - 1))
         qt.writel(LOOPVEU + 0x18, 0xC00006A0)
+        qt.writel(LOOPVEU + 0x28, LOOP)
+        qt.writel(LOOPVEU + 0x60, H)                    # all its rows
+        # the JPEG's block on too, but for another window
+        qt.writel(LOOPJPG + 0x04, (H - 1) << 16 | (W - 1))
+        qt.writel(LOOPJPG + 0x18, 0xC00006A0)
+        qt.writel(LOOPJPG + 0x28, LOOP + 0x300000)
         STAT = 0xA1200000
         qt.write(STAT, bytes(0x4000))
         qt.writel(ISPP + 0x4EC, STAT)                   # ispp_set_stat_addr()
@@ -1501,7 +1507,7 @@ def test_ftc203_window(qemu):
         qt.writel(LOOPVEU + 0x14, st)                   # as the driver does
         check('written back: cleared', qt.readl(LOOPVEU + 0x14) & 0xFF00, 0)
         check('and down', qt.irq, 0)
-        check('the JPEG\'s block, off, says nothing',
+        check('the JPEG\'s block, on for another window, says nothing',
               qt.readl(LOOPJPG + 0x14), 0)
         glb = struct.unpack('<4096I', qt.read(STAT, 0x4000))
         check('global statistics at ISPP+0x4EC: 256 windows of R, Gr, Gb, '
@@ -1512,6 +1518,31 @@ def test_ftc203_window(qemu):
                   for i in range(0, 4096, 4)), True)
         check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
               True)
+
+        def frames(n):
+            ends = 0
+            for _ in range(300):
+                qt.step(1000000)
+                cause = qt.readl(ISPP + 0x04)
+                if cause:
+                    qt.writel(ISPP + 0x04, cause)
+                ends += cause & 1
+                if ends >= n:
+                    break
+
+        # a threshold past the window's rows: written, not yet enough
+        qt.writel(LOOPVEU + 0x60, H + 1)
+        frames(2)
+        check('rows short of +0x60: counted, no interrupt',
+              (qt.readl(LOOPVEU + 0xC4), qt.readl(LOOPVEU + 0x14) & 0x100),
+              (H, 0))
+        # a CbCr plane running past the window's 4 MiB: nothing written,
+        # nothing handed over
+        qt.writel(LOOPVEU + 0x60, H)
+        qt.writel(ISPP + 0x1354, LOOP + 0x400000 - W)
+        frames(2)
+        check('a plane past the window: no interrupt',
+              qt.readl(LOOPVEU + 0x14) & 0x100, 0)
         check('the loop window\'s DDR untouched',
               (qt.read(LOOP, 64), qt.read(LOOP + 0x1FE000, 64)) == (mark, mark),
               True)
@@ -1540,13 +1571,15 @@ class Bits:
         return self.v.to_bytes(self.n // 8, 'big')
 
 
-def test_veu_scaling_lists(qemu):
+def test_veu_scaling_lists(qemu, where='sps'):
     """The parameter sets FT-C203's enc.ko writes (OpenIPC/qemu-bench#427)
     are High profile with seq_scaling_matrix_present_flag and every list
     absent: the default matrices of fall-back rule A, which a decoder
     dequantises with (6 for an intra DC, not 16).  The VEU codes to them:
-    a flat picture decodes at its own level, an intra one and a P one."""
-    print('fh-v200-veu: H.264 with the default scaling lists')
+    a flat picture decodes at its own level, an intra one and a P one.
+    where='pps': the lists in the PPS alone, all absent -- rule A again,
+    as no SPS lists are there to fall back to."""
+    print('fh-v200-veu: H.264 with the default scaling lists (%s)' % where)
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
         print('  SKIP: no ffmpeg')
@@ -1563,8 +1596,9 @@ def test_veu_scaling_lists(qemu):
     sps.ue(0)
     sps.ue(0)
     sps.u(0, 1)
-    sps.u(1, 1)                             # seq_scaling_matrix_present
-    sps.u(0, 8)                             # ... every list absent
+    sps.u(where == 'sps', 1)                # seq_scaling_matrix_present
+    if where == 'sps':
+        sps.u(0, 8)                         # ... every list absent
     sps.ue(0)                               # log2_max_frame_num - 4
     sps.ue(0)                               # POC type 0
     sps.ue(0)
@@ -1590,6 +1624,11 @@ def test_veu_scaling_lists(qemu):
     pps.se(0)
     pps.u(1, 1)                             # deblocking control
     pps.u(0, 2)
+    if where == 'pps':
+        pps.u(0, 1)                         # transform_8x8_mode
+        pps.u(1, 1)                         # pic_scaling_matrix_present
+        pps.u(0, 6)                         # ... every list absent
+        pps.se(0)                           # second_chroma_qp_index_offset
     hdr = b'\0\0\0\1\x67' + sps.rbsp() + b'\0\0\0\1\x68' + pps.rbsp()
     hdr += bytes(-len(hdr) % 16)
     qt = QTest(qemu, 'fh8852v200')
@@ -2595,6 +2634,7 @@ def main():
     test_ftc203_raw_audio(args.qemu)
     test_ftc203_window(args.qemu)
     test_veu_scaling_lists(args.qemu)
+    test_veu_scaling_lists(args.qemu, 'pps')
     test_fh8626v200(args.qemu, tmp)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)

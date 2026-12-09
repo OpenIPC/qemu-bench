@@ -153,9 +153,9 @@ static inline bool fh_v200_is_ram(AddressSpace *as, hwaddr a, hwaddr len)
  * A planar picture to DDR (as seen by the media master as) as NV12, Y and
  * CbCr lines ys / cs apart.  A plane that does not lie in RAM is the
  * guest's error: nothing is written (a stray address would otherwise send
- * the pixels to a device's registers).
+ * the pixels to a device's registers).  Whether it was written.
  */
-static inline void fh_v200_write_nv12(AddressSpace *as, hwaddr ya,
+static inline bool fh_v200_write_nv12(AddressSpace *as, hwaddr ya,
                                       uint32_t ys, hwaddr ca,
                                       uint32_t cs, int w, int h,
                                       const uint8_t *y, const uint8_t *cb,
@@ -169,7 +169,7 @@ static inline void fh_v200_write_nv12(AddressSpace *as, hwaddr ya,
         qemu_log_mask(LOG_GUEST_ERROR, "fh-v200: NV12 %dx%d at 0x%" HWADDR_PRIx
                       " / 0x%" HWADDR_PRIx " is not all in RAM, not written\n",
                       w, h, ya, ca);
-        return;
+        return false;
     }
     line = g_malloc(w);
 
@@ -185,6 +185,7 @@ static inline void fh_v200_write_nv12(AddressSpace *as, hwaddr ya,
         dma_memory_write(as, ca + (hwaddr)r * cs, line,
                          w / 2 * 2, MEMTXATTRS_UNSPECIFIED);
     }
+    return true;
 }
 
 #endif

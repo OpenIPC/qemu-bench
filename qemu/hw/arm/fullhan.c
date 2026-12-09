@@ -1014,6 +1014,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
             qdev_prop_set_uint32(dev, "loop-size", 0x00400000);
             object_property_set_link(OBJECT(dev), "media-bus", OBJECT(bus),
                                      &error_fatal);
+            object_property_set_link(OBJECT(dev), "loop-vpu", OBJECT(vpu),
+                                     &error_fatal);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
@@ -1030,8 +1032,6 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                     qdev_get_gpio_in_named(vpu, "frame", 0));
         qdev_connect_gpio_out_named(vpu, "busy", 0,
                                     qdev_get_gpio_in_named(dev, "vpu-busy", 0));
-        qdev_connect_gpio_out_named(dev, "loop-frame", 0,
-            qdev_get_gpio_in_named(vpu, "loop-frame", 0));
         qdev_connect_gpio_out_named(vpu, "loop-irq", 0, fh_irq(fms, 15));
         qdev_connect_gpio_out_named(vpu, "loop-irq", 1, fh_irq(fms, 22));
         /* the encoders: the VEU (its RAM, mailbox, top, lambda table) */
