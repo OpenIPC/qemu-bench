@@ -1149,9 +1149,13 @@ def test_ftc203_raw_audio(qemu):
         pcm = struct.unpack('<160h', qt.read(addr + 0x20, 320))
         check('the tone in the samples', max(pcm) > 4000 and min(pcm) < -4000,
               True)
-        hdr2 = struct.unpack('<8I', qt.read(addr + 0x520, 32))
-        pts1, pts2 = hdr[4] | hdr[5] << 32, hdr2[4] | hdr2[5] << 32
-        check('the next record 10 ms later', pts2 - pts1, 10000)
+        pts = []
+        for i in range(6):                  # across a 640-sample period
+            h = struct.unpack('<8I', qt.read(addr + i * 0x520, 32))
+            pts.append(h[4] | h[5] << 32)
+        check('records 10 ms apart across periods (%s)' %
+              [b - a for a, b in zip(pts, pts[1:])],
+              all(b - a == 10000 for a, b in zip(pts, pts[1:])), True)
         r = rpc(0x01008001, wait=100000000)
         check('the next batch starts two records on',
               struct.unpack_from('<3I', r, 4), (0, 0xBFFF9000 + 2 * 0x520, 2))
@@ -1169,6 +1173,68 @@ def test_ftc203_raw_audio(qemu):
         r = rpc(0x01008001, wait=100000000)
         check('a batch of nine is clamped to four',
               struct.unpack_from('<I', r, 12)[0], 4)
+
+        # a read waiting when AI stops and starts again is not the new run's
+        rpc(0x01000007)
+        rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        rpc(0x01000006)
+        seq[0] += 1
+        old = seq[0]
+        xb_send(qt, 0, old, struct.pack('<II', 0x01008001, 0))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', 0x01000007, 0))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', 0x01000006, 0))
+        qt.step(100000000)
+        reps = {struct.unpack_from('<I', p, 0)[0]: p
+                for t, _, p in xb_recv(qt) if t == 0x2B}
+        got = [p for p in reps.values()
+               if struct.unpack_from('<I', p, 0)[0] == 0x01008001]
+        check('a read from before the restart gets nothing',
+              str([struct.unpack_from('<3I', p, 4) for p in got]),
+              str([(0x80130014, 0, 0)]))
+
+        # 256-sample periods: 1.6 records each, carried over, none lost
+        rpc(0x01000007)
+        rpc(0x01000005, struct.pack('<7I', 0, 16000, 16, 0, 1, 256, 50))
+        rpc(0x01000018, struct.pack('<4I', 1, 1, 2, 0))
+        rpc(0x01000006)
+        r = rpc(0x01008001, wait=100000000)
+        st, addr, n = struct.unpack_from('<3I', r, 4)
+        check('256-sample periods still give batches', (st, n), (0, 2))
+        pts = []
+        for i in range(2):
+            h = struct.unpack('<8I', qt.read(addr + i * 0x520, 32))
+            pts.append(h[4] | h[5] << 32)
+        r = rpc(0x01008001, wait=100000000)
+        h = struct.unpack('<8I', qt.read(struct.unpack_from('<I', r, 8)[0], 32))
+        pts.append(h[4] | h[5] << 32)
+        check('their records 10 ms apart (%s)' %
+              [b - a for a, b in zip(pts, pts[1:])],
+              all(b - a == 10000 for a, b in zip(pts, pts[1:])), True)
+
+        # with AI off, a read is answered at once, even behind a blocked send
+        rpc(0x01000007)
+        rpc(0x01000005, struct.pack('<7I', 2, 16000, 16, 0, 1, 640, 50))
+        rpc(0x01000008)                                  # AO on
+        SRC = 0xA1200000
+        qt.write(SRC, bytes(2048))
+        for _ in range(4):                               # fill its 8 KiB
+            seq[0] += 1
+            xb_send(qt, 0, seq[0],
+                    struct.pack('<IIII', 0x01008002, 0, 2048, SRC))
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<IIII', 0x01008002, 0, 2048, SRC))
+        seq[0] += 1
+        rd = seq[0]
+        xb_send(qt, 0, rd, struct.pack('<II', 0x01008001, 0))
+        qt.step(1000000)                                 # 1 ms
+        order = [(struct.unpack_from('<I', p, 0)[0], struct.unpack_from('<I', p, 4)[0])
+                 for t, _, p in xb_recv(qt) if t == 0x2B]
+        check('the idle read answered within 1 ms',
+              (0x01008001, 0x80130014) in order, True)
+        check('while the fifth send still waits for room',
+              [c for c, _ in order].count(0x01008002), 4)
     finally:
         qt.close()
 

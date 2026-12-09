@@ -166,8 +166,12 @@ struct FhXbusState {
 
     /* FT-C20X's raw microphone ring */
     bool raw_audio;
-    uint32_t raw_mode, raw_flag, raw_sel, raw_req;
-    uint32_t raw_batch, raw_cap, raw_rd, raw_wr, raw_drops;
+    uint32_t raw_mode, raw_sel, raw_req;
+    uint32_t raw_batch, raw_cap, raw_rd, raw_wr;
+    uint32_t raw_run;               /* AI runs so far: a read is for one */
+    uint64_t raw_t0, raw_samples;   /* the run's start (us), samples since */
+    uint8_t raw_part[2 * 480];      /* a record not yet whole (48 kHz max) */
+    uint32_t raw_part_n;            /* its samples */
     /* FT-C203's encoder: its job in DDR, and whether the VEU has it */
     uint32_t veu_job;
     uint32_t veu_nal;
@@ -515,7 +519,8 @@ static void xb_veu_done(void *opaque, int n, int level)
 #define AC_RAW_REC      0x520
 #define AC_RAW_HDR      0x20
 #define AC_RAW_RECS     14
-#define AC_FT_SWAP_OFF  0x8800
+/* where a queued raw read keeps the AI run it asked in (not sent back) */
+#define AC_RAW_RUN      28
 #define AC_FT_SIZE      0x9000
 #define AC_EINVAL       0x80130009u
 #define AC_WAIT_NS      (290 * SCALE_MS)
@@ -578,32 +583,48 @@ static void ac_wav_write(FhXbusState *s, const uint8_t *pcm, uint32_t n)
     }
 }
 
-/* FT-C20X: the period cut into 10 ms records in the raw ring */
-static void ac_raw_put(FhXbusState *s, const uint8_t *pcm, uint32_t n,
-                       uint64_t pts)
+/*
+ * FT-C20X: the microphone as 10 ms records in the raw ring.  Samples are
+ * carried over between periods (a period need not be a whole number of
+ * records), and each record is stamped from the run's start and the
+ * samples before it, so the stamps rise evenly however late a tick runs.
+ * A record with no room (fewer than a batch plus one free) is dropped, as
+ * the firmware drops it.
+ */
+static void ac_raw_put(FhXbusState *s, const uint8_t *pcm, uint32_t n)
 {
-    uint32_t per = s->ac[0].rate / 100, done;
+    uint32_t per = s->ac[0].rate / 100, i = 0;
 
     if (!s->raw_audio || !s->raw_mode || !s->raw_cap || !per ||
-        per * 2 > AC_RAW_REC - AC_RAW_HDR) {
+        per * 2 > sizeof(s->raw_part)) {
         return;
     }
-    for (done = 0; done + per <= n; done += per) {
-        uint32_t free = s->raw_rd > s->raw_wr ? s->raw_rd - s->raw_wr
-                        : s->raw_rd + s->raw_cap - s->raw_wr;
+    while (i < n) {
+        uint32_t take = MIN(per - s->raw_part_n, n - i), free;
         uint8_t hdr[AC_RAW_HDR] = { 0 };
+        uint64_t pts;
         hwaddr rec;
 
+        memcpy(s->raw_part + 2 * s->raw_part_n, pcm + 2 * i, 2 * take);
+        s->raw_part_n += take;
+        i += take;
+        if (s->raw_part_n < per) {
+            break;
+        }
+        s->raw_part_n = 0;
+        pts = s->raw_t0 + s->raw_samples * 1000000 / s->ac[0].rate;
+        s->raw_samples += per;
+        free = s->raw_rd > s->raw_wr ? s->raw_rd - s->raw_wr
+               : s->raw_rd + s->raw_cap - s->raw_wr;
         if (free < s->raw_batch + 1) {
-            s->raw_drops++;
             continue;
         }
         rec = s->audio_addr + AC_RAW_OFF + (hwaddr)s->raw_wr * AC_RAW_REC;
         stl_le_p(hdr, per);
         stl_le_p(hdr + 4, 1);
-        stq_le_p(hdr + 16, pts + (uint64_t)done * 1000000 / s->ac[0].rate);
+        stq_le_p(hdr + 16, pts);
         xb_write(rec, hdr, sizeof(hdr));
-        xb_write(rec + AC_RAW_HDR, pcm + 2 * done, per * 2);
+        xb_write(rec + AC_RAW_HDR, s->raw_part, per * 2);
         s->raw_wr = s->raw_wr + 1 < s->raw_cap ? s->raw_wr + 1 : 0;
     }
 }
@@ -617,6 +638,10 @@ static void ac_raw_start(FhXbusState *s)
     s->raw_batch = b;
     s->raw_cap = AC_RAW_RECS / b * b;
     s->raw_rd = s->raw_wr = 0;
+    s->raw_run++;
+    s->raw_t0 = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+    s->raw_samples = 0;
+    s->raw_part_n = 0;
 }
 
 /* one period of the microphone */
@@ -637,7 +662,7 @@ static void ac_ai_tick(void *opaque)
     }
     xb_write(s->audio_addr + AC_AI_OFF + s->ai_wr * pb, pcm, pb);
     s->ai_pts[s->ai_wr] = qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
-    ac_raw_put(s, pcm, s->ac[0].period, s->ai_pts[s->ai_wr]);
+    ac_raw_put(s, pcm, s->ac[0].period);
     s->ai_wr = (s->ai_wr + 1) % s->ai_slots;
     if (s->ai_have < s->ai_slots) {
         s->ai_have++;
@@ -679,7 +704,9 @@ static bool ac_try(FhXbusState *s, uint8_t *pl, bool timed_out)
 
         stl_le_p(pl + 8, 0);
         stl_le_p(pl + 12, 0);
-        if (s->ac[0].state != 3 || !s->raw_mode || !s->raw_cap) {
+        /* stopped, or stopped and started again since it asked */
+        if (s->ac[0].state != 3 || !s->raw_mode || !s->raw_cap ||
+            ldl_le_p(pl + AC_RAW_RUN) != s->raw_run) {
             stl_le_p(pl + 4, AC_ETIMEOUT);
             return true;
         }
@@ -774,7 +801,6 @@ static uint32_t ac_raw_setup(FhXbusState *s, const uint8_t *p)
         return AC_EINVAL;
     }
     s->raw_mode = mode;
-    s->raw_flag = flag;
     s->raw_sel = sel & 0xFF;
     s->raw_req = sel ? 1 : ldl_le_p(p + 8) & 0xFF;
     return 0;
@@ -872,12 +898,22 @@ static uint16_t xb_audio_rpc(FhXbusState *s, uint8_t queue, uint32_t svc,
             qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: audio call dropped\n");
             return 0;
         }
+        if (op == 1 && (s->ac[0].state != 3 || !s->raw_mode || !s->raw_cap)) {
+            /* the firmware answers a read with nothing to wait for at once */
+            stl_le_p(pl + 4, AC_ETIMEOUT);
+            stl_le_p(pl + 8, 0);
+            stl_le_p(pl + 12, 0);
+            return 0x10;
+        }
         s->wait[s->nwait].queue = queue;
         s->wait[s->nwait].svc = svc;
         s->wait[s->nwait].seq = seq;
         s->wait[s->nwait].len = len;
         memset(s->wait[s->nwait].pl, 0, sizeof(s->wait[0].pl));
         memcpy(s->wait[s->nwait].pl, pl, MIN(len, 16));
+        if (op == 1) {
+            stl_le_p(s->wait[s->nwait].pl + AC_RAW_RUN, s->raw_run);
+        }
         s->wait[s->nwait].deadline = xb_now() + AC_WAIT_NS;
         s->nwait++;
         xb_audio_drain(s);
@@ -961,8 +997,9 @@ static void xb_audio_stop(FhXbusState *s)
         }
         s->ac[d].state = 0;
     }
-    s->raw_mode = s->raw_flag = s->raw_sel = s->raw_req = 0;
+    s->raw_mode = s->raw_sel = s->raw_req = 0;
     s->raw_batch = s->raw_cap = s->raw_rd = s->raw_wr = 0;
+    s->raw_part_n = 0;
     s->nwait = 0;
     if (s->ac_timers_up) {
         timer_del(&s->wait_timer);
@@ -1245,12 +1282,21 @@ static const VMStateDescription vmstate_xb_wait = {
     }
 };
 
+/* the ring as ac_raw_start() lays it out, or none */
 static bool xb_raw_valid(void *opaque, int version_id)
 {
     FhXbusState *s = opaque;
 
-    return s->raw_cap <= AC_RAW_RECS && s->raw_batch <= AC_RAW_RECS &&
-           (!s->raw_cap || (s->raw_rd < s->raw_cap && s->raw_wr < s->raw_cap));
+    if (s->raw_part_n >= sizeof(s->raw_part) / 2) {
+        return false;
+    }
+    if (!s->raw_cap) {
+        return true;
+    }
+    return s->raw_batch >= 1 && s->raw_batch <= MAX(AC_RAW_RECS / 3, 1) &&
+           s->raw_cap == AC_RAW_RECS / s->raw_batch * s->raw_batch &&
+           s->raw_rd < s->raw_cap && s->raw_wr < s->raw_cap &&
+           s->raw_rd % s->raw_batch == 0;
 }
 
 static bool xb_nwait_valid(void *opaque, int version_id)
@@ -1264,6 +1310,16 @@ static int fh_xbus_post_load(void *opaque, int version_id)
 {
     FhXbusState *s = opaque;
 
+    /*
+     * Before version 3 the codec's pool was V200's at 0xBFFF9000 on every
+     * machine; an FT-C20X guest restored from then has that one mapped, and
+     * this one keeps its pool elsewhere.
+     */
+    if (s->raw_audio && version_id < 3) {
+        error_report("fh-xbus: an FT-C20X audio pool cannot be restored "
+                     "from a version %d stream", version_id);
+        return -EINVAL;
+    }
     g_free(s->fw_copy);
     s->fw_copy = NULL;
     if (s->booted && s->fw_guard) {
@@ -1309,13 +1365,17 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_UINT32_V(veu_nal, FhXbusState, 2),
         VMSTATE_BOOL_V(veu_busy, FhXbusState, 2),
         VMSTATE_UINT32_V(raw_mode, FhXbusState, 3),
-        VMSTATE_UINT32_V(raw_flag, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_sel, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_req, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_batch, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_cap, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_rd, FhXbusState, 3),
         VMSTATE_UINT32_V(raw_wr, FhXbusState, 3),
+        VMSTATE_UINT32_V(raw_run, FhXbusState, 3),
+        VMSTATE_UINT64_V(raw_t0, FhXbusState, 3),
+        VMSTATE_UINT64_V(raw_samples, FhXbusState, 3),
+        VMSTATE_UINT8_ARRAY_V(raw_part, FhXbusState, 2 * 480, 3),
+        VMSTATE_UINT32_V(raw_part_n, FhXbusState, 3),
         VMSTATE_VALIDATE("raw ring in range", xb_raw_valid),
         VMSTATE_END_OF_LIST()
     }
