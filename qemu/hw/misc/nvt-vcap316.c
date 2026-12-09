@@ -544,6 +544,7 @@ typedef struct VcapSrc {
     uint32_t pic_i;             /* which scene (0 picture, 1 picture-alt) */
     uint32_t vw, fh;            /* the VI's width and the frame's lines */
     uint32_t size;              /* VI_CH_SIZE as the field ended */
+    uint32_t ts;                /* the timestamp timer then */
     const uint32_t *xmap;       /* VI pixel -> scene column (vw) */
     const uint32_t *ymap;       /* frame line -> scene row offset (fh) */
 } VcapSrc;
@@ -1770,7 +1771,7 @@ static void vcap_complete(NvtVcap316State *s, int ch, int p, const VcapSrc *v)
                        OP_STATUS0 << 29 | ch << 24 | p << 22 | (size & 0x1FFF));
     }
     if (s->s1[i]) {
-        lli_slot_write(s, s->s1[i], ts_now(s),
+        lli_slot_write(s, s->s1[i], v->ts,
                        OP_STATUS1 << 29 | ch << 24 | p << 22 | 1u << 14 |
                        1u << 15 | ((size >> 16) & 0x1FFF) |
                        (s->md_ran[ch] ? (1u << 13 | 1u << 16 | 1u << 21 |
@@ -2063,6 +2064,7 @@ static void vcap_vi_tick(void *opaque)
     w->v.cfg = vi_cfg(s, ch);
     w->v.prog = vi_prog(s, ch);
     w->v.size = *reg(s, VI_CH_SIZE(ch));
+    w->v.ts = ts_now(s);
     w->v.n = s->frame_cnt[ch];
     w->v.cam = vcap_camera(s, ch, &rx);
     w->v.scene = vcap_scene(s, w->v.cam);
@@ -2237,22 +2239,11 @@ static void nvt_vcap316_write(void *opaque, hwaddr off, uint64_t val,
     case PATH_STOP0:
     case PATH_STOP1:
         /*
-         * a stopped path drops the frame it has in flight: its fields
-         * queued are not written, the one on the worker is waited for
+         * a stopped path drops the frame it has in flight; the fields
+         * that ended before the stop are written and their frame ends
+         * run first, as they did at their time without the worker
          */
-        if (s->started) {
-            VcapWork *q;
-
-            qemu_mutex_lock(&s->lock);
-            QSIMPLEQ_FOREACH(q, &s->todo, next) {
-                if (q->ch >= (w - PATH_STOP0) * 2 &&
-                    q->ch < (w - PATH_STOP0) * 2 + 8) {
-                    q->paths &= ~(*reg(s, w) >> ((q->ch % 8) * 4) & 0xF);
-                }
-            }
-            qemu_mutex_unlock(&s->lock);
-            vcap_wait_worker(s, false);
-        }
+        vcap_drain(s);
         for (ch = (w - PATH_STOP0) * 2; ch < (w - PATH_STOP0) * 2 + 8; ch++) {
             for (p = 0; p < VCAP_PATHS; p++) {
                 if (*reg(s, w) & (1u << ((ch % 8) * 4 + p))) {

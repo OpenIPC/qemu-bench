@@ -229,14 +229,14 @@ static void nvt_lcd300_vsync(void *opaque)
 
     timer_mod(s->vsync, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               LCD_REFRESH_NS);
+    if (s->inflight) {
+        return;                         /* the last frame is still out */
+    }
     if (!s->started || !nvt_lcd300_wb_on(s)) {
         nvt_lcd300_write_back(s);       /* the frame that ends, to memory */
         *reg(s, LCD_CTRL) &= ~CTRL_UPDATE;
         nvt_lcd300_frame_end(s);
         return;
-    }
-    if (s->inflight) {
-        return;                         /* the last frame is still out */
     }
     /* the registers as the frame ends: the worker writes it back */
     qemu_mutex_lock(&s->lock);

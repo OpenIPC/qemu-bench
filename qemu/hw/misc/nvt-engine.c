@@ -2714,19 +2714,20 @@ static void nvt_engine_work_submit(NvtEngineState *s)
     if (QSIMPLEQ_FIRST(&s->fires) == w) {
         timer_mod(s->timer, w->deadline);
     }
-    if (s->nfires > VPE_ASYNC_FIRES && !qemu_thread_is_self(&s->thread)) {
-        /*
-         * a backlog (kdrv_vpe waits for each fire): let the worker catch
-         * up -- unless this is the worker's own DMA into the registers
-         */
-        nvt_engine_work_drain(s);
-    }
     qemu_mutex_lock(&s->lock);
     w->view = *s;               /* the settings; the worker's fields as well */
     w->view.regs = NULL;
     QSIMPLEQ_INSERT_TAIL(&s->todo, w, next);
     qemu_cond_signal(&s->wake);
     qemu_mutex_unlock(&s->lock);
+    if (s->nfires > VPE_ASYNC_FIRES && !qemu_thread_is_self(&s->thread)) {
+        /*
+         * a backlog (kdrv_vpe waits for each fire): let the worker catch
+         * up -- unless this is the worker's own DMA into the registers.
+         * The fire is on both lists first, so the order holds.
+         */
+        nvt_engine_work_drain(s);
+    }
 }
 
 /* a reset: fires not yet done are forgotten (work out comes back to none) */
@@ -2743,6 +2744,17 @@ static void nvt_engine_work_reset(NvtEngineState *s)
         QSIMPLEQ_REMOVE_HEAD(&s->todo, next);
         w->back = true;                 /* not the worker's any more */
     }
+    /*
+     * off the fire list before the big lock is let go: the ones still the
+     * worker's (busy, done) are freed when back, by their generation
+     */
+    while ((w = QSIMPLEQ_FIRST(&s->fires))) {
+        QSIMPLEQ_REMOVE_HEAD(&s->fires, fire_next);
+        if (w->back) {
+            nvt_engine_work_free(w);
+        }
+    }
+    s->nfires = 0;
     if (s->busy && !qemu_thread_is_self(&s->thread)) {
         /* the fire the worker is on writes guest RAM: wait for it */
         qemu_mutex_unlock(&s->lock);
@@ -2756,14 +2768,6 @@ static void nvt_engine_work_reset(NvtEngineState *s)
     } else {
         qemu_mutex_unlock(&s->lock);
     }
-    /* the ones still the worker's (done) are freed when back */
-    while ((w = QSIMPLEQ_FIRST(&s->fires))) {
-        QSIMPLEQ_REMOVE_HEAD(&s->fires, fire_next);
-        if (w->back) {
-            nvt_engine_work_free(w);
-        }
-    }
-    s->nfires = 0;
 }
 
 static void nvt_engine_vm_state(void *opaque, bool running, RunState state)
