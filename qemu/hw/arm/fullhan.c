@@ -331,6 +331,31 @@ static const FhSoCConfig fh8626v200_soc = {
 };
 
 /*
+ * FH8852V201 (OpenIPC/ipctool#319): the FT-C203 die again, package
+ * 0x00000003 at 0x33C.  The stock U-Boot (2010.06, built 2025-12-03) of a
+ * Huishi / Vatilon H41 (board MF5XGS3N-V1, owner report r-nsnsfacf) lists it
+ * in its chip table as chip 0x20102801, package 0x00000003 under mask
+ * 0x00FFFFFF, model 0x8852A201, 512 Mbit of DDR -- beside FH8852V202
+ * (0x00200003) and FH8636 (0x00010003).  That U-Boot and its 4.9.129
+ * kernel are ARMv7 (VBAR, movw; modules tagged 7-A): on the ARM1176
+ * fh8852v200 the U-Boot faults before its UART is up.  The H41 fits a
+ * GC2053 (ipctool reads 0x2053 at 0x37).
+ */
+static const FhSoCConfig fh8852v201_soc = {
+    FH865X_COMMON,
+    .desc               = "Fullhan FH8852V201 (Cortex-A7, 64 MB DDR)",
+    .ram_size_default   = 64 * MiB,
+    .chip_id            = 0x20102801,
+    .ip_ver             = 0x00008503,
+    .chip_info          = 0x00000003,
+    .ddr_mbit           = 512,
+    .sensor             = "gc2053",
+    .flash_type         = "xm25qh64c",
+    .veu_arc_irq        = 9,
+    .isp_window         = true,
+};
+
+/*
  * FH8852 / FH8856 (V100, SDK FH8856_IPC_V1.2.0, Linux 3.0.8): the same map
  * with the AHB DMAC, two UARTs and I2Cs, the flash select on GPIO 54 and
  * their own interrupt numbers (mach-fh/include/mach/fh8856.h, the board
@@ -1350,6 +1375,7 @@ DEFINE_FH_MACHINE("fh8656", fh8656, fh8656_soc)
 DEFINE_FH_MACHINE("fh8658", fh8658, fh8658_soc)
 DEFINE_FH_MACHINE("ftc203", ftc203, ftc203_soc)
 DEFINE_FH_MACHINE("fh8626v200", fh8626v200, fh8626v200_soc)
+DEFINE_FH_MACHINE("fh8852v201", fh8852v201, fh8852v201_soc)
 DEFINE_FH_MACHINE("fh8852v100", fh8852v100, fh8852v100_soc)
 DEFINE_FH_MACHINE("fh8856v100", fh8856v100, fh8856v100_soc)
 DEFINE_FH_MACHINE("fh8626v100", fh8626v100, fh8626v100_soc)

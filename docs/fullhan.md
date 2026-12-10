@@ -1,4 +1,4 @@
-# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `ftc203`, `fh8626v200`, `fh885xv100`, `fh8626v100`, `fh8632`)
+# Fullhan (`fh8852v200`, `fh8856v200`, `fh865x`, `ftc203`, `fh8626v200`, `fh8852v201`, `fh885xv100`, `fh8626v100`, `fh8632`)
 
 Fullhan's IP-camera SoCs. Every generation keeps one memory map -- DDR at
 `0xA0000000` and mostly DesignWare peripherals behind Fullhan's own PMU --
@@ -31,6 +31,7 @@ controller and numbering, and a few blocks.
 | `fh8656` / `fh8658` | Cortex-A7 | 128 MB² | GIC-400 | AXI | `0x20031601`, `0x8` / `0x4` | —¹ |
 | `ftc203` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x10003` | `-kernel`⁴ |
 | `fh8626v200` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x20003`⁵ | dump, open firmware |
+| `fh8852v201` | Cortex-A7 | 64 MB | GIC-400 | AXI | `0x20102801`, 0x33C = `0x3`⁶ | dump |
 | `fh8852v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0xC` | dump, OpenIPC |
 | `fh8856v100` | ARM1176JZF-S | 128 MB | DW ICTL | AHB | `0x17092901`, 0x004 = `0x7840D` | dump³, OpenIPC |
 | `fh8626v100` | ARM1176JZF-S | 64 MB | DW ICTL | AHB | `0x18112301` | dump |
@@ -45,6 +46,20 @@ controller and numbering, and a few blocks.
 r-7ewsfx47): chip `0x20102801`, package `0x00020003` under mask
 `0x00FFFFFF`, model `0x8626A200`. The same table lists FT-C203's package
 `0x00010003` as FH8636. PMU 0x004 reads `0x8503` on the boards.
+
+⁶ Not a V200 part: the FT-C203 die again. A Huishi / Vatilon H41's stock
+U-Boot (board MF5XGS3N-V1, owner report r-nsnsfacf) lists FH8852V201 as chip
+`0x20102801`, package `0x00000003` under mask `0x00FFFFFF`, model
+`0x8852A201`, 512 Mbit (and FH8852V202 as package `0x00200003`). That U-Boot
+and its 4.9.129 kernel are ARMv7: on the ARM1176 `fh8852v200` the U-Boot
+takes an Undefined Instruction before its UART is up, and its exception path
+resets through mask-ROM calls (`blx 0xc24`) the ROM stand-in does not have, so
+it recurses silently. On `fh8852v201` the dump boots to `IPCam login:` and its
+application finds the GC2053 (`sensor=gc2053`; the stock `gc2063_mipi` driver
+takes either). The application then exits about 50 s in, which makes its
+`run.sh` reboot; and the stock GMAC driver finds the internal PHY but
+registers no `eth0`. The pads (OpenIPC/ipctool#319) are not V200's: pads 9 and
+10 are absent and from pad 11 on each carries what FH865x has two pads earlier.
 
 ³ A Vatilon PB1 (board IF56N), sold as "FH8856V200": its U-Boot drives the
 AHB DMAC and its kernel is 3.0.8 (`FH8856 board init`), so it is this
