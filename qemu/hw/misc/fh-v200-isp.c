@@ -455,10 +455,13 @@ static void isp_window_stats(FhV200IspState *s, double level,
     g_free(out);
 }
 
-/* window: whether a channel's buffer is in a loop block's window */
-static bool isp_window_loop(FhV200IspState *s, uint32_t a)
+/*
+ * window: whether a channel's buffer is in a loop block's window (1), in
+ * one too large to model (-1), or neither (0)
+ */
+static int isp_window_loop(FhV200IspState *s, uint32_t a)
 {
-    return s->loop_vpu && fh_v200_vpu_loop_window(s->loop_vpu, a);
+    return s->loop_vpu ? fh_v200_vpu_loop_window(s->loop_vpu, a) : 0;
 }
 
 /*
@@ -490,8 +493,10 @@ static void isp_window_paint(FhV200IspState *s)
         if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2) {
             continue;
         }
-        if ((isp_window_loop(s, s->win_y[c]) ||
-             isp_window_loop(s, s->win_c[c])) && !s->media_bus) {
+        if (isp_window_loop(s, s->win_y[c]) < 0 ||
+            isp_window_loop(s, s->win_c[c]) < 0 ||
+            ((isp_window_loop(s, s->win_y[c]) ||
+              isp_window_loop(s, s->win_c[c])) && !s->media_bus)) {
             continue;           /* not DDR: nothing to paint it into */
         }
         if (s->scene && !looked) {
@@ -503,7 +508,7 @@ static void isp_window_paint(FhV200IspState *s)
         if (fh_v200_write_nv12(s->as, s->win_y[c], s->win_ys[c] ?: w,
                                s->win_c[c], s->win_cs[c] ?: w, w, h,
                                p->y, p->cb, p->cr) &&
-            isp_window_loop(s, s->win_y[c])) {
+            isp_window_loop(s, s->win_y[c]) > 0) {
             /* the loop buffer's: every row written, for its loop block */
             fh_v200_vpu_loop_written(s->loop_vpu, s->win_y[c], h);
         }
@@ -953,7 +958,6 @@ static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_BOOL("ft-cause", FhV200IspState, ft_cause, false),
     /* FH8626V200: the VPU in the ISPP window, ISPF END on cause bit 1 */
     DEFINE_PROP_BOOL("window", FhV200IspState, window, false),
-    /* window: FT-C203's loop buffer window, never painted; size 0: none */
     /* every guest write to stderr */
     DEFINE_PROP_BOOL("trace", FhV200IspState, trace, false),
 };

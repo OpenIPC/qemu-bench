@@ -1558,6 +1558,15 @@ def test_ftc203_window(qemu):
         frames(2)
         check('blocks off: the channel lands in the DDR at its address',
               qt.read(LOOP, 64) != mark, True)
+        # a window larger than the twin models: not mapped, nothing painted
+        # into it, nothing handed over, the CPU's DDR left alone
+        qt.write(LOOP, mark)
+        qt.writel(LOOPVEU + 0x38, 0x900000)
+        qt.writel(LOOPVEU + 0x18, 0xC00006A0)
+        frames(2)
+        check('a window past what is modelled: DDR untouched, no interrupt',
+              (qt.read(LOOP, 64) == mark, qt.readl(LOOPVEU + 0x14) & 0x100),
+              (True, 0))
     finally:
         qt.close()
 

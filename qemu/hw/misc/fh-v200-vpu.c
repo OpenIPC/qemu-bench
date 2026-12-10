@@ -105,8 +105,9 @@ struct FhV200VpuState {
     qemu_irq irq, busy, loop_irq[2];
     MemoryRegion *media_bus;    /* "media-bus": where the windows are */
     MemoryRegion win_ram[2], win_map[2];
-    bool win_mapped[2];
+    bool win_mapped[2], win_over[2];
     uint32_t win_base[2], win_size[2];
+    uint64_t win_end[2];        /* as programmed, mapped or not */
     QEMUTimer start_timer, done_timer;
     uint32_t regs[VPU_SIZE / 4];
     uint32_t loop[2][LOOP_SIZE / 4];
@@ -470,13 +471,22 @@ static void loop_map(FhV200VpuState *s, int i)
                              (uint64_t)L[LOOP_WIN_C / 4] + L[LOOP_C_SIZE / 4]);
     bool on = s->media_bus && (L[LOOP_CTRL / 4] & (1u << 31)) && y &&
               L[LOOP_WIN_C / 4] >= y && end > y;
-    uint32_t size = on ? (uint32_t)MIN(end - y, LOOP_WIN_MAX) : 0;
+    uint32_t size;
 
-    if (on && end - y > LOOP_WIN_MAX) {
+    /*
+     * A window larger than the RAM modelled is not mapped at all, and the
+     * ISP paints nothing into it (fh_v200_vpu_loop_window() says so): a
+     * plane past a clipped window would land in the CPU's DDR.
+     */
+    s->win_over[i] = on && end - y > LOOP_WIN_MAX;
+    s->win_end[i] = on ? end : 0;
+    if (s->win_over[i]) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-vpu: loop window %d at "
                       "0x%08x is %" PRIu64 " bytes, more than modelled\n",
                       i, y, end - y);
+        on = false;
     }
+    size = on ? (uint32_t)(end - y) : 0;
     if (on == s->win_mapped[i] &&
         (!on || (s->win_base[i] == y && s->win_size[i] == size))) {
         return;
@@ -500,18 +510,23 @@ static void loop_map(FhV200VpuState *s, int i)
     memory_region_transaction_commit();
 }
 
-bool fh_v200_vpu_loop_window(Object *vpu, uint32_t a)
+int fh_v200_vpu_loop_window(Object *vpu, uint32_t a)
 {
     FhV200VpuState *s = FH_V200_VPU(vpu);
+    const uint32_t *L;
     int i;
 
     for (i = 0; i < 2; i++) {
+        L = s->loop[i];
+        if (s->win_over[i] && a >= L[LOOP_WIN_Y / 4] && a < s->win_end[i]) {
+            return -1;
+        }
         if (s->win_mapped[i] && a >= s->win_base[i] &&
             a - s->win_base[i] < s->win_size[i]) {
-            return true;
+            return 1;
         }
     }
-    return false;
+    return 0;
 }
 
 void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows)

@@ -20,7 +20,10 @@
  */
 void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows);
 
-/* whether a is in a loop window a block that is on has mapped */
-bool fh_v200_vpu_loop_window(Object *vpu, uint32_t a);
+/*
+ * Whether a is in the window of a loop block that is on: 1 mapped on the
+ * media bus, -1 too large to model (nothing may be written there), 0 not.
+ */
+int fh_v200_vpu_loop_window(Object *vpu, uint32_t a);
 
 #endif

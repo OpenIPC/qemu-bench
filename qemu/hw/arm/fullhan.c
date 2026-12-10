@@ -1049,6 +1049,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 4));
         dev = qdev_new("fh-v200-jpeg");
         object_property_add_child(OBJECT(machine), "jpeg", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "media-bus", OBJECT(media_bus),
+                                 &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8300000);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 13));
