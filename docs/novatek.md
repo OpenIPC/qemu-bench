@@ -3413,7 +3413,8 @@ built for the SDK's 512 MiB NT98321 board needs `-m 512M`, and does not
 fit the AHB80N04R-MH itself. The RAM is the machine's (`-m`), not the
 `board=` option's: `nt98321` defaults to the AHB80N04R-MH's 256 MiB (it
 was 512 MiB, the SDK board's, before), and the AHB88N04R-LM takes
-`-m 128M`.
+`-m 128M`. A machine whose RAM is not its board's says so at start-up
+("board=ahb88n04r-lm has 128 MiB of DDR, the machine 256 MiB").
 
 The decoder addresses are those the vendor `fvideo` builds reserve; the
 boards' Sofia probes NVP6158 / 6168 and TP28xx parts. The AHB80N16T-LM-V2

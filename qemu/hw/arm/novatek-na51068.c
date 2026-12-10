@@ -489,16 +489,17 @@ typedef struct {
     bool es8310;                /* the codec (es8310) */
     uint32_t xcap;              /* nvt-vcap316 "xcap": decoder ports on XCAP */
     int ahd_chips;              /* decoders fitted, 0: the SoC's video_chips */
+    uint64_t ram;               /* the board's DDR (its loader's tree) */
 } Na51068Board;
 
 static const Na51068Board na51068_boards_321[] = {
-    { "ahb80n04r-mh", true, false, XCAP_MH, 1 },
-    { "ahb88n04r-lm", true, false, XCAP_LM, 1 },
+    { "ahb80n04r-mh", true, false, XCAP_MH, 1, 256 * MiB },
+    { "ahb88n04r-lm", true, false, XCAP_LM, 1, 128 * MiB },
 };
 
 static const Na51068Board na51068_boards_323[] = {
-    { "ahb80n16t-lm-v2", true, false, XCAP_323, 0 },
-    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF, 0 },
+    { "ahb80n16t-lm-v2", true, false, XCAP_323, 0, 512 * MiB },
+    { "nbd80n32ra-kl", false, true, 0xFFFFFFFF, 0, 512 * MiB },
 };
 
 typedef struct {
@@ -946,6 +947,16 @@ static void na51068_init(MachineState *machine, const Na51068SoCConfig *c)
         }
     }
     board = na51068_board_chips(machine, c, gpio, i2c, ahd_chips);
+    /*
+     * The RAM comes from -m (QEMU sizes it before board= is read): say
+     * so when it is not the board's.
+     */
+    if (board && machine->ram_size != board->ram) {
+        warn_report("na51068: board=%s has %" PRIu64 " MiB of DDR, the "
+                    "machine %" PRIu64 " MiB (-m %" PRIu64 "M for the "
+                    "board)", board->name, board->ram / MiB,
+                    (uint64_t)machine->ram_size / MiB, board->ram / MiB);
+    }
 
     dev = qdev_new("nvt-ftdmac030");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
