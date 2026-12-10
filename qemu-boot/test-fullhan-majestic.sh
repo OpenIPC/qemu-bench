@@ -32,10 +32,14 @@
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
 #       [--night-adc] [--overlay DIR] [--rclocal CMD] [--mem MB]
-#       [--sensor NAME]
+#       [--sensor NAME] [--machine NAME]
 #
-# --mem gives the kernel MB of the 64 MB (mem=MB), 32 by default, as
+# --mem gives the kernel MB of the DDR (mem=MB), 32 by default, as
 # OpenIPC's U-Boot does; load_fullhan sizes the media pool from it.
+#
+# --machine boots the same fh8852v200 image on another FH885xV200 machine:
+# fh8856v200 is the 128 MB part (a Vatilon PB4, OpenIPC/majestic#451), where
+# mem=36 leaves room for the vendor's 90 MB pool.
 #
 # The harness stands in for U-Boot: the NOR's env partition holds bootargs
 # (with that mem=), each boot takes its command line from there, and a
@@ -72,6 +76,7 @@ OVERLAY=
 RCLOCAL=
 MEM=32
 SENSOR=
+MACHINE=
 while [ $# -gt 0 ]; do
     case "$1" in
         --majestic) BIN=$(realpath "$2"); shift 2 ;;
@@ -86,6 +91,7 @@ while [ $# -gt 0 ]; do
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
         --sensor) SENSOR=$2; shift 2 ;;
+        --machine) MACHINE=$2; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
@@ -260,7 +266,7 @@ boot() {
     while :; do
         from=$(($(stat -c %s "$CON") + 1))
         echo "$from" > "$WORK/boot.from"
-        "$QEMU" -M "$SOC,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}" -no-reboot \
+        "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
             -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
