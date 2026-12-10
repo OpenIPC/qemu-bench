@@ -3400,7 +3400,7 @@ out, on the NVR) and the buses the vendor's per-chip builds use
 
 | | NT98321: AHB80N04R-MH, AHB88N04R-LM | NT98323: AHB80N16T-LM-V2 | NT98323: NBD80N32RA-KL |
 |---|---|---|---|
-| DDR (`-m`) | 256 MiB (the `nt98321` default), 128 MiB | 512 MiB (the `nt98323` default) | same |
+| DDR | 256 MiB (the `nt98321` default), 128 MiB (`-m 128M`) | 512 MiB (the `nt98323` default) | same |
 | EEPROM | none (`at24c.ko` probes I2C 2, 0x50 and fails) | same | same |
 | BM8563 RTC (`pcf8563`) | I2C 0, 0x51 | I2C 1, 0x51 | I2C 1, 0x51 |
 | AHD decoders (`nvp6158`, NVP6158C) | I2C 1, one at 0x30 (4-channel DVRs) | I2C 0, 0x30..0x33 | none |
@@ -3410,7 +3410,10 @@ The DDR sizes are the boards' loaders' (AHB80N04R-MH:
 "321_DRAM1_800_2048Gb", one 2 Gbit DDR3 die) and their trees'
 `/nvt_memory_cfg/dram`; the stock U-Boot says "DRAM: 256 MiB". A U-Boot
 built for the SDK's 512 MiB NT98321 board needs `-m 512M`, and does not
-fit the AHB80N04R-MH itself.
+fit the AHB80N04R-MH itself. The RAM is the machine's (`-m`), not the
+`board=` option's: `nt98321` defaults to the AHB80N04R-MH's 256 MiB (it
+was 512 MiB, the SDK board's, before), and the AHB88N04R-LM takes
+`-m 128M`.
 
 The decoder addresses are those the vendor `fvideo` builds reserve; the
 boards' Sofia probes NVP6158 / 6168 and TP28xx parts. The AHB80N16T-LM-V2
