@@ -395,7 +395,7 @@ SquashFS root from the NOR. See [docs/allwinner-cam.md](docs/allwinner-cam.md).
 | `fh8656` / `fh8658` | Cortex-A7, 128 MB in package | GIC-400 | — | —¹ |
 | `ftc203` | Cortex-A7, 64 MB (Wyze Window Cam's FT-C203W) | GIC-400 | 4.9.129 vendor (`-kernel`) | partly² |
 | `fh8626v200` | Cortex-A7, 64 MB in package (the FT-C203 die) | GIC-400 | open firmware's Linux 6.18 | yes³ |
-| `fh8852v201` | Cortex-A7, 64 MB in package (the FT-C203 die) | GIC-400 | 4.9.129 vendor | yes |
+| `fh8852v201` | Cortex-A7, 64 MB in package (the FT-C203 die) | GIC-400 | 4.9.129 vendor | yes⁴ |
 | `fh8852v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
 | `fh8856v100` | ARM1176JZF-S, 128 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
 | `fh8626v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC 4.19 | yes |
@@ -438,6 +438,11 @@ eFuse key, so a flash boot cannot run them.
 (OpenIPC/firmware#3149). An SC-B3 owner's stock dump boots from flash to its
 Gwell application, which finds the SC2336; the camera then reboots after
 about 70 s, not yet looked into.
+
+⁴ An owner's stock dump (a Huishi H41, not distributable, so not in CI) boots
+from flash with `bash qemu-boot/run-fullhan.sh fh8852v201 copy-of-dump.bin`
+to its application, which finds the GC2053; boot a copy, flash writes go back
+to the file. See docs/fullhan.md, footnote 6.
 
 ### Grain Media GM813x family (`qemu-system-arm`)
 
