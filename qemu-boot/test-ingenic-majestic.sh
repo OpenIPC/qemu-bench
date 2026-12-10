@@ -52,6 +52,13 @@
 #     from.  --tx-isp KO swaps the release's tx-isp module for one built
 #     elsewhere (openingenic), to compare the two;
 #   - the watchdog never resets the camera (QEMU's -d guest_errors);
+#   - with --orientation, image.mirror and image.flip turn the picture
+#     (OpenIPC/majestic#439: on T40 they did nothing): each of mirror, flip
+#     and both is written through the API, and /image.jpg must become the
+#     first, unturned snapshot turned that way -- of the four ways to turn
+#     it, the one closest to the new picture; then the pipeline is rebuilt
+#     with both on (jpeg.enabled off and on), which sets them at start, and
+#     the picture must still be turned;
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -69,7 +76,7 @@
 #                            [--sdk DIR] [--kernel UIMAGE] [--reboot]
 #                            [--work DIR] [--qemu Q] [--timeout SECONDS]
 #                            [--min-night-regs N] [--keep]
-#                            [--rebuilds N] [--tx-isp KO]
+#                            [--rebuilds N] [--tx-isp KO] [--orientation]
 #   --sdk  the extracted Ingenic-SDK-T41-1.2.0-20230713 (default $T41_SDK);
 #          the test skips (exit 0) without it, as the other T41 tests do
 # Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds.
@@ -89,6 +96,7 @@ KERNEL=
 REBOOT=
 REBUILDS=
 TXISP_KO=
+ORIENT=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -105,6 +113,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1 ;;
     --rebuilds) REBUILDS=$2; shift ;;
     --tx-isp) TXISP_KO=$(realpath "$2"); shift ;;
+    --orientation) ORIENT=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -482,6 +491,59 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
     check "the main stream decodes" decodes stream=0
     check "the second stream decodes" decodes stream=1
     check "/image.jpg is a JPEG of the main stream's size" snapshot
+
+    if [ -n "$ORIENT" ]; then
+        cp "$WORK/snap.jpg" "$WORK/upright.jpg"
+        # turned_as WAY: of the four ways to turn the upright snapshot, the
+        # one closest to /image.jpg now is WAY (none, mirror, flip, both).
+        # Compared small and grey: the counter and the sliding dot move
+        # between the two pictures, the logo and the grey wedge do not
+        turned_as() {
+            curl -s -m 60 -u root:12345 -o "$WORK/turned.jpg" \
+                "http://127.0.0.1:$HTTP/image.jpg" || return 1
+            python3 - "$WORK/upright.jpg" "$WORK/turned.jpg" "$1" <<'PY'
+import sys
+from PIL import Image, ImageOps
+def small(f):
+    return Image.open(f).convert('L').resize((64, 36), Image.BILINEAR)
+try:
+    up, now = small(sys.argv[1]), small(sys.argv[2])
+except OSError:
+    sys.exit(1)
+ways = {'none': up, 'mirror': ImageOps.mirror(up), 'flip': ImageOps.flip(up),
+        'both': ImageOps.flip(ImageOps.mirror(up))}
+def diff(a, b):
+    return sum(abs(x - y) for x, y in zip(a.tobytes(), b.tobytes()))
+d = {k: diff(v, now) for k, v in ways.items()}
+best = min(d, key=d.get)
+open(sys.argv[2] + '.way', 'w').write('%s %s\n' % (best, d))
+sys.exit(0 if best == sys.argv[3] else 1)
+PY
+        }
+        orient() {      # orient MIRROR FLIP WAY
+            curl -sf -m 60 -u root:12345 -o /dev/null -X POST \
+                -H 'Content-Type: application/json' \
+                -d "{\"image\":{\"mirror\":$1,\"flip\":$2}}" \
+                "http://127.0.0.1:$HTTP/api/v1/config" || return 1
+            pollfor 60 turned_as "$3" ||
+                { echo "    (wanted $3, got $(cat "$WORK/turned.jpg.way" 2>/dev/null))"; return 1; }
+        }
+        check "image.mirror mirrors the picture" orient true false mirror
+        check "image.flip flips it" orient false true flip
+        check "both turn it upside down" orient true true both
+        # a rebuild sets them at start, not through the live path
+        for v in false true; do
+            curl -s -m 60 -u root:12345 -o /dev/null -X POST \
+                -H 'Content-Type: application/json' \
+                -d "{\"jpeg\":{\"enabled\":$v}}" \
+                "http://127.0.0.1:$HTTP/api/v1/config"
+            sleep 3
+        done
+        check "and stays so across a pipeline rebuild" pollfor 60 turned_as both
+        check "the main stream decodes turned" decodes stream=0
+        check "the second stream decodes turned" decodes stream=1
+        check "and both off put it upright again" orient false false none
+    fi
 
     if [ -n "$REBUILDS" ]; then
         gsh() {
