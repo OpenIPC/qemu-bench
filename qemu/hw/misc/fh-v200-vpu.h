@@ -20,4 +20,7 @@
  */
 void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows);
 
+/* whether a is in a loop window a block that is on has mapped */
+bool fh_v200_vpu_loop_window(Object *vpu, uint32_t a);
+
 #endif
