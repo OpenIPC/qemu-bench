@@ -108,6 +108,8 @@ static const AkSoCConfig ak3918ev200_soc = {
     .sensor_reset_gpio  = -1,
     .venc_h8290         = true,
     .usb_host           = true,
+    /* 80 pins: SPI0's WP and HOLD are not bonded out (OpenIPC/linux#409) */
+    .spi0_no_quad       = true,
 };
 
 /* AnyCloud39EV300: mach-ak39 cpu.c AKCPU_VALUE for all three parts. */
@@ -662,6 +664,9 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         spi[n] = qdev_new("ak-spi");
         qdev_prop_set_uint32(spi[n], "l2-rx-dev", rx_dev[n]);
         qdev_prop_set_uint32(spi[n], "l2-tx-dev", tx_dev[n]);
+        if (n == 0 && c->spi0_no_quad) {
+            qdev_prop_set_bit(spi[n], "quad-lanes", false);
+        }
         object_property_set_link(OBJECT(spi[n]), "l2", OBJECT(l2),
                                  &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(spi[n]), &error_fatal);

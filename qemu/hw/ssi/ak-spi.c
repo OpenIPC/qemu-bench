@@ -26,7 +26,13 @@
  * for the one it receives (or ARRM): the drivers' PIO loops write OUT on
  * "half empty" and read IN on "holds a word", the L2 path waits on the
  * buffer's block counter (hw/misc/ak-l2.c).  The data line count changes
- * nothing for the attached flash model, which sees bytes.
+ * nothing for the attached flash model, which sees bytes -- except where the
+ * package has no pads for IO2 / IO3 ("quad-lanes" off): there a quad data
+ * phase (CON 17:16 = 2) samples those two lines pulled high, so every
+ * received nibble has its upper two bits set (| 0xCC).  The 80-pin
+ * AK3918EV200 is such a package: SPI0 brings out CS, SCLK, DI and DO only,
+ * and a W25Q128 read in quad mode began fe cc cc ee instead of 7e 00 00 ea
+ * (OpenIPC/linux#409).
  */
 
 #include "qemu/osdep.h"
@@ -89,6 +95,7 @@ struct AkSpiState {
     uint32_t work_mode;
     bool done;
     bool cs_gpio;           /* level of the cs-gpio input (1 = idle) */
+    bool quad_lanes;        /* IO2 / IO3 reach the flash */
 
     Fifo8 txfifo;
     Fifo8 rxfifo;
@@ -219,6 +226,9 @@ static bool ak_spi_run(AkSpiState *s)
             }
         }
         in = ssi_transfer(s->bus, out);
+        if (!s->quad_lanes && ((s->con >> 16) & 3) == 2) {
+            in |= 0xCC;         /* IO2 / IO3 not bonded out: read high */
+        }
         s->cnt--;
         progress = true;
 
@@ -406,6 +416,7 @@ static void ak_spi_init(Object *obj)
 
 static const Property ak_spi_properties[] = {
     DEFINE_PROP_LINK("l2", AkSpiState, l2, TYPE_AK_L2, AkL2State *),
+    DEFINE_PROP_BOOL("quad-lanes", AkSpiState, quad_lanes, true),
     DEFINE_PROP_UINT32("l2-rx-dev", AkSpiState, l2_rx_dev,
                        AK_L2_DEV_SPI0_RX),
     DEFINE_PROP_UINT32("l2-tx-dev", AkSpiState, l2_tx_dev,
