@@ -28,6 +28,7 @@
 #include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
+#include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
@@ -65,6 +66,8 @@ struct FhV200JpegState {
     qemu_irq irq;
     QEMUTimer timer;
     uint32_t regs[JPEG_SIZE / 4];
+    MemoryRegion *media_bus;    /* "media-bus": where it reads pictures */
+    AddressSpace media_as, *as;
 };
 
 static void jpeg_update(FhV200JpegState *s)
@@ -169,7 +172,7 @@ static void jpeg_encode(void *opaque)
         int tx;
 
         for (r = 0; r < ah / 4; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * stride,
+            dma_memory_read(s->as, ya + (hwaddr)r * stride,
                             row, stride, MEMTXATTRS_UNSPECIFIED);
             for (tx = 0; tx < aw / 64; tx++) {
                 fh_tile_unpack(row + tx * unit, unit,
@@ -191,11 +194,11 @@ static void jpeg_encode(void *opaque)
         g_autofree uint8_t *line = g_malloc(ys);
 
         for (r = 0; r < h; r++) {
-            dma_memory_read(&address_space_memory, ya + (hwaddr)r * ys,
+            dma_memory_read(s->as, ya + (hwaddr)r * ys,
                             py + (size_t)r * w, w, MEMTXATTRS_UNSPECIFIED);
         }
         for (r = 0; r < h / 2; r++) {
-            dma_memory_read(&address_space_memory, ca + (hwaddr)r * ys,
+            dma_memory_read(s->as, ca + (hwaddr)r * ys,
                             line, w, MEMTXATTRS_UNSPECIFIED);
             for (x = 0; x < w / 2; x++) {
                 pb[r * (w / 2) + x] = line[2 * x];
@@ -317,11 +320,32 @@ static const VMStateDescription vmstate_fh_v200_jpeg = {
     }
 };
 
+static void fh_v200_jpeg_realize(DeviceState *dev, Error **errp)
+{
+    FhV200JpegState *s = FH_V200_JPEG(dev);
+
+    if (s->media_bus) {
+        address_space_init(&s->media_as, s->media_bus, "fh-v200-jpeg.media");
+        s->as = &s->media_as;
+    } else {
+        s->as = &address_space_memory;
+    }
+}
+
+static const Property fh_v200_jpeg_props[] = {
+    /* the bus it reads its pictures through, when not the system's (the
+     * loop windows, hw/misc/fh-v200-vpu.c); the stream is DDR's */
+    DEFINE_PROP_LINK("media-bus", FhV200JpegState, media_bus,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
+};
+
 static void fh_v200_jpeg_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
+    dc->realize = fh_v200_jpeg_realize;
     dc->vmsd = &vmstate_fh_v200_jpeg;
+    device_class_set_props(dc, fh_v200_jpeg_props);
     device_class_set_legacy_reset(dc, fh_v200_jpeg_reset);
 }
 

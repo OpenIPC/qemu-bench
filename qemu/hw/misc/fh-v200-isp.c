@@ -153,13 +153,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define WIN_CHN_STEP    0x38        /* their blocks, from P_WIN_CHN */
 #define WIN_BUF_STEP    0xC         /* their buffers, from P_WIN_Y */
 /*
- * window: FT-C203's loop buffer ("loop-base" / "loop-size"), the window a
- * channel is pointed at when the VEU takes it in rows instead of from DDR
- * (its 1920x1080 main stream: Y at 0xA0000000, CbCr at 0xA01FE000).  The
- * DDR there is the kernel's; the VPU and VEU reach the window through the
- * loop block, so it is written through "media-bus" (hw/arm/fullhan.c) and
- * the VPU's loop block ("loop-vpu") told.  FH8626V200's open driver has
- * none: there the same addresses are ordinary RAM.
+ * window: a loop buffer's window, the addresses a channel is pointed at
+ * when the VEU takes it in rows instead of from DDR (FT-C203's 1920x1080
+ * main stream: Y at 0xA0000000, CbCr at 0xA01FE000; the Yoosee
+ * firmware's 2304x1296 one at the same Y).  The DDR there is the
+ * kernel's; the VPU's loop block ("loop-vpu") that is on for the window
+ * maps it onto RAM of its own on "media-bus" (hw/misc/fh-v200-vpu.c), so
+ * the channel is written through that bus and the block told.
  */
 #define P_RUN           0x010
 #define P_INPUT         0x048
@@ -240,7 +240,6 @@ struct FhV200IspState {
     uint32_t fps;
     bool ft_cause;
     bool window;
-    uint32_t loop_base, loop_size;
     bool trace;
 };
 
@@ -456,11 +455,13 @@ static void isp_window_stats(FhV200IspState *s, double level,
     g_free(out);
 }
 
-/* window: whether a channel's buffer is FT-C203's loop window */
-static bool isp_window_loop(FhV200IspState *s, uint32_t a)
+/*
+ * window: whether a channel's buffer is in a loop block's window (1), in
+ * one too large to model (-1), or neither (0)
+ */
+static int isp_window_loop(FhV200IspState *s, uint32_t a)
 {
-    return s->loop_size && a >= s->loop_base &&
-           a - s->loop_base < s->loop_size;
+    return s->loop_vpu ? fh_v200_vpu_loop_window(s->loop_vpu, a) : 0;
 }
 
 /*
@@ -492,8 +493,10 @@ static void isp_window_paint(FhV200IspState *s)
         if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2) {
             continue;
         }
-        if ((isp_window_loop(s, s->win_y[c]) ||
-             isp_window_loop(s, s->win_c[c])) && !s->media_bus) {
+        if (isp_window_loop(s, s->win_y[c]) < 0 ||
+            isp_window_loop(s, s->win_c[c]) < 0 ||
+            ((isp_window_loop(s, s->win_y[c]) ||
+              isp_window_loop(s, s->win_c[c])) && !s->media_bus)) {
             continue;           /* not DDR: nothing to paint it into */
         }
         if (s->scene && !looked) {
@@ -505,7 +508,7 @@ static void isp_window_paint(FhV200IspState *s)
         if (fh_v200_write_nv12(s->as, s->win_y[c], s->win_ys[c] ?: w,
                                s->win_c[c], s->win_cs[c] ?: w, w, h,
                                p->y, p->cb, p->cr) &&
-            isp_window_loop(s, s->win_y[c]) && s->loop_vpu) {
+            isp_window_loop(s, s->win_y[c]) > 0) {
             /* the loop buffer's: every row written, for its loop block */
             fh_v200_vpu_loop_written(s->loop_vpu, s->win_y[c], h);
         }
@@ -955,9 +958,6 @@ static const Property fh_v200_isp_props[] = {
     DEFINE_PROP_BOOL("ft-cause", FhV200IspState, ft_cause, false),
     /* FH8626V200: the VPU in the ISPP window, ISPF END on cause bit 1 */
     DEFINE_PROP_BOOL("window", FhV200IspState, window, false),
-    /* window: FT-C203's loop buffer window, never painted; size 0: none */
-    DEFINE_PROP_UINT32("loop-base", FhV200IspState, loop_base, 0),
-    DEFINE_PROP_UINT32("loop-size", FhV200IspState, loop_size, 0),
     /* every guest write to stderr */
     DEFINE_PROP_BOOL("trace", FhV200IspState, trace, false),
 };

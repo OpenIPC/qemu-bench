@@ -853,19 +853,22 @@ does (`fh-v200-isp` `window`, on `ftc203` too). A stock boot traced with
   every frame end (cause bit 0, with bit 1, ISPF END, as FT-C203 enables
   it; `isp_interrupt` gives bit 1 to the VPU's hook);
 - channel 0, 1920x1080, to Y 0xA0000000 and CbCr 0xA01FE000: the loop
-  buffer's window (0xA0000000 to 4 MiB above, `fh-v200-isp` `loop-base` /
-  `loop-size`, set on `ftc203` only).
+  buffer's window.
 
 The VPU and the VEU see that window through the loop block (0xE7400000),
 which maps it onto a ring of rows in DDR (+0x30 / +0x34 the luma ring,
-+0x40 / +0x44 the chroma's; +0x28 / +0x2C the window's Y and CbCr, +0x04 /
-+0x08 its sizes, +0x18 bit 31 the block on). The CPU sees DDR there, the
-kernel's: painting it took the kernel down within a second. The twin paints
-and encodes a frame at once, which a ring of 640 rows cannot hold, so on
-`ftc203` the ISP's window and the VEU reach memory through a bus of their
-own (`fh-media-bus`, the `media-bus` link of both) on which 4 MiB of RAM
-(`fh-loop-window`) lies over the DDR at the window. The rings are not
-written.
++0x40 / +0x44 the chroma's; +0x28 / +0x2C the window's Y and CbCr, +0x38 /
++0x3C their sizes, +0x04 / +0x08 its geometry, +0x18 bit 31 the block on).
+The CPU sees DDR there, the kernel's: painting it took the kernel down
+within a second. The twin paints and encodes a frame at once, which a ring
+of 640 rows cannot hold, so every V200 machine gives the ISP window and the
+VEU a bus of their own (`fh-media-bus`, the `media-bus` link of the ISP,
+VPU and VEU). While a loop block is on, the VPU maps 8 MiB of RAM of the
+block's own over that bus at its window, from +0x28 to the end of the
+CbCr; while it is off, nothing is mapped, so a firmware that never turns
+one on keeps its buffers at those addresses (FH8626V200's open driver).
+The ISP asks the VPU whether a channel's buffer is in a live window. The
+rings are not written.
 
 The hand-off, from a stock boot traced in gdb (`isp.ko` at its stable load
 address):
@@ -989,12 +992,21 @@ which fits the driver as it is, gives a 1920x1088 JPEG of the scene.
 
 Not covered yet:
 
-- The stock Yoosee / Gwell firmware past its application's start. An SC-B3
-  owner's dump (report r-7ewsfx47) boots from flash through its unsigned
-  ramboot record and U-Boot 2010.06 to Linux 4.9.129, which prints
-  `CHIP: FH8626V200`. The Gwell application finds the SC2336
-  (`sensor [sc2336_mipi] connectd`), and then the camera reboots about
-  70 s after power-on, which is not yet looked into. Its ARC firmware,
+- The stock Yoosee / Gwell firmware's video. An SC-B3 owner's dump
+  (report r-7ewsfx47) boots from flash through its unsigned ramboot record
+  and U-Boot 2010.06 to Linux 4.9.129, which prints `CHIP: FH8626V200`.
+  Its `isp.ko` drives the loop buffer as FT-C203's does, with a 2304x1296
+  main channel at Y 0xA0000000 / CbCr 0xA02D9000 and both loop blocks on
+  for it. Before the loop windows followed the blocks, the twin painted
+  that channel over the kernel's text, the application stalled decoding
+  its OSD glyphs (the first PNG with a `gAMA` chunk ran into the damaged
+  kernel), and the watchdog the application had armed for 67 s reset the
+  camera about 70 s after power-on. It now runs: OSD, IR-cut, person
+  detection and the Wi-Fi scan start, and the loop blocks interrupt each
+  frame. Not yet: the application submits no encoder job and its JPEG
+  capture fails, and channel 2 (512x288, ISPP+0x30 bit 22, its second
+  buffer word 0x08000000) is in a format not modelled, probably packed
+  RGB for the person detector, so it is not painted. Its ARC firmware,
   `rtthread_arc.bin` (226036 bytes), is not the FT-C20X build, whose
   raw-audio calls `fh-xbus` answers on `ftc203` (`raw_audio`), so this
   machine leaves that off.

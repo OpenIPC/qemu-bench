@@ -1470,11 +1470,17 @@ def test_ftc203_window(qemu):
         qt.writel(LOOPVEU + 0x04, (H - 1) << 16 | (W - 1))
         qt.writel(LOOPVEU + 0x18, 0xC00006A0)
         qt.writel(LOOPVEU + 0x28, LOOP)
+        qt.writel(LOOPVEU + 0x2C, LOOP + 0x1FE000)
+        qt.writel(LOOPVEU + 0x38, 0x1FE000)             # the window's sizes
+        qt.writel(LOOPVEU + 0x3C, 0xFF000)
         qt.writel(LOOPVEU + 0x60, H)                    # all its rows
         # the JPEG's block on too, but for another window
         qt.writel(LOOPJPG + 0x04, (H - 1) << 16 | (W - 1))
         qt.writel(LOOPJPG + 0x18, 0xC00006A0)
         qt.writel(LOOPJPG + 0x28, LOOP + 0x300000)
+        qt.writel(LOOPJPG + 0x2C, LOOP + 0x310000)
+        qt.writel(LOOPJPG + 0x38, 0x10000)
+        qt.writel(LOOPJPG + 0x3C, 0x8000)
         STAT = 0xA1200000
         qt.write(STAT, bytes(0x4000))
         qt.writel(ISPP + 0x4EC, STAT)                   # ispp_set_stat_addr()
@@ -1518,6 +1524,9 @@ def test_ftc203_window(qemu):
                   for i in range(0, 4096, 4)), True)
         check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
               True)
+        check('the loop window\'s DDR untouched',
+              (qt.read(LOOP, 64), qt.read(LOOP + 0x1FE000, 64)) == (mark, mark),
+              True)
 
         def frames(n):
             ends = 0
@@ -1536,16 +1545,28 @@ def test_ftc203_window(qemu):
         check('rows short of +0x60: counted, no interrupt',
               (qt.readl(LOOPVEU + 0xC4), qt.readl(LOOPVEU + 0x14) & 0x100),
               (H, 0))
-        # a CbCr plane running past the window's 4 MiB: nothing written,
-        # nothing handed over
+        # a CbCr plane that is not RAM: nothing written, nothing handed over
         qt.writel(LOOPVEU + 0x60, H)
-        qt.writel(ISPP + 0x1354, LOOP + 0x400000 - W)
+        qt.writel(ISPP + 0x1354, 0x08000000)
         frames(2)
-        check('a plane past the window: no interrupt',
+        check('a plane the VPU cannot write: no interrupt',
               qt.readl(LOOPVEU + 0x14) & 0x100, 0)
-        check('the loop window\'s DDR untouched',
-              (qt.read(LOOP, 64), qt.read(LOOP + 0x1FE000, 64)) == (mark, mark),
-              True)
+        # the block off: its window is the DDR again, as the CPU sees it
+        qt.writel(ISPP + 0x1354, LOOP + 0x1FE000)
+        qt.writel(LOOPVEU + 0x18, 0)
+        qt.writel(LOOPJPG + 0x18, 0)
+        frames(2)
+        check('blocks off: the channel lands in the DDR at its address',
+              qt.read(LOOP, 64) != mark, True)
+        # a window larger than the twin models: not mapped, nothing painted
+        # into it, nothing handed over, the CPU's DDR left alone
+        qt.write(LOOP, mark)
+        qt.writel(LOOPVEU + 0x38, 0x900000)
+        qt.writel(LOOPVEU + 0x18, 0xC00006A0)
+        frames(2)
+        check('a window past what is modelled: DDR untouched, no interrupt',
+              (qt.read(LOOP, 64) == mark, qt.readl(LOOPVEU + 0x14) & 0x100),
+              (True, 0))
     finally:
         qt.close()
 

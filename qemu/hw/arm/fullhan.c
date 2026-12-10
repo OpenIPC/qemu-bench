@@ -113,7 +113,6 @@ typedef struct FhSoCConfig {
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
     bool raw_audio;             /* fh-xbus: FT-C20X's pool and raw mic ring */
     bool isp_window;            /* fh-v200-isp "window": FH8626V200 */
-    bool loop_window;           /* fh-v200-isp: FT-C203's loop window */
     int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
                                  * 0x1D8 / 0x1DC, its frame done on this
                                  * IRQ, and the ISP's and VPU's events in
@@ -297,7 +296,6 @@ static const FhSoCConfig ftc203_soc = {
     .veu_arc_irq        = 9,
     .raw_audio          = true,
     .isp_window         = true,
-    .loop_window        = true,
 };
 
 /*
@@ -969,13 +967,30 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
          * On FT-C203, IRQ 9 is the VEU's frame done, through the PMU.
          */
         DeviceState *scene = qdev_new("hisi-scene"), *vpu;
-        MemoryRegion *media_bus = NULL;
+        MemoryRegion *media_bus;
 
         object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
         qdev_realize_and_unref(scene, NULL, &error_fatal);
+        /*
+         * The media masters' bus: the DDR as the CPU sees it, and over it
+         * the loop blocks' windows while they are on (hw/misc/fh-v200-vpu.c
+         * loop_map()): on the chip the VPU writes and the VEU reads them
+         * through the block, the CPU not at all.
+         */
+        media_bus = g_new(MemoryRegion, 1);
+        memory_region_init(media_bus, NULL, "fh-media-bus", UINT64_MAX);
+        {
+            MemoryRegion *ddr = g_new(MemoryRegion, 1);
+
+            memory_region_init_alias(ddr, NULL, "fh-media-bus.sys",
+                                     get_system_memory(), 0, UINT64_MAX);
+            memory_region_add_subregion_overlap(media_bus, 0, ddr, 0);
+        }
         vpu = qdev_new("fh-v200-vpu");
         object_property_add_child(OBJECT(machine), "vpu", OBJECT(vpu));
         object_property_set_link(OBJECT(vpu), "scene", OBJECT(scene),
+                                 &error_fatal);
+        object_property_set_link(OBJECT(vpu), "media-bus", OBJECT(media_bus),
                                  &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(vpu), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(vpu), 0, 0xEC000000);
@@ -987,36 +1002,10 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                                  &error_fatal);
         qdev_prop_set_bit(dev, "ft-cause", c->veu_arc_irq != 0);
         qdev_prop_set_bit(dev, "window", c->isp_window);
-        if (c->loop_window) {
-            /*
-             * FT-C203's loop buffer window: the 1080p stream's, in rows.
-             * The VPU writes it and the VEU reads it at addresses the
-             * loop block (0xE7400000) maps onto a ring of rows in DDR;
-             * the CPU sees DDR there.  The twin writes and reads a frame
-             * at once, which a ring shorter than the frame cannot hold, so
-             * the two see a frame's worth of RAM in front of the DDR on a
-             * bus of their own.
-             */
-            MemoryRegion *bus = g_new(MemoryRegion, 1);
-            MemoryRegion *ddr = g_new(MemoryRegion, 1);
-            MemoryRegion *win = g_new(MemoryRegion, 1);
-
-            media_bus = bus;
-            memory_region_init(bus, NULL, "fh-media-bus",
-                               UINT64_MAX);
-            memory_region_init_alias(ddr, NULL, "fh-media-bus.sys",
-                                     get_system_memory(), 0, UINT64_MAX);
-            memory_region_add_subregion_overlap(bus, 0, ddr, 0);
-            memory_region_init_ram(win, NULL, "fh-loop-window",
-                                   0x00400000, &error_fatal);
-            memory_region_add_subregion_overlap(bus, 0xA0000000, win, 1);
-            qdev_prop_set_uint32(dev, "loop-base", 0xA0000000);
-            qdev_prop_set_uint32(dev, "loop-size", 0x00400000);
-            object_property_set_link(OBJECT(dev), "media-bus", OBJECT(bus),
-                                     &error_fatal);
-            object_property_set_link(OBJECT(dev), "loop-vpu", OBJECT(vpu),
-                                     &error_fatal);
-        }
+        object_property_set_link(OBJECT(dev), "media-bus", OBJECT(media_bus),
+                                 &error_fatal);
+        object_property_set_link(OBJECT(dev), "loop-vpu", OBJECT(vpu),
+                                 &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
             sysbus_connect_irq(SYS_BUS_DEVICE(vpu), 0,
@@ -1038,10 +1027,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         dev = qdev_new("fh-v200-veu");
         object_property_add_child(OBJECT(machine), "veu", OBJECT(dev));
         qdev_prop_set_bit(dev, "done-via-arc", c->veu_arc_irq != 0);
-        if (media_bus) {
-            object_property_set_link(OBJECT(dev), "media-bus",
-                                     OBJECT(media_bus), &error_fatal);
-        }
+        object_property_set_link(OBJECT(dev), "media-bus", OBJECT(media_bus),
+                                 &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         if (c->veu_arc_irq) {
             /* the ARC between the ARM's PMU words and the VEU */
@@ -1062,6 +1049,8 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 4));
         dev = qdev_new("fh-v200-jpeg");
         object_property_add_child(OBJECT(machine), "jpeg", OBJECT(dev));
+        object_property_set_link(OBJECT(dev), "media-bus", OBJECT(media_bus),
+                                 &error_fatal);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8300000);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 13));

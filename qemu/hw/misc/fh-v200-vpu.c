@@ -103,6 +103,11 @@ struct FhV200VpuState {
 
     MemoryRegion iomem, loop_veu, loop_jpg;
     qemu_irq irq, busy, loop_irq[2];
+    MemoryRegion *media_bus;    /* "media-bus": where the windows are */
+    MemoryRegion win_ram[2], win_map[2];
+    bool win_mapped[2], win_over[2];
+    uint32_t win_base[2], win_size[2];
+    uint64_t win_end[2];        /* as programmed, mapped or not */
     QEMUTimer start_timer, done_timer;
     uint32_t regs[VPU_SIZE / 4];
     uint32_t loop[2][LOOP_SIZE / 4];
@@ -432,6 +437,10 @@ static const MemoryRegionOps vpu_ops = {
  */
 #define LOOP_CTRL       0x18
 #define LOOP_WIN_Y      0x28
+#define LOOP_WIN_C      0x2C
+#define LOOP_Y_SIZE     0x38
+#define LOOP_C_SIZE     0x3C
+#define LOOP_WIN_MAX    0x800000    /* a 2592x1944 NV12 picture fits */
 #define LOOP_THRESHOLD  0x60
 #define LOOP_STATUS     0x14
 #define LOOP_ROWS       0xC4
@@ -443,6 +452,83 @@ static void loop_update(FhV200VpuState *s, int i)
                  !!(s->loop[i][LOOP_STATUS / 4] & 0xFF00));
 }
 
+/*
+ * A block that is on owns its window: the media masters (the ISP window
+ * and the VEU, "media-bus") see it, from its Y address (+0x28) to the end
+ * of its CbCr (+0x2C + +0x3C), as RAM of its own laid over the DDR,
+ * which on the chip is the ring of rows the block maps it onto; the CPU
+ * still sees the DDR (on FT-C203 and the Yoosee firmware, the kernel's).
+ * The twin moves a whole picture at once, more than a ring holds, so the
+ * window is a picture's worth of RAM.  A block that is off maps nothing,
+ * so a firmware that never turns one on (FH8626V200's open driver) keeps
+ * its buffers at those addresses.
+ */
+static void loop_map(FhV200VpuState *s, int i)
+{
+    const uint32_t *L = s->loop[i];
+    const uint32_t y = L[LOOP_WIN_Y / 4];
+    const uint64_t end = MAX((uint64_t)y + L[LOOP_Y_SIZE / 4],
+                             (uint64_t)L[LOOP_WIN_C / 4] + L[LOOP_C_SIZE / 4]);
+    bool on = s->media_bus && (L[LOOP_CTRL / 4] & (1u << 31)) && y &&
+              L[LOOP_WIN_C / 4] >= y && end > y;
+    uint32_t size;
+
+    /*
+     * A window larger than the RAM modelled is not mapped at all, and the
+     * ISP paints nothing into it (fh_v200_vpu_loop_window() says so): a
+     * plane past a clipped window would land in the CPU's DDR.
+     */
+    s->win_over[i] = on && end - y > LOOP_WIN_MAX;
+    s->win_end[i] = on ? end : 0;
+    if (s->win_over[i]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-vpu: loop window %d at "
+                      "0x%08x is %" PRIu64 " bytes, more than modelled\n",
+                      i, y, end - y);
+        on = false;
+    }
+    size = on ? (uint32_t)(end - y) : 0;
+    if (on == s->win_mapped[i] &&
+        (!on || (s->win_base[i] == y && s->win_size[i] == size))) {
+        return;
+    }
+    memory_region_transaction_begin();
+    if (s->win_mapped[i]) {
+        memory_region_del_subregion(s->media_bus, &s->win_map[i]);
+        object_unparent(OBJECT(&s->win_map[i]));
+    }
+    s->win_mapped[i] = on;
+    s->win_base[i] = on ? y : 0;
+    s->win_size[i] = size;
+    if (on) {
+        memory_region_init_alias(&s->win_map[i], OBJECT(s),
+                                 i ? "fh-v200-vpu.loop-window-jpg"
+                                   : "fh-v200-vpu.loop-window-veu",
+                                 &s->win_ram[i], 0, size);
+        memory_region_add_subregion_overlap(s->media_bus, y, &s->win_map[i],
+                                            1 + i);
+    }
+    memory_region_transaction_commit();
+}
+
+int fh_v200_vpu_loop_window(Object *vpu, uint32_t a)
+{
+    FhV200VpuState *s = FH_V200_VPU(vpu);
+    const uint32_t *L;
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        L = s->loop[i];
+        if (s->win_over[i] && a >= L[LOOP_WIN_Y / 4] && a < s->win_end[i]) {
+            return -1;
+        }
+        if (s->win_mapped[i] && a >= s->win_base[i] &&
+            a - s->win_base[i] < s->win_size[i]) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
 void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows)
 {
     FhV200VpuState *s = FH_V200_VPU(vpu);
@@ -451,7 +537,7 @@ void fh_v200_vpu_loop_written(Object *vpu, uint32_t ya, int rows)
     for (i = 0; i < 2; i++) {
         const uint32_t *L = s->loop[i];
 
-        if (!(L[LOOP_CTRL / 4] & (1u << 31)) || L[LOOP_WIN_Y / 4] != ya) {
+        if (!s->win_mapped[i] || L[LOOP_WIN_Y / 4] != ya) {
             continue;
         }
         rows = MIN(rows, (int)extract32(L[0x04 / 4], 16, 12) + 1);
@@ -483,6 +569,10 @@ static void loop_write(FhV200VpuState *s, int i, hwaddr off, uint64_t val)
         break;
     default:
         s->loop[i][off / 4] = val;
+        if (off == LOOP_CTRL || off == LOOP_WIN_Y || off == LOOP_WIN_C ||
+            off == LOOP_Y_SIZE || off == LOOP_C_SIZE) {
+            loop_map(s, i);
+        }
     }
 }
 
@@ -537,6 +627,8 @@ static void fh_v200_vpu_reset(DeviceState *dev)
     vpu_update(s);
     loop_update(s, 0);
     loop_update(s, 1);
+    loop_map(s, 0);
+    loop_map(s, 1);
 }
 
 static void fh_v200_vpu_init(Object *obj)
@@ -569,6 +661,15 @@ static void fh_v200_vpu_realize(DeviceState *dev, Error **errp)
 
     timer_init_ns(&s->start_timer, QEMU_CLOCK_VIRTUAL, vpu_start, s);
     timer_init_ns(&s->done_timer, QEMU_CLOCK_VIRTUAL, vpu_done, s);
+    if (s->media_bus &&
+        (!memory_region_init_ram(&s->win_ram[0], OBJECT(dev),
+                                 "fh-v200-vpu.loop-ram-veu", LOOP_WIN_MAX,
+                                 errp) ||
+         !memory_region_init_ram(&s->win_ram[1], OBJECT(dev),
+                                 "fh-v200-vpu.loop-ram-jpg", LOOP_WIN_MAX,
+                                 errp))) {
+        return;
+    }
 }
 
 static int fh_v200_vpu_post_load(void *opaque, int version_id)
@@ -576,6 +677,8 @@ static int fh_v200_vpu_post_load(void *opaque, int version_id)
     vpu_update(opaque);
     loop_update(opaque, 0);
     loop_update(opaque, 1);
+    loop_map(opaque, 0);
+    loop_map(opaque, 1);
     return 0;
 }
 
@@ -598,6 +701,9 @@ static const VMStateDescription vmstate_fh_v200_vpu = {
 static const Property fh_v200_vpu_props[] = {
     /* every guest write to the VPU and its loop blocks, to stderr */
     DEFINE_PROP_BOOL("trace", FhV200VpuState, trace, false),
+    /* the media masters' bus its loop windows are mapped on */
+    DEFINE_PROP_LINK("media-bus", FhV200VpuState, media_bus,
+                     TYPE_MEMORY_REGION, MemoryRegion *),
 };
 
 static void fh_v200_vpu_class_init(ObjectClass *oc, const void *data)
