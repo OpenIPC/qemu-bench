@@ -701,11 +701,14 @@ static const Na51068SoCConfig nt98323_soc = {
 /*
  * NT98321: the same die (U-Boot's _CHIP_NAME_ is the only difference),
  * cfg_98321_DDR3_4GX1_NAND_EVB: DDR3 512 MB, Linux the first 160 MB.
+ * The RAM is the default board's: the AHB80N04R-MH has 256 MB (its loader
+ * "321_DRAM1_800_2048Gb", U-Boot "DRAM: 256 MiB", tree's
+ * /nvt_memory_cfg/dram 0x10000000), the AHB88N04R-LM 128 MB (-m 128M).
  */
 static const Na51068SoCConfig nt98321_soc = {
-    .desc               = "Novatek NT98321 (2x Cortex-A9, NA51068, 512 MB)",
+    .desc               = "Novatek NT98321 (2x Cortex-A9, NA51068, 256 MB)",
     .chip_id            = 0,
-    .ram_size_default   = 512 * MiB,
+    .ram_size_default   = 256 * MiB,
     .linux_mem          = 0x0A000000,   /* nvt-na51068-mem-tbl.dtsi */
     .boards             = na51068_boards_321,
     .board_names        = "ahb80n04r-mh (default), ahb88n04r-lm",
