@@ -57,8 +57,10 @@
 #     and both is written through the API, and /image.jpg must become the
 #     first, unturned snapshot turned that way -- of the four ways to turn
 #     it, the one closest to the new picture; then the pipeline is rebuilt
-#     with both on (jpeg.enabled off and on), which sets them at start, and
-#     the picture must still be turned;
+#     with both on (jpeg.enabled off and on, each seen to bring the SDK up
+#     anew on the console), which sets them at start, and /image.jpg and a
+#     picture of each RTSP stream, against that stream's own first picture,
+#     must still be turned (needs Pillow);
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -146,6 +148,9 @@ esac
 for t in ffmpeg ffprobe; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
 done
+# --orientation compares pictures with Pillow
+[ -z "$ORIENT" ] || python3 -c 'import PIL' 2>/dev/null ||
+    { echo "--orientation needs Pillow (python3-pil)" >&2; exit 2; }
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
@@ -464,15 +469,15 @@ night_is() {
         grep -qx "night_enabled $1"
 }
 # pollfor SECONDS COMMAND...: until COMMAND succeeds or the guest is gone
-pollfor() {
-    local t=$1
+pollfor() {      # pollfor SECONDS CMD...: CMD succeeds within SECONDS
+    local end=$((SECONDS + $1))
     shift
-    for _ in $(seq "$t"); do
+    while :; do
         "$@" && return 0
         kill -0 $QPID 2>/dev/null || return 1
+        [ "$SECONDS" -lt "$end" ] || return 1
         sleep 1
     done
-    return 1
 }
 api_get() {     # api_get SECTION KEY
     curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/config.json" |
@@ -494,14 +499,12 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
 
     if [ -n "$ORIENT" ]; then
         cp "$WORK/snap.jpg" "$WORK/upright.jpg"
-        # turned_as WAY: of the four ways to turn the upright snapshot, the
-        # one closest to /image.jpg now is WAY (none, mirror, flip, both).
-        # Compared small and grey: the counter and the sliding dot move
-        # between the two pictures, the logo and the grey wedge do not
-        turned_as() {
-            curl -s -m 60 -u root:12345 -o "$WORK/turned.jpg" \
-                "http://127.0.0.1:$HTTP/image.jpg" || return 1
-            python3 - "$WORK/upright.jpg" "$WORK/turned.jpg" "$1" <<'PY'
+        # like WAY UPRIGHT NOW: of the four ways to turn UPRIGHT, the one
+        # closest to NOW is WAY (none, mirror, flip, both).  Compared small
+        # and grey: the counter and the sliding dot move between the two
+        # pictures, the logo and the grey wedge do not
+        like() {
+            python3 - "$2" "$3" "$1" <<'PY'
 import sys
 from PIL import Image, ImageOps
 def small(f):
@@ -520,6 +523,25 @@ open(sys.argv[2] + '.way', 'w').write('%s %s\n' % (best, d))
 sys.exit(0 if best == sys.argv[3] else 1)
 PY
         }
+        # one picture of an RTSP stream, as a JPEG
+        frame() {       # frame STREAM OUT
+            rm -f "$2"
+            timeout -k 10 60 ffmpeg -nostdin -v error -rtsp_transport tcp \
+                -allowed_media_types video -i "$URL/$1" -frames:v 1 \
+                -update 1 -y "$2" 2>>"$WORK/ffmpeg.err" && [ -s "$2" ]
+        }
+        # /image.jpg is the upright snapshot turned WAY
+        turned_as() {
+            curl -sf -m 10 -u root:12345 -o "$WORK/turned.jpg" \
+                "http://127.0.0.1:$HTTP/image.jpg" || return 1
+            like "$1" "$WORK/upright.jpg" "$WORK/turned.jpg"
+        }
+        # a picture of STREAM is its upright picture turned WAY
+        stream_turned() {       # stream_turned STREAM WAY
+            frame "$1" "$WORK/turned.$1.jpg" &&
+                like "$2" "$WORK/upright.$1.jpg" "$WORK/turned.$1.jpg" ||
+                { echo "    ($1: wanted $2, got $(cat "$WORK/turned.$1.jpg.way" 2>/dev/null))"; return 1; }
+        }
         orient() {      # orient MIRROR FLIP WAY
             curl -sf -m 60 -u root:12345 -o /dev/null -X POST \
                 -H 'Content-Type: application/json' \
@@ -528,20 +550,35 @@ PY
             pollfor 60 turned_as "$3" ||
                 { echo "    (wanted $3, got $(cat "$WORK/turned.jpg.way" 2>/dev/null))"; return 1; }
         }
+        # jpeg.enabled off and on again, each a pipeline rebuild: the SDK
+        # is brought up anew, which the console says
+        started() { grep -ac 'Ingenic SDK started' "$CON" || true; }
+        rebuilt_since() { [ "$(started)" -gt "$1" ]; }
+        rebuild() {
+            local v n0
+            for v in false true; do
+                n0=$(started)
+                curl -sf -m 60 -u root:12345 -o /dev/null -X POST \
+                    -H 'Content-Type: application/json' \
+                    -d "{\"jpeg\":{\"enabled\":$v}}" \
+                    "http://127.0.0.1:$HTTP/api/v1/config" ||
+                    { echo "    (POST jpeg.enabled $v failed)"; return 1; }
+                pollfor 120 rebuilt_since "$n0" ||
+                    { echo "    (no rebuild after jpeg.enabled $v)"; return 1; }
+            done
+        }
+        check "an upright picture of the main stream" frame stream=0 "$WORK/upright.stream=0.jpg"
+        check "an upright picture of the second stream" frame stream=1 "$WORK/upright.stream=1.jpg"
         check "image.mirror mirrors the picture" orient true false mirror
         check "image.flip flips it" orient false true flip
         check "both turn it upside down" orient true true both
         # a rebuild sets them at start, not through the live path
-        for v in false true; do
-            curl -s -m 60 -u root:12345 -o /dev/null -X POST \
-                -H 'Content-Type: application/json' \
-                -d "{\"jpeg\":{\"enabled\":$v}}" \
-                "http://127.0.0.1:$HTTP/api/v1/config"
-            sleep 3
-        done
-        check "and stays so across a pipeline rebuild" pollfor 60 turned_as both
-        check "the main stream decodes turned" decodes stream=0
-        check "the second stream decodes turned" decodes stream=1
+        check "the pipeline rebuilds" rebuild
+        check "and stays so across it" pollfor 60 turned_as both
+        check "the main stream decodes" decodes stream=0
+        check "the second stream decodes" decodes stream=1
+        check "the main stream is turned too" pollfor 30 stream_turned stream=0 both
+        check "the second stream is turned too" pollfor 30 stream_turned stream=1 both
         check "and both off put it upright again" orient false false none
     fi
 
