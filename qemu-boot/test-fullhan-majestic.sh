@@ -115,6 +115,8 @@ if [ -n "$NIGHT_ADC" ]; then
     NIGHT="nightMode:
   lightMonitor: true
   monitorDelay: 1
+  autoNightDelay: 5
+  autoDayDelay: 5
   adcReadout: true
   adcInvert: true
   adcChannel: 0
