@@ -95,6 +95,13 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
+# The FH885xV200 machines, the ones this image boots on (qemu-src/hw/arm/
+# fullhan.c); anything else, a comma included, would reach -M as written.
+case ${MACHINE:-$SOC} in
+    fh8852v200|fh8856v200|fh8858v200) ;;
+    *) echo "--machine: ${MACHINE} is not an FH885xV200 machine" \
+           "(fh8852v200, fh8856v200, fh8858v200)" >&2; exit 2 ;;
+esac
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
