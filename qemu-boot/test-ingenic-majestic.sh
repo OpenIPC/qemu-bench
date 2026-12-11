@@ -52,6 +52,15 @@
 #     from.  --tx-isp KO swaps the release's tx-isp module for one built
 #     elsewhere (openingenic), to compare the two;
 #   - the watchdog never resets the camera (QEMU's -d guest_errors);
+#   - with --orientation, image.mirror and image.flip turn the picture
+#     (OpenIPC/majestic#439: on T40 they did nothing): each of mirror, flip
+#     and both is written through the API, and /image.jpg must become the
+#     first, unturned snapshot turned that way -- of the four ways to turn
+#     it, the one closest to the new picture; then the pipeline is rebuilt
+#     with both on (jpeg.enabled off and on, each seen to bring the SDK up
+#     anew on the console), which sets them at start, and /image.jpg and a
+#     picture of each RTSP stream, against that stream's own first picture,
+#     must still be turned (needs Pillow);
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -69,7 +78,7 @@
 #                            [--sdk DIR] [--kernel UIMAGE] [--reboot]
 #                            [--work DIR] [--qemu Q] [--timeout SECONDS]
 #                            [--min-night-regs N] [--keep]
-#                            [--rebuilds N] [--tx-isp KO]
+#                            [--rebuilds N] [--tx-isp KO] [--orientation]
 #   --sdk  the extracted Ingenic-SDK-T41-1.2.0-20230713 (default $T41_SDK);
 #          the test skips (exit 0) without it, as the other T41 tests do
 # Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds.
@@ -89,6 +98,7 @@ KERNEL=
 REBOOT=
 REBUILDS=
 TXISP_KO=
+ORIENT=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -105,6 +115,7 @@ while [ $# -gt 0 ]; do
     --keep) KEEP=1 ;;
     --rebuilds) REBUILDS=$2; shift ;;
     --tx-isp) TXISP_KO=$(realpath "$2"); shift ;;
+    --orientation) ORIENT=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -137,6 +148,9 @@ esac
 for t in ffmpeg ffprobe; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
 done
+# --orientation compares pictures with Pillow
+[ -z "$ORIENT" ] || python3 -c 'import PIL' 2>/dev/null ||
+    { echo "--orientation needs Pillow (python3-pil)" >&2; exit 2; }
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
@@ -455,15 +469,15 @@ night_is() {
         grep -qx "night_enabled $1"
 }
 # pollfor SECONDS COMMAND...: until COMMAND succeeds or the guest is gone
-pollfor() {
-    local t=$1
+pollfor() {      # pollfor SECONDS CMD...: CMD succeeds within SECONDS
+    local end=$((SECONDS + $1))
     shift
-    for _ in $(seq "$t"); do
+    while :; do
         "$@" && return 0
         kill -0 $QPID 2>/dev/null || return 1
+        [ "$SECONDS" -lt "$end" ] || return 1
         sleep 1
     done
-    return 1
 }
 api_get() {     # api_get SECTION KEY
     curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/config.json" |
@@ -482,6 +496,91 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
     check "the main stream decodes" decodes stream=0
     check "the second stream decodes" decodes stream=1
     check "/image.jpg is a JPEG of the main stream's size" snapshot
+
+    if [ -n "$ORIENT" ]; then
+        cp "$WORK/snap.jpg" "$WORK/upright.jpg"
+        # like WAY UPRIGHT NOW: of the four ways to turn UPRIGHT, the one
+        # closest to NOW is WAY (none, mirror, flip, both).  Compared small
+        # and grey: the counter and the sliding dot move between the two
+        # pictures, the logo and the grey wedge do not
+        like() {
+            python3 - "$2" "$3" "$1" <<'PY'
+import sys
+from PIL import Image, ImageOps
+def small(f):
+    return Image.open(f).convert('L').resize((64, 36), Image.BILINEAR)
+try:
+    up, now = small(sys.argv[1]), small(sys.argv[2])
+except OSError:
+    sys.exit(1)
+ways = {'none': up, 'mirror': ImageOps.mirror(up), 'flip': ImageOps.flip(up),
+        'both': ImageOps.flip(ImageOps.mirror(up))}
+def diff(a, b):
+    return sum(abs(x - y) for x, y in zip(a.tobytes(), b.tobytes()))
+d = {k: diff(v, now) for k, v in ways.items()}
+best = min(d, key=d.get)
+open(sys.argv[2] + '.way', 'w').write('%s %s\n' % (best, d))
+sys.exit(0 if best == sys.argv[3] else 1)
+PY
+        }
+        # one picture of an RTSP stream, as a JPEG
+        frame() {       # frame STREAM OUT
+            rm -f "$2"
+            timeout -k 10 60 ffmpeg -nostdin -v error -rtsp_transport tcp \
+                -allowed_media_types video -i "$URL/$1" -frames:v 1 \
+                -update 1 -y "$2" 2>>"$WORK/ffmpeg.err" && [ -s "$2" ]
+        }
+        # /image.jpg is the upright snapshot turned WAY
+        turned_as() {
+            curl -sf -m 10 -u root:12345 -o "$WORK/turned.jpg" \
+                "http://127.0.0.1:$HTTP/image.jpg" || return 1
+            like "$1" "$WORK/upright.jpg" "$WORK/turned.jpg"
+        }
+        # a picture of STREAM is its upright picture turned WAY
+        stream_turned() {       # stream_turned STREAM WAY
+            frame "$1" "$WORK/turned.$1.jpg" &&
+                like "$2" "$WORK/upright.$1.jpg" "$WORK/turned.$1.jpg" ||
+                { echo "    ($1: wanted $2, got $(cat "$WORK/turned.$1.jpg.way" 2>/dev/null))"; return 1; }
+        }
+        orient() {      # orient MIRROR FLIP WAY
+            curl -sf -m 60 -u root:12345 -o /dev/null -X POST \
+                -H 'Content-Type: application/json' \
+                -d "{\"image\":{\"mirror\":$1,\"flip\":$2}}" \
+                "http://127.0.0.1:$HTTP/api/v1/config" || return 1
+            pollfor 60 turned_as "$3" ||
+                { echo "    (wanted $3, got $(cat "$WORK/turned.jpg.way" 2>/dev/null))"; return 1; }
+        }
+        # jpeg.enabled off and on again, each a pipeline rebuild: the SDK
+        # is brought up anew, which the console says
+        started() { grep -ac 'Ingenic SDK started' "$CON" || true; }
+        rebuilt_since() { [ "$(started)" -gt "$1" ]; }
+        rebuild() {
+            local v n0
+            for v in false true; do
+                n0=$(started)
+                curl -sf -m 60 -u root:12345 -o /dev/null -X POST \
+                    -H 'Content-Type: application/json' \
+                    -d "{\"jpeg\":{\"enabled\":$v}}" \
+                    "http://127.0.0.1:$HTTP/api/v1/config" ||
+                    { echo "    (POST jpeg.enabled $v failed)"; return 1; }
+                pollfor 120 rebuilt_since "$n0" ||
+                    { echo "    (no rebuild after jpeg.enabled $v)"; return 1; }
+            done
+        }
+        check "an upright picture of the main stream" frame stream=0 "$WORK/upright.stream=0.jpg"
+        check "an upright picture of the second stream" frame stream=1 "$WORK/upright.stream=1.jpg"
+        check "image.mirror mirrors the picture" orient true false mirror
+        check "image.flip flips it" orient false true flip
+        check "both turn it upside down" orient true true both
+        # a rebuild sets them at start, not through the live path
+        check "the pipeline rebuilds" rebuild
+        check "and stays so across it" pollfor 60 turned_as both
+        check "the main stream decodes" decodes stream=0
+        check "the second stream decodes" decodes stream=1
+        check "the main stream is turned too" pollfor 30 stream_turned stream=0 both
+        check "the second stream is turned too" pollfor 30 stream_turned stream=1 both
+        check "and both off put it upright again" orient false false none
+    fi
 
     if [ -n "$REBUILDS" ]; then
         gsh() {

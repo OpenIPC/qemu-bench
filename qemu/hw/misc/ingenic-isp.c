@@ -124,7 +124,13 @@ typedef struct IngenicIspLayout {
     uint32_t fs_bit;            /* frame start in int_sta, 0: none */
     hwaddr ch_base;             /* channel n's registers at +0x100 n */
     hwaddr ch_en;               /* bit n: channel n enabled */
-    hwaddr msca_fmt;            /* NV21 and flip bits by channel; 0: none */
+    hwaddr msca_fmt;            /* NV21 bits by channel (12 + n); 0: none */
+    /*
+     * the mirror and flip of each channel: H at bit flip_h + n, V at bit
+     * flip_v + n of msca_flip (a pipe's own, PIPE_CH); 0: none
+     */
+    hwaddr msca_flip;
+    uint8_t flip_h, flip_v;
     hwaddr ch_busy;             /* channel busy bits: read 0; 0: none */
     hwaddr ch_active;           /* reads ch_en's channel bits; 0: none */
     /* in a channel's block; 0 (but osize): none */
@@ -244,6 +250,7 @@ static const IngenicIspLayout ingenic_isp_layouts[] = {
         .ae_static_bit = 26, .ae_hist_bit = 27, .awb_bit = 30, .stat_gen = 1,
         .wb = 0x1804, .paint_wb = true, /* Tiziano_awb_set_gain */
         .msca_fmt = 0xD050, .raw_bggr10_left = true, .has_port_sel = true,
+        .msca_flip = 0xD050, .flip_h = 16, .flip_v = 19,
         .xstat = 2,
         /* the double firmware's pass end (ispcore_interrupt_service_routine) */
         .sta2 = 0xC8, .sta2_en = 0xC0, .sta2_clr = 0xC4,
@@ -282,6 +289,17 @@ static const IngenicIspLayout ingenic_isp_layouts[] = {
         .pop_y = 0x74, .pop_uv = 0x8C, .empty = 0x7C,
         .ystride = 0x80, .uvstride = 0x98,
         .clear = { 0x9C, 0xA0, 0xA4, 0xA8 },
+        /*
+         * IMP_ISP_Tuning_SetHVFLIP's ISP modes (1 H, 2 V, 3 HV;
+         * tx_isp_hvflip_s_attr, ctrl 0x8000073) are tisp_hv_flip_enable,
+         * all in the scaler: 0x16010 = 0, the channels' crops and scales
+         * again, then 0x1602c with each channel's mirror on bits 0..2
+         * and its flip on bits 4..6 (0x7000 and the size bits 8..10
+         * besides), 0x16010 = 1 and 0x16008 rewritten.  The sensor modes
+         * (4..8) never reach the scaler, and are refused unless the
+         * sensor driver sets shvflip.
+         */
+        .msca_flip = 0x1602C, .flip_h = 0, .flip_v = 4,
         .vic_sta = 0x1E0, .vic_mask = 0x1E8, .vic_clr = 0x1F0,
         .vic_sta2 = true, .vic_fs_bit = 0x10,
         /*
@@ -317,6 +335,13 @@ static const IngenicIspLayout ingenic_isp_layouts[] = {
          * (tisp_msca_chx_cfg_load 0x5d72c).
          */
         .name = "t41", .isp_size = 0x80000, .msca_win = 0xF0000, .hldc = true,
+        /*
+         * IMP_ISP_Tuning_SetHVFLIP's ISP modes, one channel at a time:
+         * 0xF002C's mirror on bits 16..18 and flip on 19..21 (T23's
+         * places), the same again in 24..29, 0x7 below.  Taken from the
+         * driver's writes, majestic turning all three channels
+         */
+        .msca_flip = 0xF002C, .flip_h = 16, .flip_v = 19,
         .int_en = 0x40020, .int_sta = 0x40028, .int_clr = 0x40024,
         .ch_base = 0xF0100, .ch_en = 0xF0008,
         .osize = 0x00, .csize = 0x2C, .push_y = 0x6C, .push_uv = 0x84,
@@ -2225,9 +2250,10 @@ static void ingenic_isp_pipe_frame(IngenicIspState *s, int p, uint32_t frame)
         uint32_t w = size >> 16, h = size & 0xFFFF;
         uint32_t ya, uva;
         uint32_t msca50 = l->msca_fmt ? ISP_REG(l->msca_fmt) : 0;
+        uint32_t flip = l->msca_flip ? ISP_REG(PIPE_CH(p, l->msca_flip)) : 0;
         bool vu = (msca50 & (1u << (12 + n))) != 0;
-        bool hflip = (msca50 & (1u << (16 + n))) != 0;
-        bool vflip = (msca50 & (1u << (19 + n))) != 0;
+        bool hflip = (flip & (1u << (l->flip_h + n))) != 0;
+        bool vflip = (flip & (1u << (l->flip_v + n))) != 0;
         bool ivdc;
 
         if (!(en & (1u << n)) || !c->y.count || !c->uv.count ||
