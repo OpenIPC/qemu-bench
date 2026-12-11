@@ -36,7 +36,15 @@
  * FIFO holds 16 words; FIFO_STS reports the count, full and empty.  A PIO
  * read streams through a 4 KiB buffer and completes with its last byte; a
  * PIO write completes when the data port has taken DATALEN bytes, at once
- * for none.
+ * for none.  With "pio-tail-hold" (the NA51103 / NA51090 machines), a
+ * DATALEN that is not whole words leaves its last word part full in the
+ * FIFO: its bytes go out, but the operation completes only when software
+ * then clears FIFO_CTRL's FIFO_EN, as the vendor drivers do after the time
+ * the bytes take (the kernel's nand_host_transmit_data() not_aligned path,
+ * which the stock NA51103 kernel takes; the vendor U-Boot's for NA51090,
+ * NA51102 and NA51103).  Without it the driver's wait for completion times
+ * out, as on a real NA51103 board.  Off elsewhere: a stock NA51089 kernel
+ * (4.19.91, 2021) programs unaligned PIO tails without clearing FIFO_EN.
  *
  * MODULE0 bit 19 set with bit 20 clear is SPI NAND mode (nand_type,
  * spi_flash_type), the 566 boards' setting.  There a status read is a
@@ -115,6 +123,7 @@
 #define SPI_CFG_MANUAL  (1u << 1)
 #define SPI_CFG_CS_HIGH (1u << 4)
 #define DLL1_SW_RESET   (1u << 0)
+#define FIFO_CTRL_EN    (1u << 0)
 #define FIFO_CTRL_DMA   (1u << 1)
 #define FIFO_RST        (1u << 4)
 #define FIFO_EMPTY      (1u << 8)
@@ -869,6 +878,7 @@ static void nvt_flash_run(NvtFlashState *s, uint32_t ctrl0)
     uint32_t n;
 
     s->busy = true;
+    s->tail_held = false;
     s->buf_len = s->buf_pos = 0;
     s->rd_left = 0;
 
@@ -1014,6 +1024,7 @@ static void nvt_flash_mmio_write(void *opaque, hwaddr off, uint64_t val,
             s->busy = false;
             s->wr_left = 0;
             s->rd_left = 0;
+            s->tail_held = false;
             s->buf_len = s->buf_pos = 0;
         }
         if (val & CTRL0_OPER_EN) {
@@ -1050,10 +1061,18 @@ static void nvt_flash_mmio_write(void *opaque, hwaddr off, uint64_t val,
             break;
         }
         stl_le_p(b, val);
+        s->tail_held = s->pio_tail_hold && s->wr_left < 4;  /* part full */
         for (i = 0; i < 4 && s->wr_left; i++, s->wr_left--) {
             spi_xfer(s, b[i]);
         }
-        if (!s->wr_left) {
+        if (!s->wr_left && !s->tail_held) {
+            nvt_flash_complete(s);
+        }
+        break;
+    case REG_FIFO_CTRL:
+        *reg(s, off) = val;
+        if (s->tail_held && !(val & FIFO_CTRL_EN)) {
+            s->tail_held = false;
             nvt_flash_complete(s);
         }
         break;
@@ -1279,6 +1298,7 @@ static void nvt_flash_reset(DeviceState *dev)
     s->busy = false;
     s->wr_left = 0;
     s->rd_left = 0;
+    s->tail_held = false;
     s->buf_len = s->buf_pos = 0;
     s->wel = false;
     s->addr4 = false;
@@ -1470,7 +1490,7 @@ fail:
 
 static const VMStateDescription vmstate_nvt_flash = {
     .name = TYPE_NVT_FLASH,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 1,        /* a NOR's v1 state still loads */
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, NvtFlashState, NVT_FLASH_REGS_SIZE / 4),
@@ -1494,6 +1514,7 @@ static const VMStateDescription vmstate_nvt_flash = {
         VMSTATE_UINT8_ARRAY_V(spare, NvtFlashState, NVT_SPARE_SIZE, 2),
         VMSTATE_UINT8_V(sr3, NvtFlashState, 3),
         VMSTATE_UINT8_ARRAY_V(lock, NvtFlashState, NVT_NOR_LOCK_BYTES, 3),
+        VMSTATE_BOOL_V(tail_held, NvtFlashState, 4),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1503,6 +1524,7 @@ static const Property nvt_flash_properties[] = {
     DEFINE_PROP_UINT32("size", NvtFlashState, size, 8 * MiB),
     DEFINE_PROP_UINT32("jedec", NvtFlashState, jedec, 0),
     DEFINE_PROP_BOOL("spi020", NvtFlashState, spi020, false),
+    DEFINE_PROP_BOOL("pio-tail-hold", NvtFlashState, pio_tail_hold, false),
 };
 
 static void nvt_flash_class_init(ObjectClass *klass, const void *data)

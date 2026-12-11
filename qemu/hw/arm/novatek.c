@@ -4322,6 +4322,8 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_prop_set_string(dev, "flash-file", nms->flash_file);
     }
     qdev_prop_set_uint32(dev, "jedec", nms->flash_jedec);
+    /* an unaligned PIO write completes once FIFO_EN is cleared */
+    qdev_prop_set_bit(dev, "pio-tail-hold", true);
     object_property_add_child(OBJECT(machine), "nvt-flash", OBJECT(dev));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     nms->flash = NVT_FLASH(dev);

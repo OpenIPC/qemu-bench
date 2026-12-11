@@ -37,7 +37,9 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-flash, the way nvt_flash_spi_cmd.c drives it: the JEDEC ID by
     PIO, a manual-CS read (CMD_ADDR then READ_N), a DMA read into RAM, a
     block erase with its RDSR poll and a PIO page program, both written
-    back to the image file, and the completion interrupt on SPI 29;
+    back to the image file, a PIO write of 6 bytes completing only once
+    FIFO_EN is cleared (pio-tail-hold, the NA51103's), and the completion
+    interrupt on SPI 29;
   - nvt-flash in SPI NAND mode, the way spinand.c drives a W25N01GV, on
     a 128 MiB image of data alone and on one with each page's OOB: the
     ID after its address byte, GET / SET_FEATURE, DATA_RD3 page reads (by
@@ -697,6 +699,27 @@ def test_flash(qt, path):
     check('program reached the image file', img[0x30010:0x30018],
           bytes(range(0x11, 0x99, 0x11)))
 
+    # A PIO write that is not whole words (jffs2's 40-byte node and
+    # 2-byte name), with pio-tail-hold: its bytes go out, but it completes
+    # only when the driver clears FIFO_EN after them
+    # (nand_host_transmit_data())
+    flash_op(qt, OP_CMD, 0x06)
+    qt.writel(FLASH + 0x14, (1 << 1) | (1 << 4))
+    qt.writel(FLASH + 0x14, 1 << 1)
+    flash_op(qt, OP_CMD_ADDR, 0x02, row=0x30020)
+    flash_op(qt, OP_WRITE_N, 0x02, length=6, write=True)
+    qt.writel(FLASH + 0x100, 0x44332211)
+    qt.writel(FLASH + 0x100, 0xFFFF6655)
+    check('a 6-byte PIO write is not complete with its last word',
+          flash_done(qt), False)
+    qt.writel(FLASH + 0x10C, qt.readl(FLASH + 0x10C) & ~1)
+    check('but once FIFO_EN is cleared', flash_done(qt), True)
+    qt.writel(FLASH + 0x14, (1 << 1) | (1 << 4))
+    qt.writel(FLASH + 0x14, 0)
+    img = open(path, 'rb').read()
+    check('its 6 bytes reached the image file, no more',
+          img[0x30020:0x30028], bytes(range(0x11, 0x77, 0x11)) + b'\xff\xff')
+
     check('past the registers reads 0', qt.readl(FLASH + 0x300), 0)
     flash_op(qt, OP_WRITE_N, 0x02, length=0, write=True)
     check('a zero-length PIO write completes', flash_done(qt), True)
@@ -743,6 +766,8 @@ def nor_cmd(qt, cmd, row=None, read=0, data=None):
     if data is not None:
         flash_op(qt, OP_WRITE_N, cmd, length=1, write=True)
         qt.writel(FLASH + 0x100, data)
+        # a part-full word completes once FIFO_EN is cleared
+        qt.writel(FLASH + 0x10C, qt.readl(FLASH + 0x10C) & ~1)
     elif read:
         flash_op(qt, OP_READ_N, cmd, length=read)
         got = qt.readl(FLASH + 0x100) & 0xFF
@@ -13385,7 +13410,9 @@ def run(args, tmp):
     # -kernel keeps the boot ROM, which wants an NVT image, out of it
     stub = os.path.join(tmp, 'stub.bin')
     open(stub, 'wb').write(b'\xfe\xff\xff\xea')     # b .
-    qt = QTest(args.qemu, 'nt98562,flash-file=' + flash, ['-kernel', stub])
+    # pio-tail-hold as on the NA51103 (the nt98562 leaves it off)
+    qt = QTest(args.qemu, 'nt98562,flash-file=' + flash,
+               ['-kernel', stub, '-global', 'nvt-flash.pio-tail-hold=on'])
     try:
         test_flash(qt, flash)
     finally:
