@@ -23,6 +23,7 @@
  *            users write it)
  *   +0x9000 cursor enable, +0x9010..+0x901c x0 x1 y0 y1,
  *            +0xa000 32x32 ARGB1555 bitmap held in registers, 0 = transparent
+ *            (XM8520D: rows as long as the window is wide, +0x902c opacity)
  * XM8520D (layout=1, its older xm_vo.ko): window n at +0x1000 + 0x80*n,
  * three buffers of three words, Y at +0x0C * b and C at +0x04 + 0x0C * b
  * (b from +0x0040 + 4*n, as above), +0x30 / +0x34 strides, +0x40..+0x4c
@@ -211,12 +212,23 @@ static void xm_vo2_draw_cursor(XmVo2State *s, uint32_t *fb, int fs, int w, int h
 {
     int x0, x1, y0, y1, x, y;
 
+    /* XM8520D's (layout 1): the bitmap's rows are as long as the window is
+     * wide, and +0x2c is the plane's opacity, nothing showing at 0 (as on
+     * an NBD88X09S-KL); the XM8536E's rows are 32 pixels */
+    int stride = 32;
+
+    if (s->layout == 1) {
+        stride = MIN((int)R(VO2_CUR + 0x14) - (int)R(VO2_CUR + 0x10) + 1, 32);
+        if (!(R(VO2_CUR + 0x2c) & 0xff) || stride < 1) {
+            return;
+        }
+    }
     if (!R(VO2_CUR) || !vo2_rect(s, VO2_CUR + 0x10, w, h, &x0, &x1, &y0, &y1)) {
         return;
     }
     for (y = y0; y <= y1 && y - y0 < 32; y++) {
-        for (x = x0; x <= x1 && x - x0 < 32; x++) {
-            int i = (y - y0) * 32 + (x - x0);
+        for (x = x0; x <= x1 && x - x0 < stride; x++) {
+            int i = (y - y0) * stride + (x - x0);
             uint16_t p = R(VO2_CUR_BMP + (i & ~1) * 2) >> (i & 1) * 16;
 
             if (p) {
