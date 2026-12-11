@@ -1,0 +1,54 @@
+target/arm: PSCI functions a board's firmware does not have
+
+QEMU's PSCI stands in for a board's EL3 firmware when the machine boots
+without it, and answers every PSCI function it knows. A vendor BL31 can
+leave some out: Xiongmai's NA51103 BL31 (TF-A v2.2) registers no
+system_reset or system_off hook, so SYSTEM_RESET and SYSTEM_OFF (and their
+PSCI_FEATURES queries) return NOT_SUPPORTED, and a kernel that restarts
+through PSCI halts there instead of resetting.  Add an optional per-CPU
+psci_absent mask the board sets: bit n makes PSCI function 0x84000000 + n
+(and its SMC64 form) answer NOT_SUPPORTED, as the firmware's psci_caps
+does.  No mask, no change.
+
+---
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1014,6 +1014,8 @@
+      * 0 - disabled, 1 - smc, 2 - hvc
+      */
+     uint32_t psci_conduit;
++    /* PSCI 0.2+ functions (bit n: 0x84000000 + n) answered NOT_SUPPORTED */
++    uint32_t psci_absent;
+ 
+     /* For v8M, initial value of the Secure VTOR */
+     uint32_t init_svtor;
+--- a/target/arm/tcg/psci.c
++++ b/target/arm/tcg/psci.c
+@@ -55,6 +55,13 @@
+     return true;
+ }
+ 
++static bool psci_fn_absent(ARMCPU *cpu, uint64_t fn)
++{
++    return (fn & ~(uint64_t)(QEMU_PSCI_0_2_64BIT | 0x1f)) ==
++           QEMU_PSCI_0_2_FN_BASE &&
++           (cpu->psci_absent & (1u << (fn & 0x1f)));
++}
++
+ void arm_handle_psci_call(ARMCPU *cpu)
+ {
+     /*
+@@ -87,6 +94,13 @@
+         ret = QEMU_PSCI_RET_NOT_SUPPORTED;
+         goto err;
+     }
++
++    if (psci_fn_absent(cpu, param[0]) ||
++        (param[0] == QEMU_PSCI_1_0_FN_PSCI_FEATURES &&
++         psci_fn_absent(cpu, param[1]))) {
++        ret = QEMU_PSCI_RET_NOT_SUPPORTED;
++        goto err;
++    }
+ 
+     switch (param[0]) {
+         CPUState *target_cpu_state;

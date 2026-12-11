@@ -3206,6 +3206,7 @@ struct NvtA64Map {
     hwaddr arb;                         /* the DRAM arbiter (nvt-arb.c) */
     int irq_arb;
     bool ai;                            /* NA51103's AI engines */
+    uint32_t bl31_psci;                 /* its BL31's psci_caps, or 0: all */
     const NvtA64Bank *banks;
     unsigned n_banks;
     const NvtA64Engine *engines;        /* the die's own, past the shared */
@@ -3436,6 +3437,7 @@ static const NvtA64Map na51103_map = {
     .lcd210 = true,
     .arb = NA51103_IO(0x00080000), .irq_arb = 33,   /* nvt_arb@f0080000 */
     .ai = true,
+    .bl31_psci = 0x41d,
 };
 
 /*
@@ -4389,6 +4391,9 @@ static void novatek_a64_init(MachineState *machine, const NvtSoCConfig *c)
                                  &error_fatal);
         qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
         cpu[n] = ARM_CPU(cpuobj);
+        if (m->bl31_psci) {
+            cpu[n]->psci_absent = ~m->bl31_psci;
+        }
     }
     if (rom && !a32) {
         qdev_realize(DEVICE(clusters[0]), NULL, &error_fatal);

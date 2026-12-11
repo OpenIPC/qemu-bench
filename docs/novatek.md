@@ -3898,6 +3898,17 @@ runs at EL1; QEMU answers PSCI over SMC in place of BL31. U-Boot then does
 everything the board does: reads its environment, fills `xm_bootargs`,
 reads `boot/uImage` from the romfs squashfs and boots it.
 
+QEMU's PSCI answers only what the board's BL31 does. That BL31 registers
+no `system_reset` or `system_off` hook: its `psci_caps` is `0x41d`
+(PSCI_VERSION, CPU_OFF, CPU_ON, AFFINITY_INFO, PSCI_FEATURES), and
+SYSTEM_RESET, SYSTEM_OFF and the rest return NOT_SUPPORTED (QEMU patch
+0035, the machine's `bl31_psci`). A kernel that restarts through PSCI
+(arm64's `arm_pm_restart`, which a panic with `panic=N` takes) prints
+"Reboot failed -- System halted" here as on the board, through the real
+BL31 or the stand-in. The board resets through the watchdog (`nvt-wdt`'s
+manual reset): the vendor kernels' reboot notifier does that on `reboot`,
+and nothing on a panic.
+
 The GIC needs its security extensions. The vendor U-Boot programs every
 `IGROUPR` to group 1 (and `GICD_CTLR` = 3). On silicon it runs non-secure
 after BL31, so those writes are ignored; on a GIC without the extensions
