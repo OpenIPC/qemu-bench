@@ -830,6 +830,132 @@ def test_flash_locks(qt, path):
           (0, 0))
 
 
+
+def test_flash_protection(qemu, tmp, stub):
+    """The NOR's write protection, preset as a loader leaves it (sr1, sr2,
+    sr3, scur): BP with TB and CMP, SRP1 + SRP0 locking the status
+    registers, WPS block locks, and a Macronix part's own map (RDCR,
+    RDSCUR, WPSEL; no 0x35 / 0x31 / 0x11)."""
+    print('nvt-flash: write protection')
+    path = os.path.join(tmp, 'protect.bin')
+    top = (8 << 20) - 0x10000
+
+    def run(name, props, body, jedec=None):
+        open(path, 'wb').write(random.Random(17).randbytes(8 << 20))
+        m = 'nt98562,flash-file=' + path
+        if jedec:
+            m += ',flash-jedec=0x%X' % jedec
+        extra = ['-kernel', stub]
+        for k, v in props.items():
+            extra += ['-global', 'nvt-flash.%s=0x%x' % (k, v)]
+        qt = QTest(qemu, m, extra)
+        try:
+            qt.writel(FLASH + 0x00, 2 << 2)     # 3 row-address bytes
+            body(qt, name)
+        finally:
+            qt.close()
+
+    def wren(qt):
+        flash_op(qt, OP_CMD, 0x06)
+
+    def rd(qt, cmd):
+        return nor_cmd(qt, cmd, read=1)
+
+    def wr(qt, cmd, *data):
+        """WREN, then cmd with its data bytes as the row address."""
+        wren(qt)
+        qt.writel(FLASH + 0x00, (len(data) - 1) << 2)
+        flash_op(qt, OP_CMD_ADDR, cmd,
+                 row=int.from_bytes(bytes(data), 'big'))
+        qt.writel(FLASH + 0x00, 2 << 2)
+
+    def erases(qt, row):
+        wren(qt)
+        qt.writel(FLASH + 0xBC, (1 << 8) | 0)
+        flash_op(qt, OP_BLK_ERSE, 0xD8 | (0x05 << 8), row=row)
+        return open(path, 'rb').read()[row:row + 0x10000] == \
+            b'\xff' * 0x10000
+
+    def bp_all(qt, name):
+        check(name + ': SR1 as preset', rd(qt, 0x05), 0x1C)
+        check(name + ': BP 7 drops an erase at 0', erases(qt, 0), False)
+        wr(qt, 0x01, 0x00, 0x02)
+        check(name + ': WRSR SR1 SR2 clears BP', (rd(qt, 0x05),
+              rd(qt, 0x35)), (0x00, 0x02))
+        check(name + ': then the erase lands', erases(qt, 0), True)
+    run('BP 7', {'sr1': 0x1C, 'sr2': 0x02}, bp_all)
+
+    def bp_top(qt, name):
+        check(name + ': the top 1/64 is protected', erases(qt, top), False)
+        check(name + ': not the rest', erases(qt, 0), True)
+    run('BP 1', {'sr1': 0x04}, bp_top)
+
+    def bp_bottom(qt, name):
+        check(name + ': the bottom 1/64 is protected', erases(qt, 0), False)
+        check(name + ': not the top', erases(qt, top), True)
+    run('BP 1 + TB', {'sr1': 0x24}, bp_bottom)
+
+    def cmp(qt, name):
+        check(name + ': CMP with BP 0 protects the bottom', erases(qt, 0),
+              False)
+        check(name + ': and the top', erases(qt, top), False)
+        wr(qt, 0x31, 0x02)
+        check(name + ': WRSR2 clears CMP, keeps QE', rd(qt, 0x35), 0x02)
+        check(name + ': then the erase lands', erases(qt, 0), True)
+    run('CMP', {'sr2': 0x42}, cmp)
+
+    def cmp_bp(qt, name):
+        check(name + ': CMP with BP 1 leaves the top 1/64 open',
+              erases(qt, top), True)
+        check(name + ': and protects the rest', erases(qt, 0), False)
+    run('CMP + BP 1', {'sr1': 0x04, 'sr2': 0x40}, cmp_bp)
+
+    def otp(qt, name):
+        wr(qt, 0x01, 0x00, 0x00)
+        check(name + ': SRP1 + SRP0 ignore WRSR', (rd(qt, 0x05),
+              rd(qt, 0x35)), (0x9C, 0x01))
+        check(name + ': the part stays protected', erases(qt, 0), False)
+    run('SRP1 + SRP0', {'sr1': 0x9C, 'sr2': 0x01}, otp)
+
+    def srp0(qt, name):
+        wr(qt, 0x01, 0x00, 0x00)
+        check(name + ': SRP0 alone (WP# high) takes WRSR', rd(qt, 0x05), 0)
+    run('SRP0', {'sr1': 0x9C}, srp0)
+
+    def wps(qt, name):
+        check(name + ': SR3 as preset', rd(qt, 0x15), 0x64)
+        check(name + ': BP is out of circuit', erases(qt, top), False)
+        wren(qt)
+        nor_cmd(qt, 0x98)
+        check(name + ': GBULK opens every block', erases(qt, top), True)
+    run('WPS', {'sr1': 0x04, 'sr3': 0x64}, wps)
+
+    def mx(qt, name):
+        check(name + ': 0x15 is RDCR', rd(qt, 0x15), 0x07)
+        check(name + ': 0x2B is RDSCUR', rd(qt, 0x2B), 0x80)
+        check(name + ': 0x35 is not RDSR2', rd(qt, 0x35), 0xFF)
+        check(name + ': WPSEL: BP is out of circuit, the blocks locked',
+              (erases(qt, 0), erases(qt, top)), (False, False))
+        wren(qt)
+        nor_cmd(qt, 0x98)
+        check(name + ': GBULK opens them', erases(qt, 0), True)
+        wren(qt)
+        nor_cmd(qt, 0x11, data=0x00)
+        check(name + ': 0x11 is no command: WEL stays', rd(qt, 0x05) & 2, 2)
+        nor_cmd(qt, 0x04)
+        wr(qt, 0x01, 0x00, 0x05)
+        check(name + ': WRSR\'s second byte is CR', (rd(qt, 0x05),
+              rd(qt, 0x15)), (0x00, 0x05))
+    run('Macronix', {'sr1': 0x3C, 'scur': 0x80}, mx, jedec=0xC22017)
+
+    def mx_bp(qt, name):
+        check(name + ': BP 1 protects the top block', erases(qt, top),
+              False)
+        check(name + ': not the one below', erases(qt, top - 0x10000), True)
+    run('Macronix BP 1', {'sr1': 0x04}, mx_bp, jedec=0xC22017)
+    os.unlink(path)
+
+
 # ---- nvt-flash, SPI NAND --------------------------------------------------
 
 OP_CMD_STS, OP_SPI_PROG_CMD, OP_DATA_RD3 = 0x0B, 0x15, 0x16
@@ -13609,6 +13735,7 @@ def run(args, tmp):
     finally:
         qt.close()
     os.unlink(locks)
+    test_flash_protection(args.qemu, tmp, stub)
 
     test_nt98533(args.qemu, tmp)
 

@@ -64,6 +64,18 @@
  * complete at once and are written through to flash-file; block protection
  * (feature A0) is storage only.
  *
+ * The NOR's write protection is enforced: SR1's BP bits with SR2's CMP
+ * (W25Q / GD25Q decoding: TB, SEC), or, with SR3's WPS, the per-block
+ * lock bits.  A Macronix part (JEDEC manufacturer 0xC2) has its own map:
+ * one status register with BP3..0 protecting the top, RDCR (0x15) for its
+ * configuration register, RDSCUR (0x2B) for the security register, whose
+ * WPSEL hands protection to the per-block locks; 0x35, 0x31 and 0x11 are
+ * not its commands.  The status registers are non-volatile: "sr1", "sr2",
+ * "sr3" and "scur" preset them, as a vendor loader or kernel left them, and
+ * qom-set changes them at run time (a lock that comes after U-Boot).
+ * SRP1 and SRP0 both set (one-time program) lock the status registers;
+ * WP# is taken as high, so SRP0 alone does not.
+ *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 
@@ -76,6 +88,7 @@
 #include "qemu/units.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "qapi/visitor.h"
 #include "hw/sysbus.h"
 #include "migration/blocker.h"
 #include "migration/vmstate.h"
@@ -135,8 +148,14 @@
 
 #define SR1_WIP         (1u << 0)
 #define SR1_WEL         (1u << 1)
+#define SR1_SRP0        (1u << 7)
+#define SR2_SRP1        (1u << 0)
+#define SR2_CMP         (1u << 6)
 #define SR3_WPS         (1u << 2)
 #define SR3_RESET       0x60        /* W25Q128FV: DRV 11, WPS 0 */
+#define MFR_MACRONIX    0xC2
+#define MX_CR_RESET     0x07        /* MX25L12835F: ODS 111 */
+#define MX_SCUR_WPSEL   (1u << 7)
 
 #define NAND_FEAT_LOCK  0
 #define NAND_FEAT_CFG   1
@@ -348,13 +367,24 @@ static uint8_t nand_xfer(NvtFlashState *s, uint32_t pos, uint8_t tx)
     }
 }
 
+static bool nor_mx(NvtFlashState *s)
+{
+    return (s->jedec >> 16) == MFR_MACRONIX;
+}
+
 /*
  * W25Q individual block protection, which SR3's WPS turns on in place of
- * SR1's BP bits.  The lock bits are volatile and power up set; the top and
- * bottom 64 KiB blocks lock per 4 KiB sector, the rest per 64 KiB block.
- * The Xiongmai kernel's spinor.c sets WPS and unlocks only what it writes
- * (XmSpiNor_BlkLockMgr: 256 + 2 * 15 = 286 lock units on a 16 MiB part).
+ * SR1's BP bits (Macronix: the security register's WPSEL).  The lock bits
+ * are volatile and power up set; the top and bottom 64 KiB blocks lock per
+ * 4 KiB sector, the rest per 64 KiB block.  The Xiongmai kernel's
+ * spinor.c sets WPS and unlocks only what it writes (XmSpiNor_BlkLockMgr:
+ * 256 + 2 * 15 = 286 lock units on a 16 MiB part).
  */
+static bool nor_wps(NvtFlashState *s)
+{
+    return nor_mx(s) ? s->scur & MX_SCUR_WPSEL : s->sr3 & SR3_WPS;
+}
+
 static void nor_lock_range(NvtFlashState *s, uint32_t addr, bool lock)
 {
     uint32_t a = addr & (s->size - 1), n = 1, i;
@@ -372,20 +402,69 @@ static void nor_lock_range(NvtFlashState *s, uint32_t addr, bool lock)
     }
 }
 
+/*
+ * Whether BP (and CMP) protect any of [addr, addr + len).  W25Q / GD25Q:
+ * BP2..0 protect 1/64 .. all of the part (SEC: 4 .. 32 KiB), from the top,
+ * or from the bottom with TB; CMP protects the rest instead, so CMP with
+ * BP 0 is the whole part.  Macronix: BP3..0 protect the top 2^(BP - 1)
+ * 64 KiB blocks.
+ */
+static bool nor_bp_protected(NvtFlashState *s, uint32_t addr, uint32_t len)
+{
+    uint8_t sr1 = s->sr[0];
+    uint64_t n, lo, hi;
+    bool bottom = false, cmp = false;
+
+    if (nor_mx(s)) {
+        unsigned bp = sr1 >> 2 & 0xF;
+
+        n = bp ? MIN((uint64_t)64 * KiB << (bp - 1), s->size) : 0;
+    } else {
+        unsigned bp = sr1 >> 2 & 7;
+
+        n = !bp ? 0 : bp == 7 ? s->size :
+            sr1 & 0x40 ? 4 * KiB << MIN(bp - 1, 3) : s->size >> (7 - bp);
+        bottom = sr1 & 0x20;
+        cmp = s->sr[1] & SR2_CMP;
+    }
+    lo = bottom ? 0 : s->size - n;
+    hi = lo + n;
+    if (cmp) {
+        return addr < lo || (uint64_t)addr + len > hi;
+    }
+    return addr < hi && (uint64_t)addr + len > lo;
+}
+
+/* Whether a program or erase of [addr, addr + len) is dropped */
 static bool nor_locked(NvtFlashState *s, uint32_t addr, uint32_t len)
 {
     uint32_t i;
 
-    if (!(s->sr3 & SR3_WPS)) {
-        return false;
-    }
     addr &= s->size - 1;
+    if (!nor_wps(s)) {
+        return nor_bp_protected(s, addr, len);
+    }
     for (i = addr / (4 * KiB); i <= (addr + len - 1) / (4 * KiB); i++) {
         if (s->lock[i / 8] & (1 << (i % 8))) {
             return true;
         }
     }
     return false;
+}
+
+/* A status register write lands with WEL, unless SRP1 + SRP0 lock them */
+static bool nor_sr_writable(NvtFlashState *s)
+{
+    return s->wel && (nor_mx(s) || !(s->sr[0] & SR1_SRP0) ||
+                      !(s->sr[1] & SR2_SRP1));
+}
+
+static void nor_not_mx(NvtFlashState *s)
+{
+    if (s->pos == 2) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-flash: opcode 0x%02x is not a "
+                      "Macronix command\n", s->cmd);
+    }
 }
 
 /* Address bytes an opcode takes (the 0x1x / 0x2x / 0xDC forms are the
@@ -429,9 +508,14 @@ static void spi_deselect(NvtFlashState *s)
     case 0x50:                              /* volatile SR write enable */
         s->wel = true;
         break;
+    case 0x31: case 0x11:                   /* WRSR2, WRSR3 */
+        if (nor_mx(s)) {
+            break;                          /* not a command: WEL stays */
+        }
+        /* fall through */
     case 0x04:                              /* WRDI */
     case 0x02: case 0x12: case 0x32: case 0x34:    /* PP, 4PP */
-    case 0x01: case 0x31: case 0x11:        /* WRSR, WRSR2, WRSR3 */
+    case 0x01:                              /* WRSR */
         s->wel = false;
         break;
     case 0x36: case 0x39:                   /* individual block lock/unlock */
@@ -536,24 +620,41 @@ static uint8_t spi_xfer(NvtFlashState *s, uint8_t tx)
         rx = (s->sr[0] & ~(SR1_WIP | SR1_WEL)) | (s->wel ? SR1_WEL : 0);
         break;
     case 0x35:                              /* RDSR2 */
-        rx = s->sr[1];
+        if (nor_mx(s)) {
+            nor_not_mx(s);                  /* EQIO there */
+        } else {
+            rx = s->sr[1];
+        }
         break;
-    case 0x01:                              /* WRSR: SR1 [SR2] */
-        if (s->wel && pos <= 2) {
-            s->sr[pos - 1] = tx;
+    case 0x01:                              /* WRSR: SR1 [SR2 | CR] */
+        if (nor_sr_writable(s) && pos <= 2) {
+            if (pos == 2 && nor_mx(s)) {
+                s->cr = tx;
+            } else {
+                s->sr[pos - 1] = tx;
+            }
         }
         break;
     case 0x31:                              /* WRSR2 */
-        if (s->wel && pos == 1) {
+        if (nor_mx(s)) {
+            nor_not_mx(s);
+        } else if (nor_sr_writable(s) && pos == 1) {
             s->sr[1] = tx;
         }
         break;
-    case 0x15:                              /* RDSR3 */
-        rx = s->sr3;
+    case 0x15:                              /* RDSR3; Macronix: RDCR */
+        rx = nor_mx(s) ? s->cr : s->sr3;
         break;
     case 0x11:                              /* WRSR3 */
-        if (s->wel && pos == 1) {
+        if (nor_mx(s)) {
+            nor_not_mx(s);
+        } else if (nor_sr_writable(s) && pos == 1) {
             s->sr3 = tx;
+        }
+        break;
+    case 0x2B:                              /* Macronix RDSCUR */
+        if (nor_mx(s)) {
+            rx = s->scur;
         }
         break;
     case 0x36: case 0x39:                   /* block lock / unlock */
@@ -1401,7 +1502,9 @@ static void nvt_flash_realize(DeviceState *dev, Error **errp)
     s->fd = -1;
     s->dirty_lo = UINT32_MAX;
     s->dirty_hi = 0;
-    s->sr3 = SR3_RESET;     /* non-volatile, so not reset */
+    /* non-volatile, so not reset; "sr1".."scur" preset them */
+    s->sr[0] &= ~(SR1_WIP | SR1_WEL);
+    s->cr = MX_CR_RESET;
     if (s->flash_file && *s->flash_file) {
         s->fd = open(s->flash_file, O_RDWR);
         if (s->fd < 0) {
@@ -1515,9 +1618,41 @@ static const VMStateDescription vmstate_nvt_flash = {
         VMSTATE_UINT8_V(sr3, NvtFlashState, 3),
         VMSTATE_UINT8_ARRAY_V(lock, NvtFlashState, NVT_NOR_LOCK_BYTES, 3),
         VMSTATE_BOOL_V(tail_held, NvtFlashState, 4),
+        VMSTATE_UINT8_V(cr, NvtFlashState, 4),
+        VMSTATE_UINT8_V(scur, NvtFlashState, 4),
         VMSTATE_END_OF_LIST()
     }
 };
+
+static void nvt_flash_prop_sr_access(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    visit_type_uint8(v, name, object_field_prop_ptr(obj, opaque), errp);
+}
+
+static void nvt_flash_prop_sr_default(ObjectProperty *op,
+                                      const Property *prop)
+{
+    object_property_set_default_uint(op, prop->defval.u);
+}
+
+/*
+ * A status register: a uint8 that qom-set also changes at run time, for a
+ * protection that has to appear after the bootloader ran (a bootloader
+ * that would have cleared it, as OpenIPC's does BP).
+ */
+static const PropertyInfo nvt_flash_prop_sr = {
+    .type = "uint8",
+    .description = "status register (also settable at run time)",
+    .realized_set_allowed = true,
+    .get = nvt_flash_prop_sr_access,
+    .set = nvt_flash_prop_sr_access,
+    .set_default_value = nvt_flash_prop_sr_default,
+};
+
+#define DEFINE_PROP_NVT_SR(_n, _f, _d) \
+    DEFINE_PROP_UNSIGNED(_n, NvtFlashState, _f, _d, nvt_flash_prop_sr, uint8_t)
 
 static const Property nvt_flash_properties[] = {
     DEFINE_PROP_STRING("flash-file", NvtFlashState, flash_file),
@@ -1525,6 +1660,11 @@ static const Property nvt_flash_properties[] = {
     DEFINE_PROP_UINT32("jedec", NvtFlashState, jedec, 0),
     DEFINE_PROP_BOOL("spi020", NvtFlashState, spi020, false),
     DEFINE_PROP_BOOL("pio-tail-hold", NvtFlashState, pio_tail_hold, false),
+    /* the NOR's non-volatile status registers, as a loader left them */
+    DEFINE_PROP_NVT_SR("sr1", sr[0], 0),
+    DEFINE_PROP_NVT_SR("sr2", sr[1], 0),
+    DEFINE_PROP_NVT_SR("sr3", sr3, SR3_RESET),
+    DEFINE_PROP_NVT_SR("scur", scur, 0),
 };
 
 static void nvt_flash_class_init(ObjectClass *klass, const void *data)

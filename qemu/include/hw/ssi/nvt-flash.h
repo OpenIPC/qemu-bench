@@ -57,6 +57,7 @@ struct NvtFlashState {
     Error *migration_blocker;
     uint8_t sr[2];
     uint8_t sr3;
+    uint8_t cr, scur;           /* Macronix: configuration, security */
     /* W25Q individual block locks (SR3 WPS): one bit per 4 KiB sector */
     uint8_t lock[NVT_NOR_LOCK_BYTES];
     bool wel;
