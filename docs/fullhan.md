@@ -1024,10 +1024,24 @@ Not covered yet:
   kernel), and the watchdog the application had armed for 67 s reset the
   camera about 70 s after power-on. It now runs: OSD, IR-cut, person
   detection and the Wi-Fi scan start, and the loop blocks interrupt each
-  frame. Not yet: the application submits no encoder job and its JPEG
-  capture fails, and channel 2 (512x288, ISPP+0x30 bit 22, its second
-  buffer word 0x08000000) is in a format not modelled, probably packed
-  RGB for the person detector, so it is not painted. Its ARC firmware,
+  frame. Channel 2 (512x288, ISPP+0x30 bit 22) is the person
+  detector's RGB888 plane: `isp.ko`'s `VOMODE_NAME` table reads BLK,
+  SCAN, TILE192, TILE224, TILE256, RGB888, YUYV, and its
+  `/proc/driver/vpu` shows the channel in RGB888 (mode 5). Its luma
+  stride is the width times 4 and it has no chroma size; the address is
+  at 0x1368 and the stride at 0x136C [31:16] (`vpu_set_chn_addr` /
+  `vpu_set_chn_stride`). The window paints it as 32-bit pixels converted
+  from BT.601. The byte order is not in the driver, so R, G, B, 0xFF is
+  a stand-in. Two things that look like gaps are the firmware's own
+  doing. The encoder is on demand: the application opens a channel
+  (`VirVencChnCtl`) only for a client, a viewer or a recording, and
+  `/proc/driver/enc` reads `[HW: not start]` until one asks.
+  Recording to a card (`-drive if=sd,index=0`; the card mounts at
+  `/mnt/disc1`) follows the paired account's settings. The JPEG
+  snapshot at start-up is a self-test: the hardware encodes it
+  (`/proc/driver/jpeg` FINISH CNT 1), then the application writes
+  `test_snap.jpg` into its working directory, `/`, the read-only
+  squashfs, and gets EROFS. Its ARC firmware,
   `rtthread_arc.bin` (226036 bytes), is not the FT-C20X build, whose
   raw-audio calls `fh-xbus` answers on `ftc203` (`raw_audio`), so this
   machine leaves that off. Its `audio_init` now runs to the end, AI / AO

@@ -188,4 +188,49 @@ static inline bool fh_v200_write_nv12(AddressSpace *as, hwaddr ya,
     return true;
 }
 
+static inline uint8_t fh_v200_clip8(int v)
+{
+    return v < 0 ? 0 : v > 255 ? 255 : v;
+}
+
+/*
+ * A planar picture to DDR as 32-bit pixels, lines ys apart: the VPU's
+ * RGB888 output (isp.ko's VOMODE 5: w x 4 bytes a line, no chroma plane),
+ * converted from BT.601 limited-range YCbCr.  Bytes R, G, B, 0xFF in a
+ * pixel: the order is not in the driver (the NN library that reads the
+ * plane does not name it) and is a stand-in.  Whether it was written.
+ */
+static inline bool fh_v200_write_rgb32(AddressSpace *as, hwaddr a,
+                                       uint32_t ys, int w, int h,
+                                       const uint8_t *y, const uint8_t *cb,
+                                       const uint8_t *cr)
+{
+    g_autofree uint8_t *line = NULL;
+    int r, x;
+
+    if (!fh_v200_is_ram(as, a, (hwaddr)(h - 1) * ys + (hwaddr)w * 4)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200: RGB32 %dx%d at 0x%"
+                      HWADDR_PRIx " is not all in RAM, not written\n",
+                      w, h, a);
+        return false;
+    }
+    line = g_malloc((size_t)w * 4);
+    for (r = 0; r < h; r++) {
+        for (x = 0; x < w; x++) {
+            int yy = 298 * (y[(size_t)r * w + x] - 16);
+            int u = cb[(r / 2) * (w / 2) + x / 2] - 128;
+            int v = cr[(r / 2) * (w / 2) + x / 2] - 128;
+
+            line[4 * x] = fh_v200_clip8((yy + 409 * v + 128) >> 8);
+            line[4 * x + 1] = fh_v200_clip8((yy - 100 * u - 208 * v + 128)
+                                            >> 8);
+            line[4 * x + 2] = fh_v200_clip8((yy + 516 * u + 128) >> 8);
+            line[4 * x + 3] = 0xFF;
+        }
+        dma_memory_write(as, a + (hwaddr)r * ys, line, (size_t)w * 4,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+    return true;
+}
+
 #endif

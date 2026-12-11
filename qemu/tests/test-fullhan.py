@@ -1457,6 +1457,31 @@ def test_fh8626v200(qemu, tmp):
             frame_end()
         check('a buffer in DDR\'s first 4 MiB is written',
               qt.read(LOW + W * 4, 16) != bytes(16), True)
+        # channel 2, the stock application's RGB888 plane for its person
+        # detector (isp.ko VOMODE 5): an address at 0x1368, the line
+        # stride in 0x136C [31:16], 32-bit pixels, no chroma
+        RGB, RS = 0xA1200000, W * 4 + 64
+        C2 = ISPP + 0xF00 + 2 * 0x38
+        qt.writel(C2 + 0x04, (W - 1) << 16 | (W - 1))
+        qt.writel(C2 + 0x0C, (H // 2 - 1) << 16 | (H - 1))
+        for i in range(4):
+            qt.writel(C2 + 0x2C + 4 * i, 1 << 20)
+        qt.writel(C2 + 0x08, W - 1)
+        qt.writel(C2 + 0x10, H - 1)
+        qt.write(RGB, bytes(RS * H))
+        qt.writel(ISPP + 0x1368, RGB)
+        qt.writel(ISPP + 0x136C, RS << 16)
+        qt.writel(ISPP + 0x30, qt.readl(ISPP + 0x30) | 1 << 22)
+        for _ in range(2):
+            frame_end()
+        row = qt.read(RGB + 8 * RS, RS)
+        check('channel 2: 32-bit pixels, the fourth byte 0xFF',
+              row[3:W * 4:4] == b'\xff' * W, True)
+        check('the scene in them', any(row[i] for i in range(0, W * 4, 4)),
+              True)
+        check('the line\'s padding left alone', row[W * 4:] == bytes(64),
+              True)
+        qt.writel(ISPP + 0x30, qt.readl(ISPP + 0x30) & ~(1 << 22))
         qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
         qt.writel(ISPP + 0x100, 0)
         qt.writel(ISPP + 0x34, 4)
