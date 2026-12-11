@@ -706,8 +706,10 @@ EEPROM (`at24c.ko`), and the I2S window at 0x10060000. Sofia wants
 product model, and video / audio channel counts decide what Sofia starts.
 
 **Display (`xm-vo2`, 0x31000000).** Background colour, 16 NV12 windows (three
-buffers each, the index register picks), the ARGB1555 GUI layer (bit 15
-transparent) and the hardware cursor, composed onto the QEMU console.
+buffers each, the index register picks), the GUI layer (+0x6038: 0 ARGB1555,
+bit 15 transparent; 1 ARGB8888 with premultiplied alpha, which OpenIPC's
+vigil draws through `open_vo`) and the hardware cursor, composed onto the
+QEMU console.
 `layout=1` is XM8520D's: window *n* at +0x1000 + 0x80 *n*.
 
 **Decoder (`xm-vc8000d`).** VC8000D (NVR) and the G2 (XM8520D, mapped at
@@ -715,7 +717,10 @@ base − 0x800) with libavcodec: HEVC, H.264, and JPEG for the boot logos,
 through the post-processor's NV12 output. libvdec takes codec support from
 its own table keyed by the build ID in swreg309; the NVR's Sofia knows
 0x1F9F, XM8520D's (2021) only 0x1F41..0x1F66 / 0xFFFC..0xFFFF, so its G2
-reports 0xFFFF (`build-id`). After a run swreg169 moves on by swreg6: the
+reports 0xFFFF (`build-id`). A decoding context is kept per instance, told
+apart by the instance's table buffers: swreg167 (HEVC's tile sizes) or
+swreg402 as Sofia writes them, else swreg175 (H.264's QTABLE_BASE), which is
+what a client writing no tile table (vigil's H.264) leaves. After a run swreg169 moves on by swreg6: the
 older library counts what was consumed from it and drops the picture
 otherwise. Playback of recordings works through the network keyboard
 (DVRIP 1550 `OPNetKeyboard`: Esc, Play, Enter).

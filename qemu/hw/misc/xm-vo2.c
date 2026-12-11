@@ -18,7 +18,9 @@
  *   +0x0040 + 4*n: buffer (0..2) window n shows, set by the frame interrupt
  *   +0x400c/+0x4014 active width/height
  *   +0x6000 GUI layer enable, +0x6014 stride, +0x6018..+0x6024 x0 x1 y0 y1,
- *            +0x6028 address; ARGB1555, bit 15 set = transparent
+ *            +0x6028 address, +0x6038 format: 0 ARGB1555 (bit 15 set =
+ *            transparent), 1 ARGB8888 (premultiplied alpha, as open_vo's
+ *            users write it)
  *   +0x9000 cursor enable, +0x9010..+0x901c x0 x1 y0 y1,
  *            +0xa000 32x32 ARGB1555 bitmap held in registers, 0 = transparent
  * XM8520D (layout=1, its older xm_vo.ko): window n at +0x1000 + 0x80*n,
@@ -76,7 +78,7 @@ struct XmVo2State {
     unsigned long seen[BITS_TO_LONGS(VO2_SIZE / 4)];
     QemuConsole *con;
     uint32_t layout;            /* 0: XM8536E / XM8521DV200, 1: XM8520D */
-    uint8_t line[VO2_MAX_W * 2];
+    uint8_t line[VO2_MAX_W * 4];     /* a GUI row of ARGB8888 */
     uint8_t cline[VO2_MAX_W];
 };
 
@@ -167,6 +169,28 @@ static void xm_vo2_draw_gui(XmVo2State *s, uint32_t *fb, int fs, int w, int h)
         return;
     }
     len = x1 - x0 + 1;
+    if (R(VO2_GUI + 0x38) == 1) {
+        for (y = y0; y <= y1; y++) {
+            uint32_t *d = fb + y * fs + x0;
+
+            address_space_read(&address_space_memory,
+                               R(VO2_GUI + 0x28) + (hwaddr)(y - y0) * R(VO2_GUI + 0x14),
+                               MEMTXATTRS_UNSPECIFIED, s->line, len * 4);
+            for (x = 0; x < len; x++) {
+                uint32_t p = ldl_le_p(s->line + x * 4), a = p >> 24, k;
+
+                if (!a) {
+                    continue;
+                }
+                for (k = 0; k < 24; k += 8) {
+                    uint32_t c = (p >> k & 0xff) + ((d[x] >> k & 0xff) * (255 - a) + 127) / 255;
+
+                    d[x] = (d[x] & ~(0xffu << k)) | MIN(c, 255u) << k;
+                }
+            }
+        }
+        return;
+    }
     for (y = y0; y <= y1; y++) {
         uint32_t *d = fb + y * fs + x0;
 
