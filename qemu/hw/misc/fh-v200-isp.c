@@ -150,6 +150,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define P_WIN_C         0x1354
 #define P_WIN_STRIDE    0x1358      /* Y [15:0], C [31:16] */
 #define WIN_NCH         3           /* window: channels c at bit 20 + c */
+/*
+ * Channel 2 is RGB888 only (isp.ko's capability 0x20, VOMODE 5): one
+ * plane of 32-bit pixels at 0x1368, its line stride in 0x136C [31:16]
+ * (vpu_set_chn_addr / vpu_set_chn_stride), no chroma address -- what
+ * FH8626V200's stock application gives its person detector.
+ */
+#define WIN_RGB_CHN     2
+#define P_WIN_RGB_ADDR  0x1368
+#define P_WIN_RGB_STRIDE 0x136C
 #define WIN_CHN_STEP    0x38        /* their blocks, from P_WIN_CHN */
 #define WIN_BUF_STEP    0xC         /* their buffers, from P_WIN_Y */
 /*
@@ -358,6 +367,13 @@ static void isp_window_start(FhV200IspState *s)
         uint32_t stride = B[(P_WIN_STRIDE - P_WIN_Y) / 4];
 
         s->win_on[c] = s->ispp[P_WIN_VPU / 4] & (1u << (20 + c));
+        if (c == WIN_RGB_CHN) {
+            s->win_y[c] = s->ispp[P_WIN_RGB_ADDR / 4];
+            s->win_c[c] = 0;
+            s->win_ys[c] = extract32(s->ispp[P_WIN_RGB_STRIDE / 4], 16, 16);
+            s->win_cs[c] = 0;
+            continue;
+        }
         s->win_y[c] = B[0];
         s->win_c[c] = B[(P_WIN_C - P_WIN_Y) / 4];
         s->win_ys[c] = extract32(stride, 0, 16);
@@ -491,6 +507,21 @@ static void isp_window_paint(FhV200IspState *s)
         FhV200Pic *p;
 
         if (!s->win_on[c] || !s->win_y[c] || w < 2 || h < 2) {
+            continue;
+        }
+        if (c == WIN_RGB_CHN) {
+            /* the detector's plane: never the loop buffer's */
+            if (isp_window_loop(s, s->win_y[c])) {
+                continue;
+            }
+            if (s->scene && !looked) {
+                isp_window_look(s);
+                looked = true;
+            }
+            p = fh_v200_pic_update(&s->win_pic[c], s->scene, s->win_frames,
+                                   geom, w, h);
+            fh_v200_write_rgb32(s->as, s->win_y[c], s->win_ys[c] ?: w * 4,
+                                w, h, p->y, p->cb, p->cr);
             continue;
         }
         if (isp_window_loop(s, s->win_y[c]) < 0 ||

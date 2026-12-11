@@ -643,6 +643,12 @@ Services:
   `tone` Hz sine (1 kHz) with the PMU's PTS; SendFrame's samples drain at
   their rate into `out-wav`. Both wait, as the firmware's queue does, up to
   290 ms for data or room: the back-pressure that paces a player.
+  Any other call comes back with its arguments echoed whole and ret 0,
+  and does nothing else: the HPF, AEC and noise-reduction controls are
+  acknowledged, not modelled.
+  FH8626V200's library sends its controls (op 19 noise reduction, op 23
+  HPF / AEC / the AO controls) wanting a reply exactly as long as the
+  request, and `xbus_rpc.ko` fails any other length with `0x804F0007`.
 
 The firmware's code stays where the ARM loaded it and nothing guards it:
 `fw-guard` keeps it as loaded and, should the ARM write over it, says where
@@ -1018,13 +1024,31 @@ Not covered yet:
   kernel), and the watchdog the application had armed for 67 s reset the
   camera about 70 s after power-on. It now runs: OSD, IR-cut, person
   detection and the Wi-Fi scan start, and the loop blocks interrupt each
-  frame. Not yet: the application submits no encoder job and its JPEG
-  capture fails, and channel 2 (512x288, ISPP+0x30 bit 22, its second
-  buffer word 0x08000000) is in a format not modelled, probably packed
-  RGB for the person detector, so it is not painted. Its ARC firmware,
+  frame. Channel 2 (512x288, ISPP+0x30 bit 22) is the person
+  detector's RGB888 plane: `isp.ko`'s `VOMODE_NAME` table reads BLK,
+  SCAN, TILE192, TILE224, TILE256, RGB888, YUYV, and its
+  `/proc/driver/vpu` shows the channel in RGB888 (mode 5). Its luma
+  stride is the width times 4 and it has no chroma size; the address is
+  at 0x1368 and the stride at 0x136C [31:16] (`vpu_set_chn_addr` /
+  `vpu_set_chn_stride`). The window paints it as 32-bit pixels converted
+  from BT.601. The byte order is not in the driver, so R, G, B, 0xFF is
+  a stand-in. Two things that look like gaps are the firmware's own
+  doing. The encoder is on demand: the application opens a channel
+  (`VirVencChnCtl`) only for a client, a viewer or a recording, and
+  `/proc/driver/enc` reads `[HW: not start]` until one asks.
+  Recording to a card (`-drive if=sd,index=0`; the card mounts at
+  `/mnt/disc1`) follows the paired account's settings. The JPEG
+  snapshot at start-up is a self-test: the hardware encodes it
+  (`/proc/driver/jpeg` FINISH CNT 1), then the application writes
+  `test_snap.jpg` into its working directory, `/`, the read-only
+  squashfs, and gets EROFS. Its ARC firmware,
   `rtthread_arc.bin` (226036 bytes), is not the FT-C20X build, whose
   raw-audio calls `fh-xbus` answers on `ftc203` (`raw_audio`), so this
-  machine leaves that off.
+  machine leaves that off. Its `audio_init` now runs to the end, AI / AO
+  sync included: it stopped at `FH_AC_AI_HPF_Ctrl failed with 804f0007`
+  while `fh-xbus` cut control replies to 12 bytes (see the ARC section
+  above). The controls themselves (HPF, AEC, noise reduction) are
+  acknowledged, not modelled: the microphone's tone is not filtered.
 - The PWM at `0xF0400000` (SPI 36), the two stepper units at
   `0xF0E00000` / `0xF0F00000` (SPI 34 / 35), the MIPI wrapper, CSI-2
   host and D-PHY at `0xF1000000` / `0xF1100000` / `0xF1700000`, and the

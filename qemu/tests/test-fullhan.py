@@ -1107,6 +1107,44 @@ def test_ftc203_veu_done(qemu):
         qt.close()
 
 
+def test_fh8626v200_audio_controls(qemu):
+    """FH8626V200's libacw_mpi sends its audio controls (op 23: HPF, AEC
+    and the AO controls; op 19: noise reduction) with the reply's minimum
+    and maximum both the request's length; xbus_rpc.ko fails any other
+    length with 0x804F0007 (OpenIPC/firmware#3149)."""
+    print('fh8626v200: audio controls answered as long as they were asked')
+    qt = QTest(qemu, 'fh8626v200')
+    seq = [10]
+
+    def rpc(cmd, args=b''):
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', cmd, 0) + args)
+        qt.step(100000)
+        r = [p for t, _, p in xb_recv(qt) if t == 0x2B]
+        return r[0] if r else b''
+
+    try:
+        xb_boot_venc(qt)
+        rpc(0x01000004)                                  # Init
+        hpf = struct.pack('<10I', 2, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+        def len_ret(r):
+            # a missing or short reply fails the check, not the suite
+            return (len(r), struct.unpack_from('<I', r, 4)[0]
+                    if len(r) >= 8 else None)
+
+        r = rpc(0x01040017, hpf)                         # FH_AC_AI_HPF_Ctrl
+        check('op 23 (HPF): 48 bytes back, ret 0', len_ret(r) == (48, 0),
+              True)
+        check('its arguments kept', r[8:] == hpf, True)
+        r = rpc(0x01040013, struct.pack('<2I', 1, 3))    # NR, level 3
+        check('op 19 (NR): 16 bytes back, ret 0', len_ret(r) == (16, 0),
+              True)
+        r = rpc(0x0100000F, struct.pack('<I', 31))       # AI volume
+        check('a volume call stays 12 bytes', len(r), 12)
+    finally:
+        qt.close()
+
+
 def test_ftc203_raw_audio(qemu):
     """FT-C20X's ARC (rtthread_arc_FT-C20X_v3.bin, OpenIPC/qemu-bench#427)
     keeps a 0x9000 pool at 0xBFFF5000 and hands the application its
@@ -1419,6 +1457,31 @@ def test_fh8626v200(qemu, tmp):
             frame_end()
         check('a buffer in DDR\'s first 4 MiB is written',
               qt.read(LOW + W * 4, 16) != bytes(16), True)
+        # channel 2, the stock application's RGB888 plane for its person
+        # detector (isp.ko VOMODE 5): an address at 0x1368, the line
+        # stride in 0x136C [31:16], 32-bit pixels, no chroma
+        RGB, RS = 0xA1200000, W * 4 + 64
+        C2 = ISPP + 0xF00 + 2 * 0x38
+        qt.writel(C2 + 0x04, (W - 1) << 16 | (W - 1))
+        qt.writel(C2 + 0x0C, (H // 2 - 1) << 16 | (H - 1))
+        for i in range(4):
+            qt.writel(C2 + 0x2C + 4 * i, 1 << 20)
+        qt.writel(C2 + 0x08, W - 1)
+        qt.writel(C2 + 0x10, H - 1)
+        qt.write(RGB, bytes(RS * H))
+        qt.writel(ISPP + 0x1368, RGB)
+        qt.writel(ISPP + 0x136C, RS << 16)
+        qt.writel(ISPP + 0x30, qt.readl(ISPP + 0x30) | 1 << 22)
+        for _ in range(2):
+            frame_end()
+        row = qt.read(RGB + 8 * RS, RS)
+        check('channel 2: 32-bit pixels, the fourth byte 0xFF',
+              row[3:W * 4:4] == b'\xff' * W, True)
+        check('the scene in them', any(row[i] for i in range(0, W * 4, 4)),
+              True)
+        check('the line\'s padding left alone', row[W * 4:] == bytes(64),
+              True)
+        qt.writel(ISPP + 0x30, qt.readl(ISPP + 0x30) & ~(1 << 22))
         qt.writel(ISPP + 0x08, 0)                    # fh_cam_isp_stop()
         qt.writel(ISPP + 0x100, 0)
         qt.writel(ISPP + 0x34, 4)
@@ -2654,6 +2717,7 @@ def main():
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
+    test_fh8626v200_audio_controls(args.qemu)
     test_ftc203_window(args.qemu)
     test_veu_scaling_lists(args.qemu)
     test_veu_scaling_lists(args.qemu, 'pps')

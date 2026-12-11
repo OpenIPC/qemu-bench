@@ -484,6 +484,9 @@ static void xb_veu_done(void *opaque, int n, int level)
  *     0x80130004; refused while that side runs (0x80130007) or before Init
  *     (0x80130006).  The reply is 8 bytes.
  *   6 / 7 AI on / off, 8 / 10 AO on / off, 33 both on.  15-17 the levels.
+ *   Anything else is answered with its arguments echoed whole and ret 0
+ *   (the library's controls: 19 NR, 23 HPF / AEC / AO, which FH8626V200's
+ *   libacw_mpi sends expecting a reply exactly as long as the request).
  *   0 GetFrame: one period of the AI ring, {len, phys, pts64}, waiting up
  *     to 29 ticks of the firmware's (290 ms) for one; 0x8013000F with AI
  *     off, 0x80130014 when none came.
@@ -988,7 +991,15 @@ static uint16_t xb_audio_rpc(FhXbusState *s, uint8_t queue, uint32_t svc,
         break;
     }
     stl_le_p(pl + 4, ret);
-    return op == 1 ? 0x10 : MIN(len, 0xC);
+    /*
+     * The rest echo their arguments whole: FH8626V200's libacw_mpi sends
+     * its control calls (op 19, NR; op 23, HPF, AEC and the AO controls)
+     * with the reply's minimum and maximum both set to the request's
+     * length, and xbus_rpc.ko fails a reply of another length with
+     * 0x804F0007 -- audio_init() then gave up before the speaker and the
+     * AI / AO sync were set up.
+     */
+    return op == 1 ? 0x10 : len;
 }
 
 static void xb_audio_reset(FhXbusState *s)
