@@ -33,6 +33,8 @@
  *   swreg6   stream length in bytes, counted from the 16-byte aligned base
  *   swreg169 stream base (swreg168 the high half)
  *   swreg167/402  per-instance table buffers: they identify the instance
+ *   swreg175 H.264's table buffer (QTABLE_BASE), the instance when neither
+ *            is written (an H.264 run that sets no tile table)
  *   swreg386 / swreg388  post-processor luma / chroma output (NV12)
  *   swreg391 [31:16] / [15:0] PP luma / chroma stride
  *   swreg395 [31:16] / [15:0] PP output width / height
@@ -343,7 +345,7 @@ static void xm_vc8000d_decode(XmVc8000dState *s, int mode)
     const uint32_t *r = &s->regs[VC8000D_SWREG0 / 4];
     hwaddr base = r[169] | (hwaddr)r[168] << 32;
     uint32_t skip = (r[5] >> 25) / 8, len = r[6];
-    uint32_t key = r[167] ? r[167] : r[402];
+    uint32_t key = r[167] ? r[167] : r[402] ? r[402] : r[175];
     size_t ps, data;
     XmVcInst *in;
     int ret;
