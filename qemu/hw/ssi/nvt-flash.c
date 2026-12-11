@@ -72,7 +72,9 @@
  * WPSEL hands protection to the per-block locks; 0x35, 0x31 and 0x11 are
  * not its commands.  The status registers are non-volatile: "sr1", "sr2",
  * "sr3" and "scur" preset them, as a vendor loader or kernel left them, and
- * qom-set changes them at run time (a lock that comes after U-Boot).
+ * qom-set changes them at run time (a lock that comes after U-Boot).  They
+ * survive a machine reset (the flash keeps its power; volatile 0x50 writes
+ * too), but not a new QEMU process: flash-file holds the array alone.
  * SRP1 and SRP0 both set (one-time program) lock the status registers;
  * WP# is taken as high, so SRP0 alone does not.
  *
@@ -627,7 +629,11 @@ static uint8_t spi_xfer(NvtFlashState *s, uint8_t tx)
         }
         break;
     case 0x01:                              /* WRSR: SR1 [SR2 | CR] */
-        if (nor_sr_writable(s) && pos <= 2) {
+        /* decided by the registers as the command starts, for both bytes */
+        if (pos == 1) {
+            s->wrsr_ok = nor_sr_writable(s);
+        }
+        if (s->wrsr_ok && pos <= 2) {
             if (pos == 2 && nor_mx(s)) {
                 s->cr = tx;
             } else {
@@ -1620,6 +1626,7 @@ static const VMStateDescription vmstate_nvt_flash = {
         VMSTATE_BOOL_V(tail_held, NvtFlashState, 4),
         VMSTATE_UINT8_V(cr, NvtFlashState, 4),
         VMSTATE_UINT8_V(scur, NvtFlashState, 4),
+        VMSTATE_BOOL_V(wrsr_ok, NvtFlashState, 4),
         VMSTATE_END_OF_LIST()
     }
 };

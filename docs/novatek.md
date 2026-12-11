@@ -3989,7 +3989,10 @@ the top, `0x15` RDCR, `0x2B` RDSCUR with WPSEL handing protection to the
 block locks; `0x35`/`0x31`/`0x11` are not its commands). The registers are
 non-volatile: `-global nvt-flash.sr1=` / `sr2` / `sr3` / `scur` preset them,
 and `qom-set /machine/nvt-flash sr1 28` changes them at run time, for a lock
-that has to reach Linux after OpenIPC's U-Boot has cleared BP.
+that has to reach Linux after OpenIPC's U-Boot has cleared BP. They survive a
+machine reset (a SoC reset leaves the flash powered, so a volatile `0x50`
+write stays too), but not a new QEMU process: `flash-file` holds the array
+alone, so a cold start takes the presets again.
 
 ### Unaligned PIO writes
 

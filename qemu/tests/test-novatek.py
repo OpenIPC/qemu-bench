@@ -709,7 +709,7 @@ def test_flash(qt, path):
     flash_op(qt, OP_CMD_ADDR, 0x02, row=0x30020)
     flash_op(qt, OP_WRITE_N, 0x02, length=6, write=True)
     qt.writel(FLASH + 0x100, 0x44332211)
-    qt.writel(FLASH + 0x100, 0xFFFF6655)
+    qt.writel(FLASH + 0x100, 0x00006655)     # lanes past DATALEN: 0
     check('a 6-byte PIO write is not complete with its last word',
           flash_done(qt), False)
     qt.writel(FLASH + 0x10C, qt.readl(FLASH + 0x10C) & ~1)
@@ -717,7 +717,7 @@ def test_flash(qt, path):
     qt.writel(FLASH + 0x14, (1 << 1) | (1 << 4))
     qt.writel(FLASH + 0x14, 0)
     img = open(path, 'rb').read()
-    check('its 6 bytes reached the image file, no more',
+    check('its 6 bytes reached the image file, not the 0 lanes past them',
           img[0x30020:0x30028], bytes(range(0x11, 0x77, 0x11)) + b'\xff\xff')
 
     check('past the registers reads 0', qt.readl(FLASH + 0x300), 0)
@@ -909,6 +909,12 @@ def test_flash_protection(qemu, tmp, stub):
               erases(qt, top), True)
         check(name + ': and protects the rest', erases(qt, 0), False)
     run('CMP + BP 1', {'sr1': 0x04, 'sr2': 0x40}, cmp_bp)
+
+    def srp1_then_srp0(qt, name):
+        wr(qt, 0x01, 0x9C, 0x41)
+        check(name + ': one WRSR setting SRP0 still writes its SR2 byte',
+              (rd(qt, 0x05), rd(qt, 0x35)), (0x9C, 0x41))
+    run('SRP1, WRSR sets SRP0', {'sr2': 0x01}, srp1_then_srp0)
 
     def otp(qt, name):
         wr(qt, 0x01, 0x00, 0x00)
