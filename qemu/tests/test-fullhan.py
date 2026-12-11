@@ -1107,6 +1107,39 @@ def test_ftc203_veu_done(qemu):
         qt.close()
 
 
+def test_fh8626v200_audio_controls(qemu):
+    """FH8626V200's libacw_mpi sends its audio controls (op 23: HPF, AEC
+    and the AO controls; op 19: noise reduction) with the reply's minimum
+    and maximum both the request's length; xbus_rpc.ko fails any other
+    length with 0x804F0007 (OpenIPC/firmware#3149)."""
+    print('fh8626v200: audio controls answered as long as they were asked')
+    qt = QTest(qemu, 'fh8626v200')
+    seq = [10]
+
+    def rpc(cmd, args=b''):
+        seq[0] += 1
+        xb_send(qt, 0, seq[0], struct.pack('<II', cmd, 0) + args)
+        qt.step(100000)
+        r = [p for t, _, p in xb_recv(qt) if t == 0x2B]
+        return r[0] if r else b''
+
+    try:
+        xb_boot_venc(qt)
+        rpc(0x01000004)                                  # Init
+        hpf = struct.pack('<10I', 2, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+        r = rpc(0x01040017, hpf)                         # FH_AC_AI_HPF_Ctrl
+        check('op 23 (HPF): 48 bytes back, ret 0',
+              (len(r), struct.unpack_from('<I', r, 4)[0]), (48, 0))
+        check('its arguments kept', r[8:] == hpf, True)
+        r = rpc(0x01040013, struct.pack('<2I', 1, 3))    # NR, level 3
+        check('op 19 (NR): 16 bytes back, ret 0',
+              (len(r), struct.unpack_from('<I', r, 4)[0]), (16, 0))
+        r = rpc(0x0100000F, struct.pack('<I', 31))       # AI volume
+        check('a volume call stays 12 bytes', len(r), 12)
+    finally:
+        qt.close()
+
+
 def test_ftc203_raw_audio(qemu):
     """FT-C20X's ARC (rtthread_arc_FT-C20X_v3.bin, OpenIPC/qemu-bench#427)
     keeps a 0x9000 pool at 0xBFFF5000 and hands the application its
@@ -2654,6 +2687,7 @@ def main():
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
+    test_fh8626v200_audio_controls(args.qemu)
     test_ftc203_window(args.qemu)
     test_veu_scaling_lists(args.qemu)
     test_veu_scaling_lists(args.qemu, 'pps')
