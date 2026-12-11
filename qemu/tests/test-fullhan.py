@@ -1127,13 +1127,18 @@ def test_fh8626v200_audio_controls(qemu):
         xb_boot_venc(qt)
         rpc(0x01000004)                                  # Init
         hpf = struct.pack('<10I', 2, 0, 1, 0, 0, 0, 0, 0, 0, 0)
+        def len_ret(r):
+            # a missing or short reply fails the check, not the suite
+            return (len(r), struct.unpack_from('<I', r, 4)[0]
+                    if len(r) >= 8 else None)
+
         r = rpc(0x01040017, hpf)                         # FH_AC_AI_HPF_Ctrl
-        check('op 23 (HPF): 48 bytes back, ret 0',
-              (len(r), struct.unpack_from('<I', r, 4)[0]), (48, 0))
+        check('op 23 (HPF): 48 bytes back, ret 0', len_ret(r) == (48, 0),
+              True)
         check('its arguments kept', r[8:] == hpf, True)
         r = rpc(0x01040013, struct.pack('<2I', 1, 3))    # NR, level 3
-        check('op 19 (NR): 16 bytes back, ret 0',
-              (len(r), struct.unpack_from('<I', r, 4)[0]), (16, 0))
+        check('op 19 (NR): 16 bytes back, ret 0', len_ret(r) == (16, 0),
+              True)
         r = rpc(0x0100000F, struct.pack('<I', 31))       # AI volume
         check('a volume call stays 12 bytes', len(r), 12)
     finally:

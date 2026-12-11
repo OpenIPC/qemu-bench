@@ -643,7 +643,9 @@ Services:
   `tone` Hz sine (1 kHz) with the PMU's PTS; SendFrame's samples drain at
   their rate into `out-wav`. Both wait, as the firmware's queue does, up to
   290 ms for data or room: the back-pressure that paces a player.
-  Any other call comes back with its arguments echoed whole and ret 0.
+  Any other call comes back with its arguments echoed whole and ret 0,
+  and does nothing else: the HPF, AEC and noise-reduction controls are
+  acknowledged, not modelled.
   FH8626V200's library sends its controls (op 19 noise reduction, op 23
   HPF / AEC / the AO controls) wanting a reply exactly as long as the
   request, and `xbus_rpc.ko` fails any other length with `0x804F0007`.
@@ -1028,9 +1030,11 @@ Not covered yet:
   RGB for the person detector, so it is not painted. Its ARC firmware,
   `rtthread_arc.bin` (226036 bytes), is not the FT-C20X build, whose
   raw-audio calls `fh-xbus` answers on `ftc203` (`raw_audio`), so this
-  machine leaves that off. Its audio comes up in full: `audio_init`
-  stopped at `FH_AC_AI_HPF_Ctrl failed with 804f0007` while `fh-xbus`
-  cut control replies to 12 bytes (see the ARC section above).
+  machine leaves that off. Its `audio_init` now runs to the end, AI / AO
+  sync included: it stopped at `FH_AC_AI_HPF_Ctrl failed with 804f0007`
+  while `fh-xbus` cut control replies to 12 bytes (see the ARC section
+  above). The controls themselves (HPF, AEC, noise reduction) are
+  acknowledged, not modelled: the microphone's tone is not filtered.
 - The PWM at `0xF0400000` (SPI 36), the two stepper units at
   `0xF0E00000` / `0xF0F00000` (SPI 34 / 35), the MIPI wrapper, CSI-2
   host and D-PHY at `0xF1000000` / `0xF1100000` / `0xF1700000`, and the
