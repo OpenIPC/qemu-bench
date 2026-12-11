@@ -38,6 +38,8 @@ struct NvtFlashState {
     uint32_t buf_len, buf_pos;
     uint32_t wr_left;
     uint32_t rd_left;           /* PIO read bytes not yet clocked in */
+    bool tail_held;             /* PIO write's part-full last word sent:
+                                 * completes when FIFO_EN is cleared */
 
     /* the flash: a SPI NOR, or a SPI NAND whose array holds each page
      * followed by its OOB */
@@ -46,6 +48,8 @@ struct NvtFlashState {
     uint32_t size;              /* data bytes, OOB not counted */
     uint32_t jedec;
     bool spi020;                /* NA51068's Faraday SPI020 registers */
+    bool pio_tail_hold;         /* an unaligned PIO write waits for FIFO_EN
+                                 * to be cleared (NA51103, NA51090) */
     qemu_irq drq;               /* SPI020: DMA request (the FTDMAC030's) */
     QEMUBH *drq_bh;
     char *flash_file;
@@ -53,6 +57,8 @@ struct NvtFlashState {
     Error *migration_blocker;
     uint8_t sr[2];
     uint8_t sr3;
+    uint8_t cr, scur;           /* Macronix: configuration, security */
+    bool wrsr_ok;               /* this WRSR's bytes land (as it started) */
     /* W25Q individual block locks (SR3 WPS): one bit per 4 KiB sector */
     uint8_t lock[NVT_NOR_LOCK_BYTES];
     bool wel;

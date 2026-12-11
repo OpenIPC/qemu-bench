@@ -3981,6 +3981,31 @@ global `0x7E`/`0x98`), lock bits powering up set. Without them SR3 read
 `0xFF`, every block read locked, and the services rebooted in a loop
 trying to save the environment.
 
+The rest of the part's write protection is enforced too: SR1's BP bits with
+TB/SEC and SR2's CMP (the W25Q / GD25Q decoding; CMP with BP 0 is the whole
+part), SRP1 + SRP0 locking the status registers (WP# is taken as high), and
+a Macronix part's own map when the JEDEC manufacturer is `0xC2` (BP3..0 from
+the top, `0x15` RDCR, `0x2B` RDSCUR with WPSEL handing protection to the
+block locks; `0x35`/`0x31`/`0x11` are not its commands). The registers are
+non-volatile: `-global nvt-flash.sr1=` / `sr2` / `sr3` / `scur` preset them,
+and `qom-set /machine/nvt-flash sr1 28` changes them at run time, for a lock
+that has to reach Linux after OpenIPC's U-Boot has cleared BP. They survive a
+machine reset (a SoC reset leaves the flash powered, so a volatile `0x50`
+write stays too), but not a new QEMU process: `flash-file` holds the array
+alone, so a cold start takes the presets again.
+
+### Unaligned PIO writes
+
+A PIO write whose DATALEN is not whole words leaves the last FIFO word part
+full. On NA51103 the controller sends the bytes but completes only once
+software clears FIFO_CTRL's FIFO_EN (bit 0), which the vendor kernel does
+after the time the bytes take; a kernel that does not waits 4 s and fails
+the write (`wait timeout with status 0x100`, then jffs2's `Write of 42 bytes
+... returned -4, retlen 40` for a dirent with a 2-byte name). `nvt-flash`'s
+`pio-tail-hold`, set by the NA51103 / NA51090 machines, models that. The
+other machines complete at once, as before: a stock NA51089 kernel programs
+such tails without clearing FIFO_EN.
+
 ### Audio (`nvt-dai`)
 
 Five DAIs, from the HDAL's `kdrv_audioio/nvt_audio.ko` (not stripped).
