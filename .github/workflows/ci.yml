@@ -559,6 +559,13 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-fullhan.py']
         run: python3 qemu/tests/test-fullhan.py
 
+      # The AX630C NAND boards' flash (OpenIPC/firmware#3176): axera-spi-nand
+      # as a GD5F2GM7 read with its spare area, behind spi4, and an SC850SL
+      # on i2c0 -- driven the way Linux's spinand core drives them.
+      - name: Axera AX630C SPI NAND and sensor (axera-spi-nand, sc850sl)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-axera-spi-nand.py']
+        run: python3 qemu/tests/test-axera-spi-nand.py
+
       # The Rockchip RV1103/RV1106 models driven over qtest the way the
       # vendor SPL and U-Boot drive them: the mask ROM stand-in's ID block
       # walk and the ATAGs the DDR blob leaves (SOC_INFO's thunder-boot

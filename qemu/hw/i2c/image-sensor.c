@@ -138,6 +138,12 @@ static const ImageSensorSpec image_sensors[] = {
     /* the AX620E camera boards' (sc450ai_reg.h: 0x3107:0x3108 = 0xbd2f) */
     SC("sc450ai", 0xBD2F),
     /*
+     * AX630C Uniview IPC_G6218 boards (OpenIPC/firmware#3176):
+     * maix_ax620e_sdk sc850sl_reg.h, SC850SL_SENSOR_ID 0x9d1e at
+     * 0x3107:0x3108, slave 0x30 (0x32 with SID1 high).
+     */
+    SC("sc850sl", 0x9D1E),
+    /*
      * hi3516cv6xx: load_hisilicon's default.  Its 4M mode (sc4336p_cfg.h,
      * "27M input, 2 lanes, 10 bit, 630 Mbps, 2560x1440 30 fps") writes VTS
      * 1500 but leaves HTS at reset: 630 Mbps x 2 / 10 = 126 Mpixel/s, so
