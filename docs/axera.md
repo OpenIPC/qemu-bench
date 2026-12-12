@@ -271,7 +271,11 @@ own devicetree, the twin finds `GigaDevice SPI NAND`, 256 MiB, 2048+128,
 creates its 14 `mtdparts` partitions and attaches the `program` UBI
 volume of the board's read: 1680 good PEBs, none bad.
 `qemu/tests/test-axera-spi-nand.py` checks the flash and the sensor at
-the registers.
+the registers. Reboot works as on the board: the SDK kernel skips PSCI
+and resets through `axera,ax-wdt` (`axera-wdt.c`), whose counter also
+resets the twin about three minutes after the driver's probe enables it
+unless userspace pings `/dev/watchdog`, as the stock `init.sh` does with
+busybox `watchdog`.
 
 ## What is not here yet, and why
 

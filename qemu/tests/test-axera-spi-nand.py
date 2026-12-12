@@ -16,7 +16,10 @@ checks that
     and spare area, and nothing is written without WRITE ENABLE;
   - a file that is not whole 2048+128-byte pages, and flash-type=spi-nand
     with no -kernel, are refused;
-  - sensor=sc850sl,sensor-bus=0 puts the SC850SL on i2c0 at 0x30.
+  - sensor=sc850sl,sensor-bus=0 puts the SC850SL on i2c0 at 0x30;
+  - with no properties it is still the AX620U board's MX35LF1GE4AB over
+    a flat file: its ID, data at row * 2048, an erased spare area, and
+    program touching the data only.
 
     python3 qemu/tests/test-axera-spi-nand.py [--qemu PATH]
 """
@@ -182,6 +185,29 @@ def main():
     # the model writes the read back only as its memory; what the guest
     # saw is the check above -- and the file the run started from is whole
     check(os.path.getsize(flash) == len(image), 'the flash file kept its size')
+
+    # the defaults: the AX620U board's part, a flat file of data only
+    flat = os.path.join(work, 'flat.bin')
+    with open(flat, 'wb') as f:
+        f.write(b''.join(page_bytes(r)[0] for r in range(BLOCKS * PPB)))
+    q = QTest(qemu, 'ax620e,chip=ax630c,flash-type=spi-nand,flash-file=' +
+              flat, boot)
+    try:
+        nand = Nand(q)
+        nand.send(0x9f)
+        check(nand.recv(4) == bytes([0x00, 0xc2, 0x12, 0x00]),
+              'defaults: READ ID is the MX35LF1GE4AB, 0xc2 0x12')
+        check(nand.read(7, 0, 16) == page_bytes(7)[0][:16],
+              'defaults: a flat file, page 7 at 7 * 2048')
+        check(nand.read(7, PAGE, 64) == b'\xff' * 64,
+              'defaults: the spare area reads erased')
+        nand.erase(PPB)
+        nand.program(PPB, PAGE - 2, b'\x11\x22\x33\x44')
+        check(nand.read(PPB, PAGE - 2, 2) == b'\x11\x22' and
+              nand.read(PPB + 1, 0, 2) == b'\xff\xff',
+              'defaults: program keeps to the page\'s data, not the next page')
+    finally:
+        q.close()
 
     with open(flash, 'ab') as f:
         f.write(b'\xff' * 100)
