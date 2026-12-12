@@ -55,8 +55,11 @@ script plays the vendor drivers (docs/anyka.md):
     stands and the NAK limit is 0 (OpenIPC/linux#382), and a limit runs
     out into the NAK timeout;
   - ak3918ev200's IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic#468):
-    one side high swings it out or in, both high moves nothing, a coil
-    left on past 400 ms is reported, and ircut-gpios refuses one pad twice;
+    one side high swings it out or in, both high moves nothing, a write
+    moving both pads together is no pulse, back-to-back writes are, a
+    coil turned straight round logs both pulses, one left on past 400 ms
+    is reported, a reset leaves the filter where it was, and ircut-gpios
+    refuses one pad twice or the EV300's sensor reset;
   - outside qtest: a flash image smaller than an erase block is refused,
     machine state migrates to a file and back on five- and ten-timer
     parts, and a file-backed flash blocks migration.
@@ -1305,6 +1308,31 @@ def qom_get(path, obj, prop):
     return r.get('return', r.get('error'))
 
 
+def qmp_cmd(path, cmd, args=None):
+    """One QMP command over a -qmp unix: socket; its return"""
+    m = socket.socket(socket.AF_UNIX)
+    m.settimeout(5)
+    m.connect(path)
+    f = m.makefile('rw', buffering=1)
+    f.readline()                                # the greeting
+    c = {'execute': cmd}
+    if args:
+        c['arguments'] = args
+    for c in ({'execute': 'qmp_capabilities'}, c):
+        f.write(json.dumps(c) + '\n')
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if 'return' in r or 'error' in r:
+                break
+    m.close()
+    return r.get('return', r.get('error'))
+
+
+def qom_get(path, obj, prop):
+    return qmp_cmd(path, 'qom-get', {'path': obj, 'property': prop})
+
+
 def test_ev200_ircut(qemu):
     print('ak3918ev200: the IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic'
           '#468)')
@@ -1324,10 +1352,14 @@ def test_ev200_ircut(qemu):
         # 42 is bank 1 bit 10, 41 bank 1 bit 9: both outputs
         qt.writel(GPIO + 0x0C + 4, (a << 10) | (b << 9))
 
+    def log():
+        return open(errlog).read()
+
     try:
+        # one write takes both pads from their pull-up high to low: no pulse
         qt.writel(GPIO + 0x00 + 4, (1 << 10) | (1 << 9))
-        drive(0, 0)
-        check('the filter starts in', pos(), 'in')
+        check('the filter starts in; making both pads outputs is no pulse',
+              (pos(), pulses()), ('in', 0))
         drive(1, 0)
         qt.step(150 * 1000000)
         drive(0, 0)
@@ -1342,19 +1374,50 @@ def test_ev200_ircut(qemu):
         drive(0, 0)
         check('41 high, 42 low: back in', (pos(), pulses()), ('in', 2))
         check('the pulse is logged', 'IR-cut in after a 150 ms pulse' in
-              open(errlog).read(), True)
+              log(), True)
         drive(1, 0)
+        drive(0, 0)
+        check('a pulse with no time between the writes still swings it',
+              (pos(), pulses()), ('out', 3))
+        drive(0, 1)
+        qt.step(70 * 1000000)
+        drive(1, 0)
+        qt.step(90 * 1000000)
+        drive(0, 0)
+        check('turned straight round: both pulses are logged',
+              ('IR-cut in after a 70 ms pulse' in log(),
+               'IR-cut out after a 90 ms pulse' in log(), pos(), pulses()),
+              (True, True, 'out', 5))
+        drive(0, 1)
         qt.step(500 * 1000000)
         drive(0, 0)
         check('a coil held past 400 ms is reported',
-              'energised for more than 400 ms' in open(errlog).read(), True)
+              'energised for more than 400 ms' in log(), True)
+        drive(1, 0)
+        qt.step(100 * 1000000)
+        qmp_cmd(mon, 'system_reset')
+        qt.step(600 * 1000000)
+        check('a reset leaves the filter where it was, and stops the coil '
+              'watchdog', (pos(), log().count('energised for more than')),
+              ('out', 1))
     finally:
         qt.close()
-    out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=42,42',
+    out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=42:42',
                           '-display', 'none', '-nodefaults', '-S'],
                          capture_output=True, text=True, timeout=30)
     check('ircut-gpios with one pad twice is refused',
-          'ircut-gpios' in out.stderr, True)
+          'two different GPIOs' in out.stderr, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev300,ircut-gpios=79:78',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check("ircut-gpios on the EV300's sensor reset (79) is refused",
+          "GPIO 79 is the sensor's reset" in out.stderr, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=43:44', '-S',
+                          '-display', 'none', '-nodefaults', '-monitor',
+                          'stdio'], input='info qtree\nquit\n',
+                         capture_output=True, text=True, timeout=30)
+    check('ircut-gpios 43:44 is taken (another board\'s pads)',
+          out.returncode == 0 and 'ircut-gpios' not in out.stderr, True)
 
 
 def sfc_bank(qt, n, op, iface, length=0, addr=0, mask=0, match=0):

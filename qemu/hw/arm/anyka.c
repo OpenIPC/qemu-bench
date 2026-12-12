@@ -325,9 +325,10 @@ static void ak_machine_set_ircut_gpios(Object *obj, const char *value,
     char end;
 
     if (strcmp(value, "none") &&
-        (sscanf(value, "%u,%u%c", &a, &b, &end) != 2 || a >= 96 || b >= 96 ||
+        (sscanf(value, "%u:%u%c", &a, &b, &end) != 2 || a >= 96 || b >= 96 ||
          a == b)) {
-        error_setg(errp, "ircut-gpios: OUT,IN (two GPIOs 0..95), or none");
+        error_setg(errp, "ircut-gpios: OUT:IN, two different GPIOs 0..95, "
+                   "or none");
         return;
     }
     g_free(s->ircut_gpios);
@@ -867,13 +868,31 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
 
         if (ams->ircut_gpios) {
             ircut[0] = ircut[1] = 0;
-            sscanf(ams->ircut_gpios, "%d,%d", &ircut[0], &ircut[1]);
+            sscanf(ams->ircut_gpios, "%d:%d", &ircut[0], &ircut[1]);
         }
         if (ircut[0] != ircut[1]) {
+            /*
+             * An ak-gpio pin drives one line: wiring the coil to a pad that
+             * already carries something would cut that off without a word.
+             */
+            for (int i = 0; i < 2; i++) {
+                if (ircut[i] == reset_gpio && sensor) {
+                    error_report("ircut-gpios: GPIO %d is the sensor's "
+                                 "reset (sensor-reset)", ircut[i]);
+                    exit(1);
+                }
+                if (ircut[i] == c->flash_cs_gpio) {
+                    error_report("ircut-gpios: GPIO %d is the boot "
+                                 "flash's chip select", ircut[i]);
+                    exit(1);
+                }
+            }
             for (int i = 0; i < 2; i++) {
                 qdev_connect_gpio_out(gpio, ircut[i],
                                       qdev_get_gpio_in_named(isp, "ircut", i));
             }
+            qdev_connect_gpio_out_named(gpio, "commit", 0,
+                qdev_get_gpio_in_named(isp, "ircut-commit", 0));
         }
     }
     if (c->adda) {
@@ -1036,7 +1055,7 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "ircut-gpios",
         "EV200, AK3918EV300: the GPIOs of the IR-cut filter's coil, the side "
         "that takes it out then the side that puts it back (EV200 default "
-        "42,41), or none");
+        "42:41), or none");
 }
 
 static const TypeInfo ak_machine_info = {

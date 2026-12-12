@@ -154,12 +154,14 @@
  *
  * The IR-cut filter (OpenIPC/majestic#468).  Two GPIO inputs, "ircut" 0 and
  * 1, are the two sides of the filter's coil bridge, which the machine wires
- * to the board's pads (anyka.c, "ircut-gpios").  A side driven high while
- * the other is low swings the filter: input 0 takes it out of the light path
+ * to the board's pads (anyka.c, "ircut-gpios"), and "ircut-commit" to the
+ * GPIO block's "commit", on which the bridge judges the pair.  A side
+ * driven high while the other is low swings the filter: input 0 takes it out of the light path
  * (night, majestic's irCutPin1), input 1 puts it back (day, irCutPin2).  Both
  * low is the brake and both high moves nothing; a coil kept energised for
  * longer than "ircut-max-ms" (400, majestic's own pulse ceiling) is logged as
- * a guest error, as on a board it would cook.  The filter starts in.
+ * a guest error, as on a board it would cook.  The filter starts in, and a
+ * reset leaves it where it is.
  *
  * With the filter out, the scene's near-infrared reaches the sensor through
  * all three dyes, and the daylight colour matrix makes of it a magenta cast
@@ -183,7 +185,6 @@
 #include "qemu/bitops.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
-#include "qemu/main-loop.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
@@ -295,7 +296,6 @@ struct AkIspState {
     /* the IR-cut filter (above): coil inputs, position, actuations */
     bool ircut_level[2];        /* the inputs as ak-gpio last set them */
     bool ircut_seen[2];         /* ... as the bridge last acted on them */
-    QEMUBH *ircut_bh;
     bool ircut_out;             /* out of the light path: IR reaches the sensor */
     uint32_t ircut_pulses;
     uint32_t ircut_max_ms;
@@ -1365,6 +1365,12 @@ static void ak_isp_reset(DeviceState *dev)
     AkIspState *s = AK_ISP(dev);
 
     timer_del(s->timer);
+    /*
+     * The filter is a part that moves, not a register: a reset leaves it
+     * where it was, as a reboot does on a board, and only the coil's
+     * watchdog stops (ak-gpio's reset brings the pads up as inputs).
+     */
+    timer_del(s->ircut_timer);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->table, 0, sizeof(s->table));
     s->cur = 0;
@@ -1381,39 +1387,48 @@ static void ak_isp_ircut_tick(void *opaque)
                   s->ircut_level[0] ? "0 (out)" : "1 (in)", s->ircut_max_ms);
 }
 
+static void ak_isp_ircut_log(AkIspState *s, int64_t now)
+{
+    qemu_log_mask(LOG_UNIMP, "ak-isp: IR-cut %s after a %" PRId64
+                  " ms pulse\n", s->ircut_out ? "out" : "in",
+                  (now - s->ircut_since_ns) / SCALE_MS);
+}
+
 /*
- * The bridge acts on both inputs together, once the GPIO write that moved
- * them is over: ak-gpio raises its lines one at a time, so a write taking
- * both pads from high to low passes through "one high, one low" on the way,
- * a pulse the silicon -- both bits in one register -- never makes.
+ * The bridge acts on both inputs together, when ak-gpio has set every line
+ * of a write ("ircut-commit", wired to its "commit"): ak-gpio raises its
+ * lines one at a time, so a write taking both pads from high to low passes
+ * through "one high, one low" on the way, a pulse the silicon -- both bits
+ * in one register -- never makes.  Judged then and there, so successive
+ * writes are each a state of their own however close together they come,
+ * and nothing is left pending between them.
  */
-static void ak_isp_ircut_bh(void *opaque)
+static void ak_isp_ircut_commit(void *opaque, int n, int level)
 {
     AkIspState *s = opaque;
     bool was = s->ircut_seen[0] != s->ircut_seen[1];
     bool now = s->ircut_level[0] != s->ircut_level[1];
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
-    if (s->ircut_level[0] == s->ircut_seen[0] &&
-        s->ircut_level[1] == s->ircut_seen[1]) {
+    if (!level || (s->ircut_level[0] == s->ircut_seen[0] &&
+                   s->ircut_level[1] == s->ircut_seen[1])) {
         return;
     }
     s->ircut_seen[0] = s->ircut_level[0];
     s->ircut_seen[1] = s->ircut_level[1];
     timer_del(s->ircut_timer);
+    if (was) {
+        ak_isp_ircut_log(s, t);     /* braked, or turned straight round */
+    }
     if (now) {
         /* one side high, the other low: the coil carries current */
         s->ircut_out = s->ircut_level[0];
         s->ircut_pulses++;
-        s->ircut_since_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+        s->ircut_since_ns = t;
         if (s->ircut_max_ms) {
-            timer_mod(s->ircut_timer, s->ircut_since_ns +
-                      s->ircut_max_ms * (int64_t)SCALE_MS);
+            timer_mod(s->ircut_timer,
+                      t + s->ircut_max_ms * (int64_t)SCALE_MS);
         }
-    } else if (was) {
-        qemu_log_mask(LOG_UNIMP, "ak-isp: IR-cut %s after a %" PRId64
-                      " ms pulse\n", s->ircut_out ? "out" : "in",
-                      (qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) -
-                       s->ircut_since_ns) / SCALE_MS);
     }
 }
 
@@ -1422,10 +1437,7 @@ static void ak_isp_ircut_set(void *opaque, int n, int level)
 {
     AkIspState *s = opaque;
 
-    if (s->ircut_level[n] != !!level) {
-        s->ircut_level[n] = !!level;    /* ak-gpio sets every line, always */
-        qemu_bh_schedule(s->ircut_bh);
-    }
+    s->ircut_level[n] = !!level;    /* acted on at the commit */
 }
 
 static char *ak_isp_get_ircut_pos(Object *obj, Error **errp)
@@ -1460,6 +1472,8 @@ static void ak_isp_init(Object *obj)
     object_property_add_uint32_ptr(obj, "ircut-pulses", &s->ircut_pulses,
                                    OBJ_PROP_FLAG_READ);
     qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_set, "ircut", 2);
+    qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_commit,
+                            "ircut-commit", 1);
     ak_isp_lin_init(s);
 }
 
@@ -1474,7 +1488,6 @@ static void ak_isp_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_frame, s);
     s->ircut_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_ircut_tick, s);
-    s->ircut_bh = qemu_bh_new(ak_isp_ircut_bh, s);
     if (s->source && *s->source && !source_open(s, errp)) {
         if (s->src_f) {
             fclose(s->src_f);
@@ -1490,7 +1503,6 @@ static void ak_isp_unrealize(DeviceState *dev)
 
     timer_free(s->timer);
     timer_free(s->ircut_timer);
-    qemu_bh_delete(s->ircut_bh);
     if (s->src_f) {
         fclose(s->src_f);
     }

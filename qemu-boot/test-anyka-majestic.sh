@@ -720,51 +720,74 @@ image_live() {      # image_live QUERY: POST /api/v1/image, then a frame or two
 schema() {
     curl -s -m 60 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/config.schema.json"
 }
-# qom_get PATH PROPERTY: the value, over QMP
+# qom_get PATH PROPERTY: the value, over QMP; fails (and says why) on a
+# QMP error, or a monitor that does not answer within 10 s
 qom_get() {
     python3 - "$QMP" "$@" <<'PY'
 import json, socket, sys
 sock, path, prop = sys.argv[1:]
-s = socket.socket(socket.AF_UNIX)
-s.connect(sock)
-f = s.makefile('rw')
-f.readline()
-for cmd in ({'execute': 'qmp_capabilities'},
-            {'execute': 'qom-get', 'arguments': {'path': path, 'property': prop}}):
-    f.write(json.dumps(cmd) + '\n')
-    f.flush()
-    while True:
-        r = json.loads(f.readline())
-        if 'return' in r or 'error' in r:
-            break
-print(r.get('return', ''))
+try:
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(10)
+    s.connect(sock)
+    f = s.makefile('rw')
+    f.readline()
+    for cmd in ({'execute': 'qmp_capabilities'},
+                {'execute': 'qom-get', 'arguments': {'path': path, 'property': prop}}):
+        f.write(json.dumps(cmd) + '\n')
+        f.flush()
+        while True:
+            line = f.readline()
+            if not line:
+                sys.exit('qom-get %s %s: the monitor closed' % (path, prop))
+            r = json.loads(line)
+            if 'return' in r or 'error' in r:
+                break
+        if 'error' in r:
+            sys.exit('qom-get %s %s: %s' % (path, prop, r['error']['desc']))
+except OSError as e:
+    sys.exit('qom-get %s %s: %s' % (path, prop, e))
+print(r['return'])
 PY
 }
 # gmin: the WebUI pin search's statistic on /image.jpg (ircut-check.js
 # stats()): of the pixels neither dark nor clipped, on a 160x90 thumbnail,
 # the share whose green is the smallest channel. An open filter takes it
-# to ~1; the search calls a change of 0.25 a hit
+# to ~1; the search calls a change of 0.25 a hit. Fails, rather than
+# printing a number, without a whole thumbnail with a picture in it: a
+# snapshot that did not come scored 0, and the next one looked like a hit
 gmin() {
-    curl -s -m 60 -u root:12345 -o "$WORK/ir.jpg" "http://127.0.0.1:$HTTP/image.jpg" &&
-        ffmpeg -nostdin -v error -i "$WORK/ir.jpg" -vf scale=160:90 -f rawvideo \
-            -pix_fmt rgb24 - 2>/dev/null | python3 -c '
+    curl -sf -m 60 -u root:12345 -o "$WORK/ir.jpg" "http://127.0.0.1:$HTTP/image.jpg" ||
+        { echo "    (/image.jpg: no snapshot)"; return 1; }
+    ffmpeg -nostdin -v error -i "$WORK/ir.jpg" -vf scale=160:90 -f rawvideo \
+        -pix_fmt rgb24 -y "$WORK/ir.rgb" 2>/dev/null ||
+        { echo "    (/image.jpg: does not decode)"; return 1; }
+    python3 - "$WORK/ir.rgb" <<'PY'
 import sys
-d = sys.stdin.buffer.read()
+d = open(sys.argv[1], 'rb').read()
+if len(d) != 160 * 90 * 3:
+    sys.exit('    (/image.jpg: a %d-byte thumbnail)' % len(d))
 n = v = 0
-for i in range(0, len(d) - 2, 3):
+for i in range(0, len(d), 3):
     r, g, b = d[i], d[i + 1], d[i + 2]
     mx = max(r, g, b)
     if mx <= 15 or mx >= 247:
         continue
     n += 1
     v += g <= min(r, b)
-print("%.3f" % (v / n if n else 0))'
+if n < 160 * 90 // 4:
+    sys.exit('    (/image.jpg: %d usable pixels of %d)' % (n, 160 * 90))
+print('%.3f' % (v / n))
+PY
 }
 # The pads the EV200's IR-cut coil is on are not a kernel driver's
 ircut_pads_free() {
-    local held
-    held=$(curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/gpio" |
-        jq -r '[.held[] | select(.pin == 41 or .pin == 42) | "\(.pin) \(.owner)"] | join(", ")')
+    local map held
+    map=$(curl -sf -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/gpio") &&
+        jq -e '.held | type == "array"' <<<"$map" >/dev/null ||
+        { echo "    (/api/v1/gpio: no pad map with a held list)"; return 1; }
+    held=$(jq -r '[.held[] | select(.pin == 41 or .pin == 42) | "\(.pin) \(.owner)"] | join(", ")' <<<"$map") ||
+        return 1
     [ -z "$held" ] ||
         { echo "    (held by the kernel: $held)"; return 1; }
 }
@@ -774,18 +797,18 @@ pair_pulse() {
         "http://127.0.0.1:$HTTP/api/v1/gpio?pair=$1,$2&ms=120" | jq -r .done
 }
 ircut_search_hit() {
-    local before after done pos
-    before=$(gmin)
+    local before after done pos rc=0
+    before=$(gmin) || { echo "$before"; return 1; }
     done=$(pair_pulse 42 41)
     sleep 2
-    after=$(gmin)
-    pos=$(qom_get /machine/isp ircut-pos)
-    pair_pulse 41 42 >/dev/null
+    after=$(gmin) || { echo "$after"; rc=1; }
+    pos=$(qom_get /machine/isp ircut-pos) || rc=1
+    pair_pulse 41 42 >/dev/null     # back in, whatever the verdict
     sleep 2
-    [ "$done" = true ] && [ "$pos" = out ] &&
+    [ $rc = 0 ] && [ "$done" = true ] && [ "$pos" = out ] &&
         python3 -c "import sys; sys.exit(not $after - $before >= 0.25)" ||
         { echo "    (pair 42,41: done $done, filter $pos, gmin $before -> $after)"; return 1; }
-    pos=$(qom_get /machine/isp ircut-pos)
+    pos=$(qom_get /machine/isp ircut-pos) || return 1
     [ "$pos" = in ] || { echo "    (pair 41,42 left the filter $pos)"; return 1; }
 }
 ircut_night() {
@@ -796,10 +819,10 @@ ircut_night() {
     sleep 3
     curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
     sleep 3
-    on=$(qom_get /machine/isp ircut-pos)
+    on=$(qom_get /machine/isp ircut-pos) || return 1
     curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
     sleep 3
-    off=$(qom_get /machine/isp ircut-pos)
+    off=$(qom_get /machine/isp ircut-pos) || return 1
     [ "$on $off" = "out in" ] ||
         { echo "    (filter at night: $on, by day: $off)"; return 1; }
 }

@@ -16,7 +16,11 @@
  *
  * Each pin is also an output line carrying its level, for things wired to
  * a GPIO: the EV330 kernels drive the boot flash's chip select on GPIO 25
- * (cs-gpios in its device tree).
+ * (cs-gpios in its device tree).  The lines are set one at a time, so a
+ * consumer of two of them sees a state in between that the silicon -- the
+ * bits of one register -- never shows; "commit" pulses once every line of a
+ * write is set, for a consumer that judges pins together (the IR-cut coil
+ * bridge in ak-isp.c).
  */
 
 #include "qemu/osdep.h"
@@ -44,6 +48,7 @@ struct AkGpioState {
     MemoryRegion iomem;
     qemu_irq irq;
     qemu_irq out[AK_GPIO_PINS];
+    qemu_irq commit;            /* every out[] is set: pulsed after each update */
 
     uint32_t regs[R_NUM][AK_GPIO_BANKS];
     uint64_t input_low;
@@ -75,6 +80,7 @@ static void ak_gpio_update(AkGpioState *s)
         level |= !!(pend & s->regs[R_INTEN][b]);
     }
     qemu_set_irq(s->irq, level);
+    qemu_irq_pulse(s->commit);
 }
 
 static uint64_t ak_gpio_read(void *opaque, hwaddr offset, unsigned size)
@@ -145,6 +151,7 @@ static void ak_gpio_init(Object *obj)
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
     qdev_init_gpio_out(DEVICE(obj), s->out, AK_GPIO_PINS);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->commit, "commit", 1);
 }
 
 static const Property ak_gpio_properties[] = {

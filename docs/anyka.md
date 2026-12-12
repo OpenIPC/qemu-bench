@@ -404,8 +404,8 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   qtest.
 - **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`: two
   GPIO inputs, `ircut` 0 and 1, are the two sides of the coil bridge. The
-  machine wires them to the pads in `ircut-gpios` (OUT,IN). On EV200 the
-  default is `42,41`, the `ircut_a` / `ircut_b` of OpenIPC's EV200 device
+  machine wires them to the pads in `ircut-gpios` (`OUT:IN`). On EV200
+  the default is `42:41`, the `ircut_a` / `ircut_b` of OpenIPC's EV200 device
   tree (the Yoosee AK3918EN08V200's), which the Yoosee stock firmware's
   `ioremap_ircut=00042` agrees with; which side takes the filter out is
   not known, so 42 does. `none` leaves the filter unwired.
@@ -413,11 +413,20 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     the OUT side takes it out of the light path (majestic's `irCutPin1`,
     driven at night), the IN side puts it back. Both low is the brake, and
     both high moves nothing.
-  - **How a pulse is judged.** The pair is judged after the GPIO write
-    that moved it is over. `ak-gpio` raises its lines one at a time, so a
-    single write taking both pads from their pulled-up high to low would
-    otherwise pass through a pulse the silicon never makes.
-  - **Logging.** Each pulse's length is logged under `-d unimp`. A coil
+  - **How a pulse is judged.** The pair is judged once per GPIO write:
+    `ak-gpio` pulses a `commit` line when every pin of the write is set,
+    wired to `ak-isp`'s `ircut-commit`. It raises its lines one at a time,
+    so a single write taking both pads from their pulled-up high to low
+    would otherwise pass through a pulse the silicon never makes. Each
+    write is a state of its own, however close together writes come.
+  - **Reset.** The filter is a part that moves, not a register: a reset
+    leaves it where it was, as a reboot does on a board, and stops only the
+    coil watchdog.
+  - **Refusals.** A coil pad that is also the sensor's reset or the boot
+    flash's chip select is refused at start-up: an `ak-gpio` pin drives one
+    line, and the second wiring would silently cut the first off.
+  - **Logging.** Each pulse's length is logged under `-d unimp`, a coil
+    turned straight round included. A coil
     energised for longer than `-global ak-isp.ircut-max-ms` (400,
     majestic's pulse ceiling) is a guest error.
   - **The picture.** With the filter out, the picture gets the
