@@ -26,6 +26,12 @@
  * reference, variance and motion buffers are the driver's own; the
  * temporal filter is a copy.
  *
+ * The GM8139 platform's FT3DNR (module/ft3dnr: ft3dnr_hw.c, gm8139.c) is
+ * the same engine with a shorter register file ("ft3dnr200=off"): the
+ * source and destination at 0x0CC / 0x0D0, the status at 0x0E0, job
+ * blocks of 0x80 and spatial parameters at 0x600 -- the commands, the
+ * fire bit and the status slots are the FT3DNR200's.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -38,6 +44,7 @@
 #include "qemu/units.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
@@ -59,6 +66,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Gm3dnrState, GM_3DNR)
 #define R_SRC_ADDR          0x1E4
 #define R_DST_ADDR          0x1F0
 #define R_STATUS            0x208
+#define R_V1_SRC_ADDR       0x0CC
+#define R_V1_DST_ADDR       0x0D0
+#define R_V1_STATUS         0x0E0
 
 #define CTRL_FIRE           (1u << 24)
 #define STATUS_DMA_ACK      (1u << 0)
@@ -78,11 +88,13 @@ struct Gm3dnrState {
     bool running;           /* fired once: follows the lists */
     bool parked;            /* on the stop command at pc */
     uint32_t pc;
+    bool ft3dnr200;         /* the GM813x's FT3DNR200, else the GM8139's */
+    uint32_t r_src, r_dst, r_status;
 };
 
 static void gm_3dnr_update(Gm3dnrState *s)
 {
-    qemu_set_irq(s->irq, (s->regs[R_STATUS / 4] &
+    qemu_set_irq(s->irq, (s->regs[s->r_status / 4] &
                           (STATUS_FRAME_DONE | STATUS_LIST_DONE |
                            STATUS_BAD_CMD)) != 0);
 }
@@ -98,9 +110,9 @@ static void gm_3dnr_frame(Gm3dnrState *s)
         return;
     }
     buf = g_malloc(len);
-    dma_memory_read(&address_space_memory, s->regs[R_SRC_ADDR / 4], buf, len,
+    dma_memory_read(&address_space_memory, s->regs[s->r_src / 4], buf, len,
                     MEMTXATTRS_UNSPECIFIED);
-    dma_memory_write(&address_space_memory, s->regs[R_DST_ADDR / 4], buf, len,
+    dma_memory_write(&address_space_memory, s->regs[s->r_dst / 4], buf, len,
                      MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -152,7 +164,7 @@ static void gm_3dnr_run(Gm3dnrState *s)
             if (status_slot) {
                 s->regs[status_slot / 4 + 1] |= 1;
             }
-            s->regs[R_STATUS / 4] |= STATUS_FRAME_DONE | STATUS_LIST_DONE;
+            s->regs[s->r_status / 4] |= STATUS_FRAME_DONE | STATUS_LIST_DONE;
             gm_3dnr_update(s);
             s->pc = arg & 0xFFF;
             s->parked = false;
@@ -162,7 +174,7 @@ static void gm_3dnr_run(Gm3dnrState *s)
         default:
             qemu_log_mask(LOG_GUEST_ERROR,
                           "gm-3dnr: bad command 0x%08x at 0x%x\n", hi, s->pc);
-            s->regs[R_STATUS / 4] |= STATUS_BAD_CMD;
+            s->regs[s->r_status / 4] |= STATUS_BAD_CMD;
             gm_3dnr_update(s);
             s->running = false;
             return;
@@ -204,7 +216,8 @@ static void gm_3dnr_write(void *opaque, hwaddr off, uint64_t val,
                                 GM_3DNR_JOB_NS);
         }
         return;
-    case R_STATUS:
+    }
+    if (off == s->r_status) {
         /* write 1 clears the events; reset completes, DMA stops at once */
         s->regs[off / 4] &= ~(val & (STATUS_FRAME_DONE | STATUS_LIST_DONE |
                                      STATUS_BAD_CMD | STATUS_DMA_ACK));
@@ -256,7 +269,14 @@ static void gm_3dnr_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gm_3dnr_step, s);
+    s->r_src = s->ft3dnr200 ? R_SRC_ADDR : R_V1_SRC_ADDR;
+    s->r_dst = s->ft3dnr200 ? R_DST_ADDR : R_V1_DST_ADDR;
+    s->r_status = s->ft3dnr200 ? R_STATUS : R_V1_STATUS;
 }
+
+static const Property gm_3dnr_props[] = {
+    DEFINE_PROP_BOOL("ft3dnr200", Gm3dnrState, ft3dnr200, true),
+};
 
 static const VMStateDescription vmstate_gm_3dnr = {
     .name = TYPE_GM_3DNR,
@@ -277,6 +297,7 @@ static void gm_3dnr_class_init(ObjectClass *oc, const void *data)
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = gm_3dnr_realize;
+    device_class_set_props(dc, gm_3dnr_props);
     device_class_set_legacy_reset(dc, gm_3dnr_reset);
     dc->vmsd = &vmstate_gm_3dnr;
 }

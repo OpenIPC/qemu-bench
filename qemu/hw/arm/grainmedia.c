@@ -637,7 +637,12 @@ static void grainmedia_common_init(MachineState *machine,
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x96100000);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, gm_irq(gms, GM_IRQ_VCAP));
-    sysbus_create_simple("gm-3dnr", 0x9B700000, gm_irq(gms, GM_IRQ_3DNR));
+    dev = qdev_new("gm-3dnr");
+    /* the GM8139 platform's FT3DNR: the FT3DNR200's engine, fewer regs */
+    qdev_prop_set_bit(dev, "ft3dnr200", !c->gm8139);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x9B700000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, gm_irq(gms, GM_IRQ_3DNR));
     sysbus_create_simple("gm-scaler", 0x96200000,
                          gm_irq(gms, GM_IRQ_SCALER));
     dev = qdev_new("gm-h264e");

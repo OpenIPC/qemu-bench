@@ -74,12 +74,30 @@ differences, all in `gm8138s`:
   the FTNAND024's data port here.
 - **The ISP320**, at the ISP328's address, with the same driver API
   (`isp_plat_*`). The machine keeps the ISP328 model there, unverified
-  against the ISP320.
+  against the ISP320; both drivers wait on PMU 0x90 bit 0 (the ISP
+  clock's update request, `gm-pmu`).
+- **The FT3DNR** (`module/ft3dnr`), not the FT3DNR200: the same engine
+  and commands with a shorter register file -- source 0xCC, destination
+  0xD0, status 0xE0 (`gm-3dnr`, `ft3dnr200=off`). With the FT3DNR200's
+  layout the driver's write-1-to-clear of 0xE0 stays in the register, its
+  "invalid link list cmd" bit reads set and interrupt 42 never drops: the
+  console fills with millions of lines a minute.
 
 The camera's application (`jco_server`) wants an OmniVision OV4689 at
-I2C 0x36, which the sensor catalogue has no model of: its ISP set-up
-fails, the boot goes on, and the application runs with its encoder
-channels waiting for frames.
+I2C 0x36: `sensor=ov4689` (the catalogue's ID-only OmniVision part)
+passes `fisp_ov4689.ko`'s probe, and the graph runs: capture -> 3DNR ->
+scaler -> H.264, a 2688x1520 main stream and a 720x576 sub-stream in
+High profile (CABAC, `transform_8x8_mode_flag`), both of which ffmpeg
+decodes without an error. The picture is the capture's own (the OpenIPC
+logo and its dot): the ISP's digital twin is the OV2715's. Without the
+sensor the ISP set-up fails and the encoder gets no frames.
+
+The application reboots the camera when it finds the CPU too busy
+(`got BUG: cpu load is too high`, `REBOOT from calc_cpu_usage`). Without
+`-icount` the guest's clock is the host's, so the load it measures
+grows with the host's: on a loaded host it reboots within minutes. Run it
+with `-icount shift=0,sleep=on` (a 1 GHz FA726TE, time spent in the
+models not counted as the guest's): it streams for as long as it runs.
 
 ## Memory map
 
@@ -223,15 +241,21 @@ video graph.
 A GM8138S camera's dump boots the same way on `gm8138s`:
 
 ```bash
-./qemu-src/build/qemu-system-arm -M gm8138s,flash-file=dump.bin \
-    -nographic -serial mon:stdio -nic user
+./qemu-src/build/qemu-system-arm -M gm8138s,flash-file=dump.bin,sensor=ov4689 \
+    -icount shift=0,sleep=on -nographic -serial mon:stdio \
+    -nic user,net=<its LAN>/24,hostfwd=tcp::8554-<its address>:554
 ```
 
 Its nsboot (`MP SPI-NOR Bootstrap`, "3 bytes mode"), U-Boot 2013.01-svn67,
 the 3.3.0 kernel (`CPU: FA7 [66057261]`, `IC: GM8138, version: 0x1`, the
-L2 cache on) and `grain-media login:`, then the vendor modules and
-application: without an OV4689 the ISP set-up fails and the encoder gets
-no frames. That U-Boot saves its environment four times on every boot.
+L2 cache on) and `grain-media login:`, then the vendor modules and the
+application, encoding both streams. That U-Boot saves its environment
+four times on every boot. The application keeps the address its
+configuration gives it (the console's `eth0 (our ip)` line: put QEMU's
+user network on that subnet) and serves `rtsp://.../stream1` and
+`/stream2` on port 554 behind Basic authentication with its owner's
+credentials, so a dump is checked through `-global gm-h264e.dump=DIR`
+instead: the files are what the application streams.
 
 ## Devices
 
@@ -365,7 +389,9 @@ back. Every engine it waits on is modelled, from the SDK's drivers:
   jump, end of job, stop). The first job is fired; later ones are queued
   by turning the stop command the engine waits on into the next job's
   status slot. Each job copies the source frame to the destination and
-  sets its status slot's bit 0 and 0x208 bits 3 / 7.
+  sets its status slot's bit 0 and 0x208 bits 3 / 7. `ft3dnr200=off` is
+  the GM8139 platform's FT3DNR: source / destination / status at 0xCC /
+  0xD0 / 0xE0.
 - **`gm-scaler` (scaler300)** runs the dummy job in its registers, then
   the list at 0x40000 + 0x1A8 (status, byte-enabled register writes, job
   end, continue, chain end), scaling UYVY nearest-neighbour or filling the
@@ -393,6 +419,15 @@ back. Every engine it waits on is modelled, from the SDK's drivers:
   ME_REF (0x108 / 0x10C) by the next picture. A slice header the model
   cannot follow falls back to the old coding (I_PCM where the picture
   changed, P_Skip elsewhere). B slices skip every macroblock.
+  A PPS with `transform_8x8_mode_flag` (High profile: the GM8138S
+  camera's) gets a `transform_size_8x8_flag` (always 0) after every
+  inter macroblock's coded_block_pattern with luma, and its scaling lists
+  are used; without the flag in the slice data the decoder reads one bin
+  the coder never wrote and loses the rest of the picture.
+  A slice is coded from a timer that fires at once, not inside the CMD0
+  write: the vCPU goes on to its idle loop while the main loop codes, as
+  it would while the engine works, instead of seeing a 2688x1520 slice's
+  host time as its own.
   STS1 reports the byte count the driver uses as the frame size, STS2 the
   slice-done interrupt (write 1 to clear). STS0's idle bits end the
   probe's DMA-stop poll. `-global gm-h264e.dump=DIR` saves the streams,

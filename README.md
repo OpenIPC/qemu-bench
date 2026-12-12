@@ -459,7 +459,7 @@ to the file. See docs/fullhan.md, footnote 6.
 | `gm8135s` | FA626TE (ARMv5TE), 64 MB in package | FTINTC030 | 3.3.0 OpenIPC | yes |
 | `gm8136` | FA626TE (ARMv5TE), 128 MB | FTINTC030 | 3.3.0 vendor (H.264 over RTSP), OpenIPC | yes |
 | `gm8136s` | FA626TE (ARMv5TE), 128 MB in package | FTINTC030 | — | —¹ |
-| `gm8138s` | FA726TE (ARMv5TE), 128 MB | FTINTC030 | 3.3.0 vendor (its application, no sensor) | by hand³ |
+| `gm8138s` | FA726TE (ARMv5TE), 128 MB | FTINTC030 | 3.3.0 vendor (H.264 High profile, main and sub-stream) | by hand³ |
 | `gm8126` | FA626TE (ARMv5TE), 128 MB | FTINTC010 | 2.6.28 vendor (MPEG-4 over RTSP, H.264), 7.3 OpenIPC | by hand² |
 
 ² Vendor firmware from a private dump, and OpenIPC's U-Boot, kernel and root
@@ -467,7 +467,9 @@ filesystem: neither can be fetched by CI, which runs the register tests
 (`qemu/tests/test-grainmedia-gm8126.py`) only.
 
 ³ A GM8138S camera's dump, private: nsboot, U-Boot, the vendor kernel and
-its application. CI runs the register tests (`qemu/tests/test-grainmedia.py`).
+its application, whose two H.264 streams decode without errors
+(`sensor=ov4689`, `-icount shift=0,sleep=on`). CI runs the register tests
+(`qemu/tests/test-grainmedia.py`).
 
 Grain Media's camera SoCs, in `hw/arm/grainmedia.c`: a Faraday FA626TE
 (QEMU's ARM926 with the FA626TE's ID) among Faraday peripherals -- FTINTC030,
@@ -496,8 +498,8 @@ OpenIPC's `gm8136` and `gm8135` releases boot with `-kernel`
 (`qemu-boot/test-grainmedia-boot.sh`) to a login prompt with a DHCP lease
 and the JFFS2 overlay on the NOR. `gm8138s` is the SDK's GM8139 platform:
 an FA726TE, its own chip ID and boot straps, an FTL2CC031 L2 cache and
-one SD host; a GM8138S camera's dump boots from its nsboot to the vendor
-application. Map, boot chain and devices are in
+one SD host, its own FT3DNR; a GM8138S camera's dump boots from its
+nsboot to the vendor application's High-profile H.264 streams. Map, boot chain and devices are in
 [docs/grainmedia.md](docs/grainmedia.md).
 
 ### Ambarella S3L (`qemu-system-arm`)
