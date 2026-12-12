@@ -226,6 +226,9 @@ def run(qemu, work):
         f.seek(PPB * STRIDE)
         check(f.read(8) == b'\xff' * 8,
               'a BLOCK ERASE is written back to the image (persists)')
+        f.seek((PPB + 2) * STRIDE + PAGE + 4)
+        check(f.read(2) == b'\x5a\xa5',
+              'a spare-area PROGRAM is written back to the image (persists)')
 
     # the defaults: the AX620U board's part, a flat file of data only
     flat = os.path.join(work, 'flat.bin')
@@ -249,6 +252,17 @@ def run(qemu, work):
               'defaults: program keeps to the page\'s data, not the next page')
     finally:
         q.close()
+    # flat image on disk: the program persisted at the page's data, and did
+    # not write past the page end into the next page (no spare area to spill).
+    with open(flat, 'rb') as f:
+        # only the two in-page bytes land; 0x33 0x44 are past the page's data
+        # (a flat image has no spare to hold them) and are dropped.
+        f.seek(PPB * PAGE + PAGE - 2)
+        check(f.read(2) == b'\x11\x22',
+              'defaults: a flat-image PROGRAM is written back (persists)')
+        f.seek((PPB + 1) * PAGE)
+        check(f.read(2) == b'\xff\xff',
+              'defaults: nothing spilled past the page into the erased next page')
 
     with open(flash, 'ab') as f:
         f.write(b'\xff' * 100)
