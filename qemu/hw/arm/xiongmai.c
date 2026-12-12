@@ -280,8 +280,8 @@ static XmSoCConfig xm53x_v2_base(const char *desc)
     c.timer_latch = true;
     /* xm_usb0.ko's "dwc2" platform device: the DWC2 OTG core at
      * 0x50300000, IRQ 76 (SPI 44), where XM530 had the SDIO controller;
-     * the Wi-Fi of these boards is a USB dongle (atbm, xm713g.ko).  Only
-     * XM533 keeps an SDIO slot, at 0x50200000. */
+     * the Wi-Fi of these boards is a USB dongle (atbm, xm713g.ko), or an
+     * SDIO card on the second SDHCI, at 0x50200000 (the machines below). */
     c.num_sdhci = 1;
     c.usb_base = 0x50300000;
     c.usb_irq = 44;
@@ -339,6 +339,11 @@ static const XmSoCConfig *xm530v200_config(void)
     if (!c.desc) {
         c = xm53x_v2_base("Xiongmai XM530V200 / XM550V200 "
                           "(2x Cortex-A5 stand-in A9, GIC, uMCTL2)");
+        /* SDIO1 as on XM533 (sdio1_sd.ko of the X2S-WR-BL, wifi_pdn.ko
+         * of the X4-WEQ): -drive if=sd,index=1 or wifi-slot=1 */
+        c.num_sdhci = 2;
+        c.sdhci_bases[1] = 0x50200000;
+        c.sdhci_irqs[1] = 42;
         /* 128 MiB: the loader script's MEM_ALL, Linux mem=63M and the MMZ
          * from 0x83F00000 to the top */
         c.ram_size_default = 128 * MiB;
@@ -586,6 +591,10 @@ static const XmSoCConfig *xm535_config(void)
     if (!c.desc) {
         c = xm53x_v2_base("Xiongmai XM535 "
                           "(Cortex-A5 stand-in A9, GIC, uMCTL2)");
+        /* SDIO1, the X4C-WER-A's Wi-Fi slot (its wifi_pdn.ko) */
+        c.num_sdhci = 2;
+        c.sdhci_bases[1] = 0x50200000;
+        c.sdhci_irqs[1] = 42;
         /* The X6E-WEQ board's reset key (Sofia's Device json: Key=95),
          * active low: low at boot makes Sofia reboot to factory reset. */
         c.num_gpio_high = 1;
@@ -710,6 +719,8 @@ typedef struct XmMachineState {
     Object *ahd0;               /* the first AHD receiver, for the VI */
     uint32_t sensor_ext;        /* 0x801e, 0x1ff: the model's default */
     uint32_t timer_clock;       /* SP804 Hz (SP805 / 256); 0: the SoC's */
+    int32_t wifi_slot;          /* with wifi_slot_set: SDHCI with an SDIO card */
+    bool wifi_slot_set;
 } XmMachineState;
 
 #define XM_MACHINE(obj) ((XmMachineState *)(obj))
@@ -831,6 +842,24 @@ static void xm_machine_set_timer_clock(Object *obj, Visitor *v,
                                        Error **errp)
 {
     visit_type_uint32(v, name, &XM_MACHINE(obj)->timer_clock, errp);
+}
+
+static void xm_machine_get_wifi_slot(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    visit_type_int32(v, name, &XM_MACHINE(obj)->wifi_slot, errp);
+}
+
+static void xm_machine_set_wifi_slot(Object *obj, Visitor *v,
+                                     const char *name, void *opaque,
+                                     Error **errp)
+{
+    XmMachineState *s = XM_MACHINE(obj);
+
+    if (visit_type_int32(v, name, &s->wifi_slot, errp)) {
+        s->wifi_slot_set = true;
+    }
 }
 
 static void xm_machine_get_ahd_chips(Object *obj, Visitor *v,
@@ -1348,7 +1377,25 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         /* the first SD drive goes in the board's card slot */
         DriveInfo *di = drive_get(IF_SD, 0, n == c->sd_slot ? 0 :
                                   n == 0 ? c->sd_slot : n);
-        if (di) {
+        if (XM_MACHINE(machine)->wifi_slot_set &&
+            n == XM_MACHINE(machine)->wifi_slot) {
+            /*
+             * An SDIO card for the slot's host (xm_v200_sdio_wifi): the
+             * WS73 model stands in, the boards' SSV6020 is not modelled.
+             */
+            DeviceState *card;
+
+            if (!object_class_by_name("ws73-sdio")) {
+                error_report("wifi-slot: this build has no ws73-sdio");
+                exit(1);
+            }
+            card = qdev_new("ws73-sdio");
+            qemu_configure_nic_device(card, true, NULL);
+            object_property_add_child(OBJECT(machine), "sdio-card",
+                                      OBJECT(card));
+            qdev_realize_and_unref(card, qdev_get_child_bus(sd, "sd-bus"),
+                                   &error_fatal);
+        } else if (di) {
             DeviceState *card = qdev_new(TYPE_SD_CARD);
             qdev_prop_set_drive_err(card, "drive", blk_by_legacy_dinfo(di),
                                     &error_fatal);
@@ -1741,6 +1788,13 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
             "timer-clock", "the SP804 timers' clock in Hz, the SP805 " \
             "watchdog's that / 256 (default: the SoC's; 12000000 for " \
             "an XM535 image of 2021)");                              \
+        object_class_property_add(OBJECT_CLASS(mc), "wifi-slot",     \
+            "int32", xm_machine_get_wifi_slot,                       \
+            xm_machine_set_wifi_slot, NULL, NULL);                   \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "wifi-slot", "the SDHCI (0, 1) that gets an SDIO card in "  \
+            "place of an SD drive: a WS73 standing in for the boards' " \
+            "SSV6020");                                              \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, MACHINE, XmMachineState,        \
                             tag##_class_init, false,                  \
