@@ -374,9 +374,12 @@ static const XmSoCConfig *xm530v200_config(void)
         c.jpeg_base = 0x21100000;
         c.jpeg_irq = 46;
         {
-            static const int irqs[XM_ISP2_IRQS] = { 55, 56, 31, -1, -1, -1, -1, -1, 40 };
+            static const int irqs[XM_ISP2_IRQS] = { 55, 56, 31, -1, 36, -1, -1, -1, 40 };
             memcpy(c.isp2_irqs, irqs, sizeof(irqs));
         }
+        /* vi.ko's online store: one line, SPI 36, for every channel's
+         * stored and frame-start words */
+        c.isp2_store_one_line = true;
     }
     return &c;
 }
@@ -1526,6 +1529,9 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         }
         if (c->isp2_store_lines_by_event) {
             qdev_prop_set_uint32(isp, "store-lines", 0);
+        }
+        if (c->isp2_store_one_line) {
+            qdev_prop_set_uint32(isp, "store-lines", 1);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(isp), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, 0x30000000);

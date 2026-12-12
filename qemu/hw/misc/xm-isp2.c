@@ -194,7 +194,7 @@ struct XmIsp2State {
     uint64_t frames;
     bool end_phase;
     uint32_t phase;             /* quarter frames, see xm_isp2_frame */
-    uint32_t store_lines;       /* 0: one line per event, not per channel */
+    uint32_t store_lines;       /* 0: one line per event, 1: one for all */
     char *layout;
     const XmIsp2Layout *l;
     uint32_t *store;            /* the window the store blocks are in */
@@ -230,9 +230,12 @@ static void xm_isp2_update(XmIsp2State *s)
 
         stored |= e;
         started |= f;
-        if (s->store_lines) {
+        if (s->store_lines > 1) {
             qemu_set_irq(s->irq[IRQ_STORE0 + c], e || f);
         }
+    }
+    if (s->store_lines == 1) {
+        qemu_set_irq(s->irq[IRQ_STORE0], stored || started);
     }
     if (!s->store_lines) {
         /* XM533: a line per event, each walking every channel --
