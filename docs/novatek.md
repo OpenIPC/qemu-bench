@@ -5391,14 +5391,39 @@ status bit 8, a broken list bit 9). The work is `nvt-ai.c`'s NA51103
 variants: the CNN follows the rules measured bit-exact on NA51089
 silicon (round half away from zero at every stage, `CONV_SHIFT_ACC`, BN's
 conv bias in [59:48], the 16-bit saturation after the eltwise-out scale,
-the double rounding of 8-bit outputs, a 12-bit leaky slope); NUE2 writes
-B, G, R to its outputs 0, 1, 2 -- what the stock App's models' mean
-coefficients say -- with NA51089's bilinear corner-to-corner scaling.
+the double rounding of 8-bit outputs, a 12-bit leaky slope); NUE2
+follows what an NT98332 does, measured byte for byte with
+OpenIPC/opennovatek's `tools/nue2_run` (its `docs/ai.md`, "NUE2 on
+silicon": random NV12 from 32x16 to 1920x1080, scaled down, up and mixed):
+
+- RGB at the input's size, each chroma sample for its 2x2 pixels, with a
+  12-bit matrix (u = U - 128, v = V - 128, each clamped to 0..255):
+  R = Y + ((12u + 5733v + 2048) >> 12), G = Y + ((-1409u - 2938v + 2048)
+  >> 12), B = Y + ((7259u - 26v + 2048) >> 12); outputs 0, 1, 2 are R, G,
+  B (the stock face detector's means, `0x060` = `0x67747B`, are
+  ImageNet's R, G, B);
+- then each plane scaled, rows first (rounded to 8 bits), then columns,
+  by the rate registers, not the sizes: `0x048` the down rate (the step's
+  integer part less one; x bits 6..0, y 14..8), `0x04C` the step's 16-bit
+  fraction (x 15..0, y 31..16), as the vendor's
+  `vendor_ais_update_1st_layer_parm` computes them from (in - 1) / (out -
+  1); an upscale's axis sets its function bit (24 x, 25 y) and its step is
+  the fraction alone. Output o takes p = o x step (16.16), samples p >> 16
+  and the next, weight w = (p & 0xFFFF) >> 8: (a(256 - w) + bw + 128) >> 8,
+  but at w = 128 the sum halved with its low bit cleared when it is odd;
+- then the mean (`0x060` byte n for output n), signed or unsigned clamp.
+
+Without its function bit an upscale's down rate (-1, so 127) walks off
+the input and the silicon's list never ends (open_kdrv_ai's timeout
+resets the engine); the model logs it and writes nothing. These rules
+replace the earlier assumptions (B, G, R; NA51089's corner-to-corner
+scaling worked out from the sizes; an 8-bit matrix), so under them
+pictures differ from what the earlier model gave.
 Convolutions sum 32-bit partial products exactly; the stock App's person
 detector (75 layers, 3.2 GMAC) takes about 1 s of host time a picture,
 its face detector about 0.55 s. With OpenIPC's open_kdrv_ai /
-open_kflow_ai and tools/ai_run, both detectors' output tensors are
-byte-identical to a numpy implementation of the same rules. NUE2's YUV
+open_kflow_ai and tools/ai_run, both detectors' output tensors were
+byte-identical to a numpy implementation of the earlier rules. NUE2's YUV
 mode 1 (function register bit 21, what the AHB80N04R-MH-V3's
 libvendor_ai sets for its pictures; the NT9832x SDK calls it NV21) reads
 V before U. That is the platform's own YUV420: the NT9832x SDK's

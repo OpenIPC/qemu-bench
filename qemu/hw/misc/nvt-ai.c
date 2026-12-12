@@ -468,6 +468,8 @@ void nvt_ai_nue_run(const uint32_t *regs, NvtAiWrites *wl)
 #define NUE2_IN_LOFS0       0x024
 #define NUE2_OUT_LOFS0      0x030
 #define NUE2_IN_SIZE        0x044
+#define NUE2_SCALE_RATE     0x048       /* down rates: x 6..0, y 14..8 */
+#define NUE2_SCALE_FACT     0x04C       /* step fractions: x 15..0, y 31..16 */
 #define NUE2_OUT_SIZE       0x058
 #define NUE2_SUB_SIZE       0x05C
 #define NUE2_SUB            0x060
@@ -478,6 +480,8 @@ void nvt_ai_nue_run(const uint32_t *regs, NvtAiWrites *wl)
 #define NUE2_UNSUPPORTED    (7u << 2)       /* pad, HSV, rotate */
 #define NUE2_OUT_SIGNED     (1u << 14)
 #define NUE2_SUB_PLANAR     (1u << 15)
+#define NUE2_SCALE_X_UP     (1u << 24)      /* NA51103: an upscale's axis */
+#define NUE2_SCALE_Y_UP     (1u << 25)
 
 
 static uint8_t clamp8(int v)
@@ -488,23 +492,62 @@ static uint8_t clamp8(int v)
 /*
  * NUE2 generations: NA51089's (the 528 layout: 11-bit widths, 12-bit
  * heights) and NA51103's (the NT98533 one, nue2_eng_int_reg.h: 13 bits
- * each).  Which output gets which colour is not in any SDK: NA51089's
- * model writes R, G, B to outputs 0, 1, 2; NA51103's B, G, R, which is
- * what its models' mean coefficients say (coefficient 0 is ImageNet's
- * blue mean, 104, in the stock App's face detector) and what puts the
- * colours in the order the first convolution reads them.  NA51103's
- * function register has a YUV mode (bits 21..23): 1 is NV21, V before U
- * in the chroma plane (the NT9832x SDK's kflow_ai_builtin.c sets it for
- * "YUV420_NV21" input, and the AHB80N04R-MH-V3's libvendor_ai for its
- * pictures); the other values are not known.
+ * each).  NA51089's model is the assumptions above, R, G, B to outputs
+ * 0, 1, 2.  NA51103's is what an NT98332 does, measured byte for byte
+ * (OpenIPC/opennovatek docs/ai.md, "NUE2 on silicon": random NV12 from
+ * 32x16 to 1920x1080, scaled down, up and mixed):
+ *  - RGB at the input's size, each chroma sample for its 2x2 pixels, a
+ *    12-bit matrix (nue2_rgb103); outputs 0, 1, 2 are R, G, B (the stock
+ *    face detector's means, 0x060 = 0x67747B, are ImageNet's R, G, B);
+ *  - then each plane scaled, rows first (rounded to 8 bits), then
+ *    columns: the step is the engine's rate registers, not the sizes --
+ *    0x048 the down rate (the step's integer part less one), 0x04C its
+ *    16-bit fraction, as the vendor's vendor_ais_update_1st_layer_parm
+ *    computes them; an upscale's axis has its function bit (24 x, 25 y)
+ *    and a step of the fraction alone.  Output o is at p = o x step
+ *    (16.16), between samples p >> 16 and the next, weight (p & 0xFFFF)
+ *    >> 8, rounded -- but at a weight of exactly 128 the sum halved with
+ *    its low bit cleared when odd (nue2_lerp103);
+ *  - then the mean, the scale-shift and the clamp as above.
+ * Without the upscale bit the down rate's step overruns the input and
+ * the silicon's list never ends; the model logs it and writes nothing.
+ * NA51103's function register has a YUV mode (bits 21..23): 1 is NV21, V
+ * before U in the chroma plane (the NT9832x SDK's kflow_ai_builtin.c sets
+ * it for "YUV420_NV21" input, and the AHB80N04R-MH-V3's libvendor_ai for
+ * its pictures; measured); the other values are not known.
  */
 typedef struct {
     uint32_t wmask, hmask, max;
-    bool bgr, yuv_mode;
+    bool yuv_mode, measured;
 } Nue2Var;
 
 static const Nue2Var nue2_na51089 = { 0x7FF, 0xFFF, 2048, false, false };
 static const Nue2Var nue2_na51103 = { 0x1FFF, 0x1FFF, 8192, true, true };
+
+/* NA51103's YUV to RGB: 12-bit coefficients, rounded */
+static void nue2_rgb103(uint8_t *dst, int yy, int u, int v)
+{
+    dst[0] = clamp8(yy + ((12 * u + 5733 * v + 2048) >> 12));
+    dst[1] = clamp8(yy + ((-1409 * u - 2938 * v + 2048) >> 12));
+    dst[2] = clamp8(yy + ((7259 * u - 26 * v + 2048) >> 12));
+}
+
+/* NA51103's interpolation between two samples */
+static int nue2_lerp103(int a, int b, unsigned w)
+{
+    int s = a + b;
+
+    if (w == 128) {
+        return (s >> 1) & ~(s & 1);
+    }
+    return (a * (256 - (int)w) + b * (int)w + 128) >> 8;
+}
+
+/* an axis's step from NA51103's rate registers (16.16) */
+static uint32_t nue2_step103(uint32_t rate, uint32_t fact, bool up)
+{
+    return (up ? 0 : ((rate & 0x7F) + 1) << 16) | (fact & 0xFFFF);
+}
 
 #define NUE2_YUV_MODE(f)    (((f) >> 21) & 7)
 /* a job's pictures in host memory at most (a 4096x4096 in and out: 96 MiB) */
@@ -526,7 +569,8 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
     bool sign = func & NUE2_OUT_SIGNED;
     g_autofree uint8_t *rgb = NULL, *mean = NULL, *line = NULL;
     g_autofree uint8_t *uvl = NULL, *outl = NULL;
-    uint32_t x, y;
+    g_autofree int *vline = NULL;
+    uint32_t x, y, xstep = 0, ystep = 0;
     unsigned yuv_mode = nv->yuv_mode ? NUE2_YUV_MODE(func) : 0;
 
     if ((func & NUE2_UNSUPPORTED) || (fmt != 0 && fmt != 3) ||
@@ -569,6 +613,10 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
                 int yy = line[x], u = uvl[(x & ~1u) | yuv_mode] - 128;
                 int v = uvl[(x & ~1u) | !yuv_mode] - 128;
 
+                if (nv->measured) {
+                    nue2_rgb103(dst + 3 * x, yy, u, v);
+                    continue;
+                }
                 /* full-range BT.601 */
                 dst[3 * x] = clamp8(yy + ((359 * v + 128) >> 8));
                 dst[3 * x + 1] = clamp8(yy - ((88 * u + 183 * v + 128) >> 8));
@@ -604,10 +652,25 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
             }
         }
     }
+    if (nv->measured) {
+        xstep = nue2_step103(R(NUE2_SCALE_RATE), R(NUE2_SCALE_FACT),
+                             func & NUE2_SCALE_X_UP);
+        ystep = nue2_step103(R(NUE2_SCALE_RATE) >> 8, R(NUE2_SCALE_FACT) >> 16,
+                             func & NUE2_SCALE_Y_UP);
+        if (((uint64_t)(ow - 1) * xstep) >> 16 >= iw ||
+            ((uint64_t)(oh - 1) * ystep) >> 16 >= ih) {
+            qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: NUE2 %ux%u to %ux%u: "
+                          "steps 0x%x, 0x%x overrun the input (an upscale "
+                          "without its function bit?), not run\n", iw, ih,
+                          ow, oh, xstep, ystep);
+            return;
+        }
+        vline = g_malloc((size_t)iw * sizeof(*vline));
+    }
     outl = g_malloc(ow);
     for (c = 0; c < 3; c++) {
         /* the output this colour goes to */
-        unsigned oc = nv->bgr ? 2 - c : c;
+        unsigned oc = c;
         uint32_t lofs = R(NUE2_OUT_LOFS0 + 4 * oc) & 0x1FFFF;
         hwaddr oa = R(NUE2_OUT0 + 4 * oc) & 0x7FFFFFFF;
 
@@ -623,17 +686,39 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
             uint32_t y0 = fy >> 16, y1 = MIN(y0 + 1, ih - 1);
             uint32_t ay = fy & 0xFFFF;
 
+            if (nv->measured) {         /* the row first, to 8 bits */
+                uint32_t p = y * ystep;
+
+                y0 = p >> 16;
+                y1 = MIN(y0 + 1, ih - 1);
+                for (x = 0; x < iw; x++) {
+                    vline[x] = nue2_lerp103(rgb[((size_t)y0 * iw + x) * 3 + c],
+                                            rgb[((size_t)y1 * iw + x) * 3 + c],
+                                            (p & 0xFFFF) >> 8);
+                }
+            }
             for (x = 0; x < ow; x++) {
-                uint64_t fx = ow > 1 ? (uint64_t)x * ((iw - 1) << 16) /
-                                       (ow - 1) : 0;
-                uint32_t x0 = fx >> 16, x1 = MIN(x0 + 1, iw - 1);
-                uint32_t ax = fx & 0xFFFF;
-                const uint8_t *r0 = rgb + (size_t)y0 * iw * 3 + c;
-                const uint8_t *r1 = rgb + (size_t)y1 * iw * 3 + c;
-                uint64_t top = r0[3 * x0] * (0x10000 - ax) + r0[3 * x1] * ax;
-                uint64_t bot = r1[3 * x0] * (0x10000 - ax) + r1[3 * x1] * ax;
-                int64_t v = (top * (0x10000 - ay) + bot * ay + (1ull << 31))
-                            >> 32;
+                int64_t v;
+
+                if (nv->measured) {
+                    uint32_t p = x * xstep, x0 = p >> 16;
+
+                    v = nue2_lerp103(vline[x0], vline[MIN(x0 + 1, iw - 1)],
+                                     (p & 0xFFFF) >> 8);
+                } else {
+                    uint64_t fx = ow > 1 ? (uint64_t)x * ((iw - 1) << 16) /
+                                           (ow - 1) : 0;
+                    uint32_t x0 = fx >> 16, x1 = MIN(x0 + 1, iw - 1);
+                    uint32_t ax = fx & 0xFFFF;
+                    const uint8_t *r0 = rgb + (size_t)y0 * iw * 3 + c;
+                    const uint8_t *r1 = rgb + (size_t)y1 * iw * 3 + c;
+                    uint64_t top = r0[3 * x0] * (0x10000 - ax) +
+                                   r0[3 * x1] * ax;
+                    uint64_t bot = r1[3 * x0] * (0x10000 - ax) +
+                                   r1[3 * x1] * ax;
+
+                    v = (top * (0x10000 - ay) + bot * ay + (1ull << 31)) >> 32;
+                }
 
                 if (func & NUE2_SUB_EN) {
                     if (mean) {
