@@ -5397,7 +5397,8 @@ OpenIPC/opennovatek's `tools/nue2_run` (its `docs/ai.md`, "NUE2 on
 silicon": random NV12 from 32x16 to 1920x1080, scaled down, up and mixed):
 
 - RGB at the input's size, each chroma sample for its 2x2 pixels, with a
-  12-bit matrix (u = U - 128, v = V - 128, each clamped to 0..255):
+  12-bit matrix (u = U - 128, v = V - 128, signed; each of R, G, B
+  clamped to 0..255):
   R = Y + ((12u + 5733v + 2048) >> 12), G = Y + ((-1409u - 2938v + 2048)
   >> 12), B = Y + ((7259u - 26v + 2048) >> 12); outputs 0, 1, 2 are R, G,
   B (the stock face detector's means, `0x060` = `0x67747B`, are
