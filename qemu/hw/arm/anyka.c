@@ -110,6 +110,13 @@ static const AkSoCConfig ak3918ev200_soc = {
     .usb_host           = true,
     /* 80 pins: SPI0's WP and HOLD are not bonded out (OpenIPC/linux#409) */
     .spi0_no_quad       = true,
+    /*
+     * The IR-cut coil on ircut_a 42 / ircut_b 41, as OpenIPC's EV200 device
+     * tree (ak3918en080_v200.dts, Yoosee AK3918EN08V200) names them and the
+     * Yoosee stock firmware's ioremap_ircut=00042 agrees.  Which of the two
+     * takes the filter out is not known; 42 does here.
+     */
+    .ircut_gpio         = { 42, 41 },
 };
 
 /* AnyCloud39EV300: mach-ak39 cpu.c AKCPU_VALUE for all three parts. */
@@ -268,6 +275,7 @@ struct AkMachineState {
     uint32_t flash_jedec;
     char *sensor;
     char *sensor_reset;
+    char *ircut_gpios;
 };
 
 static char *ak_machine_get_sensor(Object *obj, Error **errp)
@@ -302,6 +310,28 @@ static void ak_machine_set_sensor_reset(Object *obj, const char *value,
     }
     g_free(s->sensor_reset);
     s->sensor_reset = g_strdup(value);
+}
+
+static char *ak_machine_get_ircut_gpios(Object *obj, Error **errp)
+{
+    return g_strdup(AK_MACHINE(obj)->ircut_gpios);
+}
+
+static void ak_machine_set_ircut_gpios(Object *obj, const char *value,
+                                       Error **errp)
+{
+    AkMachineState *s = AK_MACHINE(obj);
+    unsigned a, b;
+    char end;
+
+    if (strcmp(value, "none") &&
+        (sscanf(value, "%u,%u%c", &a, &b, &end) != 2 || a >= 96 || b >= 96 ||
+         a == b)) {
+        error_setg(errp, "ircut-gpios: OUT,IN (two GPIOs 0..95), or none");
+        return;
+    }
+    g_free(s->ircut_gpios);
+    s->ircut_gpios = g_strdup(value);
 }
 
 static char *ak_machine_get_flash_file(Object *obj, Error **errp)
@@ -530,7 +560,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     MemoryRegion *bootrom = g_new(MemoryRegion, 1);
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
-    DeviceState *sysctrl, *irqc, *l2, *dev;
+    DeviceState *sysctrl, *irqc, *l2, *dev, *gpio;
     DeviceState *spi[2] = { NULL, NULL };
     DeviceState *sensor = NULL;
     int reset_gpio;
@@ -794,6 +824,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     sysbus_create_simple("ak-ddrc", AK_DDRC_BASE, NULL);
     dev = sysbus_create_simple("ak-gpio", AK_GPIO_BASE,
                                qdev_get_gpio_in(irqc, AK_IRQ_GPIO));
+    gpio = dev;
     if (c->flash_cs_gpio >= 0) {
         qdev_connect_gpio_out(dev, c->flash_cs_gpio,
                               qdev_get_gpio_in_named(spi[0], "cs-gpio", 0));
@@ -830,6 +861,20 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, 0x20000000);
         sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
                            qdev_get_gpio_in(irqc, AK_IRQ_ISP));
+
+        /* the IR-cut coil, out side then in side (ak-isp.c) */
+        int ircut[2] = { c->ircut_gpio[0], c->ircut_gpio[1] };
+
+        if (ams->ircut_gpios) {
+            ircut[0] = ircut[1] = 0;
+            sscanf(ams->ircut_gpios, "%d,%d", &ircut[0], &ircut[1]);
+        }
+        if (ircut[0] != ircut[1]) {
+            for (int i = 0; i < 2; i++) {
+                qdev_connect_gpio_out(gpio, ircut[i],
+                                      qdev_get_gpio_in_named(isp, "ircut", i));
+            }
+        }
     }
     if (c->adda) {
         /*
@@ -986,6 +1031,12 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor-reset",
         "the GPIO wired to the sensor's active-low reset (AK3918EV300 "
         "default 79, the PE3020-W's), or none");
+    object_class_property_add_str(oc, "ircut-gpios",
+        ak_machine_get_ircut_gpios, ak_machine_set_ircut_gpios);
+    object_class_property_set_description(oc, "ircut-gpios",
+        "EV200, AK3918EV300: the GPIOs of the IR-cut filter's coil, the side "
+        "that takes it out then the side that puts it back (EV200 default "
+        "42,41), or none");
 }
 
 static const TypeInfo ak_machine_info = {

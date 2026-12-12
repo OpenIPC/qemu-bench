@@ -54,6 +54,9 @@ script plays the vendor drivers (docs/anyka.md):
     device NAKs is asked again, with no interrupt, for as long as REQPKT
     stands and the NAK limit is 0 (OpenIPC/linux#382), and a limit runs
     out into the NAK timeout;
+  - ak3918ev200's IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic#468):
+    one side high swings it out or in, both high moves nothing, a coil
+    left on past 400 ms is reported, and ircut-gpios refuses one pad twice;
   - outside qtest: a flash image smaller than an erase block is refused,
     machine state migrates to a file and back on five- and ten-timer
     parts, and a file-backed flash blocks migration.
@@ -61,6 +64,7 @@ script plays the vendor drivers (docs/anyka.md):
     python3 qemu/tests/test-anyka.py [--qemu PATH]
 """
 import argparse
+import json
 import atexit
 import os
 import re
@@ -1281,6 +1285,78 @@ def test_ev200_usb_nak(qemu):
         qt.close()
 
 
+def qom_get(path, obj, prop):
+    """qom-get over a -qmp unix: socket"""
+    m = socket.socket(socket.AF_UNIX)
+    m.settimeout(5)
+    m.connect(path)
+    f = m.makefile('rw', buffering=1)
+    f.readline()                                # the greeting
+    for c in ({'execute': 'qmp_capabilities'},
+              {'execute': 'qom-get',
+               'arguments': {'path': obj, 'property': prop}}):
+        f.write(json.dumps(c) + '\n')
+        f.flush()
+        while True:
+            r = json.loads(f.readline())
+            if 'return' in r or 'error' in r:
+                break
+    m.close()
+    return r.get('return', r.get('error'))
+
+
+def test_ev200_ircut(qemu):
+    print('ak3918ev200: the IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic'
+          '#468)')
+    mon = os.path.join(tempfile.mkdtemp(), 'qmp.sock')
+    qt = QTest(qemu, 'ak3918ev200',
+               ['-qmp', 'unix:%s,server=on,wait=off' % mon,
+                '-d', 'guest_errors,unimp'])
+    errlog = os.path.join(qt.dir, 'qemu.err')
+
+    def pos():
+        return qom_get(mon, '/machine/isp', 'ircut-pos')
+
+    def pulses():
+        return qom_get(mon, '/machine/isp', 'ircut-pulses')
+
+    def drive(a, b):
+        # 42 is bank 1 bit 10, 41 bank 1 bit 9: both outputs
+        qt.writel(GPIO + 0x0C + 4, (a << 10) | (b << 9))
+
+    try:
+        qt.writel(GPIO + 0x00 + 4, (1 << 10) | (1 << 9))
+        drive(0, 0)
+        check('the filter starts in', pos(), 'in')
+        drive(1, 0)
+        qt.step(150 * 1000000)
+        drive(0, 0)
+        check('42 high, 41 low: the filter swings out', (pos(), pulses()),
+              ('out', 1))
+        drive(1, 1)
+        qt.step(150 * 1000000)
+        drive(0, 0)
+        check('both high moves nothing', (pos(), pulses()), ('out', 1))
+        drive(0, 1)
+        qt.step(150 * 1000000)
+        drive(0, 0)
+        check('41 high, 42 low: back in', (pos(), pulses()), ('in', 2))
+        check('the pulse is logged', 'IR-cut in after a 150 ms pulse' in
+              open(errlog).read(), True)
+        drive(1, 0)
+        qt.step(500 * 1000000)
+        drive(0, 0)
+        check('a coil held past 400 ms is reported',
+              'energised for more than 400 ms' in open(errlog).read(), True)
+    finally:
+        qt.close()
+    out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=42,42',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check('ircut-gpios with one pad twice is refused',
+          'ircut-gpios' in out.stderr, True)
+
+
 def sfc_bank(qt, n, op, iface, length=0, addr=0, mask=0, match=0):
     b = SFC + 0x200 + 0x40 * n
     qt.writel(b + 0x00, op)
@@ -1427,6 +1503,7 @@ def main():
     test_uart_break(args.qemu, path)
     test_av130_uart_l2(args.qemu)
     test_ev200_usb_nak(args.qemu)
+    test_ev200_ircut(args.qemu)
     test_rejections_and_migration(args.qemu, tmp, path)
     print('%s: %d failure(s)' % ('FAIL' if failures else 'PASS', failures))
     sys.exit(1 if failures else 0)
