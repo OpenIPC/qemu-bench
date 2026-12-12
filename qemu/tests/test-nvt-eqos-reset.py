@@ -14,10 +14,14 @@ it found RPS 4 (suspended) and started over, every time: eth0 never came up.
 On the silicon the frames would be in the Rx FIFO, which the reset empties.
 
 No guest: QEMU runs under qtest and this script writes the registers.  The
-frames are slirp's ARP replies to requests sent with no Rx buffer posted.
-Two instances: in the first a buffer posted afterwards takes the queued
-reply (the control), in the second a software reset comes first and the
-buffer stays as written.  A QEMU built without slirp skips the test.
+frames are slirp's ARP replies.  Two requests go out with no Rx buffer
+posted, for two slirp addresses (the host and its DNS server), so two
+replies wait together and each buffer can be checked for the one it holds.
+A first buffer takes the host's reply: the frames are queued.  Then, in the
+control instance, a second buffer takes the DNS server's.  In the other a
+software reset comes first: the second buffer stays exactly as written, and
+a request sent after the reset is answered into it by the host, so Rx works
+again and what it got is new.  A QEMU built without slirp skips the test.
 
     python3 qemu/tests/test-nvt-eqos-reset.py [--qemu PATH]
 """
@@ -43,14 +47,15 @@ ST_SR = 1 << 0
 DESC, NDESC = 16, 4
 OWN, FD, LD = 1 << 31, 1 << 29, 1 << 28
 TXQ, RXQ = RAM + 0x0100_0000, RAM + 0x0100_1000
-TX_BUF, RX_BUF = RAM + 0x0100_2000, RAM + 0x0100_3000
+TX_BUF = RAM + 0x0100_2000
+RX_A, RX_B = RAM + 0x0100_3000, RAM + 0x0100_4000
 BUFLEN = 1536
 SENTINEL = bytes(range(256))
 
 # slirp's default network: the guest 10.0.2.15; slirp answers ARP for the
-# host, 10.0.2.2
+# host, 10.0.2.2, and its DNS server, 10.0.2.3
 GUEST_MAC = b'\x52\x54\x00\x12\x34\x56'
-HOST = bytes([10, 0, 2, 2])
+HOST, DNS = bytes([10, 0, 2, 2]), bytes([10, 0, 2, 3])
 
 
 def arp_request(target):
@@ -85,35 +90,67 @@ def start(q):
     q.writel(RDTP, RXQ + (NDESC - 1) * DESC)
 
 
-def run(qemu, reset):
+def is_reply(frame, sender):
+    """an ARP reply (ethertype 0x0806, opcode 2) from sender"""
+    return (frame[12:14] == b'\x08\x06' and frame[20:22] == b'\x00\x02' and
+            frame[28:32] == sender)
+
+
+def pump(q, cond, secs):
+    end = time.time() + secs
+    while time.time() < end:
+        if cond():
+            return True
+        q.readl(MAC_MCR)            # a round-trip pumps the main loop
+        time.sleep(0.02)
+    return cond()
+
+
+def run(qemu, reset, check):
     q = QTest(qemu, MACHINE, extra=('-nic', 'user'))
+    tag = 'reset' if reset else 'control'
+    sent = posted = 0
+
+    def send(target):
+        nonlocal sent
+        req = arp_request(target)
+        q.write(TX_BUF + sent * 64, req)
+        q.write(TXQ + sent * DESC, le32(TX_BUF + sent * 64) + le32(0) +
+                le32(len(req)) + le32(OWN | FD | LD | len(req)))
+        sent += 1
+        q.writel(TDTP, TXQ + sent * DESC)
+
+    def post(buf):
+        nonlocal posted
+        q.write(RXQ + posted * DESC, le32(buf) + le32(0) + le32(0) + le32(OWN))
+        posted += 1
+        q.writel(RDTP, RXQ + posted * DESC)
+
     try:
-        q.write(RX_BUF, SENTINEL)
+        q.write(RX_A, SENTINEL)
+        q.write(RX_B, SENTINEL)
         start(q)
-        # slirp answers inside the transmit: with no buffer, its reply waits
-        req = arp_request(HOST)
-        q.write(TX_BUF, req)
-        q.write(TXQ, le32(TX_BUF) + le32(0) + le32(len(req)) +
-                le32(OWN | FD | LD | len(req)))
-        q.writel(TDTP, TXQ + DESC)
-        for _ in range(10):
-            q.readl(MAC_MCR)
-            time.sleep(0.02)
-        if reset:
-            q.writel(DMA_MODE, SWR)
-            start(q)
-        # one buffer, and the tail past it
-        q.write(RXQ, le32(RX_BUF) + le32(0) + le32(0) + le32(OWN))
-        q.writel(RDTP, RXQ + DESC)
-        end = time.time() + 2.0
-        while time.time() < end:
-            if q.read(RX_BUF, 256) != SENTINEL:
-                break
-            q.readl(MAC_MCR)
-            time.sleep(0.02)
-        got = q.read(RX_BUF, 42)
-        return got != SENTINEL[:42] and got[12:14] == b'\x08\x06' and \
-            got[20:22] == b'\x00\x02' and got[28:32] == HOST
+        # slirp answers inside the transmit: with no buffer, both wait
+        send(HOST)
+        send(DNS)
+        post(RX_A)
+        check(pump(q, lambda: is_reply(q.read(RX_A, 42), HOST), 2.0),
+              '%s: the first reply waited and lands in the first buffer' % tag)
+        if not reset:
+            post(RX_B)
+            check(pump(q, lambda: is_reply(q.read(RX_B, 42), DNS), 2.0),
+                  'control: the second, queued with it, lands in the next')
+            return
+        q.writel(DMA_MODE, SWR)
+        start(q)
+        sent = posted = 0
+        post(RX_B)
+        pump(q, lambda: q.read(RX_B, 256) != SENTINEL, 1.0)
+        check(q.read(RX_B, 256) == SENTINEL,
+              'reset: the second reply is gone, the next buffer is as written')
+        send(HOST)
+        check(pump(q, lambda: is_reply(q.read(RX_B, 42), HOST), 2.0),
+              'reset: Rx works after it, a new request is answered into it')
     finally:
         q.close()
 
@@ -133,10 +170,8 @@ def main():
         print(('ok   ' if ok else 'FAIL ') + what)
         fails += not ok
 
-    check(run(a.qemu, reset=False),
-          'control: the reply queued with no buffer lands in the next one')
-    check(not run(a.qemu, reset=True),
-          'a DMA software reset drops it: the buffer posted after stays empty')
+    run(a.qemu, False, check)
+    run(a.qemu, True, check)
 
     print('=== %s: nvt-eqos reset ===' % ('FAIL' if fails else 'PASS'))
     return 1 if fails else 0
