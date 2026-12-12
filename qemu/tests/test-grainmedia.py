@@ -1234,6 +1234,18 @@ def test_gm8138s(qemu, path):
     finally:
         qt.close()
 
+    big = os.path.join(os.path.dirname(path), 'nor32.bin')
+    with open(big, 'wb') as f:
+        f.truncate(32 * 1024 * 1024)
+    qt = QTest(qemu, 'gm8138s',
+               ['-drive', 'if=mtd,format=raw,file=' + big])
+    try:
+        check('a 32 MiB -drive if=mtd NOR: 4-byte addresses (7 clear)',
+              qt.readl(PMU + 0x04), (1 << 23) | (1 << 22))
+    finally:
+        qt.close()
+        os.unlink(big)
+
 
 def test_machines(qemu):
     print('machines')

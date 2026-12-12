@@ -229,7 +229,7 @@ The application streams the encoded video over RTSP. It gives itself
 ```bash
 ./qemu-src/build/qemu-system-arm -M gm8136,flash-file=dump.bin,sensor=ov2715 \
     -nographic -serial mon:stdio \
-    -nic user,net=192.168.1.0/24,host=192.168.1.2,hostfwd=tcp::8554-192.168.1.209:554
+    -nic user,net=192.168.1.0/24,host=192.168.1.2,hostfwd=tcp:127.0.0.1:8554-192.168.1.209:554
 ffplay -rtsp_transport tcp rtsp://admin:admin@127.0.0.1:8554/ch0
 ```
 
@@ -243,7 +243,7 @@ A GM8138S camera's dump boots the same way on `gm8138s`:
 ```bash
 ./qemu-src/build/qemu-system-arm -M gm8138s,flash-file=dump.bin,sensor=ov4689 \
     -icount shift=0,sleep=on -nographic -serial mon:stdio \
-    -nic user,net=<its LAN>/24,hostfwd=tcp::8554-<its address>:554
+    -nic user,net=<its LAN>/24,hostfwd=tcp:127.0.0.1:8554-<its address>:554
 ```
 
 Its nsboot (`MP SPI-NOR Bootstrap`, "3 bytes mode"), U-Boot 2013.01-svn67,

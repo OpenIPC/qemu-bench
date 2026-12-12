@@ -577,8 +577,8 @@ static void gm_dmac_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_gm_dmac_chan = {
     .name = "gm-dmac-chan",
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 1,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ccr, GmDmacChan),
         VMSTATE_UINT32(cfg, GmDmacChan),
@@ -586,7 +586,6 @@ static const VMStateDescription vmstate_gm_dmac_chan = {
         VMSTATE_UINT32(dst, GmDmacChan),
         VMSTATE_UINT32(llp, GmDmacChan),
         VMSTATE_UINT32(cyc, GmDmacChan),
-        VMSTATE_UINT32(burst_left, GmDmacChan),
         VMSTATE_END_OF_LIST()
     }
 };

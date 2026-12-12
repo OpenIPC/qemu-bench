@@ -490,6 +490,8 @@ static void grainmedia_common_init(MachineState *machine,
             g_error_free(gerr);
             exit(1);
         }
+    } else if (drive_get(IF_MTD, 0, 0)) {
+        img_len = blk_getlength(blk_by_legacy_dinfo(drive_get(IF_MTD, 0, 0)));
     }
 
     /*

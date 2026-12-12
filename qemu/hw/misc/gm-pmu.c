@@ -23,9 +23,10 @@
  *                 PLL2 / 3, PLL2 / 4), 22 the CPU from PLL2
  *   0x34 PLL2/3   PLL2 as PLL1's low half, PLL3 in bits 26:20 / 31:27
  *   0x90 ISP clock the sensor clock's divider (31:16) and enables; bit
- *                 0 asks for the setting to be applied and reads 1
- *                 until it is -- fisp328's / fisp320's
- *                 isp_plat_ispclk_onoff() and _set_pwm() wait for it
+ *                 0 asks for the setting to be applied, which here
+ *                 happens at once, so it reads 0 -- fisp328's /
+ *                 fisp320's isp_plat_ispclk_onoff() and _set_pwm()
+ *                 wait for it
  *
  * nsboot changes the CPU clock by writing PLL1, setting PMODE bit 2 and
  * waiting in WFI for interrupt 8, whose handler clears the status bit;
