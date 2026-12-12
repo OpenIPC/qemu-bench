@@ -478,6 +478,14 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-gmac-rx.py']
         run: python3 qemu/tests/test-hisi-gmac-rx.py
 
+      # nvt-eqos: frames held for want of an Rx buffer are the FIFO's, and
+      # a DMA software reset drops them.  Kept, they flooded the Novatek
+      # kernel's fresh ring after U-Boot's network console, and its init
+      # restarted for ever on the suspended receive process.
+      - name: EQoS software reset drops the frames waiting for a buffer
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-nvt-eqos-reset.py']
+        run: python3 qemu/tests/test-nvt-eqos-reset.py
+
       # The Ambarella S3L models driven over qtest the way the vendor kernel
       # drives them: the scratchpad that names the pending line, timers,
       # the PLL rates, the I2C conversation with the OV4689, and NAND on
