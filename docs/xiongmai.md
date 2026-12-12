@@ -240,7 +240,8 @@ U-Boots and kernels:
   `wifi-slot=N` puts an SDIO card on SDHCI N instead of an SD drive, for
   OpenIPC's `xm_v200_sdio_wifi`: the WS73 model (12d1:0073) stands in, as
   the boards' SSV6020 (5653:2060) is not modelled. The host enumerates it
-  (`new SDIO card at address 0001`); no driver binds.
+  (`new SDIO card at address 0001`); no driver binds. An SD drive for the same
+  SDHCI is refused, as is a slot the SoC does not have.
 
   Sofia comes up, finds no sensor or Wi-Fi card, and after a while reboots
   the camera itself (`xmsfc_shutdown`, `Restarting system.`). The machine

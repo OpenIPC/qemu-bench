@@ -851,7 +851,10 @@ static void xm_machine_get_wifi_slot(Object *obj, Visitor *v,
                                      const char *name, void *opaque,
                                      Error **errp)
 {
-    visit_type_int32(v, name, &XM_MACHINE(obj)->wifi_slot, errp);
+    XmMachineState *s = XM_MACHINE(obj);
+    int32_t slot = s->wifi_slot_set ? s->wifi_slot : -1;
+
+    visit_type_int32(v, name, &slot, errp);
 }
 
 static void xm_machine_set_wifi_slot(Object *obj, Visitor *v,
@@ -859,10 +862,13 @@ static void xm_machine_set_wifi_slot(Object *obj, Visitor *v,
                                      Error **errp)
 {
     XmMachineState *s = XM_MACHINE(obj);
+    int32_t slot;
 
-    if (visit_type_int32(v, name, &s->wifi_slot, errp)) {
-        s->wifi_slot_set = true;
+    if (!visit_type_int32(v, name, &slot, errp)) {
+        return;
     }
+    s->wifi_slot = slot;
+    s->wifi_slot_set = slot >= 0;
 }
 
 static void xm_machine_get_ahd_chips(Object *obj, Visitor *v,
@@ -1371,6 +1377,12 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(mac), 0, pic[c->mac_irq]);
     }
 
+    if (XM_MACHINE(machine)->wifi_slot_set &&
+        XM_MACHINE(machine)->wifi_slot >= c->num_sdhci) {
+        error_report("wifi-slot=%d: this SoC has %d SDHCI(s)",
+                     XM_MACHINE(machine)->wifi_slot, c->num_sdhci);
+        exit(1);
+    }
     for (n = 0; n < c->num_sdhci; n++) {
         DeviceState *sd = qdev_new("generic-sdhci");
         sysbus_realize_and_unref(SYS_BUS_DEVICE(sd), &error_fatal);
@@ -1388,6 +1400,12 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
              */
             DeviceState *card;
 
+            if (di) {
+                error_report("wifi-slot=%d: that SDHCI already has the SD "
+                             "drive of -drive if=sd,index=%d",
+                             n, n == c->sd_slot ? 0 : n == 0 ? c->sd_slot : n);
+                exit(1);
+            }
             if (!object_class_by_name("ws73-sdio")) {
                 error_report("wifi-slot: this build has no ws73-sdio");
                 exit(1);
@@ -1800,7 +1818,7 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "wifi-slot", "the SDHCI (0, 1) that gets an SDIO card in "  \
             "place of an SD drive: a WS73 standing in for the boards' " \
-            "SSV6020");                                              \
+            "SSV6020; -1 (default): none");                                              \
     }                                                                \
     DEFINE_MACHINE_EXTENDED(namestr, MACHINE, XmMachineState,        \
                             tag##_class_init, false,                  \
