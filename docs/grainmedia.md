@@ -1,9 +1,11 @@
-# Grain Media (`gm8126`, `gm8135s`, `gm8136`, `gm8136s`)
+# Grain Media (`gm8126`, `gm8135s`, `gm8136`, `gm8136s`, `gm8138s`)
 
 Grain Media's GM813x IP-camera SoCs: a Faraday FA626TE (ARMv5TE) among
 Faraday peripherals, DDR at 0 and everything else from `0x90000000`. One
 machine file (`hw/arm/grainmedia.c`) covers the packages, which differ in
-the PMU's chip ID and where the DRAM sits. The GM8126, the generation
+the PMU's chip ID and where the DRAM sits, and the GM8138S of the SDK's
+GM8139 platform, an FA726TE on nearly the same map
+([below](#the-gm8139-platform-gm8138s)). The GM8126, the generation
 before, has its own file and [section](#gm8126).
 
 ## What the SDK and dumps cover
@@ -15,10 +17,11 @@ before, has its own file and [section](#gm8126).
 | `gm8136_nsboot` (source and `nsboot.bin`) | the boot loader the mask ROM runs: DDR tables, frequency change, NOR system header |
 | three Longse camera dumps (MX25L12805D, 16 MiB) | the real boot chain: nsboot at 0x1000, U-Boot at 0x10000, kernel `#44` 2015, vendor application |
 | OpenIPC `gm8136` / `gm8135` releases | the kernel booted with `-kernel`, root on the NOR; `fisp328.ko`, `fisp_algorithm.ko` and `fisp_ov2715.ko` with their symbols, for the ISP's gain / pre-gamma registers and the OV2715's exposure, gain and timing |
+| the SDK's GM8139 platform: `platform-GM8139` (`pmu.c`, `platform_io.h`), `proc-fa726te.S`, `cache-ftl2cc031.c`, U-Boot `board/gm/gm8139` (`make gm8129_config`) | the GM8138S's chip ID decode, boot straps, FA726TE and L2 cache, what differs from the GM8136's map |
+| a GM8138S camera's dump (report r-yue9xbim, MX25L6405D, 8 MiB, its U-Boot built 2016) | the GM8139 platform's boot chain: nsboot, U-Boot, kernel 3.3.0 `#2` 2016, the vendor application on `fisp320.ko` |
 | [GM8136S/GM8135S Data Sheet V0.2](https://dashcamtalk.com/cams/b1w/GM8136S_GM8135S_Data_Sheet_V0.2.pdf) (Oct. 2014, 693 pp.) | the address map (Figure 3-1, which the table below matches), register chapters for the CSIRX, IVS, MAC, SDC, USB, GPIO, I2C, IR, UART, PWM and SAR ADC; only feature lists for the ISP, VCAP and H.264 (ISP: 1080p, 2-lane MIPI / sub-LVDS / 12-bit parallel, AE / AWB / AF statistics and a configurable histogram) |
 
-The SDK also carries GM8139 and GM8287 platforms, which are not modelled
-(GM8139's map is close to GM8136's).
+The SDK also carries a GM8287 platform, which is not modelled.
 
 ## Machines
 
@@ -27,6 +30,7 @@ The SDK also carries GM8139 and GM8287 platforms, which are not modelled
 | `gm8135s` | FA626TE | 64 MB in package | `0x08136110` | OpenIPC `gm8135` |
 | `gm8136` | FA626TE | 128 MB (external) | `0x08136100` | Longse dumps, OpenIPC `gm8136` |
 | `gm8136s` | FA626TE | 128 MB in package | `0x08136150` | —¹ |
+| `gm8138s` | FA726TE | 128 MB | `0x81291C0F` | GM8138S camera dump |
 
 PMU 0x00 is `0x0813_61xx`: bits 11:8 the revision (1 = B), bits 6:2 the
 package, which the kernel's `pmu_get_chip()` and U-Boot read as 8136 (0),
@@ -37,6 +41,63 @@ The CPU is QEMU's `arm926` with the FA626TE's MIDR (`0x66056261`), which
 cache operations are all ARMv5 CP15 ones QEMU accepts.
 
 ¹ Same die and models as `gm8136`; no image was at hand.
+
+### The GM8139 platform (GM8138S)
+
+The SDK's GM8139 platform (GM8137, GM8138, GM8138S, GM8139; its NOR
+header says `GM8129`) keeps the GM8136's map and blocks with these
+differences, all in `gm8138s`:
+
+- **The CPU** is an FA726TE: MIDR `0x66057261`, which `proc-fa726te.S`
+  matches (`0x66057260` / `0xff0ffff0`) and the SDK's GM-Duo code checks
+  for. Its glue is ARMv5TE like the FA626TE's; fmem reads the c15 test
+  register, which QEMU's arm926 answers as zero. A GM8139 kernel spins in
+  `__lookup_processor_type` on the FA626TE's ID.
+- **PMU 0x00** is `0x8129` in 31:16, the revision in 15:12 (0 A, 1 MP)
+  and the product in 11:8: 8139 (0xB, 0xE), 8138 (0xA, 0xD, 0xF), 8138S
+  (0xC, U-Boot's "0x813C") or 8137 (5-7). The GM8138S camera's U-Boot
+  matches the whole word, `0x81291C0F`, before it puts `mem=` / `gmmem=`
+  on the kernel's command line (as it does `0x08136150` for a GM8136S,
+  `0x08136140` for a GM8135S). On any other value it passes them empty,
+  and the kernel finds no memory: `paging_init()` unmaps its own text.
+- **The boot straps** (PMU 0x04) read otherwise. On an MP part, bit 22
+  clear boots from parallel NAND (the FTNAND024 at `0x93700000`); bit 22
+  set boots from SPI, NOR with bit 23 set, else SPI NAND; bit 7 set
+  addresses the NOR with 3 bytes, clear with 4. Revision A reads 23 and 7
+  the other way. The machine straps a SPI NOR, 3-byte up to 16 MiB:
+  `0xC00080`. With the GM8136's 0 the camera's nsboot takes the NAND
+  path and polls the FTNAND024, which is not modelled.
+- **An L2 cache**, the FTL2CC031 at `0xE4B00000`, which the kernel turns
+  on. It is an unimplemented-device window that reads as zero, so every
+  poll of `ftl2cc031_init()` and its maintenance finds the operation done.
+- **One SD host** at `0x92800000`. `0x93800000`, SD1 on the GM8136, is
+  the FTNAND024's data port here.
+- **The ISP320**, at the ISP328's address, with the same driver API
+  (`isp_plat_*`). The machine keeps the ISP328 model there, unverified
+  against the ISP320; both drivers wait on PMU 0x90 bit 0 (the ISP
+  clock's update request, `gm-pmu`).
+- **The FT3DNR** (`module/ft3dnr`), not the FT3DNR200: the same engine
+  and commands with a shorter register file -- source 0xCC, destination
+  0xD0, status 0xE0 (`gm-3dnr`, `ft3dnr200=off`). With the FT3DNR200's
+  layout the driver's write-1-to-clear of 0xE0 stays in the register, its
+  "invalid link list cmd" bit reads set and interrupt 42 never drops: the
+  console fills with millions of lines a minute.
+
+The camera's application (`jco_server`) wants an OmniVision OV4689 at
+I2C 0x36: `sensor=ov4689` (the catalogue's ID-only OmniVision part)
+passes `fisp_ov4689.ko`'s probe, and the graph runs: capture -> 3DNR ->
+scaler -> H.264, a 2688x1520 main stream and a 720x576 sub-stream in
+High profile (CABAC, `transform_8x8_mode_flag`), both of which ffmpeg
+decodes without an error. The picture is the capture's own (the OpenIPC
+logo and its dot): the ISP's digital twin is the OV2715's. Without the
+sensor the ISP set-up fails and the encoder gets no frames.
+
+The application reboots the camera when it finds the CPU too busy
+(`got BUG: cpu load is too high`, `REBOOT from calc_cpu_usage`). Without
+`-icount` the guest's clock is the host's, so the load it measures
+grows with the host's: on a loaded host it reboots within minutes. Run it
+with `-icount shift=0,sleep=on` (a 1 GHz FA726TE, time spent in the
+models not counted as the guest's): it streams for as long as it runs.
 
 ## Memory map
 
@@ -168,7 +229,7 @@ The application streams the encoded video over RTSP. It gives itself
 ```bash
 ./qemu-src/build/qemu-system-arm -M gm8136,flash-file=dump.bin,sensor=ov2715 \
     -nographic -serial mon:stdio \
-    -nic user,net=192.168.1.0/24,host=192.168.1.2,hostfwd=tcp::8554-192.168.1.209:554
+    -nic user,net=192.168.1.0/24,host=192.168.1.2,hostfwd=tcp:127.0.0.1:8554-192.168.1.209:554
 ffplay -rtsp_transport tcp rtsp://admin:admin@127.0.0.1:8554/ch0
 ```
 
@@ -176,6 +237,25 @@ ffplay -rtsp_transport tcp rtsp://admin:admin@127.0.0.1:8554/ch0
 flash boot, the RTSP server up, a 1920x1080 H.264 stream that ffmpeg
 records and decodes without errors, and no unfinished hardware job in the
 video graph.
+
+A GM8138S camera's dump boots the same way on `gm8138s`:
+
+```bash
+./qemu-src/build/qemu-system-arm -M gm8138s,flash-file=dump.bin,sensor=ov4689 \
+    -icount shift=0,sleep=on -nographic -serial mon:stdio \
+    -nic user,net=<its LAN>/24,hostfwd=tcp:127.0.0.1:8554-<its address>:554
+```
+
+Its nsboot (`MP SPI-NOR Bootstrap`, "3 bytes mode"), U-Boot 2013.01-svn67,
+the 3.3.0 kernel (`CPU: FA7 [66057261]`, `IC: GM8138, version: 0x1`, the
+L2 cache on) and `grain-media login:`, then the vendor modules and the
+application, encoding both streams. That U-Boot saves its environment
+four times on every boot. The application keeps the address its
+configuration gives it (the console's `eth0 (our ip)` line: put QEMU's
+user network on that subnet) and serves `rtsp://.../stream1` and
+`/stream2` on port 554 behind Basic authentication with its owner's
+credentials, so a dump is checked through `-global gm-h264e.dump=DIR`
+instead: the files are what the application streams.
 
 ## Devices
 
@@ -192,7 +272,10 @@ one of the Longse cameras (the other two set PLL1 to 885 MHz): PLL1
 860 MHz -- the `adda308` audio driver panics unless PLL1 is one of 860,
 590, 762, 885, 712.5 or 442.5 MHz, so a `-kernel` boot needs one of them
 -- and PLL2 600 MHz, so PCLK is 100 MHz.
-Everything else is storage; sub-word stores merge.
+0x90 is the sensor clock's divider (31:16) and enables; its bit 0 asks
+for the setting to be applied, and `fisp328.ko` / `fisp320.ko`
+(`isp_plat_ispclk_onoff()`, `_set_pwm()`) poll it until it reads 0, which
+it does at once. Everything else is storage; sub-word stores merge.
 
 ### `gm-intc` (FTINTC030)
 
@@ -230,6 +313,15 @@ data (or a write wants data). The DMAC runs channels from a bottom half --
 the request rises inside the SPI controller's own CMD3 write -- and
 follows linked lists (`{src, dst, next, ctrl, cycles}`, the ctrl word in
 the LLD layout), with TC and error/abort status per channel.
+
+A handshaken channel moves one burst for each request it sees -- the
+burst size in CCR 18:16 (1, 4, 8 ... 256 source units), or what is left
+of the block -- and the whole burst even if the request drops on the way.
+The GM8138S camera's U-Boot depends on it: it reads the flash ID with a
+4-byte command and then DMAs `sizeof(idcode)`, 20 bytes, from the data
+port with burst 8, which one request finishes (the data port reads 0
+once the FIFO is empty). The kernel and the SDK's U-Boot DMA exactly what
+the command reads.
 
 ### `gm-i2c` (FTI2C010)
 
@@ -297,7 +389,9 @@ back. Every engine it waits on is modelled, from the SDK's drivers:
   jump, end of job, stop). The first job is fired; later ones are queued
   by turning the stop command the engine waits on into the next job's
   status slot. Each job copies the source frame to the destination and
-  sets its status slot's bit 0 and 0x208 bits 3 / 7.
+  sets its status slot's bit 0 and 0x208 bits 3 / 7. `ft3dnr200=off` is
+  the GM8139 platform's FT3DNR: source / destination / status at 0xCC /
+  0xD0 / 0xE0.
 - **`gm-scaler` (scaler300)** runs the dummy job in its registers, then
   the list at 0x40000 + 0x1A8 (status, byte-enabled register writes, job
   end, continue, chain end), scaling UYVY nearest-neighbour or filling the
@@ -325,6 +419,15 @@ back. Every engine it waits on is modelled, from the SDK's drivers:
   ME_REF (0x108 / 0x10C) by the next picture. A slice header the model
   cannot follow falls back to the old coding (I_PCM where the picture
   changed, P_Skip elsewhere). B slices skip every macroblock.
+  A PPS with `transform_8x8_mode_flag` (High profile: the GM8138S
+  camera's) gets a `transform_size_8x8_flag` (always 0) after every
+  inter macroblock's coded_block_pattern with luma, and its scaling lists
+  are used; without the flag in the slice data the decoder reads one bin
+  the coder never wrote and loses the rest of the picture.
+  A slice is coded from a timer that fires at once, not inside the CMD0
+  write: the vCPU goes on to its idle loop while the main loop codes, as
+  it would while the engine works, instead of seeing a 2688x1520 slice's
+  host time as its own.
   STS1 reports the byte count the driver uses as the frame size, STS2 the
   slice-done interrupt (write 1 to clear). STS0's idle bits end the
   probe's DMA-stop poll. `-global gm-h264e.dump=DIR` saves the streams,

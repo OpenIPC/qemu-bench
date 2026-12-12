@@ -16,7 +16,7 @@ desk. Vendor families covered:
 - **Allwinner** V831 / V833
 - **Fullhan** FH8852 / FH8856 (V100 and V200), FH8858V200, FH865x,
   FH8626V100, FH8626V200, FH8852V201, FH8632
-- **Grain Media** GM8126, GM8135S, GM8136, GM8136S
+- **Grain Media** GM8126, GM8135S, GM8136, GM8136S, GM8138S
 - **Ambarella** S3L
 - **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1) and T40, T41 (XBurst2) —
   the one MIPS family
@@ -25,11 +25,11 @@ The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
 
 Builds three QEMU targets:
-- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 30 SigmaStar (Cortex-A7, or `max` for the A32 and A35 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 4 Grain Media GM8126 / GM813x (FA626TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
+- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 30 SigmaStar (Cortex-A7, or `max` for the A32 and A35 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 2 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (146 total)
+## Supported Machines (147 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -459,11 +459,17 @@ to the file. See docs/fullhan.md, footnote 6.
 | `gm8135s` | FA626TE (ARMv5TE), 64 MB in package | FTINTC030 | 3.3.0 OpenIPC | yes |
 | `gm8136` | FA626TE (ARMv5TE), 128 MB | FTINTC030 | 3.3.0 vendor (H.264 over RTSP), OpenIPC | yes |
 | `gm8136s` | FA626TE (ARMv5TE), 128 MB in package | FTINTC030 | — | —¹ |
+| `gm8138s` | FA726TE (ARMv5TE), 128 MB | FTINTC030 | 3.3.0 vendor (H.264 High profile, main and sub-stream) | by hand³ |
 | `gm8126` | FA626TE (ARMv5TE), 128 MB | FTINTC010 | 2.6.28 vendor (MPEG-4 over RTSP, H.264), 7.3 OpenIPC | by hand² |
 
 ² Vendor firmware from a private dump, and OpenIPC's U-Boot, kernel and root
 filesystem: neither can be fetched by CI, which runs the register tests
 (`qemu/tests/test-grainmedia-gm8126.py`) only.
+
+³ A GM8138S camera's dump, private: nsboot, U-Boot, the vendor kernel and
+its application, whose two H.264 streams decode without errors
+(`sensor=ov4689`, `-icount shift=0,sleep=on`). CI runs the register tests
+(`qemu/tests/test-grainmedia.py`).
 
 Grain Media's camera SoCs, in `hw/arm/grainmedia.c`: a Faraday FA626TE
 (QEMU's ARM926 with the FA626TE's ID) among Faraday peripherals -- FTINTC030,
@@ -490,7 +496,10 @@ stream's audio track (or play to `-audiodev`); the SAR ADC, RTC, PWM, IR
 receiver (keys from `qom-set`), FTAES020 and pMonitor are modelled too.
 OpenIPC's `gm8136` and `gm8135` releases boot with `-kernel`
 (`qemu-boot/test-grainmedia-boot.sh`) to a login prompt with a DHCP lease
-and the JFFS2 overlay on the NOR. Map, boot chain and devices are in
+and the JFFS2 overlay on the NOR. `gm8138s` is the SDK's GM8139 platform:
+an FA726TE, its own chip ID and boot straps, an FTL2CC031 L2 cache and
+one SD host, its own FT3DNR; a GM8138S camera's dump boots from its
+nsboot to the vendor application's High-profile H.264 streams. Map, boot chain and devices are in
 [docs/grainmedia.md](docs/grainmedia.md).
 
 ### Ambarella S3L (`qemu-system-arm`)
@@ -798,7 +807,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 149 machines build and register. Every machine marked "yes" above boots
+All 150 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.

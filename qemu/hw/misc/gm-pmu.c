@@ -12,12 +12,21 @@
  *                 others GM8135(S)
  *   0x04 strap    bit 7 boots from SPI NAND (else SPI NOR), bit 23 a
  *                 4-byte-address NOR
+ *
+ * (on the GM8139 platform -- GM8138S -- the ID is 0x8129xxxx and the
+ * straps read otherwise: grainmedia.c, gm8139_nor_strap())
+ *
  *   0x0C PMODE    bit 2 starts a frequency change (FCS)
  *   0x20 status   bit 17 FCS done, write 1 to clear
  *   0x30 PLL1     bits 10:4 N, 15:11 M (30 MHz * N / M), 3:2 range,
  *                 31:16 the clock selection: bits 19:18 AHB (PLL1 / 3,
  *                 PLL2 / 3, PLL2 / 4), 22 the CPU from PLL2
  *   0x34 PLL2/3   PLL2 as PLL1's low half, PLL3 in bits 26:20 / 31:27
+ *   0x90 ISP clock the sensor clock's divider (31:16) and enables; bit
+ *                 0 asks for the setting to be applied, which here
+ *                 happens at once, so it reads 0 -- fisp328's /
+ *                 fisp320's isp_plat_ispclk_onoff() and _set_pwm()
+ *                 wait for it
  *
  * nsboot changes the CPU clock by writing PLL1, setting PMODE bit 2 and
  * waiting in WFI for interrupt 8, whose handler clears the status bit;
@@ -56,9 +65,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmPmuState, GM_PMU)
 #define R_STATUS            0x20
 #define R_PLL1              0x30
 #define R_PLL23             0x34
+#define R_ISPCLK            0x90
 
 #define PMODE_FCS           (1u << 2)
 #define STATUS_FCS          (1u << 17)
+#define ISPCLK_UPDATE       (1u << 0)
 
 struct GmPmuState {
     SysBusDevice parent_obj;
@@ -151,6 +162,10 @@ static void gm_pmu_write(void *opaque, hwaddr off, uint64_t val,
         s->regs[R_PMODE / 4] = val;
         gm_pmu_update_irq(s);
         return;
+    }
+    if (off == R_ISPCLK) {
+        /* the update request is done as soon as it is made */
+        val &= ~ISPCLK_UPDATE;
     }
     s->regs[off / 4] = val;
     if (off == R_PLL1 || off == R_PLL23) {

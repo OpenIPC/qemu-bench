@@ -149,6 +149,7 @@ struct GmH264eState {
     uint32_t irq_status;
     uint32_t irq_mask;
     uint32_t pending;       /* status the slice in flight will report */
+    QEMUTimer *go_timer;    /* CMD0 GO: the slice is coded from here */
 
     /* the bitstream writer */
     uint32_t bs_count;      /* bytes written since the last clear */
@@ -673,10 +674,17 @@ static void gm_h264e_encode_slice(GmH264eState *s)
                                 s->regs[R_ME_REF_CHROMA / 4], puv,
                                 pw * ph / 2, MEMTXATTRS_UNSPECIFIED);
             }
+            /*
+             * transform_size_8x8_flag follows coded_block_pattern when the
+             * PPS allows it (the GM8138S camera's High profile streams)
+             */
             s->pic = h264_pic_new(mbw, pic_mbh, s->pic_y, pw, s->pic_uv, pw,
                                   py, puv,
                                   s->mcp200 ? s->hdr.chroma_qp_offset : cqp,
-                                  false);
+                                  !s->mcp200 && s->hdr.transform_8x8);
+            if (!s->mcp200) {
+                h264_pic_set_scaling(s->pic, s->hdr.ws4);
+            }
             s->pic_mbw = mbw;
             s->pic_mbh = pic_mbh;
         }
@@ -834,9 +842,15 @@ static uint64_t gm_h264e_read(void *opaque, hwaddr off, unsigned size)
 static void gm_h264e_reset_engine(GmH264eState *s)
 {
     timer_del(s->timer);
+    timer_del(s->go_timer);
     s->pending = 0;
     s->irq_status = 0;
     gm_h264e_update(s);
+}
+
+static void gm_h264e_go(void *opaque)
+{
+    gm_h264e_encode_slice(opaque);
 }
 
 static void gm_h264e_write(void *opaque, hwaddr off, uint64_t val,
@@ -851,7 +865,14 @@ static void gm_h264e_write(void *opaque, hwaddr off, uint64_t val,
             gm_h264e_reset_engine(s);
         }
         if (val & CMD0_GO) {
-            gm_h264e_encode_slice(s);
+            /*
+             * Code the slice outside the register write: the vCPU runs on
+             * (to its idle loop) while the main loop codes, as the engine
+             * does, instead of the guest seeing a 2688x1520 slice's host
+             * time as its own (the GM8138S camera's application reboots
+             * when it measures that as CPU load)
+             */
+            timer_mod(s->go_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
         }
         return;
     case R_CMD2:
@@ -1062,6 +1083,7 @@ static void gm_h264e_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(sbd, &s->vcache_mem);
     sysbus_init_irq(sbd, &s->irq);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gm_h264e_done, s);
+    s->go_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, gm_h264e_go, s);
 }
 
 static const Property gm_h264e_props[] = {
@@ -1071,10 +1093,11 @@ static const Property gm_h264e_props[] = {
 
 static const VMStateDescription vmstate_gm_h264e = {
     .name = TYPE_GM_H264E,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER_PTR(timer, GmH264eState),
+        VMSTATE_TIMER_PTR_V(go_timer, GmH264eState, 3),
         VMSTATE_UINT32_ARRAY(regs, GmH264eState, GM_H264E_NREGS),
         VMSTATE_UINT32_ARRAY(vcache, GmH264eState, GM_VCACHE_NREGS),
         VMSTATE_UINT32(irq_status, GmH264eState),

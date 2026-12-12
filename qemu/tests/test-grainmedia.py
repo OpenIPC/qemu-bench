@@ -41,6 +41,15 @@ loaders and drivers (docs/grainmedia.md):
     pre-gamma bends them, and the capture paints the scene once the ISP
     measures it;
   - the SD hosts' SDHCI capabilities;
+  - gm8138s (the GM8139 platform): its chip ID, the SPI NOR boot straps,
+    the ISP clock's update bit (PMU 0x90) the ISP modules wait on, the L2
+    cache controller's window, the GM8138S camera U-Boot's flash ID
+    read -- 4 bytes from the flash, a 20-byte DMA from the data port --
+    finished by the one burst its request starts, and a job through the
+    GM8139 platform's FT3DNR (its registers where ft3dnr.ko has them);
+  - gm-h264e in High profile (transform_8x8_mode_flag, as the GM8138S
+    camera's driver writes it): a P picture of inter macroblocks with a
+    luma residual decodes to the model's reconstruction;
   - every machine: its chip ID; and a migration round trip.
 
     python3 qemu/tests/test-grainmedia.py [--qemu PATH]
@@ -445,8 +454,10 @@ class Hdr:
         self.e = []
 
 
-def h264_stream(qt, cabac, mbw, mbh, srcs, idc=0, dbf=1):
-    """An IDR I picture and a P picture, the way slice.c drives a frame."""
+def h264_stream(qt, cabac, mbw, mbh, srcs, idc=0, dbf=1, high=False):
+    """An IDR I picture and a P picture, the way slice.c drives a frame;
+    high: High profile with transform_8x8_mode_flag, as the GM8138S
+    camera's driver writes them."""
     bs = SCRATCH + 0x100000
     qt.writel(H264E + 0x144, 0x80000)
     qt.writel(H264E + 0x148, bs)
@@ -457,15 +468,21 @@ def h264_stream(qt, cabac, mbw, mbh, srcs, idc=0, dbf=1):
         h = Hdr()
         if idr:                                 # SPS, PPS
             h.u_prev(0, 16); h.u_prev(1, 16); h.u_prev(0x67, 8)
-            h.u(77 if cabac else 66, 8); h.u(0, 8); h.u(31, 8)
-            h.ue(0); h.ue(0); h.ue(2); h.ue(1); h.u(0, 1)
+            h.u(100 if high else 77 if cabac else 66, 8); h.u(0, 8)
+            h.u(31, 8); h.ue(0)
+            if high:                            # 4:2:0, 8 bits, no lists
+                h.ue(1); h.ue(0); h.ue(0); h.u(0, 1); h.u(0, 1)
+            h.ue(0); h.ue(2); h.ue(1); h.u(0, 1)
             h.ue(mbw - 1); h.ue(mbh - 1); h.u(1, 1); h.u(1, 1)
             h.u(0, 1); h.u(0, 1); h.trailing()
             h.pack(qt)
             h.u_prev(0, 16); h.u(1, 16); h.u_prev(0x68, 8)
             h.ue(0); h.ue(0); h.u(int(cabac), 1); h.u(0, 1); h.ue(0)
             h.ue(0); h.ue(0); h.u(0, 1); h.u(0, 2); h.se(0); h.se(0)
-            h.se(0); h.u(1, 1); h.u(0, 1); h.u(0, 1); h.trailing()
+            h.se(0); h.u(1, 1); h.u(0, 1); h.u(0, 1)
+            if high:                            # transform_8x8_mode_flag
+                h.u(1, 1); h.u(0, 1); h.se(0)
+            h.trailing()
             h.pack(qt)
         h.u_prev(0, 16); h.u_prev(1, 16); h.u_prev(0x65 if idr else 0x41, 8)
         h.ue(0); h.ue(7 if idr else 5); h.ue(0); h.u(0 if idr else 1, 4)
@@ -529,11 +546,23 @@ def test_h264e(qt, ffmpeg, tmp):
             pic2[(y * w + x) * 2 + 1] = 200
     src2 = SCRATCH + 0x60000
     qt.write(src2, bytes(pic2))
-    for cabac, idc, dbf in ((False, 0, 1), (True, 0, 1), (True, 1, 1),
-                            (True, 2, 1), (False, 0, 0), (True, 0, 0)):
-        stream = h264_stream(qt, cabac, mbw, mbh, (src, src2), idc, dbf)
+    # a P picture of small changes: inter macroblocks with a luma residual,
+    # so a High profile PPS's transform_size_8x8_flag is coded
+    pic3 = bytearray(pic)
+    for y in range(h):
+        for x in range(w):
+            if (x // 16 + y // 16) % 2 and (x + y) % 3 == 0:
+                pic3[(y * w + x) * 2 + 1] = min(235, ys[y * w + x] + 6)
+    src3 = SCRATCH + 0x70000
+    qt.write(src3, bytes(pic3))
+    for cabac, idc, dbf, high in ((False, 0, 1, False), (True, 0, 1, False),
+                                  (True, 1, 1, False), (True, 2, 1, False),
+                                  (False, 0, 0, False), (True, 0, 0, False),
+                                  (True, 0, 0, True)):
+        p2 = src3 if high else src2
+        stream = h264_stream(qt, cabac, mbw, mbh, (src, p2), idc, dbf, high)
         name = ('cabac%d' % idc if cabac else 'cavlc') + \
-            ('' if dbf == 1 else '-deblocked')
+            ('' if dbf == 1 else '-deblocked') + ('-high8x8' if high else '')
         check('%s stream starts with an SPS' % name, stream[:5],
               b'\x00\x00\x00\x01\x67')
         path = os.path.join(tmp, name + '.h264')
@@ -567,10 +596,12 @@ def test_h264e(qt, ffmpeg, tmp):
         check('%s: macroblock means within 3 (worst %d)' % (name, worst),
               worst <= 3, True)
         p, i = y[w * h:], y[:w * h]
-        moved = [(yy, xx) for yy in range(16, 32) for xx in range(32, 48)]
-        mean = sum(p[yy * w + xx] for yy, xx in moved) // len(moved)
-        check('%s: P frame: the changed macroblock coded (mean %d of 200)'
-              % (name, mean), abs(mean - 200) <= 3, True)
+        if not high:
+            moved = [(yy, xx) for yy in range(16, 32)
+                     for xx in range(32, 48)]
+            mean = sum(p[yy * w + xx] for yy, xx in moved) // len(moved)
+            check('%s: P frame: the changed macroblock coded (mean %d of '
+                  '200)' % (name, mean), abs(mean - 200) <= 3, True)
         # inter coded against the decoder's picture: what ffmpeg decodes is
         # the model's reconstruction (REC == ME_REF), sample for sample
         rec = qt.read(SCRATCH + 0x80000, w * h)
@@ -1136,10 +1167,90 @@ def test_rtc(qemu, machine):
         qt.close()
 
 
+def test_gm8138s(qemu, path):
+    print('gm8138s')
+    qt = QTest(qemu, 'gm8138s,flash-file=' + path)
+    try:
+        check('chip ID (GM8138S, MP)', qt.readl(PMU), 0x81291C0F)
+        check('straps: SPI (22), NOR (23), 3-byte addresses (7)',
+              qt.readl(PMU + 0x04), (1 << 23) | (1 << 22) | (1 << 7))
+        # fisp320's isp_plat_ispclk_set_pwm(): period, enables, update
+        qt.writel(PMU + 0x90, 0x00470003)
+        check('ISP clock: the update bit reads done',
+              qt.readl(PMU + 0x90), 0x00470002)
+        check('L2 cache controller reads as idle', qt.readl(0xE4B00000), 0)
+
+        # the camera U-Boot's probe: ID command for 4 bytes, then a DMA of
+        # sizeof(idcode) = 20 bytes, 32-bit, burst 8, from the data port
+        qt.writel(SPI + 0x20, 0x1)                  # DMA handshake
+        spi_cmd(qt, 0x9F, count=4)
+        check('ID read complete', qt.readl(SPI + 0x24) & 1, 1)
+        qt.writel(SPI + 0x24, 1)
+        qt.write(SCRATCH, b'\xAA' * 32)
+        qt.writel(DMAC + 0x24, 1)
+        qt.writel(DMAC + 0x08, 1 << 3)
+        qt.writel(DMAC + 0x168, SPI + 0x100)
+        qt.writel(DMAC + 0x16C, SCRATCH)
+        qt.writel(DMAC + 0x170, 0)
+        qt.writel(DMAC + 0x174, 5)                  # 5 words
+        qt.writel(DMAC + 0x164, (1 << 7) | (8 << 3))   # source request 8
+        qt.writel(DMAC + 0x160, 0x212C3)            # U-Boot's CCR
+        qt.step(1000)
+        check('one request, one burst: the 5-word channel finishes',
+              qt.readl(DMAC + 0x14) & (1 << 3), 1 << 3)
+        check('the ID leads the buffer', list(qt.read(SCRATCH, 3)), JEDEC)
+        check('and the transfer stopped at 20 bytes',
+              qt.read(SCRATCH + 20, 4), b'\xAA' * 4)
+        qt.writel(DMAC + 0x08, 0xFF)
+        qt.writel(SPI + 0x20, 0)
+
+        # the GM8139 platform's FT3DNR (ft3dnr_hw.c): source 0xCC,
+        # destination 0xD0, status 0xE0 -- a job as ft3dnr_set_lli_blk()
+        # builds it, interrupt 42 (group 1 bit 10) until 0xC8 clears it
+        src, dst = SCRATCH + 0x300000, SCRATCH + 0x310000
+        qt.write(src, bytes(range(256)) * 32)
+        cmds = [(0, 0x20000000), (64 | 32 << 16, 0x5E000004),
+                (src, 0x5E0000CC), (dst, 0x5E0000D0),
+                (0, 0x80000000 | 0x480)]
+        for i, (lo, hi) in enumerate(cmds):
+            qt.writel(DNR + 0x400 + 8 * i, lo)
+            qt.writel(DNR + 0x404 + 8 * i, hi)
+        qt.writel(DNR + 0x484, 0)                       # stop
+        qt.writel(INTC + 0x24, 0xFFFFFFFF)              # group 1 enabled
+        qt.writel(INTC + 0x460, 1 << 10)
+        qt.writel(DNR + 0x000, 1 << 24)
+        qt.step(5000000)
+        check('FT3DNR: frame copied',
+              qt.read(dst, 64 * 32 * 2), bytes(range(256)) * 16)
+        check('FT3DNR: frame and list done at 0xE0',
+              qt.readl(DNR + 0xE0) & 0x88, 0x88)
+        check('FT3DNR: interrupt 42', qt.readl(INTC + 0x34) & (1 << 10),
+              1 << 10)
+        qt.writel(DNR + 0xE0, 0xC8)
+        check('FT3DNR: 0xC8 clears it, no stale error bit',
+              qt.readl(DNR + 0xE0) & 0xC8, 0)
+        check('FT3DNR: interrupt dropped', qt.readl(INTC + 0x34) & (1 << 10),
+              0)
+    finally:
+        qt.close()
+
+    big = os.path.join(os.path.dirname(path), 'nor32.bin')
+    with open(big, 'wb') as f:
+        f.truncate(32 * 1024 * 1024)
+    qt = QTest(qemu, 'gm8138s',
+               ['-drive', 'if=mtd,format=raw,file=' + big])
+    try:
+        check('a 32 MiB -drive if=mtd NOR: 4-byte addresses (7 clear)',
+              qt.readl(PMU + 0x04), (1 << 23) | (1 << 22))
+    finally:
+        qt.close()
+        os.unlink(big)
+
+
 def test_machines(qemu):
     print('machines')
     for m, cid in (('gm8135s', 0x08136110), ('gm8136', 0x08136100),
-                   ('gm8136s', 0x08136150)):
+                   ('gm8136s', 0x08136150), ('gm8138s', 0x81291C0F)):
         qt = QTest(qemu, m)
         check('%s chip ID' % m, qt.readl(PMU), cid)
         qt.close()
@@ -1183,6 +1294,7 @@ def main():
             qt.close()
         test_isp_twin(args.qemu, path)
         test_rtc(args.qemu, 'gm8136,flash-file=' + path)
+        test_gm8138s(args.qemu, path)
         test_machines(args.qemu)
         print('migration')
         state = os.path.join(tmp, 'state')

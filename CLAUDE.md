@@ -442,7 +442,17 @@ ATAGs. The FTINTC030 masks through the CPU 0 target registers (0x45C), not
 ENABLE. FTSPI020 reads fill an RX FIFO and complete when the last byte is
 in it: U-Boot waits for completion before draining. The kernel moves flash
 data with the FTDMAC020 on request line 8, run from a bottom half because
-the request rises inside the SPI controller's own register write. U-Boot
+the request rises inside the SPI controller's own register write; a
+handshaken channel moves one burst (CCR 18:16) per request. `gm8138s` is
+the SDK's GM8139 platform: an FA726TE (MIDR 0x66057261), PMU ID
+0x81291C0F (the camera's U-Boot matches the whole word, or it passes an
+empty `mem=`), straps 22 / 23 / 7 for a 3-byte SPI NOR, an FTL2CC031
+window at 0xE4B00000 that reads as zero, and the older FT3DNR
+(`gm-3dnr` `ft3dnr200=off`: registers 0xCC / 0xD0 / 0xE0). Its camera
+streams High profile, so `gm-h264e` passes the PPS's
+`transform_8x8_mode_flag` to the coder; run that camera's application
+under `-icount shift=0,sleep=on`, or it reboots on the CPU load it
+measures on a loaded host. U-Boot
 picks bootargs by the DDRC 0x10 size code; the kernel's fmem hangs without
 `mem=` (the machine appends it), and the adda308 audio driver panics unless
 PLL1 is a rate in its table (the PMU resets to nsboot's 860 MHz). The SDK
