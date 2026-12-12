@@ -54,6 +54,7 @@
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "net/net.h"
+#include "net/queue.h"
 #include "net/checksum.h"
 #include "net/eth.h"
 #include "hw/net/mii.h"
@@ -543,6 +544,14 @@ static void nvt_eqos_soft_reset(NvtEqosState *s)
     s->rps = RPS_STOPPED;
     s->irq_level = false;
     qemu_irq_lower(s->irq);
+    /* Frames held for want of a descriptor are the FIFO's: a reset drops them */
+    if (s->nic) {
+        NetClientState *nc = qemu_get_queue(s->nic);
+
+        if (nc->peer) {
+            qemu_net_queue_purge(nc->incoming_queue, nc->peer);
+        }
+    }
 }
 
 static uint64_t nvt_eqos_read(void *opaque, hwaddr off, unsigned size)

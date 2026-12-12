@@ -703,6 +703,10 @@ clock framework's CG reset pulse to undo that, so `nvt-cg` drives
 Its Ethernet (`hw/net/nvt-eqos.c`) is a DWC EQoS 4.x under the Synopsys
 reference driver, which needs HW_FEATURE0's MDIO bit to look for a PHY and
 returns IRQ_NONE unless the Novatek glue's ETH_ISR (+0x3008) is non-zero.
+A DMA software reset drops the frames queued for want of an Rx buffer, as
+the FIFO's would be: the vendor kernel's init starts over unless the receive
+process waits (RPS 3) within 100 ms, and a backlog flushed into its fresh
+ring suspended it every time.
 Do not run a flash boot under `-d unimp -D` into `/tmp` (a tmpfs): a
 firmware polling an unmodelled block fills it in seconds. Its vendor U-Boot
 has `bootdelay` 0 and no saved environment, so the only way to its prompt is
