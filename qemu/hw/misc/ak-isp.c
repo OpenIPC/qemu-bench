@@ -152,6 +152,28 @@
  * something to code, a decoded stream can be checked frame by frame, and a
  * wrong crop or scale shows.
  *
+ * The IR-cut filter (OpenIPC/majestic#468).  Two GPIO inputs, "ircut" 0 and
+ * 1, are the two sides of the filter's coil bridge, which the machine wires
+ * to the board's pads (anyka.c, "ircut-gpios"), and "ircut-commit" to the
+ * GPIO block's "commit", on which the bridge judges the pair.  A side
+ * driven high while the other is low swings the filter: input 0 takes it out of the light path
+ * (night, majestic's irCutPin1), input 1 puts it back (day, irCutPin2).  Both
+ * low is the brake and both high moves nothing; a coil kept energised for
+ * longer than "ircut-max-ms" (400, majestic's own pulse ceiling) is logged as
+ * a guest error, as on a board it would cook.  The filter starts in, and a
+ * reset leaves it where it is.
+ *
+ * With the filter out, the scene's near-infrared reaches the sensor through
+ * all three dyes, and the daylight colour matrix makes of it a magenta cast
+ * on everything: measured on cameras, green is the valley channel in
+ * essentially every pixel with the filter open and in a few percent with it
+ * closed, and that is what majestic's WebUI pin hunt looks for.  The model
+ * folds it into the white balance stage (ak_isp_wb_frame()): the colour is
+ * mostly washed out and a magenta proportional to the luma is put in its
+ * place.  The statistics the 3A read do not see it, so AWB does not chase
+ * it away.  QOM: "ircut-pos" ("in" / "out", read-only) and "ircut-pulses",
+ * the number of coil actuations that moved or held the filter.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -270,6 +292,15 @@ struct AkIspState {
     uint32_t wb_r, wb_b;        /* "wb-r" / "wb-b": the gains that do */
     int32_t wb_m[3][3];         /* the WB stage on YUV, 4096 = 1 */
     int32_t wb_lut[3][3][256];  /* wb_m[c][j] times each code of input j */
+
+    /* the IR-cut filter (above): coil inputs, position, actuations */
+    bool ircut_level[2];        /* the inputs as ak-gpio last set them */
+    bool ircut_seen[2];         /* ... as the bridge last acted on them */
+    bool ircut_out;             /* out of the light path: IR reaches the sensor */
+    uint32_t ircut_pulses;
+    uint32_t ircut_max_ms;
+    int64_t ircut_since_ns;     /* when the energised coil was switched on */
+    QEMUTimer *ircut_timer;
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
@@ -716,6 +747,9 @@ static void yuv_to_rgb(int y, int cb, int cr, int rgb[3])
  * guest.  What that gives up is the clipping of a channel pushed past
  * white before it goes back to YUV.
  */
+#define AK_ISP_IR_KEEP  0.15
+#define AK_ISP_IR_CAST  0.30
+
 static void ak_isp_wb_frame(AkIspState *s)
 {
     static const double to_rgb[3][3] = {
@@ -737,12 +771,28 @@ static void ak_isp_wb_frame(AkIspState *s)
      * no picture measurement here can see, and leaving the stage off then
      * keeps a 1080p frame from paying for it.
      */
-    s->wb_on = (g[0] | g[1] | g[2]) &&
+    bool balance = (g[0] | g[1] | g[2]) &&
                (abs((int)g[0] - (int)s->wb_r) * 50 > (int)s->wb_r ||
                 abs((int)g[1] - 256) * 50 > 256 ||
                 abs((int)g[2] - (int)s->wb_b) * 50 > (int)s->wb_b);
+    /*
+     * The filter out (above): keep IR_KEEP of the chroma and add a magenta
+     * of IR_CAST times the luma (Y - 16) to Cb and Cr, both positive, which
+     * leaves green the smallest of R, G and B wherever there is light.
+     */
+    static const double ir[3][3] = {
+        { 1, 0, 0 },
+        { AK_ISP_IR_CAST, AK_ISP_IR_KEEP, 0 },
+        { AK_ISP_IR_CAST, 0, AK_ISP_IR_KEEP },
+    };
+    double wb[3][3];
+
+    s->wb_on = balance || s->ircut_out;
     if (!s->wb_on) {
         return;
+    }
+    if (!balance) {
+        k[0] = k[1] = k[2] = 1;
     }
     for (int i = 0; i < 3; i++) {
         for (int j = 0; j < 3; j++) {
@@ -750,6 +800,19 @@ static void ak_isp_wb_frame(AkIspState *s)
 
             for (int c = 0; c < 3; c++) {
                 m += to_yuv[i][c] * pow(k[c], 1 / 2.2) * to_rgb[c][j];
+            }
+            wb[i][j] = m;
+        }
+    }
+    for (int i = 0; i < 3; i++) {
+        for (int j = 0; j < 3; j++) {
+            double m = wb[i][j];
+
+            if (s->ircut_out) {
+                m = 0;
+                for (int c = 0; c < 3; c++) {
+                    m += ir[i][c] * wb[c][j];
+                }
             }
             s->wb_m[i][j] = lround(m * 4096);
         }
@@ -1302,11 +1365,84 @@ static void ak_isp_reset(DeviceState *dev)
     AkIspState *s = AK_ISP(dev);
 
     timer_del(s->timer);
+    /*
+     * The filter is a part that moves, not a register: a reset leaves it
+     * where it was, as a reboot does on a board, and only the coil's
+     * watchdog stops (ak-gpio's reset brings the pads up as inputs).
+     */
+    timer_del(s->ircut_timer);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->table, 0, sizeof(s->table));
     s->cur = 0;
     s->frames = 0;
     qemu_set_irq(s->irq, 0);
+}
+
+static void ak_isp_ircut_tick(void *opaque)
+{
+    AkIspState *s = opaque;
+
+    qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: IR-cut coil %s energised for "
+                  "more than %u ms: on a board it would burn\n",
+                  s->ircut_level[0] ? "0 (out)" : "1 (in)", s->ircut_max_ms);
+}
+
+static void ak_isp_ircut_log(AkIspState *s, int64_t now)
+{
+    qemu_log_mask(LOG_UNIMP, "ak-isp: IR-cut %s after a %" PRId64
+                  " ms pulse\n", s->ircut_out ? "out" : "in",
+                  (now - s->ircut_since_ns) / SCALE_MS);
+}
+
+/*
+ * The bridge acts on both inputs together, when ak-gpio has set every line
+ * of a write ("ircut-commit", wired to its "commit"): ak-gpio raises its
+ * lines one at a time, so a write taking both pads from high to low passes
+ * through "one high, one low" on the way, a pulse the silicon -- both bits
+ * in one register -- never makes.  Judged then and there, so successive
+ * writes are each a state of their own however close together they come,
+ * and nothing is left pending between them.
+ */
+static void ak_isp_ircut_commit(void *opaque, int n, int level)
+{
+    AkIspState *s = opaque;
+    bool was = s->ircut_seen[0] != s->ircut_seen[1];
+    bool now = s->ircut_level[0] != s->ircut_level[1];
+    int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!level || (s->ircut_level[0] == s->ircut_seen[0] &&
+                   s->ircut_level[1] == s->ircut_seen[1])) {
+        return;
+    }
+    s->ircut_seen[0] = s->ircut_level[0];
+    s->ircut_seen[1] = s->ircut_level[1];
+    timer_del(s->ircut_timer);
+    if (was) {
+        ak_isp_ircut_log(s, t);     /* braked, or turned straight round */
+    }
+    if (now) {
+        /* one side high, the other low: the coil carries current */
+        s->ircut_out = s->ircut_level[0];
+        s->ircut_pulses++;
+        s->ircut_since_ns = t;
+        if (s->ircut_max_ms) {
+            timer_mod(s->ircut_timer,
+                      t + s->ircut_max_ms * (int64_t)SCALE_MS);
+        }
+    }
+}
+
+/* "ircut" input @n went to @level: 0 takes the filter out, 1 puts it in */
+static void ak_isp_ircut_set(void *opaque, int n, int level)
+{
+    AkIspState *s = opaque;
+
+    s->ircut_level[n] = !!level;    /* acted on at the commit */
+}
+
+static char *ak_isp_get_ircut_pos(Object *obj, Error **errp)
+{
+    return g_strdup(AK_ISP(obj)->ircut_out ? "out" : "in");
 }
 
 static bool ak_isp_get_stuck_busy(Object *obj, Error **errp)
@@ -1332,6 +1468,12 @@ static void ak_isp_init(Object *obj)
     s->light = 100;
     object_property_add_uint32_ptr(obj, "light", &s->light,
                                    OBJ_PROP_FLAG_READWRITE);
+    object_property_add_str(obj, "ircut-pos", ak_isp_get_ircut_pos, NULL);
+    object_property_add_uint32_ptr(obj, "ircut-pulses", &s->ircut_pulses,
+                                   OBJ_PROP_FLAG_READ);
+    qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_set, "ircut", 2);
+    qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_commit,
+                            "ircut-commit", 1);
     ak_isp_lin_init(s);
 }
 
@@ -1345,6 +1487,7 @@ static void ak_isp_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_frame, s);
+    s->ircut_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_ircut_tick, s);
     if (s->source && *s->source && !source_open(s, errp)) {
         if (s->src_f) {
             fclose(s->src_f);
@@ -1359,6 +1502,7 @@ static void ak_isp_unrealize(DeviceState *dev)
     AkIspState *s = AK_ISP(dev);
 
     timer_free(s->timer);
+    timer_free(s->ircut_timer);
     if (s->src_f) {
         fclose(s->src_f);
     }
@@ -1390,7 +1534,7 @@ static int ak_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 2,
     .post_load = ak_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -1401,6 +1545,12 @@ static const VMStateDescription ak_isp_vmstate = {
         VMSTATE_TIMER_PTR(timer, AkIspState),
         VMSTATE_UINT32_V(src_index, AkIspState, 3),
         VMSTATE_UINT32_V(light, AkIspState, 4),
+        VMSTATE_BOOL_ARRAY_V(ircut_level, AkIspState, 2, 5),
+        VMSTATE_BOOL_ARRAY_V(ircut_seen, AkIspState, 2, 5),
+        VMSTATE_BOOL_V(ircut_out, AkIspState, 5),
+        VMSTATE_UINT32_V(ircut_pulses, AkIspState, 5),
+        VMSTATE_INT64_V(ircut_since_ns, AkIspState, 5),
+        VMSTATE_TIMER_PTR_V(ircut_timer, AkIspState, 5),
         VMSTATE_END_OF_LIST()
     },
 };
@@ -1409,6 +1559,7 @@ static const Property ak_isp_props[] = {
     DEFINE_PROP_UINT32("fps", AkIspState, fps, 15),
     DEFINE_PROP_UINT32("wb-r", AkIspState, wb_r, 413),
     DEFINE_PROP_UINT32("wb-b", AkIspState, wb_b, 310),
+    DEFINE_PROP_UINT32("ircut-max-ms", AkIspState, ircut_max_ms, 400),
     DEFINE_PROP_BOOL("ev300", AkIspState, ev300, false),
     DEFINE_PROP_STRING("source", AkIspState, source),
     DEFINE_PROP_LINK("sensor", AkIspState, sensor, TYPE_DEVICE,

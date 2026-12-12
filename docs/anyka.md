@@ -402,6 +402,51 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
   what is a guess. `qemu/tests/test-ak-isp.py` drives both parts under
   qtest.
+- **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`: two
+  GPIO inputs, `ircut` 0 and 1, are the two sides of the coil bridge. The
+  machine wires them to the pads in `ircut-gpios` (`OUT:IN`). On EV200
+  the default is `42:41`, the `ircut_a` / `ircut_b` of OpenIPC's EV200 device
+  tree (the Yoosee AK3918EN08V200's), which the Yoosee stock firmware's
+  `ioremap_ircut=00042` agrees with; which side takes the filter out is
+  not known, so 42 does. `none` leaves the filter unwired.
+  - **Swinging the filter.** One side high and the other low swings it:
+    the OUT side takes it out of the light path (majestic's `irCutPin1`,
+    driven at night), the IN side puts it back. Both low is the brake, and
+    both high moves nothing.
+  - **How a pulse is judged.** The pair is judged once per GPIO write:
+    `ak-gpio` pulses a `commit` line when every pin of the write is set,
+    wired to `ak-isp`'s `ircut-commit`. It raises its lines one at a time,
+    so a single write taking both pads from their pulled-up high to low
+    would otherwise pass through a pulse the silicon never makes. Each
+    write is a state of its own, however close together writes come.
+  - **Reset.** The filter is a part that moves, not a register: a reset
+    leaves it where it was, as a reboot does on a board, and stops only the
+    coil watchdog.
+  - **Refusals.** A coil pad that is also the sensor's reset or the boot
+    flash's chip select is refused at start-up: an `ak-gpio` pin drives one
+    line, and the second wiring would silently cut the first off.
+  - **Logging.** Each pulse's length is logged under `-d unimp`, a coil
+    turned straight round included. A coil
+    energised for longer than `-global ak-isp.ircut-max-ms` (400,
+    majestic's pulse ceiling) is a guest error.
+  - **The picture.** With the filter out, the picture gets the
+    near-infrared cast an open filter gives a camera in daylight: the
+    chroma is mostly washed out and a magenta proportional to the luma
+    takes its place. That makes green the smallest channel nearly
+    everywhere, which is what majestic WebUI's pin search measures.
+  - **What the search sees.** On the nightly that `gmin` goes from 0.74
+    (filter in) to 1.00 (out). The search calls a hit at a change of 0.25.
+    The 0.74 is high because the test pattern's grey ramp is exactly
+    neutral, and the search counts a tie as green-lowest; a real scene
+    reads a few percent.
+  - **What 3A sees.** The 3A statistics do not see the cast, so AWB does
+    not undo it.
+  - **QOM.** `ircut-pos` (`in` / `out`) and `ircut-pulses` read the state.
+  - **The nightly kernel.** Its device tree hands 42 / 41 (and the IR LED
+    on 6, the white LED on 24) to its `anyka,user-gpio` driver. On that
+    kernel majestic cannot drive them: `test-anyka-majestic.sh` fails
+    "the kernel leaves GPIO 42 / 41 to majestic", and `echo 1 >
+    /sys/user-gpio/ircut_a` is the only way to move the filter.
 - **The AK3918EV300 camera input** is the HeimVision PE3020-W's
   (`ak3918ev300-heimvision-pe3020w.dts`, OpenIPC/builder#234): the JX-F37
   on I2C 0 at 0x40, its active-low reset on GPIO 79. The sensor model
@@ -597,13 +642,15 @@ job runs it for both:
 
 | `--soc` | Image (latest release) | Machine | Checked |
 |---|---|---|---|
-| `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder |
+| `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 / 41 is majestic's to drive, by the pin search and by night mode |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
-own U-Boot. The root changes in three ways only: root's password is set (an
+own U-Boot. The root changes in four ways only: root's password is set (an
 unclaimed camera streams nothing), `majestic.yaml` turns on the 640x360
-second stream, and the syslog is mirrored to the console. `--firmware`,
+second stream, the syslog is mirrored to the console, and `/etc/webui` is
+made (the WebUI makes it on any page load; the pin search's journal lives
+there, and majestic drives no pad it cannot first record). `--firmware`,
 `--kernel` and `--majestic` take local files in place of the release's, to
 try a fix before it ships. The Anyka twins need `-nic user` without
 `restrict=on`, which keeps the forwarded ports' replies from returning.
