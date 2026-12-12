@@ -167,7 +167,7 @@ static int mask_at(SstarIveState *s, int i)
 
 static int ive_shift(SstarIveState *s)
 {
-    return s->bank1[R1_MASK + 12] >> 8;
+    return MIN(s->bank1[R1_MASK + 12] >> 8, 31);
 }
 
 /* The 5x5 mask over (x, y), transposed for the vertical gradient. */

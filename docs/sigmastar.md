@@ -1099,11 +1099,13 @@ ID, so it loads only when given that camera's value, e.g.
 Source: the 8 MiB NOR of a Tiandy TC-C320N v2 (OpenIPC/coupler#78; DTB
 model `IFADO SSC032A-S01A`, IPL `dd5f78e` built `ifado_nor_h6`, U-Boot
 2021.10, Linux 5.10.117 from SigmaStar's `rel_i6dc` SDK). The SSC375's die
-with 64 MiB of DDR2 and SigmaStar's later kernel:
+with 64 MiB of DDR2 and SigmaStar's later kernel. The guest writes to its
+flash file, so boot a copy of the dump:
 
 ```
+cp dump.bin cam.bin
 qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
-    -nic user,restrict=on,net=192.168.2.0/24,host=192.168.2.1,hostfwd=tcp::8554-192.168.2.2:554
+    -nic user,restrict=on,net=192.168.2.0/24,host=192.168.2.1,hostfwd=tcp:127.0.0.1:8554-192.168.2.2:554
 ```
 
 - **Flash.** IPL at `0` (`0x9000`), CIS at `0x9000`, IPL_CUST at

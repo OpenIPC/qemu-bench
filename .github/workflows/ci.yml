@@ -163,11 +163,13 @@ jobs:
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^gk7101 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^gk7102 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^s3l '
-          # SigmaStar infinity2m and infinity3 (hw/arm/sigmastar.c)
+          # SigmaStar infinity2m, infinity3 and Ifado (hw/arm/sigmastar.c)
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssr621q '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssd202d '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssd201 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^msc313e '
+          ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssc375 '
+          ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssc373 '
           # Novatek NT9856x (hw/arm/novatek.c)
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^nt98562 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^nt98566 '

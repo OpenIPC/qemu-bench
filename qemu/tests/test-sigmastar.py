@@ -757,6 +757,42 @@ def ive_mask(values, shift=0):
     return regs
 
 
+def test_ifado_ive(qemu, tmp):
+    print('Ifado IVE: ssc373, frame done on SPI 85')
+    qt = QTest(qemu, 'ssc373', [])
+    try:
+        w, h = 16, 5
+        ramp = bytes((x * 10 + y) & 0xFF for y in range(h) for x in range(w))
+
+        def irq():                              # GIC SPI 85, intc IRQ 53
+            return qt.readw(riu(0x1009, 0x5C + 3)) >> 5 & 1
+
+        b64write(qt, IVE_SRC, ramp)
+        qt.writew(IVE0 + 0x02 * 4, 1)
+        qt.writew(IVE0 + 0x02 * 4, 0)
+        qt.writew(IVE0 + 0x10 * 4, 0xFE)
+        qt.writew(IVE1 + 0x04 * 4, 0x00)
+        qt.writew(IVE1 + 0x05 * 4, 0)
+        qt.writew(IVE1 + 0x06 * 4, w - 1)
+        qt.writew(IVE1 + 0x07 * 4, h - 1)
+        for reg, addr in ((0x08, IVE_SRC - DRAM), (0x0A, IVE_DST - DRAM)):
+            qt.writew(IVE1 + reg * 4, addr & 0xFFFF)
+            qt.writew(IVE1 + (reg + 1) * 4, addr >> 16)
+        for reg in (0x14, 0x15):
+            qt.writew(IVE1 + reg * 4, w - 1)
+        for reg, v in ive_mask([0] * 12 + [1] + [0] * 12):
+            qt.writew(IVE1 + reg * 4, v)
+        check('no interrupt before the fire', irq(), 0)
+        qt.writew(IVE0, 1)
+        check('frame done', qt.readw(IVE0 + 0x13 * 4) & 1, 1)
+        check('raises main-intc IRQ 53', irq(), 1)
+        check('filter: identity', b64read(qt, IVE_DST, w * h), ramp)
+        qt.writew(IVE0 + 0x15 * 4, 1)
+        check('clearing drops it', irq(), 0)
+    finally:
+        qt.close()
+
+
 def test_i3_ive(qemu, tmp):
     print('infinity3 IVE: the driver\'s sequence, each operation')
     path = os.path.join(tmp, 'i3-ive.bin')
@@ -4923,6 +4959,7 @@ def main():
     test_msc313e(args.qemu, tmp)
     test_msc316(args.qemu, tmp)
     test_i3_ive(args.qemu, tmp)
+    test_ifado_ive(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)
     test_ssc029(args.qemu, tmp)
