@@ -72,6 +72,7 @@
 #include "hw/usb/hcd-xhci-sysbus.h"
 #include "net/net.h"
 #include "qapi/visitor.h"
+#include "qemu/cutils.h"
 #include "system/address-spaces.h"
 #include "system/blockdev.h"
 #include "system/reset.h"
@@ -89,6 +90,11 @@ struct AxeraMachineState {
     char *flash_file;
     char *uboot_file;
     char *chip;
+    /* AX620E family: what flash-file= is, "nor" (default) or "spi-nand" */
+    char *flash_type;
+    /* AX620E family: the image sensor, and the i2c bus it is on */
+    char *sensor;
+    char *sensor_bus;       /* a number, i2c6 when unset */
 };
 
 /* CONFIG_SYS_TEXT_BASE from the vendor U-Boot's own AX630C defconfig --
@@ -964,10 +970,14 @@ static void axera_create_ivps_engines(const AxeraIvpsEngineDesc *engines,
  */
 static DeviceState *axera_ax620e_periphs(qemu_irq *pic, bool camera_board,
                                          bool vin_itp_jobs,
-                                         bool spi_nor_dma)
+                                         bool spi_nor_dma,
+                                         const char *sensor,
+                                         uint32_t sensor_bus)
 {
-    /* the SC450AI, whose exposure scales axera-vin's 3A statistics */
+    /* the sensor, whose exposure scales axera-vin's 3A statistics */
     DeviceState *ax620e_sensor = NULL;
+    /* i2c0..i2c7 that exist here: i2c0, i2c2, i2c6 and i2c7 */
+    I2CBus *i2c_bus[8] = { NULL };
     DeviceState *dmaper_dev;
 
     /*
@@ -1226,7 +1236,8 @@ static DeviceState *axera_ax620e_periphs(qemu_irq *pic, bool camera_board,
      * already assumed correct elsewhere in this project, for the
      * same sensor family, on a different Xiongmai-derived SoC).
      */
-    sysbus_create_simple("dw-i2c", 0x04852000, pic[0x89]);
+    i2c_bus[2] = I2C_BUS(qdev_get_child_bus(
+        sysbus_create_simple("dw-i2c", 0x04852000, pic[0x89]), "i2c"));
 
     /*
      * i2c@4850000 (i2c0) and i2c@4857000 (i2c7), GIC SPI 0x87/0x8e:
@@ -1258,13 +1269,17 @@ static DeviceState *axera_ax620e_periphs(qemu_irq *pic, bool camera_board,
      * dump's kernel, U-Boot, BL1, or App ever probes an address on
      * them, so there is nothing for a stand-in sensor/PMIC to answer.
      */
-    sysbus_create_simple("dw-i2c", 0x04850000, pic[0x87]);
-    sysbus_create_simple("dw-i2c", 0x04857000, pic[0x8e]);
+    i2c_bus[0] = I2C_BUS(qdev_get_child_bus(
+        sysbus_create_simple("dw-i2c", 0x04850000, pic[0x87]), "i2c"));
+    i2c_bus[7] = I2C_BUS(qdev_get_child_bus(
+        sysbus_create_simple("dw-i2c", 0x04857000, pic[0x8e]), "i2c"));
 
     {
         DeviceState *i2c6 = sysbus_create_simple("dw-i2c", 0x04856000,
                                                  pic[0x8d]);
         I2CBus *i2c6_bus = I2C_BUS(qdev_get_child_bus(i2c6, "i2c"));
+
+        i2c_bus[6] = i2c6_bus;
 
         /*
          * Confirmed live: the real vendor userspace ISP's own sensor
@@ -1295,9 +1310,26 @@ static DeviceState *axera_ax620e_periphs(qemu_irq *pic, bool camera_board,
          * there. The catalogue's "sc450ai" (hw/i2c/image-sensor.c) is
          * that part.
          */
-        if (camera_board) {
+        if (camera_board && !(sensor && sensor[0])) {
             ax620e_sensor = image_sensor_create(i2c6_bus, "sc450ai");
         }
+    }
+
+    /*
+     * sensor= names another board's sensor, on sensor-bus= (i2c6 by
+     * default). The AX630C Uniview IPC_G6218 boards
+     * (OpenIPC/firmware#3176) have an SC850SL on i2c0: their live
+     * devicetree enables i2c@4850000 and the vendor's userspace drives
+     * the sensor through /dev/i2c-0, at the SDK's SC850SL_SLAVE_ADDR
+     * 0x30.
+     */
+    if (sensor && sensor[0]) {
+        if (sensor_bus >= ARRAY_SIZE(i2c_bus) || !i2c_bus[sensor_bus]) {
+            error_report("axera: sensor-bus=%u: only i2c0, i2c2, i2c6 and "
+                         "i2c7 are modelled", sensor_bus);
+            exit(1);
+        }
+        ax620e_sensor = image_sensor_create(i2c_bus[sensor_bus], sensor);
     }
 
     /*
@@ -1411,12 +1443,44 @@ static void axera_a64_init(MachineState *machine, const AxeraSoCConfig *c)
     SysBusDevice *gicbus;
     ARMCPU *cpu[2];
     int n, i;
+    AxeraMachineState *ams0 = AXERA_MACHINE(machine);
+    bool have_flash = ams0->flash_file && ams0->flash_file[0];
+    bool spi_nand = false;
 
     if (smp_cpus > ARRAY_SIZE(cpu)) {
         error_report("axera: at most %zu CPUs", ARRAY_SIZE(cpu));
         exit(1);
     }
     axera_chip_id_init(machine, c);
+
+    /*
+     * flash-type=spi-nand: flash-file= is a SPI NAND behind the same
+     * DW SSI at 0x01a00000 (the AX630C NAND boards' spi4, "snps,dwc-ssi-
+     * 1.03a" with a spi-nand@0 child), modelled by axera-spi-nand; its
+     * part comes from -global axera-spi-nand.* (see that file). It
+     * backs the flash for U-Boot and Linux, -kernel boots included.
+     * BL1 replay reads a NOR (axera-spi-nor's top comment), so there is
+     * no boot from it without -kernel or uboot-file=.
+     */
+    if (ams0->flash_type && ams0->flash_type[0] &&
+        strcmp(ams0->flash_type, "nor")) {
+        if (strcmp(ams0->flash_type, "spi-nand")) {
+            error_report("axera: flash-type=%s: one of nor, spi-nand",
+                         ams0->flash_type);
+            exit(1);
+        }
+        spi_nand = true;
+        if (!have_flash) {
+            error_report("axera: flash-type=spi-nand needs flash-file=");
+            exit(1);
+        }
+        if (!machine->kernel_filename &&
+            !(ams0->uboot_file && ams0->uboot_file[0])) {
+            error_report("axera: flash-type=spi-nand boots by -kernel or "
+                         "uboot-file= (BL1 replay reads a NOR)");
+            exit(1);
+        }
+    }
 
     /*
      * flash-file= boots the real BL1, which genuinely starts at EL3
@@ -1427,9 +1491,7 @@ static void axera_a64_init(MachineState *machine, const AxeraSoCConfig *c)
      * so QEMU's own internal PSCI-over-SMC emulation answers CPU_ON
      * directly (no real ATF/BL31 modelled at all for those paths).
      */
-    bool want_el3 = AXERA_MACHINE(machine)->flash_file &&
-                    AXERA_MACHINE(machine)->flash_file[0] &&
-                    !machine->kernel_filename;
+    bool want_el3 = have_flash && !spi_nand && !machine->kernel_filename;
 
     for (n = 0; n < smp_cpus; n++) {
         Object *cpuobj = object_new(machine->cpu_type);
@@ -1629,10 +1691,19 @@ static void axera_a64_init(MachineState *machine, const AxeraSoCConfig *c)
                    AXERA_UART0_FREQ / 16, serial_hd(0),
                    DEVICE_LITTLE_ENDIAN);
 
-    spi_nor = AXERA_MACHINE(machine)->flash_file &&
-              AXERA_MACHINE(machine)->flash_file[0] &&
-              !machine->kernel_filename;
-    dmaper = axera_ax620e_periphs(pic, true, c == &ax620e_soc, spi_nor);
+    spi_nor = have_flash && !spi_nand && !machine->kernel_filename;
+    {
+        uint64_t bus = 6;
+
+        if (ams0->sensor_bus && ams0->sensor_bus[0] &&
+            qemu_strtou64(ams0->sensor_bus, NULL, 0, &bus)) {
+            error_report("axera: sensor-bus=%s: not a number",
+                         ams0->sensor_bus);
+            exit(1);
+        }
+        dmaper = axera_ax620e_periphs(pic, true, c == &ax620e_soc, spi_nor,
+                                      ams0->sensor, MIN(bus, UINT32_MAX));
+    }
 
     {
         AxeraMachineState *ams = AXERA_MACHINE(machine);
@@ -1646,6 +1717,19 @@ static void axera_a64_init(MachineState *machine, const AxeraSoCConfig *c)
          * flash dump (kernel, rootfs) via its own real spinor_read()",
          * instead of needing BL1's own DDR training to run at all.
          */
+        if (spi_nand) {
+            /*
+             * No DMA request is wired: the model has no dma_rx_req, so
+             * a devicetree for it drops spi4's dmas and Linux moves the
+             * data by PIO (docs/axera.md, "AX630C SPI NAND boards").
+             */
+            DeviceState *nand = qdev_new(TYPE_AXERA_SPI_NAND);
+
+            qdev_prop_set_string(nand, "file", ams->flash_file);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(nand), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(nand), 0, 0x01a00000);
+        }
+
         if (spi_nor) {
             DeviceState *nor = qdev_new(TYPE_AXERA_SPI_NOR);
 
@@ -1694,7 +1778,8 @@ static void axera_a64_init(MachineState *machine, const AxeraSoCConfig *c)
             return;
         }
 
-        if (ams->flash_file && ams->flash_file[0] && !machine->kernel_filename) {
+        if (ams->flash_file && ams->flash_file[0] && !spi_nand &&
+            !machine->kernel_filename) {
             /*
              * Flash boot: BL1/SPL occupies offset 0 of a real dumped
              * flash/NAND image (confirmed: a leaked debug-info path
@@ -1811,6 +1896,26 @@ static void axera_machine_set_uboot_file(Object *obj, const char *value,
     s->uboot_file = g_strdup(value);
 }
 
+/* flash-type=, sensor=, sensor-bus=: plain strings, checked at init */
+#define AXERA_STR_PROPERTY(field)                                      \
+    static char *axera_machine_get_##field(Object *obj, Error **errp)  \
+    {                                                                  \
+        return g_strdup(AXERA_MACHINE(obj)->field);                    \
+    }                                                                  \
+    static void axera_machine_set_##field(Object *obj,                 \
+                                          const char *value,           \
+                                          Error **errp)                \
+    {                                                                  \
+        AxeraMachineState *s = AXERA_MACHINE(obj);                     \
+                                                                       \
+        g_free(s->field);                                              \
+        s->field = g_strdup(value);                                    \
+    }
+
+AXERA_STR_PROPERTY(flash_type)
+AXERA_STR_PROPERTY(sensor)
+AXERA_STR_PROPERTY(sensor_bus)
+
 static char *axera_machine_get_chip(Object *obj, Error **errp)
 {
     return g_strdup(AXERA_MACHINE(obj)->chip);
@@ -1863,6 +1968,23 @@ static void axera_machine_set_chip(Object *obj, const char *value,
             "A real U-Boot binary (CONFIG_SYS_TEXT_BASE link layout), "\
             "injected at 0x5c000400 with CPU0 starting there -- skips "\
             "BL1/SPL's own DDR/PLL bring-up, with no -kernel.");       \
+        object_class_property_add_str(oc, "flash-type",                \
+            axera_machine_get_flash_type,                              \
+            axera_machine_set_flash_type);                             \
+        object_class_property_set_description(oc, "flash-type",       \
+            "What flash-file= is: nor (default; BL1 replay) or "       \
+            "spi-nand (axera-spi-nand at 0x01a00000, its part from "   \
+            "-global axera-spi-nand.*; -kernel or uboot-file=).");     \
+        object_class_property_add_str(oc, "sensor",                    \
+            axera_machine_get_sensor, axera_machine_set_sensor);       \
+        object_class_property_set_description(oc, "sensor",           \
+            "The image sensor (hw/i2c/image-sensor.c's catalogue, or " \
+            "none) in place of the SC450AI on i2c6.");                 \
+        object_class_property_add_str(oc, "sensor-bus",                \
+            axera_machine_get_sensor_bus,                              \
+            axera_machine_set_sensor_bus);                             \
+        object_class_property_set_description(oc, "sensor-bus",       \
+            "The i2c bus sensor= is on: 0, 2, 6 (default) or 7.");     \
         AXERA_CHIP_PROPERTY(oc);                                       \
     }                                                                 \
     DEFINE_MACHINE_EXTENDED(namestr, AXERA_MACHINE, AxeraMachineState, \
@@ -2859,7 +2981,7 @@ static void axera_32_init(MachineState *machine, const AxeraSoCConfig *c)
     }
 
     if (!c->is_ax620x) {
-        axera_ax620e_periphs(pic, false, false, false);
+        axera_ax620e_periphs(pic, false, false, false, NULL, 6);
         qemu_register_reset(axera_ax620q_spl_handoff_reset,
                             (void *)(uintptr_t)(drive_get(IF_SD, 0, 1)
                                                 != NULL));

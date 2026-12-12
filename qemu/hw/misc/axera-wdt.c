@@ -14,38 +14,34 @@
  * to-self, not even WFI) -- real silicon never reaches that fallback
  * because the watchdog genuinely resets it first.
  *
- * The vendor's closed-source "axera,ax-wdt" driver isn't in any
- * available source tree. It was initially modelled on the public
- * "snps,dw-wdt" driver's own real restart handler, dw_wdt_restart()
- * (set minimum timeout, switch to reset mode, kick with the
- * documented magic byte 0x76, wait ~500ms) -- but live register
- * tracing of the real sequence this dump's kernel actually performs
- * does not match that at all:
+ * The "axera,ax-wdt" driver is in the AX620E SDK's 4.19 kernel
+ * (drivers/watchdog/ax_wdt.c), and this models its register map:
  *
- *   t=X     CR=0x1                  (watchdog driver probe enables it)
- *   t=X+5us CRR=0x80be              (a kick -- not the 0x76 magic)
- *   t=X+9us CR=0x1                  (redundant re-enable)
- *   ... nothing else touches this device for the entire rest of a
- *       normal boot (~40+ seconds: userspace init, flash provisioning,
- *       reboot(RB_AUTOBOOT) decision) ...
- *   t=Y     "reboot: Restarting system" printed
- *   t=Y+?   CRR=0x0                 (another kick -- also not 0x76)
+ *   0x00 EN             bit 0 runs the counter
+ *   0x0c TIMEOUT_COUNT  the period, in units of 2^16 counter ticks
+ *   0x18 COUNT_CTRL     1 then 0 loads it (the driver pulses it)
+ *   0x24 CURRENT_COUNT  ticks left
+ *   0x30 RESTART        0x61696370 then 0 reloads the counter (ping)
+ *   0x3c INTR_CLR       1 clears the interrupt
+ *   0x54 INTR           bit 0 enables it
  *
- * TORR is never written at all, at either point -- so this variant's
- * real restart handler apparently doesn't rely on dw_wdt_restart()'s
- * "minimize the timeout first" step, and CRR's own "kick" doesn't
- * require the documented DW_APB_WDT magic byte either. The only
- * register-level signal that actually distinguishes "harmless probe
- * self-test" from "the guest genuinely wants to reboot now" is
- * ordering: exactly one kick happens early, during normal probe, and
- * is never followed by anything else until a second, much later kick
- * arrives right when a real reboot is wanted. Treating any CRR write
- * while enabled as fatal reliably fired a reset ~tens-of-milliseconds
- * after the probe-time kick on every single boot (confirmed: 9
- * reboots within under 2 minutes, every one cut off right after "CPU1:
- * failed to come online" with no further kernel output at all) --
- * ignoring exactly the first such kick and firing (quickly) on any
- * kick after that matches both observed events correctly.
+ * A period running out raises the interrupt (when enabled) and starts
+ * again; the next one resets the SoC -- the driver's "suspend reboot
+ * time" is twice its keep-alive timeout. Its restart handler switches
+ * the counter to 24 MHz and writes a period of 0, so a reset follows at
+ * once; reboot depends on nothing else (the SDK kernel's
+ * machine_restart() skips PSCI, `if (0) arm_pm_restart(...)`).
+ *
+ * The tick rate is chosen in PERI_SYS (clk_set), outside this block:
+ * the driver runs at its "clock-frequency", 32 kHz when the node has
+ * none, as on the AX630C Uniview boards (OpenIPC/firmware#3176). That is
+ * the model's rate. A guest at 24 MHz gets a longer period than it
+ * asked for, never a shorter one. This replaces a heuristic from before
+ * the source was at hand (ignore the first TIMEOUT_COUNT write, reset on
+ * the next): the 5.15 Xiongmai kernel writes the count once at probe
+ * (0x80be: 90 s at 24 MHz) and 0 to reboot, which this still serves, but
+ * the 4.19 driver writes the count before it sets EN, so the restart's
+ * write was the "first" and the board never rebooted.
  */
 
 #include "qemu/osdep.h"
@@ -70,14 +66,26 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraWdtState, AXERA_WDT)
 #define WDT_STAT                0x10
 #define WDT_EOI                 0x14
 
+#define AX_WDT_EN               0x00
+#define AX_WDT_TIMEOUT_COUNT    0x0c
+#define AX_WDT_COUNT_CTRL       0x18
+#define AX_WDT_CURRENT_COUNT    0x24
+#define AX_WDT_RESTART          0x30
+#define AX_WDT_INTR_CLR         0x3c
+#define AX_WDT_INTR             0x54
+#define AX_WDT_KICK             0x61696370
+#define AX_WDT_RATE             32000
+
 #define WDT_CR_EN               BIT(0)
 #define WDT_CR_RMOD             BIT(1)
 #define WDT_CRR_KICK            0x76
 
-/* Short enough to be clearly observable, long enough that the write
- * itself (and any immediately-following redundant register pokes)
- * cleanly completes first. */
-#define AXERA_WDT_RESET_DELAY_NS (50 * SCALE_MS)
+/*
+ * TIMEOUT_COUNT out of reset. The silicon's value is not known; the
+ * driver's own largest (AX_MAX_COUNT >> 16) keeps an EN before the first
+ * count write -- the 5.15 Xiongmai driver's order -- from resetting.
+ */
+#define AX_WDT_COUNT_RESET      0xffff
 
 struct AxeraWdtState {
     SysBusDevice parent_obj;
@@ -86,7 +94,11 @@ struct AxeraWdtState {
     QEMUTimer reset_timer;
     uint32_t cr;
     uint32_t torr;
-    bool seen_first_kick;
+
+    /* axera,ax-wdt (dw-apb=off): see the top comment */
+    uint32_t ax_count;
+    bool ax_intr_en;
+    bool ax_expired;        /* one period ran out since the last reload */
 
     /*
      * dw-apb=on: a plain Synopsys DW_APB_WDT as driven by upstream
@@ -117,9 +129,37 @@ static void axera_wdt_dw_restart(AxeraWdtState *s)
               muldiv64(cycles, NANOSECONDS_PER_SECOND, s->clock_hz));
 }
 
+static uint64_t axera_wdt_ax_period_ns(AxeraWdtState *s)
+{
+    return muldiv64((uint64_t)s->ax_count << 16, NANOSECONDS_PER_SECOND,
+                    AX_WDT_RATE);
+}
+
+/* Reload the counter: a full period from now */
+static void axera_wdt_ax_reload(AxeraWdtState *s)
+{
+    s->ax_expired = false;
+    if (s->cr & WDT_CR_EN) {
+        timer_mod(&s->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  axera_wdt_ax_period_ns(s));
+    } else {
+        timer_del(&s->reset_timer);
+    }
+}
+
 static void axera_wdt_reset_fire(void *opaque)
 {
     AxeraWdtState *s = opaque;
+
+    if (!s->dw_apb && s->ax_count && !s->ax_expired) {
+        s->ax_expired = true;
+        if (s->ax_intr_en) {
+            qemu_irq_raise(s->irq);
+        }
+        timer_mod(&s->reset_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  axera_wdt_ax_period_ns(s));
+        return;
+    }
 
     if (s->dw_apb && (s->cr & WDT_CR_RMOD) && !s->stat) {
         s->stat = true;
@@ -191,16 +231,21 @@ static uint64_t axera_wdt_read(void *opaque, hwaddr offset, unsigned size)
         return axera_wdt_dw_read(s, offset);
     }
     switch (offset) {
-    case WDT_CR:
-        return s->cr;
-    case WDT_TORR:
-        return s->torr;
-    case WDT_CCVR:
+    case AX_WDT_EN:
+        return s->cr & WDT_CR_EN;
+    case AX_WDT_TIMEOUT_COUNT:
+        return s->ax_count;
+    case AX_WDT_CURRENT_COUNT:
+        if (timer_pending(&s->reset_timer)) {
+            int64_t ns = timer_expire_time_ns(&s->reset_timer) -
+                         qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+            return ns > 0 ? muldiv64(ns, AX_WDT_RATE,
+                                     NANOSECONDS_PER_SECOND) : 0;
+        }
         return 0;
-    case WDT_STAT:
-        return 0;
-    case WDT_EOI:
-        return 0;
+    case AX_WDT_INTR:
+        return s->ax_intr_en;
     default:
         return 0;
     }
@@ -216,32 +261,34 @@ static void axera_wdt_write(void *opaque, hwaddr offset, uint64_t value,
         return;
     }
     switch (offset) {
-    case WDT_CR:
-        s->cr = value;
-        if (!(s->cr & WDT_CR_EN)) {
-            /* Disabled: no pending reboot request, and the next
-             * enable's own first kick should again be treated as a
-             * harmless probe self-test. */
-            timer_del(&s->reset_timer);
-            s->seen_first_kick = false;
+    case AX_WDT_EN:
+        if ((value & WDT_CR_EN) != (s->cr & WDT_CR_EN)) {
+            s->cr = value & WDT_CR_EN;
+            axera_wdt_ax_reload(s);
         }
         break;
-    case WDT_TORR:
-        s->torr = value;
+    case AX_WDT_TIMEOUT_COUNT:
+        /* the 5.15 Xiongmai driver writes it without COUNT_CTRL */
+        s->ax_count = value;
+        axera_wdt_ax_reload(s);
         break;
-    case WDT_CRR:
-        if (!(s->cr & WDT_CR_EN)) {
-            break;
+    case AX_WDT_COUNT_CTRL:
+        if (value & 1) {
+            axera_wdt_ax_reload(s);
         }
-        if (!s->seen_first_kick) {
-            /* The probe's own self-test kick -- see this file's top
-             * comment for why this one specifically is ignored. */
-            s->seen_first_kick = true;
-            break;
+        break;
+    case AX_WDT_RESTART:
+        if (value == AX_WDT_KICK) {
+            axera_wdt_ax_reload(s);
         }
-        timer_mod(&s->reset_timer,
-                 qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                 AXERA_WDT_RESET_DELAY_NS);
+        break;
+    case AX_WDT_INTR_CLR:
+        if (value & 1) {
+            qemu_irq_lower(s->irq);
+        }
+        break;
+    case AX_WDT_INTR:
+        s->ax_intr_en = value & 1;
         break;
     default:
         break;
@@ -262,7 +309,9 @@ static void axera_wdt_reset(DeviceState *dev)
     timer_del(&s->reset_timer);
     s->cr = 0;
     s->torr = 0;
-    s->seen_first_kick = false;
+    s->ax_count = AX_WDT_COUNT_RESET;
+    s->ax_intr_en = false;
+    s->ax_expired = false;
     s->stat = false;
     qemu_set_irq(s->irq, 0);
 }

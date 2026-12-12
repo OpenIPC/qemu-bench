@@ -55,6 +55,7 @@ VENC_MATRIX = ".github/ci/venc-matrix.yml"
 FAMILIES = [
     "hisilicon", "xiongmai", "goke710x", "novatek", "ingenic", "fullhan",
     "grainmedia", "sigmastar", "anyka", "ambarella", "allwinner", "rockchip",
+    "axera",
 ]
 
 # File-name prefix -> family.  Longest match wins, so "xm510-" and "xm-" both
@@ -72,6 +73,7 @@ PREFIX_FAMILY = {
     "amb-": "ambarella", "ambarella": "ambarella",
     "aw-": "allwinner", "allwinner": "allwinner",
     "rk-": "rockchip", "rockchip": "rockchip", "rv1106": "rockchip",
+    "axera": "axera",
 }
 
 # Jobs in ci.yml, by the families whose code they exercise.  `boot` is
@@ -1372,7 +1374,7 @@ CONFIG_FAMILY = {
     "CONFIG_GRAINMEDIA": "grainmedia", "CONFIG_SIGMASTAR": "sigmastar",
     "CONFIG_ANYKA": "anyka", "CONFIG_AMBARELLA": "ambarella",
     "CONFIG_ALLWINNER_V83X": "allwinner", "CONFIG_ALLWINNER_CAM": "allwinner",
-    "CONFIG_ROCKCHIP_RV11XX": "rockchip",
+    "CONFIG_ROCKCHIP_RV11XX": "rockchip", "CONFIG_AXERA": "axera",
 }
 
 

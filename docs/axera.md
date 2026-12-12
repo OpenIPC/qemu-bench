@@ -233,6 +233,50 @@ sets what those registers say:
 qemu-system-aarch64 -M ax620e,chip=ax630c ...
 ```
 
+### AX630C SPI NAND boards (`flash-type=`, `sensor=`)
+
+The AX630C cameras of Uniview's IPC_G6218 platform (the Vikylin
+VU-A89M, OpenIPC/firmware#3176) keep everything on a 256 MiB GigaDevice
+GD5F2GM7UEYIG behind spi4 (`spi@1A00000`, `snps,dwc-ssi-1.03a` with a
+`spi-nand@0` child, the address `axera-spi-nor` takes on the NOR
+boards) and have an SC850SL on i2c0. Their boot chain is signed
+(the bond option's `SECURE_BOOT_EN` makes U-Boot RSA-verify the
+kernel), so the twin boots a kernel built from the SDK, not the board's.
+
+- `flash-type=spi-nand` maps `axera-spi-nand` at `0x01a00000` with
+  `flash-file=`, for `-kernel` and `uboot-file=` boots (BL1 replay reads
+  a NOR). The part is `-global axera-spi-nand.*`: a GD5F2GM7 is
+  `id=0xc892,oob-size=128` (the 4.19 SDK's `gigadevice.c`:
+  `NAND_MEMORG(1, 2048, 128, 64, 2048)`), and a programmer's read keeps
+  each page's spare area after its data, `oob-in-file=on`. The defaults
+  are the AX620U board's MX35LF1GE4AB, 2048+64, flat file.
+- The model has no DMA request line, so the devicetree drops spi4's
+  `dmas`/`dma-names` and Linux moves the data by PIO.
+- `sensor=sc850sl,sensor-bus=0` attaches the catalogue's SC850SL (ID
+  `0x9d1e` at `0x3107:0x3108`, address `0x30`: `sc850sl_reg.h`) on i2c0
+  in place of the SC450AI on i2c6. `sensor=none` leaves the board
+  without one.
+
+```
+qemu-system-aarch64 -M ax620e,chip=ax630c,flash-type=spi-nand,flash-file=flash.bin,sensor=sc850sl,sensor-bus=0 \
+    -m 1G -global axera-spi-nand.id=0xc892 -global axera-spi-nand.oob-size=128 \
+    -global axera-spi-nand.oob-in-file=on \
+    -kernel Image -dtb board.dtb -nographic
+```
+
+With the SDK's `axera_AX630C_nand_arm64_k419` kernel (patched by the
+SDK's `config2defconfig.py` for its project, built with `HOME_PATH` and
+`PROJECT` set, as `kernel/linux/Makefile.kernel` does) and the board's
+own devicetree, the twin finds `GigaDevice SPI NAND`, 256 MiB, 2048+128,
+creates its 14 `mtdparts` partitions and attaches the `program` UBI
+volume of the board's read: 1680 good PEBs, none bad.
+`qemu/tests/test-axera-spi-nand.py` checks the flash and the sensor at
+the registers. Reboot works as on the board: the SDK kernel skips PSCI
+and resets through `axera,ax-wdt` (`axera-wdt.c`), whose counter also
+resets the twin about three minutes after the driver's probe enables it
+unless userspace pings `/dev/watchdog`, as the stock `init.sh` does with
+busybox `watchdog`.
+
 ## What is not here yet, and why
 
 - **Flash boot (`flash-file=`, BL1 included) is in progress, not yet

@@ -217,11 +217,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraSpiNandState, AXERA_SPI_NAND)
 #define SR_TF_EMPT              BIT(2)
 #define SR_RF_NOT_EMPT          BIT(3)
 
-#define SPINAND_PAGE_SIZE       2048
-#define SPINAND_OOB_SIZE        64
-#define SPINAND_CACHE_SIZE      (SPINAND_PAGE_SIZE + SPINAND_OOB_SIZE)
-#define SPINAND_PAGES_PER_BLOCK 64
-#define SPINAND_BLOCK_SIZE      (SPINAND_PAGE_SIZE * SPINAND_PAGES_PER_BLOCK)
+/*
+ * The part's geometry and ID are properties (see the property list): the
+ * defaults are the AX620U board's MX35LF1GE4AB, 2048+64 per page. The
+ * cache holds a page and its spare area, at most 4096+256.
+ */
+#define SPINAND_CACHE_MAX       (4096 + 256)
+/* a READ FROM CACHE queues the whole cache: data and spare area */
+#define AXERA_SPI_NAND_RXQ_MAX  SPINAND_CACHE_MAX
 
 #define OP_RESET                0xff
 #define OP_WREN                 0x06
@@ -245,7 +248,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraSpiNandState, AXERA_SPI_NAND)
 #define STATUS_OIP              BIT(0)
 #define STATUS_WEL              BIT(1)
 
-#define AXERA_SPI_NAND_RXQ_MAX  4096
 
 struct AxeraSpiNandState {
     SysBusDevice parent_obj;
@@ -286,12 +288,48 @@ struct AxeraSpiNandState {
     bool ser_seen;      /* guest drives chip select through SER */
     /* SER when the open PROGRAM_LOAD began: see the SER write */
     uint32_t ser_at_load;
-    uint8_t program_cache[SPINAND_CACHE_SIZE];
+    uint8_t program_cache[SPINAND_CACHE_MAX];
+
+    /* the part: see axera_spi_nand_properties */
+    uint32_t page_size;
+    uint32_t oob_size;
+    uint32_t pages_per_block;
+    uint32_t id;            /* the two ID bytes after READ ID's dummy */
+    /*
+     * The file holds each page's spare area after its data, as a
+     * programmer reads a SPI NAND (2048+128 per page for a GD5F2GM7):
+     * the spare area is then read and programmed like the data, so a
+     * camera's own bad-block markers and the part's ECC bytes survive.
+     */
+    bool oob_in_file;
 
     uint8_t rxq[AXERA_SPI_NAND_RXQ_MAX];
     unsigned int rxq_head;
     unsigned int rxq_len;
 };
+
+/* Bytes of the file one page takes: its data, and its spare area if kept */
+static uint64_t page_stride(AxeraSpiNandState *s)
+{
+    return s->page_size + (s->oob_in_file ? s->oob_size : 0);
+}
+
+/*
+ * Where byte @column of page @row is in the file, or -1 when it has no
+ * place there: past the file's end, or in a spare area the file does not
+ * keep.
+ */
+static int64_t page_byte(AxeraSpiNandState *s, uint32_t row, uint32_t column)
+{
+    uint64_t off;
+
+    if (column >= s->page_size + s->oob_size ||
+        (column >= s->page_size && !s->oob_in_file)) {
+        return -1;
+    }
+    off = (uint64_t)row * page_stride(s) + column;
+    return off < s->flash_size ? (int64_t)off : -1;
+}
 
 static void rxq_reset(AxeraSpiNandState *s)
 {
@@ -390,17 +428,15 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
         {
             uint32_t row = (s->cmd_buf[1] << 16) | (s->cmd_buf[2] << 8) |
                            s->cmd_buf[3];
-            uint64_t off = (uint64_t)row * SPINAND_PAGE_SIZE;
             /*
-             * Only the 2048 data bytes land in the flat image: it has no
-             * room for OOB, and copying the whole 2112-byte cache would
-             * spill the 64 OOB bytes over the start of the next page (and
-             * over the next block's UBI EC header for the last page of a
-             * block). Programming can only clear bits, as on real NAND.
+             * Only what the file keeps is programmed: the data, and the
+             * spare area when oob-in-file is set. Writing a flat image's
+             * page with its spare area would spill it over the start of
+             * the next page (and over the next block's UBI EC header for
+             * the last page of a block). Programming can only clear bits,
+             * as on real NAND.
              */
-            uint32_t len = s->flash_size > off ?
-                           (uint32_t)MIN((uint64_t)SPINAND_PAGE_SIZE,
-                                         s->flash_size - off) : 0;
+            uint32_t len = s->page_size + (s->oob_in_file ? s->oob_size : 0);
 
             if (!s->write_enable_latch) {
                 qemu_log_mask(LOG_GUEST_ERROR,
@@ -410,7 +446,11 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
             }
             s->write_enable_latch = false;
             for (i = 0; i < len; i++) {
-                s->flash[off + i] &= s->program_cache[i];
+                int64_t off = page_byte(s, row, i);
+
+                if (off >= 0) {
+                    s->flash[off] &= s->program_cache[i];
+                }
             }
             if (s->debug) {
                 qemu_log("spinand: PROG_EXEC row 0x%x col %u n %u\n", row,
@@ -422,10 +462,11 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
         {
             uint32_t row = (s->cmd_buf[1] << 16) | (s->cmd_buf[2] << 8) |
                            s->cmd_buf[3];
-            uint64_t block_off = (uint64_t)(row / SPINAND_PAGES_PER_BLOCK) *
-                                 SPINAND_BLOCK_SIZE;
+            uint64_t block_size = s->pages_per_block * page_stride(s);
+            uint64_t block_off = (uint64_t)(row / s->pages_per_block) *
+                                 block_size;
             uint32_t len = s->flash_size > block_off ?
-                           (uint32_t)MIN((uint64_t)SPINAND_BLOCK_SIZE,
+                           (uint32_t)MIN(block_size,
                                          s->flash_size - block_off) : 0;
 
             if (!s->write_enable_latch) {
@@ -486,7 +527,10 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
              * dummy byte here (confirmed live: U-Boot logged "unknown
              * raw ID" against the un-shifted {0xc2,0x12,0x00,0x00}
              * before this fix) matches that exactly. */
-            static const uint8_t id[] = { 0x00, 0xc2, 0x12, 0x00 };
+            /* the dummy, then the part's two ID bytes (the id
+             * property): gigadevice.c's detect() reads its id[1]/id[2]
+             * the same way in the AX620E SDK's 4.19 kernel */
+            const uint8_t id[] = { 0x00, s->id >> 8, s->id & 0xff, 0x00 };
 
             rxq_reset(s);
             for (i = 0; i < sizeof(id); i++) {
@@ -500,15 +544,12 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
     case OP_READ_FROM_CACHE_X2:
         rxq_reset(s);
         column = (s->cmd_buf[1] << 8) | s->cmd_buf[2];
-        for (i = 0; i < 4096; i++) {
-            uint32_t page_off = column + i;
-            if (page_off >= SPINAND_PAGE_SIZE) {
-                rxq_push(s, 0xff);     /* OOB: no bad-block marker */
-                continue;
-            }
-            uint64_t off = (uint64_t)s->loaded_row * SPINAND_PAGE_SIZE +
-                           page_off;
-            rxq_push(s, off < s->flash_size ? s->flash[off] : 0xff);
+        for (i = 0; i < SPINAND_CACHE_MAX; i++) {
+            /* a spare area the file does not keep reads erased: no
+             * bad-block marker */
+            int64_t off = page_byte(s, s->loaded_row, column + i);
+
+            rxq_push(s, off >= 0 ? s->flash[off] : 0xff);
         }
         break;
     default:
@@ -685,6 +726,22 @@ static void axera_spi_nand_realize(DeviceState *dev, Error **errp)
         s->flash_size = 0;
     }
 
+    if (s->page_size < 512 || s->page_size > 4096 ||
+        (s->page_size & (s->page_size - 1)) || s->oob_size > 256 ||
+        !s->pages_per_block) {
+        error_setg(errp, "axera-spi-nand: page-size %u oob-size %u "
+                   "pages-per-block %u: not a SPI NAND geometry",
+                   s->page_size, s->oob_size, s->pages_per_block);
+        return;
+    }
+    /* a read with its spare area is whole pages, or it is something else */
+    if (s->oob_in_file && s->flash_size % page_stride(s)) {
+        error_setg(errp, "axera-spi-nand: '%s' is %" G_GSIZE_FORMAT
+                   " bytes, not whole %u+%u-byte pages (oob-in-file)",
+                   s->file, s->flash_size, s->page_size, s->oob_size);
+        return;
+    }
+
     memory_region_init_io(&s->iomem, OBJECT(s), &axera_spi_nand_ops, s,
                           TYPE_AXERA_SPI_NAND, DW_SPI_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
@@ -716,8 +773,21 @@ static void axera_spi_nand_reset(DeviceState *dev)
     rxq_reset(s);
 }
 
+/*
+ * The defaults are the AX620U board's MX35LF1GE4AB. A GD5F2GM7UEYIG (the
+ * AX630C Uniview IPC_G6218 boards, OpenIPC/firmware#3176) is
+ * id=0xc892,oob-size=128 -- NAND_MEMORG(1, 2048, 128, 64, 2048) in the
+ * AX620E SDK's 4.19 gigadevice.c -- and a programmer's read of it keeps
+ * the spare area: oob-in-file=on.
+ */
 static const Property axera_spi_nand_properties[] = {
     DEFINE_PROP_STRING("file", AxeraSpiNandState, file),
+    DEFINE_PROP_UINT32("page-size", AxeraSpiNandState, page_size, 2048),
+    DEFINE_PROP_UINT32("oob-size", AxeraSpiNandState, oob_size, 64),
+    DEFINE_PROP_UINT32("pages-per-block", AxeraSpiNandState,
+                       pages_per_block, 64),
+    DEFINE_PROP_UINT32("id", AxeraSpiNandState, id, 0xc212),
+    DEFINE_PROP_BOOL("oob-in-file", AxeraSpiNandState, oob_in_file, false),
 };
 
 static void axera_spi_nand_class_init(ObjectClass *klass, const void *data)
