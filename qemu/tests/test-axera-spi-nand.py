@@ -216,6 +216,19 @@ def run(qemu, work):
     # the model writes the read back only as its memory; what the guest
     # saw is the check above -- and the file the run started from is whole
     check(os.path.getsize(flash) == len(image), 'the flash file kept its size')
+    # Persistence: the program/erase above are written back to the image
+    # (axera-spi-nand opens it O_RDWR), so they survive a reboot -- what a
+    # sysupgrade or ubiupdatevol into the `program` volume relies on.
+    with open(flash, 'rb') as f:
+        f.seek((PPB + 2) * STRIDE)
+        check(f.read(4) == b'\x12\x34\x56\x78',
+              'a PROGRAM EXECUTE is written back to the image (persists)')
+        f.seek(PPB * STRIDE)
+        check(f.read(8) == b'\xff' * 8,
+              'a BLOCK ERASE is written back to the image (persists)')
+        f.seek((PPB + 2) * STRIDE + PAGE + 4)
+        check(f.read(2) == b'\x5a\xa5',
+              'a spare-area PROGRAM is written back to the image (persists)')
 
     # the defaults: the AX620U board's part, a flat file of data only
     flat = os.path.join(work, 'flat.bin')
@@ -239,6 +252,17 @@ def run(qemu, work):
               'defaults: program keeps to the page\'s data, not the next page')
     finally:
         q.close()
+    # flat image on disk: the program persisted at the page's data, and did
+    # not write past the page end into the next page (no spare area to spill).
+    with open(flat, 'rb') as f:
+        # only the two in-page bytes land; 0x33 0x44 are past the page's data
+        # (a flat image has no spare to hold them) and are dropped.
+        f.seek(PPB * PAGE + PAGE - 2)
+        check(f.read(2) == b'\x11\x22',
+              'defaults: a flat-image PROGRAM is written back (persists)')
+        f.seek((PPB + 1) * PAGE)
+        check(f.read(2) == b'\xff\xff',
+              'defaults: nothing spilled past the page into the erased next page')
 
     with open(flash, 'ab') as f:
         f.write(b'\xff' * 100)
