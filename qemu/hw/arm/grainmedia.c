@@ -1,5 +1,8 @@
 /*
- * Grain Media (GM) IP-camera SoC machines: GM8135S, GM8136, GM8136S.
+ * Grain Media (GM) IP-camera SoC machines: GM8135S, GM8136, GM8136S, and
+ * the GM8138S of the SDK's GM8139 platform (an FA726TE, its own chip ID
+ * and boot straps, an FTL2CC031 L2 cache at 0xE4B00000, one SD host:
+ * gm8139 in GmSoCConfig).
  *
  * The GM813x parts put a Faraday FA626TE (ARMv5TE) in front of Faraday
  * peripherals, DDR at 0 (after the boot loader's AXI remap) and
@@ -105,6 +108,7 @@
 #define GM_SRAM_SIZE        0x10000
 #define GM_PERIPH_BASE      0x90000000
 #define GM_PERIPH_SIZE      0x10000000
+#define GM8139_L2CC_BASE    0xE4B00000
 
 #define GM_PMU_BASE         0x90C00000
 #define GM_TIMER_BASE       0x90D00000
@@ -120,6 +124,7 @@
 #define GM_NUM_IRQ          64
 #define GM_MACH             758     /* MACH_TYPE_GM */
 #define GM_FA626TE_MIDR     0x66056261
+#define GM_FA726TE_MIDR     0x66057261  /* mach-GM-Duo entry-macro.S */
 
 #define GM_IRQ_DMAC         1
 #define GM_IRQ_2D           4
@@ -155,6 +160,13 @@ typedef struct GmSoCConfig {
     const char *desc;
     uint32_t chip_id;           /* PMU 0x00 */
     uint64_t ram_size_default;
+    uint32_t midr;              /* the CPU: FA626TE or FA726TE */
+    /*
+     * the SDK's GM8139 platform (GM8137 / GM8138 / GM8138S / GM8139, NOR
+     * header "GM8129"): one SD host, the FTNAND024 and its data port where
+     * SD1 was, and the boot straps read differently
+     */
+    bool gm8139;
 } GmSoCConfig;
 
 /*
@@ -166,18 +178,38 @@ static const GmSoCConfig gm8135s_soc = {
     .desc = "Grain Media GM8135S (FA626TE, 64 MiB in package)",
     .chip_id = 0x08136100 | (0x04 << 2),
     .ram_size_default = 64 * MiB,
+    .midr = GM_FA626TE_MIDR,
 };
 
 static const GmSoCConfig gm8136_soc = {
     .desc = "Grain Media GM8136 (FA626TE)",
     .chip_id = 0x08136100,
     .ram_size_default = 128 * MiB,
+    .midr = GM_FA626TE_MIDR,
 };
 
 static const GmSoCConfig gm8136s_soc = {
     .desc = "Grain Media GM8136S (FA626TE, 128 MiB in package)",
     .chip_id = 0x08136100 | (0x14 << 2),
     .ram_size_default = 128 * MiB,
+    .midr = GM_FA626TE_MIDR,
+};
+
+/*
+ * PMU 0x00 on the GM8139 platform: 0x8129, the revision in 15:12 (0 A,
+ * 1 MP) and the product in 11:8, which the kernel's pmu_get_chip() and
+ * U-Boot's map to 8139 (0xB, 0xE), 8138 (0xA, 0xD, 0xF), 8138S (0xC,
+ * U-Boot's "0x813C") or 8137 (5-7).  A GM8138S camera's U-Boot matches
+ * the whole word, 0x81291C0F, before it puts mem= / gmmem= on the
+ * kernel's command line (as it does 0x08136150 for the GM8136S); on any
+ * other value it passes them empty and the kernel finds no memory.
+ */
+static const GmSoCConfig gm8138s_soc = {
+    .desc = "Grain Media GM8138S (FA726TE)",
+    .chip_id = 0x81291C0F,
+    .ram_size_default = 128 * MiB,
+    .midr = GM_FA726TE_MIDR,
+    .gm8139 = true,
 };
 
 static const struct {
@@ -314,6 +346,28 @@ static void gm_boot_rom_setup(const uint8_t *img, gsize len,
     rom_add_blob_fixed("grainmedia.bootrom", stub, sizeof(stub), 0);
 }
 
+/*
+ * The GM8139 platform's boot straps (PMU 0x04, its kernel's
+ * platform_check_flash_type() and platform_spi_four_byte_mode(), and the
+ * GM8138S camera's nsboot) on an MP part: 22 clear boots from parallel
+ * NAND; 22 set boots from SPI, NOR with 23 set, else SPI NAND; 7 set
+ * addresses the NOR with 3 bytes, clear with 4 (the revision A parts read
+ * 23 and 7 the other way).  A NOR over 16 MiB needs 4-byte addresses.
+ */
+#define GM8139_STRAP_SPI        (1u << 22)
+#define GM8139_STRAP_NOR        (1u << 23)
+#define GM8139_STRAP_3BYTE      (1u << 7)
+
+static uint32_t gm8139_nor_strap(gsize flash_len)
+{
+    uint32_t strap = GM8139_STRAP_SPI | GM8139_STRAP_NOR;
+
+    if (flash_len <= 16 * MiB) {
+        strap |= GM8139_STRAP_3BYTE;
+    }
+    return strap;
+}
+
 /* A Macronix part of the image's size, as the cameras carry. */
 static const char *gm_flash_type(gsize len)
 {
@@ -438,9 +492,12 @@ static void grainmedia_common_init(MachineState *machine,
         }
     }
 
-    /* The FA626TE: an ARMv5TE that the kernel's proc-fa626te knows by ID */
+    /*
+     * The FA626TE or FA726TE: ARMv5TEs that the kernel's proc-fa626te /
+     * proc-fa726te know by ID; their cache operations are ARMv5 CP15 ones
+     */
     cpuobj = object_new(machine->cpu_type);
-    object_property_set_uint(cpuobj, "midr", GM_FA626TE_MIDR, &error_fatal);
+    object_property_set_uint(cpuobj, "midr", c->midr, &error_fatal);
     qdev_realize(DEVICE(cpuobj), NULL, &error_fatal);
 
     memory_region_add_subregion(sysmem, 0, machine->ram);
@@ -451,6 +508,14 @@ static void grainmedia_common_init(MachineState *machine,
     /* Everything unmodelled in the peripheral space reads as zero. */
     create_unimplemented_device("grainmedia.periph", GM_PERIPH_BASE,
                                 GM_PERIPH_SIZE);
+    if (c->gm8139) {
+        /*
+         * the FA726TE's FTL2CC031 L2 cache controller: the kernel's
+         * ftl2cc031_init() finds every poll done when it reads as zero
+         */
+        create_unimplemented_device("grainmedia.l2cc", GM8139_L2CC_BASE,
+                                    0x1000);
+    }
 
     gms->intc = qdev_new("gm-intc");
     qdev_prop_set_uint32(gms->intc, "num-irq", GM_NUM_IRQ);
@@ -462,6 +527,9 @@ static void grainmedia_common_init(MachineState *machine,
 
     pmu = qdev_new("gm-pmu");
     qdev_prop_set_uint32(pmu, "chip-id", c->chip_id);
+    if (c->gm8139) {
+        qdev_prop_set_uint32(pmu, "strap", gm8139_nor_strap(img_len));
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(pmu), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(pmu), 0, GM_PMU_BASE);
     qdev_connect_gpio_out_named(pmu, "fcs-irq", 0,
@@ -525,7 +593,7 @@ static void grainmedia_common_init(MachineState *machine,
      * sdhci-ftsdc021 runs with its own base clock.  -drive if=sd,index=N
      * is a card in slot N.
      */
-    for (n = 0; n < ARRAY_SIZE(gm_sdcs); n++) {
+    for (n = 0; n < (c->gm8139 ? 1 : ARRAY_SIZE(gm_sdcs)); n++) {
         DriveInfo *di = drive_get(IF_SD, 0, n);
 
         dev = qdev_new(TYPE_SYSBUS_SDHCI);
@@ -749,3 +817,4 @@ type_init(gm_machine_register_types)
 DEFINE_GM_MACHINE("gm8135s", gm8135s, gm8135s_soc)
 DEFINE_GM_MACHINE("gm8136", gm8136, gm8136_soc)
 DEFINE_GM_MACHINE("gm8136s", gm8136s, gm8136s_soc)
+DEFINE_GM_MACHINE("gm8138s", gm8138s, gm8138s_soc)

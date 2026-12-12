@@ -19,8 +19,13 @@
  * ctrl, cycles} in memory, ctrl laid out as 16/17 masters, 19:18 / 21:20
  * address control, 24:22 / 27:25 widths, 28 mask TC.
  *
- * The SPI flash controller paces transfers with request line 8: a
- * handshaken side moves data only while its "dma-req" input is high.
+ * The SPI flash controller paces transfers with request line 8.  A
+ * handshaken channel moves one burst (CCR 18:16: 1, 4, 8 ... 256 source
+ * units, or what is left of the block) for each request it sees, and the
+ * whole burst even if the request drops on the way: a request starts a
+ * burst, it does not gate each unit.  The GM8138S camera U-Boot reads the
+ * flash ID's 4 bytes with a 20-byte DMA from the data port (burst 8), and
+ * the one request finishes it on silicon.
  * Channels run from a bottom half, so a request raised inside a device's
  * register write (the SPI controller's, when a command starts) does not
  * re-enter that device; a transfer that runs out of requests waits for
@@ -99,6 +104,7 @@ typedef struct GmDmacChan {
     uint32_t dst;
     uint32_t llp;
     uint32_t cyc;
+    uint32_t burst_left;        /* source units left of the request's burst */
 } GmDmacChan;
 
 struct GmDmacState {
@@ -207,6 +213,20 @@ static hwaddr gm_dmac_step(hwaddr a, unsigned ctl, int w)
     }
 }
 
+/*
+ * Source units one request moves: the burst size, CCR 18:16 (1, 4, 8, 16
+ * ... 256); a channel without handshake is not paced at all.
+ */
+static uint32_t gm_dmac_burst(GmDmacChan *c)
+{
+    unsigned code = extract32(c->ccr, 16, 3);
+
+    if (!(c->ccr & CCR_HANDSHAKE)) {
+        return UINT32_MAX;
+    }
+    return code ? 2u << code : 1;
+}
+
 /* May the channel move data now?  Not while a paced side has no request. */
 static bool gm_dmac_ready(GmDmacState *s, GmDmacChan *c)
 {
@@ -230,6 +250,7 @@ static void gm_dmac_finish(GmDmacState *s, int n, bool error)
 
     c->ccr &= ~CCR_ENABLE;
     c->cfg &= ~CFG_BUSY;
+    c->burst_left = 0;
     if (error) {
         s->ea_raw |= 1u << n;
     }
@@ -278,6 +299,7 @@ static void gm_dmac_run_chan(GmDmacState *s, int n)
         if (c->ccr & CCR_ABORT) {
             c->ccr &= ~(CCR_ENABLE | CCR_ABORT);
             c->cfg &= ~CFG_BUSY;
+            c->burst_left = 0;
             s->ea_raw |= 1u << (16 + n);
             return;
         }
@@ -286,8 +308,11 @@ static void gm_dmac_run_chan(GmDmacState *s, int n)
             int chunk = MAX(sw, dw), i;
             uint32_t v;
 
-            if (!gm_dmac_ready(s, c)) {
-                return;
+            if (!c->burst_left) {
+                if (!gm_dmac_ready(s, c)) {
+                    return;
+                }
+                c->burst_left = gm_dmac_burst(c);
             }
             /* a short tail moves at the source width */
             if ((uint64_t)c->cyc * sw < chunk) {
@@ -301,6 +326,9 @@ static void gm_dmac_run_chan(GmDmacState *s, int n)
                 stl_le_p(buf + i, v);   /* i + 4 <= 8 */
                 c->src = gm_dmac_step(c->src, sctl, sw);
                 c->cyc--;
+                if (c->burst_left) {
+                    c->burst_left--;
+                }
             }
             for (i = 0; i < chunk; i += MIN(dw, chunk - i)) {
                 int w = MIN(dw, chunk - i);
@@ -312,7 +340,9 @@ static void gm_dmac_run_chan(GmDmacState *s, int n)
                 c->dst = gm_dmac_step(c->dst, dctl, w);
             }
         }
-        /* block done: its terminal count, unless the block masks it */
+        /* block done (a burst does not cross into the next block) */
+        c->burst_left = 0;
+        /* its terminal count, unless the block masks it */
         if (!(c->ccr & CCR_MASK_TC)) {
             s->tc_raw |= 1u << n;
         }
@@ -477,12 +507,16 @@ static void gm_dmac_write(void *opaque, hwaddr off, uint64_t val,
              */
             c->ccr = val & ~(CCR_ENABLE | CCR_ABORT);
             c->cfg &= ~CFG_BUSY;
+            c->burst_left = 0;
             s->ea_raw |= 1u << (16 + ((off - CH_BASE) / CH_STRIDE));
             gm_dmac_update(s);
             break;
         }
         if (val & CCR_ENABLE) {
             c->cfg |= CFG_BUSY;
+        }
+        if ((val & CCR_ENABLE) && !(c->ccr & CCR_ENABLE)) {
+            c->burst_left = 0;
         }
         c->ccr = val;
         qemu_bh_schedule(s->bh);
@@ -543,8 +577,8 @@ static void gm_dmac_realize(DeviceState *dev, Error **errp)
 
 static const VMStateDescription vmstate_gm_dmac_chan = {
     .name = "gm-dmac-chan",
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ccr, GmDmacChan),
         VMSTATE_UINT32(cfg, GmDmacChan),
@@ -552,6 +586,7 @@ static const VMStateDescription vmstate_gm_dmac_chan = {
         VMSTATE_UINT32(dst, GmDmacChan),
         VMSTATE_UINT32(llp, GmDmacChan),
         VMSTATE_UINT32(cyc, GmDmacChan),
+        VMSTATE_UINT32(burst_left, GmDmacChan),
         VMSTATE_END_OF_LIST()
     }
 };

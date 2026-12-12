@@ -41,6 +41,11 @@ loaders and drivers (docs/grainmedia.md):
     pre-gamma bends them, and the capture paints the scene once the ISP
     measures it;
   - the SD hosts' SDHCI capabilities;
+  - gm8138s (the GM8139 platform): its chip ID, the SPI NOR boot straps,
+    the ISP clock's update bit (PMU 0x90) the ISP modules wait on, the L2
+    cache controller's window, and the GM8138S camera U-Boot's flash ID
+    read -- 4 bytes from the flash, a 20-byte DMA from the data port --
+    finished by the one burst its request starts;
   - every machine: its chip ID; and a migration round trip.
 
     python3 qemu/tests/test-grainmedia.py [--qemu PATH]
@@ -1136,10 +1141,50 @@ def test_rtc(qemu, machine):
         qt.close()
 
 
+def test_gm8138s(qemu, path):
+    print('gm8138s')
+    qt = QTest(qemu, 'gm8138s,flash-file=' + path)
+    try:
+        check('chip ID (GM8138S, MP)', qt.readl(PMU), 0x81291C0F)
+        check('straps: SPI (22), NOR (23), 3-byte addresses (7)',
+              qt.readl(PMU + 0x04), (1 << 23) | (1 << 22) | (1 << 7))
+        # fisp320's isp_plat_ispclk_set_pwm(): period, enables, update
+        qt.writel(PMU + 0x90, 0x00470003)
+        check('ISP clock: the update bit reads done',
+              qt.readl(PMU + 0x90), 0x00470002)
+        check('L2 cache controller reads as idle', qt.readl(0xE4B00000), 0)
+
+        # the camera U-Boot's probe: ID command for 4 bytes, then a DMA of
+        # sizeof(idcode) = 20 bytes, 32-bit, burst 8, from the data port
+        qt.writel(SPI + 0x20, 0x1)                  # DMA handshake
+        spi_cmd(qt, 0x9F, count=4)
+        check('ID read complete', qt.readl(SPI + 0x24) & 1, 1)
+        qt.writel(SPI + 0x24, 1)
+        qt.write(SCRATCH, b'\xAA' * 32)
+        qt.writel(DMAC + 0x24, 1)
+        qt.writel(DMAC + 0x08, 1 << 3)
+        qt.writel(DMAC + 0x168, SPI + 0x100)
+        qt.writel(DMAC + 0x16C, SCRATCH)
+        qt.writel(DMAC + 0x170, 0)
+        qt.writel(DMAC + 0x174, 5)                  # 5 words
+        qt.writel(DMAC + 0x164, (1 << 7) | (8 << 3))   # source request 8
+        qt.writel(DMAC + 0x160, 0x212C3)            # U-Boot's CCR
+        qt.step(1000)
+        check('one request, one burst: the 5-word channel finishes',
+              qt.readl(DMAC + 0x14) & (1 << 3), 1 << 3)
+        check('the ID leads the buffer', list(qt.read(SCRATCH, 3)), JEDEC)
+        check('and the transfer stopped at 20 bytes',
+              qt.read(SCRATCH + 20, 4), b'\xAA' * 4)
+        qt.writel(DMAC + 0x08, 0xFF)
+        qt.writel(SPI + 0x20, 0)
+    finally:
+        qt.close()
+
+
 def test_machines(qemu):
     print('machines')
     for m, cid in (('gm8135s', 0x08136110), ('gm8136', 0x08136100),
-                   ('gm8136s', 0x08136150)):
+                   ('gm8136s', 0x08136150), ('gm8138s', 0x81291C0F)):
         qt = QTest(qemu, m)
         check('%s chip ID' % m, qt.readl(PMU), cid)
         qt.close()
@@ -1183,6 +1228,7 @@ def main():
             qt.close()
         test_isp_twin(args.qemu, path)
         test_rtc(args.qemu, 'gm8136,flash-file=' + path)
+        test_gm8138s(args.qemu, path)
         test_machines(args.qemu)
         print('migration')
         state = os.path.join(tmp, 'state')
