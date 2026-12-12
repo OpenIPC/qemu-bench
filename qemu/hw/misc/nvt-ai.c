@@ -569,7 +569,6 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
     bool sign = func & NUE2_OUT_SIGNED;
     g_autofree uint8_t *rgb = NULL, *mean = NULL, *line = NULL;
     g_autofree uint8_t *uvl = NULL, *outl = NULL;
-    g_autofree int *vline = NULL;
     uint32_t x, y, xstep = 0, ystep = 0;
     unsigned yuv_mode = nv->yuv_mode ? NUE2_YUV_MODE(func) : 0;
 
@@ -665,7 +664,6 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
                           ow, oh, xstep, ystep);
             return;
         }
-        vline = g_malloc((size_t)iw * sizeof(*vline));
     }
     outl = g_malloc(ow);
     for (c = 0; c < 3; c++) {
@@ -686,24 +684,29 @@ static void nue2_run(const uint32_t *regs, NvtAiWrites *wl,
             uint32_t y0 = fy >> 16, y1 = MIN(y0 + 1, ih - 1);
             uint32_t ay = fy & 0xFFFF;
 
-            if (nv->measured) {         /* the row first, to 8 bits */
+            if (nv->measured) {
                 uint32_t p = y * ystep;
 
                 y0 = p >> 16;
                 y1 = MIN(y0 + 1, ih - 1);
-                for (x = 0; x < iw; x++) {
-                    vline[x] = nue2_lerp103(rgb[((size_t)y0 * iw + x) * 3 + c],
-                                            rgb[((size_t)y1 * iw + x) * 3 + c],
-                                            (p & 0xFFFF) >> 8);
-                }
+                ay = (p & 0xFFFF) >> 8;
             }
             for (x = 0; x < ow; x++) {
                 int64_t v;
 
                 if (nv->measured) {
+                    /*
+                     * the row first, to 8 bits, at the two columns this
+                     * output reads, then the column: the same bytes as a
+                     * whole scaled row, in time bounded by the output
+                     */
                     uint32_t p = x * xstep, x0 = p >> 16;
+                    uint32_t x1 = MIN(x0 + 1, iw - 1);
+                    const uint8_t *r0 = rgb + (size_t)y0 * iw * 3 + c;
+                    const uint8_t *r1 = rgb + (size_t)y1 * iw * 3 + c;
 
-                    v = nue2_lerp103(vline[x0], vline[MIN(x0 + 1, iw - 1)],
+                    v = nue2_lerp103(nue2_lerp103(r0[3 * x0], r1[3 * x0], ay),
+                                     nue2_lerp103(r0[3 * x1], r1[3 * x1], ay),
                                      (p & 0xFFFF) >> 8);
                 } else {
                     uint64_t fx = ow > 1 ? (uint64_t)x * ((iw - 1) << 16) /

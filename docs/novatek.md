@@ -5412,11 +5412,14 @@ silicon": random NV12 from 32x16 to 1920x1080, scaled down, up and mixed):
   the fraction alone. Output o takes p = o x step (16.16), samples p >> 16
   and the next, weight w = (p & 0xFFFF) >> 8: (a(256 - w) + bw + 128) >> 8,
   but at w = 128 the sum halved with its low bit cleared when it is odd;
-- then the mean (`0x060` byte n for output n), signed or unsigned clamp.
+- then the mean (`0x060` byte n for output n), the optional scale-shift
+  at `0x07C` (NA51089's, see above; not measured on NA51103) and the
+  signed or unsigned clamp.
 
 Without its function bit an upscale's down rate (-1, so 127) walks off
 the input and the silicon's list never ends (open_kdrv_ai's timeout
-resets the engine); the model logs it and writes nothing. These rules
+resets the engine); the model logs it and writes nothing, and ends the
+job as it does any job it does not run. These rules
 replace the earlier assumptions (B, G, R; NA51089's corner-to-corner
 scaling worked out from the sizes; an 8-bit matrix), so under them
 pictures differ from what the earlier model gave.

@@ -474,15 +474,16 @@ def test_nue2(qt):
     nue2_yuv(nue2, qt, 16, 12, 6, 5, True)      # down, NV21
     nue2_yuv(nue2, qt, 16, 12, 11, 12, False)   # x step 1.5: weights of 128
     nue2_yuv(nue2, qt, 10, 8, 16, 12, False)    # up
+    nue2_yuv(nue2, qt, 16, 8, 6, 12, True)      # x down, y up
     nue2_yuv(nue2, qt, 10, 8, 16, 12, False, upbits=False)
 
 
 def nue2_rate(n_in, n_out):
     """An axis's rate as the vendor's vendor_ais_update_1st_layer_parm
-    programs it: (down rate, fraction, upscale)."""
+    programs it: (down rate, fraction, upscale).  An upscale's down rate
+    is -1, so 127; its function bit makes the engine ignore it."""
     step = ((n_in - 1) << 16) // (n_out - 1)
-    up = n_out > n_in
-    return (0 if up else (step >> 16) - 1) & 0x7F, step & 0xFFFF, up
+    return ((step >> 16) - 1) & 0x7F, step & 0xFFFF, n_out > n_in
 
 
 def nue2_lerp(a, b, w):
