@@ -26,6 +26,7 @@ from there too.
 | `ssd202d` | infinity2m | 2× Cortex-A7 | 128 MiB | `0x1E` | `0xF0` | — |
 | `ssd201` | infinity2m | 2× Cortex-A7 | 64 MiB | `0x1D` | `0xF0` | — |
 | `ssc375` | Ifado | 1× Cortex-A7 | 128 MiB | `0x15` | `0xF0`¹ | IPL → U-Boot → DHBoot → kernel → rootfs |
+| `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x10` (unknown) | `0xF0` | IPL → U-Boot → kernel → app, RTSP, H.265 |
 | `msc313e` | infinity3 | 1× Cortex-A7 | 64 MiB | — | `0xC2` | IPL → U-Boot → kernel → shell |
 | `msc316dc`, `msc316dm` | infinity3 | 1× Cortex-A7 | 128 MiB | — | `0xC2` | IPL → OpenIPC U-Boot: flash, environment, network, SD |
 | `ssc029` | Iford | 2× Cortex-A32 (`max` here)² | 128 MiB | `0`³ | `0xF0`³ | IPL → U-Boot → kernel → shell, SDK `preview` to RTSP H.264, Ethernet, SD, USB; no AE |
@@ -676,6 +677,7 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssd202d` | SSC010A | 128 MiB | sourced | kernel `mstar_get_package_type`: SSC010A is `QFN_DDR3_128MB`; DTS `0x07E00000` | QFN, bond `0x1E` from the capture |
 | `ssd201` | SSC011A | 64 MiB | partly | DTS `0x03E00000`; that SSD201 is SSC011A is inferred | bond `0x1D` from the capture |
 | `ssc375` | SSC032B | 128 MiB | sourced | retail Dahua `mem=128M` | bond `0x15`, WB1G DDR3 in its IPL |
+| `ssc373` | SSC032A | 64 MiB | sourced | retail Tiandy `LX_MEM=0x4000000`, DTB model `IFADO SSC032A-S01A` | **unknown**: its IPL gives 64 MiB DDR2 for `0x10`, `0x14` and `0x18` |
 | `msc313e` | | 64 MiB | sourced | SDK `image_QFN64M-MSC313E`; datasheet "up to 512Mb" | QFN, not read |
 | `msc316dc` | | 128 MiB | sourced | SDK `image_QFN128M-MSC316DC` | QFN, not read |
 | `msc316dm` | | 128 MiB | partly | OpenIPC U-Boot only; the SDK has no MSC316DM image | **unknown** |
@@ -1091,6 +1093,40 @@ ID, so it loads only when given that camera's value, e.g.
   `MHal_cmdq_CheckBufferAvailTimeout` sees a full ring. U-Boot starts
   the watchdog with 60 s, so a boot that stalls before Linux services
   it resets.
+
+## SSC373 (Ifado)
+
+Source: the 8 MiB NOR of a Tiandy TC-C320N v2 (OpenIPC/coupler#78; DTB
+model `IFADO SSC032A-S01A`, IPL `dd5f78e` built `ifado_nor_h6`, U-Boot
+2021.10, Linux 5.10.117 from SigmaStar's `rel_i6dc` SDK). The SSC375's die
+with 64 MiB of DDR2 and SigmaStar's later kernel:
+
+```
+qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
+    -nic user,restrict=on,net=192.168.2.0/24,host=192.168.2.1,hostfwd=tcp::8554-192.168.2.2:554
+```
+
+- **Flash.** IPL at `0` (`0x9000`), CIS at `0x9000`, IPL_CUST at
+  `0x11000`, U-Boot (an LZMA uImage) at `0x16000`, the environment at
+  `0x30000` (CRC over 4 KiB, not the PNI's 64 KiB), the kernel uImage at
+  `0x40000` with an xz cpio initramfs `0x1A0000` into it, jffs2 rootfs
+  and config. The U-Boot appends `console=null` unless the environment
+  has `debugmode=1`: the kernel is silent otherwise.
+- **Bond.** The IPL takes any profile the strap names: `0x10`, `0x14` and
+  `0x18` give 64 MiB DDR2, the odd ones 128 MiB DDR3. Which the board has
+  is unknown (`bond_unknown`); a real boot log's `D-xx` line settles it.
+- **Network.** The 5.10 EMAC driver takes the internal PHY through
+  phylib's Generic PHY, which reports the link down while BMCR's AN
+  restart reads set: BMCR reset and AN restart self-clear on every die
+  (`sstar-riu`). The application sets 192.168.2.2 statically.
+- **IVE** (`sstar-ive`, banks `0x1520`/`0x1521`, SPI 85): `sstar_mi.ko`'s
+  `ive_hal_*` drive infinity3's registers. Without it the application's
+  `MI_IVE` jobs time out every 5 s.
+- **Media.** The SC2337P (`sensor=sc2337p`, the default) on MIIC1; the
+  rest is the SSC375's pipeline. `sstar-venc.dump` gives 1920x1080 H.265
+  that decodes on the host; RTSP answers on 554 (Digest), HTTP on 80.
+- **Open.** The audio algorithms (AEC, APC) refuse the chip ("Unexpected
+  IC version").
 
 ## MSC313E (infinity3)
 

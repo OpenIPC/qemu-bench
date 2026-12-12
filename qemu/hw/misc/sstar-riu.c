@@ -148,9 +148,7 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
     case 0x0031:            /* ALBANY0: the EMAC's internal PHY, sstar-emac */
         switch (reg) {
         case 0x00:          /* BMCR: reset and AN restart self-clear */
-            if (s->iford || s->phy_bank) {
-                v &= ~0x8200;
-            }
+            v &= ~0x8200;
             break;
         case 0x01:          /* BMSR: 10/100 half/full, AN done, link up */
             v = 0x786D;
