@@ -195,6 +195,7 @@
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "qom/object.h"
@@ -253,6 +254,7 @@ struct AxeraSpiNandState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     char *file;
+    int fd;             /* the backing image, O_RDWR, for write-back; -1 if RO */
     uint8_t *flash;
     gsize flash_size;
 
@@ -329,6 +331,28 @@ static int64_t page_byte(AxeraSpiNandState *s, uint32_t row, uint32_t column)
     }
     off = (uint64_t)row * page_stride(s) + column;
     return off < s->flash_size ? (int64_t)off : -1;
+}
+
+/*
+ * Persist a just-modified region of the in-memory image back to the backing
+ * file, so a program or erase survives the next boot -- as it does on the
+ * camera's real NAND. s->flash mirrors the file's bytes (the raw page-
+ * interleaved layout when oob-in-file, flat otherwise) and page_byte()/the
+ * block maths give file offsets directly, so this is a straight pwrite. No-op
+ * when the file could not be opened for writing (a read-only dump).
+ */
+static void axera_spi_nand_sync(AxeraSpiNandState *s, uint64_t off,
+                                uint64_t len)
+{
+    if (s->fd < 0 || off >= s->flash_size) {
+        return;
+    }
+    len = MIN(len, s->flash_size - off);
+    if (pwrite(s->fd, s->flash + off, len, off) != (ssize_t)len) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "axera-spi-nand: write-back of %" PRIu64 " bytes at "
+                      "0x%" PRIx64 " failed\n", len, off);
+    }
 }
 
 static void rxq_reset(AxeraSpiNandState *s)
@@ -452,6 +476,9 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
                     s->flash[off] &= s->program_cache[i];
                 }
             }
+            if (len) {
+                axera_spi_nand_sync(s, (uint64_t)row * page_stride(s), len);
+            }
             if (s->debug) {
                 qemu_log("spinand: PROG_EXEC row 0x%x col %u n %u\n", row,
                          s->program_column, s->program_idx);
@@ -478,6 +505,7 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
             s->write_enable_latch = false;
             if (len) {
                 memset(s->flash + block_off, 0xff, len);
+                axera_spi_nand_sync(s, block_off, len);
             }
             if (s->debug) {
                 qemu_log("spinand: ERASE row 0x%x\n", row);
@@ -713,6 +741,7 @@ static void axera_spi_nand_realize(DeviceState *dev, Error **errp)
     AxeraSpiNandState *s = AXERA_SPI_NAND(dev);
 
     s->pending_set_feature_addr = -1;
+    s->fd = -1;
     s->debug = getenv("AXERA_NAND_DEBUG") && getenv("AXERA_NAND_DEBUG")[0];
 
     if (s->file && s->file[0]) {
@@ -721,6 +750,18 @@ static void axera_spi_nand_realize(DeviceState *dev, Error **errp)
             error_setg(errp, "axera-spi-nand: could not read file '%s'",
                       s->file);
             return;
+        }
+        /*
+         * Open the same file for write-back (axera_spi_nand_sync). A program
+         * or erase then persists, as on real NAND -- a sysupgrade or an
+         * ubiupdatevol into the `program` volume survives a reboot. A file
+         * that is not writable stays read-only, with a warning, rather than
+         * failing: a read-only boot replay still works.
+         */
+        s->fd = open(s->file, O_RDWR | O_CLOEXEC);
+        if (s->fd < 0) {
+            warn_report("axera-spi-nand: '%s' not writable; program/erase "
+                        "will not persist", s->file);
         }
     } else {
         s->flash_size = 0;

@@ -216,6 +216,16 @@ def run(qemu, work):
     # the model writes the read back only as its memory; what the guest
     # saw is the check above -- and the file the run started from is whole
     check(os.path.getsize(flash) == len(image), 'the flash file kept its size')
+    # Persistence: the program/erase above are written back to the image
+    # (axera-spi-nand opens it O_RDWR), so they survive a reboot -- what a
+    # sysupgrade or ubiupdatevol into the `program` volume relies on.
+    with open(flash, 'rb') as f:
+        f.seek((PPB + 2) * STRIDE)
+        check(f.read(4) == b'\x12\x34\x56\x78',
+              'a PROGRAM EXECUTE is written back to the image (persists)')
+        f.seek(PPB * STRIDE)
+        check(f.read(8) == b'\xff' * 8,
+              'a BLOCK ERASE is written back to the image (persists)')
 
     # the defaults: the AX620U board's part, a flat file of data only
     flat = os.path.join(work, 'flat.bin')
