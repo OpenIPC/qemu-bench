@@ -223,6 +223,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraSpiNandState, AXERA_SPI_NAND)
  * cache holds a page and its spare area, at most 4096+256.
  */
 #define SPINAND_CACHE_MAX       (4096 + 256)
+/* a READ FROM CACHE queues the whole cache: data and spare area */
+#define AXERA_SPI_NAND_RXQ_MAX  SPINAND_CACHE_MAX
 
 #define OP_RESET                0xff
 #define OP_WREN                 0x06
@@ -246,7 +248,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraSpiNandState, AXERA_SPI_NAND)
 #define STATUS_OIP              BIT(0)
 #define STATUS_WEL              BIT(1)
 
-#define AXERA_SPI_NAND_RXQ_MAX  4096
 
 struct AxeraSpiNandState {
     SysBusDevice parent_obj;
@@ -543,7 +544,7 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
     case OP_READ_FROM_CACHE_X2:
         rxq_reset(s);
         column = (s->cmd_buf[1] << 8) | s->cmd_buf[2];
-        for (i = 0; i < 4096; i++) {
+        for (i = 0; i < SPINAND_CACHE_MAX; i++) {
             /* a spare area the file does not keep reads erased: no
              * bad-block marker */
             int64_t off = page_byte(s, s->loaded_row, column + i);

@@ -25,6 +25,7 @@ checks that
 """
 import argparse
 import os
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,11 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qtest_harness import QTest  # noqa: E402
 
 SPI4 = 0x01a00000
+I2C0 = 0x04850000
+# dw-i2c (DesignWare DW_apb_i2c): IC_TAR, IC_DATA_CMD and its CMD/STOP/
+# RESTART bits, IC_ENABLE, IC_RXFLR, IC_RAW_INTR_STAT's TX_ABRT
+IC_TAR, IC_DATA_CMD, IC_ENABLE, IC_RXFLR, IC_RAW_INTR = 0x04, 0x10, 0x6c, 0x78, 0x34
+CMD_READ, CMD_STOP, CMD_RESTART, TX_ABRT = 1 << 8, 1 << 9, 1 << 10, 1 << 6
 SSIENR, SER, DR = 0x08, 0x10, 0x60
 PAGE, OOB, PPB, BLOCKS = 2048, 128, 64, 8
 STRIDE = PAGE + OOB
@@ -135,6 +141,31 @@ def main():
     qemu = ap.parse_args().qemu
 
     work = tempfile.mkdtemp()
+    try:
+        return run(qemu, work)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+def sensor_reg(q, reg):
+    """One SC850SL register over i2c0 as the vendor's sensor library
+    reads it: the 16-bit address written, then a byte read after a
+    repeated start. None when the controller reports an abort."""
+    q.writel(I2C0 + IC_ENABLE, 0)
+    q.writel(I2C0 + IC_TAR, 0x30)
+    q.writel(I2C0 + IC_ENABLE, 1)
+    q.writel(I2C0 + IC_DATA_CMD, reg >> 8)
+    q.writel(I2C0 + IC_DATA_CMD, reg & 0xff)
+    q.writel(I2C0 + IC_DATA_CMD, CMD_READ | CMD_RESTART | CMD_STOP)
+    if q.readl(I2C0 + IC_RAW_INTR) & TX_ABRT or not q.readl(I2C0 + IC_RXFLR):
+        return None
+    return q.readl(I2C0 + IC_DATA_CMD) & 0xff
+
+
+BIG_SPARE = bytes(0x5a + i % 0xa0 for i in range(256))
+
+
+def run(qemu, work):
     flash = os.path.join(work, 'flash.bin')
     kernel = os.path.join(work, 'Image')
     with open(kernel, 'wb') as f:
@@ -225,21 +256,32 @@ def main():
           'boots by -kernel' in r.stderr,
           'flash-type=spi-nand without -kernel or uboot-file= is refused')
 
-    r = subprocess.run([qemu, '-M', 'ax620e,chip=ax630c,sensor=sc850sl,'
-                        'sensor-bus=0', '-display', 'none', '-nodefaults',
-                        '-S', '-monitor', 'stdio'],
-                       input='info qtree\nquit\n', capture_output=True,
-                       text=True, timeout=30)
-    tree = r.stdout
-    # i2c0's controller, then the devices on its bus up to the next
-    # top-level device
-    at = tree.find('mmio 0000000004850000')
-    end = tree.find('\n  dev: ', at) if at >= 0 else -1
-    i2c0 = tree[at:end if end >= 0 else len(tree)] if at >= 0 else ''
-    check('id_high = 157 (0x9d)' in i2c0 and 'id_low = 30 (0x1e)' in i2c0,
-          'sensor=sc850sl,sensor-bus=0: i2c0 has a sensor answering 0x9d1e')
-    check('address = 48 (0x30)' in i2c0,
-          'the SC850SL is at the SDK\'s SC850SL_SLAVE_ADDR, 0x30')
+    q = QTest(qemu, 'ax620e,chip=ax630c,sensor=sc850sl,sensor-bus=0', boot)
+    try:
+        hi, lo = sensor_reg(q, 0x3107), sensor_reg(q, 0x3108)
+        check((hi, lo) == (0x9d, 0x1e),
+              'sensor=sc850sl,sensor-bus=0: i2c0 at 0x30 reads 0x3107:0x3108 '
+              '= 0x9d1e (got %s, %s)' % (hi, lo))
+    finally:
+        q.close()
+
+    # the largest geometry the model takes: one READ FROM CACHE from
+    # column 0 returns a 4096+256 page's data and its whole spare area
+    big = os.path.join(work, 'big.bin')
+    with open(big, 'wb') as f:
+        f.write(bytes(range(256)) * 16 + BIG_SPARE)
+        f.write(b'\xff' * (4352 * 63))
+    q = QTest(qemu, 'ax620e,chip=ax630c,flash-type=spi-nand,flash-file=' +
+              big, [*boot, '-global', 'axera-spi-nand.page-size=4096',
+                    '-global', 'axera-spi-nand.oob-size=256',
+                    '-global', 'axera-spi-nand.oob-in-file=on'])
+    try:
+        got = Nand(q).read(0, 0, 4352)
+        # no byte of it is zero, which is what an exhausted queue reads
+        check(got[:4096] == bytes(range(256)) * 16 and got[4096:] == BIG_SPARE,
+              '4096+256: one cache read reaches the last spare byte')
+    finally:
+        q.close()
 
     print('%d failure(s)' % len(failures))
     return 1 if failures else 0
