@@ -160,6 +160,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_FURDMA       80          /* Ifado */
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
+#define SS_SPI_IVE          85          /* Ifado: the DTS ive */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
 #define SS_SPI_I3_SCL       52          /* infinity3: INT_IRQ_SC_TOP */
 #define SS_SPI_I3_ISP       57          /* infinity3: INT_IRQ_ISP */
@@ -381,6 +382,32 @@ static const SsSoCConfig ssc375_soc = {
     .miic               = 3,
     .miic_sensor_bus    = 1,
     .default_sensor     = "sc431hai",
+    .ipc                = true,
+    .gpio_bank          = 0x103E,
+};
+
+/*
+ * SSC373: Ifado as SSC032A with 64 MiB DDR2, from a Tiandy TC-C320N v2
+ * NOR (model "IFADO SSC032A-S01A", Linux 5.10.117, coupler#78).
+ */
+static const SsSoCConfig ssc373_soc = {
+    .desc               = "SigmaStar SSC373 (ifado, 1x Cortex-A7)",
+    .die                = SS_DIE_IFADO,
+    .num_cpus           = 1,
+    .ram_size_default   = 64 * MiB,
+    .chip_id            = 0xF0,
+    .bond               = 0x10,
+    .bond_unknown       = "its IPL gives 64 MiB DDR2 for 0x10, 0x14 and 0x18, "
+                          "and no board's D-xx line is known",
+    .flash_jedec        = 0xEF4017,         /* W25Q64 */
+    .imi_size           = 128 * KiB,
+    .fsp_sw_cs          = true,
+    .smf_ack            = true,
+    .defaults           = ss_ifado_defaults,
+    .urdma              = true,
+    .miic               = 3,
+    .miic_sensor_bus    = 1,
+    .default_sensor     = "sc2337p",
     .ipc                = true,
     .gpio_bank          = 0x103E,
 };
@@ -2163,6 +2190,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_VIF));
 
+        /* Ifado's image engine, banks 0x1520 and 0x1521 */
+        if (c->die == SS_DIE_IFADO) {
+            dev = qdev_new("sstar-ive");
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F2A4000);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0x1F2A4200);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                               ss_spi(gic, intc, SS_SPI_IVE));
+        }
+
         /* the JPEG encoder, bank 0x1237 (the DTS "sstar,cedric-jpe") */
         dev = qdev_new("sstar-jpe");
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -2754,7 +2791,7 @@ static void ss_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor",
         "Image sensor on the sensor I2C bus, by its catalogue name "
         "(hw/i2c/image-sensor.c; ssc375: sc431hai, the "
-        "default; msc313e: jxf22, the default; or none)");
+        "default; ssc373: sc2337p, the default; msc313e: jxf22, the default; or none)");
     object_class_property_add_str(oc, "daynight",
         ss_machine_get_daynight, ss_machine_set_daynight);
     object_class_property_set_description(oc, "daynight",
@@ -2809,6 +2846,7 @@ type_init(ss_machine_register_types)
 
 DEFINE_SS_MACHINE("ssr621q", ssr621q, ssr621q_soc)
 DEFINE_SS_MACHINE("ssc375", ssc375, ssc375_soc)
+DEFINE_SS_MACHINE("ssc373", ssc373, ssc373_soc)
 DEFINE_SS_MACHINE("ssd202d", ssd202d, ssd202d_soc)
 DEFINE_SS_MACHINE("ssd201", ssd201, ssd201_soc)
 DEFINE_SS_MACHINE("msc313e", msc313e, msc313e_soc)
