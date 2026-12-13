@@ -9,7 +9,8 @@
  * The compression itself is the silicon's and not documented; the twin's
  * VPU, VEU and JPEG models share this fixed-rate packing instead, which
  * fills each unit exactly: the 256 luma samples at (N - 64) * 8 / 256 bits
- * (4, 5 or 6), then the 64 Cb and 64 Cr at 4 bits, LSB first.
+ * (4, 5 or 6), then the 64 Cb and 64 Cr at 4 bits, LSB first (code k
+ * for 16k, so 128 survives).
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -74,6 +75,18 @@ static inline uint8_t fh_tile_expand(unsigned v, unsigned n)
 }
 
 /*
+ * Cb and Cr in 4 bits, centred: code k stands for 16k, rounded to it, so
+ * no colour (128) is code 8 and comes back 128.  Expanding them as luma
+ * does turned 128 into 136, and every tiled picture came out magenta.
+ */
+static inline unsigned fh_tile_chroma_code(uint8_t v)
+{
+    unsigned k = (v + 8u) >> 4;
+
+    return k > 15 ? 15 : k;
+}
+
+/*
  * One unit from planar 8-bit samples: y is 64 x 4 (stride ys), cb and cr
  * 32 x 2 (stride cs).  Every section is a whole number of bytes.
  */
@@ -93,12 +106,12 @@ static inline void fh_tile_pack(uint8_t *unit, unsigned size,
     }
     for (r = 0; r < 2; r++) {
         for (c = 0; c < 32; c++) {
-            fh_tile_put(&b, cb[r * cs + c] >> 4, 4);
+            fh_tile_put(&b, fh_tile_chroma_code(cb[r * cs + c]), 4);
         }
     }
     for (r = 0; r < 2; r++) {
         for (c = 0; c < 32; c++) {
-            fh_tile_put(&b, cr[r * cs + c] >> 4, 4);
+            fh_tile_put(&b, fh_tile_chroma_code(cr[r * cs + c]), 4);
         }
     }
 }
@@ -118,12 +131,12 @@ static inline void fh_tile_unpack(const uint8_t *unit, unsigned size,
     }
     for (r = 0; r < 2; r++) {
         for (c = 0; c < 32; c++) {
-            cb[r * cs + c] = fh_tile_expand(fh_tile_get(&b, 4), 4);
+            cb[r * cs + c] = fh_tile_get(&b, 4) << 4;
         }
     }
     for (r = 0; r < 2; r++) {
         for (c = 0; c < 32; c++) {
-            cr[r * cs + c] = fh_tile_expand(fh_tile_get(&b, 4), 4);
+            cr[r * cs + c] = fh_tile_get(&b, 4) << 4;
         }
     }
 }
