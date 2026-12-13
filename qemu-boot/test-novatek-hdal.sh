@@ -256,6 +256,7 @@ if [ -d /dko ]; then
     # the MDBC motion detection engine
     \$bb chroot /mnt /bin/sh -c "insmod /tmp/dko/kdrv_md.ko" >/dev/null 2>&1
     echo "NVT-MD-INSMOD: kdrv_md rc=\$?"
+    \$bb grep -q '^kdrv_md ' /proc/modules && echo "NVT-MD-LOADED: kdrv_md"
     if [ -f /dko/kdrv_ive.ko ]; then
         \$bb chroot /mnt /bin/sh -c "insmod /tmp/dko/kdrv_ive.ko" >/dev/null 2>&1
         echo "NVT-IVE-INSMOD: kdrv_ive rc=\$?"
@@ -570,7 +571,8 @@ if [ -n "$DISPLAY_KOS" ]; then
         expect "NVT-AI-INSMOD: $m rc=0" "AI: $m loads"
     done
     expect "NVT-HDAL-BOUND: f0c60000.ai kdrv_ai[[:space:]]*\$" "AI: the engines bound by kdrv_ai"
-    expect "NVT-MD-INSMOD: kdrv_md rc=0" "MD: kdrv_md loads"
+    expect "NVT-MD-INSMOD: kdrv_md rc=\(0\|17\)[[:space:]]*\$" "MD: kdrv_md loads or the release loaded it"
+    expect "NVT-MD-LOADED: kdrv_md" "MD: kdrv_md in /proc/modules"
     expect "NVT-HDAL-BOUND: f0c10000.md kdrv_md[[:space:]]*\$" "MD: the MDBC bound by kdrv_md"
     if [ -f "${SAMPLES:-/nonexistent}/ko/kdrv_ive.ko" ]; then
         expect "NVT-IVE-INSMOD: kdrv_ive rc=0" "IVE: the rebuilt kdrv_ive loads"
