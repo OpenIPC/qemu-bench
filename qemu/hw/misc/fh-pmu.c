@@ -10,6 +10,16 @@
  *                   generations
  *   0x33C CHIP_INFO the package ID from FH885xV200 / FH865x on, over IP_VER
  *   0x334 DDR_SIZE  DDR in Mbit (fh_pmu_get_ddrsize())
+ *   0x340-0x348, 0x364  the eFuse trims a loader copies (internal PHY,
+ *                   temperature sensor)
+ *                   These six are a loader's to fill: each takes a write
+ *                   only while its bit in 0x32C is set (DDR_SIZE 1,
+ *                   CHIP_INFO 3, 0x340 4, 0x344 5, 0x348 6, 0x364 13), as
+ *                   the FH885xV200 and FH865x ramboots write them.  Out of
+ *                   reset they hold "chip-info" and "ddr-mbit", what the
+ *                   loader QEMU stands in for leaves, unless "loader-slots"
+ *                   is off: the machine turns it off when the boot ROM
+ *                   starts U-Boot itself on a part whose ramboot fills them
  *   0x330 BOOT_MODE the boot strap the ROM latched: 1 SPI NAND, 2 SPI NOR,
  *                   3 / 4 eMMC on SD0 / SD1 (U-Boot's common.h FH_*_FLASH;
  *                   its environment is looked for on that medium)
@@ -111,6 +121,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPmuState, FH_PMU)
 #define PMU_BOOT_MODE       0x330
 #define PMU_DDR_SIZE        0x334
 #define PMU_CHIP_INFO       0x33C
+#define PMU_SLOT_WE         0x32C
 
 struct FhPmuState {
     SysBusDevice parent_obj;
@@ -142,6 +153,7 @@ struct FhPmuState {
     uint32_t tmr_div_lsb;
     uint32_t swrst_base;
     uint32_t spc_io_status;
+    bool loader_slots;
 };
 
 static hwaddr fh_pmu_sys_pll(FhPmuState *s)
@@ -266,6 +278,20 @@ static uint64_t fh_pmu_read(void *opaque, hwaddr off, unsigned size)
     return s->regs[off >> 2];
 }
 
+/* The write-enable bit in 0x32C a loader's word needs, or -1 */
+static int fh_pmu_slot_bit(hwaddr off)
+{
+    switch (off) {
+    case PMU_DDR_SIZE:  return 1;
+    case PMU_CHIP_INFO: return 3;
+    case 0x340:         return 4;
+    case 0x344:         return 5;
+    case 0x348:         return 6;
+    case 0x364:         return 13;
+    }
+    return -1;
+}
+
 static void fh_pmu_write(void *opaque, hwaddr off, uint64_t val,
                          unsigned size)
 {
@@ -275,8 +301,12 @@ static void fh_pmu_write(void *opaque, hwaddr off, uint64_t val,
     case PMU_CHIP_ID:
     case PMU_IP_VER:
     case PMU_BOOT_MODE:
-    case PMU_DDR_SIZE:
-    case PMU_CHIP_INFO:
+        return;
+    }
+    if (fh_pmu_slot_bit(off) >= 0) {
+        if (s->regs[PMU_SLOT_WE >> 2] & (1u << fh_pmu_slot_bit(off))) {
+            s->regs[off >> 2] = val;
+        }
         return;
     }
     if (fh_pmu_is_swrst(s, off)) {
@@ -349,8 +379,10 @@ static void fh_pmu_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[PMU_CHIP_ID >> 2] = s->chip_id;
     s->regs[PMU_IP_VER >> 2] = s->ip_ver;
-    s->regs[PMU_CHIP_INFO >> 2] = s->chip_info;
-    s->regs[PMU_DDR_SIZE >> 2] = s->ddr_mbit;
+    if (s->loader_slots) {
+        s->regs[PMU_CHIP_INFO >> 2] = s->chip_info;
+        s->regs[PMU_DDR_SIZE >> 2] = s->ddr_mbit;
+    }
     s->regs[PMU_BOOT_MODE >> 2] = s->boot_mode;
     s->regs[PMU_PLL1 >> 2] = 0x0200003A;
     if (!fh_pmu_is_swrst(s, PMU_SPC_IO_STATUS)) {
@@ -384,9 +416,23 @@ static void fh_pmu_reset(DeviceState *dev)
     fh_pmu_update_clocks(s);
 }
 
+static bool fh_pmu_get_loader_slots(Object *obj, Error **errp)
+{
+    return FH_PMU(obj)->loader_slots;
+}
+
+static void fh_pmu_set_loader_slots(Object *obj, bool v, Error **errp)
+{
+    FH_PMU(obj)->loader_slots = v;
+}
+
 static void fh_pmu_init(Object *obj)
 {
     FhPmuState *s = FH_PMU(obj);
+
+    s->loader_slots = true;
+    object_property_add_bool(obj, "loader-slots", fh_pmu_get_loader_slots,
+                             fh_pmu_set_loader_slots);
 
     memory_region_init_io(&s->iomem, obj, &fh_pmu_ops, s, TYPE_FH_PMU,
                           FH_PMU_SIZE);

@@ -105,6 +105,8 @@ typedef struct FhSoCConfig {
     uint32_t ip_ver;            /* PMU 0x004, the V100 package ID */
     uint32_t chip_info;         /* PMU 0x33C, the V200 package ID */
     uint32_t ddr_mbit;          /* PMU 0x334 */
+    bool ramboot_slots;         /* the ramboot fills 0x334 / 0x33C: 0 if
+                                 * the ROM starts U-Boot itself */
     uint32_t pll_scheme;        /* fh-pmu: where the system PLL is */
     uint32_t tmr_prediv;        /* fh-pmu: scheme 2's PLL1 prediv, 0: 10 */
     bool tmr_div_low;           /* fh-pmu: the divider in CLK_DIV5[7:0] */
@@ -192,6 +194,7 @@ typedef struct FhSoCConfig {
     .v200_media         = true,                                         \
     .cpu                = ARM_CPU_TYPE_NAME("arm1176"),                 \
     .sensor             = "gc4653",                                     \
+    .ramboot_slots      = true,                                         \
     .chip_id            = 0x19112201
 
 /* mach-fh/fh_chipid.c: the package IDs, and the in-package DDR. */
@@ -199,6 +202,7 @@ static const FhSoCConfig fh8852v200_soc = {
     FH885XV200_COMMON,
     .desc               = "Fullhan FH8852V200 (ARM1176JZF-S, 64 MB DDR)",
     .ram_size_default   = 64 * MiB,
+    .ip_ver             = 0x7850F,     /* the package (DDR script) ID */
     .chip_info          = 0x00000001,
     .ddr_mbit           = 512,
 };
@@ -207,6 +211,7 @@ static const FhSoCConfig fh8856v200_soc = {
     FH885XV200_COMMON,
     .desc               = "Fullhan FH8856V200 (ARM1176JZF-S, 128 MB DDR)",
     .ram_size_default   = 128 * MiB,
+    .ip_ver             = 0x7850B,     /* the package (DDR script) ID */
     .chip_info          = 0x00100001,
     .ddr_mbit           = 1024,
 };
@@ -215,6 +220,7 @@ static const FhSoCConfig fh8858v200_soc = {
     FH885XV200_COMMON,
     .desc               = "Fullhan FH8858V200 (ARM1176JZF-S, 128 MB DDR)",
     .ram_size_default   = 128 * MiB,
+    .ip_ver             = 0x78507,     /* the package (DDR script) ID */
     .chip_info          = 0x00410001,
     .ddr_mbit           = 1024,
 };
@@ -730,6 +736,11 @@ static void fh_boot_rom_setup(const uint8_t *img, gsize len,
     }
     if (pick && ldl_le_p(img + pick + 0x28) < FH_DDR_BASE && uboot) {
         pick = uboot;           /* past the ramboot */
+    } else if (pick && c->ramboot_slots &&
+               ldl_le_p(img + pick + 0x28) >= FH_DDR_BASE) {
+        object_property_set_bool(object_resolve_path_component(
+                                     OBJECT(machine), "pmu"),
+                                 "loader-slots", false, &error_abort);
     }
     rec = pick ? pick : named;
     if (!rec) {
