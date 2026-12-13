@@ -224,7 +224,8 @@ static uint8_t gc_recv(I2CSlave *i2c)
  * 0x0202:0x0203 (GC4653; T41's GC4663 the same); the gain the analog
  * gain table's last stage, 0xB8:0xB9 (0x02B8:0x02B9 on the GC4653), in
  * 1/64 -- the tables' coarse steps sit in other registers, but these
- * track the total; on the GC2083 times its pregain (see the top).  In
+ * track the total; on the GC2083 times its pregain (see the top), on the
+ * GC4653 / GC4663 times the digital gain 0x020E:0x020F.  In
  * the two-exposure (DOL) WDR mode of the GC4653 / GC4663 drivers
  * (gc*_set_integration_time_short) the short frame's rows
  * are 0x0200[5:0]:0x0201, the gain shared by both frames; the model
@@ -287,6 +288,20 @@ bool galaxycore_exposure(Object *sensor, IngenicSensorExposure *e)
     e->gain = (s->applied[g] << 6 | (s->applied[g + 1] & 0x3F)) * 16;
     if (!e->gain) {
         e->gain = 1024;
+    }
+    if (g == 0x02B8) {
+        /*
+         * GC4653 / GC4663: times the digital gain, 0x020E[3:0]:0x020F[7:2]
+         * in Q6.  Fullhan's libgc4653_mipi stops its table search at the
+         * 9.48x step (SetGain's i < 13) and puts all the rest here, up to
+         * 8x more; read without it, a dark scene never got brighter past
+         * 9.5x however far the AE went (OpenIPC/majestic#474).  Left at 0
+         * it is 1x.
+         */
+        uint32_t dg = (s->applied[0x020E] & 0x0F) << 6 |
+                      s->applied[0x020F] >> 2;
+
+        e->gain = (uint64_t)e->gain * (dg ? dg : 64) / 64;
     }
     return true;
 }

@@ -706,6 +706,12 @@ On the default scene the AE settles at 31 lines and 1x gain (`isp_avelum`
 (`light-r` 550, `light-b` 700). Dimming the scene (`qom-set /machine/scene
 light N`) walks it as on a camera: the shutter first (312 lines at a tenth
 of the light), then sensor gain at the shutter ceiling, then ISP gain.
+The GC4653's gain is its table's analog step (0x02B8:0x02B9) times its
+digital gain (0x020E:0x020F, Q6): Fullhan's `libgc4653_mipi` stops the table
+at 9.48x and does the rest digitally, and read without it the twin's picture
+stopped brightening there however far the AE went. `light` is whole units,
+so a night darker than `light 1` takes a darker scene file: a PFM of the
+default bars at a tenth of their reflectance needs the AE's full gain there.
 
 `isp.ko` resets the whole ISP when its interrupts come out of the
 hardware's order -- a frame end that finds the next start already pending,
