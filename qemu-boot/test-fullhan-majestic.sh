@@ -278,6 +278,7 @@ boot() {
         "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
+            -global fh-v200-veu.job-log="$WORK/veu-jobs.log" \
             -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
             -display none "${SERIAL[@]}" \
             -monitor unix:"$MON",server,nowait \

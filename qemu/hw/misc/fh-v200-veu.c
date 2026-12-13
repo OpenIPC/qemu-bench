@@ -115,6 +115,7 @@ struct FhV200VeuState {
     VeuChan chan[NCHAN];
     unsigned next_slot;
     char *dump_dir;
+    char *job_log;
     MemoryRegion *media_bus;    /* "media-bus": where it reads pictures */
     AddressSpace media_as, *as;
 };
@@ -253,6 +254,24 @@ static size_t veu_nal_lead(const uint8_t *p, size_t n, bool h265)
     return sc ? sc + (h265 ? 2 : 1) : 0;
 }
 
+/* "job-log": one line per job -- the channel's key, the codec, IDR or P,
+ * the QP the driver asked for and the bytes coded (0 on overflow) -- so a
+ * test sees the vendor's rate control at work: the QP is the driver's
+ * choice, made from the sizes this model reports back. */
+static void veu_log_job(FhV200VeuState *s, uint32_t key, bool h265,
+                        bool idr, int qp, size_t bytes)
+{
+    FILE *fp;
+
+    if (!s->job_log || !(fp = fopen(s->job_log, "a"))) {
+        return;
+    }
+    fprintf(fp, "%" PRId64 " %08x %s %s %d %zu\n",
+            qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), key,
+            h265 ? "h265" : "h264", idr ? "I" : "P", qp, bytes);
+    fclose(fp);
+}
+
 static void veu_job(void *opaque)
 {
     FhV200VeuState *s = opaque;
@@ -349,10 +368,12 @@ static void veu_job(void *opaque)
         stl_le_p(F + 0x27C, 0);
         F[0x290] = 0;
         F[0x291] = qp;
+        veu_log_job(s, key, h265, idr, qp, 0);
         veu_done(s);
         return;
     }
     payload = n - lead;
+    veu_log_job(s, key, h265, idr, qp, n);
     /* the 16-byte prefix ends in the start code and header */
     {
         uint8_t prefix[16] = { 0 };
@@ -605,6 +626,8 @@ static const VMStateDescription vmstate_fh_v200_veu = {
 static const Property fh_v200_veu_props[] = {
     /* DIR/veu-<channel>.h264 / .h265: each channel's stream as coded */
     DEFINE_PROP_STRING("dump-dir", FhV200VeuState, dump_dir),
+    /* FILE: a line per job, veu_log_job() */
+    DEFINE_PROP_STRING("job-log", FhV200VeuState, job_log),
     /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
     DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
     /* the bus it reads its pictures through, when not the system's
