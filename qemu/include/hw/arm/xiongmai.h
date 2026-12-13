@@ -142,6 +142,7 @@ typedef struct XmSoCConfig {
     int         vimu_irqs[4];   /* its SPIs: VICU, BPU, vi_sel, mux timer */
     const char *isp2_layout;    /* xm-isp2 layout; NULL = xm535 */
     bool        isp2_store_lines_by_event;  /* store IRQs per event */
+    bool        isp2_store_one_line;  /* one store IRQ for all */
 #define XM_ISP2_IRQS 9
     int         isp2_irqs[XM_ISP2_IRQS];    /* SPI per output, -1 = none */
     hwaddr      osd_base;       /* xm-osd; 0 = none */

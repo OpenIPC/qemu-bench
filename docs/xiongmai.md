@@ -232,6 +232,16 @@ U-Boots and kernels:
     state (`timed out sending r/w cmd command`).
   - XM535W1 (X2W-WNG): no slot. Its `loadpublic` comments `sdio1_sd.ko`
     out.
+  - XM530V200 and XM535 have the second SDHCI too, 0x50200000 (SPI 42):
+    the SD card of the X2-WQ-BL and X2S-WR-BL (`sdio1_sd.ko`), the SSV6158
+    of the X4-WEQ, X6-WEQ and X4C-WER-A (`wifi_pdn.ko`, built from
+    `sdio1_wifi.c`). `-drive if=sd,index=1` puts a card there.
+
+  `wifi-slot=N` puts an SDIO card on SDHCI N instead of an SD drive, for
+  OpenIPC's `xm_v200_sdio_wifi`: the WS73 model (12d1:0073) stands in, as
+  the boards' SSV6020 (5653:2060) is not modelled. The host enumerates it
+  (`new SDIO card at address 0001`); no driver binds. An SD drive for the same
+  SDHCI is refused, as is a slot the SoC does not have.
 
   Sofia comes up, finds no sensor or Wi-Fi card, and after a while reboots
   the camera itself (`xmsfc_shutdown`, `Restarting system.`). The machine
