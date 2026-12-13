@@ -418,7 +418,9 @@ def main():
 
     # ---- EV200: enables in GEN_CTRL, its own table, I420 ---------------
     lay = Layout(False)
-    q = QTest(a.qemu, 'ak3918ev200,sensor=none')
+    # no IR-cut filter: a closed one tints greys a shade green (ak-isp.c),
+    # and this compares the pattern byte for byte
+    q = QTest(a.qemu, 'ak3918ev200,sensor=none,ircut-gpios=none')
     try:
         t = Table(lay)
         t.crop(0, 0, W, H)
