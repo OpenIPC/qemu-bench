@@ -28,6 +28,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
@@ -53,9 +54,12 @@ struct SstarIntcState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
+    MemoryRegion iomem2;
     qemu_irq out[MAX_LINES];
     uint16_t regs[0x80];
+    uint16_t regs2[0x80];
     bool iford;
+    uint32_t bank2_lines;
     int num_irq;                /* MS_IRQ lines */
     uint64_t irq_level[2];      /* raw input levels, MS_IRQ */
     uint32_t fiq_level;         /* raw input levels, MS_FIQ */
@@ -70,12 +74,18 @@ static uint32_t sstar_intc_get32(SstarIntcState *s, int reg)
 static bool sstar_intc_irq_out(SstarIntcState *s, int i)
 {
     bool level = s->irq_level[i / 64] >> (i % 64) & 1;
+    const uint16_t *r = s->regs;
+    int b = i;
 
-    if (s->regs[R_IRQ_MASK + i / 16] >> (i % 16) & 1) {
+    if (s->bank2_lines && i >= 64) {
+        r = s->regs2;
+        b = i - 64;
+    }
+    if (r[R_IRQ_MASK + b / 16] >> (b % 16) & 1) {
         return false;
     }
     if (!s->iford) {
-        level ^= s->regs[R_IRQ_POL + i / 16] >> (i % 16) & 1;
+        level ^= r[R_IRQ_POL + b / 16] >> (b % 16) & 1;
     }
     return level;
 }
@@ -180,6 +190,54 @@ static void sstar_intc_write(void *opaque, hwaddr off, uint64_t val,
     sstar_intc_update(s);
 }
 
+static uint64_t sstar_intc_read2(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIntcState *s = opaque;
+    int reg = (off >> 2) & 0x7F;
+    uint16_t v;
+
+    if ((off & 3) >= 2) {
+        return 0;
+    }
+    if (reg >= R_IRQ_STATUS && reg - R_IRQ_STATUS < s->bank2_lines / 16) {
+        v = s->irq_level[1] >> (16 * (reg - R_IRQ_STATUS));
+    } else {
+        v = s->regs2[reg];
+    }
+    if (off & 1) {
+        return v >> 8;
+    }
+    return size == 1 ? (v & 0xFF) : v;
+}
+
+static void sstar_intc_write2(void *opaque, hwaddr off, uint64_t val,
+                              unsigned size)
+{
+    SstarIntcState *s = opaque;
+    int reg = (off >> 2) & 0x7F;
+    uint16_t v;
+
+    if ((off & 3) >= 2) {
+        return;
+    }
+    if (size == 1) {
+        v = (off & 1) ? (val & 0xFF) << 8 : (val & 0xFF);
+        v |= s->regs2[reg] & ((off & 1) ? 0x00FF : 0xFF00);
+    } else {
+        v = val;
+    }
+    s->regs2[reg] = v;
+    sstar_intc_update(s);
+}
+
+static const MemoryRegionOps sstar_intc_ops2 = {
+    .read = sstar_intc_read2,
+    .write = sstar_intc_write2,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
 static const MemoryRegionOps sstar_intc_ops = {
     .read = sstar_intc_read,
     .write = sstar_intc_write,
@@ -194,7 +252,10 @@ static void sstar_intc_reset(DeviceState *dev)
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_FIQ_MASK] = s->regs[R_FIQ_MASK + 1] = 0xFFFF;
-    memset(s->regs + R_IRQ_MASK, 0xFF, s->num_irq / 8);
+    memset(s->regs2, 0, sizeof(s->regs2));
+    memset(s->regs + R_IRQ_MASK, 0xFF,
+           (s->iford ? s->num_irq : MIN(s->num_irq, 64)) / 8);
+    memset(s->regs2 + R_IRQ_MASK, 0xFF, s->bank2_lines / 8);
     s->fiq_status = 0;
     sstar_intc_update(s);
 }
@@ -206,6 +267,9 @@ static void sstar_intc_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &sstar_intc_ops, s, "sstar-intc",
                           0x200);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->iomem2, obj, &sstar_intc_ops2, s,
+                          "sstar-intc2", 0x200);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem2);
     qdev_init_gpio_in(DEVICE(obj), sstar_intc_set_irq, MAX_LINES);
     qdev_init_gpio_out(DEVICE(obj), s->out, MAX_LINES);
 }
@@ -214,19 +278,27 @@ static void sstar_intc_realize(DeviceState *dev, Error **errp)
 {
     SstarIntcState *s = SSTAR_INTC(dev);
 
-    s->num_irq = s->iford ? 128 : 64;
+    if (s->bank2_lines > 64 || s->bank2_lines % 16 ||
+        (s->bank2_lines && s->iford)) {
+        error_setg(errp, "sstar-intc: bank2-lines must be 0-64, a multiple "
+                   "of 16, and not with iford");
+        return;
+    }
+    s->num_irq = s->iford ? 128 : 64 + s->bank2_lines;
 }
 
 static const Property sstar_intc_props[] = {
     DEFINE_PROP_BOOL("iford", SstarIntcState, iford, false),
+    DEFINE_PROP_UINT32("bank2-lines", SstarIntcState, bank2_lines, 0),
 };
 
 static const VMStateDescription vmstate_sstar_intc = {
     .name = TYPE_SSTAR_INTC,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarIntcState, 0x80),
+        VMSTATE_UINT16_ARRAY(regs2, SstarIntcState, 0x80),
         VMSTATE_UINT64_ARRAY(irq_level, SstarIntcState, 2),
         VMSTATE_UINT32(fiq_level, SstarIntcState),
         VMSTATE_UINT32(fiq_status, SstarIntcState),

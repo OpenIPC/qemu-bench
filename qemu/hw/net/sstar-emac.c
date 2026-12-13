@@ -281,10 +281,11 @@ static void emac_mdio(SstarEmacState *s)
     unsigned reg = (man >> 18) & 0x1F;
 
     if (op == 2) {
-        uint16_t v = phy == 0 ? emac_phy_read(s, reg) : 0xFFFF;
+        uint16_t v = phy == 0 && s->phy_store ? emac_phy_read(s, reg) :
+                     0xFFFF;
 
         s->regs[G_MAN / 4] = (man & 0xFFFF0000) | v;
-    } else if (op == 1 && phy == 0) {
+    } else if (op == 1 && phy == 0 && s->phy_store) {
         emac_phy_write(s, reg, man & 0xFFFF);
     }
 }
@@ -509,11 +510,6 @@ static void sstar_emac_realize(DeviceState *dev, Error **errp)
 {
     SstarEmacState *s = SSTAR_EMAC(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
-
-    if (!s->phy_store) {
-        error_setg(errp, "sstar-emac: the riu link is not set");
-        return;
-    }
 
     memory_region_init_io(&s->riu, OBJECT(s), &emac_riu_ops, s,
                           "sstar-emac.riu", EMAC_RIU_SIZE);

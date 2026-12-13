@@ -25,11 +25,11 @@ The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
 
 Builds three QEMU targets:
-- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 30 SigmaStar (Cortex-A7, or `max` for the A32 and A35 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
+- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 2 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (147 total)
+## Supported Machines (148 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -305,6 +305,7 @@ the vendor's L2-resident code and the watchdog, as on the chip.
 | `ssd201` | Cortex-A7 ×2, 64 MB in package | GIC + main-intc | — | —¹ |
 | `ssc375` | Cortex-A7, 128 MB in package | GIC + main-intc | 4.9.84 vendor | to userspace² |
 | `ssc373` | Cortex-A7, 64 MB in package | GIC + main-intc | 5.10.117 vendor | to RTSP⁴ |
+| `ssc359g` | Cortex-A53 ×2 (run as `max`), 1 GB | GICv3 + main-intc | 4.9.227 vendor | to RTSP⁵ |
 | `msc313e` | Cortex-A7, 64 MB in package | GIC + main-intc | 3.18.30 vendor | to RTSP³ |
 | `msc316dc`, `msc316dm` | Cortex-A7, 128 MB in package | GIC + main-intc | — | U-Boot, the IPL's own DDR set-up |
 | `ssc029` | Cortex-A32 ×2 (run as `max`), 128 MB | GICv3 | 5.10.117 vendor | to RTSP (synthetic scene, vendor AE/AWB beside it), suspend/resume, 2 CPUs |
@@ -356,6 +357,14 @@ U-Boot 2021.10 and Linux 5.10.117 to Tiandy's application, which finds its
 SC2337P, encodes 1080p H.265 that decodes on the host, and answers RTSP
 and HTTP. Its U-Boot passes `console=null` unless the environment says
 `debugmode=1`.
+
+⁵ The SSC359G (Mercury6) in an Anjoy MC-D80, a dual-sensor 180° camera: an
+owner's 16 MiB NOR (not in CI) boots to the vendor application, whose two
+GC5623 sensors run through VIF, ISP and the LDC, which corrects each lens
+from the camera's own calibration tables and stitches a 4352x1952
+panorama, then the scaler and the Wave5, to H.265 over RTSP at 29.9 fps of
+guest time (`-icount shift=0,sleep=off`;
+[docs/sigmastar.md](docs/sigmastar.md#ssc359g-mercury6)).
 
 ### Allwinner V831 / V833 family (`qemu-system-arm`)
 
@@ -807,7 +816,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 150 machines build and register. Every machine marked "yes" above boots
+All 151 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.

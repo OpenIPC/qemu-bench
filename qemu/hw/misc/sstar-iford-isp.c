@@ -125,6 +125,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfordIspState, SSTAR_IFORD_ISP)
 #define ISP_MAX_DIM         8192
 
 #define ISP_FULL            4095
+#define ISP_VIEWS           4
 #define ISP_NO_DOT          (-100000)
 
 /* reflectance 1.0 = 1 << REFL_SHIFT; the logo and the dot are an 80 % white */
@@ -143,8 +144,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfordIspState, SSTAR_IFORD_ISP)
 #define WD_INFO_HI          0x0F
 #define WD_FIFO             5
 
-#define DI_GROUPS           4
-#define DI_MASK(g)          ((g) * 4 + ((g) >= 2 ? 8 : 0))
+#define DI_GROUPS           (s->m6_di ? 6 : 4)
+#define DI_MASK(g)          ((g) * 4 + ((g) >= 2 && !s->m6_di ? 8 : 0))
 #define DI_CLEAR(g)         (DI_MASK(g) + 2)
 #define DI_STATUS(g)        (DI_MASK(g) + 3)
 #define DI_END              0           /* group: the frame's end */
@@ -163,9 +164,23 @@ struct SstarIfordIspState {
     uint32_t frames;
 
     int w, h;                       /* the sensor's window, even */
-    uint16_t *refl;                 /* w x h: its reflectance, no dot */
-    uint16_t *bayer;                /* w x h: this frame */
-    uint8_t *pic_y, *pic_uv;        /* w/2 x h/2 and w/2 x h/4 */
+    uint16_t *refl;                 /* w x h a view: its reflectance, no dot */
+    uint16_t *bayer;                /* w x h a view: this frame */
+    uint8_t *pic_y, *pic_uv;        /* w/2 x h/2 and w/2 x h/4 a view */
+    uint32_t views;                 /* sensors side by side on one scene */
+    float *lens[ISP_VIEWS];         /* per view: panorama X, Y of each cell */
+    int lens_gw, lens_gh;
+    double lens_aspect;             /* the panorama's width / height */
+    bool lens_dirty;
+    int32_t *band[ISP_VIEWS];       /* the cells on the dot's row */
+    int band_n[ISP_VIEWS];
+    int32_t *drawn[ISP_VIEWS];      /* the cells the last dot covered */
+    int drawn_n[ISP_VIEWS];
+    uint32_t last_mul[ISP_VIEWS][3];
+    uint32_t last_wb[3];
+    bool full[ISP_VIEWS];           /* the whole view to redraw */
+    int dirty0[ISP_VIEWS], dirty1[ISP_VIEWS];   /* window rows redrawn */
+    uint32_t overlap;               /* per mille each next view shares */
     uint8_t gamma[ISP_FULL + 1];
 
     MemoryRegion wd_mem, di_mem;
@@ -176,6 +191,12 @@ struct SstarIfordIspState {
     uint32_t done;                  /* the last buffer done, MIU >> 4 */
     bool sensor_window;
     bool ispscl;
+    bool m6_di;
+    int64_t vif_ns;                 /* Mercury6: the last VIF frame's time */
+    bool fence_init;
+    uint16_t fence_last[8];         /* each fence register as last seen */
+    uint16_t fence_q[8][2];         /* the buffers in flight, oldest first */
+    uint8_t fence_n[8];
     bool ae_grid_32;
 };
 
@@ -240,6 +261,11 @@ static void isp_view(int w, int h, int *sw, int *sh, int *ox, int *oy)
     *oy = (h - *sh) / 2;
 }
 
+static int isp_view_step(SstarIfordIspState *s)
+{
+    return s->w - (int64_t)s->w * s->overlap / 1000;
+}
+
 static void isp_navy_at(int w, int h, int y, double *rgb)
 {
     int sw, sh, ox, oy;
@@ -262,13 +288,113 @@ static uint16_t isp_site_at(int dot, int w, int h, int x, int y, int c,
     return isp_scene_site(dot, sw, sh, x, y, c, navy);
 }
 
+static int isp_scene_w(SstarIfordIspState *s)
+{
+    return s->w + (s->views - 1) * isp_view_step(s);
+}
+
+/* where the lens of view @v puts window pixel (x, y) in the panorama */
+static bool isp_lens_at(SstarIfordIspState *s, int v, int x, int y,
+                        double *px, double *py)
+{
+    int gx = MIN((int64_t)x * s->lens_gw / s->w, s->lens_gw - 1);
+    int gy = MIN((int64_t)y * s->lens_gh / s->h, s->lens_gh - 1);
+    const float *c = s->lens[v] + 2 * (gy * s->lens_gw + gx);
+
+    if (c[0] < 0) {
+        return false;
+    }
+    *px = c[0] * s->h * s->lens_aspect;
+    *py = c[1] * s->h;
+    return true;
+}
+
+static uint16_t isp_lens_site(SstarIfordIspState *s, int v, int dot, int x,
+                              int y)
+{
+    int sw = lrint(s->h * s->lens_aspect);
+    double px, py, navy[3];
+    int c = isp_site(x, y);
+
+    if (!isp_lens_at(s, v, x, y, &px, &py)) {
+        isp_navy_at(sw, s->h, 0, navy);
+        return lrint(navy[c] * (1 << REFL_SHIFT));
+    }
+    isp_navy_at(sw, s->h, MIN(MAX(lrint(py), 0), s->h - 1), navy);
+    return isp_site_at(dot, sw, s->h, lrint(px), lrint(py), c, navy);
+}
+
+static void isp_dot_geom(SstarIfordIspState *s, int dot, double *cx,
+                         double *cy, double *rr)
+{
+    int pw = lrint(s->h * s->lens_aspect), sw, sh, ox, oy;
+
+    isp_view(pw, s->h, &sw, &sh, &ox, &oy);
+    *cx = ox + (double)dot * sw / SSTAR_PAT_W;
+    *cy = oy + (double)SSTAR_PAT_DOT_Y * sh / SSTAR_PAT_H;
+    *rr = (double)SSTAR_PAT_DOT_R * sw / SSTAR_PAT_W + 4;
+}
+
+static void isp_lens_band(SstarIfordIspState *s, int v)
+{
+    double cx, cy, rr;
+    int i, n = s->lens_gw * s->lens_gh;
+
+    isp_dot_geom(s, 0, &cx, &cy, &rr);
+    g_free(s->band[v]);
+    s->band[v] = g_new(int32_t, n);
+    s->band_n[v] = 0;
+    for (i = 0; i < n; i++) {
+        const float *c = s->lens[v] + 2 * i;
+
+        if (c[0] >= 0 && fabs(c[1] * s->h - cy) <= rr) {
+            s->band[v][s->band_n[v]++] = i;
+        }
+    }
+    g_free(s->drawn[v]);
+    s->drawn[v] = g_new(int32_t, MAX(s->band_n[v], 1));
+    s->drawn_n[v] = 0;
+}
+
+/* sensor @v's reflectance, through its lens once one is known */
+static void isp_refl_view(SstarIfordIspState *s, int v)
+{
+    int w = s->w, h = s->h, x, y;
+
+    s->full[v] = true;
+    if (s->lens[v]) {
+        isp_lens_band(s, v);
+    }
+    uint16_t *refl = s->refl + v * w * h;
+    int sw = isp_scene_w(s), off = v * isp_view_step(s);
+
+    for (y = 0; y < h; y++) {
+        double navy[3];
+
+        isp_navy_at(sw, h, y, navy);
+        for (x = 0; x < w; x++) {
+            refl[y * w + x] = s->lens[v] ?
+                isp_lens_site(s, v, ISP_NO_DOT, x, y) :
+                isp_site_at(ISP_NO_DOT, sw, h, x + off, y, isp_site(x, y),
+                            navy);
+        }
+    }
+}
+
 static void isp_window(SstarIfordIspState *s, int w, int h)
 {
-    int x, y;
+    int v;
 
     w &= ~1;
     h &= ~1;
+    s->views = MIN(MAX(s->views, 1), ISP_VIEWS);
     if (s->w == w && s->h == h) {
+        if (s->lens_dirty) {
+            for (v = 0; v < s->views; v++) {
+                isp_refl_view(s, v);
+            }
+            s->lens_dirty = false;
+        }
         return;
     }
     g_free(s->refl);
@@ -277,34 +403,81 @@ static void isp_window(SstarIfordIspState *s, int w, int h)
     g_free(s->pic_uv);
     s->w = w;
     s->h = h;
-    s->refl = g_malloc(w * h * sizeof(*s->refl));
-    s->bayer = g_malloc(w * h * sizeof(*s->bayer));
-    s->pic_y = g_malloc0(w / 2 * (h / 2));
-    s->pic_uv = g_malloc0(w / 2 * (h / 2));
-    for (y = 0; y < h; y++) {
-        double navy[3];
+    s->refl = g_malloc(s->views * w * h * sizeof(*s->refl));
+    s->bayer = g_malloc(s->views * w * h * sizeof(*s->bayer));
+    s->pic_y = g_malloc0(s->views * (w / 2) * (h / 2));
+    s->pic_uv = g_malloc0(s->views * (w / 2) * (h / 2));
+    for (v = 0; v < s->views; v++) {
+        isp_refl_view(s, v);
+    }
+    s->lens_dirty = false;
+}
 
-        isp_navy_at(w, h, y, navy);
-        for (x = 0; x < w; x++) {
-            s->refl[y * w + x] = isp_site_at(ISP_NO_DOT, w, h, x, y,
-                                                isp_site(x, y), navy);
+/* cell @i of view @v's window: from the reflectance, or with the dot */
+static void isp_lens_cell(SstarIfordIspState *s, int v, int i, int dot,
+                          const uint32_t *mul, uint16_t *bayer)
+{
+    int cw = (s->w + s->lens_gw - 1) / s->lens_gw;
+    int ch = (s->h + s->lens_gh - 1) / s->lens_gh;
+    int x0 = (int64_t)(i % s->lens_gw) * s->w / s->lens_gw;
+    int y0 = (int64_t)(i / s->lens_gw) * s->h / s->lens_gh;
+    const uint16_t *refl = s->refl + v * s->w * s->h;
+    int x, y;
+
+    for (y = y0; y < MIN(y0 + ch, s->h); y++) {
+        for (x = x0; x < MIN(x0 + cw, s->w); x++) {
+            uint64_t r = dot == ISP_NO_DOT ? refl[y * s->w + x] :
+                         isp_lens_site(s, v, dot, x, y);
+
+            bayer[y * s->w + x] = MIN((r * mul[isp_site(x, y)]) >> 16,
+                                      ISP_FULL);
+        }
+    }
+    s->dirty0[v] = MIN(s->dirty0[v], y0);
+    s->dirty1[v] = MAX(s->dirty1[v], MIN(y0 + ch, s->h) - 1);
+}
+
+/* the dot through view @v's lens: the last one's cells undone, then its */
+static void isp_lens_dot(SstarIfordIspState *s, int v, int dot,
+                         const uint32_t *mul, uint16_t *bayer)
+{
+    int pw = lrint(s->h * s->lens_aspect), i;
+    double cx, cy, rr;
+
+    isp_dot_geom(s, dot, &cx, &cy, &rr);
+    if (!s->full[v]) {
+        for (i = 0; i < s->drawn_n[v]; i++) {
+            isp_lens_cell(s, v, s->drawn[v][i], ISP_NO_DOT, mul, bayer);
+        }
+    }
+    s->drawn_n[v] = 0;
+    for (i = 0; i < s->band_n[v]; i++) {
+        int k = s->band[v][i];
+
+        if (fabs(s->lens[v][2 * k] * pw - cx) <= rr) {
+            isp_lens_cell(s, v, k, dot, mul, bayer);
+            s->drawn[v][s->drawn_n[v]++] = k;
         }
     }
 }
 
-/* the sensor: this frame's Bayer data, the dot in it */
-static void isp_sensor(SstarIfordIspState *s, const ImageSensorExposure *e)
+/* sensor @v: this frame's Bayer data, the dot in it */
+static void isp_sensor_view(SstarIfordIspState *s, const ImageSensorExposure *e,
+                            int v)
 {
     int w = s->w, h = s->h;
+    int scw = isp_scene_w(s), off = v * isp_view_step(s);
+    const uint16_t *refl = s->refl + v * w * h;
+    uint16_t *bayer = s->bayer + v * w * h;
     double expo = (double)e->lines * e->gain / 1024 * s->light / 1e6;
     uint32_t mul[3];
     int dot = sstar_pattern_dot_x(s->frames);
     int sw, sh, ox, oy, dx0, dx1, dy0, dy1;
     int x, y;
 
-    isp_view(w, h, &sw, &sh, &ox, &oy);
-    dx0 = MAX(ox + (dot - SSTAR_PAT_DOT_R) * sw / SSTAR_PAT_W - 2, 0);
-    dx1 = MIN(ox + (dot + SSTAR_PAT_DOT_R) * sw / SSTAR_PAT_W + 2, w - 1);
+    isp_view(scw, h, &sw, &sh, &ox, &oy);
+    dx0 = MAX(ox + (dot - SSTAR_PAT_DOT_R) * sw / SSTAR_PAT_W - 2 - off, 0);
+    dx1 = MIN(ox + (dot + SSTAR_PAT_DOT_R) * sw / SSTAR_PAT_W + 2 - off, w - 1);
     dy0 = MAX(oy + (SSTAR_PAT_DOT_Y - SSTAR_PAT_DOT_R) * sh / SSTAR_PAT_H - 2,
               0);
     dy1 = MIN(oy + (SSTAR_PAT_DOT_Y + SSTAR_PAT_DOT_R) * sh / SSTAR_PAT_H + 2,
@@ -314,9 +487,21 @@ static void isp_sensor(SstarIfordIspState *s, const ImageSensorExposure *e)
     mul[C_R] = MIN(expo * s->light_r / 1000 * ISP_FULL * 4, UINT32_MAX);
     mul[C_G] = MIN(expo * ISP_FULL * 4, UINT32_MAX);
     mul[C_B] = MIN(expo * s->light_b / 1000 * ISP_FULL * 4, UINT32_MAX);
+    if (memcmp(mul, s->last_mul[v], sizeof(mul))) {
+        memcpy(s->last_mul[v], mul, sizeof(mul));
+        s->full[v] = true;
+    }
+    s->dirty0[v] = h;
+    s->dirty1[v] = -1;
+    if (s->lens[v] && !s->full[v]) {
+        isp_lens_dot(s, v, dot, mul, bayer);
+        return;
+    }
+    s->dirty0[v] = 0;
+    s->dirty1[v] = h - 1;
     for (y = 0; y < h; y++) {
-        const uint16_t *in = s->refl + y * w;
-        uint16_t *out = s->bayer + y * w;
+        const uint16_t *in = refl + y * w;
+        uint16_t *out = bayer + y * w;
         uint32_t m0 = mul[isp_site(0, y)], m1 = mul[isp_site(1, y)];
 
         for (x = 0; x + 1 < w; x += 2) {
@@ -327,16 +512,31 @@ static void isp_sensor(SstarIfordIspState *s, const ImageSensorExposure *e)
             out[x + 1] = b > ISP_FULL ? ISP_FULL : b;
         }
     }
+    if (s->lens[v]) {
+        isp_lens_dot(s, v, dot, mul, bayer);
+        s->full[v] = false;
+        return;
+    }
+    s->full[v] = false;
     for (y = dy0; y <= dy1; y++) {
         double navy[3];
 
-        isp_navy_at(w, h, y, navy);
+        isp_navy_at(scw, h, y, navy);
         for (x = dx0; x <= dx1; x++) {
             int c = isp_site(x, y);
-            uint64_t v = isp_site_at(dot, w, h, x, y, c, navy);
+            uint64_t r = isp_site_at(dot, scw, h, x + off, y, c, navy);
 
-            s->bayer[y * w + x] = MIN((v * mul[c]) >> 16, ISP_FULL);
+            bayer[y * w + x] = MIN((r * mul[c]) >> 16, ISP_FULL);
         }
+    }
+}
+
+static void isp_sensor(SstarIfordIspState *s, const ImageSensorExposure *e)
+{
+    int v;
+
+    for (v = 0; v < s->views; v++) {
+        isp_sensor_view(s, e, v);
     }
 }
 
@@ -453,19 +653,21 @@ static void isp_stats(SstarIfordIspState *s, const ImageSensorExposure *e)
 }
 
 /* WBG, the quads as RGB, gamma, R2Y */
-static void isp_picture(SstarIfordIspState *s)
+static void isp_picture_view(SstarIfordIspState *s, int v, int y0, int y1)
 {
     int qw = s->w / 2, qh = s->h / 2, x, y;
+    const uint16_t *bayer = s->bayer + v * s->w * s->h;
+    uint8_t *pic_y = s->pic_y + v * qw * qh, *pic_uv = s->pic_uv + v * qw * qh;
     bool wb = sstar_riu_get(s->riu, BANK_WBG, WBG_ENABLE) & 1;
     uint32_t gr = wb ? sstar_riu_get(s->riu, BANK_WBG, WBG_R) : 1024;
     uint32_t gg = wb ? (sstar_riu_get(s->riu, BANK_WBG, WBG_GR) +
                         sstar_riu_get(s->riu, BANK_WBG, WBG_GB)) / 2 : 1024;
     uint32_t gb = wb ? sstar_riu_get(s->riu, BANK_WBG, WBG_B) : 1024;
 
-    for (y = 0; y < qh; y++) {
-        const uint16_t *r0 = s->bayer + 2 * y * s->w, *r1 = r0 + s->w;
-        uint8_t *oy = s->pic_y + y * qw;
-        uint8_t *ouv = s->pic_uv + (y / 2) * qw;
+    for (y = MAX(y0, 0) & ~1; y <= MIN(y1, qh - 1); y++) {
+        const uint16_t *r0 = bayer + 2 * y * s->w, *r1 = r0 + s->w;
+        uint8_t *oy = pic_y + y * qw;
+        uint8_t *ouv = pic_uv + (y / 2) * qw;
 
         for (x = 0; x < qw; x++) {
             uint32_t b = r0[2 * x] * gb >> 10;
@@ -481,6 +683,28 @@ static void isp_picture(SstarIfordIspState *s)
                 ouv[x] = 128 + ((-38 * cr - 74 * cg + 112 * cb + 128) >> 8);
                 ouv[x + 1] = 128 + ((112 * cr - 94 * cg - 18 * cb + 128) >> 8);
             }
+        }
+    }
+}
+
+static void isp_picture(SstarIfordIspState *s)
+{
+    uint32_t wb[3] = {
+        sstar_riu_get(s->riu, BANK_WBG, WBG_ENABLE) & 1 ?
+            sstar_riu_get(s->riu, BANK_WBG, WBG_R) : 1024,
+        sstar_riu_get(s->riu, BANK_WBG, WBG_GR) +
+            sstar_riu_get(s->riu, BANK_WBG, WBG_GB),
+        sstar_riu_get(s->riu, BANK_WBG, WBG_ENABLE) & 1 ?
+            sstar_riu_get(s->riu, BANK_WBG, WBG_B) : 1024 };
+    bool all = memcmp(wb, s->last_wb, sizeof(wb));
+    int v;
+
+    memcpy(s->last_wb, wb, sizeof(wb));
+    for (v = 0; v < s->views; v++) {
+        if (all || !s->lens[v]) {
+            isp_picture_view(s, v, 0, s->h / 2 - 1);
+        } else if (s->dirty1[v] >= s->dirty0[v]) {
+            isp_picture_view(s, v, s->dirty0[v] / 2 - 1, s->dirty1[v] / 2 + 1);
         }
     }
 }
@@ -507,8 +731,10 @@ static void isp_vif_dma(SstarIfordIspState *s)
     if (!(s->wd[WD_CTRL] & WD_EN) && !s->ispscl) {
         return;
     }
-    s->di[DI_STATUS(DI_START)] |= 1;
-    s->di[DI_STATUS(DI_LINE)] |= 1;
+    if (!s->m6_di) {
+        s->di[DI_STATUS(DI_START)] |= 1;
+        s->di[DI_STATUS(DI_LINE)] |= 1;
+    }
     if (s->ispscl) {
         s->di[DI_STATUS(DI_END)] |= 1;
     }
@@ -684,7 +910,9 @@ static void isp_frame(SstarIfordIspState *s)
     }
     isp_window(s, w, h);
     isp_sensor(s, &e);
-    isp_vif_dma(s);
+    if (!s->m6_di) {
+        isp_vif_dma(s);
+    }
     isp_stats(s, &e);
     isp_picture(s);
     s->frames++;
@@ -698,13 +926,46 @@ void sstar_iford_isp_frame(Object *isp)
 void sstar_iford_isp_picture(Object *isp, const uint8_t **y,
                              const uint8_t **uv, int *w, int *h)
 {
+    sstar_iford_isp_view(isp, 0, y, uv, w, h);
+}
+
+void sstar_iford_isp_set_lens(Object *isp, int view, int gw, int gh,
+                              double aspect, const float *xy)
+{
     SstarIfordIspState *s = SSTAR_IFORD_ISP(isp);
+
+    if (view < 0 || view >= ISP_VIEWS || gw <= 0 || gh <= 0 || aspect <= 0) {
+        return;
+    }
+    if (s->lens_gw != gw || s->lens_gh != gh) {
+        int v;
+
+        for (v = 0; v < ISP_VIEWS; v++) {
+            g_free(s->lens[v]);
+            s->lens[v] = NULL;
+        }
+        s->lens_gw = gw;
+        s->lens_gh = gh;
+    }
+    g_free(s->lens[view]);
+    s->lens[view] = g_memdup2(xy, sizeof(float) * 2 * gw * gh);
+    s->lens_aspect = aspect;
+    s->lens_dirty = true;
+}
+
+void sstar_iford_isp_view(Object *isp, int view, const uint8_t **y,
+                          const uint8_t **uv, int *w, int *h)
+{
+    SstarIfordIspState *s = SSTAR_IFORD_ISP(isp);
+    size_t n;
 
     if (!s->refl) {
         isp_frame(s);
     }
-    *y = s->pic_y;
-    *uv = s->pic_uv;
+    view = MIN(MAX(view, 0), (int)s->views - 1);
+    n = (size_t)(s->w / 2) * (s->h / 2) * view;
+    *y = s->pic_y + n;
+    *uv = s->pic_uv + n;
     *w = s->w / 2;
     *h = s->h / 2;
 }
@@ -718,12 +979,55 @@ static void isp_frame_in(void *opaque, int n, int level)
     }
 }
 
+/* Mercury6 VIF write DMA fences: a buffer is done once the next is queued */
+static void isp_m6_fences(SstarIfordIspState *s)
+{
+    static const uint16_t bank[2] = { 0x1308, 0x130B };
+    static const uint8_t set[4] = { 0x18, 0x1A, 0x38, 0x3A };
+    int i;
+
+    for (i = 0; i < 8; i++) {
+        uint16_t v = sstar_riu_get(s->riu, bank[i / 4], set[i % 4]);
+
+        if (!s->fence_init) {
+            s->fence_last[i] = 0xFF;
+            sstar_riu_set(s->riu, bank[i / 4], set[i % 4] + 1, 0xFF);
+        }
+        if (v != 0xFF && v != s->fence_last[i] && s->fence_n[i] < 2) {
+            s->fence_q[i][s->fence_n[i]++] = v;
+        }
+        s->fence_last[i] = v;
+        if (s->fence_n[i] == 2) {
+            sstar_riu_set(s->riu, bank[i / 4], set[i % 4] + 1,
+                          s->fence_q[i][0]);
+            s->fence_q[i][0] = s->fence_q[i][1];
+            s->fence_n[i] = 1;
+        }
+    }
+    s->fence_init = true;
+}
+
+/* Mercury6: VIF's write DMA finishes on VIF's clock, ISP running or not */
+static void isp_vif_frame_in(void *opaque, int n, int level)
+{
+    SstarIfordIspState *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (level && s->m6_di && now != s->vif_ns) {
+        s->vif_ns = now;
+        isp_m6_fences(s);
+        isp_vif_dma(s);
+        isp_frame(s);
+    }
+}
+
 static void isp_init(Object *obj)
 {
     SstarIfordIspState *s = SSTAR_IFORD_ISP(obj);
     int i;
 
     qdev_init_gpio_in(DEVICE(obj), isp_frame_in, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), isp_vif_frame_in, "vif-frame", 1);
     memory_region_init_io(&s->wd_mem, obj, &isp_wd_ops, s, "sstar-vif-wdma",
                           WD_BANK_REGS * 4);
     memory_region_init_io(&s->di_mem, obj, &isp_di_ops, s, "sstar-vif-dmaint",
@@ -753,7 +1057,10 @@ static const Property isp_props[] = {
     DEFINE_PROP_BOOL("trace", SstarIfordIspState, trace, false),
     DEFINE_PROP_BOOL("sensor-window", SstarIfordIspState, sensor_window, false),
     DEFINE_PROP_BOOL("ispscl", SstarIfordIspState, ispscl, false),
+    DEFINE_PROP_BOOL("m6-di", SstarIfordIspState, m6_di, false),
     DEFINE_PROP_BOOL("ae-grid-32", SstarIfordIspState, ae_grid_32, false),
+    DEFINE_PROP_UINT32("views", SstarIfordIspState, views, 1),
+    DEFINE_PROP_UINT32("overlap", SstarIfordIspState, overlap, 0),
 };
 
 static void isp_class_init(ObjectClass *oc, const void *data)

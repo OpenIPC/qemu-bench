@@ -12,10 +12,14 @@
  * channel at +0x100: mask at reg 0x0B, clear at 0x0D, status at 0x0E
  * (mhal.ko HalVif_IrqMask, HalVif_IrqClr, HalVif_IrqFinalStatus), and
  * DrvVif_ISR takes bit 0 for the frame start.  The "i6e" property picks
- * that layout; this model covers channel 0.
+ * that layout; this model covers channel 0.  Mercury6 is back on the
+ * Ifado layout, channels 0-15 in banks 0x1304-0x1307 (DrvVif_ITU_TDM_ISR).
  *
  * There is no sensor, so this is the frame clock: while any bit of
- * "events" is unmasked, a timer at "fps" raises those bits each frame.
+ * "events" is unmasked, a timer at "fps" raises those bits each frame
+ * and pulses the "frame" output.  "sync" puts frames on a common grid of
+ * virtual time, so the channel groups of synced sensors tick together.
+ * "end-events" are raised at the end of each frame's active lines instead.
  * Everything else in the bank is storage.
  *
  * Copyright (c) 2026 OpenIPC.
@@ -47,14 +51,18 @@ struct SstarVifState {
 
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq frame_out;
     QEMUTimer *frame;
+    QEMUTimer *end;
     uint16_t regs[ISP_REGS];
     uint32_t frames;
 
     uint32_t fps;
     uint32_t events[INT_GROUPS];    /* bits raised each frame, per group */
+    uint32_t end_events;
     bool trace;
     bool i6e;
+    bool sync;
 };
 
 static int isp_group(SstarVifState *s, int reg)
@@ -84,7 +92,7 @@ static bool sstar_vif_streaming(SstarVifState *s)
     }
 
     for (g = 0; g < INT_GROUPS; g++) {
-        if (s->events[g] & ~s->regs[INT_MASK(g)]) {
+        if ((s->events[g] | s->end_events) & ~s->regs[INT_MASK(g)]) {
             return true;
         }
     }
@@ -93,9 +101,12 @@ static bool sstar_vif_streaming(SstarVifState *s)
 
 static void sstar_vif_schedule(SstarVifState *s)
 {
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t period = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+
     if (sstar_vif_streaming(s) && !timer_pending(s->frame)) {
-        timer_mod(s->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  NANOSECONDS_PER_SECOND / MAX(s->fps, 1));
+        timer_mod(s->frame, s->sync ? (now / period + 1) * period
+                                    : now + period);
     }
 }
 
@@ -116,7 +127,22 @@ static void sstar_vif_frame(void *opaque)
                  s->frames, s->regs[INT_STATUS(0)], s->regs[INT_MASK(0)]);
     }
     sstar_vif_update_irq(s);
+    qemu_irq_pulse(s->frame_out);
+    if (s->end_events) {
+        int64_t period = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+
+        timer_mod(s->end, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          period - period / 16);
+    }
     sstar_vif_schedule(s);
+}
+
+static void sstar_vif_frame_end(void *opaque)
+{
+    SstarVifState *s = opaque;
+
+    s->regs[INT_STATUS(0)] |= s->end_events;
+    sstar_vif_update_irq(s);
 }
 
 static uint64_t sstar_vif_read(void *opaque, hwaddr off, unsigned size)
@@ -189,6 +215,7 @@ static void sstar_vif_reset(DeviceState *dev)
     }
     s->frames = 0;
     timer_del(s->frame);
+    timer_del(s->end);
     qemu_set_irq(s->irq, 0);
 }
 
@@ -197,6 +224,7 @@ static void sstar_vif_realize(DeviceState *dev, Error **errp)
     SstarVifState *s = SSTAR_VIF(dev);
 
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_vif_frame, s);
+    s->end = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_vif_frame_end, s);
 }
 
 static void sstar_vif_init(Object *obj)
@@ -207,24 +235,28 @@ static void sstar_vif_init(Object *obj)
                           TYPE_SSTAR_VIF, ISP_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame", 1);
 }
 
 static const Property sstar_vif_props[] = {
     DEFINE_PROP_UINT32("fps", SstarVifState, fps, 25),
     /* channel 0's bits 0, 1 and 3: the ones the driver unmasks */
     DEFINE_PROP_UINT32("events", SstarVifState, events[0], 0xB),
+    DEFINE_PROP_UINT32("end-events", SstarVifState, end_events, 0),
     DEFINE_PROP_BOOL("trace", SstarVifState, trace, false),
     DEFINE_PROP_BOOL("i6e", SstarVifState, i6e, false),
+    DEFINE_PROP_BOOL("sync", SstarVifState, sync, false),
 };
 
 static const VMStateDescription vmstate_sstar_isp = {
     .name = TYPE_SSTAR_VIF,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarVifState, ISP_REGS),
         VMSTATE_UINT32(frames, SstarVifState),
         VMSTATE_TIMER_PTR(frame, SstarVifState),
+        VMSTATE_TIMER_PTR(end, SstarVifState),
         VMSTATE_END_OF_LIST()
     }
 };

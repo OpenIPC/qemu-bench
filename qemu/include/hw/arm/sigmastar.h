@@ -31,6 +31,7 @@ typedef enum SsDie {
     SS_DIE_INFINITY6E,
     SS_DIE_INFINITY6C,
     SS_DIE_IFLIEGEN,
+    SS_DIE_MERCURY6,
 } SsDie;
 
 typedef struct SsSoCConfig {
@@ -54,6 +55,7 @@ typedef struct SsSoCConfig {
     bool        urdma;          /* UART DMA, Ifado layout; SPIs 93/94 its */
     uint8_t     miic;           /* how many MIIC I2C masters (0-3) */
     uint8_t     miic_sensor_bus;    /* the one the image sensor is on */
+    uint8_t     miic_sensor2_bus;   /* a second sensor of the same part, or 0 */
     const char *default_sensor; /* sensor= when not given; NULL = none */
     bool        ipc;            /* a camera die: no SATA/display/VPU/GE */
     uint16_t    gpio_bank;      /* PADTOP GPIO bank, Ifado layout; 0 none */
