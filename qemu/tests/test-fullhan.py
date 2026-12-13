@@ -10,7 +10,9 @@ vendor drivers (docs/fullhan.md):
   - the V100 GMAC's receive start: the first SR after the ring is set up
     waits for the descriptor fetch, later ones take a waiting frame at once;
   - fh-pmu: chip, package and DDR IDs, the NOR boot strap U-Boot keys its
-    environment on, resets that read back finished, the PTS latch;
+    environment on, resets that read back finished, the PTS latch; the
+    words a ramboot fills, preset when QEMU skips the ramboot, 0 when the
+    ROM starts U-Boot itself, and written only under their bit in 0x32C;
   - fh-intc: a timer interrupt through enable and mask, FINALSTATUS read a
     byte at a time as the kernel's find_first_bit() does;
   - fh-timer: a disabled channel reads 0, a periodic one interrupts until
@@ -762,6 +764,44 @@ def test_long_header(qemu, path):
         check('the entry is the uboot record past 0x300', qt.readl(4), LOAD)
         check('U-Boot at its load address',
               [qt.readl(LOAD + 4 * i) for i in range(len(code))] == code, True)
+        check('the ramboot QEMU skips leaves the chip info',
+              qt.readl(PMU + 0x33C), 0x00100001)
+        check('and the DDR size', qt.readl(PMU + 0x334), 1024)
+    finally:
+        qt.close()
+
+
+def test_loader_slots(qemu, tmp):
+    """FH885xV200's ramboot fills PMU 0x334, 0x33C and the eFuse words,
+    each under its bit in 0x32C.  A boot header whose ROM image is U-Boot
+    itself, in DDR, has no ramboot: the words stay 0 for U-Boot to fill."""
+    print('fh8856v200: the ramboot\'s PMU words, U-Boot started by the ROM')
+    path = os.path.join(tmp, 'flash-direct.bin')
+    code, img = make_image(path)
+    img = bytearray(img)
+    struct.pack_into('<I', img, 0x2C0 + 0x30, 0x10)
+    open(path, 'wb').write(img)
+    qt = QTest(qemu, 'fh8856v200,flash-file=%s' % path)
+    try:
+        check('U-Boot at its load address', [qt.readl(LOAD), qt.readl(LOAD + 4)]
+              == code, True)
+        check('the package ID in IP_VER', qt.readl(PMU + 0x004), 0x7850B)
+        check('the DDR size is left 0', qt.readl(PMU + 0x334), 0)
+        check('the chip info is left 0', qt.readl(PMU + 0x33C), 0)
+        for off, bit, val in ((0x334, 1, 1024), (0x33C, 3, 0x00100001),
+                              (0x340, 4, 0x1B), (0x344, 5, 0x0A34),
+                              (0x348, 6, 0x0A34), (0x364, 13, 3)):
+            qt.writel(PMU + off, val)
+            check('0x%03X: no write without its bit in 0x32C' % off,
+                  qt.readl(PMU + off), 0)
+            qt.writel(PMU + 0x32C, 1 << bit)
+            qt.writel(PMU + off, val)
+            qt.writel(PMU + 0x32C, 0)
+            check('0x%03X: written under bit %d' % (off, bit),
+                  qt.readl(PMU + off), val)
+            qt.writel(PMU + off, 0)
+            check('0x%03X: and kept once the bit is clear' % off,
+                  qt.readl(PMU + off), val)
     finally:
         qt.close()
 
@@ -2714,6 +2754,7 @@ def main():
     test_v100(args.qemu, path, img)
     test_gmac_rx_start(args.qemu)
     test_long_header(args.qemu, os.path.join(tmp, 'flash-long.bin'))
+    test_loader_slots(args.qemu, tmp)
     test_fh8652(args.qemu)
     test_ftc203_veu_done(args.qemu)
     test_ftc203_raw_audio(args.qemu)
