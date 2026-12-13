@@ -289,7 +289,7 @@ bool galaxycore_exposure(Object *sensor, IngenicSensorExposure *e)
     if (!e->gain) {
         e->gain = 1024;
     }
-    if (g == 0x02B8) {
+    if (s->id == 0x4653 || s->id == 0x4663) {
         /*
          * GC4653 / GC4663: times the digital gain, 0x020E[3:0]:0x020F[7:2]
          * in Q6.  Fullhan's libgc4653_mipi stops its table search at the

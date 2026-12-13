@@ -29,14 +29,16 @@
  *     picture into it.
  *   - The frame is lit as the sensor ("sensor" link) exposed it, as on
  *     the window parts below: white's level is rows x gain x the scene's
- *     light, then the ISP's digital gain (ISPF+0x728, [15:0], 0x200 = 1.0)
- *     and its white balance (ISPF+0x748 [31:16] R, [15:0] Gr; +0x74C
- *     [31:16] Gb, [15:0] B), all latched at the frame's start.  The
- *     statistics the vendor's AE and AWB run on are measured on the scene
- *     at that exposure, after the digital gain and before the white
- *     balance, as the ISPB orders the blocks (the global statistics' setup
- *     at 0x738 to 0x744 sits between the two):
- *       - the AE's 3 x 3: nine sums at ISPF+0x9A00, then nine counts,
+ *     light, latched at the frame's start, then the back end's digital
+ *     gain (ISPF+0x728, [15:0], 0x200 = 1.0) and white balance (ISPF+0x748
+ *     [31:16] R, [15:0] Gr; +0x74C [31:16] Gb, [15:0] B) as the frame's
+ *     back-end register list applied them, read at the back end's start.
+ *     The statistics the vendor's AE and AWB run on are measured on the
+ *     scene at that exposure, before the white balance, as the ISPB orders
+ *     the blocks (the global statistics' setup at 0x738 to 0x744 sits
+ *     between the digital gain and the white balance):
+ *       - the AE's 3 x 3, the front end's, at the frame's start: nine
+ *         sums at ISPF+0x9A00, then nine counts, before the digital gain,
  *         which isp.ko copies into its statistics at each ISPF end;
  *       - the luma histogram at ISPF+0x9800: 33 bins of 64 bits, the
  *         count in [21:0] and the sum in [63:30], 12-bit values over 32
@@ -49,11 +51,13 @@
  *         DMAed likewise to ISPF+0x990: per block {R, G, B, count} as
  *         16-bit means in 12.4, row-major, columns - 1 in ISPF+0x974
  *         [31:27] and rows - 1 in [15:11].
+ *     The back end's are measured at its end, after its digital gain,
+ *     from what the frame's start latched, so a migration loses none.
  *     With the bit clear the library reads the front end's AWB blocks at
- *     ISPP+0x364 instead, which are not modelled.  Without a sensor that
- *     says how it is exposed the frame is a fixed mid level with the
- *     light's tint balanced out, as a settled AE and AWB would leave it,
- *     and the statistics are not written.
+ *     ISPP+0x364 instead, which are not modelled.  Before the sensor
+ *     reports an exposure the frame is a fixed mid level with the light's
+ *     tint balanced out and the statistics read black; without a sensor
+ *     linked, the frame is that fixed level and nothing is written.
  * Status registers are write-1-to-clear; each IRQ is up while its status
  * is non-zero.
  *
@@ -288,14 +292,6 @@ struct FhV200IspState {
     uint32_t look_bg, look_gr;
     FhV200Pic win_pic[WIN_NCH];
     Object *sensor;
-    /*
-     * FH885xV200: the statistics of the frame under way, measured at its
-     * start and DMAed at every back end's end into the buffer isp.ko has
-     * pointed it at; not migrated, so after a migration none are written
-     * until the next frame starts.
-     */
-    uint8_t *gstat, *awb;
-    bool stat_ready;
 
     uint32_t fps;
     bool ft_cause;
@@ -529,9 +525,9 @@ static void isp_window_stats(FhV200IspState *s, double level,
 }
 
 /*
- * FH885xV200: one cell's raw Bayer means, after the digital gain and
- * before the white balance -- R, Gr, Gb, B, 12-bit, clipped at the
- * sensor's full scale and again after the gain
+ * FH885xV200: one cell's raw Bayer values, R, Gr, Gb, B, 12-bit, before the
+ * white balance: clipped at the sensor's full scale, then times the digital
+ * gain `dg` and clipped again
  */
 static void isp_cell_raw(const float *rgb, const double tint[3],
                          double level, double dg, double raw[4])
@@ -546,27 +542,35 @@ static void isp_cell_raw(const float *rgb, const double tint[3],
     }
 }
 
-/* the mean raw value of each channel over cells [x0, x1) x [y0, y1) */
+/* each channel's mean, maximum and minimum over cells [x0, x1) x [y0, y1) */
 static void isp_cells_raw(const float *refl, int x0, int x1, int y0, int y1,
                           const double tint[3], double level, double dg,
-                          double raw[4])
+                          double mean[4], double max[4], double min[4])
 {
     int x, y, c, n = 0;
 
-    memset(raw, 0, 4 * sizeof(double));
+    for (c = 0; c < 4; c++) {
+        mean[c] = 0;
+        max[c] = 0;
+        min[c] = 4095;
+    }
+    x1 = MAX(x1, x0 + 1);
+    y1 = MAX(y1, y0 + 1);
     for (y = y0; y < y1; y++) {
         for (x = x0; x < x1; x++) {
             double r[4];
 
             isp_cell_raw(&refl[(y * STAT_CELLS + x) * 3], tint, level, dg, r);
             for (c = 0; c < 4; c++) {
-                raw[c] += r[c];
+                mean[c] += r[c];
+                max[c] = MAX(max[c], r[c]);
+                min[c] = MIN(min[c], r[c]);
             }
             n++;
         }
     }
-    for (c = 0; c < 4 && n; c++) {
-        raw[c] /= n;
+    for (c = 0; c < 4; c++) {
+        mean[c] /= n;
     }
 }
 
@@ -577,34 +581,53 @@ static int isp_grid_n(uint32_t v, int shift)
 }
 
 /*
- * FH885xV200: what lights the frame and what the statistics say of it,
- * at the frame's start.  False without a sensor to say how it is exposed.
+ * FH885xV200: white's raw level for the frame under way, from what was
+ * latched at its start (the look_* fields, migrated), and the light's
+ * tint; 0 when the sensor said no exposure
  */
-static bool isp_v200_look(FhV200IspState *s)
+static double isp_v200_level(FhV200IspState *s, double tint[3])
+{
+    tint[0] = s->look_r / 1000.0;
+    tint[1] = 1.0;
+    tint[2] = s->look_b / 1000.0;
+    if (!s->sensor || !s->look_lines) {
+        return 0;
+    }
+    return (double)s->look_lines * (s->look_gain ?: 1024) / 1024 *
+           s->look_light;
+}
+
+/* the ISPB's digital gain, 1.0 = none, as its register list left it */
+static double isp_v200_dgain(FhV200IspState *s)
+{
+    const double dg = extract32(s->ispf[F_DGAIN / 4], 0, 16);
+
+    return dg ? dg / 0x200 : 1.0;
+}
+
+/*
+ * FH885xV200: the picture the VPU paints, with the back end's digital gain
+ * and white balance as this frame's register list applied them -- set at
+ * the back end's start, before the VPU is told to take the frame
+ */
+static void isp_v200_paint(FhV200IspState *s)
 {
     const uint32_t rg = s->ispf[F_WB_RG / 4], gb = s->ispf[F_WB_GB / 4];
-    double tint[3], wb[3], g[3], level, dg, raw[4];
-    uint32_t w, h, *ae, *gs;
-    uint64_t hc[HIST_BINS] = { 0 }, hs[HIST_BINS] = { 0 };
-    const float *refl;
-    int nc, nr, i, j, c;
-    double px;
+    double tint[3], wb[3], g[3], level, dg;
+    int c;
 
-    if (!s->sensor) {
-        return false;
+    if (!s->scene || !s->sensor) {
+        return;
     }
-    isp_expose(s, tint);
-    if (!s->look_lines) {
-        /* not exposing yet: balanced, as below, and nothing measured */
+    level = isp_v200_level(s, tint);
+    if (!level) {
+        /* not exposing yet: balanced, as without a sensor */
         hisi_scene_set_frame(s->scene, 32768, tint,
                              tint[0] > 0 ? tint[1] / tint[0] : 1,
                              tint[2] > 0 ? tint[1] / tint[2] : 1);
-        return true;
+        return;
     }
-    level = (double)s->look_lines * (s->look_gain ?: 1024) / 1024 *
-            s->look_light;
-    dg = extract32(s->ispf[F_DGAIN / 4], 0, 16);
-    dg = dg ? dg / 0x200 : 1.0;
+    dg = isp_v200_dgain(s);
     wb[0] = extract32(rg, 16, 16);
     wb[1] = (extract32(rg, 0, 16) + extract32(gb, 16, 16)) / 2.0;
     wb[2] = extract32(gb, 0, 16);
@@ -612,24 +635,81 @@ static bool isp_v200_look(FhV200IspState *s)
         g[c] = (wb[c] ? wb[c] / 0x200 : 1.0) * dg;
     }
     hisi_scene_set_frame_gains(s->scene, level, tint, g);
+}
 
+/*
+ * FH885xV200, at the frame's start: what lights it, latched, and the
+ * front end's AE 3 x 3, which isp.ko copies at the front end's end -- on
+ * the luma (the four sites' mean), before the back end's digital gain.  An
+ * unexposed frame reads zero, not the last frame's.  False without a
+ * sensor, which leaves the frame to the fixed look below.
+ */
+static bool isp_v200_start(FhV200IspState *s)
+{
+    double tint[3], level, mean[4], mx[4], mn[4];
+    uint32_t w, h, *ae = &s->ispf[F_AE3 / 4];
+    const float *refl;
+    int i;
+
+    if (!s->sensor) {
+        return false;
+    }
+    isp_expose(s, tint);
+    isp_v200_paint(s);
+    level = isp_v200_level(s, tint);
+    if (!level) {
+        memset(ae, 0, 18 * sizeof(*ae));
+        return true;
+    }
     isp_size(s, &w, &h);
-    px = (double)w * h;
     refl = hisi_scene_grid(s->scene, STAT_CELLS, STAT_CELLS);
-
-    /* the AE's 3 x 3 and the histogram: on the luma, the four sites' mean */
-    ae = &s->ispf[F_AE3 / 4];
     for (i = 0; i < 9; i++) {
         const int x = i % 3, y = i / 3;
-        const double n = px / 4 / 9;
+        const double n = (double)w * h / 4 / 9;
 
         isp_cells_raw(refl, x * STAT_CELLS / 3, (x + 1) * STAT_CELLS / 3,
                       y * STAT_CELLS / 3, (y + 1) * STAT_CELLS / 3,
-                      tint, level, dg, raw);
-        ae[i] = lround((raw[0] + raw[1] + raw[2] + raw[3]) / 4 * n);
+                      tint, level, 1.0, mean, mx, mn);
+        ae[i] = lround((mean[0] + mean[1] + mean[2] + mean[3]) / 4 * n);
         ae[9 + i] = lround(n);
     }
-    for (i = 0; i < STAT_CELLS * STAT_CELLS; i++) {
+    return true;
+}
+
+/*
+ * FH885xV200, at the back end's end: the back end's statistics of the frame
+ * it ran, on its digital gain and grids as its register list left them --
+ * the histogram into its registers, the global statistics and the AWB's
+ * blocks into the buffers isp.ko has pointed it at -- all before the end
+ * interrupt that has isp.ko read them.  Measured here from what the
+ * frame's start latched, so nothing pending is lost across a migration.
+ * An unexposed frame measures black.
+ */
+static void isp_v200_stats_out(FhV200IspState *s)
+{
+    const uint32_t ga = s->ispf[F_GSTAT_ADDR / 4];
+    const uint32_t aa = s->ispf[F_AWB_ADDR / 4];
+    const bool awb_on = s->ispp[P_AWB_SEL / 4] & (1u << 11);
+    uint64_t hc[HIST_BINS] = { 0 }, hs[HIST_BINS] = { 0 };
+    double tint[3], level, dg, px, mean[4], mx[4], mn[4];
+    g_autofree uint8_t *gstat = NULL, *awb = NULL;
+    const float *refl = NULL;
+    uint32_t w, h, *gs;
+    int nc, nr, i, j, c;
+
+    if (!s->sensor || s->window) {
+        return;
+    }
+    level = isp_v200_level(s, tint);
+    dg = isp_v200_dgain(s);
+    isp_size(s, &w, &h);
+    px = (double)w * h;
+    if (level && s->scene) {
+        refl = hisi_scene_grid(s->scene, STAT_CELLS, STAT_CELLS);
+    }
+
+    /* the histogram: 32 even bins of the 12-bit luma, the last the clipped */
+    for (i = 0; refl && i < STAT_CELLS * STAT_CELLS; i++) {
         double r[4], y;
         int bin;
 
@@ -640,82 +720,70 @@ static bool isp_v200_look(FhV200IspState *s)
         hs[bin] += lround(y);
     }
     for (i = 0; i < HIST_BINS; i++) {
-        /* each cell stands for its share of the picture's pixels */
+        /*
+         * Each cell stands for its share of the picture's pixels.  A count
+         * past the field's 22 bits is capped, and its sum with it, so the
+         * two still describe the same pixels.
+         */
         const double k = px / (STAT_CELLS * STAT_CELLS);
-        uint64_t v = (uint64_t)MIN(lround(hc[i] * k), 0x3FFFFF) |
-                     (uint64_t)llround(hs[i] * k) << 30;
+        const double n = hc[i] * k, cap = MIN(n, 0x3FFFFF);
+        const double sum = n > 0 ? hs[i] * k * cap / n : 0;
+        uint64_t v = (uint64_t)llround(cap) | (uint64_t)llround(sum) << 30;
 
         s->ispf[F_HIST / 4 + 2 * i] = (uint32_t)v;
         s->ispf[F_HIST / 4 + 2 * i + 1] = v >> 32;
     }
 
     /* the global statistics: four planes of {sum, count, max, min} */
-    memset(s->gstat, 0, GSTAT_BYTES);
-    gs = (uint32_t *)s->gstat;
+    gstat = g_malloc0(GSTAT_BYTES);
+    gs = (uint32_t *)gstat;
     nc = isp_grid_n(s->ispf[F_GSTAT_CFG / 4], 16);
     nr = isp_grid_n(s->ispf[F_GSTAT_CFG / 4], 24);
-    for (j = 0; j < nr; j++) {
+    for (j = 0; refl && j < nr; j++) {
         for (i = 0; i < nc && (j * nc + i) * 16 < GSTAT_PLANE; i++) {
             const uint32_t n = MAX(lround(px / 4 / (nc * nr)), 1);
 
-            isp_cells_raw(refl, i * STAT_CELLS / nc,
-                          MAX((i + 1) * STAT_CELLS / nc, i * STAT_CELLS / nc + 1),
-                          j * STAT_CELLS / nr,
-                          MAX((j + 1) * STAT_CELLS / nr, j * STAT_CELLS / nr + 1),
-                          tint, level, dg, raw);
+            isp_cells_raw(refl, i * STAT_CELLS / nc, (i + 1) * STAT_CELLS / nc,
+                          j * STAT_CELLS / nr, (j + 1) * STAT_CELLS / nr,
+                          tint, level, dg, mean, mx, mn);
             for (c = 0; c < 4; c++) {
                 uint32_t *e = &gs[(c * GSTAT_PLANE + (j * nc + i) * 16) / 4];
-                const uint32_t v = lround(raw[c]);
 
-                e[0] = cpu_to_le32(v * n);
+                e[0] = cpu_to_le32(lround(mean[c] * n));
                 e[1] = cpu_to_le32(n);
-                e[2] = cpu_to_le32(v);
-                e[3] = cpu_to_le32(v);
+                e[2] = cpu_to_le32(lround(mx[c]));
+                e[3] = cpu_to_le32(lround(mn[c]));
             }
         }
     }
+    if (ga && fh_v200_is_ram(&address_space_memory, ga, GSTAT_BYTES)) {
+        dma_memory_write(&address_space_memory, ga, gstat, GSTAT_BYTES,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
 
     /* the AWB's blocks: {R, G, B, count}, 16-bit means in 12.4 */
-    memset(s->awb, 0, AWB_BYTES);
+    if (!awb_on || !aa || !fh_v200_is_ram(&address_space_memory, aa,
+                                          AWB_BYTES)) {
+        return;
+    }
+    awb = g_malloc0(AWB_BYTES);
     nc = isp_grid_n(s->ispf[F_AWB_CFG / 4], 27);
     nr = isp_grid_n(s->ispf[F_AWB_CFG / 4], 11);
-    for (j = 0; j < nr; j++) {
+    for (j = 0; refl && j < nr; j++) {
         for (i = 0; i < nc && (j * nc + i) * 8 < AWB_BYTES; i++) {
-            uint16_t *e = (uint16_t *)&s->awb[(j * nc + i) * 8];
+            uint16_t *e = (uint16_t *)&awb[(j * nc + i) * 8];
 
-            isp_cells_raw(refl, i * STAT_CELLS / nc,
-                          MAX((i + 1) * STAT_CELLS / nc, i * STAT_CELLS / nc + 1),
-                          j * STAT_CELLS / nr,
-                          MAX((j + 1) * STAT_CELLS / nr, j * STAT_CELLS / nr + 1),
-                          tint, level, dg, raw);
-            e[0] = cpu_to_le16(MIN(lround(raw[0] * 16), 0xFFFF));
-            e[1] = cpu_to_le16(MIN(lround((raw[1] + raw[2]) * 8), 0xFFFF));
-            e[2] = cpu_to_le16(MIN(lround(raw[3] * 16), 0xFFFF));
+            isp_cells_raw(refl, i * STAT_CELLS / nc, (i + 1) * STAT_CELLS / nc,
+                          j * STAT_CELLS / nr, (j + 1) * STAT_CELLS / nr,
+                          tint, level, dg, mean, mx, mn);
+            e[0] = cpu_to_le16(MIN(lround(mean[0] * 16), 0xFFFF));
+            e[1] = cpu_to_le16(MIN(lround((mean[1] + mean[2]) * 8), 0xFFFF));
+            e[2] = cpu_to_le16(MIN(lround(mean[3] * 16), 0xFFFF));
             e[3] = cpu_to_le16(MIN(lround(px / 4 / (nc * nr)), 0xFFFF));
         }
     }
-    s->stat_ready = true;
-    return true;
-}
-
-/* FH885xV200: the back end has run, its statistics are in DDR */
-static void isp_v200_stats_out(FhV200IspState *s)
-{
-    const uint32_t ga = s->ispf[F_GSTAT_ADDR / 4];
-    const uint32_t aa = s->ispf[F_AWB_ADDR / 4];
-
-    if (!s->stat_ready) {
-        return;
-    }
-    if (ga && fh_v200_is_ram(&address_space_memory, ga, GSTAT_BYTES)) {
-        dma_memory_write(&address_space_memory, ga, s->gstat, GSTAT_BYTES,
-                         MEMTXATTRS_UNSPECIFIED);
-    }
-    if ((s->ispp[P_AWB_SEL / 4] & (1u << 11)) && aa &&
-        fh_v200_is_ram(&address_space_memory, aa, AWB_BYTES)) {
-        dma_memory_write(&address_space_memory, aa, s->awb, AWB_BYTES,
-                         MEMTXATTRS_UNSPECIFIED);
-    }
+    dma_memory_write(&address_space_memory, aa, awb, AWB_BYTES,
+                     MEMTXATTRS_UNSPECIFIED);
 }
 
 /*
@@ -818,7 +886,7 @@ static void isp_frame(void *opaque)
     s->held_since = 0;
     if (s->window) {
         isp_window_start(s);
-    } else if (s->scene && !isp_v200_look(s)) {
+    } else if (s->scene && !isp_v200_start(s)) {
         double tint[3];
 
         /* the light's own tint, balanced out as a settled AWB would */
@@ -887,11 +955,15 @@ static void isp_maybe_run(FhV200IspState *s)
 
 /*
  * The statistics' DMA targets, which isp.ko points at the next buffer by
- * MMIO at every back end's end (ispb_set_stat_addr()).  The back end's
- * register list spans them too, but with the values the library wrote at
- * setup, which never change: applied, they sent every frame's statistics
- * into one buffer of the three, and the AE read black from the other two.
- * The silicon's AE works, so the list does not move them.
+ * MMIO at every back end's end (ispb_set_stat_addr(): the global
+ * statistics at ISPF+0x744, the AWB's blocks at +0x990 and the dehaze
+ * statistics at +0x100C, three addresses into each 82480-byte buffer).
+ * The back end's register list spans them too, but with the values the
+ * library wrote at setup, which never change: applied, they sent every
+ * frame's statistics into one buffer of the three, and the AE read black
+ * from the other two.  The silicon's AE works, so the list does not move
+ * them.  The dehaze statistics are not modelled; their address is kept for
+ * the same reason, so it reads what isp.ko last wrote.
  */
 static bool isp_list_skips(uint32_t idx)
 {
@@ -965,6 +1037,9 @@ static void isp_b_start(void *opaque)
     }
     s->ispf[B_STATUS / 4] |= ST_START;
     isp_update(s);
+    if (!s->window) {
+        isp_v200_paint(s);
+    }
     qemu_irq_pulse(s->vpu_frame);
     timer_mod(&s->b_end, isp_now() + PASS_NS);
 }
@@ -1173,7 +1248,6 @@ static void fh_v200_isp_reset(DeviceState *dev)
     s->look_lines = s->look_gain = s->look_light = 0;
     s->look_r = s->look_b = s->look_bg = s->look_gr = 0;
     s->stalled = false;
-    s->stat_ready = false;
     isp_update(s);
 }
 
@@ -1238,8 +1312,6 @@ static void fh_v200_isp_realize(DeviceState *dev, Error **errp)
     timer_init_ns(&s->f_end, QEMU_CLOCK_VIRTUAL, isp_f_end, s);
     timer_init_ns(&s->b_start, QEMU_CLOCK_VIRTUAL, isp_b_start, s);
     timer_init_ns(&s->b_end, QEMU_CLOCK_VIRTUAL, isp_b_end, s);
-    s->gstat = g_malloc0(GSTAT_BYTES);
-    s->awb = g_malloc0(AWB_BYTES);
     if (s->media_bus) {
         address_space_init(&s->media_as, s->media_bus, "fh-v200-isp.media");
         s->as = &s->media_as;
