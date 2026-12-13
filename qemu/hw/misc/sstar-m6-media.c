@@ -52,6 +52,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarM6LdcState, SSTAR_M6_LDC)
 #define LDC_ROWS            32      /* and rows */
 #define LDC_RECS            21      /* DELTA table: 2x2 records a row pair */
 #define LDC_POS_BYTES       0xA0
+#define LDC_MAX_BW          2048    /* a block: the D80's are 512 x 1952 */
+#define LDC_MAX_BH          4096
+#define LDC_VIEWS           4
 
 typedef struct LdcMap {
     int nc, nr;
@@ -63,6 +66,7 @@ typedef struct LdcMap {
 typedef struct LdcLut {
     LdcMap map;
     int32_t ow, oh, ix, iy, pw, ph;
+    uint32_t pitch;
     uint32_t *y, *uv;
 } LdcLut;
 
@@ -110,6 +114,9 @@ static bool ldc_map_read(const uint16_t *r, LdcMap *m)
         return false;
     }
     sstar_miu_rw(pos, hdr, sizeof(hdr), false);
+    for (g = 0; g < ARRAY_SIZE(hdr); g++) {
+        hdr[g] = le16_to_cpu(hdr[g]);
+    }
     memcpy(m->c, hdr, sizeof(m->c));
     memcpy(m->r, hdr + LDC_COLS, sizeof(m->r));
     m->nc = ldc_list(m->c, MIN(LDC_COLS, LDC_RECS * 2));
@@ -262,8 +269,8 @@ static void ldc_block(SstarM6LdcState *s)
     int pw, ph, x, y, view = 0;
     double k;
 
-    if (!s->isp || ow <= 0 || oh <= 0 || !pitch ||
-        ow > M6_MAX_W || ow > sy || ow > suv) {
+    if (!s->isp || ow <= 0 || oh <= 0 || !pitch || ow > LDC_MAX_BW ||
+        oh > LDC_MAX_BH || ow > sy || ow > suv) {
         return;
     }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
@@ -286,6 +293,9 @@ static void ldc_block(SstarM6LdcState *s)
     if (vy > s->view0) {
         view = lrint((vy - s->view0) / (pitch * (ph / k)));
     }
+    if (view >= LDC_VIEWS) {
+        return;
+    }
     b = &s->cur[s->n];
     *b = (LdcBlk){ .oc = col, .ow = ow, .oh = oh, .ix = ix, .iy = iy,
                    .view = view };
@@ -296,8 +306,10 @@ static void ldc_block(SstarM6LdcState *s)
     sstar_iford_isp_view(s->isp, view, &py, &puv, &pw, &ph);
     if (!lut->y || lut->ow != ow || lut->oh != oh || lut->ix != ix ||
         lut->iy != iy || lut->pw != pw || lut->ph != ph ||
+        lut->pitch != pitch ||
         memcmp(&lut->map, &b->map, sizeof(b->map))) {
         ldc_lut(lut, b, pw, ph, k);
+        lut->pitch = pitch;
     }
     line = g_malloc(ow);
     for (y = 0; y < oh; y++) {
@@ -453,7 +465,7 @@ static void scl_port(SstarM6SclState *s, int p)
     }
     cw = cx1 - cx0 + 1;
     ch = cy1 - cy0 + 1;
-    if (!ow || !oh || !iw || !ih || ow > os || iw > is ||
+    if (!ow || !oh || iw < 2 || !ih || ow > os || iw > is ||
         ow > M6_MAX_W || is > M6_MAX_W) {
         return;
     }
@@ -474,7 +486,7 @@ static void scl_port(SstarM6SclState *s, int p)
         sstar_miu_rw(iuv + (uint64_t)((cy0 + 2 * y * ch / oh) / 2) * is,
                      in, is, false);
         for (x = 0; x + 1 < ow; x += 2) {
-            uint32_t c = col[x] & ~1;
+            uint32_t c = MIN(col[x] & ~1, is - 2);
 
             out[x] = in[c];
             out[x + 1] = in[c + 1];

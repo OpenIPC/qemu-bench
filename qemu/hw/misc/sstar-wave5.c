@@ -346,26 +346,36 @@ static void wave5_job_finish(SstarWave5State *s, Wave5Inst *in)
     qemu_mutex_unlock(&s->job_lock);
     QSIMPLEQ_REMOVE(&s->jobs, j, Wave5Job, order);
     in->bytes = MIN(j->n, j->cap);
+    in->bs = j->bs;
     wave5_mem(s, j->bs, j->out, in->bytes, true);
     wave5_job_free(j);
 }
 
-static void wave5_jobs_drain(SstarWave5State *s)
+/* @in's pictures (all, for NULL) dropped, waited for if being coded */
+static void wave5_jobs_drain(SstarWave5State *s, Wave5Inst *in)
 {
-    Wave5Job *j;
+    Wave5Job *j, *next, *t;
 
     if (!s->venc3) {
         return;
     }
     qemu_mutex_lock(&s->job_lock);
-    while ((j = QSIMPLEQ_FIRST(&s->jobs))) {
-        while (!j->done && QSIMPLEQ_FIRST(&s->jobs_todo) != j) {
+    QSIMPLEQ_FOREACH_SAFE(j, &s->jobs, order, next) {
+        if (in && j->in != in) {
+            continue;
+        }
+        QSIMPLEQ_FOREACH(t, &s->jobs_todo, todo) {
+            if (t == j) {
+                break;
+            }
+        }
+        if (t) {
+            QSIMPLEQ_REMOVE(&s->jobs_todo, j, Wave5Job, todo);
+        }
+        while (!t && !j->done) {
             qemu_cond_wait(&s->job_cond, &s->job_lock);
         }
-        if (!j->done) {
-            QSIMPLEQ_REMOVE_HEAD(&s->jobs_todo, todo);
-        }
-        QSIMPLEQ_REMOVE_HEAD(&s->jobs, order);
+        QSIMPLEQ_REMOVE(&s->jobs, j, Wave5Job, order);
         wave5_job_free(j);
     }
     qemu_mutex_unlock(&s->job_lock);
@@ -625,7 +635,7 @@ static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers)
         memset(uv, 0x80, w * h / 2);
         n = hevc_enc_frame(&hevc_params_ctb32_sao, w, h, WAVE5_QP, false, 0,
                            NULL, NULL, y, w, h, ys, uv, cs, out, cap);
-    } else if (s->venc3) {
+    } else if (s->venc3 && !s->cq_busy) {
         Wave5Job *j = g_new0(Wave5Job, 1);
 
         j->in = in;
@@ -735,13 +745,13 @@ static void wave5_command(SstarWave5State *s)
         s->done_unacked = false;
         break;
     case CMD_CREATE:
-        wave5_jobs_drain(s);
+        wave5_jobs_drain(s, in);
         wave5_inst_clear(in);
         in->dump = *wave5_reg(s, R_CQ_DUMP);
         in->avc = *wave5_reg(s, R_INSTANCE) >> 16 == WAVE5_CODEC_AVC;
         break;
     case CMD_DESTROY:
-        wave5_jobs_drain(s);
+        wave5_jobs_drain(s, in);
         wave5_inst_clear(in);
         break;
     case CMD_SET_PARAM:
@@ -762,6 +772,13 @@ static void wave5_command(SstarWave5State *s)
         break;
     case CMD_ENC_PIC:
         /* option: 0x10 Wave5VpuEncGetHeader, 0x02 Wave5VpuEncode */
+        if (s->venc3 && timer_pending(s->done) &&
+            s->queued >= WAVE5_INSTANCES) {
+            *wave5_reg(s, R_SUCCESS) = 0;
+            *wave5_reg(s, R_FAIL) = 1;
+            *wave5_reg(s, R_BUSY) = 0;
+            return;
+        }
         in->last = cmd;
         in->bs = *wave5_reg(s, R_BS_START);
         if (s->venc3 ? !(*wave5_reg(s, 0x164) & 2) : opt == 0x10) {
@@ -936,6 +953,9 @@ static void sstar_wave5_reset(DeviceState *dev)
     SstarWave5State *s = SSTAR_WAVE5(dev);
     int i;
 
+    timer_del(s->done);
+    s->queued = 0;
+    wave5_jobs_drain(s, NULL);
     memset(s->regs, 0, sizeof(s->regs));
     for (i = 0; i < WAVE5_INSTANCES; i++) {
         wave5_inst_clear(&s->inst[i]);
@@ -944,9 +964,6 @@ static void sstar_wave5_reset(DeviceState *dev)
     s->done_unacked = false;
     s->done_inst = 0;
     s->cq_busy = false;
-    timer_del(s->done);
-    s->queued = 0;
-    wave5_jobs_drain(s);
     qemu_set_irq(s->irq, 0);
 }
 

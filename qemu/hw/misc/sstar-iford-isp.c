@@ -177,7 +177,7 @@ struct SstarIfordIspState {
     int32_t *drawn[ISP_VIEWS];      /* the cells the last dot covered */
     int drawn_n[ISP_VIEWS];
     uint32_t last_mul[ISP_VIEWS][3];
-    uint32_t last_wb[3];
+    uint32_t last_wb[4];
     bool full[ISP_VIEWS];           /* the whole view to redraw */
     int dirty0[ISP_VIEWS], dirty1[ISP_VIEWS];   /* window rows redrawn */
     uint32_t overlap;               /* per mille each next view shares */
@@ -689,7 +689,8 @@ static void isp_picture_view(SstarIfordIspState *s, int v, int y0, int y1)
 
 static void isp_picture(SstarIfordIspState *s)
 {
-    uint32_t wb[3] = {
+    uint32_t wb[4] = {
+        sstar_riu_get(s->riu, BANK_WBG, WBG_ENABLE) & 1,
         sstar_riu_get(s->riu, BANK_WBG, WBG_ENABLE) & 1 ?
             sstar_riu_get(s->riu, BANK_WBG, WBG_R) : 1024,
         sstar_riu_get(s->riu, BANK_WBG, WBG_GR) +
@@ -1063,9 +1064,19 @@ static const Property isp_props[] = {
     DEFINE_PROP_UINT32("overlap", SstarIfordIspState, overlap, 0),
 };
 
+static void isp_reset(DeviceState *dev)
+{
+    SstarIfordIspState *s = SSTAR_IFORD_ISP(dev);
+
+    s->vif_ns = 0;
+    s->fence_init = false;
+    memset(s->fence_n, 0, sizeof(s->fence_n));
+}
+
 static void isp_class_init(ObjectClass *oc, const void *data)
 {
     device_class_set_props(DEVICE_CLASS(oc), isp_props);
+    device_class_set_legacy_reset(DEVICE_CLASS(oc), isp_reset);
 }
 
 static const TypeInfo isp_info = {

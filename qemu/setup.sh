@@ -610,7 +610,7 @@ for k in AHCI_SYSBUS PL330 BITBANG_I2C AT24C; do
     fi
 done
 if ! grep -q sstar-wave5 "$QEMU_DIR/hw/misc/meson.build"; then
-    echo "system_ss.add(when: 'CONFIG_SIGMASTAR', if_true: files('sstar-wave5.c', 'sstar-mhe.c', 'sstar-ive.c', 'sstar-i6e-scl.c', 'hevc-enc.c'))" \
+    echo "system_ss.add(when: 'CONFIG_SIGMASTAR', if_true: files('sstar-wave5.c', 'sstar-mhe.c', 'sstar-ive.c', 'sstar-i6e-scl.c', 'sstar-m6-media.c', 'hevc-enc.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
     echo "  hw/misc/meson.build: added sstar-wave5.c"
 fi

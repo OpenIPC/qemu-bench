@@ -1425,12 +1425,15 @@ static const MemoryRegionOps ss_i6e_window_ops = {
 static qemu_irq ss_spi(DeviceState *gic, DeviceState *intc, int spi)
 {
     /*
-     * SPI 32 up are the main-intc's MS_IRQ and MS_FIQ groups: to 127, and
-     * on Iford, whose first group is twice the size, to 191.
+     * SPI 32 up are the main-intc's MS_IRQ and MS_FIQ groups: to 127, on
+     * Iford, whose first group is twice the size, to 191, and past 127 by
+     * a second bank's lines (Mercury6: to 159).
      */
     if (spi >= 32 &&
         spi < (object_property_get_bool(OBJECT(intc), "iford",
-                                        &error_abort) ? 192 : 128)) {
+                                        &error_abort) ? 192 :
+               128 + object_property_get_uint(OBJECT(intc), "bank2-lines",
+                                              &error_abort))) {
         return qdev_get_gpio_in(intc, spi - 32);
     }
     return qdev_get_gpio_in(gic, spi);
