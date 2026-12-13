@@ -72,6 +72,12 @@ typedef struct AkSoCConfig {
     /* SPI0 has no IO2 / IO3 pads (the 80-pin EV200): a quad read reads them high */
     bool        spi0_no_quad;
     /*
+     * The IR-cut filter's coil, the side that takes it out then the side
+     * that puts it back (ak-isp.c "ircut"), where the board is known: equal
+     * (both 0) means none.
+     */
+    int         ircut_gpio[2];
+    /*
      * AnyCloud39EV300: the Allegro core at 0x20020000, the same encoder IP
      * (and the same Allegro control software, run on the CPU by the SDK's
      * libakv_encode) as the Ingenic AVPU, so it is the ingenic-avpu model
