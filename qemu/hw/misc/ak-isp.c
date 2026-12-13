@@ -169,7 +169,9 @@
  *    owner heard on GPIO 42.  Majestic drives it with irCutPin1 alone,
  *    holding the level.  Holding is what this kind is for: no watchdog.
  *
- * The filter starts in, and a reset leaves it where it is.  "ircut" says the
+ * The filter starts in.  A reset leaves a bridge's filter where it is (the
+ * coil only brakes), but lets go of a single pad, and the spring brings that
+ * filter back in, as a reboot does on such a board.  "ircut" says the
  * board has one at all: only then does a closed filter leave its slight
  * green on neutral surfaces (AK_ISP_IN_CAST).
  *
@@ -192,6 +194,7 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/log.h"
+#include "qemu/error-report.h"
 #include "qemu/bitops.h"
 #include "qapi/error.h"
 #include "qemu/timer.h"
@@ -309,6 +312,7 @@ struct AkIspState {
     bool ircut_out;             /* out of the light path: IR reaches the sensor */
     bool ircut_single;          /* "ircut-single": one pad and a spring */
     bool ircut_fitted;          /* "ircut": the board has a filter (above) */
+    bool ircut_single_was;      /* ircut_single where the state was saved */
     int32_t wb_bias[3];         /* added to Y, Cb, Cr after wb_m, in codes */
     uint32_t ircut_pulses;
     uint32_t ircut_max_ms;
@@ -760,8 +764,27 @@ static void yuv_to_rgb(int y, int cb, int cr, int rgb[3])
  * guest.  What that gives up is the clipping of a channel pushed past
  * white before it goes back to YUV.
  */
-#define AK_ISP_IR_KEEP  0.15
-#define AK_ISP_IR_CAST  0.30
+#define AK_ISP_IR_KEEP  0.04
+/*
+ * What the infrared does to the picture.  It reaches the sensor from
+ * everything -- foliage and dark cloth reflect it strongly -- so the frame
+ * comes up: the luma is lifted (IR_LIFT codes, the highlights compressed by
+ * IR_LUMA so white does not clip) and a magenta goes on everything, a little
+ * more with the luma (IR_CAST) on a floor (IR_TINT), over what little of the
+ * scene's own colour is left (IR_KEEP: at 0.15 the yellow, cyan and green bars
+ * kept a channel below green).  Black comes out about (61, 36, 65), the 75%
+ * white bar (187, 148, 193), full white (229, 186, 236): lit, nothing clipped,
+ * green the valley everywhere, and a magenta excess of 0.22 or more -- the
+ * WebUI's filter test calls a frame open at gmin 0.90 and mex25 0.15.  A first version scaled the luma
+ * DOWN with a strong cast; the dark bars of the test pattern then fell under
+ * the lit floor and only 0.52 of the frame was a picture, where an open
+ * filter in daylight leaves a camera 0.99 -- and the WebUI's pin search
+ * refuses a frame under 0.5 as nothing to judge.
+ */
+#define AK_ISP_IR_LUMA  0.62
+#define AK_ISP_IR_LIFT  40
+#define AK_ISP_IR_CAST  0.03
+#define AK_ISP_IR_TINT  9
 /*
  * The filter in, the daylight colour matrix leaves a neutral surface a shade
  * green rather than exactly grey: measured on cameras, green is the smallest
@@ -803,10 +826,11 @@ static void ak_isp_wb_frame(AkIspState *s)
     /*
      * The filter out (above): keep IR_KEEP of the chroma and add a magenta
      * of IR_CAST times the luma (Y - 16) to Cb and Cr, both positive, which
-     * leaves green the smallest of R, G and B wherever there is light.
+     * leaves green the smallest of R, G and B wherever there is light; the
+     * luma is IR_LUMA of what it was, lifted by IR_LIFT (wb_bias).
      */
     static const double ir[3][3] = {
-        { 1, 0, 0 },
+        { AK_ISP_IR_LUMA, 0, 0 },
         { AK_ISP_IR_CAST, AK_ISP_IR_KEEP, 0 },
         { AK_ISP_IR_CAST, 0, AK_ISP_IR_KEEP },
     };
@@ -820,8 +844,9 @@ static void ak_isp_wb_frame(AkIspState *s)
     };
 
     s->wb_on = balance || s->ircut_out || in_cast;
-    s->wb_bias[0] = 0;
-    s->wb_bias[1] = s->wb_bias[2] = in_cast ? AK_ISP_IN_BIAS : 0;
+    s->wb_bias[0] = s->ircut_out ? AK_ISP_IR_LIFT : 0;
+    s->wb_bias[1] = s->wb_bias[2] = s->ircut_out ? AK_ISP_IR_TINT
+                                  : in_cast ? AK_ISP_IN_BIAS : 0;
     if (!s->wb_on) {
         return;
     }
@@ -1558,11 +1583,36 @@ static void ak_isp_unrealize(DeviceState *dev)
     g_free(s->src_pic);
 }
 
+static int ak_isp_pre_save(void *opaque)
+{
+    AkIspState *s = opaque;
+
+    s->ircut_single_was = s->ircut_single;
+    return 0;
+}
+
 /* A migrated source= picks the recording up where the source VM was */
 static int ak_isp_post_load(void *opaque, int version_id)
 {
     AkIspState *s = opaque;
     uint32_t want = s->src_index;
+
+    /*
+     * The filter's levels, position and watchdog mean different things on a
+     * bridge and on one pad: state saved with the one cannot be run with
+     * the other.  Before version 6 there was only the bridge (on EV200,
+     * ircut-gpios=42:41 restores such a state).
+     */
+    if (version_id < 6) {
+        s->ircut_single_was = false;
+    }
+    if (s->ircut_fitted && s->ircut_single_was != s->ircut_single) {
+        error_report("ak-isp: the state was saved with the IR-cut filter %s, "
+                     "this machine has it %s: set ircut-gpios to match",
+                     s->ircut_single_was ? "on one pad" : "on a coil bridge",
+                     s->ircut_single ? "on one pad" : "on a coil bridge");
+        return -EINVAL;
+    }
 
     if (!s->src_f) {
         return 0;
@@ -1583,8 +1633,9 @@ static int ak_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
-    .version_id = 5,
+    .version_id = 6,
     .minimum_version_id = 2,
+    .pre_save = ak_isp_pre_save,
     .post_load = ak_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AkIspState, AK_ISP_NREGS),
@@ -1600,6 +1651,7 @@ static const VMStateDescription ak_isp_vmstate = {
         VMSTATE_UINT32_V(ircut_pulses, AkIspState, 5),
         VMSTATE_INT64_V(ircut_since_ns, AkIspState, 5),
         VMSTATE_TIMER_PTR_V(ircut_timer, AkIspState, 5),
+        VMSTATE_BOOL_V(ircut_single_was, AkIspState, 6),
         VMSTATE_END_OF_LIST()
     },
 };

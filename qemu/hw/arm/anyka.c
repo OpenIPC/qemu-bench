@@ -279,6 +279,9 @@ struct AkMachineState {
     char *sensor;
     char *sensor_reset;
     char *ircut_gpios;
+    /* ircut-gpios as parsed: set, and the pads ([1] -1 for one pad) */
+    bool ircut_set;
+    int ircut_pad[2];
 };
 
 static char *ak_machine_get_sensor(Object *obj, Error **errp)
@@ -320,24 +323,51 @@ static char *ak_machine_get_ircut_gpios(Object *obj, Error **errp)
     return g_strdup(AK_MACHINE(obj)->ircut_gpios);
 }
 
+/* One pad number, the whole of @tok, base 10, 0..95 */
+static bool ak_ircut_pad(const char *tok, unsigned *pad)
+{
+    return *tok && qemu_strtoui(tok, NULL, 10, pad) == 0 && *pad < 96;
+}
+
+/*
+ * Parsed here once, strictly, into numbers: the wiring is built from these,
+ * never from the string again, so what was checked is what gets wired.
+ */
 static void ak_machine_set_ircut_gpios(Object *obj, const char *value,
                                        Error **errp)
 {
     AkMachineState *s = AK_MACHINE(obj);
-    unsigned a, b;
-    char end;
-    int n = sscanf(value, "%u:%u%c", &a, &b, &end);
+    g_auto(GStrv) part = g_strsplit(value, ":", 0);
+    guint n = g_strv_length(part);
+    unsigned a = 0, b = 0;
+    int pad[2] = { 0, 0 };              /* equal: none */
 
-    if (strcmp(value, "none") &&
-        !(n == 1 && a < 96 && !strchr(value, ':')) &&
-        !(n == 2 && a < 96 && b < 96 && a != b)) {
-        error_setg(errp, "ircut-gpios: PAD (one pad, high for night), "
-                   "OUT:IN (a coil's two sides, two different GPIOs "
-                   "0..95), or none");
-        return;
+    if (strcmp(value, "none")) {
+        if (!((n == 1 && ak_ircut_pad(part[0], &a)) ||
+              (n == 2 && ak_ircut_pad(part[0], &a) &&
+               ak_ircut_pad(part[1], &b) && a != b))) {
+            error_setg(errp, "ircut-gpios: PAD (one pad, high for night), "
+                       "OUT:IN (a coil's two sides, two different GPIOs "
+                       "0..95), or none");
+            return;
+        }
+        /*
+         * One pad is held low by the board until it is driven (input-low,
+         * below), and ak-gpio models a pull-down on banks 0 and 1 only.
+         */
+        if (n == 1 && a >= 64) {
+            error_setg(errp, "ircut-gpios: one pad must be GPIO 0..63, "
+                       "where the board's pull-down is modelled");
+            return;
+        }
+        pad[0] = a;
+        pad[1] = n == 1 ? -1 : (int)b;
     }
     g_free(s->ircut_gpios);
     s->ircut_gpios = g_strdup(value);
+    s->ircut_set = true;
+    s->ircut_pad[0] = pad[0];
+    s->ircut_pad[1] = pad[1];
 }
 
 static char *ak_machine_get_flash_file(Object *obj, Error **errp)
@@ -831,14 +861,50 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     /* the IR-cut filter's pads (ak-isp.c), resolved here for ak-gpio too */
     int ircut[2] = { c->ircut_gpio[0], c->ircut_gpio[1] };
 
-    if (ams->ircut_gpios) {
-        ircut[0] = ircut[1] = 0;
-        if (strcmp(ams->ircut_gpios, "none") &&
-            sscanf(ams->ircut_gpios, "%d:%d", &ircut[0], &ircut[1]) == 1) {
-            ircut[1] = -1;
+    if (ams->ircut_set) {
+        ircut[0] = ams->ircut_pad[0];
+        ircut[1] = ams->ircut_pad[1];
+    }
+    bool ircut_fitted = ircut[0] != ircut[1];
+    bool ircut_single = ircut_fitted && ircut[1] < 0;
+
+    /*
+     * The sensor's reset, where the model has one: held while the pad is
+     * low.  The pad reads high (its pull-up) until the kernel drives it.
+     * Resolved before the GPIO block, so the filter can be checked against
+     * it before anything is wired or pulled.
+     */
+    reset_gpio = c->sensor_reset_gpio;
+    if (ams->sensor_reset) {
+        reset_gpio = strcmp(ams->sensor_reset, "none") ?
+                     strtol(ams->sensor_reset, NULL, 0) : -1;
+    }
+    /*
+     * Everything that can refuse the filter, before a pull-down is put on
+     * any pad: a machine with no ISP model has no picture for a filter to
+     * change, and on the EV330 pad 25 is the boot flash's chip select, which
+     * a pull-down would hold asserted.  An ak-gpio pin drives one line, so a
+     * pad that already carries something cannot be the filter's too.
+     */
+    if (ircut_fitted) {
+        if (!c->isp2) {
+            error_report("ircut-gpios: this machine has no ISP model, so no "
+                         "IR-cut filter: use none");
+            exit(1);
+        }
+        for (int i = 0; i < (ircut_single ? 1 : 2); i++) {
+            if (ircut[i] == reset_gpio && sensor) {
+                error_report("ircut-gpios: GPIO %d is the sensor's "
+                             "reset (sensor-reset)", ircut[i]);
+                exit(1);
+            }
+            if (ircut[i] == c->flash_cs_gpio) {
+                error_report("ircut-gpios: GPIO %d is the boot "
+                             "flash's chip select", ircut[i]);
+                exit(1);
+            }
         }
     }
-    bool ircut_single = ircut[1] < 0 && ircut[0] >= 0;
 
     dev = qdev_new("ak-gpio");
     /*
@@ -846,7 +912,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
      * holds low: until the pad is an output driven high, the filter stays
      * in.  input-low says so for the pad, and so what it reads as an input.
      */
-    if (ircut_single && ircut[0] < 64) {
+    if (ircut_single) {
         qdev_prop_set_uint64(dev, "input-low", 1ULL << ircut[0]);
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -857,15 +923,6 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     if (c->flash_cs_gpio >= 0) {
         qdev_connect_gpio_out(dev, c->flash_cs_gpio,
                               qdev_get_gpio_in_named(spi[0], "cs-gpio", 0));
-    }
-    /*
-     * The sensor's reset, where the model has one: held while the pad is
-     * low.  The pad reads high (its pull-up) until the kernel drives it.
-     */
-    reset_gpio = c->sensor_reset_gpio;
-    if (ams->sensor_reset) {
-        reset_gpio = strcmp(ams->sensor_reset, "none") ?
-                     strtol(ams->sensor_reset, NULL, 0) : -1;
     }
     if (sensor && reset_gpio >= 0 &&
         object_property_find(OBJECT(sensor), "reset-n[0]")) {
@@ -880,7 +937,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
         qdev_prop_set_bit(isp, "ev300", c->isp2_ev300);
         qdev_prop_set_bit(isp, "ircut-single", ircut_single);
-        qdev_prop_set_bit(isp, "ircut", ircut[0] != ircut[1]);
+        qdev_prop_set_bit(isp, "ircut", ircut_fitted);
         if (c->isp_fps) {
             qdev_prop_set_uint32(isp, "fps", c->isp_fps);
         }
@@ -894,25 +951,9 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                            qdev_get_gpio_in(irqc, AK_IRQ_ISP));
 
         /* the IR-cut filter: a coil's two sides, or one pad (ak-isp.c) */
-        if (ircut[0] != ircut[1]) {
+        if (ircut_fitted) {
             int pads = ircut_single ? 1 : 2;
 
-            /*
-             * An ak-gpio pin drives one line: wiring the coil to a pad that
-             * already carries something would cut that off without a word.
-             */
-            for (int i = 0; i < pads; i++) {
-                if (ircut[i] == reset_gpio && sensor) {
-                    error_report("ircut-gpios: GPIO %d is the sensor's "
-                                 "reset (sensor-reset)", ircut[i]);
-                    exit(1);
-                }
-                if (ircut[i] == c->flash_cs_gpio) {
-                    error_report("ircut-gpios: GPIO %d is the boot "
-                                 "flash's chip select", ircut[i]);
-                    exit(1);
-                }
-            }
             for (int i = 0; i < pads; i++) {
                 qdev_connect_gpio_out(gpio, ircut[i],
                                       qdev_get_gpio_in_named(isp, "ircut", i));

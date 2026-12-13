@@ -138,10 +138,24 @@ while [ $# -gt 0 ]; do
         esac
         shift ;;
     --ircut-gpios)
-        # it goes into -M's comma list too: PAD or OUT:IN, GPIOs 0..95
+        # it goes into -M's comma list and into JSON numbers: PAD or
+        # OUT:IN, each GPIO 0..95 in plain decimal (no leading zero, which
+        # JSON refuses), the two different; checked here, before the image
+        # is built, rather than by QEMU after it
+        ok=1
         case $2 in
-        *[!0-9:]*|:*|*:|*:*:*|'') echo "--ircut-gpios: PAD or OUT:IN" >&2; exit 2 ;;
+        *[!0-9:]*|:*|*:|*:*:*|'') ok= ;;
         esac
+        if [ -n "$ok" ]; then
+            for g in $(echo "$2" | tr ':' ' '); do
+                case $g in
+                [0-9]|[1-8][0-9]|9[0-5]) ;;
+                *) ok= ;;
+                esac
+            done
+            case $2 in *:*) [ "${2%%:*}" != "${2#*:}" ] || ok= ;; esac
+        fi
+        [ -n "$ok" ] || { echo "--ircut-gpios: PAD or OUT:IN, GPIOs 0..95, two different" >&2; exit 2; }
         IRCUT=$2
         shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;

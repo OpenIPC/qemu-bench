@@ -428,21 +428,38 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     so a single write taking both pads from their pulled-up high to low
     would otherwise pass through a pulse the silicon never makes. Each
     write is a state of its own, however close together writes come.
-  - **Reset.** The filter is a part that moves, not a register: a reset
-    leaves it where it was, as a reboot does on a board, and stops only the
-    coil watchdog.
-  - **Refusals.** A coil pad that is also the sensor's reset or the boot
-    flash's chip select is refused at start-up: an `ak-gpio` pin drives one
+  - **Reset.** The filter is a part that moves, not a register. On a
+    bridge, a reset leaves it where it was, as a reboot does on such a
+    board, and stops only the coil watchdog. On one pad, the reset lets go
+    of the pad, so the spring brings the filter back in.
+  - **Snapshots.** `ak-isp` saves which kind it had (vmstate 6), and a state
+    saved with the other kind is refused on load. A state from before that
+    is a bridge's: on EV200, load it with `ircut-gpios=42:41`.
+  - **Refusals.** `ircut-gpios` is parsed strictly (`42x` and `042:` are
+    refused), and one pad must be GPIO 0..63, where `ak-gpio` models the
+    pull-down. At start-up, before any pad is pulled, a machine with no ISP
+    model refuses any filter, and a pad that is also the sensor's reset or
+    the boot flash's chip select is refused: an `ak-gpio` pin drives one
     line, and the second wiring would silently cut the first off.
   - **Logging.** Each pulse's length is logged under `-d unimp`, a coil
     turned straight round included. A coil
     energised for longer than `-global ak-isp.ircut-max-ms` (400,
     majestic's pulse ceiling) is a guest error.
-  - **The picture.** With the filter out, the picture gets the
-    near-infrared cast an open filter gives a camera in daylight: the
-    chroma is mostly washed out and a magenta proportional to the luma
-    takes its place. That makes green the smallest channel nearly
-    everywhere, which is what majestic WebUI's pin search measures.
+  - **The picture.** With the filter out, the picture gets what an open
+    filter gives a camera in daylight. Near-infrared comes off everything,
+    dark surfaces included, so the frame is lifted (luma 0.62x + 40 codes,
+    highlights compressed so white does not clip). The scene's own colour
+    is mostly gone (4% kept), and a magenta goes on everything. Green ends
+    up the smallest channel everywhere lit, with a magenta excess of 0.22
+    or more; that is what majestic WebUI's pin search and filter test
+    measure.
+    - On the 2026-12-12 nightly an open frame reads gmin 1.00, mex25 0.20
+      and lit 0.78, which the filter test calls `open`. A closed frame
+      reads gmin 0.30 and lit 0.70: `colour`.
+    - A first version scaled the luma down with a strong cast. It clipped
+      the highlights and lost the test pattern's dark bars under the lit
+      floor: lit 0.38, which the search refuses as no picture to judge (a
+      camera reads 0.99).
   - **The filter in.** A closed filter leaves neutral surfaces a shade
     green, a code or two of Cb and Cr below grey, more with the luma, as a
     daylight colour matrix does. On a camera, green is the smallest channel
@@ -452,14 +469,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     baseline read 0.74, and an open filter cleared the search's 0.25 by a
     hair, or (0.741 -> 0.985) not at all. Only a machine with a filter
     fitted (`ak-isp`'s `ircut`) gets the cast.
-  - **What the search sees.** On the 2026-12-12 nightly `gmin` goes from
-    0.44 (filter in; the pattern's magenta, red and blue bars are
-    green-lowest in fact) to 0.99 (out). The search calls a hit at a change
-    of 0.25. The search pulses pairs and reads the picture
-    after the pulse, so it finds a bridge, but not a one-pad filter: by
-    then the spring has brought it back.
-  - **What 3A sees.** The 3A statistics do not see the cast, so AWB does
-    not undo it.
+  - **What the search sees.** `gmin` goes from about 0.3 (filter in; the
+    pattern's magenta, red and blue bars are green-lowest in fact) to 1.00
+    (out). The search calls a hit at a change of 0.25.
+    - A bridge it finds by its pair pulse.
+    - One pad it finds once the pairs are done, by holding each pad and
+      reading the picture while it is held (majestic-webui's one-pad
+      pass): 42 held reads 1.00, let go 0.27, twice.
+  - **What 3A sees.** The 3A raw statistics do not see the cast, so AWB
+    does not undo it.
   - **QOM.** `ircut-pos` (`in` / `out`) and `ircut-pulses` read the state.
   - **Kernels before OpenIPC/linux#441.** Nightlies up to 2026-12-11
     hand 42 / 41 (and the IR LED on 6, the white LED on 24) to their

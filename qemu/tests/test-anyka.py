@@ -1405,7 +1405,8 @@ def test_ev200_ircut(qemu):
               ('out', 1))
     finally:
         qt.close()
-    for bad in ('42:', ':41', '96', '42:41:40', 'x'):
+    for bad in ('42:', ':41', '96', '42:41:40', 'x', '42x', '4294967338',
+                '42:41x'):
         out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=' + bad,
                               '-display', 'none', '-nodefaults', '-S'],
                              capture_output=True, text=True, timeout=30)
@@ -1427,11 +1428,33 @@ def test_ev200_ircut(qemu):
                          capture_output=True, text=True, timeout=30)
     check('ircut-gpios 43:44 is taken (another board\'s pads)',
           out.returncode == 0 and 'ircut-gpios' not in out.stderr, True)
+    mig = os.path.join(tempfile.mkdtemp(), 'bridge.mig')
+    hmp(qemu, ['-M', 'ak3918ev200,ircut-gpios=42:41', '-S'],
+        ['migrate file:' + mig])
+    out = hmp(qemu, ['-M', 'ak3918ev200', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('a bridge\'s saved state is refused on one pad, saying so',
+          'saved with the IR-cut filter on a coil bridge' in out, True)
+    out = hmp(qemu, ['-M', 'ak3918ev200,ircut-gpios=42:41', '-S',
+                     '-incoming', 'file:' + mig], ['info status'])
+    check('...and loads on the bridge it was saved with',
+          'IR-cut' not in out and 'error' not in out.lower(), True)
     out = subprocess.run([qemu, '-M', 'ak3918ev300,ircut-gpios=79',
                           '-display', 'none', '-nodefaults', '-S'],
                          capture_output=True, text=True, timeout=30)
-    check("a single pad on the EV300's sensor reset (79) is refused",
+    check("one pad above 63 is refused: no pull-down is modelled there",
+          'must be GPIO 0..63' in out.stderr, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev300,ircut-gpios=70:79',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check("a bridge side on the EV300's sensor reset (79) is refused",
           "GPIO 79 is the sensor's reset" in out.stderr, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev330,ircut-gpios=25',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check('a machine with no ISP model refuses a filter, before its flash '
+          'chip select (25) is pulled', 'no ISP model' in out.stderr and
+          out.returncode != 0, True)
 
 
 def test_ev200_ircut_single(qemu):
@@ -1478,6 +1501,13 @@ def test_ev200_ircut_single(qemu):
         qt.writel(GPIO + 0x0C + 4, bit)
         qt.writel(GPIO + 0x00 + 4, 1 << 9)      # 42 back to an input
         check('the pad let go (an input again): the board pulls it low, in',
+              pos(), 'in')
+        qt.writel(GPIO + 0x00 + 4, bit)
+        qt.writel(GPIO + 0x0C + 4, bit)
+        check('held out again', pos(), 'out')
+        qmp_cmd(mon, 'system_reset')
+        qt.step(10 * 1000000)
+        check('a reset lets go of the pad: the spring brings it back in',
               pos(), 'in')
     finally:
         qt.close()
