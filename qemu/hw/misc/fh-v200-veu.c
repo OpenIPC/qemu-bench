@@ -116,6 +116,7 @@ struct FhV200VeuState {
     unsigned next_slot;
     char *dump_dir;
     char *job_log;
+    FILE *job_fp;               /* job_log, opened at realize */
     MemoryRegion *media_bus;    /* "media-bus": where it reads pictures */
     AddressSpace media_as, *as;
 };
@@ -261,15 +262,13 @@ static size_t veu_nal_lead(const uint8_t *p, size_t n, bool h265)
 static void veu_log_job(FhV200VeuState *s, uint32_t key, bool h265,
                         bool idr, int qp, size_t bytes)
 {
-    FILE *fp;
-
-    if (!s->job_log || !(fp = fopen(s->job_log, "a"))) {
+    if (!s->job_fp) {
         return;
     }
-    fprintf(fp, "%" PRId64 " %08x %s %s %d %zu\n",
+    fprintf(s->job_fp, "%" PRId64 " %08x %s %s %d %zu\n",
             qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), key,
             h265 ? "h265" : "h264", idr ? "I" : "P", qp, bytes);
-    fclose(fp);
+    fflush(s->job_fp);
 }
 
 static void veu_job(void *opaque)
@@ -567,6 +566,13 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
 
     if (!memory_region_init_ram(&s->fw, OBJECT(dev), "fh-v200-veu.fw",
                                 FW_SIZE, errp)) {
+        return;
+    }
+    /* appended to: a reboot the guest asks for is the same run.  A path
+     * that cannot be written fails here rather than leaving a test with an
+     * empty log that reads as no jobs */
+    if (s->job_log && !(s->job_fp = fopen(s->job_log, "a"))) {
+        error_setg_errno(errp, errno, "fh-v200-veu: job-log %s", s->job_log);
         return;
     }
     memory_region_init_io(&s->mbox, OBJECT(dev), &mbox_ops, s,
