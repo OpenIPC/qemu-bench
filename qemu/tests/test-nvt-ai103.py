@@ -16,8 +16,9 @@ mean [35:24], beta [47:36], conv bias [59:48]), a 16-bit bias slot a set
 without BN, the 16-bit saturation after the eltwise-out scale, the leaky
 slope, 8-bit outputs rounded a second time; max pooling, the eltwise add,
 scale-up, deconvolution and a two-job list (a depthwise layer's shape).
-NUE2's YUV 4:2:0 (NV12, NV21) to planar BGR with scaling and the mean is checked
-against its documented assumptions (hw/misc/nvt-ai.c).  The idle bits
+NUE2's YUV 4:2:0 (NV12, NV21) to planar R, G, B with scaling (down, up,
+weights of exactly a half) and the mean is checked against the rules
+measured byte for byte on NT98332 silicon (hw/misc/nvt-ai.c).  The idle bits
 kdrv_ai polls: CNN 0x214 bit 16, NUE2 0x0F0 bit 31, NUE 0x1AC bit 15.
 
     python3 qemu/tests/test-nvt-ai103.py [--qemu PATH]
@@ -469,66 +470,100 @@ def test_nue2(qt):
     print('nvt-ai103: NUE2')
     nue2 = Eng(qt, NUE2, 73, 0x03C, 0x040, 0x014)
     check('idle (0x0F0 bit 31)', bool(nue2.r(0x0F0) & 1 << 31), True)
-    nue2_yuv(nue2, qt, False)
-    nue2_yuv(nue2, qt, True)
+    nue2_yuv(nue2, qt, 16, 12, 6, 5, False)     # down
+    nue2_yuv(nue2, qt, 16, 12, 6, 5, True)      # down, NV21
+    nue2_yuv(nue2, qt, 16, 12, 11, 12, False)   # x step 1.5: weights of 128
+    nue2_yuv(nue2, qt, 10, 8, 16, 12, False)    # up
+    nue2_yuv(nue2, qt, 16, 8, 6, 12, True)      # x down, y up
+    nue2_yuv(nue2, qt, 10, 8, 16, 12, False, upbits=False)
 
 
-def nue2_yuv(nue2, qt, nv21):
-    """YUV 4:2:0 to BGR, scaled, minus the mean; NV21 (YUV mode 1, bit 21):
-    V before U in the chroma plane."""
-    rng = random.Random(7)
-    iw, ih, ow, oh = 16, 12, 6, 5
+def nue2_rate(n_in, n_out):
+    """An axis's rate as the vendor's vendor_ais_update_1st_layer_parm
+    programs it: (down rate, fraction, upscale).  An upscale's down rate
+    is -1, so 127; its function bit makes the engine ignore it."""
+    step = ((n_in - 1) << 16) // (n_out - 1)
+    return ((step >> 16) - 1) & 0x7F, step & 0xFFFF, n_out > n_in
+
+
+def nue2_lerp(a, b, w):
+    """NA51103's interpolation: 8-bit weight, rounded; at exactly half way
+    the sum halved with its low bit cleared when odd."""
+    if w == 128:
+        s = a + b
+        return (s >> 1) & ~(s & 1)
+    return (a * (256 - w) + b * w + 128) >> 8
+
+
+def nue2_yuv(nue2, qt, iw, ih, ow, oh, nv21, upbits=True):
+    """YUV 4:2:0 to R, G, B (outputs 0, 1, 2), scaled, minus the mean, as
+    measured on NT98332 silicon (hw/misc/nvt-ai.c, NA51103's Nue2Var):
+    the 12-bit matrix at the input's size, then each plane scaled rows
+    first by the programmed rates.  NV21 (YUV mode 1, bit 21): V before U.
+    Without its upscale bits an upscale's step overruns the input: the
+    silicon never ends the list; the model writes nothing."""
+    rng = random.Random(7 + iw * 100 + ow)
     yp = bytes(rng.randrange(256) for _ in range(iw * ih))
     uv = bytes(rng.randrange(256) for _ in range(iw * ih // 2))
     a_y, a_uv = BUF, BUF + 0x10000
     a_o = [BUF + 0x20000 + i * 0x1000 for i in range(3)]
     qt.write(a_y, yp)
     qt.write(a_uv, uv)
-    mean = (103, 116, 123)
-    rgb = []
+    for a in a_o:
+        qt.write(a, b'\xee' * (ow * oh))
+    mean = (123, 116, 103)
+    coef = ((12, 5733), (-1409, -2938), (7259, -26))
+    planes = [[[0] * iw for _ in range(ih)] for _ in range(3)]
     for y in range(ih):
-        row = []
         for x in range(iw):
             Y = yp[y * iw + x]
             u = uv[(y // 2) * iw + (x & ~1) + nv21] - 128
             v = uv[(y // 2) * iw + (x & ~1) + (not nv21)] - 128
-            row.append((clamp8(Y + ((359 * v + 128) >> 8)),
-                        clamp8(Y - ((88 * u + 183 * v + 128) >> 8)),
-                        clamp8(Y + ((454 * u + 128) >> 8))))
-        rgb.append(row)
+            for c, (a, b) in enumerate(coef):
+                planes[c][y][x] = clamp8(Y + ((a * u + b * v + 2048) >> 12))
+    xd, xf, xu = nue2_rate(iw, ow)
+    yd, yf, yu = nue2_rate(ih, oh)
+    xstep = (0 if xu else (xd + 1) << 16) | xf
+    ystep = (0 if yu else (yd + 1) << 16) | yf
     refs = []
-    for oc in range(3):                 # outputs 0, 1, 2: B, G, R
-        c = 2 - oc
+    for c in range(3):
         out = []
-        for y in range(oh):
-            fy = y * ((ih - 1) << 16) // (oh - 1)
-            y0, ay = fy >> 16, fy & 0xFFFF
-            y1 = min(y0 + 1, ih - 1)
-            for x in range(ow):
-                fx = x * ((iw - 1) << 16) // (ow - 1)
-                x0, ax = fx >> 16, fx & 0xFFFF
-                x1 = min(x0 + 1, iw - 1)
-                top = rgb[y0][x0][c] * (0x10000 - ax) + rgb[y0][x1][c] * ax
-                bot = rgb[y1][x0][c] * (0x10000 - ax) + rgb[y1][x1][c] * ax
-                v = (top * (0x10000 - ay) + bot * ay + (1 << 31)) >> 32
-                v -= mean[oc]
+        for oy in range(oh):
+            p = oy * ystep
+            y0, y1 = p >> 16, min((p >> 16) + 1, ih - 1)
+            row = [nue2_lerp(planes[c][y0][x], planes[c][y1][x],
+                             (p & 0xFFFF) >> 8) for x in range(iw)]
+            for ox in range(ow):
+                p = ox * xstep
+                x0, x1 = p >> 16, min((p >> 16) + 1, iw - 1)
+                v = nue2_lerp(row[x0], row[x1], (p & 0xFFFF) >> 8) - mean[c]
                 out.append(max(-128, min(127, v)))
         refs.append(out)
+    func = 1 | 2 | 1 << 14 | nv21 << 21
+    if upbits:
+        func |= xu << 24 | yu << 25
     regs = {
-        0x004: 1 | 2 | 1 << 14 | nv21 << 21, 0x008: a_y, 0x00C: a_uv,
+        0x004: func, 0x008: a_y, 0x00C: a_uv,
         0x018: a_o[0], 0x01C: a_o[1], 0x020: a_o[2],
         0x024: iw, 0x028: iw, 0x030: ow, 0x034: ow, 0x038: ow,
-        0x044: iw | ih << 16, 0x058: ow | oh << 16, 0x05C: 1 | 1 << 16,
+        0x044: iw | ih << 16, 0x058: ow | oh << 16,
+        0x048: xd | yd << 8, 0x04C: xf | yf << 16, 0x05C: 1 | 1 << 16,
         0x060: mean[0] | mean[1] << 8 | mean[2] << 16,
     }
     st, irq = nue2.run(prog(regs) + [0])
-    fmt = 'NV21' if nv21 else 'NV12'
-    check('%s 16x12 -> BGR 6x5 - mean: list end, SPI 73' % fmt,
-          (bool(st & 1 << 8), irq), (True, True))
-    for oc, name in enumerate('BGR'):
+    what = '%s %dx%d -> RGB %dx%d - mean%s' % (
+        'NV21' if nv21 else 'NV12', iw, ih, ow, oh,
+        '' if upbits or not (xu or yu) else ', no upscale bits')
+    check('%s: list end, SPI 73' % what, (bool(st & 1 << 8), irq),
+          (True, True))
+    if not upbits and (xu or yu):
+        check('%s: nothing written' % what,
+              [qt.read(a, ow * oh) for a in a_o], [b'\xee' * (ow * oh)] * 3)
+        return
+    for c, name in enumerate('RGB'):
         got = list(struct.unpack('<%db' % (ow * oh),
-                                 qt.read(a_o[oc], ow * oh)))
-        check('%s output %d (%s), signed' % (fmt, oc, name), got, refs[oc])
+                                 qt.read(a_o[c], ow * oh)))
+        check('%s: output %d (%s), signed' % (what, c, name), got, refs[c])
 
 
 def test_nue(qt):
