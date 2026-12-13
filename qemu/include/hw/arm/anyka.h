@@ -72,9 +72,10 @@ typedef struct AkSoCConfig {
     /* SPI0 has no IO2 / IO3 pads (the 80-pin EV200): a quad read reads them high */
     bool        spi0_no_quad;
     /*
-     * The IR-cut filter's coil, the side that takes it out then the side
-     * that puts it back (ak-isp.c "ircut"), where the board is known: equal
-     * (both 0) means none.
+     * The IR-cut filter, where the board is known (ak-isp.c "ircut"): the
+     * coil's two sides, the one that takes it out then the one that puts it
+     * back, or a single pad held high for night with [1] -1 (a spring
+     * returns the filter when it goes low).  Equal (both 0) means none.
      */
     int         ircut_gpio[2];
     /*

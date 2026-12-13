@@ -61,18 +61,21 @@
 #   - isp.hdr: hlg puts the HLG curve in the ISP and labels the main stream
 #     BT.709 / ARIB STD-B67, where SDR carried no such label
 #     (OpenIPC/majestic#419);
-#   - EV200, the IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic#468): the
-#     kernel leaves both pads to majestic, the pin search's pair pulse swings
-#     the twin's filter (ak-isp.c) and turns the picture the magenta the
-#     WebUI's search looks for, and irCutPin1/2 move it on /night/on and
-#     /night/off.  An EV200 kernel whose device tree still hands them to
-#     its user-gpio driver fails the first.
+#   - EV200, the IR-cut filter (OpenIPC/majestic#468): the kernel leaves its
+#     pads to majestic, and night mode moves the twin's filter (ak-isp.c).
+#     By default it is the machine's, one pad, 42, held high for night (the
+#     A03AK2H1N_JW_SC1345's): irCutPin1 42 alone, the filter out at night
+#     and still out a while after, in by day.  With --ircut-gpios 42:41 it
+#     is a coil bridge: irCutPin1/2 42 / 41, and the pin search's pair
+#     pulse swings it and turns the picture the magenta the WebUI's search
+#     looks for.  An EV200 kernel whose device tree still hands the pads to
+#     its user-gpio driver fails the first check.
 #
 #   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
 #                          [--qemu Q] [--timeout SECONDS] [--keep]
 #                          [--codec h264|h265] [--sensor NAME]
-#                          [--sensor-reset N|none]
+#                          [--sensor-reset N|none] [--ircut-gpios PAD|OUT:IN]
 #   --firmware  a local package in place of the nightly (the .tgz with the
 #               uImage and rootfs.squashfs); --kernel and --majestic replace
 #               the one file in it, to try a fix before it is released
@@ -84,6 +87,9 @@
 #               generic ak3918ev300_lite kernel boots the EVB's tree, reset
 #               49, where the machine models the PE3020-W's 79, and without
 #               it the sensor answers its ID but sends no frame
+#   --ircut-gpios  the IR-cut filter's wiring (ircut-gpios=): one pad held
+#               high for night (EV200's default, 42), or a coil bridge's
+#               OUT:IN sides (42:41, OpenIPC's EV200 device tree)
 #   --codec     the main stream's codec (h264 by default; h265 on EV300,
 #               whose Allegro core has HEVC, the EV200's 8290 has not)
 #   --timeout   seconds for the boot to reach the first frame, login prompt
@@ -109,6 +115,7 @@ KEEP=
 CODEC=h264
 SENSOR=
 SENSOR_RESET=
+IRCUT=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -129,6 +136,13 @@ while [ $# -gt 0 ]; do
         none|[0-9]|[1-8][0-9]|9[0-5]) SENSOR_RESET=$2 ;;
         *) echo "--sensor-reset: a GPIO number 0..95, or none" >&2; exit 2 ;;
         esac
+        shift ;;
+    --ircut-gpios)
+        # it goes into -M's comma list too: PAD or OUT:IN, GPIOs 0..95
+        case $2 in
+        *[!0-9:]*|:*|*:|*:*:*|'') echo "--ircut-gpios: PAD or OUT:IN" >&2; exit 2 ;;
+        esac
+        IRCUT=$2
         shift ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
@@ -269,7 +283,7 @@ QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
-"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}" -display none \
+"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}" -display none \
     -serial file:"$CON" -monitor none \
     -qmp unix:"$QMP",server=on,wait=off \
     -global ak-adda.dac-sink="$WORK/dac.raw" \
@@ -781,12 +795,18 @@ print('%.3f' % (v / n))
 PY
 }
 # The pads the EV200's IR-cut coil is on are not a kernel driver's
+# The filter's pads: OUT (night) and, on a bridge, IN (day)
+IR_OUT=${IRCUT:-42}
+IR_OUT=${IR_OUT%%:*}
+IR_IN=
+case $IRCUT in *:*) IR_IN=${IRCUT#*:} ;; esac
 ircut_pads_free() {
     local map held
     map=$(curl -sf -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/gpio") &&
         jq -e '.held | type == "array"' <<<"$map" >/dev/null ||
         { echo "    (/api/v1/gpio: no pad map with a held list)"; return 1; }
-    held=$(jq -r '[.held[] | select(.pin == 41 or .pin == 42) | "\(.pin) \(.owner)"] | join(", ")' <<<"$map") ||
+    held=$(jq -r --argjson a "$IR_OUT" --argjson b "${IR_IN:-$IR_OUT}" \
+        '[.held[] | select(.pin == $a or .pin == $b) | "\(.pin) \(.owner)"] | join(", ")' <<<"$map") ||
         return 1
     [ -z "$held" ] ||
         { echo "    (held by the kernel: $held)"; return 1; }
@@ -799,32 +819,38 @@ pair_pulse() {
 ircut_search_hit() {
     local before after done pos rc=0
     before=$(gmin) || { echo "$before"; return 1; }
-    done=$(pair_pulse 42 41)
+    done=$(pair_pulse "$IR_OUT" "$IR_IN")
     sleep 2
     after=$(gmin) || { echo "$after"; rc=1; }
     pos=$(qom_get /machine/isp ircut-pos) || rc=1
-    pair_pulse 41 42 >/dev/null     # back in, whatever the verdict
+    pair_pulse "$IR_IN" "$IR_OUT" >/dev/null    # back in, whatever the verdict
     sleep 2
     [ $rc = 0 ] && [ "$done" = true ] && [ "$pos" = out ] &&
         python3 -c "import sys; sys.exit(not $after - $before >= 0.25)" ||
-        { echo "    (pair 42,41: done $done, filter $pos, gmin $before -> $after)"; return 1; }
+        { echo "    (pair $IR_OUT,$IR_IN: done $done, filter $pos, gmin $before -> $after)"; return 1; }
     pos=$(qom_get /machine/isp ircut-pos) || return 1
-    [ "$pos" = in ] || { echo "    (pair 41,42 left the filter $pos)"; return 1; }
+    [ "$pos" = in ] || { echo "    (pair $IR_IN,$IR_OUT left the filter $pos)"; return 1; }
+    echo "    (gmin $before -> $after)"
 }
+# On one pad majestic holds the level, and the filter stays out only for as
+# long as it does: so the night position is read again a while later
 ircut_night() {
-    local on off
+    local on held off pins="\"irCutPin1\":$IR_OUT"
+    [ -z "$IR_IN" ] || pins="$pins,\"irCutPin2\":$IR_IN"
     curl -s -m 30 -u root:12345 -X POST -H 'Content-Type: application/json' \
-        -d '{"nightMode":{"irCutPin1":42,"irCutPin2":41}}' \
+        -d "{\"nightMode\":{$pins}}" \
         "http://127.0.0.1:$HTTP/api/v1/config" >/dev/null
     sleep 3
     curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/on"
     sleep 3
     on=$(qom_get /machine/isp ircut-pos) || return 1
+    sleep 5
+    held=$(qom_get /machine/isp ircut-pos) || return 1
     curl -s -m 30 -u root:12345 -o /dev/null "http://127.0.0.1:$HTTP/night/off"
     sleep 3
     off=$(qom_get /machine/isp ircut-pos) || return 1
-    [ "$on $off" = "out in" ] ||
-        { echo "    (filter at night: $on, by day: $off)"; return 1; }
+    [ "$on $held $off" = "out out in" ] ||
+        { echo "    (filter at night: $on, 5 s later: $held, by day: $off)"; return 1; }
 }
 # The pad map from ipctool's tables (OpenIPC/majestic#438): the EV200's 79
 pins_mapped() {
@@ -965,9 +991,16 @@ if [ $fail = 0 ]; then
     check 'image.mirror stays through a night and back' mirror_at_night
     [ "$SOC" = ev200 ] && check "/api/v1/pinmux: the 79 pads of ipctool's EV200 table" pins_mapped
     if [ "$SOC" = ev200 ]; then
-        check 'IR-cut: the kernel leaves GPIO 42 / 41 to majestic' ircut_pads_free
-        check 'IR-cut: the pin search pulse 42,41 swings the filter out, and the picture shows it' ircut_search_hit
-        check 'IR-cut: irCutPin1 42 / irCutPin2 41 move it on /night/on and /night/off' ircut_night
+        if [ -n "$IR_IN" ]; then
+            check "IR-cut: the kernel leaves GPIO $IR_OUT / $IR_IN to majestic" ircut_pads_free
+            check "IR-cut: the pin search pulse $IR_OUT,$IR_IN swings the filter out, and the picture shows it" ircut_search_hit
+            check "IR-cut: irCutPin1 $IR_OUT / irCutPin2 $IR_IN move it on /night/on and /night/off" ircut_night
+        else
+            # the WebUI's search pulses pairs and reads the picture after
+            # the pulse: a spring-return filter is back in by then
+            check "IR-cut: the kernel leaves GPIO $IR_OUT to majestic" ircut_pads_free
+            check "IR-cut: irCutPin1 $IR_OUT alone holds the filter out at night, and lets it back by day" ircut_night
+        fi
     fi
     check 'image.saturation and luminance live on the YUV effect' picture_live
     check 'isp.exposure / aGain / ispGain cap the AE, and cleared give it back' ae_capped

@@ -54,8 +54,11 @@ script plays the vendor drivers (docs/anyka.md):
     device NAKs is asked again, with no interrupt, for as long as REQPKT
     stands and the NAK limit is 0 (OpenIPC/linux#382), and a limit runs
     out into the NAK timeout;
-  - ak3918ev200's IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic#468):
-    one side high swings it out or in, both high moves nothing, a write
+  - ak3918ev200's IR-cut filter (OpenIPC/majestic#468), by default on one
+    pad, 42: held high it is out and stays out with no watchdog, low or let
+    go (the board's pull-down) it springs back, a pulse leaves it in, and 41
+    is not wired; as the bridge on 42:41, one side high swings it out or
+    in, both high moves nothing, a write
     moving both pads together is no pulse, back-to-back writes are, a
     coil turned straight round logs both pulses, one left on past 400 ms
     is reported, a reset leaves the filter where it was, and ircut-gpios
@@ -1334,10 +1337,10 @@ def qom_get(path, obj, prop):
 
 
 def test_ev200_ircut(qemu):
-    print('ak3918ev200: the IR-cut filter on GPIO 42 / 41 (OpenIPC/majestic'
-          '#468)')
+    print('ak3918ev200,ircut-gpios=42:41: an IR-cut coil bridge on GPIO '
+          '42 / 41 (OpenIPC/majestic#468)')
     mon = os.path.join(tempfile.mkdtemp(), 'qmp.sock')
-    qt = QTest(qemu, 'ak3918ev200',
+    qt = QTest(qemu, 'ak3918ev200,ircut-gpios=42:41',
                ['-qmp', 'unix:%s,server=on,wait=off' % mon,
                 '-d', 'guest_errors,unimp'])
     errlog = os.path.join(qt.dir, 'qemu.err')
@@ -1402,6 +1405,12 @@ def test_ev200_ircut(qemu):
               ('out', 1))
     finally:
         qt.close()
+    for bad in ('42:', ':41', '96', '42:41:40', 'x'):
+        out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=' + bad,
+                              '-display', 'none', '-nodefaults', '-S'],
+                             capture_output=True, text=True, timeout=30)
+        check('ircut-gpios=%s is refused' % bad,
+              'PAD (one pad' in out.stderr, True)
     out = subprocess.run([qemu, '-M', 'ak3918ev200,ircut-gpios=42:42',
                           '-display', 'none', '-nodefaults', '-S'],
                          capture_output=True, text=True, timeout=30)
@@ -1418,6 +1427,61 @@ def test_ev200_ircut(qemu):
                          capture_output=True, text=True, timeout=30)
     check('ircut-gpios 43:44 is taken (another board\'s pads)',
           out.returncode == 0 and 'ircut-gpios' not in out.stderr, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev300,ircut-gpios=79',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check("a single pad on the EV300's sensor reset (79) is refused",
+          "GPIO 79 is the sensor's reset" in out.stderr, True)
+
+
+def test_ev200_ircut_single(qemu):
+    print('ak3918ev200: the IR-cut filter on one pad, GPIO 42, held high for '
+          'night (the A03AK2H1N_JW_SC1345, OpenIPC/majestic#468)')
+    mon = os.path.join(tempfile.mkdtemp(), 'qmp.sock')
+    qt = QTest(qemu, 'ak3918ev200',
+               ['-qmp', 'unix:%s,server=on,wait=off' % mon,
+                '-d', 'guest_errors,unimp'])
+    errlog = os.path.join(qt.dir, 'qemu.err')
+
+    def pos():
+        return qom_get(mon, '/machine/isp', 'ircut-pos')
+
+    def log():
+        return open(errlog).read()
+
+    bit = 1 << 10                       # 42: bank 1 bit 10
+    try:
+        check('the board holds the pad low: it reads 0 as an input, and the '
+              'filter is in', (qt.readl(GPIO + 0x18 + 4) & bit, pos()),
+              (0, 'in'))
+        qt.writel(GPIO + 0x00 + 4, bit)         # an output, low
+        check('an output driven low: still in', pos(), 'in')
+        qt.writel(GPIO + 0x0C + 4, bit)
+        qt.step(2000 * 1000000)
+        check('held high: out, and it stays out for as long as it is held',
+              pos(), 'out')
+        check('holding is what a single pad is for: no coil watchdog',
+              'energised for more than' in log(), False)
+        qt.writel(GPIO + 0x0C + 4, 0)
+        check('low: the spring brings it back', pos(), 'in')
+        check('and the hold is logged', 'IR-cut in after 2000 ms held out'
+              in log(), True)
+        qt.writel(GPIO + 0x0C + 4, bit)
+        qt.step(150 * 1000000)
+        qt.writel(GPIO + 0x0C + 4, 0)
+        check('a 150 ms pulse is two clicks and leaves it in',
+              (pos(), qom_get(mon, '/machine/isp', 'ircut-pulses')),
+              ('in', 2))
+        qt.writel(GPIO + 0x00 + 4 , (1 << 9) | bit)
+        qt.writel(GPIO + 0x0C + 4, 1 << 9)
+        check('41 is not wired to it', pos(), 'in')
+        qt.writel(GPIO + 0x0C + 4, bit)
+        qt.writel(GPIO + 0x00 + 4, 1 << 9)      # 42 back to an input
+        check('the pad let go (an input again): the board pulls it low, in',
+              pos(), 'in')
+    finally:
+        qt.close()
+
 
 
 def sfc_bank(qt, n, op, iface, length=0, addr=0, mask=0, match=0):
@@ -1567,6 +1631,7 @@ def main():
     test_av130_uart_l2(args.qemu)
     test_ev200_usb_nak(args.qemu)
     test_ev200_ircut(args.qemu)
+    test_ev200_ircut_single(args.qemu)
     test_rejections_and_migration(args.qemu, tmp, path)
     print('%s: %d failure(s)' % ('FAIL' if failures else 'PASS', failures))
     sys.exit(1 if failures else 0)

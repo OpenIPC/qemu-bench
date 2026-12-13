@@ -2197,7 +2197,7 @@ jobs:
           --flash fh8626v200-open/flash_image.bin
 
   majestic-anyka:
-    name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }} (majestic master on the Anyka nightly)
+    name: majestic on ${{ matrix.soc }}${{ matrix.codec && format(' {0}', matrix.codec) || '' }}${{ matrix.ircut && format(' ircut {0}', matrix.ircut) || '' }} (majestic master on the Anyka nightly)
     needs: [select, build]
     if: fromJSON(needs.select.outputs.jobs)['majestic-anyka']
     runs-on: ubuntu-24.04
@@ -2209,9 +2209,13 @@ jobs:
         # its main stream in H.264 and again in H.265 (libakv codes HEVC
         # on Enc1 alone, with its own parameter sets)
         # (a list of includes alone: one job each, where an include that
-        # only adds codec to soc: ev300 would merge into that job)
+        # only adds codec to soc: ev300 would merge into that job);
+        # ev200's IR-cut is one pad, 42, and again a coil bridge on 42:41,
+        # the one the WebUI's pair search can find (OpenIPC/majestic#468)
         include:
           - soc: ev200
+          - soc: ev200
+            ircut: '42:41'
           - soc: ev300
           - soc: ev300
             codec: h265
@@ -2278,6 +2282,7 @@ jobs:
         run: >-
           bash qemu-boot/test-anyka-majestic.sh --soc ${{ matrix.soc }}
           --codec ${{ matrix.codec || 'h264' }}
+          ${{ matrix.ircut && format('--ircut-gpios {0}', matrix.ircut) || '' }}
           --majestic "$RUNNER_TEMP/majestic-master/majestic-ak3918ev300/majestic"
           --work "$RUNNER_TEMP/anyka"
 

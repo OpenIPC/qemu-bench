@@ -111,12 +111,15 @@ static const AkSoCConfig ak3918ev200_soc = {
     /* 80 pins: SPI0's WP and HOLD are not bonded out (OpenIPC/linux#409) */
     .spi0_no_quad       = true,
     /*
-     * The IR-cut coil on ircut_a 42 / ircut_b 41, as OpenIPC's EV200 device
-     * tree (ak3918en080_v200.dts, Yoosee AK3918EN08V200) names them and the
-     * Yoosee stock firmware's ioremap_ircut=00042 agrees.  Which of the two
-     * takes the filter out is not known; 42 does here.
+     * The IR-cut filter on one pad, 42, held high for night: the
+     * A03AK2H1N_JW_SC1345's, as its owner measured it (OpenIPC/majestic#468:
+     * 42 high swings the filter out and holds it, low lets its spring bring
+     * it back, 41 is not wired), and the one pad the Yoosee stock firmware
+     * names (ioremap_ircut=00042).  OpenIPC's EV200 device tree, from the
+     * SDK board, names two, ircut_a 42 / ircut_b 41: ircut-gpios=42:41 is
+     * that bridge.
      */
-    .ircut_gpio         = { 42, 41 },
+    .ircut_gpio         = { 42, -1 },
 };
 
 /* AnyCloud39EV300: mach-ak39 cpu.c AKCPU_VALUE for all three parts. */
@@ -323,12 +326,14 @@ static void ak_machine_set_ircut_gpios(Object *obj, const char *value,
     AkMachineState *s = AK_MACHINE(obj);
     unsigned a, b;
     char end;
+    int n = sscanf(value, "%u:%u%c", &a, &b, &end);
 
     if (strcmp(value, "none") &&
-        (sscanf(value, "%u:%u%c", &a, &b, &end) != 2 || a >= 96 || b >= 96 ||
-         a == b)) {
-        error_setg(errp, "ircut-gpios: OUT:IN, two different GPIOs 0..95, "
-                   "or none");
+        !(n == 1 && a < 96 && !strchr(value, ':')) &&
+        !(n == 2 && a < 96 && b < 96 && a != b)) {
+        error_setg(errp, "ircut-gpios: PAD (one pad, high for night), "
+                   "OUT:IN (a coil's two sides, two different GPIOs "
+                   "0..95), or none");
         return;
     }
     g_free(s->ircut_gpios);
@@ -823,8 +828,31 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                            qdev_get_gpio_in(irqc, AK_IRQ_USB_DMA));
     }
     sysbus_create_simple("ak-ddrc", AK_DDRC_BASE, NULL);
-    dev = sysbus_create_simple("ak-gpio", AK_GPIO_BASE,
-                               qdev_get_gpio_in(irqc, AK_IRQ_GPIO));
+    /* the IR-cut filter's pads (ak-isp.c), resolved here for ak-gpio too */
+    int ircut[2] = { c->ircut_gpio[0], c->ircut_gpio[1] };
+
+    if (ams->ircut_gpios) {
+        ircut[0] = ircut[1] = 0;
+        if (strcmp(ams->ircut_gpios, "none") &&
+            sscanf(ams->ircut_gpios, "%d:%d", &ircut[0], &ircut[1]) == 1) {
+            ircut[1] = -1;
+        }
+    }
+    bool ircut_single = ircut[1] < 0 && ircut[0] >= 0;
+
+    dev = qdev_new("ak-gpio");
+    /*
+     * A single pad drives the filter's transistor, whose base the board
+     * holds low: until the pad is an output driven high, the filter stays
+     * in.  input-low says so for the pad, and so what it reads as an input.
+     */
+    if (ircut_single && ircut[0] < 64) {
+        qdev_prop_set_uint64(dev, "input-low", 1ULL << ircut[0]);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_GPIO_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       qdev_get_gpio_in(irqc, AK_IRQ_GPIO));
     gpio = dev;
     if (c->flash_cs_gpio >= 0) {
         qdev_connect_gpio_out(dev, c->flash_cs_gpio,
@@ -851,6 +879,8 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         /* /machine/isp, for qom-set /machine/isp light (ak-isp.c) */
         object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
         qdev_prop_set_bit(isp, "ev300", c->isp2_ev300);
+        qdev_prop_set_bit(isp, "ircut-single", ircut_single);
+        qdev_prop_set_bit(isp, "ircut", ircut[0] != ircut[1]);
         if (c->isp_fps) {
             qdev_prop_set_uint32(isp, "fps", c->isp_fps);
         }
@@ -863,19 +893,15 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
                            qdev_get_gpio_in(irqc, AK_IRQ_ISP));
 
-        /* the IR-cut coil, out side then in side (ak-isp.c) */
-        int ircut[2] = { c->ircut_gpio[0], c->ircut_gpio[1] };
-
-        if (ams->ircut_gpios) {
-            ircut[0] = ircut[1] = 0;
-            sscanf(ams->ircut_gpios, "%d:%d", &ircut[0], &ircut[1]);
-        }
+        /* the IR-cut filter: a coil's two sides, or one pad (ak-isp.c) */
         if (ircut[0] != ircut[1]) {
+            int pads = ircut_single ? 1 : 2;
+
             /*
              * An ak-gpio pin drives one line: wiring the coil to a pad that
              * already carries something would cut that off without a word.
              */
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < pads; i++) {
                 if (ircut[i] == reset_gpio && sensor) {
                     error_report("ircut-gpios: GPIO %d is the sensor's "
                                  "reset (sensor-reset)", ircut[i]);
@@ -887,7 +913,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                     exit(1);
                 }
             }
-            for (int i = 0; i < 2; i++) {
+            for (int i = 0; i < pads; i++) {
                 qdev_connect_gpio_out(gpio, ircut[i],
                                       qdev_get_gpio_in_named(isp, "ircut", i));
             }
@@ -1053,9 +1079,9 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "ircut-gpios",
         ak_machine_get_ircut_gpios, ak_machine_set_ircut_gpios);
     object_class_property_set_description(oc, "ircut-gpios",
-        "EV200, AK3918EV300: the GPIOs of the IR-cut filter's coil, the side "
-        "that takes it out then the side that puts it back (EV200 default "
-        "42:41), or none");
+        "EV200, AK3918EV300: the IR-cut filter's GPIOs: PAD, one pad held "
+        "high for night and a spring for day (EV200 default 42), or OUT:IN, "
+        "a coil's two sides (42:41, OpenIPC's EV200 device tree), or none");
 }
 
 static const TypeInfo ak_machine_info = {

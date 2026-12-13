@@ -402,17 +402,26 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
   what is a guess. `qemu/tests/test-ak-isp.py` drives both parts under
   qtest.
-- **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`: two
-  GPIO inputs, `ircut` 0 and 1, are the two sides of the coil bridge. The
-  machine wires them to the pads in `ircut-gpios` (`OUT:IN`). On EV200
-  the default is `42:41`, the `ircut_a` / `ircut_b` of OpenIPC's EV200 device
-  tree (the Yoosee AK3918EN08V200's), which the Yoosee stock firmware's
-  `ioremap_ircut=00042` agrees with; which side takes the filter out is
-  not known, so 42 does. `none` leaves the filter unwired.
-  - **Swinging the filter.** One side high and the other low swings it:
+- **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`, on
+  the GPIO pads the machine's `ircut-gpios` names. It comes in two kinds:
+  - **One pad** (`ircut-gpios=PAD`, `ak-isp`'s `ircut-single`): held high,
+    the filter is out and stays out; low, a spring brings it back. A pulse
+    is two clicks and leaves the filter where it was. There is no coil
+    watchdog, because holding is what this kind is for. The board holds
+    the driver's base low: until the pad is an output driven high, the
+    filter stays in, and as an input the pad reads 0 (the machine sets its
+    bit in `ak-gpio`'s `input-low`). This is the **EV200 default, `42`**.
+    The A03AK2H1N_JW_SC1345's owner measured it: 42 high swings the
+    filter out and holds it, low lets it back, and 41 is not wired. The
+    Yoosee stock firmware names one pad too (`ioremap_ircut=00042`).
+    Majestic drives it with `irCutPin1` alone and holds the level.
+  - **A coil bridge** (`ircut-gpios=OUT:IN`), `ircut` 0 and 1 its two
+    sides: `42:41` is the `ircut_a` / `ircut_b` of OpenIPC's EV200 device
+    tree, from the SDK board. One side high and the other low swings it:
     the OUT side takes it out of the light path (majestic's `irCutPin1`,
     driven at night), the IN side puts it back. Both low is the brake, and
     both high moves nothing.
+  - `none` leaves the filter unwired.
   - **How a pulse is judged.** The pair is judged once per GPIO write:
     `ak-gpio` pulses a `commit` line when every pin of the write is set,
     wired to `ak-isp`'s `ircut-commit`. It raises its lines one at a time,
@@ -434,19 +443,34 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     chroma is mostly washed out and a magenta proportional to the luma
     takes its place. That makes green the smallest channel nearly
     everywhere, which is what majestic WebUI's pin search measures.
-  - **What the search sees.** On the nightly that `gmin` goes from 0.74
-    (filter in) to 1.00 (out). The search calls a hit at a change of 0.25.
-    The 0.74 is high because the test pattern's grey ramp is exactly
-    neutral, and the search counts a tie as green-lowest; a real scene
-    reads a few percent.
+  - **The filter in.** A closed filter leaves neutral surfaces a shade
+    green, a code or two of Cb and Cr below grey, more with the luma, as a
+    daylight colour matrix does. On a camera, green is the smallest channel
+    in a few percent of the pixels with the filter closed. The test
+    pattern's grey ramp, exactly neutral, tied R, G and B instead, and the
+    WebUI's search counts a tie as green-lowest. So its closed-filter
+    baseline read 0.74, and an open filter cleared the search's 0.25 by a
+    hair, or (0.741 -> 0.985) not at all. Only a machine with a filter
+    fitted (`ak-isp`'s `ircut`) gets the cast.
+  - **What the search sees.** On the 2026-12-12 nightly `gmin` goes from
+    0.44 (filter in; the pattern's magenta, red and blue bars are
+    green-lowest in fact) to 0.99 (out). The search calls a hit at a change
+    of 0.25. The search pulses pairs and reads the picture
+    after the pulse, so it finds a bridge, but not a one-pad filter: by
+    then the spring has brought it back.
   - **What 3A sees.** The 3A statistics do not see the cast, so AWB does
     not undo it.
   - **QOM.** `ircut-pos` (`in` / `out`) and `ircut-pulses` read the state.
-  - **The nightly kernel.** Its device tree hands 42 / 41 (and the IR LED
-    on 6, the white LED on 24) to its `anyka,user-gpio` driver. On that
-    kernel majestic cannot drive them: `test-anyka-majestic.sh` fails
-    "the kernel leaves GPIO 42 / 41 to majestic", and `echo 1 >
-    /sys/user-gpio/ircut_a` is the only way to move the filter.
+  - **Kernels before OpenIPC/linux#441.** Nightlies up to 2026-12-11
+    hand 42 / 41 (and the IR LED on 6, the white LED on 24) to their
+    `anyka,user-gpio` driver. On those, majestic cannot drive them:
+    `test-anyka-majestic.sh` fails "the kernel leaves GPIO 42 to
+    majestic", and `/sys/user-gpio/ircut_a` is the only way to move the
+    filter.
+  - **The checks.** `test-anyka-majestic.sh` checks the default (one pad:
+    `irCutPin1` 42 alone holds the filter out at night). With
+    `--ircut-gpios 42:41` it checks the bridge: `irCutPin1/2`, and the
+    search's pair pulse. CI runs both.
 - **The AK3918EV300 camera input** is the HeimVision PE3020-W's
   (`ak3918ev300-heimvision-pe3020w.dts`, OpenIPC/builder#234): the JX-F37
   on I2C 0 at 0x40, its active-low reset on GPIO 79. The sensor model
@@ -642,7 +666,7 @@ job runs it for both:
 
 | `--soc` | Image (latest release) | Machine | Checked |
 |---|---|---|---|
-| `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 / 41 is majestic's to drive, by the pin search and by night mode |
+| `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
