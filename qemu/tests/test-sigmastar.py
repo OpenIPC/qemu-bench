@@ -54,6 +54,10 @@ slots with their card-detect pads and a write by auto-trigger, and the
 encoder firmware's start, command handshake and an encode command
 through its ring to a result block and an H.265 stream.
 
+Mercury6 (ssc359g): the VIF's frame start and its end of active lines as
+two interrupts, the scaler's write DMA (kick, crop, 2:1), and the LDC's
+warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
+
     python3 qemu/tests/test-sigmastar.py [--qemu PATH]
 """
 import re
@@ -1387,6 +1391,101 @@ def b64write(qt, a, data):
 
 def b64read(qt, a, n):
     return base64.b64decode(qt.cmd('b64read 0x%x 0x%x' % (a, n)).split()[1])
+
+
+M6_VIF = riu(0x1304, 0)
+M6_LDC0, M6_LDC1 = riu(0x12F0, 0), riu(0x12F1, 0)
+M6_SCL_IN, M6_SCL_CROP = riu(0x1212, 0), riu(0x1292, 0)
+M6_SCL_OUT = riu(0x1223, 0)
+
+
+def m6_ldc_block(qt, ix, iy, ow, oh, out, delta):
+    pos, dt = 0x00300000, 0x003000A0
+    hdr = [0, 16, 32] + [0xFFFF] * 45 + [0, 16] + [0xFFFF] * 30
+    b64write(qt, DRAM + pos, struct.pack('<80H', *hdr))
+    b64write(qt, DRAM + dt, struct.pack('<2h', *delta) * (16 * 21 * 4))
+    for reg, v in ((0x0B, 64), (0x0C, ix), (0x0D, iy), (0x54, 1),
+                   (0x05, 0x00400000 // 32 & 0xFFFF), (0x06, 0),
+                   (0x10, pos // 32 & 0xFFFF), (0x11, pos // 32 >> 16),
+                   (0x03, dt // 32 & 0xFFFF), (0x04, dt // 32 >> 16)):
+        qt.writew(M6_LDC1 + reg * 4, v)
+    for reg, v in ((0x0F, ow), (0x10, oh), (0x4C, ow), (0x4D, ow),
+                   (0x24, out // 8 & 0xFFFF), (0x25, out // 8 >> 16),
+                   (0x26, (out + 0x10000) // 8 & 0xFFFF),
+                   (0x27, (out + 0x10000) // 8 >> 16)):
+        qt.writew(M6_LDC0 + reg * 4, v)
+    qt.writew(M6_LDC1 + 0x01 * 4, 1)
+    return b64read(qt, DRAM + out, ow * oh)
+
+
+def test_mercury6(qemu, tmp):
+    print('Mercury6 (ssc359g): VIF frame start / end, scaler write DMA, '
+          'LDC warp map')
+    qt = QTest(qemu, 'ssc359g', [])
+    try:
+        def sensor(reg, val):
+            """one GC5623 register over MIIC1, 16-bit address"""
+            i2c = 0x1F223200
+            qt.writew(i2c + 0x00 * 4, 0)
+            qt.writeb(i2c + 0x01 * 4, 1)
+            for v in (0x31 << 1, reg >> 8, reg & 0xFF, val):
+                qt.writew(i2c + 0x02 * 4, v)
+            qt.writeb(i2c + 0x01 * 4 + 1, 1)
+
+        sensor(0x0202, 0x00)                    # exposure: 64 lines
+        sensor(0x0203, 0x40)
+        period = 1000000000 // 30
+        qt.writew(M6_VIF + 0x60 * 4, 0xFFFC)
+        qt.step(period + period // 8)
+        check('VIF: frame start raised at the frame',
+              qt.readw(M6_VIF + 0x70 * 4) & 3, 1)
+        qt.step(period * 7 // 8)
+        check('VIF: frame end at its active lines\' end',
+              qt.readw(M6_VIF + 0x70 * 4) & 3, 3)
+        qt.writew(M6_VIF + 0x6A * 4, 3)
+        check('VIF: cleared', qt.readw(M6_VIF + 0x70 * 4) & 3, 0)
+        qt.writew(M6_VIF + 0x60 * 4, 0xFFFF)
+
+        iw, ih, src, dst = 32, 8, 0x00100000, 0x00200000
+        ramp = bytes((y * 32 + x) & 0xFF for y in range(ih) for x in range(iw))
+        b64write(qt, DRAM + src, ramp)
+        b64write(qt, DRAM + src + 0x10000, bytes(iw * ih // 2))
+        for reg, v in ((0x04, iw), (0x05, ih), (0x30, iw),
+                       (0x08, src >> 4 & 0xFFFF), (0x09, src >> 20),
+                       (0x10, (src + 0x10000) >> 4 & 0xFFFF),
+                       (0x11, (src + 0x10000) >> 20)):
+            qt.writew(M6_SCL_IN + reg * 4, v)
+        for reg, v in ((0x03, 8), (0x04, 23), (0x05, 2), (0x06, 5)):
+            qt.writew(M6_SCL_CROP + reg * 4, v)
+        for reg, v in ((0x04, 8), (0x05, 2), (0x30, 8),
+                       (0x08, dst >> 4 & 0xFFFF), (0x09, dst >> 20),
+                       (0x10, (dst + 0x10000) >> 4 & 0xFFFF),
+                       (0x11, (dst + 0x10000) >> 20)):
+            qt.writew(M6_SCL_OUT + reg * 4, v)
+        qt.writew(M6_SCL_OUT + 0x01 * 4, 1)
+        check('scaler: the kick clears itself',
+              qt.readw(M6_SCL_OUT + 0x01 * 4) & 1, 0)
+        check('scaler: the crop, scaled 2:1',
+              b64read(qt, DRAM + dst, 16),
+              bytes(ramp[(2 + 2 * y) * iw + 8 + 2 * x]
+                    for y in range(2) for x in range(8)))
+
+        ow, oh = 32, 16
+        a = m6_ldc_block(qt, 24, 14, ow, oh, 0x00500000, (0, 0))
+        check('LDC: done after the kick, the kick cleared',
+              (qt.readw(M6_LDC1 + 0x38 * 4) >> 10 & 1,
+               qt.readw(M6_LDC1 + 0x01 * 4) & 1), (1, 0))
+        b = m6_ldc_block(qt, 24, 14, ow, oh, 0x00600000, (0, 8 * 16))
+        c = m6_ldc_block(qt, 24, 14, ow, oh, 0x00700000, (4 * 16, 0))
+        check('LDC: the scene is not flat there', len(set(a)) > 4, True)
+        check('LDC: dx is in 1/16 pixel (+8 columns)',
+              bytes(b[y * ow + x] for y in range(oh) for x in range(ow - 8)),
+              bytes(a[y * ow + x + 8] for y in range(oh)
+                    for x in range(ow - 8)))
+        check('LDC: dy is in 1/16 pixel (+4 rows)',
+              c[:(oh - 4) * ow], a[4 * ow:])
+    finally:
+        qt.close()
 
 
 def test_i3_jpe(qt):
@@ -4960,6 +5059,7 @@ def main():
     test_msc316(args.qemu, tmp)
     test_i3_ive(args.qemu, tmp)
     test_ifado_ive(args.qemu, tmp)
+    test_mercury6(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)
     test_ssc029(args.qemu, tmp)

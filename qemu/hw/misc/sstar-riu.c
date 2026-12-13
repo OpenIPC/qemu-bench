@@ -204,9 +204,9 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
         }
         break;
     case 0x1013:
-        /* infinity6e MMU: its reset's init done */
+        /* infinity6e MMU: its reset's init done, Mercury6's at bit 6 */
         if (s->i6e_mmu && reg == 0x50 && (v & 0x10)) {
-            v |= 0x0080;
+            v |= s->m6_mmu ? 0x0040 : 0x0080;
         }
         break;
     case 0x1659:
@@ -238,18 +238,17 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
             v |= 0x0100;
         }
         break;
-    case 0x0022:
-        /*
-         * OTP2: regs 0x7C-0x7F hold the die's unique ID, low word first.
-         * The SSC375 kernel's msys_read_uuid reads them here (0x1F0045F0),
-         * not at the 0x101F bank of the Ifliegen SDK's Ifado header.
-         * Vendor licences are signed for it, so it is the board's own,
-         * given as uuid=; unset, the fuses read as stored, zero.
-         */
-        if (s->uuid && reg >= 0x7C) {
-            v = s->uuid >> ((reg - 0x7C) * 16);
-        }
-        break;
+    }
+    /*
+     * OTP2: regs 0x7C-0x7F hold the die's unique ID, low word first.
+     * The SSC375 kernel's msys_read_uuid reads them at bank 0x0022
+     * (0x1F0045F0), not at the 0x101F bank of the Ifliegen SDK's Ifado
+     * header; Mercury6's at 0x101F ("uuid-bank").  Vendor licences are
+     * signed for it, so it is the board's own, given as uuid=; unset, the
+     * fuses read as stored, zero.
+     */
+    if (s->uuid && bank == s->uuid_bank && reg >= 0x7C) {
+        v = s->uuid >> ((reg - 0x7C) * 16);
     }
     /*
      * Ifado PADTOP GPIO, one register per pad (pad 58 at reg 0x41, the
@@ -260,7 +259,7 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
      * each transfer; a GPIO output reads what it drives.
      */
     if ((s->gpio_bank && bank == s->gpio_bank) ||
-        (s->iford && bank == 0x003F)) {    /* its PM pads, the same format */
+        (s->pm_gpio && bank == 0x003F)) {  /* PM pads, the same format */
         v &= ~1;
         v |= (v & 0xC) ? 1 : (v >> 1) & 1;
     }
@@ -335,9 +334,14 @@ static int sstar_miu_lookup(SstarRiuState *s, uint64_t a, uint64_t *pa,
         if (!(ctl & 1)) {
             return SSTAR_MIU_PASS;
         }
-        pg = (ctl & 2) ? 18 : 17;
+        if (s->m6_mmu) {
+            pg = 17 + ((ctl >> 1) & 3);
+            region = (ctl >> 7) & 0x1F;
+        } else {
+            pg = (ctl & 2) ? 18 : 17;
+            region = (ctl >> 8) & 0xF;
+        }
         reach = pg + 10;
-        region = (ctl >> 8) & 0xF;
         replace = ctl >> 12;
         *page = pg;
         if ((a >> reach) != region) {
@@ -748,6 +752,7 @@ static const Property sstar_riu_props[] = {
     DEFINE_PROP_BOOL("fcie-ack", SstarRiuState, fcie_ack, false),
     DEFINE_PROP_BOOL("miu-mmu", SstarRiuState, miu_mmu, false),
     DEFINE_PROP_BOOL("i6e-mmu", SstarRiuState, i6e_mmu, false),
+    DEFINE_PROP_BOOL("m6-mmu", SstarRiuState, m6_mmu, false),
     DEFINE_PROP_UINT16("phy-bank", SstarRiuState, phy_bank, 0),
     DEFINE_PROP_UINT32("pad0-addr", SstarRiuState, pad_addr[0], 0),
     DEFINE_PROP_UINT16("pad0-mask", SstarRiuState, pad_mask[0], 0),
@@ -756,7 +761,9 @@ static const Property sstar_riu_props[] = {
     DEFINE_PROP_UINT16("pad1-mask", SstarRiuState, pad_mask[1], 0),
     DEFINE_PROP_UINT16("pad1-level", SstarRiuState, pad_level[1], 0),
     DEFINE_PROP_UINT16("gpio-bank", SstarRiuState, gpio_bank, 0),
+    DEFINE_PROP_BOOL("pm-gpio", SstarRiuState, pm_gpio, false),
     DEFINE_PROP_UINT64("uuid", SstarRiuState, uuid, 0),
+    DEFINE_PROP_UINT16("uuid-bank", SstarRiuState, uuid_bank, 0x0022),
     DEFINE_PROP_STRING("trace", SstarRiuState, trace),
 };
 

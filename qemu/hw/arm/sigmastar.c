@@ -70,6 +70,7 @@
 #define SS_GICV3_REDIST     0x16040000  /* Iford DTS */
 #define SS_CNTFRQ_HZ        6000000     /* arm,armv7-timer clock-frequency */
 #define SS_MIDR_A35         0x411FD040  /* r1p0, __v7_ca35_proc_info */
+#define SS_MIDR_A53         0x410FD034  /* r0p4 */
 /*
  * Iford's Cortex-A32, r0p1 by the A32 TRM's MIDR (part 0xD01).  Its
  * OP-TEE is built for ARMv8 AArch32 and takes locks with LDAEX/STLEX,
@@ -193,6 +194,10 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_I6_SD        50          /* INT_IRQ_SD, INT_IRQ_FCIE */
 #define SS_SPI_I6E_RTC      40          /* INT_IRQ_RTC */
 #define SS_SPI_I6E_MIIC2    44
+#define SS_SPI_M6_UART2     114         /* Mercury6: INT_IRQ_UART_2 */
+#define SS_SPI_M6_ISPSCL    113         /* Mercury6: DTS ispscl */
+#define SS_SPI_M6_SD2       51          /* Mercury6: INT_IRQ_SDIO */
+#define SS_SPI_M6_EMAC1     120         /* Mercury6: INT_IRQ_EMAC_1 */
 #define SS_SPI_I6E_TIMER2   99          /* INT_FIQ_TIMER_2 */
 #define SS_SPI_I6C_RTC      40          /* INT_IRQ_DIG_TOP, the DTS rtcpwc's */
 #define SS_SPI_I6C_UART1    60          /* INT_IRQ_FUART1_28 */
@@ -757,6 +762,33 @@ SS_I6C_SOC(ssc377qe, 256 * MiB, "SSC377QE", SS_RAM_027D);
 SS_I6C_SOC(ssc378de, 128 * MiB, "SSC378DE", SS_RAM_027D);
 SS_I6C_SOC(ssc378qe, 256 * MiB, "SSC378QE", SS_RAM_027D);
 
+/* SSC359G (MSC359G): Mercury6, SSC016A, from an Anjoy MC-D80 NOR */
+static const SsSoCConfig ssc359g_soc = {
+    .desc               = "SigmaStar SSC359G (mercury6, 2x Cortex-A53)",
+    .die                = SS_DIE_MERCURY6,
+    .num_cpus           = 2,
+    .ram_size_default   = 1 * GiB,
+    .chip_id            = 0xF4,
+    .imi_size           = 240 * KiB,
+    .no_i2m_defaults    = true,
+    .defaults           = ss_i6_defaults,
+    .ipc                = true,
+    .flash_jedec        = 0xEF4018,         /* W25Q128 */
+    .sd_bank            = 0x1413,
+    .sd_spi             = SS_SPI_IFORD_SD,
+    .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x00),
+    .sd_cd_bit          = 1 << 0,
+    .sd2_bank           = 0x1410,
+    .sd2_spi            = SS_SPI_M6_SD2,
+    .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x7B),
+    .phy_bank           = 0x1518,
+    .miic               = 3,
+    .miic_sensor_bus    = 1,
+    .miic_sensor2_bus   = 2,
+    .default_sensor     = "gc5623",
+    .gpio_bank          = 0x103E,
+};
+
 #define TYPE_SS_MACHINE MACHINE_TYPE_NAME("sigmastar")
 OBJECT_DECLARE_SIMPLE_TYPE(SsMachineState, SS_MACHINE)
 
@@ -1265,6 +1297,7 @@ static void ss_reset_secondary(ARMCPU *cpu, const struct arm_boot_info *info)
  */
 #define SS_VPA_BASE         0x60000000
 #define SS_VPA_SIZE         (512 * MiB)
+#define SS_M6_MIU_HI        0x100000000ULL
 
 static MemTxResult ss_vpa_read(void *opaque, hwaddr off, uint64_t *data,
                                unsigned size, MemTxAttrs attrs)
@@ -1310,7 +1343,8 @@ static const MemoryRegionOps ss_vpa_ops = {
 /* Iford's generation: a GICv3 and 128 MS_IRQ lines */
 static bool ss_gicv3(const SsSoCConfig *c)
 {
-    return c->die == SS_DIE_IFORD || c->die == SS_DIE_INFINITY6C;
+    return c->die == SS_DIE_IFORD || c->die == SS_DIE_INFINITY6C ||
+           c->die == SS_DIE_MERCURY6;
 }
 
 /* Iford's register map: Iford, and Ifliegen on its GIC-400 */
@@ -1322,14 +1356,16 @@ static bool ss_iford_gen(const SsSoCConfig *c)
 /* 128 MS_IRQ lines from SPI 32, MS_FIQ from 160 */
 static bool ss_wide_intc(const SsSoCConfig *c)
 {
-    return ss_gicv3(c) || c->die == SS_DIE_IFLIEGEN;
+    return c->die == SS_DIE_IFORD || c->die == SS_DIE_INFINITY6C ||
+           c->die == SS_DIE_IFLIEGEN;
 }
 
 /* the infinity6 dies */
 static bool ss_i6(const SsSoCConfig *c)
 {
     return c->die == SS_DIE_INFINITY6 || c->die == SS_DIE_INFINITY6B0 ||
-           c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_INFINITY6C;
+           c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_INFINITY6C ||
+           c->die == SS_DIE_MERCURY6;
 }
 
 /*
@@ -1389,12 +1425,15 @@ static const MemoryRegionOps ss_i6e_window_ops = {
 static qemu_irq ss_spi(DeviceState *gic, DeviceState *intc, int spi)
 {
     /*
-     * SPI 32 up are the main-intc's MS_IRQ and MS_FIQ groups: to 127, and
-     * on Iford, whose first group is twice the size, to 191.
+     * SPI 32 up are the main-intc's MS_IRQ and MS_FIQ groups: to 127, on
+     * Iford, whose first group is twice the size, to 191, and past 127 by
+     * a second bank's lines (Mercury6: to 159).
      */
     if (spi >= 32 &&
         spi < (object_property_get_bool(OBJECT(intc), "iford",
-                                        &error_abort) ? 192 : 128)) {
+                                        &error_abort) ? 192 :
+               128 + object_property_get_uint(OBJECT(intc), "bank2-lines",
+                                              &error_abort))) {
         return qdev_get_gpio_in(intc, spi - 32);
     }
     return qdev_get_gpio_in(gic, spi);
@@ -1428,6 +1467,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
     DeviceState *gic, *intc, *riu, *fsp, *dev, *i3_isp = NULL, *isp0 = NULL;
+    DeviceState *vif = NULL;
     bool nand;
     const SsSniForm *sni;
     const int ncpus = MIN(machine->smp.cpus, c->num_cpus);
@@ -1502,6 +1542,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
          */
         if (c->die == SS_DIE_INFINITY6C) {
             object_property_set_int(o, "midr", SS_MIDR_A35, &error_fatal);
+        } else if (c->die == SS_DIE_MERCURY6) {
+            object_property_set_int(o, "midr", SS_MIDR_A53, &error_fatal);
         } else if (c->die == SS_DIE_IFORD &&
                    !strcmp(machine->cpu_type, ARM_CPU_TYPE_NAME("max"))) {
             object_property_set_int(o, "midr", SS_MIDR_A32, &error_fatal);
@@ -1541,15 +1583,34 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         memory_region_add_subregion(sysmem, SS_VPA_BASE, vpa);
     }
 
-    if (c->die == SS_DIE_INFINITY6E) {
+    if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
         MemoryRegion *win = g_new(MemoryRegion, 1);
 
+        /* Mercury6's 512 KiB pages put region 3 at MIU 0x60000000 */
         memory_region_init_io(win, NULL, &ss_i6e_window_ops, machine,
-                              "sigmastar.miu-mmu", 2 * SS_DRAM_WINDOW -
-                              machine->ram_size + SS_DRAM_WINDOW);
+                              "sigmastar.miu-mmu",
+                              c->die == SS_DIE_MERCURY6 ?
+                              SS_IMI_BASE - SS_DRAM_BASE - machine->ram_size :
+                              2 * SS_DRAM_WINDOW - machine->ram_size +
+                              SS_DRAM_WINDOW);
         memory_region_add_subregion_overlap(sysmem,
                                             SS_DRAM_BASE + machine->ram_size,
                                             win, 1);
+    }
+
+    /* Mercury6's kernel reaches the MIU at CPU 0x1_0000_0000 + MIU too */
+    if (c->die == SS_DIE_MERCURY6) {
+        MemoryRegion *hi = g_new(MemoryRegion, 1);
+        MemoryRegion *hiwin = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(hi, NULL, "sigmastar.miu-hi", machine->ram,
+                                 0, machine->ram_size);
+        memory_region_add_subregion(sysmem, SS_M6_MIU_HI, hi);
+        memory_region_init_io(hiwin, NULL, &ss_i6e_window_ops, machine,
+                              "sigmastar.miu-mmu-hi",
+                              SS_DRAM_ALIASED * 2 - machine->ram_size);
+        memory_region_add_subregion(sysmem,
+                                    SS_M6_MIU_HI + machine->ram_size, hiwin);
     }
 
     memory_region_init_ram(imi, NULL, "sigmastar.imi",
@@ -1569,7 +1630,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         qdev_prop_set_uint32(gic, "revision", 3);
         qdev_prop_set_uint32(gic, "num-cpu", ncpus);
         qdev_prop_set_uint32(gic, "num-irq", SS_GICV3_NUM_IRQ);
-        qdev_prop_set_bit(gic, "has-security-extensions", true);
+        qdev_prop_set_bit(gic, "has-security-extensions",
+                          c->die != SS_DIE_MERCURY6);
         qdev_prop_set_array(gic, "redist-region-count", redist);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gic), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(gic), 0, SS_PERIPHBASE);
@@ -1623,11 +1685,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     qdev_prop_set_bit(riu, "smf-ack", c->smf_ack);
     qdev_prop_set_bit(riu, "infinity3", c->die == SS_DIE_INFINITY3);
     qdev_prop_set_bit(riu, "iford", ss_iford_gen(c));
+    /* Iford's and Mercury6's PM pads: the D80's reset button, PM_GPIO2 */
+    qdev_prop_set_bit(riu, "pm-gpio", ss_iford_gen(c) ||
+                                      c->die == SS_DIE_MERCURY6);
     qdev_prop_set_bit(riu, "miu-bist", ss_i6(c));
     qdev_prop_set_bit(riu, "fcie-ack", ss_i6(c) || c->sd_bank);
     qdev_prop_set_bit(riu, "miu-mmu", ss_iford_gen(c) ||
                                       c->die == SS_DIE_INFINITY6C);
-    qdev_prop_set_bit(riu, "i6e-mmu", c->die == SS_DIE_INFINITY6E);
+    qdev_prop_set_bit(riu, "i6e-mmu", c->die == SS_DIE_INFINITY6E ||
+                                      c->die == SS_DIE_MERCURY6);
+    qdev_prop_set_bit(riu, "m6-mmu", c->die == SS_DIE_MERCURY6);
     qdev_prop_set_uint16(riu, "phy-bank", c->phy_bank);
     /* card detect: input pads, low with a card in */
     if (c->sd_cd_addr) {
@@ -1646,6 +1713,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     sms->gicv3 = ss_gicv3(c);
     qdev_prop_set_uint16(riu, "gpio-bank", c->gpio_bank);
     qdev_prop_set_uint64(riu, "uuid", sms->uuid);
+    if (c->die == SS_DIE_MERCURY6) {
+        qdev_prop_set_uint16(riu, "uuid-bank", 0x101F);
+    }
     if (!c->no_i2m_defaults) {
         sstar_riu_add_defaults(SSTAR_RIU(riu), ss_i2m_defaults);
     }
@@ -1674,10 +1744,17 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 
     intc = qdev_new("sstar-intc");
     qdev_prop_set_bit(intc, "iford", ss_wide_intc(c));
+    if (c->die == SS_DIE_MERCURY6) {
+        qdev_prop_set_uint32(intc, "bank2-lines", 32);
+    }
     object_property_add_child(OBJECT(machine), "intc", OBJECT(intc));
     sysbus_realize_and_unref(SYS_BUS_DEVICE(intc), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(intc), 0, SS_INTC_BASE);
-    for (n = 0; n < (ss_wide_intc(c) ? 160 : 96); n++) {
+    if (c->die == SS_DIE_MERCURY6) {
+        sysbus_mmio_map(SYS_BUS_DEVICE(intc), 1, SSTAR_RIU_ADDR(0x1015, 0));
+    }
+    for (n = 0; n < (ss_wide_intc(c) ? 160 :
+                     c->die == SS_DIE_MERCURY6 ? 128 : 96); n++) {
         qdev_connect_gpio_out(intc, n, qdev_get_gpio_in(gic, 32 + n));
     }
 
@@ -1702,11 +1779,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), n,
                                ss_spi(gic, intc, spi[n]));
         }
-    } else if (c->die == SS_DIE_INFINITY6C) {
-        /* INT_FIQ_TIMER_0, _1, WDT, _2: MS_FIQ from SPI 160 */
+    } else if (c->die == SS_DIE_INFINITY6C || c->die == SS_DIE_MERCURY6) {
+        /* INT_FIQ_TIMER_0, _1, WDT, _2: MS_FIQ from SPI 160, Mercury6's 128 */
         for (n = 0; n < 4; n++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), n,
-                               ss_spi(gic, intc, 160 + n));
+                               ss_spi(gic, intc, (c->die == SS_DIE_MERCURY6 ?
+                                                  128 : 160) + n));
         }
     } else {
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -1753,11 +1831,15 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         static const int ifl_spi[4] = {
             SS_SPI_UART0, SS_SPI_IFL_UART1, SS_SPI_FUART, SS_SPI_UART2,
         };
+        static const int m6_spi[4] = {
+            SS_SPI_UART0, SS_SPI_UART1, SS_SPI_FUART, SS_SPI_M6_UART2,
+        };
         static const int ifl_ur_spi[3] = {
             SS_SPI_IFL_UR0, SS_SPI_IFL_UR1, SS_SPI_IFL_FURDMA,
         };
         bool iford = ss_wide_intc(c);
         const int *uspi = c->die == SS_DIE_INFINITY6C ? i6c_spi :
+                          c->die == SS_DIE_MERCURY6 ? m6_spi :
                           c->die == SS_DIE_IFLIEGEN ? ifl_spi :
                           c->die == SS_DIE_IFORD ? iford_spi : spi;
         const int *urspi = c->die == SS_DIE_INFINITY6C ? i6c_ur_spi :
@@ -2050,7 +2132,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 
     dev = qdev_new("sstar-bdma");
     object_property_set_link(OBJECT(dev), "fsp", OBJECT(fsp), &error_fatal);
-    if (c->die == SS_DIE_INFINITY6E) {
+    if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
         /*
          * The registers hold 32 bits (reg_ch0_dst_a1 is a full word; the
          * IPLs' 12-bit mask is theirs): mi_sys clears buffers in the MMU
@@ -2250,7 +2332,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
      * infinity6 follows 6b0, its VIF at bank 0x1319 and an MFE for encoder.
      */
     if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_INFINITY6B0 ||
-        c->die == SS_DIE_INFINITY6) {
+        c->die == SS_DIE_INFINITY6 || c->die == SS_DIE_MERCURY6) {
         dev = qdev_new("sstar-isp");
         isp0 = dev;
         qdev_prop_set_bit(dev, "gated", true);
@@ -2265,6 +2347,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             qdev_prop_set_uint32(dev, "events0", (1u << 12) | (1u << 1));
         }
         /* infinity6: DrvIspISR, bit 14 frame start, bit 15 process done */
+        /* mercury6: HalIspIsr groups 5, 6 bits 1/4/7/10: sensor frame done */
+        if (c->die == SS_DIE_MERCURY6) {
+            qdev_prop_set_uint32(dev, "groups", 6);
+            qdev_prop_set_uint32(dev, "events4", 0x9 | 0x492);
+            qdev_prop_set_uint32(dev, "events5", 0x492);
+        }
         if (c->die == SS_DIE_INFINITY6) {
             qdev_prop_set_bit(dev, "i6-layout", true);
             qdev_prop_set_uint32(dev, "events0", (1u << 14) | (1u << 15));
@@ -2276,22 +2364,52 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_ISP));
 
-        dev = qdev_new("sstar-vif");
-        qdev_prop_set_bit(dev, "i6e", true);
-        qdev_prop_set_uint32(dev, "fps", 30);
-        /* DrvVif_ISR: bit 0 frame start; frame end bit 5, on infinity6 bit 1 */
-        qdev_prop_set_uint32(dev, "events",
-                             c->die == SS_DIE_INFINITY6 ? 0x03 : 0x21);
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
-                        SSTAR_RIU_ADDR(c->die == SS_DIE_INFINITY6 ? 0x1319 :
-                                       0x1304, 0));
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           ss_spi(gic, intc, SS_SPI_VIF));
+        if (c->die == SS_DIE_MERCURY6) {
+            DeviceState *irq_or = qdev_new(TYPE_OR_IRQ);
+            DeviceState *frame_or = qdev_new(TYPE_OR_IRQ);
+
+            qdev_prop_set_uint16(irq_or, "num-lines", 4);
+            qdev_realize_and_unref(irq_or, NULL, &error_fatal);
+            qdev_connect_gpio_out(irq_or, 0, ss_spi(gic, intc, SS_SPI_VIF));
+            qdev_prop_set_uint16(frame_or, "num-lines", 4);
+            qdev_realize_and_unref(frame_or, NULL, &error_fatal);
+            for (n = 0; n < 4; n++) {
+                dev = qdev_new("sstar-vif");
+                qdev_prop_set_uint32(dev, "fps", 30);
+                qdev_prop_set_bit(dev, "sync", true);
+                /* DrvVif_ITU_TDM_ISR: bit 0 frame start, bit 1 frame end */
+                qdev_prop_set_uint32(dev, "events", 0x1111);
+                qdev_prop_set_uint32(dev, "end-events", 0x2222);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                                SSTAR_RIU_ADDR(0x1304 + n, 0));
+                sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                                   qdev_get_gpio_in(irq_or, n));
+                qdev_connect_gpio_out_named(dev, "frame", 0,
+                                            qdev_get_gpio_in(frame_or, n));
+            }
+            vif = frame_or;
+        } else {
+            dev = qdev_new("sstar-vif");
+            qdev_prop_set_bit(dev, "i6e", true);
+            qdev_prop_set_uint32(dev, "fps", 30);
+            /* DrvVif_ISR: bit 0 frame start; frame end bit 5, i6 bit 1 */
+            qdev_prop_set_uint32(dev, "events",
+                                 c->die == SS_DIE_INFINITY6 ? 0x03 : 0x21);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                            SSTAR_RIU_ADDR(c->die == SS_DIE_INFINITY6 ? 0x1319 :
+                                           0x1304, 0));
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                               ss_spi(gic, intc, SS_SPI_VIF));
+        }
 
         dev = qdev_new("sstar-cmdq");
-        /* infinity6: HAL_CMDQ_Read_Idle_Done, bit 11; bit 12 is an error */
-        if (c->die == SS_DIE_INFINITY6) {
+        /*
+         * infinity6 and Mercury6: HAL_CMDQ_Read_Idle_Done, bit 11; bit 12
+         * is an error, which _HalUtilityReadCmdqStatus waits 1.1 s out
+         */
+        if (c->die == SS_DIE_INFINITY6 || c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -2359,6 +2477,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         } else {
             /* the Wave5 encoder (DTS "sstar,venc", INT_IRQ_MHE) */
             dev = qdev_new("sstar-wave5");
+            qdev_prop_set_bit(dev, "venc3", c->die == SS_DIE_MERCURY6);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F345200);
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -2399,7 +2518,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         DeviceState *or_gate = NULL;
         bool iford = c->die == SS_DIE_IFORD;
         bool ifl = c->die == SS_DIE_IFLIEGEN;
-        bool shared = ss_gicv3(c) || ifl;     /* the OR gate */
+        bool shared = (ss_gicv3(c) && c->die != SS_DIE_MERCURY6) ||
+                      ifl;                      /* the OR gate */
         const char *sensor = sms->sensor ? sms->sensor : c->default_sensor;
         I2CBus *bus[3];
 
@@ -2410,7 +2530,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
                             iford ? iford_base[n] :
                             c->die == SS_DIE_INFINITY6C || ifl ? i6c_base[n] :
-                            c->die == SS_DIE_INFINITY6E ? i6e_base[n] :
+                            c->die == SS_DIE_INFINITY6E ||
+                            c->die == SS_DIE_MERCURY6 ? i6e_base[n] :
                             base[n]);
             if (shared && (ifl ? n > 0 :
                            n < 2 || c->die == SS_DIE_INFINITY6C)) {
@@ -2432,7 +2553,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                    ss_spi(gic, intc,
                                           iford ? iford_spi[n] :
                                           ifl ? ifl_spi[n] :
-                                          c->die == SS_DIE_INFINITY6E ?
+                                          c->die == SS_DIE_INFINITY6E ||
+                                          c->die == SS_DIE_MERCURY6 ?
                                           i6e_spi[n] : spi[n]));
             }
             bus[n] = I2C_BUS(qdev_get_child_bus(dev, "i2c"));
@@ -2451,6 +2573,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
 
         dev = image_sensor_create(bus[c->miic_sensor_bus], sensor);
+        if (dev && c->miic_sensor2_bus) {
+            image_sensor_create(bus[c->miic_sensor2_bus], sensor);
+        }
         /*
          * infinity6c's ISP takes its window from the sensor: the IMX335
          * gives the one its mode registers set
@@ -2497,18 +2622,48 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
          */
         if (dev && (c->die == SS_DIE_INFINITY6E ||
                     c->die == SS_DIE_INFINITY6B0 ||
-                    c->die == SS_DIE_INFINITY6)) {
+                    c->die == SS_DIE_INFINITY6 ||
+                    c->die == SS_DIE_MERCURY6)) {
             DeviceState *scl = qdev_new("sstar-i6e-scl");
             DeviceState *pipe = qdev_new("sstar-iford-isp");
 
             qdev_prop_set_bit(pipe, "sensor-window", true);
             qdev_prop_set_bit(pipe, "ae-grid-32", true);
+            qdev_prop_set_bit(pipe, "ispscl", c->die == SS_DIE_MERCURY6);
+            qdev_prop_set_bit(pipe, "m6-di", c->die == SS_DIE_MERCURY6);
+            /* mercury6: two sensors (VIF devs 0 and 8), LDC stitches them */
+            if (c->die == SS_DIE_MERCURY6) {
+                qdev_prop_set_uint32(pipe, "views", 2);
+                qdev_prop_set_uint32(pipe, "overlap", 152);
+            }
             object_property_set_link(OBJECT(pipe), "sensor", OBJECT(dev),
                                      &error_fatal);
             object_property_set_link(OBJECT(pipe), "riu", OBJECT(riu),
                                      &error_fatal);
             object_property_add_child(OBJECT(machine), "isp", OBJECT(pipe));
             sysbus_realize_and_unref(SYS_BUS_DEVICE(pipe), &error_fatal);
+            if (c->die == SS_DIE_MERCURY6) {
+                sysbus_mmio_map(SYS_BUS_DEVICE(pipe), 1,
+                                SSTAR_RIU_ADDR(0x1342, 0));
+                sysbus_connect_irq(SYS_BUS_DEVICE(pipe), 0,
+                                   ss_spi(gic, intc, SS_SPI_M6_ISPSCL));
+                qdev_connect_gpio_out(vif, 0,
+                    qdev_get_gpio_in_named(pipe, "vif-frame", 0));
+
+                /* LDC (DTS "sstar,ldc") and the scaler's write DMAs */
+                DeviceState *m6 = qdev_new("sstar-m6-ldc");
+                object_property_set_link(OBJECT(m6), "isp", OBJECT(pipe),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(m6), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(m6), 0,
+                                SSTAR_RIU_ADDR(0x12F0, 0));
+                m6 = qdev_new("sstar-m6-scl");
+                object_property_set_link(OBJECT(m6), "riu", OBJECT(riu),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(m6), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(m6), 0,
+                                SSTAR_RIU_ADDR(0x1223, 0));
+            }
             object_property_set_link(OBJECT(scl), "isp", OBJECT(pipe),
                                      &error_fatal);
             object_property_set_link(OBJECT(scl), "riu", OBJECT(riu),
@@ -2552,6 +2707,17 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        ss_spi(gic, intc, ss_wide_intc(c) ?
                               SS_SPI_IFORD_EMAC : SS_SPI_EMAC));
+
+    /* Mercury6's second EMAC (DTS emac1), with no PHY on its MDIO */
+    if (c->die == SS_DIE_MERCURY6) {
+        dev = qdev_new("sstar-emac");
+        qemu_configure_nic_device(dev, true, NULL);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F2A2800);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0x1F345A00);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_M6_EMAC1));
+    }
 
     /*
      * The bus masters' view of memory (sstar_ahci_sata_bus_address()):
@@ -2836,7 +3002,8 @@ type_init(ss_machine_register_types)
         mc->default_cpus = config.num_cpus;                          \
         /* "max" is ARMv8 AArch32: userland built for the A35 needs it */ \
         if (config.die == SS_DIE_INFINITY6C ||                       \
-            config.die == SS_DIE_IFORD) {                            \
+            config.die == SS_DIE_IFORD ||                            \
+            config.die == SS_DIE_MERCURY6) {                         \
             mc->default_cpu_type = ARM_CPU_TYPE_NAME("max");         \
         }                                                            \
     }                                                                \
@@ -2847,6 +3014,7 @@ type_init(ss_machine_register_types)
 DEFINE_SS_MACHINE("ssr621q", ssr621q, ssr621q_soc)
 DEFINE_SS_MACHINE("ssc375", ssc375, ssc375_soc)
 DEFINE_SS_MACHINE("ssc373", ssc373, ssc373_soc)
+DEFINE_SS_MACHINE("ssc359g", ssc359g, ssc359g_soc)
 DEFINE_SS_MACHINE("ssd202d", ssd202d, ssd202d_soc)
 DEFINE_SS_MACHINE("ssd201", ssd201, ssd201_soc)
 DEFINE_SS_MACHINE("msc313e", msc313e, msc313e_soc)

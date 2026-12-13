@@ -170,6 +170,7 @@ jobs:
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^msc313e '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssc375 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssc373 '
+          ./qemu-src/build/qemu-system-arm -machine help | grep -E '^ssc359g '
           # Novatek NT9856x (hw/arm/novatek.c)
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^nt98562 '
           ./qemu-src/build/qemu-system-arm -machine help | grep -E '^nt98566 '

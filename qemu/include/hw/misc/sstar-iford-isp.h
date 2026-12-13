@@ -23,4 +23,12 @@ void sstar_iford_isp_frame(Object *isp);
 void sstar_iford_isp_picture(Object *isp, const uint8_t **y,
                              const uint8_t **uv, int *w, int *h);
 
+/* The same for sensor @view of a pipe with "views" sensors on one scene. */
+void sstar_iford_isp_view(Object *isp, int view, const uint8_t **y,
+                          const uint8_t **uv, int *w, int *h);
+
+/* Sensor @view's lens: each @gw x @gh cell's panorama (X, Y) in [0, 1] */
+void sstar_iford_isp_set_lens(Object *isp, int view, int gw, int gh,
+                              double aspect, const float *xy);
+
 #endif

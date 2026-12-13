@@ -1,4 +1,4 @@
-# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `msc313e`, `ssc029`, `ssc034`, infinity6 dies)
+# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `ssc373`, `ssc359g`, `msc313e`, `ssc029`, `ssc034`, infinity6 dies)
 
 SigmaStar's (formerly MStar's) Cortex-A7 SoCs share one memory map whatever
 the family: DRAM (the MIU0 window) at `0x20000000`, the SPI NOR read window at
@@ -27,6 +27,7 @@ from there too.
 | `ssd201` | infinity2m | 2× Cortex-A7 | 64 MiB | `0x1D` | `0xF0` | — |
 | `ssc375` | Ifado | 1× Cortex-A7 | 128 MiB | `0x15` | `0xF0`¹ | IPL → U-Boot → DHBoot → kernel → rootfs |
 | `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x10` (unknown) | `0xF0` | IPL → U-Boot → kernel → app, RTSP, H.265 |
+| `ssc359g` | Mercury6 | 2× Cortex-A53 (`max` here) | 1 GiB | — | `0xF4`⁶ | IPL → U-Boot → kernel → app, two sensors stitched by the LDC, RTSP H.265 |
 | `msc313e` | infinity3 | 1× Cortex-A7 | 64 MiB | — | `0xC2` | IPL → U-Boot → kernel → shell |
 | `msc316dc`, `msc316dm` | infinity3 | 1× Cortex-A7 | 128 MiB | — | `0xC2` | IPL → OpenIPC U-Boot: flash, environment, network, SD |
 | `ssc029` | Iford | 2× Cortex-A32 (`max` here)² | 128 MiB | `0`³ | `0xF0`³ | IPL → U-Boot → kernel → shell, SDK `preview` to RTSP H.264, Ethernet, SD, USB; no AE |
@@ -69,6 +70,9 @@ Iford entry, so `0xF0` remains a placeholder.
 Each default is the one profile that matches the part's DRAM size in the SDK
 (`ssc034a.128.qfn128`, `ssc034b.64.qfn88`). Nothing in the boot chain reads the
 chip ID, so `0xF0` is a placeholder.
+
+⁶ A placeholder: nothing in the boot chain checks it. See
+[SSC359G](#ssc359g-mercury6).
 
 The SSR621Q is the infinity2m die in Xiongmai's 4/8/16-channel NVRs, with
 SATA, HDMI and the video decoder bonded out. Its IPL reads the bond strap to
@@ -1129,6 +1133,93 @@ qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
   that decodes on the host; RTSP answers on 554 (Digest), HTTP on 80.
 - **Open.** The audio algorithms (AEC, APC) refuse the chip ("Unexpected
   IC version").
+
+## SSC359G (Mercury6)
+
+Source: the 16 MiB NOR of an Anjoy MC-D80, a dual-sensor 180° camera
+(DTB `SSC016A`, IPL `a0090c8`, U-Boot 2015.01, Linux 4.9.227 from the
+Maruko/Mercury6 SDK). Two GC5623 sensors (2304x1944, I2C1 and I2C2, 7-bit
+`0x31`) feed one MIPI group; the LDC stitches them into a 4352x1952
+panorama that the scaler crops to 4096x1944 for the main H.265 stream and
+scales to 1024x480 and 800x480. The dump is an owner's and is not in CI.
+The guest writes to its flash file, so boot a copy:
+
+```
+cp dump.bin cam.bin
+qemu-system-arm -M ssc359g,flash-file=cam.bin -icount shift=0,sleep=off \
+    -serial mon:stdio \
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp:127.0.0.1:8554-192.168.1.13:554
+```
+
+`-icount` is needed: without it the VIF clock is real time, the two
+sensors' pictures cannot be drawn at 30 fps on a host CPU, and the
+driver's sensor monitor reports "Sensor is abnormal" and restarts the
+pipeline. With `sleep=off` idle guest time costs no wall time; the
+pipeline runs at 29.9 fps of guest time and about 8 fps of wall time on a
+recent x86 core (`sleep=on`: about 6).
+
+- **CPU and interrupts.** Two Cortex-A53 in AArch32 (`max` with MIDR
+  `0x410FD034`: the kernel's `__v7_setup` leaves cores outside its table
+  Secure), GICv3 without security extensions. MS_IRQ runs to SPI 127
+  over two banks: `0x1009` for 0-63 and `0x1015` for 64-95, the same
+  registers (`sstar-intc` `bank2-lines`); MS_FIQ from SPI 128.
+- **Memory.** 1 GiB (`mmap.ini`); the stock `LX_MEM` gives Linux 512 MiB
+  and MI_SYS logs the mismatch, which is the vendor's. Mercury6's MMU
+  pages are 512 KiB, so region 3 is at MIU `0x60000000`; the LPAE kernel
+  also reaches the MIU at CPU `0x1_0000_0000` + MIU, which `mi_ldc`'s
+  table buffer uses.
+- **Peripherals.** Plain 8250 UARTs (SPI 66, 67, 79, 114), I2C at
+  `0x1F223000`/`200`/`400`, SDIO bank `0x1413` and FCIE bank `0x1410`,
+  EMAC0 as infinity6c's and an EMAC1 without a PHY. The FSP writes its
+  outside length as is (no infinity6c `+1`). The reset button is
+  `PAD_PM_GPIO2` in the PM pad bank `0x003F`; it reads released (high),
+  or the application factory-resets and reboots after 3 s.
+- **VIF.** `DrvVif_ITU_TDM_ISR` (SPI 89): channel groups in banks
+  `0x1304`-`0x1307`, four bits a channel, mask `0x60`, clear `0x6A`,
+  status `0x70`. Bit 0 is the frame start and bit 1 VREF falling, the end
+  of the active lines (`sstar-vif` `end-events`): mhal completes a ring
+  buffer at the start and queues the next at the end, and `mi_vif` keeps
+  only two buffers in flight, so raising both together dropped every
+  other frame. Each ring entry carries a second address that programs
+  sensor 2's DMA: VIF dev 8 has no buffers of its own, and its row in
+  `/proc/mi_modules/mi_vif/mi_vif0` reads 0 fps by design. Fences: set /
+  get at `0x18`/`0x19`, `0x1A`/`0x1B`, `0x38`/`0x39`, `0x3A`/`0x3B` in
+  banks `0x1308` and `0x130B`; a buffer is done once the next is queued.
+- **ISP.** The sensor-frame-done bits are ISP top status groups 5 and 6
+  (bits 1, 4, 7, 10 a pipe), where mhal applies shutter and gain from its
+  work queue; without them the queue fills ("Add ShutterGain WQ fail").
+  `sstar-iford-isp` draws both sensors (`views`) every VIF frame, each
+  through the lens the LDC's calibration describes (below).
+- **LDC** (`sstar-m6-ldc`, banks `0x12F0`/`0x12F1`, SPI 107): a frame is
+  12 blocks, each a CMDQ kick of `0x12F1:01` bit 0, done at `0x12F1:38`
+  bit 10. Input block at `0x12F1:0C`-`0F`, view (32-byte units) at
+  `05`/`06`, pitch `0B`; output size at `0x12F0:0F`/`10`, Y and UV
+  (8-byte units) at `24`-`27`, pitches `4C`/`4D`; `0x12F1:54` counts
+  frames. The warp map (`HAL_LDC_SetBlockAttrEx`): a POS table at
+  `0x12F1:10`/`11` (160 bytes: 48 output-grid columns, every 16 px, then
+  32 rows: 0, 48, then every 64) and a DELTA table at `03`/`04` (the POS
+  table + `0xA0`): 16-byte records of four signed (dy, dx) pairs in 1/16
+  pixel, record k of row pair g holding grid points (2k+1, 2g+1),
+  (2k, 2g+1), (2k+1, 2g), (2k, 2g), 21 records a row pair. Output pixel
+  (u, v) of a block reads its sensor at (ix + u + dx/16, iy + v + dy/16),
+  the deltas interpolated bilinearly. Sensor B's view is sensor A's +
+  2304x1944; its last block wraps to B's left edge and lands in the
+  columns the scaler crops. From the first whole frame the model inverts
+  the maps into each sensor's lens, so the sensors see fisheye pictures
+  and the stitched panorama comes out straight.
+- **Scaler.** `sstar-m6-scl`: the write DMAs of banks `0x1223`-`0x1225`
+  (reg 1 bit 0 kicks, size `04`/`05`, Y `08`/`09`, UV `10`/`11`, stride
+  `30`) from the input in bank `0x1212` and the crop in `0x1292`. The
+  CMDQ's idle is bit 11 alone, as on infinity6: with bit 12 also taken
+  as idle, `mi_scl` waited 1.1 s per frame.
+- **Encoder.** The Wave5 as `venc3` (`mhal` `codec3_*`): direct
+  `ENC_PIC` commands, done instances posted as slots (byte n the
+  instance, bit 24+n valid) in `0x1E4`/`0x1E8`/`0x1F0`/`0x1FC`, header or
+  picture from `0x164` bit 1. BUSY clears once a command is taken; a
+  picture completes at about 300 Mpixel/s (26 ms for 4096x1944), coded
+  with the full residual on a worker thread meanwhile.
+- **Open.** The chip ID (`0xF4`) is a placeholder; the audio path is not
+  checked.
 
 ## MSC313E (infinity3)
 

@@ -70,6 +70,12 @@
  * last, scaled by nearest neighbour; a high half of 0x0000 names no
  * neighbours (wave5_cascaded()).
  *
+ * Mercury6's driver ("venc3": mhal.ko codec_irq_handler) issues pictures
+ * directly but reads the done register as infinity6c's does, in up to three
+ * slots: instance in byte n, bit 24 + n valid; the host writes back what is
+ * left.  It sets no option for a picture: the code option (0x164) tells,
+ * bit 1 encoding the picture itself, which Wave5VpuEncGetHeader leaves out.
+ *
  * The bitstream comes from hevc-enc.c: VPS, SPS and PPS for headers, IDR
  * and TRAIL_R pictures for the rest, against the stream's own reconstructed
  * picture.  The instance register's high half is the codec, 3 for AVC, seen
@@ -87,6 +93,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/thread.h"
+#include "qemu/queue.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
@@ -179,6 +187,19 @@ typedef struct Wave5Inst {
     uint32_t pic_w, pic_h;
 } Wave5Inst;
 
+/* venc3: a picture the encoder thread codes while the guest runs on */
+typedef struct Wave5Job {
+    QSIMPLEQ_ENTRY(Wave5Job) todo;
+    QSIMPLEQ_ENTRY(Wave5Job) order;
+    Wave5Inst *in;
+    HevcEncParams prm;
+    HevcEncRef *ref;
+    uint32_t w, h, width, height, poc, ys, cs, bs;
+    bool p, done;
+    uint8_t *y, *uv, *out;
+    size_t cap, n;
+} Wave5Job;
+
 struct SstarWave5State {
     SysBusDevice parent_obj;
 
@@ -189,6 +210,13 @@ struct SstarWave5State {
     uint32_t regs[WAVE5_SIZE / 4];
     uint32_t pending_reason;
     uint32_t pending_inst;
+    uint32_t queue[WAVE5_INSTANCES][2];   /* venc3: accepted, reason / inst */
+    uint32_t queued;
+    QemuThread worker;
+    QemuMutex job_lock;
+    QemuCond job_cond;
+    QSIMPLEQ_HEAD(, Wave5Job) jobs_todo;
+    QSIMPLEQ_HEAD(, Wave5Job) jobs;
     Wave5Inst inst[WAVE5_INSTANCES];
     uint32_t mem_base;
     uint32_t fw_version;
@@ -200,6 +228,7 @@ struct SstarWave5State {
     bool done_unacked;          /* a queued picture's done, not taken */
     uint32_t done_inst;         /* whose it is */
     bool trace;
+    bool venc3;
 };
 
 static void wave5_mem(SstarWave5State *s, uint64_t miu, void *buf, size_t len,
@@ -249,6 +278,120 @@ static void wave5_dump(SstarWave5State *s)
     wave5_mem(s, in->dump, page, sizeof(page), true);
 }
 
+static void wave5_post_inst(SstarWave5State *s, uint32_t inst)
+{
+    uint32_t *r = wave5_reg(s, R_DONE_INST);
+    int n;
+
+    for (n = 0; n < 3; n++) {
+        if (!(*r & 1u << (24 + n))) {
+            *r = (*r & ~(0xFFu << (8 * n))) | inst << (8 * n) | 1u << (24 + n);
+            return;
+        }
+    }
+}
+
+static void *wave5_worker(void *opaque)
+{
+    SstarWave5State *s = opaque;
+
+    for (;;) {
+        Wave5Job *j;
+
+        qemu_mutex_lock(&s->job_lock);
+        while (QSIMPLEQ_EMPTY(&s->jobs_todo)) {
+            qemu_cond_wait(&s->job_cond, &s->job_lock);
+        }
+        j = QSIMPLEQ_FIRST(&s->jobs_todo);
+        QSIMPLEQ_REMOVE_HEAD(&s->jobs_todo, todo);
+        qemu_mutex_unlock(&s->job_lock);
+
+        j->n = hevc_enc_frame(&j->prm, j->w, j->h, WAVE5_QP, j->p, j->poc,
+                              j->ref, j->ref, j->y, j->width, j->height,
+                              j->ys, j->uv, j->cs, j->out, j->cap);
+
+        qemu_mutex_lock(&s->job_lock);
+        j->done = true;
+        qemu_cond_broadcast(&s->job_cond);
+        qemu_mutex_unlock(&s->job_lock);
+    }
+    return NULL;
+}
+
+static void wave5_job_free(Wave5Job *j)
+{
+    g_free(j->y);
+    g_free(j->uv);
+    g_free(j->out);
+    g_free(j);
+}
+
+/* @in's oldest picture, waited for and put in its bitstream buffer */
+static void wave5_job_finish(SstarWave5State *s, Wave5Inst *in)
+{
+    Wave5Job *j;
+
+    QSIMPLEQ_FOREACH(j, &s->jobs, order) {
+        if (j->in == in) {
+            break;
+        }
+    }
+    if (!j) {
+        return;
+    }
+    qemu_mutex_lock(&s->job_lock);
+    while (!j->done) {
+        qemu_cond_wait(&s->job_cond, &s->job_lock);
+    }
+    qemu_mutex_unlock(&s->job_lock);
+    QSIMPLEQ_REMOVE(&s->jobs, j, Wave5Job, order);
+    in->bytes = MIN(j->n, j->cap);
+    in->bs = j->bs;
+    wave5_mem(s, j->bs, j->out, in->bytes, true);
+    wave5_job_free(j);
+}
+
+/* @in's pictures (all, for NULL) dropped, waited for if being coded */
+static void wave5_jobs_drain(SstarWave5State *s, Wave5Inst *in)
+{
+    Wave5Job *j, *next, *t;
+
+    if (!s->venc3) {
+        return;
+    }
+    qemu_mutex_lock(&s->job_lock);
+    QSIMPLEQ_FOREACH_SAFE(j, &s->jobs, order, next) {
+        if (in && j->in != in) {
+            continue;
+        }
+        QSIMPLEQ_FOREACH(t, &s->jobs_todo, todo) {
+            if (t == j) {
+                break;
+            }
+        }
+        if (t) {
+            QSIMPLEQ_REMOVE(&s->jobs_todo, j, Wave5Job, todo);
+        }
+        while (!t && !j->done) {
+            qemu_cond_wait(&s->job_cond, &s->job_lock);
+        }
+        QSIMPLEQ_REMOVE(&s->jobs, j, Wave5Job, order);
+        wave5_job_free(j);
+    }
+    qemu_mutex_unlock(&s->job_lock);
+}
+
+/* venc3 codes about 300 Mpixel/s: a 4096x1944 picture in most of a frame */
+static int64_t wave5_pic_ns(SstarWave5State *s, uint32_t inst)
+{
+    Wave5Inst *in = &s->inst[inst % WAVE5_INSTANCES];
+
+    if (!s->venc3) {
+        return SCALE_MS * 5;
+    }
+    return MAX(SCALE_MS, (int64_t)in->width * in->height * 10 / 3);
+}
+
 static void wave5_done(void *opaque)
 {
     SstarWave5State *s = opaque;
@@ -261,6 +404,18 @@ static void wave5_done(void *opaque)
         s->done_unacked = !!(*wave5_reg(s, R_INT_ENABLE) &
                              s->pending_reason);
         s->done_inst = s->pending_inst;
+    } else if (s->venc3) {
+        wave5_job_finish(s, &s->inst[s->pending_inst]);
+        wave5_post_inst(s, s->pending_inst);
+        wave5_finish(s, s->pending_reason);
+        if (s->queued) {
+            s->pending_reason = s->queue[0][0];
+            s->pending_inst = s->queue[0][1];
+            memmove(s->queue, s->queue[1], --s->queued * sizeof(s->queue[0]));
+            timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      wave5_pic_ns(s, s->pending_inst));
+        }
+        return;
     } else {
         *wave5_reg(s, R_DONE_INST) |= 1u << s->pending_inst;
     }
@@ -480,6 +635,31 @@ static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers)
         memset(uv, 0x80, w * h / 2);
         n = hevc_enc_frame(&hevc_params_ctb32_sao, w, h, WAVE5_QP, false, 0,
                            NULL, NULL, y, w, h, ys, uv, cs, out, cap);
+    } else if (s->venc3 && !s->cq_busy) {
+        Wave5Job *j = g_new0(Wave5Job, 1);
+
+        j->in = in;
+        j->prm = hevc_params_ctb32_sao;
+        j->prm.intra_ac = true;
+        j->ref = in->ref;
+        j->w = w;
+        j->h = h;
+        j->width = in->width;
+        j->height = in->height;
+        j->p = !idr;
+        j->poc = in->poc;
+        j->bs = bs;
+        j->cap = cap;
+        j->out = g_steal_pointer(&out);
+        wave5_source(s, in, &j->y, &j->uv, &j->ys, &j->cs);
+        qemu_mutex_lock(&s->job_lock);
+        QSIMPLEQ_INSERT_TAIL(&s->jobs, j, order);
+        QSIMPLEQ_INSERT_TAIL(&s->jobs_todo, j, todo);
+        qemu_cond_signal(&s->job_cond);
+        qemu_mutex_unlock(&s->job_lock);
+        in->pics++;
+        in->poc++;
+        return 0;
     } else {
         wave5_source(s, in, &y, &uv, &ys, &cs);
         n = hevc_enc_frame(&hevc_params_ctb32_sao, w, h, WAVE5_QP, !idr,
@@ -565,11 +745,13 @@ static void wave5_command(SstarWave5State *s)
         s->done_unacked = false;
         break;
     case CMD_CREATE:
+        wave5_jobs_drain(s, in);
         wave5_inst_clear(in);
         in->dump = *wave5_reg(s, R_CQ_DUMP);
         in->avc = *wave5_reg(s, R_INSTANCE) >> 16 == WAVE5_CODEC_AVC;
         break;
     case CMD_DESTROY:
+        wave5_jobs_drain(s, in);
         wave5_inst_clear(in);
         break;
     case CMD_SET_PARAM:
@@ -590,9 +772,16 @@ static void wave5_command(SstarWave5State *s)
         break;
     case CMD_ENC_PIC:
         /* option: 0x10 Wave5VpuEncGetHeader, 0x02 Wave5VpuEncode */
+        if (s->venc3 && timer_pending(s->done) &&
+            s->queued >= WAVE5_INSTANCES) {
+            *wave5_reg(s, R_SUCCESS) = 0;
+            *wave5_reg(s, R_FAIL) = 1;
+            *wave5_reg(s, R_BUSY) = 0;
+            return;
+        }
         in->last = cmd;
         in->bs = *wave5_reg(s, R_BS_START);
-        if (opt == 0x10) {
+        if (s->venc3 ? !(*wave5_reg(s, 0x164) & 2) : opt == 0x10) {
             in->idr = true;
             in->bytes = wave5_encode(s, in, true);
         } else {
@@ -619,11 +808,20 @@ static void wave5_command(SstarWave5State *s)
     }
 
     /* a picture takes a frame's time; everything else is at once */
-    if (cmd == CMD_ENC_PIC) {
+    if (cmd == CMD_ENC_PIC && s->venc3 && timer_pending(s->done)) {
+        if (s->queued < WAVE5_INSTANCES) {
+            s->queue[s->queued][0] = reason;
+            s->queue[s->queued++][1] = id % WAVE5_INSTANCES;
+        }
+        *wave5_reg(s, R_BUSY) = 0;
+    } else if (cmd == CMD_ENC_PIC) {
         s->pending_reason = reason;
         s->pending_inst = id % WAVE5_INSTANCES;
         timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  SCALE_MS * 5);
+                  wave5_pic_ns(s, s->pending_inst));
+        if (s->venc3) {
+            *wave5_reg(s, R_BUSY) = 0;
+        }
     } else {
         wave5_finish(s, reason);
     }
@@ -755,6 +953,9 @@ static void sstar_wave5_reset(DeviceState *dev)
     SstarWave5State *s = SSTAR_WAVE5(dev);
     int i;
 
+    timer_del(s->done);
+    s->queued = 0;
+    wave5_jobs_drain(s, NULL);
     memset(s->regs, 0, sizeof(s->regs));
     for (i = 0; i < WAVE5_INSTANCES; i++) {
         wave5_inst_clear(&s->inst[i]);
@@ -763,7 +964,6 @@ static void sstar_wave5_reset(DeviceState *dev)
     s->done_unacked = false;
     s->done_inst = 0;
     s->cq_busy = false;
-    timer_del(s->done);
     qemu_set_irq(s->irq, 0);
 }
 
@@ -772,6 +972,14 @@ static void sstar_wave5_realize(DeviceState *dev, Error **errp)
     SstarWave5State *s = SSTAR_WAVE5(dev);
 
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, wave5_done, s);
+    QSIMPLEQ_INIT(&s->jobs);
+    QSIMPLEQ_INIT(&s->jobs_todo);
+    if (s->venc3) {
+        qemu_mutex_init(&s->job_lock);
+        qemu_cond_init(&s->job_cond);
+        qemu_thread_create(&s->worker, "wave5-enc", wave5_worker, s,
+                           QEMU_THREAD_DETACHED);
+    }
 }
 
 static void sstar_wave5_init(Object *obj)
@@ -789,6 +997,7 @@ static const Property sstar_wave5_props[] = {
     DEFINE_PROP_UINT32("fw-version", SstarWave5State, fw_version,
                        WAVE5_FW_VERSION),
     DEFINE_PROP_BOOL("trace", SstarWave5State, trace, false),
+    DEFINE_PROP_BOOL("venc3", SstarWave5State, venc3, false),
 };
 
 /* The instances' queues and pictures are host state: refuse, do not lose them */

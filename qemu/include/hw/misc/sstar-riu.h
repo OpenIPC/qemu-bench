@@ -45,13 +45,16 @@ struct SstarRiuState {
     bool fcie_ack;              /* bank 0x1413's FCIE soft reset, as on Iford */
     bool miu_mmu;
     bool i6e_mmu;               /* the MIU MMU in bank 0x1013 */
+    bool m6_mmu;                /* Mercury6: 5-bit region, 512 KiB pages */
     uint16_t phy_bank;          /* ALBANY0 at another bank than 0x0031 */
     uint32_t pad_addr[2];       /* input pads: the bits under mask read level */
     uint16_t pad_mask[2];
     uint16_t pad_level[2];
     uint16_t mmu[4096];         /* Iford's MIU MMU */
     uint16_t gpio_bank;         /* Ifado PADTOP GPIO: input levels */
+    bool pm_gpio;               /* bank 0x003F's PM pads in that format */
     uint64_t uuid;              /* OTP2 0x7C-0x7F, the die's unique ID */
+    uint16_t uuid_bank;         /* OTP2's bank */
     /* tables of reset values, each ended by a zero address */
     const SstarRegDefault *defaults[SSTAR_RIU_MAX_DEFAULTS];
     uint32_t num_defaults;

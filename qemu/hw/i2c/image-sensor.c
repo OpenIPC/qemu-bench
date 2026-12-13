@@ -89,6 +89,7 @@ static const ImageSensorSpec image_sensors[] = {
     GC16("gc2093", 0x37, 0x2093),
     GC16("gc4653", 0x29, 0x4653),
     GC16("gc4663", 0x29, 0x4653),
+    { "gc5623", GALAXYCORE, 0x31, 0x5623, 0x03F2, true },
 
     /* SmartSens */
     /* OpenIPC's Anyka EV200 driver (sensor_sc1345.c), which programs the
