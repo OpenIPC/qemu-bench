@@ -243,11 +243,12 @@ still takes a whole host core. The first login asks the camera's owner to accept
 DDR size in Mbit (0x334), the NOR boot strap (0x330). The DDR size, the
 V200 chip info (0x33C) and the eFuse trims a loader copies (0x340-0x348,
 0x364) take a write only while their bit in 0x32C is set (1, 3, 4, 5, 6,
-13), as the FH885xV200 and FH865x ramboots write them. They come out of
-reset filled, as the loader QEMU stands in for leaves them (`-kernel`, or
-a ramboot QEMU skips), except on FH885xV200 when the boot ROM starts
-U-Boot itself, with no ramboot: then they are 0, as on the chip, and
-U-Boot has to fill them (OpenIPC/u-boot#337). The V200 machines' package
+13), as the FH885xV200 and FH865x ramboots write them. The DDR size and
+the chip info come out of reset filled, as the loader QEMU stands in for
+leaves them (`-kernel`, or a ramboot QEMU skips), except on FH885xV200
+when the boot ROM starts U-Boot itself, with no ramboot: then they are 0,
+as on the chip, and U-Boot has to fill them (OpenIPC/u-boot#337). The trim
+words start at 0, what a blank eFuse gives. The V200 machines' package
 IDs (0x004) are their DDR scripts' (0x7850F, 0x7850B, 0x78507). The block resets
 (0x040-0x04C, FH8626V100 0x04C-0x058) read back finished; clearing bit 31
 of the first is the system reset, bit 18 restarts the timers. PTSLO/PTSHI

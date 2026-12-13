@@ -16,8 +16,9 @@
  *                   only while its bit in 0x32C is set (DDR_SIZE 1,
  *                   CHIP_INFO 3, 0x340 4, 0x344 5, 0x348 6, 0x364 13), as
  *                   the FH885xV200 and FH865x ramboots write them.  Out of
- *                   reset they hold "chip-info" and "ddr-mbit", what the
- *                   loader QEMU stands in for leaves, unless "loader-slots"
+ *                   reset DDR_SIZE and CHIP_INFO hold "ddr-mbit" and
+ *                   "chip-info", what the loader QEMU stands in for leaves
+ *                   (the trims 0, a blank eFuse's), unless "loader-slots"
  *                   is off: the machine turns it off when the boot ROM
  *                   starts U-Boot itself on a part whose ramboot fills them
  *   0x330 BOOT_MODE the boot strap the ROM latched: 1 SPI NAND, 2 SPI NOR,
