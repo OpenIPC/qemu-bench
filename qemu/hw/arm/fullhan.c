@@ -1220,7 +1220,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         }
     }
 
-    if (c->isp_window && v200_isp && sensor) {
+    if (v200_isp && sensor) {
         /* its frames are lit as the sensor exposes them */
         object_property_set_link(OBJECT(v200_isp), "sensor", OBJECT(sensor),
                                  &error_fatal);

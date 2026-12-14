@@ -678,8 +678,40 @@ and ISPB passes as the kernel kicks them (ISPF+0x08 / +0x704 bits 1:0 = 01),
 each applying its register list from DDR (ISPF+0x50 / +0x720) and raising
 start and end; in direct mode (ISPF+0x48 = 1, a picture the VPU takes in one
 block) the front end follows the ISPP without a kick. The ISPB's start
-starts the VPU. The light's tint is balanced out for the scene, as a
-settled AWB would.
+starts the VPU.
+
+Each frame is lit as the sensor exposed it -- rows x gain x the scene's
+`light`, then the ISP's digital gain (ISPF+0x728, 0x200 = 1.0) and its
+white balance (ISPF+0x748 R / Gr, +0x74C Gb / B) -- and the vendor's AE and
+AWB run on statistics measured on the scene at that exposure, after the
+digital gain and before the white balance, where the ISPB has them:
+
+| Statistic | Where | Layout |
+|---|---|---|
+| AE 3 x 3 | ISPF+0x9A00 | 9 sums, 9 counts; `isp.ko` copies them at each ISPF end |
+| Luma histogram | ISPF+0x9800 | 33 x 64 bits: count [21:0], sum [63:30] |
+| Global 16 x 16 | DMA to ISPF+0x744 at the back end's end | planes R, Gr, Gb, B of 0x4000: {sum, count, max, min}; grid in ISPF+0x738 |
+| AWB blocks | DMA to ISPF+0x990 (ISPP+0x10 bit 11) | {R, G, B, count}, 16-bit 12.4 means; grid in ISPF+0x974 |
+
+`isp.ko` points the two DMA targets at the next of three buffers by MMIO
+at every back end's end. The back end's register list spans them too, but
+with the addresses the library wrote at setup, so the model leaves them
+out of the list: applied, every frame's statistics went to one buffer and
+the AE read black from the other two, its luma flipping between 4 and 255
+at full gain. With ISPP+0x10 bit 11 clear the library reads the front
+end's AWB blocks (ISPP+0x364) instead, which are not modelled.
+
+On the default scene the AE settles at 31 lines and 1x gain (`isp_avelum`
+87), and the AWB on R 1.82 / B 1.43, the inverse of the light's tint
+(`light-r` 550, `light-b` 700). Dimming the scene (`qom-set /machine/scene
+light N`) walks it as on a camera: the shutter first (312 lines at a tenth
+of the light), then sensor gain at the shutter ceiling, then ISP gain.
+The GC4653's gain is its table's analog step (0x02B8:0x02B9) times its
+digital gain (0x020E:0x020F, Q6): Fullhan's `libgc4653_mipi` stops the table
+at 9.48x and does the rest digitally, and read without it the twin's picture
+stopped brightening there however far the AE went. `light` is whole units,
+so a night darker than `light 1` takes a darker scene file: a PFM of the
+default bars at a tenth of their reflectance needs the AE's full gain there.
 
 `isp.ko` resets the whole ISP when its interrupts come out of the
 hardware's order -- a frame end that finds the next start already pending,
@@ -706,7 +738,9 @@ channel is painted from `/machine/scene` through the VI window and the
 scale, the frame number as 16 squares along the top, as NV12 or in the tile
 modes majestic asks for (TILE224). The silicon's tile compression is not
 documented; `fh-v200-tile.h` is the twin's: 64 x 4 luma at 4 / 5 / 6 bits
-and 32 x 2 Cb and Cr at 4 bits fill a 192 / 224 / 256-byte unit exactly,
+and 32 x 2 Cb and Cr at 4 bits (code k for 16k, so 128 -- no colour --
+survives; replicating the bits as for luma made it 136, and every tiled
+picture came out magenta) fill a 192 / 224 / 256-byte unit exactly,
 and the VEU and JPEG models read it back. Rendering the scene is most of a
 frame's cost, so a channel's picture is rendered again only when the scene,
 the frame's level, tint or white balance, or the channel's window and scale
