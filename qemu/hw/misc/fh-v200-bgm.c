@@ -19,8 +19,9 @@
  *   0x50      thresholds, the frame difference's in 7:0 (15)
  *   0x94      the previous picture, 0x98 this one, 0x9C the background
  *   0xA4      out: the "disturb" plane, a bit a pixel
- *   0xA8      out: foreground, 2 bits a pixel from bit 0, w / 4 bytes a
- *             line: bit 0 "fgA", bit 1 "fgB"
+ *   0xA8      out: foreground, 2 bits a pixel from bit 0, (w + 3) / 4
+ *             bytes a line (the pitch the vendor's confidence code reads
+ *             it at): bit 0 "fgA", bit 1 "fgB"
  *   0xAC      out: the difference, 4 bits a pixel
  *   0xB0      out: a u32 a line, fgA's runs in its low half, fgB's in the
  *             high
@@ -188,22 +189,23 @@ static void bgm_run(FhV200BgmState *s)
     const int h = extract32(R[R_SIZE / 4], 16, 9) + 1;
     const int th = extract32(R[R_DIFF_TH / 4], 0, 8);
     const size_t n = (size_t)w * h;
-    const int fgp = ROUND_UP(w, 32) / 4, dp = ROUND_UP(w, 32) / 8;
+    /* packed lines: the vendor's confidence code reads the plane at w / 4 */
+    const int fgp = (w + 3) / 4, dp = (w + 7) / 8;
+    /* a line holds at most (w + 1) / 2 runs */
+    const size_t runs = (size_t)h * ((w + 1) / 2);
     g_autofree uint8_t *cur = g_malloc(n), *prev = g_malloc(n);
     g_autofree uint8_t *bkg = g_malloc(n), *a = g_malloc0(n);
     g_autofree uint8_t *b = g_malloc0(n), *fg = g_malloc0((size_t)fgp * h);
-    g_autofree uint8_t *diff = g_malloc0(n / 2 + 1);
+    g_autofree uint8_t *diff = g_malloc0((n + 1) / 2);
     g_autofree uint32_t *cnt = g_new0(uint32_t, h);
-    g_autofree uint32_t *r0 = g_new(uint32_t, n / 2 + 1);
-    g_autofree uint32_t *r1 = g_new(uint32_t, n / 2 + 1);
+    g_autofree uint32_t *r0 = g_new(uint32_t, runs);
+    g_autofree uint32_t *r1 = g_new(uint32_t, runs);
     uint32_t na = 0, nd = 0, s0 = 0, s1 = 0;
     int x, y, k0 = 0, k1 = 0;
 
     if (!bgm_ram(R[R_CUR / 4], n) || !bgm_ram(R[R_PREV / 4], n) ||
         !bgm_ram(R[R_BKG / 4], n) || !bgm_ram(R[R_FG / 4], (hwaddr)fgp * h) ||
-        !bgm_ram(R[R_RUNCNT / 4], 4 * h) ||
-        !bgm_ram(R[R_RUN0 / 4], 4 * (n / 2)) ||
-        !bgm_ram(R[R_RUN1 / 4], 4 * (n / 2))) {
+        !bgm_ram(R[R_RUNCNT / 4], 4 * h)) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-bgm: %dx%d: a buffer is not "
                       "in RAM, nothing done\n", w, h);
         return;
@@ -256,6 +258,12 @@ static void bgm_run(FhV200BgmState *s)
         s1 += c1;
     }
 
+    if (!bgm_ram(R[R_RUN0 / 4], 4 * (hwaddr)MAX(k0, 1)) ||
+        !bgm_ram(R[R_RUN1 / 4], 4 * (hwaddr)MAX(k1, 1))) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-bgm: %d / %d runs do not fit "
+                      "the run buffers, nothing done\n", k0, k1);
+        return;
+    }
     dma_memory_write(&address_space_memory, R[R_FG / 4], fg,
                      (size_t)fgp * h, MEMTXATTRS_UNSPECIFIED);
     dma_memory_write(&address_space_memory, R[R_RUNCNT / 4], cnt, 4 * h,
@@ -264,9 +272,9 @@ static void bgm_run(FhV200BgmState *s)
                      MEMTXATTRS_UNSPECIFIED);
     dma_memory_write(&address_space_memory, R[R_RUN1 / 4], r1, 4 * k1,
                      MEMTXATTRS_UNSPECIFIED);
-    if (bgm_ram(R[R_DIFF / 4], n / 2)) {
-        dma_memory_write(&address_space_memory, R[R_DIFF / 4], diff, n / 2,
-                         MEMTXATTRS_UNSPECIFIED);
+    if (bgm_ram(R[R_DIFF / 4], (n + 1) / 2)) {
+        dma_memory_write(&address_space_memory, R[R_DIFF / 4], diff,
+                         (n + 1) / 2, MEMTXATTRS_UNSPECIFIED);
     }
     if (bgm_ram(R[R_DISTURB / 4], (hwaddr)dp * h)) {
         g_autofree uint8_t *z = g_malloc0((size_t)dp * h);

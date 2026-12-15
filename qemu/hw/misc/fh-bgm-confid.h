@@ -54,10 +54,21 @@ static inline int fh_bgm_find(int *up, int i)
     return i;
 }
 
+static int fh_bgm_rect_order(const void *a, const void *b)
+{
+    const FhBgmRect *x = a, *y = b;
+
+    /* the line a component closes on, then its first run's place */
+    return x->y1 != y->y1 ? x->y1 - y->y1 : x->x0 - y->x0;
+}
+
 /*
  * The runs' components as rects, in the order they close (the last line
  * they reach, then left to right), as the vendor's list hands them on.
- * -1 when a line claims more runs than it can hold, as the vendor's does.
+ * -1 when a line claims more runs than it can hold, as the vendor's does,
+ * or a run is not inside the picture and in order (the guest's tables).
+ * Runs within a line come left to right, so neighbouring lines are joined
+ * in one pass over both.
  */
 static inline int fh_bgm_rects(const uint32_t *cnt, const uint32_t *pos,
                                uint32_t npos, int w, int h,
@@ -65,14 +76,13 @@ static inline int fh_bgm_rects(const uint32_t *cnt, const uint32_t *pos,
 {
     g_autofree int *up = NULL, *line = NULL;
     g_autofree FhBgmRect *box = NULL;
-    FhBgmRect *r;
     uint32_t total = 0;
-    int y, i, j, n = 0, prev0 = 0, prev1 = 0;
+    int y, i, n = 0, prev0 = 0, prev1 = 0;
 
     for (y = 0; y < h; y++) {
         uint32_t c = cnt[y] & 0xFFFF;
 
-        if (c > (uint32_t)w / 2) {
+        if (c > (uint32_t)(w + 1) / 2) {
             return -1;
         }
         total += c;
@@ -80,51 +90,59 @@ static inline int fh_bgm_rects(const uint32_t *cnt, const uint32_t *pos,
     if (total > npos) {
         return -1;
     }
+    for (i = 0; i < (int)total; i++) {
+        const int s = pos[i] & 0xFFFF, e = pos[i] >> 16;
+
+        if (s > e || e >= w) {
+            return -1;
+        }
+    }
     up = g_new(int, total + 1);
     line = g_new(int, total + 1);
     for (y = 0, i = 0; y < h; y++) {
-        int c = cnt[y] & 0xFFFF, k;
+        const int c = cnt[y] & 0xFFFF, first = i;
+        int j = prev0, k;
 
         for (k = 0; k < c; k++, i++) {
-            int s = pos[i] & 0xFFFF, e = pos[i] >> 16;
+            const int s = pos[i] & 0xFFFF, e = pos[i] >> 16;
 
             up[i] = i;
             line[i] = y;
-            for (j = prev0; j < prev1; j++) {
-                int ps = pos[j] & 0xFFFF, pe = pos[j] >> 16;
+            /* the line above's runs that end left of this one are done */
+            while (j < prev1 && (int)(pos[j] >> 16) < s) {
+                j++;
+            }
+            for (int m = j; m < prev1 && (int)(pos[m] & 0xFFFF) <= e; m++) {
+                const int a = fh_bgm_find(up, i), b = fh_bgm_find(up, m);
 
-                if (s <= pe && e >= ps) {
-                    int a = fh_bgm_find(up, i), b = fh_bgm_find(up, j);
-
-                    up[MAX(a, b)] = MIN(a, b);
-                }
+                up[MAX(a, b)] = MIN(a, b);
             }
         }
-        prev0 = i - c;
+        prev0 = first;
         prev1 = i;
     }
     box = g_new(FhBgmRect, total + 1);
     for (i = 0; i < (int)total; i++) {
-        int s = pos[i] & 0xFFFF, e = pos[i] >> 16;
-        int root = fh_bgm_find(up, i);
+        const int s = pos[i] & 0xFFFF, e = pos[i] >> 16;
+        const int root = fh_bgm_find(up, i);
 
         if (root == i) {
             box[i] = (FhBgmRect){ s, line[i], e, line[i] };
         } else {
-            r = &box[root];
+            FhBgmRect *r = &box[root];
+
             r->x0 = MIN(r->x0, s);
             r->x1 = MAX(r->x1, e);
             r->y1 = MAX(r->y1, line[i]);
         }
     }
     *out = g_new(FhBgmRect, total + 1);
-    for (y = 0; y < h; y++) {
-        for (i = 0; i < (int)total; i++) {
-            if (fh_bgm_find(up, i) == i && box[i].y1 == y) {
-                (*out)[n++] = box[i];
-            }
+    for (i = 0; i < (int)total; i++) {
+        if (fh_bgm_find(up, i) == i) {
+            (*out)[n++] = box[i];
         }
     }
+    qsort(*out, n, sizeof(**out), fh_bgm_rect_order);
     return n;
 }
 

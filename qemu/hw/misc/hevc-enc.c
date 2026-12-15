@@ -1151,7 +1151,7 @@ static void quadtree(Pic *p, Cabac *c, int x0, int y0, int log2, int qp,
         p->qp_delta_coded = false;
         if (p_slice && !p->bslice && p->prm->qp_delta) {
             const int8_t *map = p->prm->qp_delta;
-            const int mw = p->prm->qp_delta_w, mh = (p->h + 15) >> 4;
+            const int mw = p->prm->qp_delta_w, mh = p->prm->qp_delta_h;
             const int x1 = MIN(x0 + (1 << log2), p->w) - 1;
             const int y1 = MIN(y0 + (1 << log2), p->h) - 1;
             int d = 127, bx, by;

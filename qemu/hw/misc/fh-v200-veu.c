@@ -280,7 +280,8 @@ static void veu_log_job(FhV200VeuState *s, uint32_t key, bool h265,
  * bytes 0..15 under the mark "TWQP" at the end.  A delta per 16x16 of the
  * picture, or NULL where any record lacks the mark (no table written: a
  * normal encoder's buffer, or one from before the ARC ran) or every delta
- * is 0.
+ * is 0.  The first record's mark is cleared once read, so a table serves
+ * the one frame it was written for.
  */
 #define VEU_CTU_REC     176
 #define VEU_CTU_MARK    0x50515754u
@@ -316,6 +317,11 @@ static int8_t *veu_qp_map(FhV200VeuState *s, hwaddr tab, int w, int h)
             }
         }
     }
+    /* Read once: the ARC writes the table for every frame it is asked
+     * about, and a frame it was not asked about (a normal channel's) must
+     * not take an older one's deltas. */
+    address_space_stl_le(&address_space_memory, tab + VEU_CTU_REC - 4, 0,
+                         MEMTXATTRS_UNSPECIFIED, NULL);
     return any ? g_steal_pointer(&map) : NULL;
 }
 
@@ -388,6 +394,7 @@ static void veu_job(void *opaque)
         if (c->have_hevc) {
             c->hevc.prm.qp_delta = qmap;
             c->hevc.prm.qp_delta_w = (w + 15) / 16;
+            c->hevc.prm.qp_delta_h = (h + 15) / 16;
             n = hevc_enc_hdr_frame(&c->hevc, qp, !idr && c->have_ref, c->poc,
                                    c->have_ref ? c->ref : NULL, recon,
                                    y, w, h, w, uv, w, out, cap);

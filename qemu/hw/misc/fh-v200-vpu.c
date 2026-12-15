@@ -337,8 +337,9 @@ static void vpu_paint_bgm(FhV200VpuState *s)
                       s->regs[R_BGM_DS / 4]);
         return;
     }
-    w = (extract32(vis, 0, 12) + 1) / f;
-    h = (extract32(vis, 16, 12) + 1) / f;
+    /* even, as the channels' (the picture helper's chroma is w / 2 x h / 2) */
+    w = ((extract32(vis, 0, 12) + 1) / f) & ~1;
+    h = ((extract32(vis, 16, 12) + 1) / f) & ~1;
     if (w < 2 || h < 2 || stride < (uint32_t)w ||
         !fh_v200_is_ram(&address_space_memory, a,
                         (hwaddr)(h - 1) * stride + w)) {

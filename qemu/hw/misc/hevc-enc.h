@@ -76,7 +76,7 @@ typedef struct HevcEncParams {
      * smart mode, hw/misc/fh-v200-veu.c).  NULL (the default): none.
      */
     const int8_t *qp_delta;
-    int qp_delta_w;
+    int qp_delta_w, qp_delta_h;     /* its size, in 16x16s */
 } HevcEncParams;
 
 /* XM535 / XM533's library: CTB 16, no SAO; XM530V200's: CTB 32, SAO */

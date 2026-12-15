@@ -324,6 +324,22 @@ static void xb_audio_stop(FhXbusState *s);
  * when the runs are u16 pairs (fh-bgm-confid.h).  Answered 0; anything
  * else makes the driver fill the map with 6, "no information".
  */
+/* a transfer for the table commands: whether it failed, and said so */
+static bool xb_dma(hwaddr a, void *buf, size_t len, bool write)
+{
+    const MemTxResult r = write ?
+        address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                            buf, len) :
+        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                           buf, len);
+
+    if (r != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: %zu bytes %s 0x%" HWADDR_PRIx
+                      " failed\n", len, write ? "to" : "from", a);
+    }
+    return r != MEMTX_OK;
+}
+
 enum { XB_BGM_CALC = 3, XB_BGM_CNT = 7, XB_BGM_POS = 11, XB_BGM_FG = 15,
        XB_BGM_DIST = 19, XB_BGM_MID = 23, XB_BGM_MAP = 27, XB_BGM_PIC = 31,
        XB_BGM_RECT = 35, XB_BGM_U8 = 39, XB_BGM_WORDS = 40 };
@@ -340,11 +356,22 @@ static int32_t xb_bgm_confid(const uint8_t *d)
     int n, i;
 
 #define XB_BGM_PHYS(k) ((hwaddr)(uint32_t)ldl_le_p(d + 4 * (k)))
+#define XB_BGM_SIZE(k) ((uint32_t)ldl_le_p(d + 4 * (k) + 8))
     if (w < 4 || h < 4 || w > 512 || h > 512 || (w & 3) ||
         ldl_le_p(d + 4 * XB_BGM_U8) || npos > w * h) {
         qemu_log_mask(LOG_UNIMP, "fh-xbus: BGM confidence map for %ux%u "
                       "(u8 runs %u) not modelled\n", w, h,
                       ldl_le_p(d + 4 * XB_BGM_U8));
+        return -1;
+    }
+    /* each buffer as big as the driver says it is */
+    if (XB_BGM_SIZE(XB_BGM_CNT) < 4 * h || XB_BGM_SIZE(XB_BGM_FG) < w / 4 * h ||
+        XB_BGM_SIZE(XB_BGM_PIC) < w * h || XB_BGM_SIZE(XB_BGM_MID) < mp * h ||
+        XB_BGM_SIZE(XB_BGM_MAP) < w / 2 * (h / 2) ||
+        XB_BGM_SIZE(XB_BGM_RECT) < FH_BGM_RECT_BYTES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: BGM confidence map for "
+                      "%ux%u: a buffer is smaller than the picture needs\n",
+                      w, h);
         return -1;
     }
     cnt = g_new(uint32_t, h);
@@ -353,10 +380,12 @@ static int32_t xb_bgm_confid(const uint8_t *d)
     pic = g_malloc(w * h);
     mid = g_malloc(mp * h);
     map = g_malloc(w / 2 * (h / 2));
-    xb_read(XB_BGM_PHYS(XB_BGM_CNT), cnt, 4 * h);
-    xb_read(XB_BGM_PHYS(XB_BGM_POS), pos, 4 * npos);
-    xb_read(XB_BGM_PHYS(XB_BGM_FG), fg, w / 4 * h);
-    xb_read(XB_BGM_PHYS(XB_BGM_PIC), pic, w * h);
+    if (xb_dma(XB_BGM_PHYS(XB_BGM_CNT), cnt, 4 * h, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_POS), pos, 4 * npos, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_FG), fg, w / 4 * h, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_PIC), pic, w * h, false)) {
+        return -1;
+    }
     for (i = 0; i < (int)h; i++) {
         cnt[i] = le32_to_cpu(cnt[i]);
     }
@@ -370,11 +399,14 @@ static int32_t xb_bgm_confid(const uint8_t *d)
     memset(tab, 0, sizeof(tab));
     fh_bgm_mid(fg, pic, w, h, rect, n, mid, tab);
     fh_bgm_map(mid, w, h, map);
-    xb_write(XB_BGM_PHYS(XB_BGM_MID), mid, mp * h);
-    xb_write(XB_BGM_PHYS(XB_BGM_MAP), map, w / 2 * (h / 2));
-    xb_write(XB_BGM_PHYS(XB_BGM_RECT) + 4, tab + 4,
-             16 + 16 * MIN(n, FH_BGM_RECTS) - 4);
+    if (xb_dma(XB_BGM_PHYS(XB_BGM_MID), mid, mp * h, true) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_MAP), map, w / 2 * (h / 2), true) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_RECT) + 4, tab + 4,
+               16 + 16 * MIN(n, FH_BGM_RECTS) - 4, true)) {
+        return -1;
+    }
 #undef XB_BGM_PHYS
+#undef XB_BGM_SIZE
     return 0;
 }
 
@@ -412,7 +444,10 @@ static void xb_smart_ctu(const uint8_t *d)
     const uint32_t w = ldl_le_p(d), h = ldl_le_p(d + 4);
     const int qp = ldl_le_p(d + 12) & 0x3F;
     const int delta = ldl_le_p(d + 16), max = ldl_le_p(d + 80);
-    const bool use = ldl_le_p(d + 4 * XB_CTU_USE) & 1;
+    /* without both maps there is nothing to call background */
+    const bool use = (ldl_le_p(d + 4 * XB_CTU_USE) & 1) &&
+                     ldl_le_p(d + 4 * XB_CTU_CONF) &&
+                     ldl_le_p(d + 4 * XB_CTU_PREV);
     const hwaddr tab = (uint32_t)ldl_le_p(d + 4 * XB_CTU_TABLE);
     const hwaddr conf = (uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF);
     const hwaddr prev = (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV);
@@ -422,14 +457,27 @@ static void xb_smart_ctu(const uint8_t *d)
     g_autofree uint8_t *cur = NULL, *old = NULL, *rec = NULL;
     int cx, cy, k;
 
+    const uint32_t tab_size = ldl_le_p(d + 4 * XB_CTU_TABLE + 8);
+    const uint32_t map_size = MIN((uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF + 8),
+                                  (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV + 8));
+    bool bkg_ok = use;
+
     if (!tab || w < 16 || h < 16 || w > 8192 || h > 8192) {
+        return;
+    }
+    if (tab_size < (uint32_t)(cw * ch * XB_CTU_REC)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: CTU table of %u bytes for "
+                      "%ux%u, %d needed: not written\n", tab_size, w, h,
+                      cw * ch * XB_CTU_REC);
         return;
     }
     cur = g_malloc0((size_t)mbw * mbh);
     old = g_malloc0((size_t)mbw * mbh);
-    if (use && conf && prev) {
-        xb_read(conf, cur, (size_t)mbw * mbh);
-        xb_read(prev, old, (size_t)mbw * mbh);
+    /* a map that cannot be read is no information: foreground */
+    if (bkg_ok && (map_size < (uint32_t)(mbw * mbh) ||
+                   xb_dma(conf, cur, (size_t)mbw * mbh, false) ||
+                   xb_dma(prev, old, (size_t)mbw * mbh, false))) {
+        bkg_ok = false;
     }
     rec = g_malloc0((size_t)cw * ch * XB_CTU_REC);
     for (cy = 0; cy < ch; cy++) {
@@ -440,13 +488,15 @@ static void xb_smart_ctu(const uint8_t *d)
                 const int mx = cx * 4 + (k & 3), my = cy * 4 + (k >> 2);
                 const size_t m = (size_t)my * mbw + mx;
 
-                r[k] = use && mx < mbw && my < mbh &&
+                r[k] = bkg_ok && mx < mbw && my < mbh &&
                        (cur[m] & 7) <= 1 && (old[m] & 7) <= 1 ? bkg - qp : 0;
             }
             stl_le_p(r + XB_CTU_REC - 4, XB_CTU_MARK);
         }
     }
-    xb_write(tab, rec, (size_t)cw * ch * XB_CTU_REC);
+    /* a table that cannot be written is the VEU's to miss (no mark): the
+     * frame is still called back, or the encoder would wait for good */
+    xb_dma(tab, rec, (size_t)cw * ch * XB_CTU_REC, true);
 }
 
 static const char *const xb_vbus_names[] = { NULL, "v_score", "v_venc" };
@@ -489,9 +539,7 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             }
             break;
         case 0x00A04302:
-            if (len >= 12 + 4 * XB_BGM_WORDS) {
-                ret = xb_bgm_confid(pl + 12);
-            }
+            ret = len >= 12 + 4 * XB_BGM_WORDS ? xb_bgm_confid(pl + 12) : -1;
             break;
         case 0x00304301:
             break;
