@@ -13,7 +13,8 @@ mach-gk710xs headers (docs/goke-gk710x.md):
     IRQ status at +0x30 (what entry-macro.S reads) until EDGE_CLR;
   - gk-remap over gk-wdt: the S wdt.h layout, the count runs into TIMEOUT;
   - gk-remap over gk-idc: start / data / read against sensor=jxh42 with the
-    S idc.h offsets and CTRL bits;
+    S idc.h offsets and CTRL bits, and the two-byte register address of
+    sensor=ov9732 (the GK7102C EYEPLUS pan/tilt, OpenIPC/firmware#3255);
   - gk-dma: one descriptor run as the GK7102C U-Boot checks it at start --
     DA moves on to the descriptor's next, the data and the report land, the
     channel's INT bit is set until STA is cleared; a count that is not a
@@ -197,6 +198,33 @@ def test_idc(qt):
     idc_ctrl(qt, ACK)                           # last byte: NACK it
     check('JX-H42 PIDH', qt.readl(IDC + 0x18), 0xA0)
     idc_ctrl(qt, STOP)
+
+
+def idc_read16(qt, addr, reg):
+    """One byte from a 16-bit register address, as the SDK sensor.ko reads
+    the OmniVision ID (addr_len 2, data_len 1)."""
+    STOP, START, ACK = 1, 2, 4
+    qt.writel(IDC + 0x14, 1)                    # ENR
+    qt.writel(IDC + 0x18, addr << 1)            # DATA: address, write
+    idc_ctrl(qt, START)
+    qt.writel(IDC + 0x18, reg >> 8)
+    idc_ctrl(qt, 0)
+    qt.writel(IDC + 0x18, reg & 0xFF)
+    idc_ctrl(qt, 0)
+    qt.writel(IDC + 0x18, (addr << 1) | 1)      # repeated start, read
+    idc_ctrl(qt, START)
+    idc_ctrl(qt, ACK)                           # last byte: NACK it
+    val = qt.readl(IDC + 0x18)
+    idc_ctrl(qt, STOP)
+    return val
+
+
+def test_idc_ov9732(qt):
+    # ov9732_reg_tbl.c of the GK710X SDK v2.1.0: 0x6C>>1, 0x97 0x32 at
+    # 0x300A / 0x300B
+    print('gk-remap: gk-idc + sensor=ov9732, 16-bit register address')
+    check('OV9732 CHIP_ID_H', idc_read16(qt, 0x36, 0x300A), 0x97)
+    check('OV9732 CHIP_ID_L', idc_read16(qt, 0x36, 0x300B), 0x32)
 
 
 def test_dma(qt):
@@ -456,6 +484,11 @@ def main():
     sector0 = bytes((i * 13 + 7) & 0xFF for i in range(510)) + b'\x55\xAA'
     with open(card, 'wb') as f:
         f.write(sector0 + b'\0' * ((4 << 20) - 512))
+    qt = QTest(args.qemu, 'gk7102s,flash-file=%s,sensor=ov9732' % path)
+    try:
+        test_idc_ov9732(qt)
+    finally:
+        qt.close()
     test_sd_card(args.qemu, card, sector0)
     test_rejection(args.qemu, path)
     print('%s: %d failure(s)' % ('FAIL' if failures else 'PASS', failures))

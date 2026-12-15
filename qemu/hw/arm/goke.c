@@ -850,7 +850,7 @@ static void gk_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "sensor",
         gk_machine_get_sensor, gk_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
-        "image sensor on I2C 0: none (default), jxh42, jxh62, f37");
+        "image sensor on I2C 0: none (default), jxh42, jxh62, f37, ov9732");
     object_class_property_add_str(oc, "hal-file",
         gk_machine_get_hal_file, gk_machine_set_hal_file);
     object_class_property_set_description(oc, "hal-file",
