@@ -135,7 +135,9 @@ straight through; `-d unimp` logs anything reaching either window.
 - **I2C** (`gk-idc`). Ambarella IDC: ENR, CTRL (ACK, IF, START, STOP),
   DATA, STS (receiver), PSLL/PSLH, FMCTRL/FMDATA (bulk-write FIFO). One
   byte per interrupt, as `i2c-goke_v1_00.c` drives it. `sensor=jxh42`,
-  `jxh62` or `f37` puts an SOI sensor model on bus 0.
+  `jxh62` or `f37` puts an SOI sensor model on bus 0, `sensor=ov9732` an
+  OmniVision ID model (0x36, 16-bit registers, 0x97 0x32 at 0x300A/0x300B)
+  that the vendor `sensordetect` and ipctool both find.
 - **Ethernet.** The GMAC is a Synopsys DWMAC (MAC + DMA at `+0x1000`),
   served by `xm-dwmac` with `regs-size=0x2000` (VIC2 follows at
   `+0x2000`) and `rx-fcs`: the core stores the FCS and the kernel driver
