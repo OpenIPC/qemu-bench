@@ -669,14 +669,16 @@ jobs:
             libx264-dev libx265-dev
           gcc --version | head -1
 
+      # Not under `ccache-`: the build job's `ccache-` fallback key would
+      # then restore a GCC 11 archive.
       - name: Restore ccache
         uses: actions/cache/restore@v4
         with:
           path: .ccache
-          key: ccache-gcc11-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
+          key: gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
           restore-keys: |
-            ccache-gcc11-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-
-            ccache-gcc11-
+            gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-
+            gcc11-ccache-
 
       - name: Build QEMU
         run: |
@@ -690,12 +692,16 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: .ccache
-          key: ccache-gcc11-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
+          key: gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
 
+      # Not `-machine help | wc -l`: without pipefail the count would hide
+      # QEMU's exit status.  A failed substitution fails the step under -e.
       - name: Check the machines registered
+        shell: bash
         run: |
           for b in arm aarch64 mipsel; do
-            n=$(./qemu-src/build/qemu-system-$b -machine help | wc -l)
+            out=$(./qemu-src/build/qemu-system-$b -machine help)
+            n=$(printf '%s\n' "$out" | wc -l)
             echo "qemu-system-$b: $n lines"
             [ "$n" -gt 2 ]
           done
