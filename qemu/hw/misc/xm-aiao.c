@@ -334,6 +334,8 @@ static XmAiaoChn *xm_aiao_chn(XmAiaoState *s, hwaddr off, hwaddr *reg)
         *reg = off - TX_BASE;
         return &s->chn[1];
     }
+    /* Callers read *reg only for a channel, but GCC 11 cannot tell. */
+    *reg = 0;
     return NULL;
 }
 

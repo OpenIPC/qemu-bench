@@ -102,7 +102,8 @@ JOB_FAMILIES = {
     "vtund-neo": {"hisilicon"},
     "wifi-xiongmai": {"xiongmai"},
 }
-SPECIAL_JOBS = {"select", "build", "boot", "ci-gate"}
+# build-gcc11 runs with build (the same `if:`), so it has no family.
+SPECIAL_JOBS = {"select", "build", "build-gcc11", "boot", "ci-gate"}
 
 # Files the workflow does not name but a job consumes.  The IVE initramfs is
 # compiled in the build job and booted by ive-test.
