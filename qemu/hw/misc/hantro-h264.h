@@ -29,6 +29,9 @@ typedef struct H264Enc {
     bool seq_scaling;           /* the SPS sent lists (rule B applies) */
     /* picture numbering across jobs */
     int frame_num, poc, idr_pic_id;
+    /* h264_enc_frame_ref's P pictures: a QP delta per macroblock, as
+     * h264_pic_set_qp_delta; NULL (the default): none */
+    const int8_t *qp_delta;
 } H264Enc;
 
 /* Parse every SPS and PPS in a byte stream (start codes, escaped NALs). */
@@ -162,6 +165,10 @@ H264Pic *h264_pic_new(int mbw, int mbh, const uint8_t *y, int ys,
 /* the 4x4 scaling lists (as H264Enc.ws4) the picture's slices use; flat
  * unless set */
 void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16]);
+/* P slices: a QP delta for each macroblock (mbw x mbh, raster, copied) on
+ * the slice's QP, coded as mb_qp_delta -- an engine whose QP follows a map
+ * (Fullhan's smart mode, hw/misc/fh-v200-veu.c); NULL: none */
+void h264_pic_set_qp_delta(H264Pic *pic, const int8_t *d);
 size_t h264_pic_slice_cabac(H264Pic *pic, bool p_slice, int r0, int rows,
                             int qp, int cabac_init_idc, uint8_t *out,
                             size_t cap, H264PStats *st);

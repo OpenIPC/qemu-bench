@@ -30,9 +30,10 @@
  * The slices are coded by hantro-h264.c / hevc-enc.c with slice headers for
  * the parameter sets the driver wrote, which only come with an IDR: they,
  * and the reconstruction a P picture refers to, are kept per channel, keyed
- * by the channel's own buffer at F+0x1D0.  The driver starts each frame
- * through the ARC625's softcore ("HEVC_CB" from hw/misc/fh-xbus.c) for
- * H.264 too.
+ * by the channel's own buffer at F+0x1D0 -- the CTU table the ARC625 writes
+ * for smart mode, whose QP deltas a P picture follows (veu_qp_map()).  The
+ * driver starts each frame through the ARC625's softcore ("HEVC_CB" from
+ * hw/misc/fh-xbus.c) for H.264 too.
  *
  * FT-C203's enc.ko gives the VEU's interrupts to the ARC625
  * (ft_veu_register_interrupt(), hw/misc/fh-xbus.c) and takes a finished
@@ -271,6 +272,53 @@ static void veu_log_job(FhV200VeuState *s, uint32_t key, bool h265,
     fflush(s->job_fp);
 }
 
+/*
+ * Smart mode's QP map for a w x h picture: F+0x1D0 is the CTU table the
+ * ARC625 writes for the frame before the driver rings the doorbell (176
+ * bytes a 64 x 64 CTU, raster; "v_venc" 0x017C4305, hw/misc/fh-xbus.c),
+ * and the twin's ARC puts a QP delta for each of the CTU's 16 16x16s in
+ * bytes 0..15 under the mark "TWQP" at the end.  A delta per 16x16 of the
+ * picture, or NULL where any record lacks the mark (no table written: a
+ * normal encoder's buffer, or one from before the ARC ran) or every delta
+ * is 0.
+ */
+#define VEU_CTU_REC     176
+#define VEU_CTU_MARK    0x50515754u
+
+static int8_t *veu_qp_map(FhV200VeuState *s, hwaddr tab, int w, int h)
+{
+    const int cw = (w + 63) / 64, ch = (h + 63) / 64;
+    const int mw = (w + 15) / 16, mh = (h + 15) / 16;
+    g_autofree uint8_t *rec = g_malloc((size_t)cw * ch * VEU_CTU_REC);
+    g_autofree int8_t *map = g_malloc0((size_t)mw * mh);
+    bool any = false;
+    int cx, cy, k;
+
+    if (dma_memory_read(&address_space_memory, tab, rec,
+                        (size_t)cw * ch * VEU_CTU_REC,
+                        MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+        return NULL;
+    }
+    for (cy = 0; cy < ch; cy++) {
+        for (cx = 0; cx < cw; cx++) {
+            const uint8_t *r = rec + ((size_t)cy * cw + cx) * VEU_CTU_REC;
+
+            if (ldl_le_p(r + VEU_CTU_REC - 4) != VEU_CTU_MARK) {
+                return NULL;
+            }
+            for (k = 0; k < 16; k++) {
+                const int mx = cx * 4 + (k & 3), my = cy * 4 + (k >> 2);
+
+                if (mx < mw && my < mh) {
+                    map[my * mw + mx] = (int8_t)r[k];
+                    any |= r[k] != 0;
+                }
+            }
+        }
+    }
+    return any ? g_steal_pointer(&map) : NULL;
+}
+
 static void veu_job(void *opaque)
 {
     FhV200VeuState *s = opaque;
@@ -288,6 +336,7 @@ static void veu_job(void *opaque)
     const uint32_t key = (base_kb + (ldl_le_p(F + 0x1D0) & 0x3FFFFF)) << 10;
     const hwaddr P = S + (hwaddr)hdr16 * 16;
     g_autofree uint8_t *y = NULL, *uv = NULL, *out = NULL;
+    g_autofree int8_t *qmap = NULL;
     size_t cap, n = 0, lead, payload;
     uint32_t units, pad;
     VeuChan *c;
@@ -326,6 +375,8 @@ static void veu_job(void *opaque)
     veu_input(s, F, w, h, y, uv);
     cap = (size_t)(cap16 - 1) * 16;
     out = g_malloc(cap + 64);
+    qmap = idr ? NULL : veu_qp_map(s, base + ((hwaddr)(ldl_le_p(F + 0x1D0) &
+                                                    0x3FFFFF) << 10), w, h);
     if (h265) {
         HevcEncRef *recon = hevc_enc_ref_new();
 
@@ -335,9 +386,12 @@ static void veu_job(void *opaque)
             c->poc++;
         }
         if (c->have_hevc) {
+            c->hevc.prm.qp_delta = qmap;
+            c->hevc.prm.qp_delta_w = (w + 15) / 16;
             n = hevc_enc_hdr_frame(&c->hevc, qp, !idr && c->have_ref, c->poc,
                                    c->have_ref ? c->ref : NULL, recon,
                                    y, w, h, w, uv, w, out, cap);
+            c->hevc.prm.qp_delta = NULL;
         }
         if (c->ref) {
             hevc_enc_ref_free(c->ref);
@@ -349,9 +403,11 @@ static void veu_job(void *opaque)
             c->ry = g_malloc0((size_t)w * h);
             c->ruv = g_malloc0((size_t)w * h / 2);
         }
+        c->h264.qp_delta = qmap;
         n = h264_enc_frame_ref(&c->h264, idr, !idr, qp, w / 16, h / 16,
                                y, w, uv, w, c->ry, c->ruv, c->ry, c->ruv,
                                out, cap);
+        c->h264.qp_delta = NULL;
     }
     lead = veu_nal_lead(out, n, h265);
     if (!n || n > cap || !lead) {

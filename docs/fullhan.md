@@ -643,8 +643,10 @@ packets: header, sum checksum, sequence-matched replies). DDR repeats up to
 Services:
 
 - vbus "v_score" / "v_venc" for `media_process.ko`: the softcore version
-  (0x091C70B3), and the VEU CTU table -- answered at once and followed by
-  "HEVC_CB", which is the only thing that kicks the VEU, for H.264 too;
+  (0x091C70B3); the background model's confidence map (0x00A04302,
+  computed, **BGM** below); and the VEU CTU table (0x017C4305) -- written
+  for smart mode, answered at once and followed by "HEVC_CB", which is the
+  only thing that kicks the VEU, for H.264 too;
 - the internal audio codec for `libacw_mpi` (module 1): Init hands out the
   codec memory at 0xBFFF9000 (AI and AO rings, the 2 KiB swap buffer),
   Set_Config per direction (8-48 kHz, 16-bit LPCM, periods of 32-2048
@@ -754,7 +756,57 @@ codec, IDR or P, QP, input, stream buffer -- codes the picture with
 `hantro-h264.c` / `hevc-enc.c` under the parameter sets the driver wrote
 before the last IDR (kept per channel with the reconstruction), writes the
 NAL with its 16-byte prefix after them and the results and NAL table back.
-`dump-dir` writes each channel's stream.
+`dump-dir` writes each channel's stream. In smart mode a P picture's QP
+follows the CTU table at F+0x1D0 (**BGM**, below).
+
+**BGM** (`fh-v200-bgm`, 0xE8606000, IRQ 14): the background model behind
+the encoder's smart mode (`FH_SMART_H264` / `FH_SMART_H265`, majestic's
+`videoN.gopMode: smart`), which needs `bgm.ko` -- without it the encoder
+counts every frame "Unreal Bgm" in `/proc/driver/enc` and waits 100 ms on
+each. FH885xV200 runs the driver's v1 engine (IP version 32 in
+`media_process.ko`'s chip table; FH865x's v3 engine at 0xE8600000 is not
+modelled). The data path, each step where the drivers put it:
+
+1. The VPU writes the VI picture's luma over 8 (320 x 180 for 2560 x 1440)
+   while 0x88 bit 21 is set, to 0xE024, lines 0xE028 apart (0xE020 picks
+   4, 8 or 16); `bgm.ko` takes it through the media bind.
+2. `bgm.ko` kicks the block (0x2C = 1) on a 160-byte package whose register
+   image 0x38 points at: the current, previous and background pictures and
+   the output buffers. The block writes a 2-bit foreground plane (fgA: off
+   the background by more than the threshold at 0x50; fgB: fgA grown by a
+   pixel), the run tables of both, a difference plane, and the counts at
+   0xBC..0xCC, then raises done (status bit 7). The vendor's engine keeps
+   gaussians per pixel; the twin's is that threshold. From the counts the
+   driver picks the GOP from its `Gop-TH` table (380 frames on a still
+   scene) and refreshes its background.
+3. The ARC's 0x00A04302 turns the planes into the confidence map, a byte
+   per 16 x 16 of the encoded picture, 0 static to 7 moving: the vendor's
+   algorithm, from the ARM copy `media_process.ko` carries but never calls
+   (`fh-bgm-confid.h`: components of the runs, fgA or fgB per rect, 2 x 2
+   to a macroblock, a [1 2 1] blur).
+4. The ARC's 0x017C4305 builds the frame's CTU table (176 bytes a 64 x 64
+   CTU) from this map and the last, and `FH_VENC_SetBkgQP`'s values (8 and
+   38 by default, the driver sends them per texture class). The vendor's
+   record is a bitfield layout only its VEU reads; the twin's says what the
+   SDK documents -- a background macroblock (confidence at most 1 in both
+   maps) is coded at the QP plus `bkg_delta_qp`, no higher than
+   `bkg_max_qp` -- as a delta per 16 x 16 under the mark "TWQP".
+5. The VEU takes the deltas from F+0x1D0: H.264 as `mb_qp_delta`, H.265 as
+   `cu_qp_delta` per quantization group, each with the skip threshold that
+   goes with the QP. The coders' QP scale is the twin's own (`hevc-enc.c`
+   codes at most QP 22), so the deltas are applied on it.
+
+Measured (`fh8856v200`, `--mem 36`, the 64 MB pool `bgm.ko` needs room in,
+majestic main stream H.264 2560 x 1440, the default still scene): with
+`gopMode: smart` `/proc/driver/bgm` finishes every kick (2046 of 2046),
+"Unreal Bgm" stays at 1, I pictures come 380 frames apart instead of 25,
+and about 13 900 of the 14 400 macroblocks are background at +8; P
+pictures are 9% smaller than in normal mode (2732 against 3003 bytes). The
+scene has no sensor noise, so its background already costs nearly
+nothing -- what is left is the frame number along the top, foreground in
+the map. At a background refresh the driver sometimes codes two or three
+I pictures a few frames apart rather than one; whether the silicon does
+too is not known.
 
 **JPEG** (`fh-v200-jpeg`, 0xE8300000, IRQ 13). The block writes the whole
 file -- SOI, the two DQTs, SOF0 at 0x8C, the DHT from the payload the driver
