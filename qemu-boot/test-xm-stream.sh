@@ -19,7 +19,11 @@
 #      left as 16 binary blocks, and it must rise from frame to frame, so
 #      an encoder fed a stale buffer fails.  --settle frames at the start
 #      are exempt: XM510's VI driver hands out a frame it queued before
-#      VENC started after the first two new ones.
+#      VENC started after the first two new ones.  XM530's does the same
+#      since the 2026-12-15 release, whose majestic starts its encoders
+#      up to 0.6 s after VI (OpenIPC/majestic#473): the D1 channel opens on
+#      frame 5-7 with an older one second or third ([7, 6, 7], [7, 8, 7],
+#      [5, 6, 5]; [0, 1, 2] before), and rises from then on.
 #
 # --soc picks the release, the board's mem= and RAM, the CPUs, majestic's
 # main-channel size and the settle count; the other options override it.
@@ -74,7 +78,7 @@ while [ $# -gt 0 ]; do
 done
 
 case "$SOC" in
-    xm530) P_MEM=32M; P_RAM=64M; P_SMP=2; P_SIZE=704x576;  P_SETTLE=0 ;;
+    xm530) P_MEM=32M; P_RAM=64M; P_SMP=2; P_SIZE=704x576;  P_SETTLE=3 ;;
     xm510) P_MEM=18M; P_RAM=32M; P_SMP=1; P_SIZE=1280x720; P_SETTLE=3 ;;
     *) echo "unknown --soc $SOC" >&2; exit 2 ;;
 esac
