@@ -61,6 +61,14 @@
 #     anew on the console), which sets them at start, and /image.jpg and a
 #     picture of each RTSP stream, against that stream's own first picture,
 #     must still be turned (needs Pillow);
+#   - with --osd, the clock overlay (osd.enabled) is drawn on both streams
+#     (OpenIPC/majestic#481): libimp blends every OSD picture region
+#     through the IPU and nothing else, so the kernel must have created
+#     /dev/ipu -- the T40 kernel config had CONFIG_JZ_IPU off, and libimp
+#     then logs "ipu: Cann't open /dev/ipu" for every frame and draws no
+#     overlay.  /dev/ipu must be on the camera (read over SSH), and the
+#     twin's IPU (ingenic-ipu.debug) must have blended at least one overlay
+#     channel onto a frame of each stream's size;
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -79,9 +87,10 @@
 #                            [--work DIR] [--qemu Q] [--timeout SECONDS]
 #                            [--min-night-regs N] [--keep]
 #                            [--rebuilds N] [--tx-isp KO] [--orientation]
+#                            [--osd]
 #   --sdk  the extracted Ingenic-SDK-T41-1.2.0-20230713 (default $T41_SDK);
 #          the test skips (exit 0) without it, as the other T41 tests do
-# Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds.
+# Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds and --osd.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -99,6 +108,7 @@ REBOOT=
 REBUILDS=
 TXISP_KO=
 ORIENT=
+OSD=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -116,6 +126,7 @@ while [ $# -gt 0 ]; do
     --rebuilds) REBUILDS=$2; shift ;;
     --tx-isp) TXISP_KO=$(realpath "$2"); shift ;;
     --orientation) ORIENT=1 ;;
+    --osd) OSD=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -151,6 +162,8 @@ done
 # --orientation compares pictures with Pillow
 [ -z "$ORIENT" ] || python3 -c 'import PIL' 2>/dev/null ||
     { echo "--orientation needs Pillow (python3-pil)" >&2; exit 2; }
+[ -z "$OSD" ] || command -v sshpass >/dev/null ||
+    { echo "--osd reads /dev/ipu over SSH: it needs sshpass" >&2; exit 2; }
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
@@ -225,6 +238,9 @@ jpeg:
 audio:
   enabled: $AUDIO
   outputEnabled: $SPEAKER
+osd:
+  enabled: $([ -n "$OSD" ] && echo true || echo false)
+  template: "%a %e %B %Y %H:%M:%S"
 nightMode:
   colorToGray: true
   irCutPin1: 122
@@ -314,7 +330,8 @@ boot() {
     : > "$CON"
     "$QEMU" -M "$MACHINE,flash-file=$WORK/nor.bin$AUDIODEV" -m 128M \
         "${AUDIOOUT[@]}" \
-        -global ingenic-isp.trace-regs=on -d guest_errors \
+        -global ingenic-isp.trace-regs=on ${OSD:+-global ingenic-ipu.debug=on} \
+        -d guest_errors \
         -display none -serial file:"$CON" \
         -monitor unix:"$MON",server,nowait \
         -nic user,restrict=on,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80,hostfwd=tcp:127.0.0.1:$SSHP-:22 \
@@ -350,6 +367,12 @@ waitfor() {
     return 1
 }
 
+# a command on the camera, over SSH (--rebuilds, --osd)
+gsh() {
+    timeout 120 sshpass -p 12345 ssh -p "$SSHP" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        -o ConnectTimeout=30 root@127.0.0.1 "$@"
+}
 fail=0
 check() {       # check DESCRIPTION COMMAND...
     local what=$1
@@ -496,6 +519,14 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
     check "the main stream decodes" decodes stream=0
     check "the second stream decodes" decodes stream=1
     check "/image.jpg is a JPEG of the main stream's size" snapshot
+    if [ -n "$OSD" ]; then
+        check "the kernel has /dev/ipu" gsh '[ -c /dev/ipu ]'
+        # "ingenic-ipu: OSD WxH ... -> OUT, N channel(s)": a frame of each
+        # stream's size with at least one overlay channel laid over it
+        check "the IPU draws the overlay on both streams" \
+            [ "$(awk '/^ingenic-ipu: OSD / && $(NF - 1) + 0 >= 1 { print $3 }' \
+                "$TRACE" | sort -u | wc -l)" -ge 2 ]
+    fi
 
     if [ -n "$ORIENT" ]; then
         cp "$WORK/snap.jpg" "$WORK/upright.jpg"
@@ -583,11 +614,6 @@ PY
     fi
 
     if [ -n "$REBUILDS" ]; then
-        gsh() {
-            timeout 120 sshpass -p 12345 ssh -p "$SSHP" -o StrictHostKeyChecking=no \
-                -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-                -o ConnectTimeout=30 root@127.0.0.1 "$@"
-        }
         KM=$WORK/kmsg.log
         gsh 'dmesg -c' > "$KM" 2>&1 || true
         echo "=== rebuilds start" >> "$KM"
