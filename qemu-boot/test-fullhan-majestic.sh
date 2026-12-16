@@ -386,8 +386,22 @@ adc_near() {    # adc_near MV: night_adc_raw within 2% of it
     [ -n "$v" ] && [ $((v > $1 ? v - $1 : $1 - v)) -le $(($1 / 50 + 2)) ]
 }
 night_is() { [ "$(metric night_enabled)" = "$1" ]; }
-night_held() {  # night_held 0|1 SECONDS: stays there
-    for _ in $(seq "$2"); do night_is "$1" || return 1; sleep 1; done
+# night_held 0|1 SECONDS: stays there.  A /metrics that does not answer is
+# asked again, not taken for a change: under a loaded CI runner a read ran
+# into curl's 10 s timeout, came back empty, and failed "dead band: night
+# holds" while majestic had not left night.
+night_held() {
+    local v
+    for _ in $(seq "$2"); do
+        v=""
+        for _ in 1 2 3; do
+            v=$(metric night_enabled)
+            [ -n "$v" ] && break
+        done
+        [ "$v" = "$1" ] ||
+            { echo "    (night_enabled ${v:-unreadable}, want $1)"; return 1; }
+        sleep 1
+    done
 }
 # mic: /audio.pcm carries fh-xbus's 1 kHz tone, four seconds of it, whole.
 # The stream is real time, so a fixed wall-clock window would also count
