@@ -64,6 +64,12 @@ the camera and the camera's per-frame state.
 - **Light.** Brightness (`light`, 16-bit raw units a row at ×1 gain for a
   white surface) and colour as the sensor sees it (`light-r`, `light-b`,
   per mille of G).
+- **The camera's own light.** `lamp` (0/1) adds `lamp-light` to the light;
+  `ircut` (0 in the light path, 1 out of it) lets in `ir-ambient` per mille
+  of the light as infrared. Both are grey, and both are also GPIO inputs of
+  the same names, for a machine to wire to the board's pads (Fullhan:
+  `lamp-gpio=`, `ircut-gpio=`, docs/fullhan.md). Lamp off and filter in leave
+  the light exactly `light`.
 - **Runtime control.** Every property is settable while the guest runs:
   `qom-set /machine/scene light 1200`.
 - **Interfaces.**
@@ -175,7 +181,8 @@ Each step is one PR, landed before the next starts.
   - A bus-less device created by the HiSilicon machine as `/machine/scene`.
   - Properties (all runtime-settable; `-global hisi-scene.*` at start):
     - `file` (PPM/PFM; empty for the bars);
-    - `light`, `light-r`, `light-b`.
+    - `light`, `light-r`, `light-b`;
+    - `lamp`, `lamp-light`, `ircut`, `ir-ambient`.
   - API:
     - `hisi_scene_grid(scene, w, h)` returns linear reflectance, three
       channels, 0..1 (cached);

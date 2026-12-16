@@ -50,6 +50,7 @@
 #include "qapi/error.h"
 #include "qobject/qdict.h"
 #include "qemu/error-report.h"
+#include "qapi/visitor.h"
 #include "qemu/units.h"
 #include "qemu/bswap.h"
 #include "hw/arm/boot.h"
@@ -524,6 +525,8 @@ struct FhMachineState {
     char *flash_type;
     char *sensor;
     DeviceState *irqc;
+    DeviceState *scene;
+    int32_t lamp_gpio, ircut_gpio;  /* -1: not wired */
 };
 
 /*
@@ -1009,6 +1012,7 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
 
         object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
         qdev_realize_and_unref(scene, NULL, &error_fatal);
+        fms->scene = scene;
         /*
          * The media masters' bus: the DDR as the CPU sees it, and over it
          * the loop blocks' windows while they are on (hw/misc/fh-v200-vpu.c
@@ -1182,6 +1186,30 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                            fh_irq(fms, c->gpio_irq[n]));
     }
 
+    /*
+     * The camera's own IR lamp and IR-cut filter, on the pads the board's
+     * night settings name (lamp-gpio, ircut-gpio): they light the scene and
+     * let its infrared in (hw/misc/hisi-scene.c), so a night under the lamp
+     * reads as one does on a camera.  A pin is the kernel's number, 32 to a
+     * GPIO block, as the flash select's.  Unset, nothing is wired.
+     */
+    if (fms->scene) {
+        static const char *const in[2] = { "lamp", "ircut" };
+        const int32_t pin[2] = { fms->lamp_gpio, fms->ircut_gpio };
+
+        for (n = 0; n < 2; n++) {
+            if (pin[n] < 0) {
+                continue;
+            }
+            if (pin[n] >= 64) {
+                error_report("%s-gpio=%d: GPIO 0..63 only", in[n], pin[n]);
+                exit(1);
+            }
+            qdev_connect_gpio_out(gpio[pin[n] / 32], pin[n] % 32,
+                qdev_get_gpio_in_named(fms->scene, in[n], 0));
+        }
+    }
+
     dmac = qdev_new(c->ahb_dmac ? "fh-ahb-dmac" : "fh-axi-dmac");
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dmac), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dmac), 0, FH_DMAC_BASE);
@@ -1336,6 +1364,35 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     }
 }
 
+static void fh_machine_get_pin(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_int32(v, name, (int32_t *)opaque, errp);
+}
+
+static void fh_machine_set_pin(Object *obj, Visitor *v, const char *name,
+                               void *opaque, Error **errp)
+{
+    visit_type_int32(v, name, (int32_t *)opaque, errp);
+}
+
+static void fh_machine_instance_init(Object *obj)
+{
+    FhMachineState *fms = FH_MACHINE(obj);
+
+    fms->lamp_gpio = fms->ircut_gpio = -1;
+    object_property_add(obj, "lamp-gpio", "int32", fh_machine_get_pin,
+                        fh_machine_set_pin, NULL, &fms->lamp_gpio);
+    object_property_set_description(obj, "lamp-gpio",
+        "GPIO whose level lights the camera's IR lamp on the scene; "
+        "default: not wired");
+    object_property_add(obj, "ircut-gpio", "int32", fh_machine_get_pin,
+                        fh_machine_set_pin, NULL, &fms->ircut_gpio);
+    object_property_set_description(obj, "ircut-gpio",
+        "GPIO whose level swings the IR-cut filter out of the light path "
+        "(high = night, a single-pad filter); default: not wired");
+}
+
 static void fh_machine_class_init(ObjectClass *oc, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(oc);
@@ -1367,6 +1424,7 @@ static const TypeInfo fh_machine_info = {
     .parent         = TYPE_MACHINE,
     .abstract       = true,
     .instance_size  = sizeof(FhMachineState),
+    .instance_init  = fh_machine_instance_init,
     .class_init     = fh_machine_class_init,
     .interfaces     = arm_machine_interfaces,
 };

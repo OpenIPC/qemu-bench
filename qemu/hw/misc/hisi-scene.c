@@ -13,6 +13,18 @@
  *   light    white's raw level a row at 1x gain, 16-bit units
  *   light-r  the light's colour as the sensor sees it: R and B
  *   light-b  per mille of G
+ *   lamp       the camera's own IR lamp, 0 (off) or 1 (lit); also the
+ *              "lamp" GPIO input a machine wires to the lamp's pad
+ *   lamp-light what the lit lamp adds to the light, same units
+ *   ircut      the IR-cut filter, 0 in the light path (day) or 1 out of it
+ *              (night); also the "ircut" GPIO input, high = out
+ *   ir-ambient with the filter out, the infrared in the scene's own light,
+ *              per mille of the light, which the sensor then sees too
+ * Lamp and filter make day and night measurably different the way they are on
+ * a camera: a night under its own lamp reads far brighter than the same scene
+ * would in colour, which is what a day/night policy has to see through.  The
+ * lamp and the infrared are grey to the sensor (IR passes R, G and B alike).
+ * Off and in, the light is exactly "light".
  *
  * Every property can be changed while the guest runs, e.g.
  *   qom-set /machine/scene light 1200
@@ -75,6 +87,7 @@ struct HisiSceneState {
     int next;
 
     uint32_t light, light_r, light_b;
+    uint32_t lamp, lamp_light, ircut, ir_ambient;
 
     double level;               /* the frame's white, 16-bit raw */
     double tint[3];             /* the light it was captured under */
@@ -429,10 +442,17 @@ double hisi_scene_frame_begin(HisiSceneState *s)
 
 double hisi_scene_light(HisiSceneState *s, double tint[3])
 {
-    tint[0] = s->light_r / 1000.0;
+    /* the visible light in its colour, and grey on top of it: the lamp,
+     * and with the filter out the scene's own infrared */
+    const double vis = s->light;
+    const double ir = (s->lamp ? s->lamp_light : 0) +
+                      (s->ircut ? vis * s->ir_ambient / 1000.0 : 0);
+    const double sum = vis + ir;
+
+    tint[0] = sum > 0 ? (vis * s->light_r / 1000.0 + ir) / sum : 1.0;
     tint[1] = 1.0;
-    tint[2] = s->light_b / 1000.0;
-    return s->light;
+    tint[2] = sum > 0 ? (vis * s->light_b / 1000.0 + ir) / sum : 1.0;
+    return sum;
 }
 
 void hisi_scene_set_frame(HisiSceneState *s, double level,
@@ -599,6 +619,17 @@ static void scene_set_u32(Object *obj, Visitor *v, const char *name,
     }
 }
 
+/* the lamp's and the filter's pads, as a machine wires them */
+static void scene_lamp_in(void *opaque, int n, int level)
+{
+    HISI_SCENE(opaque)->lamp = level != 0;
+}
+
+static void scene_ircut_in(void *opaque, int n, int level)
+{
+    HISI_SCENE(opaque)->ircut = level != 0;
+}
+
 static void hisi_scene_init(Object *obj)
 {
     HisiSceneState *s = HISI_SCENE(obj);
@@ -621,6 +652,17 @@ static void hisi_scene_init(Object *obj)
                         scene_set_u32, NULL, &s->light_r);
     object_property_add(obj, "light-b", "uint32", scene_get_u32,
                         scene_set_u32, NULL, &s->light_b);
+    s->lamp_light = 40;
+    object_property_add(obj, "lamp", "uint32", scene_get_u32, scene_set_u32,
+                        NULL, &s->lamp);
+    object_property_add(obj, "lamp-light", "uint32", scene_get_u32,
+                        scene_set_u32, NULL, &s->lamp_light);
+    object_property_add(obj, "ircut", "uint32", scene_get_u32, scene_set_u32,
+                        NULL, &s->ircut);
+    object_property_add(obj, "ir-ambient", "uint32", scene_get_u32,
+                        scene_set_u32, NULL, &s->ir_ambient);
+    qdev_init_gpio_in_named(DEVICE(obj), scene_lamp_in, "lamp", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), scene_ircut_in, "ircut", 1);
 }
 
 static void hisi_scene_finalize(Object *obj)
