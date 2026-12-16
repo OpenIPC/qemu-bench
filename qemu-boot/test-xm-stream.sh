@@ -21,9 +21,9 @@
 #      are exempt: XM510's VI driver hands out a frame it queued before
 #      VENC started after the first two new ones.  XM530's does the same
 #      since the 2026-12-15 release, whose majestic starts its encoders
-#      up to 0.6 s after VI (OpenIPC/majestic#473): the D1 channel opens on
-#      frame 5-7 with an older one second or third ([7, 6, 7], [7, 8, 7],
-#      [5, 6, 5]; [0, 1, 2] before), and rises from then on.
+#      up to 0.6 s after VI: the D1 channel opens on frame 5-7 with an
+#      older one second or third ([7, 6, 7], [7, 8, 7], [5, 6, 5];
+#      [0, 1, 2] with the release before), and rises from then on.
 #
 # --soc picks the release, the board's mem= and RAM, the CPUs, majestic's
 # main-channel size and the settle count; the other options override it.
