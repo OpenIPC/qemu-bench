@@ -61,6 +61,13 @@
 #     anew on the console), which sets them at start, and /image.jpg and a
 #     picture of each RTSP stream, against that stream's own first picture,
 #     must still be turned (needs Pillow);
+#   - with --osd, the clock overlay (osd.enabled) is drawn on both streams
+#     (OpenIPC/majestic#481): libimp blends every OSD picture region
+#     through the IPU and nothing else, so the kernel must have created
+#     /dev/ipu -- the T40 kernel config had CONFIG_JZ_IPU off, and libimp
+#     then logs "ipu: Cann't open /dev/ipu" for every frame and draws no
+#     overlay.  The console must hold no such line, and the twin's IPU
+#     (ingenic-ipu.debug) must have blended a frame of each stream's size;
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -79,6 +86,7 @@
 #                            [--work DIR] [--qemu Q] [--timeout SECONDS]
 #                            [--min-night-regs N] [--keep]
 #                            [--rebuilds N] [--tx-isp KO] [--orientation]
+#                            [--osd]
 #   --sdk  the extracted Ingenic-SDK-T41-1.2.0-20230713 (default $T41_SDK);
 #          the test skips (exit 0) without it, as the other T41 tests do
 # Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds.
@@ -99,6 +107,7 @@ REBOOT=
 REBUILDS=
 TXISP_KO=
 ORIENT=
+OSD=
 
 while [ $# -gt 0 ]; do
     case $1 in
@@ -116,6 +125,7 @@ while [ $# -gt 0 ]; do
     --rebuilds) REBUILDS=$2; shift ;;
     --tx-isp) TXISP_KO=$(realpath "$2"); shift ;;
     --orientation) ORIENT=1 ;;
+    --osd) OSD=1 ;;
     *) echo "unknown option $1" >&2; exit 2 ;;
     esac
     shift
@@ -225,6 +235,9 @@ jpeg:
 audio:
   enabled: $AUDIO
   outputEnabled: $SPEAKER
+osd:
+  enabled: $([ -n "$OSD" ] && echo true || echo false)
+  template: "%a %e %B %Y %H:%M:%S"
 nightMode:
   colorToGray: true
   irCutPin1: 122
@@ -259,6 +272,9 @@ chmod 755 "$RFS/etc/init.d/S00twin"
 # cores do, and the whole syslog at the line rate kept it losable.
 sed -i 's#^exit 0$#logread -f | grep -E "Ingenic SDK started|Cannot start SDK|get mic timeout|IMP_[A-Za-z_]+\\(\\) failed" > /dev/console 2>\&1 \&\nexit 0#' "$RFS/etc/rc.local"
 grep -q '^logread -f' "$RFS/etc/rc.local" || { echo "rc.local: no exit 0 to insert before" >&2; exit 1; }
+# libimp's IPU complaint comes once a frame (OpenIPC/majestic#481): its
+# first only, so it cannot flood the console the way the whole syslog did
+sed -i "s#^exit 0\$#logread -f | grep -m1 \"Cann't open /dev/ipu\" > /dev/console 2>\&1 \&\nexit 0#" "$RFS/etc/rc.local"
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "$RFS" "$WORK/appfs"
 
@@ -314,7 +330,8 @@ boot() {
     : > "$CON"
     "$QEMU" -M "$MACHINE,flash-file=$WORK/nor.bin$AUDIODEV" -m 128M \
         "${AUDIOOUT[@]}" \
-        -global ingenic-isp.trace-regs=on -d guest_errors \
+        -global ingenic-isp.trace-regs=on ${OSD:+-global ingenic-ipu.debug=on} \
+        -d guest_errors \
         -display none -serial file:"$CON" \
         -monitor unix:"$MON",server,nowait \
         -nic user,restrict=on,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80,hostfwd=tcp:127.0.0.1:$SSHP-:22 \
@@ -496,6 +513,14 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
     check "the main stream decodes" decodes stream=0
     check "the second stream decodes" decodes stream=1
     check "/image.jpg is a JPEG of the main stream's size" snapshot
+    if [ -n "$OSD" ]; then
+        ipu_opened() { ! grep -aq "Cann't open /dev/ipu" "$CON"; }
+        check "libimp opens /dev/ipu for the overlay" ipu_opened
+        # a blend of each stream's frame: "ingenic-ipu: OSD WxH ..."
+        check "the IPU draws the overlay on both streams" \
+            [ "$(grep -a '^ingenic-ipu: OSD ' "$TRACE" | awk '{print $3}' |
+                sort -u | wc -l)" -ge 2 ]
+    fi
 
     if [ -n "$ORIENT" ]; then
         cp "$WORK/snap.jpg" "$WORK/upright.jpg"
