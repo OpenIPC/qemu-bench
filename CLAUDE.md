@@ -44,6 +44,9 @@ Binaries land at `qemu-src/build/qemu-system-arm`,
 `qemu-src/build/qemu-system-aarch64` and `qemu-src/build/qemu-system-mipsel`;
 every run/test script expects them there.
 
+On Ubuntu 22.04 (Python 3.10) configure also needs `python3-tomli`, or it
+stops with "found no usable tomli".
+
 If the system has no `libfdt-dev`, meson falls back to QEMU's vendored
 `subprojects/dtc`, whose `fdt_overlay.c` fails `-Werror=discarded-qualifiers`
 under GCC 15 — the build dies with ~270/3379 targets done, in code that is not
@@ -1166,7 +1169,10 @@ these files are meant to read as in-tree QEMU.
 `.github/workflows/ci.yml` gates every PR: `build` (also asserts ≥21 `hi35*`/
 `gk7*` arm machines register, that the aarch64 V5 machines and the Xiongmai,
 GK710x and SigmaStar machines exist, and runs the `qemu/tests/*.py`
-register tests of the non-HiSilicon families) →
+register tests of the non-HiSilicon families) and, beside it, `build-gcc11`
+(the same tree on ubuntu-22.04: GCC 11's `-Wmaybe-uninitialized` misses
+values set through an inlined helper's out-pointer, which GCC 13 sees, so a
+`-Werror` failure there is ours to fix -- #494) →
 `ive-test` (19 IVE ops, register-level, initramfs PID 1) → `sofia-isp`
 (hi3516ev200 + sc2315e) → `maskrom-av300` (builds `re.elf` from the
 `openhisilicon` repo) → a `boot` matrix that downloads OpenIPC releases and

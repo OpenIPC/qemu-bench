@@ -638,6 +638,74 @@ jobs:
           path: qemu-boot/test-ive.cpio
           retention-days: 1
 
+  # The same tree under GCC 11 (Ubuntu 22.04).  The build above uses the
+  # runner's GCC 13, whose -Wmaybe-uninitialized follows values through
+  # inlined helpers that GCC 11 loses track of, so a model can build here
+  # and fail -Werror for anyone on 22.04 (#494).  Compile and link only:
+  # nothing downstream uses these binaries.
+  build-gcc11:
+    name: Build QEMU (GCC 11)
+    needs: select
+    if: needs.select.outputs.build == 'true'
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    env:
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_MAXSIZE: 1G
+      CCACHE_BASEDIR: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+
+      # python3-tomli: QEMU 10.2's configure reads TOML, which Python 3.10
+      # has no module for.  libx264-dev / libx265-dev as in the build job, so
+      # the encoder paths they enable compile here too.
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential ninja-build pkg-config \
+            libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev libslirp-dev \
+            python3 python3-venv python3-tomli git ccache \
+            libx264-dev libx265-dev
+          gcc --version | head -1
+
+      # Not under `ccache-`: the build job's `ccache-` fallback key would
+      # then restore a GCC 11 archive.
+      - name: Restore ccache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
+          restore-keys: |
+            gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-
+            gcc11-ccache-
+
+      - name: Build QEMU
+        run: |
+          export PATH=/usr/lib/ccache:$PATH
+          ccache -z
+          bash qemu/setup.sh
+          ccache -s
+
+      - name: Save ccache
+        if: github.ref == 'refs/heads/master' && github.event_name != 'pull_request'
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: gcc11-ccache-${{ hashFiles('qemu/setup.sh', 'qemu/patches/**') }}-${{ github.sha }}
+
+      # Not `-machine help | wc -l`: without pipefail the count would hide
+      # QEMU's exit status.  A failed substitution fails the step under -e.
+      - name: Check the machines registered
+        shell: bash
+        run: |
+          for b in arm aarch64 mipsel; do
+            out=$(./qemu-src/build/qemu-system-$b -machine help)
+            n=$(printf '%s\n' "$out" | wc -l)
+            echo "qemu-system-$b: $n lines"
+            [ "$n" -gt 2 ]
+          done
+
   ive-test:
     name: IVE register tests (19 ops)
     needs: [select, build]
@@ -2571,6 +2639,7 @@ jobs:
     needs:
       - select
       - build
+      - build-gcc11
       - ive-test
       - venc-hisilicon
       - sofia-isp
@@ -2608,6 +2677,7 @@ jobs:
               sys.exit("select: %s" % needs["select"]["result"])
           want = json.loads(os.environ["WANT_JOBS"] or "{}")
           want["build"] = os.environ["WANT_BUILD"] == "true"
+          want["build-gcc11"] = want["build"]
           bad = []
           for job, n in needs.items():
               if job == "select":

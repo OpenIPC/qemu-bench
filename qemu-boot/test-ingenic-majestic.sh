@@ -642,7 +642,11 @@ PY
     sleep 20
     mark BACK
     mon "qom-set /machine/gpio pb 0xffffffff"
-    check "and day again" pollfor 60 night_is 0
+    # majestic switches only once the sensor has held still: it logs "Light
+    # sensor pin points to day; switching once it has for 60 s" (15 s for
+    # night).  A 60 s poll then raced the dwell itself and lost by a second
+    # or two on a loaded runner, though day always came.  Twice the dwell.
+    check "and day again" pollfor 120 night_is 0
     sleep 5
     mark END
     n=$(python3 - "$TRACE" <<'PY'

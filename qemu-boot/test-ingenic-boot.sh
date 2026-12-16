@@ -6,7 +6,8 @@
 #   256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)
 #
 # with uImage.<soc> at 0x50000 and rootfs.squashfs.<soc> at 0x250000 (as
-# fetch-openipc-lite.sh leaves them in DIR):
+# fetch-openipc-lite.sh leaves them in DIR; --mode kernel grows the rootfs
+# slot to a squashfs larger than 5120k):
 #
 #   --mode kernel  -kernel uImage, root=/dev/mtdblock3 on the NOR: the
 #                  kernel's SFC driver (DMA, interrupts) reads the root;
@@ -139,6 +140,18 @@ else
     dd if="$ROOTFS" of="$IMG" bs=64k seek=37 conv=notrunc status=none
     DATA=$((0x750000))
 fi
+# --mode kernel names the partitions itself.  A release on the split layout
+# sizes rootfs from its image, not to the old 5120k slot, and t41's grew past
+# it (5246976 bytes, nightly-20261214): a fixed slot cut the squashfs short
+# and the kernel panicked mounting it.  So the slot is the image, at 64 KiB,
+# and never less than the fixed one.
+ROOT_KB=$(( ($(stat -c %s "$ROOTFS") + 0xffff) / 0x10000 * 64 ))
+[ "$ROOT_KB" -lt 5120 ] && ROOT_KB=5120
+if [ "$MODE" = kernel ]; then
+    DATA=$(( 0x250000 + ROOT_KB * 1024 ))
+    [ "$DATA" -lt $(( (8 << 20) - 0x10000 )) ] ||
+        { echo "=== FAIL: $ROOTFS leaves no rootfs_data in 8 MiB ==="; exit 1; }
+fi
 
 if [ $NET -eq 1 ]; then
     NIC="-nic user,restrict=on"
@@ -150,7 +163,7 @@ if [ "$MODE" != kernel ]; then
 else
     APPEND="$MEM console=ttyS1,115200n8 panic=20 root=/dev/mtdblock3"
     APPEND="$APPEND rootfstype=squashfs init=/init"
-    APPEND="$APPEND mtdparts=$MTDID:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)"
+    APPEND="$APPEND mtdparts=$MTDID:256k(boot),64k(env),2048k(kernel),${ROOT_KB}k(rootfs),-(rootfs_data)"
     BOOT=(-kernel "$KERNEL" -append "$APPEND")
 fi
 
