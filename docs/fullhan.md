@@ -832,10 +832,13 @@ two issues fails exactly the ADC and audio checks.
 
 **The camera's own lamp and IR-cut filter.** `--lamp-gpio N` and
 `--ircut-gpio N` (the machine's `lamp-gpio=` / `ircut-gpio=`) wire those pads
-to `/machine/scene`: a lit lamp adds `lamp-light` (40 by default) to the
-scene's light, and the filter out (pad high, a single-pad filter as majestic
-drives `irCutPin1` alone) lets in the scene's own infrared, `ir-ambient` per
-mille of its light (0 by default). Both are grey to the sensor. A night under
+to `/machine/scene`: with the filter out (pad high, a single-pad filter as
+majestic drives `irCutPin1` alone) a lit lamp adds `lamp-light` (40 by
+default) to the scene's light, and the scene's own infrared, `ir-ambient` per
+mille of its light (0 by default), comes in too. With the filter in, neither
+reaches the sensor; a lamp wired without a filter has the filter out for good.
+Both are grey to the sensor. A pad shared with the other or with the flash
+select is refused. A night under
 the lamp then reads as one does on a camera -- far brighter than the same
 scene in colour -- which is what a day/night policy has to see through
 (OpenIPC/majestic#474). Measured on `fh8856v200` with majestic's

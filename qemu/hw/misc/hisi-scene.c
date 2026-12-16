@@ -23,8 +23,9 @@
  * Lamp and filter make day and night measurably different the way they are on
  * a camera: a night under its own lamp reads far brighter than the same scene
  * would in colour, which is what a day/night policy has to see through.  The
- * lamp and the infrared are grey to the sensor (IR passes R, G and B alike).
- * Off and in, the light is exactly "light".
+ * lamp is infrared, so like the scene's own it reaches the sensor only with the
+ * filter out of the light path; both are grey to the sensor (IR passes R, G and
+ * B alike).  With the filter in, the light is exactly "light".
  *
  * Every property can be changed while the guest runs, e.g.
  *   qom-set /machine/scene light 1200
@@ -445,8 +446,11 @@ double hisi_scene_light(HisiSceneState *s, double tint[3])
     /* the visible light in its colour, and grey on top of it: the lamp,
      * and with the filter out the scene's own infrared */
     const double vis = s->light;
-    const double ir = (s->lamp ? s->lamp_light : 0) +
-                      (s->ircut ? vis * s->ir_ambient / 1000.0 : 0);
+    /* infrared, the lamp's included, reaches the sensor only past the
+     * filter: with it in the light path, neither shows */
+    const double ir = s->ircut ? (s->lamp ? s->lamp_light : 0) +
+                                 vis * s->ir_ambient / 1000.0
+                               : 0;
     const double sum = vis + ir;
 
     tint[0] = sum > 0 ? (vis * s->light_r / 1000.0 + ir) / sum : 1.0;

@@ -1205,8 +1205,22 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
                 error_report("%s-gpio=%d: GPIO 0..63 only", in[n], pin[n]);
                 exit(1);
             }
+            /* a GPIO output drives one input: a shared pad would leave all
+             * but the last connection unwired, without a word */
+            if (pin[n] == c->flash_cs_gpio || (n && pin[n] == pin[0])) {
+                error_report("%s-gpio=%d: that pad is already the %s", in[n],
+                             pin[n], pin[n] == c->flash_cs_gpio
+                                     ? "flash select" : "lamp's");
+                exit(1);
+            }
             qdev_connect_gpio_out(gpio[pin[n] / 32], pin[n] % 32,
                 qdev_get_gpio_in_named(fms->scene, in[n], 0));
+        }
+        /* A lamp and no filter to swing: a camera whose filter is out for
+         * good, or the lamp, being infrared, would never show. */
+        if (pin[0] >= 0 && pin[1] < 0) {
+            object_property_set_uint(OBJECT(fms->scene), "ircut", 1,
+                                     &error_fatal);
         }
     }
 
