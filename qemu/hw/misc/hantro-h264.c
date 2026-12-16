@@ -1732,6 +1732,9 @@ size_t h264_enc_frame_ref(H264Enc *e, bool idr, bool p_slice, int qp,
                        p_slice ? ruv : NULL, e->chroma_qp_offset,
                        e->transform_8x8);
     h264_pic_set_scaling(pic, e->ws4);
+    if (p_slice && e->qp_delta) {
+        h264_pic_set_qp_delta(pic, e->qp_delta);
+    }
     if (e->cabac) {
         while (w.bits) {
             bw_bits(&w, 1, 1);                          /* cabac_alignment */

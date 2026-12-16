@@ -115,6 +115,9 @@ typedef struct PPic {
     bool force_skip;            /* no room left: every macroblock P_Skip */
     PMb *mb;
     int qp_slice, qp_target, qp_cur, cqp;
+    /* P slices: a QP delta per macroblock (f's raster) on qp_target, from
+     * an engine that takes one (h264_pic_set_qp_delta); NULL: none */
+    const int8_t *qp_delta;
     bool t8x8;                  /* transform_8x8_mode_flag */
     int last_qp_delta_nz;       /* the previous macroblock's, for ctx 60 */
     BitWriter *cw;              /* CAVLC: the slice data goes here */
@@ -1875,6 +1878,8 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
                           126);
         c.state[i] = (MIN(s, 127 - s) << 1) | (s >> 6);
     }
+    const int qp_base = p->qp_target;
+
     p->skip_run = 0;
     p->qp_cur = p->qp_slice;
     p->last_qp_delta_nz = 0;
@@ -1888,6 +1893,10 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
             PRes r;
 
             memset(me, 0, sizeof(*me));
+            if (p->qp_delta) {
+                p->qp_target = clampi(qp_base + p->qp_delta[my * mbw + mx],
+                                      0, 51);
+            }
             if (p->force_intra) {
                 /* the decoder's reference unknown: nothing may refer to it */
                 put_skip_flag(p, &c, (a && a->type != PMB_SKIP) +
@@ -1983,6 +1992,7 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
             }
         }
     }
+    p->qp_target = qp_base;
     if (p->cw) {
         if (p->skip_run) {
             bw_ue(p->cw, p->skip_run);
@@ -2292,6 +2302,7 @@ struct H264Pic {
     int cqp;
     bool t8x8;
     uint8_t ws4[6][16];             /* the 4x4 scaling lists; 0: flat */
+    int8_t *qp_delta;               /* P: per macroblock, NULL: none */
 };
 
 H264Pic *h264_pic_new(int mbw, int mbh, const uint8_t *y, int ys,
@@ -2347,6 +2358,12 @@ static void pic_window(const H264Pic *pic, Frame *f, int r0, int rows)
 void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16])
 {
     memcpy(pic->ws4, ws4, sizeof(pic->ws4));
+}
+
+void h264_pic_set_qp_delta(H264Pic *pic, const int8_t *d)
+{
+    g_free(pic->qp_delta);
+    pic->qp_delta = d ? g_memdup2(d, (size_t)pic->mbw * pic->mbh) : NULL;
 }
 
 /* a slice of the picture, CABAC (cw NULL) or CAVLC into cw */
@@ -2418,6 +2435,8 @@ static size_t pic_slice(H264Pic *pic, bool p_slice, bool b_slice, int r0,
                .force_intra = !pic->ry,
                .mb = pic->mb + (size_t)r0 * mbw, .qp_slice = qp,
                .qp_target = qp, .cqp = pic->cqp, .t8x8 = pic->t8x8,
+               .qp_delta = p_slice && !b_slice && pic->qp_delta ?
+                           pic->qp_delta + (size_t)r0 * mbw : NULL,
                .cw = cw };
     bool ref1_same = pic->ref1_same;
 
@@ -2555,6 +2574,7 @@ void h264_pic_free(H264Pic *pic)
     if (!pic) {
         return;
     }
+    g_free(pic->qp_delta);
     g_free(pic->y);
     g_free(pic->cb);
     g_free(pic->cr);

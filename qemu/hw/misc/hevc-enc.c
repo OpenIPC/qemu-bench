@@ -397,6 +397,7 @@ typedef struct Pic {
     int *cxmap, *cymap;             /* chroma likewise (source pairs) */
     bool qp_delta_coded;            /* in the current quantization group */
     int qp;                         /* the QP the CUs are quantized with */
+    int qp_base;                    /* qp before prm->qp_delta */
     int qp_prev;                    /* QpY of the last CU decoded */
     int qg_pred;                    /* qPY_PRED of the current group */
     int log2_ctb, log2_qg;          /* CTB and quantization group sizes */
@@ -1148,6 +1149,21 @@ static void quadtree(Pic *p, Cabac *c, int x0, int y0, int log2, int qp,
 
         p->qg_pred = (a + b + 1) >> 1;
         p->qp_delta_coded = false;
+        if (p_slice && !p->bslice && p->prm->qp_delta) {
+            const int8_t *map = p->prm->qp_delta;
+            const int mw = p->prm->qp_delta_w, mh = p->prm->qp_delta_h;
+            const int x1 = MIN(x0 + (1 << log2), p->w) - 1;
+            const int y1 = MIN(y0 + (1 << log2), p->h) - 1;
+            int d = 127, bx, by;
+
+            for (by = y0 >> 4; by <= y1 >> 4 && by < mh; by++) {
+                for (bx = x0 >> 4; bx <= x1 >> 4 && bx < mw; bx++) {
+                    d = MIN(d, map[by * mw + bx]);
+                }
+            }
+            p->qp = MIN(MAX(p->qp_base + (d == 127 ? 0 : d), 0), 51);
+            p->skip_thr = skip_threshold(p->qp);
+        }
     }
     if (log2 == 3) {
         if (p_slice && p->prm->inter && p->bslice) {
@@ -1282,6 +1298,7 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
         p.ref1_same = ref1_same || p.ref == p.ref1;
     }
     p.skip_thr = skip_threshold(p.qp);
+    p.qp_base = p.qp;
 
     Cabac c;
     /* initType: P 1 (2 with cabac_init_flag), B 2 (1 with the flag) */

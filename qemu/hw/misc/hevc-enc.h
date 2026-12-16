@@ -68,6 +68,15 @@ typedef struct HevcEncParams {
      * intra / skip coder (inter false) looks at it.
      */
     int64_t deadline_us;
+    /*
+     * P slices: a QP delta for each 16x16 (qp_delta_w of them a row,
+     * raster) on the CUs' QP, coded with cu_qp_delta at each quantization
+     * group -- the smallest of the deltas the group covers -- and the skip
+     * threshold moved with it: an engine whose QP follows a map (Fullhan's
+     * smart mode, hw/misc/fh-v200-veu.c).  NULL (the default): none.
+     */
+    const int8_t *qp_delta;
+    int qp_delta_w, qp_delta_h;     /* its size, in 16x16s */
 } HevcEncParams;
 
 /* XM535 / XM533's library: CTB 16, no SAO; XM530V200's: CTB 32, SAO */

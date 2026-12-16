@@ -47,9 +47,11 @@
  * ft_veu_core_init_mem(); the driver does not look at the answer), the
  * first word the DDR address of its 0x3C0-byte job ("FT-C203's encoder",
  * below).  The
- * last three compute tables in DDR for blocks modelled here at their own
- * interfaces, which read no such tables; they answer 0, and the CTU table
- * then sends "HEVC_CB" back, as the firmware's does when it finishes one.
+ * confidence map is computed (xb_bgm_confid(), fh-bgm-confid.h), the CTU
+ * table is written for the VEU model's smart mode (xb_smart_ctu()) and then
+ * sends "HEVC_CB" back, as the firmware's does when it finishes one; the
+ * macroblock resize, for a smart channel whose size is not the background
+ * model's times 8, is answered 0 and computes nothing.
  * A command from the ARC is {name[11], u8 len, data[8]}.
  *
  * The firmware's code and constants stay where the ARM loaded them, at
@@ -84,6 +86,7 @@
 #include "qom/object.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "fh-bgm-confid.h"
 
 #define TYPE_FH_XBUS "fh-xbus"
 OBJECT_DECLARE_SIMPLE_TYPE(FhXbusState, FH_XBUS)
@@ -311,6 +314,191 @@ static void xb_vbus_send(FhXbusState *s, const char *name)
 static void xb_audio_drain(FhXbusState *s);
 static void xb_audio_stop(FhXbusState *s);
 
+/*
+ * "v_score" 0x00A04302: bgm.ko's confidence map (bgm_foreground_confidence_
+ * map_gen_sw() through media_process.ko's fh_confidence_map_gen()), 40
+ * words: the rect-node budget, the BGM picture's w and h, then nine buffers
+ * as {phys, -, size, kernel virt} -- node scratch, fgA's run counts and
+ * runs, the 2-bit foreground plane, the disturb plane, the "mid" scratch,
+ * the map out, the picture, the rect table out -- and a word that is 0
+ * when the runs are u16 pairs (fh-bgm-confid.h).  Answered 0; anything
+ * else makes the driver fill the map with 6, "no information".
+ */
+/* a transfer for the table commands: whether it failed, and said so */
+static bool xb_dma(hwaddr a, void *buf, size_t len, bool write)
+{
+    const MemTxResult r = write ?
+        address_space_write(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                            buf, len) :
+        address_space_read(&address_space_memory, a, MEMTXATTRS_UNSPECIFIED,
+                           buf, len);
+
+    if (r != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: %zu bytes %s 0x%" HWADDR_PRIx
+                      " failed\n", len, write ? "to" : "from", a);
+    }
+    return r != MEMTX_OK;
+}
+
+enum { XB_BGM_CALC = 3, XB_BGM_CNT = 7, XB_BGM_POS = 11, XB_BGM_FG = 15,
+       XB_BGM_DIST = 19, XB_BGM_MID = 23, XB_BGM_MAP = 27, XB_BGM_PIC = 31,
+       XB_BGM_RECT = 35, XB_BGM_U8 = 39, XB_BGM_WORDS = 40 };
+
+static int32_t xb_bgm_confid(const uint8_t *d)
+{
+    const uint32_t w = ldl_le_p(d + 4), h = ldl_le_p(d + 8);
+    const uint32_t npos = ldl_le_p(d + 4 * (XB_BGM_POS + 2)) / 4;
+    const uint32_t mp = ((w + 3) & ~3u) / 4;
+    g_autofree uint32_t *cnt = NULL, *pos = NULL;
+    g_autofree uint8_t *fg = NULL, *pic = NULL, *mid = NULL, *map = NULL;
+    g_autofree FhBgmRect *rect = NULL;
+    uint8_t tab[FH_BGM_RECT_BYTES];
+    int n, i;
+
+#define XB_BGM_PHYS(k) ((hwaddr)(uint32_t)ldl_le_p(d + 4 * (k)))
+#define XB_BGM_SIZE(k) ((uint32_t)ldl_le_p(d + 4 * (k) + 8))
+    if (w < 4 || h < 4 || w > 512 || h > 512 || (w & 3) ||
+        ldl_le_p(d + 4 * XB_BGM_U8) || npos > w * h) {
+        qemu_log_mask(LOG_UNIMP, "fh-xbus: BGM confidence map for %ux%u "
+                      "(u8 runs %u) not modelled\n", w, h,
+                      ldl_le_p(d + 4 * XB_BGM_U8));
+        return -1;
+    }
+    /* each buffer as big as the driver says it is */
+    if (XB_BGM_SIZE(XB_BGM_CNT) < 4 * h || XB_BGM_SIZE(XB_BGM_FG) < w / 4 * h ||
+        XB_BGM_SIZE(XB_BGM_PIC) < w * h || XB_BGM_SIZE(XB_BGM_MID) < mp * h ||
+        XB_BGM_SIZE(XB_BGM_MAP) < w / 2 * (h / 2) ||
+        XB_BGM_SIZE(XB_BGM_RECT) < FH_BGM_RECT_BYTES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: BGM confidence map for "
+                      "%ux%u: a buffer is smaller than the picture needs\n",
+                      w, h);
+        return -1;
+    }
+    cnt = g_new(uint32_t, h);
+    pos = g_new(uint32_t, npos + 1);
+    fg = g_malloc(w / 4 * h);
+    pic = g_malloc(w * h);
+    mid = g_malloc(mp * h);
+    map = g_malloc(w / 2 * (h / 2));
+    if (xb_dma(XB_BGM_PHYS(XB_BGM_CNT), cnt, 4 * h, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_POS), pos, 4 * npos, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_FG), fg, w / 4 * h, false) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_PIC), pic, w * h, false)) {
+        return -1;
+    }
+    for (i = 0; i < (int)h; i++) {
+        cnt[i] = le32_to_cpu(cnt[i]);
+    }
+    for (i = 0; i < (int)npos; i++) {
+        pos[i] = le32_to_cpu(pos[i]);
+    }
+    n = fh_bgm_rects(cnt, pos, npos, w, h, &rect);
+    if (n < 0) {
+        return -1;
+    }
+    memset(tab, 0, sizeof(tab));
+    fh_bgm_mid(fg, pic, w, h, rect, n, mid, tab);
+    fh_bgm_map(mid, w, h, map);
+    if (xb_dma(XB_BGM_PHYS(XB_BGM_MID), mid, mp * h, true) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_MAP), map, w / 2 * (h / 2), true) ||
+        xb_dma(XB_BGM_PHYS(XB_BGM_RECT) + 4, tab + 4,
+               16 + 16 * MIN(n, FH_BGM_RECTS) - 4, true)) {
+        return -1;
+    }
+#undef XB_BGM_PHYS
+#undef XB_BGM_SIZE
+    return 0;
+}
+
+/*
+ * "v_venc" 0x017C4305: the encoder's smart CTU table for one frame
+ * (enc.ko's hhe_kickoff_and_set_ctu_info()), 95 words; those read here:
+ * w0 / w1 the picture's size, w3 the rate control's QP, w4..19 and
+ * w20..35 FH_VENC_SetBkgQP()'s bkg_delta_qp and bkg_max_qp for each of 16
+ * texture classes, w37 the table ({phys, -, size, virt}, 176 bytes a 64 x
+ * 64 CTU in raster order -- the VEU reads it from the job's F+0x1D0,
+ * hw/misc/fh-v200-veu.c), w41 this frame's confidence map and w45 the
+ * previous one's (a byte a 16 x 16 macroblock, 0 static to 7 moving,
+ * fh-bgm-confid.h), w58 whether this frame uses them (0 for an I picture
+ * and on the "NBGM cycle").
+ *
+ * The firmware packs each CTU's record for the VEU in a layout the ARM's
+ * copy of the generator (media_process.ko softcore_gen_hhe_ctu_info())
+ * shows only as bitfields; what they mean to the VEU is the SDK's: a
+ * background macroblock is coded at the QP plus bkg_delta_qp, no higher
+ * than bkg_max_qp, and as the rest when the QP is already above that.  So
+ * the twin's record says that and no more: bytes 0..15 a QP delta for each
+ * 16 x 16 of the CTU (raster), the last four "TWQP" -- the VEU model reads
+ * the deltas only under that mark.  Background is a macroblock whose
+ * confidence, this frame and the last, is at most 1; one with no
+ * information (6) is foreground.  The texture classes are not modelled:
+ * class 0's values for all.
+ */
+enum { XB_CTU_TABLE = 37, XB_CTU_CONF = 41, XB_CTU_PREV = 45,
+       XB_CTU_USE = 58, XB_CTU_WORDS = 95 };
+#define XB_CTU_REC      176
+#define XB_CTU_MARK     0x50515754u     /* "TWQP" */
+
+static void xb_smart_ctu(const uint8_t *d)
+{
+    const uint32_t w = ldl_le_p(d), h = ldl_le_p(d + 4);
+    const int qp = ldl_le_p(d + 12) & 0x3F;
+    const int delta = ldl_le_p(d + 16), max = ldl_le_p(d + 80);
+    /* without both maps there is nothing to call background */
+    const bool use = (ldl_le_p(d + 4 * XB_CTU_USE) & 1) &&
+                     ldl_le_p(d + 4 * XB_CTU_CONF) &&
+                     ldl_le_p(d + 4 * XB_CTU_PREV);
+    const hwaddr tab = (uint32_t)ldl_le_p(d + 4 * XB_CTU_TABLE);
+    const hwaddr conf = (uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF);
+    const hwaddr prev = (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV);
+    const int mbw = (w + 15) / 16, mbh = (h + 15) / 16;
+    const int cw = (w + 63) / 64, ch = (h + 63) / 64;
+    const int bkg = qp >= max ? qp : MIN(qp + delta, max);
+    g_autofree uint8_t *cur = NULL, *old = NULL, *rec = NULL;
+    int cx, cy, k;
+
+    const uint32_t tab_size = ldl_le_p(d + 4 * XB_CTU_TABLE + 8);
+    const uint32_t map_size = MIN((uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF + 8),
+                                  (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV + 8));
+    bool bkg_ok = use;
+
+    if (!tab || w < 16 || h < 16 || w > 8192 || h > 8192) {
+        return;
+    }
+    if (tab_size < (uint32_t)(cw * ch * XB_CTU_REC)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: CTU table of %u bytes for "
+                      "%ux%u, %d needed: not written\n", tab_size, w, h,
+                      cw * ch * XB_CTU_REC);
+        return;
+    }
+    cur = g_malloc0((size_t)mbw * mbh);
+    old = g_malloc0((size_t)mbw * mbh);
+    /* a map that cannot be read is no information: foreground */
+    if (bkg_ok && (map_size < (uint32_t)(mbw * mbh) ||
+                   xb_dma(conf, cur, (size_t)mbw * mbh, false) ||
+                   xb_dma(prev, old, (size_t)mbw * mbh, false))) {
+        bkg_ok = false;
+    }
+    rec = g_malloc0((size_t)cw * ch * XB_CTU_REC);
+    for (cy = 0; cy < ch; cy++) {
+        for (cx = 0; cx < cw; cx++) {
+            uint8_t *r = rec + ((size_t)cy * cw + cx) * XB_CTU_REC;
+
+            for (k = 0; k < 16; k++) {
+                const int mx = cx * 4 + (k & 3), my = cy * 4 + (k >> 2);
+                const size_t m = (size_t)my * mbw + mx;
+
+                r[k] = bkg_ok && mx < mbw && my < mbh &&
+                       (cur[m] & 7) <= 1 && (old[m] & 7) <= 1 ? bkg - qp : 0;
+            }
+            stl_le_p(r + XB_CTU_REC - 4, XB_CTU_MARK);
+        }
+    }
+    /* a table that cannot be written is the VEU's to miss (no mark): the
+     * frame is still called back, or the encoder would wait for good */
+    xb_dma(tab, rec, (size_t)cw * ch * XB_CTU_REC, true);
+}
+
 static const char *const xb_vbus_names[] = { NULL, "v_score", "v_venc" };
 
 static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
@@ -351,6 +539,8 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             }
             break;
         case 0x00A04302:
+            ret = len >= 12 + 4 * XB_BGM_WORDS ? xb_bgm_confid(pl + 12) : -1;
+            break;
         case 0x00304301:
             break;
         case 0x00804306:
@@ -368,6 +558,10 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             }
             break;
         case 0x017C4305:
+            if (len >= 12 + 4 * XB_CTU_WORDS) {
+                xb_smart_ctu(pl + 12);
+            }
+            /* fall through */
         case 0x01A04305:
             /*
              * A VEU CTU table, FT-C203's (hhe_kickoff_and_set_ctu_info(),

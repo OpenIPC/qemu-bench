@@ -113,6 +113,7 @@ typedef struct FhSoCConfig {
     int arc_irq;                /* fh-arc, FH8626V100's ARC600; 0: none */
     int xbus_irq;               /* fh-xbus, the V200 / FH865x ARC625's */
     bool v200_media;            /* fh-v200-isp, -vpu, -veu, -jpeg */
+    bool bgm_v1;                /* fh-v200-bgm: FH885xV200's background model */
     bool raw_audio;             /* fh-xbus: FT-C20X's pool and raw mic ring */
     bool isp_window;            /* fh-v200-isp "window": FH8626V200 */
     int veu_arc_irq;            /* FT-C203: the VEU run by the ARC, PMU
@@ -192,6 +193,7 @@ typedef struct FhSoCConfig {
     FH_V200_MAP,                                                        \
     .xbus_irq           = 32,                                           \
     .v200_media         = true,                                         \
+    .bgm_v1             = true,                                         \
     .cpu                = ARM_CPU_TYPE_NAME("arm1176"),                 \
     .sensor             = "gc4653",                                     \
     .ramboot_slots      = true,                                         \
@@ -1090,6 +1092,19 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8300000);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 13));
+        if (c->bgm_v1) {
+            /*
+             * The background model of the encoder's smart mode, the v1
+             * engine media_process.ko's chip table gives FH885xV200 (IP
+             * version 32, 0xE8606000, IRQ 14); FH865x's is the v3 engine
+             * at 0xE8600000, not modelled.
+             */
+            dev = qdev_new("fh-v200-bgm");
+            object_property_add_child(OBJECT(machine), "bgm", OBJECT(dev));
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xE8606000);
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, fh_irq(fms, 14));
+        }
     }
 
     dev = qdev_new("fh-wdt");

@@ -89,6 +89,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200VpuState, FH_V200_VPU)
 #define R_RESET         0x400
 #define R_RESET_ST      0x404
 #define R_CPY_ST        0xE600
+#define R_BGM_DS        0xE020
+#define R_BGM_ADDR      0xE024
+#define R_BGM_STRIDE    0xE028
+
+#define EN_BGM          (1u << 21)
 
 #define ST_DONE         (1u << 0)
 #define ST_START        (1u << 8)
@@ -114,7 +119,7 @@ struct FhV200VpuState {
     int phase;
     uint32_t frames;
     HisiSceneState *scene;
-    FhV200Pic pic[3];
+    FhV200Pic pic[4];           /* the channels', then BGM's */
     bool trace;
 };
 
@@ -309,6 +314,53 @@ static void vpu_paint(FhV200VpuState *s)
     }
 }
 
+/*
+ * The background model's picture (vpu.ko's vpu_pkg_bgm_enable() and
+ * vpu_set_bgm_output()): with 0x88 bit 21, the VI picture's luma alone,
+ * a byte a pixel, scaled down by 4, 8 or 16 (0xE020 bits 2:1 = 0, 1, 2) to
+ * 0xE024, lines 0xE028 apart.  bgm.ko takes it as it is, 320 x 180 from
+ * 2560 x 1440 (hw/misc/fh-v200-bgm.c).  The scaler's filter is not known;
+ * the twin samples, as its channels do.
+ */
+static void vpu_paint_bgm(FhV200VpuState *s)
+{
+    static const int div[4] = { 4, 8, 16, 0 };
+    const uint32_t vis = s->regs[R_VISIZE / 4];
+    const int f = div[extract32(s->regs[R_BGM_DS / 4], 1, 2)];
+    const hwaddr a = s->regs[R_BGM_ADDR / 4];
+    const uint32_t stride = extract32(s->regs[R_BGM_STRIDE / 4], 0, 15);
+    int w, h, r;
+    FhV200Pic *p;
+
+    if (!f) {
+        qemu_log_mask(LOG_UNIMP, "fh-v200-vpu: BGM scale code %u\n",
+                      s->regs[R_BGM_DS / 4]);
+        return;
+    }
+    /* even, as the channels' (the picture helper's chroma is w / 2 x h / 2) */
+    w = ((extract32(vis, 0, 12) + 1) / f) & ~1;
+    h = ((extract32(vis, 16, 12) + 1) / f) & ~1;
+    if (w < 2 || h < 2 || stride < (uint32_t)w ||
+        !fh_v200_is_ram(&address_space_memory, a,
+                        (hwaddr)(h - 1) * stride + w)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-vpu: BGM %dx%d at 0x%"
+                      HWADDR_PRIx " stride %u not written\n", w, h, a, stride);
+        return;
+    }
+    {
+        uint32_t geom[FH_PIC_GEOM] = {
+            [FH_PIC_VISIZE] = vis,
+            [FH_PIC_STX] = (uint32_t)f << 20, [FH_PIC_STY] = (uint32_t)f << 20,
+        };
+
+        p = fh_v200_pic_update(&s->pic[3], s->scene, s->frames, geom, w, h);
+    }
+    for (r = 0; r < h; r++) {
+        dma_memory_write(&address_space_memory, a + (hwaddr)r * stride,
+                         p->y + (size_t)r * w, w, MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
 static void vpu_start(void *opaque)
 {
     FhV200VpuState *s = opaque;
@@ -320,6 +372,9 @@ static void vpu_start(void *opaque)
         return;
     }
     vpu_paint(s);
+    if ((s->regs[R_EN / 4] & EN_BGM) && s->regs[R_BGM_ADDR / 4]) {
+        vpu_paint_bgm(s);
+    }
     s->frames++;
     s->phase = STARTED;
     s->regs[R_STATUS / 4] |= ST_START;
