@@ -66,8 +66,9 @@
 #     through the IPU and nothing else, so the kernel must have created
 #     /dev/ipu -- the T40 kernel config had CONFIG_JZ_IPU off, and libimp
 #     then logs "ipu: Cann't open /dev/ipu" for every frame and draws no
-#     overlay.  The console must hold no such line, and the twin's IPU
-#     (ingenic-ipu.debug) must have blended a frame of each stream's size;
+#     overlay.  /dev/ipu must be on the camera (read over SSH), and the
+#     twin's IPU (ingenic-ipu.debug) must have blended at least one overlay
+#     channel onto a frame of each stream's size;
 #   - a setting written through the API reads back, and with --reboot it
 #     survives a power cycle;
 #   - day/night from a light sensor: PB17 is nightMode.lightSensorPin, and
@@ -89,7 +90,7 @@
 #                            [--osd]
 #   --sdk  the extracted Ingenic-SDK-T41-1.2.0-20230713 (default $T41_SDK);
 #          the test skips (exit 0) without it, as the other T41 tests do
-# Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds.
+# Needs ffmpeg and ffprobe on PATH, and sshpass for --rebuilds and --osd.
 set -eu
 
 HERE=$(cd "$(dirname "$0")" && pwd)
@@ -161,6 +162,8 @@ done
 # --orientation compares pictures with Pillow
 [ -z "$ORIENT" ] || python3 -c 'import PIL' 2>/dev/null ||
     { echo "--orientation needs Pillow (python3-pil)" >&2; exit 2; }
+[ -z "$OSD" ] || command -v sshpass >/dev/null ||
+    { echo "--osd reads /dev/ipu over SSH: it needs sshpass" >&2; exit 2; }
 
 WORK=${WORK:-$(mktemp -d)}
 mkdir -p "$WORK"
@@ -272,9 +275,6 @@ chmod 755 "$RFS/etc/init.d/S00twin"
 # cores do, and the whole syslog at the line rate kept it losable.
 sed -i 's#^exit 0$#logread -f | grep -E "Ingenic SDK started|Cannot start SDK|get mic timeout|IMP_[A-Za-z_]+\\(\\) failed" > /dev/console 2>\&1 \&\nexit 0#' "$RFS/etc/rc.local"
 grep -q '^logread -f' "$RFS/etc/rc.local" || { echo "rc.local: no exit 0 to insert before" >&2; exit 1; }
-# libimp's IPU complaint comes once a frame (OpenIPC/majestic#481): its
-# first only, so it cannot flood the console the way the whole syslog did
-sed -i "s#^exit 0\$#logread -f | grep -m1 \"Cann't open /dev/ipu\" > /dev/console 2>\&1 \&\nexit 0#" "$RFS/etc/rc.local"
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "$RFS" "$WORK/appfs"
 
@@ -367,6 +367,12 @@ waitfor() {
     return 1
 }
 
+# a command on the camera, over SSH (--rebuilds, --osd)
+gsh() {
+    timeout 120 sshpass -p 12345 ssh -p "$SSHP" -o StrictHostKeyChecking=no \
+        -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
+        -o ConnectTimeout=30 root@127.0.0.1 "$@"
+}
 fail=0
 check() {       # check DESCRIPTION COMMAND...
     local what=$1
@@ -514,12 +520,12 @@ if grep -aq 'Ingenic SDK started' "$CON"; then
     check "the second stream decodes" decodes stream=1
     check "/image.jpg is a JPEG of the main stream's size" snapshot
     if [ -n "$OSD" ]; then
-        ipu_opened() { ! grep -aq "Cann't open /dev/ipu" "$CON"; }
-        check "libimp opens /dev/ipu for the overlay" ipu_opened
-        # a blend of each stream's frame: "ingenic-ipu: OSD WxH ..."
+        check "the kernel has /dev/ipu" gsh '[ -c /dev/ipu ]'
+        # "ingenic-ipu: OSD WxH ... -> OUT, N channel(s)": a frame of each
+        # stream's size with at least one overlay channel laid over it
         check "the IPU draws the overlay on both streams" \
-            [ "$(grep -a '^ingenic-ipu: OSD ' "$TRACE" | awk '{print $3}' |
-                sort -u | wc -l)" -ge 2 ]
+            [ "$(awk '/^ingenic-ipu: OSD / && $(NF - 1) + 0 >= 1 { print $3 }' \
+                "$TRACE" | sort -u | wc -l)" -ge 2 ]
     fi
 
     if [ -n "$ORIENT" ]; then
@@ -608,11 +614,6 @@ PY
     fi
 
     if [ -n "$REBUILDS" ]; then
-        gsh() {
-            timeout 120 sshpass -p 12345 ssh -p "$SSHP" -o StrictHostKeyChecking=no \
-                -o UserKnownHostsFile=/dev/null -o LogLevel=ERROR \
-                -o ConnectTimeout=30 root@127.0.0.1 "$@"
-        }
         KM=$WORK/kmsg.log
         gsh 'dmesg -c' > "$KM" 2>&1 || true
         echo "=== rebuilds start" >> "$KM"
