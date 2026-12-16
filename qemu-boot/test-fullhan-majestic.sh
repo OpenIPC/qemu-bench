@@ -397,6 +397,7 @@ night_held() {
         for _ in 1 2 3; do
             v=$(metric night_enabled)
             [ -n "$v" ] && break
+            sleep 1     # a refusal comes back at once: give it a moment
         done
         [ "$v" = "$1" ] ||
             { echo "    (night_enabled ${v:-unreadable}, want $1)"; return 1; }
