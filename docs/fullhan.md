@@ -816,7 +816,7 @@ loads at 0x400, SOS, the scan, EOI -- from NV12 or the VPU's tiles.
 
 ```
 bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] --night-adc --audio \
-    [--mem MB] [--overlay DIR] [--shell]
+    [--mem MB] [--overlay DIR] [--shell] [--lamp-gpio N] [--ircut-gpio N]
 ```
 
 Both RTSP streams decode 50 pictures and `/image.jpg` is the main stream's
@@ -829,6 +829,23 @@ tone and a clip POSTed to `/play_audio` comes out in the wav, with
 printed after the other checks must be 0. `--shell` leaves
 the twin running for work by hand. The image's majestic from before those
 two issues fails exactly the ADC and audio checks.
+
+**The camera's own lamp and IR-cut filter.** `--lamp-gpio N` and
+`--ircut-gpio N` (the machine's `lamp-gpio=` / `ircut-gpio=`) wire those pads
+to `/machine/scene`: with the filter out (pad high, a single-pad filter as
+majestic drives `irCutPin1` alone) a lit lamp adds `lamp-light` (40 by
+default) to the scene's light, and the scene's own infrared, `ir-ambient` per
+mille of its light (0 by default), comes in too. With the filter in, neither
+reaches the sensor; a lamp wired without a filter has the filter out for good.
+Both are grey to the sensor. A pad shared with the other or with the flash
+select is refused. A night under
+the lamp then reads as one does on a camera -- far brighter than the same
+scene in colour -- which is what a day/night policy has to see through
+(OpenIPC/majestic#474). Measured on `fh8856v200` with majestic's
+`backlightPin: 50`, `irCutPin1: 51` and a uniform grey scene at `light=2`:
+grey 34 holds the AE's night target (avelum 44) at 70.7x in colour, and the
+same scene under the lit lamp reads 10.9x, avelum 88. Unwired, and with the
+lamp off and the filter in, the scene's light is exactly `light`.
 
 There is no Fullhan U-Boot to run, so the harness stands in for it: the
 NOR's env partition holds `bootargs` (`mem=` from `--mem`, 32 by default),

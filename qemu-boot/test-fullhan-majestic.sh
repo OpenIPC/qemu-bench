@@ -32,7 +32,7 @@
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
 #       [--night-adc] [--overlay DIR] [--rclocal CMD] [--mem MB]
-#       [--sensor NAME] [--machine NAME]
+#       [--sensor NAME] [--machine NAME] [--lamp-gpio N] [--ircut-gpio N]
 #
 # --mem gives the kernel MB of the DDR (mem=MB), 32 by default, as
 # OpenIPC's U-Boot does; load_fullhan sizes the media pool from it.
@@ -50,6 +50,11 @@
 # --sensor puts that sensor on I2C 0 (the machine's sensor=) and names it in
 # U-Boot's sensor variable, as a camera's customizer.sh does; majestic then
 # loads /usr/lib/sensors/libNAME_mipi.so.  The image's own gc4653 by default.
+#
+# --lamp-gpio and --ircut-gpio wire those pads to the scene (the machine's
+# lamp-gpio= and ircut-gpio=): the IR lamp lights it, and the filter out lets
+# its infrared in -- for a night the picture decides (nightMode.backlightPin,
+# irCutPin1 on one pad).  Unwired by default.
 #
 # --overlay copies DIR over the root before it is packed; --rclocal adds a
 # command to rc.local, its output on the console (a probe run by hand).
@@ -75,6 +80,8 @@ NIGHT_ADC=
 OVERLAY=
 RCLOCAL=
 MEM=32
+LAMP_GPIO=
+IRCUT_GPIO=
 SENSOR=
 MACHINE=
 while [ $# -gt 0 ]; do
@@ -90,6 +97,8 @@ while [ $# -gt 0 ]; do
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
+        --lamp-gpio) LAMP_GPIO=$2; shift 2 ;;
+        --ircut-gpio) IRCUT_GPIO=$2; shift 2 ;;
         --sensor) SENSOR=$2; shift 2 ;;
         --machine) MACHINE=$2; shift 2 ;;
         *) echo "unknown option $1" >&2; exit 2 ;;
@@ -275,7 +284,7 @@ boot() {
     while :; do
         from=$(($(stat -c %s "$CON") + 1))
         echo "$from" > "$WORK/boot.from"
-        "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}" -no-reboot \
+        "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${LAMP_GPIO:+,lamp-gpio=$LAMP_GPIO}${IRCUT_GPIO:+,ircut-gpio=$IRCUT_GPIO}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
             -global fh-v200-veu.job-log="$WORK/veu-jobs.log" \
