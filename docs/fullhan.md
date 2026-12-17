@@ -661,6 +661,21 @@ Services:
   HPF / AEC / the AO controls) wanting a reply exactly as long as the
   request, and `xbus_rpc.ko` fails any other length with `0x804F0007`.
 
+- the human detector for `libhd_rpc` (`VB_ODET_*`, RPCs 0x010942NN
+  through `/dev/rtxbus`, ioctl 0x20000000 `{u32 min reply, u16 max reply,
+  u16 request, payload}`): create (an 88-byte `FH_ODET_cfg_t` whose model
+  addresses are DDR addresses, then the vmm work buffer the library took,
+  `maxW * maxH * 5 / 2`; the reply `{cmd, ret, handle}`), destroy, detect
+  (`{handle, imgY8 {DDR address, w, h, stride}, subImgY8, n, model ids}`;
+  the reply 88 bytes a model: eight `{x, y, w, h, confidence}`, the count,
+  the id), and the thresholds and windows, acknowledged. Nothing is
+  detected: the boxes are `hd-boxes` (`"x,y,w,h,conf;..."`, per mille of
+  the picture, settable with `qom-set /machine/xbus hd-boxes ...`), and the
+  picture itself is read, its mean luma in `hd-luma`, so a caller handing
+  the wrong address shows. `test-fullhan-majestic.sh --detect` drives it.
+  This module's commands share top byte 1 with the audio codec's, so they
+  are routed by their top 16 bits before the audio part sees them.
+
 The firmware's code stays where the ARM loaded it and nothing guards it:
 `fw-guard` keeps it as loaded and, should the ARM write over it, says where
 and stops answering. That is a real hazard: `load_fullhan` gave the vmm
