@@ -101,6 +101,13 @@ typedef struct XbAc {
     uint32_t vol;
 } XbAc;
 
+/* a human detector the ARC holds (VB_ODET_create) */
+typedef struct XbHd {
+    bool live;
+    uint32_t max_w, max_h, models;
+} XbHd;
+#define XB_HD_SLOTS         4
+
 /* a GetFrame / SendFrame waiting for its data or room */
 typedef struct XbWait {
     uint8_t queue;
@@ -184,8 +191,9 @@ struct FhXbusState {
     bool veu_busy;
     qemu_irq veu_done;
     /* the human detector (module 0x0109): its one handle, what it was given */
-    uint32_t hd_handle;
-    uint32_t hd_max_w, hd_max_h, hd_models;
+    XbHd hd[XB_HD_SLOTS];
+    uint32_t hd_model;              /* the id a model is installed as */
+    uint32_t hd_handle;             /* the last one made, for the harness */
     uint32_t hd_detects;            /* detectObject calls answered */
     uint32_t hd_luma;               /* the last picture's mean luma */
     char *hd_boxes;                 /* what it "finds", per mille */
@@ -1278,13 +1286,21 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
  * (its mean luma is "hd-luma"), so a caller that hands it the wrong
  * address is seen to.  The firmware's own range checks are not known; a
  * picture smaller than 16 x 16 (the library's own floor) or outside its
- * frame is refused with FH_OBJDET_INPUTPIC_TOOSMALL / INV_PARAM.
+ * frame is refused with FH_OBJDET_INPUTPIC_TOOSMALL / INV_PARAM, a model or
+ * picture outside RAM likewise.  Each create is a detector of its own, up to
+ * XB_HD_SLOTS, until it is destroyed.  Every model a create is handed is
+ * installed as "hd-model" (the body model, 73733930, by default): a detect
+ * asking for another id is answered FH_OBJDET_MODEL_NOT_INSTALL, as the
+ * firmware answers a model it was not given.
  */
 #define HD_CMD(n)           (0x01094200u + (n))
 #define HD_OBJ_SIZE         88
+#define HD_HANDLE0          0x484D0001u
+#define HD_MODEL_MAX        (4u << 20)
 #define HD_INV_PARAM        ((uint32_t)-403)
 #define HD_FAILED           ((uint32_t)-101)
 #define HD_INVALID          ((uint32_t)-102)
+#define HD_NOT_INSTALLED    ((uint32_t)-107)
 #define HD_TOOSMALL         ((uint32_t)-110)
 
 /* the boxes "hd-boxes" names, scaled to a w x h picture */
@@ -1314,6 +1330,33 @@ static int hd_boxes(FhXbusState *s, uint32_t w, uint32_t h, uint8_t *out)
     return n;
 }
 
+/* whether [a, a + len) is RAM the ARC could read: no hole, no device */
+static bool hd_in_ram(hwaddr a, uint64_t len)
+{
+    RCU_READ_LOCK_GUARD();
+    while (len) {
+        hwaddr xlat, l = len;
+        MemoryRegion *mr = address_space_translate(&address_space_memory, a,
+                                                   &xlat, &l, false,
+                                                   MEMTXATTRS_UNSPECIFIED);
+
+        if (!l || !memory_region_is_ram(mr)) {
+            return false;
+        }
+        a += l;
+        len -= l;
+    }
+    return true;
+}
+
+/* the detector a handle names, or NULL */
+static XbHd *hd_slot(FhXbusState *s, uint32_t handle)
+{
+    uint32_t i = handle - HD_HANDLE0;
+
+    return i < XB_HD_SLOTS && s->hd[i].live ? &s->hd[i] : NULL;
+}
+
 static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
 {
     uint32_t cmd = ldl_le_p(pl);
@@ -1324,47 +1367,60 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
         uint32_t w = ldl_le_p(pl + 8), h = ldl_le_p(pl + 12);
         uint32_t cnt = ldl_le_p(pl + 16);
         uint32_t wbase = ldl_le_p(pl + 96), wsize = ldl_le_p(pl + 100);
+        uint32_t slot = 0;
 
         if (len < 104 || w < 16 || w > 1920 || h < 16 || h > 1088 ||
-            cnt < 1 || cnt > 5 || !wbase || wsize < w * 5 * h / 2) {
+            cnt < 1 || cnt > 5 || !wbase || wsize < w * 5 * h / 2 ||
+            !hd_in_ram(wbase, wsize)) {
             qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: human detector create "
                           "refused: %ux%u, %u models, work 0x%08x+%u (len %u)\n",
                           w, h, cnt, wbase, wsize, len);
             ret = HD_INV_PARAM;
         }
+        /* each model whole, in RAM, where the ARC would read it */
         for (uint32_t i = 0; !ret && i < cnt; i++) {
             uint32_t a = ldl_le_p(pl + 20 + 4 * i);
             uint32_t n = ldl_le_p(pl + 40 + 4 * i);
-            uint8_t head[16];
 
-            /* the model is read where the ARC would read it */
-            if (!a || !n || xb_dma(a, head, MIN(n, sizeof(head)), false)) {
+            if (!a || !n || n > HD_MODEL_MAX || !hd_in_ram(a, n)) {
                 qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: human detector "
-                              "model %u at 0x%08x+%u unreadable\n", i, a, n);
+                              "model %u at 0x%08x+%u is not in RAM\n", i, a, n);
                 ret = HD_FAILED;
             }
         }
+        /* each create its own detector, as the library's handles are */
+        while (!ret && slot < XB_HD_SLOTS && s->hd[slot].live) {
+            slot++;
+        }
+        if (!ret && slot == XB_HD_SLOTS) {
+            qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: human detector create "
+                          "refused: %d detectors live\n", XB_HD_SLOTS);
+            ret = HD_FAILED;
+        }
         if (!ret) {
-            s->hd_handle = 0x484D0001u;      /* one detector at a time */
-            s->hd_max_w = w;
-            s->hd_max_h = h;
-            s->hd_models = cnt;
+            s->hd[slot] = (XbHd){ true, w, h, cnt };
+            s->hd_handle = HD_HANDLE0 + slot;
         }
         stl_le_p(pl + 4, ret);
-        stl_le_p(pl + 8, ret ? 0 : s->hd_handle);
+        stl_le_p(pl + 8, ret ? 0 : HD_HANDLE0 + slot);
         return 12;
     }
-    case HD_CMD(1):
-        if (ldl_le_p(pl + 8) != s->hd_handle || !s->hd_handle) {
+    case HD_CMD(1): {
+        XbHd *d = hd_slot(s, ldl_le_p(pl + 8));
+
+        if (!d) {
             ret = HD_INVALID;
         } else {
-            s->hd_handle = 0;
+            d->live = false;
         }
         stl_le_p(pl + 4, ret);
         return 8;
+    }
     case HD_CMD(2): {
+        XbHd *d = hd_slot(s, ldl_le_p(pl + 8));
         uint32_t img = ldl_le_p(pl + 12), stride = ldl_le_p(pl + 20);
         uint32_t ow = lduw_le_p(pl + 16), oh = lduw_le_p(pl + 18);
+        uint32_t addr = ldl_le_p(pl + 28);
         uint32_t x = lduw_le_p(pl + 32), y = lduw_le_p(pl + 34);
         uint32_t w = lduw_le_p(pl + 36), h = lduw_le_p(pl + 38);
         uint32_t n = ldl_le_p(pl + 40);
@@ -1375,19 +1431,38 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
             stl_le_p(pl + 4, HD_INV_PARAM);
             return 8;
         }
-        if (!s->hd_handle || ldl_le_p(pl + 8) != s->hd_handle) {
+        /*
+         * The sub-image starts at its own address (VB_IM_cropImageY8 sets it
+         * inside the picture); a caller that leaves it 0 means the picture's
+         * corner at (x, y).
+         */
+        if (!addr && img) {
+            addr = img + y * stride + x;
+        }
+        if (!d) {
             ret = HD_INVALID;
+        } else if (n > d->models) {
+            ret = HD_INV_PARAM;
         } else if (w < 16 || h < 16) {
             ret = HD_TOOSMALL;
         } else if (!img || stride < ow || x + w > ow || y + h > oh ||
-                   w > s->hd_max_w || h > s->hd_max_h) {
+                   w > d->max_w || h > d->max_h ||
+                   !hd_in_ram(addr, (uint64_t)(h - 1) * stride + w)) {
             ret = HD_INV_PARAM;
         } else {
+            /* the stand-in models are installed as hd-model, and only it */
+            for (uint32_t i = 0; i < n; i++) {
+                if (ldl_le_p(pl + 44 + 4 * i) != s->hd_model) {
+                    ret = HD_NOT_INSTALLED;
+                }
+            }
+        }
+        if (!ret) {
             g_autofree uint8_t *row = g_malloc(w);
             uint64_t sum = 0;
 
             for (uint32_t r = 0; r < h; r++) {
-                xb_read(img + (hwaddr)(y + r) * stride + x, row, w);
+                xb_read(addr + (hwaddr)r * stride, row, w);
                 for (uint32_t c = 0; c < w; c++) {
                     sum += row[c];
                 }
@@ -1626,7 +1701,10 @@ static void fh_xbus_reset(DeviceState *dev)
     s->veu_job = 0;
     s->veu_nal = 0;
     s->veu_busy = false;
+    memset(s->hd, 0, sizeof(s->hd));
     s->hd_handle = 0;
+    s->hd_detects = 0;
+    s->hd_luma = 0;
     timer_del(&s->boot_timer);
     timer_del(&s->rx_timer);
     xb_audio_stop(s);
@@ -1690,6 +1768,19 @@ static const VMStateDescription vmstate_xb_ac = {
         VMSTATE_UINT32(rate, XbAc),
         VMSTATE_UINT32(period, XbAc),
         VMSTATE_UINT32(vol, XbAc),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_xb_hd = {
+    .name = "fh-xbus/hd",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL(live, XbHd),
+        VMSTATE_UINT32(max_w, XbHd),
+        VMSTATE_UINT32(max_h, XbHd),
+        VMSTATE_UINT32(models, XbHd),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -1803,11 +1894,11 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_UINT64_V(raw_samples, FhXbusState, 3),
         VMSTATE_UINT8_ARRAY_V(raw_part, FhXbusState, 2 * 480, 3),
         VMSTATE_UINT32_V(raw_part_n, FhXbusState, 3),
+        VMSTATE_STRUCT_ARRAY(hd, FhXbusState, XB_HD_SLOTS, 4, vmstate_xb_hd,
+                               XbHd),
         VMSTATE_UINT32_V(hd_handle, FhXbusState, 4),
-        VMSTATE_UINT32_V(hd_max_w, FhXbusState, 4),
-        VMSTATE_UINT32_V(hd_max_h, FhXbusState, 4),
-        VMSTATE_UINT32_V(hd_models, FhXbusState, 4),
         VMSTATE_UINT32_V(hd_detects, FhXbusState, 4),
+        VMSTATE_UINT32_V(hd_luma, FhXbusState, 4),
         VMSTATE_VALIDATE("raw ring in range", xb_raw_valid),
         VMSTATE_END_OF_LIST()
     }
@@ -1826,6 +1917,8 @@ static const Property fh_xbus_props[] = {
     DEFINE_PROP_STRING("out-wav", FhXbusState, out_wav),
     /* FT-C20X's pool and raw microphone ring (FT-C203) */
     DEFINE_PROP_BOOL("raw-audio", FhXbusState, raw_audio, false),
+    /* the id the human detector's models are installed as (FH_ODET_BODY) */
+    DEFINE_PROP_UINT32("hd-model", FhXbusState, hd_model, 73733930),
 };
 
 static void fh_xbus_class_init(ObjectClass *oc, const void *data)

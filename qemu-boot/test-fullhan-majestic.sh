@@ -34,11 +34,13 @@
 #     body model, the ARC is handed the scaler's real picture (its mean luma,
 #     hd-luma, is not 0), a person qom-set on /machine/xbus hd-boxes reaches
 #     /api/v1/analytics as a human box where it was put, and goes when it is
-#     cleared.
+#     cleared.  --hd-model ID installs the stand-in as another of the
+#     vendor's ids (fh-xbus hd-model): 86185770 is "body 2", which the camera
+#     finds only by asking past the body model it is not.
 #
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
-#       [--night-adc] [--detect] [--overlay DIR] [--rclocal CMD] [--mem MB]
+#       [--night-adc] [--detect] [--hd-model ID] [--overlay DIR] [--rclocal CMD] [--mem MB]
 #       [--sensor NAME] [--machine NAME] [--lamp-gpio N] [--ircut-gpio N]
 #
 # --mem gives the kernel MB of the DDR (mem=MB), 32 by default, as
@@ -85,6 +87,7 @@ SHELL_MODE=
 AUDIO=false
 NIGHT_ADC=
 DETECT=
+HD_MODEL=73733930
 OVERLAY=
 RCLOCAL=
 MEM=32
@@ -103,6 +106,7 @@ while [ $# -gt 0 ]; do
         --audio) AUDIO=true; shift ;;
         --night-adc) NIGHT_ADC=1; shift ;;
         --detect) DETECT=1; shift ;;
+        --hd-model) HD_MODEL=$2; shift 2 ;;
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
@@ -306,6 +310,7 @@ boot() {
         echo "$from" > "$WORK/boot.from"
         "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${LAMP_GPIO:+,lamp-gpio=$LAMP_GPIO}${IRCUT_GPIO:+,ircut-gpio=$IRCUT_GPIO}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
+            -global fh-xbus.hd-model="$HD_MODEL" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
             -global fh-v200-veu.job-log="$WORK/veu-jobs.log" \
             -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
@@ -621,8 +626,15 @@ if [ "$AUDIO" = true ]; then
     check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
 fi
 if [ -n "$DETECT" ]; then
-    check "detect: the ARC takes the model, the body model" \
-        waitfor "ARC detect: the model is the vendor's body model" 60
+    case $HD_MODEL in
+        73733930) HD_NAME="body" ;;
+        86185770) HD_NAME="body 2" ;;
+        73733582) HD_NAME="head" ;;
+        86185422) HD_NAME="head 2" ;;
+        *) HD_NAME="?" ;;
+    esac
+    check "detect: the ARC takes the model, the $HD_NAME model" \
+        waitfor "ARC detect: the model is the vendor's $HD_NAME model" 60
     check "detect: the ARC is handed the scaler's picture" pollfor 20 hd_sees
     mon "qom-set /machine/xbus hd-boxes 400,200,150,500,60" >/dev/null
     check "detect: a person reaches /api/v1/analytics where it is" \
