@@ -142,6 +142,8 @@ static hwaddr fmc100_to_canonical(hwaddr off)
 #define SPI_CMD_RESET         0xFF
 #define SPI_CMD_GET_FEATURES  0x0F
 #define SPI_CMD_SET_FEATURE   0x1F
+#define SPI_CMD_PAGE_READ     0x13
+#define NAND_FEATURE_OTP_EN   0x40
 
 /* NAND feature register addresses */
 #define NAND_FEATURE_PROTECT  0xA0
@@ -301,6 +303,8 @@ struct HisiFmcState {
      * back blank and the kernel cannot find its root filesystem.  See
      * OpenIPC/firmware#646. */
     bool     nor_single_io_only;
+    bool     nand_onfi;           /* OTP page 1 holds an ONFI parameter page */
+    uint8_t  nand_cache[4096 + 256]; /* the page a 0x13 loaded */
 
     /* Register-mode I/O buffer (shared via memory window) */
     bool     iobuf_valid;         /* true after reg-mode op, cleared on next read */
@@ -695,6 +699,47 @@ static bool hisi_fmc_exec_nor_reg_op(HisiFmcState *s)
 
 /* ── SPI NAND command execution (register mode) ─────────────────────── */
 
+static uint16_t hisi_fmc_onfi_crc(const uint8_t *p, int len)
+{
+    uint16_t crc = 0x4F4E;
+
+    while (len--) {
+        crc ^= *p++ << 8;
+        for (int i = 0; i < 8; i++) {
+            crc = (crc << 1) ^ (crc & 0x8000 ? 0x8005 : 0);
+        }
+    }
+    return crc;
+}
+
+/*
+ * The ONFI parameter page SPI NANDs that have one keep in OTP page 1
+ * (W25N, Micron MT29F): this geometry, one LUN, one plane, three copies.
+ */
+static void hisi_fmc_nand_onfi_page(HisiFmcState *s, uint8_t *buf)
+{
+    uint8_t p[256] = { 'O', 'N', 'F', 'I', 0x02, 0x00 };
+    uint32_t jedec = s->nand_jedec ? s->nand_jedec :
+                     NAND_JEDEC_0 << 16 | NAND_JEDEC_1 << 8 | NAND_JEDEC_2;
+    uint16_t crc;
+
+    memcpy(&p[32], "QEMU        ", 12);
+    memcpy(&p[44], "SPI NAND            ", 20);
+    p[64] = jedec >> 16;
+    stl_le_p(&p[80], NAND_PAGE_SIZE);
+    stw_le_p(&p[84], s->nand_oob_size);
+    stl_le_p(&p[92], NAND_PAGES_PER_BLOCK);
+    stl_le_p(&p[96], s->nand_size / NAND_BLOCK_SIZE);
+    p[100] = 1;
+    p[101] = 0x23;
+    p[102] = 1;
+    crc = hisi_fmc_onfi_crc(p, 254);
+    stw_le_p(&p[254], crc);
+    for (int i = 0; i < 3; i++) {
+        memcpy(buf + i * 256, p, 256);
+    }
+}
+
 static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
 {
     uint8_t spi_cmd = s->cmd & 0xFF;
@@ -722,6 +767,40 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
             memset(&s->iobuf[3], 0, len - 3);
         }
         break;
+
+    case SPI_CMD_PAGE_READ: {
+        uint32_t row = s->addrl & 0xFFFFFF;
+        uint32_t page_len = NAND_PAGE_SIZE + s->nand_oob_size;
+
+        memset(s->nand_cache, 0xFF, sizeof(s->nand_cache));
+        if (s->nand_feature_config & NAND_FEATURE_OTP_EN) {
+            if (row == 1 && s->nand_onfi) {
+                hisi_fmc_nand_onfi_page(s, s->nand_cache);
+            }
+        } else if ((uint64_t)row * NAND_PAGE_SIZE < s->nand_size &&
+                   page_len <= sizeof(s->nand_cache)) {
+            memcpy(s->nand_cache, &s->nand_data[row * NAND_PAGE_SIZE],
+                   NAND_PAGE_SIZE);
+            memcpy(s->nand_cache + NAND_PAGE_SIZE,
+                   &s->nand_oob[row * s->nand_oob_size], s->nand_oob_size);
+        }
+        break;
+    }
+
+    case SPI_CMD_READ:
+    case SPI_CMD_FAST_READ: {
+        uint32_t col = s->addrl & 0xFFFF;
+
+        if (col >= sizeof(s->nand_cache)) {
+            memset(s->iobuf, 0xFF, len);
+        } else {
+            uint32_t n = MIN(len, sizeof(s->nand_cache) - col);
+
+            memcpy(s->iobuf, s->nand_cache + col, n);
+            memset(s->iobuf + n, 0xFF, len - n);
+        }
+        break;
+    }
 
     case SPI_CMD_RESET:
         s->sr = 0;
@@ -1498,6 +1577,9 @@ static const Property hisi_fmc_properties[] = {
      * OpenIPC/firmware#646.  Default off. */
     DEFINE_PROP_BOOL("nor-single-io-only", HisiFmcState, nor_single_io_only,
                      false),
+    /* SPI NAND: OTP page 1 holds an ONFI parameter page for the model's
+     * geometry, as on W25N or MT29F.  Default off: no parameter page. */
+    DEFINE_PROP_BOOL("nand-onfi", HisiFmcState, nand_onfi, false),
 };
 
 static void hisi_fmc_class_init(ObjectClass *klass, const void *data)
