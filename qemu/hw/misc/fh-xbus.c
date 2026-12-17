@@ -107,6 +107,7 @@ typedef struct XbHd {
     uint32_t max_w, max_h, models;
 } XbHd;
 #define XB_HD_SLOTS         4
+#define XB_HD_BOXES         256     /* "hd-boxes", NUL included */
 
 /* a GetFrame / SendFrame waiting for its data or room */
 typedef struct XbWait {
@@ -196,7 +197,9 @@ struct FhXbusState {
     uint32_t hd_handle;             /* the last one made, for the harness */
     uint32_t hd_detects;            /* detectObject calls answered */
     uint32_t hd_luma;               /* the last picture's mean luma */
-    char *hd_boxes;                 /* what it "finds", per mille */
+    /* what it "finds", per mille: set by the harness, migrated so a
+     * restored detector finds what it found before */
+    uint8_t hd_boxes[XB_HD_BOXES];
 };
 
 static uint32_t xb_ld(hwaddr a)
@@ -1309,10 +1312,10 @@ static int hd_boxes(FhXbusState *s, uint32_t w, uint32_t h, uint8_t *out)
     g_auto(GStrv) items = NULL;
     int n = 0;
 
-    if (!s->hd_boxes || !*s->hd_boxes) {
+    if (!s->hd_boxes[0]) {
         return 0;
     }
-    items = g_strsplit(s->hd_boxes, ";", 0);
+    items = g_strsplit((const char *)s->hd_boxes, ";", 0);
     for (int i = 0; items[i] && n < 8; i++) {
         unsigned x, y, bw, bh, c;
 
@@ -1726,15 +1729,19 @@ static void fh_xbus_realize(DeviceState *dev, Error **errp)
 
 static char *xb_get_hd_boxes(Object *obj, Error **errp)
 {
-    return g_strdup(FH_XBUS(obj)->hd_boxes ?: "");
+    return g_strndup((const char *)FH_XBUS(obj)->hd_boxes, XB_HD_BOXES - 1);
 }
 
 static void xb_set_hd_boxes(Object *obj, const char *v, Error **errp)
 {
     FhXbusState *s = FH_XBUS(obj);
 
-    g_free(s->hd_boxes);
-    s->hd_boxes = g_strdup(v);
+    if (strlen(v) >= XB_HD_BOXES) {
+        error_setg(errp, "hd-boxes: at most %d characters", XB_HD_BOXES - 1);
+        return;
+    }
+    memset(s->hd_boxes, 0, sizeof(s->hd_boxes));
+    pstrcpy((char *)s->hd_boxes, sizeof(s->hd_boxes), v);
 }
 
 static void fh_xbus_init(Object *obj)
@@ -1899,6 +1906,7 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_UINT32_V(hd_handle, FhXbusState, 4),
         VMSTATE_UINT32_V(hd_detects, FhXbusState, 4),
         VMSTATE_UINT32_V(hd_luma, FhXbusState, 4),
+        VMSTATE_UINT8_ARRAY_V(hd_boxes, FhXbusState, XB_HD_BOXES, 4),
         VMSTATE_VALIDATE("raw ring in range", xb_raw_valid),
         VMSTATE_END_OF_LIST()
     }
