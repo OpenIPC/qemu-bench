@@ -28,10 +28,19 @@
 #     POSTed to /play_audio comes out in the speaker's wav, and the
 #     amplifier's pin (audio.speakerPin 4, OpenIPC/majestic#410) is driven
 #     high while it plays and dropped after speakerPinHoldMs.
+#   - --detect: object detection on the ARC's human detector (fh-xbus's
+#     module 0x0109, OpenIPC/majestic#479), with a stand-in model at the
+#     path majestic reads by default: majestic loads it and settles on the
+#     body model, the ARC is handed the scaler's real picture (its mean luma,
+#     hd-luma, is not 0), a person qom-set on /machine/xbus hd-boxes reaches
+#     /api/v1/analytics as a human box where it was put, and goes when it is
+#     cleared.  --hd-model ID installs the stand-in as another of the
+#     vendor's ids (fh-xbus hd-model): 86185770 is "body 2", which the camera
+#     finds only by asking past the body model it is not.
 #
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
-#       [--night-adc] [--overlay DIR] [--rclocal CMD] [--mem MB]
+#       [--night-adc] [--detect] [--hd-model ID] [--overlay DIR] [--rclocal CMD] [--mem MB]
 #       [--sensor NAME] [--machine NAME] [--lamp-gpio N] [--ircut-gpio N]
 #
 # --mem gives the kernel MB of the DDR (mem=MB), 32 by default, as
@@ -77,6 +86,8 @@ KEEP=
 SHELL_MODE=
 AUDIO=false
 NIGHT_ADC=
+DETECT=
+HD_MODEL=73733930
 OVERLAY=
 RCLOCAL=
 MEM=32
@@ -94,6 +105,8 @@ while [ $# -gt 0 ]; do
         --shell) SHELL_MODE=1; shift ;;
         --audio) AUDIO=true; shift ;;
         --night-adc) NIGHT_ADC=1; shift ;;
+        --detect) DETECT=1; shift ;;
+        --hd-model) HD_MODEL=$2; shift 2 ;;
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
@@ -139,6 +152,16 @@ if [ -n "$NIGHT_ADC" ]; then
   minThreshold: 320
   maxThreshold: 1400"
 fi
+OBJECTS=
+if [ -n "$DETECT" ]; then
+    OBJECTS="objectDetect:
+  enabled: true
+  debug: true"
+    # the vendor's models are 200772 bytes; this one's bytes mean nothing to
+    # the twin, which only reads them where the ARC would
+    mkdir -p "$RFS/etc/majestic"
+    { printf 'person'; head -c 200766 /dev/zero; } > "$RFS/etc/majestic/model_human.bin"
+fi
 cat > "$RFS/etc/majestic.yaml" <<YAML
 system:
   logLevel: debug
@@ -158,6 +181,7 @@ audio:
   speakerPin: 4
   speakerPinHoldMs: 2000
 $NIGHT
+$OBJECTS
 YAML
 # claimed: an unclaimed camera streams nothing
 sed -i "s|^root:[^:]*:|root:$(openssl passwd -1 12345):|" "$RFS/etc/shadow"
@@ -286,6 +310,7 @@ boot() {
         echo "$from" > "$WORK/boot.from"
         "$QEMU" -M "${MACHINE:-$SOC},flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${LAMP_GPIO:+,lamp-gpio=$LAMP_GPIO}${IRCUT_GPIO:+,ircut-gpio=$IRCUT_GPIO}" -no-reboot \
             -global fh-xbus.out-wav="$WORK/speaker.wav" \
+            -global fh-xbus.hd-model="$HD_MODEL" \
             -global fh-v200-veu.dump-dir="$WORK/dump" \
             -global fh-v200-veu.job-log="$WORK/veu-jobs.log" \
             -d ${QEMU_D:-guest_errors,unimp} -D "$WORK/qemu.log" \
@@ -373,15 +398,18 @@ decodes() {
 }
 # /image.jpg: a JPEG, and the main stream's size
 snapshot() {
-    local want got
+    local want got from=stream=0
+    # on a small pool majestic may take snapshots from the sub stream to make
+    # room (the OSD, object detection) and says so; they are its size then
+    grep -aq "snapshots come from the sub stream" <(thisboot) && from=stream=1
     want=$(timeout -k 10 60 ffprobe -v error -rtsp_transport tcp -select_streams v \
-        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/stream=0")
+        -show_entries stream=width,height -of csv=s=x:p=0 "$URL/$from")
     curl -s -m 60 -u root:12345 -o "$WORK/snap.jpg" \
         "http://127.0.0.1:$HTTP/image.jpg" || return 1
     got=$(file "$WORK/snap.jpg" | grep -o 'JPEG image data.*' |
         grep -oE '[0-9]+x[0-9]+' | tail -1)
     [ -n "$got" ] && [ "$got" = "$want" ] ||
-        { echo "    (/image.jpg: '${got:-not a JPEG}', main stream '$want')"; return 1; }
+        { echo "    (/image.jpg: '${got:-not a JPEG}', $from '$want')"; return 1; }
 }
 # sadc MV: the photocell's level on SADC channel 0, in the kernel's mV
 # (fh_sadc_v3: 1800 * raw / 4095, rounded the other way here)
@@ -518,6 +546,49 @@ sys.exit(0 if (b - a) / r > 1.8 and 420 < hz < 460 else 1)
 PY
 }
 
+# hd_sees: the ARC was handed a picture with something in it
+hd_sees() {
+    local v
+    v=$(mon "qom-get /machine/xbus hd-luma" | tr -d '\r' | grep -oE '^[0-9]+' | tail -1)
+    [ -n "$v" ] && [ "$v" -gt 0 ]
+}
+analytics() {
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/analytics"
+}
+# person_at X Y W H: a human box from the object source at those fractions
+# of the frame, within 2% of it
+person_at() {
+    analytics | python3 -c '
+import json, sys
+want = [float(v) for v in sys.argv[1:5]]
+d = json.load(sys.stdin)
+for s in d.get("sources", []):
+    if s.get("src") != "object":
+        continue
+    for b in s.get("r", []):
+        f = [b[0] / s["w"], b[1] / s["h"], b[2] / s["w"], b[3] / s["h"]]
+        if b[4] == 1 and all(abs(a - w) < 0.02 for a, w in zip(f, want)):
+            sys.exit(0)
+print("    (analytics: %s)" % json.dumps(d)[:300])
+sys.exit(1)' "$@"
+}
+no_person() {
+    analytics | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+for s in d.get("sources", []):
+    if s.get("src") == "object" and s.get("r"):
+        sys.exit(1)'
+}
+detect_started() {
+    analytics | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["detection"]
+if d.get("state") != "started" or "reason" in d:
+    print("    (detection: %s)" % d)
+    sys.exit(1)'
+}
+
 [ -z "$NIGHT_ADC" ] || sadc 1800
 waitfor "login:" "$TIMEOUT" || { echo "FAIL: no login prompt"; tail -30 "$CON"; exit 1; }
 # RTSP listens only once both encoders have a first frame, which takes
@@ -533,7 +604,7 @@ fi
 echo "  PASS: majestic starts its SDK"
 check "stream=0 decodes" decodes stream=0
 check "stream=1 decodes" decodes stream=1
-check "/image.jpg is the main stream's size" snapshot
+check "/image.jpg is the size of the stream it is taken from" snapshot
 if [ -n "$NIGHT_ADC" ]; then
     check "light: night_adc_raw ~1800" pollfor 20 adc_near 1800
     check "light: day" pollfor 10 night_is 0
@@ -553,6 +624,24 @@ if [ "$AUDIO" = true ]; then
     check "speaker: amplifier down while silent" amp 0
     check "speaker: /play_audio comes out, amplifier up while it plays" speaker
     check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
+fi
+if [ -n "$DETECT" ]; then
+    case $HD_MODEL in
+        73733930) HD_NAME="body" ;;
+        86185770) HD_NAME="body 2" ;;
+        73733582) HD_NAME="head" ;;
+        86185422) HD_NAME="head 2" ;;
+        *) HD_NAME="?" ;;
+    esac
+    check "detect: the ARC takes the model, the $HD_NAME model" \
+        waitfor "ARC detect: the model is the vendor's $HD_NAME model" 60
+    check "detect: the ARC is handed the scaler's picture" pollfor 20 hd_sees
+    mon "qom-set /machine/xbus hd-boxes 400,200,150,500,60" >/dev/null
+    check "detect: a person reaches /api/v1/analytics where it is" \
+        pollfor 30 person_at 0.400 0.200 0.150 0.500
+    mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
+    check "detect: and goes when it leaves" pollfor 30 no_person
+    check "detect: started, no fault" detect_started
 fi
 # after the streams: isp.ko never had to reset the ISP -- by a count it
 # printed after the checks above, not one from before the last of them
