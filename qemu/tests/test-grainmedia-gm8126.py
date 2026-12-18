@@ -215,6 +215,14 @@ def test_sdc(qt):
     check('cleared', qt.readl(SDC + 0x28) & 4, 0)
 
 
+def test_dmac_id(qt):
+    print('gm-dmac (FTDMAC020 1.21)')
+    qt.writel(PMU + 0x38, qt.readl(PMU + 0x38) & ~(1 << 11))
+    check('REVISION and FEATURE where the silicon has them',
+          tuple(qt.readl(DMAC + o) for o in (0x2C, 0x30, 0x34)),
+          (0, 0x00011500, 0x00008303))
+
+
 def test_gates(qt):
     print('clock gates')
     qt.writel(SDC + 4, 0x1234)
@@ -655,6 +663,7 @@ def main():
             test_spi(qt)
             test_audio(qt)
             test_sdc(qt)
+            test_dmac_id(qt)
             test_gates(qt)
             test_capture(qt)
             test_scaler(qt)

@@ -379,7 +379,13 @@ static void gm8126_init(MachineState *machine)
     gm8126_gate(sys, 8, spi);
     gm8126_flash(gms, spi, gpio0, img_len);
 
-    dev = gm8126_dev("gm-dmac", 0x92600000, IRQ(1));
+    dev = qdev_new("gm-dmac");
+    qdev_prop_set_uint32(dev, "id-offset", 0x30);
+    qdev_prop_set_uint32(dev, "revision", 0x00011500);
+    qdev_prop_set_uint32(dev, "feature", 0x00008303);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x92600000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(1));
     qdev_connect_gpio_out_named(spi, "dma-rx", 0,
                                 qdev_get_gpio_in_named(dev, "dma-req", 0));
     qdev_connect_gpio_out_named(spi, "dma-tx", 0,

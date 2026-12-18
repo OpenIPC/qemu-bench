@@ -639,7 +639,7 @@ gm-h264e.dump=DIR` save the encoded streams.
 | `0x92300000` | ISP210 (misc / sta / fm) | `gm-isp210` | 27 / 28 / 30 |
 | `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
 | `0x92500000` | FTMAC110 | `gm-ftmac110` | 3 |
-| `0x92600000` | FTDMAC020 (SSP0 RX / TX: lines 0 / 1, SSP2: 4 / 5) | `gm-dmac` | 1 |
+| `0x92600000` | FTDMAC020 1.21, REVISION / FEATURE at 0x30 / 0x34 (SSP0 RX / TX: lines 0 / 1, SSP2: 4 / 5) | `gm-dmac` `id-offset=0x30` | 1 |
 | `0x92800000` | FTSDC010, a micro-SD slot | `gm-sdc010` | 15 |
 | `0x94000000` / `0x94100000` | MCP200 H.264 / its wrapper | `gm-h264e` `mcp200=on` | 29 |
 | `0x94300000` | MCP100 local memory, +0x8000 mailbox, +0x20000 registers | RAM, `gm-mcp100` | 31 |
