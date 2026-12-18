@@ -9,6 +9,8 @@
  *   0x90000000 AHBC / 0x99000000 PMU                hw/misc/gm-sys8126.c
  *   0x90B00000 / 0x90C00000 FTCAP020 capture        hw/misc/gm-cap020.c
  *   0x92200000 USB OTG                              hw/usb/gm-otg.c
+ *   0x92300000 ISP210 (its BME at 0x92D00000, which the vendor driver
+ *              maps and never touches, is not)    hw/misc/gm-isp210.c
  *   0x92400000 FTSCAL010 scaler                     hw/misc/gm-scal010.c
  *   0x92500000 FTMAC110 Ethernet                    hw/net/gm-ftmac110.c
  *   0x92600000 FTDMAC020                            hw/dma/gm-dmac.c
@@ -27,8 +29,8 @@
  *   0x99500000 FTINTC010                            hw/intc/gm-intc010.c
  *   0x99600000 FTI2C010   0x99900000 RTC
  *
- * ISP210, LCD, TV encoder, NAND, the deinterlacer and audio are not
- * modelled: that space is storage that reads as zero.
+ * The ISP210's BME, LCD, TV encoder, NAND, the deinterlacer and audio are
+ * not modelled: that space is storage that reads as zero.
  *
  * Boot: the NOR holds every 32-bit word byte-swapped -- the SSP shifts
  * 32-bit frames most significant byte first, which is how the loaders
@@ -277,6 +279,7 @@ static void gm8126_init(MachineState *machine)
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
     DeviceState *intc, *sys, *dev, *spi, *sdc, *gpio0 = NULL;
+    DeviceState *scene, *isp, *sensor;
     DriveInfo *di;
     Object *cpu;
     int n;
@@ -415,11 +418,34 @@ static void gm8126_init(MachineState *machine)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(3));
     gm8126_gate(sys, 4, dev);
 
+    /*
+     * the scene in front of the camera (docs/grainmedia.md, "The digital
+     * twin"): the ISP210 measures it through the sensor's exposure and
+     * describes each frame, the capture paints it
+     */
+    scene = qdev_new("hisi-scene");
+    object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
+    qdev_realize_and_unref(scene, NULL, &error_fatal);
     for (n = 0; n < ARRAY_SIZE(gm8126_caps); n++) {
-        gm8126_dev("gm-cap020", gm8126_caps[n].base, IRQ(gm8126_caps[n].irq));
+        dev = qdev_new("gm-cap020");
+        object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, gm8126_caps[n].base);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(gm8126_caps[n].irq));
     }
     dev = gm8126_dev("gm-scal010", 0x92400000, IRQ(12));
     gm8126_gate(sys, 11, dev);
+    /* ISP210: misc, sta and fm, as the vendor kernel names 27, 28, 30 */
+    isp = qdev_new("gm-isp210");
+    object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
+    object_property_set_link(OBJECT(isp), "scene", OBJECT(scene),
+                             &error_fatal);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(isp), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, 0x92300000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0, IRQ(27));
+    sysbus_connect_irq(SYS_BUS_DEVICE(isp), 1, IRQ(28));
+    sysbus_connect_irq(SYS_BUS_DEVICE(isp), 2, IRQ(30));
     dev = qdev_new("gm-h264e");
     qdev_prop_set_bit(dev, "mcp200", true);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -435,8 +461,16 @@ static void gm8126_init(MachineState *machine)
 
     dev = gm8126_dev("gm-i2c", 0x99600000, IRQ(18));
     gm8126_gate(sys, 1, dev);
-    image_sensor_create(I2C_BUS(qdev_get_child_bus(dev, "i2c")),
-                        gms->sensor);
+    sensor = image_sensor_create(I2C_BUS(qdev_get_child_bus(dev, "i2c")),
+                                 gms->sensor);
+    if (sensor && !g_strcmp0(gms->sensor, "ov9710")) {
+        /*
+         * the ISP's statistics follow the sensor's exposure; the OV7725
+         * feeds the capture directly, and its registers are not read
+         */
+        object_property_set_link(OBJECT(isp), "sensor", OBJECT(sensor),
+                                 &error_fatal);
+    }
 
     binfo.ram_size = machine->ram_size;
     binfo.board_id = GM8126_MACH;
@@ -482,7 +516,7 @@ static void gm8126_machine(MachineClass *mc)
     object_class_property_add_str(oc, "sensor", gm8126_get_sensor,
                                   gm8126_set_sensor);
     object_class_property_set_description(oc, "sensor",
-        "Image sensor on the I2C bus (none, ov7725); default: none");
+        "Image sensor on the I2C bus (none, ov7725, ov9710); default: none");
 }
 
 DEFINE_MACHINE_EXTENDED("gm8126", MACHINE, Gm8126MachineState,
