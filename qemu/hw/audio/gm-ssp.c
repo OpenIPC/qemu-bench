@@ -37,6 +37,12 @@
  * tear the stream down -- are never raised.  The codec's other registers
  * (gains, power, mutes) hold what is written.
  *
+ * The GM8126's FTSSP010 is an older one ("gm8126"): CTRL2 bit 0 alone runs
+ * both directions, the thresholds are INTRCTRL [11:8] / [15:12], and the
+ * codec is the ADDA300, whose registers and clocks are the PMU's ("pmu",
+ * gm-sys8126.c), so the rates come from there.  Its audio SSP is SSP2,
+ * 0x98A00000 (snd_ftssp010.ko), with RX on handshake line 4 and TX on 5.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -52,6 +58,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/sysbus.h"
+#include "hw/misc/gm-sys8126.h"
 #include "migration/vmstate.h"
 #include "qemu/audio.h"
 #include "qom/object.h"
@@ -76,6 +83,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmSspState, GM_SSP)
 #define R_DATA              0x18
 
 #define CTRL0_STEREO        (1u << 2)
+#define CTRL2_EN            (1u << 0)
 #define CTRL2_RXFCLR        (1u << 2)
 #define CTRL2_TXFCLR        (1u << 3)
 #define CTRL2_RESET         (1u << 6)
@@ -115,6 +123,8 @@ struct GmSspState {
     uint32_t out_head, out_count;
 
     bool has_adda;
+    bool gm8126;
+    Object *pmu;
     uint32_t rate;
     uint32_t tone_hz;
 };
@@ -142,14 +152,30 @@ static uint32_t gm_ssp_code_rate(uint32_t code)
 
 static uint32_t gm_ssp_rx_rate(GmSspState *s)
 {
+    if (s->pmu) {
+        return gm_sys8126_audio_rate(s->pmu, false);
+    }
     return s->has_adda ? gm_ssp_code_rate(extract32(s->adda[0], 4, 4))
                        : s->rate;
 }
 
 static uint32_t gm_ssp_tx_rate(GmSspState *s)
 {
+    if (s->pmu) {
+        return gm_sys8126_audio_rate(s->pmu, true);
+    }
     return s->has_adda ? gm_ssp_code_rate(extract32(s->adda[0], 8, 4))
                        : s->rate;
+}
+
+static bool gm_ssp_rx_on(GmSspState *s)
+{
+    return s->ctrl2 & (s->gm8126 ? CTRL2_EN : CTRL2_RXEN);
+}
+
+static bool gm_ssp_tx_on(GmSspState *s)
+{
+    return s->ctrl2 & (s->gm8126 ? CTRL2_EN : CTRL2_TXEN);
 }
 
 static int gm_ssp_channels(GmSspState *s)
@@ -159,11 +185,13 @@ static int gm_ssp_channels(GmSspState *s)
 
 static void gm_ssp_update(GmSspState *s)
 {
-    const uint32_t rx_th = MAX(extract32(s->intrctrl, 7, 5), 1);
-    const uint32_t tx_th = extract32(s->intrctrl, 12, 5);
-    const bool rx = (s->ctrl2 & CTRL2_RXEN) && (s->intrctrl & ICR_RXDMA) &&
+    const uint32_t rx_th = MAX(s->gm8126 ? extract32(s->intrctrl, 8, 4) :
+                                           extract32(s->intrctrl, 7, 5), 1);
+    const uint32_t tx_th = s->gm8126 ? extract32(s->intrctrl, 12, 4) :
+                                       extract32(s->intrctrl, 12, 5);
+    const bool rx = gm_ssp_rx_on(s) && (s->intrctrl & ICR_RXDMA) &&
                     s->rx.count >= rx_th;
-    const bool tx = (s->ctrl2 & CTRL2_TXEN) && (s->intrctrl & ICR_TXDMA) &&
+    const bool tx = gm_ssp_tx_on(s) && (s->intrctrl & ICR_TXDMA) &&
                     s->tx.count <= tx_th;
 
     qemu_set_irq(s->dma_rx, rx);
@@ -212,8 +240,8 @@ static void gm_ssp_out_cb(void *opaque, int avail)
 
 static void gm_ssp_voice(GmSspState *s)
 {
-    const bool tx = s->ctrl2 & CTRL2_TXEN;
     const uint32_t rate = gm_ssp_tx_rate(s);
+    const bool tx = gm_ssp_tx_on(s) && rate;
     const int ch = gm_ssp_channels(s);
 
     if (!s->audio_be) {
@@ -264,7 +292,7 @@ static void gm_ssp_advance(GmSspState *s)
     if (dt <= 0) {
         return;
     }
-    if (s->ctrl2 & CTRL2_RXEN) {
+    if (gm_ssp_rx_on(s)) {
         const uint32_t rate = gm_ssp_rx_rate(s);
 
         n = gm_ssp_samples(&s->rx_frac, dt, rate, ch);
@@ -276,7 +304,7 @@ static void gm_ssp_advance(GmSspState *s)
             gm_ssp_push(&s->rx, v, GM_SSP_RING);
         }
     }
-    if (s->ctrl2 & CTRL2_TXEN) {
+    if (gm_ssp_tx_on(s)) {
         n = gm_ssp_samples(&s->tx_frac, dt, gm_ssp_tx_rate(s), ch);
         while (n-- && s->tx.count) {
             const int16_t v = gm_ssp_pop(&s->tx);
@@ -295,7 +323,10 @@ static void gm_ssp_tick(void *opaque)
     GmSspState *s = opaque;
 
     gm_ssp_advance(s);
-    if (s->ctrl2 & (CTRL2_RXEN | CTRL2_TXEN)) {
+    if (s->pmu) {
+        gm_ssp_voice(s);                /* the PMU may have changed the rate */
+    }
+    if (gm_ssp_rx_on(s) || gm_ssp_tx_on(s)) {
         timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                             GM_SSP_TICK_NS);
     }
@@ -356,7 +387,8 @@ static void gm_ssp_write(void *opaque, hwaddr off, uint64_t val,
             s->tx.head = s->tx.count = 0;
         }
         s->ctrl2 = val & ~CTRL2_PULSES;
-        if ((s->ctrl2 & ~was) & (CTRL2_RXEN | CTRL2_TXEN)) {
+        if ((s->ctrl2 & ~was) &
+            (s->gm8126 ? CTRL2_EN : CTRL2_RXEN | CTRL2_TXEN)) {
             s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             timer_mod(s->timer, s->last_ns + GM_SSP_TICK_NS);
         }
@@ -469,7 +501,7 @@ static int gm_ssp_post_load(void *opaque, int version_id)
 
     s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     gm_ssp_voice(s);
-    if (s->ctrl2 & (CTRL2_RXEN | CTRL2_TXEN)) {
+    if (gm_ssp_rx_on(s) || gm_ssp_tx_on(s)) {
         timer_mod(s->timer, s->last_ns + GM_SSP_TICK_NS);
     }
     return 0;
@@ -478,6 +510,8 @@ static int gm_ssp_post_load(void *opaque, int version_id)
 static const Property gm_ssp_props[] = {
     DEFINE_AUDIO_PROPERTIES(GmSspState, audio_be),
     DEFINE_PROP_BOOL("adda", GmSspState, has_adda, false),
+    DEFINE_PROP_BOOL("gm8126", GmSspState, gm8126, false),
+    DEFINE_PROP_LINK("pmu", GmSspState, pmu, TYPE_GM_SYS8126, Object *),
     DEFINE_PROP_UINT32("rate", GmSspState, rate, 8000),
     DEFINE_PROP_UINT32("tone-hz", GmSspState, tone_hz, 1000),
 };

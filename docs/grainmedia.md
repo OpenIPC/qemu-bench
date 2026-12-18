@@ -639,11 +639,12 @@ gm-h264e.dump=DIR` save the encoded streams.
 | `0x92300000` | ISP210 (misc / sta / fm) | `gm-isp210` | 27 / 28 / 30 |
 | `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
 | `0x92500000` | FTMAC110 | `gm-ftmac110` | 3 |
-| `0x92600000` | FTDMAC020 (SSP0 RX / TX: lines 0 / 1) | `gm-dmac` | 1 |
+| `0x92600000` | FTDMAC020 (SSP0 RX / TX: lines 0 / 1, SSP2: 4 / 5) | `gm-dmac` | 1 |
 | `0x92800000` | FTSDC010, a micro-SD slot | `gm-sdc010` | 15 |
 | `0x94000000` / `0x94100000` | MCP200 H.264 / its wrapper | `gm-h264e` `mcp200=on` | 29 |
 | `0x94300000` | MCP100 local memory, +0x8000 mailbox, +0x20000 registers | RAM, `gm-mcp100` | 31 |
 | `0x98200000` | FTSSP010, the NOR; select GPIO0 pin 14 | `gm-ssp-spi` | 6 |
+| `0x98A00000` | FTSSP010 SSP2, I2S to the ADDA300 (PMU 0x8C-0x9C) | `gm-ssp` `gm8126=on` | 11 |
 | `0x98300000` `98400000` `98500000` `98800000` `98900000` | UART0-4 | `serial-mm` | 9 10 20 21 22 |
 | `0x99100000` / `0x99200000` / `0x99300000` | timers / watchdog / DDR | `gm-timer` `gm-wdt` `gm-ddrc` | 14 / 16 |
 | `0x99400000` / `0x99700000` / `0x99800000` | GPIO0-2 | `gm-gpio` | 13 / 17 / 25 |
@@ -705,6 +706,16 @@ gm-h264e.dump=DIR` save the encoded streams.
   (1024) from reset: the driver never writes the raw ones and the AWB
   divides by them. The BME window (0x92D00000) is mapped by the driver
   and never touched, so it stays unmodelled.
+- **Audio** (`snd_ftssp010.ko`, `snd_fi2s_adda300_c0.ko`): SSP2 is an
+  older FTSSP010 than the GM813x's -- CR2 bit 0 alone runs both
+  directions, the thresholds are ICR [11:8] / [15:12] -- and an I2S slave
+  of the ADDA300 codec, which is five PMU registers, 0x8C-0x9C. Its master
+  clock is PLL2 / (0x78[29:24] + 1), gated by 0x3C bit 23; 0x8C [7:4] /
+  [15:12] code the record / playback rate as a ratio of it (4: 1500,
+  8: 544, otherwise 750), which the model rounds to the standard rate
+  nearest. The rest is as on the GM813x ([Audio](#audio)): a tone in, the
+  TX FIFO out to `-audiodev`. The vendor application opens `/dev/dsp2` at
+  8 kHz mono for both ways at once, and its DMA runs a period at a time.
 - **SSP**: the flash select passes through it, so that a fast read's dummy
   byte is the eight transfers `m25p80` counts. The vendor code only reads
   with 0x03; OpenIPC's U-Boot uses 0x0B.
@@ -714,5 +725,5 @@ one (with both, `rom.bin` and the kernel agree on every clock), and the 4:2:2
 chroma order, which the picture and the encoders share. Not modelled: the
 ISP210's image pipeline itself (its colour matrix, gamma and the rest act
 through the scene's own rendering, not the registers) and its BME at
-0x92D00000, LCD, TV encoder, NAND, the deinterlacer, audio. The vendor application's JPEG snapshot times out once at
+0x92D00000, LCD, TV encoder, NAND, the deinterlacer. The vendor application's JPEG snapshot times out once at
 start.

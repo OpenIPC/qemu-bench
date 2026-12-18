@@ -10,6 +10,9 @@ gm8126 machine has instead of the GM813x's (docs/grainmedia.md, "GM8126"):
   - gm-intc010: both banks, level and edge inputs, through the CPU's view;
   - gm-ssp-spi + the NOR: JEDEC ID by PIO with the GPIO select, 32-bit
     frames most significant byte first, a read by the DMAC on lines 0 / 1;
+  - gm-ssp in the GM8126's flavour (SSP2, I2S): samples at the rate the
+    ADDA300's PMU registers give, none with its clock gated, a capture by
+    the DMAC on line 4;
   - gm-sdc010: an empty slot; gm-cap020: a link list run, the picture, the
     status and the interrupt, a list not yet collected left alone;
   - gm-isp210: frames once started, the frame bits on their lines whatever
@@ -45,6 +48,7 @@ check, QTest = gm.check, gm.QTest
 
 AHBC, PMU, INTC = 0x90000000, 0x99000000, 0x99500000
 GPIO0, SSP, SDC, DMAC = 0x99400000, 0x98200000, 0x92800000, 0x92600000
+SSP2 = 0x98A00000
 CAP, SCAL, MAC = 0x90B00000, 0x92400000, 0x92500000
 SRAM, NODE, MCP = 0x94300000, 0x94308000, 0x94320000
 H264, WRAP = 0x94000000, 0x94100000
@@ -139,6 +143,65 @@ def test_spi(qt):
     check('a DMA read', qt.read(BUF, n), bytes(range(256)))
     qt.writel(SSP + 0x10, 0)
     cs(qt, False)
+
+
+def s16(v):
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def test_audio(qt):
+    print('gm-ssp (SSP2, ADDA300)')
+    qt.writel(PMU + 0x78, (qt.readl(PMU + 0x78) & ~(0x3F << 24)) | 49 << 24)
+    qt.writel(PMU + 0x8C, 0x4442)               # 12 MHz MCLK / 1500: 8 kHz
+    check('TX FIFO not full at reset', qt.readl(SSP2 + 0x0C) & 2, 2)
+    for _ in range(16):
+        qt.writel(SSP2 + 0x18, 0)
+    check('TX FIFO full after 16', qt.readl(SSP2 + 0x0C) & 2, 0)
+    qt.writel(SSP2 + 0x08, 0x0C)                # clear both FIFOs
+    qt.writel(SSP2 + 0x00, 0x3120)              # I2S slave, mono
+    qt.writel(SSP2 + 0x04, 0x090F0000)
+    qt.writel(SSP2 + 0x10, 4 << 8)
+    qt.writel(SSP2 + 0x08, 3)                   # SSPEN | TXDOE: both ways
+    qt.step(1000000)
+    lvl = (qt.readl(SSP2 + 0x0C) >> 4) & 0x1F
+    check('8 kHz: 8 samples in 1 ms', lvl, 8)
+    smp = [s16(qt.readl(SSP2 + 0x18)) for _ in range(8)]
+    check('a 1 kHz tone, one period', (smp[0], max(smp) > 5000,
+                                        min(smp) < -5000), (0, True, True))
+    qt.writel(PMU + 0x8C, 0x1012)               # code 1: 16 kHz
+    qt.step(1000000)
+    check('16 kHz from the PMU: 16 in 1 ms',
+          (qt.readl(SSP2 + 0x0C) >> 4) & 0x1F, 16)
+    qt.writel(SSP2 + 0x08, 0x0F)
+    qt.writel(PMU + 0x3C, qt.readl(PMU + 0x3C) | 1 << 23)
+    qt.step(1000000)
+    check('no samples with the ADDA300 clock gated',
+          (qt.readl(SSP2 + 0x0C) >> 4) & 0x1F, 0)
+    qt.writel(PMU + 0x3C, qt.readl(PMU + 0x3C) & ~(1 << 23))
+    qt.writel(PMU + 0x8C, 0x4442)
+    # snd_ftssp010's capture: channel 4, handshake line 4, 16-bit
+    n = 64
+    qt.write(BUF, bytes(2 * n))
+    b = DMAC + 0x100 + 4 * 0x20
+    qt.writel(DMAC + 0x24, 1)
+    qt.writel(b + 4, 0xA0)
+    qt.writel(b + 8, SSP2 + 0x18)
+    qt.writel(b + 12, BUF)
+    qt.writel(b + 0x14, n)
+    qt.writel(b + 0x10, 0)
+    qt.writel(b, 0x00C109C3)
+    qt.writel(SSP2 + 0x08, 0x0F)
+    qt.writel(SSP2 + 0x10, 0x411)               # RX DMA, threshold 4
+    for _ in range(40):
+        qt.step(1000000)
+        if qt.readl(DMAC + 0x14) & (1 << 4):
+            break
+    got = struct.unpack('<%dh' % n, qt.read(BUF, 2 * n))
+    check('a DMA capture: the tone, 8 samples a period',
+          (got[0], got[8], max(got) > 5000), (0, 0, True))
+    check('never overruns', qt.readl(SSP2 + 0x14), 0)
+    qt.writel(SSP2 + 0x08, 0)
+    qt.writel(SSP2 + 0x10, 0)
 
 
 def test_sdc(qt):
@@ -590,6 +653,7 @@ def main():
             test_boot_rom(qt, code)
             test_sys(qt)
             test_spi(qt)
+            test_audio(qt)
             test_sdc(qt)
             test_gates(qt)
             test_capture(qt)
