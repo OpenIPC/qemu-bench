@@ -1291,10 +1291,12 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
  * picture smaller than 16 x 16 (the library's own floor) or outside its
  * frame is refused with FH_OBJDET_INPUTPIC_TOOSMALL / INV_PARAM, a model or
  * picture outside RAM likewise.  Each create is a detector of its own, up to
- * XB_HD_SLOTS, until it is destroyed.  Every model a create is handed is
- * installed as "hd-model" (the body model, 73733930, by default): a detect
- * asking for another id is answered FH_OBJDET_MODEL_NOT_INSTALL, as the
- * firmware answers a model it was not given.
+ * XB_HD_SLOTS, until it is destroyed, with one model: on an FH8856V200 a
+ * create with two failed.  The model is installed as "hd-model" (the body
+ * model, 73733930, by default), and a detect asking for another id gets what
+ * the camera gives it: ret 0 and no boxes, which looks like an empty scene
+ * (OpenIPC/majestic#479, where the caller asked for the wrong id and never
+ * saw anyone).
  */
 #define HD_CMD(n)           (0x01094200u + (n))
 #define HD_OBJ_SIZE         88
@@ -1303,7 +1305,6 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
 #define HD_INV_PARAM        ((uint32_t)-403)
 #define HD_FAILED           ((uint32_t)-101)
 #define HD_INVALID          ((uint32_t)-102)
-#define HD_NOT_INSTALLED    ((uint32_t)-107)
 #define HD_TOOSMALL         ((uint32_t)-110)
 
 /* the boxes "hd-boxes" names, scaled to a w x h picture */
@@ -1373,7 +1374,7 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
         uint32_t slot = 0;
 
         if (len < 104 || w < 16 || w > 1920 || h < 16 || h > 1088 ||
-            cnt < 1 || cnt > 5 || !wbase || wsize < w * 5 * h / 2 ||
+            cnt != 1 || !wbase || wsize < w * 5 * h / 2 ||
             !hd_in_ram(wbase, wsize)) {
             qemu_log_mask(LOG_GUEST_ERROR, "fh-xbus: human detector create "
                           "refused: %ux%u, %u models, work 0x%08x+%u (len %u)\n",
@@ -1452,13 +1453,6 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
                    w > d->max_w || h > d->max_h ||
                    !hd_in_ram(addr, (uint64_t)(h - 1) * stride + w)) {
             ret = HD_INV_PARAM;
-        } else {
-            /* the stand-in models are installed as hd-model, and only it */
-            for (uint32_t i = 0; i < n; i++) {
-                if (ldl_le_p(pl + 44 + 4 * i) != s->hd_model) {
-                    ret = HD_NOT_INSTALLED;
-                }
-            }
         }
         if (!ret) {
             g_autofree uint8_t *row = g_malloc(w);
@@ -1485,8 +1479,11 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
             for (uint32_t i = 0; !ret && i < n; i++) {
                 uint8_t *g = pl + 8 + HD_OBJ_SIZE * i;
 
-                memcpy(g, boxes, sizeof(boxes));
-                stl_le_p(g + 80, nb);
+                /* a model it was not given finds nothing, and says so not */
+                if (ids[i] == s->hd_model) {
+                    memcpy(g, boxes, sizeof(boxes));
+                    stl_le_p(g + 80, nb);
+                }
                 stl_le_p(g + 84, ids[i]);
             }
         }

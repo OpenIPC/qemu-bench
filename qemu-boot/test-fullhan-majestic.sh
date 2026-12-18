@@ -34,13 +34,18 @@
 #     body model, the ARC is handed the scaler's real picture (its mean luma,
 #     hd-luma, is not 0), a person qom-set on /machine/xbus hd-boxes reaches
 #     /api/v1/analytics as a human box where it was put, and goes when it is
-#     cleared.  --hd-model ID installs the stand-in as another of the
-#     vendor's ids (fh-xbus hd-model): 86185770 is "body 2", which the camera
-#     finds only by asking past the body model it is not.
+#     cleared.  The stand-in sits in /etc/majestic under the stock name,
+#     model_human_<id>.bin, and carries the id where the stock files do (a
+#     little-endian u32 at 0x10), the id the twin installs it as (--hd-model
+#     ID, fh-xbus hd-model; 86185770 is "body 2").  --model-file-id ID writes
+#     another id into the file: the camera then asks for a model the ARC was
+#     not given and, as on a camera, nobody is ever found
+#     (OpenIPC/majestic#479); the person checks are expected to fail then.
 #
 #   bash qemu-boot/test-fullhan-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--keep] [--shell] [--audio]
-#       [--night-adc] [--detect] [--hd-model ID] [--overlay DIR] [--rclocal CMD] [--mem MB]
+#       [--night-adc] [--detect] [--hd-model ID] [--model-file-id ID]
+#       [--overlay DIR] [--rclocal CMD] [--mem MB]
 #       [--sensor NAME] [--machine NAME] [--lamp-gpio N] [--ircut-gpio N]
 #
 # --mem gives the kernel MB of the DDR (mem=MB), 32 by default, as
@@ -88,6 +93,7 @@ AUDIO=false
 NIGHT_ADC=
 DETECT=
 HD_MODEL=73733930
+FILE_ID=
 OVERLAY=
 RCLOCAL=
 MEM=32
@@ -107,6 +113,7 @@ while [ $# -gt 0 ]; do
         --night-adc) NIGHT_ADC=1; shift ;;
         --detect) DETECT=1; shift ;;
         --hd-model) HD_MODEL=$2; shift 2 ;;
+        --model-file-id) FILE_ID=$2; shift 2 ;;
         --overlay) OVERLAY=$(realpath "$2"); shift 2 ;;
         --rclocal) RCLOCAL=$2; shift 2 ;;
         --mem) MEM=$2; shift 2 ;;
@@ -160,7 +167,11 @@ if [ -n "$DETECT" ]; then
     # the vendor's models are 200772 bytes; this one's bytes mean nothing to
     # the twin, which only reads them where the ARC would
     mkdir -p "$RFS/etc/majestic"
-    { printf 'person'; head -c 200766 /dev/zero; } > "$RFS/etc/majestic/model_human.bin"
+    python3 - "$RFS/etc/majestic/model_human_$HD_MODEL.bin" "${FILE_ID:-$HD_MODEL}" <<'PY'
+import struct, sys
+head = b'person'.ljust(0x10, b'\0') + struct.pack('<I', int(sys.argv[2]))
+open(sys.argv[1], 'wb').write(head.ljust(200772, b'\0'))
+PY
 fi
 cat > "$RFS/etc/majestic.yaml" <<YAML
 system:
@@ -626,7 +637,7 @@ if [ "$AUDIO" = true ]; then
     check "speaker: amplifier dropped after the hold" pollfor 10 amp 0
 fi
 if [ -n "$DETECT" ]; then
-    case $HD_MODEL in
+    case ${FILE_ID:-$HD_MODEL} in
         73733930) HD_NAME="body" ;;
         86185770) HD_NAME="body 2" ;;
         73733582) HD_NAME="head" ;;
@@ -634,7 +645,7 @@ if [ -n "$DETECT" ]; then
         *) HD_NAME="?" ;;
     esac
     check "detect: the ARC takes the model, the $HD_NAME model" \
-        waitfor "ARC detect: the model is the vendor's $HD_NAME model" 60
+        waitfor "ARC detect: the vendor's $HD_NAME model" 60
     check "detect: the ARC is handed the scaler's picture" pollfor 20 hd_sees
     mon "qom-set /machine/xbus hd-boxes 400,200,150,500,60" >/dev/null
     check "detect: a person reaches /api/v1/analytics where it is" \
