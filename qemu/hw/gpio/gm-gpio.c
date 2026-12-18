@@ -27,6 +27,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qapi/error.h"
+#include "qapi/visitor.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
@@ -273,6 +274,38 @@ static void gm_gpio_reset(DeviceState *dev)
     gm_gpio_update(s);
 }
 
+static void gm_gpio_get_in(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    uint32_t val = GM_GPIO(obj)->input;
+
+    visit_type_uint32(v, name, &val, errp);
+}
+
+/* qom-set ... input: move the undriven input pins at run time */
+static void gm_gpio_set_in(Object *obj, Visitor *v, const char *name,
+                           void *opaque, Error **errp)
+{
+    GmGpioState *s = GM_GPIO(obj);
+    uint32_t val;
+    int i;
+
+    if (!visit_type_uint32(v, name, &val, errp)) {
+        return;
+    }
+    for (i = 0; i < GM_GPIO_PINS; i++) {
+        if ((s->input ^ val) & (1u << i)) {
+            gm_gpio_set_input(s, i, (val >> i) & 1);
+        }
+    }
+}
+
+static void gm_gpio_init(Object *obj)
+{
+    object_property_add(obj, "input", "uint32", gm_gpio_get_in,
+                        gm_gpio_set_in, NULL, NULL);
+}
+
 static void gm_gpio_realize(DeviceState *dev, Error **errp)
 {
     GmGpioState *s = GM_GPIO(dev);
@@ -328,6 +361,7 @@ static const TypeInfo gm_gpio_info = {
     .name           = TYPE_GM_GPIO,
     .parent         = TYPE_SYS_BUS_DEVICE,
     .instance_size  = sizeof(GmGpioState),
+    .instance_init  = gm_gpio_init,
     .class_init     = gm_gpio_class_init,
 };
 

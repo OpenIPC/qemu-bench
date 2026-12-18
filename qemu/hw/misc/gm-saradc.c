@@ -99,11 +99,19 @@ static void gm_saradc_realize(DeviceState *dev, Error **errp)
     sysbus_init_irq(SYS_BUS_DEVICE(dev), &s->irq);
 }
 
-static const Property gm_saradc_props[] = {
-    DEFINE_PROP_UINT32("ch0", GmSaradcState, ch[0], 0x80),
-    DEFINE_PROP_UINT32("ch1", GmSaradcState, ch[1], 0x80),
-    DEFINE_PROP_UINT32("ch2", GmSaradcState, ch[2], 0x80),
-};
+static void gm_saradc_init(Object *obj)
+{
+    GmSaradcState *s = GM_SARADC(obj);
+    int i;
+
+    for (i = 0; i < 3; i++) {
+        g_autofree char *name = g_strdup_printf("ch%d", i);
+
+        s->ch[i] = 0x80;
+        object_property_add_uint32_ptr(obj, name, &s->ch[i],
+                                       OBJ_PROP_FLAG_READWRITE);
+    }
+}
 
 static const VMStateDescription vmstate_gm_saradc = {
     .name = TYPE_GM_SARADC,
@@ -122,7 +130,6 @@ static void gm_saradc_class_init(ObjectClass *oc, const void *data)
 
     dc->realize = gm_saradc_realize;
     device_class_set_legacy_reset(dc, gm_saradc_reset);
-    device_class_set_props(dc, gm_saradc_props);
     dc->vmsd = &vmstate_gm_saradc;
 }
 
@@ -130,6 +137,7 @@ static const TypeInfo gm_saradc_info = {
     .name           = TYPE_GM_SARADC,
     .parent         = TYPE_SYS_BUS_DEVICE,
     .instance_size  = sizeof(GmSaradcState),
+    .instance_init  = gm_saradc_init,
     .class_init     = gm_saradc_class_init,
 };
 
