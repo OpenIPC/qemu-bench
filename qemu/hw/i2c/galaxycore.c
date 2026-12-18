@@ -69,7 +69,6 @@ struct GcSensorState {
     uint32_t pclk;
     uint16_t hts;
     bool trace;
-    uint32_t xclk;          /* the OV77xx: its input clock */
 
     uint16_t ptr;
     uint8_t naddr;          /* address bytes since the last START_SEND */
@@ -168,12 +167,10 @@ static int gc_event(I2CSlave *i2c, enum i2c_event event)
     return 0;
 }
 
-/* the OV77xx: below OV77_MIN_HZ inside, no pixel clock to run a receiver */
 #define OV77_COM2           0x09
 #define OV77_COM4           0x0D
 #define OV77_CLKRC          0x11
 #define OV77_COM7           0x12
-#define OV77_MIN_HZ         20000000
 
 static bool gc_is_ov77(GcSensorState *s)
 {
@@ -194,16 +191,17 @@ static void ov77_defaults(GcSensorState *s)
     }
 }
 
-static uint64_t ov77_internal_hz(GcSensorState *s)
+/*
+ * The OV77xx's pixel clock by its PLL (COM4 7:6), as an OV7725 on a GM8126
+ * camera (24 MHz input) has it whatever CLKRC divides: x4 and x6 run -- x4
+ * does not hold its lock, the rate drifts from 34 frames/s to 28 -- and
+ * bypassed or at x8 there is none.
+ */
+static bool ov77_pixel_clock(GcSensorState *s)
 {
-    static const unsigned mult[] = { 1, 4, 6, 8 };
-    uint8_t clkrc = s->p0[OV77_CLKRC];
+    const unsigned pll = s->p0[OV77_COM4] >> 6;
 
-    if (clkrc & 0x40) {
-        return s->xclk;
-    }
-    return (uint64_t)s->xclk / 2 * mult[s->p0[OV77_COM4] >> 6] /
-           ((clkrc & 0x3F) + 1);
+    return pll == 1 || pll == 2;
 }
 
 static bool galaxycore_streaming(Object *sensor)
@@ -213,7 +211,7 @@ static bool galaxycore_streaming(Object *sensor)
     if (!gc_is_ov77(s)) {
         return true;
     }
-    return !(s->p0[OV77_COM2] & 0x10) && ov77_internal_hz(s) >= OV77_MIN_HZ;
+    return !(s->p0[OV77_COM2] & 0x10) && ov77_pixel_clock(s);
 }
 
 static bool galaxycore_bt656(Object *sensor)
@@ -620,7 +618,6 @@ static const Property gc_properties[] = {
     DEFINE_PROP_UINT32("pclk", GcSensorState, pclk, 0),
     DEFINE_PROP_UINT16("hts", GcSensorState, hts, 0),
     DEFINE_PROP_BOOL("trace", GcSensorState, trace, false),
-    DEFINE_PROP_UINT32("xclk", GcSensorState, xclk, 24000000),
     /*
      * GC2083 only, opt in: its frame length takes effect 1 or 2 frames
      * after the exposure and gain written with it.  Not what the chip is

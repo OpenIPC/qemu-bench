@@ -190,8 +190,8 @@ def test_capture(qt):
     check('PMU 0x28 at reset: input 0 on an internal clock',
           qt.readl(PMU + 0x28) & 0x300000, 0x200000)
     check('no frame from it', qt.readl(lst), 0)
-    sccb_write(qt, 0x11, 0x01)
-    sccb_write(qt, 0x0D, 0x41)
+    sccb_write(qt, 0x11, 0x85)                 # x6 / 6: 30 frames/s
+    sccb_write(qt, 0x0D, 0x81)
     qt.step(40000000)
     qt.writel(PMU + 0x28, qt.readl(PMU + 0x28) & ~0x300000)
     qt.step(40000000)
@@ -219,11 +219,11 @@ def test_capture_stall(qemu, path):
     try:
         check('its registers on an internal clock', qt.readl(CAP + 0x3E4),
               0xFFFFFFFF)
-        sccb_write(qt, 0x11, 0x80)
-        sccb_write(qt, 0x0D, 0x01)
+        sccb_write(qt, 0x11, 0x87)
+        sccb_write(qt, 0x0D, 0xC1)
         qt.writel(PMU + 0x28, qt.readl(PMU + 0x28) & ~0x300000)
         qt.readl(CAP + 0x3E4)
-        check('the sensor\'s PLL bypassed: an access stalls the guest',
+        check('the sensor\'s PLL at x8: an access stalls the guest',
               qt.qmp_cmd('query-status')['status'], 'guest-panicked')
     finally:
         qt.close()
