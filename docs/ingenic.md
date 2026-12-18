@@ -441,7 +441,7 @@ Pass `-M <soc>,sensor=<name>` (on `I2C0`; `I2C1` on T40; `sensor-bus=<n>` overri
 | `gc4653`, `gc4663` | `0x29` | `galaxycore-sensor` | 16-bit registers; T40 (`I2C1`) and T41 |
 | `sc2336`, `sc2335`, `sc1a4t`, `sc2336p`, `sc2337p` | `0x30` | `hisi-smartsens` | Single/main sensor |
 | `sc1a4ts1`, `sc2336ps1`, `sc2337ps1` | `0x32` | `hisi-smartsens` | Secondary sensor (`sensor1=`) |
-| `jxf37`, `jxf22`, `jxf23`, `jxq03` | `0x40` | `hisi-f37`, `hisi-jxf22`, `hisi-jxf23`, `hisi-jxq03` | `JX-F22` (`jxf22`), `JX-Q03` (`jxq03`, T31 `2304x1296` MIPI) |
+| `jxf37`, `jxf22`, `jxf23`, `jxq03`, `jxk05` | `0x40` | `hisi-f37`, `hisi-jxf22`, `hisi-jxf23`, `hisi-jxq03`, `hisi-jxk05` | `JX-F22` (`jxf22`), `JX-Q03` (`jxq03`, T31 `2304x1296` MIPI), `JX-K05` (`jxk05`, T31 `2560x1920` MIPI) |
 | `jxh62` | `0x30` | `hisi-jxh62` | T10 sensor |
 | `ov2735b`, `ov2735` | `0x3C` | `ingenic-ov2735` | Paged 8-bit registers; page `0` reg `0x04` selects variant |
 
