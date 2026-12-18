@@ -14,8 +14,9 @@ gm8126 machine has instead of the GM813x's (docs/grainmedia.md, "GM8126"):
     status and the interrupt, a list not yet collected left alone;
   - gm-isp210: frames once started, the frame bits on their lines whatever
     the mask, the statistics only unmasked, write 1 to clear, a CMI list
-    applied at once and one held for the vertical blanking, the AE / AWB
-    records and the histogram of a neutral grey;
+    applied at once and one held for the vertical blanking, one that starts
+    the frames, the AE / AWB records (ping-pong) and the histogram of a
+    neutral grey;
   - gm-scal010: a 4:2:2 job; gm-mcp100: MPEG-4 I and P VOPs through the
     mailbox, the command latched, decoded with ffmpeg when it is there and
     compared with the source; gm-h264e mcp200: an IDR and a P picture
@@ -260,12 +261,17 @@ def test_isp(qt):
                    (0x110, 0), (0x114, 64 | 36 << 16), (0x118, 2 | 2 << 16),
                    (0x140, 0), (0x144, 32 | 16 << 16), (0x148, 2 | 1 << 16),
                    (0x1F0, 0), (0x1F4, 1280 | 720 << 16),
-                   (0x290, ae >> 2), (0x294, ae >> 2),
+                   (0x290, ae >> 2), (0x294, (ae + 0x800) >> 2),
                    (0x298, awb >> 2), (0x29C, awb >> 2), (0x2AC, hist >> 2),
                    (0x3EC, ~(1 | 1 << 4 | 1 << 12) & 0xFFFFFFFF)):
         qt.writel(ISP + off, v)
+    qt.writel(ISP + 0x08, 0x1F000000)
     qt.writel(ISP, 1 << 31)
-    qt.step(2 * FRAME)
+    qt.step(2 * FRAME)          # the first frame ends 1.9 periods in
+    check('AE ping-pong: the first buffer first',
+          (qt.readl(ae) > 0, qt.readl(ae + 0x800)), (True, 0))
+    qt.step(FRAME)
+    check('then the second', qt.readl(ae + 0x800) > qt.readl(ae), True)
     st = qt.readl(ISP + 0x3E8)
     check('AE, AWB and histogram ready', st & 0x1111, 0x1011)
     check('the histogram on 0x3E0 bit 27', qt.readl(ISP + 0x3E0) >> 27 & 1, 1)
@@ -286,6 +292,15 @@ def test_isp(qt):
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
     qt.writel(ISP + 0x3E0, 0xF0000000)
     qt.writel(ISP, 0)
+
+    # a CMI list that sets the enable starts the frames, as a write would
+    qt.write(BUF, struct.pack('<3I', 0x000F0000, 1 << 31, 0xC0000000))
+    qt.writel(ISP + 0x280, BUF >> 2)
+    qt.writel(ISP + 0x04, 0x1)
+    qt.step(2 * FRAME)
+    check('frames from a CMI enable', qt.readl(ISP + 0x3E8) >> 17 & 1, 1)
+    qt.writel(ISP, 0)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
 
 
 def picture(t):

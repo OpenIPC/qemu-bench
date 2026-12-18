@@ -636,8 +636,8 @@ gm-h264e.dump=DIR` save the encoded streams.
 | `0x90000000` / `0x99000000` | AHBC / PMU | `gm-sys8126` | FCS: 8 |
 | `0x90B00000` / `0x90C00000` | FTCAP020 capture | `gm-cap020` | 32 / 33 |
 | `0x92200000` | USB OTG | `gm-otg` | 4 |
-| `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
 | `0x92300000` | ISP210 (misc / sta / fm) | `gm-isp210` | 27 / 28 / 30 |
+| `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
 | `0x92500000` | FTMAC110 | `gm-ftmac110` | 3 |
 | `0x92600000` | FTDMAC020 (SSP0 RX / TX: lines 0 / 1) | `gm-dmac` | 1 |
 | `0x92800000` | FTSDC010, a micro-SD slot | `gm-sdc010` | 15 |

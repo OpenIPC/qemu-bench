@@ -54,12 +54,13 @@
  * from the buffers (each a u32 sequence number, then one 12-byte record a
  * window, row by row):
  *
- *   AE   0x290 / 0x294 (ping-pong), windows 0x110 start x | y << 16, 0x114
+ *   AE   0x290 / 0x294, ping-pong from the first after a reset (0x008):
+ *        the driver counts them from -1 at each interrupt; windows 0x110 start x | y << 16, 0x114
  *        size, 0x118 count; 0x100 bits 9:8 the mode, 13:10 "divide by the
  *        window's area".  Mode 1 (what ae_init asks for): the Y sum in
  *        bytes 0-2, the saturated pixels in 10-11; otherwise R, G and B
  *        sums in 0-2, 4-6, 8-10 and the pixel count in 7 | 11 << 8.
- *   AWB  0x298 / 0x29C, windows 0x140 / 0x144 / 0x148; 0x100 bits 25:24
+ *   AWB  0x298 / 0x29C, ping-pong likewise; windows 0x140 / 0x144 / 0x148; 0x100 bits 25:24
  *        the mode.  Mode 2 (awb_init's): 20-bit R, G and B sums over
  *        (width x height) / 2 samples in 0-2, 4-6, 8-10 (bits 19:16 in
  *        the low nibbles), the count in 10[7:4] | 11 << 4; mode 3: R/G and
@@ -172,6 +173,7 @@ struct GmIsp210State {
     uint32_t regs[ISP_NREGS];
     uint32_t fps;
     uint32_t cmi_pending;   /* channels waiting for vertical blanking */
+    uint32_t pingpong;      /* bit 0 AE, bit 1 AWB: the buffer due next */
     uint64_t frames;
 
     Object *sensor;
@@ -195,6 +197,8 @@ static int64_t isp_period_ns(GmIsp210State *s)
 {
     return NANOSECONDS_PER_SECOND / (s->fps ? s->fps : 30);
 }
+
+static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val);
 
 static void isp_cmi_run(GmIsp210State *s, int ch)
 {
@@ -232,7 +236,7 @@ static void isp_cmi_run(GmIsp210State *s, int ch)
             continue;
         }
         old = s->regs[off / 4];
-        s->regs[off / 4] = (old & ~mask) | (cmd[1] & mask);
+        isp_reg_write(s, off, (old & ~mask) | (cmd[1] & mask));
     }
     if (n == CMI_MAX_CMDS) {
         qemu_log_mask(LOG_GUEST_ERROR, "gm-isp210: CMI%d list has no end\n",
@@ -294,6 +298,9 @@ static void isp_sample(GmIsp210State *s)
         refl = hisi_scene_grid(s->scene, s->gw, s->gh);
     }
     image_sensor_exposure(s->sensor, &now);
+    if (!s->expo.gain) {
+        s->expo = now;  /* the first frame: what was in force before */
+    }
     if (image_sensor_frame_start(s->sensor)) {
         frame = now;
     } else {
@@ -419,8 +426,9 @@ static void isp_stats_ae(GmIsp210State *s)
             }
         }
     }
-    isp_put_buf(s, R_BUF_AE, rec, (size_t)nx * ny * 12);
-    isp_put_buf(s, R_BUF_AE + 4, rec, (size_t)nx * ny * 12);
+    isp_put_buf(s, R_BUF_AE + 4 * (s->pingpong & 1), rec,
+                (size_t)nx * ny * 12);
+    s->pingpong ^= 1;
 }
 
 static void isp_stats_awb(GmIsp210State *s)
@@ -470,8 +478,9 @@ static void isp_stats_awb(GmIsp210State *s)
             r[11] = MIN(n, 0xFFF) >> 4;
         }
     }
-    isp_put_buf(s, R_BUF_AWB, rec, (size_t)nx * ny * 12);
-    isp_put_buf(s, R_BUF_AWB + 4, rec, (size_t)nx * ny * 12);
+    isp_put_buf(s, R_BUF_AWB + 4 * (s->pingpong >> 1 & 1), rec,
+                (size_t)nx * ny * 12);
+    s->pingpong ^= 2;
 }
 
 static void isp_stats_hist(GmIsp210State *s)
@@ -544,17 +553,19 @@ static void isp_frame_start(void *opaque)
 static void isp_frame_end(void *opaque)
 {
     GmIsp210State *s = opaque;
+    uint32_t pending;
 
     if (!(s->regs[R_EN / 4] & EN_RUN)) {
         return;
     }
     s->frames++;
+    pending = s->cmi_pending;
+    s->cmi_pending = 0;
     for (int ch = 0; ch < CMI_NCH; ch++) {
-        if (s->cmi_pending & (1u << ch)) {
+        if (pending & (1u << ch)) {
             isp_cmi_run(s, ch);
         }
     }
-    s->cmi_pending = 0;
     isp_stats(s);
     s->regs[R_INT / 4] |= INT_END | INT_TICK | INT_DONE;
     isp_update(s);
@@ -579,10 +590,42 @@ static uint64_t isp_read(void *opaque, hwaddr addr, unsigned size)
     }
 }
 
+/*
+ * A register written from the bus or from a CMI list: the enable starts
+ * and stops the frames, the reset restarts the statistics' ping-pong (the
+ * driver resets the ISP before it counts its buffers from the first again)
+ */
+static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val)
+{
+    uint32_t was = s->regs[addr / 4], pending;
+
+    s->regs[addr / 4] = val;
+    switch (addr) {
+    case R_EN:
+        if ((val & EN_RUN) && !(was & EN_RUN)) {
+            timer_mod(s->start_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      isp_period_ns(s));
+        } else if (!(val & EN_RUN)) {
+            timer_del(s->start_timer);
+            timer_del(s->end_timer);
+            pending = s->cmi_pending;
+            s->cmi_pending = 0;
+            for (int ch = 0; ch < CMI_NCH; ch++) {
+                if (pending & (1u << ch)) {
+                    isp_cmi_run(s, ch);
+                }
+            }
+        }
+        break;
+    case R_RST:
+        s->pingpong = 0;
+        break;
+    }
+}
+
 static void isp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     GmIsp210State *s = opaque;
-    uint32_t was;
 
     if (addr >= ISP_REGS) {
         qemu_log_mask(LOG_UNIMP, "gm-isp210: write 0x%" HWADDR_PRIx
@@ -600,25 +643,8 @@ static void isp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
         s->regs[R_CMI / 4] = val & 0x10000000;
         isp_cmi_start(s, val);
         break;
-    case R_EN:
-        was = s->regs[R_EN / 4];
-        s->regs[R_EN / 4] = val;
-        if ((val & EN_RUN) && !(was & EN_RUN)) {
-            timer_mod(s->start_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      isp_period_ns(s));
-        } else if (!(val & EN_RUN)) {
-            timer_del(s->start_timer);
-            timer_del(s->end_timer);
-            for (int ch = 0; ch < CMI_NCH; ch++) {
-                if (s->cmi_pending & (1u << ch)) {
-                    isp_cmi_run(s, ch);
-                }
-            }
-            s->cmi_pending = 0;
-        }
-        break;
     default:
-        s->regs[addr / 4] = val;
+        isp_reg_write(s, addr, val);
         break;
     }
     isp_update(s);
@@ -646,6 +672,7 @@ static void isp_reset(DeviceState *dev)
     s->regs[R_RGB_GAIN1 / 4] = 0x400;
     memset(&s->expo, 0, sizeof(s->expo));
     s->cmi_pending = 0;
+    s->pingpong = 0;
     s->frames = 0;
     isp_update(s);
 }
@@ -685,6 +712,7 @@ static const VMStateDescription vmstate_isp = {
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmIsp210State, ISP_NREGS),
         VMSTATE_UINT32(cmi_pending, GmIsp210State),
+        VMSTATE_UINT32(pingpong, GmIsp210State),
         VMSTATE_UINT32(expo.lines, GmIsp210State),
         VMSTATE_UINT32(expo.gain, GmIsp210State),
         VMSTATE_UINT64(frames, GmIsp210State),

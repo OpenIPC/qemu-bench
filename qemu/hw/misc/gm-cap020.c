@@ -89,7 +89,11 @@ struct GmCap020State {
     uint32_t frames;
 
     HisiSceneState *scene;
-    uint32_t scene_seq;         /* the scene's frame count at reset */
+    /*
+     * the scene's frame count at reset; not migrated: the scene's own state
+     * is not, and its ISP describes every frame anew
+     */
+    uint32_t scene_seq;
     uint8_t *pic_y, *pic_vu;    /* this frame from the scene, w x h */
     int pic_w;
     bool pic_on;
@@ -400,12 +404,11 @@ static const Property cap_props[] = {
 
 static const VMStateDescription vmstate_cap = {
     .name = TYPE_GM_CAP020,
-    .version_id = 2,
+    .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmCap020State, CAP_NREGS),
         VMSTATE_UINT32(frames, GmCap020State),
-        VMSTATE_UINT32_V(scene_seq, GmCap020State, 2),
         VMSTATE_TIMER_PTR(timer, GmCap020State),
         VMSTATE_END_OF_LIST()
     }
