@@ -2503,7 +2503,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 mtd-utils
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
