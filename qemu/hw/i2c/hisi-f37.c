@@ -12,6 +12,9 @@
  *               which read 0x0A/0x0B as the JX-F22's do
  *   hisi-jxq03  JX-Q03, ID 0x0507, at 0x40: the T31 jxq03 driver (MIPI,
  *               2304x1296)
+ *   hisi-jxk05  JX-K05, ID 0x0505, at 0x40: openingenic's t31 jxk05 and
+ *               sinfo entry, ipctool's "JXK05"; the Ginzzu HK-4xxW
+ *               FH8856V100 cameras (OpenIPC/firmware#3269)
  *   hisi-jxf22  JX-F22, ID 0x0F22, at 0x80 (8-bit) = 0x40: MStar MSC313E
  *               cameras, whose libdrv_ms_cus_JXF22.so checks Sensor_id_table
  *               {0x0A, 0x0F}, {0x0B, 0x22}.
@@ -205,6 +208,11 @@ static void hisi_jxq03_class_init(ObjectClass *klass, const void *data)
     HISI_F37_CLASS(klass)->id = 0x0507;
 }
 
+static void hisi_jxk05_class_init(ObjectClass *klass, const void *data)
+{
+    HISI_F37_CLASS(klass)->id = 0x0505;
+}
+
 static const InterfaceInfo hisi_f37_interfaces[] = {
     { TYPE_IMAGE_SENSOR },
     { }
@@ -241,6 +249,10 @@ static void hisi_f37_register_types(void)
             .name          = TYPE_HISI_JXQ03,
             .parent        = TYPE_HISI_F37,
             .class_init    = hisi_jxq03_class_init,
+        }, {
+            .name          = TYPE_HISI_JXK05,
+            .parent        = TYPE_HISI_F37,
+            .class_init    = hisi_jxk05_class_init,
         },
     };
     int i;

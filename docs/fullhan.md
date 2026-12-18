@@ -466,6 +466,7 @@ partition; OpenIPC's `ipcinfo -s` and majestic probe the same bus.
 | `mis2006` | 0x30 | 16-bit | 0x3000/1 = 0x20 0x06 | |
 | `mis4001` | 0x30 | 16-bit | 0x3000/1 = 0x13 0x11 | |
 | `f37` | 0x40 | 8-bit | 0x0A/B = 0x0F 0x37 | |
+| `jxk05` | 0x40 | 8-bit | 0x0A/B = 0x05 0x05 | |
 | `none` | | | | FH8632 |
 
 The GalaxyCore parts are `galaxycore-sensor`; a 16-bit one answers 0 to a

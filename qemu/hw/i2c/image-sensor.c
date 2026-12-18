@@ -70,6 +70,7 @@ static const ImageSensorSpec image_sensors[] = {
     { "jxf22", "hisi-jxf22", 0x40 },
     { "jxf23", "hisi-jxf23", 0x40 },
     { "jxq03", "hisi-jxq03", 0x40 },
+    { "jxk05", "hisi-jxk05", 0x40 },
     { "jxh42", "hisi-jxh42", 0x30 },
     { "jxh62", "hisi-jxh62", 0x30 },
 

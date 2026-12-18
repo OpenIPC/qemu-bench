@@ -13,6 +13,7 @@
 #define TYPE_HISI_JXF22 "hisi-jxf22"
 #define TYPE_HISI_JXF23 "hisi-jxf23"
 #define TYPE_HISI_JXQ03 "hisi-jxq03"
+#define TYPE_HISI_JXK05 "hisi-jxk05"
 
 typedef struct HisiSoiExposure {
     uint32_t lines;         /* exposure, rows: 0x02 high, 0x01 low */
