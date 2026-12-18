@@ -7,7 +7,7 @@ qemu-boot/rootfs-*.squashfs.*
 qemu-boot/nor-*.bin
 qemu-boot/ipctool
 qemu-boot/qemu-*.log
-u-boot-hi3516cv200-universal.bin
+u-boot-hi3516cv200-nor.bin
 qemu-boot/sata-*.img
 tmp/
 tmp-*.log

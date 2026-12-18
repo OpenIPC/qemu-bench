@@ -37,9 +37,10 @@ was **side-loaded into RAM over the HiSilicon bootrom** with `defib`, then its
 `tftpput` streamed the NAND out over the network. Flash was never written — a
 power-cycle returns the camera to stock (verified: `.89` came back up).
 
-1. `defib burn -c hi3516ev300 -p /dev/ttyUSB0 -f <universal-uboot> -b`
-   — **must** be the *universal* build (`u-boot-hi3516ev300-universal.bin`);
-   the default *NOR* build has no `hifmc100` NAND driver / `nand`/`tftpput` for NAND.
+1. `defib burn -c hi3516ev300 -p /dev/ttyUSB0 -f u-boot-hi3516ev300-nand.bin -b`
+   — **must** be the *NAND* build; the *NOR* build has no `hifmc100` NAND
+   driver and no `nand` command. (This dump was pulled with the since-removed
+   `u-boot-hi3516ev300-universal.bin`, which had both as well.)
 2. Host WRQ TFTP receiver on `:69` (stock `in.tftpd` is RRQ-only).
 3. In U-Boot: `dhcp`; `setenv serverip 10.216.128.229`; then per 16 MiB chunk
    (0…0x8000000): `nand read 0x42000000 <off> 0x1000000` → `crc32` →

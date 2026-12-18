@@ -82,7 +82,7 @@ MTDID=jz_sfc
 case $SOC in
     t10|t20) UBOOT=u-boot-$SOC-nor.bin ;;
     t21|t23|t30|t31) UBOOT=u-boot-${SOC}n-nor.bin ;;
-    t40) UBOOT=u-boot-t40n-universal.bin ;;
+    t40) UBOOT=u-boot-t40n-nor.bin ;;
     # the firmware release has no T41 U-Boot; OpenIPC/u-boot publishes it
     t41) UBOOT=u-boot-t41nq-nor.bin
          UBOOT_URL=https://github.com/OpenIPC/u-boot/releases/download/ingenic
