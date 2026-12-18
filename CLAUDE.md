@@ -864,6 +864,7 @@ in this order:
   the legacy `-global hisi-fmc.flash-file=…` form still works. Other `hisi-fmc`
   knobs: `nand-file` (dual NOR+NAND boards), `nand-jedec`, `nand-oob-size`,
   `nor-wps-locked` (factory write-protected NOR, for recovery testing),
+  `nand-onfi` (an ONFI parameter page in the SPI NAND's OTP page 1),
   `flash-jedec`, `variant` (1 = `fmc100`/`lotus,fmc` shuffled register map).
 - **Chip ID**: `hisi-sysctl` serves SCSYSID. V4+ return the packed 32-bit
   `soc_id`; V1/V2/V2A/V3/V3A need `chipid_byte_layout = true` plus
