@@ -376,7 +376,8 @@ static const IngenicIspLayout ingenic_isp_layouts[] = {
 
 typedef struct IngenicIspFifo {
     uint32_t a[FIFO_DEPTH];
-    uint32_t b[FIFO_DEPTH];     /* the done FIFO's frame numbers */
+    uint32_t b[FIFO_DEPTH];     /* the done FIFO's frame numbers; the input
+                                 * FIFOs', when each was queued (us) */
     uint32_t head, count;
 } IngenicIspFifo;
 
@@ -460,6 +461,36 @@ static bool fifo_push(IngenicIspFifo *f, uint32_t a, uint32_t b)
     f->b[(f->head + f->count) % FIFO_DEPTH] = b;
     f->count++;
     return true;
+}
+
+/*
+ * Whether the buffer at the head of a channel's FIFO was there when the
+ * frame that ends at @now_us started.  A tick is a frame's end; the frame
+ * started its active lines about 9/10 of a period before (the model's frame
+ * has 1/10 of blanking), and the DMA latches its address there: a buffer
+ * queued later waits for the next frame, as on the chip.  The IVDC pair
+ * (direct mode) is no DMA target and is taken whenever it is there.
+ *
+ * The vendor drivers rely on it: tx-isp-t40.ko's VIDIOC_STREAMON hands the
+ * channel's queued buffers to the hardware walking their list without the
+ * lock its frame-done handler takes to move a finished one off it.  Done
+ * the moment one of them was queued, a frame could end inside that walk,
+ * and once in some 190 boots on a loaded host one did: the walk followed
+ * the moved buffer's poisoned link and oopsed in majestic's STREAMON (CI's
+ * "majestic on t40", OpenIPC/qemu-bench#507).
+ */
+static bool fifo_latched(const IngenicIspFifo *f, uint32_t now_us,
+                         uint32_t active_us)
+{
+    return f->count &&
+           (f->a[f->head] == IVDC_Y ||
+            (int32_t)(now_us - f->b[f->head]) >= (int32_t)active_us);
+}
+
+/* When a buffer is queued, in us of virtual time (see fifo_latched) */
+static uint32_t ingenic_isp_now_us(void)
+{
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000;
 }
 
 static uint32_t fifo_pop(IngenicIspFifo *f, uint32_t *b)
@@ -2237,6 +2268,8 @@ static void ingenic_isp_pipe_frame(IngenicIspState *s, int p, uint32_t frame)
     hwaddr int_sta = PIPE_INT(p, l->int_sta);
     uint32_t sta_before = ISP_REG(int_sta);
     bool to_ivdc = false;
+    uint32_t now_us = ingenic_isp_now_us();
+    uint32_t active_us = ingenic_isp_period(s) / 1000 * 9 / 10;
     int n;
 
     ingenic_isp_wb_gains(s, &wb_r, &wb_b);
@@ -2256,8 +2289,9 @@ static void ingenic_isp_pipe_frame(IngenicIspState *s, int p, uint32_t frame)
         bool vflip = (flip & (1u << (l->flip_v + n))) != 0;
         bool ivdc;
 
-        if (!(en & (1u << n)) || !c->y.count || !c->uv.count ||
-            !w || !h || c->done_y.count == FIFO_DEPTH) {
+        if (!(en & (1u << n)) ||
+            !fifo_latched(&c->y, now_us, active_us) ||
+            !c->uv.count || !w || !h || c->done_y.count == FIFO_DEPTH) {
             continue;
         }
         ya = fifo_pop(&c->y, NULL);
@@ -2565,12 +2599,12 @@ static void ingenic_isp_write(void *opaque, hwaddr off, uint64_t val,
         hwaddr r = off - ingenic_isp_chan_base(s, n);
 
         if (r == l->push_y) {
-            if (!fifo_push(&c->y, val, 0)) {
+            if (!fifo_push(&c->y, val, ingenic_isp_now_us())) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "ingenic-isp: ch%d Y FIFO full\n", n);
             }
         } else if (r == l->push_uv) {
-            if (!fifo_push(&c->uv, val, 0)) {
+            if (!fifo_push(&c->uv, val, ingenic_isp_now_us())) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "ingenic-isp: ch%d UV FIFO full\n", n);
             }

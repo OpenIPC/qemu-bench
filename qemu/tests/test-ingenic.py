@@ -3883,14 +3883,23 @@ def test_t23_soc_gaps(qt, img):
     wx = (w * (32 + 2 * 112 + 48) // 1920) & ~1
     wy = (r & ~1) // 2
 
-    def grab_wb(wb_r, wb_b, lr=550, lb=600, step_ns=41 * 1000 * 1000):
+    def grab_wb(wb_r, wb_b, lr=550, lb=600, step_ns=None):
         qt.qom_set('/machine/isp', 'light-r', lr)
         qt.qom_set('/machine/isp', 'light-b', lb)
         qt.writel(ISP + 0x1804, (0x400 << 16) | wb_r if wb_r else 0)
         qt.writel(ISP + 0x1808, (0x400 << 16) | wb_b if wb_b else 0)
         qt.writel(ch0 + 0x30, buf)
         qt.writel(ch0 + 0x50, buf + w * h)
-        qt.step(step_ns)
+        if step_ns is not None:
+            qt.step(step_ns)
+        else:
+            # until its frame is done: a buffer queued once a frame has
+            # started waits for the next (ingenic-isp.c, fifo_latched), and
+            # stopping just after the done keeps the next grab one frame
+            for _ in range(250):
+                qt.step(1000 * 1000)
+                if not qt.readl(ch0 + 0x3C) & 1:
+                    break
         if qt.readl(ch0 + 0x3C) & 1:
             return None
         qt.readl(ch0 + 0x38)
@@ -4420,7 +4429,10 @@ def test_isp_neutral_wedge(qt, soc):
         qt.writel(ISP + wb + 4, blue)
         qt.writel(ISP + ch + push_y, y)
         qt.writel(ISP + ch + push_uv, uv)
-        qt.step(50_000_000)
+        # a buffer queued once a frame has started waits for the next one
+        # (ingenic-isp.c, fifo_latched): the second is queued 10 ms into a
+        # frame, so give it the frame after
+        qt.step(90_000_000)
         check('%s finished frame at WB %d/%d' % (soc, red, blue),
               qt.readl(ISP + ch + pop_y), y)
         # Sample the middle of the third grey wedge patch in the NV12 plane.
