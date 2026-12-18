@@ -172,6 +172,29 @@ def sccb_write(qt, reg, val):
         qt.step(50000)
 
 
+def sccb_read(qt, reg, addr=0x21):
+    for byte, cr in ((addr << 1, 0x92), (reg, 0xA2), (addr << 1 | 1, 0x92)):
+        qt.writel(I2C + 0x0C, byte)
+        qt.writel(I2C, cr)
+        qt.step(50000)
+    qt.writel(I2C, 0xE2)
+    qt.step(50000)
+    return qt.readl(I2C + 0x0C) & 0xFF
+
+
+def test_ov9710(qemu, path):
+    print('galaxycore: an OV9710 is no OV7725')
+    qt = QTest(qemu, 'gm8126,sensor=ov9710,flash-file=' + path,
+               ('-net', 'none'))
+    try:
+        check('its ID', (sccb_read(qt, 0x0A, 0x30), sccb_read(qt, 0x0B, 0x30)),
+              (0x97, 0x11))
+        check('none of the OV7725\'s reset values (COM4, CLKRC)',
+              (sccb_read(qt, 0x0D, 0x30), sccb_read(qt, 0x11, 0x30)), (0, 0))
+    finally:
+        qt.close()
+
+
 def test_capture(qt):
     print('gm-cap020')
     lst, dst = BUF, BUF + 0x10000
@@ -577,6 +600,7 @@ def main():
         finally:
             qt.close()
         test_capture_stall(args.qemu, path)
+        test_ov9710(args.qemu, path)
         test_mac(args.qemu)
         print('migration')
         state = os.path.join(tmp, 'state')

@@ -174,7 +174,8 @@ static int gc_event(I2CSlave *i2c, enum i2c_event event)
 
 static bool gc_is_ov77(GcSensorState *s)
 {
-    return !s->reg16 && s->id_reg == 0x0A;
+    /* the OV9710 has its ID there too */
+    return !s->reg16 && s->id_reg == 0x0A && (s->id >> 8) == 0x77;
 }
 
 static void ov77_defaults(GcSensorState *s)
