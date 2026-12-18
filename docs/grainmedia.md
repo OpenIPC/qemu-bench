@@ -681,31 +681,48 @@ gm-h264e.dump=DIR` save the encoded streams.
   nothing. Watchdog, I2C, SDC, DMAC, Ethernet, GPIO, SSP0, RTC, ADC, scaler.
 - **SD**: `-drive if=sd,format=raw,file=...` is a card in the micro-SD
   slot, through PIO (FIFO threshold status) or the DMA controller's line 6.
-- **ISP210** (`gm-isp210`), from the vendor `fisp_common.ko` (ISP v1.15),
-  enough for its whole start-up: with `sensor=ov9710` and the TRENDnet
-  TV-IP862IC's flash (GM8128, `-global gm-sys8126.chip-id=0x81262200`,
-  ipctool#321) the vendor `vcd` opens `/dev/isp0`, `dvr_enc` and the rest,
-  and capture, H.264 and MPEG-4 run. One status word (0x3E8, write 1 to
-  clear) feeds three lines: misc (frame tick 16, start 17, end 18, CMI done
-  24-26), sta (statistics 0, 4, 8, 12) and fm (frame done 31). The driver
-  never unmasks 16-18 or 31 yet waits on them, so here they ignore the
-  mask: which line carries them on the chip is still to be measured. The
-  CMI is a command engine: per channel a list of `0x000F0000 | register`,
-  value pairs in DRAM (list address >> 2 at 0x280 / 0x288 / 0x284),
-  started by 0x004 and ended by a word with bits 31:30 set; the driver
-  sleeps until it is done. The statistics measure the scene (`hisi-scene`,
-  as on the GM813x) through the OV9710's exposure (0x16:0x10 plus the
-  dummy rows 0x2E:0x2D, gain 0x00) and the raw gains: AE records (a Y sum
-  a window in the mode `ae_init` picks), AWB records (20-bit R, G, B sums
-  over half the window's pixels) and a 64-bin histogram, the layouts the
-  vendor `fisp_gm_ae.ko` / `fisp_gm_awb.ko` parse. On the TV-IP862IC's
-  flash both converge (AE at its target of 70, AWB to the gains that
-  cancel the light's tint) and the capture paints the scene through the
-  gains they set, which the vendor H.264 then carries
-  (`-global gm-h264e.dump=DIR` to see it). Raw and colour gains read 1x
-  (1024) from reset: the driver never writes the raw ones and the AWB
-  divides by them. The BME window (0x92D00000) is mapped by the driver
-  and never touched, so it stays unmodelled.
+- **ISP210** (`gm-isp210`), from the vendor `fisp_common.ko` (ISP v1.15)
+  and the GM8125/GM8126/GM8128 data sheet (rev 0.4, chapter 20), checked
+  against a TV-IP862IC's own register window (ipctool#321), enough for its
+  whole start-up: with `sensor=ov9710` and the TRENDnet TV-IP862IC's flash
+  (GM8128, `-global gm-sys8126.chip-id=0x81262200`) the vendor `vcd` opens
+  `/dev/isp0`, `dvr_enc` and the rest, and capture, H.264 and MPEG-4 run.
+  Events reach the interrupt word (0x3E8, write 1 to clear) only when
+  unmasked (0x3EC, 1 = masked, `0x000F0000` from reset), and the frame
+  and CMI ones also the status word (0x3E4) masked or not. Three lines
+  share 0x3E8: misc (VSYNC 16, frame start 17 after the vertical blanking
+  0x02C [23:16] programs, end 18, CMI done 24-26), sta (statistics 0, 4,
+  8, 12) and fm (frame done 31). The driver ends with the mask the camera
+  reads, `0x80088010` (`hal_isp_init` masks `0xCFDF9111`, `dev_init`
+  unmasks `0x4FD70000`, then the statistics enables), so frame done stays
+  masked and fm never fires, as on the camera; misc and sta each fire
+  three times a frame there. Here sta fires once (the three statistics
+  come together: when each DMA finishes is not known) and misc about
+  twice (the emulated handler often takes VSYNC and the start, 0.37 ms
+  apart, in one go). 0x3D0 / 0x3D4 read the active window - 1 and the
+  target size, 0x3D8 counts frames. The CMI is a command engine: per
+  channel a list of `0x000F0000 | register`, value pairs in DRAM (list
+  address >> 2 at 0x280 / 0x288 / 0x284), started by 0x004 and ended by a
+  word with bits 31:30 set; the driver sleeps until it is done. The
+  statistics measure the scene (`hisi-scene`, as on the GM813x) through
+  the OV9710's exposure (0x16:0x10 plus the dummy rows 0x2E:0x2D, gain
+  0x00) and the raw gains: AE records (a Y sum a window in the mode
+  `ae_init` picks), AWB records (20-bit R, G, B sums over half the
+  window's pixels) and a 64-bin histogram, the layouts the vendor
+  `fisp_gm_ae.ko` / `fisp_gm_awb.ko` parse. On the TV-IP862IC's flash
+  both converge (AE at its target of 70, AWB to the gains that cancel
+  the light's tint, in the raw R and B gains 0x090, as the camera keeps
+  them) and the capture paints the scene through the gains they set,
+  which the vendor H.264 then carries (`-global gm-h264e.dump=DIR` to see
+  it). Registers the driver never writes read the data sheet's reset
+  values. Against the camera's window, of the 988 words that hold still
+  there in 0x000-0x7FF and 0x4800-0x4FFF, eight differ: the AWB's gains
+  and freeze state, three words of a table read while in use (on the
+  chip a LUT read while the ISP runs returns the entry the pipeline is
+  using: every gamma word read there is a word of the same table), and
+  0x280, 0x3E4 bits 29:28 (AHB idle) and 0x3F4, which nothing reads. The
+  BME window (0x92D00000) is mapped by the driver and never touched, so
+  it stays unmodelled.
 - **Audio** (`snd_ftssp010.ko`, `snd_fi2s_adda300_c0.ko`): SSP2 is an
   older FTSSP010 than the GM813x's -- CR2 bit 0 alone runs both
   directions, the thresholds are ICR [11:8] / [15:12] -- and an I2S slave
