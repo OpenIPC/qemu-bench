@@ -637,6 +637,7 @@ gm-h264e.dump=DIR` save the encoded streams.
 | `0x90B00000` / `0x90C00000` | FTCAP020 capture | `gm-cap020` | 32 / 33 |
 | `0x92200000` | USB OTG | `gm-otg` | 4 |
 | `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
+| `0x92300000` | ISP210 (misc / sta / fm) | `gm-isp210` | 27 / 28 / 30 |
 | `0x92500000` | FTMAC110 | `gm-ftmac110` | 3 |
 | `0x92600000` | FTDMAC020 (SSP0 RX / TX: lines 0 / 1) | `gm-dmac` | 1 |
 | `0x92800000` | FTSDC010, a micro-SD slot | `gm-sdc010` | 15 |
@@ -679,6 +680,20 @@ gm-h264e.dump=DIR` save the encoded streams.
   nothing. Watchdog, I2C, SDC, DMAC, Ethernet, GPIO, SSP0, RTC, ADC, scaler.
 - **SD**: `-drive if=sd,format=raw,file=...` is a card in the micro-SD
   slot, through PIO (FIFO threshold status) or the DMA controller's line 6.
+- **ISP210** (`gm-isp210`), from the vendor `fisp_common.ko` (ISP v1.15),
+  enough for its whole start-up: with `sensor=ov9710` and the TRENDnet
+  TV-IP862IC's flash (GM8128, `-global gm-sys8126.chip-id=0x81262200`,
+  ipctool#321) the vendor `vcd` opens `/dev/isp0`, `dvr_enc` and the rest,
+  and capture, H.264 and MPEG-4 run. One status word (0x3E8, write 1 to
+  clear) feeds three lines: misc (frame tick 16, start 17, end 18, CMI done
+  24-26), sta (statistics 0, 4, 8, 12) and fm (frame done 31). The driver
+  never unmasks 16-18 or 31 yet waits on them, so here they ignore the
+  mask: which line carries them on the chip is still to be measured. The
+  CMI is a command engine: per channel a list of `0x000F0000 | register`,
+  value pairs in DRAM (list address >> 2 at 0x280 / 0x288 / 0x284),
+  started by 0x004 and ended by a word with bits 31:30 set; the driver
+  sleeps until it is done. Statistics are raised but not written yet, so
+  the vendor AWB divides by zero (a logged `__div0`) on every update.
 - **SSP**: the flash select passes through it, so that a fast read's dummy
   byte is the eight transfers `m25p80` counts. The vendor code only reads
   with 0x03; OpenIPC's U-Boot uses 0x0B.
@@ -686,6 +701,6 @@ gm-h264e.dump=DIR` save the encoded streams.
 Assumed: the chip ID (`0x812620`, MP), PLL1 reading back shifted left by
 one (with both, `rom.bin` and the kernel agree on every clock), and the 4:2:2
 chroma order, which the picture and the encoders share. Not modelled: the
-ISP210 and its sensors' cameras, LCD, TV encoder, NAND, the deinterlacer,
-audio. The vendor application's JPEG snapshot times out once at
+ISP210's statistics and pixels (capture draws its own picture) and its BME
+at 0x92D00000, LCD, TV encoder, NAND, the deinterlacer, audio. The vendor application's JPEG snapshot times out once at
 start.

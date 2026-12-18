@@ -178,6 +178,11 @@ static const ImageSensorSpec image_sensors[] = {
     OV16("ov9732", 0x36, 0x9732),
     /* PID / VER at 0x0A / 0x0B (fcap200_ov7720.ko of the GM8126) */
     { "ov7725", GALAXYCORE, 0x21, 0x7721, 0x0A, false },
+    /* the GM8128 TRENDnet TV-IP862IC's (ipctool#321): one-byte registers
+     * at 0x30, PID / VER 0x97 0x11 at 0x0A / 0x0B and OmniVision's 0x7F
+     * 0xA2 at 0x1C / 0x1D, as the camera answers; fisp_ov9710.ko itself
+     * reads no ID */
+    { "ov9710", GALAXYCORE, 0x30, 0x9711, 0x0A, false },
     /* the AX620U boards' (Axera SDK ov_os04a10/os04a10.c: 0x36, chip ID
      * 0x300A:0x300B:0x300C = 0x530441) */
     { "os04a10", OMNIVISION, 0x36, 0x530441, 0x300A },

@@ -9,6 +9,7 @@
  *   0x90000000 AHBC / 0x99000000 PMU                hw/misc/gm-sys8126.c
  *   0x90B00000 / 0x90C00000 FTCAP020 capture        hw/misc/gm-cap020.c
  *   0x92200000 USB OTG                              hw/usb/gm-otg.c
+ *   0x92300000 ISP210 (its BME at 0x92D00000 is not) hw/misc/gm-isp210.c
  *   0x92400000 FTSCAL010 scaler                     hw/misc/gm-scal010.c
  *   0x92500000 FTMAC110 Ethernet                    hw/net/gm-ftmac110.c
  *   0x92600000 FTDMAC020                            hw/dma/gm-dmac.c
@@ -27,8 +28,8 @@
  *   0x99500000 FTINTC010                            hw/intc/gm-intc010.c
  *   0x99600000 FTI2C010   0x99900000 RTC
  *
- * ISP210, LCD, TV encoder, NAND, the deinterlacer and audio are not
- * modelled: that space is storage that reads as zero.
+ * The ISP210's BME, LCD, TV encoder, NAND, the deinterlacer and audio are
+ * not modelled: that space is storage that reads as zero.
  *
  * Boot: the NOR holds every 32-bit word byte-swapped -- the SSP shifts
  * 32-bit frames most significant byte first, which is how the loaders
@@ -420,6 +421,10 @@ static void gm8126_init(MachineState *machine)
     }
     dev = gm8126_dev("gm-scal010", 0x92400000, IRQ(12));
     gm8126_gate(sys, 11, dev);
+    /* ISP210: misc, sta and fm, as the vendor kernel names 27, 28, 30 */
+    dev = gm8126_dev("gm-isp210", 0x92300000, IRQ(27));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, IRQ(28));
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2, IRQ(30));
     dev = qdev_new("gm-h264e");
     qdev_prop_set_bit(dev, "mcp200", true);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
@@ -482,7 +487,7 @@ static void gm8126_machine(MachineClass *mc)
     object_class_property_add_str(oc, "sensor", gm8126_get_sensor,
                                   gm8126_set_sensor);
     object_class_property_set_description(oc, "sensor",
-        "Image sensor on the I2C bus (none, ov7725); default: none");
+        "Image sensor on the I2C bus (none, ov7725, ov9710); default: none");
 }
 
 DEFINE_MACHINE_EXTENDED("gm8126", MACHINE, Gm8126MachineState,

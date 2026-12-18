@@ -12,6 +12,9 @@ gm8126 machine has instead of the GM813x's (docs/grainmedia.md, "GM8126"):
     frames most significant byte first, a read by the DMAC on lines 0 / 1;
   - gm-sdc010: an empty slot; gm-cap020: a link list run, the picture, the
     status and the interrupt, a list not yet collected left alone;
+  - gm-isp210: frames once started, the frame bits on their lines whatever
+    the mask, the statistics only unmasked, write 1 to clear, a CMI list
+    applied at once and one held for the vertical blanking;
   - gm-scal010: a 4:2:2 job; gm-mcp100: MPEG-4 I and P VOPs through the
     mailbox, the command latched, decoded with ffmpeg when it is there and
     compared with the source; gm-h264e mcp200: an IDR and a P picture
@@ -201,6 +204,53 @@ def test_scaler(qt):
     out = qt.read(dst, 64)
     check('every other pixel', list(out[1::2]), list(range(0, 64, 2)))
     qt.writel(SCAL + 0x3E0, 0xFFFFFFFF)
+
+
+ISP = 0x92300000
+FRAME = 34000000            # a period at the default 30 fps, and a bit
+
+
+def isp_lines(qt):
+    src = qt.readl(INTC)
+    return (src >> 27 & 1, src >> 28 & 1, src >> 30 & 1)
+
+
+def test_isp(qt):
+    print('gm-isp210')
+    check('masked from reset', qt.readl(ISP + 0x3EC), 0xFFFFFFFF)
+    qt.writel(ISP, 1 << 31)
+    qt.step(2 * FRAME)
+    st = qt.readl(ISP + 0x3E8)
+    check('tick, start, end, done', st & 0x80070000, 0x80070000)
+    check('misc and fm up, masked sta down', isp_lines(qt), (1, 0, 1))
+    qt.writel(ISP + 0x3E8, st)
+    check('written back, all down', isp_lines(qt), (0, 0, 0))
+    qt.writel(ISP + 0x3EC, 0xFFFFFFFE)
+    qt.step(FRAME)
+    check('AE statistics unmasked', qt.readl(ISP + 0x3E8) & 0x111, 1)
+    check('on sta', isp_lines(qt)[1], 1)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+
+    lst = BUF
+    qt.write(lst, struct.pack('<5I', 0x000F0030, 0x00F00140,
+                              0x00070000, 0x00ABCDEF, 0xC0000000))
+    qt.writel(ISP + 0x280, lst >> 2)
+    qt.writel(ISP + 0x04, 0x1)
+    check('a list for the blanking waits', qt.readl(ISP + 0x30), 0)
+    qt.step(FRAME)
+    check('then the target size', qt.readl(ISP + 0x30), 0x00F00140)
+    check('three bytes of the enables', qt.readl(ISP), 0x80ABCDEF)
+    check('CMI 0 done', qt.readl(ISP + 0x3E8) >> 24 & 1, 1)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.writel(ISP, 0)
+    qt.write(lst, struct.pack('<3I', 0x000F0030, 0x01E00280, 0xC0000000))
+    qt.writel(ISP + 0x284, lst >> 2)
+    qt.writel(ISP + 0x04, 0x10000)
+    check('stopped: CMI 2 at once', qt.readl(ISP + 0x30), 0x01E00280)
+    check('CMI 2 done', qt.readl(ISP + 0x3E8) >> 26 & 1, 1)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.step(2 * FRAME)
+    check('no frames once stopped', qt.readl(ISP + 0x3E8), 0)
 
 
 def picture(t):
@@ -432,6 +482,7 @@ def main():
             test_gates(qt)
             test_capture(qt)
             test_scaler(qt)
+            test_isp(qt)
             test_mpeg4(qt, args.ffmpeg)
             test_h264(qt, args.ffmpeg)
         finally:
