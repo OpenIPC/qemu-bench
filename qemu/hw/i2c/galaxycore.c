@@ -250,6 +250,23 @@ static uint32_t gc1054_gain(GcSensorState *s)
     return q ? q * gc1054_gain_base[b] / 64 * 16 : 1024;
 }
 
+/*
+ * OV9710 / OV9712, as the GM8128's fisp_ov9710.ko programs it: rows in
+ * 0x16:0x10 plus the dummy rows that stretch a long exposure, 0x2E:0x2D;
+ * the gain in 0x00, bits 7:4 each doubling it, 3:0 in 1/16 on top.
+ */
+static uint32_t ov97x0_gain(uint8_t g)
+{
+    uint32_t x = 16 + (g & 0x0F);
+
+    for (int b = 4; b < 8; b++) {
+        if (g & (1u << b)) {
+            x *= 2;
+        }
+    }
+    return x * 1024 / 16;
+}
+
 bool galaxycore_exposure(Object *sensor, IngenicSensorExposure *e)
 {
     GcSensorState *s = (GcSensorState *)
@@ -258,6 +275,12 @@ bool galaxycore_exposure(Object *sensor, IngenicSensorExposure *e)
 
     if (!s) {
         return false;
+    }
+    if (!s->reg16 && s->id_reg == 0x0A && s->id == 0x9711) {
+        e->lines = (s->p0[0x16] << 8 | s->p0[0x10]) +
+                   (s->p0[0x2E] << 8 | s->p0[0x2D]);
+        e->gain = ov97x0_gain(s->p0[0x00]);
+        return true;
     }
     if (!s->reg16 && s->id == 0x1054) {
         e->lines = (s->p0[0x03] & 0x1F) << 8 | s->p0[0x04];

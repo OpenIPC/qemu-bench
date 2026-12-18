@@ -28,6 +28,12 @@
  *         start, the driver's clock -- it looks at the statuses there
  *   0x3E8 frame count, 0x3EC machine status (bit 28 busy, kept clear)
  *
+ * The picture is a test pattern until an ISP model describes the frame
+ * to the scene in front of the camera (hisi-scene, the "scene" link; the
+ * GM8128's gm-isp210 does with a sensor that reports its exposure), then
+ * that scene as the ISP renders it (hisi_scene_display_row(): its gains,
+ * then a 1/2.2 gamma), sampled at no more than 2048 points a side.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -46,6 +52,7 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "qom/object.h"
+#include "hw/misc/hisi-scene.h"
 #include "aw-vinc-logo.h"
 #include "gm-pattern.c.inc"
 
@@ -80,7 +87,15 @@ struct GmCap020State {
 
     uint32_t regs[CAP_NREGS];
     uint32_t frames;
+
+    HisiSceneState *scene;
+    uint32_t scene_seq;         /* the scene's frame count at reset */
+    uint8_t *pic_y, *pic_vu;    /* this frame from the scene, w x h */
+    int pic_w;
+    bool pic_on;
 };
+
+#define CAP_SCENE_MAX 2048
 
 static void cap_update(GmCap020State *s)
 {
@@ -106,10 +121,49 @@ static void cap_out(hwaddr a, const void *p, size_t n)
     dma_memory_write(&address_space_memory, a, p, n, MEMTXATTRS_UNSPECIFIED);
 }
 
+/* The frame as the ISP renders the scene, or false: no ISP describes it */
+static bool cap_scene_frame(GmCap020State *s, int w, int h)
+{
+    const int gw = MIN(w, CAP_SCENE_MAX), gh = MIN(h, CAP_SCENE_MAX);
+    const float *grid;
+    g_autofree float *row = NULL;
+
+    s->pic_on = false;
+    if (!s->scene || hisi_scene_frame_seq(s->scene) == s->scene_seq) {
+        return false;
+    }
+    grid = hisi_scene_grid(s->scene, gw, gh);
+    row = g_new(float, (size_t)w * 3);
+    s->pic_y = g_renew(uint8_t, s->pic_y, (size_t)w * h);
+    s->pic_vu = g_renew(uint8_t, s->pic_vu, (size_t)w * h + 2);
+    s->pic_w = w;
+    for (int y = 0; y < h; y++) {
+        const float *g = grid + (size_t)((int64_t)y * gh / h) * gw * 3;
+
+        for (int x = 0; x < w; x++) {
+            memcpy(&row[x * 3], &g[(int64_t)x * gw / w * 3],
+                   3 * sizeof(float));
+        }
+        hisi_scene_display_row(s->scene, row, w, s->pic_y + (size_t)y * w,
+                               s->pic_vu + (size_t)y * w);
+    }
+    s->pic_on = true;
+    return true;
+}
+
 /* Y, Cb, Cr of picture pixel (x, y) of a w x h picture */
 static void cap_pixel(GmCap020State *s, int x, int y, int w, int h,
                       uint8_t *yuv)
 {
+    if (s->pic_on) {
+        const size_t i = (size_t)y * s->pic_w;
+
+        yuv[0] = s->pic_y[i + x];
+        yuv[1] = s->pic_vu[i + (x & ~1) + 1];     /* U */
+        yuv[2] = s->pic_vu[i + (x & ~1)];         /* V */
+        return;
+    }
+
     const uint32_t t = (s->frames * 8) % (2 * PAT_DOT_RANGE);
     const int dot = PAT_DOT_X0 + (t < PAT_DOT_RANGE ? t
                                                     : 2 * PAT_DOT_RANGE - t);
@@ -131,6 +185,7 @@ static void cap_paint(GmCap020State *s, int p, const uint32_t *dma)
     if (!gm_vcap_logo) {
         gm_vcap_logo_init();
     }
+    cap_scene_frame(s, w, h);
     if ((fmt & 7) == 7 || (fmt & 7) == 6) {     /* 4:2:0 macroblock tiles */
         const bool three = (fmt & 7) == 6;
         int mbw = w / 16, mbp = MAX(pitch / 16, mbw);
@@ -309,7 +364,19 @@ static void cap_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_MASK / 4] = 0xFFFFFFFF;
     s->frames = 0;
+    s->scene_seq = s->scene ? hisi_scene_frame_seq(s->scene) : 0;
+    s->pic_on = false;
     cap_update(s);
+}
+
+static void cap_init(Object *obj)
+{
+    GmCap020State *s = GM_CAP020(obj);
+
+    object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
+                             (Object **)&s->scene,
+                             object_property_allow_set_link,
+                             OBJ_PROP_LINK_STRONG);
 }
 
 static void cap_realize(DeviceState *dev, Error **errp)
@@ -333,11 +400,12 @@ static const Property cap_props[] = {
 
 static const VMStateDescription vmstate_cap = {
     .name = TYPE_GM_CAP020,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmCap020State, CAP_NREGS),
         VMSTATE_UINT32(frames, GmCap020State),
+        VMSTATE_UINT32_V(scene_seq, GmCap020State, 2),
         VMSTATE_TIMER_PTR(timer, GmCap020State),
         VMSTATE_END_OF_LIST()
     }
@@ -357,6 +425,7 @@ static const TypeInfo cap_info = {
     .name = TYPE_GM_CAP020,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(GmCap020State),
+    .instance_init = cap_init,
     .class_init = cap_class_init,
 };
 

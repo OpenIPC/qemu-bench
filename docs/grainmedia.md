@@ -692,8 +692,19 @@ gm-h264e.dump=DIR` save the encoded streams.
   CMI is a command engine: per channel a list of `0x000F0000 | register`,
   value pairs in DRAM (list address >> 2 at 0x280 / 0x288 / 0x284),
   started by 0x004 and ended by a word with bits 31:30 set; the driver
-  sleeps until it is done. Statistics are raised but not written yet, so
-  the vendor AWB divides by zero (a logged `__div0`) on every update.
+  sleeps until it is done. The statistics measure the scene (`hisi-scene`,
+  as on the GM813x) through the OV9710's exposure (0x16:0x10 plus the
+  dummy rows 0x2E:0x2D, gain 0x00) and the raw gains: AE records (a Y sum
+  a window in the mode `ae_init` picks), AWB records (20-bit R, G, B sums
+  over half the window's pixels) and a 64-bin histogram, the layouts the
+  vendor `fisp_gm_ae.ko` / `fisp_gm_awb.ko` parse. On the TV-IP862IC's
+  flash both converge (AE at its target of 70, AWB to the gains that
+  cancel the light's tint) and the capture paints the scene through the
+  gains they set, which the vendor H.264 then carries
+  (`-global gm-h264e.dump=DIR` to see it). Raw and colour gains read 1x
+  (1024) from reset: the driver never writes the raw ones and the AWB
+  divides by them. The BME window (0x92D00000) is mapped by the driver
+  and never touched, so it stays unmodelled.
 - **SSP**: the flash select passes through it, so that a fast read's dummy
   byte is the eight transfers `m25p80` counts. The vendor code only reads
   with 0x03; OpenIPC's U-Boot uses 0x0B.
@@ -701,6 +712,7 @@ gm-h264e.dump=DIR` save the encoded streams.
 Assumed: the chip ID (`0x812620`, MP), PLL1 reading back shifted left by
 one (with both, `rom.bin` and the kernel agree on every clock), and the 4:2:2
 chroma order, which the picture and the encoders share. Not modelled: the
-ISP210's statistics and pixels (capture draws its own picture) and its BME
-at 0x92D00000, LCD, TV encoder, NAND, the deinterlacer, audio. The vendor application's JPEG snapshot times out once at
+ISP210's image pipeline itself (its colour matrix, gamma and the rest act
+through the scene's own rendering, not the registers) and its BME at
+0x92D00000, LCD, TV encoder, NAND, the deinterlacer, audio. The vendor application's JPEG snapshot times out once at
 start.
