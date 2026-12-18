@@ -37,6 +37,8 @@ typedef struct ImageSensorClass {
     int64_t (*frame_ns)(Object *sensor);
     /* Optional: whether it streams (sends frames); absent: always */
     bool (*streaming)(Object *sensor);
+    /* Optional: whether it sends BT.656, syncs in the data; absent: no */
+    bool (*bt656)(Object *sensor);
 } ImageSensorClass;
 
 #define IMAGE_SENSOR_CLASS(klass) \
@@ -61,6 +63,7 @@ int64_t image_sensor_frame_ns(Object *sensor);
  * True for a model that does not say.
  */
 bool image_sensor_streaming(Object *sensor);
+bool image_sensor_bt656(Object *sensor);
 
 /* Whether the catalogue has a sensor called @name. */
 bool image_sensor_known(const char *name);

@@ -69,6 +69,7 @@ struct GcSensorState {
     uint32_t pclk;
     uint16_t hts;
     bool trace;
+    uint32_t xclk;          /* the OV77xx: its input clock */
 
     uint16_t ptr;
     uint8_t naddr;          /* address bytes since the last START_SEND */
@@ -167,6 +168,61 @@ static int gc_event(I2CSlave *i2c, enum i2c_event event)
     return 0;
 }
 
+/* the OV77xx: below OV77_MIN_HZ inside, no pixel clock to run a receiver */
+#define OV77_COM2           0x09
+#define OV77_COM4           0x0D
+#define OV77_CLKRC          0x11
+#define OV77_COM7           0x12
+#define OV77_MIN_HZ         20000000
+
+static bool gc_is_ov77(GcSensorState *s)
+{
+    return !s->reg16 && s->id_reg == 0x0A;
+}
+
+static void ov77_defaults(GcSensorState *s)
+{
+    static const uint8_t def[][2] = {
+        { OV77_COM2, 0x01 }, { OV77_COM4, 0x41 }, { OV77_CLKRC, 0x80 },
+        { OV77_COM7, 0x00 }, { 0x29, 0xA0 }, { 0x2A, 0x00 }, { 0x2C, 0xF0 },
+    };
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(def); i++) {
+        s->p0[def[i][0]] = def[i][1];
+        s->regs[def[i][0]] = def[i][1];
+    }
+}
+
+static uint64_t ov77_internal_hz(GcSensorState *s)
+{
+    static const unsigned mult[] = { 1, 4, 6, 8 };
+    uint8_t clkrc = s->p0[OV77_CLKRC];
+
+    if (clkrc & 0x40) {
+        return s->xclk;
+    }
+    return (uint64_t)s->xclk / 2 * mult[s->p0[OV77_COM4] >> 6] /
+           ((clkrc & 0x3F) + 1);
+}
+
+static bool galaxycore_streaming(Object *sensor)
+{
+    GcSensorState *s = GALAXYCORE_SENSOR(sensor);
+
+    if (!gc_is_ov77(s)) {
+        return true;
+    }
+    return !(s->p0[OV77_COM2] & 0x10) && ov77_internal_hz(s) >= OV77_MIN_HZ;
+}
+
+static bool galaxycore_bt656(Object *sensor)
+{
+    GcSensorState *s = GALAXYCORE_SENSOR(sensor);
+
+    return gc_is_ov77(s) && (s->p0[OV77_COM7] & 0x20);
+}
+
 static int gc_send(I2CSlave *i2c, uint8_t data)
 {
     GcSensorState *s = GALAXYCORE_SENSOR(i2c);
@@ -200,6 +256,9 @@ static int gc_send(I2CSlave *i2c, uint8_t data)
         }
     }
     s->regs[s->ptr] = data;
+    if (gc_is_ov77(s) && s->ptr == OV77_COM7 && (data & 0x80)) {
+        ov77_defaults(s);
+    }
     s->ptr = (s->ptr + 1) & gc_mask(s);
     return 0;
 }
@@ -350,6 +409,9 @@ static void galaxycore_exposure_sensor(Object *sensor, ImageSensorExposure *e)
         e->height = 720;
     } else if (s->id == 0x2053 || s->id == 0x2063) {
         e->vts = (s->p0[0x41] & 0x3F) << 8 | s->p0[0x42];
+    } else if (gc_is_ov77(s)) {
+        e->width = s->p0[0x29] << 2 | (s->p0[0x2A] & 3);
+        e->height = s->p0[0x2C] << 1 | ((s->p0[0x2A] >> 2) & 1);
     }
 }
 
@@ -490,6 +552,9 @@ static void gc_reset(DeviceState *dev)
     if (s->id_reg == 0x0A) {    /* the OV77xx: OmniVision's ID too */
         s->p0[0x1C] = 0x7F;
         s->p0[0x1D] = 0xA2;
+        if (gc_is_ov77(s)) {
+            ov77_defaults(s);
+        }
     }
     if (s->reg16 && s->id == GC2083_ID) {
         int i;
@@ -555,6 +620,7 @@ static const Property gc_properties[] = {
     DEFINE_PROP_UINT32("pclk", GcSensorState, pclk, 0),
     DEFINE_PROP_UINT16("hts", GcSensorState, hts, 0),
     DEFINE_PROP_BOOL("trace", GcSensorState, trace, false),
+    DEFINE_PROP_UINT32("xclk", GcSensorState, xclk, 24000000),
     /*
      * GC2083 only, opt in: its frame length takes effect 1 or 2 frames
      * after the exposure and gain written with it.  Not what the chip is
@@ -581,6 +647,8 @@ static void gc_class_init(ObjectClass *klass, const void *data)
     IMAGE_SENSOR_CLASS(klass)->exposure = galaxycore_exposure_sensor;
     IMAGE_SENSOR_CLASS(klass)->frame_start = galaxycore_frame_start;
     IMAGE_SENSOR_CLASS(klass)->frame_ns = galaxycore_frame_ns;
+    IMAGE_SENSOR_CLASS(klass)->streaming = galaxycore_streaming;
+    IMAGE_SENSOR_CLASS(klass)->bt656 = galaxycore_bt656;
 }
 
 static const TypeInfo gc_sensor_info = {
