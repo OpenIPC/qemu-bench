@@ -163,7 +163,9 @@ OBJECTS=
 if [ -n "$DETECT" ]; then
     OBJECTS="objectDetect:
   enabled: true
-  debug: true"
+  debug: true
+motionDetect:
+  enabled: true"
     # the vendor's models are 200772 bytes; this one's bytes mean nothing to
     # the twin, which only reads them where the ARC would
     mkdir -p "$RFS/etc/majestic"
@@ -591,6 +593,33 @@ for s in d.get("sources", []):
     if s.get("src") == "object" and s.get("r"):
         sys.exit(1)'
 }
+# door_still: an FH8856V200's false person on a door edge that never moved
+# (OpenIPC/majestic#479) -- four boxes the detector stepped between, held a
+# few seconds each, in a still part of the picture.  Under catchEverything a
+# box that has not moved must score what balanced asks for, so at a score
+# between the two presets' thresholds the door is listed only if the camera
+# takes its steps for movement.
+door_still() {
+    local conf
+    case ${FILE_ID:-$HD_MODEL} in
+        86185770) conf=30 ;;    # body 2: catch 0.23, balanced 0.35
+        73733930) conf=15 ;;    # body: 0.13 / 0.20
+        *) conf=4 ;;            # head: 0.03 / 0.05
+    esac
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=catchEverything" >/dev/null
+    sleep 3
+    local seen=0 b
+    for b in 94,361,78,347 113,511,63,278 94,361,78,347 113,511,63,278 88,378,88,394 109,444,78,347; do
+        mon "qom-set /machine/xbus hd-boxes $b,$conf" >/dev/null
+        for _ in 1 2 3; do
+            sleep 1
+            no_person || seen=$((seen + 1))
+        done
+    done
+    mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=balanced" >/dev/null
+    [ "$seen" = 0 ] || { echo "    (the door was listed in $seen of 18 polls)"; return 1; }
+}
 detect_started() {
     analytics | python3 -c '
 import json, sys
@@ -653,6 +682,8 @@ if [ -n "$DETECT" ]; then
     mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
     check "detect: and goes when it leaves" pollfor 30 no_person
     check "detect: started, no fault" detect_started
+    check "detect: a box that only steps between the window's sizes, with no motion under it, is no person" \
+        door_still
 fi
 # after the streams: isp.ko never had to reset the ISP -- by a count it
 # printed after the checks above, not one from before the last of them
