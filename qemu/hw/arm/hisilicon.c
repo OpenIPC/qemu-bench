@@ -6607,7 +6607,16 @@ static void hisilicon_common_init(MachineState *machine,
                                          c->fmc_nand_oob_size);
                 }
             }
-            if (snfc_boot) {
+            char *sf = object_property_get_str(OBJECT(snfc), "flash-file",
+                                               NULL);
+            if (sf && sf[0] && !snfc_boot) {
+                snfc_boot = true;
+                qdev_prop_set_uint32(snfc, "flash-type", 1);
+                fmc_nand_boot = true;
+                flash_boot = flash_boot || !machine->kernel_filename;
+            }
+            g_free(sf);
+            if (snfc_boot && hms->flash_file && hms->flash_file[0]) {
                 qdev_prop_set_string(snfc, "flash-file", hms->flash_file);
                 qdev_prop_set_uint32(snfc, "flash-type", 1);
                 fmc_nand_boot = true;
