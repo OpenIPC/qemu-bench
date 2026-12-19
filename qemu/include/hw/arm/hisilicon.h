@@ -239,6 +239,8 @@ typedef struct HisiSoCConfig {
     /* FMC op/DMA-done IRQ (GIC SPI).  0 = unconnected (V100 users poll);
      * the fmc100 driver waits on an interrupt for DMA completion. */
     int             fmc_irq;
+    hwaddr          snfc_ctrl_base; /* HISNFC100 SPI NAND controller, 0 = none */
+    hwaddr          snfc_mem_base;
 
     /* GPIO (PL061) */
     hwaddr          gpio_base;
