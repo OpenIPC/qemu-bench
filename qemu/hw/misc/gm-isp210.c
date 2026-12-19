@@ -259,6 +259,20 @@ static int64_t isp_period_ns(GmIsp210State *s)
 }
 
 static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val);
+static hwaddr isp_table_addr(hwaddr addr);
+
+/* 0x4900's table keeps five bits of each byte, packed */
+static uint32_t isp_pack5(uint32_t v)
+{
+    return (v & 0x1F) | ((v >> 3) & 0x3E0) | ((v >> 6) & 0x7C00) |
+           ((v >> 9) & 0xF8000);
+}
+
+static uint32_t isp_unpack5(uint32_t v)
+{
+    return (v & 0x1F) | ((v << 3) & 0x1F00) | ((v << 6) & 0x1F0000) |
+           ((v << 9) & 0x1F000000);
+}
 
 static void isp_cmi_run(GmIsp210State *s, int ch)
 {
@@ -280,7 +294,7 @@ static void isp_cmi_run(GmIsp210State *s, int ch)
         if ((cmd[0] & CMI_END) == CMI_END) {
             break;
         }
-        off = cmd[0] & 0xFFFC;
+        off = isp_table_addr(cmd[0] & 0xFFFC);
         be = (cmd[0] >> 16) & 0xF;
         if (cmd[0] & 0x3FF00003) {
             qemu_log_mask(LOG_UNIMP, "gm-isp210: CMI%d command 0x%08x\n",
@@ -295,7 +309,11 @@ static void isp_cmi_run(GmIsp210State *s, int ch)
         if (off >= ISP_REGS || off == R_CMI || off == R_INT) {
             continue;
         }
+        /* the lanes a command leaves alone keep what they hold */
         old = s->regs[off / 4];
+        if (off >= 0x4900 && off < 0x4940) {
+            old = isp_unpack5(old);
+        }
         isp_reg_write(s, off, (old & ~mask) | (cmd[1] & mask));
     }
     if (n == CMI_MAX_CMDS) {
@@ -742,8 +760,7 @@ static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val)
             (val & FCNT_CLR ? 0 : (was & 0xFFFF));
         break;
     case 0x4900 ... 0x493F:
-        s->regs[addr / 4] = (val & 0x1F) | ((val >> 3) & 0x3E0) |
-                            ((val >> 6) & 0x7C00) | ((val >> 9) & 0xF8000);
+        s->regs[addr / 4] = isp_pack5(val);
         break;
     case 0x4D5C ... 0x4DFF:
         /* past the hue rotation table's 0x4D58: the driver writes 0x4D5C, the

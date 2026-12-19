@@ -467,6 +467,16 @@ def test_isp(qt):
     qt.writel(ISP + 0x4900, 0x10101010)
     check('0x4900: 5 bits a byte, packed', qt.readl(ISP + 0x4900), 0x00084210)
     check('...and at 0x4940', qt.readl(ISP + 0x4940), 0x00084210)
+    # a CMI list goes through the same mirrors, and a command's byte enables
+    # leave the other lanes of a packed entry as they were
+    qt.write(BUF, struct.pack('<5I', 0x000F4944, 0x01020304,
+                              0x00014904, 0x0000001F, 0xC0000000))
+    qt.writel(ISP + 0x280, BUF >> 2)
+    qt.writel(ISP + 0x04, 0x1)
+    check('CMI into 0x4944, one byte of it again',
+          (qt.readl(ISP + 0x4904), qt.readl(ISP + 0x4944)), (0x887F, 0x887F))
+    check('...0x4900 as it was', qt.readl(ISP + 0x4900), 0x00084210)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
 
 
 def picture(t):
