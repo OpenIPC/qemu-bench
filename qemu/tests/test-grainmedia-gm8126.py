@@ -352,20 +352,33 @@ def isp_lines(qt):
 
 def test_isp(qt):
     print('gm-isp210')
-    check('masked from reset', qt.readl(ISP + 0x3EC), 0xFFFFFFFF)
+    # 0x3EC: 1 masks, from the data sheet's reset value; 0x3E8 takes the
+    # unmasked events, 0x3E4 latches the frame and CMI ones regardless
+    check('VSYNC, start and end masked from reset', qt.readl(ISP + 0x3EC),
+          0x000F0000)
     qt.writel(ISP, 1 << 31)
     qt.step(2 * FRAME)
     st = qt.readl(ISP + 0x3E8)
-    check('tick, start, end, done', st & 0x80070000, 0x80070000)
-    check('misc and fm up, masked sta down', isp_lines(qt), (1, 0, 1))
+    check('0x3E8: done, not the masked three', st & 0x80070000, 0x80000000)
+    check('0x3E4: all four', qt.readl(ISP + 0x3E4) & 0x80070000, 0x80070000)
+    check('fm and sta (statistics) up, misc down', isp_lines(qt), (0, 1, 1))
     qt.writel(ISP + 0x3E8, st)
     check('written back, all down', isp_lines(qt), (0, 0, 0))
+    qt.writel(ISP + 0x3E4, 0xFFFFFFFF)
+    check('0x3E4: write 1 to clear', qt.readl(ISP + 0x3E4) & 0x80070000, 0)
+    qt.writel(ISP + 0x3EC, 0xFFF8FFFF)
+    qt.step(FRAME)
+    check('VSYNC, start and end unmasked', qt.readl(ISP + 0x3E8) & 0x80070000,
+          0x00070000)
+    check('on misc', isp_lines(qt), (1, 0, 0))
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
     qt.writel(ISP + 0x3EC, 0xFFFFFFFE)
     qt.step(FRAME)
     check('AE statistics unmasked', qt.readl(ISP + 0x3E8) & 0x111, 1)
     check('on sta', isp_lines(qt)[1], 1)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
 
+    qt.writel(ISP + 0x3EC, 0x000F0000)
     lst = BUF
     qt.write(lst, struct.pack('<5I', 0x000F0030, 0x00F00140,
                               0x00070000, 0x00ABCDEF, 0xC0000000))
@@ -429,10 +442,40 @@ def test_isp(qt):
     # a CMI list that sets the enable starts the frames, as a write would
     qt.write(BUF, struct.pack('<3I', 0x000F0000, 1 << 31, 0xC0000000))
     qt.writel(ISP + 0x280, BUF >> 2)
+    qt.writel(ISP + 0x3E4, 0xFFFFFFFF)
     qt.writel(ISP + 0x04, 0x1)
     qt.step(2 * FRAME)
-    check('frames from a CMI enable', qt.readl(ISP + 0x3E8) >> 17 & 1, 1)
+    check('frames from a CMI enable', qt.readl(ISP + 0x3E4) >> 17 & 1, 1)
     qt.writel(ISP, 0)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+
+    check('0x008: revision 0x10', qt.readl(ISP + 0x08) & 0xFF, 0x10)
+    qt.writel(ISP + 0x08, 1 << 28)
+    check('0x008 bit 28 clears itself', qt.readl(ISP + 0x08) >> 28 & 1, 0)
+    # the frame counter: a frame a period, until bit 31 clears it
+    qt.writel(ISP + 0x3D8, 1 << 31)
+    qt.writel(ISP, 1 << 31)
+    qt.step(10 * FRAME)
+    check('0x3D8 counts the frames', qt.readl(ISP + 0x3D8) & 0xFFFF, 10)
+    qt.writel(ISP + 0x3D8, 1 << 31)
+    check('...until bit 31 clears it', qt.readl(ISP + 0x3D8) & 0xFFFF, 0)
+    qt.step(FRAME)
+    qt.writel(ISP, 0)
+    check('...or the ISP stops', qt.readl(ISP + 0x3D8) & 0xFFFF, 0)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    # 0x4900 keeps five bits of each byte, packed, and repeats every 0x40
+    qt.writel(ISP + 0x4900, 0x10101010)
+    check('0x4900: 5 bits a byte, packed', qt.readl(ISP + 0x4900), 0x00084210)
+    check('...and at 0x4940', qt.readl(ISP + 0x4940), 0x00084210)
+    # a CMI list goes through the same mirrors, and a command's byte enables
+    # leave the other lanes of a packed entry as they were
+    qt.write(BUF, struct.pack('<5I', 0x000F4944, 0x01020304,
+                              0x00014904, 0x0000001F, 0xC0000000))
+    qt.writel(ISP + 0x280, BUF >> 2)
+    qt.writel(ISP + 0x04, 0x1)
+    check('CMI into 0x4944, one byte of it again',
+          (qt.readl(ISP + 0x4904), qt.readl(ISP + 0x4944)), (0x887F, 0x887F))
+    check('...0x4900 as it was', qt.readl(ISP + 0x4900), 0x00084210)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
 
 

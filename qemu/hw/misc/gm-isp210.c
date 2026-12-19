@@ -7,12 +7,21 @@
  *   0x000 function enable: bits ORed in and cleared one by one; bit 31
  *         starts the pipeline (dev_start), bit 1 is cleared with it
  *   0x008 reset: ((blocks & 0xF) << 24) | 0x10000000, then a fixed delay;
- *         nothing is polled
+ *         nothing is polled.  Bit 28 clears itself and 7:0 read the
+ *         revision, 0x10 on the TV-IP862IC (0x0F000010 at rest)
  *   0x200 bit 22 statistics in ping-pong buffers
+ *   0x3D0 the sensor interface's output, height - 1 << 16 | width - 1
+ *   0x3D4 the size-down output, height << 16 | width
+ *   0x3D8 frame counter, 15:0, counting frame starts (frame ends with bit
+ *         16); writing bit 31 or stopping the ISP clears it
  *   0x3E0 statistics ready: bit 27, bit 31; cleared by writing 0xF0000000
- *   0x3E8 interrupt status, cleared by writing back the bits handled
- *   0x3EC interrupt mask, 1 = masked; init masks 0xCFDF9111 and unmasks
- *         0x4FD81100, the statistics enables unmask bits 0, 4, 8, 12
+ *   0x3E4 status: the frame and CMI events below as they happen, masked or
+ *         not, until written back (write 1 to clear)
+ *   0x3E8 interrupt: the unmasked events, cleared by writing back the bits
+ *         handled
+ *   0x3EC interrupt mask, 1 = masked, 0x000F0000 from reset; hal_isp_init
+ *         masks 0xCFDF9111, dev_init unmasks 0x4FD70000 and the
+ *         statistics enables unmask bits 0, 4, 8, 12
  *   0x3F0 state machine, bits 29:24 (3 = "CU or CMI" still running)
  *
  * CMI, the command engine: three channels of register-write lists in DRAM
@@ -32,7 +41,7 @@
  *
  * The status bits are shared by three interrupt lines:
  *
- *   misc 0x0FCF8000  bit 16 a frame (the driver's fps count), bit 17
+ *   misc 0x0FCF8000  bit 16 VSYNC (the driver's fps count), bit 17
  *                    frame start, bit 18 frame end; 22..27 errors and
  *                    events
  *   sta  0x00001111  bits 0, 4, 8 statistics ready (ping-pong), bit 12
@@ -40,15 +49,20 @@
  *   fm   0xC0100000  bit 31 frame done, bit 30 "Frame fail", bit 20
  *                    "Up-stream DMA write overflow"
  *
- * The driver never unmasks bits 16, 17, 18 or 31, yet sleeps on 17 and 18
- * (isp_dev_wait_frame_start / _end, which every write to an AE or AWB
- * /proc file does).  Which line carries them each frame on the chip is
- * not known yet (ipctool#321 asks for the rates); here they latch and
- * raise their line whatever the mask says.  The other bits obey it.
+ * The TV-IP862IC (ipctool#321) settles it: its mask reads 0x80088010 --
+ * exactly hal_isp_init's and dev_init's words above plus the AE, AF and
+ * histogram enables -- its isp_misc and isp_sta each fire three times a
+ * frame (16, 17, 18; 0, 8, 12) and isp_fm never: frame done (31) stays
+ * masked.  0x3E8 reads 0 there although nothing ever clears bit 31, so a
+ * masked event reaches 0x3E4 and not 0x3E8; 0x3E4 reads 0xB1070000, the
+ * frame, CMI 0 and AHB-idle events latched.
  *
- * Frames run from the moment bit 31 of 0x000 is set, at `fps`: start at
- * the beginning of the period, end and done at 9/10 of it, with the
- * statistics that are unmasked.
+ * Frames run from the moment bit 31 of 0x000 is set, at `fps`: VSYNC at
+ * the beginning of the period, start after the vertical blanking, end and
+ * done at 9/10 of it, with the statistics that are unmasked.  The chip
+ * raises AE, AF and the histogram as three interrupts a frame (its
+ * isp_sta counts three); here they come together, one: when each of
+ * their DMAs finishes is not known.
  *
  * The statistics, as the vendor fisp_gm_ae.ko / fisp_gm_awb.ko read them
  * from the buffers (each a u32 sequence number, then one 12-byte record a
@@ -72,13 +86,28 @@
  * link) through the exposure the sensor applied (the "sensor" link,
  * image_sensor_exposure(); written a frame earlier, as the OV9710 applies
  * writes at once) and the raw gains, before the colour gains: the AWB
- * divides the raw gains out and converges on colour gain x ratio = 1.
+ * divides the raw gains it set out again and converges on raw gain x
+ * ratio = 1.
  * Raw gains 0x090 R | B << 16, 0x094 Gr | Gb << 16; colour gains 0x098
  * R | B << 16, 0x09C G; 1x = 1024 for both (the AWB's arithmetic and the
- * camera's isp_ov9710.cfg), and both read 1x from reset (assumed: the
- * driver never writes the raw ones, and the AWB divides by them).  The
+ * camera's isp_ov9710.cfg), and both read 1x from reset (the data sheet's
+ * reset values).  The AWB's result lands in the raw R and B: the
+ * TV-IP862IC reads 0x07D404A4 there, /proc/isp0/awb/info's R_Gain 1188 and
+ * B_Gain 2004, with the colour gains still 1x.  The
  * frame's level and gains go to the scene, which capture paints.  With
  * no sensor the statistics describe a neutral grey of Y 70.
+ *
+ * Read back as the TV-IP862IC reads them: the registers the driver never
+ * writes hold the data sheet's reset values (GM8125/GM8126/GM8128 Data
+ * Sheet rev 0.4, table 20-2; 0x064 / 0x068, reserved there, as the camera
+ * reads them).  The chroma suppression weighting (0x4900) keeps five bits
+ * of each byte written, packed (0x10101010 reads 0x00084210) and repeats
+ * every 0x40; the IE saturation gain (0x4A00) and CE fine tuning
+ * (0x4E00) tables repeat every 0x80; past the hue rotation table's last
+ * word (0x4D58) nothing is kept.  The gamma LUTs read on the chip
+ * while it runs return the entries the pipeline is using, not the ones
+ * addressed: every word read there is a word of the same table, so the
+ * stored table, as here, is the same content.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -110,11 +139,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmIsp210State, GM_ISP210)
 #define R_EN        0x000
 #define R_CMI       0x004
 #define R_RST       0x008
+#define R_SI_SIZE   0x3D0
+#define R_SD_SIZE   0x3D4
+#define R_FCNT      0x3D8
 #define R_STA_RDY   0x3E0
+#define R_STATUS    0x3E4
 #define R_INT       0x3E8
 #define R_MASK      0x3EC
 #define R_STATE     0x3F0
 #define R_SENSOR_SZ 0x020
+#define R_ACT_SIZE  0x028
+#define R_BLANKING  0x02C
+#define R_TGT_SIZE  0x030
 #define R_RAW_GAIN0 0x090
 #define R_RAW_GAIN1 0x094
 #define R_RGB_GAIN0 0x098
@@ -138,12 +174,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmIsp210State, GM_ISP210)
 #define HIST_BINS   64
 
 #define EN_RUN      (1u << 31)
+#define RST_SW      (1u << 28)
+#define ISP_REV     0x10
+#define FCNT_CLR    (1u << 31)
+#define FCNT_DMA    (1u << 16)
 
-#define INT_TICK    (1u << 16)
+#define INT_VSYNC   (1u << 16)
 #define INT_START   (1u << 17)
 #define INT_END     (1u << 18)
 #define INT_DONE    (1u << 31)
-#define INT_FRAME   (INT_TICK | INT_START | INT_END | INT_DONE)
 #define INT_CMI(ch) (1u << (24 + (ch)))
 
 #define CMI_NCH       3
@@ -168,6 +207,7 @@ struct GmIsp210State {
 
     MemoryRegion iomem;
     qemu_irq irq[ISP_NLINES];
+    QEMUTimer *vsync_timer;
     QEMUTimer *start_timer;
     QEMUTimer *end_timer;
     uint32_t regs[ISP_NREGS];
@@ -185,11 +225,31 @@ struct GmIsp210State {
 
 static void isp_update(GmIsp210State *s)
 {
-    uint32_t st = s->regs[R_INT / 4];
-    uint32_t live = st & (~s->regs[R_MASK / 4] | INT_FRAME);
+    uint32_t live = s->regs[R_INT / 4] & ~s->regs[R_MASK / 4];
 
     for (int i = 0; i < ISP_NLINES; i++) {
         qemu_set_irq(s->irq[i], !!(live & isp_line_bits[i]));
+    }
+}
+
+/*
+ * An event: in the interrupt word when unmasked, and the frame and CMI
+ * ones in the status word as well.  The statistics' ready state is 0x3E0;
+ * 0x3E4's bits 0, 4, 8, 12 are their DMAs overflowing a line, which
+ * nothing here does
+ */
+static void isp_event(GmIsp210State *s, uint32_t bits)
+{
+    s->regs[R_STATUS / 4] |= bits & ~(STA_AE | STA_AWB | STA_AF | STA_HIST);
+    s->regs[R_INT / 4] |= bits & ~s->regs[R_MASK / 4];
+}
+
+static void isp_count_frame(GmIsp210State *s, bool at_end)
+{
+    uint32_t *c = &s->regs[R_FCNT / 4];
+
+    if (!!(*c & FCNT_DMA) == at_end) {
+        *c = (*c & ~0xFFFFu) | ((*c + 1) & 0xFFFF);
     }
 }
 
@@ -199,6 +259,20 @@ static int64_t isp_period_ns(GmIsp210State *s)
 }
 
 static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val);
+static hwaddr isp_table_addr(hwaddr addr);
+
+/* 0x4900's table keeps five bits of each byte, packed */
+static uint32_t isp_pack5(uint32_t v)
+{
+    return (v & 0x1F) | ((v >> 3) & 0x3E0) | ((v >> 6) & 0x7C00) |
+           ((v >> 9) & 0xF8000);
+}
+
+static uint32_t isp_unpack5(uint32_t v)
+{
+    return (v & 0x1F) | ((v << 3) & 0x1F00) | ((v << 6) & 0x1F0000) |
+           ((v << 9) & 0x1F000000);
+}
 
 static void isp_cmi_run(GmIsp210State *s, int ch)
 {
@@ -220,7 +294,7 @@ static void isp_cmi_run(GmIsp210State *s, int ch)
         if ((cmd[0] & CMI_END) == CMI_END) {
             break;
         }
-        off = cmd[0] & 0xFFFC;
+        off = isp_table_addr(cmd[0] & 0xFFFC);
         be = (cmd[0] >> 16) & 0xF;
         if (cmd[0] & 0x3FF00003) {
             qemu_log_mask(LOG_UNIMP, "gm-isp210: CMI%d command 0x%08x\n",
@@ -235,14 +309,18 @@ static void isp_cmi_run(GmIsp210State *s, int ch)
         if (off >= ISP_REGS || off == R_CMI || off == R_INT) {
             continue;
         }
+        /* the lanes a command leaves alone keep what they hold */
         old = s->regs[off / 4];
+        if (off >= 0x4900 && off < 0x4940) {
+            old = isp_unpack5(old);
+        }
         isp_reg_write(s, off, (old & ~mask) | (cmd[1] & mask));
     }
     if (n == CMI_MAX_CMDS) {
         qemu_log_mask(LOG_GUEST_ERROR, "gm-isp210: CMI%d list has no end\n",
                       ch);
     }
-    s->regs[R_INT / 4] |= INT_CMI(ch);
+    isp_event(s, INT_CMI(ch));
 }
 
 static void isp_cmi_start(GmIsp210State *s, uint32_t val)
@@ -531,23 +609,47 @@ static void isp_stats(GmIsp210State *s)
     if (!(mask & STA_HIST)) {
         isp_stats_hist(s);
         s->regs[R_STA_RDY / 4] |= RDY_HIST;
-        s->regs[R_INT / 4] |= STA_HIST;
+        isp_event(s, STA_HIST);
     }
-    s->regs[R_INT / 4] |= (STA_AE | STA_AWB | STA_AF) & ~mask;
+    isp_event(s, (STA_AE | STA_AWB | STA_AF) & ~mask);
+}
+
+/*
+ * A frame period: VSYNC (16) at its beginning, the frame's start (17) once
+ * the vertical blanking lines 0x02C [23:16] gives have gone by, its end
+ * (18) at 9/10.  Three events, as the TV-IP862IC's isp_misc counts three
+ * interrupts a frame; eight lines of blanking are 0.37 ms at 720p30,
+ * which the emulated handler often takes VSYNC and the start in one go
+ */
+static void isp_vsync(void *opaque)
+{
+    GmIsp210State *s = opaque;
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t period = isp_period_ns(s);
+    uint32_t lines = (s->regs[R_ACT_SIZE / 4] >> 16) & 0xFFF;
+    uint32_t vblank = (s->regs[R_BLANKING / 4] >> 16) & 0xFF;
+    int64_t lead = period * MAX(vblank, 1) / (MAX(lines, 1) + MAX(vblank, 1));
+
+    if (!(s->regs[R_EN / 4] & EN_RUN)) {
+        return;
+    }
+    isp_event(s, INT_VSYNC);
+    isp_update(s);
+    timer_mod(s->start_timer, now + MIN(lead, period / 10));
+    timer_mod(s->end_timer, now + period * 9 / 10);
+    timer_mod(s->vsync_timer, now + period);
 }
 
 static void isp_frame_start(void *opaque)
 {
     GmIsp210State *s = opaque;
-    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
     if (!(s->regs[R_EN / 4] & EN_RUN)) {
         return;
     }
-    s->regs[R_INT / 4] |= INT_START;
+    isp_count_frame(s, false);
+    isp_event(s, INT_START);
     isp_update(s);
-    timer_mod(s->end_timer, now + isp_period_ns(s) * 9 / 10);
-    timer_mod(s->start_timer, now + isp_period_ns(s));
 }
 
 static void isp_frame_end(void *opaque)
@@ -567,8 +669,25 @@ static void isp_frame_end(void *opaque)
         }
     }
     isp_stats(s);
-    s->regs[R_INT / 4] |= INT_END | INT_TICK | INT_DONE;
+    isp_count_frame(s, true);
+    isp_event(s, INT_END | INT_DONE);
     isp_update(s);
+}
+
+/*
+ * The tables that decode fewer address bits than their window: what
+ * address a mirror stands for
+ */
+static hwaddr isp_table_addr(hwaddr addr)
+{
+    if (addr >= 0x4900 && addr < 0x4A00) {
+        return 0x4900 | (addr & 0x3F);
+    }
+    if ((addr >= 0x4A00 && addr < 0x4B00) ||
+        (addr >= 0x4E00 && addr < 0x4F00)) {
+        return (addr & ~0xFFull) | (addr & 0x7F);
+    }
+    return addr;
 }
 
 static uint64_t isp_read(void *opaque, hwaddr addr, unsigned size)
@@ -580,9 +699,20 @@ static uint64_t isp_read(void *opaque, hwaddr addr, unsigned size)
                       addr);
         return 0;
     }
+    addr = isp_table_addr(addr);
     switch (addr) {
     case R_STATE:
         return 0;   /* idle: nothing runs past vertical blanking */
+    case R_SI_SIZE: {
+        uint32_t act = s->regs[R_ACT_SIZE / 4];
+
+        if (!s->frames || !(act & 0x0FFF0FFF)) {
+            return 0;
+        }
+        return ((((act >> 16) & 0xFFF) - 1) << 16) | ((act & 0xFFF) - 1);
+    }
+    case R_SD_SIZE:
+        return s->frames ? s->regs[R_TGT_SIZE / 4] & 0x0FFF0FFF : 0;
     case R_CMI:
         return s->regs[R_CMI / 4] & 0x10000000;   /* never busy */
     default:
@@ -603,9 +733,11 @@ static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val)
     switch (addr) {
     case R_EN:
         if ((val & EN_RUN) && !(was & EN_RUN)) {
-            timer_mod(s->start_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+            timer_mod(s->vsync_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       isp_period_ns(s));
         } else if (!(val & EN_RUN)) {
+            s->regs[R_FCNT / 4] &= ~0xFFFFu;
+            timer_del(s->vsync_timer);
             timer_del(s->start_timer);
             timer_del(s->end_timer);
             pending = s->cmi_pending;
@@ -618,7 +750,22 @@ static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val)
         }
         break;
     case R_RST:
-        s->pingpong = 0;
+        s->regs[R_RST / 4] = (val & ~(RST_SW | 0xFF)) | ISP_REV;
+        if (val & RST_SW) {
+            s->pingpong = 0;
+        }
+        break;
+    case R_FCNT:
+        s->regs[R_FCNT / 4] = (val & FCNT_DMA) |
+            (val & FCNT_CLR ? 0 : (was & 0xFFFF));
+        break;
+    case 0x4900 ... 0x493F:
+        s->regs[addr / 4] = isp_pack5(val);
+        break;
+    case 0x4D5C ... 0x4DFF:
+        /* past the hue rotation table's 0x4D58: the driver writes 0x4D5C, the
+         * chip reads 0 there */
+        s->regs[addr / 4] = 0;
         break;
     }
 }
@@ -632,12 +779,16 @@ static void isp_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
                       " = 0x%" PRIx64 "\n", addr, val);
         return;
     }
+    addr = isp_table_addr(addr);
     switch (addr) {
     case R_INT:
+    case R_STATUS:
     case R_STA_RDY:
         s->regs[addr / 4] &= ~(uint32_t)val;
         break;
     case R_STATE:
+    case R_SI_SIZE:
+    case R_SD_SIZE:
         break;
     case R_CMI:
         s->regs[R_CMI / 4] = val & 0x10000000;
@@ -658,18 +809,49 @@ static const MemoryRegionOps isp_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * The data sheet's reset values (table 20-2), where they are not 0; with
+ * 0x008's revision and 0x064 / 0x068, reserved there, as the TV-IP862IC
+ * reads them
+ */
+static const struct {
+    uint16_t addr;
+    uint32_t val;
+} isp_reset_values[] = {
+    { 0x000, 0x08004000 }, { R_CMI, 0x10000000 },
+    { R_RST, 0x0F000000 | ISP_REV }, { 0x00C, 0x00010000 },
+    { 0x014, 0x00000002 }, { 0x03C, 0x00000005 }, { 0x04C, 0x00000003 },
+    { 0x054, 0x3F3F3F3F }, { 0x064, 0x04000400 }, { 0x068, 0x04000400 },
+    { 0x06C, 0x00200001 }, { 0x078, 0x00300010 }, { 0x07C, 0x00FF0001 },
+    { 0x080, 0x00000001 }, { 0x084, 0x40000000 }, { 0x08C, 0x03000000 },
+    { R_RAW_GAIN0, 0x04000400 }, { R_RAW_GAIN1, 0x04000400 },
+    { R_RGB_GAIN0, 0x04000400 }, { R_RGB_GAIN1, 0x00000400 },
+    { 0x0A0, 0x00000400 }, { 0x0A8, 0x04000000 }, { 0x0B4, 0x00000400 },
+    { 0x0B8, 0x0E540200 }, { 0x0BC, 0x00000FAD }, { 0x0C0, 0x02590132 },
+    { 0x0C4, 0x00000074 }, { 0x0C8, 0x0EAD0F54 }, { 0x0CC, 0x00000200 },
+    { 0x0D0, 0x00200002 }, { 0x0D4, 0xFFFF0000 }, { 0x0D8, 0x00010001 },
+    { 0x0E0, 0x03001901 }, { 0x0EC, 0x01000100 }, { R_STA_CFG, 0x00100010 },
+    { 0x120, 0xFFFF0000 }, { 0x150, 0x0000FF00 }, { 0x170, 0x80408040 },
+    { 0x174, 0x01000100 }, { 0x178, 0x00000100 }, { 0x18C, 0x00000004 },
+    { 0x1E0, 0x01CC0007 }, { 0x1E4, 0x7FE00020 }, { 0x1E8, 0x00000F0B },
+    { 0x1EC, 0x1CCB0909 }, { 0x200, 0x000000F5 }, { 0x204, 0x00220000 },
+    { R_MASK, 0x000F0000 },
+    { 0x440, 0x04000400 }, { 0x444, 0x04000400 }, { 0x448, 0x04000400 },
+    { 0x44C, 0x04000400 }, { 0x450, 0x04000400 }, { 0x454, 0x04000400 },
+    { 0x458, 0x04000400 }, { 0x45C, 0x04000400 },
+};
+
 static void isp_reset(DeviceState *dev)
 {
     GmIsp210State *s = GM_ISP210(dev);
 
+    timer_del(s->vsync_timer);
     timer_del(s->start_timer);
     timer_del(s->end_timer);
     memset(s->regs, 0, sizeof(s->regs));
-    s->regs[R_MASK / 4] = 0xFFFFFFFF;
-    s->regs[R_RAW_GAIN0 / 4] = 0x04000400;
-    s->regs[R_RAW_GAIN1 / 4] = 0x04000400;
-    s->regs[R_RGB_GAIN0 / 4] = 0x04000400;
-    s->regs[R_RGB_GAIN1 / 4] = 0x400;
+    for (int i = 0; i < ARRAY_SIZE(isp_reset_values); i++) {
+        s->regs[isp_reset_values[i].addr / 4] = isp_reset_values[i].val;
+    }
     memset(&s->expo, 0, sizeof(s->expo));
     s->cmi_pending = 0;
     s->pingpong = 0;
@@ -701,14 +883,15 @@ static void isp_realize(DeviceState *dev, Error **errp)
     for (int i = 0; i < ISP_NLINES; i++) {
         sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq[i]);
     }
+    s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_vsync, s);
     s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_frame_start, s);
     s->end_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_frame_end, s);
 }
 
 static const VMStateDescription vmstate_isp = {
     .name = TYPE_GM_ISP210,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmIsp210State, ISP_NREGS),
         VMSTATE_UINT32(cmi_pending, GmIsp210State),
@@ -716,6 +899,7 @@ static const VMStateDescription vmstate_isp = {
         VMSTATE_UINT32(expo.lines, GmIsp210State),
         VMSTATE_UINT32(expo.gain, GmIsp210State),
         VMSTATE_UINT64(frames, GmIsp210State),
+        VMSTATE_TIMER_PTR(vsync_timer, GmIsp210State),
         VMSTATE_TIMER_PTR(start_timer, GmIsp210State),
         VMSTATE_TIMER_PTR(end_timer, GmIsp210State),
         VMSTATE_END_OF_LIST()
