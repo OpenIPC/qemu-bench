@@ -14,7 +14,7 @@ include:
     machine: hi3516cv100
     append: "console=ttyAMA0,115200 root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516cv100-universal.bin
+    uboot_bin: u-boot-hi3516cv100-nor.bin
 
   - name: hi3516cv200
     group: hisilicon
@@ -22,7 +22,7 @@ include:
     machine: hi3516cv200
     append: "console=ttyAMA0,115200 root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516cv200-universal.bin
+    uboot_bin: u-boot-hi3516cv200-nor.bin
     flash_mem: 256M
 
   - name: hi3516av100
@@ -31,7 +31,7 @@ include:
     machine: hi3516av100
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516av100-universal.bin
+    uboot_bin: u-boot-hi3516av100-nor.bin
 
   - name: hi3516cv300
     group: hisilicon
@@ -39,7 +39,7 @@ include:
     machine: hi3516cv300
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516cv300-universal.bin
+    uboot_bin: u-boot-hi3516cv300-nor.bin
     flash_mem: 256M
 
   # The 1M sibling of cv300: same die and map, 64 MiB, SCSYSID0
@@ -50,7 +50,7 @@ include:
     machine: hi3516ev100
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516ev100-universal.bin
+    uboot_bin: u-boot-hi3516ev100-nor.bin
 
   # cv500 family covers av300 (same die, av300 is variant id 5);
   # one Linux + U-Boot gate exercises both.  flash_mem=1G because
@@ -66,7 +66,7 @@ include:
     # Dual Cortex-A7: CPU1 released through CRG REG_CPU_SRST_CRG (#34)
     smp: 2
     ping_linux: true
-    uboot_bin: u-boot-hi3516cv500-universal.bin
+    uboot_bin: u-boot-hi3516cv500-nor.bin
     flash_mem: 1G
 
   - name: hi3519v101
@@ -75,7 +75,7 @@ include:
     machine: hi3519v101
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3519v101-universal.bin
+    uboot_bin: u-boot-hi3519v101-nor.bin
 
   - name: hi3516ev300
     group: hisilicon
@@ -86,7 +86,7 @@ include:
     machine: hi3516ev300,sensor=none
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     ping_linux: true
-    uboot_bin: u-boot-hi3516ev300-universal.bin
+    uboot_bin: u-boot-hi3516ev300-nor.bin
     flash_mem: 128M
     # Exercise the HiFMC NOR erase+program path from Linux userspace
     # (flash_eraseall + flashcp -v). Guards the erase-address/WEL fix
@@ -114,7 +114,7 @@ include:
   # extraction step and doesn't fit this download/boot matrix.
 
   # NVR/DVR family — OpenIPC ships nor-lite firmware (kernel +
-  # rootfs) and u-boot-${soc}-universal.bin for 3 SoCs:
+  # rootfs) and u-boot-${soc}-nor.bin for 3 SoCs:
   # hi3520dv200, hi3536cv100, hi3536dv100.  Linux boot test runs
   # for all three; all three also run the full U-Boot ping path
   # (parallel to hi3516av100, openhisilicon#59 / #74).  See the
@@ -126,14 +126,14 @@ include:
     machine: hi3520dv200
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs"
     ping_linux: true
-    uboot_bin: u-boot-hi3520dv200-universal.bin
+    uboot_bin: u-boot-hi3520dv200-nor.bin
 
   - name: hi3536cv100
     group: hisilicon
     soc: hi3536cv100
     machine: hi3536cv100
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs"
-    uboot_bin: u-boot-hi3536cv100-universal.bin
+    uboot_bin: u-boot-hi3536cv100-nor.bin
 
   - name: hi3536dv100
     group: hisilicon
@@ -141,7 +141,7 @@ include:
     machine: hi3536dv100
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs"
     ping_linux: true
-    uboot_bin: u-boot-hi3536dv100-universal.bin
+    uboot_bin: u-boot-hi3536dv100-nor.bin
 
   # Xiongmai XM510 (hw/arm/xiongmai.c): the vendor 3.0.101 kernel on a
   # PL190 VIC, SP804, xmsfc NOR and the xmmac DWMAC 10/100.  No
