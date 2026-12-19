@@ -23,13 +23,15 @@
  *   0x98200000 FTSSP010, the NOR flash (select: GPIO0 pin 14)
  *                                                   hw/ssi/gm-ssp-spi.c
  *   0x98300000 ... UART0-4
+ *   0x98A00000 FTSSP010 SSP2, I2S to the ADDA300 codec (its registers PMU
+ *              0x8C-0x9C); playback goes to -audiodev    hw/audio/gm-ssp.c
  *   0x98D00000 SAR ADC                              hw/misc/gm-saradc.c
  *   0x99100000 FTTMR010   0x99200000 FTWDT010   0x99300000 FTDDRC010
  *   0x99400000 / 0x99700000 / 0x99800000 FTGPIO010
  *   0x99500000 FTINTC010                            hw/intc/gm-intc010.c
  *   0x99600000 FTI2C010   0x99900000 RTC
  *
- * The ISP210's BME, LCD, TV encoder, NAND, the deinterlacer and audio are
+ * The ISP210's BME, LCD, TV encoder, NAND and the deinterlacer are
  * not modelled: that space is storage that reads as zero.
  *
  * Boot: the NOR holds every 32-bit word byte-swapped -- the SSP shifts
@@ -278,7 +280,7 @@ static void gm8126_init(MachineState *machine)
     MemoryRegion *low = g_new(MemoryRegion, 1);
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
-    DeviceState *intc, *sys, *dev, *spi, *sdc, *gpio0 = NULL;
+    DeviceState *intc, *sys, *dev, *spi, *sdc, *ssp, *gpio0 = NULL;
     DeviceState *scene, *isp, *sensor;
     DriveInfo *di;
     Object *cpu;
@@ -377,12 +379,31 @@ static void gm8126_init(MachineState *machine)
     gm8126_gate(sys, 8, spi);
     gm8126_flash(gms, spi, gpio0, img_len);
 
-    dev = gm8126_dev("gm-dmac", 0x92600000, IRQ(1));
+    dev = qdev_new("gm-dmac");
+    qdev_prop_set_uint32(dev, "id-offset", 0x30);
+    qdev_prop_set_uint32(dev, "revision", 0x00011500);
+    qdev_prop_set_uint32(dev, "feature", 0x00008303);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x92600000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(1));
     qdev_connect_gpio_out_named(spi, "dma-rx", 0,
                                 qdev_get_gpio_in_named(dev, "dma-req", 0));
     qdev_connect_gpio_out_named(spi, "dma-tx", 0,
                                 qdev_get_gpio_in_named(dev, "dma-req", 1));
     gm8126_gate(sys, 3, dev);
+    ssp = qdev_new("gm-ssp");
+    qdev_prop_set_bit(ssp, "gm8126", true);
+    object_property_set_link(OBJECT(ssp), "pmu", OBJECT(sys), &error_fatal);
+    if (machine->audiodev) {
+        qdev_prop_set_string(ssp, "audiodev", machine->audiodev);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(ssp), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(ssp), 0, 0x98A00000);
+    sysbus_connect_irq(SYS_BUS_DEVICE(ssp), 0, IRQ(11));
+    qdev_connect_gpio_out_named(ssp, "dma-rx", 0,
+                                qdev_get_gpio_in_named(dev, "dma-req", 4));
+    qdev_connect_gpio_out_named(ssp, "dma-tx", 0,
+                                qdev_get_gpio_in_named(dev, "dma-req", 5));
     gm8126_dev("gm-otg", 0x92200000, IRQ(4));
     sdc = gm8126_dev("gm-sdc010", 0x92800000, IRQ(15));
     qdev_connect_gpio_out_named(sdc, "dma-req", 0,
@@ -511,6 +532,7 @@ static void gm8126_machine(MachineClass *mc)
     mc->default_ram_size = 128 * MiB;
     mc->default_ram_id = "gm8126.ram";
     mc->ignore_memory_transaction_failures = true;
+    machine_add_audiodev_property(mc);
     object_class_property_add_str(oc, "flash-file", gm8126_get_flash_file,
                                   gm8126_set_flash_file);
     object_class_property_set_description(oc, "flash-file",

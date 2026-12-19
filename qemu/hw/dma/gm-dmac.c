@@ -9,6 +9,10 @@
  *   0x14 TCRAW     0x18 EARAW     0x1C CH_EN     0x20 CH_BUSY  0x24 CR
  *   0x28 SYNC      0x2C REVISION  0x30 FEATURE
  *
+ * The GM8126's (revision 1.21, read on silicon) has REVISION and FEATURE
+ * a word higher, at 0x30 / 0x34, where Linux's pl08x reads them
+ * ("id-offset"); 0x2C reads 0 there.
+ *
  * and per channel n at 0x100 + n * 0x20: CCR, CFG, SRC, DST, LLP, CYC.
  * CCR: 0 enable, 1/2 dst/src AHB master, 4:3 / 6:5 dst/src address
  * control (increment, decrement, fixed), 7 hardware handshake, 10:8 /
@@ -70,7 +74,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmDmacState, GM_DMAC)
 #define R_CR                0x24
 #define R_SYNC              0x28
 #define R_REVISION          0x2C
-#define R_FEATURE           0x30
 
 #define CH_BASE             0x100
 #define CH_STRIDE           0x20
@@ -121,6 +124,7 @@ struct GmDmacState {
     uint32_t tc_raw;
     uint32_t ea_raw;
     uint32_t req;               /* request line levels */
+    uint32_t id_offset, revision, feature;
     bool running;               /* in gm_dmac_run() */
     bool again;                 /* and called meanwhile */
 };
@@ -443,11 +447,15 @@ static uint64_t gm_dmac_read(void *opaque, hwaddr off, unsigned size)
         return s->cr;
     case R_SYNC:
         return s->sync;
-    case R_REVISION:
-        return 0x00011106;
-    case R_FEATURE:
-        /* 8 channels, linked lists, two AHB masters */
-        return (GM_DMAC_CHANS << 12) | (1 << 8) | (1 << 9) | 4;
+    }
+    if (off == s->id_offset) {
+        return s->revision;
+    }
+    if (off == s->id_offset + 4) {
+        return s->feature;
+    }
+    if (off >= R_REVISION && off < CH_BASE) {
+        return 0;
     }
     if (off >= CH_BASE && off < CH_BASE + GM_DMAC_CHANS * CH_STRIDE) {
         c = &s->ch[(off - CH_BASE) / CH_STRIDE];
@@ -606,12 +614,21 @@ static const VMStateDescription vmstate_gm_dmac = {
     }
 };
 
+static const Property gm_dmac_props[] = {
+    DEFINE_PROP_UINT32("id-offset", GmDmacState, id_offset, R_REVISION),
+    DEFINE_PROP_UINT32("revision", GmDmacState, revision, 0x00011106),
+    /* 8 channels, linked lists, two AHB masters */
+    DEFINE_PROP_UINT32("feature", GmDmacState, feature,
+                       (GM_DMAC_CHANS << 12) | (1 << 8) | (1 << 9) | 4),
+};
+
 static void gm_dmac_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
     dc->realize = gm_dmac_realize;
     device_class_set_legacy_reset(dc, gm_dmac_reset);
+    device_class_set_props(dc, gm_dmac_props);
     dc->vmsd = &vmstate_gm_dmac;
 }
 

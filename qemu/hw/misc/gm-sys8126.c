@@ -14,6 +14,11 @@
  * waits in WFI for interrupt 8, whose handler clears 0x20 bit 17.  The
  * interrupt comes a little later, or the core would take it before it
  * sleeps and never wake.
+ * The ADDA300 audio codec is PMU registers 0x8C-0x9C (snd_fi2s_adda300_c0.ko):
+ * its master clock is PLL2 / (0x78[29:24] + 1), gated by 0x3C bit 23, and
+ * 0x8C [7:4] / [15:12] code its record / playback rate as a ratio of it
+ * (4: 1500, 8: 544, else 750 -- the codec's own dividers are unknown, so
+ * the rate is the standard one nearest).  Gains and power are storage.
  * The rest (gates, pin mux, dividers) is storage.  The reset values give
  * PLL1 540 MHz and HCLK 180 MHz: assumed, the real ones are a strap's.
  *
@@ -96,13 +101,20 @@ static void sys8126_update_gates(GmSys8126State *s)
     }
 }
 
+static uint64_t sys8126_pll2(GmSys8126State *s)
+{
+    const uint32_t p2 = s->pmu[0x34 / 4];
+
+    return (uint64_t)SYS_OSC / MAX(extract32(p2, 12, 5), 1) *
+           extract32(p2, 3, 9);
+}
+
 static void sys8126_clocks(GmSys8126State *s)
 {
-    const uint32_t p1 = s->pmu[0x30 / 4], p2 = s->pmu[0x34 / 4];
+    const uint32_t p1 = s->pmu[0x30 / 4];
     const uint32_t d1 = MAX(extract32(p1, 12, 5), 1);
-    const uint32_t d2 = MAX(extract32(p2, 12, 5), 1);
     const uint64_t pll1 = (uint64_t)SYS_OSC / d1 * extract32(p1, 3, 9);
-    const uint64_t pll2 = (uint64_t)SYS_OSC / d2 * extract32(p2, 3, 9);
+    const uint64_t pll2 = sys8126_pll2(s);
     uint64_t hclk;
 
     switch (extract32(p1, 24, 2)) {
@@ -205,6 +217,33 @@ uint32_t gm_sys8126_pmu(Object *sys, hwaddr off)
     GmSys8126State *s = GM_SYS8126(sys);
 
     return off / 4 < SYS_NREGS ? s->pmu[off / 4] : 0;
+}
+
+uint32_t gm_sys8126_audio_rate(Object *sys, bool playback)
+{
+    static const uint32_t rates[] = {
+        8000, 16000, 22050, 32000, 44100, 48000,
+    };
+    GmSys8126State *s = GM_SYS8126(sys);
+    const uint32_t code = extract32(s->pmu[0x8C / 4], playback ? 12 : 4, 4);
+    const uint32_t ratio = code == 4 ? 1500 : code == 8 ? 544 : 750;
+    uint64_t fs;
+    uint32_t best = rates[0];
+    int i;
+
+    if (s->pmu[0x3C / 4] & (1u << 23)) {
+        return 0;
+    }
+    fs = sys8126_pll2(s) / (extract32(s->pmu[0x78 / 4], 24, 6) + 1) / ratio;
+    if (!fs) {
+        return 0;
+    }
+    for (i = 1; i < ARRAY_SIZE(rates); i++) {
+        if (llabs((int64_t)fs - rates[i]) < llabs((int64_t)fs - best)) {
+            best = rates[i];
+        }
+    }
+    return best;
 }
 
 static void sys8126_reset(DeviceState *dev)
