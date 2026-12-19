@@ -3883,14 +3883,23 @@ def test_t23_soc_gaps(qt, img):
     wx = (w * (32 + 2 * 112 + 48) // 1920) & ~1
     wy = (r & ~1) // 2
 
-    def grab_wb(wb_r, wb_b, lr=550, lb=600, step_ns=41 * 1000 * 1000):
+    def grab_wb(wb_r, wb_b, lr=550, lb=600, step_ns=None):
         qt.qom_set('/machine/isp', 'light-r', lr)
         qt.qom_set('/machine/isp', 'light-b', lb)
         qt.writel(ISP + 0x1804, (0x400 << 16) | wb_r if wb_r else 0)
         qt.writel(ISP + 0x1808, (0x400 << 16) | wb_b if wb_b else 0)
         qt.writel(ch0 + 0x30, buf)
         qt.writel(ch0 + 0x50, buf + w * h)
-        qt.step(step_ns)
+        if step_ns is not None:
+            qt.step(step_ns)
+        else:
+            # until its frame is done: a buffer queued once a frame has
+            # started waits for the next (ingenic-isp.c, fifo_latched), and
+            # stopping just after the done keeps the next grab one frame
+            for _ in range(250):
+                qt.step(1000 * 1000)
+                if not qt.readl(ch0 + 0x3C) & 1:
+                    break
         if qt.readl(ch0 + 0x3C) & 1:
             return None
         qt.readl(ch0 + 0x38)
@@ -4420,13 +4429,48 @@ def test_isp_neutral_wedge(qt, soc):
         qt.writel(ISP + wb + 4, blue)
         qt.writel(ISP + ch + push_y, y)
         qt.writel(ISP + ch + push_uv, uv)
-        qt.step(50_000_000)
+        # a buffer queued once a frame has started waits for the next one
+        # (ingenic-isp.c, fifo_latched): the second is queued 10 ms into a
+        # frame, so give it the frame after
+        qt.step(90_000_000)
         check('%s finished frame at WB %d/%d' % (soc, red, blue),
               qt.readl(ISP + ch + pop_y), y)
         # Sample the middle of the third grey wedge patch in the NV12 plane.
         offset = (h * 1000 // 1080 // 2) * w + ((w * 304 // 1920) & ~1)
         check('%s neutral Cb/Cr at WB %d/%d' % (soc, red, blue),
               tuple(qt.read(uv + offset, 2)), (128, 128))
+
+
+def test_isp_latch(qt, soc):
+    """A frame takes the buffers queued before it started (fifo_latched)"""
+    print('ingenic-isp latch (%s)' % soc)
+    en, _, _, ch0, ch_en, push_y, push_uv, pop_y, empty, size, vic, _, _ = \
+        ISP_LAYOUTS[soc]
+    w, h = 32, 16
+    a, b = 0x00400000, 0x00500000
+    ch0 += ISP
+    qt.writel(ch0 + size, w << 16 | h)
+    qt.writel(ISP + ch_en, 1)
+    qt.writel(vic + 0x00, 1)
+    qt.writel(ISP + en, 0xFFFFFFFF)     # a 40 ms frame from now
+    qt.step(10 * 1000 * 1000)           # its active lines began at 4 ms
+    qt.writel(ch0 + push_y, a)
+    qt.writel(ch0 + push_uv, a + w * h)
+    qt.step(35 * 1000 * 1000)
+    check('queued mid-frame: not taken by that frame',
+          qt.readl(ch0 + empty) & 1, 1)
+    qt.step(40 * 1000 * 1000)
+    check('...but by the next', qt.readl(ch0 + pop_y), a)
+    # stopped with a buffer queued for longer than 2^31 us, then started
+    qt.writel(ISP + en, 0)
+    qt.writel(ch0 + push_y, b)
+    qt.writel(ch0 + push_uv, b + w * h)
+    qt.step(2200 * 1000 * 1000 * 1000)
+    qt.writel(ISP + en, 0xFFFFFFFF)
+    qt.step(41 * 1000 * 1000)
+    check('queued while stopped, 2200 s: taken by the first frame',
+          (qt.readl(ch0 + empty) & 1, qt.readl(ch0 + pop_y)), (0, b))
+    qt.writel(ISP + en, 0)
 
 
 def test_isp_layout(qt, soc):
@@ -5315,6 +5359,9 @@ def main():
             test_isp_layout(qt, soc)
             if soc in ('t21', 't40', 't41'):
                 test_isp_neutral_wedge(qt, soc)
+            qt.close()
+            qt = QTest(a.qemu, soc)
+            test_isp_latch(qt, soc)
             qt.close()
         qt = QTest(a.qemu, 't23,sensor=gc1084')
         test_gc1084_t23(qt)
