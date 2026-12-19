@@ -835,6 +835,12 @@ static const HisiSoCConfig hi3516av100_soc = {
     .fmc_mem_base       = 0x58000000,
     .fmc_type           = "hisi-sfc350",    /* HISFC350, same as CV100 */
 
+    .snfc_ctrl_base     = 0x10040000,
+    .snfc_mem_base      = 0x54000000,
+    .sysstat_nand_strap = 1u << 3,
+    .fmc_nand_jedec     = 0xEFAA21,
+    .fmc_nand_oob_size  = 64,
+
     .gpio_base          = 0x20140000,
     .gpio_count         = 15,               /* ports 0-14 contiguous */
     .gpio_stride        = 0x10000,
@@ -879,8 +885,8 @@ static const HisiSoCConfig hi3516av100_soc = {
         /* pad mux (muxctrl_reg*, where ipctool puts the PWM pads) */
         { "hisi-muxctrl",    0x200f0000, 0x10000 },
         { "hisi-nandc",      0x10000000, 0x1000  },
-        /* USB/SNAND left unmapped — regbanks store poll-bit writes
-         * causing infinite loops in EHCI handshake and SPI NAND OP */
+        /* USB left unmapped — regbanks store poll-bit writes
+         * causing infinite loops in the EHCI handshake */
         { "hisi-regulator",  0x20270000, 0x1000  },
         { "hisi-viu",        0x20580000, 0x40000 },
         { "hisi-vpss",       0x20600000, 0x10000 },
@@ -935,6 +941,12 @@ static const HisiSoCConfig hi3516dv100_soc = {
     .fmc_ctrl_base      = 0x10010000,
     .fmc_mem_base       = 0x58000000,
     .fmc_type           = "hisi-sfc350",
+
+    .snfc_ctrl_base     = 0x10040000,
+    .snfc_mem_base      = 0x54000000,
+    .sysstat_nand_strap = 1u << 3,
+    .fmc_nand_jedec     = 0xEFAA21,
+    .fmc_nand_oob_size  = 64,
 
     .gpio_base          = 0x20140000,
     .gpio_count         = 15,
@@ -5825,7 +5837,8 @@ static bool hisi_xmorca_boot_header(const HisiSoCConfig *c,
 
 static void hisilicon_write_bootrom(MemoryRegion *sysmem,
                                      const HisiSoCConfig *c,
-                                     MachineState *machine)
+                                     MachineState *machine,
+                                     hwaddr flash_window)
 {
     /*
      * aarch64 V5 SoCs (Hi3519DV500/Hi3516DV500) don't use the ARMv7/v5
@@ -5869,7 +5882,7 @@ static void hisilicon_write_bootrom(MemoryRegion *sysmem,
         return;
     }
 
-    hwaddr flash_src = c->fmc_mem_base;         /* e.g. 0x14000000 */
+    hwaddr flash_src = flash_window;            /* e.g. 0x14000000 */
     hwaddr ram_dst   = c->ram_base;             /* e.g. 0x40000000 */
     hwaddr uboot_entry = 0;   /* jump target; defaults to ram_dst (set below) */
     /*
@@ -6466,6 +6479,7 @@ static void hisilicon_common_init(MachineState *machine,
     DeviceState *sysctl_dev = NULL;
     DeviceState *timer_devs[HISI_MAX_TIMERS] = { NULL };
     bool fmc_nand_boot = false; /* true when the FMC boot flash is SPI NAND */
+    bool snfc_boot = false;
     bool bios_boot = machine->firmware && machine->firmware[0];
     HisiMaskromReset *maskrom = NULL;
                                 /* true when -bios loads a mask-ROM ELF */
@@ -6528,7 +6542,12 @@ static void hisilicon_common_init(MachineState *machine,
          * conflict with this forwarding.
          */
         HisiMachineState *hms = (HisiMachineState *)machine;
-        if (hms->flash_file && hms->flash_file[0]) {
+        if (c->snfc_ctrl_base && hms->flash_file && hms->flash_file[0]) {
+            GStatBuf st;
+            snfc_boot = g_stat(hms->flash_file, &st) == 0 &&
+                        st.st_size > 32 * 1024 * 1024;
+        }
+        if (hms->flash_file && hms->flash_file[0] && !snfc_boot) {
             qdev_prop_set_string(fmc, "flash-file", hms->flash_file);
 
             /*
@@ -6575,6 +6594,30 @@ static void hisilicon_common_init(MachineState *machine,
             g_free(nf);
         }
 
+        if (c->snfc_ctrl_base) {
+            DeviceState *snfc = qdev_new("hisi-snfc100");
+
+            if (c->fmc_nand_jedec &&
+                object_property_get_uint(OBJECT(snfc), "nand-jedec",
+                                         NULL) == 0) {
+                qdev_prop_set_uint32(snfc, "nand-jedec", c->fmc_nand_jedec);
+                if (object_property_get_uint(OBJECT(snfc), "nand-oob-size",
+                                             NULL) == 128) {
+                    qdev_prop_set_uint32(snfc, "nand-oob-size",
+                                         c->fmc_nand_oob_size);
+                }
+            }
+            if (snfc_boot) {
+                qdev_prop_set_string(snfc, "flash-file", hms->flash_file);
+                qdev_prop_set_uint32(snfc, "flash-type", 1);
+                fmc_nand_boot = true;
+                flash_boot = flash_boot || !machine->kernel_filename;
+            }
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(snfc), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(snfc), 0, c->snfc_ctrl_base);
+            sysbus_mmio_map(SYS_BUS_DEVICE(snfc), 1, c->snfc_mem_base);
+        }
+
         /* Check if flash-file was set (via either the machine-level
          * property or a device-level -global). */
         if (!machine->kernel_filename) {
@@ -6591,7 +6634,9 @@ static void hisilicon_common_init(MachineState *machine,
      * (for normal -kernel boot where NULL function pointers must be safe).
      */
     if (flash_boot) {
-        hisilicon_write_bootrom(sysmem, c, machine);
+        hisilicon_write_bootrom(sysmem, c, machine,
+                                snfc_boot ? c->snfc_mem_base
+                                          : c->fmc_mem_base);
     } else if (c->ram_base != 0) {
         /* NULL trap page: makes NULL function pointer calls return cleanly
          * for V1–V5 IPC kernels.  Skip when RAM lives at 0 (e.g. STB family

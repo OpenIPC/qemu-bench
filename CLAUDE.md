@@ -866,6 +866,12 @@ in this order:
   `nor-wps-locked` (factory write-protected NOR, for recovery testing),
   `nand-onfi` (an ONFI parameter page in the SPI NAND's OTP page 1),
   `flash-jedec`, `variant` (1 = `fmc100`/`lotus,fmc` shuffled register map).
+  `hi3516av100`/`hi3516dv100` add `hisi-snfc100` (`hisi-fmc` variant 2:
+  the HISNFC100 SPI NAND controller, registers 0x10040000, window
+  0x54000000, a W25N01GV by default) next to the HISFC350; a `flash-file`
+  over 32 MiB goes to it, SYSSTAT bit 3 reads SPI NAND boot and the boot
+  ROM copies from its window. CFG resets to NAND, boot mode, 2K pages and
+  ECC from `ecc-strap` (default 1, 4bit/512).
 - **Chip ID**: `hisi-sysctl` serves SCSYSID. V4+ return the packed 32-bit
   `soc_id`; V1/V2/V2A/V3/V3A need `chipid_byte_layout = true` plus
   `chip_variant` (and `v1_chip_id_88`/`_8c` for the V1 quartet) or firmware

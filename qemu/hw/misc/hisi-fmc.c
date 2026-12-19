@@ -98,6 +98,54 @@
  */
 #define FMC_VARIANT_HIFMC   0
 #define FMC_VARIANT_FMC100  1
+#define FMC_VARIANT_SNFC100 2
+
+#define SNFC_CFG            0x00
+#define SNFC_GLOBAL_CFG     0x04
+#define SNFC_TIMING_CFG     0x08
+#define SNFC_INT            0x0c
+#define SNFC_INT_EN         0x10
+#define SNFC_INT_CLR        0x14
+#define SNFC_OPCODE         0x18
+#define SNFC_OP_ADDR        0x1c
+#define SNFC_OP             0x20
+#define SNFC_DATA_NUM       0x24
+#define SNFC_OP_CFG         0x28
+#define SNFC_ADDRH          0x2c
+#define SNFC_ADDRL          0x30
+#define SNFC_OP_CTRL        0x34
+#define SNFC_DMA_CTRL       0x3c
+#define SNFC_DMA_SADDR_D    0x40
+#define SNFC_DMA_SADDR_OOB  0x44
+#define SNFC_DMA_LEN        0x48
+#define SNFC_STATUS         0x54
+#define SNFC_VERSION        0x68
+#define SNFC_ECC_ERR_NUM    0x6c
+
+#define SNFC_CFG_OP_MODE_NORMAL BIT(0)
+#define SNFC_CFG_DEVICE_NAND    BIT(1)
+#define SNFC_CFG_PAGE_4K        BIT(2)
+#define SNFC_CFG_ECC_SHIFT      3
+
+#define SNFC_OP_START           BIT(0)
+#define SNFC_OP_STATUS_READ_EN  BIT(1)
+#define SNFC_OP_DATA_READ_EN    BIT(2)
+#define SNFC_OP_DATA_WRITE_EN   BIT(3)
+#define SNFC_OP_ADDR_EN         BIT(4)
+#define SNFC_OP_OPCODE_EN       BIT(5)
+#define SNFC_OP_SEL_CS_SHIFT    11
+
+#define SNFC_OP_CFG_RD_OP_SEL_SHIFT 9
+#define SNFC_RD_OP_PAGE         0
+#define SNFC_RD_OP_DATA         1
+#define SNFC_RD_OP_OOB          2
+
+#define SNFC_OP_CTRL_OP_READY   BIT(0)
+#define SNFC_OP_CTRL_RW_WRITE   BIT(1)
+#define SNFC_OP_CTRL_TYPE_DMA   BIT(2)
+#define SNFC_OP_CTRL_CS_SHIFT   3
+
+#define SNFC_INT_OP_DONE        BIT(0)
 
 /* fmc100 register offsets (drivers/mtd/fmc100/fmc100_reg.h), control base is
  * the DT "control" reg (0x10000010 on xmorca). */
@@ -213,6 +261,8 @@ struct HisiFmcState {
     uint32_t nand_jedec;          /* optional: NAND READ_ID override (e.g. 0xEFAA21
                                    * to present W25N01GV instead of GD5F1GM7) */
     uint32_t nand_oob_size;       /* spare bytes/page (128 GD5F1GM7, 64 W25N01GV) */
+    uint32_t ecc_strap;
+    uint32_t dma_ctrl;
 
     /* Which chips are physically present (dual-flash capable) + their
      * chip-selects.  The guest selects a CS via FMC_OP_CFG bits[12:11]
@@ -740,10 +790,9 @@ static void hisi_fmc_nand_onfi_page(HisiFmcState *s, uint8_t *buf)
     }
 }
 
-static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
+static void hisi_fmc_nand_cmd(HisiFmcState *s, uint8_t spi_cmd,
+                              uint32_t addr, uint32_t len)
 {
-    uint8_t spi_cmd = s->cmd & 0xFF;
-    uint32_t len = s->data_num & 0x3FFF;
     uint8_t feat_addr;
 
     if (len > IOBUF_SIZE) {
@@ -769,7 +818,7 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
         break;
 
     case SPI_CMD_PAGE_READ: {
-        uint32_t row = s->addrl & 0xFFFFFF;
+        uint32_t row = addr & 0xFFFFFF;
         uint32_t page_len = NAND_PAGE_SIZE + s->nand_oob_size;
 
         memset(s->nand_cache, 0xFF, sizeof(s->nand_cache));
@@ -789,7 +838,7 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
 
     case SPI_CMD_READ:
     case SPI_CMD_FAST_READ: {
-        uint32_t col = s->addrl & 0xFFFF;
+        uint32_t col = addr & 0xFFFF;
 
         if (col >= sizeof(s->nand_cache)) {
             memset(s->iobuf, 0xFF, len);
@@ -813,7 +862,7 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
         break;
 
     case SPI_CMD_GET_FEATURES:
-        feat_addr = s->addrl & 0xFF;
+        feat_addr = addr & 0xFF;
         switch (feat_addr) {
         case NAND_FEATURE_PROTECT:
             s->iobuf[0] = s->nand_feature_protect;
@@ -831,7 +880,7 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
         break;
 
     case SPI_CMD_SET_FEATURE:
-        feat_addr = s->addrl & 0xFF;
+        feat_addr = addr & 0xFF;
         switch (feat_addr) {
         case NAND_FEATURE_PROTECT:
             s->nand_feature_protect = s->iobuf[0];
@@ -858,7 +907,7 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
              * Decoding this with hisi_fmc_nand_decode_addr() (>> 22) mapped
              * every erase to block 0, so saveenv wiped U-Boot.
              */
-            uint32_t row = s->addrl & 0xFFFFFF;
+            uint32_t row = addr & 0xFFFFFF;
             uint32_t block = row / NAND_PAGES_PER_BLOCK;
             uint32_t nblocks = s->nand_size / NAND_BLOCK_SIZE;
             if (block < nblocks) {
@@ -880,6 +929,11 @@ static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
                       "hisi-fmc: NAND unhandled SPI command 0x%02x\n", spi_cmd);
         break;
     }
+}
+
+static void hisi_fmc_exec_nand_reg_op(HisiFmcState *s)
+{
+    hisi_fmc_nand_cmd(s, s->cmd & 0xFF, s->addrl, s->data_num & 0x3FFF);
 }
 
 /* ── Register-mode dispatch ──────────────────────────────────────────── */
@@ -1092,12 +1146,185 @@ static void hisi_fmc_exec_dma_op(HisiFmcState *s)
     s->fmc_int |= FMC_INT_OP_DONE;
 }
 
+static bool hisi_snfc100_selected(HisiFmcState *s, uint32_t cs_field)
+{
+    return s->has_nand && (cs_field & (1u << s->nand_cs));
+}
+
+static void hisi_snfc100_exec_op(HisiFmcState *s, uint32_t op)
+{
+    uint32_t len = s->data_num & 0x1FFF;
+    uint32_t addr = (op & SNFC_OP_ADDR_EN) ? s->spi_op_addr : 0;
+
+    if (!hisi_snfc100_selected(s, op >> SNFC_OP_SEL_CS_SHIFT)) {
+        memset(s->iobuf, 0xFF, MIN(len, IOBUF_SIZE));
+        s->status = 0xFF;
+    } else {
+        if (op & SNFC_OP_OPCODE_EN) {
+            hisi_fmc_nand_cmd(s, s->cmd & 0xFF, addr, len);
+        }
+        if (op & SNFC_OP_STATUS_READ_EN) {
+            s->status = (op & SNFC_OP_OPCODE_EN) ? s->iobuf[0] : s->sr;
+        }
+    }
+    s->iobuf_valid = !!(op & SNFC_OP_DATA_READ_EN);
+    s->fmc_int |= SNFC_INT_OP_DONE;
+}
+
+static void hisi_snfc100_exec_dma(HisiFmcState *s, uint32_t ctrl)
+{
+    uint32_t block, page, column;
+    uint32_t rd_sel = (s->op_cfg >> SNFC_OP_CFG_RD_OP_SEL_SHIFT) & 0x3;
+    bool is_write = ctrl & SNFC_OP_CTRL_RW_WRITE;
+    uint32_t page_size = (s->cfg & SNFC_CFG_PAGE_4K) ? 4096 : 2048;
+
+    s->fmc_int |= SNFC_INT_OP_DONE;
+
+    if (!(ctrl & SNFC_OP_CTRL_TYPE_DMA)) {
+        qemu_log_mask(LOG_UNIMP, "hisnfc100: register-mode page %s\n",
+                      is_write ? "program" : "read");
+        return;
+    }
+    if (!hisi_snfc100_selected(s, ctrl >> SNFC_OP_CTRL_CS_SHIFT)) {
+        return;
+    }
+    if (!(s->cfg & SNFC_CFG_OP_MODE_NORMAL)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: DMA in boot mode (CFG=0x%x)\n", s->cfg);
+        return;
+    }
+    if (page_size != NAND_PAGE_SIZE) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: CFG page size %u on a %u-byte page chip\n",
+                      page_size, NAND_PAGE_SIZE);
+        return;
+    }
+
+    hisi_fmc_nand_decode_addr(s, &block, &page, &column);
+    if (block >= s->nand_size / NAND_BLOCK_SIZE ||
+        page >= NAND_PAGES_PER_BLOCK) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: DMA out of range block=%u page=%u\n",
+                      block, page);
+        return;
+    }
+
+    uint32_t page_idx = block * NAND_PAGES_PER_BLOCK + page;
+    uint8_t *data = &s->nand_data[page_idx * NAND_PAGE_SIZE];
+    uint8_t *oob = &s->nand_oob[page_idx * s->nand_oob_size];
+
+    if (!is_write) {
+        if (rd_sel != SNFC_RD_OP_OOB) {
+            dma_memory_write(&address_space_memory, s->dma_saddr, data,
+                             NAND_PAGE_SIZE, MEMTXATTRS_UNSPECIFIED);
+        }
+        if (rd_sel != SNFC_RD_OP_DATA) {
+            dma_memory_write(&address_space_memory, s->dma_saddr_oob, oob,
+                             s->nand_oob_size, MEMTXATTRS_UNSPECIFIED);
+        }
+        return;
+    }
+
+    if (!(s->sr & SPI_SR_WEL)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: page program without write enable\n");
+        return;
+    }
+    uint8_t buf[NAND_PAGE_SIZE];
+    dma_memory_read(&address_space_memory, s->dma_saddr, buf,
+                    NAND_PAGE_SIZE, MEMTXATTRS_UNSPECIFIED);
+    for (uint32_t i = 0; i < NAND_PAGE_SIZE; i++) {
+        data[i] &= buf[i];
+    }
+    dma_memory_read(&address_space_memory, s->dma_saddr_oob, buf,
+                    s->nand_oob_size, MEMTXATTRS_UNSPECIFIED);
+    for (uint32_t i = 0; i < s->nand_oob_size; i++) {
+        oob[i] &= buf[i];
+    }
+    hisi_fmc_flush_nand(s, page_idx * NAND_PAGE_SIZE, NAND_PAGE_SIZE);
+    s->sr &= ~SPI_SR_WEL;
+}
+
+static uint64_t hisi_snfc100_ctrl_read(HisiFmcState *s, hwaddr offset)
+{
+    switch (offset) {
+    case SNFC_CFG:          return s->cfg;
+    case SNFC_GLOBAL_CFG:   return s->global_cfg;
+    case SNFC_TIMING_CFG:   return s->spi_timing;
+    case SNFC_INT:          return s->fmc_int;
+    case SNFC_INT_EN:       return s->int_en;
+    case SNFC_OPCODE:       return s->cmd;
+    case SNFC_OP_ADDR:      return s->spi_op_addr;
+    case SNFC_OP:           return s->op & ~SNFC_OP_START;
+    case SNFC_DATA_NUM:     return s->data_num;
+    case SNFC_OP_CFG:       return s->op_cfg;
+    case SNFC_ADDRH:        return s->addrh;
+    case SNFC_ADDRL:        return s->addrl;
+    case SNFC_OP_CTRL:      return s->op_ctrl & ~SNFC_OP_CTRL_OP_READY;
+    case SNFC_DMA_CTRL:     return s->dma_ctrl;
+    case SNFC_DMA_SADDR_D:  return s->dma_saddr;
+    case SNFC_DMA_SADDR_OOB: return s->dma_saddr_oob;
+    case SNFC_DMA_LEN:      return s->dma_len;
+    case SNFC_STATUS:       return s->status;
+    case SNFC_VERSION:      return 0x400;
+    case SNFC_ECC_ERR_NUM:  return 0;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: read from unknown reg 0x%02x\n",
+                      (unsigned)offset);
+        return 0;
+    }
+}
+
+static void hisi_snfc100_ctrl_write(HisiFmcState *s, hwaddr offset,
+                                    uint32_t value)
+{
+    switch (offset) {
+    case SNFC_CFG:          s->cfg = value;           break;
+    case SNFC_GLOBAL_CFG:   s->global_cfg = value;    break;
+    case SNFC_TIMING_CFG:   s->spi_timing = value;    break;
+    case SNFC_INT_EN:       s->int_en = value;        break;
+    case SNFC_INT_CLR:      s->fmc_int &= ~value;     break;
+    case SNFC_OPCODE:       s->cmd = value;           break;
+    case SNFC_OP_ADDR:      s->spi_op_addr = value;   break;
+    case SNFC_DATA_NUM:     s->data_num = value;      break;
+    case SNFC_OP_CFG:       s->op_cfg = value;        break;
+    case SNFC_ADDRH:        s->addrh = value;         break;
+    case SNFC_ADDRL:        s->addrl = value;         break;
+    case SNFC_DMA_CTRL:     s->dma_ctrl = value;      break;
+    case SNFC_DMA_SADDR_D:  s->dma_saddr = value;     break;
+    case SNFC_DMA_SADDR_OOB: s->dma_saddr_oob = value; break;
+    case SNFC_DMA_LEN:      s->dma_len = value & 0x0FFFFFFF; break;
+    case SNFC_OP:
+        s->op = value;
+        if (value & SNFC_OP_START) {
+            hisi_snfc100_exec_op(s, value);
+        }
+        break;
+    case SNFC_OP_CTRL:
+        s->op_ctrl = value;
+        if (value & SNFC_OP_CTRL_OP_READY) {
+            s->iobuf_valid = false;
+            hisi_snfc100_exec_dma(s, value);
+        }
+        break;
+    default:
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisnfc100: write to unknown reg 0x%02x = 0x%08x\n",
+                      (unsigned)offset, value);
+        break;
+    }
+}
+
 /* ── Control register access ─────────────────────────────────────────── */
 
 static uint64_t hisi_fmc_ctrl_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiFmcState *s = HISI_FMC(opaque);
 
+    if (s->variant == FMC_VARIANT_SNFC100) {
+        return hisi_snfc100_ctrl_read(s, offset);
+    }
     if (s->variant == FMC_VARIANT_FMC100) {
         hwaddr c = fmc100_to_canonical(offset);
         if (c == (hwaddr)-1) {
@@ -1142,6 +1369,10 @@ static void hisi_fmc_ctrl_write(void *opaque, hwaddr offset,
 {
     HisiFmcState *s = HISI_FMC(opaque);
 
+    if (s->variant == FMC_VARIANT_SNFC100) {
+        hisi_snfc100_ctrl_write(s, offset, value);
+        return;
+    }
     if (s->variant == FMC_VARIANT_FMC100) {
         hwaddr c = fmc100_to_canonical(offset);
         if (c == (hwaddr)-1) {
@@ -1247,6 +1478,17 @@ static uint64_t hisi_fmc_mem_read(void *opaque, hwaddr offset, unsigned size)
     /* After a register-mode SPI operation, the result is in iobuf.
      * U-Boot/kernel reads the result from low offsets of the memory window.
      * The flag stays set until the next FMC_OP write clears it. */
+    if (s->variant == FMC_VARIANT_SNFC100 &&
+        (s->cfg & SNFC_CFG_OP_MODE_NORMAL)) {
+        if (offset >= IOBUF_SIZE) {
+            return 0;
+        }
+        if (size == 4 && (offset & 3) == 0) {
+            return ldl_le_p(&s->iobuf[offset]);
+        }
+        return s->iobuf[offset];
+    }
+
     if (s->iobuf_valid && offset < IOBUF_SIZE) {
         if (size == 4 && (offset & 3) == 0) {
             return ldl_le_p(&s->iobuf[offset]);
@@ -1362,7 +1604,8 @@ static void hisi_fmc_realize(DeviceState *dev, Error **errp)
                             ? s->flash_file : s->nand_file;
 
     /* ── SPI NOR ── */
-    if (s->flash_type == FLASH_TYPE_SPI_NOR) {
+    if (s->flash_type == FLASH_TYPE_SPI_NOR &&
+        s->variant != FMC_VARIANT_SNFC100) {
         s->has_nor = true;
         /* Many NOR chips ship with QE set in SR2; XM firmware expects QE=1. */
         s->sr2 = 0x02;
@@ -1520,6 +1763,11 @@ static void hisi_fmc_reset(DeviceState *dev)
         /* NAND-only board: the boot ROM XIPs NAND, as set up in realize. */
         s->cfg = FLASH_TYPE_SPI_NAND << FMC_CFG_FLASH_SEL_SHIFT;
     }
+    if (s->variant == FMC_VARIANT_SNFC100) {
+        s->cfg = (s->has_nand ? SNFC_CFG_DEVICE_NAND : 0) |
+                 (s->ecc_strap & 0x3) << SNFC_CFG_ECC_SHIFT;
+    }
+    s->dma_ctrl = 0;
     s->global_cfg = 0;
     s->spi_timing = 0;
     s->fmc_int = 0;
@@ -1565,6 +1813,7 @@ static const Property hisi_fmc_properties[] = {
     DEFINE_PROP_UINT32("nand-jedec", HisiFmcState, nand_jedec, 0),
     /* NAND spare bytes per page: 128 (GD5F1GM7), 64 (W25N01GV). */
     DEFINE_PROP_UINT32("nand-oob-size", HisiFmcState, nand_oob_size, 128),
+    DEFINE_PROP_UINT32("ecc-strap", HisiFmcState, ecc_strap, 1),
     /* Start the chip in the as-shipped factory-locked state for SPI NOR.
      * When on: SR3.WPS = 1, every block individually locked, no block
      * ever-unlocked.  Lets CI exercise the recovery-unlock path
@@ -1600,9 +1849,21 @@ static const TypeInfo hisi_fmc_info = {
     .class_init    = hisi_fmc_class_init,
 };
 
+static void hisi_snfc100_init(Object *obj)
+{
+    HISI_FMC(obj)->variant = FMC_VARIANT_SNFC100;
+}
+
+static const TypeInfo hisi_snfc100_info = {
+    .name          = "hisi-snfc100",
+    .parent        = TYPE_HISI_FMC,
+    .instance_init = hisi_snfc100_init,
+};
+
 static void hisi_fmc_register_types(void)
 {
     type_register_static(&hisi_fmc_info);
+    type_register_static(&hisi_snfc100_info);
 }
 
 type_init(hisi_fmc_register_types)
