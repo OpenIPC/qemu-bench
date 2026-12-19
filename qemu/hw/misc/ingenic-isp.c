@@ -377,7 +377,8 @@ static const IngenicIspLayout ingenic_isp_layouts[] = {
 typedef struct IngenicIspFifo {
     uint32_t a[FIFO_DEPTH];
     uint32_t b[FIFO_DEPTH];     /* the done FIFO's frame numbers; the input
-                                 * FIFOs', when each was queued (us) */
+                                 * FIFOs', the first frame each may take
+                                 * (see fifo_latched) */
     uint32_t head, count;
 } IngenicIspFifo;
 
@@ -430,6 +431,8 @@ struct IngenicIspState {
     bool vic2_running;          /* T40: VIC2 (the third sensor) started */
     uint8_t mdma_slot[3];       /* each VIC's next MDMA buffer slot */
     uint32_t frame;
+    int64_t latch_ns;           /* when the pending frame starts its
+                                 * active lines (see fifo_latched) */
     IngenicIspChan ch[NUM_CH * MAX_PIPES];  /* pipe p's channel n: 3 p + n */
 
     IngenicIspPainter paint;
@@ -464,12 +467,16 @@ static bool fifo_push(IngenicIspFifo *f, uint32_t a, uint32_t b)
 }
 
 /*
- * Whether the buffer at the head of a channel's FIFO was there when the
- * frame that ends at @now_us started.  A tick is a frame's end; the frame
- * started its active lines about 9/10 of a period before (the model's frame
- * has 1/10 of blanking), and the DMA latches its address there: a buffer
- * queued later waits for the next frame, as on the chip.  The IVDC pair
- * (direct mode) is no DMA target and is taken whenever it is there.
+ * Whether the buffer at the head of a channel's FIFO was there when frame
+ * @frame started.  A tick is a frame's end; the frame started its active
+ * lines about 9/10 of a period before (the model's frame has 1/10 of
+ * blanking), and the DMA latches its address there: a buffer queued later
+ * waits for the next frame, as on the chip.  Which frame that is gets
+ * decided when it is queued (ingenic_isp_first_frame), against the start
+ * of the frame then pending as it was armed; a frame number, not a time,
+ * so a buffer left queued while the pipe is stopped is still taken when it
+ * runs again, however long that was.  The IVDC pair (direct mode) is no
+ * DMA target and is taken whenever it is there.
  *
  * The vendor drivers rely on it: tx-isp-t40.ko's VIDIOC_STREAMON hands the
  * channel's queued buffers to the hardware walking their list without the
@@ -479,18 +486,10 @@ static bool fifo_push(IngenicIspFifo *f, uint32_t a, uint32_t b)
  * the moved buffer's poisoned link and oopsed in majestic's STREAMON (CI's
  * "majestic on t40", OpenIPC/qemu-bench#507).
  */
-static bool fifo_latched(const IngenicIspFifo *f, uint32_t now_us,
-                         uint32_t active_us)
+static bool fifo_latched(const IngenicIspFifo *f, uint32_t frame)
 {
     return f->count &&
-           (f->a[f->head] == IVDC_Y ||
-            (int32_t)(now_us - f->b[f->head]) >= (int32_t)active_us);
-}
-
-/* When a buffer is queued, in us of virtual time (see fifo_latched) */
-static uint32_t ingenic_isp_now_us(void)
-{
-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / 1000;
+           (f->a[f->head] == IVDC_Y || (int32_t)(frame - f->b[f->head]) >= 0);
 }
 
 static uint32_t fifo_pop(IngenicIspFifo *f, uint32_t *b)
@@ -605,6 +604,25 @@ static int64_t ingenic_isp_period(IngenicIspState *s)
     return ns;
 }
 
+/*
+ * Arm the timer for the end of a frame of @period ns that ends @delay ns
+ * from now, and note when that frame starts its active lines
+ */
+static void ingenic_isp_arm(IngenicIspState *s, int64_t delay, int64_t period)
+{
+    int64_t end = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay;
+
+    s->latch_ns = end - period / 10 * 9;
+    timer_mod(s->timer, end);
+}
+
+/* The first frame a buffer queued now may take (see fifo_latched) */
+static uint32_t ingenic_isp_first_frame(IngenicIspState *s)
+{
+    return s->frame + (timer_pending(s->timer) &&
+                       qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) > s->latch_ns);
+}
+
 /* Does pipe @p take frames: its VIC started, its interrupts enabled? */
 static bool ingenic_isp_pipe_running(IngenicIspState *s, int p)
 {
@@ -635,8 +653,9 @@ static void ingenic_isp_schedule(IngenicIspState *s)
     }
 
     if (run && !timer_pending(s->timer)) {
-        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  ingenic_isp_period(s));
+        int64_t period = ingenic_isp_period(s);
+
+        ingenic_isp_arm(s, period, period);
     } else if (!run) {
         timer_del(s->timer);
     }
@@ -2268,8 +2287,6 @@ static void ingenic_isp_pipe_frame(IngenicIspState *s, int p, uint32_t frame)
     hwaddr int_sta = PIPE_INT(p, l->int_sta);
     uint32_t sta_before = ISP_REG(int_sta);
     bool to_ivdc = false;
-    uint32_t now_us = ingenic_isp_now_us();
-    uint32_t active_us = ingenic_isp_period(s) / 1000 * 9 / 10;
     int n;
 
     ingenic_isp_wb_gains(s, &wb_r, &wb_b);
@@ -2290,7 +2307,7 @@ static void ingenic_isp_pipe_frame(IngenicIspState *s, int p, uint32_t frame)
         bool ivdc;
 
         if (!(en & (1u << n)) ||
-            !fifo_latched(&c->y, now_us, active_us) ||
+            !fifo_latched(&c->y, s->frame) ||
             !c->uv.count || !w || !h || c->done_y.count == FIFO_DEPTH) {
             continue;
         }
@@ -2372,6 +2389,7 @@ static void ingenic_isp_frame(void *opaque)
 {
     IngenicIspState *s = opaque;
     bool dual = ingenic_isp_dual(s) && ingenic_isp_pipe_running(s, 0);
+    int64_t period;
     int p;
 
     if (dual && s->dual_half) {
@@ -2396,8 +2414,8 @@ static void ingenic_isp_frame(void *opaque)
         s->dual_half = 0;
         s->frame++;
         ingenic_isp_update(s);
-        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                  ingenic_isp_period(s) - DUAL_PASS_END_NS);
+        period = ingenic_isp_period(s);
+        ingenic_isp_arm(s, period - DUAL_PASS_END_NS, period);
         return;
     }
     for (p = 0; p < ingenic_isp_pipes(s); p++) {
@@ -2599,12 +2617,12 @@ static void ingenic_isp_write(void *opaque, hwaddr off, uint64_t val,
         hwaddr r = off - ingenic_isp_chan_base(s, n);
 
         if (r == l->push_y) {
-            if (!fifo_push(&c->y, val, ingenic_isp_now_us())) {
+            if (!fifo_push(&c->y, val, ingenic_isp_first_frame(s))) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "ingenic-isp: ch%d Y FIFO full\n", n);
             }
         } else if (r == l->push_uv) {
-            if (!fifo_push(&c->uv, val, ingenic_isp_now_us())) {
+            if (!fifo_push(&c->uv, val, ingenic_isp_first_frame(s))) {
                 qemu_log_mask(LOG_GUEST_ERROR,
                               "ingenic-isp: ch%d UV FIFO full\n", n);
             }
@@ -2943,7 +2961,7 @@ static const VMStateDescription vmstate_ingenic_isp_chan = {
 
 static const VMStateDescription vmstate_ingenic_isp = {
     .name = TYPE_INGENIC_ISP,
-    .version_id = 7,
+    .version_id = 8,
     .minimum_version_id = 1,
     .post_load = ingenic_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -2975,6 +2993,7 @@ static const VMStateDescription vmstate_ingenic_isp = {
                                  MAX_EXPO_DELAY + 1, 7),
         VMSTATE_UINT8_ARRAY_V(expo_hist_idx, IngenicIspState, 2, 7),
         VMSTATE_BOOL_ARRAY_V(expo_hist_init, IngenicIspState, 2, 7),
+        VMSTATE_INT64_V(latch_ns, IngenicIspState, 8),
         VMSTATE_TIMER_PTR(timer, IngenicIspState),
         VMSTATE_END_OF_LIST()
     },
