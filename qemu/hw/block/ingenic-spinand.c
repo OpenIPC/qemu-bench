@@ -96,6 +96,7 @@
 #include "migration/vmstate.h"
 #include "system/block-backend.h"
 #include "qom/object.h"
+#include "hw/block/spinand-onfi.h"
 
 #define TYPE_INGENIC_SPINAND "ingenic-spinand"
 OBJECT_DECLARE_TYPE(SpiNandState, SpiNandClass, INGENIC_SPINAND)
@@ -149,6 +150,8 @@ struct SpiNandState {
 
     BlockBackend *blk;
     uint32_t busy_polls;
+    uint32_t jedec;
+    bool onfi;
     uint32_t dummy_clocks;
     char *ecc_fail;         /* "p[-q][,...]" */
     uint32_t *ecc_ranges;    /* first, last; n_ecc_ranges pairs */
@@ -267,6 +270,16 @@ static bool spinand_bad(SpiNandState *s, uint32_t row)
 static void spinand_page_read(SpiNandState *s, uint32_t row)
 {
     s->row = row % s->pages;
+    if (s->feat[FEAT_CFG] & 0x40) {
+        memset(s->cache, 0xff, s->raw);
+        if (row == 1 && s->onfi) {
+            spinand_onfi_page(s->cache, s->page_size, s->oob_size, s->ppb,
+                              s->pages / s->ppb,
+                              s->jedec ? s->jedec >> 16 : s->part->id[0]);
+        }
+        spinand_set_busy(s);
+        return;
+    }
     memcpy(s->cache, spinand_page(s, row), s->raw);
     s->feat[FEAT_STATUS] &= ~ST_ECC_MASK;
     if ((s->feat[FEAT_CFG] & CFG_ECC_EN) && spinand_ecc_fails(s, s->row)) {
@@ -523,6 +536,9 @@ static uint8_t spinand_read_id(SpiNandState *s)
         return 0x00;
     }
     i--;
+    if (s->jedec) {
+        return i < 3 ? (s->jedec >> (16 - 8 * i)) & 0xff : 0x00;
+    }
     return i < 3 ? s->part->id[i] : 0x00;
 }
 
@@ -669,6 +685,8 @@ static void spinand_reset(DeviceState *dev)
 static const Property spinand_props[] = {
     DEFINE_PROP_DRIVE("drive", SpiNandState, blk),
     DEFINE_PROP_UINT32("busy-polls", SpiNandState, busy_polls, 0),
+    DEFINE_PROP_UINT32("jedec", SpiNandState, jedec, 0),
+    DEFINE_PROP_BOOL("onfi", SpiNandState, onfi, false),
     DEFINE_PROP_UINT32("dummy-clocks", SpiNandState, dummy_clocks,
                        DUMMY_CLOCKS),
     DEFINE_PROP_STRING("ecc-fail", SpiNandState, ecc_fail),

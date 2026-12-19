@@ -192,6 +192,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/spinand-onfi.h"
 #include "qapi/error.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
@@ -277,6 +278,9 @@ struct AxeraSpiNandState {
     bool write_enable_latch;
     uint8_t feature_regs[256];
     uint32_t loaded_row;
+    bool otp_read;
+    bool onfi;
+    uint8_t onfi_buf[768];
 
     /*
      * True from a latched PROGRAM_LOAD(_X4)(_RDM)'s own opcode+2-byte
@@ -445,6 +449,14 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
     case OP_PAGE_READ:
         s->loaded_row = (s->cmd_buf[1] << 16) | (s->cmd_buf[2] << 8) |
                         s->cmd_buf[3];
+        s->otp_read = s->feature_regs[0xb0] & 0x40;
+        memset(s->onfi_buf, 0xff, sizeof(s->onfi_buf));
+        if (s->otp_read && s->loaded_row == 1 && s->onfi) {
+            spinand_onfi_page(s->onfi_buf, s->page_size, s->oob_size,
+                              s->pages_per_block,
+                              s->flash_size / page_stride(s) / s->pages_per_block,
+                              s->id >> 8);
+        }
         break;
     case OP_PROGRAM_LOAD:
     case OP_PROGRAM_LOAD_X4:
@@ -595,6 +607,13 @@ static void axera_spi_nand_latch(AxeraSpiNandState *s)
     case OP_READ_FROM_CACHE_X2:
         rxq_reset(s);
         column = (s->cmd_buf[1] << 8) | s->cmd_buf[2];
+        if (s->otp_read) {
+            for (i = 0; i < SPINAND_CACHE_MAX; i++) {
+                rxq_push(s, column + i < sizeof(s->onfi_buf) ?
+                         s->onfi_buf[column + i] : 0xff);
+            }
+            break;
+        }
         for (i = 0; i < SPINAND_CACHE_MAX; i++) {
             /* a spare area the file does not keep reads erased: no
              * bad-block marker */
@@ -898,6 +917,7 @@ static const Property axera_spi_nand_properties[] = {
     DEFINE_PROP_UINT32("pages-per-block", AxeraSpiNandState,
                        pages_per_block, 64),
     DEFINE_PROP_UINT32("id", AxeraSpiNandState, id, 0xc212),
+    DEFINE_PROP_BOOL("onfi", AxeraSpiNandState, onfi, false),
     DEFINE_PROP_BOOL("oob-in-file", AxeraSpiNandState, oob_in_file, false),
 };
 

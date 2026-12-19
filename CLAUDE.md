@@ -864,7 +864,9 @@ in this order:
   the legacy `-global hisi-fmc.flash-file=…` form still works. Other `hisi-fmc`
   knobs: `nand-file` (dual NOR+NAND boards), `nand-jedec`, `nand-oob-size`,
   `nor-wps-locked` (factory write-protected NOR, for recovery testing),
-  `nand-onfi` (an ONFI parameter page in the SPI NAND's OTP page 1),
+  `nand-onfi` (an ONFI parameter page in the SPI NAND's OTP page 1,
+  built by `include/hw/block/spinand-onfi.h`, which `ingenic-spinand`
+  `onfi=` and `axera-spi-nand` `onfi=` share),
   `reg-window` (register block repeats every N bytes; `fmc_reg_window` = 0x200
   on the CV200/CV300/3519V101 families, see README),
   `flash-jedec`, `variant` (1 = `fmc100`/`lotus,fmc` shuffled register map).

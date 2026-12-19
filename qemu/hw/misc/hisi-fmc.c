@@ -17,6 +17,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/block/spinand-onfi.h"
 #include "qapi/error.h"
 #include "hw/sysbus.h"
 #include "hw/irq.h"
@@ -752,47 +753,6 @@ static bool hisi_fmc_exec_nor_reg_op(HisiFmcState *s)
 
 /* ── SPI NAND command execution (register mode) ─────────────────────── */
 
-static uint16_t hisi_fmc_onfi_crc(const uint8_t *p, int len)
-{
-    uint16_t crc = 0x4F4E;
-
-    while (len--) {
-        crc ^= *p++ << 8;
-        for (int i = 0; i < 8; i++) {
-            crc = (crc << 1) ^ (crc & 0x8000 ? 0x8005 : 0);
-        }
-    }
-    return crc;
-}
-
-/*
- * The ONFI parameter page SPI NANDs that have one keep in OTP page 1
- * (W25N, Micron MT29F): this geometry, one LUN, one plane, three copies.
- */
-static void hisi_fmc_nand_onfi_page(HisiFmcState *s, uint8_t *buf)
-{
-    uint8_t p[256] = { 'O', 'N', 'F', 'I', 0x02, 0x00 };
-    uint32_t jedec = s->nand_jedec ? s->nand_jedec :
-                     NAND_JEDEC_0 << 16 | NAND_JEDEC_1 << 8 | NAND_JEDEC_2;
-    uint16_t crc;
-
-    memcpy(&p[32], "QEMU        ", 12);
-    memcpy(&p[44], "SPI NAND            ", 20);
-    p[64] = jedec >> 16;
-    stl_le_p(&p[80], NAND_PAGE_SIZE);
-    stw_le_p(&p[84], s->nand_oob_size);
-    stl_le_p(&p[92], NAND_PAGES_PER_BLOCK);
-    stl_le_p(&p[96], s->nand_size / NAND_BLOCK_SIZE);
-    p[100] = 1;
-    p[101] = 0x23;
-    p[102] = 1;
-    crc = hisi_fmc_onfi_crc(p, 254);
-    stw_le_p(&p[254], crc);
-    for (int i = 0; i < 3; i++) {
-        memcpy(buf + i * 256, p, 256);
-    }
-}
-
 static void hisi_fmc_nand_cmd(HisiFmcState *s, uint8_t spi_cmd,
                               uint32_t addr, uint32_t len)
 {
@@ -827,7 +787,12 @@ static void hisi_fmc_nand_cmd(HisiFmcState *s, uint8_t spi_cmd,
         memset(s->nand_cache, 0xFF, sizeof(s->nand_cache));
         if (s->nand_feature_config & NAND_FEATURE_OTP_EN) {
             if (row == 1 && s->nand_onfi) {
-                hisi_fmc_nand_onfi_page(s, s->nand_cache);
+                uint32_t jedec = s->nand_jedec ? s->nand_jedec :
+                    NAND_JEDEC_0 << 16 | NAND_JEDEC_1 << 8 | NAND_JEDEC_2;
+
+                spinand_onfi_page(s->nand_cache, NAND_PAGE_SIZE,
+                                  s->nand_oob_size, NAND_PAGES_PER_BLOCK,
+                                  s->nand_size / NAND_BLOCK_SIZE, jedec >> 16);
             }
         } else if ((uint64_t)row * NAND_PAGE_SIZE < s->nand_size &&
                    page_len <= sizeof(s->nand_cache)) {
