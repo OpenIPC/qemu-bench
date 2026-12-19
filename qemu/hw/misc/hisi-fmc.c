@@ -21,6 +21,7 @@
 #include "hw/sysbus.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "qemu/host-utils.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "system/dma.h"
@@ -52,6 +53,7 @@
 #define FMC_DMA_SADDRH_OOB  0x210
 
 /* FMC_CFG bits */
+#define FMC_CFG_OP_MODE_NORMAL  BIT(0)
 #define FMC_CFG_FLASH_SEL_SHIFT 1
 #define FMC_CFG_FLASH_SEL_MASK  (0x3 << FMC_CFG_FLASH_SEL_SHIFT)
 #define FLASH_TYPE_SPI_NOR      0
@@ -354,6 +356,7 @@ struct HisiFmcState {
      * OpenIPC/firmware#646. */
     bool     nor_single_io_only;
     bool     nand_onfi;           /* OTP page 1 holds an ONFI parameter page */
+    uint32_t reg_window;          /* regs repeat every N bytes, 0 = none */
     uint8_t  nand_cache[4096 + 256]; /* the page a 0x13 loaded */
 
     /* Register-mode I/O buffer (shared via memory window) */
@@ -979,27 +982,6 @@ static void hisi_fmc_exec_dma_nor(HisiFmcState *s)
     uint64_t dma_addr = ((uint64_t)s->dma_saddrh_d0 << 32) | s->dma_saddr;
 
     /*
-     * Real FMC hardware requires OP_MODE_NORMAL (bit 0 = 1) in FMC_CFG
-     * for DMA operations. In boot mode (bit 0 = 0), only memory-mapped
-     * XIP reads work. If the kernel driver forgets to set this, DMA reads
-     * return 0xFF (erased flash).
-     */
-    if (s->variant != FMC_VARIANT_FMC100 && !(s->cfg & 1)) {
-        qemu_log_mask(LOG_GUEST_ERROR,
-                      "hisi-fmc: DMA op with FMC_CFG=0x%x (not in NORMAL mode),"
-                      " returning 0xFF\n", s->cfg);
-        if (!is_write && len > 0) {
-            uint8_t *erased = g_malloc(len);
-            memset(erased, 0xFF, len);
-            dma_memory_write(&address_space_memory, dma_addr,
-                             erased, len, MEMTXATTRS_UNSPECIFIED);
-            g_free(erased);
-        }
-        s->fmc_int |= FMC_INT_OP_DONE;
-        return;
-    }
-
-    /*
      * Validate SPI timing is configured. Real hardware needs non-zero
      * chip-select timing for reliable DMA transfers.
      */
@@ -1135,6 +1117,14 @@ static void hisi_fmc_exec_dma_nand(HisiFmcState *s)
 static void hisi_fmc_exec_dma_op(HisiFmcState *s)
 {
     int sel = hisi_fmc_current_flash_sel(s);
+
+    if (s->variant != FMC_VARIANT_FMC100 &&
+        !(s->cfg & FMC_CFG_OP_MODE_NORMAL)) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "hisi-fmc: DMA op with FMC_CFG=0x%x (boot mode), "
+                      "never completes\n", s->cfg);
+        return;
+    }
 
     if (sel == FLASH_TYPE_SPI_NAND && s->has_nand) {
         hisi_fmc_exec_dma_nand(s);
@@ -1322,6 +1312,10 @@ static uint64_t hisi_fmc_ctrl_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiFmcState *s = HISI_FMC(opaque);
 
+    if (s->reg_window) {
+        offset &= s->reg_window - 1;
+    }
+
     if (s->variant == FMC_VARIANT_SNFC100) {
         return hisi_snfc100_ctrl_read(s, offset);
     }
@@ -1368,6 +1362,10 @@ static void hisi_fmc_ctrl_write(void *opaque, hwaddr offset,
                                 uint64_t value, unsigned size)
 {
     HisiFmcState *s = HISI_FMC(opaque);
+
+    if (s->reg_window) {
+        offset &= s->reg_window - 1;
+    }
 
     if (s->variant == FMC_VARIANT_SNFC100) {
         hisi_snfc100_ctrl_write(s, offset, value);
@@ -1590,6 +1588,13 @@ static uint8_t *hisi_fmc_load_image(const char *file, uint32_t min_size,
 static void hisi_fmc_realize(DeviceState *dev, Error **errp)
 {
     HisiFmcState *s = HISI_FMC(dev);
+
+    if (s->reg_window &&
+        (!is_power_of_2(s->reg_window) || s->reg_window > CTRL_REG_SIZE)) {
+        error_setg(errp, "hisi-fmc: reg-window 0x%x is not a power of two "
+                   "up to 0x%x", s->reg_window, CTRL_REG_SIZE);
+        return;
+    }
 
     /*
      * Chip topology:
@@ -1829,6 +1834,8 @@ static const Property hisi_fmc_properties[] = {
     /* SPI NAND: OTP page 1 holds an ONFI parameter page for the model's
      * geometry, as on W25N or MT29F.  Default off: no parameter page. */
     DEFINE_PROP_BOOL("nand-onfi", HisiFmcState, nand_onfi, false),
+    /* Decode only the low address bits: offset + reg-window hits offset. */
+    DEFINE_PROP_UINT32("reg-window", HisiFmcState, reg_window, 0),
 };
 
 static void hisi_fmc_class_init(ObjectClass *klass, const void *data)

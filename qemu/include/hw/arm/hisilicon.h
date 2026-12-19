@@ -236,6 +236,7 @@ typedef struct HisiSoCConfig {
     uint32_t        fmc_variant;
     uint8_t         fmc_flash_cs;   /* hisi-sfc350: chip select with the NOR (default 0) */
     uint32_t        fmc_version;    /* hisi-sfc350: 0 = 0x350; 0x300 = godarm, no DMA */
+    uint32_t        fmc_reg_window; /* hisi-fmc reg-window: 0x200 on the small-map FMC */
     /* FMC op/DMA-done IRQ (GIC SPI).  0 = unconnected (V100 users poll);
      * the fmc100 driver waits on an interrupt for DMA completion. */
     int             fmc_irq;
