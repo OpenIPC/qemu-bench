@@ -162,6 +162,39 @@ def test_gates(qt):
     check('and kept its register', qt.readl(SDC + 4), 0x1234)
 
 
+I2C = 0x99600000
+
+
+def sccb_write(qt, reg, val):
+    for byte, cr in ((0x42, 0x92), (reg, 0x82), (val, 0xA2)):
+        qt.writel(I2C + 0x0C, byte)
+        qt.writel(I2C, cr)
+        qt.step(50000)
+
+
+def sccb_read(qt, reg, addr=0x21):
+    for byte, cr in ((addr << 1, 0x92), (reg, 0xA2), (addr << 1 | 1, 0x92)):
+        qt.writel(I2C + 0x0C, byte)
+        qt.writel(I2C, cr)
+        qt.step(50000)
+    qt.writel(I2C, 0xE2)
+    qt.step(50000)
+    return qt.readl(I2C + 0x0C) & 0xFF
+
+
+def test_ov9710(qemu, path):
+    print('galaxycore: an OV9710 is no OV7725')
+    qt = QTest(qemu, 'gm8126,sensor=ov9710,flash-file=' + path,
+               ('-net', 'none'))
+    try:
+        check('its ID', (sccb_read(qt, 0x0A, 0x30), sccb_read(qt, 0x0B, 0x30)),
+              (0x97, 0x11))
+        check('none of the OV7725\'s reset values (COM4, CLKRC)',
+              (sccb_read(qt, 0x0D, 0x30), sccb_read(qt, 0x11, 0x30)), (0, 0))
+    finally:
+        qt.close()
+
+
 def test_capture(qt):
     print('gm-cap020')
     lst, dst = BUF, BUF + 0x10000
@@ -177,6 +210,17 @@ def test_capture(qt):
     qt.writel(CAP + 0x40, 0)
     qt.writel(CAP, 0x90328000)
     qt.step(40000000)
+    check('PMU 0x28 at reset: input 0 on an internal clock',
+          qt.readl(PMU + 0x28) & 0x300000, 0x200000)
+    check('no frame from it', qt.readl(lst), 0)
+    sccb_write(qt, 0x11, 0x85)                 # x6 / 6: 30 frames/s
+    sccb_write(qt, 0x0D, 0x81)
+    qt.step(40000000)
+    qt.writel(PMU + 0x28, qt.readl(PMU + 0x28) & ~0x300000)
+    qt.step(40000000)
+    check('on the sensor\'s clock, not BT.656: still none', qt.readl(lst), 0)
+    sccb_write(qt, 0x12, 0x20)
+    qt.step(40000000)
     check('status: frame done', qt.readl(lst), 0x92000000)
     check('frame-start interrupt', qt.readl(INTC + 0x60) & 1, 1)
     pic = qt.read(dst, W * H * 2)
@@ -187,7 +231,25 @@ def test_capture(qt):
     qt.step(40000000)
     check('a list not collected is left', qt.read(dst, 64), bytes(64))
     qt.writel(CAP, 0)
+    qt.writel(PMU + 0x28, qt.readl(PMU + 0x28) | 0x200000)
     return pic
+
+
+def test_capture_stall(qemu, path):
+    print('gm-cap020: no pixel clock')
+    qt = QTest(qemu, 'gm8126,sensor=ov7725,flash-file=' + path,
+               ('-net', 'none', '-action', 'panic=pause'), qmp=True)
+    try:
+        check('its registers on an internal clock', qt.readl(CAP + 0x3E4),
+              0xFFFFFFFF)
+        sccb_write(qt, 0x11, 0x87)
+        sccb_write(qt, 0x0D, 0xC1)
+        qt.writel(PMU + 0x28, qt.readl(PMU + 0x28) & ~0x300000)
+        qt.readl(CAP + 0x3E4)
+        check('the sensor\'s PLL at x8: an access stalls the guest',
+              qt.qmp_cmd('query-status')['status'], 'guest-panicked')
+    finally:
+        qt.close()
 
 
 def test_scaler(qt):
@@ -537,6 +599,8 @@ def main():
             test_h264(qt, args.ffmpeg)
         finally:
             qt.close()
+        test_capture_stall(args.qemu, path)
+        test_ov9710(args.qemu, path)
         test_mac(args.qemu)
         print('migration')
         state = os.path.join(tmp, 'state')

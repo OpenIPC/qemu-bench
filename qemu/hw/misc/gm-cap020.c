@@ -22,7 +22,7 @@
  *   0x40  per path (halfword): low five bits all ones = path off
  *   0x10 / 0x14 / 0x18 (+0x10 per path) scaled size, crop position and
  *         crop size, w | h << 16: the crop size is what is written
- *   0x54 / 0x58 (+0x10 per path) the active window of the input
+ *   0x54 / 0x58 (+0x10 per path) the active window, 2 under the line
  *   0x218 / 0x21C  line pitch / 4
  *   0x3E0 interrupt status (w1c), 0x3E4 mask (1 = masked): bit 4 frame
  *         start, the driver's clock -- it looks at the statuses there
@@ -45,12 +45,15 @@
 #include "qemu/timer.h"
 #include <math.h>
 #include "qapi/error.h"
+#include "hw/i2c/image-sensor.h"
 #include "hw/irq.h"
+#include "hw/misc/gm-sys8126.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
 #include "system/dma.h"
+#include "system/runstate.h"
 #include "qom/object.h"
 #include "hw/misc/hisi-scene.h"
 #include "aw-vinc-logo.h"
@@ -67,6 +70,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmCap020State, GM_CAP020)
 #define R_CTRL          0x000
 #define R_RESET         0x008
 #define R_FORMAT        0x038
+#define R_SRC           0x03C
 #define R_PATH_OFF      0x040
 #define R_LIST          0x280
 #define R_INT           0x3E0
@@ -84,6 +88,9 @@ struct GmCap020State {
     qemu_irq irq;
     QEMUTimer *timer;
     uint32_t fps;
+    Object *sensor;
+    Object *pmu;
+    bool stalled;
 
     uint32_t regs[CAP_NREGS];
     uint32_t frames;
@@ -246,6 +253,22 @@ static void cap_paint(GmCap020State *s, int p, const uint32_t *dma)
     }
 }
 
+static bool cap_strict(GmCap020State *s)
+{
+    return s->sensor && s->pmu;
+}
+
+static bool cap_line_short(GmCap020State *s, int p)
+{
+    ImageSensorExposure e = { 0 };
+
+    if (!cap_strict(s)) {
+        return false;
+    }
+    image_sensor_exposure(s->sensor, &e);
+    return e.width && (s->regs[(0x58 + 0x10 * p) / 4] & 0xFFFF) + 2 > e.width;
+}
+
 static void cap_path(GmCap020State *s, int p)
 {
     uint32_t list = s->regs[R_LIST / 4 + p] << 2;
@@ -283,6 +306,9 @@ static void cap_path(GmCap020State *s, int p)
             }
             break;
         case 3:
+            if (cap_line_short(s, p)) {
+                return;
+            }
             if ((extract32(s->regs[R_PATH_OFF / 4], 16 * p, 5)) != 0x1F) {
                 cap_paint(s, p, dma);
             }
@@ -295,6 +321,31 @@ static void cap_path(GmCap020State *s, int p)
                   list);
 }
 
+/* PMU 0x28: two bits per input, 2 = an internal clock, else the sensor's */
+static bool cap_sensor_clocked(GmCap020State *s)
+{
+    unsigned in = s->regs[R_SRC / 4] & 1;
+
+    return ((gm_sys8126_pmu(s->pmu, 0x28) >> (20 + 2 * in)) & 3) != 2;
+}
+
+static bool cap_stalls(GmCap020State *s, hwaddr off)
+{
+    if (s->stalled) {
+        return true;
+    }
+    if (!cap_strict(s) || !cap_sensor_clocked(s) ||
+        image_sensor_streaming(s->sensor)) {
+        return false;
+    }
+    s->stalled = true;
+    qemu_log_mask(LOG_GUEST_ERROR, "gm-cap020: access to 0x%03" HWADDR_PRIx
+                  " on the sensor's clock with none running: the bus "
+                  "stalls\n", off);
+    qemu_system_guest_panicked(NULL);
+    return true;
+}
+
 static void cap_tick(void *opaque)
 {
     GmCap020State *s = opaque;
@@ -304,6 +355,11 @@ static void cap_tick(void *opaque)
     }
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               NANOSECONDS_PER_SECOND / s->fps);
+    if (cap_strict(s) && (!cap_sensor_clocked(s) ||
+                          !image_sensor_streaming(s->sensor) ||
+                          !image_sensor_bt656(s->sensor))) {
+        return;
+    }
     cap_path(s, 0);
     cap_path(s, 1);
     s->frames++;
@@ -316,6 +372,9 @@ static uint64_t cap_read(void *opaque, hwaddr off, unsigned size)
 {
     GmCap020State *s = opaque;
 
+    if (cap_stalls(s, off)) {
+        return 0;
+    }
     return off / 4 < CAP_NREGS ? s->regs[off / 4] : 0;
 }
 
@@ -323,7 +382,7 @@ static void cap_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     GmCap020State *s = opaque;
 
-    if (off / 4 >= CAP_NREGS) {
+    if (off / 4 >= CAP_NREGS || cap_stalls(s, off)) {
         return;
     }
     switch (off) {
@@ -370,6 +429,7 @@ static void cap_reset(DeviceState *dev)
     s->frames = 0;
     s->scene_seq = s->scene ? hisi_scene_frame_seq(s->scene) : 0;
     s->pic_on = false;
+    s->stalled = false;
     cap_update(s);
 }
 
@@ -400,6 +460,8 @@ static void cap_realize(DeviceState *dev, Error **errp)
 
 static const Property cap_props[] = {
     DEFINE_PROP_UINT32("fps", GmCap020State, fps, 30),
+    DEFINE_PROP_LINK("sensor", GmCap020State, sensor, TYPE_DEVICE, Object *),
+    DEFINE_PROP_LINK("pmu", GmCap020State, pmu, TYPE_GM_SYS8126, Object *),
 };
 
 static const VMStateDescription vmstate_cap = {

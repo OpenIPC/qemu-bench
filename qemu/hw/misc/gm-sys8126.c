@@ -40,7 +40,7 @@
 #include "migration/vmstate.h"
 #include "qom/object.h"
 
-#define TYPE_GM_SYS8126 "gm-sys8126"
+#include "hw/misc/gm-sys8126.h"
 OBJECT_DECLARE_SIMPLE_TYPE(GmSys8126State, GM_SYS8126)
 
 #define SYS_SIZE    0x1000
@@ -200,6 +200,13 @@ static const MemoryRegionOps sys8126_ahbc_ops = {
     .impl.max_access_size = 4,
 };
 
+uint32_t gm_sys8126_pmu(Object *sys, hwaddr off)
+{
+    GmSys8126State *s = GM_SYS8126(sys);
+
+    return off / 4 < SYS_NREGS ? s->pmu[off / 4] : 0;
+}
+
 static void sys8126_reset(DeviceState *dev)
 {
     GmSys8126State *s = GM_SYS8126(dev);
@@ -211,6 +218,7 @@ static void sys8126_reset(DeviceState *dev)
     s->pmu[0x30 / 4] = 18 << 3 | 1 << 12 | (2u << 2 | 2) << 24;
     s->pmu[0x34 / 4] = 20 << 3 | 1 << 12;
     s->pmu[0x78 / 4] = 15 << 18;            /* the UARTs: 30 MHz / 16 */
+    s->pmu[0x28 / 4] = 0x00A41000;          /* capture on internal clocks */
     s->ahbc[0x18 / 4] = ctz64(s->ram_size / MiB) << 16;
     qemu_set_irq(s->fcs_irq, 0);
     sys8126_clocks(s);

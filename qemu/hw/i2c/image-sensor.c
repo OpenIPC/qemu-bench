@@ -332,6 +332,17 @@ bool image_sensor_streaming(Object *sensor)
     return !k->streaming || k->streaming(sensor);
 }
 
+bool image_sensor_bt656(Object *sensor)
+{
+    ImageSensorClass *k;
+
+    if (!sensor || !object_dynamic_cast(sensor, TYPE_IMAGE_SENSOR)) {
+        return false;
+    }
+    k = IMAGE_SENSOR_GET_CLASS(sensor);
+    return k->bt656 && k->bt656(sensor);
+}
+
 static const TypeInfo image_sensor_info = {
     .name       = TYPE_IMAGE_SENSOR,
     .parent     = TYPE_INTERFACE,

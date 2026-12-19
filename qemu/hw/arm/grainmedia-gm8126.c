@@ -418,6 +418,11 @@ static void gm8126_init(MachineState *machine)
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(3));
     gm8126_gate(sys, 4, dev);
 
+    dev = gm8126_dev("gm-i2c", 0x99600000, IRQ(18));
+    gm8126_gate(sys, 1, dev);
+    sensor = image_sensor_create(I2C_BUS(qdev_get_child_bus(dev, "i2c")),
+                                 gms->sensor);
+
     /*
      * the scene in front of the camera (docs/grainmedia.md, "The digital
      * twin"): the ISP210 measures it through the sensor's exposure and
@@ -430,6 +435,12 @@ static void gm8126_init(MachineState *machine)
         dev = qdev_new("gm-cap020");
         object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
                                  &error_fatal);
+        if (sensor && !g_strcmp0(gms->sensor, "ov7725")) {
+            object_property_set_link(OBJECT(dev), "sensor", OBJECT(sensor),
+                                     &error_fatal);
+            object_property_set_link(OBJECT(dev), "pmu", OBJECT(sys),
+                                     &error_fatal);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, gm8126_caps[n].base);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(gm8126_caps[n].irq));
@@ -459,10 +470,6 @@ static void gm8126_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, 0x94200000);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, IRQ(31));
 
-    dev = gm8126_dev("gm-i2c", 0x99600000, IRQ(18));
-    gm8126_gate(sys, 1, dev);
-    sensor = image_sensor_create(I2C_BUS(qdev_get_child_bus(dev, "i2c")),
-                                 gms->sensor);
     if (sensor && !g_strcmp0(gms->sensor, "ov9710")) {
         /*
          * the ISP's statistics follow the sensor's exposure; the OV7725
