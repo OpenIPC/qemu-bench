@@ -555,6 +555,19 @@ static void gc_reset(DeviceState *dev)
             ov77_defaults(s);
         }
     }
+    if (s->reg16 && s->id_reg == 0x300A && s->id == 0x9732) {
+        /*
+         * The OV9732's frame timing at reset, 1650 x 750: Goke's driver
+         * (ov9732_reg_tbl.c) writes HTS per mode but never VTS, and reads
+         * both back in sensor_set_fps -- 0 there is a kernel BUG.  750 is
+         * what both of its modes count on (1650 x 750 x 30 and
+         * 1980 x 750 x 25 are its 37.125 MHz pixel clock).
+         */
+        s->regs[0x380C] = 0x06;
+        s->regs[0x380D] = 0x72;
+        s->regs[0x380E] = 0x02;
+        s->regs[0x380F] = 0xEE;
+    }
     if (s->reg16 && s->id == GC2083_ID) {
         int i;
 

@@ -97,6 +97,7 @@ JOB_FAMILIES = {
     "majestic-ingenic": {"ingenic"},
     "majestic-anyka": {"anyka"},
     "majestic-fullhan": {"fullhan"},
+    "majestic-goke": {"goke710x"},
     "boot-fh8626v200-open": {"fullhan"},
     "boot-rockchip-openipc": {"rockchip"},
     "vtund-neo": {"hisilicon"},

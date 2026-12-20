@@ -187,12 +187,12 @@ static const GkSoCConfig gk7101s_soc = {
     .ephy_base          = 0x90022000,
     .idc_bases          = { 0xA0003000, 0xA0004000 },
     .idc_irqs           = { 9, 58 },
-    .num_regbanks       = 16,
+    .num_regbanks       = 14,
     .regbanks           = {
         { "gk-efuse",    0x90001000, 0x1000 },
         { "gk-ddrc",     0x90002000, 0x1000 },
         { "gk-vo",       0x90004000, 0x1000 },
-        { "gk-crypt",    0x90005000, 0x1000 },
+        /* 0x90005000: gk-crypto, the firmware load's done flags */
         { "gk-i2s",      0x9000A000, 0x1000 },
         /* AHB general regs, ADC, audio codec, USB PHY, DDR PHY. */
         { "gk-ahb-greg", 0x90020000, 0x2000 },
@@ -204,7 +204,7 @@ static const GkSoCConfig gk7101s_soc = {
         { "gk-gpio",     0xA0009000, 0x1000 },
         { "gk-pwm",      0xA000A000, 0x4000 },
         { "gk-apb-110",  0xA0110000, 0x20000 },
-        { "gk-mem",      0xA0150000, 0x20000 },
+        /* 0xA0150000: gk-dsp, the DSP's two cores and the chip id */
         { "gk-rct",      0xA0170000, 0x1000 },
     },
     .hal_addr           = 0xC0012000,
@@ -239,6 +239,7 @@ struct GkMachineState {
     char *flash_file;
     char *hal_file;
     char *sensor;
+    char *chip;
 };
 
 static char *gk_machine_get_flash_file(Object *obj, Error **errp)
@@ -281,6 +282,19 @@ static void gk_machine_set_sensor(Object *obj, const char *value,
 
     g_free(s->sensor);
     s->sensor = g_strdup(value);
+}
+
+static char *gk_machine_get_chip(Object *obj, Error **errp)
+{
+    return g_strdup(GK_MACHINE(obj)->chip);
+}
+
+static void gk_machine_set_chip(Object *obj, const char *value, Error **errp)
+{
+    GkMachineState *s = GK_MACHINE(obj);
+
+    g_free(s->chip);
+    s->chip = g_strdup(value);
 }
 
 /* Sensors a GK7102 board may carry that have a model: I2C type, 7-bit
@@ -789,8 +803,41 @@ static void goke_common_init(MachineState *machine, const GkSoCConfig *c)
         qdev_prop_set_string(rb, "name", c->regbanks[n].name);
         /* The HAL has byte and halfword accessors for every block. */
         qdev_prop_set_bit(rb, "sub-word", true);
+        /*
+         * GPIO 39 and 40 in (DIN_HIGH bits 7, 8): both high is how
+         * HAL_DSP_GetChipId tells a GK7102C-A from a GK7102C.
+         */
+        if (c->s_layout && !strcmp(c->regbanks[n].name, "gk-gpio") &&
+            !g_strcmp0(gms->chip, "gk7102c-a")) {
+            qdev_prop_set_uint32(rb, "set-offset", 0x44);
+            qdev_prop_set_uint32(rb, "set-bits", 0x180);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(rb), 0, c->regbanks[n].base);
+    }
+
+    if (c->s_layout) {
+        /*
+         * The DSP (docs/goke-gk710x.md): a software encoder in place of the
+         * firmware, its frame interrupt on VCORE_IRQ 25 and the sensor's
+         * vsync / last-pixel interrupts (61, 59) at the same rate.  The
+         * crypto block only lets the firmware load finish.
+         */
+        const char *chip = gms->chip ? gms->chip :
+            (machine->ram_size > 64 * MiB ? "gk7101s" : "gk7102s");
+
+        dev = qdev_new("gk-dsp");
+        qdev_prop_set_string(dev, "chip",
+                             !strcmp(chip, "gk7102c-a") ? "gk7102c" : chip);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0xA0150000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, gk_irq(vic, c, 25));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1, gk_irq(vic, c, 61));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 2, gk_irq(vic, c, 59));
+
+        dev = qdev_new("gk-crypto");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x90005000);
     }
 
     /*
@@ -851,6 +898,12 @@ static void gk_machine_class_init(ObjectClass *oc, const void *data)
         gk_machine_get_sensor, gk_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "image sensor on I2C 0: none (default), jxh42, jxh62, f37, ov9732");
+    object_class_property_add_str(oc, "chip",
+        gk_machine_get_chip, gk_machine_set_chip);
+    object_class_property_set_description(oc, "chip",
+        "S die only: the chip id the DSP reports -- gk7101s, gk7102s, "
+        "gk7102c, or gk7102c-a (GK7102C with GPIO 39/40 high); default "
+        "the machine's own");
     object_class_property_add_str(oc, "hal-file",
         gk_machine_get_hal_file, gk_machine_set_hal_file);
     object_class_property_set_description(oc, "hal-file",
