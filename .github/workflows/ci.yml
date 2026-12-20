@@ -2259,13 +2259,14 @@ jobs:
               -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
           fi
 
-      # --osd (OpenIPC/majestic#491) joins once a nightly carries the
-      # GK710x OSD and gk7102ca the majestic-fonts package.
-      - name: majestic, streams, snapshot
+      # --osd: the time and a text on every stream, drawn where majestic
+      # placed them, the time ticking (OpenIPC/majestic#491); nightlies
+      # carry the GK710x OSD and gk7102ca majestic-fonts since 20 Dec 2026.
+      - name: majestic, streams, snapshot, OSD
         timeout-minutes: 20
         run: >-
           bash qemu-boot/test-goke-majestic.sh
-          --work "$RUNNER_TEMP/majestic"
+          --work "$RUNNER_TEMP/majestic" --osd
 
   # The open FH8626V200 firmware (peterheinrich-zhaw/cleanFirmwarePoC, its
   # loader, U-Boot 2026.07 and Linux 6.18, OpenIPC/firmware#3149) from its

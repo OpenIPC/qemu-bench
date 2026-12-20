@@ -212,6 +212,7 @@ static const GkSoCConfig gk7101s_soc = {
     .kernel_mem_mb      = 50,
     .bsb_mb             = 4,
     .s_layout           = true,
+    .dsp_chip           = "gk7101s",
 };
 
 /* GK7102S: 64 MiB in the package; gk7101s.h gives it mem=36M bsbsize=2M. */
@@ -225,6 +226,7 @@ static const GkSoCConfig *gk7102s_config(void)
         c.ram_size_default = 64 * MiB;
         c.kernel_mem_mb = 36;
         c.bsb_mb = 2;
+        c.dsp_chip = "gk7102s";
     }
     return &c;
 }
@@ -823,8 +825,7 @@ static void goke_common_init(MachineState *machine, const GkSoCConfig *c)
          * vsync / last-pixel interrupts (61, 59) at the same rate.  The
          * crypto block only lets the firmware load finish.
          */
-        const char *chip = gms->chip ? gms->chip :
-            (machine->ram_size > 64 * MiB ? "gk7101s" : "gk7102s");
+        const char *chip = gms->chip ? gms->chip : c->dsp_chip;
 
         dev = qdev_new("gk-dsp");
         qdev_prop_set_string(dev, "chip",

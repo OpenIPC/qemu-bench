@@ -247,6 +247,8 @@ def test_dsp_identity(qt, chip, id0, strap):
           0x00474B37)
     check('GPIO 39 / 40 in (DIN_HIGH bits 7, 8)',
           (qt.readl(GPIO + 0x44) >> 7) & 3, 3 if strap else 0)
+    check('chip id word 0, its low byte by a byte read',
+          qt.readb(DSP + 0x10188), id0 & 0xFF)
     check('crypto DES done (+0x18)', qt.readl(CRYPTO + 0x18), 1)
     check('crypto AES done (+0x88)', qt.readl(CRYPTO + 0x88), 1)
 
@@ -512,6 +514,12 @@ def main():
     try:
         test_idc_ov9732(qt)
         test_dsp_identity(qt, 'gk7102s', 0x31303253, False)
+    finally:
+        qt.close()
+    # the machine's chip, not its RAM: -m does not make a GK7101S a GK7102S
+    qt = QTest(args.qemu, 'gk7101s,flash-file=%s' % path, ['-m', '64M'])
+    try:
+        test_dsp_identity(qt, 'gk7101s, -m 64M', 0x31303153, False)
     finally:
         qt.close()
     qt = QTest(args.qemu, 'gk7102s,flash-file=%s,chip=gk7102c-a' % path)

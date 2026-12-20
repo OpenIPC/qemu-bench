@@ -110,6 +110,8 @@ typedef struct GkSoCConfig {
     /* GK710xS: the VIC, timer, watchdog, IDC and GMAC models are mapped
      * through gk-remap in the S register layout. */
     bool        s_layout;
+    /* S die: the chip gk-dsp reports unless chip= names another. */
+    const char *dsp_chip;
 } GkSoCConfig;
 
 #endif /* HW_ARM_GOKE_H */

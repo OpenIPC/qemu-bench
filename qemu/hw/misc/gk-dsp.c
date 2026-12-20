@@ -599,18 +599,34 @@ static void gk_dsp_write(void *opaque, hwaddr off, uint64_t val,
         if (val == 0xF && !s->booted) {
             gk_dsp_boot(s);
         } else if (val == 0xF0) {
+            /*
+             * Stopped: nothing encodes until the ARM starts it again, and
+             * what it is shown goes with what it was drawing.  The cursors
+             * stay -- the descriptor and message positions, the command
+             * seq, each stream's session count: media.ko keeps its own
+             * copies of all of them across a DSP restart and never resets
+             * them, so they must go on where they were.
+             */
             s->booted = false;
             timer_del(&s->tick);
+            for (unsigned i = 0; i < STREAMS; i++) {
+                s->st[i].running = false;
+                s->st[i].osd_count = 0;
+            }
         }
     }
 }
 
+/* The HAL has byte and halfword accessors for every block: narrow and wide
+ * accesses are merged into, or split across, the 32-bit registers. */
 static const MemoryRegionOps gk_dsp_ops = {
     .read = gk_dsp_read,
     .write = gk_dsp_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
 };
 
 static void gk_dsp_reset(DeviceState *dev)

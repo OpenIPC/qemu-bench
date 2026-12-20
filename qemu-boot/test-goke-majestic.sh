@@ -8,9 +8,11 @@
 # for the DSP firmware and encodes what majestic asks for
 # (docs/goke-gk710x.md, "DSP").
 #
-# The NOR is laid out the OpenIPC way for an 8 MiB lite image: U-Boot at 0,
-# its env at 0x40000, the kernel at 0x50000, the SquashFS at 0x250000.  The
-# chip holds each 32-bit word byte-swapped, so the image is written so.
+# The NOR is laid out as OpenIPC's split release is flashed: U-Boot at 0, its
+# env at 0x40000, and firmware.bin from 0x50000 -- the uImage, padded to
+# 64 KiB, then the SquashFS, which the kernel finds after itself (mtdsplit;
+# general/scripts/post-image-split.sh in OpenIPC/firmware).  The chip holds
+# each 32-bit word byte-swapped, so the image is written so.
 #
 # What changes in the root: /etc/majestic.yaml, root's password (an
 # unclaimed camera streams nothing), a creditable seedrng seed (the machine
@@ -25,10 +27,11 @@
 #     on overlay 1, majestic lays each out on every stream and the DSP is
 #     told so (gk-dsp's debug log); a snapshot shows bright text inside
 #     each area majestic reports, against the same columns outside it (the
-#     moving bar of the test picture is in both); and the time's area
-#     text changes between two snapshots two seconds apart.  The image carries no font until
-#     OpenIPC/firmware adds majestic-fonts to gk7102ca, so --osd installs
-#     the firmware's own OpenIPCMono-Regular.ttf in the root first.
+#     moving bar of the test picture is in both); and the time's text
+#     changes between two snapshots two seconds apart.  gk7102ca carries
+#     the font (majestic-fonts) from the 20 Dec 2026 nightly; on an older
+#     image --osd installs the firmware's own OpenIPCMono-Regular.ttf in
+#     the root first.
 #
 #   bash qemu-boot/test-goke-majestic.sh [--majestic BIN] [--work DIR]
 #       [--qemu PATH] [--timeout SECS] [--osd] [--keep] [--shell]
@@ -122,12 +125,14 @@ python3 - "$WORK/nor.bin" "$WORK/u-boot.bin" "$WORK/uImage.$SOC" "$WORK/root.sq"
 import sys
 nor, uboot, kernel, root = sys.argv[1:5]
 img = bytearray(b'\xff' * (8 << 20))
-for path, off, room in ((uboot, 0, 256 << 10),
-                        (kernel, 0x50000, 2048 << 10),
-                        (root, 0x250000, 5120 << 10)):
-    data = open(path, 'rb').read()
-    assert len(data) <= room, path + ' does not fit'
-    img[off:off + len(data)] = data
+u, k, r = (open(p, 'rb').read() for p in (uboot, kernel, root))
+assert len(u) <= 256 << 10, 'U-Boot does not fit its 256 KiB'
+img[:len(u)] = u
+# firmware.bin: the uImage, then the SquashFS on the next 64 KiB
+at = 0x50000 + -(-len(k) // 0x10000) * 0x10000
+assert at + len(r) <= len(img), 'firmware.bin does not fit the 8 MiB NOR'
+img[0x50000:0x50000 + len(k)] = k
+img[at:at + len(r)] = r
 # the chip's own byte order: every 32-bit word swapped (gk-sflash.c)
 open(nor, 'wb').write(b''.join(bytes(img[i:i + 4])[::-1]
                                for i in range(0, len(img), 4)))

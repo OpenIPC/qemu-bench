@@ -51,8 +51,11 @@ static const MemoryRegionOps gk_crypto_ops = {
     .read = gk_crypto_read,
     .write = gk_crypto_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    /* the HAL's byte and halfword accessors, as on every block */
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
 };
 
 static void gk_crypto_reset(DeviceState *dev)
