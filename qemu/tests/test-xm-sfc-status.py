@@ -66,6 +66,9 @@ def main():
         reads_only = open(log).read()
         check('status write' not in reads_only, 'status reads are not logged')
 
+        wrsr(q, 0x01, 0x0200, 2)
+        check(rdsr(q, 0x05) == 0 and rdsr(q, 0x35) == 0x02,
+              'two-byte WRSR: SR1 from bits 7:0, SR2 from bits 15:8')
         wrsr(q, 0x01, 0x0000, 2)
         wrsr(q, 0x11, 0x00)
         q.writel(SFC + CMD, 0x98)

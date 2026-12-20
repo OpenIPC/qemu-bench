@@ -47,7 +47,8 @@
  *
  * Status registers, on both versions: 0x05/0x35/0x15 read SR1/SR2/SR3, and a
  * status write (v1 OP4, v2 OP4) with 0x01 (one or two bytes), 0x31 or 0x11
- * writes SR1(+SR2)/SR2/SR3. Every other OP4 opcode on v2 is a page program.
+ * writes SR1(+SR2)/SR2/SR3, SR1 from SRW bits 7:0 and SR2 from 15:8. Every
+ * other OP4 opcode on v2 is a page program.
  * With "wps" set the part powers up as Xiongmai bootloaders leave it:
  * SR3.WPS on, so protection comes from per-block lock bits, all locked at
  * power-up, and erases and programs are dropped as on silicon. 0x98 (v2 OP1
@@ -324,8 +325,8 @@ static void xm_sfc_write_reg(XmSfcState *s)
     switch (s->cmd) {
     case 0x01:
         if (s->bsel >= 1) {
-            s->sr1 = (s->srw >> 8) & 0xfc;
-            s->sr2 = s->srw & 0xff;
+            s->sr1 = s->srw & 0xfc;
+            s->sr2 = (s->srw >> 8) & 0xff;
         } else {
             s->sr1 = s->srw & 0xfc;
         }
