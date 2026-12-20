@@ -1273,6 +1273,27 @@ qemu-system-arm -M hi3518ev200,flash-file=$flash -nographic \
     -global hisi-fmc.page-program-us=700
 ```
 
+#### Register-window aliasing
+
+The HiFMC V100 in the Hi3516CV200, Hi3516CV300 and Hi3519V101 families
+has registers up to `FMC_VERSION` (0xbc) and decodes only the low address
+bits: its register block repeats every 0x200 bytes. On a Hi3516CV300 an
+OpenIPC U-Boot that wrote 0 to `FMC_DMA_SADDRH_D0` (0x200, a register only
+the later controllers have) zeroed `FMC_CFG` (0x1823 before, 0 after), and
+the next DMA never finished: `Error: Wait dma int finish timeout!`
+(fixed in OpenIPC/u-boot#387).
+
+`hisi-fmc.reg-window` (default `0`, every offset its own register) masks
+each register access to `offset & (reg-window - 1)`; the memory window is
+unaffected. These machines set it to `0x200`. The Hi3536DV100/CV100,
+Hi3521DV100/Hi3520DV400, Hi3521A/Hi3520DV300 and Hi3531A FMC has the same
+register map but no hardware observation of the wrap yet, and their
+released U-Boots write 0x200: they keep `0` until one is seen (`-global
+hisi-fmc.reg-window=0x200` tries it). The CV500/EV200/EV300 and later
+families, whose drivers program 0x200/0x210 as real registers, keep `0`.
+A DMA started in boot mode (`FMC_CFG` bit 0 clear) never
+signals done, so the zeroed `FMC_CFG` times out as on the camera.
+
 #### SPI-NAND flash boot (UBI/UBIFS)
 
 `hisi-fmc` also models a SPI-NAND chip (GigaDevice GD5F1GM7 by default:

@@ -35,8 +35,10 @@ with open(sys.argv[1], 'wb') as f:
 EOF
 
 # hi3516ev300: FMC at 0x10000000, DDR at 0x40000000.
+# FMC_CFG: SPI NAND selected | OP_MODE_NORMAL 0x1, without which DMA hangs.
 # FMC_OP: CMD1_EN 0x80 | ADDR_EN 0x40 | REG_OP_START 0x1
 printf '%s\n' \
+    "writel 0x10000000 0x3" \
     "writel 0x10000024 0x06" "writel 0x1000003c 0x81" \
     "writel 0x10000024 0xd8" "writel 0x1000002c 0x140" \
     "writel 0x1000003c 0xc1" \

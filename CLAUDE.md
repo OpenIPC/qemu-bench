@@ -865,6 +865,8 @@ in this order:
   knobs: `nand-file` (dual NOR+NAND boards), `nand-jedec`, `nand-oob-size`,
   `nor-wps-locked` (factory write-protected NOR, for recovery testing),
   `nand-onfi` (an ONFI parameter page in the SPI NAND's OTP page 1),
+  `reg-window` (register block repeats every N bytes; `fmc_reg_window` = 0x200
+  on the CV200/CV300/3519V101 families, see README),
   `flash-jedec`, `variant` (1 = `fmc100`/`lotus,fmc` shuffled register map).
   `hi3516av100`/`hi3516dv100` add `hisi-snfc100` (`hisi-fmc` variant 2:
   the HISNFC100 SPI NAND controller, registers 0x10040000, window

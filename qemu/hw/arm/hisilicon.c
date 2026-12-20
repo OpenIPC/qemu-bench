@@ -679,6 +679,7 @@ static const HisiSoCConfig hi3518ev100_soc = {
                                                                              \
     .fmc_ctrl_base      = 0x10010000,                                        \
     .fmc_mem_base       = 0x58000000,                                        \
+    .fmc_reg_window     = 0x200,                                             \
                                                                              \
     .gpio_base          = 0x20140000,                                        \
     .gpio_count         = 9,                                                 \
@@ -1055,6 +1056,7 @@ static const HisiSoCConfig hi3516cv300_soc = {
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
+    .fmc_reg_window     = 0x200,
 
     .gpio_base          = 0x12140000,
     .gpio_count         = 9,
@@ -1138,6 +1140,7 @@ static const HisiSoCConfig hi3516ev100_soc = {
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
+    .fmc_reg_window     = 0x200,
 
     .gpio_base          = 0x12140000,
     .gpio_count         = 9,
@@ -1631,6 +1634,7 @@ static const HisiSoCConfig hi3519v101_soc = {
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
+    .fmc_reg_window     = 0x200,
 
     .gpio_base          = 0x12140000,
     .gpio_count         = 17,               /* ports 0-14, phantom 15, port 16 */
@@ -1744,6 +1748,7 @@ static const HisiSoCConfig hi3516av200_soc = {
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x14000000,
+    .fmc_reg_window     = 0x200,
 
     .gpio_base          = 0x12140000,
     .gpio_count         = 17,
@@ -6502,6 +6507,10 @@ static void hisilicon_common_init(MachineState *machine,
          * Goke xmorca / GK7206).  Only the hisi-fmc model has this property. */
         if (c->fmc_variant && (!c->fmc_type || !strcmp(fmc_type, "hisi-fmc"))) {
             qdev_prop_set_uint32(fmc, "variant", c->fmc_variant);
+        }
+        if (c->fmc_reg_window && !strcmp(fmc_type, "hisi-fmc") &&
+            object_property_get_uint(OBJECT(fmc), "reg-window", NULL) == 0) {
+            qdev_prop_set_uint32(fmc, "reg-window", c->fmc_reg_window);
         }
         if (c->fmc_version && fmc_type && !strcmp(fmc_type, "hisi-sfc350")) {
             qdev_prop_set_uint32(fmc, "version", c->fmc_version);
