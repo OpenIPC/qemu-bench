@@ -250,6 +250,9 @@ kernel), so the twin boots a kernel built from the SDK, not the board's.
   `NAND_MEMORG(1, 2048, 128, 64, 2048)`), and a programmer's read keeps
   each page's spare area after its data, `oob-in-file=on`. The defaults
   are the AX620U board's MX35LF1GE4AB, 2048+64, flat file.
+  `onfi=on` puts an ONFI parameter page for that geometry in OTP page 1
+  (feature `B0` bit 6), for a part whose `id=` no table knows: the
+  unknown-part fallback of OpenIPC/u-boot#392.
 - The model has no DMA request line, so the devicetree drops spi4's
   `dmas`/`dma-names` and Linux moves the data by PIO.
 - `sensor=sc850sl,sensor-bus=0` attaches the catalogue's SC850SL (ID
