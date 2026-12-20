@@ -156,8 +156,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmIsp210State, GM_ISP210)
 #define R_RGB_GAIN0 0x098
 #define R_RGB_GAIN1 0x09C
 #define R_STA_CFG   0x100
+#define R_AF_CTRL   0x104
 #define R_AE_WIN    0x110
 #define R_AWB_WIN   0x140
+#define R_AF_WIN    0x180
 #define R_HIST_WIN  0x1F0
 #define R_BUF_AE    0x290
 #define R_BUF_AWB   0x298
@@ -168,6 +170,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmIsp210State, GM_ISP210)
 #define STA_AF      (1u << 8)
 #define STA_HIST    (1u << 12)
 #define RDY_HIST    (1u << 27)
+#define EN_STA_AEWB (1u << 16)
+#define EN_STA_AF   (1u << 17)
+#define EN_STA_HSTG (1u << 18)
+#define STA_EVENTS  16      /* AE 4, AWB 4, AF 7 rows, histogram 1 */
 
 #define GAIN_ONE    1024.0
 #define GRID_DIV    8
@@ -210,11 +216,21 @@ struct GmIsp210State {
     QEMUTimer *vsync_timer;
     QEMUTimer *start_timer;
     QEMUTimer *end_timer;
+    QEMUTimer *sta_timer;
     uint32_t regs[ISP_NREGS];
     uint32_t fps;
     uint32_t cmi_pending;   /* channels waiting for vertical blanking */
-    uint32_t pingpong;      /* bit 0 AE, bit 1 AWB: the buffer due next */
+    uint32_t pingpong;      /* bit 0 AE, 1 AWB, 2 AF: the buffer due next */
     uint64_t frames;
+    /*
+     * The frame's statistics, in the order their windows end: line,
+     * statistic and part (a window quarter or AF row), and how many parts
+     */
+    int64_t act_start, act_end;     /* the active lines, in ns */
+    uint32_t sta_n, sta_i, sta_skip;
+    uint16_t sta_line[STA_EVENTS];
+    uint8_t sta_kind[STA_EVENTS], sta_part[STA_EVENTS], sta_parts[STA_EVENTS];
+    bool sampled;                   /* the scene sampled for this frame */
 
     Object *sensor;
     HisiSceneState *scene;
@@ -516,7 +532,7 @@ static void isp_stats_awb(GmIsp210State *s)
     uint32_t cnt = s->regs[R_AWB_WIN / 4 + 2];
     int x0 = extract32(st, 0, 12), y0 = extract32(st, 16, 12);
     int w = extract32(sz, 0, 9), h = extract32(sz, 16, 9);
-    int nx = extract32(cnt, 0, 7), ny = extract32(cnt, 16, 8);
+    int nx = extract32(cnt, 0, 8), ny = extract32(cnt, 16, 7);
     int mode = extract32(cfg, 24, 2);
     uint32_t n = w * h / 2;
     g_autofree uint8_t *rec = NULL;
@@ -591,27 +607,186 @@ static void isp_stats_hist(GmIsp210State *s)
     isp_put_buf(s, R_BUF_HIST, (const uint8_t *)bins, sizeof(bins));
 }
 
-static void isp_stats(GmIsp210State *s)
-{
-    uint32_t mask = s->regs[R_MASK / 4];
+/*
+ * The statistics: each is done when the last line of its window has gone
+ * by, not at the frame's end, and says so on its own (isp_sta) -- per
+ * window quarter (AE, AWB) or AF row unless 0x100 / 0x104 ask for one
+ * interrupt for the whole window.  The TV-IP862IC's driver asks for that,
+ * with the AE window ending on line 712, AF's on 716 and the histogram's
+ * on the frame's last, and counts three isp_sta interrupts a frame.  The
+ * ready bits in 0x3E0 are per buffer and part; with the overwrite bit
+ * clear a buffer whose bits are still set is not written again.  The
+ * mask only keeps an event off the interrupt word.
+ */
+enum { STA_K_AE, STA_K_AWB, STA_K_AF, STA_K_HIST };
 
-    if ((mask & (STA_AE | STA_AWB | STA_AF | STA_HIST)) ==
-        (STA_AE | STA_AWB | STA_AF | STA_HIST) && !s->scene) {
+static const struct {
+    uint32_t event;         /* in the interrupt word */
+    int rdy;                /* first ready bit; buffer 1's follow its parts */
+    int rdy_parts;          /* ready bits per buffer */
+} sta_kinds[] = {
+    [STA_K_AE] = { STA_AE, 0, 4 },
+    [STA_K_AWB] = { STA_AWB, 8, 4 },
+    [STA_K_AF] = { STA_AF, 16, 5 },
+    [STA_K_HIST] = { STA_HIST, 27, 0 },
+};
+
+/* The line after which rows [0, n) of a window are done */
+static uint32_t isp_win_rows_end(uint32_t y0, uint32_t h, uint32_t gap,
+                                 uint32_t n)
+{
+    return y0 + n * h + (n ? (n - 1) * gap : 0);
+}
+
+static void isp_sta_add(GmIsp210State *s, int kind, uint32_t y0, uint32_t h,
+                        uint32_t gap, uint32_t rows, int parts,
+                        uint32_t lines)
+{
+    if (!rows || !h) {
         return;
     }
-    isp_sample(s);
-    if (!(mask & STA_AE)) {
-        isp_stats_ae(s);
+    parts = MIN(parts, (int)rows);
+    for (int p = 0; p < parts && s->sta_n < STA_EVENTS; p++) {
+        uint32_t end = isp_win_rows_end(y0, h, gap,
+                                        DIV_ROUND_UP(rows * (p + 1), parts));
+        int i = s->sta_n++;
+
+        /* in line order; a later statistic on the same line after */
+        while (i && s->sta_line[i - 1] > MIN(end, lines)) {
+            s->sta_line[i] = s->sta_line[i - 1];
+            s->sta_kind[i] = s->sta_kind[i - 1];
+            s->sta_part[i] = s->sta_part[i - 1];
+            s->sta_parts[i] = s->sta_parts[i - 1];
+            i--;
+        }
+        s->sta_line[i] = MIN(end, lines);
+        s->sta_kind[i] = kind;
+        s->sta_part[i] = p;
+        s->sta_parts[i] = parts;
     }
-    if (!(mask & STA_AWB)) {
-        isp_stats_awb(s);
+}
+
+static void isp_sta_arm(GmIsp210State *s)
+{
+    uint32_t lines = extract32(s->regs[R_ACT_SIZE / 4], 16, 12);
+
+    if (s->sta_i >= s->sta_n) {
+        timer_del(s->sta_timer);
+        return;
     }
-    if (!(mask & STA_HIST)) {
-        isp_stats_hist(s);
-        s->regs[R_STA_RDY / 4] |= RDY_HIST;
-        isp_event(s, STA_HIST);
+    lines = lines ? lines : 720;
+    timer_mod(s->sta_timer, s->act_start + (s->act_end - s->act_start) *
+              s->sta_line[s->sta_i] / lines);
+}
+
+/* At the frame's start: which statistics end where */
+static void isp_sta_plan(GmIsp210State *s)
+{
+    uint32_t en = s->regs[R_EN / 4], cfg = s->regs[R_STA_CFG / 4];
+    uint32_t af = s->regs[R_AF_CTRL / 4];
+    uint32_t lines = extract32(s->regs[R_ACT_SIZE / 4], 16, 12);
+    const uint32_t *r;
+
+    lines = lines ? lines : 720;
+    s->sta_n = s->sta_i = 0;
+    s->sta_skip = 0;
+    s->sampled = false;
+    if (en & EN_STA_AEWB) {
+        r = &s->regs[R_AE_WIN / 4];
+        isp_sta_add(s, STA_K_AE, extract32(r[0], 16, 12),
+                    extract32(r[1], 16, 9), extract32(r[3], 16, 6),
+                    extract32(r[2], 16, 6), cfg & (1u << 4) ? 1 : 4, lines);
+        r = &s->regs[R_AWB_WIN / 4];
+        isp_sta_add(s, STA_K_AWB, extract32(r[0], 16, 12),
+                    extract32(r[1], 16, 9), extract32(r[3], 16, 6),
+                    extract32(r[2], 16, 7), cfg & (1u << 20) ? 1 : 4, lines);
     }
-    isp_event(s, (STA_AE | STA_AWB | STA_AF) & ~mask);
+    if (en & EN_STA_AF) {
+        uint32_t rows;
+
+        r = &s->regs[R_AF_WIN / 4];
+        rows = extract32(r[2], 16, 3);
+        isp_sta_add(s, STA_K_AF, extract32(r[0], 16, 12),
+                    extract32(r[1], 16, 9), extract32(r[3], 16, 9), rows,
+                    af & (1u << 4) ? 1 : rows, lines);
+    }
+    if (en & EN_STA_HSTG) {
+        r = &s->regs[R_HIST_WIN / 4];
+        isp_sta_add(s, STA_K_HIST, extract32(r[0], 16, 12),
+                    extract32(r[1], 16, 12) ? extract32(r[1], 16, 12) : lines,
+                    0, 1, 1, lines);
+    }
+    isp_sta_arm(s);
+}
+
+/* A part of a statistic done: its data, ready bits and interrupt */
+static void isp_sta_part(GmIsp210State *s, int kind, int part, int parts)
+{
+    uint32_t cfg = s->regs[R_STA_CFG / 4];
+    bool overwrite[] = {
+        [STA_K_AE] = cfg & (1u << 5), [STA_K_AWB] = cfg & (1u << 21),
+        [STA_K_AF] = s->regs[R_AF_CTRL / 4] & (1u << 5),
+        [STA_K_HIST] = true,
+    };
+    int n = sta_kinds[kind].rdy_parts;
+    int buf = kind == STA_K_HIST ? 0 : (s->pingpong >> kind) & 1;
+    uint32_t mine = n ? ((1u << n) - 1) << (sta_kinds[kind].rdy + buf * n)
+                      : 1u << sta_kinds[kind].rdy;
+    bool last = part == parts - 1;
+
+    if (!part && !overwrite[kind] && (s->regs[R_STA_RDY / 4] & mine)) {
+        s->sta_skip |= 1u << kind;      /* its buffer is not read yet */
+    }
+    if (s->sta_skip & (1u << kind)) {
+        return;
+    }
+    if (last && !s->sampled) {
+        isp_sample(s);
+        s->sampled = true;
+    }
+    if (last) {
+        switch (kind) {
+        case STA_K_AE:
+            isp_stats_ae(s);
+            break;
+        case STA_K_AWB:
+            isp_stats_awb(s);
+            break;
+        case STA_K_AF:
+            s->pingpong ^= 1u << STA_K_AF;   /* no AF data modelled */
+            break;
+        case STA_K_HIST:
+            isp_stats_hist(s);
+            break;
+        }
+    }
+    /* a part's bit; one interrupt for the window, all of them */
+    if (n && parts > 1) {
+        int bits = MAX(kind == STA_K_AF ? 1 : n / parts, 1);
+        int at = MIN(part * bits, n - bits);    /* AF: 5 bits, 7 rows */
+
+        mine = ((1u << bits) - 1) << (sta_kinds[kind].rdy + buf * n + at);
+    }
+    s->regs[R_STA_RDY / 4] |= mine;
+    isp_event(s, sta_kinds[kind].event);
+}
+
+static void isp_sta_tick(void *opaque)
+{
+    GmIsp210State *s = opaque;
+    uint32_t line;
+
+    if (!(s->regs[R_EN / 4] & EN_RUN) || s->sta_i >= s->sta_n) {
+        return;
+    }
+    line = s->sta_line[s->sta_i];
+    while (s->sta_i < s->sta_n && s->sta_line[s->sta_i] == line) {
+        int i = s->sta_i++;
+
+        isp_sta_part(s, s->sta_kind[i], s->sta_part[i], s->sta_parts[i]);
+    }
+    isp_update(s);
+    isp_sta_arm(s);
 }
 
 /*
@@ -635,8 +810,10 @@ static void isp_vsync(void *opaque)
     }
     isp_event(s, INT_VSYNC);
     isp_update(s);
-    timer_mod(s->start_timer, now + MIN(lead, period / 10));
-    timer_mod(s->end_timer, now + period * 9 / 10);
+    s->act_start = now + MIN(lead, period / 10);
+    s->act_end = now + period * 9 / 10;
+    timer_mod(s->start_timer, s->act_start);
+    timer_mod(s->end_timer, s->act_end);
     timer_mod(s->vsync_timer, now + period);
 }
 
@@ -650,6 +827,7 @@ static void isp_frame_start(void *opaque)
     isp_count_frame(s, false);
     isp_event(s, INT_START);
     isp_update(s);
+    isp_sta_plan(s);
 }
 
 static void isp_frame_end(void *opaque)
@@ -668,7 +846,14 @@ static void isp_frame_end(void *opaque)
             isp_cmi_run(s, ch);
         }
     }
-    isp_stats(s);
+    /* statistics ending on the last line are its, and come first */
+    while (s->sta_i < s->sta_n) {
+        isp_sta_tick(s);
+    }
+    if (!s->sampled && s->scene) {
+        isp_sample(s);      /* the scene moves on with no statistics too */
+    }
+    s->sampled = false;
     isp_count_frame(s, true);
     isp_event(s, INT_END | INT_DONE);
     isp_update(s);
@@ -740,6 +925,8 @@ static void isp_reg_write(GmIsp210State *s, hwaddr addr, uint32_t val)
             timer_del(s->vsync_timer);
             timer_del(s->start_timer);
             timer_del(s->end_timer);
+            timer_del(s->sta_timer);
+            s->sta_n = s->sta_i = 0;
             pending = s->cmi_pending;
             s->cmi_pending = 0;
             for (int ch = 0; ch < CMI_NCH; ch++) {
@@ -848,6 +1035,9 @@ static void isp_reset(DeviceState *dev)
     timer_del(s->vsync_timer);
     timer_del(s->start_timer);
     timer_del(s->end_timer);
+    timer_del(s->sta_timer);
+    s->sta_n = s->sta_i = s->sta_skip = 0;
+    s->sampled = false;
     memset(s->regs, 0, sizeof(s->regs));
     for (int i = 0; i < ARRAY_SIZE(isp_reset_values); i++) {
         s->regs[isp_reset_values[i].addr / 4] = isp_reset_values[i].val;
@@ -886,11 +1076,12 @@ static void isp_realize(DeviceState *dev, Error **errp)
     s->vsync_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_vsync, s);
     s->start_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_frame_start, s);
     s->end_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_frame_end, s);
+    s->sta_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_sta_tick, s);
 }
 
 static const VMStateDescription vmstate_isp = {
     .name = TYPE_GM_ISP210,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmIsp210State, ISP_NREGS),
@@ -902,6 +1093,17 @@ static const VMStateDescription vmstate_isp = {
         VMSTATE_TIMER_PTR(vsync_timer, GmIsp210State),
         VMSTATE_TIMER_PTR(start_timer, GmIsp210State),
         VMSTATE_TIMER_PTR(end_timer, GmIsp210State),
+        VMSTATE_TIMER_PTR_V(sta_timer, GmIsp210State, 3),
+        VMSTATE_INT64_V(act_start, GmIsp210State, 3),
+        VMSTATE_INT64_V(act_end, GmIsp210State, 3),
+        VMSTATE_UINT32_V(sta_n, GmIsp210State, 3),
+        VMSTATE_UINT32_V(sta_i, GmIsp210State, 3),
+        VMSTATE_UINT32_V(sta_skip, GmIsp210State, 3),
+        VMSTATE_UINT16_ARRAY_V(sta_line, GmIsp210State, STA_EVENTS, 3),
+        VMSTATE_UINT8_ARRAY_V(sta_kind, GmIsp210State, STA_EVENTS, 3),
+        VMSTATE_UINT8_ARRAY_V(sta_part, GmIsp210State, STA_EVENTS, 3),
+        VMSTATE_UINT8_ARRAY_V(sta_parts, GmIsp210State, STA_EVENTS, 3),
+        VMSTATE_BOOL_V(sampled, GmIsp210State, 3),
         VMSTATE_END_OF_LIST()
     },
 };

@@ -696,10 +696,18 @@ gm-h264e.dump=DIR` save the encoded streams.
   reads, `0x80088010` (`hal_isp_init` masks `0xCFDF9111`, `dev_init`
   unmasks `0x4FD70000`, then the statistics enables), so frame done stays
   masked and fm never fires, as on the camera; misc and sta each fire
-  three times a frame there. Here sta fires once (the three statistics
-  come together: when each DMA finishes is not known) and misc about
-  twice (the emulated handler often takes VSYNC and the start, 0.37 ms
-  apart, in one go). 0x3D0 / 0x3D4 read the active window - 1 and the
+  three times a frame there. Each statistic is done when the last line of
+  its window has gone by, on its own sta interrupt (per window quarter or
+  AF row unless 0x100 / 0x104 ask for the whole window, as that driver
+  does: AE's window ends on line 712, AF's on 716, the histogram's on the
+  last), when 0x000 [18:16] has it on; the mask only keeps it off the
+  interrupt word. 0x3E0 has a ready bit per statistic, buffer and part;
+  with the overwrite bit clear a buffer whose bits are still set is not
+  written again. That driver overwrites and clears only the histogram's,
+  so 0x3E0 reads 0x03FFFFFF / 0x0BFFFFFF, as on the camera. Here misc fires
+  about twice a frame (the emulated handler often takes VSYNC and the
+  start, 0.37 ms apart, in one go) and sta about 3.6 times (AWB is not
+  frozen, so four sources, which end within a millisecond). 0x3D0 / 0x3D4 read the active window - 1 and the
   target size, 0x3D8 counts frames. The CMI is a command engine: per
   channel a list of `0x000F0000 | register`, value pairs in DRAM (list
   address >> 2 at 0x280 / 0x288 / 0x284), started by 0x004 and ended by a

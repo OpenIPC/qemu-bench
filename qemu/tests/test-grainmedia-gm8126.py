@@ -361,7 +361,8 @@ def test_isp(qt):
     st = qt.readl(ISP + 0x3E8)
     check('0x3E8: done, not the masked three', st & 0x80070000, 0x80000000)
     check('0x3E4: all four', qt.readl(ISP + 0x3E4) & 0x80070000, 0x80070000)
-    check('fm and sta (statistics) up, misc down', isp_lines(qt), (0, 1, 1))
+    check('fm up; misc masked, sta quiet (no statistics on)', isp_lines(qt),
+          (0, 0, 1))
     qt.writel(ISP + 0x3E8, st)
     check('written back, all down', isp_lines(qt), (0, 0, 0))
     qt.writel(ISP + 0x3E4, 0xFFFFFFFF)
@@ -372,11 +373,17 @@ def test_isp(qt):
           0x00070000)
     check('on misc', isp_lines(qt), (1, 0, 0))
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    # AE on, one row of windows: its statistics, on sta
+    qt.writel(ISP + 0x114, 16 | 16 << 16)
+    qt.writel(ISP + 0x118, 1 | 1 << 16)
+    qt.writel(ISP, 1 << 31 | 1 << 16)
     qt.writel(ISP + 0x3EC, 0xFFFFFFFE)
     qt.step(FRAME)
     check('AE statistics unmasked', qt.readl(ISP + 0x3E8) & 0x111, 1)
     check('on sta', isp_lines(qt)[1], 1)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.writel(ISP, 1 << 31)
 
     qt.writel(ISP + 0x3EC, 0x000F0000)
     lst = BUF
@@ -412,7 +419,7 @@ def test_isp(qt):
                    (0x3EC, ~(1 | 1 << 4 | 1 << 12) & 0xFFFFFFFF)):
         qt.writel(ISP + off, v)
     qt.writel(ISP + 0x08, 0x1F000000)
-    qt.writel(ISP, 1 << 31)
+    qt.writel(ISP, 1 << 31 | 7 << 16)   # AE/AWB, AF and histogram on
     qt.step(2 * FRAME)          # the first frame ends 1.9 periods in
     check('AE ping-pong: the first buffer first',
           (qt.readl(ae) > 0, qt.readl(ae + 0x800)), (True, 0))
@@ -435,6 +442,30 @@ def test_isp(qt):
     bins = struct.unpack('<64I', qt.read(hist + 4, 256))
     check('every pixel in Y bin 70 / 4', (bins[17], sum(bins)),
           (1280 * 720, 1280 * 720))
+    # 0x3E0: a bit per buffer and part, AE in halves (2 rows, per-quarter
+    # style), AWB whole (1 row), set until written 1
+    check('ready: both AE and both AWB buffers, and the histogram',
+          qt.readl(ISP + 0x3E0) & 0x0800FFFF, 0x0800FFFF)
+    # overwrite off: AE's buffer 0 is not written again while its bits stay
+    seq = qt.readl(ae)
+    qt.step(FRAME)
+    check('AE buffer 0 still unread: kept', qt.readl(ae), seq)
+    qt.writel(ISP + 0x3E0, 0xF)
+    qt.step(2 * FRAME)
+    check('...written again once its bits are cleared', qt.readl(ae) > seq,
+          True)
+    # each statistic when its window ends: AE (lines 0-71) long before the
+    # histogram (the whole frame), which comes with the frame's end
+    qt.writel(ISP, 0)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.writel(ISP, 1 << 31 | 7 << 16)
+    qt.step(FRAME * 33 // 34 + 5000000)  # a period in, and 5 ms
+    st = qt.readl(ISP + 0x3E8)
+    check('5 ms into the frame: AE, not the histogram', st & 0x1001, 1)
+    qt.step(28000000)
+    check('at its end the histogram', qt.readl(ISP + 0x3E8) & 0x1001,
+          0x1001)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
     qt.writel(ISP + 0x3E0, 0xF0000000)
     qt.writel(ISP, 0)
