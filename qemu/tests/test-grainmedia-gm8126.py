@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location(
@@ -361,7 +362,8 @@ def test_isp(qt):
     st = qt.readl(ISP + 0x3E8)
     check('0x3E8: done, not the masked three', st & 0x80070000, 0x80000000)
     check('0x3E4: all four', qt.readl(ISP + 0x3E4) & 0x80070000, 0x80070000)
-    check('fm and sta (statistics) up, misc down', isp_lines(qt), (0, 1, 1))
+    check('fm up; misc masked, sta quiet (no statistics on)', isp_lines(qt),
+          (0, 0, 1))
     qt.writel(ISP + 0x3E8, st)
     check('written back, all down', isp_lines(qt), (0, 0, 0))
     qt.writel(ISP + 0x3E4, 0xFFFFFFFF)
@@ -372,11 +374,17 @@ def test_isp(qt):
           0x00070000)
     check('on misc', isp_lines(qt), (1, 0, 0))
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    # AE on, one row of windows: its statistics, on sta
+    qt.writel(ISP + 0x114, 16 | 16 << 16)
+    qt.writel(ISP + 0x118, 1 | 1 << 16)
+    qt.writel(ISP, 1 << 31 | 1 << 16)
     qt.writel(ISP + 0x3EC, 0xFFFFFFFE)
     qt.step(FRAME)
     check('AE statistics unmasked', qt.readl(ISP + 0x3E8) & 0x111, 1)
     check('on sta', isp_lines(qt)[1], 1)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.writel(ISP, 1 << 31)
 
     qt.writel(ISP + 0x3EC, 0x000F0000)
     lst = BUF
@@ -412,7 +420,7 @@ def test_isp(qt):
                    (0x3EC, ~(1 | 1 << 4 | 1 << 12) & 0xFFFFFFFF)):
         qt.writel(ISP + off, v)
     qt.writel(ISP + 0x08, 0x1F000000)
-    qt.writel(ISP, 1 << 31)
+    qt.writel(ISP, 1 << 31 | 7 << 16)   # AE/AWB, AF and histogram on
     qt.step(2 * FRAME)          # the first frame ends 1.9 periods in
     check('AE ping-pong: the first buffer first',
           (qt.readl(ae) > 0, qt.readl(ae + 0x800)), (True, 0))
@@ -435,6 +443,30 @@ def test_isp(qt):
     bins = struct.unpack('<64I', qt.read(hist + 4, 256))
     check('every pixel in Y bin 70 / 4', (bins[17], sum(bins)),
           (1280 * 720, 1280 * 720))
+    # 0x3E0: a bit per buffer and part, AE in halves (2 rows, per-quarter
+    # style), AWB whole (1 row), set until written 1
+    check('ready: both AE and both AWB buffers, and the histogram',
+          qt.readl(ISP + 0x3E0) & 0x0800FFFF, 0x0800FFFF)
+    # overwrite off: AE's buffer 0 is not written again while its bits stay
+    seq = qt.readl(ae)
+    qt.step(FRAME)
+    check('AE buffer 0 still unread: kept', qt.readl(ae), seq)
+    qt.writel(ISP + 0x3E0, 0xF)
+    qt.step(2 * FRAME)
+    check('...written again once its bits are cleared', qt.readl(ae) > seq,
+          True)
+    # each statistic when its window ends: AE (lines 0-71) long before the
+    # histogram (the whole frame), which comes with the frame's end
+    qt.writel(ISP, 0)
+    qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.writel(ISP, 1 << 31 | 7 << 16)
+    qt.step(FRAME * 33 // 34 + 5000000)  # a period in, and 5 ms
+    st = qt.readl(ISP + 0x3E8)
+    check('5 ms into the frame: AE, not the histogram', st & 0x1001, 1)
+    qt.step(28000000)
+    check('at its end the histogram', qt.readl(ISP + 0x3E8) & 0x1001,
+          0x1001)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
     qt.writel(ISP + 0x3E0, 0xF0000000)
     qt.writel(ISP, 0)
@@ -477,6 +509,78 @@ def test_isp(qt):
           (qt.readl(ISP + 0x4904), qt.readl(ISP + 0x4944)), (0x887F, 0x887F))
     check('...0x4900 as it was', qt.readl(ISP + 0x4900), 0x00084210)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+
+
+def hmp(path, line):
+    """One human-monitor command over a unix socket; its output"""
+    m = socket.socket(socket.AF_UNIX)
+    m.settimeout(30)
+    m.connect(path)
+
+    def prompt():
+        buf = b''
+        while not buf.endswith(b'(qemu) '):
+            got = m.recv(65536)
+            if not got:     # QEMU went away: fail, do not spin
+                raise RuntimeError('monitor closed: QEMU exited')
+            buf += got
+        return buf
+
+    prompt()
+    m.sendall(line.encode() + b'\n')
+    out = prompt()
+    m.close()
+    return out.decode(errors='replace')
+
+
+def test_isp_migration(qemu, tmp):
+    """A frame saved between its AE (early) and its histogram (the last
+    line), and loaded: the histogram comes from the frame's own sample"""
+    print('gm-isp210 migration mid-frame')
+    hist = BUF + 0x2000
+    state = os.path.join(tmp, 'isp-state')
+    mons = [os.path.join(tmp, 'mon%d' % i) for i in (0, 1)]
+    setup = ((0x100, 1 << 8 | 1 << 10 | 1 << 4), (0x110, 0),
+             (0x114, 64 | 36 << 16), (0x118, 2 | 2 << 16),
+             (0x1F0, 0), (0x1F4, 1280 | 720 << 16), (0x2AC, hist >> 2),
+             (0x3EC, ~(1 | 1 << 12) & 0xFFFFFFFF))
+    qt = QTest(qemu, 'gm8126', ('-monitor',
+                                'unix:%s,server,nowait' % mons[0]))
+    try:
+        qt.write(hist, bytes(0x200))
+        for off, v in setup:
+            qt.writel(ISP + off, v)
+        qt.writel(ISP, 1 << 31 | 1 << 16 | 1 << 18)
+        saved_at = int(qt.cmd('clock_set %d' %
+                              (FRAME * 33 // 34 + 10000000)).split()[1])
+        # AE done, the frame not
+        check('saved after AE, before the histogram',
+              qt.readl(ISP + 0x3E8) & 0x1001, 1)
+        hmp(mons[0], 'stop')
+        # file:, not exec:cat -- a child holding the qtest socket would
+        # keep a crashed QEMU's step from ever returning
+        hmp(mons[0], 'migrate "file:%s"' % state)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'gm8126', ('-monitor',
+                                'unix:%s,server,nowait' % mons[1],
+                                '-incoming', 'file:%s' % state))
+    try:
+        for _ in range(200):        # 'paused (inmigrate)' until loaded
+            st = hmp(mons[1], 'info status')
+            if 'paused' in st and 'inmigrate' not in st:
+                break
+            time.sleep(0.05)
+        hmp(mons[1], 'cont')
+        # qtest's clock starts again at 0; the timers carry the saved time
+        qt.cmd('clock_set %d' % saved_at)
+        qt.step(25000000)
+        bins = struct.unpack('<64I', qt.read(hist + 4, 256))
+        check('loaded: the histogram at the frame end, of that frame',
+              (qt.readl(ISP + 0x3E8) & 0x1000, bins[17], sum(bins)),
+              (0x1000, 1280 * 720, 1280 * 720))
+    finally:
+        qt.close()
 
 
 def picture(t):
@@ -718,6 +822,7 @@ def main():
         test_capture_stall(args.qemu, path)
         test_ov9710(args.qemu, path)
         test_mac(args.qemu)
+        test_isp_migration(args.qemu, tmp)
         print('migration')
         state = os.path.join(tmp, 'state')
         base = [args.qemu, '-M', machine, '-display', 'none', '-nodefaults',
