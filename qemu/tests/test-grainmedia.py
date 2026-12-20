@@ -144,7 +144,10 @@ class QTest:
         self.f.write(line + '\n')
         self.f.flush()
         while True:
-            r = self.f.readline().strip()
+            line = self.f.readline()
+            if not line:            # QEMU went away (a crash): no hang
+                raise RuntimeError('QEMU exited (%s)' % self.proc.poll())
+            r = line.strip()
             if r.startswith(('OK', 'FAIL', 'ERR')):
                 return r
 

@@ -38,6 +38,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 spec = importlib.util.spec_from_file_location(
@@ -510,6 +511,78 @@ def test_isp(qt):
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
 
 
+def hmp(path, line):
+    """One human-monitor command over a unix socket; its output"""
+    m = socket.socket(socket.AF_UNIX)
+    m.settimeout(30)
+    m.connect(path)
+
+    def prompt():
+        buf = b''
+        while not buf.endswith(b'(qemu) '):
+            got = m.recv(65536)
+            if not got:     # QEMU went away: fail, do not spin
+                raise RuntimeError('monitor closed: QEMU exited')
+            buf += got
+        return buf
+
+    prompt()
+    m.sendall(line.encode() + b'\n')
+    out = prompt()
+    m.close()
+    return out.decode(errors='replace')
+
+
+def test_isp_migration(qemu, tmp):
+    """A frame saved between its AE (early) and its histogram (the last
+    line), and loaded: the histogram comes from the frame's own sample"""
+    print('gm-isp210 migration mid-frame')
+    hist = BUF + 0x2000
+    state = os.path.join(tmp, 'isp-state')
+    mons = [os.path.join(tmp, 'mon%d' % i) for i in (0, 1)]
+    setup = ((0x100, 1 << 8 | 1 << 10 | 1 << 4), (0x110, 0),
+             (0x114, 64 | 36 << 16), (0x118, 2 | 2 << 16),
+             (0x1F0, 0), (0x1F4, 1280 | 720 << 16), (0x2AC, hist >> 2),
+             (0x3EC, ~(1 | 1 << 12) & 0xFFFFFFFF))
+    qt = QTest(qemu, 'gm8126', ('-monitor',
+                                'unix:%s,server,nowait' % mons[0]))
+    try:
+        qt.write(hist, bytes(0x200))
+        for off, v in setup:
+            qt.writel(ISP + off, v)
+        qt.writel(ISP, 1 << 31 | 1 << 16 | 1 << 18)
+        saved_at = int(qt.cmd('clock_set %d' %
+                              (FRAME * 33 // 34 + 10000000)).split()[1])
+        # AE done, the frame not
+        check('saved after AE, before the histogram',
+              qt.readl(ISP + 0x3E8) & 0x1001, 1)
+        hmp(mons[0], 'stop')
+        # file:, not exec:cat -- a child holding the qtest socket would
+        # keep a crashed QEMU's step from ever returning
+        hmp(mons[0], 'migrate "file:%s"' % state)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'gm8126', ('-monitor',
+                                'unix:%s,server,nowait' % mons[1],
+                                '-incoming', 'file:%s' % state))
+    try:
+        for _ in range(200):        # 'paused (inmigrate)' until loaded
+            st = hmp(mons[1], 'info status')
+            if 'paused' in st and 'inmigrate' not in st:
+                break
+            time.sleep(0.05)
+        hmp(mons[1], 'cont')
+        # qtest's clock starts again at 0; the timers carry the saved time
+        qt.cmd('clock_set %d' % saved_at)
+        qt.step(25000000)
+        bins = struct.unpack('<64I', qt.read(hist + 4, 256))
+        check('loaded: the histogram at the frame end, of that frame',
+              (qt.readl(ISP + 0x3E8) & 0x1000, bins[17], sum(bins)),
+              (0x1000, 1280 * 720, 1280 * 720))
+    finally:
+        qt.close()
+
+
 def picture(t):
     """packed UYVY with detail and a block that moves"""
     out = bytearray()
@@ -749,6 +822,7 @@ def main():
         test_capture_stall(args.qemu, path)
         test_ov9710(args.qemu, path)
         test_mac(args.qemu)
+        test_isp_migration(args.qemu, tmp)
         print('migration')
         state = os.path.join(tmp, 'state')
         base = [args.qemu, '-M', machine, '-display', 'none', '-nodefaults',

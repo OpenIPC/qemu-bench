@@ -236,7 +236,8 @@ struct GmIsp210State {
     HisiSceneState *scene;
     ImageSensorExposure expo;   /* written, for the next frame */
     uint8_t *grid;              /* the frame's samples, 8-bit R G B */
-    int gw, gh, fw, fh;
+    uint32_t grid_len;
+    int32_t gw, gh, fw, fh;
 };
 
 static void isp_update(GmIsp210State *s)
@@ -377,6 +378,7 @@ static void isp_sample(GmIsp210State *s)
     s->gh = DIV_ROUND_UP(s->fh, GRID_DIV);
     n = s->gw * s->gh;
     s->grid = g_renew(uint8_t, s->grid, (size_t)n * 3);
+    s->grid_len = n * 3;
 
     g[0] = isp_gain(s->regs[R_RAW_GAIN0 / 4]);
     g[1] = (isp_gain(s->regs[R_RAW_GAIN1 / 4]) +
@@ -522,7 +524,6 @@ static void isp_stats_ae(GmIsp210State *s)
     }
     isp_put_buf(s, R_BUF_AE + 4 * (s->pingpong & 1), rec,
                 (size_t)nx * ny * 12);
-    s->pingpong ^= 1;
 }
 
 static void isp_stats_awb(GmIsp210State *s)
@@ -574,7 +575,6 @@ static void isp_stats_awb(GmIsp210State *s)
     }
     isp_put_buf(s, R_BUF_AWB + 4 * (s->pingpong >> 1 & 1), rec,
                 (size_t)nx * ny * 12);
-    s->pingpong ^= 2;
 }
 
 static void isp_stats_hist(GmIsp210State *s)
@@ -640,9 +640,10 @@ static uint32_t isp_win_rows_end(uint32_t y0, uint32_t h, uint32_t gap,
 
 static void isp_sta_add(GmIsp210State *s, int kind, uint32_t y0, uint32_t h,
                         uint32_t gap, uint32_t rows, int parts,
-                        uint32_t lines)
+                        uint32_t lines, bool has_cols)
 {
-    if (!rows || !h) {
+    /* a window with no rows, columns or size yields nothing */
+    if (!rows || !h || !has_cols) {
         return;
     }
     parts = MIN(parts, (int)rows);
@@ -695,11 +696,13 @@ static void isp_sta_plan(GmIsp210State *s)
         r = &s->regs[R_AE_WIN / 4];
         isp_sta_add(s, STA_K_AE, extract32(r[0], 16, 12),
                     extract32(r[1], 16, 9), extract32(r[3], 16, 6),
-                    extract32(r[2], 16, 6), cfg & (1u << 4) ? 1 : 4, lines);
+                    extract32(r[2], 16, 6), cfg & (1u << 4) ? 1 : 4, lines,
+                    extract32(r[1], 0, 9) && extract32(r[2], 0, 6));
         r = &s->regs[R_AWB_WIN / 4];
         isp_sta_add(s, STA_K_AWB, extract32(r[0], 16, 12),
                     extract32(r[1], 16, 9), extract32(r[3], 16, 6),
-                    extract32(r[2], 16, 7), cfg & (1u << 20) ? 1 : 4, lines);
+                    extract32(r[2], 16, 7), cfg & (1u << 20) ? 1 : 4, lines,
+                    extract32(r[1], 0, 9) && extract32(r[2], 0, 8));
     }
     if (en & EN_STA_AF) {
         uint32_t rows;
@@ -708,13 +711,14 @@ static void isp_sta_plan(GmIsp210State *s)
         rows = extract32(r[2], 16, 3);
         isp_sta_add(s, STA_K_AF, extract32(r[0], 16, 12),
                     extract32(r[1], 16, 9), extract32(r[3], 16, 9), rows,
-                    af & (1u << 4) ? 1 : rows, lines);
+                    af & (1u << 4) ? 1 : rows, lines,
+                    extract32(r[1], 0, 9) && extract32(r[2], 0, 3));
     }
     if (en & EN_STA_HSTG) {
         r = &s->regs[R_HIST_WIN / 4];
         isp_sta_add(s, STA_K_HIST, extract32(r[0], 16, 12),
                     extract32(r[1], 16, 12) ? extract32(r[1], 16, 12) : lines,
-                    0, 1, 1, lines);
+                    0, 1, 1, lines, true);
     }
     isp_sta_arm(s);
 }
@@ -740,11 +744,17 @@ static void isp_sta_part(GmIsp210State *s, int kind, int part, int parts)
     if (s->sta_skip & (1u << kind)) {
         return;
     }
-    if (last && !s->sampled) {
-        isp_sample(s);
-        s->sampled = true;
-    }
-    if (last) {
+    /*
+     * The window's records go to its buffer before its first part is told
+     * ready, from the frame's sample (isp_frame_start); the buffers swap
+     * once the whole window is done. AF records are not modelled: its
+     * buffer keeps what it had, as before the ready bits were
+     */
+    if (!part) {
+        if (!s->sampled) {
+            isp_sample(s);      /* a frame begun on an older model */
+            s->sampled = true;
+        }
         switch (kind) {
         case STA_K_AE:
             isp_stats_ae(s);
@@ -752,13 +762,13 @@ static void isp_sta_part(GmIsp210State *s, int kind, int part, int parts)
         case STA_K_AWB:
             isp_stats_awb(s);
             break;
-        case STA_K_AF:
-            s->pingpong ^= 1u << STA_K_AF;   /* no AF data modelled */
-            break;
         case STA_K_HIST:
             isp_stats_hist(s);
             break;
         }
+    }
+    if (last && kind != STA_K_HIST) {
+        s->pingpong ^= 1u << kind;
     }
     /* a part's bit; one interrupt for the window, all of them */
     if (n && parts > 1) {
@@ -828,6 +838,14 @@ static void isp_frame_start(void *opaque)
     isp_event(s, INT_START);
     isp_update(s);
     isp_sta_plan(s);
+    /*
+     * One sample a frame, as it starts: the exposure the sensor latches
+     * for it, the scene's next step; every statistic the frame has reads it
+     */
+    if (s->sta_n || s->scene) {
+        isp_sample(s);
+        s->sampled = true;
+    }
 }
 
 static void isp_frame_end(void *opaque)
@@ -849,9 +867,6 @@ static void isp_frame_end(void *opaque)
     /* statistics ending on the last line are its, and come first */
     while (s->sta_i < s->sta_n) {
         isp_sta_tick(s);
-    }
-    if (!s->sampled && s->scene) {
-        isp_sample(s);      /* the scene moves on with no statistics too */
     }
     s->sampled = false;
     isp_count_frame(s, true);
@@ -1079,10 +1094,26 @@ static void isp_realize(DeviceState *dev, Error **errp)
     s->sta_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, isp_sta_tick, s);
 }
 
+/*
+ * A version 2 stream has no statistics plan: one for the frame it may be
+ * in, all of it drained at the frame's end, as that model did
+ */
+static int isp_post_load(void *opaque, int version_id)
+{
+    GmIsp210State *s = opaque;
+
+    if (version_id < 3 && (s->regs[R_EN / 4] & EN_RUN)) {
+        isp_sta_plan(s);
+        timer_del(s->sta_timer);
+    }
+    return 0;
+}
+
 static const VMStateDescription vmstate_isp = {
     .name = TYPE_GM_ISP210,
     .version_id = 3,
     .minimum_version_id = 2,
+    .post_load = isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, GmIsp210State, ISP_NREGS),
         VMSTATE_UINT32(cmi_pending, GmIsp210State),
@@ -1104,6 +1135,12 @@ static const VMStateDescription vmstate_isp = {
         VMSTATE_UINT8_ARRAY_V(sta_part, GmIsp210State, STA_EVENTS, 3),
         VMSTATE_UINT8_ARRAY_V(sta_parts, GmIsp210State, STA_EVENTS, 3),
         VMSTATE_BOOL_V(sampled, GmIsp210State, 3),
+        VMSTATE_INT32_V(gw, GmIsp210State, 3),
+        VMSTATE_INT32_V(gh, GmIsp210State, 3),
+        VMSTATE_INT32_V(fw, GmIsp210State, 3),
+        VMSTATE_INT32_V(fh, GmIsp210State, 3),
+        VMSTATE_UINT32_V(grid_len, GmIsp210State, 3),
+        VMSTATE_VBUFFER_ALLOC_UINT32(grid, GmIsp210State, 3, NULL, grid_len),
         VMSTATE_END_OF_LIST()
     },
 };
