@@ -403,6 +403,7 @@ static void sstar_cmdq_write(void *opaque, hwaddr off, uint64_t val,
     case R_START_LO: case R_START_HI:
         e->regs[reg] = (e->regs[reg] & ~mask) | (v & mask);
         e->rptr = eng32(e, R_START_LO) << 4;
+        e->wait = 0;
         e->regs[R_RPTR_LO] = (e->rptr >> 4) & 0xFFFF;
         e->regs[R_RPTR_HI] = e->rptr >> 20;
         return;
@@ -424,6 +425,9 @@ static void sstar_cmdq_write(void *opaque, hwaddr off, uint64_t val,
             break;
         }
         return;
+    }
+    if (reg == R_CTRL_HI && !(e->regs[reg] & 1)) {
+        e->wait = 0;
     }
     switch (reg) {
     case R_WPTR_LO:
@@ -494,7 +498,18 @@ static void sstar_cmdq_init(Object *obj)
     }
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq1);
-    sstar_cmdq_dev = s;
+}
+
+static void sstar_cmdq_realize(DeviceState *dev, Error **errp)
+{
+    sstar_cmdq_dev = SSTAR_CMDQ(dev);
+}
+
+static void sstar_cmdq_unrealize(DeviceState *dev)
+{
+    if (sstar_cmdq_dev == SSTAR_CMDQ(dev)) {
+        sstar_cmdq_dev = NULL;
+    }
 }
 
 static const Property sstar_cmdq_props[] = {
@@ -538,6 +553,8 @@ static void sstar_cmdq_class_init(ObjectClass *oc, const void *data)
     device_class_set_legacy_reset(dc, sstar_cmdq_reset);
     device_class_set_props(dc, sstar_cmdq_props);
     dc->vmsd = &vmstate_sstar_cmdq;
+    dc->realize = sstar_cmdq_realize;
+    dc->unrealize = sstar_cmdq_unrealize;
 }
 
 static const TypeInfo sstar_cmdq_info = {

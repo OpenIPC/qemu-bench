@@ -266,12 +266,13 @@ static const Property sstar_isp_props[] = {
 
 static const VMStateDescription vmstate_sstar_isp = {
     .name = TYPE_SSTAR_ISP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarIspState, ISP_REGS),
         VMSTATE_UINT32(frames, SstarIspState),
         VMSTATE_TIMER_PTR(frame, SstarIspState),
+        VMSTATE_TIMER_PTR(frame_end, SstarIspState),
         VMSTATE_END_OF_LIST()
     }
 };
