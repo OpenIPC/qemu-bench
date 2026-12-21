@@ -5,13 +5,16 @@
  *   0x04 argument   0x08-0x14 response   0x1C data control (3:0 block
  *   size log2, 4 write, 5 DMA, 6 enable)   0x24 data length   0x28 status
  *   0x2C clear   0x30 interrupt mask   0x3C bus width (bit 3: 4 bits can)
- *   0x40 data window   0x44 feature (the FIFO's depth in words)
+ *   0x40 data window   0x44 interrupt response time (0x42 from reset)
+ *   0x9C feature (bits 7:0 the FIFO's depth in words, 0x110 on the GM8126)
  *
  * Data is moved by the CPU, 64 bytes each time status bit 9 (read) or 8
  * (write) says the FIFO wants it, or by the DMA controller, which "dma-req"
- * paces. Status bit 11 is a card in the slot: the polarity of a micro-SD
- * slot, what r-nz9qyrtg's firmware loads the vendor driver for. Bit 17,
- * DAT0 idle, always reads set.
+ * paces. Status bit 11 is the card-detect pin, whose sense is the board's:
+ * the vendor driver takes it as a load parameter, is_micro. With is_micro=1
+ * (r-nz9qyrtg) a card sets the bit, which "cd-high" models, the default;
+ * without it (the TV-IP862IC, ipctool#321) a card clears it, cd-high=off.
+ * Bit 17, DAT0 idle, always reads set.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -21,6 +24,7 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sd/sd.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -46,7 +50,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmSdc010State, GM_SDC010)
 #define R_MASK      0x30
 #define R_BUSW      0x3C
 #define R_DATA      0x40
-#define R_FEATURE   0x44
+#define R_RSPTIME   0x44
+#define R_FEATURE   0x9C
 
 #define CMD_RSP     (1u << 6)
 #define CMD_LONG    (1u << 7)
@@ -81,6 +86,7 @@ struct GmSdc010State {
     uint32_t left;              /* bytes of the data phase to come */
     uint32_t moved;
     bool running;               /* the command has started the data phase */
+    bool cd_high;               /* a card sets status bit 11 */
 };
 
 static void sdc_update(GmSdc010State *s)
@@ -156,12 +162,12 @@ static uint64_t sdc_read(void *opaque, hwaddr off, unsigned size)
     switch (off) {
     case R_STATUS:
         return s->regs[R_STATUS / 4] | ST_DAT0 |
-               (sdbus_get_inserted(&s->sdbus) ? ST_CARD : 0) |
+               (sdbus_get_inserted(&s->sdbus) == s->cd_high ? ST_CARD : 0) |
                (sdbus_get_readonly(&s->sdbus) ? ST_WP : 0);
     case R_BUSW:
         return s->regs[R_BUSW / 4] | (1u << 3);
     case R_FEATURE:
-        return SDC_FIFO / 4;
+        return 0x100 | SDC_FIFO / 4;
     case R_DATA:
         if (!s->running || !s->left || (s->regs[R_DCR / 4] & DCR_WRITE)) {
             return 0;
@@ -245,6 +251,7 @@ static void sdc_reset(DeviceState *dev)
     GmSdc010State *s = GM_SDC010(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
+    s->regs[R_RSPTIME / 4] = 0x42;
     s->left = s->moved = 0;
     s->running = false;
     sdc_update(s);
@@ -275,6 +282,10 @@ static const VMStateDescription vmstate_sdc = {
     }
 };
 
+static const Property sdc_props[] = {
+    DEFINE_PROP_BOOL("cd-high", GmSdc010State, cd_high, true),
+};
+
 static void sdc_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
@@ -282,6 +293,7 @@ static void sdc_class_init(ObjectClass *oc, const void *data)
     dc->realize = sdc_realize;
     device_class_set_legacy_reset(dc, sdc_reset);
     dc->vmsd = &vmstate_sdc;
+    device_class_set_props(dc, sdc_props);
 }
 
 static void sdc_bus_class_init(ObjectClass *oc, const void *data)

@@ -640,7 +640,7 @@ gm-h264e.dump=DIR` save the encoded streams.
 | `0x92400000` | FTSCAL010 | `gm-scal010` | 12 |
 | `0x92500000` | FTMAC110 | `gm-ftmac110` | 3 |
 | `0x92600000` | FTDMAC020 1.21, REVISION / FEATURE at 0x30 / 0x34 (SSP0 RX / TX: lines 0 / 1, SSP2: 4 / 5) | `gm-dmac` `id-offset=0x30` | 1 |
-| `0x92800000` | FTSDC010, a micro-SD slot | `gm-sdc010` | 15 |
+| `0x92800000` | FTSDC010, the SD slot | `gm-sdc010` | 15 |
 | `0x94000000` / `0x94100000` | MCP200 H.264 / its wrapper | `gm-h264e` `mcp200=on` | 29 |
 | `0x94300000` | MCP100 local memory, +0x8000 mailbox, +0x20000 registers | RAM, `gm-mcp100` | 31 |
 | `0x98200000` | FTSSP010, the NOR; select GPIO0 pin 14 | `gm-ssp-spi` | 6 |
@@ -679,8 +679,14 @@ gm-h264e.dump=DIR` save the encoded streams.
   30 MHz / (PMU 0x78[23:18] + 1), 16 from reset.
 - **Clock gates** (PMU 0x38 / 0x3C, 1 = stopped): a gated block answers
   nothing. Watchdog, I2C, SDC, DMAC, Ethernet, GPIO, SSP0, RTC, ADC, scaler.
-- **SD**: `-drive if=sd,format=raw,file=...` is a card in the micro-SD
-  slot, through PIO (FIFO threshold status) or the DMA controller's line 6.
+- **SD**: `-drive if=sd,format=raw,file=...` is a card in the slot,
+  through PIO (FIFO threshold status) or the DMA controller's line 6. The
+  FIFO's depth is in 0x9C (0x110, 16 words); 0x44 is the interrupt
+  response time (0x42). Status bit 11, the card-detect pin, reads the way
+  the board wires it, which the vendor driver is told at load time
+  (`ftsdc010.ko is_micro=1`): r-nz9qyrtg's camera loads it so, and a card
+  sets the bit (`gm-sdc010.cd-high`, the default); the TV-IP862IC's does not,
+  and a card clears it (`-global gm-sdc010.cd-high=off`, ipctool#321).
 - **ISP210** (`gm-isp210`), from the vendor `fisp_common.ko` (ISP v1.15)
   and the GM8125/GM8126/GM8128 data sheet (rev 0.4, chapter 20), checked
   against a TV-IP862IC's own register window (ipctool#321), enough for its
