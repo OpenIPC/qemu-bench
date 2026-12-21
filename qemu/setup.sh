@@ -104,6 +104,8 @@ cp qemu/hw/misc/gk-sflash.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-ephy.c           "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-remap.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-dma.c            "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/gk-dsp.c            "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/gk-crypto.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/i2c/gk-idc.c             "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/arm/allwinner-v83x.c     "$QEMU_DIR/hw/arm/"
 cp qemu/hw/arm/allwinner-cam.c      "$QEMU_DIR/hw/arm/"
@@ -852,11 +854,21 @@ config GOKE
 KCONFIG
     echo "  hw/arm/Kconfig: added GOKE"
 fi
-for f in gk-vic gk-timer gk-wdt gk-sflash gk-ephy gk-remap gk-dma; do
+for f in gk-vic gk-timer gk-wdt gk-sflash gk-ephy gk-remap gk-dma gk-dsp gk-crypto; do
     if ! grep -q "'$f.c'" "$QEMU_DIR/hw/misc/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_GOKE', if_true: files('$f.c'))" \
             >> "$QEMU_DIR/hw/misc/meson.build"
         echo "  hw/misc/meson.build: added $f.c"
+    fi
+done
+# the shared software encoders gk-dsp.c calls, guarded per machine as for
+# Ambarella (meson folds the duplicate adds into one build of each)
+for b in jpeg-enc.c hantro-h264.c; do
+    if ! grep -q "CONFIG_GOKE', if_true: files('$b')" \
+            "$QEMU_DIR/hw/misc/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_GOKE', if_true: files('$b'))" \
+            >> "$QEMU_DIR/hw/misc/meson.build"
+        echo "  hw/misc/meson.build: added $b for GOKE"
     fi
 done
 if ! grep -q "'gk-idc.c'" "$QEMU_DIR/hw/i2c/meson.build"; then

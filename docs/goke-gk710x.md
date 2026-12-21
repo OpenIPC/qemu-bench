@@ -158,8 +158,8 @@ straight through; `-d unimp` logs anything reaching either window.
 - **Everything else** is a RAM-backed `hisi-regbank` with `sub-word`
   accesses on (the HAL has byte and halfword accessors for every block).
 
-Not modelled: the DSP / video pipeline (the vendor media driver probes the
-sensor, then nothing streams), audio, PWM, ADC, GPIO interrupts.
+Not modelled on the GK7101 / GK7102: the DSP / video pipeline, audio, PWM,
+ADC, GPIO interrupts. The S die has a DSP stand-in (below, "DSP").
 
 ## Boot
 
@@ -346,6 +346,93 @@ loop on timer 3 and mounts the squashfs root. Userspace brings `eth0` up
 and starts the vendor application (which stops at the unmodelled DSP),
 and `login:` appears. The one jffs2 CRC error is past the end of the
 dump.
+
+## DSP (S die)
+
+The DSP is Ambarella A5s lineage. `media.ko` and `hal.ko` (SDK v2.1.0)
+talk to it almost entirely through DRAM. The firmware it would run
+(`gk_fw_7102c_a.bin` and the rest) is loaded, decrypted and inflated by the
+ARM, and is never executed here. `gk-dsp` (`hw/misc/gk-dsp.c`) answers in
+its place, and its software encoders produce what the camera asks for, so
+the vendor stack and majestic stream unchanged
+(`qemu-boot/test-goke-majestic.sh`).
+
+**Registers** (0xA0150000, core A, and 0xA0160000, core B):
+- the two cores' code bases (`+0x0008` each);
+- the reset word: 0xF lets core B run, which is the boot, and 0xF0 stops
+  it;
+- the chip id at `0xA0160188` / `0xA016018C`.
+
+`HAL_DSP_GetChipId` classes the part by the chip id:
+
+| `chip=` | Word 0 | Then | Class | Firmware |
+|---|---|---|---|---|
+| `gk7102s` (default) | "S201" | | GK7102S (id 3) | 3xxx |
+| `gk7101s` | "S101" | | GK7101S (id 4) | 3xxx |
+| `gk7102c` | "C201" | | GK7102C (id 5) | 5xxx |
+| `gk7102c-a` | "C201" | GPIO 39 and 40 read high (DIN_HIGH bits 7, 8) | GK7102C-A (id 7) | 7xxx |
+
+Word 1 is "7KG". libadi refuses firmware of the wrong series with
+"chip and firmware not match".
+
+**The interface** (`HAL_DSP_Init`, `HAL_DSP2_Irq`, `VENC_ENCODE_Parse_Msg`).
+The ARM keeps a header at PPM + 0x1000 (phys 0xC0001000):
+
+| Header word | What it points at |
+|---|---|
+| default data (PPM + 0x180000) | where the bitstream buffer and the frame descriptor ring are (+0x20..+0x34) |
+| command buffer | `{seq, count, count × 128-byte commands}`; the stream is in bits 30–31 of an encode command |
+| message queue | 16 × 256 bytes |
+| default commands | run once at boot |
+| `vdsp_info` | `+0x0C` acknowledges a command block's seq |
+
+- **The heartbeat.** There is no doorbell. The DSP raises VCORE_IRQ 25 once
+  a frame, and the ARM takes exactly one message per interrupt and posts the
+  next command block once the last one is acknowledged. So `gk-dsp` runs a
+  heartbeat at `fps` (25), and each tick does the following:
+  1. it runs a new command block;
+  2. it encodes a picture for every running stream;
+  3. it writes the message:
+     - mode 0 (camera);
+     - a rising count;
+     - `+0x48` 1, "preview started";
+     - the per-stream encode state at `+0x98 + 2s`;
+  4. it raises IRQs 25, 61 (sensor vsync) and 59 (last pixel).
+- **Frames.**
+  - All streams share one ring, the bitstream buffer. Each frame gets a
+    32-byte descriptor: the frame number, the PTS, the DSP address, the
+    type and size, the stream id, and the session index the ARM checks.
+  - The PTS goes last, because 0xC0C0C0C0 there means "empty".
+  - A stop leaves an end-of-stream descriptor, which is what wakes a reader
+    blocked in `gadi_venc_get_stream`.
+  - An H.264 stream gets SPS + PPS + IDR every frame (`hantro-h264.c`); an
+    MJPEG stream gets a whole JPEG (`jpeg-enc.c`).
+  - The picture is colour bars with a bar moving across them.
+- **OSD.** Command 0x6007 gives a stream up to three areas: 8-bit indices
+  into 256-entry {V, U, Y, A} palettes, as DRAM addresses with a pitch and a
+  place. The DSP is only given addresses, so `gk-dsp` blends each area into
+  every picture as the memory is then. That is how libadi redraws: by
+  writing the memory and sending nothing.
+- **`dump-dir`.** `-global gk-dsp.dump-dir=DIR` keeps every frame;
+  `-global gk-dsp.debug=on` logs the commands and the OSD areas.
+
+The rest of the media stack needs two other models:
+- **`gk-crypto`** (`hw/misc/gk-crypto.c`, 0x90005000): `hw_crypto.ko`
+  decrypts the firmware eight bytes at a time and spins on a done word
+  (+0x18 DES, +0x88 AES). Those read 1. The cipher is not computed, because
+  nothing runs the result.
+- **The OV9732 at reset** (`galaxycore.c`): HTS 1650 and VTS 750. Goke's
+  `ov9732_reg_tbl.c` writes HTS per mode but never VTS, and
+  `sensor_set_fps` reads both back; a 0 there is a kernel BUG (`ops.c:1020`).
+
+**Tested** (`qemu-boot/test-goke-majestic.sh`), on OpenIPC gk7102ca lite
+through `u-boot-gk7102s-nor.bin` on `gk7102s,sensor=ov9732,chip=gk7102c-a`:
+- the stack comes up in the camera's order: load_goke, firmware 7114,
+  ov9732 1280x720 at 25, VI, streams, ISP;
+- both RTSP streams decode;
+- `/image.jpg` is 1280x720;
+- with `--osd` (OpenIPC/majestic#491): each overlay is laid out on all three
+  streams, drawn where majestic placed it, and the time ticks.
 
 ## Sources
 

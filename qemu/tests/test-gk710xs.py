@@ -225,6 +225,32 @@ def test_idc_ov9732(qt):
     print('gk-remap: gk-idc + sensor=ov9732, 16-bit register address')
     check('OV9732 CHIP_ID_H', idc_read16(qt, 0x36, 0x300A), 0x97)
     check('OV9732 CHIP_ID_L', idc_read16(qt, 0x36, 0x300B), 0x32)
+    # VTS at reset: Goke's driver never writes it and reads it back in
+    # sensor_set_fps, where 0 is a kernel BUG (OpenIPC/majestic#491)
+    check('OV9732 VTS_H at reset', idc_read16(qt, 0x36, 0x380E), 0x02)
+    check('OV9732 VTS_L at reset', idc_read16(qt, 0x36, 0x380F), 0xEE)
+
+
+# gk-dsp and gk-crypto (OpenIPC/majestic#491): what the vendor hal.ko reads
+# before the DSP runs -- the chip id HAL_DSP_GetChipId classes the part by,
+# the GPIO 39 / 40 strap that makes a GK7102C a GK7102C-A, and the done
+# words hw_crypto.ko spins on while the firmware is decrypted.
+DSP = 0xA0150000
+GPIO = 0xA0009000
+CRYPTO = 0x90005000
+
+
+def test_dsp_identity(qt, chip, id0, strap):
+    print('gk-dsp: chip=%s' % chip)
+    check('chip id word 0 (0xA0160188)', qt.readl(DSP + 0x10188), id0)
+    check('chip id word 1 (0xA016018C, "7KG")', qt.readl(DSP + 0x1018C),
+          0x00474B37)
+    check('GPIO 39 / 40 in (DIN_HIGH bits 7, 8)',
+          (qt.readl(GPIO + 0x44) >> 7) & 3, 3 if strap else 0)
+    check('chip id word 0, its low byte by a byte read',
+          qt.readb(DSP + 0x10188), id0 & 0xFF)
+    check('crypto DES done (+0x18)', qt.readl(CRYPTO + 0x18), 1)
+    check('crypto AES done (+0x88)', qt.readl(CRYPTO + 0x88), 1)
 
 
 def test_dma(qt):
@@ -487,6 +513,18 @@ def main():
     qt = QTest(args.qemu, 'gk7102s,flash-file=%s,sensor=ov9732' % path)
     try:
         test_idc_ov9732(qt)
+        test_dsp_identity(qt, 'gk7102s', 0x31303253, False)
+    finally:
+        qt.close()
+    # the machine's chip, not its RAM: -m does not make a GK7101S a GK7102S
+    qt = QTest(args.qemu, 'gk7101s,flash-file=%s' % path, ['-m', '64M'])
+    try:
+        test_dsp_identity(qt, 'gk7101s, -m 64M', 0x31303153, False)
+    finally:
+        qt.close()
+    qt = QTest(args.qemu, 'gk7102s,flash-file=%s,chip=gk7102c-a' % path)
+    try:
+        test_dsp_identity(qt, 'gk7102c-a', 0x31303243, True)
     finally:
         qt.close()
     test_sd_card(args.qemu, card, sector0)
