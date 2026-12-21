@@ -67,6 +67,7 @@
 #define AK_IRQ_MAC          16
 #define AK_IRQ_VENC         2
 #define AK_VENC_BASE        0x20020000
+#define AK_EV300L_VENC_BASE 0x21400000
 
 /* arch/arm/tools/mach-types: anyka_ak39xx, every board file uses it. */
 #define AK_MACH_AK39XX      3892
@@ -208,6 +209,7 @@ static const AkSoCConfig ak3918ev300l_soc = {
     .flash_cs_gpio      = -1,
     .i2c_layout         = 2,
     .aspen              = true,
+    .venc_regmode       = true,
 };
 
 /*
@@ -1153,6 +1155,30 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                            qdev_get_gpio_in(irqc, AK_IRQ_VENC));
         qdev_connect_gpio_out_named(sysctrl, "video-reset", 0,
                                     qdev_get_gpio_in_named(dev, "reset", 0));
+    }
+    /*
+     * EV300L's video encoder (anycloud_ak3918ev300l_common.dtsi venc,
+     * interrupt 2): the Allegro core ak_venc_adapter.ko drives in register
+     * mode, and beside it the bridge that hands it the ISP's frames
+     * (ak_venc_bridge.ko), registers only: nothing reads a timeout there.
+     */
+    if (c->venc_regmode) {
+        DeviceState *rb;
+
+        dev = qdev_new("ingenic-avpu");
+        qdev_prop_set_uint32(dev, "reg-base", 0);
+        qdev_prop_set_uint8(dev, "gen", 2);
+        qdev_prop_set_bit(dev, "regmode", true);
+        qdev_prop_set_uint32(dev, "id3", 0xE2BF9BBC);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_EV300L_VENC_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           qdev_get_gpio_in(irqc, AK_IRQ_VENC));
+        rb = qdev_new("hisi-regbank");
+        qdev_prop_set_uint32(rb, "size", 0x10000);
+        qdev_prop_set_string(rb, "name", "ak-venc-bridge");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(rb), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(rb), 0, AK_EV300L_VENC_BASE + 0x100000);
     }
     /*
      * AV100 extras (anycloud_ak3918av100_common.dtsi): the second MIPI/CSI

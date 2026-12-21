@@ -87,7 +87,7 @@ appended DTB.
 | `0x21100000` | EV300L / AV100: SPI0 (boot NOR), the old SPI0 register set plus `+0x20` RTIM and `+0x24` WORK_MODE | `ak-spi`, `ak-spinor` |
 | `0x201A8000` / `0x58000000` | AV100: second L2 buffer controller / its SRAM (`l2-buffer_1`, interrupt 25; disabled on the single-sensor boards) | unimplemented (reads 0) |
 | `0x20400000` / `0x20500000` | AV100: MIPI0 / MIPI1 receiver (the GPIO node's second and third `reg`) | `ak-mipi` storage / unimplemented |
-| `0x21200000`--`0x21500000` | AV100: VI/ISP (`0x21200000`), NPU/CNN (`0x21300000`), video encoder (`0x21400000`), encoder bridge (`0x21500000`) | the `ak-apb` catch-all (reads 0) |
+| `0x21200000`--`0x21500000` | EV300L / AV100: VI/ISP (`0x21200000`), NPU/CNN (`0x21300000`), video encoder (`0x21400000`, interrupt 2), encoder bridge (`0x21500000`) | EV300L: the encoder `ingenic-avpu` (gen 2, `regmode`), the bridge storage; the rest, and the AV100's, the `ak-apb` catch-all (reads 0) |
 | `0x48000000` | L2 memory, 8 KiB, mirrored over 64 KiB | `ak-l2` |
 | `0x80000000` | DDR (64 MiB; 128 MiB on `ak3919*`, `ak3918av100x`) | RAM |
 
@@ -331,6 +331,32 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   snapshots run on it; `qemu/tests/test-ak-allegro.py` plays the library
   under qtest. Not modelled: the reset pulses at `+0x8010` and the clock
   gate at `+0x8020` (registers only), SYSCTRL's encoder reset.
+- **EV300L video encoder** (`ingenic-avpu` gen 2 with `regmode`, at
+  `0x21400000`, interrupt 2): the same Allegro core in the T41's layout
+  (common page, then a page per core; Enc1 / Enc2 at `+0` / `+0x800` of
+  a page, start `+0x18`, busy `+0x1C` bit 1, done on interrupt bits 2c /
+  2c + 1), but driven in register mode by the vendor `ak_venc_adapter.ko`,
+  which runs Allegro's control software in the kernel ("AKV AV100 Encoder
+  Lib V1.0.31"). The driver builds gen 2's 4 KiB entry in memory and
+  copies its words into the page, entry word x at page `+0x40 + x`, then
+  writes 1 to the start of either half; it reads the slice status back at
+  page `+0x600` and the entropy status / bytes at `+0xE00` / `+0xE04`.
+  The model copies the page at each start and codes it as a one-entry
+  list. One video core (page `0x1000`) and the JPEG core after it (page
+  `0x2000`, gen 2's JPEG registers). The scheduler fails ("pScheduler can
+  not be initialized") unless ID3 (`+0x0C`) reads `0xE2BF9BBC` (`id3`).
+  For HEVC the library starts Enc1 alone with the stream buffer (W8 bit
+  11) and keeps its VPS / SPS / PPS out of that buffer, so the model goes
+  by its slice headers: SAO on for luma only (`sao_luma_only`), with the
+  gen 2 defaults otherwise (default scaling lists, TMVP, one level of
+  transform split, a quantization group per CTB). The bridge at
+  `0x21500000` is storage: frames from the ISP reach the encoder through
+  it only once the EV300L's VI is modelled. Checked by coding a moving
+  test pattern through `libmpi_venc`'s user-buffer path
+  (`ak_venc_encode_frame`) at 192x112: the library's HEVC stream decodes
+  with ffmpeg to exactly the model's reconstruction, 20 pictures, and its
+  JPEGs decode too. At 128x96 the library itself stops after six pictures
+  ("the size of input stream buffer should not be smaller than ...").
 - **ISP2** (`ak-isp`, EV200 and AK3918EV300): the frames of the ISP2 as
   OpenIPC's kernel drives it through the SDK-derived `ak39_isp2.c` -- on
   EV200 from `ak-cam`, on EV300 from the soc_camera host `ak_camera.c` --
@@ -776,12 +802,13 @@ works end to end (OpenIPC/majestic#418):
 The MCI's L2 DMA data path, the ISP's image processing and all but its AE
 statistics (EV200's and AK3918EV300's frames and AE statistics are
 `ak-isp`; the other parts' ISP is storage), the EV330 video encoder
-(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the codec's analog side
+(EV200's is `ak-h8290`, EV300's and EV300L's `ingenic-avpu`), the codec's analog side
 and the audio codec on the parts other than the EV200 and the AK3918EV300.
 The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
 `jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the
 EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
-`0x20400000` are `ak-isp` (`aspen`, below); the AV100's second MIPI/CSI
+`0x20400000` are `ak-isp` (`aspen`, below), and on the EV300L the encoder at
+`0x21400000` is `ingenic-avpu` in register mode; the AV100's second MIPI/CSI
 input, the NPU (`0x21300000`) and the rest of the video pipe (`0x213`--`0x215`)
 are the `ak-apb` catch-all (reads 0). The AV130 keeps the catch-all for its
 VI too. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise

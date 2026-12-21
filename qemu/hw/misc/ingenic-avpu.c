@@ -134,6 +134,20 @@
  * the 64-bit counters at 0x158-0x16C high word first.  The bus is 32 bits
  * (DDR at 0x80000000).  libakv reads no ID register: the IDs are gen 1's.
  *
+ * "regmode": the AK3918EV300L's core (its vendor ak_venc_adapter.ko, which
+ * runs Allegro's control software in the kernel: "AKV AV100 Encoder Lib").
+ * Gen 2's pages, start / busy offsets, done bits and 4 KiB entry layout,
+ * but no command lists: the driver builds an entry in memory and copies
+ * its words into the core's page itself, entry word x to page + 0x40 + x
+ * (Enc1's at 0x40.., Enc2's at 0x840..), starts each slice with a 1 at
+ * +0x18 / +0x818 whatever the half, and reads the status back from the
+ * page the same way (Enc1's at 0x600.., entropy status / bytes at 0xE00 /
+ * 0xE04).  One video core and the JPEG core after it (page 0x2000,
+ * gen 2's JPEG layout).  The scheduler checks ID3 (0x0C) for 0xE2BF9BBC
+ * ("id3") and fails without it; the bus is 32 bits (DDR at 0x80000000).
+ * The model takes a copy of the page at each start, codes it as a list of
+ * one entry, and puts the status into the page when the batch is done.
+ *
  * "-global ingenic-avpu.dump=DIR" appends each channel's H.264 / HEVC
  * output to DIR/avpu-<w>x<h>.h264 / .h265 and writes JPEGs to
  * DIR/avpu-<n>.jpg; "-global ingenic-avpu.trace=1" logs every start and
@@ -334,6 +348,7 @@ typedef struct AvpuJob {
     uint32_t bytes;             /* Anyka: the picture's stream bytes */
     bool overflow;              /* and whether a slice ran out of room */
     bool coded;                 /* it wrote a stream */
+    uint32_t *ent;              /* regmode: the entry the start copied */
 } AvpuJob;
 
 struct IngenicAvpuState {
@@ -346,6 +361,8 @@ struct IngenicAvpuState {
     uint32_t reg_base;
     uint8_t gen;                        /* 1: T31, T40; 2: T41 */
     bool anyka;                         /* EV300's core: AK_* */
+    bool regmode;                       /* EV300L's: entries in the page */
+    uint32_t id3;
     /*
      * Fault injection and what it shows, runtime QOM properties (qom-set /
      * qom-get), not migrated:
@@ -369,6 +386,7 @@ struct IngenicAvpuState {
     uint32_t job_kind[AVPU_MAX_JOBS];
     uint32_t job_addr[AVPU_MAX_JOBS];
     uint32_t job_core[AVPU_MAX_JOBS];
+    uint32_t *job_ent[AVPU_MAX_JOBS];   /* regmode: the page as started */
     uint32_t pending;                   /* the done bits they raise */
 
     uint64_t seq;
@@ -558,9 +576,22 @@ static void avpu_load_entry(IngenicAvpuState *s, hwaddr ea, uint32_t *e)
     if (s->gen == 2) {
         g_autofree uint32_t *r = g_malloc(CL_ENTRY2);
 
-        avpu_read(s, ea, r, CL_ENTRY2);
-        for (i = 0; i < CL_ENTRY2 / 4; i++) {
-            r[i] = le32_to_cpu(r[i]);
+        if (s->regmode) {
+            /*
+             * the one entry the start copied, the last of its "list": the
+             * driver starts every slice on its own
+             */
+            if (s->cur && s->cur->ent && ea == s->cur->addr) {
+                memcpy(r, s->cur->ent, CL_ENTRY2);
+            } else {
+                memset(r, 0, CL_ENTRY2);
+            }
+            r[0] |= 1u << 31;
+        } else {
+            avpu_read(s, ea, r, CL_ENTRY2);
+            for (i = 0; i < CL_ENTRY2 / 4; i++) {
+                r[i] = le32_to_cpu(r[i]);
+            }
         }
         if (s->trace) {
             qemu_log_mask(LOG_UNIMP, "ingenic-avpu: gen 2 entry @0x%"
@@ -614,6 +645,13 @@ static void avpu_status(IngenicAvpuState *s, hwaddr ea, uint32_t off,
             off = G2_STATUS1 + 0x14 + off - 0x11C;
         } else {
             return;                     /* not in gen 2's status */
+        }
+        if (s->regmode) {
+            /* into the copy; avpu_finish() puts it in the page */
+            if (s->cur && s->cur->ent && off < CL_ENTRY2) {
+                s->cur->ent[off / 4] = v;
+            }
+            return;
         }
     }
     avpu_stl(s, ea + off, v);
@@ -1560,7 +1598,14 @@ static void avpu_code_slice(IngenicAvpuState *s, AvpuFrame *f, AvpuSlice *sl,
          */
         HevcEncParams prm = {
             .log2_ctb = f->log2_lcu,
-            .sao = st->hevc_sps && st->hevc.sao,
+            /*
+             * regmode's parameter sets never sit in front of the slice: the
+             * EV300L library writes them apart and puts them in front of
+             * the picture when it returns it.  Its SPS has SAO, and every
+             * slice header it writes turns it on for luma alone
+             */
+            .sao = st->hevc_sps ? st->hevc.sao : s->regmode,
+            .sao_luma_only = s->regmode,
             .beta_offset_div2 = sextract32(f->w10, 0, 5),
             .tc_offset_div2 = sextract32(f->w10, 8, 6),
             .chroma_qp_offset = f->cqp,
@@ -2061,10 +2106,21 @@ static void avpu_finish(IngenicAvpuState *s)
         return;
     }
     for (i = 0; i < s->nrun; i++) {
-        const AvpuJob *j = &s->run[i];
+        AvpuJob *j = &s->run[i];
         uint32_t *cregs = &s->regs[j->core * CORE_STRIDE / 4];
         uint32_t *page = &s->regs[G2_CORE(j->core) / 4];
 
+        if (s->regmode && j->ent) {
+            if (j->kind == START_ENC1) {
+                memcpy(&page[(0x40 + G2_STATUS1) / 4], &j->ent[G2_STATUS1 / 4],
+                       0xB0);
+            } else if (j->kind == START_ENC2) {
+                memcpy(&page[(0x40 + G2_STATUS2) / 4], &j->ent[G2_STATUS2 / 4],
+                       8);
+            }
+            g_free(j->ent);
+            j->ent = NULL;
+        }
         if (s->anyka) {
             uint32_t *ak = &s->regs[AK_CORE(j->core) / 4];
 
@@ -2139,6 +2195,8 @@ static void avpu_done(void *opaque)
         j->kind = s->job_kind[i];
         j->addr = s->job_addr[i];
         j->core = s->job_core[i];
+        j->ent = s->job_ent[i];
+        s->job_ent[i] = NULL;
         if (j->kind == START_JPEG) {
             for (k = 0; k < ARRAY_SIZE(j->jpeg); k++) {
                 j->jpeg[k] = s->anyka ?
@@ -2227,8 +2285,13 @@ static void avpu_start2(IngenicAvpuState *s, int core, bool enc2,
 {
     const uint32_t list = s->regs[(G2_CORE(core) + (enc2 ? G2_ENC2 : 0)) / 4]
                           & s->dma_mask;
-    const uint32_t kind = enc2 ? START_ENC2 : (val & 2) ? START_ENC1 :
-                          START_JPEG;
+    /*
+     * regmode writes 1 to start any half: the video core is core 0, the
+     * JPEG core the one after it
+     */
+    const uint32_t kind = enc2 ? START_ENC2 :
+                          s->regmode ? (core ? START_JPEG : START_ENC1) :
+                          (val & 2) ? START_ENC1 : START_JPEG;
 
     if (s->trace) {
         qemu_log_mask(LOG_UNIMP, "ingenic-avpu: core %d %s start 0x%x, list "
@@ -2252,8 +2315,21 @@ static void avpu_start2(IngenicAvpuState *s, int core, bool enc2,
         avpu_queue_full(s);
     }
     s->job_kind[s->njobs] = kind;
-    /* the entries begin Enc2's words before */
-    s->job_addr[s->njobs] = enc2 ? list - G2_ENC2 : list;
+    if (s->regmode) {
+        /* the page as the start found it, word x of the entry at 0x40 + x */
+        if (kind != START_JPEG) {
+            uint32_t *ent = g_malloc0(CL_ENTRY2);
+
+            memcpy(ent, &s->regs[(G2_CORE(core) + 0x40) / 4],
+                   CL_ENTRY2 - 0x40);
+            g_free(s->job_ent[s->njobs]);
+            s->job_ent[s->njobs] = ent;
+        }
+        s->job_addr[s->njobs] = G2_CORE(core);
+    } else {
+        /* the entries begin Enc2's words before */
+        s->job_addr[s->njobs] = enc2 ? list - G2_ENC2 : list;
+    }
     s->job_core[s->njobs] = core;
     s->njobs++;
     s->pending |= 1u << (2 * core + enc2);
@@ -2567,8 +2643,12 @@ static void avpu_reset(DeviceState *dev)
      */
     s->regs[R_ID1 / 4] = s->hw_id;
     s->regs[R_ID2 / 4] = 0x00010000;
-    s->regs[R_ID3 / 4] = 0x20220825;
+    s->regs[R_ID3 / 4] = s->id3;
     s->irq_status = 0;
+    for (i = 0; i < AVPU_MAX_JOBS; i++) {
+        g_free(s->job_ent[i]);
+        s->job_ent[i] = NULL;
+    }
     s->njobs = 0;
     s->pending = 0;
     s->timer_latch = 0;
@@ -2626,7 +2706,11 @@ static void avpu_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "ingenic-avpu: Anyka's core is gen 1");
         return;
     }
-    s->dma_mask = s->anyka ? 0xffffffff : AVPU_DMA_MASK;
+    if (s->regmode && s->gen != 2) {
+        error_setg(errp, "ingenic-avpu: regmode is gen 2's");
+        return;
+    }
+    s->dma_mask = s->anyka || s->regmode ? 0xffffffff : AVPU_DMA_MASK;
     if (s->reg_base + regs > AVPU_MMIO_SIZE || s->reg_base & 3) {
         error_setg(errp, "ingenic-avpu: reg-base 0x%x out of the block",
                    s->reg_base);
@@ -2673,6 +2757,9 @@ static const Property avpu_props[] = {
     DEFINE_PROP_UINT32("reg-base", IngenicAvpuState, reg_base, 0x8000),
     DEFINE_PROP_UINT8("gen", IngenicAvpuState, gen, 1),
     DEFINE_PROP_BOOL("anyka", IngenicAvpuState, anyka, false),
+    DEFINE_PROP_BOOL("regmode", IngenicAvpuState, regmode, false),
+    /* ID3, the date word; the AK3918EV300L's scheduler wants 0xE2BF9BBC */
+    DEFINE_PROP_UINT32("id3", IngenicAvpuState, id3, 0x20220825),
     DEFINE_PROP_UINT32("hw-id", IngenicAvpuState, hw_id, 0x72000460),
     DEFINE_PROP_STRING("dump", IngenicAvpuState, dump),
     DEFINE_PROP_UINT8("trace", IngenicAvpuState, trace, 0),
