@@ -241,9 +241,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   at boot) until a buffer is enabled.
 - **GPIO** inputs read 1 (pull-ups): "upgrade button not pressed", "no SD
   card". With 0 there, the EV300 U-Boot goes to SD update.
-- **I2C**: two layouts. EV200/EV300 (CMD1 + DATA at `+0x20`, done = CTRL bit
-  4, polled with no timeout) and EV330 (`ak3790d-i2c`, address at `+0x08`,
-  data at `+0x10`, done = bit 13, NAK = bit 27). Absent sensors read 0xFF.
+- **I2C**: three layouts. EV200/EV300 (CMD1 + DATA at `+0x20`, done = CTRL bit
+  4, polled with no timeout), EV330 (`ak3790d-i2c`, address at `+0x08`,
+  data at `+0x10`, done = bit 13, NAK = bit 27) and EV300L / AV100 (the
+  vendor `ak_i2c.ko`: address at `+0x14`, data at `+0x24`, status at `+0x0C`
+  with done = bit 13 and NAK = bit 14). Absent sensors read 0xFF. The
+  EV300L / AV100 controller drives the bus as wires: every device at the
+  address sees a message and a read is their bytes ANDed, where QEMU's
+  transfers reach only the first; two SC1346 at 0x30 (the V380 dual-lens
+  board) are written together by the vendor driver.
 - **Ethernet** is a Synopsys GMAC under a synopGMAC-derived driver (SDK
   `drivers/net/ethernet/ak-ethernet`; on EV330 the `ak_eth.ko` module from
   the APP partition). It is the `xm-dwmac` model Xiongmai and Goke use,

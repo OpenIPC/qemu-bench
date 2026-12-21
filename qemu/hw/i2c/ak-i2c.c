@@ -79,6 +79,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkI2cState, AK_I2C)
 #define V3_DONE         (1u << 13)
 #define V3_NAK          (1u << 14)
 #define V3_REGS         0x40
+#define AK_I2C_TARGETS  4
 
 struct AkI2cState {
     SysBusDevice parent_obj;
@@ -96,6 +97,10 @@ struct AkI2cState {
     uint32_t status;
     bool addr_pending;          /* 0x14 written: the next chunk addresses */
     uint32_t regs[V3_REGS / 4]; /* the rest, as written (clock, timing) */
+    /* layout 3: the devices the message in progress addresses (not
+     * migrated: a transfer does not span a snapshot) */
+    I2CSlave *tgt[AK_I2C_TARGETS];
+    int ntgt;
 };
 
 static void ak_i2c_update_irq(AkI2cState *s)
@@ -154,6 +159,68 @@ static void ak_i2c_v2_run(AkI2cState *s)
  * first, then the chunk's bytes; the bus is released unless the driver
  * said more of the message follows.
  */
+/*
+ * The bus as wires: every device at the address sees the message, any one
+ * acknowledging acknowledges it, and a read is what they drive together,
+ * open drain, so the AND of their bytes.  QEMU's own transfers address only
+ * the first device that matches; on the V380 dual-lens AK3918EV300L both
+ * SC1346 answer at 0x30 out of reset, and its vendor driver writes the two
+ * at once there (OpenIPC/firmware#3312).
+ */
+static void ak_i2c_v3_finish(AkI2cState *s)
+{
+    for (int i = 0; i < s->ntgt; i++) {
+        I2C_SLAVE_GET_CLASS(s->tgt[i])->event(s->tgt[i], I2C_FINISH);
+    }
+    s->ntgt = 0;
+    s->in_transfer = false;
+}
+
+static void ak_i2c_v3_start(AkI2cState *s, uint8_t addr, bool read)
+{
+    BusChild *kid;
+
+    ak_i2c_v3_finish(s);
+    QTAILQ_FOREACH(kid, &BUS(s->bus)->children, sibling) {
+        I2CSlave *d = I2C_SLAVE(kid->child);
+        I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(d);
+
+        if (d->address != addr || s->ntgt == AK_I2C_TARGETS) {
+            continue;
+        }
+        if (!sc->event ||
+            !sc->event(d, read ? I2C_START_RECV : I2C_START_SEND)) {
+            s->tgt[s->ntgt++] = d;
+        }
+    }
+    s->in_transfer = s->ntgt > 0;
+}
+
+static uint8_t ak_i2c_v3_recv(AkI2cState *s)
+{
+    uint8_t v = 0xFF;
+
+    for (int i = 0; i < s->ntgt; i++) {
+        I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(s->tgt[i]);
+
+        if (sc->recv) {
+            v &= sc->recv(s->tgt[i]);
+        }
+    }
+    return v;
+}
+
+static void ak_i2c_v3_send(AkI2cState *s, uint8_t b)
+{
+    for (int i = 0; i < s->ntgt; i++) {
+        I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(s->tgt[i]);
+
+        if (sc->send) {
+            sc->send(s->tgt[i], b);
+        }
+    }
+}
+
 static void ak_i2c_v3_run(AkI2cState *s)
 {
     uint8_t ab = s->cmd[0] & 0xFF;
@@ -162,23 +229,20 @@ static void ak_i2c_v3_run(AkI2cState *s)
 
     if (s->addr_pending) {
         s->addr_pending = false;
-        if (i2c_start_transfer(s->bus, ab >> 1, read)) {
+        ak_i2c_v3_start(s, ab >> 1, read);
+        if (!s->in_transfer) {
             s->status |= V3_NAK;
-            s->in_transfer = false;
-        } else {
-            s->in_transfer = true;
         }
     }
     for (unsigned i = 0; i < n; i++) {
         if (read) {
-            s->data[i] = s->in_transfer ? i2c_recv(s->bus) : 0xFF;
+            s->data[i] = s->in_transfer ? ak_i2c_v3_recv(s) : 0xFF;
         } else if (s->in_transfer) {
-            i2c_send(s->bus, s->data[i]);
+            ak_i2c_v3_send(s, s->data[i]);
         }
     }
     if (!(s->ctrl & V3_MORE) && s->in_transfer) {
-        i2c_end_transfer(s->bus);
-        s->in_transfer = false;
+        ak_i2c_v3_finish(s);
     }
     s->ctrl &= ~V3_GO;
     s->status |= V3_DONE;
@@ -312,7 +376,9 @@ static void ak_i2c_reset(DeviceState *dev)
 {
     AkI2cState *s = AK_I2C(dev);
 
-    if (s->in_transfer) {
+    if (s->layout == 3) {
+        ak_i2c_v3_finish(s);
+    } else if (s->in_transfer) {
         i2c_end_transfer(s->bus);
     }
     s->in_transfer = false;
