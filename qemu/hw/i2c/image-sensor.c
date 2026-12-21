@@ -44,6 +44,7 @@ typedef struct ImageSensorSpec {
     bool exp_rows;      /* SMARTSENS: exposure in rows, not half rows */
     uint16_t gain_hcg;  /* SMARTSENS: the SC465SL's gain layout, its HCG
                          * factor in 1/1024 */
+    bool addr_reg;      /* SMARTSENS: 0x3004 moves it on the bus */
     uint16_t alt_id_reg; /* OMNIVISION: a second, four-byte ID where the */
     uint32_t alt_id;     /* part has one */
 } ImageSensorSpec;
@@ -124,7 +125,7 @@ static const ImageSensorSpec image_sensors[] = {
       .exp_rows = true },
     /* the SC1346 reads the SC1A4T's ID: AliOS's camera_sc1346 takes it */
     { "sc1346", SMARTSENS, 0x30, 0xDA4D, .pclk = 72000000, .hts = 1600,
-      .exp_rows = true },
+      .exp_rows = true, .addr_reg = true },
     { "sc1a4t", SMARTSENS, 0x30, 0xDA4D, .pclk = 72000000, .hts = 1600,
       .exp_rows = true },
     { "sc1a4ts1", SMARTSENS, 0x32, 0xDA4D, .pclk = 72000000, .hts = 1600,
@@ -264,6 +265,7 @@ DeviceState *image_sensor_create_at(I2CBus *bus, const char *name,
         qdev_prop_set_uint16(dev, "hts", spec->hts);
         qdev_prop_set_bit(dev, "exp-rows", spec->exp_rows);
         qdev_prop_set_uint16(dev, "gain-hcg", spec->gain_hcg);
+        qdev_prop_set_bit(dev, "addr-reg", spec->addr_reg);
     } else if (!strcmp(spec->type, OMNIVISION)) {
         qdev_prop_set_uint16(dev, "id_reg_base", spec->id_reg);
         qdev_prop_set_uint8(dev, "id0", spec->id >> 16);

@@ -278,6 +278,7 @@ struct AkMachineState {
     uint32_t flash_jedec;
     char *sensor;
     char *sensor_reset;
+    char *sensors;
     char *ircut_gpios;
     /* ircut-gpios as parsed: set, and the pads ([1] -1 for one pad) */
     bool ircut_set;
@@ -296,6 +297,68 @@ static void ak_machine_set_sensor(Object *obj, const char *value,
 
     g_free(s->sensor);
     s->sensor = g_strdup(value);
+}
+
+static char *ak_machine_get_sensors(Object *obj, Error **errp)
+{
+    return g_strdup(AK_MACHINE(obj)->sensors);
+}
+
+static void ak_machine_set_sensors(Object *obj, const char *value,
+                                   Error **errp)
+{
+    AkMachineState *s = AK_MACHINE(obj);
+
+    g_free(s->sensors);
+    s->sensors = g_strdup(value);
+}
+
+/*
+ * sensors=NAME@ADDR:RESET[;...]: several sensors on I2C 0, each at its
+ * own address with its own active-low reset (RESET a GPIO, or none).
+ * The AK3918EV300L V380 dual-lens board (OpenIPC/firmware#3312) has two
+ * SC1346 behind one MIPI switch: sc1346@0x30:19;sc1346@0x32:18, the
+ * addresses and resets of its stock device tree, and the two the vendor
+ * driver probes on the generic image with check_id=1.  Returns how many
+ * it created.
+ */
+#define AK_MAX_SENSORS 4
+
+static int ak_create_sensors(const char *list, I2CBus *bus,
+                             DeviceState **sns, int *reset)
+{
+    g_auto(GStrv) items = g_strsplit(list, ";", -1);
+    int n = 0;
+
+    for (char **it = items; *it && **it; it++) {
+        char *at = strchr(*it, '@');
+        char *colon = at ? strchr(at, ':') : NULL;
+        uint64_t addr, pin = 0;
+
+        if (n == AK_MAX_SENSORS || !at || !colon) {
+            error_report("sensors: NAME@ADDR:RESET[;...], at most %d "
+                         "(\"%s\")", AK_MAX_SENSORS, *it);
+            exit(1);
+        }
+        *at = *colon = '\0';
+        if (!image_sensor_known(*it)) {
+            error_report("sensors: %s is not in the image-sensor "
+                         "catalogue", *it);
+            exit(1);
+        }
+        if (qemu_strtou64(at + 1, NULL, 0, &addr) || addr < 0x08 ||
+            addr > 0x77 ||
+            (strcmp(colon + 1, "none") &&
+             (qemu_strtou64(colon + 1, NULL, 0, &pin) || pin >= 96))) {
+            error_report("sensors: %s: an address 0x08..0x77 and a GPIO "
+                         "0..95 or none", *it);
+            exit(1);
+        }
+        sns[n] = image_sensor_create_at(bus, *it, addr);
+        reset[n] = strcmp(colon + 1, "none") ? (int)pin : -1;
+        n++;
+    }
+    return n;
 }
 
 static char *ak_machine_get_sensor_reset(Object *obj, Error **errp)
@@ -599,6 +662,9 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     DeviceState *sysctrl, *irqc, *l2, *dev, *gpio;
     DeviceState *spi[2] = { NULL, NULL };
     DeviceState *sensor = NULL;
+    DeviceState *board_sns[AK_MAX_SENSORS] = { NULL };
+    int extra_reset[AK_MAX_SENSORS];
+    int nextra = 0;
     int reset_gpio;
     Object *cpuobj;
     ARMCPU *cpu;
@@ -782,10 +848,20 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         static const int irq[3] = { 13, 20, 29 };
 
         dev = qdev_new("ak-i2c");
-        qdev_prop_set_uint32(dev, "layout", c->i2c_layout);
+        /*
+         * The EV300L and AV100 run the vendor ak_i2c.ko's third
+         * controller (ak-i2c.c, layout 3); the AV130 keeps the EV330's
+         * until its own driver is read.
+         */
+        qdev_prop_set_uint32(dev, "layout",
+                             c->aspen && !c->av130 ? 3 : c->i2c_layout);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, base[n]);
-        if (n == 0 && c->isp2) {
+        if (n == 0 && ams->sensors) {
+            nextra = ak_create_sensors(ams->sensors,
+                (I2CBus *)qdev_get_child_bus(dev, "i2c"), board_sns,
+                extra_reset);
+        } else if (n == 0 && c->isp2) {
             const char *sns = ams->sensor ? ams->sensor : c->default_sensor;
 
             if (sns && strcmp(sns, "none")) {
@@ -907,6 +983,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
 
     dev = qdev_new("ak-gpio");
+    qdev_prop_set_uint32(dev, "banks", c->aspen ? 5 : 3);
     /*
      * A single pad drives the filter's transistor, whose base the board
      * holds low: until the pad is an output driven high, the filter stays
@@ -928,6 +1005,13 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         object_property_find(OBJECT(sensor), "reset-n[0]")) {
         qdev_connect_gpio_out(dev, reset_gpio,
                               qdev_get_gpio_in_named(sensor, "reset-n", 0));
+    }
+    for (n = 0; n < nextra; n++) {
+        if (extra_reset[n] >= 0 &&
+            object_property_find(OBJECT(board_sns[n]), "reset-n[0]")) {
+            qdev_connect_gpio_out(dev, extra_reset[n],
+                qdev_get_gpio_in_named(board_sns[n], "reset-n", 0));
+        }
     }
 
     if (c->isp2) {
@@ -1112,6 +1196,12 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor",
         "EV200, AK3918EV300: the image sensor on I2C 0, by its catalogue "
         "name (default sc1345 / jxf37), or none");
+    object_class_property_add_str(oc, "sensors",
+        ak_machine_get_sensors, ak_machine_set_sensors);
+    object_class_property_set_description(oc, "sensors",
+        "several image sensors on I2C 0, NAME@ADDR:RESET;... (RESET the "
+        "active-low reset's GPIO or none), in place of sensor=; e.g. the "
+        "V380 dual-lens AK3918EV300L: sc1346@0x30:19;sc1346@0x32:18");
     object_class_property_add_str(oc, "sensor-reset",
         ak_machine_get_sensor_reset, ak_machine_set_sensor_reset);
     object_class_property_set_description(oc, "sensor-reset",
