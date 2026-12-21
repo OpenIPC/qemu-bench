@@ -489,6 +489,42 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     `irCutPin1` 42 alone holds the filter out at night). With
     `--ircut-gpios 42:41` it checks the bridge: `irCutPin1/2`, and the
     search's pair pulse. CI runs both.
+- **The AK3918EV300L / AV100 camera input** (`ak-isp` with `aspen`, the
+  vendor `ak_isp.ko` of the EV300L, isp_drv_lib V0.2.30). Sensors come from
+  `sensors=NAME@ADDR:RESET;...` on I2C 0, each with its active-low reset on a
+  GPIO; the first is the VI's input 0. The model takes the driver's frame
+  protocol as it runs here (the comment above `AK_ISP_PREGS` in
+  `hw/misc/ak-isp.c` has the registers): continuous capture (GEN_CTRL bit
+  13) or one frame per capture start, the slot each channel writes reported
+  at the target line (STATUS 16, slot ids 23:18) and the frame end after
+  (bit 0), the slot's bit in `0x404` cleared when it is filled, channels on by
+  `0x408` / `0x410` bit 29. Frames need the MIPI receiver enabled and
+  streaming. The picture is the test pattern at the channel's size; the
+  table's input crop, gamma, white balance, YUV effect and statistics are not
+  read on this part, so the vendor AE swings the exposure frame to frame.
+  - **Two SC1346 behind a MIPI switch**, the V380 dual-lens board
+    (OpenIPC/firmware#3312, `hwname=EV3L_V2`):
+    `sensors=sc1346@0x30:19;sc1346@0x30:18`. Both answer at 0x30 out of
+    reset: the vendor driver (`multi_cis_switch=1`, `addr0=0x32 addr1=0x31`)
+    brings each up at 0x30 while it holds the other in reset and moves it
+    with the SC1346's address register (0x3004), and on the generic tree it
+    probes both nodes there too. GPIO 17 (`cis0-switch-sel-gpio`) is wired
+    to the switch: low the first sensor's lanes, high the second's, taken
+    as low until the kernel drives it (a pull-down; not measured). The
+    second sensor's bars run the other way, so a frame names its lens;
+    `qom-get /machine/isp lens-frames0` / `lens-frames1` count them. A
+    sensor held in reset leaves the bus, so the one being moved can take
+    the other's address.
+  - **What it shows.** With the switch tree and the stock module options,
+    `libplat_vi` alternates the two only when both devices are opened with
+    `interf_mode = VI_INTF_DUAL_MIPI_2` (the kernel logs `set_dual_mode
+    dual:1`): one-shot captures, GPIO 17 flipping between frames, both
+    inputs about 19 fps. With `interf_mode` 0 the first input completes two
+    frames and stops, and the second never captures: neither delivers
+    frames, as on the camera. On the generic tree, with both sensors bound
+    and only input 0 streaming, capture is continuous and runs at 25 fps;
+    streaming input 1 there oopses in `mipi_csi_rx_init` (this part's
+    `ak_isp` maps no second receiver).
 - **The AK3918EV300 camera input** is the HeimVision PE3020-W's
   (`ak3918ev300-heimvision-pe3020w.dts`, OpenIPC/builder#234): the JX-F37
   on I2C 0 at 0x40, its active-low reset on GPIO 79. The sensor model
@@ -742,11 +778,13 @@ statistics (EV200's and AK3918EV300's frames and AE statistics are
 `ak-isp`; the other parts' ISP is storage), the EV330 video encoder
 (EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the codec's analog side
 and the audio codec on the parts other than the EV200 and the AK3918EV300.
-Only the EV200 and the AK3918EV300 have a sensor on I2C
-(`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
-input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
-`ak-apb` catch-all (reads 0): the vendor modules probe and map them but no
-frames flow. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
+The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
+`jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the
+EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
+`0x20400000` are `ak-isp` (`aspen`, below); the AV100's second MIPI/CSI
+input, the NPU (`0x21300000`) and the rest of the video pipe (`0x213`--`0x215`)
+are the `ak-apb` catch-all (reads 0). The AV130 keeps the catch-all for its
+VI too. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
 unmodelled; the single-sensor boards' device trees disable it.
 
 The third MCI (`mmc2` at `0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is

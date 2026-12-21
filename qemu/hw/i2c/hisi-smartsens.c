@@ -506,6 +506,16 @@ static void hisi_smartsens_set_reset_n(void *opaque, int n, int level)
         hisi_smartsens_power_on(s);
     }
     s->held = !level;
+    /*
+     * A part in reset does not drive the bus.  QEMU fails a transfer that
+     * any device at the address refuses, so a held part leaves the bus
+     * (an address no 7-bit transfer names) and comes back at its strap:
+     * the vendor driver moves one SC1346 onto the other's address while
+     * the other is held, and silicon answers it.
+     */
+    if (s->strap) {
+        i2c_slave_set_address(I2C_SLAVE(s), s->held ? 0xFF : s->strap);
+    }
 }
 
 /* a stream from before applied[] (version 1): the frame uses what was

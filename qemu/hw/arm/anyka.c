@@ -989,8 +989,16 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
      * holds low: until the pad is an output driven high, the filter stays
      * in.  input-low says so for the pad, and so what it reads as an input.
      */
-    if (ircut_single) {
-        qdev_prop_set_uint64(dev, "input-low", 1ULL << ircut[0]);
+    /*
+     * The V380 dual-lens board's MIPI switch select (GPIO 17, two sensors
+     * on sensors=): until the kernel drives it, the model takes it as held
+     * low, the first sensor's lanes, as a pull-down would.  Not measured
+     * on the board; the stock firmware drives it before every frame.
+     */
+    if (ircut_single || nextra > 1) {
+        qdev_prop_set_uint64(dev, "input-low",
+                             (ircut_single ? 1ULL << ircut[0] : 0) |
+                             (nextra > 1 ? 1ULL << 17 : 0));
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_GPIO_BASE);
@@ -1046,6 +1054,38 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                 qdev_get_gpio_in_named(isp, "ircut-commit", 0));
         }
     }
+    /*
+     * The AK3918EV300L / AV100 ISP ("anyka,ak3918ev300l-vi" at 0x21200000,
+     * interrupt 1) and its MIPI receiver at 0x20400000 (ak-isp.c, aspen).
+     * With two sensors (sensors=), they are the V380 dual-lens board's,
+     * behind a MIPI switch whose select is GPIO 17 (its device tree's
+     * cis0-switch-sel-gpio, OpenIPC/firmware#3312).  The AV130 keeps the
+     * catch-all until its own driver is read.
+     */
+    if (c->aspen && !c->av130) {
+        DeviceState *isp = qdev_new("ak-isp");
+
+        object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
+        qdev_prop_set_bit(isp, "aspen", true);
+        qdev_prop_set_uint32(isp, "fps", 25);
+        if (nextra > 0) {
+            object_property_set_link(OBJECT(isp), "sensor",
+                                     OBJECT(board_sns[0]), &error_fatal);
+        }
+        if (nextra > 1) {
+            object_property_set_link(OBJECT(isp), "sensor1",
+                                     OBJECT(board_sns[1]), &error_fatal);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(isp), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, 0x21200000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(isp), 1, 0x20400000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
+                           qdev_get_gpio_in(irqc, AK_IRQ_ISP));
+        if (nextra > 1) {
+            qdev_connect_gpio_out(gpio, 17,
+                                  qdev_get_gpio_in_named(isp, "switch-sel", 0));
+        }
+    }
     if (c->adda) {
         /*
          * The codec: ak_pcm's ADC and DAC through the L2 buffers, clocked
@@ -1067,6 +1107,10 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         DeviceState *rb;
 
         if (c->isp2 && ak_regbanks[n].base == 0x20000000) {
+            continue;
+        }
+        /* the MIPI receiver is ak-isp's (aspen, below) */
+        if (c->aspen && !c->av130 && ak_regbanks[n].base == 0x20400000) {
             continue;
         }
         if (c->adda && (ak_regbanks[n].base == 0x20110000 ||
