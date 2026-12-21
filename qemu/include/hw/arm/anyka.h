@@ -65,6 +65,11 @@ typedef struct AkSoCConfig {
     /* EV200: the Hantro 8290 video encoder at 0x20020000 (ak-h8290) */
     bool        venc_h8290;
     /*
+     * EV300L: the Allegro core at 0x21400000 in register mode (ingenic-avpu
+     * gen 2, regmode), the ISP-to-encoder bridge's registers at 0x21500000
+     */
+    bool        venc_regmode;
+    /*
      * The USB core is a MUSB host (hcd-musb behind ak-usb) on interrupts
      * 18 (core) and 19 (DMA), the DTs' usb@20200000: AV130, EV200
      */
