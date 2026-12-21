@@ -15,7 +15,7 @@
  *                         bit 0 self-clearing
  *   T40                   PHY+0x108 bit 3, PHY+0x10C low nibble 0xF,
  *                         APB+0x04 bit 0 (DFI init), DDRC LMR (+0x18)
- *   T41                   PHY+0x180 bit 2, PHY+0x184 low nibble 3,
+ *   T41, A1               PHY+0x180 bit 2, PHY+0x184 low nibble 3,
  *                         APB+0x04 bit 0, DDRC LMR (+0x18)
  *
  * The remap registers the SPL swaps around are kept as written and remap
@@ -92,6 +92,7 @@ static void ddr_forces(IngenicDdrState *s, const DdrForce **f, int *n)
         *n = ARRAY_SIZE(force_t40);
         break;
     case INGENIC_T41:
+    case INGENIC_A1:
         *f = force_t41;
         *n = ARRAY_SIZE(force_t41);
         break;

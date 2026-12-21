@@ -4861,6 +4861,146 @@ def test_rtc_alarm(qt):
     check('and on again', (qt.readl(lcr) >> 24) & 0xF, 0)
 
 
+def test_vde_a1(qt):
+    """The A1 VDE's layers, enables, mixer alpha and colour key (vo.ko)."""
+    print('ingenic-vde (A1): video layers 0 / 1, cursor')
+    VDE, W, H = 0x13300000, 128, 64
+    red, blue = SCRATCH, SCRATCH + 0x10000
+    cur = SCRATCH + 0x20000
+
+    def nv12(addr, w, h, y, cb, cr):
+        qt.write(addr, bytes([y] * (w * h)))
+        qt.write(addr + w * h, bytes([cb, cr] * (w // 2 * h // 2)))
+
+    def window(base, n, posoff, x, y, w, h, addr):
+        b = VDE + base + 0x20 * n
+        qt.writel(b + posoff, (y << 16) | x)
+        qt.writel(b + (4 - posoff), (h << 16) | w)
+        qt.writel(b + 0x08, addr)
+        qt.writel(b + 0x0C, w)
+        qt.writel(b + 0x10, addr + w * h)
+        qt.writel(b + 0x14, w)
+
+    def pixel(x, y):
+        ppm = os.path.join(qt.dir, 'vde.ppm')
+        qt.qmp('screendump', filename=ppm, device='vde')
+        with open(ppm, 'rb') as f:
+            px = f.read().split(b'\n', 3)[3]
+        return tuple(px[(y * W + x) * 3:(y * W + x) * 3 + 3])
+
+    nv12(red, 64, 32, 81, 90, 240)
+    nv12(blue, 32, 16, 41, 240, 110)
+    qt.write(cur, bytes([255, 255, 255, 255]) * 16)    # ARGB8888 white
+    qt.writel(VDE + 0x30010, (H << 16) | W)
+    window(0x0F0, 35, 0, 0, 0, 64, 32, red)
+    window(0x590, 1, 4, 32, 16, 32, 16, blue)
+    qt.writel(VDE + 0x5E0, 0)
+    qt.writel(VDE + 0x5E4, cur)
+    qt.writel(VDE + 0x5E8, 16)
+    qt.writel(VDE + 0x5EC, (50 << 16) | 100)
+    qt.writel(VDE + 0x5F0, (4 << 16) | 4)
+    check('nothing shown while 0x44 is 0', pixel(8, 8), (0, 0, 0))
+    qt.writel(VDE + 0x44, 0x1011)
+    p = pixel(8, 8)
+    check('layer 0 window 35 red', p[0] > 200 and p[2] < 60, True)
+    p = pixel(40, 20)
+    check('layer 1 window 1 blue over it', p[2] > 200 and p[0] < 60, True)
+    check('the cursor white', pixel(101, 51), (255, 255, 255))
+    qt.writel(VDE + 0x44, 0x0001)
+    p = pixel(40, 20)
+    check('bit 4 off: layer 0 shows there', p[0] > 200 and p[2] < 60, True)
+    check('bit 12 off: no cursor', pixel(101, 51), (0, 0, 0))
+
+    # the graphics layer, ARGB1555 green: alpha bit clear left, set right
+    gui = SCRATCH + 0x30000
+    qt.write(gui, b''.join(struct.pack('<H', 0x03E0) * (W // 2) +
+                           struct.pack('<H', 0x83E0) * (W // 2)
+                           for _ in range(H)))
+    qt.writel(VDE + 0x624, 12)
+    qt.writel(VDE + 0x63C, gui)
+    qt.writel(VDE + 0x640, W * 2)
+    qt.writel(VDE + 0x44, 0x1111)
+    check('mode 0: a 16-bit GUI opaque, alpha bit clear or set',
+          (pixel(8, 8), pixel(100, 8)), ((0, 255, 0), (0, 255, 0)))
+    qt.writel(VDE + 0x44, 0x1011)
+    p = pixel(8, 8)
+    check('bit 8 off: no GUI, the video shows', p[0] > 200 and p[1] < 60,
+          True)
+    qt.writel(VDE + 0x44, 0x1111)
+    qt.writel(VDE + 0x202BC, 0xFF00)                      # alpha0 0, alpha1 255
+    qt.writel(VDE + 0x202D4, 1 << 17)
+    check('mode 2: alpha0 for a clear bit (the video), alpha1 for a set one',
+          (pixel(8, 8)[0] > 200, pixel(100, 8)), (True, (0, 255, 0)))
+    qt.writel(VDE + 0x202C0, 0x80 << 8)                   # global alpha 128
+    qt.writel(VDE + 0x202D4, 1 << 16)
+    p = pixel(8, 8)
+    check('mode 1: the global alpha blends with the red video',
+          (abs(p[0] - 127) < 3, abs(p[1] - 128) < 3), (True, True))
+    qt.writel(VDE + 0x202D4, 0xF8)                        # mode 0, blue mask
+    qt.writel(VDE + 0x202C4, 0xF8F8)                      # green key 0xF8
+    qt.writel(VDE + 0x202D0, 0x00F800F8)
+    qt.writel(VDE + 0x202D8, (1 << 28) | 0xF8)            # key alpha 0
+    p = pixel(8, 8)
+    check('the key: green takes its alpha 0, the video shows',
+          p[0] > 200 and p[1] < 60, True)
+    qt.writel(VDE + 0x202C4, 0x80F8)                    # green 0x80..0xF8
+    p = pixel(8, 8)
+    check('a green range 0xF8..0x80 holds it', p[0] > 200 and p[1] < 60, True)
+    qt.writel(VDE + 0x202C4, 0xF880)                    # the ends swapped
+    p = pixel(8, 8)
+    check('and written the other way round', p[0] > 200 and p[1] < 60, True)
+    qt.writel(VDE + 0x202C4, 0x80F0)                    # 0x80..0xF0
+    check('a range that stops below it does not', pixel(8, 8), (0, 255, 0))
+    qt.writel(VDE + 0x202C0, 0x40400000)                # red 0x40 only
+    qt.writel(VDE + 0x202C4, 0xF8F8)
+    check('nor does one whose red range leaves out its 0', pixel(8, 8),
+          (0, 255, 0))
+    qt.writel(VDE + 0x202C0, 0x40000000)                # red 0x00..0x40
+    p = pixel(8, 8)
+    check('red 0x00..0x40 takes it in again', p[0] > 200 and p[1] < 60, True)
+    qt.writel(VDE + 0x202C0, 0)
+    qt.writel(VDE + 0x202D8, (1 << 28) | (0x80 << 8) | 0xF8)
+    p = pixel(8, 8)
+    check('a key alpha of 128 blends', abs(p[1] - 128) < 3, True)
+    qt.writel(VDE + 0x202D8, 0)
+    qt.writel(VDE + 0x63C, 0)
+    qt.write(cur, bytes([255, 255, 255, 0]) * 16)       # alpha byte 0
+    qt.writel(VDE + 0x44, 0x1001)
+    check('the cursor in mode 0: alpha byte 0 is clear', pixel(101, 51),
+          (0, 0, 0))
+    qt.write(cur, bytes([255, 255, 255, 0x80]) * 16)
+    qt.writel(VDE + 0x202C8, 0x40)                        # cursor global 64
+    qt.writel(VDE + 0x202E0, 1 << 16)
+    check('the cursor in mode 1 takes its global alpha',
+          abs(pixel(101, 51)[0] - 64) < 3, True)
+    qt.writel(VDE + 0x202E0, 0xFF)                      # mode 0, blue mask
+    qt.writel(VDE + 0x202C8, 0xFFFF0000)                # red 0xFF
+    qt.writel(VDE + 0x202CC, 0xFFFFFFFF)                # green, blue 0xFF
+    qt.writel(VDE + 0x202DC, 0x00FF00FF)
+    qt.writel(VDE + 0x202E4, (1 << 28) | (0x40 << 16) | (0xFF << 8) | 0xFF)
+    check('a keyed cursor pixel takes the alpha in bits 23:16',
+          abs(pixel(101, 51)[0] - 64) < 3, True)
+    qt.writel(VDE + 0x202E4, 0)
+
+
+def test_rtc_a1(qt):
+    """The A1's RTC as its rtc-ingenic-a1.c reads it."""
+    print('ingenic-rtc a1')
+    check('VERSION', qt.readl(RTC + 0x00), 0x81)
+    check('CLKCNTINFO still while CLKCNTEN is 0', qt.readl(RTC + 0x18), 0)
+    qt.writel(RTC + 0x10, 1)
+    check('CLKCNTEN takes a plain write', qt.readl(RTC + 0x10), 1)
+    c0 = qt.readl(RTC + 0x18)
+    qt.step(1000 * 1000)
+    check('CLKCNTINFO moves 32-33 counts over 1 ms',
+          (qt.readl(RTC + 0x18) - c0) & 0xFFFFFFF in (32, 33), True)
+    s0 = qt.readl(RTC + 0x04)
+    qt.step(2000 * 1000 * 1000)
+    check('RTCSR counts seconds', qt.readl(RTC + 0x04) - s0, 2)
+    qt.writel(RTC + 0x04, 5)
+    check('RTCSR is read-only', qt.readl(RTC + 0x04) - s0, 2)
+
+
 def test_ids(qemu):
     print('SoC identification (HARB0 0x2C, CPPSR, EFUSE grade words)')
     want = {'t10': 0x10005003, 't20': 0x12000002, 't21': 0x10021003,
@@ -5302,6 +5442,10 @@ def main():
 
         qt = QTest(a.qemu, 't31', ['-rtc', 'clock=vm'])
         test_rtc_alarm(qt)
+        qt.close()
+        qt = QTest(a.qemu, 'a1', ['-rtc', 'clock=vm'])
+        test_rtc_a1(qt)
+        test_vde_a1(qt)
         qt.close()
         qt = QTest(a.qemu, 't30')
         test_dmic(qt, 0x10023000, 0x21, 'T30')

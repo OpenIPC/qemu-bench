@@ -21,12 +21,13 @@ typedef enum IngenicSoc {
     INGENIC_T31,
     INGENIC_T40,
     INGENIC_T41,
+    INGENIC_A1,
 } IngenicSoc;
 
 /* XBurst2 parts: CCU, per-core INTC/OST, SFC v2, 4.4 kernels. */
 static inline bool ingenic_is_xburst2(IngenicSoc soc)
 {
-    return soc == INGENIC_T40 || soc == INGENIC_T41;
+    return soc == INGENIC_T40 || soc == INGENIC_T41 || soc == INGENIC_A1;
 }
 
 /*

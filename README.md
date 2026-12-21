@@ -18,8 +18,8 @@ desk. Vendor families covered:
   FH8626V100, FH8626V200, FH8852V201, FH8632
 - **Grain Media** GM8126, GM8135S, GM8136, GM8136S, GM8138S
 - **Ambarella** S3L
-- **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1) and T40, T41 (XBurst2) —
-  the one MIPS family
+- **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1), T40, T41 (XBurst2) and
+  the A1 NVR (XBurst2) — the one MIPS family
 
 The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
@@ -27,9 +27,9 @@ GitHub redirects the old URL.
 Builds three QEMU targets:
 - `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
-- `qemu-system-mipsel` — 6 Ingenic XBurst1 + 2 Ingenic XBurst2 (dual-core)
+- `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (148 total)
+## Supported Machines (149 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -536,6 +536,7 @@ so a kernel can mount a camera's UBI volumes. See
 | `t31` | XBurst1, 64 MB | INTC | 3.10.14 OpenIPC, vendor (three camera dumps, Wyze Cam v3) | yes |
 | `t40` | 2 × XBurst2, 128 MB | core INTC + CCU | 4.4.94 OpenIPC, vendor (T40XP camera dump) | yes |
 | `t41` | 2 × XBurst2, 128 MB | core INTC + CCU | 4.4.94 vendor SDK image | yes |
+| `a1` | 2 × XBurst2, 256 MB | core INTC + CCU | 4.4.94 vendor (NVR dump) | yes |
 
 Ingenic's camera SoCs, in `hw/mips/ingenic.c`: little-endian MIPS32
 XBurst cores (two CPU models of our own, `qemu/patches/0015`) with the
@@ -559,6 +560,11 @@ transfers, recording a test tone and playing to `-audiodev`
 blocks answer the SDK's sample drivers with standard results
 (`qemu-boot/test-ingenic-crypto.sh`). Map, boot chain and devices are in
 [docs/ingenic.md](docs/ingenic.md).
+
+`a1` is the A1 NVR SoC: the same XBurst2 cores without the camera
+blocks, with two XGMACs, SATA, a VC8000D decoder and the VDE display. A
+stock NVR's NOR boots to the vendor application's GUI, web UI and a
+formatted disk ([docs/ingenic.md](docs/ingenic.md#a1-nvr-a1)).
 
 ### Novatek NT9856x family (`qemu-system-arm`)
 

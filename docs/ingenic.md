@@ -1,4 +1,4 @@
-# Ingenic T-series (`t10`, `t20`, `t21`, `t23`, `t30`, `t31`, `t40`, `t41`)
+# Ingenic T-series and A1 (`t10`, `t20`, `t21`, `t23`, `t30`, `t31`, `t40`, `t41`, `a1`)
 
 The Ingenic T-series is the only non-ARM SoC family in this repository: little-endian MIPS32 camera SoCs built into `qemu-system-mipsel` (`qemu/setup.sh` adds `mipsel-softmmu` to QEMU's target list). One machine file, `qemu/hw/mips/ingenic.c`, defines a table entry per SoC, while the individual peripheral device models live in `qemu/hw/*/ingenic-*.c`.
 
@@ -14,6 +14,7 @@ The Ingenic T-series is the only non-ARM SoC family in this repository: little-e
 - [Audio](#audio-ingenic-pdma-ingenic-aic-ingenic-dmic-and-ingenic-asdmic)
 - [Image pipeline](#image-pipeline-sensor-ingenic-isp-ingenic-isp-apical-ingenic-ivdc-and-ingenic-ipu)
 - [Video encoders, display and NNA accelerators](#video-encoders-display-and-nna-accelerators)
+- [A1 NVR](#a1-nvr-a1)
 - [Tested](#tested)
 - [Not modelled](#not-modelled)
 
@@ -42,6 +43,7 @@ All of these SoCs boot cleanly; see [Tested](#tested).
 | `t31` | XBurst1 | 64 MiB | 3.10 | v1 | `jzmmc` | Reference part (use `-m 128M` for T31X/T31A) |
 | `t40` | 2 x XBurst2 | 128 MiB | 4.4 (built-in DT) | v2 | SDHCI | CCU, per-core INTC and OST (use `-m 256M` for T40XP) |
 | `t41` | 2 x XBurst2 | 128 MiB | 4.4 (built-in DT) | v2 | SDHCI | Dedicated T41 PLL encoding; RTC moved to `0x10003000` |
+| `a1` | 2 x XBurst2 | 256 MiB | 4.4 (built-in DT) | v2 | none | NVR part: no camera blocks; XGMAC, SATA, VC8000D decoder, VDE display; see [A1 NVR](#a1-nvr-a1) |
 
 Variants within each family (`T31N`/`L`/`X`/`A`/`AL`/`LC`, `T23N`/`LP`/`HP`, `T40N`/`XP`/`A`, `T41LQ`/`NQ`/`XQ`) differ only in DRAM capacity and clock settings, which the bootloader programs and the kernel reads back. A single QEMU machine serves all variants when combined with `-m` and `variant=`. Supported DRAM is at most 256 MiB, all mapped below the I/O space.
 
@@ -305,7 +307,7 @@ All UARTs (`0x10030000 + 0x1000*n`, UART0..3 or UART0..5 on T41) use `serial-mm`
 
 ### RTC, eFuse and OTG PHY (`ingenic-rtc`, `ingenic-efuse`)
 
-- **`ingenic-rtc`**: `WRDY` always `1`, `WEN` follows `0xA55A` unlock (polled without timeout on power-off), tracks host seconds, `HCR.PD` powers off, `RTCCR.1HZ` sets every second, `RTCSR == RTCSAR` sets `AF` when `AE` is set, IRQ (`32` on T10–T31, `3` on T41, none named on T40) tracks `(AF & AIE) | (1HZ & 1HZIE)` (`rtc-jz.h`), and `HWCR.EALM` latches `HWRSR.ALM` to wake suspend (`sample-alarm`). T41 includes 4 KiB always-on RTC RAM at `0x10004000` (`pm_fastboot.c`).
+- **`ingenic-rtc`**: `WRDY` always `1`, `WEN` follows `0xA55A` unlock (polled without timeout on power-off), tracks host seconds, `HCR.PD` powers off, `RTCCR.1HZ` sets every second, `RTCSR == RTCSAR` sets `AF` when `AE` is set, IRQ (`32` on T10–T31, `3` on T41, none named on T40) tracks `(AF & AIE) | (1HZ & 1HZIE)` (`rtc-jz.h`), and `HWCR.EALM` latches `HWRSR.ALM` to wake suspend (`sample-alarm`). T41 includes 4 KiB always-on RTC RAM at `0x10004000` (`pm_fastboot.c`). The A1's RTC (`a1=on`, set by the `a1` machine) is the block its 4.4 kernel's `rtc-ingenic-a1.c` drives: `VERSION` `0x81`, `RTCSR` counting host seconds, `CLKCNTEN` (`0x10`) and `CLKCNTINFO` (`0x18`, the 32768 Hz count while `CLKCNTEN` bit 0 is set), written with no `WENR` unlock. The driver reads the time only once `CLKCNTINFO` moves over a 1 ms sleep; a still count was "hctosys: unable to read the hardware clock".
 - **`ingenic-efuse`**: Blank fuses with instant reads/programs, keeping 3.10's binary MXU license check permissive. Offset `0` (96-bit chip ID returned by `SU_Base_GetDevID`, `sample-chipid`, `/proc/jz/efuse/efuse_chip_id`) contains the SoC ID followed by `"OpenIPC!"` unless overridden via `-global ingenic-efuse.chipid0..2=`.
 - **OTG PHY (`0x10060000`)**: Byte storage for 4.4 `cpm_usb.c`.
 
@@ -794,6 +796,51 @@ Encoding runs on a worker thread beside the vCPUs. Coding a `2560x1440` frame un
   - *LZMA mode (`CONFIG_LZMADEVICE`, `drivers/lzma/lzma.c`, `jz_lzma_decompress` / `hardware_lzma.c`)*: Writing `0x00` bit `31` switches the window into LZMA mode until a C unit reset (`0x30` bit `16`), decoding full `.lzma` streams (`13-byte` header, up to `16 MiB` output) from `0x04`/`0x08` -> `0x0C` into `0x1C FINAL` (`0x10`/`0x14`/`0x18` storage; inferred from unused driver code). T41 `ingenic,t41-lzma` nodes (`0x13C00000`/`0x13D00000`) are disabled.
 - **`ingenic-nndma` (T40, T41 `0x12500000`)**: Mapped directly in userspace via `__aie_mmap` (`dma_func.cc`: `w_d2o_orasetrun`, `aie_run_nndma_rdchn`, `wrchn`; `soc-nna.ko` implements only the version ioctl). `0x0000`–`0x3FFF` holds 2048 2-word descriptors (`word 0`: DDR `[31:6]`, chain bit `0`, len `[16:12]` in `5:1`; `word 1`: len `[11:0]` in `31:20`, ORAM 64-byte offset in `19:0`). Writing `bit 31 | bytes/64 << 12 | first_desc` to `0x8000 + 4*n` (DDR->ORAM) or `0x8010 + 4*n` (ORAM->DDR) executes synchronously so `rdhwr` waits complete immediately (`0x2000` `CPU_SIMULATOR` `RCFG`/`WCFG` stays storage).
 - **`ingenic-monitor` (T40, T41 `0x130A0000`, `sample_bus_monitor`, IRQ `53`)**: Implements 6 AXI channels (`0..4, 6` at `0x100` stride) plus AHB channel `5` (`0x500`) with `INT_STA`, `INT_MASK`, and `INT_CLR`. Advances virtual cycles at `clock-hz` (`300 MHz`) to raise `TIME_SLOT_REACH` (`traffic` and `watch` counters stay `0`).
+
+## A1 NVR (`a1`)
+
+The A1 is Ingenic's NVR SoC: two XBurst2 cores like the T40's, with the
+camera blocks (ISP, VIC, CSI, IPU, encoders) replaced by what a recorder
+needs. The machine follows the vendor 4.4.94 kernel's `a1.dtsi` and the
+SDK's modules, and boots a stock A1 NVR's 16 MiB SPI NOR through the SPL,
+U-Boot (its logo on the display), Linux on both cores and the vendor NVR
+application to its GUI:
+
+```bash
+qemu-system-mipsel -M a1,flash-file=nvr.bin -display gtk \
+    -nic user,net=192.168.1.0/24,host=192.168.1.1,hostfwd=tcp::8080-192.168.1.123:80 \
+    -drive if=none,id=hd0,file=hdd.img,format=raw -device ide-hd,drive=hd0,bus=ide.0 \
+    -device usb-mouse -audiodev wav,id=snd,path=out.wav -machine audiodev=snd
+```
+
+`variant=` picks the SPL's DDR parameter set (`a1n`, `a1x`, `a1l`, `a1nt`).
+
+| Block | Model | Notes |
+|---|---|---|
+| CPM | `ingenic-cpm` | T40's PLL encoding at A1's offsets (APLL, MPLL, EPLL, VPLL at `0x10`..`0x1C`) |
+| Ethernet | `ingenic-xgmac` | Two DWC XGMAC 2.x cores, `0x130B0000` (INTC 56, first `-nic`) and `0x130C0000` (55), RMII PHY at MDIO address 0 |
+| SATA | QEMU AHCI | Two ports at `0x130D0000`, INTC 43; `bus=ide.0` / `ide.1` |
+| Video decoder | `ingenic-vc8000d` | VC8000D at `0x13100000` (INTC 42) behind the VCMD command-buffer unit; the core is `xm-vc8000d` with libavcodec. `hw-build` (default `0x1F87`) is the build ID libimp looks up |
+| Display | `ingenic-vde` | VDE at `0x13300000` (INTC 20), HDMI controller and PHYs; two video layers (36 + 2 NV12 windows), graphics and cursor, mixer alpha and colour keys; console `vde` |
+| RTC | `ingenic-rtc` `a1=on` | The A1 block: `VERSION` `0x81`, 32768 Hz `CLKCNTINFO` |
+| Audio | `ingenic-aic` x 2 | AIC0 (`0x10020000`, codec at `0x10022000`) is `audio.ko`'s line out, AIC1 (`0x10021000`, INTC 0, PDMA request 4) `hdmi_audio.ko`'s HDMI out; both play to the machine's `audiodev` |
+| USB | `dwc2-usb` x 3 | `0x13600000`, `0x13640000`, `0x13680000` (INTC 21, 28, 29) |
+
+With the stock application, under QEMU:
+
+- The GUI, the setup wizard, disk formatting on SATA and the web UI work.
+- An RTSP camera can be added as a channel. The application's RTSP client
+  (LIVE555) negotiates and keeps both H.264 and H.265 streams with G.711
+  audio.
+- The live view's tiles show the application's own "authorization has
+  expired" clip (`/mnt/mtd/app/noauthority.nvr`, H.264), not the camera.
+  The application decides that through its licence library and
+  `/dev/hi_encry_ex`, which tie the licence to the device; that is not
+  modelled. So camera video, and H.265 decoding on this machine, has not
+  been seen end to end.
+- Both audio outputs carry samples to the `audiodev` (checked by writing
+  into their DMA rings); the application itself plays silence while the
+  clip is shown.
 
 ---
 
