@@ -739,6 +739,14 @@ static void wave5_command(SstarWave5State *s)
 
     switch (cmd) {
     case CMD_INIT_VPU:
+        if (s->trace) {
+            for (uint32_t r = 0; r < 0x200; r += 4) {
+                if (*wave5_reg(s, r)) {
+                    qemu_log("sstar-wave5: init 0x%03x = 0x%08x\n", r,
+                             *wave5_reg(s, r));
+                }
+            }
+        }
         *wave5_reg(s, R_PC) = 0x1000;
         s->cq_base = *wave5_reg(s, R_CQ_BASE);
         s->cq_rd = s->cq_wr = 0;
@@ -790,10 +798,13 @@ static void wave5_command(SstarWave5State *s)
         }
         if (s->trace) {
             qemu_log("sstar-wave5: pic %u bytes at 0x%x idr %d %ux%u "
-                     "src 0x%x 0x%x stride 0x%x fmt 0x%x\n", in->bytes,
+                     "src 0x%x 0x%x stride 0x%x fmt 0x%x cap 0x%x "
+                     "code 0x%x venc3 %d busy %d\n", in->bytes,
                      in->bs, in->idr, in->width, in->height,
                      *wave5_reg(s, R_SRC_Y), *wave5_reg(s, R_SRC_CB),
-                     *wave5_reg(s, R_SRC_STRIDE), *wave5_reg(s, 0x158));
+                     *wave5_reg(s, R_SRC_STRIDE), *wave5_reg(s, 0x158),
+                     *wave5_reg(s, R_BS_SIZE), *wave5_reg(s, 0x164), s->venc3,
+                     s->cq_busy);
         }
         break;
     case CMD_QUERY:

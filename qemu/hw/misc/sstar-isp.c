@@ -55,6 +55,8 @@ struct SstarIspState {
     qemu_irq irq;
     qemu_irq frame_out;         /* pulsed just before a frame's events */
     QEMUTimer *frame;
+    QEMUTimer *frame_end;
+    uint32_t end_events0;
     uint16_t regs[ISP_REGS];
     uint32_t frames;
 
@@ -130,7 +132,19 @@ static void sstar_isp_frame(void *opaque)
                  s->frames, s->regs[INT_STATUS(0)], s->regs[INT_MASK(0)]);
     }
     sstar_isp_update_irq(s);
+    if (s->end_events0) {
+        timer_mod(s->frame_end, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  NANOSECONDS_PER_SECOND / MAX(s->fps, 1) / 2);
+    }
     sstar_isp_schedule(s);
+}
+
+static void sstar_isp_frame_end(void *opaque)
+{
+    SstarIspState *s = opaque;
+
+    s->regs[INT_STATUS(0)] |= s->end_events0;
+    sstar_isp_update_irq(s);
 }
 
 static uint64_t sstar_isp_read(void *opaque, hwaddr off, unsigned size)
@@ -206,6 +220,7 @@ static void sstar_isp_reset(DeviceState *dev)
     }
     s->frames = 0;
     timer_del(s->frame);
+    timer_del(s->frame_end);
     qemu_set_irq(s->irq, 0);
 }
 
@@ -214,6 +229,7 @@ static void sstar_isp_realize(DeviceState *dev, Error **errp)
     SstarIspState *s = SSTAR_ISP(dev);
 
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_isp_frame, s);
+    s->frame_end = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_isp_frame_end, s);
 }
 
 static void sstar_isp_init(Object *obj)
@@ -229,6 +245,7 @@ static void sstar_isp_init(Object *obj)
 
 static const Property sstar_isp_props[] = {
     DEFINE_PROP_UINT32("fps", SstarIspState, fps, 25),
+    DEFINE_PROP_UINT32("end-events0", SstarIspState, end_events0, 0),
     /*
      * Per frame, as HalIspIsr maps them: group 0 bit 12 (frame start,
      * event 0), group 1 bit 14 (event 1), group 4 bits 0 and 3 (events 2
@@ -249,12 +266,13 @@ static const Property sstar_isp_props[] = {
 
 static const VMStateDescription vmstate_sstar_isp = {
     .name = TYPE_SSTAR_ISP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarIspState, ISP_REGS),
         VMSTATE_UINT32(frames, SstarIspState),
         VMSTATE_TIMER_PTR(frame, SstarIspState),
+        VMSTATE_TIMER_PTR(frame_end, SstarIspState),
         VMSTATE_END_OF_LIST()
     }
 };
