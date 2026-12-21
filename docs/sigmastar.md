@@ -1212,12 +1212,45 @@ recent x86 core (`sleep=on`: about 6).
   `30`) from the input in bank `0x1212` and the crop in `0x1292`. The
   CMDQ's idle is bit 11 alone, as on infinity6: with bit 12 also taken
   as idle, `mi_scl` waited 1.1 s per frame.
+- **Scaler, ISP realtime path** (SCL device 0: write DMAs 0-2 in banks
+  `0x1220`-`0x1222`). `sstar-i6e-scl` with `m6`, mapped on the scaler top,
+  bank `0x1210`. A port's reg 1 bit 15 enables it and bit 0 asks for one
+  frame (the hardware clears it, as an SSC359G reads `0x800e` while
+  streaming). At each ISP frame an asked-for port gets the ISP's picture
+  as NV12 at its size and stride; then its bit is set in the RT done
+  register (bank `0x121B` reg `0x58`, active ports in `0x59`), the RT
+  interrupt group (SPI 52; mask regs `0x40`-`0x42`, flags `0x46`-`0x48`,
+  clear `0x49`-`0x4B`, a pulse) takes vsync `0x1` and done `0x200`, and
+  the CMDQ event group (mask `0x20`, force `0x21`, flag `0x22`, clear
+  `0x23`) takes WDMA0 done `0x100`, cleared again at the next frame. With
+  no CMDQ (on the camera `mi_isp` and `mi_scl` run without one)
+  `HalUtilityAddWaitCmd` polls that flag before each task: without it
+  every task waited out its 2 s timeout.
+- **ISP frame done.** `HalIspCheckIrqMapTable` takes group 0 bit 10
+  (WDMA420 done) as `FRAMEDONE`, unless bit 12 (ISPIF vsync) is set in the
+  same read. `sstar-isp` `end-events0` raises bit 10 half a frame after
+  the frame's start events, so `mi_isp` counts its frames, its realtime
+  tasks complete, and stopping the pipeline no longer waits for ever in
+  `MI_SYS_IMPL_FlushInputPortTasks`.
+- **CMDQ.** Eight engines, banks `0x1120` and `0x1123`-`0x1129`
+  (`mhal` `gHalRegCmdCtlBase`); engines 4-7 interrupt on SPI 119
+  (`INT_IRQ_CMDQ_1`, `sstar-cmdq` `irq-split`). A wait for the JPE's
+  event (`0x0020`, `wait-events`) stops the engine until the JPE's frame
+  done (`sstar-i3-jpe` `cmdq-event`); a write of event bits to the
+  engine's reg `0x54` drops those already raised. The JPEG driver queues
+  that wait before the writes that end its job, so the engine reads busy
+  (no idle bit) while it waits.
+- **JPEG encoder.** `sstar-i3-jpe` at bank `0x1262` (`0x1F2C4000`, SPI
+  61), driven through CMDQ engine 4: the picture's result is the dump
+  record at `0x52`/`0x53`, written at frame done.
 - **Encoder.** The Wave5 as `venc3` (`mhal` `codec3_*`): direct
   `ENC_PIC` commands, done instances posted as slots (byte n the
   instance, bit 24+n valid) in `0x1E4`/`0x1E8`/`0x1F0`/`0x1FC`, header or
   picture from `0x164` bit 1. BUSY clears once a command is taken; a
   picture completes at about 300 Mpixel/s (26 ms for 4096x1944), coded
-  with the full residual on a worker thread meanwhile.
+  with the full residual on a worker thread meanwhile. With `trace` the
+  model logs every non-zero register `0x000`-`0x1FC` at `INIT_VPU`, which
+  is how the stock driver's buffer layout was compared with ours.
 - **Open.** The chip ID (`0xF4`) is a placeholder; the audio path is not
   checked.
 

@@ -60,6 +60,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define R_IRQ_FLAG          0x13
 #define IRQ_WORDS           3
 
+#define M6_BANK_WDMA        0x1220
+#define M6_RT_PORTS         3
+#define M6_BANK_HVSP1       0x121B
+#define M6_R_DONE_RT        0x58
+#define M6_R_ACT_RT         0x59
+#define M6_WDMA_EN          0x8000
+#define M6_WDMA_TRIG        0x0001
+#define M6_R_IRQ_MASK       0x40
+#define M6_R_IRQ_FLAG       0x46
+#define M6_R_IRQ_CLEAR      0x49
+#define M6_IRQ_RT           0x0201
+#define M6_R_EV_FORCE       0x21
+#define M6_R_EV_FLAG        0x22
+#define M6_R_EV_CLEAR       0x23
+#define M6_EV_ISP_WDMA      0x0100
+
 #define SCL_MAX_DIM         4096
 #define SCL_MMU_PAGE        (128 * KiB)
 #define SCL_RING_PAGES      256
@@ -76,6 +92,8 @@ struct SstarI6eSclState {
     bool ring;
     bool fresh;             /* the ISP's picture is this frame's */
     bool trace;
+    bool m6;
+    int r_mask, r_flag, r_clear;
     int row_w;
     uint8_t *row;
 };
@@ -175,7 +193,7 @@ static void scl_update_irq(SstarI6eSclState *s)
     int i;
 
     for (i = 0; i < IRQ_WORDS; i++) {
-        level |= !!(s->regs[R_IRQ_FLAG + i] & ~s->regs[R_IRQ_MASK + i]);
+        level |= !!(s->regs[s->r_flag + i] & ~s->regs[s->r_mask + i]);
     }
     qemu_set_irq(s->irq, level);
 }
@@ -208,12 +226,101 @@ static bool scl_is_ring(uint64_t ya, uint64_t end)
     return false;
 }
 
+static void scl_draw_stride(SstarI6eSclState *s, int w, int h, int stride,
+                            uint64_t ya, uint64_t ca)
+{
+    const uint8_t *py, *puv;
+    int pw, ph, x, y;
+
+    if (s->row_w != w) {
+        g_free(s->row);
+        s->row = g_malloc(w);
+        s->row_w = w;
+    }
+    sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    for (y = 0; y < h; y++) {
+        const uint8_t *in = py + (int64_t)y * ph / h * pw;
+
+        for (x = 0; x < w; x++) {
+            s->row[x] = in[(int64_t)x * pw / w];
+        }
+        scl_put(ya + (uint64_t)y * stride, s->row, w);
+    }
+    for (y = 0; y < h / 2; y++) {
+        const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
+
+        for (x = 0; x + 1 < w; x += 2) {
+            int px = MIN((int64_t)x * pw / w, pw - 2) & ~1;
+
+            s->row[x] = in[px];
+            s->row[x + 1] = in[px + 1];
+        }
+        scl_put(ca + (uint64_t)y * stride, s->row, w & ~1);
+    }
+}
+
+static uint64_t m6_addr(SstarRiuState *riu, uint32_t bank, int reg)
+{
+    return ((uint64_t)sstar_riu_get(riu, bank, reg + 1) << 16 |
+            sstar_riu_get(riu, bank, reg)) << 4;
+}
+
+static void scl_frame_m6(SstarI6eSclState *s)
+{
+    uint16_t done = 0, act = 0;
+    int p;
+
+    s->fresh = false;
+    s->regs[M6_R_EV_FLAG] &= ~M6_EV_ISP_WDMA;
+    for (p = 0; p < M6_RT_PORTS; p++) {
+        uint32_t bank = M6_BANK_WDMA + p;
+        uint16_t ctl = sstar_riu_get(s->riu, bank, 0x01);
+        int w = sstar_riu_get(s->riu, bank, 0x04) & 0x1FFF;
+        int h = sstar_riu_get(s->riu, bank, 0x05) & 0x1FFF;
+        int stride = sstar_riu_get(s->riu, bank, 0x30);
+        uint64_t ya = m6_addr(s->riu, bank, 0x08);
+        uint64_t ca = m6_addr(s->riu, bank, 0x10);
+
+        if (!(ctl & M6_WDMA_EN)) {
+            continue;
+        }
+        act |= 1 << p;
+        if (!(ctl & M6_WDMA_TRIG) || w < 2 || h < 2 ||
+            w > SCL_MAX_DIM || h > SCL_MAX_DIM || stride < w || !ya || !ca) {
+            continue;
+        }
+        if (!s->fresh) {
+            sstar_iford_isp_frame(s->isp);
+            s->fresh = true;
+        }
+        scl_draw_stride(s, w, h, stride, ya, ca);
+        sstar_riu_set(s->riu, bank, 0x01, ctl & ~M6_WDMA_TRIG);
+        done |= 1 << p;
+        if (s->trace) {
+            qemu_log("sstar-i6e-scl: m6 frame %u port %d %dx%d at 0x%" PRIx64
+                     " 0x%" PRIx64 "\n", s->frames, p, w, h, ya, ca);
+        }
+    }
+    sstar_riu_set(s->riu, M6_BANK_HVSP1, M6_R_DONE_RT, done);
+    sstar_riu_set(s->riu, M6_BANK_HVSP1, M6_R_ACT_RT, act);
+    s->frames++;
+    if (done) {
+        s->regs[s->r_flag] |= M6_IRQ_RT;
+        s->regs[M6_R_EV_FLAG] |= M6_EV_ISP_WDMA;
+        scl_update_irq(s);
+    }
+}
+
 static void scl_frame(SstarI6eSclState *s)
 {
     uint64_t ya = scl_addr(s, R_Y_LO), ca = scl_addr(s, R_C_LO);
     int w = sstar_riu_get(s->riu, BANK_STRIDE, R_Y_STRIDE);
     int h, i;
 
+    if (s->m6) {
+        scl_frame_m6(s);
+        return;
+    }
     s->fresh = false;
     if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM) {
         s->ring = false;
@@ -238,7 +345,7 @@ static void scl_frame(SstarI6eSclState *s)
      */
     s->frames++;
     for (i = 0; i < IRQ_WORDS; i++) {
-        s->regs[R_IRQ_FLAG + i] |= ~s->regs[R_IRQ_MASK + i];
+        s->regs[s->r_flag + i] |= ~s->regs[s->r_mask + i];
     }
     scl_update_irq(s);
 }
@@ -275,8 +382,17 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         v = val;
     }
     s->regs[r] = (s->regs[r] & ~mask) | (v & mask);
-    if (r >= R_IRQ_CLEAR && r < R_IRQ_CLEAR + IRQ_WORDS) {
-        s->regs[R_IRQ_FLAG + r - R_IRQ_CLEAR] &= ~(v & mask);
+    if (s->m6 && r == M6_R_EV_CLEAR) {
+        s->regs[M6_R_EV_FLAG] &= ~(v & mask);
+        s->regs[r] = 0;
+    } else if (s->m6 && r == M6_R_EV_FORCE) {
+        s->regs[M6_R_EV_FLAG] |= v & mask;
+    }
+    if (r >= s->r_clear && r < s->r_clear + IRQ_WORDS) {
+        s->regs[s->r_flag + r - s->r_clear] &= ~(v & mask);
+        if (s->m6) {
+            s->regs[r] = 0;
+        }
     }
     scl_update_irq(s);
 }
@@ -307,8 +423,17 @@ static void scl_init(Object *obj)
                           IRQ_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
-    memset(s->regs + R_IRQ_MASK, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
     scl_state = s;
+}
+
+static void scl_realize(DeviceState *dev, Error **errp)
+{
+    SstarI6eSclState *s = SSTAR_I6E_SCL(dev);
+
+    s->r_mask = s->m6 ? M6_R_IRQ_MASK : R_IRQ_MASK;
+    s->r_flag = s->m6 ? M6_R_IRQ_FLAG : R_IRQ_FLAG;
+    s->r_clear = s->m6 ? M6_R_IRQ_CLEAR : R_IRQ_CLEAR;
+    memset(s->regs + s->r_mask, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
 }
 
 static const Property scl_props[] = {
@@ -316,6 +441,7 @@ static const Property scl_props[] = {
     DEFINE_PROP_LINK("riu", SstarI6eSclState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
     DEFINE_PROP_BOOL("trace", SstarI6eSclState, trace, false),
+    DEFINE_PROP_BOOL("m6", SstarI6eSclState, m6, false),
 };
 
 static void scl_reset(DeviceState *dev)
@@ -323,7 +449,7 @@ static void scl_reset(DeviceState *dev)
     SstarI6eSclState *s = SSTAR_I6E_SCL(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
-    memset(s->regs + R_IRQ_MASK, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
+    memset(s->regs + s->r_mask, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
     s->ring = false;
     s->fresh = false;
     s->frames = 0;
@@ -348,6 +474,7 @@ static void scl_class_init(ObjectClass *oc, const void *data)
 
     device_class_set_legacy_reset(dc, scl_reset);
     device_class_set_props(dc, scl_props);
+    dc->realize = scl_realize;
     dc->vmsd = &vmstate_scl;
 }
 

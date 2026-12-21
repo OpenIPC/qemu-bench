@@ -154,6 +154,7 @@ struct SstarI3JpeState {
     uint32_t obuf[4];               /* s0, e0, s1, e1: MIU byte addresses */
     uint32_t frames;
     uint64_t dram_size;
+    uint32_t cmdq_event;
     bool trace;
     bool i6_irq;
     bool mask_1c;               /* infinity6: the mask stays at 0x1C */
@@ -476,6 +477,9 @@ static void jpe_encode(void *opaque)
     }
     s->frames++;
     jpe_update(s);
+    if (!full && s->cmdq_event) {
+        sstar_cmdq_trigger(s->cmdq_event);
+    }
 }
 
 static uint64_t jpe_read(void *opaque, hwaddr off, unsigned size)
@@ -628,6 +632,7 @@ static void sstar_i3_jpe_init(Object *obj)
 static const Property sstar_i3_jpe_props[] = {
     DEFINE_PROP_UINT64("dram-size", SstarI3JpeState, dram_size, 64 * MiB),
     DEFINE_PROP_BOOL("trace", SstarI3JpeState, trace, false),
+    DEFINE_PROP_UINT32("cmdq-event", SstarI3JpeState, cmdq_event, 0),
     DEFINE_PROP_BOOL("mask-1c", SstarI3JpeState, mask_1c, false),
     DEFINE_PROP_BOOL("i6-irq", SstarI3JpeState, i6_irq, false),
 };

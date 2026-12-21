@@ -196,6 +196,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_I6E_MIIC2    44
 #define SS_SPI_M6_UART2     114         /* Mercury6: INT_IRQ_UART_2 */
 #define SS_SPI_M6_ISPSCL    113         /* Mercury6: DTS ispscl */
+#define SS_SPI_M6_CMDQ1     119         /* Mercury6: INT_IRQ_CMDQ_1, cmdq4-7 */
 #define SS_SPI_M6_SD2       51          /* Mercury6: INT_IRQ_SDIO */
 #define SS_SPI_M6_EMAC1     120         /* Mercury6: INT_IRQ_EMAC_1 */
 #define SS_SPI_I6E_TIMER2   99          /* INT_FIQ_TIMER_2 */
@@ -2352,6 +2353,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             qdev_prop_set_uint32(dev, "groups", 6);
             qdev_prop_set_uint32(dev, "events4", 0x9 | 0x492);
             qdev_prop_set_uint32(dev, "events5", 0x492);
+            qdev_prop_set_uint32(dev, "end-events0", 1u << 10);
         }
         if (c->die == SS_DIE_INFINITY6) {
             qdev_prop_set_bit(dev, "i6-layout", true);
@@ -2412,17 +2414,27 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (c->die == SS_DIE_INFINITY6 || c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
         }
+        if (c->die == SS_DIE_MERCURY6) {
+            qdev_prop_set_uint32(dev, "irq-split", 4);
+            qdev_prop_set_uint32(dev, "wait-events", 0x0020);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
-            static const uint32_t bank[4] = { 0x1120, 0x1123, 0x1124, 0x1125 };
+            static const uint32_t bank[8] = {
+                0x1120, 0x1123, 0x1124, 0x1125, 0x1126, 0x1127, 0x1128, 0x1129,
+            };
 
-            for (n = 0; n < 4; n++) {
+            for (n = 0; n < (c->die == SS_DIE_MERCURY6 ? 8 : 4); n++) {
                 sysbus_mmio_map(SYS_BUS_DEVICE(dev), n,
                                 SSTAR_RIU_ADDR(bank[n], 0));
             }
         }
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_CMDQ));
+        if (c->die == SS_DIE_MERCURY6) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                               ss_spi(gic, intc, SS_SPI_M6_CMDQ1));
+        }
 
         /* the audio DMAs, BACH bank 0x1502: the microphone's capture */
         dev = qdev_new("sstar-bach");
@@ -2449,6 +2461,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         qdev_prop_set_uint64(dev, "dram-size", machine->ram_size);
         qdev_prop_set_bit(dev, "i6-irq", true);
         qdev_prop_set_bit(dev, "mask-1c", c->die == SS_DIE_INFINITY6);
+        if (c->die == SS_DIE_MERCURY6) {
+            qdev_prop_set_uint32(dev, "cmdq-event", 0x0020);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
                         c->die == SS_DIE_INFINITY6 ? 0x1F264000 : 0x1F2C4000);
@@ -2668,8 +2683,11 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                      &error_fatal);
             object_property_set_link(OBJECT(scl), "riu", OBJECT(riu),
                                      &error_fatal);
+            qdev_prop_set_bit(scl, "m6", c->die == SS_DIE_MERCURY6);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(scl), &error_fatal);
-            sysbus_mmio_map(SYS_BUS_DEVICE(scl), 0, SSTAR_RIU_ADDR(0x1218, 0));
+            sysbus_mmio_map(SYS_BUS_DEVICE(scl), 0,
+                            SSTAR_RIU_ADDR(c->die == SS_DIE_MERCURY6 ?
+                                           0x1210 : 0x1218, 0));
             sysbus_connect_irq(SYS_BUS_DEVICE(scl), 0,
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             qdev_connect_gpio_out_named(isp0, "frame", 0,
