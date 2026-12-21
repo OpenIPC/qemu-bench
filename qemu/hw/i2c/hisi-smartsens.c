@@ -67,6 +67,7 @@ struct HisiSmartSensState {
     bool    addr_reg;  /* 0x3004 moves the part on the bus (the SC1346) */
     uint8_t strap;     /* the address its SID pin gives it, at realize */
     bool    held;      /* reset-n low: no acknowledge, registers lost */
+    bool    noclk;     /* mclk low: no acknowledge, registers kept */
     uint8_t bus;       /* board bus number (XM_REGTRACE) */
 
     /* I2C state */
@@ -154,8 +155,9 @@ static int hisi_smartsens_event(I2CSlave *i2c, enum i2c_event event)
 {
     HisiSmartSensState *s = HISI_SMARTSENS(i2c);
 
-    if (s->held && (event == I2C_START_SEND || event == I2C_START_RECV)) {
-        return -1;              /* in reset: no acknowledge */
+    if ((s->held || s->noclk) &&
+        (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset, or no clock: no acknowledge */
     }
     switch (event) {
     case I2C_START_SEND:
@@ -459,6 +461,20 @@ static void hisi_smartsens_get_exposure(Object *obj, Visitor *v,
 
 static void hisi_smartsens_set_reset_n(void *opaque, int n, int level);
 
+/*
+ * The master clock, where a board wires it to a switchable SoC clock: an
+ * SC1346 without one does not answer on I2C, which is how the V380
+ * dual-lens camera's stock sensor probe tells its lenses apart (one clock
+ * off at a time, then a probe at 0x30; OpenIPC/firmware#3312).  Unwired,
+ * the part is clocked.
+ */
+static void hisi_smartsens_set_mclk(void *opaque, int n, int level)
+{
+    HisiSmartSensState *s = opaque;
+
+    s->noclk = !level;
+}
+
 static void hisi_smartsens_init(Object *obj)
 {
     HisiSmartSensState *s = HISI_SMARTSENS(obj);
@@ -466,6 +482,7 @@ static void hisi_smartsens_init(Object *obj)
     sensor_sync_add_properties(obj, &s->sync);
     qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_reset_n,
                             "reset-n", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_mclk, "mclk", 1);
     object_property_add(obj, "lines", "uint32", smartsens_get_applied, NULL,
                         NULL, NULL);
     object_property_add(obj, "vts", "uint32", smartsens_get_applied, NULL,
@@ -556,7 +573,7 @@ static const Property hisi_smartsens_props[] = {
 /* What the guest programmed: the register file and the address pointer. */
 static const VMStateDescription vmstate_hisi_smartsens = {
     .name = TYPE_HISI_SMARTSENS,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = hisi_smartsens_post_load,
     .fields = (const VMStateField[]) {
@@ -575,6 +592,7 @@ static const VMStateDescription vmstate_hisi_smartsens = {
         VMSTATE_UINT32_V(sync.late_latch, HisiSmartSensState, 3),
         VMSTATE_BOOL_V(held, HisiSmartSensState, 4),
         VMSTATE_UINT8_V(strap, HisiSmartSensState, 4),
+        VMSTATE_BOOL_V(noclk, HisiSmartSensState, 5),
         VMSTATE_END_OF_LIST()
     }
 };

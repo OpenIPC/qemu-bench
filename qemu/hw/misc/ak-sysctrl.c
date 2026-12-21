@@ -165,6 +165,8 @@ struct AkSysctrlState {
     qemu_irq irq;
     qemu_irq fiq;
     qemu_irq video_reset;       /* 0x20 bit 20, to the encoder */
+    qemu_irq csi_sclk[2];       /* EV300L 0x18 bits 19 / 29: the sensor clocks */
+    uint32_t csi_reset;         /* EV300L 0x18 at power-on */
 
     uint32_t regs[AK_SYSCTRL_NREGS];
     uint32_t level;             /* module interrupt inputs */
@@ -474,6 +476,22 @@ static uint64_t ak_sysctrl_read(void *opaque, hwaddr offset, unsigned size)
     }
 }
 
+/*
+ * The AK3918EV300L's two sensor clocks, CSI0_SCLK (pad 22) and CSI1_SCLK
+ * (pad 30), enabled by 0x18 bits 19 and 29 (kernel ak3918av100_clk.h
+ * CLOCK_CSI0/CSI1_SCLK_EN).  An SC1346 with no clock does not answer on
+ * I2C: the stock sensor probe of the V380 dual-lens camera tells its two
+ * lenses apart by turning one clock off at a time and probing 0x30
+ * (OpenIPC/firmware#3312).
+ */
+static void ak_sysctrl_csi_sclk(AkSysctrlState *s)
+{
+    if (s->clk_v2) {
+        qemu_set_irq(s->csi_sclk[0], !!(s->regs[R_PERI_PLL2] & (1u << 19)));
+        qemu_set_irq(s->csi_sclk[1], !!(s->regs[R_PERI_PLL2] & (1u << 29)));
+    }
+}
+
 static void ak_sysctrl_write(void *opaque, hwaddr offset, uint64_t val,
                              unsigned size)
 {
@@ -532,6 +550,7 @@ static void ak_sysctrl_write(void *opaque, hwaddr offset, uint64_t val,
         if (s->clk_v2) {
             /* EV300L: CSI / MAC_OPCLK dividers; bit 9 is MAC's "valid" */
             s->regs[R_PERI_PLL2] = val & ~(1u << 9);
+            ak_sysctrl_csi_sclk(s);
             return;
         }
         s->regs[R_PERI_PLL2] = val & ~(PERI_PLL2_APPLY | PERI_PLL2_SCLK_VLD);
@@ -610,6 +629,7 @@ static void ak_sysctrl_reset(DeviceState *dev)
          */
         s->regs[R_CPU_PLL] = 0x00000024;
         s->regs[R_ASIC_PLL] = 0x00980027;
+        s->regs[R_PERI_PLL2] = s->csi_reset;
     } else {
         s->regs[R_CPU_PLL] = 0x011253C8;
         s->regs[R_ASIC_PLL] = 0x018213C8;
@@ -647,6 +667,7 @@ static void ak_sysctrl_reset(DeviceState *dev)
     }
     /* the register is clear again, and so is the encoder's reset line */
     qemu_set_irq(s->video_reset, !!(s->regs[R_RESET_CTRL] & VIDEO_RESET));
+    ak_sysctrl_csi_sclk(s);
     ak_sysctrl_update(s);
 }
 
@@ -695,6 +716,7 @@ static void ak_sysctrl_init(Object *obj)
     sysbus_init_irq(sbd, &s->fiq);
     qdev_init_gpio_in(DEVICE(obj), ak_sysctrl_set_irq, 32);
     qdev_init_gpio_out_named(DEVICE(obj), &s->video_reset, "video-reset", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), s->csi_sclk, "csi-sclk", 2);
 
     /* Not qdev properties: those cannot be set once the device is realized,
      * and these are the outside world, which changes while the guest runs. */
@@ -714,6 +736,8 @@ static const Property ak_sysctrl_properties[] = {
     DEFINE_PROP_UINT32("num-timers", AkSysctrlState, num_timers, 5),
     DEFINE_PROP_BOOL("has-efuse", AkSysctrlState, has_efuse, false),
     DEFINE_PROP_BOOL("clk-v2", AkSysctrlState, clk_v2, false),
+    /* EV300L: 0x18 at power-on, the sensor clocks' (ak_sysctrl_csi_sclk) */
+    DEFINE_PROP_UINT32("csi-reset", AkSysctrlState, csi_reset, 0),
     DEFINE_PROP_BOOL("sar-ev300", AkSysctrlState, sar_ev300, false),
 };
 
@@ -747,6 +771,7 @@ static int ak_sysctrl_post_load(void *opaque, int version_id)
     }
     /* a video reset held across the migration still holds the encoder */
     qemu_set_irq(s->video_reset, !!(s->regs[R_RESET_CTRL] & VIDEO_RESET));
+    ak_sysctrl_csi_sclk(s);
     ak_sysctrl_update(opaque);
     return 0;
 }

@@ -62,6 +62,7 @@ typedef struct AkSoCConfig {
      * not the SoC's, so sensor-reset= overrides it.
      */
     int         sensor_reset_gpio;
+    uint32_t    csi_reset;      /* EV300L: SYSCTRL 0x18 at power-on */
     /* EV200: the Hantro 8290 video encoder at 0x20020000 (ak-h8290) */
     bool        venc_h8290;
     /*

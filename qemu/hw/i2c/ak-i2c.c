@@ -228,6 +228,14 @@ static void ak_i2c_v3_run(AkI2cState *s)
     unsigned n = MIN(V3_COUNT(s->ctrl), AK_I2C_DATA);
 
     if (s->addr_pending) {
+        /*
+         * A new message starts with no "not acknowledged" left over: the
+         * driver clears bit 14 only on its write path, and its read path
+         * fails on it, so a NAK from a probe at one address would fail
+         * every later read.  The V380 dual-lens camera's stock sensor probe
+         * reads 0x30 right after 0x31 NAKs (OpenIPC/firmware#3312).
+         */
+        s->status &= ~V3_NAK;
         s->addr_pending = false;
         ak_i2c_v3_start(s, ab >> 1, read);
         if (!s->in_transfer) {

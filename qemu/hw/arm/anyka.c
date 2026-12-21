@@ -203,6 +203,13 @@ static const AkSoCConfig ak3919ev330_soc = {
  */
 static const AkSoCConfig ak3918ev300l_soc = {
     .desc               = "Anyka AK3918EV300L (ARM926EJ-S, 64 MB DDR2)",
+    /*
+     * 0x18 as a V380 dual-lens camera read it under OpenIPC U-Boot and
+     * kernel (OpenIPC/firmware#3312): CSI0_SCLK on from the crystal with
+     * divider 9, CSI1_SCLK off.  The sensors probe at boot, before anything
+     * enables a clock, so one is on from power-on or U-Boot.
+     */
+    .csi_reset          = 0x049C2507,
     .chip_id            = 0x53543400,
     .ram_size_default   = 64 * MiB,
     .num_timers         = 10,
@@ -327,7 +334,7 @@ static void ak_machine_set_sensors(Object *obj, const char *value,
 #define AK_MAX_SENSORS 4
 
 static int ak_create_sensors(const char *list, I2CBus *bus,
-                             DeviceState **sns, int *reset)
+                             DeviceState **sns, int *reset, int *mclk)
 {
     g_auto(GStrv) items = g_strsplit(list, ";", -1);
     int n = 0;
@@ -335,7 +342,8 @@ static int ak_create_sensors(const char *list, I2CBus *bus,
     for (char **it = items; *it && **it; it++) {
         char *at = strchr(*it, '@');
         char *colon = at ? strchr(at, ':') : NULL;
-        uint64_t addr, pin = 0;
+        char *clk = colon ? strchr(colon + 1, ':') : NULL;
+        uint64_t addr, pin = 0, clkn = 0;
 
         if (n == AK_MAX_SENSORS || !at || !colon) {
             error_report("sensors: NAME@ADDR:RESET[;...], at most %d "
@@ -343,6 +351,14 @@ static int ak_create_sensors(const char *list, I2CBus *bus,
             exit(1);
         }
         *at = *colon = '\0';
+        if (clk) {
+            *clk++ = '\0';
+            if (qemu_strtou64(clk, NULL, 0, &clkn) || clkn > 1) {
+                error_report("sensors: %s: the sensor clock is 0 (CSI0_SCLK) "
+                             "or 1 (CSI1_SCLK)", *it);
+                exit(1);
+            }
+        }
         if (!image_sensor_known(*it)) {
             error_report("sensors: %s is not in the image-sensor "
                          "catalogue", *it);
@@ -358,6 +374,7 @@ static int ak_create_sensors(const char *list, I2CBus *bus,
         }
         sns[n] = image_sensor_create_at(bus, *it, addr);
         reset[n] = strcmp(colon + 1, "none") ? (int)pin : -1;
+        mclk[n] = clk ? (int)clkn : -1;
         n++;
     }
     return n;
@@ -666,6 +683,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     DeviceState *sensor = NULL;
     DeviceState *board_sns[AK_MAX_SENSORS] = { NULL };
     int extra_reset[AK_MAX_SENSORS];
+    int extra_mclk[AK_MAX_SENSORS];
     int nextra = 0;
     int reset_gpio;
     Object *cpuobj;
@@ -699,6 +717,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     qdev_prop_set_uint32(sysctrl, "num-timers", c->num_timers);
     qdev_prop_set_bit(sysctrl, "has-efuse", c->has_efuse);
     qdev_prop_set_bit(sysctrl, "clk-v2", c->aspen);
+    qdev_prop_set_uint32(sysctrl, "csi-reset", c->csi_reset);
     qdev_prop_set_bit(sysctrl, "sar-ev300", c->sar_ev300);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(sysctrl), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(sysctrl), 0, AK_SYSCTRL_BASE);
@@ -862,7 +881,15 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         if (n == 0 && ams->sensors) {
             nextra = ak_create_sensors(ams->sensors,
                 (I2CBus *)qdev_get_child_bus(dev, "i2c"), board_sns,
-                extra_reset);
+                extra_reset, extra_mclk);
+            for (int k = 0; k < nextra; k++) {
+                if (extra_mclk[k] >= 0 &&
+                    object_property_find(OBJECT(board_sns[k]), "mclk[0]")) {
+                    qdev_connect_gpio_out_named(sysctrl, "csi-sclk",
+                        extra_mclk[k],
+                        qdev_get_gpio_in_named(board_sns[k], "mclk", 0));
+                }
+            }
         } else if (n == 0 && c->isp2) {
             const char *sns = ams->sensor ? ams->sensor : c->default_sensor;
 
@@ -1269,9 +1296,11 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "sensors",
         ak_machine_get_sensors, ak_machine_set_sensors);
     object_class_property_set_description(oc, "sensors",
-        "several image sensors on I2C 0, NAME@ADDR:RESET;... (RESET the "
-        "active-low reset's GPIO or none), in place of sensor=; e.g. the "
-        "V380 dual-lens AK3918EV300L: sc1346@0x30:19;sc1346@0x32:18");
+        "several image sensors on I2C 0, NAME@ADDR:RESET[:CLK];... (RESET "
+        "the active-low reset's GPIO or none; CLK the EV300L sensor clock "
+        "feeding it, 0 CSI0_SCLK or 1 CSI1_SCLK, without which it does not "
+        "answer), in place of sensor=; e.g. the V380 dual-lens AK3918EV300L: "
+        "sc1346@0x30:19:0;sc1346@0x30:18:1");
     object_class_property_add_str(oc, "sensor-reset",
         ak_machine_get_sensor_reset, ak_machine_set_sensor_reset);
     object_class_property_set_description(oc, "sensor-reset",
