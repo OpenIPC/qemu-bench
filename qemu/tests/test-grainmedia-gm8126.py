@@ -13,7 +13,8 @@ gm8126 machine has instead of the GM813x's (docs/grainmedia.md, "GM8126"):
   - gm-ssp in the GM8126's flavour (SSP2, I2S): samples at the rate the
     ADDA300's PMU registers give, none with its clock gated, a capture by
     the DMAC on line 4;
-  - gm-sdc010: an empty slot; gm-cap020: a link list run, the picture, the
+  - gm-sdc010: an empty slot, the FIFO depth in 0x9C, and the card-detect
+    pin in either sense; gm-cap020: a link list run, the picture, the
     status and the interrupt, a list not yet collected left alone;
   - gm-isp210: frames once started, the frame bits on their lines whatever
     the mask, the statistics only unmasked, write 1 to clear, a CMI list
@@ -207,6 +208,9 @@ def test_audio(qt):
 
 def test_sdc(qt):
     print('gm-sdc010')
+    check('the FIFO in 0x9C, 16 words (Feature, as on the TV-IP862IC)',
+          qt.readl(SDC + 0x9C), 0x110)
+    check('0x44 is the response time, not the FIFO', qt.readl(SDC + 0x44), 0x42)
     qt.writel(SDC, 0x400)
     check('reset done', qt.readl(SDC), 0)
     check('idle, no card', qt.readl(SDC + 0x28), 1 << 17)
@@ -214,6 +218,27 @@ def test_sdc(qt):
     check('command times out', qt.readl(SDC + 0x28) & 4, 4)
     qt.writel(SDC + 0x2C, 4)
     check('cleared', qt.readl(SDC + 0x28) & 4, 0)
+
+
+def test_sdc_detect(qemu, tmp):
+    print('gm-sdc010: the card-detect pin, either sense')
+    card = os.path.join(tmp, 'sd.img')
+    with open(card, 'wb') as f:
+        f.truncate(16 << 20)
+    for name, extra, want in (
+            ('a card sets bit 11 (is_micro=1, r-nz9qyrtg)', (), 1 << 11),
+            ('a card clears it with cd-high=off (TV-IP862IC)',
+             ('-global', 'gm-sdc010.cd-high=off'), 0),
+            ('and an empty slot sets it there', ('-global', 'gm-sdc010.cd-high=off',
+                                                  'NOCARD'), 1 << 11)):
+        args = ['-net', 'none'] + [a for a in extra if a != 'NOCARD']
+        if 'NOCARD' not in extra:
+            args += ['-drive', 'if=sd,format=raw,file=' + card]
+        qt = QTest(qemu, 'gm8126', tuple(args))
+        try:
+            check(name, qt.readl(SDC + 0x28) & (1 << 11), want)
+        finally:
+            qt.close()
 
 
 def test_dmac_id(qt):
@@ -820,6 +845,7 @@ def main():
         finally:
             qt.close()
         test_capture_stall(args.qemu, path)
+        test_sdc_detect(args.qemu, tmp)
         test_ov9710(args.qemu, path)
         test_mac(args.qemu)
         test_isp_migration(args.qemu, tmp)
