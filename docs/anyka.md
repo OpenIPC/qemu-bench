@@ -551,9 +551,14 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     `libplat_vi` alternates the two only when both devices are opened with
     `interf_mode = VI_INTF_DUAL_MIPI_2` (the kernel logs `set_dual_mode
     dual:1`): one-shot captures, GPIO 17 flipping between frames, both
-    inputs about 19 fps. With `interf_mode` 0 the first input completes two
-    frames and stops, and the second never captures: neither delivers
-    frames, as on the camera. On the generic tree, with both sensors bound
+    inputs about 19 fps. With `interf_mode` 0 the switch is never driven
+    and the second input never captures; whether the first does depends
+    on the order the two are started (opened one after the other, it
+    completes two frames and stops; opened as majestic opens them, it
+    runs). On the camera neither delivers: both sensors are FSYNC slaves
+    (0x3222 = 2), and only the dual path reprograms PWM0 (timer 0, SYSCTRL
+    0xB4 / 0xB8) from `ak_pwm_char`'s default to the capture trigger. The
+    model does not gate slave sensors on that trigger. On the generic tree, with both sensors bound
     and only input 0 streaming, capture is continuous and runs at 25 fps;
     streaming input 1 there oopses in `mipi_csi_rx_init` (this part's
     `ak_isp` maps no second receiver).
