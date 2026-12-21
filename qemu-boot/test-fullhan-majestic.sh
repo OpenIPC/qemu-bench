@@ -165,7 +165,8 @@ if [ -n "$DETECT" ]; then
   enabled: true
   debug: true
 motionDetect:
-  enabled: true"
+  enabled: true
+  debug: true"
     # the vendor's models are 200772 bytes; this one's bytes mean nothing to
     # the twin, which only reads them where the ARC would
     mkdir -p "$RFS/etc/majestic"
@@ -613,7 +614,7 @@ door_still() {
         mon "qom-set /machine/xbus hd-boxes $b,$conf" >/dev/null
         for _ in 1 2 3; do
             sleep 1
-            no_person || seen=$((seen + 1))
+            no_person || { seen=$((seen + 1)); echo "    (listed at $(date +%T) under $b: $(analytics | head -c 300))"; }
         done
     done
     mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
