@@ -207,6 +207,7 @@ static const ImageSensorSpec image_sensors[] = {
 
     /* others */
     { "mis2006", "hisi-mis2006", 0x30 },
+    { "cv2003", "cvsens-cv2003", 0x35 },
     { "sp2305", "hisi-sp2305", 0x3C },
     /* a decoder in the sensor's place: Nextchip's 0x60 is the 8-bit write
      * address, 0x30 on the bus (the vendor 3.10 i2c-hisilicon.c writes

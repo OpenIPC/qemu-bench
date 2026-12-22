@@ -60,6 +60,10 @@ takes either). The application then exits about 50 s in, which makes its
 `run.sh` reboot; and the stock GMAC driver finds the internal PHY but
 registers no `eth0`. The pads (OpenIPC/ipctool#319) are not V200's: pads 9 and
 10 are absent and from pad 11 on each carries what FH865x has two pads earlier.
+A second FH8852V201 camera (a WS03T, report r-riyqme7z, OpenIPC/ipctool#333)
+has a CV2003: with `sensor=cv2003` its dump's application prints what it does
+on the camera, `addr=0x6a,pid1=2,pid2=3` and `detected sensor cv2003_mipi`.
+Without one it tries 0x6C too and then reboots.
 
 ³ A Vatilon PB1 (board IF56N), sold as "FH8856V200": its U-Boot drives the
 AHB DMAC and its kernel is 3.0.8 (`FH8856 board init`), so it is this
@@ -464,6 +468,7 @@ partition; OpenIPC's `ipcinfo -s` and majestic probe the same bus.
 | `gc2093` | 0x37 | 16-bit | 0x03F0/1 = 0x20 0x93 | |
 | `gc1054` | 0x21 | 8-bit | 0xF0/1 = 0x10 0x54 | |
 | `mis2006` | 0x30 | 16-bit | 0x3000/1 = 0x20 0x06 | |
+| `cv2003` | 0x35 | 16-bit | 0x3003/2 = 0x20 0x04; 0x307A = 0x02, 0x3138 = 0x03 | |
 | `mis4001` | 0x30 | 16-bit | 0x3000/1 = 0x13 0x11 | |
 | `f37` | 0x40 | 8-bit | 0x0A/B = 0x0F 0x37 | |
 | `jxk05` | 0x40 | 8-bit | 0x0A/B = 0x05 0x05 | |

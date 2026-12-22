@@ -30,7 +30,8 @@ vendor drivers (docs/fullhan.md):
   - fh-sadc: a v3 conversion's done bit and interrupt;
   - sensor=: the default sensors' chip IDs read through I2C0 the way the
     vendor apps read them (GC4653's 16-bit registers, GC2053's 8-bit), and
-    a 16-bit part ignoring ipctool's one-byte probe;
+    a 16-bit part ignoring ipctool's one-byte probe; a CV2003's two IDs,
+    the one ipctool reads and the one the FH8852V201 app does;
   - fh-rtc: the packed counter, a written time read back, the offset LUT
     words beside it;
   - fh-wdt: interrupt on the first expiry in response mode, paused by the
@@ -430,6 +431,20 @@ def test_sensor(qt, name, addr, reg16, idreg, ident):
     i2c_xfer(qt, addr, a + [0x5A, 0xA5], 0)
     check('init table writes read back', i2c_xfer(qt, addr, a, 2),
           [0x5A, 0xA5])
+
+
+def test_cv2003(qemu):
+    print('sensor: cv2003 at 0x35')
+    qt = QTest(qemu, 'fh8852v201,sensor=cv2003')
+    try:
+        for who, reg, want in (('ipctool: 0x3002 / 0x3003', 0x3002,
+                                [0x04, 0x20]),
+                               ('stock app: 0x307A', 0x307A, [0x02]),
+                               ('stock app: 0x3138', 0x3138, [0x03])):
+            check(who, i2c_xfer(qt, 0x35, [reg >> 8, reg & 0xFF], len(want)),
+                  want)
+    finally:
+        qt.close()
 
 
 AES = 0xE8200000
@@ -2771,6 +2786,7 @@ def main():
     test_fh8626_gc2083_vts_delay(args.qemu)
     test_fh8626_jpeg(args.qemu)
     test_fh8626_pae(args.qemu)
+    test_cv2003(args.qemu)
     test_fh8632(args.qemu)
     test_all_machines(args.qemu)
     test_migration(args.qemu, tmp)
