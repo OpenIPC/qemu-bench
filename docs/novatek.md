@@ -2059,8 +2059,11 @@ registers.
   `0x0AC` with its input as it is.
 
   MODE bit 13 adds a ReLU (`0x08C`) before the clamp. What MODE bit 4
-  (the driver's activation type 1) changes is not known: it runs as a
-  ReLU and is logged.
+  changes is not known. `kdrv_ai` sets it for its activation types 1 and
+  2, gives type 1 the same parameters as a ReLU, and refuses type 2. It
+  also has a LUT mode, bit 6, which it leaves at 0. So bit 4 may select a
+  table (tanh, sigmoid): such a job runs as a ReLU, its output may be
+  wrong, and it is logged.
 - **Bias.** Without BN the record at `0x038` is 2 bytes a set: a signed
   12-bit bias in the low bits, `<< CONV_SHIFT_B` (`0x06C` [12:8]). It is
   added after `0x0AC`, whatever the output's width.
@@ -2143,9 +2146,10 @@ fitting was done offline against those dumps, and the C model matches
 that reference bit for bit.
 
 Not modelled, and logged as unimplemented:
-- on the CNN: element-wise multiply, tanh and sigmoid,
-  FCD sparse mode, CONV_SHIFT_ACC, channel stripes, out0's
-  intermediate mode and row offset, batches with element-wise;
+- on the CNN: element-wise multiply, FCD sparse mode, CONV_SHIFT_ACC,
+  channel stripes, out0's intermediate mode and row offset, batches with
+  element-wise; and tanh and sigmoid, except that a job with MODE bit 4,
+  which may mean them, is not refused but runs as a ReLU (above);
 - on the NUE: ROI pooling, reorg, anchors, FCD sparse mode, the
   other SVM kernels;
 - on NUE2: pad, HSV and rotation.
