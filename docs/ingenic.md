@@ -823,7 +823,7 @@ qemu-system-mipsel -M a1,flash-file=nvr.bin -display gtk \
 | Video decoder | `ingenic-vc8000d` | VC8000D at `0x13100000` (INTC 42) behind the VCMD command-buffer unit; the core is `xm-vc8000d` with libavcodec. `hw-build` (default `0x1F87`) is the build ID libimp looks up |
 | Display | `ingenic-vde` | VDE at `0x13300000` (INTC 20), HDMI controller and PHYs; two video layers (36 + 2 NV12 windows), graphics and cursor, mixer alpha and colour keys; console `vde` |
 | RTC | `ingenic-rtc` `a1=on` | The A1 block: `VERSION` `0x81`, 32768 Hz `CLKCNTINFO` |
-| Audio | `ingenic-aic` x 2 | AIC0 (`0x10020000`, codec at `0x10022000`) is `audio.ko`'s line out, AIC1 (`0x10021000`, INTC 0, PDMA request 4) `hdmi_audio.ko`'s HDMI out; both play to the machine's `audiodev` |
+| Audio | `ingenic-aic` x 2 | AIC0 (`0x10020000`, codec at `0x10022000`) is `audio.ko`'s line out, AIC1 (`0x10021000`, INTC 0, PDMA request 4) `hdmi_audio.ko`'s HDMI out; both play to the machine's `audiodev`, each at the rate of its own CPM divider (I2S0 `0xA0`, I2S1 `0x100`) |
 | USB | `dwc2-usb` x 3 | `0x13600000`, `0x13640000`, `0x13680000` (INTC 21, 28, 29) |
 
 With the stock application, under QEMU:

@@ -1733,6 +1733,7 @@ static void ingenic_init(MachineState *ms)
     if (info->nvr) {
         /* A1's AIC1: HDMI audio out (hdmi_audio.ko), INTC 0, request 4 */
         dev = qdev_new("ingenic-aic");
+        qdev_prop_set_uint32(dev, "index", 1);
         object_property_set_link(OBJECT(dev), "cpm", OBJECT(cpm),
                                  &error_fatal);
         if (ms->audiodev) {

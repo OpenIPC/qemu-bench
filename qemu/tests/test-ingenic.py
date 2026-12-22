@@ -4983,6 +4983,54 @@ def test_vde_a1(qt):
     qt.writel(VDE + 0x202E4, 0)
 
 
+def test_xgmac_a1(qt):
+    """The A1's XGMAC: its window past the registers, and reset."""
+    print('ingenic-xgmac')
+    mac = 0x130B0000
+    qt.writel(mac + 0x3FFC, 0x12345678)
+    for off in (0x4000, 0x4004, 0xFFFC):
+        qt.writel(mac + off, 0xDEADBEEF)
+        check('+0x%x reads 0' % off, qt.readl(mac + off), 0)
+    check('+0x3ffc is storage', qt.readl(mac + 0x3FFC), 0x12345678)
+    qt.write(SCRATCH, bytes(64))
+    qt.writel(mac + 0x3114, SCRATCH)
+    qt.writel(mac + 0x3130, 3)
+    qt.writel(mac + 0x3138, 1 << 2)
+    qt.writel(mac + 0x0000, 1)
+    qt.writel(mac + 0x3104, 1)
+    qt.writel(mac + 0x3124, SCRATCH + 16)
+    line = lambda: qt.readl(CORE_INTC + 0x20) >> 24 & 1
+    check('an empty TX ring raises INTC 56', line(), 1)
+    qt.qmp('system_reset')
+    for _ in range(100):
+        if qt.readl(mac + 0x3138) == 0:
+            break
+        time.sleep(0.05)
+    check('reset lowers it', line(), 0)
+
+
+def test_aic_a1(qt):
+    """Each A1 AIC plays at its own CPM divider's rate."""
+    print('ingenic-aic a1')
+    for name, aic, cdr, fs, m, n in (
+            ('AIC0', 0x10020000, 0xA0, 16000, 64, 18750),
+            ('AIC0', 0x10020000, 0xA0, 48000, 32, 3125),
+            ('AIC1', 0x10021000, 0x100, 48000, 32, 3125),
+            ('AIC1', 0x10021000, 0x100, 8000, 32, 18750)):
+        qt.writel(CPM + cdr, (1 << 30) | (1 << 29) | (m << 20) | n)
+        qt.writel(aic + 0x04, 0)
+        qt.writel(aic + 0x00, 1 | (1 << 3))
+        for i in range(60):
+            qt.writel(aic + 0x34, i)
+        qt.writel(aic + 0x04, (1 << 24) | (1 << 19) | 2)
+        l0 = (qt.readl(aic + 0x14) >> 8) & 0x3F
+        qt.step(500 * 1000)
+        l1 = (qt.readl(aic + 0x14) >> 8) & 0x3F
+        check('%s at %d Hz: 0.5 ms takes %d frames' % (name, fs, fs // 2000),
+              abs((l0 - l1) / 2 - fs / 2000) <= 1, True)
+        qt.writel(aic + 0x04, 0)
+
+
 def test_rtc_a1(qt):
     """The A1's RTC as its rtc-ingenic-a1.c reads it."""
     print('ingenic-rtc a1')
@@ -5446,6 +5494,8 @@ def main():
         qt = QTest(a.qemu, 'a1', ['-rtc', 'clock=vm'])
         test_rtc_a1(qt)
         test_vde_a1(qt)
+        test_aic_a1(qt)
+        test_xgmac_a1(qt)
         qt.close()
         qt = QTest(a.qemu, 't30')
         test_dmic(qt, 0x10023000, 0x21, 'T30')
@@ -5604,6 +5654,7 @@ def main():
         test_sdio_6441_migration(a.qemu, tmp)
         test_otg_migration(a.qemu, tmp)
         test_migration(a.qemu, 't41', tmp)
+        test_migration(a.qemu, 'a1', tmp)
         test_migration(a.qemu, 't23,sensor=sc1a4t,sensor1=sc1a4ts1', tmp)
         test_migration(a.qemu, 't40,sensor=gc4653,sensor1=gc4653,sensor2=gc4653',
                        tmp)

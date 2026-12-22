@@ -360,6 +360,9 @@ static uint64_t xgmac_read(void *opaque, hwaddr off, unsigned size)
 {
     IngenicXgmacState *s = opaque;
 
+    if (off >= XGMAC_SIZE) {
+        return 0;
+    }
     switch (off) {
     case MAC_VERSION:
         return s->version;
@@ -382,8 +385,12 @@ static void xgmac_write(void *opaque, hwaddr off, uint64_t val,
                         unsigned size)
 {
     IngenicXgmacState *s = opaque;
-    uint32_t *r = xgmac_reg(s, off);
+    uint32_t *r;
 
+    if (off >= XGMAC_SIZE) {
+        return;
+    }
+    r = xgmac_reg(s, off);
     switch (off) {
     case MAC_VERSION:
     case MAC_HW_FEATURE0 ... MAC_HW_FEATURE3:
@@ -468,6 +475,7 @@ static void xgmac_reset(DeviceState *dev)
     s->tx_cur = s->rx_cur = 0;
     s->txlen = 0;
     xgmac_phy_reset(s);
+    xgmac_update_irq(s);
 }
 
 static void xgmac_realize(DeviceState *dev, Error **errp)

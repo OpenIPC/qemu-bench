@@ -127,7 +127,7 @@ typedef struct CpmMap {
     uint16_t apll, mpll, vpll, epll;    /* epll 0: none */
     uint16_t ddrcdr, opcr, rsr, cppsr, srbc, cpcsr;
     uint32_t cpcsr_busy;
-    uint16_t i2s_tx, i2s_rx;
+    uint16_t i2s_tx[2], i2s_rx[2];      /* by AIC; 0: none */
     bool (*plain)(hwaddr off);          /* not a CE/BUSY divider */
 } CpmMap;
 
@@ -209,19 +209,20 @@ static const CpmMap cpm_map_t = {
     .apll = R_CPAPCR, .mpll = R_CPMPCR, .vpll = R_CPVPCR, .epll = 0,
     .ddrcdr = R_DDRCDR, .opcr = R_OPCR, .rsr = R_RSR, .cppsr = R_CPPSR,
     .srbc = R_SRBC, .cpcsr = R_CPCSR, .cpcsr_busy = 7,
-    .i2s_tx = 0x70, .i2s_rx = 0x84, .plain = cpm_plain_t,
+    .i2s_tx = { 0x70 }, .i2s_rx = { 0x84 }, .plain = cpm_plain_t,
 };
 static const CpmMap cpm_map_te = {        /* T30, T40: and an EPLL */
     .apll = R_CPAPCR, .mpll = R_CPMPCR, .vpll = R_CPVPCR, .epll = R_CPEPCR,
     .ddrcdr = R_DDRCDR, .opcr = R_OPCR, .rsr = R_RSR, .cppsr = R_CPPSR,
     .srbc = R_SRBC, .cpcsr = R_CPCSR, .cpcsr_busy = 7,
-    .i2s_tx = 0x70, .i2s_rx = 0x84, .plain = cpm_plain_t,
+    .i2s_tx = { 0x70 }, .i2s_rx = { 0x84 }, .plain = cpm_plain_t,
 };
 static const CpmMap cpm_map_a1 = {
     .apll = 0x10, .mpll = 0x14, .vpll = 0x1C, .epll = 0x18,
     .ddrcdr = 0x3C, .opcr = 0x34, .rsr = R_RSR, .cppsr = 0x48,
     .srbc = 0xF0, .cpcsr = 0xEC, .cpcsr_busy = 0xf,
-    .i2s_tx = 0, .i2s_rx = 0, .plain = cpm_plain_a1,
+    .i2s_tx = { 0xA0, 0x100 }, .i2s_rx = { 0xA8, 0x108 },
+    .plain = cpm_plain_a1,
 };
 
 static const CpmMap *cpm_map(IngenicCpmState *s)
@@ -299,29 +300,30 @@ static uint64_t cpm_pll_hz(IngenicCpmState *s, hwaddr off)
 }
 
 /*
- * The I2S speaker (tx) or microphone clock of T23/T31/T40/T41, the
+ * The I2S speaker (tx) or microphone clock of T23/T31/T40/T41/A1, the
  * AIC's master clock (256 fs: the audio drivers set it to rate * 256):
  * I2SSPKCDR / I2STCDR 0x70 and I2SMICCDR / I2SRCDR 0x84, CE bit 29,
  * F = parent * M[28:20] / N[19:0], parent bits 31:30 SCLKA, MPLL, VPLL,
- * EPLL (T40).  T23's and T31's microphone mux is read only; their
+ * EPLL (T40, A1).  T23's and T31's microphone mux is read only; their
  * kernels take the speaker's (clk_cgu.c cgu_get_parent).  0 when off,
  * or on a part whose AIC is clocked by its codec.
  */
-uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, bool tx)
+uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, unsigned aic, bool tx)
 {
     IngenicCpmState *s = INGENIC_CPM(dev);
     const CpmMap *map = cpm_map(s);
     uint32_t v, sel, m, n;
     uint64_t parent;
 
-    if (!map->i2s_tx) {
+    if (aic >= ARRAY_SIZE(map->i2s_tx) || !map->i2s_tx[aic]) {
         return 0;
     }
-    v = s->regs[(tx ? map->i2s_tx : map->i2s_rx) >> 2];
-    sel = s->regs[map->i2s_tx >> 2] >> 30;
+    v = s->regs[(tx ? map->i2s_tx[aic] : map->i2s_rx[aic]) >> 2];
+    sel = s->regs[map->i2s_tx[aic] >> 2] >> 30;
     switch (s->soc) {
     case INGENIC_T40:
     case INGENIC_T41:
+    case INGENIC_A1:
         sel = v >> 30;
         break;
     case INGENIC_T23:
@@ -483,8 +485,8 @@ static const Property ingenic_cpm_props[] = {
 
 static const VMStateDescription vmstate_ingenic_cpm = {
     .name = TYPE_INGENIC_CPM,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicCpmState, CPM_SIZE / 4),
         VMSTATE_END_OF_LIST()

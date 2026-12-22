@@ -31,10 +31,10 @@ static inline bool ingenic_is_xburst2(IngenicSoc soc)
 }
 
 /*
- * The CPM's I2S master clock in Hz for the AIC's play (tx) or record
+ * The CPM's I2S master clock in Hz for AIC number aic's play (tx) or record
  * side, 0 where the AIC takes its rate from the codec (hw/misc/
  * ingenic-cpm.c).
  */
-uint64_t ingenic_cpm_i2s_hz(DeviceState *cpm, bool tx);
+uint64_t ingenic_cpm_i2s_hz(DeviceState *cpm, unsigned aic, bool tx);
 
 #endif /* HW_MIPS_INGENIC_H */

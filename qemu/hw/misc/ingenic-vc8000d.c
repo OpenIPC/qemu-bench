@@ -203,6 +203,7 @@ static void vc8000d_run(void *opaque)
 
         switch (op) {
         case OP_WREG:
+            n += cnt;
             for (i = 0; i < cnt; i++) {
                 vc8000d_set_reg(s, reg + (fix ? 0 : 4 * i),
                                 vc8000d_word(a + 4 + 4 * i));
@@ -212,6 +213,7 @@ static void vc8000d_run(void *opaque)
         case OP_RREG: {
             hwaddr dst = vc8000d_word(a + 4);
 
+            n += cnt;
             for (i = 0; i < cnt; i++) {
                 uint32_t v = cpu_to_le32(vc8000d_reg(s, reg +
                                                      (fix ? 0 : 4 * i)));
