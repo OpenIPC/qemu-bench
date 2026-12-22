@@ -64,7 +64,7 @@
 #define TYPE_INGENIC_CPM "ingenic-cpm"
 OBJECT_DECLARE_SIMPLE_TYPE(IngenicCpmState, INGENIC_CPM)
 
-#define CPM_SIZE        0x100
+#define CPM_SIZE        0x200
 
 #define R_CPCCR         0x00
 #define R_LCR           0x04
@@ -122,6 +122,15 @@ typedef struct CpmReset {
     uint32_t cpccr, apll, mpll, vpll, epll, ddrcdr;
 } CpmReset;
 
+/* Where a SoC keeps the registers this model gives behaviour to. */
+typedef struct CpmMap {
+    uint16_t apll, mpll, vpll, epll;    /* epll 0: none */
+    uint16_t ddrcdr, opcr, rsr, cppsr, srbc, cpcsr;
+    uint32_t cpcsr_busy;
+    uint16_t i2s_tx[2], i2s_rx[2];      /* by AIC; 0: none */
+    bool (*plain)(hwaddr off);          /* not a CE/BUSY divider */
+} CpmMap;
+
 /* PLL encodings of the U-Boot defaults (isvp_<soc>.h), enable + ON set */
 #define PLL_A(m, n, od1, od0) \
     (((m) << 20) | ((n) << 14) | ((od1) << 11) | ((od0) << 8) | PLL_ON | \
@@ -157,20 +166,84 @@ static const CpmReset cpm_reset_values[] = {
     /* APLL 1008, MPLL 1200, VPLL 1200 */
     [INGENIC_T41] = { 0x9A0B5510, PLL_C(83, 0, 1, 1, 3), PLL_C(99, 0, 1, 1, 3),
                       PLL_C(99, 0, 1, 1, 3), 0, 0x40000002 },
+    /* APLL 1392, MPLL 1200 (DDR 600), VPLL 1200, EPLL 1200 */
+    [INGENIC_A1] = { 0x9A0B5510, PLL_A(116, 1, 2, 1), PLL_A(100, 1, 2, 1),
+                     PLL_A(100, 1, 2, 1), PLL_A(100, 1, 2, 1), 0x40000001 },
 };
+
+static bool cpm_plain_t(hwaddr off)
+{
+    switch (off) {
+    case R_CPPSR:
+    case R_CPSPPR:
+    case R_USBPCR ... R_USBPCR1:
+    case 0x70: case 0x78: case 0x84: case 0x88:     /* I2S M/N */
+    case 0xB0: case 0xB4:                           /* INTR/INTRE */
+    case R_SRBC:
+    case R_DRCG:
+    case R_CPCSR:
+    case R_CPVPACR:
+    case R_MPHYC:
+        return true;
+    default:
+        return off < R_DDRCDR;
+    }
+}
+
+static bool cpm_plain_a1(hwaddr off)
+{
+    switch (off) {
+    case 0x40 ... 0x7C:     /* SOFTAPP, CPSPR, CPSPPR, OSCCTRL, USB0..2 */
+    case 0xA0 ... 0xAC:     /* I2S0 */
+    case 0x100 ... 0x10C:   /* I2S1 */
+    case 0xC8:              /* MAC0PHYC */
+    case 0xD8:              /* MAC1PHYC */
+    case 0xE0 ... 0xF4:     /* INTR, INTRE, DRCG, CPCSR, SRBC0, MESTSEL */
+        return true;
+    default:
+        return off < 0x3C;
+    }
+}
+
+static const CpmMap cpm_map_t = {
+    .apll = R_CPAPCR, .mpll = R_CPMPCR, .vpll = R_CPVPCR, .epll = 0,
+    .ddrcdr = R_DDRCDR, .opcr = R_OPCR, .rsr = R_RSR, .cppsr = R_CPPSR,
+    .srbc = R_SRBC, .cpcsr = R_CPCSR, .cpcsr_busy = 7,
+    .i2s_tx = { 0x70 }, .i2s_rx = { 0x84 }, .plain = cpm_plain_t,
+};
+static const CpmMap cpm_map_te = {        /* T30, T40: and an EPLL */
+    .apll = R_CPAPCR, .mpll = R_CPMPCR, .vpll = R_CPVPCR, .epll = R_CPEPCR,
+    .ddrcdr = R_DDRCDR, .opcr = R_OPCR, .rsr = R_RSR, .cppsr = R_CPPSR,
+    .srbc = R_SRBC, .cpcsr = R_CPCSR, .cpcsr_busy = 7,
+    .i2s_tx = { 0x70 }, .i2s_rx = { 0x84 }, .plain = cpm_plain_t,
+};
+static const CpmMap cpm_map_a1 = {
+    .apll = 0x10, .mpll = 0x14, .vpll = 0x1C, .epll = 0x18,
+    .ddrcdr = 0x3C, .opcr = 0x34, .rsr = R_RSR, .cppsr = 0x48,
+    .srbc = 0xF0, .cpcsr = 0xEC, .cpcsr_busy = 0xf,
+    .i2s_tx = { 0xA0, 0x100 }, .i2s_rx = { 0xA8, 0x108 },
+    .plain = cpm_plain_a1,
+};
+
+static const CpmMap *cpm_map(IngenicCpmState *s)
+{
+    switch (s->soc) {
+    case INGENIC_A1:
+        return &cpm_map_a1;
+    case INGENIC_T30:
+    case INGENIC_T40:
+        return &cpm_map_te;
+    default:
+        return &cpm_map_t;
+    }
+}
 
 static bool cpm_is_pll(IngenicCpmState *s, hwaddr off)
 {
-    switch (off) {
-    case R_CPAPCR:
-    case R_CPMPCR:
-    case R_CPVPCR:
-        return true;
-    case R_CPEPCR:
-        return s->soc == INGENIC_T30 || s->soc == INGENIC_T40;
-    default:
-        return false;
-    }
+    const CpmMap *m = cpm_map(s);
+
+    return off == m->apll || off == m->mpll || off == m->vpll ||
+           (m->epll && off == m->epll);
 }
 
 /* The bits a PLL reports once it is up: T21/T30 have no LOCK bit. */
@@ -186,20 +259,7 @@ static uint32_t cpm_pll_status(IngenicCpmState *s)
  */
 static uint32_t cpm_cdr_busy(IngenicCpmState *s, hwaddr off)
 {
-    if (off < R_DDRCDR || cpm_is_pll(s, off)) {
-        return 0;
-    }
-    switch (off) {
-    case R_CPPSR:
-    case R_CPSPPR:
-    case R_USBPCR ... R_USBPCR1:
-    case 0x70: case 0x78: case 0x84: case 0x88:     /* I2S M/N */
-    case 0xB0: case 0xB4:                           /* INTR/INTRE */
-    case R_SRBC:
-    case R_DRCG:
-    case R_CPCSR:
-    case R_CPVPACR:
-    case R_MPHYC:
+    if (cpm_is_pll(s, off) || cpm_map(s)->plain(off)) {
         return 0;
     }
     if (s->soc >= INGENIC_T21 && s->soc <= INGENIC_T31 &&
@@ -240,24 +300,30 @@ static uint64_t cpm_pll_hz(IngenicCpmState *s, hwaddr off)
 }
 
 /*
- * The I2S speaker (tx) or microphone clock of T23/T31/T40/T41, the
+ * The I2S speaker (tx) or microphone clock of T23/T31/T40/T41/A1, the
  * AIC's master clock (256 fs: the audio drivers set it to rate * 256):
  * I2SSPKCDR / I2STCDR 0x70 and I2SMICCDR / I2SRCDR 0x84, CE bit 29,
  * F = parent * M[28:20] / N[19:0], parent bits 31:30 SCLKA, MPLL, VPLL,
- * EPLL (T40).  T23's and T31's microphone mux is read only; their
+ * EPLL (T40, A1).  T23's and T31's microphone mux is read only; their
  * kernels take the speaker's (clk_cgu.c cgu_get_parent).  0 when off,
  * or on a part whose AIC is clocked by its codec.
  */
-uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, bool tx)
+uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, unsigned aic, bool tx)
 {
     IngenicCpmState *s = INGENIC_CPM(dev);
-    uint32_t v = s->regs[(tx ? 0x70 : 0x84) >> 2];
-    uint32_t sel = s->regs[0x70 >> 2] >> 30, m, n;
+    const CpmMap *map = cpm_map(s);
+    uint32_t v, sel, m, n;
     uint64_t parent;
 
+    if (aic >= ARRAY_SIZE(map->i2s_tx) || !map->i2s_tx[aic]) {
+        return 0;
+    }
+    v = s->regs[(tx ? map->i2s_tx[aic] : map->i2s_rx[aic]) >> 2];
+    sel = s->regs[map->i2s_tx[aic] >> 2] >> 30;
     switch (s->soc) {
     case INGENIC_T40:
     case INGENIC_T41:
+    case INGENIC_A1:
         sel = v >> 30;
         break;
     case INGENIC_T23:
@@ -278,7 +344,7 @@ uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, bool tx)
             parent = 24000000;
             break;
         case 2:
-            parent = cpm_pll_hz(s, R_CPAPCR);
+            parent = cpm_pll_hz(s, map->apll);
             break;
         default:
             parent = 0;
@@ -286,13 +352,13 @@ uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, bool tx)
         }
         break;
     case 1:
-        parent = cpm_pll_hz(s, R_CPMPCR);
+        parent = cpm_pll_hz(s, map->mpll);
         break;
     case 2:
-        parent = cpm_pll_hz(s, R_CPVPCR);
+        parent = cpm_pll_hz(s, map->vpll);
         break;
     default:
-        parent = s->soc == INGENIC_T40 ? cpm_pll_hz(s, R_CPEPCR) : 0;
+        parent = map->epll ? cpm_pll_hz(s, map->epll) : 0;
         break;
     }
     return parent * m / n;
@@ -301,10 +367,11 @@ uint64_t ingenic_cpm_i2s_hz(DeviceState *dev, bool tx)
 static uint64_t ingenic_cpm_read(void *opaque, hwaddr off, unsigned size)
 {
     IngenicCpmState *s = opaque;
+    const CpmMap *map = cpm_map(s);
     uint32_t v = s->regs[(off & (CPM_SIZE - 1)) >> 2];
 
-    if ((off & ~3) == R_CPCSR) {
-        v &= ~7u;
+    if ((off & ~3) == map->cpcsr) {
+        v &= ~map->cpcsr_busy;
     } else if ((off & ~3) == R_LCR) {
         /*
          * the power domains: bit 28 + m asks domain m off, bit 24 + m
@@ -312,7 +379,7 @@ static uint64_t ingenic_cpm_read(void *opaque, hwaddr off, unsigned size)
          * MODULES spin on it before the sleep and after the wake)
          */
         v = (v & ~0x0f000000u) | ((v >> 4) & 0x0f000000u);
-    } else if ((off & ~3) == R_SRBC) {
+    } else if ((off & ~3) == R_SRBC && map->srbc == R_SRBC) {
         /* stop requests are acknowledged at once, in the bit below */
         v |= (v >> 1) & (SRBC_ISP_ACK | SRBC_HELIX_ACK | SRBC_RADIX_ACK);
     } else if ((off & ~3) == R_SRBC1_T30 && s->soc == INGENIC_T30) {
@@ -339,7 +406,7 @@ static void ingenic_cpm_write(void *opaque, hwaddr off, uint64_t val,
     } else if ((busy = cpm_cdr_busy(s, reg))) {
         v &= ~busy;
     }
-    if (reg == R_SRBC) {
+    if (reg == cpm_map(s)->srbc) {
         uint32_t changed = v ^ s->regs[reg >> 2];
         int i;
 
@@ -368,16 +435,17 @@ static void ingenic_cpm_reset(DeviceState *dev)
 {
     IngenicCpmState *s = INGENIC_CPM(dev);
     const CpmReset *r = &cpm_reset_values[s->soc];
+    const CpmMap *map = cpm_map(s);
 
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_CPCCR >> 2] = r->cpccr;
-    s->regs[R_CPAPCR >> 2] = r->apll;
-    s->regs[R_CPMPCR >> 2] = r->mpll;
-    s->regs[R_CPVPCR >> 2] = r->vpll;
-    if (cpm_is_pll(s, R_CPEPCR)) {
-        s->regs[R_CPEPCR >> 2] = r->epll;
+    s->regs[map->apll >> 2] = r->apll;
+    s->regs[map->mpll >> 2] = r->mpll;
+    s->regs[map->vpll >> 2] = r->vpll;
+    if (map->epll) {
+        s->regs[map->epll >> 2] = r->epll;
     }
-    s->regs[R_DDRCDR >> 2] = r->ddrcdr;
+    s->regs[map->ddrcdr >> 2] = r->ddrcdr;
     if (s->soc == INGENIC_T23) {
         /* MPLL-sourced peripheral dividers so Linux clk_set_rate() finds a valid parent rate */
         s->regs[R_VPUCDR >> 2] = 0x40000002;
@@ -385,9 +453,9 @@ static void ingenic_cpm_reset(DeviceState *dev)
         s->regs[R_CIMCDR >> 2] = 0x40000031;
         s->regs[R_ISPCDR >> 2] = 0x40000004;
     }
-    s->regs[R_OPCR >> 2] = OPCR_ERCS;
-    s->regs[R_RSR >> 2] = RSR_POR;
-    s->regs[R_CPPSR >> 2] = s->cppsr;
+    s->regs[map->opcr >> 2] = OPCR_ERCS;
+    s->regs[map->rsr >> 2] = RSR_POR;
+    s->regs[map->cppsr >> 2] = s->cppsr;
 }
 
 static void ingenic_cpm_realize(DeviceState *dev, Error **errp)
@@ -417,8 +485,8 @@ static const Property ingenic_cpm_props[] = {
 
 static const VMStateDescription vmstate_ingenic_cpm = {
     .name = TYPE_INGENIC_CPM,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, IngenicCpmState, CPM_SIZE / 4),
         VMSTATE_END_OF_LIST()

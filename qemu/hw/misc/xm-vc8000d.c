@@ -96,6 +96,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmVc8000dState, XM_VC8000D)
 #define MODE_HEVC       12
 #define MODE_H264_HI10  15
 
+#define PP_UNITS        5
+#define PP_UNIT_STRIDE  22      /* swregs from one PP unit to the next */
 #define PS_WINDOW       2048    /* how far back parameter sets are looked for */
 #define JPEG_BACK       (256 * KiB) /* how far back a JPEG's SOI is looked for */
 #define STREAM_MAX      (16 * MiB)
@@ -185,22 +187,35 @@ static XmVcInst *xm_vc8000d_inst(XmVc8000dState *s, uint32_t key, int mode)
     return in;
 }
 
-static bool xm_vc8000d_is_ps(const uint8_t *nal, int mode)
+/* 2: a parameter set, 1: an SEI or access unit delimiter, 0: anything else */
+static int xm_vc8000d_is_ps(const uint8_t *nal, int mode)
 {
     if (mode == MODE_HEVC) {
         int t = (nal[0] >> 1) & 0x3f;
-        return t >= 32 && t <= 34;              /* VPS, SPS, PPS */
+
+        return t >= 32 && t <= 34 ? 2 :         /* VPS, SPS, PPS */
+               t == 35 || t == 39 || t == 40;   /* AUD, SEI */
     }
-    return (nal[0] & 0x1f) == 7 || (nal[0] & 0x1f) == 8;  /* SPS, PPS */
+    switch (nal[0] & 0x1f) {
+    case 7:
+    case 8:
+        return 2;                               /* SPS, PPS */
+    case 6:
+    case 9:
+        return 1;                               /* SEI, AUD */
+    }
+    return 0;
 }
 
 /*
  * The parameter sets right before the slice data: the trailing run of
- * VPS/SPS/PPS NAL units in buf[0, len), as an offset into buf (len if none).
+ * VPS/SPS/PPS NAL units, SEIs and AUDs among them, in buf[0, len), as an
+ * offset into buf (len if none).
  */
 static size_t xm_vc8000d_ps_start(const uint8_t *buf, size_t len, int mode)
 {
-    size_t sc[64], n = 0, i, end = len, first = len;
+    size_t sc[64], n = 0, i, end = len, first = len, run = len;
+    int k;
 
     for (i = 0; i + 3 < len; i++) {
         if (buf[i] == 0 && buf[i + 1] == 0 && buf[i + 2] == 1) {
@@ -211,11 +226,14 @@ static size_t xm_vc8000d_ps_start(const uint8_t *buf, size_t len, int mode)
     while (n > 0) {
         size_t p = sc[--n % 64];
 
-        if (p + 3 >= end || !xm_vc8000d_is_ps(&buf[p + 3], mode)) {
+        if (p + 3 >= end || !(k = xm_vc8000d_is_ps(&buf[p + 3], mode))) {
             break;
         }
-        first = (p > 0 && buf[p - 1] == 0) ? p - 1 : p;
-        end = first;
+        run = (p > 0 && buf[p - 1] == 0) ? p - 1 : p;
+        end = run;
+        if (k == 2) {
+            first = run;
+        }
     }
     return first;
 }
@@ -233,15 +251,19 @@ static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f)
     uint32_t ow = r[395] >> 16, oh = r[395] & 0xffff;
     bool nv12 = f->format == AV_PIX_FMT_NV12;
     bool grey;
+    int n;
 
-    /* the G2's post-processor: the same words 60 registers lower */
-    if (!lu && r[326]) {
-        lu = r[326] | (hwaddr)r[325] << 32;
-        ch = r[328] | (hwaddr)r[327] << 32;
-        ys = r[329] >> 16;
-        cs = r[329] & 0xffff;
-        ow = r[332] >> 16;
-        oh = r[332] & 0xffff;
+    for (n = 0; !lu && n < PP_UNITS; n++) {
+        const uint32_t *u = &r[PP_UNIT_STRIDE * n];
+
+        if (u[326] && (n == 0 || (u[320] & 1))) {
+            lu = u[326] | (hwaddr)u[325] << 32;
+            ch = u[328] | (hwaddr)u[327] << 32;
+            ys = u[329] >> 16;
+            cs = u[329] & 0xffff;
+            ow = u[332] >> 16;
+            oh = u[332] & 0xffff;
+        }
     }
     /* no post-processing: the decoder's own output, raster NV12 at
      * swreg65 / swreg99, the picture's size in 8x8 units in swreg4 */
@@ -340,17 +362,35 @@ static void xm_vc8000d_jpeg(XmVc8000dState *s)
     }
 }
 
+static void xm_vc8000d_stream_read(hwaddr base, uint32_t ring, int64_t off,
+                                   uint8_t *dst, size_t n)
+{
+    while (n) {
+        uint64_t o = ring ? (uint64_t)(off % ring + ring) % ring : off;
+        size_t c = ring ? MIN(n, ring - o) : n;
+
+        address_space_read(&address_space_memory, base + o,
+                           MEMTXATTRS_UNSPECIFIED, dst, c);
+        dst += c;
+        off += c;
+        n -= c;
+    }
+}
+
 static void xm_vc8000d_decode(XmVc8000dState *s, int mode)
 {
     const uint32_t *r = &s->regs[VC8000D_SWREG0 / 4];
     hwaddr base = r[169] | (hwaddr)r[168] << 32;
     uint32_t skip = (r[5] >> 25) / 8, len = r[6];
+    uint32_t ring = r[258];
+    int64_t start = (int64_t)r[259] + skip;
     uint32_t key = r[167] ? r[167] : r[402] ? r[402] : r[175];
     size_t ps, data;
     XmVcInst *in;
     int ret;
 
-    if (!base || len <= skip || len > STREAM_MAX - PS_WINDOW) {
+    if (!base || len <= skip || len > STREAM_MAX - PS_WINDOW ||
+        (ring && ring < len)) {
         qemu_log_mask(LOG_GUEST_ERROR, "xm-vc8000d: stream 0x%" HWADDR_PRIx
                       " length %u start %u\n", base, len, skip);
         return;
@@ -360,11 +400,11 @@ static void xm_vc8000d_decode(XmVc8000dState *s, int mode)
         return;
     }
     /* PS_WINDOW bytes before the slice data, then the data itself */
-    if (base + skip < PS_WINDOW) {
+    if (!ring && base + start < PS_WINDOW) {
         return;
     }
-    address_space_read(&address_space_memory, base + skip - PS_WINDOW,
-                       MEMTXATTRS_UNSPECIFIED, s->buf, PS_WINDOW + len - skip);
+    xm_vc8000d_stream_read(base, ring, start - PS_WINDOW, s->buf,
+                           PS_WINDOW + len - skip);
     ps = xm_vc8000d_ps_start(s->buf, PS_WINDOW, mode);
     data = PS_WINDOW + len - skip;
     memset(s->buf + data, 0, VC_PAD);
@@ -414,7 +454,9 @@ static void xm_vc8000d_run(XmVc8000dState *s)
      * drop the picture as broken (HevcRunAsic: DEC_HW_IRQ_ERROR).
      */
     if (mode != MODE_JPEG) {
-        r[169] += r[6];
+        uint64_t end = (uint64_t)r[259] + r[6];
+
+        r[169] += r[258] ? end % r[258] : end;
     }
     r[1] = (r[1] & ~(DEC_E | DEC_IRQ_BITS)) | DEC_IRQ | DEC_RDY_INT;
 }

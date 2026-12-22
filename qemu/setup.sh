@@ -738,6 +738,20 @@ endif
 EOF
     echo "  hw/misc/meson.build: added xm-vc8000d.c"
 fi
+# ingenic-vc8000d (A1) embeds it as its decoder core
+if ! grep -q "CONFIG_INGENIC', if_true: \\[files('xm-vc8000d.c')" \
+        "$QEMU_DIR/hw/misc/meson.build"; then
+    cat >> "$QEMU_DIR/hw/misc/meson.build" <<'EOF'
+if xm_avcodec.found() and xm_avutil.found()
+  system_ss.add(when: 'CONFIG_INGENIC', if_true: [files('xm-vc8000d.c'),
+    xm_avcodec, xm_avutil,
+    declare_dependency(compile_args: '-DXM_VC8000D_LIBAVCODEC')])
+else
+  system_ss.add(when: 'CONFIG_INGENIC', if_true: [files('xm-vc8000d.c')])
+endif
+EOF
+    echo "  hw/misc/meson.build: xm-vc8000d.c for INGENIC too"
+fi
 if ! grep -q tp2830 "$QEMU_DIR/hw/i2c/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('tp2830.c', 'nvp6158.c'))" \
         >> "$QEMU_DIR/hw/i2c/meson.build"
@@ -2009,10 +2023,11 @@ config INGENIC
     select SDHCI
     select BITBANG_I2C
     select DEVICE_TREE
+    select AHCI_SYSBUS
 KCONFIG
     echo "  hw/mips/Kconfig: added INGENIC"
 fi
-for sym in USB_DWC2 SDHCI BITBANG_I2C DEVICE_TREE; do
+for sym in USB_DWC2 SDHCI BITBANG_I2C DEVICE_TREE AHCI_SYSBUS; do
     if ! sed -n '/^config INGENIC$/,/^$/p' "$QEMU_DIR/hw/mips/Kconfig" | \
             grep -q "select $sym\$"; then
         sed -i "/^config INGENIC\$/,/^\$/{/select I2C\$/a\\    select $sym

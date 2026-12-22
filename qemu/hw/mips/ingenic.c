@@ -227,6 +227,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define DRAWBOX_BASE    0x130D0000  /* T40, T41 */
 #define IRQ_DRAWBOX     42
 #define IRQ_I2D         45
+#define A1_GMAC0_BASE   0x130B0000
+#define A1_GMAC1_BASE   0x130C0000
+#define IRQ_A1_GMAC0    56
+#define IRQ_A1_GMAC1    55
+#define A1_VC8000D_BASE 0x13100000
+#define A1_SATA_BASE    0x130D0000
+#define IRQ_A1_SATA     43
+#define A1_SATA_PHY_BASE 0x10080000
+#define A1_VDE_BASE     0x13300000
+#define A1_HDMI_PHY_BASE 0x10075000
+#define A1_VGA_PHY_BASE 0x10076000
+#define IRQ_A1_VDE      20
+#define A1_AIC1_BASE    0x10021000
+#define A1_CODEC_BASE   0x10022000
+#define IRQ_A1_AIC1     0
+#define IRQ_A1_VC8000D  42
 
 /* the SPL's place in the boot ROM's world (U-Boot isvp_<soc>.h) */
 #define SPL_LOAD        0x80001000
@@ -267,6 +283,10 @@ typedef struct IngenicSocInfo {
     int sensor2_bus;        /* > 0: sensor2= (a third sensor) is on bus - 1 */
     int sensor_gpio_sda;    /* > 0: the sensor bus is bit-banged on GPIOs
                                sda / sda + 1 (T10's i2c-gpio) */
+    int irq_sfc1;           /* the second SFC's INTC source */
+    uint32_t car_size;      /* the ROM's cache-as-RAM, 0: CAR_SIZE */
+    uint32_t spl_sp;        /* the sp the ROM enters the SPL with, 0: SPL_SP */
+    bool nvr;               /* A1: NVR blocks in place of the camera's */
 } IngenicSocInfo;
 
 /*
@@ -330,6 +350,10 @@ static const IngenicVariant ingenic_variants[] = {
      * with another DDR skew, so its images boot on t41zx. */
     { "t41zx", INGENIC_T41, 0x01, 0x6666 },
     { "t41a",  INGENIC_T41, 0x01, 0x4444 },
+    { "a1n",   INGENIC_A1,  0x01, 0x1111 },
+    { "a1x",   INGENIC_A1,  0x01, 0x2222 },
+    { "a1l",   INGENIC_A1,  0x01, 0x3333 },
+    { "a1nt",  INGENIC_A1,  0x01, 0x5555 },
 };
 
 static const IngenicVariant *ingenic_variant(IngenicSoc soc, const char *name)
@@ -635,6 +659,22 @@ static uint8_t crc7(const uint8_t *p, size_t len)
     return crc >> 1;
 }
 
+static uint32_t ingenic_car_size(const IngenicSocInfo *info)
+{
+    return info->car_size ? info->car_size : CAR_SIZE;
+}
+
+static uint32_t ingenic_spl_max(const IngenicSocInfo *info)
+{
+    return info->car_size ? info->car_size - (SPL_LOAD & (info->car_size - 1))
+                          : SPL_MAX;
+}
+
+static uint32_t ingenic_spl_sp(const IngenicSocInfo *info)
+{
+    return info->spl_sp ? info->spl_sp : SPL_SP;
+}
+
 static void ingenic_flash_boot(IngenicMachineState *ims)
 {
     g_autofree uint8_t *spl = NULL;
@@ -655,7 +695,8 @@ static void ingenic_flash_boot(IngenicMachineState *ims)
         exit(1);
     }
     spl_len = ldl_le_p(spl + 12);
-    if (spl_len <= 0x800 || spl_len > SPL_MAX || spl_len > len) {
+    if (spl_len <= 0x800 || spl_len > ingenic_spl_max(ims->info) ||
+        spl_len > len) {
         error_report("ingenic: SPL length 0x%x in %s is out of range",
                      spl_len, ims->flash_file);
         exit(1);
@@ -666,9 +707,10 @@ static void ingenic_flash_boot(IngenicMachineState *ims)
     }
 
     rom_add_blob_fixed("ingenic.spl", spl, spl_len,
-                       CAR_BASE + (SPL_LOAD & (CAR_SIZE - 1)));
-    bl_gen_jump_kernel(&p, true, SPL_SP, false, 0, false, 0, false, 0,
-                       false, 0, SPL_ENTRY);
+                       CAR_BASE + (SPL_LOAD &
+                                   (ingenic_car_size(ims->info) - 1)));
+    bl_gen_jump_kernel(&p, true, ingenic_spl_sp(ims->info), false, 0, false, 0,
+                       false, 0, false, 0, SPL_ENTRY);
     rom_add_blob_fixed("ingenic.bootrom", rom, (uint8_t *)p - rom,
                        BOOTROM_BASE);
 }
@@ -931,7 +973,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
         dt_size = fdt_totalsize(fdt);
         if (initrd || uimage_start == HWADDR_MAX) {
             dtb_pa = ROUND_UP(initrd ? initrd + initrd_size : kend, 64 * KiB);
-        } else if (uimage_start >= CAR_SIZE + dt_size) {
+        } else if (uimage_start >= ingenic_car_size(ims->info) + dt_size) {
             /* Low KSEG0 maps the locked cache until the guest unlocks it. */
             dtb_pa = ROUND_DOWN(uimage_start - dt_size, 8);
         } else {
@@ -1054,6 +1096,102 @@ static void ingenic_wifi_card(IngenicMachineState *ims, DeviceState *host)
                            &error_fatal);
 }
 
+/* Ethernet: Synopsys GMAC, an IP101G PHY */
+static void ingenic_gmac_create(IngenicMachineState *ims, DeviceState *gpio)
+{
+    const IngenicSocInfo *info = ims->info;
+    SysBusDevice *sbd;
+    DeviceState *dev;
+
+    dev = qdev_new("ingenic-gmac");
+    qemu_configure_nic_device(dev, true, NULL);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, GMAC_BASE);
+    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_GMAC));
+    {
+        const int64_t pin = object_property_get_int(OBJECT(dev),
+                                                    "phy-rst-gpio",
+                                                    &error_abort);
+
+        if (pin < -1) {
+            error_report("ingenic-gmac: phy-rst-gpio %" PRId64 ": -1 (not "
+                         "wired) or a pin from 0 to %d", pin,
+                         info->gpio_ports * 32 - 1);
+            exit(1);
+        }
+        if (pin >= (int64_t)info->gpio_ports * 32) {
+            error_report("ingenic-gmac: phy-rst-gpio %" PRId64 " is past "
+                         "the last pin (%d)", pin, info->gpio_ports * 32 - 1);
+            exit(1);
+        }
+        if (pin >= 0) {
+            if (qdev_get_gpio_out_connector(gpio, "drive", pin)) {
+                error_report("ingenic-gmac: GPIO pin %" PRId64 " is wired "
+                             "to another device", pin);
+                exit(1);
+            }
+            qdev_connect_gpio_out_named(gpio, "drive", pin,
+                                        qdev_get_gpio_in_named(dev,
+                                                               "phy-rst", 0));
+        }
+    }
+}
+
+static void ingenic_a1_ethernet(IngenicMachineState *ims)
+{
+    int i;
+
+    for (i = 0; i < 2; i++) {
+        DeviceState *dev = qdev_new("ingenic-xgmac");
+        SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
+
+        qemu_configure_nic_device(dev, i == 0, NULL);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, i ? A1_GMAC1_BASE : A1_GMAC0_BASE);
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, i ? IRQ_A1_GMAC1
+                                                      : IRQ_A1_GMAC0));
+    }
+}
+
+static void ingenic_a1_sata(IngenicMachineState *ims)
+{
+    MemoryRegion *sysmem = get_system_memory();
+    SysBusDevice *sbd;
+    int i;
+
+    sbd = SYS_BUS_DEVICE(qdev_new("sysbus-ahci"));
+    qdev_prop_set_uint32(DEVICE(sbd), "num-ports", 2);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, A1_SATA_BASE);
+    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_A1_SATA));
+    for (i = 0; i < 2; i++) {
+        MemoryRegion *phy = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(phy, NULL, i ? "ingenic.sata-phy1"
+                                            : "ingenic.sata-phy0",
+                               0x10000, &error_fatal);
+        memory_region_add_subregion(sysmem, A1_SATA_PHY_BASE + i * 0x10000,
+                                    phy);
+    }
+}
+
+static void ingenic_a1_video(IngenicMachineState *ims)
+{
+    SysBusDevice *sbd;
+
+    sysbus_create_simple("ingenic-vc8000d", A1_VC8000D_BASE,
+                         ingenic_irq(ims, IRQ_A1_VC8000D));
+    sbd = SYS_BUS_DEVICE(qdev_new("ingenic-vde"));
+    DEVICE(sbd)->id = g_strdup("vde");      /* screendump device=vde */
+    object_property_add_child(OBJECT(ims), "vde", OBJECT(sbd));
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, A1_VDE_BASE);
+    sysbus_mmio_map(sbd, 1, A1_HDMI_PHY_BASE);
+    sysbus_mmio_map(sbd, 2, A1_VGA_PHY_BASE);
+    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_A1_VDE));
+}
+
 static void ingenic_init(MachineState *ms)
 {
     IngenicMachineState *ims = INGENIC_MACHINE(ms);
@@ -1102,7 +1240,8 @@ static void ingenic_init(MachineState *ms)
         qdev_connect_clock_in(dev, "clk-in", ims->cpuclk);
         object_property_set_bool(OBJECT(dev), "big-endian", false,
                                  &error_abort);
-        object_property_set_uint(OBJECT(dev), "car-size", CAR_SIZE,
+        object_property_set_uint(OBJECT(dev), "car-size",
+                                 ingenic_car_size(info),
                                  &error_abort);
         object_property_set_uint(OBJECT(dev), "car-phys", CAR_BASE,
                                  &error_abort);
@@ -1114,10 +1253,11 @@ static void ingenic_init(MachineState *ms)
             /*
              * The L2: 128 KiB (the T40 product briefs), 8 ways of 64-byte
              * lines (U-Boot's isvp_t40.h), so 256 sets -- Config2 SS 2,
-             * SL 5, SA 7; T41's core is taken to be the same
              */
             object_property_set_uint(OBJECT(dev), "config2",
-                                     (2 << 8) | (5 << 4) | 7, &error_abort);
+                                     (1u << 31) |
+                                     ((info->soc == INGENIC_A1 ? 5 : 2) << 8) |
+                                     (5 << 4) | 7, &error_abort);
         } else if (info->soc == INGENIC_T23) {
             /*
              * T23 L2: 128 KiB (U-Boot isvp_t23.h / Linux sc-jz.c), 8 ways
@@ -1149,7 +1289,8 @@ static void ingenic_init(MachineState *ms)
     memory_region_init_rom(rom, NULL, "ingenic.bootrom", BOOTROM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, BOOTROM_BASE, rom);
-    memory_region_init_ram(car, NULL, "ingenic.car", CAR_SIZE, &error_fatal);
+    memory_region_init_ram(car, NULL, "ingenic.car", ingenic_car_size(info),
+                           &error_fatal);
     memory_region_add_subregion(sysmem, CAR_BASE, car);
     create_unimplemented_device("ingenic.io", IO_BASE, IO_SIZE);
     if (ingenic_is_xburst2(info->soc)) {
@@ -1261,13 +1402,17 @@ static void ingenic_init(MachineState *ms)
     sysbus_connect_irq(sbd, 1, ingenic_irq(ims, IRQ_TCU1));
     sysbus_connect_irq(sbd, 2, ingenic_irq(ims, IRQ_TCU2));
 
-    /* RTC */
-    /* the RTC: INTC 32 on T10..T31, 3 on T41; T40 names no line */
-    sysbus_create_simple("ingenic-rtc", info->rtc_base,
-                         !ingenic_is_xburst2(info->soc) ?
-                         ingenic_irq(ims, 32) :
-                         info->soc == INGENIC_T41 ? ingenic_irq(ims, 3) :
-                         NULL);
+    /* the RTC: INTC 32 on T10..T31, 3 on T41 and A1; T40 names no line */
+    dev = qdev_new("ingenic-rtc");
+    qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
+    sbd = SYS_BUS_DEVICE(dev);
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, info->rtc_base);
+    if (!ingenic_is_xburst2(info->soc)) {
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, 32));
+    } else if (info->soc != INGENIC_T40) {
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, 3));
+    }
 
     /* GPIO */
     dev = gpio = qdev_new("ingenic-gpio");
@@ -1279,7 +1424,12 @@ static void ingenic_init(MachineState *ms)
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, GPIO_BASE);
     for (i = 0; i < info->gpio_ports; i++) {
-        sysbus_connect_irq(sbd, i, ingenic_irq(ims, IRQ_GPIO0 - i));
+        /* A1's port D has no line; E takes GPIO3's, 14 (a1-irq.h) */
+        if (info->nvr && i == 3) {
+            continue;
+        }
+        sysbus_connect_irq(sbd, i, ingenic_irq(ims, IRQ_GPIO0 -
+                                               (info->nvr && i == 4 ? 3 : i)));
     }
 
     /*
@@ -1508,11 +1658,12 @@ static void ingenic_init(MachineState *ms)
         memory_region_add_subregion(sysmem, 0x13090000, ncu);
     }
 
-    /* the IPU: libimp's OSD blender, the same block on every part */
-    sysbus_create_simple("ingenic-ipu", IPU_BASE, ingenic_irq(ims, IRQ_IPU));
+    if (!info->nvr) {
+        sysbus_create_simple("ingenic-ipu", IPU_BASE,
+                             ingenic_irq(ims, IRQ_IPU));
+    }
 
-    /* XBurst2's rotator (frame channel rotation) and OSD box drawer */
-    if (ingenic_is_xburst2(info->soc)) {
+    if (ingenic_is_xburst2(info->soc) && !info->nvr) {
         sysbus_create_simple("ingenic-i2d", I2D_BASE,
                              ingenic_irq(ims, IRQ_I2D));
         sysbus_create_simple("ingenic-drawbox", DRAWBOX_BASE,
@@ -1560,7 +1711,7 @@ static void ingenic_init(MachineState *ms)
         qdev_prop_set_string(dev, "codec", "t41");
         break;
     default:
-        break;
+        break;                      /* A1: no model of its codec's gains */
     }
     object_property_set_link(OBJECT(dev), "cpm", OBJECT(cpm), &error_fatal);
     if (ms->audiodev) {
@@ -1570,7 +1721,8 @@ static void ingenic_init(MachineState *ms)
     sbd = SYS_BUS_DEVICE(dev);
     sysbus_realize_and_unref(sbd, &error_fatal);
     sysbus_mmio_map(sbd, 0, AIC_BASE);
-    sysbus_mmio_map(sbd, 1, CODEC_BASE);
+    /* A1's codec is at 0x10022000: AIC1 (HDMI) has 0x10021000 */
+    sysbus_mmio_map(sbd, 1, info->nvr ? A1_CODEC_BASE : CODEC_BASE);
     sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_AIC));
     qdev_connect_gpio_out_named(dev, "drq-tx", 0,
                                 qdev_get_gpio_in_named(pdma, "drq", 6));
@@ -1578,6 +1730,23 @@ static void ingenic_init(MachineState *ms)
                                 qdev_get_gpio_in_named(pdma, "drq", 7));
     qdev_connect_gpio_out_named(dev, "drq-loop", 0,
                                 qdev_get_gpio_in_named(pdma, "drq", 5));
+    if (info->nvr) {
+        /* A1's AIC1: HDMI audio out (hdmi_audio.ko), INTC 0, request 4 */
+        dev = qdev_new("ingenic-aic");
+        qdev_prop_set_uint32(dev, "index", 1);
+        object_property_set_link(OBJECT(dev), "cpm", OBJECT(cpm),
+                                 &error_fatal);
+        if (ms->audiodev) {
+            qdev_prop_set_string(dev, "audiodev", ms->audiodev);
+        }
+        object_property_add_child(OBJECT(ims), "aic1", OBJECT(dev));
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, A1_AIC1_BASE);
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_A1_AIC1));
+        qdev_connect_gpio_out_named(dev, "drq-tx", 0,
+                                    qdev_get_gpio_in_named(pdma, "drq", 4));
+    }
 
     /*
      * The SPI masters, on PDMA lines 0x16 / 0x17 (SSI0) and 0x18 / 0x19
@@ -1678,14 +1847,16 @@ static void ingenic_init(MachineState *ms)
         }
     }
 
-    /* the auxiliary ADC (jz_adc_v13 / ingenic_adc_v13): /machine/sadc */
-    dev = qdev_new("ingenic-sadc");
-    object_property_add_child(OBJECT(ims), "sadc", OBJECT(dev));
-    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SADC_BASE);
-    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, ingenic_irq(ims, IRQ_SADC));
-    qdev_connect_gpio_out_named(dev, "drq", 0,
-                                qdev_get_gpio_in_named(pdma, "drq", 9));
+    if (!info->nvr) {
+        dev = qdev_new("ingenic-sadc");
+        object_property_add_child(OBJECT(ims), "sadc", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SADC_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ingenic_irq(ims, IRQ_SADC));
+        qdev_connect_gpio_out_named(dev, "drq", 0,
+                                    qdev_get_gpio_in_named(pdma, "drq", 9));
+    }
 
     /* T41's PWM controller: /machine/pwm */
     if (info->soc == INGENIC_T41) {
@@ -1715,8 +1886,8 @@ static void ingenic_init(MachineState *ms)
         sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_VO));
     }
 
-    /* the LCD controller (fb_v12's DPU): /machine/dpu */
-    if (ingenic_is_xburst2(info->soc)) {
+    /* the LCD controller (fb_v12's DPU): /machine/dpu; not on A1 */
+    if (ingenic_is_xburst2(info->soc) && !info->nvr) {
         dev = qdev_new("ingenic-dpu");
         dev->id = g_strdup("dpu");      /* screendump device=dpu */
         object_property_add_child(OBJECT(ims), "dpu", OBJECT(dev));
@@ -1848,54 +2019,27 @@ static void ingenic_init(MachineState *ms)
      * asking GHWCFG2 (MAX_EPS_CHANNELS); with 8, every ninth transfer of a
      * USB device went nowhere and enumeration never finished
      */
-    dev = qdev_new("dwc2-usb");
-    object_property_add_const_link(OBJECT(dev), "dma-mr", OBJECT(sysmem));
-    qdev_prop_set_bit(dev, "otg-a-device", true);
-    qdev_prop_set_uint32(dev, "host-channels", 16);
-    sbd = SYS_BUS_DEVICE(dev);
-    sysbus_realize_and_unref(sbd, &error_fatal);
-    sysbus_mmio_map(sbd, 0, OTG_BASE);
-    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_OTG));
+    for (i = 0; i < (info->nvr ? 3 : 1); i++) {
+        static const hwaddr a1_otg[] = { 0x13600000, 0x13640000, 0x13680000 };
+        static const int a1_otg_irq[] = { 21, 28, 29 };
 
-    /* Ethernet: Synopsys GMAC, an IP101G PHY */
-    dev = qdev_new("ingenic-gmac");
-    qemu_configure_nic_device(dev, true, NULL);
-    sbd = SYS_BUS_DEVICE(dev);
-    sysbus_realize_and_unref(sbd, &error_fatal);
-    sysbus_mmio_map(sbd, 0, GMAC_BASE);
-    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_GMAC));
-    /*
-     * The PHY's reset line, where the board wires the DT's ingenic,rst-gpio
-     * to it (-global ingenic-gmac.phy-rst-gpio=71 for PC7).  Not wired by
-     * default: the board of OpenIPC/firmware#2839, whose PHY stays powered
-     * down across a reboot (hw/net/ingenic-gmac.c)
-     */
-    {
-        const int64_t pin = object_property_get_int(OBJECT(dev),
-                                                    "phy-rst-gpio",
-                                                    &error_abort);
+        dev = qdev_new("dwc2-usb");
+        object_property_add_const_link(OBJECT(dev), "dma-mr", OBJECT(sysmem));
+        qdev_prop_set_bit(dev, "otg-a-device", true);
+        qdev_prop_set_uint32(dev, "host-channels", 16);
+        sbd = SYS_BUS_DEVICE(dev);
+        sysbus_realize_and_unref(sbd, &error_fatal);
+        sysbus_mmio_map(sbd, 0, info->nvr ? a1_otg[i] : OTG_BASE);
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, info->nvr ? a1_otg_irq[i]
+                                                              : IRQ_OTG));
+    }
 
-        if (pin < -1) {
-            error_report("ingenic-gmac: phy-rst-gpio %" PRId64 ": -1 (not "
-                         "wired) or a pin from 0 to %d", pin,
-                         info->gpio_ports * 32 - 1);
-            exit(1);
-        }
-        if (pin >= (int64_t)info->gpio_ports * 32) {
-            error_report("ingenic-gmac: phy-rst-gpio %" PRId64 " is past "
-                         "the last pin (%d)", pin, info->gpio_ports * 32 - 1);
-            exit(1);
-        }
-        if (pin >= 0) {
-            if (qdev_get_gpio_out_connector(gpio, "drive", pin)) {
-                error_report("ingenic-gmac: GPIO pin %" PRId64 " is wired "
-                             "to another device", pin);
-                exit(1);
-            }
-            qdev_connect_gpio_out_named(gpio, "drive", pin,
-                                        qdev_get_gpio_in_named(dev,
-                                                               "phy-rst", 0));
-        }
+    if (info->nvr) {
+        ingenic_a1_ethernet(ims);
+        ingenic_a1_video(ims);
+        ingenic_a1_sata(ims);
+    } else {
+        ingenic_gmac_create(ims, gpio);
     }
 
     ingenic_vpu_create(ims, cpm, info->soc);
@@ -1921,7 +2065,8 @@ static void ingenic_init(MachineState *ms)
         sbd = SYS_BUS_DEVICE(ims->sfc1);
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, SFC1_BASE);
-        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_SFC1));
+        sysbus_connect_irq(sbd, 0, ingenic_irq(ims, info->irq_sfc1 ?
+                                               info->irq_sfc1 : IRQ_SFC1));
     }
     ingenic_create_flash(ims);
 
@@ -2376,6 +2521,16 @@ static const IngenicSocInfo ingenic_socs[] = {
         .isp = "t41", .isp_base = ISP_BASE, .vic_base = 0x13380000,
         .csi_base = 0x10023000, .dphy_base = DPHY_BASE,
         .irq_isp = 31, .irq_vic = 30,
+    }, {
+        .name = "a1", .desc = "Ingenic A1 (XBurst2, 2 cores, NVR)",
+        .soc = INGENIC_A1, .cpu = MIPS_CPU_TYPE_NAME("XBurst2"),
+        .ram_default = 256 * MiB, .num_uarts = 3,
+        .gpio_ports = 5, .gpio_stride = 0x1000, .gpio_shadow = 0x7000,
+        .sfc_version = 2, .mtd_id = "jz_sfc", .nand_mtd_id = "sfc_nand",
+        .has_sfc1 = true, .irq_sfc1 = 6,
+        .rtc_base = RTC_BASE, .max_cpus = 2, .num_i2c = 2,
+        .soc_id = 0, .prid = 0, .l1_kib = 0,
+        .car_size = 64 * KiB, .spl_sp = SPL_LOAD, .nvr = true,
     },
 };
 

@@ -32,6 +32,7 @@
 #include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
+#include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "qemu/cutils.h"
@@ -65,6 +66,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicRtcState, INGENIC_RTC)
 
 #define RTC_REGS    0x50
 
+#define A1_VERSION      0x00
+#define A1_CLKCNTEN     0x10
+#define A1_CLKCNTINFO   0x18
+#define A1_VERSION_VAL  0x81
+#define A1_CLK_HZ       32768
+
 struct IngenicRtcState {
     SysBusDevice parent_obj;
 
@@ -73,6 +80,7 @@ struct IngenicRtcState {
     QEMUTimer *tick;        /* each second of RTCSR */
     uint32_t regs[RTC_REGS / 4];
     int64_t offset;         /* RTCSR = host seconds + offset */
+    bool a1;
 };
 
 static uint32_t rtc_seconds(IngenicRtcState *s)
@@ -123,6 +131,22 @@ static uint64_t ingenic_rtc_read(void *opaque, hwaddr off, unsigned size)
     if (off >= RTC_REGS) {
         return 0;
     }
+    if (s->a1) {
+        switch (off) {
+        case A1_VERSION:
+            return A1_VERSION_VAL;
+        case R_RTCSR:
+            return rtc_seconds(s);
+        case A1_CLKCNTINFO:
+            if (!(s->regs[A1_CLKCNTEN >> 2] & 1)) {
+                return 0;
+            }
+            return extract64(muldiv64(qemu_clock_get_ns(rtc_clock), A1_CLK_HZ,
+                                      NANOSECONDS_PER_SECOND), 0, 28);
+        default:
+            return s->regs[off >> 2];
+        }
+    }
     switch (off) {
     case R_RTCCR:
         return s->regs[0] | RTCCR_WRDY;
@@ -139,6 +163,12 @@ static void ingenic_rtc_write(void *opaque, hwaddr off, uint64_t val,
     IngenicRtcState *s = opaque;
 
     if (off >= RTC_REGS) {
+        return;
+    }
+    if (s->a1) {
+        if (off != A1_VERSION && off != R_RTCSR && off != A1_CLKCNTINFO) {
+            s->regs[off >> 2] = val;
+        }
         return;
     }
     if (off != R_WENR) {
@@ -200,6 +230,9 @@ static void ingenic_rtc_reset(DeviceState *dev)
     qemu_get_timedate(&tm, 0);
     s->offset = mktimegm(&tm) -
                 qemu_clock_get_ns(rtc_clock) / NANOSECONDS_PER_SECOND;
+    if (s->a1) {
+        return;
+    }
     s->regs[0] = RTCCR_RTCE;
     rtc_update_irq(s);
     rtc_arm(s);
@@ -228,10 +261,15 @@ static const VMStateDescription vmstate_ingenic_rtc = {
     }
 };
 
+static const Property ingenic_rtc_properties[] = {
+    DEFINE_PROP_BOOL("a1", IngenicRtcState, a1, false),
+};
+
 static void ingenic_rtc_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, ingenic_rtc_properties);
     device_class_set_legacy_reset(dc, ingenic_rtc_reset);
     dc->vmsd = &vmstate_ingenic_rtc;
 }

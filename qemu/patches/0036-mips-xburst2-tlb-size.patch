@@ -1,0 +1,58 @@
+mips: XBurst2 reports its 288 TLB entries (Config4.MMUSizeExt)
+
+XBurst2 has a 32-entry VTLB and a 256-entry 4-way FTLB (XBurst2 CPU
+Core Programming Manual: "2nd level joint TLBs: 32-entry VTLB, 256-entry
+4-way set associative FTLB", Config4 MMUExtDef 3, FTLB ways 2, sets 6;
+the X2000 data sheet the same); its boards report tlb_entries 288.  QEMU models one R4000 TLB,
+of Config1.MMUSize + 1 <= 64 entries, so XBurst2 had 32.  The Linux 4.4
+kernels size the TLB from Config1 plus, with Config4.MMUExtDef = 1,
+MMUSizeExt x 64 (decode_config4): 32 + 4 x 64 = 288, the count the
+hardware gives.  r4k_mmu_init now honours MMUSizeExt, MIPS_TLB_MAX grows
+to 512, and XBurst2 declares 4 blocks.  tlbwr then replaces at random
+among all 288 as one array, where the FTLB picks a way within a set: the
+guest cannot tell.
+
+With 32, an A1 NVR's 13 MB static Qt GUI took ~1.4 million TLB refills a
+second over a working set of a few dozen pages and never drew under TCG.
+
+diff -ruN a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+--- a/target/mips/cpu-defs.c.inc	2026-12-20 13:32:14.201410310 +0000
++++ b/target/mips/cpu-defs.c.inc	2026-12-20 13:32:14.215415033 +0000
+@@ -406,7 +406,8 @@
+         .CP0_Config2 = MIPS_CONFIG2,
+         .CP0_Config3 = MIPS_CONFIG3 | (1U << CP0C3_M) | (1 << CP0C3_ULRI) |
+                        (1 << CP0C3_RXI),
+-        .CP0_Config4 = MIPS_CONFIG4 | (2 << CP0C4_IE),
++        .CP0_Config4 = MIPS_CONFIG4 | (2 << CP0C4_IE) |
++                       (1 << CP0C4_MMUExtDef) | (4 << CP0C4_MMUSizeExt),
+         .CP0_Config7 = 1 << CP0C7_WII,
+         .CP0_LLAddr_rw_bitmask = 0,
+         .CP0_LLAddr_shift = 4,
+diff -ruN a/target/mips/mips-defs.h b/target/mips/mips-defs.h
+--- a/target/mips/mips-defs.h	2026-12-20 13:32:14.196883900 +0000
++++ b/target/mips/mips-defs.h	2026-12-20 13:32:14.214830182 +0000
+@@ -2,7 +2,7 @@
+ #define QEMU_MIPS_DEFS_H
+ 
+ /* Real pages are variable size... */
+-#define MIPS_TLB_MAX 128
++#define MIPS_TLB_MAX 512
+ 
+ /*
+  * bit definitions for insn_flags (ISAs/ASEs flags)
+diff -ruN a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
+--- a/target/mips/tcg/system/tlb_helper.c	2026-12-20 13:32:14.199325589 +0000
++++ b/target/mips/tcg/system/tlb_helper.c	2026-12-20 13:32:14.214883879 +0000
+@@ -458,6 +458,12 @@
+ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+ {
+     env->tlb->nb_tlb = 1 + ((def->CP0_Config1 >> CP0C1_MMU) & 63);
++    /* Config4.MMUExtDef 1: MMUSizeExt counts further 64-entry blocks */
++    if ((def->CP0_Config3 & (1u << CP0C3_M)) &&
++        extract32(def->CP0_Config4, CP0C4_MMUExtDef, 2) == 1) {
++        env->tlb->nb_tlb += 64 * extract32(def->CP0_Config4,
++                                           CP0C4_MMUSizeExt, 8);
++    }
+     env->tlb->map_address = &r4k_map_address;
+     env->tlb->helper_tlbwi = r4k_helper_tlbwi;
+     env->tlb->helper_tlbwr = r4k_helper_tlbwr;

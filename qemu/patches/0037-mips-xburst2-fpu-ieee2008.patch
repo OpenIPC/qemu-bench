@@ -1,0 +1,26 @@
+mips: the XBurst2 FPU is IEEE 754-2008 (NAN2008, ABS2008)
+
+The XBurst2 CPU Core Programming Manual lists the FPU and SIMD unit as
+"IEEE-754 2008 compliance": FIR.Has2008 reads 1 and FCSR.NAN2008 and
+ABS2008 read 1 and cannot be cleared, as on the other 2008 MIPS32r2
+cores.  The model's FPU was a legacy one (FIR.Has2008 0, FCSR bits 18
+and 19 0): quiet and signalling NaNs swapped, abs/neg arithmetic.  The
+XBurst2 userlands are built for it -- an A1 NVR's uClibc, libm and its
+Qt GUI carry EF_MIPS_NAN2008 -- and the 4.4 kernels leave FCSR's 2008
+bits as the FPU has them.
+
+diff -ruN a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+--- a/target/mips/cpu-defs.c.inc	2026-12-20 14:13:06.643057456 +0000
++++ b/target/mips/cpu-defs.c.inc	2026-12-20 14:13:06.652057446 +0000
+@@ -416,8 +416,9 @@
+         .CP0_Status_rw_bitmask = 0x7678FF1F,
+         .CP0_PageGrain_rw_bitmask = (1U << CP0PG_RIE) | (1 << CP0PG_XIE),
+         .CP1_fcr0 = (1 << FCR0_F64) | (1 << FCR0_L) | (1 << FCR0_W) |
+-                    (1 << FCR0_D) | (1 << FCR0_S) | (0x93 << FCR0_PRID),
+-        .CP1_fcr31 = 0,
++                    (1 << FCR0_D) | (1 << FCR0_S) | (1 << FCR0_HAS2008) |
++                    (0x93 << FCR0_PRID),
++        .CP1_fcr31 = (1 << FCR31_ABS2008) | (1 << FCR31_NAN2008),
+         .CP1_fcr31_rw_bitmask = 0xFF83FFFF,
+         .SEGBITS = 32,
+         .PABITS = 32,

@@ -24,7 +24,7 @@
  * The codec's registers are bytes, one per word; the rest hold what is
  * written: the drivers read back each one they write.
  *
- * The sample rates: on T23, T31, T40 and T41 the AIC is the I2S master,
+ * The sample rates: on T23, T31, T40, T41 and A1 the AIC is the I2S master,
  * clocked by the CPM's speaker clock to play and its microphone clock to
  * record, which the drivers set to 256 fs for each direction ("cpm" link,
  * ingenic_cpm_i2s_hz; a rate within 3 % of a standard one is taken as
@@ -170,6 +170,7 @@ struct IngenicAicState {
     int16_t in[IN_RING];
     uint32_t in_head, in_count;
 
+    uint32_t index;
     uint32_t tone_hz;
     char *rx_source;
     char *codec_kind;
@@ -192,7 +193,7 @@ static const uint32_t aic_rates[8] = {
 /* the play (tx) or record sample rate */
 static uint32_t aic_rate(IngenicAicState *s, bool tx)
 {
-    uint64_t hz = s->cpm ? ingenic_cpm_i2s_hz(s->cpm, tx) : 0;
+    uint64_t hz = s->cpm ? ingenic_cpm_i2s_hz(s->cpm, s->index, tx) : 0;
     uint32_t fs = (hz + 128) / 256;
     int i;
 
@@ -793,6 +794,7 @@ static int ingenic_aic_post_load(void *opaque, int version_id)
 
 static const Property ingenic_aic_props[] = {
     DEFINE_AUDIO_PROPERTIES(IngenicAicState, audio_be),
+    DEFINE_PROP_UINT32("index", IngenicAicState, index, 0),
     DEFINE_PROP_UINT32("tone-hz", IngenicAicState, tone_hz, 1000),
     DEFINE_PROP_STRING("rx-source", IngenicAicState, rx_source),
     DEFINE_PROP_STRING("codec", IngenicAicState, codec_kind),

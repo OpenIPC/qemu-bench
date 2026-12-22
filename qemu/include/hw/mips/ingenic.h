@@ -21,19 +21,20 @@ typedef enum IngenicSoc {
     INGENIC_T31,
     INGENIC_T40,
     INGENIC_T41,
+    INGENIC_A1,
 } IngenicSoc;
 
 /* XBurst2 parts: CCU, per-core INTC/OST, SFC v2, 4.4 kernels. */
 static inline bool ingenic_is_xburst2(IngenicSoc soc)
 {
-    return soc == INGENIC_T40 || soc == INGENIC_T41;
+    return soc == INGENIC_T40 || soc == INGENIC_T41 || soc == INGENIC_A1;
 }
 
 /*
- * The CPM's I2S master clock in Hz for the AIC's play (tx) or record
+ * The CPM's I2S master clock in Hz for AIC number aic's play (tx) or record
  * side, 0 where the AIC takes its rate from the codec (hw/misc/
  * ingenic-cpm.c).
  */
-uint64_t ingenic_cpm_i2s_hz(DeviceState *cpm, bool tx);
+uint64_t ingenic_cpm_i2s_hz(DeviceState *cpm, unsigned aic, bool tx);
 
 #endif /* HW_MIPS_INGENIC_H */
