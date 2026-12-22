@@ -55,8 +55,9 @@ void nvt_h26x_set_fast(NvtH26x *h, bool on);
 void nvt_h26x_set_osd(NvtH26x *h, bool on);
 
 /*
- * NA51068: a compressed (SCE) source is the nvt-sce.h stand-in its
- * capture and VPE321 write (default off: NA51103's plain picture).
+ * A compressed (SCE) source is the nvt-sce.h stand-in what fills it on
+ * this machine writes: the capture, the VPE, IME (default off: the plain
+ * picture it stands for).
  */
 void nvt_h26x_set_sce_standin(NvtH26x *h, bool on);
 

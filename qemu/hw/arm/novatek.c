@@ -14,6 +14,7 @@
 #include "qapi/error.h"
 #include "qapi/visitor.h"
 #include "qapi/qapi-visit-common.h"
+#include "qemu/cutils.h"
 #include "qemu/units.h"
 #include "qemu/bswap.h"
 #include "qemu/error-report.h"
@@ -100,6 +101,7 @@
 #define NVT_D_GPIO(n)       (0x80 + (n))    /* nvt-gpio.h D_GPIO() */
 #define NVT_S_GPIO(n)       (0x40 + (n))    /* nvt-gpio.h S_GPIO() */
 #define NVT_DSI_GPIO(n)     (0xE0 + (n))    /* nvt-gpio.h DSI_GPIO() */
+#define NVT_GPIO_NUM        256             /* nvt-gpio's "in" lines */
 #define NVT_BOARD_E340      "reolink-ipc-566sd664m5mp"
 /* CLK_EN0 bit 2, the SIE MCLK gate (na51089-clk.c "f0c00000.siemck") */
 #define NVT_CG_SIEMCLK      2
@@ -198,10 +200,11 @@ static const struct {
  * The SD hosts: card n from -drive if=sd,index=n.  reset is the host's
  * nvt-cg "sys-reset" line (CG_SYS_RESET_REG1 bit 2 / 3 / 14).  The EVB
  * device trees take SDIO1's card detect from C_GPIO 9, low with a card
- * in.  SDIO3 is the eMMC host (cfg_562_EMMC_EVB: mmc@f0510000,
- * "nvt,nvt_mmc3", SPI 32): its "card" is an eMMC, 8 bits wide here.
+ * in; other boards use other pins (sd-cd-gpio=).  SDIO3 is the eMMC host
+ * (cfg_562_EMMC_EVB: mmc@f0510000, "nvt,nvt_mmc3", SPI 32): its "card" is
+ * an eMMC, 8 bits wide here.
  */
-#define NVT_SD_CD_GPIO      9
+#define NVT_SD_CD_GPIO      9       /* the default of sd-cd-gpio= */
 
 static const struct {
     hwaddr base;
@@ -236,6 +239,7 @@ static const struct {
     const char *compat;
     NvtMediaWin win[NVT_MEDIA_REGS];
     uint32_t clock;             /* "clock-frequency", 0: none */
+    bool na51055;               /* not on NA51089 */
 } nvt_media[] = {
     { "sie@f0c00000",     "nvt,drv_sie",
       { { 0xF0C00000, 0x900, 1 }, { 0xF0D20000, 0x900, 2 },
@@ -246,6 +250,8 @@ static const struct {
     /* IFE before IME: IME finishes the frames IFE is pointed at */
     { "ife@f0c70000",     "nvt,kdrv_ife",  { { 0xF0C70000, 0x800, 8 } } },
     { "ime@f0c40000",     "nvt,kdrv_ime",  { { 0xF0C40000, 0x1000, 6 } } },
+    { "ife2@f0d00000",    "nvt,kdrv_ife2", { { 0xF0D00000, 0x100, 9 } },
+      .na51055 = true },
     { "dce@f0c20000",     "nvt,kdrv_dce",  { { 0xF0C20000, 0x650, 7 } } },
     /*
      * NUE, NUE2, CNN, in kdrv_ai's order.  The tree's CNN size, 0x22C,
@@ -430,10 +436,13 @@ static const NvtSoCConfig nt98561_soc = {
  * CONFIG_NVT_IVOT_PLAT_NA51055), two Cortex-A9s at 1.2 GHz.  Its EVBs
  * carry 512 MB at 0 (cfg_IPCAM1_NOR_EVB nvt-na51055-mem-tbl.dtsi: Linux
  * the first 0x12800000, the HDAL the rest) and a second 512 MB at
- * 0x40000000 that only the HDAL's pool uses, which is not modelled; the
- * NT98523 board has 128 MB, Linux the first 64.
+ * 0x40000000, on the die's other DDR controller, that only the HDAL's pool
+ * uses (nt98525, nt98528); the NT98523 board has 128 MB, Linux the first
+ * 64, and no second.
  */
 #define NA51055_RAM_DEFAULT     (512 * MiB)
+#define NA51055_DRAM2_BASE      0x40000000
+#define NA51055_DRAM2_SIZE      (512 * MiB)
 
 static const NvtSoCConfig nt98525_soc = {
     .desc               = "Novatek NT98525 (2x Cortex-A9, NA51055, 512 MB)",
@@ -442,6 +451,7 @@ static const NvtSoCConfig nt98525_soc = {
     .ram_size_default   = NA51055_RAM_DEFAULT,
     .linux_mem          = 0x12800000,   /* cfg_IPCAM1_NOR_EVB */
     .sdk_linux_mem      = 0x04000000,   /* cfg_IPCAM1_523_NOR_EVB */
+    .dram2_size         = NA51055_DRAM2_SIZE,
     .na51055            = true,
     .num_cpus           = 2,
 };
@@ -453,6 +463,7 @@ static const NvtSoCConfig nt98528_soc = {
     .ram_size_default   = NA51055_RAM_DEFAULT,
     .linux_mem          = 0x12800000,   /* cfg_528_IPCAM1_NOR_EVB */
     .sdk_linux_mem      = 0x04000000,
+    .dram2_size         = NA51055_DRAM2_SIZE,
     .na51055            = true,
     .num_cpus           = 2,
 };
@@ -516,6 +527,9 @@ struct NvtMachineState {
     char *boot_file;
     uint32_t boot_strap;
     uint32_t flash_jedec;
+    uint32_t sd_cd_gpio;        /* SDIO1's card detect pin */
+    char *gpio_high;            /* pins the board pulls up, "9/0x81" */
+    uint32_t gpio_levels[NVT_GPIO_NUM / 32];    /* gpio_high, per bank */
     char *sensor;
     char *ptz;
     char *lens;
@@ -619,10 +633,14 @@ static int nvt_i2c_irq(int n)
            na51055_i2c[n - ARRAY_SIZE(nvt_i2c)].irq;
 }
 
+/* The die's windows of nvt_media[n], NULL if it does not have the engine */
 static const NvtMediaWin *nvt_media_wins(int n)
 {
     int i;
 
+    if (nvt_media[n].na51055 && !nvt_config->na51055) {
+        return NULL;
+    }
     for (i = 0; nvt_config->na51055 && i < ARRAY_SIZE(na51055_media_override);
          i++) {
         if (!strcmp(nvt_media[n].compat, na51055_media_override[i].compat)) {
@@ -969,12 +987,13 @@ static void *nvt_build_fdt(const struct arm_boot_info *info, int *size)
          * every clock change, and with the slot taken as full (no
          * cd_gpio) it re-initialises an empty one without end, logging
          * "No Valid DS value" each time for SDIO2's defaults.  So, as the
-         * vendor EVB trees: SDIO1 polls C_GPIO 9 (the machine drives it),
+         * vendor EVB trees: SDIO1 polls sd-cd-gpio (the machine drives it),
          * SDIO2 has no card-detect pin and is scanned once.  The drive
          * strengths are left to the driver's per-chip defaults.
          */
         if (c->na51055 && n == 0) {
-            qemu_fdt_setprop_cells(fdt, upath, "cd_gpio", NVT_SD_CD_GPIO, 0, 0);
+            qemu_fdt_setprop_cells(fdt, upath, "cd_gpio",
+                                   NVT_MACHINE(ms)->sd_cd_gpio, 0, 0);
         } else if (c->na51055) {
             qemu_fdt_setprop_cells(fdt, upath, "cd_gpio", 0, 0, 1);
         }
@@ -1032,6 +1051,9 @@ static void *nvt_build_fdt(const struct arm_boot_info *info, int *size)
         uint32_t regs[2 * NVT_MEDIA_REGS], irqs[3 * NVT_MEDIA_REGS];
         int nr = 0, ni = 0, w;
 
+        if (!win) {
+            continue;
+        }
         qemu_fdt_add_subnode(fdt, mpath);
         qemu_fdt_setprop_string(fdt, mpath, "compatible",
                                 nvt_media[n].compat);
@@ -1860,6 +1882,7 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     SysBusDevice *mpbus;
     unsigned int smp_cpus = machine->smp.cpus;
     ARMCPU *cpu[2];
+    QList *pull_ups;
     int n;
 
     nvt_config = c;
@@ -1893,6 +1916,14 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
     }
     nvt_linux_mem = machine->ram_size >= c->ram_size_default ? c->linux_mem :
                     MIN(c->sdk_linux_mem, machine->ram_size);
+    /* -m sizes the first DRAM; one that reaches the second replaces it */
+    if (c->dram2_size && machine->ram_size <= NA51055_DRAM2_BASE) {
+        MemoryRegion *dram2 = g_new(MemoryRegion, 1);
+
+        memory_region_init_ram(dram2, NULL, "novatek.dram2", c->dram2_size,
+                               &error_fatal);
+        memory_region_add_subregion(sysmem, NA51055_DRAM2_BASE, dram2);
+    }
 
     for (n = 0; n < smp_cpus; n++) {
         Object *cpuobj = object_new(machine->cpu_type);
@@ -2001,6 +2032,13 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
      * /machine/nvt-gpio. */
     gpio = qdev_new("nvt-gpio");
     object_property_add_child(OBJECT(machine), "nvt-gpio", OBJECT(gpio));
+    pull_ups = qlist_new();
+    for (n = 0; n < NVT_GPIO_NUM; n++) {
+        if (nms->gpio_levels[n / 32] & (1u << (n % 32))) {
+            qlist_append_int(pull_ups, n);
+        }
+    }
+    qdev_prop_set_array(gpio, "pull-up", pull_ups);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
     sysbus_mmio_map_overlap(SYS_BUS_DEVICE(gpio), 0, NVT_GPIO_BASE, 1);
     sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0, pic[NVT_IRQ_GPIO]);
@@ -2019,6 +2057,9 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
         const NvtMediaWin *win = nvt_media_wins(n);
         int w;
 
+        if (!win) {
+            continue;
+        }
         for (w = 0; w < NVT_MEDIA_REGS && win[w].size; w++) {
             g_autofree char *engine = g_strndup(nvt_media[n].node,
                                 strcspn(nvt_media[n].node, "@"));
@@ -2035,7 +2076,10 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
             dev = qdev_new("nvt-media");
             qdev_prop_set_string(dev, "engine", engine);
             qdev_prop_set_uint32(dev, "size", win[w].size);
-            if (!strcmp(engine, "ife")) {
+            if (!strcmp(engine, "h26x")) {
+                /* IME writes its compressed outputs so */
+                qdev_prop_set_bit(dev, "sce-standin", true);
+            } else if (!strcmp(engine, "ife")) {
                 ife = dev;
             } else if (!strcmp(engine, "ime")) {
                 object_property_set_link(OBJECT(dev), "ipp-input",
@@ -2282,7 +2326,7 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
         qdev_connect_gpio_out_named(cg, "sys-reset", nvt_sdio[n].reset,
                                     qdev_get_gpio_in_named(dev, "reset", 0));
         if (n == 0) {
-            qemu_set_irq(qdev_get_gpio_in_named(gpio, "in", NVT_SD_CD_GPIO),
+            qemu_set_irq(qdev_get_gpio_in_named(gpio, "in", nms->sd_cd_gpio),
                          !di);
         }
         if (di) {
@@ -2499,6 +2543,76 @@ static void nvt_machine_add_lens(ObjectClass *oc)
         "VD_FZ on DSI_GPIO 3, as on the Reolink E340); default none");
 }
 
+static void nvt_machine_get_sd_cd_gpio(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    visit_type_uint32(v, name, &NVT_MACHINE(obj)->sd_cd_gpio, errp);
+}
+
+static void nvt_machine_set_sd_cd_gpio(Object *obj, Visitor *v,
+                                       const char *name, void *opaque,
+                                       Error **errp)
+{
+    uint32_t pin;
+
+    if (!visit_type_uint32(v, name, &pin, errp)) {
+        return;
+    }
+    if (pin >= NVT_GPIO_NUM) {
+        error_setg(errp, "sd-cd-gpio: %u is not a pin (0..%u)", pin,
+                   NVT_GPIO_NUM - 1);
+        return;
+    }
+    NVT_MACHINE(obj)->sd_cd_gpio = pin;
+}
+
+static char *nvt_machine_get_gpio_high(Object *obj, Error **errp)
+{
+    return g_strdup(NVT_MACHINE(obj)->gpio_high ?: "");
+}
+
+/*
+ * "9/0x81": pins as the device trees number them (nvt-gpio.h).  An input
+ * nothing drives reads 0; one the board pulls up is listed here.
+ */
+static void nvt_machine_set_gpio_high(Object *obj, const char *value,
+                                      Error **errp)
+{
+    NvtMachineState *s = NVT_MACHINE(obj);
+    g_auto(GStrv) pins = g_strsplit(value, "/", -1);
+    uint32_t lv[ARRAY_SIZE(s->gpio_levels)] = { 0 };
+    unsigned pin;
+    int i;
+
+    for (i = 0; pins[i]; i++) {
+        if (qemu_strtoui(pins[i], NULL, 0, &pin) < 0 || pin >= NVT_GPIO_NUM) {
+            error_setg(errp, "gpio-high: '%s' is not a pin (0..%u)", pins[i],
+                       NVT_GPIO_NUM - 1);
+            return;
+        }
+        lv[pin / 32] |= 1u << (pin % 32);
+    }
+    memcpy(s->gpio_levels, lv, sizeof(lv));
+    g_free(s->gpio_high);
+    s->gpio_high = g_strdup(value);
+}
+
+/* the board's pins, read by novatek_common_init() alone, as ptz= is */
+static void nvt_machine_add_gpio(ObjectClass *oc)
+{
+    object_class_property_add(oc, "sd-cd-gpio", "uint32",
+        nvt_machine_get_sd_cd_gpio, nvt_machine_set_sd_cd_gpio, NULL, NULL);
+    object_class_property_set_description(oc, "sd-cd-gpio",
+        "SDIO1's card detect pin, low with a card in, as the board's "
+        "cd_gpio numbers it (0x80: D_GPIO 0); default 9, C_GPIO 9");
+    object_class_property_add_str(oc, "gpio-high",
+        nvt_machine_get_gpio_high, nvt_machine_set_gpio_high);
+    object_class_property_set_description(oc, "gpio-high",
+        "GPIO inputs the board pulls up, \"9/0x81\" (C_GPIO 9, D_GPIO 1); "
+        "default none");
+}
+
 static void nvt_machine_get_flash_jedec(Object *obj, Visitor *v,
                                         const char *name, void *opaque,
                                         Error **errp)
@@ -2582,6 +2696,7 @@ static void nvt_machine_set_rtc_crystal(Object *obj, bool value, Error **errp)
 static void nvt_machine_instance_init(Object *obj)
 {
     NVT_MACHINE(obj)->real_loader = true;
+    NVT_MACHINE(obj)->sd_cd_gpio = NVT_SD_CD_GPIO;
     NVT_MACHINE(obj)->xm_rtc_bus = 2;   /* loadpublic's XmRtc g_I2C=2 */
     NVT_MACHINE(obj)->ahd_cameras = 1;
 }
@@ -2681,6 +2796,7 @@ type_init(nvt_machine_register_types)
         mc->default_cpus = nvt_num_cpus(&config);                    \
         nvt_machine_add_ptz(OBJECT_CLASS(mc));                       \
         nvt_machine_add_lens(OBJECT_CLASS(mc));                      \
+        nvt_machine_add_gpio(OBJECT_CLASS(mc));                      \
         if (&config == &nt98566_soc) {                               \
             nvt_machine_add_board(OBJECT_CLASS(mc));                 \
         }                                                            \

@@ -138,9 +138,16 @@ plays the vendor drivers (docs/novatek.md):
     path 2 holding the sensor's frame, a frame without a buffer, stop;
     a list-driven chain left started beside a running SIE untouched; an
     engine put in direct mode during a frame waiting for the next;
+  - nvt-media, what kdrv_ipp waits for with no timeout: IFE's reset, IPE's
+    gamma load; a frame from DRAM started by register (starts, ends after
+    1 ms, the picture a list job writes, a load carrying START, a stop, the
+    other modes, compressed RAW); an IME path with short line offsets in
+    the nvt-sce.h stand-in, and the encoder reading it back; IFE2 on
+    NA51055;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
-    layer and an ARGB4444 OSD box blended over it;
+    layer and an ARGB4444 OSD box blended over it; the blink counts'
+    cnt_set pending to the frame, or clearing at once with the engine off;
   - nvt-dsi: escape and ULPS triggers clearing themselves with their
     done bits, manual TX dropping with TX done, automatic mode's frame
     ends until TX goes off, write 1 to clear, SPI 50;
@@ -180,6 +187,8 @@ plays the vendor drivers (docs/novatek.md):
   - the generated device tree: compatible, the clock nodes in the order
     of_clk_init() needs, the pinmux children in the driver's order; the
     flash node spinand.c binds when the image is a NAND;
+  - sd-cd-gpio= (the pin with and without a card, the tree's cd_gpio) and
+    gpio-high=, pins out of range refused; NT98525 / NT98528's second DRAM;
   - outside qtest: machine state migrates to a file and back.
 
     python3 qemu/tests/test-novatek.py [--qemu PATH]
@@ -2275,6 +2284,28 @@ def test_display(qt, mon):
           (True, True, True))
 
 
+def test_display_blink(qt):
+    print('nvt-ide: the blink counts (cnt_set)')
+    v1, v2 = IDE + 0x18C, IDE + 0x1A0
+    qt.writel(IDE + 0x000, 0)
+    qt.writel(v1, 5 << 8 | 1 << 3)
+    qt.writel(v2, 6 << 8 | 1 << 3)
+    check('engine off: cnt_set clears at once, the counts stay',
+          (qt.readl(v1), qt.readl(v2)), (5 << 8, 6 << 8))
+    qt.writel(IDE + 0x000, 1 << 27)
+    qt.writel(v1, 7 << 8 | 1 << 3)
+    qt.writel(v2, 8 << 8 | 1 << 3)
+    check('engine on: pending until the frame',
+          (qt.readl(v1), qt.readl(v2)), (7 << 8 | 8, 8 << 8 | 8))
+    qt.step(20 * 1000 * 1000)
+    check('clear at the frame, as ide_isr() spins for',
+          (qt.readl(IDE + 0x0FC) >> 23 & 1, qt.readl(v1), qt.readl(v2)),
+          (1, 7 << 8, 8 << 8))
+    qt.writel(v1, 9 << 8 | 1 << 3)
+    qt.writel(IDE + 0x000, 0)
+    check('turned off with one pending: clear', qt.readl(v1), 9 << 8)
+
+
 DSI = 0xF0840000
 
 
@@ -3609,6 +3640,208 @@ def test_ipp_direct_mid_frame(qt):
     for base in (SIE, IPE, IFE):
         qt.writel(base + 0x00, 0)
     qt.writel(IPE + 0x54, 0xFFFFFFFF)
+
+
+def test_ipp_waits(qt):
+    print('nvt-media: the IPP bits kdrv_ipp polls or waits for untimed')
+    qt.writel(IFE + 0x08, 0xFFFFFFFF)
+    qt.writel(IFE + 0x00, 0x1)
+    check('IFE reset (ife_clr) clears itself', qt.readl(IFE + 0x00) & 1, 0)
+    gic_enable(qt, 5)
+    qt.writel(IPE + 0x54, 0xFFFFFFFF)
+    qt.writel(IPE + 0x50, 1 << 5)
+    for sel in (0, 2, 3):
+        qt.writel(IPE + 0x00, sel << 8)
+        check('IPE control [9:8] = %d is no gamma load' % sel,
+              (qt.readl(IPE + 0x54), gic_pending(qt, 5)), (0, False))
+    qt.writel(IPE + 0x00, 1 << 8 | 3 << 10)
+    check('= 1: gamma in end (bit 5), SPI 5',
+          (qt.readl(IPE + 0x54), gic_pending(qt, 5)), (1 << 5, True))
+    qt.writel(IPE + 0x54, 1 << 5)
+    # another byte of the register is no second load, though [9:8] stays
+    qt.cmd('writeb 0x%x 0x20' % (IPE + 0x00))
+    check('acknowledged, and a byte write beside it loads nothing',
+          (qt.readl(IPE + 0x54), gic_pending(qt, 5)), (0, False))
+    qt.writel(IPE + 0x00, 0)
+    qt.writel(IPE + 0x50, 0)
+    qt.writel(IFE + 0x08, 0)
+
+
+def ipp_chain_setup(qt, w, h, out, lofs, raw_lofs):
+    """IFE from 12-bit RAW in DRAM, IME path 1 at the input size to out"""
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)
+    for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.writel(IFE + 0x04, 2 << 5 | 1)               # 12 bits, DRAM to DCE
+    qt.writel(IFE + 0x20, h << 16 | w)
+    qt.writel(IFE + 0x30, PX_RAW)
+    qt.writel(IFE + 0x34, raw_lofs)
+    qt.writel(DCE + 0x04, 1)
+    qt.writel(IPE + 0x04, 1)
+    qt.writel(IME + 0x04, 1 << 2)                   # from IPE, path 1
+    qt.writel(IME + 0x84, h << 16 | w)
+    qt.writel(IME + 0x8C, lofs)
+    qt.writel(IME + 0x90, lofs)
+    qt.writel(IME + 0x94, out)
+    qt.writel(IME + 0x98, out + 0x2000)
+
+
+def ipp_chain_ints(qt):
+    return tuple(qt.readl(r) for r in (IFE + 0x0C, DCE + 0x0C, IPE + 0x54,
+                                       IME + 0x1C))
+
+
+def ipp_chain_run(qt):
+    """load, then START, DCE last, as kdrv_ipp's trigger writes them"""
+    for base in (IFE, IPE, IME, DCE):
+        qt.writel(base + 0x00, 1 << 2)
+    for base in (IFE, IPE, IME, DCE):
+        qt.writel(base + 0x00, 1 << 1)
+
+
+def test_ipp_chain(qt):
+    print('nvt-media: a frame from DRAM started by register')
+    w, h = 64, 48
+    ends = (0x1, 0x3, 0xA, 5 << 29)
+    raw = random.Random(21).randbytes(96 * h)
+    qt.write(PX_RAW, raw)
+    qt.write(PX_YUV, bytes([0xAA]) * 0x4000)
+    gic_enable(qt, 6)
+    ipp_chain_setup(qt, w, h, PX_YUV, w, 96)
+    qt.writel(IME + 0x18, 1 << 31)
+    ipp_chain_run(qt)
+    check('DCE START: DCE, IPE and IME frame start, no end yet',
+          ipp_chain_ints(qt), (0, 0x1, 0x8, 1 << 29))
+    check('nothing written yet', (qt.read(PX_YUV, 4), gic_pending(qt, 6)),
+          (bytes([0xAA]) * 4, False))
+    qt.step(1000 * 1000)
+    check("1 ms later all four engines' frame end, SPI 6",
+          (ipp_chain_ints(qt), gic_pending(qt, 6)), (ends, True))
+    plain = qt.read(PX_YUV, 0x4000)
+    # the same RAW through a list is the reference
+    ipp_chain_setup(qt, w, h, PX_YUV + 0x4000, w, 96)
+    qt.write(LL, struct.pack('<Q', 0))
+    qt.writel(IME + 0x14, LL)
+    qt.writel(IME + 0x00, 1 << 28)
+    qt.step(1000 * 1000)
+    check('IME wrote the picture a list job writes from that RAW',
+          (plain[:w * h] == qt.read(PX_YUV + 0x4000, w * h),
+           plain[0x2000:0x2000 + w * h // 2] ==
+           qt.read(PX_YUV + 0x6000, w * h // 2),
+           plain[w * h:w * h + 16]), (True, True, bytes([0xAA]) * 16))
+
+    # the driver's next load writes carry START along: not a new frame
+    ipp_chain_setup(qt, w, h, PX_YUV, w, 96)
+    ipp_chain_run(qt)
+    qt.step(1000 * 1000)
+    for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    for bit in (2, 3, 4):
+        qt.writel(DCE + 0x00, 1 << 1 | 1 << bit)
+    qt.step(2 * 1000 * 1000)
+    check('a load with START still set starts nothing', ipp_chain_ints(qt),
+          (0, 0, 0, 0))
+    qt.writel(DCE + 0x00, 1 << 1)
+    qt.step(1000 * 1000)
+    check('START alone does, again', ipp_chain_ints(qt), ends)
+
+    ipp_chain_setup(qt, w, h, PX_YUV, w, 96)
+    qt.write(PX_YUV, bytes([0xAA]) * 16)
+    ipp_chain_run(qt)
+    qt.writel(IME + 0x00, 0)
+    qt.step(2 * 1000 * 1000)
+    check('IME stopped before the end: no end, nothing written',
+          (ipp_chain_ints(qt)[3], qt.read(PX_YUV, 16)),
+          (1 << 29, bytes([0xAA]) * 16))
+
+    for what, reg, val in (("IFE in the SIE's direct mode", IFE, 2 << 5 | 2),
+                           ('IFE to DRAM', IFE, 2 << 5),
+                           ('IME from DRAM', IME, 1 << 2 | 1)):
+        ipp_chain_setup(qt, w, h, PX_YUV, w, 96)
+        qt.writel(reg + 0x04, val)
+        ipp_chain_run(qt)
+        qt.step(2 * 1000 * 1000)
+        check('%s: DCE START is no frame' % what, ipp_chain_ints(qt),
+              (0, 0, 0, 0))
+
+    # RAW lines shorter than 12 bits a pixel: compressed, the pattern
+    qt.write(PX_YUV, bytes([0xAA]) * 0x4000)
+    ipp_chain_setup(qt, w, h, PX_YUV, w, 64)
+    ipp_chain_run(qt)
+    qt.step(1000 * 1000)
+    y = qt.read(PX_YUV, w)
+    check('compressed RAW: the test pattern stands in for it',
+          [y[4], y[12], y[60]], [180, 161, 16])
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)
+    qt.writel(IME + 0x18, 0)
+
+
+def test_ime_sce(qt):
+    print('nvt-media: a compressed (SCE) IME path')
+    w, h = 64, 48
+    qt.write(PX_RAW, random.Random(22).randbytes(96 * h))
+    pics = []
+    for lofs in (w, 52, 44):                # plain, SCE and a gap, too short
+        qt.write(PX_YUV, bytes([0xAA]) * 0x4000)
+        ipp_chain_setup(qt, w, h, PX_YUV, lofs, 96)
+        ipp_chain_run(qt)
+        qt.step(1000 * 1000)
+        pics.append((qt.read(PX_YUV, lofs * h),
+                     qt.read(PX_YUV + 0x2000, lofs * h // 2)))
+    (y, uv), (sy, suv), (ny, nuv) = pics
+    gap = bytes([0xAA]) * (52 - sce_line(w))
+    check('luma: each line the stand-in of the plain one, the gap left',
+          sy == b''.join(sce_pack(y[r * w:(r + 1) * w]) + gap
+                         for r in range(h)), True)
+    check('chroma too',
+          suv == b''.join(sce_pack(uv[r * w:(r + 1) * w], True) + gap
+                          for r in range(h // 2)), True)
+    check('line offsets the stand-in does not fit: nothing written',
+          set(ny + nuv), {0xAA})
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)
+
+
+def test_h26x_sce(qt, qemu):
+    """NA51089's encoder reads a compressed source as IME writes it: the
+    stand-in codes to the very stream of the picture it reads back as."""
+    print('nvt-media: H.26x from a compressed (SCE) source')
+    if not venc_codes(qemu, 'x264'):
+        print('  built without x264, skipped')
+        return
+    w, h, qp = 320, 240, 26
+    src, rec, bs, hdr, lst, nl = (0x2000000, 0x2200000, 0x2600000,
+                                  0x2700000, 0x2710000, 0x2720000)
+    y, uv = venc_source(0, w, h)
+    head = venc_avc_seq(w // 16, h // 16) + venc_avc_slice(0, 0, qp, 1)
+    qt.write(hdr, head)
+    qt.write(lst, struct.pack('<3I', 1, hdr, len(head) | 8 << 28))
+    streams = []
+    for sce in (False, True):
+        lofs = sce_pitch(w) if sce else w
+        qt.write(src, sce_picture(y + uv, w, h) if sce else
+                 sce_round_trip(y + uv, w, h))
+        qt.writel(H26X + 0x000, 0x10)               # a new stream
+        for off, val in {0x024: src, 0x028: src + lofs * h, 0x02C: rec,
+                         0x034: rec + 0x40000, 0x068: nl, 0x06C: lst,
+                         0x070: bs, 0x07C: 0x40000,
+                         0x084: (lofs // 4) << 16 | lofs // 4,
+                         0x0A0: 0xD if sce else 1, 0x0A8: h << 16 | w,
+                         0x0B4: 0x10}.items():
+            qt.writel(H26X + off, val)
+        qt.writel(H26X + 0x004, 0xFFFFFFFF)
+        qt.writel(H26X + 0x000, 0x100)
+        for _ in range(500):                # the encoder runs in a thread
+            qt.step(1000 * 1000)
+            if qt.readl(H26X + 0x004) & 0x1001:
+                break
+            time.sleep(0.01)
+        n = struct.unpack('<I', qt.read(nl, 4))[0]
+        streams.append(qt.read(bs, min(n, 0x40000)) if n else b'')
+    check('coded, not a filler NAL unit', len(streams[0]) > 1000, True)
+    check('the same stream from the stand-in', streams[1] == streams[0], True)
 
 
 def test_ipp_list_mode_beside_the_sie(qt):
@@ -7223,6 +7456,7 @@ def test_na51055(qemu, tmp):
         check('no SPI nodes: their interrupts on this die are not known',
               b'nvt,nvt_spi\0' in data, False)
         check('SDIO1 card detect on C_GPIO 9', b'cd_gpio\0' in data, True)
+        check('ife2 node', find_nodes(data, ['ife2@f0d00000'])[0] >= 0, True)
 
         qt = QTest(qemu, machine, ['-kernel', kernel])
         try:
@@ -7240,6 +7474,106 @@ def test_na51055(qemu, tmp):
                   hash_chunked_sha1(qt, 0xF0700000, 0x01300000, msg,
                                     True).hex(),
                   hashlib.sha1(msg).hexdigest())
+            test_ife2(qt)
+            dram2 = machine in ('nt98525', 'nt98528')
+            word = b'dram2 at 1 GiB..'
+            for at in (0x40000000, 0x60000000 - 16):
+                qt.write(at, word)
+                check('second DRAM at 0x%X%s' % (at, '' if dram2 else
+                                                 ': none on this board'),
+                      qt.read(at, 16) == word, dram2)
+            check('and it is not the first one again',
+                  qt.read(0, 16) == word, False)
+        finally:
+            qt.close()
+
+
+IFE2 = 0xF0D00000
+
+
+def test_ife2(qt):
+    gic_enable(qt, 9)
+    qt.writel(IFE2 + 0x08, 1 << 31)
+    qt.writel(IFE2 + 0x00, 1 << 1)
+    check('IFE2: a job runs', qt.readl(IFE2 + 0x0C), 0)
+    qt.step(1000 * 1000)
+    check('its frame end (bit 31), SPI 9',
+          (qt.readl(IFE2 + 0x0C), gic_pending(qt, 9)), (1 << 31, True))
+    qt.writel(IFE2 + 0x0C, 1 << 31)
+    qt.write(LL, struct.pack('<Q', 0))
+    qt.writel(IFE2 + 0x2C, LL)
+    qt.writel(IFE2 + 0x00, 1 << 28)
+    qt.step(1000 * 1000)
+    check('a list: frame, job (3) and list end (0)', qt.readl(IFE2 + 0x0C),
+          1 << 31 | 1 << 3 | 1)
+    qt.writel(IFE2 + 0x0C, 0xFFFFFFFF)
+    check('write 1 to clear', (qt.readl(IFE2 + 0x0C), gic_pending(qt, 9)),
+          (0, False))
+
+
+def test_board_pins(qemu, tmp):
+    """sd-cd-gpio= and gpio-high=, on both dies"""
+    print('sd-cd-gpio= and gpio-high=')
+    card = os.path.join(tmp, 'cd.img')
+    open(card, 'wb').write(bytes(1 << 20))
+    kernel = os.path.join(tmp, 'kernel-pins.bin')
+    open(kernel, 'wb').write(b'\xfe\xff\xff\xea')      # b .
+
+    def pin(qt, n):
+        return qt.readl(GPIO + n // 32 * 4) >> n % 32 & 1
+
+    for machine in ('nt98566', 'nt98528'):
+        for drive in ([], ['-drive', 'if=sd,index=0,format=raw,file=' + card]):
+            qt = QTest(qemu, machine + ',sd-cd-gpio=0x85,gpio-high=9/0xE1',
+                       ['-kernel', kernel] + drive)
+            try:
+                check('%s: D_GPIO 5 %s card, the pulled-up pins high, a '
+                      'neighbour low' % (machine, 'low with a' if drive else
+                                         'high without a'),
+                      [pin(qt, n) for n in (0x85, 9, 0xE1, 10)],
+                      [0 if drive else 1, 1, 1, 0])
+            finally:
+                qt.close()
+        qt = QTest(qemu, machine + ',sd-cd-gpio=0', ['-kernel', kernel])
+        try:
+            check('%s: pin 0 is a pin, C_GPIO 9 then free' % machine,
+                  [pin(qt, n) for n in (0, 9)], [1, 0])
+        finally:
+            qt.close()
+    for opt, want in (('', cells(9, 0, 0)),
+                      (',sd-cd-gpio=0x85', cells(0x85, 0, 0))):
+        dtb = os.path.join(tmp, 'cd.dtb')
+        subprocess.run([qemu, '-M', 'nt98528' + opt, '-machine',
+                        'dumpdtb=' + dtb, '-kernel', kernel, '-display',
+                        'none', '-nodefaults'], capture_output=True,
+                       timeout=30)
+        data = open(dtb, 'rb').read()
+        at = data.find(want)
+        while at >= 0 and data[at - 12:at - 4] != cells(3, 12):
+            at = data.find(want, at + 1)            # FDT_PROP, 12 bytes
+        name = data[struct.unpack('>I', data[12:16])[0] +
+                    struct.unpack('>I', data[at - 4:at])[0]:][:8]
+        check("the tree's cd_gpio%s" % opt, name, b'cd_gpio\0')
+        os.unlink(dtb)
+    for opt in ('sd-cd-gpio=256', 'gpio-high=256', 'gpio-high=9/x',
+                'gpio-high=9//10', 'gpio-high=-1'):
+        r = subprocess.run([qemu, '-M', 'nt98566,' + opt, '-display', 'none',
+                            '-nodefaults', '-S'], capture_output=True,
+                           text=True, stdin=subprocess.DEVNULL, timeout=30)
+        check('%s is refused' % opt,
+              (r.returncode, 'is not a pin' in r.stderr), (1, True))
+
+
+def test_dram2_large_ram(qemu, tmp):
+    """-m past 1 GiB covers the second DRAM's addresses itself"""
+    kernel = os.path.join(tmp, 'kernel-ram.bin')
+    open(kernel, 'wb').write(b'\xfe\xff\xff\xea')      # b .
+    for size in ('1G', '1536M'):
+        qt = QTest(qemu, 'nt98528', ['-kernel', kernel, '-m', size])
+        try:
+            qt.write(0x40000000, b'over 1 GiB')
+            check('nt98528 -m %s: RAM at 0x40000000' % size,
+                  qt.read(0x40000000, 10), b'over 1 GiB')
         finally:
             qt.close()
 
@@ -13926,11 +14260,21 @@ def run(args, tmp):
     finally:
         qt.close()
 
+    qt = QTest(args.qemu, 'nt98566')
+    try:
+        test_ipp_waits(qt)
+        test_ipp_chain(qt)
+        test_ime_sce(qt)
+        test_h26x_sce(qt, args.qemu)
+    finally:
+        qt.close()
+
     mon = os.path.join(tmp, 'mon.sock')
     qt = QTest(args.qemu, 'nt98566',
                ['-monitor', 'unix:%s,server=on,wait=off' % mon])
     try:
         test_display(qt, mon)
+        test_display_blink(qt)
     finally:
         qt.close()
 
@@ -14078,6 +14422,8 @@ def run(args, tmp):
     test_uart_rx_after_fifo_reset(args.qemu, tmp)
     test_fdt(args.qemu, tmp)
     test_na51055(args.qemu, tmp)
+    test_board_pins(args.qemu, tmp)
+    test_dram2_large_ram(args.qemu, tmp)
     test_nand_stand_in(args.qemu, args.qemu_aarch64, tmp)
     test_nt98323(args.qemu, tmp)
     test_nt98323_periph(args.qemu, tmp)
