@@ -1529,6 +1529,9 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   - 75 % colour bars over the top two thirds;
   - a grey ramp below;
   - a white box that moves 24 pixels a frame.
+
+  `-global nvt-media.picture=people.ppm` shows a still P6 scene instead,
+  with `picture-alt=` and `picture-period=` as on `nvt-vcap316`.
 - **IFE, DCE, IPE, IME, ISE, 2D graphics.** `kdrv_ipp` and the graphics
   driver work in linked-list mode: a list of 64-bit commands in DRAM
   (`kdrv_ipp_int_util.h`, `grph_ll.h`). The engine applies each UPD

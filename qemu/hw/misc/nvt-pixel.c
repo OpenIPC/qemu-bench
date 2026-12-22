@@ -8,6 +8,7 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qapi/error.h"
 #include "hw/misc/nvt-pixel.h"
 
 /* ---- the test pattern ---- */
@@ -49,6 +50,112 @@ void nvt_pixel_pattern_line(uint16_t *out, uint32_t width, uint32_t height,
         } else {
             out[x] = (x & 1) ? rgb[1] : rgb[0];
         }
+    }
+}
+
+/* ---- picture= scenes ---- */
+
+/*
+ * A P6 header ("P6", width, height, maxval, '#' comments to the line's
+ * end between them, one white-space byte before the raster): the raster's
+ * offset in *at.
+ */
+static bool pnm_header(const char *d, gsize len, gsize *at, unsigned *w,
+                       unsigned *h, unsigned *max)
+{
+    unsigned *val[3] = { w, h, max };
+    gsize i = 2;
+    int k;
+
+    if (len < 2 || d[0] != 'P' || d[1] != '6') {
+        return false;
+    }
+    for (k = 0; k < 3; k++) {
+        uint64_t n = 0;
+
+        for (;;) {
+            if (i < len && d[i] == '#') {
+                while (i < len && d[i] != '\n' && d[i] != '\r') {
+                    i++;
+                }
+            } else if (i < len && g_ascii_isspace(d[i])) {
+                i++;
+            } else {
+                break;
+            }
+        }
+        if (i >= len || !g_ascii_isdigit(d[i])) {
+            return false;
+        }
+        while (i < len && g_ascii_isdigit(d[i]) && n <= 65536) {
+            n = n * 10 + (d[i++] - '0');
+        }
+        if (n > 65536) {
+            return false;
+        }
+        *val[k] = n;
+    }
+    if (i >= len || !g_ascii_isspace(d[i])) {
+        return false;
+    }
+    *at = i + 1;
+    return true;
+}
+
+bool nvt_pixel_scene_load(const char *path, NvtPixelScene *s, Error **errp)
+{
+    g_autofree char *data = NULL;
+    g_autofree uint8_t *rgb = NULL;
+    gsize len, at = 0;
+    unsigned w, h, max;
+    size_t plane, o;
+    const uint8_t *src;
+
+    if (!g_file_get_contents(path, &data, &len, NULL) ||
+        !pnm_header(data, len, &at, &w, &h, &max) ||
+        !max || max > 255 || !w || !h || w > 8192 || h > 8192 ||
+        at + (gsize)w * h * 3 > len) {
+        error_setg(errp, "nvt-pixel: %s is not an 8-bit P6 PPM", path);
+        return false;
+    }
+    plane = (size_t)w * h;
+    rgb = g_malloc(plane * 3);
+    src = (const uint8_t *)data + at;
+    for (o = 0; o < plane * 3; o++) {
+        rgb[o] = MIN(src[o], max) * 255 / max;
+    }
+    s->w = w;
+    s->h = h;
+    s->rgb = g_steal_pointer(&rgb);
+    return true;
+}
+
+void nvt_pixel_scene_free(NvtPixelScene *s)
+{
+    g_free(s->rgb);
+    s->rgb = NULL;
+    s->w = s->h = 0;
+}
+
+void nvt_pixel_scene_line(const NvtPixelScene *s, uint16_t *out,
+                          uint32_t width, uint32_t height, uint32_t y)
+{
+    uint32_t sy = MIN((uint64_t)y * s->h / height, s->h - 1);
+    const uint8_t *row = s->rgb + (size_t)sy * s->w * 3;
+    uint32_t x;
+
+    for (x = 0; x < width; x++) {
+        uint32_t sx = MIN((uint64_t)x * s->w / width, s->w - 1);
+        const uint8_t *p = row + (size_t)sx * 3;
+        unsigned ch;
+
+        /* RGGB: R G / G B */
+        if (y & 1) {
+            ch = (x & 1) ? 2 : 1;
+        } else {
+            ch = (x & 1) ? 1 : 0;
+        }
+        out[x] = (uint16_t)p[ch] * 4095 / 255;
     }
 }
 

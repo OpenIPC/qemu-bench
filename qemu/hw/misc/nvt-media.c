@@ -61,6 +61,10 @@ struct NvtMediaState {
     bool venc_fast;             /* nvt-h26x: P pictures filler slices */
     bool sce_standin;           /* nvt-h26x: SCE sources are nvt-sce.h's */
     bool nv21;                  /* jpg68: 4:2:0 chroma pairs Cr first */
+    char *picture, *picture_alt;    /* SIE: still scenes, not the pattern */
+    uint32_t picture_period;    /* seconds a scene, picture-alt set */
+    NvtPixelScene scenes[2];    /* their RGB pictures, loaded in realize */
+    uint32_t scene;             /* the one the current frame shows */
     bool trace;
     uint32_t wmask;             /* the byte lanes the current write covers */
     char *ai_dump;              /* AI: a directory to dump jobs and RAM to */
@@ -208,10 +212,17 @@ static bool sie_read(NvtMediaState *s, hwaddr off, uint64_t *val)
 
 static const unsigned raw_bits[4] = { 8, 10, 12, 16 };
 
+/* the SIE's picture= scene for this frame, or NULL for the test pattern */
+static const NvtPixelScene *sie_scene(NvtMediaState *s)
+{
+    return s->scenes[s->scene].rgb ? &s->scenes[s->scene] : NULL;
+}
+
 /*
  * The sensor's frame, as the SIE writes it to DRAM output 0: the test
- * pattern (nvt-pixel.c) at the crop size, packed as OUT0_CFG [17:16]
- * says (8 / 10 / 12 / 16 bits), OUT0_CFG [15:2] bytes a line apart.
+ * pattern (nvt-pixel.c) or the picture= scene at the crop size, packed as
+ * OUT0_CFG [17:16] says (8 / 10 / 12 / 16 bits), OUT0_CFG [15:2] bytes a
+ * line apart.
  */
 static void sie_write_raw(NvtMediaState *s)
 {
@@ -220,6 +231,7 @@ static void sie_write_raw(NvtMediaState *s)
     unsigned bits = raw_bits[(cfg >> 16) & 3];
     hwaddr addr = *reg(s, SIE_OUT0_ADDR) & ~3u;
     size_t line = nvt_pixel_packed_size(w, bits);
+    const NvtPixelScene *scene = sie_scene(s);
     g_autofree uint16_t *px = NULL;
     g_autofree uint8_t *packed = NULL;
     uint32_t y;
@@ -230,7 +242,11 @@ static void sie_write_raw(NvtMediaState *s)
     px = g_new(uint16_t, w);
     packed = g_malloc(line);
     for (y = 0; y < h; y++) {
-        nvt_pixel_pattern_line(px, w, h, y, s->frames);
+        if (scene) {
+            nvt_pixel_scene_line(scene, px, w, h, y);
+        } else {
+            nvt_pixel_pattern_line(px, w, h, y, s->frames);
+        }
         nvt_pixel_pack(packed, px, w, bits);
         dma_memory_write(&address_space_memory, addr + (hwaddr)y * lofs,
                          packed, line, MEMTXATTRS_UNSPECIFIED);
@@ -246,6 +262,10 @@ static void sie_frame(NvtMediaState *s)
     };
 
     if (s->phase == 0) {
+        if (s->scenes[1].rgb && s->picture_period) {
+            s->scene = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                       (NANOSECONDS_PER_SECOND * s->picture_period) & 1;
+        }
         ipp_direct_frame(s, false);
     } else if (s->phase == 2) {
         sie_write_raw(s);
@@ -652,9 +672,15 @@ static void ime_write_yuv(NvtMediaState *s, NvtMediaState *sie)
     }
     bayer = g_new(uint16_t, (size_t)iw * ih);
     if (sie) {
+        const NvtPixelScene *scene = sie_scene(sie);
+
         for (y = 0; y < ih; y++) {
-            nvt_pixel_pattern_line(bayer + (size_t)y * iw, iw, ih, y,
-                                   sie->frames);
+            if (scene) {
+                nvt_pixel_scene_line(scene, bayer + (size_t)y * iw, iw, ih, y);
+            } else {
+                nvt_pixel_pattern_line(bayer + (size_t)y * iw, iw, ih, y,
+                                       sie->frames);
+            }
         }
     } else {
         ilofs = *reg(ife, 0x34) & 0xFFFC;
@@ -2349,6 +2375,20 @@ static void nvt_media_realize(DeviceState *dev, Error **errp)
             s->engine = &nvt_media_engines[i];
         }
     }
+    if (s->engine->timer == sie_frame) {
+        if (s->picture_alt && !s->picture) {
+            error_setg(errp, "nvt-media: picture-alt without picture");
+            return;
+        }
+        if ((s->picture &&
+             !nvt_pixel_scene_load(s->picture, &s->scenes[0], errp)) ||
+            (s->picture_alt &&
+             !nvt_pixel_scene_load(s->picture_alt, &s->scenes[1], errp))) {
+            nvt_pixel_scene_free(&s->scenes[0]);
+            nvt_pixel_scene_free(&s->scenes[1]);
+            return;
+        }
+    }
     s->regs = g_malloc0(s->size);
     s->ai_regs = g_malloc0(s->size);
     if (s->engine->timer == h26x_done || s->engine->timer == venc_done) {
@@ -2376,6 +2416,8 @@ static void nvt_media_unrealize(DeviceState *dev)
 
     nvt_h26x_free(s->h26x);
     s->h26x = NULL;
+    nvt_pixel_scene_free(&s->scenes[0]);
+    nvt_pixel_scene_free(&s->scenes[1]);
     ai_job_detach(s);
     timer_free(s->timer);
     g_free(s->regs);
@@ -2390,6 +2432,9 @@ static const Property nvt_media_properties[] = {
     DEFINE_PROP_BOOL("venc-fast", NvtMediaState, venc_fast, false),
     DEFINE_PROP_BOOL("sce-standin", NvtMediaState, sce_standin, false),
     DEFINE_PROP_BOOL("yuv420-nv21", NvtMediaState, nv21, false),
+    DEFINE_PROP_STRING("picture", NvtMediaState, picture),
+    DEFINE_PROP_STRING("picture-alt", NvtMediaState, picture_alt),
+    DEFINE_PROP_UINT32("picture-period", NvtMediaState, picture_period, 0),
     DEFINE_PROP_STRING("ai-dump", NvtMediaState, ai_dump),
     DEFINE_PROP_UINT32("ai-dump-ram", NvtMediaState, ai_dump_ram, 128 * MiB),
     DEFINE_PROP_LINK("ipp-input", NvtMediaState, ipp_src, TYPE_NVT_MEDIA,
@@ -2450,7 +2495,7 @@ static const VMStateDescription vmstate_nvt_media_ll_hi = {
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 8,
+    .version_id = 9,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -2478,6 +2523,7 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT32_V(jpg68_skip, NvtMediaState, 7),
         VMSTATE_UINT32_V(venc_end, NvtMediaState, 8),
         VMSTATE_UINT32_V(venc_next, NvtMediaState, 8),
+        VMSTATE_UINT32_V(scene, NvtMediaState, 9),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {

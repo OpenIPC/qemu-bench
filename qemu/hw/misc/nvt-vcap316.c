@@ -230,6 +230,7 @@
 #include "qemu/thread.h"
 #include "qemu/rcu.h"
 #include "hw/arm/xiongmai.h"
+#include "hw/misc/nvt-pixel.h"
 #include "hw/misc/nvt-sce.h"
 
 #define TYPE_NVT_VCAP316 "nvt-vcap316"
@@ -2333,88 +2334,33 @@ static void nvt_vcap316_init(Object *obj)
 }
 
 /*
- * A P6 header ("P6", width, height, maxval, '#' comments to the line's
- * end between them, one white-space byte before the raster): the raster's
- * offset in *at.
- */
-static bool pnm_header(const char *d, gsize len, gsize *at, unsigned *w,
-                       unsigned *h, unsigned *max)
-{
-    unsigned *val[3] = { w, h, max };
-    gsize i = 2;
-    int k;
-
-    if (len < 2 || d[0] != 'P' || d[1] != '6') {
-        return false;
-    }
-    for (k = 0; k < 3; k++) {
-        uint64_t n = 0;
-
-        for (;;) {
-            if (i < len && d[i] == '#') {
-                while (i < len && d[i] != '\n' && d[i] != '\r') {
-                    i++;
-                }
-            } else if (i < len && g_ascii_isspace(d[i])) {
-                i++;
-            } else {
-                break;
-            }
-        }
-        if (i >= len || !g_ascii_isdigit(d[i])) {
-            return false;
-        }
-        while (i < len && g_ascii_isdigit(d[i]) && n <= 65536) {
-            n = n * 10 + (d[i++] - '0');
-        }
-        if (n > 65536) {
-            return false;
-        }
-        *val[k] = n;
-    }
-    if (i >= len || !g_ascii_isspace(d[i])) {
-        return false;
-    }
-    *at = i + 1;
-    return true;
-}
-
-/*
  * A P6 PPM (8-bit: maxval up to 255, scaled to 255) as Y, Cb, Cr planes,
  * full-range BT.601 (once); one size
  */
 static bool vcap_pic_load(NvtVcap316State *s, const char *path,
                           uint8_t **planes, Error **errp)
 {
-    g_autofree char *data = NULL;
-    gsize len, at = 0;
-    unsigned w, h, max;
+    NvtPixelScene scene = { 0 };
     size_t plane, o;
-    const uint8_t *rgb;
     uint8_t *pl;
 
-    if (!g_file_get_contents(path, &data, &len, NULL) ||
-        !pnm_header(data, len, &at, &w, &h, &max) ||
-        !max || max > 255 || !w || !h || w > 8192 || h > 8192 ||
-        at + (gsize)w * h * 3 > len) {
-        error_setg(errp, "nvt-vcap316: picture %s is not an 8-bit P6 PPM",
-                   path);
+    if (!nvt_pixel_scene_load(path, &scene, errp)) {
         return false;
     }
-    if (s->pics[0] && (w != s->pic_w || h != s->pic_h)) {
+    if (s->pics[0] && (scene.w != s->pic_w || scene.h != s->pic_h)) {
         error_setg(errp, "nvt-vcap316: picture %s is not %ux%u", path,
                    s->pic_w, s->pic_h);
+        nvt_pixel_scene_free(&scene);
         return false;
     }
-    s->pic_w = w;
-    s->pic_h = h;
-    plane = (size_t)w * h;
-    rgb = (const uint8_t *)data + at;
+    s->pic_w = scene.w;
+    s->pic_h = scene.h;
+    plane = (size_t)scene.w * scene.h;
     pl = g_malloc(plane * 3);
     for (o = 0; o < plane; o++) {
-        int r = MIN(rgb[3 * o], max) * 255 / max;
-        int g = MIN(rgb[3 * o + 1], max) * 255 / max;
-        int b = MIN(rgb[3 * o + 2], max) * 255 / max;
+        int r = scene.rgb[3 * o];
+        int g = scene.rgb[3 * o + 1];
+        int b = scene.rgb[3 * o + 2];
 
         pl[o] = (77 * r + 150 * g + 29 * b + 128) >> 8;
         pl[plane + o] = MIN(MAX(((-43 * r - 85 * g + 128 * b + 128) >> 8) +
@@ -2422,6 +2368,7 @@ static bool vcap_pic_load(NvtVcap316State *s, const char *path,
         pl[2 * plane + o] = MIN(MAX(((128 * r - 107 * g - 21 * b + 128) >> 8) +
                                     128, 0), 255);
     }
+    nvt_pixel_scene_free(&scene);
     *planes = pl;
     return true;
 }
