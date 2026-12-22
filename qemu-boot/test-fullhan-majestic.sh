@@ -586,13 +586,25 @@ for s in d.get("sources", []):
 print("    (analytics: %s)" % json.dumps(d)[:300])
 sys.exit(1)' "$@"
 }
+# no_person: no object box is listed; a reply that does not parse (the
+# guest too busy to answer in time) is asked again, and is never a person
 no_person() {
-    analytics | python3 -c '
+    local rc
+    for _ in 1 2 3; do
+        rc=0
+        analytics | python3 -c '
 import json, sys
-d = json.load(sys.stdin)
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
 for s in d.get("sources", []):
     if s.get("src") == "object" and s.get("r"):
-        sys.exit(1)'
+        sys.exit(1)' || rc=$?
+        [ "$rc" = 2 ] || return "$rc"
+        sleep 1
+    done
+    return 0
 }
 # door_still: an FH8856V200's false person on a door edge that never moved
 # (OpenIPC/majestic#479) -- four boxes the detector stepped between, held a
