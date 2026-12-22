@@ -3042,6 +3042,15 @@ def test_ai_fcd_batch(qt):
           list(struct.unpack('<2i', qt.read(AI_OUT, 8))), [-48, -80])
     qt.writel(NUE + 0x03C, 0xFFFFFFFF)
 
+    # k-means without the compression (bit 20): not modelled, no output
+    qt.write(AI_OUT, b'\xee' * 8)
+    qt.writel(NUE + 0x008, 0x300 | 1 << 23)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    check('NUE k-means weights that are not compressed: nothing written',
+          qt.read(AI_OUT, 8), b'\xee' * 8)
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
     # QUANTIZATION_EN (bit 21): 8-bit signed weights x 16 in the low byte
     qw8 = [16, -32, 48, -64]
     qt.write(AI_W, struct.pack('<4H', *((v // 16) & 0xFF for v in qw8)))
@@ -3105,6 +3114,28 @@ def test_ai_fcd_batch(qt):
     })
     check('CNN batches: two maps at their batch and channel offsets',
           qt.read(AI_OUT, 64), bytes(want))
+
+    # the same maps with every offset 0: packed, one after the other
+    flat = [p for m in maps for px in m for p in px]
+    qt.write(AI_IN, struct.pack('<16b', *flat))
+    qt.write(AI_OUT, b'\xee' * 64)
+    regs = {
+        0x004: 1 << 12, 0x010: AI_IN, 0x030: AI_W, 0x038: AI_W + 0x200,
+        0x044: AI_OUT, 0x05C: 2 | 2 << 12, 0x060: 2 | 2 << 12,
+        0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 2 << 8, 0x0AC: 1 << 12, 0x0B0: 1 << 12,
+        0x0B4: 1 << 12,
+    }
+    cnn_job(qt, regs)
+    check('CNN batches: offsets of 0 are packed maps',
+          qt.read(AI_OUT, 64), struct.pack('<16h', *flat) + b'\xee' * 32)
+
+    # five 1000x1000 maps are over the 4 Mi elements a job may have
+    qt.write(AI_OUT, b'\xee' * 8)
+    cnn_job(qt, {**regs, 0x020: 4, 0x04C: 4, 0x05C: 1000 | 1000 << 12,
+                 0x060: 1 | 5 << 12, 0x068: 4 | 1 << 8})
+    check('CNN batches: the size limit is for all of them',
+          qt.read(AI_OUT, 8), b'\xee' * 8)
 
     # CNN pre-ReLU (MODE bit 13, 0x08C) and IO bit 20 ignored: leaky 0.5
     # on [-4, 5] gives [-2, 5]

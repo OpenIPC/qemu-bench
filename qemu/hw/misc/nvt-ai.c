@@ -461,7 +461,8 @@ void nvt_ai_nue_run(const uint32_t *regs, NvtAiWrites *wl)
     /* path 0: the result less rho (result mode 1); 1 / 3: the kernel's */
     if ((mode0 & 7) || (mode1 & 3) || path == 2 ||
         (!path && extract32(mode1, 4, 2) != 1) ||
-        (mode1 & NUE_M1_UNSUPPORTED)) {
+        (mode1 & NUE_M1_UNSUPPORTED) ||
+        ((mode1 & NUE_M1_KMEANS) && !(mode1 & NUE_M1_FCD))) {
         qemu_log_mask(LOG_UNIMP, "nvt-ai: NUE mode 0x%x / 0x%x\n", mode0,
                       mode1);
         return;
@@ -931,7 +932,7 @@ void nvt_ai_nue2_run_na51103(const uint32_t *regs, NvtAiWrites *wl)
 #define CNN_IO_UNSUPPORTED  ((1u << 3) | (3u << 10) | (7u << 16) | \
                              (3u << 21))
 
-/* the largest feature map, weight set and job a job may have */
+/* the largest feature map, weight set and job a job may have, all batches */
 #define CNN_MAX_ELEMS       (4 * MiB)
 #define CNN_MAX_WEIGHTS     (16 * MiB)
 #define CNN_MAX_MACS        (1ull << 32)
@@ -1080,6 +1081,12 @@ static const uint8_t cnn_ker[12][2] = {
     { 1, 7 }, { 5, 1 }, { 1, 5 }, { 3, 1 }, { 1, 3 }, { 9, 9 },
 };
 
+/* the input maps, batches, in a job */
+static unsigned cnn_batches(const uint32_t *regs)
+{
+    return MAX(extract32(R(CNN_INSIZE1), 12, 7), 1);
+}
+
 static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
                      const CnnVar *cv)
 {
@@ -1089,6 +1096,7 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
     unsigned sacc = extract32(conv0, 20, 3);
     unsigned pt, pb, pl, pr, ph, pw, s, c, ky, kx, oy, ox;
     uint32_t xmax, chunk;
+    uint64_t batches = cnn_batches(regs);
     size_t nw;
     hwaddr wa = cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv) & ~3ull;
     g_autofree uint8_t *wb = NULL;
@@ -1119,8 +1127,9 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
     out->h = (in->h + pt + pb - kh) / st + 1;
     out->w = (in->w + pl + pr - kw) / st + 1;
     nw = (size_t)sets * in->c * kh * kw;
-    if (nw > CNN_MAX_WEIGHTS || (uint64_t)nw * out->h * out->w > CNN_MAX_MACS ||
-        (size_t)out->c * out->h * out->w > CNN_MAX_ELEMS) {
+    if (batches * nw > CNN_MAX_WEIGHTS ||
+        batches * nw * out->h * out->w > CNN_MAX_MACS ||
+        batches * out->c * out->h * out->w > CNN_MAX_ELEMS) {
         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN job too big to run at once\n");
         return false;
     }
@@ -1412,7 +1421,7 @@ static bool cnn_upsample(const uint32_t *regs, const CnnMap *in, CnnMap *out)
     out->w = (deconv ? (in->w - 1) * k + 1 : in->w * k) + pl + pr;
     out->h = (deconv ? (in->h - 1) * k + 1 : in->h * k) + pt + pb;
     n = (size_t)out->c * out->h * out->w;
-    if (n > CNN_MAX_ELEMS) {
+    if ((uint64_t)n * cnn_batches(regs) > CNN_MAX_ELEMS) {
         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN job too big to run at once\n");
         return false;
     }
@@ -1473,12 +1482,6 @@ static bool cnn_eltwise(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
     return ok;
 }
 
-/* the input maps, batches, in a job */
-static unsigned cnn_batches(const uint32_t *regs)
-{
-    return MAX(extract32(R(CNN_INSIZE1), 12, 7), 1);
-}
-
 /*
  * An output map at its line and channel offsets (0: packed).  With several
  * batches the line offset is from batch to batch, and the lines are packed.
@@ -1489,12 +1492,12 @@ static void cnn_out(const uint32_t *regs, NvtAiWrites *wl, hwaddr a,
 {
     uint32_t line = m->w * (wide ? 2 : 1);
 
+    cofs = cofs ? cofs : line * m->h;
     if (cnn_batches(regs) > 1) {
-        a += (hwaddr)batch * lofs;
+        a += batch * (lofs ? lofs : (hwaddr)cofs * m->c);
         lofs = 0;
     }
-    cnn_write(wl, a, lofs ? lofs : line, cofs ? cofs : line * m->h, sign,
-              wide, m);
+    cnn_write(wl, a, lofs ? lofs : line, cofs, sign, wide, m);
 }
 
 static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
@@ -1515,7 +1518,8 @@ static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
     bool bias;
 
     if (cnn_batches(regs) > 1) {        /* as in cnn_out() */
-        a += (hwaddr)batch * lofs;
+        cofs = cofs ? cofs : in.w * es * in.h;
+        a += batch * (lofs ? lofs : (hwaddr)cofs * in.c);
         lofs = 0;
     }
     lofs = lofs ? lofs : in.w * es;
@@ -1660,9 +1664,9 @@ static void cnn_run(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv)
         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN mode 0x%x: activation type 1 "
                       "run as a ReLU\n", mode);
     }
-    if (!w || !h || !c || (size_t)c * h * w > CNN_MAX_ELEMS) {
-        qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: CNN input %ux%ux%u\n", w, h,
-                      c);
+    if (!w || !h || !c || (uint64_t)batches * c * h * w > CNN_MAX_ELEMS) {
+        qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: CNN input %ux%ux%u, %u "
+                      "batches\n", w, h, c, batches);
         return;
     }
     for (i = 0; i < batches; i++) {
