@@ -64,6 +64,7 @@ struct NvtMediaState {
     char *picture, *picture_alt;    /* SIE: still scenes, not the pattern */
     uint32_t picture_period;    /* seconds a scene, picture-alt set */
     NvtPixelScene scenes[2];    /* their RGB pictures, loaded in realize */
+    uint32_t scene;             /* the one the current frame shows */
     bool trace;
     uint32_t wmask;             /* the byte lanes the current write covers */
     char *ai_dump;              /* AI: a directory to dump jobs and RAM to */
@@ -214,17 +215,7 @@ static const unsigned raw_bits[4] = { 8, 10, 12, 16 };
 /* the SIE's picture= scene for this frame, or NULL for the test pattern */
 static const NvtPixelScene *sie_scene(NvtMediaState *s)
 {
-    int i = 0;
-
-    if (!s->scenes[0].rgb) {
-        return NULL;
-    }
-    if (s->scenes[1].rgb && s->picture_period) {
-        int64_t t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-
-        i = (t / (NANOSECONDS_PER_SECOND * (int64_t)s->picture_period)) & 1;
-    }
-    return &s->scenes[i];
+    return s->scenes[s->scene].rgb ? &s->scenes[s->scene] : NULL;
 }
 
 /*
@@ -271,6 +262,10 @@ static void sie_frame(NvtMediaState *s)
     };
 
     if (s->phase == 0) {
+        if (s->scenes[1].rgb && s->picture_period) {
+            s->scene = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                       (NANOSECONDS_PER_SECOND * s->picture_period) & 1;
+        }
         ipp_direct_frame(s, false);
     } else if (s->phase == 2) {
         sie_write_raw(s);
@@ -2500,7 +2495,7 @@ static const VMStateDescription vmstate_nvt_media_ll_hi = {
 
 static const VMStateDescription vmstate_nvt_media = {
     .name = TYPE_NVT_MEDIA,
-    .version_id = 8,
+    .version_id = 9,
     .minimum_version_id = 1,
     .post_load = nvt_media_post_load,
     .fields = (const VMStateField[]) {
@@ -2528,6 +2523,7 @@ static const VMStateDescription vmstate_nvt_media = {
         VMSTATE_UINT32_V(jpg68_skip, NvtMediaState, 7),
         VMSTATE_UINT32_V(venc_end, NvtMediaState, 8),
         VMSTATE_UINT32_V(venc_next, NvtMediaState, 8),
+        VMSTATE_UINT32_V(scene, NvtMediaState, 9),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {

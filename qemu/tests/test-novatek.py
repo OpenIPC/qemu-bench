@@ -3252,7 +3252,11 @@ def test_sie_picture(qemu):
 
         check('picture=: a P6 with comments and maxval 127 is white (4095)',
               frame(), [4095])
-        qt.step(1500 * 1000 * 1000)
+        # a frame from 0.99 s to 1.01 s keeps the scene it started with
+        qt.step(980 * 1000 * 1000 - FRAME_NS - 1000)
+        check('picture-period= ends during a frame: still the first scene',
+              frame(), [4095])
+        qt.step(500 * 1000 * 1000)
         check('picture-alt= after picture-period=1s is black (0)',
               frame(), [0])
     finally:
