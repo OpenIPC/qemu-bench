@@ -1209,7 +1209,7 @@ jobs:
           sudo touch /tmp/dnsmasq-ci.log && sudo chmod 0644 /tmp/dnsmasq-ci.log
 
       - name: Download firmware
-        run: bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
+        run: VARIANT=${{ matrix.variant || 'lite' }} bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
 
       - name: "OpenIPC kernel + rootfs boot"
         timeout-minutes: 3

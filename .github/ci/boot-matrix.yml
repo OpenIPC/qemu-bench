@@ -135,10 +135,14 @@ include:
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs"
     uboot_bin: u-boot-hi3536cv100-nor.bin
 
+  # hi3536dv100 is a glibc board, and OpenIPC/firmware#3231 builds those
+  # ultimate only: its nightly has no lite NOR release, so the boot fetches
+  # the ultimate one (it reaches login the same way).
   - name: hi3536dv100
     group: hisilicon
     soc: hi3536dv100
     machine: hi3536dv100
+    variant: ultimate
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs"
     ping_linux: true
     uboot_bin: u-boot-hi3536dv100-nor.bin
