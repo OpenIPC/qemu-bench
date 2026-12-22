@@ -1427,10 +1427,10 @@ static void fh_machine_class_init(ObjectClass *oc, const void *data)
         fh_machine_get_sensor, fh_machine_set_sensor);
     object_class_property_set_description(oc, "sensor",
         "Image sensor on I2C 0 (none, gc4653, gc2053, gc2063, gc2083, gc2093, "
-        "gc1054, mis2006, mis4001, f37, jxk05, sc2336, sc2336p); default: gc4653 on "
-        "FH885xV200, gc2063 on FH865x, sc2336p on FT-C203, sc2336 on "
-        "FH8626V200, gc2053 on the V100 dies, FH8626V100 and FH8852V201, "
-        "none on FH8632");
+        "gc1054, mis2006, mis4001, cv2003, f37, jxk05, sc2336, sc2336p); "
+        "default: gc4653 on FH885xV200, gc2063 on FH865x, sc2336p on "
+        "FT-C203, sc2336 on FH8626V200, gc2053 on the V100 dies, FH8626V100 "
+        "and FH8852V201, none on FH8632");
 }
 
 static const TypeInfo fh_machine_info = {
