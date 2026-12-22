@@ -139,7 +139,7 @@
  * (OpenIPC/majestic#424).
  *
  * Not modelled: the image processing itself, the 3D-NR reference reads and
- * writes, OSD, channel 3
+ * writes, channel 3
  * (EV300's driver turns it off with a frame-control byte of 0; anything else
  * is logged as unimplemented), the MIPI receiver (frames flow whatever the
  * D-PHY at 0x20400000 is set to), the scaler's limits, and frame-control
@@ -312,6 +312,12 @@ typedef struct AkIspLayout {
     uint32_t r5_enable;         /* block 5 word: [25] mirror, [26] flip */
     uint32_t r5_stat;           /* block 5 word: buffer 1's statistics */
     uint32_t r1_stat;           /* block 1 words: buffers 2..4's */
+    /*
+     * The OSD (ak_isp_vpp_set_*_osd_*): block 4 words of the colour table
+     * (12, from osd_ctab) and of each output's regions (3 words a region,
+     * from osd_main / osd_sub); none on a layout with osd_regions 0.
+     */
+    uint32_t osd_ctab, osd_main, osd_sub, osd_regions;
     uint32_t st_w1c;            /* STATUS bits a 1 clears */
     uint32_t irq_mask;          /* interrupt-enable bits that are enables */
 } AkIspLayout;
@@ -326,6 +332,7 @@ static const AkIspLayout ak_isp_ev200 = {
     .tbl_size = 3424, .blk4 = 3152, .blk5 = 3292,
     .main_dst = 31, .sub_dst = 33, .dst_bits = 12, .frame_ctrl = 34,
     .r5_enable = 32, .r5_stat = 31, .r1_stat = 49,
+    .osd_ctab = 11, .osd_main = 24, .osd_sub = 27, .osd_regions = 1,
     .st_w1c = 0xFFFF, .irq_mask = 0xFFFF,
 };
 
@@ -334,6 +341,7 @@ static const AkIspLayout ak_isp_ev300 = {
     .tbl_size = 3540, .blk4 = 3188, .blk5 = 3396,
     .main_dst = 48, .sub_dst = 50, .dst_bits = 13, .frame_ctrl = 51,
     .r5_enable = 35, .r5_stat = 34, .r1_stat = 58,
+    .osd_ctab = 16, .osd_main = 29, .osd_sub = 38, .osd_regions = 3,
     .st_w1c = 0x3FFFF & ~(1u << 14), .irq_mask = 0xFFFFF,
 };
 
@@ -1323,6 +1331,125 @@ static bool channel_on(AkIspState *s, unsigned ch)
 }
 
 /* Write channel @sub of buffer @buf; false if nothing was written */
+/*
+ * The OSD: a region of 4-bit colour indices the core reads by DMA and blends
+ * into the picture it has just written, as the AK3918 programmer's guide
+ * gives the same block (OSD color check table, OSD1_*): index 0 is
+ * transparent whatever its table entry, 1..15 are {Y, U, V} from a 16-entry
+ * table, and each region has one 4-bit transparency, 0 "all covered".
+ *
+ * Block 4, per region, three words: the bitmap's address; the start x
+ * (0..12) and y (13..25); the end x and y, inclusive, and the transparency
+ * (28..31). The table is 12 words: for entries 4g..4g+3, a word of V bytes,
+ * one of U, one of Y, entry 4g + k in byte k. The enable is EV200's block 5
+ * bits 22 (main) and 23 (sub), and on EV300 bit 31 of the address word,
+ * which there holds a 30-bit address.
+ *
+ * Pixel 2n of a row is the low nibble of byte n, pixel 2n + 1 the high one,
+ * as Anyka's own OSD sample packs them (ak_osd_sample.c). Chroma takes the
+ * index of the top-left pixel of each 2x2 block. Transparency t mixes the
+ * colour with the picture as (16 - t) / 16 of the colour: what silicon does
+ * between 0 and 15 is not known.
+ */
+static void ak_isp_osd(AkIspState *s, const AkIspPlanes *p, bool nv12,
+                       uint32_t w, uint32_t h, bool sub, unsigned r)
+{
+    uint32_t base = s->l->blk4 + ((sub ? s->l->osd_sub : s->l->osd_main) +
+                                  3 * r) * 4;
+    uint32_t a0 = tbl_word(s, base), w1 = tbl_word(s, base + 4);
+    uint32_t w2 = tbl_word(s, base + 8);
+    uint32_t addr, x0, y0, x1, y1, t, rw, bytes;
+    uint8_t yv[16], uv[16], vv[16];
+    uint8_t bm[MAX_W / 2], row[MAX_W];
+
+    if (s->ev300) {
+        if (!(a0 & (1u << 31))) {
+            return;
+        }
+        addr = a0 & 0x3FFFFFFF;
+    } else {
+        uint32_t r5 = tbl_word(s, s->l->blk5 + s->l->r5_enable * 4);
+
+        if (!(r5 & (1u << (sub ? 23 : 22)))) {
+            return;
+        }
+        addr = a0;
+    }
+    x0 = w1 & 0x1FFF;
+    y0 = (w1 >> 13) & 0x1FFF;
+    x1 = w2 & 0x1FFF;
+    y1 = (w2 >> 13) & 0x1FFF;
+    t = w2 >> 28;
+    if (!addr || x1 < x0 || y1 < y0) {
+        return;
+    }
+    rw = x1 - x0 + 1;
+    if (rw > MAX_W) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: %s OSD region %u is %u "
+                      "wide, more than modelled\n", sub ? "sub" : "main",
+                      r, rw);
+        return;
+    }
+    bytes = (rw + 1) / 2;
+    for (unsigned i = 0; i < 16; i++) {
+        uint32_t g = s->l->blk4 + (s->l->osd_ctab + 3 * (i / 4)) * 4;
+        unsigned sh = 8 * (i % 4);
+
+        vv[i] = tbl_word(s, g) >> sh;
+        uv[i] = tbl_word(s, g + 4) >> sh;
+        yv[i] = tbl_word(s, g + 8) >> sh;
+    }
+
+    for (uint32_t y = y0; y <= y1 && y < h; y++) {
+        uint32_t n = MIN(x1 + 1, w) - MIN(x0, w);
+
+        if (!n) {
+            break;
+        }
+        dma_memory_read(&address_space_memory,
+                        addr + (hwaddr)(y - y0) * bytes, bm, bytes,
+                        MEMTXATTRS_UNSPECIFIED);
+        dma_memory_read(&address_space_memory,
+                        p->y + (hwaddr)y * w + x0, row, n,
+                        MEMTXATTRS_UNSPECIFIED);
+        for (uint32_t i = 0; i < n; i++) {
+            unsigned k = (bm[i / 2] >> (4 * (i & 1))) & 0xF;
+
+            if (k) {
+                row[i] = (yv[k] * (16 - t) + row[i] * t) / 16;
+            }
+        }
+        dma_memory_write(&address_space_memory, p->y + (hwaddr)y * w + x0,
+                         row, n, MEMTXATTRS_UNSPECIFIED);
+
+        if ((y & 1) || !p->u || (!nv12 && !p->v)) {
+            continue;
+        }
+        /* chroma row y / 2, columns x0 / 2 .. */
+        for (unsigned c = 0; c < (nv12 ? 1u : 2u); c++) {
+            hwaddr pa = nv12 ? p->u + (hwaddr)(y / 2) * w + (x0 & ~1u)
+                             : (c ? p->v : p->u) + (hwaddr)(y / 2) * (w / 2)
+                               + x0 / 2;
+            uint32_t m = nv12 ? (n + 1) & ~1u : (n + 1) / 2;
+
+            dma_memory_read(&address_space_memory, pa, row, m,
+                            MEMTXATTRS_UNSPECIFIED);
+            for (uint32_t i = 0; i < m; i++) {
+                uint32_t px = nv12 ? i & ~1u : 2 * i;
+                unsigned k = (bm[px / 2] >> (4 * (px & 1))) & 0xF;
+                uint8_t col = nv12 ? ((i & 1) ? vv[k] : uv[k])
+                                   : (c ? vv[k] : uv[k]);
+
+                if (k) {
+                    row[i] = (col * (16 - t) + row[i] * t) / 16;
+                }
+            }
+            dma_memory_write(&address_space_memory, pa, row, m,
+                             MEMTXATTRS_UNSPECIFIED);
+        }
+    }
+}
+
 static bool write_channel(AkIspState *s, unsigned buf, bool sub,
                           uint32_t fw, uint32_t fh)
 {
@@ -1355,6 +1482,11 @@ static bool write_channel(AkIspState *s, unsigned buf, bool sub,
     write_picture(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
                          (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
                   w, h, fw, fh);
+    for (unsigned r = 0; r < s->l->osd_regions; r++) {
+        ak_isp_osd(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
+                          (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
+                   w, h, sub, r);
+    }
     return true;
 }
 

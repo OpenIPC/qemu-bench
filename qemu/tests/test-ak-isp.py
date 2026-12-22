@@ -453,6 +453,56 @@ def main():
         check(got == 0x60 << 4,
               'EV200: DAC divider 0x60 kept, its valid bit cleared (0x%x)' % got)
 
+        # ---- the OSD (OpenIPC/majestic#495) -----------------------------
+        # A 16x4 region at (8, 6) on the main output: columns alternate
+        # index 1 (Y 200) and index 0 (transparent), pixel 2n in the low
+        # nibble, so byte 0x01 is "1, then 0".
+        osd_bm = DDR + 0x00380000
+        q.write(osd_bm, bytes([0x01] * 8 * 4))
+        ctab = [0] * 12                      # V words, U words, Y words
+        for i, (y_, u_, v_) in ((1, (200, 90, 160)), (2, (40, 128, 128))):
+            g = 3 * (i // 4)
+            ctab[g] |= v_ << 8 * (i % 4)
+            ctab[g + 1] |= u_ << 8 * (i % 4)
+            ctab[g + 2] |= y_ << 8 * (i % 4)
+        for k, wv in enumerate(ctab):
+            t.put(lay.blk4 + 4 * (11 + k), wv)
+
+        def osd(enable, alpha=0):
+            t.put(lay.blk4 + 4 * 24, osd_bm)
+            t.put(lay.blk4 + 4 * 25, 8 | 6 << 13)
+            t.put(lay.blk4 + 4 * 26, 23 | 9 << 13 | alpha << 28)
+            t.put(lay.blk5 + 4 * 32, (1 << 22) if enable else 0)
+            t.load(q)
+            q.writel(ISP + REG_UPDATE, 1)
+            q.writel(ISP + STATUS, 0xffff)
+            step(q, 1000000000 // 15 + 1000)
+
+        bars = expect_bars(W)
+        osd(False)
+        check(q.read(BUF[0] + 6 * W, W) == bars,
+              'EV200 OSD: enable clear, nothing drawn')
+        osd(True)
+        row = q.read(BUF[0] + 6 * W, W)
+        want = bytearray(bars)
+        for x in range(8, 24, 2):
+            want[x] = 200
+        check(row == bytes(want), 'EV200 OSD: index 1 at even pixels, '
+              'index 0 transparent (low nibble first)')
+        check(q.read(BUF[0] + 5 * W, W) == bars and
+              q.read(BUF[0] + 10 * W, W) == bars,
+              'EV200 OSD: nothing above or below the region')
+        u = q.read(BUF[0] + W * H + 3 * (W // 2), W // 2)
+        check(u[4:12] == bytes([90] * 8),
+              'EV200 OSD: chroma from each 2x2 block\'s top-left pixel')
+        osd(True, alpha=8)
+        row = q.read(BUF[0] + 6 * W, W)
+        check(row[8] == (200 * 8 + bars[8] * 8) // 16,
+              'EV200 OSD: transparency 8 is half the colour (%d)' % row[8])
+        check(q.read(BUF[0] + W * H * 3 // 2 + 6 * SW, SW) == expect_bars(SW),
+              'EV200 OSD: the main region leaves the sub picture alone')
+        t.put(lay.blk5 + 4 * 32, 0)
+
         # the sub channel's 640-pixel scaler (OpenIPC/majestic#424)
         for sw, sh, frames in ((640, 360, True), (800, 448, False)):
             q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21)     # stopped
