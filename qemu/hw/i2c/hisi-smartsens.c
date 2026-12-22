@@ -518,11 +518,21 @@ static void hisi_smartsens_reset(DeviceState *dev)
 static void hisi_smartsens_set_reset_n(void *opaque, int n, int level)
 {
     HisiSmartSensState *s = opaque;
+    bool held = !level;
 
-    if (!level && !s->held) {
+    /*
+     * Edges only: the GPIO block drives every pad again after each
+     * register write, and a part moved with 0x3004 keeps its address
+     * while its reset stays high (the switch on GPIO 17 flips between
+     * every pair of frames).
+     */
+    if (held == s->held) {
+        return;
+    }
+    s->held = held;
+    if (held) {
         hisi_smartsens_power_on(s);
     }
-    s->held = !level;
     /*
      * A part in reset does not drive the bus.  QEMU fails a transfer that
      * any device at the address refuses, so a held part leaves the bus
@@ -597,9 +607,12 @@ static const VMStateDescription vmstate_hisi_smartsens = {
     }
 };
 
+/* A part in reset or without its clock sends nothing, whatever it was told */
 static bool smartsens_streaming(Object *sensor)
 {
-    return HISI_SMARTSENS(sensor)->streaming;
+    HisiSmartSensState *s = HISI_SMARTSENS(sensor);
+
+    return s->streaming && !s->held && !s->noclk;
 }
 
 static void hisi_smartsens_class_init(ObjectClass *klass, const void *data)

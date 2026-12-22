@@ -62,6 +62,10 @@ struct AkGpioState {
     uint32_t regs[R_NUM][AK_GPIO_BANKS];
     uint64_t input_low;
     uint32_t banks;             /* 3, or 5 on the aspen parts */
+    /* migration: version 1's 7 x 3 registers, and whether a stream had
+     * the five-bank set (subsection) */
+    uint32_t legacy[R_DBLEDGE][3];
+    bool all_loaded;
 };
 
 /* The register and bank an offset addresses; false past the last group */
@@ -190,20 +194,82 @@ static void ak_gpio_realize(DeviceState *dev, Error **errp)
     }
 }
 
-static int ak_gpio_post_load(void *opaque, int version_id)
+/*
+ * The stream keeps version 1's layout, seven register groups of three
+ * banks, so older snapshots of the three-bank parts still load; the aspen
+ * parts' five banks and double-edge group travel in a subsection.
+ */
+static int ak_gpio_pre_save(void *opaque)
 {
-    ak_gpio_update(opaque);
+    AkGpioState *s = opaque;
+
+    for (int r = 0; r < R_DBLEDGE; r++) {
+        for (int b = 0; b < 3; b++) {
+            s->legacy[r][b] = s->regs[r][b];
+        }
+    }
     return 0;
 }
 
-static const VMStateDescription vmstate_ak_gpio = {
-    .name = TYPE_AK_GPIO,
-    .version_id = 2,
-    .minimum_version_id = 2,
-    .post_load = ak_gpio_post_load,
+static int ak_gpio_pre_load(void *opaque)
+{
+    AK_GPIO(opaque)->all_loaded = false;
+    return 0;
+}
+
+static int ak_gpio_post_load(void *opaque, int version_id)
+{
+    AkGpioState *s = opaque;
+
+    if (!s->all_loaded) {
+        memset(s->regs, 0, sizeof(s->regs));
+        for (int r = 0; r < R_DBLEDGE; r++) {
+            for (int b = 0; b < 3; b++) {
+                s->regs[r][b] = s->legacy[r][b];
+            }
+        }
+    }
+    ak_gpio_update(s);
+    return 0;
+}
+
+static bool ak_gpio_all_needed(void *opaque)
+{
+    return AK_GPIO(opaque)->banks > 3;
+}
+
+static int ak_gpio_all_post_load(void *opaque, int version_id)
+{
+    AK_GPIO(opaque)->all_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_ak_gpio_all = {
+    .name = TYPE_AK_GPIO "/banks5",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_gpio_all_needed,
+    .post_load = ak_gpio_all_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_2DARRAY(regs, AkGpioState, R_NUM, AK_GPIO_BANKS),
         VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_ak_gpio = {
+    .name = TYPE_AK_GPIO,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .pre_save = ak_gpio_pre_save,
+    .pre_load = ak_gpio_pre_load,
+    .post_load = ak_gpio_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_2DARRAY(legacy, AkGpioState, R_DBLEDGE, 3),
+        VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ak_gpio_all,
+        NULL
     }
 };
 

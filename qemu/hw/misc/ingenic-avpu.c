@@ -2746,10 +2746,20 @@ static void avpu_init(Object *obj)
                                    OBJ_PROP_FLAG_READ);
 }
 
-/* a batch in flight is finished first: its pictures are not migrated */
+/*
+ * A batch in flight is finished first: its pictures are not migrated.  So
+ * are jobs still queued in register mode, whose copy of the core page at
+ * their start (job_ent) the stream does not carry.
+ */
 static int avpu_pre_save(void *opaque)
 {
-    avpu_drain(opaque);
+    IngenicAvpuState *s = opaque;
+
+    avpu_drain(s);
+    if (s->regmode && s->njobs) {
+        avpu_done(s);
+        avpu_drain(s);
+    }
     return 0;
 }
 

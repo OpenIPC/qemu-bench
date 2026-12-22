@@ -97,10 +97,11 @@ struct AkI2cState {
     uint32_t status;
     bool addr_pending;          /* 0x14 written: the next chunk addresses */
     uint32_t regs[V3_REGS / 4]; /* the rest, as written (clock, timing) */
-    /* layout 3: the devices the message in progress addresses (not
-     * migrated: a transfer does not span a snapshot) */
+    /* layout 3: the devices the message in progress addresses (rebuilt
+     * from its address after a migration) */
     I2CSlave *tgt[AK_I2C_TARGETS];
     int ntgt;
+    uint8_t tgt_addr;           /* the address they answered at */
 };
 
 static void ak_i2c_update_irq(AkI2cState *s)
@@ -180,7 +181,29 @@ static void ak_i2c_v3_start(AkI2cState *s, uint8_t addr, bool read)
 {
     BusChild *kid;
 
+    /*
+     * A held bus (the last chunk had bit 23 set) and the same address: a
+     * repeated START to the devices already addressed, no STOP between, as
+     * a register read's write-then-read goes on the wire.
+     */
+    if (s->in_transfer && addr == s->tgt_addr) {
+        int n = 0;
+
+        for (int i = 0; i < s->ntgt; i++) {
+            I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(s->tgt[i]);
+
+            if (!sc->event ||
+                !sc->event(s->tgt[i], read ? I2C_START_RECV
+                                           : I2C_START_SEND)) {
+                s->tgt[n++] = s->tgt[i];
+            }
+        }
+        s->ntgt = n;
+        s->in_transfer = n > 0;
+        return;
+    }
     ak_i2c_v3_finish(s);
+    s->tgt_addr = addr;
     QTAILQ_FOREACH(kid, &BUS(s->bus)->children, sibling) {
         I2CSlave *d = I2C_SLAVE(kid->child);
         I2CSlaveClass *sc = I2C_SLAVE_GET_CLASS(d);
@@ -417,7 +440,28 @@ static void ak_i2c_init(Object *obj)
 
 static int ak_i2c_post_load(void *opaque, int version_id)
 {
-    ak_i2c_update_irq(opaque);
+    AkI2cState *s = opaque;
+
+    /*
+     * Layout 3: a message held across the snapshot (bit 23) goes on with
+     * the devices at its address; they were addressed before it was taken
+     * and keep their own transfer state.
+     */
+    s->ntgt = 0;
+    if (s->layout == 3 && s->in_transfer) {
+        BusChild *kid;
+
+        s->tgt_addr = (s->cmd[0] & 0xFF) >> 1;
+        QTAILQ_FOREACH(kid, &BUS(s->bus)->children, sibling) {
+            I2CSlave *d = I2C_SLAVE(kid->child);
+
+            if (d->address == s->tgt_addr && s->ntgt < AK_I2C_TARGETS) {
+                s->tgt[s->ntgt++] = d;
+            }
+        }
+        s->in_transfer = s->ntgt > 0;
+    }
+    ak_i2c_update_irq(s);
     return 0;
 }
 

@@ -1492,6 +1492,10 @@ static void ak_isp_aspen_frame(void *opaque)
     }
     if (!s->in_frame) {
         s->sensor = aspen_lens(s, &s->lens);
+        /* the registers written for this frame take effect at its start */
+        if (s->sensor) {
+            image_sensor_frame_start(OBJECT(s->sensor));
+        }
         if (!s->sensor || !aspen_mipi_on(s) ||
             !image_sensor_streaming(OBJECT(s->sensor)) ||
             !sensor_frame(s, &fw, &fh)) {
@@ -1517,6 +1521,14 @@ static void ak_isp_aspen_frame(void *opaque)
         return;
     }
     s->in_frame = false;
+    /*
+     * A lens reset or unclocked since the target line sends the rest of no
+     * frame: no frame end, and the core looks for one again a frame later.
+     */
+    if (!image_sensor_streaming(OBJECT(s->sensor))) {
+        timer_mod(s->timer, now + frame_ns(s));
+        return;
+    }
     if (sensor_frame(s, &fw, &fh)) {
         pattern_prepare(s, fw);
         ak_isp_light_frame(s);
@@ -1646,6 +1658,7 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
                 s->regs[REG_STATUS / 4] |= ST_TABLE_LOADED;
             }
             s->regs[off / 4] = val & UPDATE_KEEP_A;
+            ak_isp_update_irq(s);
             return;
         }
         if (val & UPDATE_LOAD) {
@@ -1929,6 +1942,11 @@ static int ak_isp_post_load(void *opaque, int version_id)
 {
     AkIspState *s = opaque;
     uint32_t want = s->src_index;
+
+    /* a frame past its target line ends on the lens it started on */
+    if (s->aspen) {
+        s->sensor = s->lens && s->sensor1 ? s->sensor1 : s->sensor0;
+    }
 
     /*
      * The filter's levels, position and watchdog mean different things on a
