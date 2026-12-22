@@ -2303,7 +2303,8 @@ node must be named `md@f0c10000`: probe looks its clock up by the
 device's name.
 
 A trigger (control bit 1) takes a frame:
-- 8-bit Y and NV12 CbCr, 60x60 to 960x1022;
+- 8-bit Y and NV12 CbCr, 60x60 to 960x1022 (a UV line offset below the
+  width, which a camera's firmware programs, is read as the width);
 - the background model, in three DRAM buffers that only the engine
   reads. Software passes them back in place, and the emulation lays them
   out its own way.

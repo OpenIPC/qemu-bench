@@ -2698,6 +2698,11 @@ def test_md(qt):
     # it copies values across the pattern's edges)
     check('MDBC: ghost removal absorbs a lasting change',
           (first > 700, last < first // 50), (True, True))
+    # a camera's firmware programs the frame height as the UV line offset
+    cnt = qt.readl(MD + 0x074) >> 12 & 0xFF
+    fg = md_frame(qt, bg, w, h, 0, regs={0x01C: h})
+    check('MDBC: a UV line offset below the width uses the width',
+          (sum(fg), (qt.readl(MD + 0x074) >> 12 & 0xFF) - cnt), (0, 1))
     # a reset straight after a start: no frame end, no status
     qt.writel(MD + 0x000, 2)
     qt.writel(MD + 0x000, 1)

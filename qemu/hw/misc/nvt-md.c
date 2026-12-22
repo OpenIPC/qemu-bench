@@ -238,11 +238,18 @@ void nvt_md_run(uint32_t *regs)
     unsigned k;
 
     if (w < 2 || h < 2 || w > MD_MAX_W || h > MD_MAX_H || !models ||
-        models > MD_MAX_MODELS || lofs_y < (uint32_t)w ||
-        lofs_uv < (uint32_t)w) {
+        models > MD_MAX_MODELS || lofs_y < (uint32_t)w) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-md: %dx%d, %u models, line "
                       "offsets %u / %u\n", w, h, models, lofs_y, lofs_uv);
         return;
+    }
+    /*
+     * An NT98566 camera's firmware programs the frame height here (120 for
+     * 160x120) for a UV plane whose rows are packed, w bytes apart.  What
+     * the silicon makes of it is not known; read the plane as it is.
+     */
+    if (lofs_uv < (uint32_t)w) {
+        lofs_uv = w;
     }
     if (!lfsr) {
         lfsr = 0x56AE;
