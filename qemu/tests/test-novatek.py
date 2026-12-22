@@ -3089,6 +3089,30 @@ def test_ai_fcd_batch(qt):
     check('CNN FCD weights: 4 codes, 1x1 conv, out0 s16',
           list(struct.unpack('<4h', qt.read(AI_OUT, 8))), qw)
 
+    # codes of 1, 3, 3 and 5 bits (0, 100, 101, 11000), eight sets of them,
+    # for two 1x1 batches: the weights decoded for one serve both
+    qt.write(AI_IN, bytes([1, 2]))
+    codes = ['0', '100', '101', '11000']
+    syms = [0, 1, 2, 3, 3, 2, 1, 0]
+    stream = ''.join(codes[k] for k in syms)
+    qt.write(AI_W + 0x100, int(stream, 2).to_bytes(3, 'big'))
+    qt.write(AI_W + 0x200, b'\0' * 16)
+    fcd_setup(qt, CNN, 0xD8, 0x134,
+              [1 << 31, 0, 1 << 31 | 4 << 28, 0, 1 << 31 | 24 << 26],
+              [0, 1, 1, 3, 3, 3])
+    qt.writel(CNN + 0x0D4, len(stream))
+    cnn_job(qt, {
+        0x004: 1 << 12 | 1 << 16, 0x010: AI_IN, 0x020: 1, 0x024: 1,
+        0x030: AI_W + 0x100, 0x034: AI_W, 0x038: AI_W + 0x200,
+        0x044: AI_OUT, 0x04C: 16, 0x050: 2, 0x05C: 1 | 1 << 12,
+        0x060: 1 | 2 << 12, 0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 8 << 8, 0x0AC: 1 << 12, 0x0B0: 1 << 12,
+        0x0B4: 1 << 12,
+    })
+    check('CNN FCD weights: codes of 1, 3 and 5 bits, two batches',
+          list(struct.unpack('<16h', qt.read(AI_OUT, 32))),
+          [n * qw[k] for n in (1, 2) for k in syms])
+
     # the same weights uncompressed but quantised: not modelled, no output
     qt.write(AI_OUT, b'\xee' * 8)
     cnn_job(qt, {
@@ -3440,6 +3464,14 @@ def test_sie_picture(qemu):
         qt.step(500 * 1000 * 1000)
         check('picture-alt= after picture-period=1s is black (0)',
               frame(), [0])
+        missing = os.path.join(d, 'none.ppm')
+        r = subprocess.run([qemu, '-M', 'nt98566', '-display', 'none',
+                            '-serial', 'null', '-monitor', 'none', '-global',
+                            'nvt-media.picture=' + missing],
+                           capture_output=True, text=True, timeout=60)
+        check('picture=: a missing file is reported as one',
+              (r.returncode, missing in r.stderr, 'P6' in r.stderr),
+              (1, True, False))
     finally:
         qt.close()
         shutil.rmtree(d, ignore_errors=True)

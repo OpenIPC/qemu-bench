@@ -904,6 +904,7 @@ void nvt_ai_nue2_run_na51103(const uint32_t *regs, NvtAiWrites *wl)
 
 #define CNN_M_ELT_MAX       (2u << 2)
 #define CNN_M_ACT_TYPE      (1u << 4)
+#define CNN_M_LUT           (1u << 6)
 #define CNN_M_BN            (1u << 8)
 #define CNN_M_ACT           (1u << 9)
 #define CNN_M_POOL          (1u << 10)
@@ -1087,8 +1088,34 @@ static unsigned cnn_batches(const uint32_t *regs)
     return MAX(extract32(R(CNN_INSIZE1), 12, 7), 1);
 }
 
+/* a convolution's n weights, 12-bit or FCD-compressed, or NULL */
+static int16_t *cnn_weights(const uint32_t *regs, size_t n, const CnnVar *cv)
+{
+    hwaddr a = cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv) & ~3ull;
+    uint32_t mode = R(CNN_MODE);
+    g_autofree uint8_t *bits = NULL;
+    int16_t *w;
+    size_t i;
+
+    if (mode & CNN_M_FCD) {
+        return fcd_weights(regs, &cnn_fcd, a,
+                           cnn_addr(regs, CNN_FCD_TAB_ADDR, CNN_MSB_SAI5, cv),
+                           mode & CNN_M_QUANT, mode & CNN_M_KMEANS, n);
+    }
+    bits = g_malloc0(n * 12 / 8 + 2);
+    if (!rd(a, bits, (n * 12 + 7) / 8)) {
+        return NULL;
+    }
+    w = g_new(int16_t, n);
+    for (i = 0; i < n; i++) {
+        w[i] = cnn_w12(bits, i);
+    }
+    return w;
+}
+
+/* *weights: the job's, which its first batch loads for all of them */
 static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
-                     const CnnVar *cv)
+                     int16_t **weights, const CnnVar *cv)
 {
     uint32_t conv0 = R(CNN_CONV0), pads = R(CNN_CONV1);
     unsigned sel = extract32(conv0, 0, 4), sets = extract32(conv0, 8, 12);
@@ -1098,9 +1125,6 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
     uint32_t xmax, chunk;
     uint64_t batches = cnn_batches(regs);
     size_t nw;
-    hwaddr wa = cnn_addr(regs, CNN_W_ADDR, CNN_MSB_SAI4, cv) & ~3ull;
-    g_autofree uint8_t *wb = NULL;
-    g_autofree int16_t *fcd = NULL;
     g_autofree int32_t *xp = NULL;
     g_autofree int32_t *acc = NULL;
 
@@ -1133,17 +1157,9 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN job too big to run at once\n");
         return false;
     }
-    if (R(CNN_MODE) & CNN_M_FCD) {
-        fcd = fcd_weights(regs, &cnn_fcd, wa,
-                          cnn_addr(regs, CNN_FCD_TAB_ADDR, CNN_MSB_SAI5, cv),
-                          R(CNN_MODE) & CNN_M_QUANT,
-                          R(CNN_MODE) & CNN_M_KMEANS, nw);
-        if (!fcd) {
-            return false;
-        }
-    } else {
-        wb = g_malloc0(nw * 12 / 8 + 2);
-        if (!rd(wa, wb, (nw * 12 + 7) / 8)) {
+    if (!*weights) {
+        *weights = cnn_weights(regs, nw, cv);
+        if (!*weights) {
             return false;
         }
     }
@@ -1187,7 +1203,7 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
                     for (kx = 0; kx < kw; kx++) {
                         size_t wi = (((size_t)s * in->c + c) * kh + ky) * kw +
                                     kx;
-                        int32_t w = fcd ? fcd[wi] : cnn_w12(wb, wi);
+                        int32_t w = (*weights)[wi];
 
                         if (!w) {
                             continue;
@@ -1501,7 +1517,7 @@ static void cnn_out(const uint32_t *regs, NvtAiWrites *wl, hwaddr a,
 }
 
 static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
-                      unsigned batch)
+                      int16_t **weights, unsigned batch)
 {
     uint32_t mode = R(CNN_MODE), io = R(CNN_IO);
     bool wide = io & CNN_IO_WIDE;
@@ -1547,7 +1563,7 @@ static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
                 in.v[i] >>= 8;
             }
         }
-        if (!cnn_conv(regs, &in, &v, cv)) {
+        if (!cnn_conv(regs, &in, &v, weights, cv)) {
             goto out;
         }
     } else if (mode & (CNN_M_BN | CNN_M_ELT)) {
@@ -1646,6 +1662,7 @@ static void cnn_run(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv)
     unsigned h = extract32(R(CNN_INSIZE0), 12, 10);
     unsigned c = extract32(R(CNN_INSIZE1), 0, 12);
     unsigned batches = cnn_batches(regs), i;
+    g_autofree int16_t *weights = NULL;
 
     /*
      * uncompressed 8-bit weights, and where each batch's second
@@ -1660,9 +1677,14 @@ static void cnn_run(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv)
                       mode, io, batches);
         return;
     }
-    if (mode & CNN_M_ACT_TYPE) {
-        qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN mode 0x%x: activation type 1 "
-                      "run as a ReLU\n", mode);
+    /*
+     * kdrv_ai sets bit 4 for its activation types 1 and 2, and has a LUT mode
+     * in bit 6: a table (tanh, sigmoid) may be what they select.  It gives
+     * type 1 a ReLU's parameters, though, and refuses type 2.
+     */
+    if (mode & (CNN_M_ACT_TYPE | CNN_M_LUT)) {
+        qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN mode 0x%x: activation type / "
+                      "LUT mode run as a ReLU\n", mode);
     }
     if (!w || !h || !c || (uint64_t)batches * c * h * w > CNN_MAX_ELEMS) {
         qemu_log_mask(LOG_GUEST_ERROR, "nvt-ai: CNN input %ux%ux%u, %u "
@@ -1670,7 +1692,10 @@ static void cnn_run(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv)
         return;
     }
     for (i = 0; i < batches; i++) {
-        cnn_batch(regs, wl, cv, i);
+        cnn_batch(regs, wl, cv, &weights, i);
+        if ((mode & CNN_M_CONV) && !weights) {
+            break;              /* no batch has weights */
+        }
     }
 }
 

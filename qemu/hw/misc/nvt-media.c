@@ -2446,6 +2446,7 @@ static int nvt_media_post_load(void *opaque, int version_id)
 {
     NvtMediaState *s = opaque;
 
+    s->scene &= 1;              /* an index into scenes[] */
     ai_job_detach(s);           /* a loadvm over a running job */
     if (s->ai_pending && ai_engine_run(s)) {
         ai_job_start(s, s->phase, s->ai_res);

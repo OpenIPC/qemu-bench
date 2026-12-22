@@ -106,13 +106,17 @@ bool nvt_pixel_scene_load(const char *path, NvtPixelScene *s, Error **errp)
 {
     g_autofree char *data = NULL;
     g_autofree uint8_t *rgb = NULL;
+    g_autoptr(GError) err = NULL;
     gsize len, at = 0;
     unsigned w, h, max;
     size_t plane, o;
     const uint8_t *src;
 
-    if (!g_file_get_contents(path, &data, &len, NULL) ||
-        !pnm_header(data, len, &at, &w, &h, &max) ||
+    if (!g_file_get_contents(path, &data, &len, &err)) {
+        error_setg(errp, "nvt-pixel: %s", err->message);
+        return false;
+    }
+    if (!pnm_header(data, len, &at, &w, &h, &max) ||
         !max || max > 255 || !w || !h || w > 8192 || h > 8192 ||
         at + (gsize)w * h * 3 > len) {
         error_setg(errp, "nvt-pixel: %s is not an 8-bit P6 PPM", path);
