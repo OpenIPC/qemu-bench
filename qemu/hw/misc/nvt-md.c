@@ -249,6 +249,8 @@ void nvt_md_run(uint32_t *regs)
      * the silicon makes of it is not known; read the plane as it is.
      */
     if (lofs_uv < (uint32_t)w) {
+        qemu_log_mask(LOG_UNIMP, "nvt-md: UV line offset %u, reading packed "
+                      "rows of %d\n", lofs_uv, w);
         lofs_uv = w;
     }
     if (!lfsr) {

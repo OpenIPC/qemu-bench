@@ -2631,10 +2631,10 @@ MD = 0xF0C10000
 MD_MODEL, MD_VAR1 = 0x01900000, 0x01A00000     # 40 and 6 bytes a pixel
 
 
-def md_frame(qt, y, w, h, mode, morph=0, regs=None):
-    """One MDBC trigger on the w x h luma y (grey chroma); the bitmap."""
+def md_frame(qt, y, w, h, mode, morph=0, regs=None, uv=None):
+    """One MDBC trigger on the w x h luma y (grey chroma, or uv); the bitmap."""
     qt.write(AI_IN, bytes(y))
-    qt.write(AI_IN + w * h, bytes([128]) * (w * h // 2))
+    qt.write(AI_IN + w * h, uv or bytes([128]) * (w * h // 2))
     for off, val in {0x004: mode, 0x010: AI_IN, 0x014: AI_IN + w * h,
                      0x018: w, 0x01C: w, 0x024: MD_MODEL, 0x028: MD_VAR1,
                      0x034: AI_LL, 0x038: MD_MODEL, 0x03C: MD_VAR1,
@@ -2698,10 +2698,13 @@ def test_md(qt):
     # it copies values across the pattern's edges)
     check('MDBC: ghost removal absorbs a lasting change',
           (first > 700, last < first // 50), (True, True))
-    # a camera's firmware programs the frame height as the UV line offset
+    # a camera's firmware programs the frame height as the UV line offset:
+    # chroma rows that alternate still match a model made with the width
+    uv = b''.join(bytes([64 + 128 * (y & 1)]) * w for y in range(h // 2))
+    md_frame(qt, bg, w, h, 0, uv=uv)
     cnt = qt.readl(MD + 0x074) >> 12 & 0xFF
-    fg = md_frame(qt, bg, w, h, 0, regs={0x01C: h})
-    check('MDBC: a UV line offset below the width uses the width',
+    fg = md_frame(qt, bg, w, h, 1, regs={0x01C: h}, uv=uv)
+    check('MDBC: a UV line offset below the width reads packed rows',
           (sum(fg), (qt.readl(MD + 0x074) >> 12 & 0xFF) - cnt), (0, 1))
     # a reset straight after a start: no frame end, no status
     qt.writel(MD + 0x000, 2)
