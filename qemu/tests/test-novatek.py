@@ -2989,6 +2989,179 @@ def test_ai_detect(qt):
     qt.writel(NUE + 0x03C, 0xFFFFFFFF)
 
 
+def fcd_setup(qt, base, tab_off, ofs_off, tab, ofs):
+    """The VLC code-length table and symbol starts for an FCD job."""
+    tab = list(tab) + [0] * (23 - len(tab))
+    ofs = list(ofs) + [0] * (24 - len(ofs))
+    for i in range(23):
+        qt.writel(base + tab_off + 4 * i, tab[i])
+    for i in range(12):
+        qt.writel(base + ofs_off + 4 * i, ofs[2 * i] | ofs[2 * i + 1] << 16)
+
+
+def test_ai_fcd_batch(qt):
+    print('AI engines: FCD weights, height-first permute, batches, pre-ReLU')
+    rnd = random.Random(98561)
+    # NUE permute, height first (MODE1 bit 3): planar C x W x H, height
+    # innermost, to W rows of H x C elements, rows 0x034 bytes apart
+    hf = [rnd.randint(-30000, 30000) for _ in range(12)]
+    qt.write(AI_IN, struct.pack('<12h', *hf))
+    qt.write(AI_OUT, b'\xee' * 64)
+    for off, val in {0x004: 0x11114, 0x008: 8, 0x00C: AI_IN, 0x02C: AI_OUT,
+                     0x034: 16, 0x040: 3 | 2 << 16, 0x044: 2 << 16,
+                     0x0F0: 1 << 12, 0x1C4: 0, 0x038: 1}.items():
+        qt.writel(NUE + off, val)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    want = bytearray(b'\xee' * 64)
+    for x in range(3):
+        for y in range(2):
+            vals = [hf[(c * 3 + x) * 2 + y] for c in range(2)]
+            want[x * 16 + y * 4:x * 16 + y * 4 + 4] = struct.pack('<2h', *vals)
+    check('NUE permute height first: C x W x H to W rows of H*C, '
+          'rows 16 bytes apart', qt.read(AI_OUT, 64), bytes(want))
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
+    # NUE FCD weights: four 2-bit codes (length 2: 0..3), symbols 0..3 are
+    # 12-bit signed weights [1, -2, 3, -4], MSB-first bits 00 01 10 11
+    qw = [1, -2, 3, -4]
+    qt.write(AI_IN, bytes([1, 2]))
+    qt.write(AI_W, struct.pack('<4H', *(v & 0xFFF for v in qw)))
+    qt.write(AI_W + 0x100, bytes([0x1b]))
+    fcd_setup(qt, NUE, 0x0F8, 0x154, [0, 1 << 31], [0, 0, 3])
+    for off, val in {0x004: 0x110, 0x008: 0x300 | 1 << 20,
+                     0x00C: AI_IN, 0x014: AI_W + 0x100, 0x02C: AI_OUT,
+                     0x028: AI_W, 0x040: 2 | 2 << 16, 0x048: 1,
+                     0x04C: 1, 0x050: 0, 0x0F4: 8, 0x038: 1}.items():
+        qt.writel(NUE + off, val)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    check('NUE FCD 12-bit weights: 4 codes, two rows of two',
+          list(struct.unpack('<2i', qt.read(AI_OUT, 8))), [-48, -80])
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
+    # k-means (bit 23, which the driver only sets with bit 21): 12-bit
+    # weights, their table at +0x200
+    qt.write(AI_W + 0x200, struct.pack('<4H', *(v & 0xFFF for v in qw)))
+    qt.writel(NUE + 0x008, 0x300 | 1 << 20 | 1 << 21 | 1 << 23)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    check('NUE FCD k-means table at +0x200',
+          list(struct.unpack('<2i', qt.read(AI_OUT, 8))), [-48, -80])
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
+    # k-means without the compression (bit 20): not modelled, no output
+    qt.write(AI_OUT, b'\xee' * 8)
+    qt.writel(NUE + 0x008, 0x300 | 1 << 23)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    check('NUE k-means weights that are not compressed: nothing written',
+          qt.read(AI_OUT, 8), b'\xee' * 8)
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
+    # QUANTIZATION_EN (bit 21): 8-bit signed weights x 16 in the low byte
+    qw8 = [16, -32, 48, -64]
+    qt.write(AI_W, struct.pack('<4H', *((v // 16) & 0xFF for v in qw8)))
+    qt.writel(NUE + 0x008, 0x300 | 1 << 20 | 1 << 21)
+    qt.writel(NUE + 0x000, 2)
+    ai_settle(qt, NUE + 0x03C, 1)
+    check('NUE FCD quantised 8-bit weights x 16',
+          list(struct.unpack('<2i', qt.read(AI_OUT, 8))), [-768, -1280])
+    qt.writel(NUE + 0x03C, 0xFFFFFFFF)
+
+    # CNN FCD weights: 1x1 conv, four sets from the same four codes, out0
+    # signed 16-bit so the weights come out as they are
+    qt.write(AI_IN, bytes([1]))
+    qt.write(AI_W, struct.pack('<4H', *(v & 0xFFF for v in qw)))
+    qt.write(AI_W + 0x100, bytes([0x1b]))
+    qt.write(AI_W + 0x200, b'\0' * 8)
+    fcd_setup(qt, CNN, 0xD8, 0x134, [0, 1 << 31], [0, 0, 3])
+    qt.writel(CNN + 0x0D4, 8)
+    cnn_job(qt, {
+        0x004: 1 << 12 | 1 << 16, 0x010: AI_IN, 0x020: 1, 0x024: 1,
+        0x030: AI_W + 0x100, 0x034: AI_W, 0x038: AI_W + 0x200,
+        0x044: AI_OUT, 0x04C: 2, 0x050: 2, 0x05C: 1 | 1 << 12,
+        0x060: 1 | 1 << 12,
+        0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 4 << 8, 0x06C: 0, 0x0AC: 1 << 12, 0x0B0: 1 << 12,
+        0x0B4: 1 << 12,
+    })
+    check('CNN FCD weights: 4 codes, 1x1 conv, out0 s16',
+          list(struct.unpack('<4h', qt.read(AI_OUT, 8))), qw)
+
+    # the same weights uncompressed but quantised: not modelled, no output
+    qt.write(AI_OUT, b'\xee' * 8)
+    cnn_job(qt, {
+        0x004: 1 << 12 | 1 << 17, 0x010: AI_IN, 0x030: AI_W + 0x100,
+        0x038: AI_W + 0x200, 0x044: AI_OUT, 0x05C: 1 | 1 << 12,
+        0x060: 1 | 1 << 12, 0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 4 << 8, 0x0AC: 1 << 12, 0x0B0: 1 << 12, 0x0B4: 1 << 12,
+    })
+    check('CNN quantised weights that are not compressed: nothing written',
+          qt.read(AI_OUT, 8), b'\xee' * 8)
+
+    # CNN batches: two 2x2x2 s8 maps, 16 bytes apart, channels 6 apart,
+    # through an identity 1x1 conv to s16 maps 32 apart, channels 12 apart
+    maps = [[[rnd.randint(-128, 127) for _ in range(4)] for _ in range(2)]
+            for _ in range(2)]
+    want = bytearray(b'\xee' * 64)
+    for n, m in enumerate(maps):
+        for c, px in enumerate(m):
+            qt.write(AI_IN + 16 * n + 6 * c, struct.pack('<4b', *px))
+            struct.pack_into('<4h', want, 32 * n + 12 * c, *px)
+    qt.write(AI_W, pack12([1, 0, 0, 1]))
+    qt.write(AI_W + 0x200, b'\0' * 4)
+    qt.write(AI_OUT, b'\xee' * 64)
+    cnn_job(qt, {
+        0x004: 1 << 12, 0x010: AI_IN, 0x020: 16, 0x024: 6, 0x030: AI_W,
+        0x038: AI_W + 0x200, 0x044: AI_OUT, 0x04C: 32, 0x050: 12,
+        0x05C: 2 | 2 << 12, 0x060: 2 | 2 << 12,
+        0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 2 << 8, 0x0AC: 1 << 12, 0x0B0: 1 << 12,
+        0x0B4: 1 << 12,
+    })
+    check('CNN batches: two maps at their batch and channel offsets',
+          qt.read(AI_OUT, 64), bytes(want))
+
+    # the same maps with every offset 0: packed, one after the other
+    flat = [p for m in maps for px in m for p in px]
+    qt.write(AI_IN, struct.pack('<16b', *flat))
+    qt.write(AI_OUT, b'\xee' * 64)
+    regs = {
+        0x004: 1 << 12, 0x010: AI_IN, 0x030: AI_W, 0x038: AI_W + 0x200,
+        0x044: AI_OUT, 0x05C: 2 | 2 << 12, 0x060: 2 | 2 << 12,
+        0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+        0x068: 4 | 2 << 8, 0x0AC: 1 << 12, 0x0B0: 1 << 12,
+        0x0B4: 1 << 12,
+    }
+    cnn_job(qt, regs)
+    check('CNN batches: offsets of 0 are packed maps',
+          qt.read(AI_OUT, 64), struct.pack('<16h', *flat) + b'\xee' * 32)
+
+    # five 1000x1000 maps are over the 4 Mi elements a job may have
+    qt.write(AI_OUT, b'\xee' * 8)
+    cnn_job(qt, {**regs, 0x020: 4, 0x04C: 4, 0x05C: 1000 | 1000 << 12,
+                 0x060: 1 | 5 << 12, 0x068: 4 | 1 << 8})
+    check('CNN batches: the size limit is for all of them',
+          qt.read(AI_OUT, 8), b'\xee' * 8)
+
+    # CNN pre-ReLU (MODE bit 13, 0x08C) and IO bit 20 ignored: leaky 0.5
+    # on [-4, 5] gives [-2, 5]
+    qt.write(AI_IN, struct.pack('<2b', -4, 5))
+    qt.write(AI_W, pack12([1]))
+    qt.write(AI_W + 0x200, b'\0\0')
+    cnn_job(qt, {
+        0x004: 1 << 12 | 1 << 13, 0x010: AI_IN, 0x020: 2, 0x024: 2,
+        0x030: AI_W, 0x038: AI_W + 0x200, 0x044: AI_OUT, 0x04C: 4,
+        0x050: 4, 0x05C: 2 | 1 << 12, 0x060: 1 | 1 << 12,
+        0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9 | 1 << 20,
+        0x068: 4 | 1 << 8, 0x06C: 0, 0x08C: 64,
+        0x0AC: 1 << 12, 0x0B0: 1 << 12, 0x0B4: 1 << 12,
+    })
+    check('CNN pre-ReLU (0x08C), IO bit 20 ignored',
+          list(struct.unpack('<2h', qt.read(AI_OUT, 4))), [-2, 5])
+
+
 PX_RAW, PX_YUV = 0x01200000, 0x01400000
 
 
@@ -13741,6 +13914,7 @@ def run(args, tmp):
         test_ai_compute(qt)
         test_ai_detect(qt)
         test_ai_face(qt)
+        test_ai_fcd_batch(qt)
         test_md(qt)
         test_ive(qt)
     finally:

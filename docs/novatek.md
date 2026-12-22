@@ -1961,6 +1961,7 @@ with kernel 1 in dot mode.
 - The inputs (`0x00C`) are 8 or 16 bits, MODE0 bit 12, signed by bit 4.
 - The weight rows (`0x014`) are 12-bit, an LSB-first bit stream. With
   MODE1 bit 21 (quantised) they are 8-bit.
+  Bit 20 makes them FCD-compressed (below).
 - 8-bit operands enter the 12-bit multiplier top-aligned, so each one
   counts x 16. `ai_op`'s 8-bit inputs and weights therefore come out
   x 256, and the classifier's u8 inputs against 12-bit weights x 16.
@@ -1998,6 +1999,8 @@ identity in every model.
   together, the pixels `0x034` bytes apart. The converter stripes wide
   maps by channel, so the gap between pixels belongs to other jobs and
   is left alone. The shift after it is `0x1C4`.
+  With MODE1 bit 3 (height first) the input is planar C x W x H, a
+  column's pixels come out together, and `0x034` is from column to column.
 - **Softmax** (mode 6) works on each pixel's channels, in groups of
   `0x0EC` [23:16]. The input shift ([7:4], bit 0 left) brings the
   logits to Q.8, at most 12 bits. The probabilities come out in Q.15
@@ -2028,6 +2031,9 @@ registers.
   `0x024`. It is W x H x C at `0x05C` / `0x060`, 8 or 16 bits (IO
   `0x064` bit 5), signed by bit 4. Bit 0 is image mode, which the 7x7
   stem uses.
+- **Batches.** `0x060` [18:12] is the number of input maps, each run on
+  its own. With more than one, the line pitches (`0x020`, `0x04C`,
+  `0x054`) are from batch to batch, and a map's lines are packed.
 - **Convolution** (MODE `0x004` bit 12).
   - The kernel comes from `0x068` [3:0] (11x11, 7x7, 5x5, 3x3, 1x1, the
     1-D shapes, 9x9), the stride from [5:4], the output channels
@@ -2035,6 +2041,7 @@ registers.
   - Each padded side (`0x06C` [3:0]) pads half the kernel with zeros.
   - The weights at `0x030` are 12-bit signed, an LSB-first bit stream
     ordered [set][channel][ky][kx]. `0x0D4` holds their length in bits.
+    MODE bit 16 makes them FCD-compressed (below).
   - The accumulator is wide, and 16-bit inputs lose 8 bits first.
 - **Scale-shift stages.** Six stages (`0x0A8..0x0BC`), each
   `(x * scale) >> shift`, or `<<` with bit 0. The scale is [27:12], the
@@ -2050,6 +2057,10 @@ registers.
 
   A job without a convolution but with BN or element-wise starts at
   `0x0AC` with its input as it is.
+
+  MODE bit 13 adds a ReLU (`0x08C`) before the clamp. What MODE bit 4
+  (the driver's activation type 1) changes is not known: it runs as a
+  ReLU and is logged.
 - **Bias.** Without BN the record at `0x038` is 2 bytes a set: a signed
   12-bit bias in the low bits, `<< CONV_SHIFT_B` (`0x06C` [12:8]). It is
   added after `0x0AC`, whatever the output's width.
@@ -2096,6 +2107,14 @@ registers.
   that overlap and recompute. A depthwise layer runs as a job a channel,
   one input and one output channel each, often in image mode. Each job
   is self-contained, so neither needs anything of its own.
+- **FCD-compressed weights** (CNN MODE bit 16, NUE MODE1 bit 20) are
+  canonical Huffman codes of 1 to 23 bits, an MSB-first bit stream.
+  - `0x0D4` (NUE `0x0F4`) is its length in bits. From `0x0D8` (`0x0F8`)
+    is the first code of each length, left-aligned in [30:8], bit 31
+    valid; from `0x134` (`0x154`) its symbol, 16 bits each.
+  - A symbol indexes 16-bit entries at the address in `0x034` (`0x028`):
+    12-bit weights, or 8-bit ones if quantised (bit 17; NUE 21). K-means
+    (bit 19; NUE 23) has 12-bit ones, `0x200` bytes further on.
 - **PReLU.** The compiler builds it from three jobs. ReLU(−x) is an
   activation with ACT bit 16 set; ReLU(x) is another activation; an
   element-wise job adds them, its BN scaling the first by the negated
@@ -2124,10 +2143,10 @@ fitting was done offline against those dumps, and the C model matches
 that reference bit for bit.
 
 Not modelled, and logged as unimplemented:
-- on the CNN: element-wise multiply, pre-activation, tanh and sigmoid,
-  FCD weight compression, CONV_SHIFT_ACC, channel stripes, out0's
-  intermediate mode and row offset, batches;
-- on the NUE: ROI pooling, reorg, anchors, permute height first, the
+- on the CNN: element-wise multiply, tanh and sigmoid,
+  FCD sparse mode, CONV_SHIFT_ACC, channel stripes, out0's
+  intermediate mode and row offset, batches with element-wise;
+- on the NUE: ROI pooling, reorg, anchors, FCD sparse mode, the
   other SVM kernels;
 - on NUE2: pad, HSV and rotation.
 
@@ -2668,8 +2687,8 @@ way: `bash qemu-boot/run-nt98562.sh -drive if=sd,format=raw,file=sd.img`.
   not wired. MD's linked lists run as the other engines' do but are
   untested; its checksums read 0, and its background model is not the
   silicon's (below).
-- AI: the CNN's tanh / sigmoid, pre-activation, FCD compression,
-  channel stripes and batches; NUE's ROI pooling, reorg, anchors and
+- AI: the CNN's tanh / sigmoid, FCD sparse mode and
+  channel stripes; NUE's ROI pooling, reorg, anchors and
   other SVM kernels; NUE2's pad, HSV and rotation. Rounding, NUE2's
   colour matrix and the element-wise main input's scale are guesses.
 - Display: DSI reads (bus turnaround returns no bytes), the IDE's 1/2/4-bit

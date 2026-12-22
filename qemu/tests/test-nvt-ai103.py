@@ -626,6 +626,32 @@ def test_cnn_ll_high(qemu):
         qt.close()
 
 
+def test_cnn_fcd_high(qemu):
+    """The FCD weight table's address bits 35:32 are SAI5's (0x248)."""
+    print('nvt-ai103: CNN FCD weight table above 4 GiB')
+    qt = QTest(qemu, 'nt98332', ['-m', '5G'])
+    try:
+        cnn = Eng(qt, CNN, 75, 0x008, 0x00C, 0x040)
+        a_in, a_w, a_t, a_b, a_o = (BUF + 0x1000 * i for i in range(5))
+        qt.write(a_in, b'\x01')
+        qt.write(a_w, b'\x40')                       # codes 0, 1
+        qt.write(a_t, struct.pack('<2H', 7, 7))
+        qt.write((1 << 32) + a_t, struct.pack('<2H', 5, -3 & 0xFFF))
+        qt.write(a_b, bytes(4))
+        regs = {
+            0x004: 1 << 12 | 1 << 16, 0x010: a_in, 0x030: a_w, 0x034: a_t,
+            0x038: a_b, 0x044: a_o, 0x05C: 1 | 1 << 12, 0x060: 1 | 1 << 12,
+            0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9, 0x068: 4 | 2 << 8,
+            0x0AC: 1 << 12, 0x0B0: 1 << 12, 0x0B4: 1 << 12,
+            0x0D4: 2, 0x0D8: 1 << 31, 0x134: 1 << 16, 0x248: 1,
+        }
+        cnn.run(prog(regs) + [0])
+        check('two weights from the table at 4 GiB + 0x034',
+              list(struct.unpack('<2h', qt.read(a_o, 4))), [5, -3])
+    finally:
+        qt.close()
+
+
 def main():
     ap = argparse.ArgumentParser()
     here = os.path.dirname(os.path.abspath(__file__))
@@ -643,6 +669,7 @@ def main():
         finally:
             qt.close()
     test_cnn_ll_high(args.qemu)
+    test_cnn_fcd_high(args.qemu)
     print('%s' % ('FAILED: %d' % failures if failures else 'all passed'))
     sys.exit(1 if failures else 0)
 
