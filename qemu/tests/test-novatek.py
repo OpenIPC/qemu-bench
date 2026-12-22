@@ -3216,6 +3216,50 @@ def test_pixels(qt):
     qt.writel(JPG + 0x1C, 1)
 
 
+def test_sie_picture(qemu):
+    """picture= / picture-alt= / picture-period= on the NA51089 SIE: a P6
+    with comments and maxval 127 is white in the packed RAW; the alt scene
+    shows after the period."""
+    print('nvt-media: SIE picture= scenes')
+    d = tempfile.mkdtemp()
+    white, black = os.path.join(d, 'w.ppm'), os.path.join(d, 'k.ppm')
+    open(white, 'wb').write(b'P6\n# a comment\n8 4\n# another\n127\n' +
+                            b'\x7f' * 8 * 4 * 3)
+    open(black, 'wb').write(b'P6 8 4 255\n' + b'\0' * 8 * 4 * 3)
+    qt = QTest(qemu, 'nt98566', [
+        '-global', 'nvt-media.picture=' + white,
+        '-global', 'nvt-media.picture-alt=' + black,
+        '-global', 'nvt-media.picture-period=1'])
+    try:
+        w, h = 8, 4
+        line = (w * 12 + 7) // 8
+        qt.writel(SIE + 0x2C, h << 16 | w)
+        qt.writel(SIE + 0x5C, PX_RAW)
+        qt.writel(SIE + 0x60, 2 << 16 | line)
+
+        def raw12(row, x):
+            b = 3 * (x // 2)
+            v = row[b] | row[b + 1] << 8 | row[b + 2] << 16
+            return v >> (12 * (x & 1)) & 0xFFF
+
+        def frame():
+            qt.writel(SIE + 0x00, 0x4)
+            qt.step(FRAME_NS + 1000)
+            qt.writel(SIE + 0x00, 0)
+            out = qt.read(PX_RAW, line * h)
+            return sorted({raw12(out[y * line:(y + 1) * line], x)
+                           for y in range(h) for x in range(w)})
+
+        check('picture=: a P6 with comments and maxval 127 is white (4095)',
+              frame(), [4095])
+        qt.step(1500 * 1000 * 1000)
+        check('picture-alt= after picture-period=1s is black (0)',
+              frame(), [0])
+    finally:
+        qt.close()
+        shutil.rmtree(d, ignore_errors=True)
+
+
 IFE, DCE, IPE = 0xF0C70000, 0xF0C20000, 0xF0C30000
 
 
@@ -13654,6 +13698,7 @@ def run(args, tmp):
         test_pixels(qt)
     finally:
         qt.close()
+    test_sie_picture(args.qemu)
 
     qt = QTest(args.qemu, 'nt98566')
     try:

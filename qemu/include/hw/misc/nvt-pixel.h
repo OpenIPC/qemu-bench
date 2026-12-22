@@ -18,6 +18,22 @@ void nvt_pixel_pattern_line(uint16_t *out, uint32_t width, uint32_t height,
                             uint32_t y, uint32_t frame);
 
 /*
+ * A still scene for picture= (an 8-bit P6 PPM, maxval up to 255, header
+ * comments allowed), kept as RGB bytes.  nvt_pixel_scene_line() samples it
+ * into RGGB Bayer at the capture's size, nearest pixel, as the test
+ * pattern above.
+ */
+typedef struct NvtPixelScene {
+    uint32_t w, h;
+    uint8_t *rgb;               /* w * h * 3 */
+} NvtPixelScene;
+
+bool nvt_pixel_scene_load(const char *path, NvtPixelScene *s, Error **errp);
+void nvt_pixel_scene_free(NvtPixelScene *s);
+void nvt_pixel_scene_line(const NvtPixelScene *s, uint16_t *out,
+                          uint32_t width, uint32_t height, uint32_t y);
+
+/*
  * Pack / unpack n 12-bit samples at 'bits' (8, 10, 12 or 16) a sample,
  * little-endian, scaled to the depth's range.
  */
