@@ -87,7 +87,7 @@ appended DTB.
 | `0x21100000` | EV300L / AV100: SPI0 (boot NOR), the old SPI0 register set plus `+0x20` RTIM and `+0x24` WORK_MODE | `ak-spi`, `ak-spinor` |
 | `0x201A8000` / `0x58000000` | AV100: second L2 buffer controller / its SRAM (`l2-buffer_1`, interrupt 25; disabled on the single-sensor boards) | unimplemented (reads 0) |
 | `0x20400000` / `0x20500000` | AV100: MIPI0 / MIPI1 receiver (the GPIO node's second and third `reg`) | `ak-mipi` storage / unimplemented |
-| `0x21200000`--`0x21500000` | AV100: VI/ISP (`0x21200000`), NPU/CNN (`0x21300000`), video encoder (`0x21400000`), encoder bridge (`0x21500000`) | the `ak-apb` catch-all (reads 0) |
+| `0x21200000`--`0x21500000` | EV300L / AV100: VI/ISP (`0x21200000`), NPU/CNN (`0x21300000`), video encoder (`0x21400000`, interrupt 2), encoder bridge (`0x21500000`) | EV300L: the encoder `ingenic-avpu` (gen 2, `regmode`), the bridge storage; the rest, and the AV100's, the `ak-apb` catch-all (reads 0) |
 | `0x48000000` | L2 memory, 8 KiB, mirrored over 64 KiB | `ak-l2` |
 | `0x80000000` | DDR (64 MiB; 128 MiB on `ak3919*`, `ak3918av100x`) | RAM |
 
@@ -241,9 +241,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   at boot) until a buffer is enabled.
 - **GPIO** inputs read 1 (pull-ups): "upgrade button not pressed", "no SD
   card". With 0 there, the EV300 U-Boot goes to SD update.
-- **I2C**: two layouts. EV200/EV300 (CMD1 + DATA at `+0x20`, done = CTRL bit
-  4, polled with no timeout) and EV330 (`ak3790d-i2c`, address at `+0x08`,
-  data at `+0x10`, done = bit 13, NAK = bit 27). Absent sensors read 0xFF.
+- **I2C**: three layouts. EV200/EV300 (CMD1 + DATA at `+0x20`, done = CTRL bit
+  4, polled with no timeout), EV330 (`ak3790d-i2c`, address at `+0x08`,
+  data at `+0x10`, done = bit 13, NAK = bit 27) and EV300L / AV100 (the
+  vendor `ak_i2c.ko`: address at `+0x14`, data at `+0x24`, status at `+0x0C`
+  with done = bit 13 and NAK = bit 14). Absent sensors read 0xFF. The
+  EV300L / AV100 controller drives the bus as wires: every device at the
+  address sees a message and a read is their bytes ANDed, where QEMU's
+  transfers reach only the first; two SC1346 at 0x30 (the V380 dual-lens
+  board) are written together by the vendor driver.
 - **Ethernet** is a Synopsys GMAC under a synopGMAC-derived driver (SDK
   `drivers/net/ethernet/ak-ethernet`; on EV330 the `ak_eth.ko` module from
   the APP partition). It is the `xm-dwmac` model Xiongmai and Goke use,
@@ -331,6 +337,32 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   snapshots run on it; `qemu/tests/test-ak-allegro.py` plays the library
   under qtest. Not modelled: the reset pulses at `+0x8010` and the clock
   gate at `+0x8020` (registers only), SYSCTRL's encoder reset.
+- **EV300L video encoder** (`ingenic-avpu` gen 2 with `regmode`, at
+  `0x21400000`, interrupt 2): the same Allegro core in the T41's layout
+  (common page, then a page per core; Enc1 / Enc2 at `+0` / `+0x800` of
+  a page, start `+0x18`, busy `+0x1C` bit 1, done on interrupt bits 2c /
+  2c + 1), but driven in register mode by the vendor `ak_venc_adapter.ko`,
+  which runs Allegro's control software in the kernel ("AKV AV100 Encoder
+  Lib V1.0.31"). The driver builds gen 2's 4 KiB entry in memory and
+  copies its words into the page, entry word x at page `+0x40 + x`, then
+  writes 1 to the start of either half; it reads the slice status back at
+  page `+0x600` and the entropy status / bytes at `+0xE00` / `+0xE04`.
+  The model copies the page at each start and codes it as a one-entry
+  list. One video core (page `0x1000`) and the JPEG core after it (page
+  `0x2000`, gen 2's JPEG registers). The scheduler fails ("pScheduler can
+  not be initialized") unless ID3 (`+0x0C`) reads `0xE2BF9BBC` (`id3`).
+  For HEVC the library starts Enc1 alone with the stream buffer (W8 bit
+  11) and keeps its VPS / SPS / PPS out of that buffer, so the model goes
+  by its slice headers: SAO on for luma only (`sao_luma_only`), with the
+  gen 2 defaults otherwise (default scaling lists, TMVP, one level of
+  transform split, a quantization group per CTB). The bridge at
+  `0x21500000` is storage: frames from the ISP reach the encoder through
+  it only once the EV300L's VI is modelled. Checked by coding a moving
+  test pattern through `libmpi_venc`'s user-buffer path
+  (`ak_venc_encode_frame`) at 192x112: the library's HEVC stream decodes
+  with ffmpeg to exactly the model's reconstruction, 20 pictures, and its
+  JPEGs decode too. At 128x96 the library itself stops after six pictures
+  ("the size of input stream buffer should not be smaller than ...").
 - **ISP2** (`ak-isp`, EV200 and AK3918EV300): the frames of the ISP2 as
   OpenIPC's kernel drives it through the SDK-derived `ak39_isp2.c` -- on
   EV200 from `ak-cam`, on EV300 from the soc_camera host `ak_camera.c` --
@@ -489,6 +521,47 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     `irCutPin1` 42 alone holds the filter out at night). With
     `--ircut-gpios 42:41` it checks the bridge: `irCutPin1/2`, and the
     search's pair pulse. CI runs both.
+- **The AK3918EV300L / AV100 camera input** (`ak-isp` with `aspen`, the
+  vendor `ak_isp.ko` of the EV300L, isp_drv_lib V0.2.30). Sensors come from
+  `sensors=NAME@ADDR:RESET;...` on I2C 0, each with its active-low reset on a
+  GPIO; the first is the VI's input 0. The model takes the driver's frame
+  protocol as it runs here (the comment above `AK_ISP_PREGS` in
+  `hw/misc/ak-isp.c` has the registers): continuous capture (GEN_CTRL bit
+  13) or one frame per capture start, the slot each channel writes reported
+  at the target line (STATUS 16, slot ids 23:18) and the frame end after
+  (bit 0), the slot's bit in `0x404` cleared when it is filled, channels on by
+  `0x408` / `0x410` bit 29. Frames need the MIPI receiver enabled and
+  streaming. The picture is the test pattern at the channel's size; the
+  table's input crop, gamma, white balance, YUV effect and statistics are not
+  read on this part, so the vendor AE swings the exposure frame to frame.
+  - **Two SC1346 behind a MIPI switch**, the V380 dual-lens board
+    (OpenIPC/firmware#3312, `hwname=EV3L_V2`):
+    `sensors=sc1346@0x30:19;sc1346@0x30:18`. Both answer at 0x30 out of
+    reset: the vendor driver (`multi_cis_switch=1`, `addr0=0x32 addr1=0x31`)
+    brings each up at 0x30 while it holds the other in reset and moves it
+    with the SC1346's address register (0x3004), and on the generic tree it
+    probes both nodes there too. GPIO 17 (`cis0-switch-sel-gpio`) is wired
+    to the switch: low the first sensor's lanes, high the second's, taken
+    as low until the kernel drives it (a pull-down; not measured). The
+    second sensor's bars run the other way, so a frame names its lens;
+    `qom-get /machine/isp lens-frames0` / `lens-frames1` count them. A
+    sensor held in reset leaves the bus, so the one being moved can take
+    the other's address.
+  - **What it shows.** With the switch tree and the stock module options,
+    `libplat_vi` alternates the two only when both devices are opened with
+    `interf_mode = VI_INTF_DUAL_MIPI_2` (the kernel logs `set_dual_mode
+    dual:1`): one-shot captures, GPIO 17 flipping between frames, both
+    inputs about 19 fps. With `interf_mode` 0 the switch is never driven
+    and the second input never captures; whether the first does depends
+    on the order the two are started (opened one after the other, it
+    completes two frames and stops; opened as majestic opens them, it
+    runs). On the camera neither delivers: both sensors are FSYNC slaves
+    (0x3222 = 2), and only the dual path reprograms PWM0 (timer 0, SYSCTRL
+    0xB4 / 0xB8) from `ak_pwm_char`'s default to the capture trigger. The
+    model does not gate slave sensors on that trigger. On the generic tree, with both sensors bound
+    and only input 0 streaming, capture is continuous and runs at 25 fps;
+    streaming input 1 there oopses in `mipi_csi_rx_init` (this part's
+    `ak_isp` maps no second receiver).
 - **The AK3918EV300 camera input** is the HeimVision PE3020-W's
   (`ak3918ev300-heimvision-pe3020w.dts`, OpenIPC/builder#234): the JX-F37
   on I2C 0 at 0x40, its active-low reset on GPIO 79. The sensor model
@@ -740,13 +813,16 @@ works end to end (OpenIPC/majestic#418):
 The MCI's L2 DMA data path, the ISP's image processing and all but its AE
 statistics (EV200's and AK3918EV300's frames and AE statistics are
 `ak-isp`; the other parts' ISP is storage), the EV330 video encoder
-(EV200's is `ak-h8290`, EV300's `ingenic-avpu`), the codec's analog side
+(EV200's is `ak-h8290`, EV300's and EV300L's `ingenic-avpu`), the codec's analog side
 and the audio codec on the parts other than the EV200 and the AK3918EV300.
-Only the EV200 and the AK3918EV300 have a sensor on I2C
-(`sc1345` / `jxf37` by default). On the AV100 the second MIPI/CSI
-input, the NPU (`0x21300000`) and the video pipe (`0x212`--`0x215`) are the
-`ak-apb` catch-all (reads 0): the vendor modules probe and map them but no
-frames flow. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
+The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
+`jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the
+EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
+`0x20400000` are `ak-isp` (`aspen`, below), and on the EV300L the encoder at
+`0x21400000` is `ingenic-avpu` in register mode; the AV100's second MIPI/CSI
+input, the NPU (`0x21300000`) and the rest of the video pipe (`0x213`--`0x215`)
+are the `ak-apb` catch-all (reads 0). The AV130 keeps the catch-all for its
+VI too. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
 unmodelled; the single-sensor boards' device trees disable it.
 
 The third MCI (`mmc2` at `0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is

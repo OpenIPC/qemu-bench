@@ -64,6 +64,10 @@ struct HisiSmartSensState {
     bool     exp_rows;     /* 0x3E00-02 counts rows, not half rows */
     uint16_t gain_hcg;     /* the SC465SL's gains: its HCG factor, 1/1024 */
     uint8_t reg_801e;  /* SC2336P/SC2337P variant register */
+    bool    addr_reg;  /* 0x3004 moves the part on the bus (the SC1346) */
+    uint8_t strap;     /* the address its SID pin gives it, at realize */
+    bool    held;      /* reset-n low: no acknowledge, registers lost */
+    bool    noclk;     /* mclk low: no acknowledge, registers kept */
     uint8_t bus;       /* board bus number (XM_REGTRACE) */
 
     /* I2C state */
@@ -121,13 +125,40 @@ static void hisi_smartsens_reset_regs(HisiSmartSensState *s)
     /* the line length a mode's init table leaves at its reset value */
     s->regs[0x320C - SS_REG_BASE] = s->hts >> 8;
     s->regs[0x320D - SS_REG_BASE] = s->hts & 0xFF;
+    if (s->addr_reg) {
+        s->regs[0x3004 - SS_REG_BASE] = s->strap << 1;
+    }
     memcpy(s->applied, s->regs, sizeof(s->applied));
+}
+
+/*
+ * Back to the part's power-on state: the registers, the stream and, on a
+ * part that can move (addr-reg), the SID pin's address.  The AnyCloud39
+ * AV130 SDK's SC1346 driver relies on the last: its init writes 0x0103 = 1
+ * and then talks to the part at 0x30 again before moving it with 0x3004.
+ */
+static void hisi_smartsens_power_on(HisiSmartSensState *s)
+{
+    s->reg_ptr = 0;
+    s->cur_reg = 0;
+    memset(s->reg_buf, 0, sizeof(s->reg_buf));
+    s->streaming = false;
+    sensor_sync_reset(&s->sync);
+    hisi_smartsens_reset_regs(s);
+    if (s->addr_reg && s->strap &&
+        I2C_SLAVE(s)->address != s->strap) {
+        i2c_slave_set_address(I2C_SLAVE(s), s->strap);
+    }
 }
 
 static int hisi_smartsens_event(I2CSlave *i2c, enum i2c_event event)
 {
     HisiSmartSensState *s = HISI_SMARTSENS(i2c);
 
+    if ((s->held || s->noclk) &&
+        (event == I2C_START_SEND || event == I2C_START_RECV)) {
+        return -1;              /* in reset, or no clock: no acknowledge */
+    }
     switch (event) {
     case I2C_START_SEND:
         s->reg_ptr = 0;
@@ -155,6 +186,22 @@ static int hisi_smartsens_send(I2CSlave *i2c, uint8_t data)
         sensor_sync_write(&s->sync, addr, data);
         if (addr == 0x0100) {
             s->streaming = data & 1;
+        } else if (addr == 0x0103 && (data & 1) && s->addr_reg) {
+            /* software reset: what reset-n does, address included */
+            hisi_smartsens_power_on(s);
+            return 0;
+        } else if (addr == 0x3004 && s->addr_reg) {
+            /*
+             * The 8-bit address: the part answers at data / 2 from the
+             * next transfer on (the SDK's SC1346 driver writes the
+             * new 7-bit address times two, then reads 0x3004 back at the
+             * new address).
+             */
+            s->regs[addr - SS_REG_BASE] = data;
+            s->applied[addr - SS_REG_BASE] = data;
+            if (data >> 1) {
+                i2c_slave_set_address(i2c, data >> 1);
+            }
         } else if (addr >= SS_REG_BASE &&
                    addr < SS_REG_BASE + SS_REG_COUNT) {
             if (s->streaming && ss_mode_reg(addr) &&
@@ -412,11 +459,30 @@ static void hisi_smartsens_get_exposure(Object *obj, Visitor *v,
     visit_type_uint64(v, name, &e, errp);
 }
 
+static void hisi_smartsens_set_reset_n(void *opaque, int n, int level);
+
+/*
+ * The master clock, where a board wires it to a switchable SoC clock: an
+ * SC1346 without one does not answer on I2C, which is how the V380
+ * dual-lens camera's stock sensor probe tells its lenses apart (one clock
+ * off at a time, then a probe at 0x30; OpenIPC/firmware#3312).  Unwired,
+ * the part is clocked.
+ */
+static void hisi_smartsens_set_mclk(void *opaque, int n, int level)
+{
+    HisiSmartSensState *s = opaque;
+
+    s->noclk = !level;
+}
+
 static void hisi_smartsens_init(Object *obj)
 {
     HisiSmartSensState *s = HISI_SMARTSENS(obj);
 
     sensor_sync_add_properties(obj, &s->sync);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_reset_n,
+                            "reset-n", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_mclk, "mclk", 1);
     object_property_add(obj, "lines", "uint32", smartsens_get_applied, NULL,
                         NULL, NULL);
     object_property_add(obj, "vts", "uint32", smartsens_get_applied, NULL,
@@ -431,6 +497,7 @@ static void hisi_smartsens_realize(DeviceState *dev, Error **errp)
 
     snprintf(s->name, sizeof(s->name), "smartsens-%02x%02x", s->id_high,
              s->id_low);
+    s->strap = I2C_SLAVE(dev)->address;
     s->sync.name = s->name;
 }
 
@@ -438,12 +505,44 @@ static void hisi_smartsens_reset(DeviceState *dev)
 {
     HisiSmartSensState *s = HISI_SMARTSENS(dev);
 
-    s->reg_ptr = 0;
-    s->cur_reg = 0;
-    memset(s->reg_buf, 0, sizeof(s->reg_buf));
-    s->streaming = false;
-    sensor_sync_reset(&s->sync);
-    hisi_smartsens_reset_regs(s);
+    s->held = false;
+    hisi_smartsens_power_on(s);
+}
+
+/*
+ * RESETB, active low, where a board wires it: held low the part answers
+ * nothing (a read sees the bus's 0xFF); released, it comes back as at
+ * power-on.  Two SC1346 behind the AK3918EV300L's MIPI switch each have
+ * one (GPIO 19 and 18 in the V380's device tree, OpenIPC/firmware#3312).
+ */
+static void hisi_smartsens_set_reset_n(void *opaque, int n, int level)
+{
+    HisiSmartSensState *s = opaque;
+    bool held = !level;
+
+    /*
+     * Edges only: the GPIO block drives every pad again after each
+     * register write, and a part moved with 0x3004 keeps its address
+     * while its reset stays high (the switch on GPIO 17 flips between
+     * every pair of frames).
+     */
+    if (held == s->held) {
+        return;
+    }
+    s->held = held;
+    if (held) {
+        hisi_smartsens_power_on(s);
+    }
+    /*
+     * A part in reset does not drive the bus.  QEMU fails a transfer that
+     * any device at the address refuses, so a held part leaves the bus
+     * (an address no 7-bit transfer names) and comes back at its strap:
+     * the vendor driver moves one SC1346 onto the other's address while
+     * the other is held, and silicon answers it.
+     */
+    if (s->strap) {
+        i2c_slave_set_address(I2C_SLAVE(s), s->held ? 0xFF : s->strap);
+    }
 }
 
 /* a stream from before applied[] (version 1): the frame uses what was
@@ -475,6 +574,8 @@ static const Property hisi_smartsens_props[] = {
     /* not 0: the SC465SL's gain registers, with this HCG factor (1/1024) */
     DEFINE_PROP_UINT16("gain-hcg", HisiSmartSensState, gain_hcg, 0),
     DEFINE_PROP_UINT8("reg_801e", HisiSmartSensState, reg_801e, 0xff),
+    /* 0x3004 holds the bus address, and 0x0103 resets it (the SC1346) */
+    DEFINE_PROP_BOOL("addr-reg", HisiSmartSensState, addr_reg, false),
     /* the board's bus number, for the XM_REGTRACE log only */
     DEFINE_PROP_UINT8("bus",     HisiSmartSensState, bus,     0x00),
 };
@@ -482,7 +583,7 @@ static const Property hisi_smartsens_props[] = {
 /* What the guest programmed: the register file and the address pointer. */
 static const VMStateDescription vmstate_hisi_smartsens = {
     .name = TYPE_HISI_SMARTSENS,
-    .version_id = 3,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = hisi_smartsens_post_load,
     .fields = (const VMStateField[]) {
@@ -499,13 +600,19 @@ static const VMStateDescription vmstate_hisi_smartsens = {
         VMSTATE_UINT32_V(sync.violations, HisiSmartSensState, 2),
         VMSTATE_UINT32_V(sync.latches, HisiSmartSensState, 3),
         VMSTATE_UINT32_V(sync.late_latch, HisiSmartSensState, 3),
+        VMSTATE_BOOL_V(held, HisiSmartSensState, 4),
+        VMSTATE_UINT8_V(strap, HisiSmartSensState, 4),
+        VMSTATE_BOOL_V(noclk, HisiSmartSensState, 5),
         VMSTATE_END_OF_LIST()
     }
 };
 
+/* A part in reset or without its clock sends nothing, whatever it was told */
 static bool smartsens_streaming(Object *sensor)
 {
-    return HISI_SMARTSENS(sensor)->streaming;
+    HisiSmartSensState *s = HISI_SMARTSENS(sensor);
+
+    return s->streaming && !s->held && !s->noclk;
 }
 
 static void hisi_smartsens_class_init(ObjectClass *klass, const void *data)

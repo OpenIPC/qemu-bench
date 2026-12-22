@@ -206,6 +206,7 @@
 #include "qom/object.h"
 #include "system/dma.h"
 #include "system/address-spaces.h"
+#include "hw/misc/xm-regtrace.h"
 
 #define TYPE_AK_ISP "ak-isp"
 OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
@@ -235,7 +236,69 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
 #define   UPDATE_LOAD       0x7u
 #define   UPDATE_MIPI       0xFF000000u   /* EV300 */
 
-#define TBL_MAX             3540
+/*
+ * aspen=on: the AK3918EV300L / AV100 ISP (vi0 at 0x21200000, its vendor
+ * ak_isp.ko, isp_drv_lib V0.2.30), and the MIPI CSI-2 receiver at
+ * 0x20400000 as a second MMIO region.  What it adds to the ISP2 contract
+ * above, read from that module and checked against it running here:
+ *
+ *   GEN_CTRL  bit 20 capture; bit 13 continuous (clear: one frame each
+ *             time bit 20 is written, which the core then clears); bit 17
+ *             the input of a dual-sensor host
+ *   STATUS    bit 16 the frame reached the target line, when the driver
+ *             reads which slot each channel is writing (23:22 main, 21:20
+ *             sub, 19:18 channel 3), then bit 0 frame end with 1 / 2 the
+ *             main / sub done; bit 15 a table load finished (polled)
+ *   0x1C      bits 2..0 load the table and clear themselves; 22:10 the
+ *             target line, kept
+ *   0x404     the slots armed: main 4..7, sub 12..15, channel 3 20..23; the
+ *             core clears a slot's bit when it has filled it, and the driver
+ *             counts a frame whose bit is still set as not done
+ *   0x408 / 0x410 / 0x418  bit 29: main / sub / channel 3 written (the
+ *             driver sets it as it configures the channel: 0x04000000 off,
+ *             0x24000000 on)
+ *   table     block 5 at 0xE28 (the slot 0 addresses, words 25..30 as on
+ *             EV300); the main / sub output size at 0x140 / 0x14C as
+ *             (w - 1) | (h - 1) << 16
+ *
+ * The MIPI receiver: +0x04 block enable, +0x100 1 = stream on, +0x104 the
+ * controller state (bit 31 running), +0x40 bit 9 the reset done the error
+ * recovery waits for without a timeout, +0x48 / +0x58 error status (write 1
+ * to clear).  Frames need it enabled and streaming.
+ *
+ * Two sensors behind a MIPI switch (ak_isp multi_cis_switch=1: the
+ * AK3918EV300L V380 dual-lens board, OpenIPC/firmware#3312) share that one
+ * receiver; the board's switch, on "switch-sel" (GPIO 17 in its device
+ * tree), picks whose lanes reach it: low "sensor", high "sensor1".  The
+ * core then runs one frame per capture start, from whichever sensor the
+ * switch selects at that moment.  The second sensor's bars run the other
+ * way, so a frame says which lens it came from (QOM "lens-frames0" /
+ * "lens-frames1" count them).
+ */
+#define AK_ISP_PREGS        (0x80 / 4)    /* aspen 0x400..0x47C */
+#define REG_PP_BUF_EN       0x404
+#define REG_PP_MAIN_CFG     0x408
+#define REG_PP_SUB_CFG      0x410
+#define   PP_CHN_ON         (1u << 29)
+#define GEN_CONTINUOUS      (1u << 13)
+#define ST_TABLE_LOADED     (1u << 15)
+#define ST_TARGET_LINE      (1u << 16)
+#define ST_ID_MASK          (0x3Fu << 18)
+#define UPDATE_KEEP_A       (0x1FFFu << 10)
+#define AK_MIPI_SIZE        0x1000
+#define AK_MIPI_NREGS       (0x200 / 4)
+#define MIPI_ENABLE         0x04
+#define MIPI_RESET          0x40
+#define   MIPI_RESET_DONE   (1u << 9)
+#define MIPI_ERR1           0x48
+#define MIPI_ERR2           0x58
+#define MIPI_STREAM         0x100
+#define MIPI_STATE          0x104
+#define TBL_A_MAIN_SIZE     0x140
+#define TBL_A_SUB_SIZE      0x14C
+
+#define TBL_MAX             0x1198        /* aspen; EV300 3540 */
+#define TBL_MAX_V6          3540          /* what versions 2..6 carry */
 #define MAX_W               4096
 #define MAX_H               4096
 
@@ -252,6 +315,12 @@ typedef struct AkIspLayout {
     uint32_t st_w1c;            /* STATUS bits a 1 clears */
     uint32_t irq_mask;          /* interrupt-enable bits that are enables */
 } AkIspLayout;
+
+/* the slot ids are state, and so is ISP_UNDER_WORKING (14) */
+static const AkIspLayout ak_isp_aspen = {
+    .tbl_size = TBL_MAX, .blk5 = 0xE28,
+    .st_w1c = ~(ST_ID_MASK | ST_UNDER_WORKING), .irq_mask = 0xFFFFFFFF,
+};
 
 static const AkIspLayout ak_isp_ev200 = {
     .tbl_size = 3424, .blk4 = 3152, .blk5 = 3292,
@@ -292,6 +361,18 @@ struct AkIspState {
      * waits 200 ms for that bit to clear.
      */
     bool stuck_busy;
+
+    /* aspen (above) */
+    bool aspen;
+    uint32_t pregs[AK_ISP_PREGS];
+    MemoryRegion mipi_mem;
+    uint32_t mipi[AK_MIPI_NREGS];
+    DeviceState *sensor0;       /* "sensor", kept while s->sensor is the lens */
+    DeviceState *sensor1;
+    bool sel;                   /* switch-sel: the second sensor's lanes */
+    uint32_t lens;              /* the lens of the frame in progress */
+    uint32_t lens_frames[2];
+    bool in_frame;              /* the target line is reported, the end not */
 
     /* "light", the scene's, in percent (above); set while the guest runs */
     uint32_t light;
@@ -371,6 +452,9 @@ static uint32_t rev4(uint32_t v)
 
 static uint32_t main_enables(AkIspState *s)
 {
+    if (s->aspen) {
+        return (s->pregs[(REG_PP_BUF_EN - 0x400) / 4] >> 4) & 0xF;
+    }
     if (s->ev300) {
         return rev4((s->regs[REG_INTEN / 4] >> INTEN_MAIN_SHIFT) & 0xF);
     }
@@ -379,6 +463,9 @@ static uint32_t main_enables(AkIspState *s)
 
 static uint32_t sub_enables(AkIspState *s)
 {
+    if (s->aspen) {
+        return (s->pregs[(REG_PP_BUF_EN - 0x400) / 4] >> 12) & 0xF;
+    }
     if (s->ev300) {
         return rev4((s->regs[REG_INTEN / 4] >> INTEN_SUB_SHIFT) & 0xF);
     }
@@ -410,6 +497,14 @@ static void buffer_planes(AkIspState *s, unsigned buf, bool sub,
 static void channel_size(AkIspState *s, bool sub, uint32_t *w, uint32_t *h)
 {
     uint32_t bits = s->l->dst_bits;
+
+    if (s->aspen) {
+        uint32_t v = tbl_word(s, sub ? TBL_A_SUB_SIZE : TBL_A_MAIN_SIZE);
+
+        *w = v ? (v & 0xFFF) + 1 : 0;
+        *h = v ? ((v >> 16) & 0xFFF) + 1 : 0;
+        return;
+    }
     uint32_t v = tbl_word(s, s->l->blk4 +
                              (sub ? s->l->sub_dst : s->l->main_dst) * 4);
 
@@ -432,7 +527,7 @@ static bool sensor_frame(AkIspState *s, uint32_t *fw, uint32_t *fh)
         e.height) {
         *fw = e.width;
         *fh = e.height;
-    } else if (s->ev300) {
+    } else if (s->ev300 || s->aspen) {
         if (!s->warned_sensor) {
             qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: capture is on and the "
                           "sensor sends no frames (not set up, or held in "
@@ -540,7 +635,7 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
         source_next(s);
     }
     for (uint32_t x = 0; x < fw; x++) {
-        s->bar_of[x] = x * 8 / fw;
+        s->bar_of[x] = s->lens ? 7 - x * 8 / fw : x * 8 / fw;
         s->ramp_of[x] = 16 + x * 219 / fw;
         s->cell_on[x] = (s->frames >> (15 - x * 16 / fw)) & 1;
     }
@@ -644,6 +739,11 @@ static bool ak_isp_gamma(AkIspState *s, uint16_t lut[129])
     uint32_t off = (s->ev300 ? 272 : 236) + 208 + 512;
     bool any = false;
 
+    /* the EV300L table's layout past the buffers is not read: no gamma */
+    if (s->aspen) {
+        return false;
+    }
+
     lut[0] = 0;
     for (int i = 1; i < 129; i++) {
         lut[i] = (tbl_word(s, off + (i - 1) * 4) >> 10) & 0x3FF;
@@ -708,6 +808,9 @@ static void ak_isp_light_frame(AkIspState *s)
  */
 static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
 {
+    if (s->aspen) {
+        return;                 /* nor the YUV effect */
+    }
     uint32_t blk3 = s->l->blk4 - 168;
     uint32_t w40 = tbl_word(s, blk3 + 40 * 4), w41 = tbl_word(s, blk3 + 41 * 4);
     int ya = w40 & 0xFF, yb = (int8_t)(w40 >> 8);
@@ -807,6 +910,11 @@ static void ak_isp_wb_frame(AkIspState *s)
         { 0.257, 0.504, 0.098 }, { -0.148, -0.291, 0.439 },
         { 0.439, -0.368, -0.071 },
     };
+
+    if (s->aspen) {
+        s->wb_on = false;       /* nor the white balance */
+        return;
+    }
     uint32_t w22 = tbl_word(s, s->l->blk5 + 22 * 4);
     uint32_t w23 = tbl_word(s, s->l->blk5 + 23 * 4);
     uint32_t g[3] = { w22 & 0xFFF, (w22 >> 16) & 0xFFF, w23 & 0xFFF };
@@ -1119,6 +1227,13 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
     uint32_t cut0 = tbl_word(s, 0), cut1 = tbl_word(s, 4);
     uint32_t cx = cut0 & 0x1FFF, cy = (cut0 >> 16) & 0x1FFF;
     uint32_t cw = cut1 & 0x1FFF, ch = (cut1 >> 16) & 0x1FFF;
+
+    if (s->aspen) {
+        /* the sensor's whole frame: the input crop's packing is not read */
+        cx = cy = 0;
+        cw = fw;
+        ch = fh;
+    }
     /*
      * HFILP_EN / VFILP_EN (ak_isp_set_flip_mirror): the picture is
      * mirrored and / or flipped. Applied here to the crop window as it is
@@ -1191,6 +1306,11 @@ static void write_picture(AkIspState *s, const AkIspPlanes *p, bool nv12,
 /* Frame control byte @ch: whether that channel writes this frame */
 static bool channel_on(AkIspState *s, unsigned ch)
 {
+    if (s->aspen) {
+        hwaddr r = ch ? REG_PP_SUB_CFG : REG_PP_MAIN_CFG;
+
+        return s->pregs[(r - 0x400) / 4] & PP_CHN_ON;
+    }
     uint32_t b = (tbl_word(s, s->l->blk4 + s->l->frame_ctrl * 4) >> (8 * ch))
                  & 0xFF;
 
@@ -1222,7 +1342,7 @@ static bool write_channel(AkIspState *s, unsigned buf, bool sub,
                       "larger than modelled\n", sub ? "sub" : "main", w, h);
         return false;
     }
-    if (!(cut1 & 0x1FFF) || !((cut1 >> 16) & 0x1FFF)) {
+    if (!s->aspen && (!(cut1 & 0x1FFF) || !((cut1 >> 16) & 0x1FFF))) {
         if (!s->warned_crop) {
             qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: the crop window is "
                           "empty (block 1 word 1 = 0x%08x): nothing is "
@@ -1232,8 +1352,8 @@ static bool write_channel(AkIspState *s, unsigned buf, bool sub,
         return false;
     }
     buffer_planes(s, buf, sub, &p);
-    write_picture(s, &p, s->regs[REG_GEN_CTRL / 4] &
-                         (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE),
+    write_picture(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
+                         (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
                   w, h, fw, fh);
     return true;
 }
@@ -1288,7 +1408,7 @@ static void ak_isp_frame(void *opaque)
      * V3089-V2 stalled the ISP until a reboot; the stock libplat_vi refuses
      * a sub channel wider than 640).
      */
-    if (!s->ev300 && (sub_enables(s) & (1u << s->cur)) &&
+    if (!s->ev300 && !s->aspen && (sub_enables(s) & (1u << s->cur)) &&
         channel_on(s, 1)) {
         uint32_t sw, sh;
 
@@ -1332,12 +1452,148 @@ static void ak_isp_frame(void *opaque)
     ak_isp_update_irq(s);
 }
 
+/* The lens whose lanes reach the receiver: the switch picks it */
+static DeviceState *aspen_lens(AkIspState *s, uint32_t *lens)
+{
+    *lens = s->sensor1 && s->sel ? 1 : 0;
+    return *lens ? s->sensor1 : s->sensor0;
+}
+
+static bool aspen_mipi_on(AkIspState *s)
+{
+    return (s->mipi[MIPI_ENABLE / 4] & 1) && s->mipi[MIPI_STREAM / 4] == 1;
+}
+
+/* The selected sensor's frame period, as its registers set it */
+static int64_t aspen_frame_ns(AkIspState *s)
+{
+    int64_t ns = s->sensor ? image_sensor_frame_ns(OBJECT(s->sensor)) : 0;
+
+    return ns > 0 ? ns : frame_ns(s);
+}
+
+/*
+ * A frame in two steps, as the driver takes it: at the target line the
+ * slot each channel writes (STATUS 23:18, bit 16), at the end the picture
+ * in that slot, its 0x404 bit cleared and bit 0.  In one-shot mode the
+ * core then stops (GEN_CTRL bit 20 clear) until the next capture start.
+ */
+static void ak_isp_aspen_frame(void *opaque)
+{
+    AkIspState *s = opaque;
+    uint32_t *st = &s->regs[REG_STATUS / 4];
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    uint32_t fw, fh, done = 0;
+    int n;
+
+    if (!(s->regs[REG_GEN_CTRL / 4] & GEN_ISP_ENABLE)) {
+        s->in_frame = false;
+        return;
+    }
+    if (!s->in_frame) {
+        s->sensor = aspen_lens(s, &s->lens);
+        /* the registers written for this frame take effect at its start */
+        if (s->sensor) {
+            image_sensor_frame_start(OBJECT(s->sensor));
+        }
+        if (!s->sensor || !aspen_mipi_on(s) ||
+            !image_sensor_streaming(OBJECT(s->sensor)) ||
+            !sensor_frame(s, &fw, &fh)) {
+            /* nothing on the lanes: look again a frame later */
+            timer_mod(s->timer, now + frame_ns(s));
+            return;
+        }
+        n = main_enables(s) & (1u << s->cur) ? (int)s->cur
+                                              : next_enabled(main_enables(s),
+                                                             s->cur);
+        if (n < 0) {
+            /* no slot armed: this frame is dropped */
+            timer_mod(s->timer, now + aspen_frame_ns(s));
+            return;
+        }
+        s->cur = n;
+        *st = (*st & ~ST_ID_MASK) | ST_TARGET_LINE |
+              (s->cur << ST_MAIN_ID_SHIFT) | (s->cur << ST_SUB_ID_SHIFT) |
+              (s->cur << 18);
+        s->in_frame = true;
+        ak_isp_update_irq(s);
+        timer_mod(s->timer, now + aspen_frame_ns(s) / 8);
+        return;
+    }
+    s->in_frame = false;
+    /*
+     * A lens reset or unclocked since the target line sends the rest of no
+     * frame: no frame end, and the core looks for one again a frame later.
+     */
+    if (!image_sensor_streaming(OBJECT(s->sensor))) {
+        timer_mod(s->timer, now + frame_ns(s));
+        return;
+    }
+    if (sensor_frame(s, &fw, &fh)) {
+        pattern_prepare(s, fw);
+        ak_isp_light_frame(s);
+        ak_isp_wb_frame(s);
+        if ((main_enables(s) & (1u << s->cur)) &&
+            write_channel(s, s->cur, false, fw, fh)) {
+            done |= ST_MAIN_DONE;
+            s->pregs[(REG_PP_BUF_EN - 0x400) / 4] &= ~(1u << (4 + s->cur));
+        }
+        if ((sub_enables(s) & (1u << s->cur)) &&
+            write_channel(s, s->cur, true, fw, fh)) {
+            done |= ST_SUB_DONE;
+            s->pregs[(REG_PP_BUF_EN - 0x400) / 4] &= ~(1u << (12 + s->cur));
+        }
+    }
+    s->frames++;
+    s->lens_frames[s->lens]++;
+    *st |= done | ST_FRAME_ALL_DONE;
+    if (s->regs[REG_GEN_CTRL / 4] & GEN_CONTINUOUS) {
+        n = next_enabled(main_enables(s), s->cur);
+        if (n >= 0) {
+            s->cur = n;
+        }
+        timer_mod(s->timer, now + aspen_frame_ns(s) * 7 / 8);
+    } else {
+        s->regs[REG_GEN_CTRL / 4] &= ~GEN_ISP_ENABLE;
+    }
+    ak_isp_update_irq(s);
+}
+
+/* GEN_CTRL bit 20: capture, or in one-shot mode one frame */
+static void ak_isp_aspen_start(AkIspState *s, uint32_t old, uint32_t val)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+    if (!(val & GEN_ISP_ENABLE)) {
+        timer_del(s->timer);
+        s->in_frame = false;
+        return;
+    }
+    if ((old & GEN_ISP_ENABLE) && (val & GEN_CONTINUOUS)) {
+        return;
+    }
+    if (timer_pending(s->timer)) {
+        return;
+    }
+    if (val & GEN_CONTINUOUS) {
+        int n = next_enabled(main_enables(s), 3);
+
+        s->cur = n < 0 ? 0 : n;
+    }
+    s->warned_sensor = false;
+    /* the next frame the sensor starts */
+    timer_mod(s->timer, now + aspen_frame_ns(s) / 2);
+}
+
 static uint64_t ak_isp_read(void *opaque, hwaddr off, unsigned size)
 {
     AkIspState *s = opaque;
 
     if (off == REG_STATUS && s->stuck_busy) {
         return s->regs[off / 4] | ST_UNDER_WORKING;
+    }
+    if (s->aspen && off >= 0x400 && off < 0x400 + AK_ISP_PREGS * 4) {
+        return s->pregs[(off - 0x400) / 4];
     }
     if (off / 4 < AK_ISP_NREGS) {
         return s->regs[off / 4];
@@ -1362,6 +1618,13 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
     AkIspState *s = opaque;
     uint32_t old;
 
+    if (s->aspen) {
+        xm_regtrace("ak-isp", off, val);
+        if (off >= 0x400 && off < 0x400 + AK_ISP_PREGS * 4) {
+            s->pregs[(off - 0x400) / 4] = val;
+            return;
+        }
+    }
     if (off / 4 >= AK_ISP_NREGS) {
         return;
     }
@@ -1378,6 +1641,10 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
         return;
     case REG_GEN_CTRL:
         s->regs[off / 4] = val;
+        if (s->aspen) {
+            ak_isp_aspen_start(s, old, val);
+            return;
+        }
         if ((val & GEN_ISP_ENABLE) && !(old & GEN_ISP_ENABLE)) {
             ak_isp_start(s);
         } else if (!(val & GEN_ISP_ENABLE)) {
@@ -1385,6 +1652,15 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
         }
         return;
     case REG_UPDATE:
+        if (s->aspen) {
+            if (val & UPDATE_LOAD) {
+                ak_isp_load_table(s);
+                s->regs[REG_STATUS / 4] |= ST_TABLE_LOADED;
+            }
+            s->regs[off / 4] = val & UPDATE_KEEP_A;
+            ak_isp_update_irq(s);
+            return;
+        }
         if (val & UPDATE_LOAD) {
             /*
              * The AE zone weights (register block 2 words 3..18) are
@@ -1420,6 +1696,55 @@ static const MemoryRegionOps ak_isp_ops = {
     .impl = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static uint64_t ak_mipi_read(void *opaque, hwaddr off, unsigned size)
+{
+    AkIspState *s = opaque;
+    uint32_t v = off / 4 < AK_MIPI_NREGS ? s->mipi[off / 4] : 0;
+
+    switch (off) {
+    case MIPI_RESET:
+        return v | MIPI_RESET_DONE;
+    case MIPI_STATE:
+        /* running, ready, StreamData, ProtData */
+        return aspen_mipi_on(s) ? 1u << 31 | 1u << 8 | 3u << 4 | 3u : 0;
+    }
+    return v;
+}
+
+static void ak_mipi_write(void *opaque, hwaddr off, uint64_t val,
+                          unsigned size)
+{
+    AkIspState *s = opaque;
+
+    xm_regtrace("ak-mipi", off, val);
+    if (off / 4 >= AK_MIPI_NREGS) {
+        return;
+    }
+    if (off == MIPI_ERR1 || off == MIPI_ERR2) {
+        s->mipi[off / 4] &= ~val;
+    } else {
+        s->mipi[off / 4] = val;
+    }
+}
+
+static const MemoryRegionOps ak_mipi_ops = {
+    .read = ak_mipi_read,
+    .write = ak_mipi_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+/* The board's MIPI switch: high, the second sensor's lanes */
+static void ak_isp_switch_sel(void *opaque, int n, int level)
+{
+    AkIspState *s = opaque;
+
+    if (s->sel != !!level) {
+        xm_regtrace("ak-isp-sel", 0, level);
+    }
+    s->sel = level;
+}
+
 static void ak_isp_reset(DeviceState *dev)
 {
     AkIspState *s = AK_ISP(dev);
@@ -1435,6 +1760,14 @@ static void ak_isp_reset(DeviceState *dev)
     memset(s->table, 0, sizeof(s->table));
     s->cur = 0;
     s->frames = 0;
+    memset(s->pregs, 0, sizeof(s->pregs));
+    memset(s->mipi, 0, sizeof(s->mipi));
+    memset(s->lens_frames, 0, sizeof(s->lens_frames));
+    s->lens = 0;
+    s->in_frame = false;
+    if (s->aspen) {
+        s->sensor = s->sensor0;
+    }
     qemu_set_irq(s->irq, 0);
 }
 
@@ -1548,6 +1881,11 @@ static void ak_isp_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_set, "ircut", 2);
     qdev_init_gpio_in_named(DEVICE(obj), ak_isp_ircut_commit,
                             "ircut-commit", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), ak_isp_switch_sel, "switch-sel", 1);
+    object_property_add_uint32_ptr(obj, "lens-frames0", &s->lens_frames[0],
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "lens-frames1", &s->lens_frames[1],
+                                   OBJ_PROP_FLAG_READ);
     ak_isp_lin_init(s);
 }
 
@@ -1555,12 +1893,20 @@ static void ak_isp_realize(DeviceState *dev, Error **errp)
 {
     AkIspState *s = AK_ISP(dev);
 
-    s->l = s->ev300 ? &ak_isp_ev300 : &ak_isp_ev200;
+    s->l = s->aspen ? &ak_isp_aspen : s->ev300 ? &ak_isp_ev300
+                                               : &ak_isp_ev200;
+    s->sensor0 = s->sensor;
     memory_region_init_io(&s->iomem, OBJECT(s), &ak_isp_ops, s, TYPE_AK_ISP,
                           AK_ISP_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(s), &s->irq);
-    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_frame, s);
+    if (s->aspen) {
+        memory_region_init_io(&s->mipi_mem, OBJECT(s), &ak_mipi_ops, s,
+                              "ak-mipi", AK_MIPI_SIZE);
+        sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->mipi_mem);
+    }
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL,
+                            s->aspen ? ak_isp_aspen_frame : ak_isp_frame, s);
     s->ircut_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ak_isp_ircut_tick, s);
     if (s->source && *s->source && !source_open(s, errp)) {
         if (s->src_f) {
@@ -1597,6 +1943,11 @@ static int ak_isp_post_load(void *opaque, int version_id)
     AkIspState *s = opaque;
     uint32_t want = s->src_index;
 
+    /* a frame past its target line ends on the lens it started on */
+    if (s->aspen) {
+        s->sensor = s->lens && s->sensor1 ? s->sensor1 : s->sensor0;
+    }
+
     /*
      * The filter's levels, position and watchdog mean different things on a
      * bridge and on one pad: state saved with the one cannot be run with
@@ -1631,6 +1982,29 @@ static int ak_isp_post_load(void *opaque, int version_id)
     return 0;
 }
 
+static bool ak_isp_aspen_needed(void *opaque)
+{
+    return ((AkIspState *)opaque)->aspen;
+}
+
+static const VMStateDescription ak_isp_vmstate_aspen = {
+    .name = TYPE_AK_ISP "/aspen",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_isp_aspen_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_SUB_ARRAY(table, AkIspState, TBL_MAX_V6,
+                                TBL_MAX - TBL_MAX_V6),
+        VMSTATE_UINT32_ARRAY(pregs, AkIspState, AK_ISP_PREGS),
+        VMSTATE_UINT32_ARRAY(mipi, AkIspState, AK_MIPI_NREGS),
+        VMSTATE_BOOL(sel, AkIspState),
+        VMSTATE_UINT32(lens, AkIspState),
+        VMSTATE_UINT32_ARRAY(lens_frames, AkIspState, 2),
+        VMSTATE_BOOL(in_frame, AkIspState),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
     .version_id = 6,
@@ -1639,7 +2013,7 @@ static const VMStateDescription ak_isp_vmstate = {
     .post_load = ak_isp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AkIspState, AK_ISP_NREGS),
-        VMSTATE_UINT8_ARRAY(table, AkIspState, TBL_MAX),
+        VMSTATE_UINT8_SUB_ARRAY(table, AkIspState, 0, TBL_MAX_V6),
         VMSTATE_UINT32(cur, AkIspState),
         VMSTATE_UINT32(frames, AkIspState),
         VMSTATE_TIMER_PTR(timer, AkIspState),
@@ -1654,6 +2028,10 @@ static const VMStateDescription ak_isp_vmstate = {
         VMSTATE_BOOL_V(ircut_single_was, AkIspState, 6),
         VMSTATE_END_OF_LIST()
     },
+    .subsections = (const VMStateDescription * const []) {
+        &ak_isp_vmstate_aspen,
+        NULL
+    },
 };
 
 static const Property ak_isp_props[] = {
@@ -1664,6 +2042,9 @@ static const Property ak_isp_props[] = {
     DEFINE_PROP_BOOL("ircut-single", AkIspState, ircut_single, false),
     DEFINE_PROP_BOOL("ircut", AkIspState, ircut_fitted, false),
     DEFINE_PROP_BOOL("ev300", AkIspState, ev300, false),
+    DEFINE_PROP_BOOL("aspen", AkIspState, aspen, false),
+    DEFINE_PROP_LINK("sensor1", AkIspState, sensor1, TYPE_DEVICE,
+                     DeviceState *),
     DEFINE_PROP_STRING("source", AkIspState, source),
     DEFINE_PROP_LINK("sensor", AkIspState, sensor, TYPE_DEVICE,
                      DeviceState *),

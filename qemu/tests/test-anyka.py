@@ -30,6 +30,14 @@ script plays the vendor drivers (docs/anyka.md):
     ROM operations, the chip ID, the clock block's self-clearing apply /
     valid bits, SPI0 at 0x21100000 with WORK_MODE, ROM word 0x24 a
     harmless in-ROM pointer;
+  - ak3918ev300l with the V380 dual-lens board's two SC1346
+    (OpenIPC/firmware#3312): the EV300L I2C controller (layout 3) as its
+    vendor ak_i2c.ko drives it, a NAK that does not fail the next message,
+    each sensor answering only with its clock on (SYSCTRL 0x18 bits 19 /
+    29), a reset held through the five-bank GPIO's OUT at 0x14, the SC1346
+    moving with 0x3004 and back with 0x0103, the VI reading back GEN_CTRL
+    and loading its table, the MIPI receiver's ready bit and the Allegro
+    encoder's ID;
   - ak3918av100 / ak3918av100x: the ANYKA322 header whose payload the ROM
     copies from flash 0x600 (secure-boot keys behind the 0x200 header), the
     chip ID, and the eFuse read the vendor ak_efuse.ko polls;
@@ -718,6 +726,150 @@ def test_ev300l(qemu, path):
               open(out2, 'rb').read(), b'2')
     finally:
         qt.close()
+VI_ASPEN = 0x21200000
+MIPI_ASPEN = 0x20400000
+VENC_ASPEN = 0x21400000
+
+
+def i2c3(qt, addr, read, data=b'', n=0, hold=False):
+    """One message on the EV300L controller, as ak_i2c.ko's helpers send
+    it (hold: bit 23, the bus kept for the next message); returns
+    (STATUS, the data window's bytes)."""
+    qt.writel(I2C0 + 0x14, 0x300 | addr << 1 | (1 if read else 0))
+    if read:
+        ctrl = n << 15 | 7 << 20 | 1 << 24
+    else:
+        buf = data.ljust(16, b'\0')
+        for i in range(4):
+            qt.writel(I2C0 + 0x24 + 4 * i,
+                      int.from_bytes(buf[4 * i:4 * i + 4], 'little'))
+        ctrl = len(data) << 15 | 1 << 21 | (1 << 23 if hold else 0)
+    qt.writel(I2C0, ctrl)
+    st = qt.readl(I2C0 + 0x0C)
+    qt.writel(I2C0 + 0x0C, st & (1 << 13))     # the driver clears done only
+    out = b''.join(qt.readl(I2C0 + 0x24 + 4 * i).to_bytes(4, 'little')
+                   for i in range(4))
+    return st, out
+
+
+def sensor_reg(qt, addr, reg):
+    """A 16-bit register's byte; -1 if the part does not acknowledge."""
+    st, _ = i2c3(qt, addr, False, reg.to_bytes(2, 'big'))
+    if st & (1 << 14):
+        return -1
+    st, out = i2c3(qt, addr, True, n=1)
+    return -1 if st & (1 << 14) else out[0]
+
+
+def test_ev300l_dual(qemu, path):
+    print('ak3918ev300l: two SC1346, their clocks, I2C layout 3, VI, VENC')
+    qt = QTest(qemu, 'ak3918ev300l,flash-file=%s,'
+               'sensors=sc1346@0x30:19:0;sc1346@0x30:18:1' % path,
+               ['-serial', 'null'])
+    try:
+        check('0x18 at power-on: CSI0_SCLK on, CSI1_SCLK off',
+              qt.readl(SYSCTRL + 0x18), 0x049C2507)
+        check('the CSI0 lens answers at 0x30: chip ID high',
+              sensor_reg(qt, 0x30, 0x3107), 0xDA)
+        st, _ = i2c3(qt, 0x31, True, n=1)
+        check('nothing at 0x31: NAK', st & (1 << 14), 1 << 14)
+        check('the next message is not failed by it: chip ID low',
+              sensor_reg(qt, 0x30, 0x3108), 0x4D)
+        clk = qt.readl(SYSCTRL + 0x18)
+        qt.writel(SYSCTRL + 0x18, clk & ~(1 << 19))
+        check('no sensor clock: 0x30 does not acknowledge',
+              sensor_reg(qt, 0x30, 0x3107), -1)
+        qt.writel(SYSCTRL + 0x18, (clk & ~(1 << 19)) | 1 << 29)
+        check('CSI1_SCLK alone: the other lens answers',
+              sensor_reg(qt, 0x30, 0x3107), 0xDA)
+        # its reset on GPIO 18: bank 0's OUT is at 0x14 on the 5-bank block
+        qt.writel(GPIO + 0x00, 1 << 18)
+        qt.writel(GPIO + 0x14, 0)
+        check('its reset held low: no acknowledge',
+              sensor_reg(qt, 0x30, 0x3107), -1)
+        qt.writel(GPIO + 0x14, 1 << 18)
+        check('released: it answers again',
+              sensor_reg(qt, 0x30, 0x3107), 0xDA)
+        qt.writel(SYSCTRL + 0x18, clk | 1 << 29)
+        check('both lenses clocked: their IDs read together',
+              sensor_reg(qt, 0x30, 0x3107), 0xDA)
+        i2c3(qt, 0x30, False, bytes([0x30, 0x04, 0x62]))
+        check('0x3004 = 0x62: nothing left at 0x30',
+              sensor_reg(qt, 0x30, 0x3107), -1)
+        check('both moved to 0x31', sensor_reg(qt, 0x31, 0x3107), 0xDA)
+        st, _ = i2c3(qt, 0x31, False, bytes([0x31, 0x08]), hold=True)
+        st, out = i2c3(qt, 0x31, True, n=1)
+        check('a held write, then a repeated START read: chip ID low',
+              (st & (1 << 14), out[0]), (0, 0x4D))
+        qt.writel(GPIO + 0x14, qt.readl(GPIO + 0x14) ^ (1 << 17))
+        check('a GPIO write (the switch on 17) leaves them at 0x31',
+              sensor_reg(qt, 0x31, 0x3107), 0xDA)
+        i2c3(qt, 0x31, False, bytes([0x01, 0x03, 0x01]))
+        check('0x0103 soft reset: back at the SID address',
+              sensor_reg(qt, 0x30, 0x3107), 0xDA)
+        check('and gone from 0x31', sensor_reg(qt, 0x31, 0x3107), -1)
+        qt.writel(VI_ASPEN + 0x00, 1 << 13)
+        check('VI GEN_CTRL reads back (continuous mode)',
+              qt.readl(VI_ASPEN + 0x00), 1 << 13)
+        qt.writel(VI_ASPEN + 0x18, DDR + 0x100000)
+        qt.writel(VI_ASPEN + 0x1C, 1 | 1 << 23)
+        check('VI table load: its bits clear themselves',
+              qt.readl(VI_ASPEN + 0x1C) & 7, 0)
+        check('VI table load: STATUS bit 15',
+              qt.readl(VI_ASPEN + 0x10) & (1 << 15), 1 << 15)
+        check('MIPI receiver +0x40 bit 9 (the recovery poll) reads set',
+              qt.readl(MIPI_ASPEN + 0x40) & (1 << 9), 1 << 9)
+        check('Allegro encoder ID at 0x0C',
+              qt.readl(VENC_ASPEN + 0x0C), 0xE2BF9BBC)
+    finally:
+        qt.close()
+
+
+def test_ev300l_dual_migration(qemu, tmp, path):
+    """The EV300L's five GPIO banks, the moved SC1346 and an I2C message
+    held across the snapshot (bit 23) all survive a migration."""
+    print('ak3918ev300l: GPIO banks, sensors and a held I2C message, migrated')
+    # no flash-file: a written-through NOR blocks migration, by design
+    machine = 'ak3918ev300l,sensors=sc1346@0x30:19:0;sc1346@0x30:18:1'
+    mon = os.path.join(tmp, 'dual-mon.sock')
+    mig = os.path.join(tmp, 'dual.mig')
+    src = QTest(qemu, machine,
+                ['-serial', 'null',
+                 '-monitor', 'unix:%s,server=on,wait=off' % mon])
+    try:
+        src.writel(SYSCTRL + 0x18, src.readl(SYSCTRL + 0x18) | 1 << 29)
+        i2c3(src, 0x30, False, bytes([0x30, 0x04, 0x62]))
+        src.writel(GPIO + 0x10, 0x5A5A0000)       # bank 4's DIR
+        i2c3(src, 0x31, False, bytes([0x31, 0x07]), hold=True)
+        m = socket.socket(socket.AF_UNIX)
+        m.connect(mon)
+        m.sendall(('migrate file:%s\n' % mig).encode())
+        for _ in range(100):
+            m.sendall(b'info migrate\n')
+            time.sleep(0.1)
+            m.settimeout(0.2)
+            try:
+                if b'completed' in m.recv(65536):
+                    break
+            except socket.timeout:
+                pass
+        m.close()
+    finally:
+        src.close()
+    dst = QTest(qemu, machine, ['-serial', 'null', '-incoming', 'file:' + mig])
+    try:
+        time.sleep(1)
+        check('bank 4 DIR came across (the five-bank subsection)',
+              dst.readl(GPIO + 0x10), 0x5A5A0000)
+        st, out = i2c3(dst, 0x31, True, n=1)
+        check('the held message goes on: repeated START read of 0x3107',
+              (st & (1 << 14), out[0]), (0, 0xDA))
+        check('the sensors are still at 0x31',
+              sensor_reg(dst, 0x31, 0x3108), 0x4D)
+    finally:
+        dst.close()
+
+
 def test_av100(qemu, tmp):
     print('ak3918av100 / ak3918av100x: ANYKA322 header, eFuse')
     # The AV100 keeps 0x400 bytes for secure boot behind the 0x200 header
@@ -1651,6 +1803,10 @@ def main():
     path300l = os.path.join(tmp, 'flash300l.bin')
     make_image(path300l, b'AK_H322L')
     test_ev300l(args.qemu, path300l)
+    path300l2 = os.path.join(tmp, 'flash300l-dual.bin')
+    make_image(path300l2, b'AK_H322L')
+    test_ev300l_dual(args.qemu, path300l2)
+    test_ev300l_dual_migration(args.qemu, tmp, path300l2)
     test_sar_inputs(args.qemu, path, path330)
     test_watchdog(args.qemu, path)
     test_watchdog_migration(args.qemu, tmp)

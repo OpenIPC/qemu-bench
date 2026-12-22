@@ -8,6 +8,14 @@
  *   0x24 interrupt enable   0x30 mode (1 = edge)   0x3C polarity (1 = low /
  *   falling)                0x48 edge status
  *
+ * The AK3918EV300L, AV100 and AV130 ("aspen": kernel drivers/pinctrl/
+ * anyka/ak_3918av100_pinctrl.c, the same file in the AnyCloud39AV130 SDK)
+ * have five banks, so each register group is 0x14 bytes: DIR 0x00, OUT
+ * 0x14, IN 0x28, interrupt enable 0x3C, mode 0x50, polarity 0x64, edge
+ * status 0x78, double-edge enable 0x8C; banks=5 selects it.  With the
+ * three-bank spacing the kernel's OUT writes for pads 0..31 (0x14) landed
+ * in bank 2's OUT, and a sensor's reset never rose (OpenIPC/firmware#3312).
+ *
  * Nothing drives the pins from outside, so an input reads what its pull-up
  * gives it, 1, unless input-low (a mask of pins 0..63) names it: that is
  * "button not pressed" and "no SD card" (both active low on the boards
@@ -24,6 +32,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
@@ -35,11 +44,11 @@
 #define TYPE_AK_GPIO "ak-gpio"
 OBJECT_DECLARE_SIMPLE_TYPE(AkGpioState, AK_GPIO)
 
-#define AK_GPIO_BANKS   3
+#define AK_GPIO_BANKS   5               /* at most: the aspen layout */
 #define AK_GPIO_PINS    (32 * AK_GPIO_BANKS)
 
 enum {
-    R_DIR = 0, R_OUT, R_IN, R_INTEN, R_MODE, R_POL, R_EDGE, R_NUM
+    R_DIR = 0, R_OUT, R_IN, R_INTEN, R_MODE, R_POL, R_EDGE, R_DBLEDGE, R_NUM
 };
 
 struct AkGpioState {
@@ -52,7 +61,24 @@ struct AkGpioState {
 
     uint32_t regs[R_NUM][AK_GPIO_BANKS];
     uint64_t input_low;
+    uint32_t banks;             /* 3, or 5 on the aspen parts */
+    /* migration: version 1's 7 x 3 registers, and whether a stream had
+     * the five-bank set (subsection) */
+    uint32_t legacy[R_DBLEDGE][3];
+    bool all_loaded;
 };
+
+/* The register and bank an offset addresses; false past the last group */
+static bool ak_gpio_decode(AkGpioState *s, hwaddr offset, unsigned *r,
+                           unsigned *b)
+{
+    unsigned stride = 4 * s->banks;
+
+    *r = offset / stride;
+    *b = (offset % stride) / 4;
+    /* the three-bank part has no double-edge group */
+    return *r < (s->banks == 5 ? R_NUM : R_DBLEDGE);
+}
 
 static uint32_t ak_gpio_level(AkGpioState *s, int b)
 {
@@ -67,7 +93,7 @@ static void ak_gpio_update(AkGpioState *s)
     bool level = false;
     int b, n;
 
-    for (b = 0; b < AK_GPIO_BANKS; b++) {
+    for (b = 0; b < s->banks; b++) {
         uint32_t v = ak_gpio_level(s, b);
 
         for (n = 0; n < 32; n++) {
@@ -86,9 +112,9 @@ static void ak_gpio_update(AkGpioState *s)
 static uint64_t ak_gpio_read(void *opaque, hwaddr offset, unsigned size)
 {
     AkGpioState *s = opaque;
-    unsigned r = offset / 12, b = (offset % 12) / 4;
+    unsigned r, b;
 
-    if (r >= R_NUM) {
+    if (!ak_gpio_decode(s, offset, &r, &b)) {
         qemu_log_mask(LOG_UNIMP, "ak-gpio: read of 0x%03" HWADDR_PRIx "\n",
                       offset);
         return 0;
@@ -103,9 +129,9 @@ static void ak_gpio_write(void *opaque, hwaddr offset, uint64_t val,
                           unsigned size)
 {
     AkGpioState *s = opaque;
-    unsigned r = offset / 12, b = (offset % 12) / 4;
+    unsigned r, b;
 
-    if (r >= R_NUM) {
+    if (!ak_gpio_decode(s, offset, &r, &b)) {
         qemu_log_mask(LOG_UNIMP, "ak-gpio: write 0x%08" PRIx64 " to 0x%03"
                       HWADDR_PRIx "\n", val, offset);
         return;
@@ -156,22 +182,94 @@ static void ak_gpio_init(Object *obj)
 
 static const Property ak_gpio_properties[] = {
     DEFINE_PROP_UINT64("input-low", AkGpioState, input_low, 0),
+    DEFINE_PROP_UINT32("banks", AkGpioState, banks, 3),
 };
+
+static void ak_gpio_realize(DeviceState *dev, Error **errp)
+{
+    AkGpioState *s = AK_GPIO(dev);
+
+    if (s->banks != 3 && s->banks != 5) {
+        error_setg(errp, "ak-gpio: banks is 3 or 5");
+    }
+}
+
+/*
+ * The stream keeps version 1's layout, seven register groups of three
+ * banks, so older snapshots of the three-bank parts still load; the aspen
+ * parts' five banks and double-edge group travel in a subsection.
+ */
+static int ak_gpio_pre_save(void *opaque)
+{
+    AkGpioState *s = opaque;
+
+    for (int r = 0; r < R_DBLEDGE; r++) {
+        for (int b = 0; b < 3; b++) {
+            s->legacy[r][b] = s->regs[r][b];
+        }
+    }
+    return 0;
+}
+
+static int ak_gpio_pre_load(void *opaque)
+{
+    AK_GPIO(opaque)->all_loaded = false;
+    return 0;
+}
 
 static int ak_gpio_post_load(void *opaque, int version_id)
 {
-    ak_gpio_update(opaque);
+    AkGpioState *s = opaque;
+
+    if (!s->all_loaded) {
+        memset(s->regs, 0, sizeof(s->regs));
+        for (int r = 0; r < R_DBLEDGE; r++) {
+            for (int b = 0; b < 3; b++) {
+                s->regs[r][b] = s->legacy[r][b];
+            }
+        }
+    }
+    ak_gpio_update(s);
     return 0;
 }
+
+static bool ak_gpio_all_needed(void *opaque)
+{
+    return AK_GPIO(opaque)->banks > 3;
+}
+
+static int ak_gpio_all_post_load(void *opaque, int version_id)
+{
+    AK_GPIO(opaque)->all_loaded = true;
+    return 0;
+}
+
+static const VMStateDescription vmstate_ak_gpio_all = {
+    .name = TYPE_AK_GPIO "/banks5",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_gpio_all_needed,
+    .post_load = ak_gpio_all_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32_2DARRAY(regs, AkGpioState, R_NUM, AK_GPIO_BANKS),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_ak_gpio = {
     .name = TYPE_AK_GPIO,
     .version_id = 1,
     .minimum_version_id = 1,
+    .pre_save = ak_gpio_pre_save,
+    .pre_load = ak_gpio_pre_load,
     .post_load = ak_gpio_post_load,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT32_2DARRAY(regs, AkGpioState, R_NUM, AK_GPIO_BANKS),
+        VMSTATE_UINT32_2DARRAY(legacy, AkGpioState, R_DBLEDGE, 3),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ak_gpio_all,
+        NULL
     }
 };
 
@@ -180,6 +278,7 @@ static void ak_gpio_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     dc->vmsd = &vmstate_ak_gpio;
+    dc->realize = ak_gpio_realize;
     device_class_set_legacy_reset(dc, ak_gpio_reset);
     device_class_set_props(dc, ak_gpio_properties);
 }
