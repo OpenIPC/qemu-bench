@@ -429,11 +429,25 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   after the effect, the ISP's own digital gain (the model has no black
   level for it to scale), the colour-temperature windows, the AF / 3D-NR
   statistics, 3D-NR,
-  OSD, channel 3, the MIPI receiver (frames flow whatever the D-PHY at
+  channel 3, the MIPI receiver (frames flow whatever the D-PHY at
   `0x20400000` is set to), the scaler's limits, frame-control values other
   than 0 and `0xFF`. The comment at the top of `hw/misc/ak-isp.c` lists
   what is a guess. `qemu/tests/test-ak-isp.py` drives both parts under
   qtest.
+- **The OSD** (OpenIPC/majestic#495) is blended by `ak-isp` into each
+  picture it writes, as the AK3918 programmer's guide gives the block: a
+  region of 4-bit colour indices read by DMA, index 0 transparent and 1..15
+  `{Y, U, V}` from a 16-entry table (block 4, 12 words: V, U and Y bytes
+  for four entries each), and one 4-bit transparency per region, 0 opaque.
+  A region is three block 4 words: its address, its start x / y (0..12 /
+  13..25), its inclusive end x / y and the transparency (28..31). EV200 has
+  one region per output (main at word 24, sub at 27, the table at 11,
+  enabled by block 5 word 32 bits 22 / 23); EV300 three (main at 29, sub
+  at 38, three words apart, the table at 16, each enabled by bit 31 of its
+  address word). Pixel 2n of a row is the low nibble, as Anyka's own OSD
+  sample packs it; chroma takes the top-left pixel of each 2x2 block.
+  What the hardware does between transparency 0 and 15 is not known: the
+  model mixes (16 - t) / 16 of the colour.
 - **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`, on
   the GPIO pads the machine's `ircut-gpios` names. It comes in two kinds:
   - **One pad** (`ircut-gpios=PAD`, `ak-isp`'s `ircut-single`): held high,
