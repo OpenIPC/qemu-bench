@@ -501,6 +501,35 @@ def main():
               'EV200 OSD: transparency 8 is half the colour (%d)' % row[8])
         check(q.read(BUF[0] + W * H * 3 // 2 + 6 * SW, SW) == expect_bars(SW),
               'EV200 OSD: the main region leaves the sub picture alone')
+
+        # A region at an odd x, 9..24, every pixel index 1: the chroma
+        # blocks whose top-left pixel is inside are 5..12 (pixels 10..24);
+        # block 4 (pixel 8) is outside it. I420, then NV12.
+        q.write(osd_bm, bytes([0x11] * 8 * 4))
+        t.put(lay.blk4 + 4 * 25, 9 | 6 << 13)
+        t.put(lay.blk4 + 4 * 26, 24 | 9 << 13)
+        t.put(lay.blk5 + 4 * 32, 1 << 22)
+        t.load(q)
+        q.writel(ISP + REG_UPDATE, 1)
+        q.writel(ISP + STATUS, 0xffff)
+        step(q, 1000000000 // 15 + 1000)
+        u = q.read(BUF[0] + W * H + 3 * (W // 2), W // 2)
+        bar_u = [BARS[x * 16 // W][1] for x in range(W // 2)]
+        check(u[5:13] == bytes([90] * 8) and u[4] == bar_u[4] and
+              u[13] == bar_u[13],
+              'EV200 OSD at an odd x: I420 chroma blocks 5..12, not 4 or 13')
+        q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21 | 1 << 10 | ISP_ENABLE)
+        q.writel(ISP + STATUS, 0xffff)
+        step(q, 1000000000 // 15 + 1000)
+        uv = q.read(BUF[0] + W * H + 3 * W, W)
+        inside = all(uv[2 * c] == 90 and uv[2 * c + 1] == 160
+                     for c in range(5, 13))
+        outside = (uv[8] != 90 or uv[9] != 160) and \
+                  (uv[26] != 90 or uv[27] != 160)
+        check(inside and outside,
+              'EV200 OSD at an odd x: NV12 chroma blocks 5..12, not 4 or 13')
+        q.writel(ISP + GEN_CTRL, 1 << 15 | 1 << 21 | ISP_ENABLE)
+
         t.put(lay.blk5 + 4 * 32, 0)
 
         # the sub channel's 640-pixel scaler (OpenIPC/majestic#424)

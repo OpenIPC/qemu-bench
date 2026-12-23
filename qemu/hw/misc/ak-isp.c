@@ -1422,20 +1422,32 @@ static void ak_isp_osd(AkIspState *s, const AkIspPlanes *p, bool nv12,
         dma_memory_write(&address_space_memory, p->y + (hwaddr)y * w + x0,
                          row, n, MEMTXATTRS_UNSPECIFIED);
 
-        if ((y & 1) || !p->u || (!nv12 && !p->v)) {
+        /*
+         * Chroma: the 2x2 blocks write_picture() emits (w / 2 by h / 2),
+         * each coloured from its top-left pixel when that pixel is in the
+         * region. The blocks are the frame's, so an odd x0 starts at the
+         * next one, and the bitmap is indexed from x0.
+         */
+        if ((y & 1) || y / 2 >= h / 2 || !p->u || (!nv12 && !p->v)) {
             continue;
         }
-        /* chroma row y / 2, columns x0 / 2 .. */
+        uint32_t c0 = (x0 + 1) / 2;                 /* first block inside */
+        uint32_t c1 = MIN(x1 / 2, w / 2 - 1);       /* last, inclusive */
+
+        if (w < 2 || c0 > c1) {
+            continue;
+        }
         for (unsigned c = 0; c < (nv12 ? 1u : 2u); c++) {
-            hwaddr pa = nv12 ? p->u + (hwaddr)(y / 2) * w + (x0 & ~1u)
+            uint32_t m = nv12 ? 2 * (c1 - c0 + 1) : c1 - c0 + 1;
+            hwaddr pa = nv12 ? p->u + (hwaddr)(y / 2) * w + 2 * c0
                              : (c ? p->v : p->u) + (hwaddr)(y / 2) * (w / 2)
-                               + x0 / 2;
-            uint32_t m = nv12 ? (n + 1) & ~1u : (n + 1) / 2;
+                               + c0;
 
             dma_memory_read(&address_space_memory, pa, row, m,
                             MEMTXATTRS_UNSPECIFIED);
             for (uint32_t i = 0; i < m; i++) {
-                uint32_t px = nv12 ? i & ~1u : 2 * i;
+                uint32_t cb = c0 + (nv12 ? i / 2 : i);
+                uint32_t px = 2 * cb - x0;          /* in the bitmap */
                 unsigned k = (bm[px / 2] >> (4 * (px & 1))) & 0xF;
                 uint8_t col = nv12 ? ((i & 1) ? vv[k] : uv[k])
                                    : (c ? vv[k] : uv[k]);
@@ -1482,7 +1494,8 @@ static bool write_channel(AkIspState *s, unsigned buf, bool sub,
     write_picture(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
                          (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
                   w, h, fw, fh);
-    for (unsigned r = 0; r < s->l->osd_regions; r++) {
+    /* no picture written, as write_picture() skips it: nothing to draw on */
+    for (unsigned r = 0; p.y && r < s->l->osd_regions; r++) {
         ak_isp_osd(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
                           (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
                    w, h, sub, r);
