@@ -51,10 +51,14 @@ struct SstarRiuState {
     uint16_t pad_mask[2];
     uint16_t pad_level[2];
     uint16_t mmu[4096];         /* Iford's MIU MMU */
+    bool mmu_held[1024];        /* infinity6e: in a CPU's TLB */
+    bool mmu_any_held;
     uint16_t gpio_bank;         /* Ifado PADTOP GPIO: input levels */
     bool pm_gpio;               /* bank 0x003F's PM pads in that format */
-    uint64_t uuid;              /* OTP2 0x7C-0x7F, the die's unique ID */
-    uint16_t uuid_bank;         /* OTP2's bank */
+    uint64_t uuid;              /* the die's unique ID, in its fuses */
+    uint16_t uuid_bank;         /* their bank */
+    uint8_t uuid_reg;           /* the low word's register */
+    uint8_t uuid_words;         /* and how many 16-bit words there are */
     /* tables of reset values, each ended by a zero address */
     const SstarRegDefault *defaults[SSTAR_RIU_MAX_DEFAULTS];
     uint32_t num_defaults;
@@ -73,6 +77,14 @@ void sstar_riu_add_defaults(SstarRiuState *s, const SstarRegDefault *table);
 uint64_t sstar_miu_xlate(uint64_t addr);
 bool sstar_miu_missed(uint64_t addr);
 /*
+ * For infinity6e's CPU window, whose translations QEMU's TLBs keep: as
+ * sstar_miu_page() for one address, noting that a CPU holds the page.  When
+ * such a page changes the function set with sstar_miu_set_flush() is called.
+ */
+void sstar_miu_cpu_page(uint64_t addr, uint64_t *pa, uint64_t *mask,
+                        bool *missed);
+void sstar_miu_set_flush(void (*flush)(void));
+/*
  * The part of [addr, addr + len) up to the MMU's next page boundary (all of
  * it while the MMU is off), its translation in *pa, and whether that page
  * has no entry (*missed: nothing is behind it, so the access is skipped).
@@ -87,5 +99,6 @@ size_t sstar_miu_page(uint64_t addr, size_t len, uint64_t *pa, bool *missed);
 MemTxResult sstar_miu_rw(uint64_t addr, void *buf, size_t len, bool write);
 MemTxResult sstar_miu_rw_cpu(uint64_t addr, void *buf, size_t len, bool write);
 void sstar_cmdq_trigger(uint16_t events);
+void sstar_cmdq_release(uint16_t events);
 
 #endif /* HW_MISC_SSTAR_RIU_H */

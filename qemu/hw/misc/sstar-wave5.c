@@ -12,7 +12,8 @@
  *   0x048  interrupt enable, 0x04C interrupt reason
  *   0x038  host interrupt request: bit 0 runs the command in 0x100
  *   0x06C  core start: runs INIT_VPU the same way
- *   0x070  busy
+ *   0x070  busy until the command is taken; with "async" (infinity6e) that is
+ *          at once, and the picture is encoded behind it
  *   0x100  command, 0x104 option, 0x108 success, 0x10C fail reason
  *   0x110  instance
  *   0x1E0  queue status
@@ -93,6 +94,8 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "exec/icount.h"
+#include "system/qtest.h"
 #include "qemu/thread.h"
 #include "qemu/queue.h"
 #include "hw/irq.h"
@@ -187,7 +190,11 @@ typedef struct Wave5Inst {
     uint32_t pic_w, pic_h;
 } Wave5Inst;
 
-/* venc3: a picture the encoder thread codes while the guest runs on */
+/*
+ * venc3, async: an accepted command's result, one each and in their order.  A
+ * picture is coded by the encoder thread while the guest runs on; headers are
+ * written at once, and are here already done, with no @out.
+ */
 typedef struct Wave5Job {
     QSIMPLEQ_ENTRY(Wave5Job) todo;
     QSIMPLEQ_ENTRY(Wave5Job) order;
@@ -195,7 +202,7 @@ typedef struct Wave5Job {
     HevcEncParams prm;
     HevcEncRef *ref;
     uint32_t w, h, width, height, poc, ys, cs, bs;
-    bool p, done;
+    bool p, done, idr;
     uint8_t *y, *uv, *out;
     size_t cap, n;
 } Wave5Job;
@@ -229,6 +236,7 @@ struct SstarWave5State {
     uint32_t done_inst;         /* whose it is */
     bool trace;
     bool venc3;
+    bool async;                 /* the encoder thread, for infinity6e too */
 };
 
 static void wave5_mem(SstarWave5State *s, uint64_t miu, void *buf, size_t len,
@@ -347,7 +355,10 @@ static void wave5_job_finish(SstarWave5State *s, Wave5Inst *in)
     QSIMPLEQ_REMOVE(&s->jobs, j, Wave5Job, order);
     in->bytes = MIN(j->n, j->cap);
     in->bs = j->bs;
-    wave5_mem(s, j->bs, j->out, in->bytes, true);
+    in->idr = j->idr;
+    if (j->out) {
+        wave5_mem(s, j->bs, j->out, in->bytes, true);
+    }
     wave5_job_free(j);
 }
 
@@ -356,7 +367,7 @@ static void wave5_jobs_drain(SstarWave5State *s, Wave5Inst *in)
 {
     Wave5Job *j, *next, *t;
 
-    if (!s->venc3) {
+    if (!s->venc3 && !s->async) {
         return;
     }
     qemu_mutex_lock(&s->job_lock);
@@ -381,6 +392,23 @@ static void wave5_jobs_drain(SstarWave5State *s, Wave5Inst *in)
     qemu_mutex_unlock(&s->job_lock);
 }
 
+/* Whether @in's oldest picture, if it has one, is still being coded */
+static bool wave5_job_busy(SstarWave5State *s, Wave5Inst *in)
+{
+    bool busy = false;
+    Wave5Job *j;
+
+    qemu_mutex_lock(&s->job_lock);
+    QSIMPLEQ_FOREACH(j, &s->jobs, order) {
+        if (j->in == in) {
+            busy = !j->done;
+            break;
+        }
+    }
+    qemu_mutex_unlock(&s->job_lock);
+    return busy;
+}
+
 /* venc3 codes about 300 Mpixel/s: a 4096x1944 picture in most of a frame */
 static int64_t wave5_pic_ns(SstarWave5State *s, uint32_t inst)
 {
@@ -390,6 +418,18 @@ static int64_t wave5_pic_ns(SstarWave5State *s, uint32_t inst)
         return SCALE_MS * 5;
     }
     return MAX(SCALE_MS, (int64_t)in->width * in->height * 10 / 3);
+}
+
+/* The oldest accepted picture, if any, starts */
+static void wave5_next(SstarWave5State *s)
+{
+    if (s->queued) {
+        s->pending_reason = s->queue[0][0];
+        s->pending_inst = s->queue[0][1];
+        memmove(s->queue, s->queue[1], --s->queued * sizeof(s->queue[0]));
+        timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  wave5_pic_ns(s, s->pending_inst));
+    }
 }
 
 static void wave5_done(void *opaque)
@@ -408,18 +448,30 @@ static void wave5_done(void *opaque)
         wave5_job_finish(s, &s->inst[s->pending_inst]);
         wave5_post_inst(s, s->pending_inst);
         wave5_finish(s, s->pending_reason);
-        if (s->queued) {
-            s->pending_reason = s->queue[0][0];
-            s->pending_inst = s->queue[0][1];
-            memmove(s->queue, s->queue[1], --s->queued * sizeof(s->queue[0]));
-            timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      wave5_pic_ns(s, s->pending_inst));
-        }
+        wave5_next(s);
         return;
     } else {
+        if (s->async) {
+            /*
+             * A 4K picture takes the host longer than the encoder: look
+             * again, so that the guest runs on.  Under -icount and qtest the
+             * guest's time is not the host's, and the picture is waited for.
+             */
+            if (!icount_enabled() && !qtest_enabled() &&
+                wave5_job_busy(s, &s->inst[s->pending_inst])) {
+                timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                          SCALE_MS);
+                return;
+            }
+            wave5_job_finish(s, &s->inst[s->pending_inst]);
+        }
         *wave5_reg(s, R_DONE_INST) |= 1u << s->pending_inst;
     }
     wave5_finish(s, s->pending_reason);
+    if (s->async && !s->cq_busy) {
+        wave5_next(s);
+        return;
+    }
     if (s->cq_busy) {
         s->cq_busy = false;
         s->cq_rd = (s->cq_rd + 1) % WAVE5_CQ_PAGES;
@@ -589,7 +641,9 @@ static size_t wave5_avc_frame(SstarWave5State *s, Wave5Inst *in, bool idr,
                                 out + hdr, cap - hdr);
 }
 
-static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers)
+/* With @job, a picture may be left to the encoder thread: *@job, and 0 */
+static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers,
+                           Wave5Job **job)
 {
     uint32_t bs = *wave5_reg(s, R_BS_START);
     uint32_t cap = *wave5_reg(s, R_BS_SIZE);
@@ -635,12 +689,12 @@ static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers)
         memset(uv, 0x80, w * h / 2);
         n = hevc_enc_frame(&hevc_params_ctb32_sao, w, h, WAVE5_QP, false, 0,
                            NULL, NULL, y, w, h, ys, uv, cs, out, cap);
-    } else if (s->venc3 && !s->cq_busy) {
+    } else if (job) {
         Wave5Job *j = g_new0(Wave5Job, 1);
 
         j->in = in;
         j->prm = hevc_params_ctb32_sao;
-        j->prm.intra_ac = true;
+        j->prm.intra_ac = s->venc3 || j->prm.intra_ac;
         j->ref = in->ref;
         j->w = w;
         j->h = h;
@@ -659,6 +713,7 @@ static size_t wave5_encode(SstarWave5State *s, Wave5Inst *in, bool headers)
         qemu_mutex_unlock(&s->job_lock);
         in->pics++;
         in->poc++;
+        *job = j;
         return 0;
     } else {
         wave5_source(s, in, &y, &uv, &ys, &cs);
@@ -728,6 +783,8 @@ static void wave5_command(SstarWave5State *s)
     Wave5Inst *in = &s->inst[id % WAVE5_INSTANCES];
     uint32_t reason = cmd;
     uint32_t opt = *wave5_reg(s, R_OPTION);
+    uint32_t bytes;
+    bool headers, idr;
 
     if (s->trace) {
         qemu_log("sstar-wave5: cmd 0x%04x opt 0x%x inst 0x%x\n", cmd, opt,
@@ -780,7 +837,7 @@ static void wave5_command(SstarWave5State *s)
         break;
     case CMD_ENC_PIC:
         /* option: 0x10 Wave5VpuEncGetHeader, 0x02 Wave5VpuEncode */
-        if (s->venc3 && timer_pending(s->done) &&
+        if ((s->venc3 || s->async) && timer_pending(s->done) &&
             s->queued >= WAVE5_INSTANCES) {
             *wave5_reg(s, R_SUCCESS) = 0;
             *wave5_reg(s, R_FAIL) = 1;
@@ -788,19 +845,32 @@ static void wave5_command(SstarWave5State *s)
             return;
         }
         in->last = cmd;
-        in->bs = *wave5_reg(s, R_BS_START);
-        if (s->venc3 ? !(*wave5_reg(s, 0x164) & 2) : opt == 0x10) {
-            in->idr = true;
-            in->bytes = wave5_encode(s, in, true);
+        headers = s->venc3 ? !(*wave5_reg(s, 0x164) & 2) : opt == 0x10;
+        idr = headers || in->pics % MAX(in->gop, 1) == 0;
+        if ((s->venc3 || s->async) && !s->cq_busy) {
+            /* the last picture's result may not have been asked for yet */
+            Wave5Job *j = NULL;
+
+            bytes = wave5_encode(s, in, headers, &j);
+            if (!j) {
+                j = g_new0(Wave5Job, 1);
+                j->in = in;
+                j->bs = *wave5_reg(s, R_BS_START);
+                j->n = j->cap = bytes;
+                j->done = true;
+                QSIMPLEQ_INSERT_TAIL(&s->jobs, j, order);
+            }
+            j->idr = idr;
         } else {
-            in->idr = in->pics % MAX(in->gop, 1) == 0;
-            in->bytes = wave5_encode(s, in, false);
+            in->bs = *wave5_reg(s, R_BS_START);
+            in->idr = idr;
+            in->bytes = bytes = wave5_encode(s, in, headers, NULL);
         }
         if (s->trace) {
             qemu_log("sstar-wave5: pic %u bytes at 0x%x idr %d %ux%u "
                      "src 0x%x 0x%x stride 0x%x fmt 0x%x cap 0x%x "
-                     "code 0x%x venc3 %d busy %d\n", in->bytes,
-                     in->bs, in->idr, in->width, in->height,
+                     "code 0x%x venc3 %d busy %d\n", bytes,
+                     *wave5_reg(s, R_BS_START), idr, in->width, in->height,
                      *wave5_reg(s, R_SRC_Y), *wave5_reg(s, R_SRC_CB),
                      *wave5_reg(s, R_SRC_STRIDE), *wave5_reg(s, 0x158),
                      *wave5_reg(s, R_BS_SIZE), *wave5_reg(s, 0x164), s->venc3,
@@ -819,7 +889,8 @@ static void wave5_command(SstarWave5State *s)
     }
 
     /* a picture takes a frame's time; everything else is at once */
-    if (cmd == CMD_ENC_PIC && s->venc3 && timer_pending(s->done)) {
+    if (cmd == CMD_ENC_PIC && (s->venc3 || s->async) &&
+        timer_pending(s->done)) {
         if (s->queued < WAVE5_INSTANCES) {
             s->queue[s->queued][0] = reason;
             s->queue[s->queued++][1] = id % WAVE5_INSTANCES;
@@ -830,7 +901,12 @@ static void wave5_command(SstarWave5State *s)
         s->pending_inst = id % WAVE5_INSTANCES;
         timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   wave5_pic_ns(s, s->pending_inst));
-        if (s->venc3) {
+        /*
+         * Accepted, not done: infinity6e's venc0_P0_MAIN spins on this bit
+         * (codec3_wait_vpu_busy), and a vendor's supervisor that sees the
+         * thread above 20 % of a CPU restarts the camera.
+         */
+        if (s->venc3 || s->async) {
             *wave5_reg(s, R_BUSY) = 0;
         }
     } else {
@@ -985,7 +1061,7 @@ static void sstar_wave5_realize(DeviceState *dev, Error **errp)
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, wave5_done, s);
     QSIMPLEQ_INIT(&s->jobs);
     QSIMPLEQ_INIT(&s->jobs_todo);
-    if (s->venc3) {
+    if (s->venc3 || s->async) {
         qemu_mutex_init(&s->job_lock);
         qemu_cond_init(&s->job_cond);
         qemu_thread_create(&s->worker, "wave5-enc", wave5_worker, s,
@@ -1009,6 +1085,7 @@ static const Property sstar_wave5_props[] = {
                        WAVE5_FW_VERSION),
     DEFINE_PROP_BOOL("trace", SstarWave5State, trace, false),
     DEFINE_PROP_BOOL("venc3", SstarWave5State, venc3, false),
+    DEFINE_PROP_BOOL("async", SstarWave5State, async, false),
 };
 
 /* The instances' queues and pictures are host state: refuse, do not lose them */
