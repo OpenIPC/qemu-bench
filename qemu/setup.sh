@@ -161,6 +161,7 @@ cp qemu/hw/char/sstar-uart.c        "$QEMU_DIR/hw/char/"
 cp qemu/hw/ssi/sstar-fsp.c          "$QEMU_DIR/hw/ssi/"
 cp qemu/include/hw/ssi/sstar-fsp.h  "$QEMU_DIR/include/hw/ssi/"
 cp qemu/hw/dma/sstar-bdma.c         "$QEMU_DIR/hw/dma/"
+cp qemu/hw/dma/sstar-movedma.c      "$QEMU_DIR/hw/dma/"
 cp qemu/hw/net/sstar-emac.c         "$QEMU_DIR/hw/net/"
 cp qemu/hw/display/mstar-ge.c       "$QEMU_DIR/hw/display/"
 cp qemu/hw/display/mstar-disp.c     "$QEMU_DIR/hw/display/"
@@ -385,6 +386,7 @@ cp qemu/hw/i2c/sensor-sync.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/include/hw/i2c/sensor-sync.h "$QEMU_DIR/include/hw/i2c/"
 cp qemu/hw/i2c/galaxycore.c        "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/ov2710.c            "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/imx577.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imagedesign-mis.c   "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-i2c-v1.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-i2c-dw.c       "$QEMU_DIR/hw/i2c/"
@@ -994,7 +996,7 @@ else
         fi
     done
 fi
-for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp dma/sstar-bdma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
+for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp dma/sstar-bdma dma/sstar-movedma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_SIGMASTAR', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"
@@ -1681,7 +1683,7 @@ fi
 sed -i -E "/CONFIG_(HISI_I2C|FULLHAN|GRAINMEDIA|INGENIC)/s/'(hisi-(imx[0-9]+|f37|gc2053|sp2305|mis2006|nvp6124b|smartsens)|galaxycore|ingenic-ov2735)\.c'(, )?//g" \
     "$QEMU_DIR/hw/i2c/meson.build"
 if ! grep -q "'image-sensor.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
-    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'neowine-alpu.c', 'nextchip-nvp1104.c', 'hisi-gpio-i2c.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
+    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('image-sensor.c', 'sensor-sync.c', 'neowine-alpu.c', 'nextchip-nvp1104.c', 'hisi-gpio-i2c.c', 'imx323.c', 'galaxycore.c', 'ov2710.c', 'imx577.c', 'imagedesign-mis.c', 'hisi-f37.c', 'hisi-imx291.c', 'hisi-imx307.c', 'hisi-imx335.c', 'hisi-imx385.c', 'hisi-imx415.c', 'hisi-mis2006.c', 'hisi-nvp6124b.c', 'hisi-smartsens.c', 'hisi-sp2305.c', 'ingenic-ov2735.c'))" \
         >> "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added the image sensors"
 fi
@@ -1734,6 +1736,11 @@ if ! grep -q "'ov2710.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'galaxycore.c', /'galaxycore.c', 'ov2710.c', /" \
         "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added ov2710.c"
+fi
+if ! grep -q "'imx577.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'ov2710.c', /'ov2710.c', 'imx577.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added imx577.c"
 fi
 
 # hw/ssi/Kconfig

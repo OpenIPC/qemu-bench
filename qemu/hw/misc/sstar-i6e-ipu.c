@@ -1,6 +1,7 @@
 /*
- * SigmaStar infinity6e IPU: the mailbox ("CCIF") between the CPU and the
- * RISC-V core that runs the neural network unit, and nothing behind it.
+ * SigmaStar infinity6e and Mercury6 IPU: the mailbox ("CCIF") between the
+ * CPU and the RISC-V core that runs the neural network unit, and nothing
+ * behind it.
  *
  * Read from a stock camera's mi_ipu.ko and mhal.ko (MHAL_IPU_Init,
  * hal_ccif_*), offsets from 0x18000000:
@@ -14,7 +15,8 @@
  *   0x410040  reply, the same; data word 0 is its status, 0 for success
  *   0x42004C  1 written: the RISC-V starts, and rings doorbell 0 with an
  *             all-zero packet once its firmware is up
- *   0x621020, 0x621120  shutdown: 2 written, bit 0 read back when done
+ *   0x621020, 0x621120  shutdown: 2 written, bit 0 read back when done;
+ *             Mercury6 has them at 0x611020, 0x611120
  *
  * The firmware is not run: the core says that it is up and answers each
  * request with an error.  Without the first the driver waits 5 s in
@@ -50,6 +52,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eIpuState, SSTAR_I6E_IPU)
 #define R_RUN           0x42004C
 #define R_STOP0         0x621020
 #define R_STOP1         0x621120
+#define R_M6_STOP0      0x611020
+#define R_M6_STOP1      0x611120
 
 #define IPU_BOOT_NS     SCALE_MS
 #define IPU_REPLY_NS    (50 * SCALE_US)
@@ -107,6 +111,8 @@ static uint64_t ipu_read(void *opaque, hwaddr off, unsigned size)
         return s->status;
     case R_STOP0:
     case R_STOP1:
+    case R_M6_STOP0:
+    case R_M6_STOP1:
         return !s->running;
     }
     return 0;
@@ -140,6 +146,8 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     case R_STOP0:
     case R_STOP1:
+    case R_M6_STOP0:
+    case R_M6_STOP1:
         if (val & 2) {
             timer_del(&s->timer);
             s->running = s->booting = s->busy = false;
@@ -199,7 +207,7 @@ static void ipu_class_init(ObjectClass *oc, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(oc);
 
-    dc->desc = "SigmaStar infinity6e IPU mailbox";
+    dc->desc = "SigmaStar infinity6e/Mercury6 IPU mailbox";
     dc->vmsd = &vmstate_ipu;
     device_class_set_legacy_reset(dc, ipu_reset);
 }

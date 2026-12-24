@@ -49,6 +49,14 @@
  * status, here the same bits unmasked [assumed: only the final status is
  * read by the ISR], with the idle bits.
  *
+ * "end-inclusive": the end pointer names the ring's last 16 bytes, not the
+ * byte after it.  MDrvCmdqSetBufInfo programs start + size - 16 on all of
+ * the infinity6 dies and Mercury6, but only infinity6's
+ * _MDrvCmdqInsertOneCommand wraps there; infinity6b0's, 6c's, 6e's and
+ * Mercury6's fill those two commands and wrap 16 bytes on.  Skipping them
+ * loses whatever lands there, mi_sys's fence once every few laps: "CMDQ is
+ * idle while u16LastKickOffFence is not written out".
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -132,6 +140,7 @@ struct SstarCmdqState {
     uint32_t idle_bits;
     uint32_t irq_split;
     uint32_t wait_events;
+    bool end_inclusive;
 };
 
 static SstarCmdqState *sstar_cmdq_dev;
@@ -305,6 +314,9 @@ static void sstar_cmdq_run(SstarCmdqState *s, int n)
     uint32_t wptr = eng32(e, R_WPTR_LO) << 4;
     int count = 0;
 
+    if (s->end_inclusive) {
+        end += 16;
+    }
     if (!(e->regs[R_CTRL_HI] & 1) || end <= start ||
         wptr < start || wptr > end) {
         return;
@@ -534,6 +546,7 @@ static const Property sstar_cmdq_props[] = {
     DEFINE_PROP_UINT32("idle-bits", SstarCmdqState, idle_bits, STATUS_HI_IDLE),
     DEFINE_PROP_BOOL("infinity3", SstarCmdqState, infinity3, false),
     DEFINE_PROP_BOOL("mask-hi", SstarCmdqState, mask_hi, false),
+    DEFINE_PROP_BOOL("end-inclusive", SstarCmdqState, end_inclusive, false),
     DEFINE_PROP_UINT32("irq-split", SstarCmdqState, irq_split, 0),
     DEFINE_PROP_UINT32("wait-events", SstarCmdqState, wait_events, 0),
 };

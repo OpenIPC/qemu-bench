@@ -86,6 +86,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define M6_R_EV_FLAG        0x22
 #define M6_R_EV_CLEAR       0x23
 #define M6_EV_ISP_WDMA      0x0100
+/*
+ * The flags are one set, cleared in one place; each interrupt has its own
+ * masks, and reads the flags again, 0x10 registers on.  Group 2 is the device
+ * fed from memory (sstar-m6-scl), as an MC-H12S unmasks them: 0xFDFF for the
+ * realtime device in group 0, 0xF7FF in group 2.  The CMDQ's events are the
+ * same, 4 registers apart, 0x0400 that device's.
+ */
+#define M6_IRQ_GROUPS       4
+#define M6_IRQ_STEP         0x10
+#define M6_IRQ_GROUP_DMA    2
+#define M6_IRQ_DMA          0x0804
+#define M6_EV_STEP          4
+#define M6_EV_DMA           0x0400
 
 #define SCL_MAX_DIM         4096
 #define SCL_MMU_PAGE        (128 * KiB)
@@ -96,6 +109,7 @@ struct SstarI6eSclState {
 
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq irq_dma;           /* Mercury6: the memory-fed device's */
     uint16_t regs[IRQ_REGS];
     Object *isp;
     SstarRiuState *riu;
@@ -246,6 +260,48 @@ static void scl_update_irq(SstarI6eSclState *s)
         level |= !!(s->regs[s->r_flag + i] & ~s->regs[s->r_mask + i]);
     }
     qemu_set_irq(s->irq, level);
+    if (s->m6) {
+        const uint16_t *mask = s->regs + s->r_mask +
+                               M6_IRQ_GROUP_DMA * M6_IRQ_STEP;
+
+        level = false;
+        for (i = 0; i < IRQ_WORDS; i++) {
+            level |= !!(s->regs[s->r_flag + i] & ~mask[i]);
+        }
+        qemu_set_irq(s->irq_dma, level);
+    }
+}
+
+/* Mercury6: the device fed from memory wrote its frame */
+static void scl_dma_done_in(void *opaque, int n, int level)
+{
+    SstarI6eSclState *s = opaque;
+
+    if (level) {
+        s->regs[s->r_flag] |= M6_IRQ_DMA;
+        s->regs[M6_R_EV_FLAG] |= M6_EV_DMA;
+        scl_update_irq(s);
+    }
+}
+
+/* The register that holds what @r shows: the flags have one place */
+static int scl_m6_reg(SstarI6eSclState *s, int r)
+{
+    int g;
+
+    for (g = 1; g < M6_IRQ_GROUPS; g++) {
+        int i = r - g * M6_IRQ_STEP;
+
+        if ((i >= s->r_flag && i < s->r_flag + IRQ_WORDS) ||
+            (i >= s->r_clear && i < s->r_clear + IRQ_WORDS)) {
+            return i;
+        }
+        i = r - g * M6_EV_STEP;
+        if (i >= M6_R_EV_FORCE && i <= M6_R_EV_CLEAR) {
+            return i;
+        }
+    }
+    return r;
 }
 
 /*
@@ -452,11 +508,13 @@ static uint64_t scl_read(void *opaque, hwaddr off, unsigned size)
 {
     SstarI6eSclState *s = opaque;
     uint16_t v;
+    int r;
 
     if ((off & 3) >= 2) {
         return 0;
     }
-    v = s->regs[(off >> 2) & (IRQ_REGS - 1)];
+    r = (off >> 2) & (IRQ_REGS - 1);
+    v = s->regs[s->m6 ? scl_m6_reg(s, r) : r];
     if (off & 1) {
         return v >> 8;
     }
@@ -478,6 +536,9 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     } else {
         mask = 0xFFFF;
         v = val;
+    }
+    if (s->m6) {
+        r = scl_m6_reg(s, r);
     }
     s->regs[r] = (s->regs[r] & ~mask) | (v & mask);
     if (s->m6 && r == M6_R_EV_CLEAR) {
@@ -517,11 +578,23 @@ static void scl_init(Object *obj)
     SstarI6eSclState *s = SSTAR_I6E_SCL(obj);
 
     qdev_init_gpio_in(DEVICE(obj), scl_frame_in, 1);
+    qdev_init_gpio_in_named(DEVICE(obj), scl_dma_done_in, "dma-done", 1);
     memory_region_init_io(&s->iomem, obj, &scl_ops, s, TYPE_SSTAR_I6E_SCL,
                           IRQ_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq_dma);
     scl_state = s;
+}
+
+static void scl_mask_all(SstarI6eSclState *s)
+{
+    int g;
+
+    for (g = 0; g < (s->m6 ? M6_IRQ_GROUPS : 1); g++) {
+        memset(s->regs + s->r_mask + g * M6_IRQ_STEP, 0xFF,
+               IRQ_WORDS * sizeof(s->regs[0]));
+    }
 }
 
 static void scl_realize(DeviceState *dev, Error **errp)
@@ -531,7 +604,7 @@ static void scl_realize(DeviceState *dev, Error **errp)
     s->r_mask = s->m6 ? M6_R_IRQ_MASK : R_IRQ_MASK;
     s->r_flag = s->m6 ? M6_R_IRQ_FLAG : R_IRQ_FLAG;
     s->r_clear = s->m6 ? M6_R_IRQ_CLEAR : R_IRQ_CLEAR;
-    memset(s->regs + s->r_mask, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
+    scl_mask_all(s);
 }
 
 static const Property scl_props[] = {
@@ -548,11 +621,12 @@ static void scl_reset(DeviceState *dev)
     SstarI6eSclState *s = SSTAR_I6E_SCL(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
-    memset(s->regs + s->r_mask, 0xFF, IRQ_WORDS * sizeof(s->regs[0]));
+    scl_mask_all(s);
     s->ring = false;
     s->fresh = false;
     s->frames = 0;
     qemu_set_irq(s->irq, 0);
+    qemu_set_irq(s->irq_dma, 0);
 }
 
 static const VMStateDescription vmstate_scl = {

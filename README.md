@@ -364,7 +364,10 @@ GC5623 sensors run through VIF, ISP and the LDC, which corrects each lens
 from the camera's own calibration tables and stitches a 4352x1952
 panorama, then the scaler and the Wave5, to H.265 over RTSP at 29.9 fps of
 guest time (`-icount shift=0,sleep=off`;
-[docs/sigmastar.md](docs/sigmastar.md#ssc359g-mercury6)).
+[docs/sigmastar.md](docs/sigmastar.md#ssc359g-mercury6)). A stock Anjoy
+MC-H12S (IMX577) runs its whole, unmodified SPI NAND to its web page and both
+H.265 streams, 4000x3000 and 720x480
+([how](docs/sigmastar.md#a-stock-ssc359g-camera)).
 
 ### Allwinner V831 / V833 family (`qemu-system-arm`)
 

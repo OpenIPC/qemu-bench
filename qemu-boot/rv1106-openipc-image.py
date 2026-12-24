@@ -3,12 +3,15 @@
 Build a flash image for `-M rv1106` (or rv1103) from one OpenIPC release
 package, in its layout since OpenIPC/firmware#2954, booted with -kernel:
 
-  openipc.<soc>-nand-lite.tgz       SPI NAND (-M ...,flash-type=w25n01gv)
-      rootfs.ubi.<soc>: UBI volumes rootfs (UBIFS, the kernel inside as
-      /boot/fitImage) and rootfs_data; fitImage.<soc>, the same FIT
-      (zImage and <soc>-nand.dtb), gives -kernel and -dtb.
+  openipc.<soc>-nand-ultimate.tgz   SPI NAND (-M ...,flash-type=w25n01gv)
+      rootfs.ubifs.<soc>: the root (UBIFS, the kernel inside as
+      /boot/fitImage), which ubinize (mtd-utils) puts in a UBI image with
+      an empty rootfs_data beside it, as the firmware's ubinize-nand.cfg
+      does; an older package has that image, rootfs.ubi.<soc>.
+      fitImage.<soc>, the same FIT (zImage and <soc>-nand.dtb), gives
+      -kernel and -dtb.
 
-  openipc.<soc>-nor-lite-split.tgz  16 MiB SPI NOR
+  openipc.<soc>-nor-ultimate-split.tgz  16 MiB SPI NOR
       firmware.bin.<soc>: a multi-file uImage (zImage, <soc>-nor.dtb),
       then the squashfs at the next 64 KiB.  It goes at 0x50000, and the
       kernel divides it into kernel, rootfs and rootfs_data at boot
@@ -41,13 +44,36 @@ Writes OUTDIR/{nand.bin or nor.bin,zImage,rv1106.dtb,cmdline}.
 import binascii
 import os
 import struct
+import subprocess
 import sys
 import tarfile
+import tempfile
 
 ENV_OFF, ENV_LEN = 0x40000, 0x10000
 
 NAND_SIZE = 128 << 20
 UBI_OFF = 0x100000
+# board/rv1106/ubinize-nand.cfg and general/external.mk of OpenIPC/firmware:
+# the root's volume is its image and 4 MiB, rootfs_data takes the rest
+UBI_CFG = """[rootfs]
+mode=ubi
+vol_id=0
+vol_type=dynamic
+vol_name=rootfs
+vol_alignment=1
+image=%s
+vol_size=%d
+
+[rootfs_data]
+mode=ubi
+vol_id=1
+vol_type=dynamic
+vol_name=rootfs_data
+vol_alignment=1
+vol_size=2MiB
+vol_flags=autoresize
+"""
+ROOTFS_HEADROOM = 4 << 20
 NAND_CMDLINE = ("console=ttyFIQ0 mtdparts=spi-nand0:256k(boot),256k(env),"
                 "512k(spare),-(ubi) ubi.mtd=3 root=ubi0:rootfs "
                 "rootfstype=ubifs")
@@ -153,6 +179,28 @@ def split_uimage(d):
     return parts[0], dtbs[0]
 
 
+def ubinize(ubifs):
+    """A UBI image (128 KiB blocks, 2 KiB pages) around the UBIFS root."""
+    if ubifs[:4] != b"\x31\x18\x10\x06":
+        sys.exit("rootfs.ubifs: no UBIFS node at 0")
+    with tempfile.TemporaryDirectory() as tmp:
+        root, cfg, out = (os.path.join(tmp, f)
+                          for f in ("rootfs.ubifs", "ubinize.cfg", "ubi"))
+        with open(root, "wb") as fh:
+            fh.write(ubifs)
+        with open(cfg, "w") as fh:
+            fh.write(UBI_CFG % (root, len(ubifs) + ROOTFS_HEADROOM))
+        try:
+            subprocess.run(["ubinize", "-o", out, "-p", "128KiB", "-m",
+                            "2048", cfg], check=True)
+        except FileNotFoundError:
+            sys.exit("ubinize not found: install mtd-utils")
+        except subprocess.CalledProcessError as e:
+            sys.exit("ubinize failed (%d)" % e.returncode)
+        with open(out, "rb") as fh:
+            return fh.read()
+
+
 def env_block(pairs):
     data = b"".join(b"%s=%s\0" % (k.encode(), v.encode()) for k, v in pairs)
     data += b"\0"
@@ -166,6 +214,10 @@ def main():
     tgz, out = sys.argv[1:]
 
     ubi, soc = member(tgz, "rootfs.ubi.")
+    if ubi is None:
+        ubifs, soc = member(tgz, "rootfs.ubifs.")
+        if ubifs is not None:
+            ubi = ubinize(ubifs)
     if ubi is not None:
         if ubi[:4] != b"UBI#":
             sys.exit("rootfs.ubi: no UBI EC header")
@@ -181,7 +233,7 @@ def main():
     else:
         fw, soc = member(tgz, "firmware.bin.")
         if fw is None:
-            sys.exit("%s: neither rootfs.ubi.* nor firmware.bin.*" % tgz)
+            sys.exit("%s: no rootfs.ubifs.*, rootfs.ubi.* or firmware.bin.*" % tgz)
         if FW_OFF + len(fw) > NOR_SIZE:
             sys.exit("firmware.bin: too big for 16 MiB")
         zimage, dtb = split_uimage(fw)
