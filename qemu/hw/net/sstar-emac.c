@@ -624,16 +624,16 @@ static const Property sstar_emac_props[] = {
 static const VMStateDescription vmstate_sstar_emac = {
     .name = TYPE_SSTAR_EMAC,
     .version_id = 2,
-    .minimum_version_id = 2,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, SstarEmacState, EMAC_NREGS),
         VMSTATE_UINT32(rx_idx, SstarEmacState),
         VMSTATE_UINT32(pend_g, SstarEmacState),
         VMSTATE_UINT16(pend_lo, SstarEmacState),
-        VMSTATE_UINT32_ARRAY(sg_addr, SstarEmacState, SG_ENTRIES),
-        VMSTATE_UINT32_ARRAY(sg_len, SstarEmacState, SG_ENTRIES),
-        VMSTATE_UINT32(sg_head, SstarEmacState),
-        VMSTATE_UINT32(sg_count, SstarEmacState),
+        VMSTATE_UINT32_ARRAY_V(sg_addr, SstarEmacState, SG_ENTRIES, 2),
+        VMSTATE_UINT32_ARRAY_V(sg_len, SstarEmacState, SG_ENTRIES, 2),
+        VMSTATE_UINT32_V(sg_head, SstarEmacState, 2),
+        VMSTATE_UINT32_V(sg_count, SstarEmacState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

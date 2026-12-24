@@ -577,11 +577,11 @@ static const Property scl_props[] = {
 
 static const VMStateDescription vmstate_scl = {
     .name = TYPE_SSTAR_M6_SCL,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarM6SclState, SCL_PORTS * SCL_REGS),
-        VMSTATE_TIMER(timer, SstarM6SclState),
+        VMSTATE_TIMER_V(timer, SstarM6SclState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

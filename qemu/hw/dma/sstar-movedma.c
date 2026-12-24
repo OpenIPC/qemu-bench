@@ -22,8 +22,10 @@
  *   0x50-52  a device on one side (direction, enable, which): not modelled,
  *            nothing seen uses it
  *
- * The addresses go through the MIU's MMU.  A copy completes inside the write
- * that starts it.
+ * The addresses go through the MIU's MMU.  A copy of up to SLICE_PIECES pieces
+ * (a line, or 4 KiB of one) completes inside the write that starts it; a
+ * longer one goes on from a timer, so that no guest holds QEMU's main loop
+ * for the 2^28 one-byte lines the registers can ask for.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -33,6 +35,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "hw/misc/sstar-riu.h"
@@ -59,12 +62,22 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarMovedmaState, SSTAR_MOVEDMA)
 
 #define HI12                0x0FFF
 
+#define SLICE_PIECES        4096
+#define SLICE_NS            (100 * SCALE_US)
+
 struct SstarMovedmaState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
     qemu_irq irq;
     uint16_t regs[MOVEDMA_REGS];
+
+    /* the copy under way: @len bytes left, 0 when idle */
+    QEMUTimer timer;
+    uint64_t src, dst;              /* the current lines */
+    uint32_t len;
+    uint32_t swidth, sline, sx;
+    uint32_t dwidth, dline, dx;
 };
 
 static uint32_t reg32(SstarMovedmaState *s, int lo, uint16_t hi_mask)
@@ -77,47 +90,66 @@ static void movedma_update_irq(SstarMovedmaState *s)
     qemu_set_irq(s->irq, (s->regs[R_STATUS] & ~s->regs[R_MASK]) & 1);
 }
 
-static void movedma_run(SstarMovedmaState *s)
+static void movedma_slice(void *opaque)
 {
-    uint64_t src = reg32(s, R_SRC, 0xFFFF), dst = reg32(s, R_DST, 0xFFFF);
-    uint32_t len = reg32(s, R_LEN, HI12);
-    uint32_t swidth = len, dwidth = len, sline = 0, dline = 0;
-    uint32_t sx = 0, dx = 0;
+    SstarMovedmaState *s = opaque;
     uint8_t buf[4096];
+    int i;
 
-    if (s->regs[R_DEV_ENABLE] & 1) {
-        qemu_log_mask(LOG_UNIMP, "sstar-movedma: a device's copy\n");
-        len = 0;
-    } else if (s->regs[R_LINES] & 1) {
-        swidth = reg32(s, R_SRC_WIDTH, HI12);
-        sline = reg32(s, R_SRC_LINE, HI12);
-        dwidth = reg32(s, R_DST_WIDTH, HI12);
-        dline = reg32(s, R_DST_LINE, HI12);
-        if (!swidth || !dwidth) {
-            qemu_log_mask(LOG_GUEST_ERROR, "sstar-movedma: lines of 0\n");
-            len = 0;
+    for (i = 0; s->len && i < SLICE_PIECES; i++) {
+        uint32_t n = MIN(MIN(s->len, sizeof(buf)),
+                         MIN(s->swidth - s->sx, s->dwidth - s->dx));
+
+        sstar_miu_rw(s->src + s->sx, buf, n, false);
+        sstar_miu_rw(s->dst + s->dx, buf, n, true);
+        s->len -= n;
+        s->sx += n;
+        s->dx += n;
+        if (s->sx == s->swidth) {
+            s->sx = 0;
+            s->src += s->sline;
+        }
+        if (s->dx == s->dwidth) {
+            s->dx = 0;
+            s->dst += s->dline;
         }
     }
-
-    while (len) {
-        uint32_t n = MIN(MIN(len, sizeof(buf)), MIN(swidth - sx, dwidth - dx));
-
-        sstar_miu_rw(src + sx, buf, n, false);
-        sstar_miu_rw(dst + dx, buf, n, true);
-        len -= n;
-        sx += n;
-        dx += n;
-        if (sx == swidth) {
-            sx = 0;
-            src += sline;
-        }
-        if (dx == dwidth) {
-            dx = 0;
-            dst += dline;
-        }
+    if (s->len) {
+        timer_mod(&s->timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SLICE_NS);
+        return;
     }
     s->regs[R_STATUS] |= 1;
     movedma_update_irq(s);
+}
+
+static void movedma_start(SstarMovedmaState *s)
+{
+    if (s->len) {
+        qemu_log_mask(LOG_GUEST_ERROR,
+                      "sstar-movedma: started during a copy\n");
+        return;
+    }
+    s->src = reg32(s, R_SRC, 0xFFFF);
+    s->dst = reg32(s, R_DST, 0xFFFF);
+    s->len = s->swidth = s->dwidth = reg32(s, R_LEN, HI12);
+    s->sline = s->dline = 0;
+    s->sx = s->dx = 0;
+
+    if (s->regs[R_DEV_ENABLE] & 1) {
+        qemu_log_mask(LOG_UNIMP, "sstar-movedma: a device's copy\n");
+        s->len = 0;
+    } else if (s->regs[R_LINES] & 1) {
+        s->swidth = reg32(s, R_SRC_WIDTH, HI12);
+        s->sline = reg32(s, R_SRC_LINE, HI12);
+        s->dwidth = reg32(s, R_DST_WIDTH, HI12);
+        s->dline = reg32(s, R_DST_LINE, HI12);
+        if (!s->swidth || !s->dwidth) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-movedma: lines of 0\n");
+            s->len = 0;
+        }
+    }
+    movedma_slice(s);
 }
 
 static uint64_t movedma_read(void *opaque, hwaddr off, unsigned size)
@@ -153,7 +185,7 @@ static void movedma_write(void *opaque, hwaddr off, uint64_t val,
     case R_START:
         s->regs[reg] = v & ~1;
         if (v & 1) {
-            movedma_run(s);
+            movedma_start(s);
         }
         break;
     case R_CLEAR:
@@ -183,6 +215,8 @@ static void movedma_reset(DeviceState *dev)
 {
     SstarMovedmaState *s = SSTAR_MOVEDMA(dev);
 
+    timer_del(&s->timer);
+    s->len = 0;
     memset(s->regs, 0, sizeof(s->regs));
     s->regs[R_MASK] = 1;
     qemu_set_irq(s->irq, 0);
@@ -196,14 +230,37 @@ static void movedma_init(Object *obj)
                           MOVEDMA_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, movedma_slice, s);
+}
+
+static int movedma_post_load(void *opaque, int version_id)
+{
+    SstarMovedmaState *s = opaque;
+
+    if (s->len && (s->sx >= s->swidth || s->dx >= s->dwidth)) {
+        return -EINVAL;
+    }
+    movedma_update_irq(s);
+    return 0;
 }
 
 static const VMStateDescription vmstate_movedma = {
     .name = TYPE_SSTAR_MOVEDMA,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = movedma_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarMovedmaState, MOVEDMA_REGS),
+        VMSTATE_TIMER(timer, SstarMovedmaState),
+        VMSTATE_UINT64(src, SstarMovedmaState),
+        VMSTATE_UINT64(dst, SstarMovedmaState),
+        VMSTATE_UINT32(len, SstarMovedmaState),
+        VMSTATE_UINT32(swidth, SstarMovedmaState),
+        VMSTATE_UINT32(sline, SstarMovedmaState),
+        VMSTATE_UINT32(sx, SstarMovedmaState),
+        VMSTATE_UINT32(dwidth, SstarMovedmaState),
+        VMSTATE_UINT32(dline, SstarMovedmaState),
+        VMSTATE_UINT32(dx, SstarMovedmaState),
         VMSTATE_END_OF_LIST()
     }
 };

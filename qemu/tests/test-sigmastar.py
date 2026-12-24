@@ -1621,8 +1621,44 @@ def test_ssc359g_nand(qemu, tmp):
         check('IPU: says it is up', qt.readl(ipu + 0x410014) & 1, 1)
         qt.writel(ipu + 0x611020, 2)
         check('IPU: stops', qt.readl(ipu + 0x611020) & 1, 1)
+
+        # MoveDMA in slices: lines of one byte, more than one slice's worth
+        n = 10000
+        ramp = bytes(i * 7 & 0xFF for i in range(n))
+        b64write(qt, DRAM + src, ramp)
+        b64write(qt, DRAM + dst, bytes(n))
+        wr(dma, ((0x01, 1), (0x07, n), (0x08, 0), (0x09, 1), (0x0B, 1),
+                 (0x0D, 1), (0x0F, 1), (0x00, 1)))
+        check('MoveDMA: a long copy is not done in the write',
+              (qt.readw(dma + 0x2A * 4), spi(92)), (0, 0))
+        qt.step(1000000)
+        check('MoveDMA: done later, SPI 92',
+              (qt.readw(dma + 0x2A * 4), spi(92)), (1, 1))
+        check('MoveDMA: all of it', b64read(qt, DRAM + dst, n), ramp)
+        qt.writew(dma + 0x28 * 4, 1)
+        # the longest: 2^28 - 1 lines of one byte, all onto one
+        t = time.monotonic()
+        wr(dma, ((0x07, 0xFFFF), (0x08, 0x0FFF), (0x0B, 0), (0x0F, 0),
+                 (0x00, 1)))
+        check('MoveDMA: the longest copy does not hold QEMU',
+              (qt.readw(dma + 0x2A * 4), time.monotonic() - t < 2), (0, True))
     finally:
         qt.close()
+
+    # one-page blocks, the SNI in the last too, leave no page for a PNI:
+    # nothing is read past the image's end
+    one = bytearray(b'\xFF' * 0x240)
+    one[0:16] = b'MSTARSEMIUSFDCIS'
+    one[0x20:0x26] = struct.pack('<HHH', 0x40, 0x200, 1)
+    one[0x2F:0x31] = bytes(2)
+    short = os.path.join(tmp, 'm6-short.nand')
+    open(short, 'wb').write(one * 8)
+    p = subprocess.run([qemu, '-M', 'ssc359g,flash-file=' + short, '-display',
+                        'none', '-nodefaults', '-S', '-monitor', 'stdio'],
+                       input='quit\n', capture_output=True, text=True,
+                       timeout=60)
+    check('a block with no room for a PNI is refused, no crash',
+          (p.returncode, 'naming a good IPL block' in p.stderr), (1, True))
 
 
 def test_i3_jpe(qt):

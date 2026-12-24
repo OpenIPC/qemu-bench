@@ -1202,6 +1202,7 @@ static const uint8_t *ss_nand_block(const uint8_t *img, gsize len,
  */
 #define SS_PNI_TYPE_IPL     3
 #define SS_PNI_MAX_PARTS    62
+#define SS_PNI_SIZE         (0x10 + SS_PNI_MAX_PARTS * 8)
 
 static int ss_pni_ipl_block(const uint8_t *pni, int n)
 {
@@ -1239,7 +1240,9 @@ static uint8_t *ss_nand_find_ipl(const uint8_t *img, gsize len,
         if (!cis || memcmp(cis, f->magic, f->magic_len)) {
             continue;
         }
-        from_pni = die == SS_DIE_MERCURY6 && !cis[f->bl0] && !cis[f->bl1];
+        /* the PNI is inside the block, so inside the image */
+        from_pni = die == SS_DIE_MERCURY6 && !cis[f->bl0] && !cis[f->bl1] &&
+                   g.block_pages >= 2 && g.page >= SS_PNI_SIZE;
         for (copy = 0; copy < (from_pni ? SS_NAND_CIS_BLOCKS : 2); copy++) {
             int at = from_pni ? ss_pni_ipl_block(cis + raw, copy) :
                      cis[copy ? f->bl1 : f->bl0];
