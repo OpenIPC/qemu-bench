@@ -404,13 +404,15 @@ static void ap_data(Mt7601State *s, const uint8_t *f, size_t n, uint8_t wcid)
     uint8_t eth[2048];
     size_t p, end;
 
-    if (!s->associated || n < hl || !(f[1] & 1)) {
+    /* an access point takes data only from the station that associated */
+    if (!s->associated || n < hl || !(f[1] & 1) || memcmp(f + 10, s->sta, 6)) {
         return;
     }
     if (f[1] & FC1_PROTECTED) {
         /* the driver leaves the CCMP header and the MIC to the chip, which
-         * encrypts with the key it holds for the station */
-        if (!mt_pairwise_ok(s, wcid)) {
+         * encrypts with the key it holds for the peer: the access point */
+        if (memcmp(mt_regs(s, REG_WCID_ADDR + wcid * 8), s->bssid, 6) ||
+            !mt_pairwise_ok(s, wcid)) {
             if (s->trace) {
                 qemu_log("mt7601u: tx with a wrong key, wcid %u\n", wcid);
             }
@@ -422,7 +424,9 @@ static void ap_data(Mt7601State *s, const uint8_t *f, size_t n, uint8_t wcid)
         f = air;
         n += ATBM_WPA_CCMP_HDR + ATBM_WPA_CCMP_MIC;
     }
+    /* with WPA2 only EAPOL, which the authenticator keeps, may be in clear */
     if (atbm_wpa_from_sta(&s->wpa, f, n, hl, &p, &end) != ATBM_WPA_PASS ||
+        (s->wpa.enabled && !(f[1] & FC1_PROTECTED)) ||
         end - p - 6 + 12 > sizeof(eth)) {
         return;
     }
@@ -630,7 +634,14 @@ static void mt_write(Mt7601State *s, uint32_t addr, uint32_t v)
 
 static uint32_t mcu_read(Mt7601State *s, uint32_t addr)
 {
-    return (addr & 0xffff0000) == MCU_WLAN_BASE ? mt_read(s, addr & 0xffff) : 0;
+    if ((addr & 0xffff0000) == MCU_WLAN_BASE) {
+        return mt_read(s, addr & 0xffff);
+    } else if (addr & (1u << 31)) {     /* RF: bank << 16 | register */
+        return s->rf[(addr >> 16) & 15][addr & 63];
+    } else if (addr & (1u << 30)) {     /* BBP */
+        return mt_bbp_read(s, addr);
+    }
+    return 0;
 }
 
 static void mcu_write(Mt7601State *s, uint32_t addr, uint32_t v)
