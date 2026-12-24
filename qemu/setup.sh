@@ -55,6 +55,7 @@ cp qemu/hw/misc/xm-jpeg.c qemu/hw/misc/jpeg-enc.c qemu/hw/misc/jpeg-enc.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-audio.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/usb/atbm-wifi.c          "$QEMU_DIR/hw/usb/"
+cp qemu/hw/usb/mt7601u-wifi.c       "$QEMU_DIR/hw/usb/"
 cp qemu/hw/misc/xm-hevc.c qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h \
    qemu/hw/misc/hevc-enc-inter.c.inc \
                                     "$QEMU_DIR/hw/misc/"
@@ -203,10 +204,10 @@ cp qemu/include/hw/arm/nvt-bootrom.h "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/arm/nvt-lzma.c           "$QEMU_DIR/hw/arm/"
 cp qemu/hw/net/atbm-sdio.c          "$QEMU_DIR/hw/net/"
 cp qemu/hw/net/atbm6441-sdio.c      "$QEMU_DIR/hw/net/"
-# the WPA2-PSK authenticator both AltoBeam models share (atbm-sdio.c for
-# Ingenic, atbm-wifi.c for Xiongmai)
+# the WPA2-PSK authenticator the Wi-Fi models share (atbm-sdio.c for
+# Ingenic, atbm-wifi.c for Xiongmai, mt7601u-wifi.c for Fullhan)
 cp qemu/hw/net/atbm-wpa.c qemu/hw/net/atbm-wpa.h "$QEMU_DIR/hw/net/"
-for cfg in INGENIC XIONGMAI; do
+for cfg in INGENIC XIONGMAI FULLHAN; do
     if ! grep -q "CONFIG_$cfg', if_true: files('atbm-wpa.c')" \
             "$QEMU_DIR/hw/net/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_$cfg', if_true: files('atbm-wpa.c'))" \
@@ -656,6 +657,12 @@ if ! grep -q xm-osd "$QEMU_DIR/hw/misc/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('xm-osd.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
     echo "  hw/misc/meson.build: added xm-osd.c"
+fi
+# the USB MT7601U dongle: the FH8856V100 board of OpenIPC/firmware#3270
+if ! grep -q "mt7601u-wifi.c" "$QEMU_DIR/hw/usb/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_FULLHAN', if_true: files('mt7601u-wifi.c'))" \
+        >> "$QEMU_DIR/hw/usb/meson.build"
+    echo "  hw/usb/meson.build: added mt7601u-wifi.c"
 fi
 # the USB AltoBeam dongle: Xiongmai and Goke boards, and the Ingenic T31's
 # DWC2 host (OpenIPC/firmware#1655's ATBM6012B-X)
