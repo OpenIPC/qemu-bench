@@ -9,8 +9,9 @@
  *   bank 0x1213 reg 0x10/0x11  the C plane
  *   bank 0x1215 reg 0x54       the Y stride in bytes
  *
- * On infinity6e ("ports") ports 1 and 2, whole buffers only, have their size in registers too
- * (scl_ports[], read off a stock camera whose mi_vpe drives three ports).
+ * On infinity6e ("ports") ports 1 and 2, whole buffers only, have their size
+ * in registers too (scl_ports[], read off a stock camera whose mi_vpe drives
+ * three ports).
  * Bit 6 of a port's control register arms it for one frame.  mi_vpe queues
  * several frames' jobs at once in CMDQ engine 1; each arms its ports, waits
  * for event 0x0004, the frame's end, and disarms them, so a port is drawn
