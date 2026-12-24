@@ -2664,7 +2664,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl mtd-utils
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -2675,9 +2675,10 @@ jobs:
       - name: Make QEMU executable
         run: chmod +x qemu-src/build/qemu-system-arm
 
-      # OpenIPC/firmware's latest release, both packages: the NAND lite
-      # one (UBIFS root, the kernel FIT beside it) as a 128 MiB SPI NAND
-      # image and the split NOR one (firmware.bin) as a 16 MiB SPI NOR
+      # OpenIPC/firmware's latest release, both packages (ultimate: these
+      # glibc boards have no lite build since OpenIPC/firmware#3231): the
+      # NAND one (UBIFS root, the kernel FIT beside it) as a 128 MiB SPI
+      # NAND image and the split NOR one (firmware.bin) as a 16 MiB SPI NOR
       # image, each booted with -kernel; the milestones run from the
       # kernel to the login prompt.
       - name: OpenIPC ${{ matrix.soc }} to the login prompt
@@ -2685,7 +2686,7 @@ jobs:
         run: |
           W="$RUNNER_TEMP/openipc"
           mkdir -p "$W"
-          for t in nand-lite nor-lite-split; do
+          for t in nand-ultimate nor-ultimate-split; do
             curl -fsSL --retry 3 -o "$W/$t.tgz" \
               "https://github.com/OpenIPC/firmware/releases/download/latest/openipc.${{ matrix.soc }}-$t.tgz"
             python3 qemu-boot/rv1106-openipc-image.py "$W/$t.tgz" "$W/$t"

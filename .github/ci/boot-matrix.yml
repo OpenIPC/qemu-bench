@@ -58,10 +58,13 @@ include:
   # 1 GiB DDR and relocates itself to top-of-RAM (~0xBFEE2000).
   # The default 128 MiB ram_size leaves that target unmapped,
   # the relocation jump faults, and the CPU resets in a loop.
+  # A glibc board, so ultimate only (OpenIPC/firmware#3231), as hi3536dv100
+  # below.
   - name: hi3516cv500
     group: hisilicon
     soc: hi3516cv500
     machine: hi3516cv500
+    variant: ultimate
     append: "console=ttyAMA0,115200 earlyprintk root=/dev/ram0 rootfstype=squashfs mtdparts=hi_sfc:256k(boot),64k(env),3072k(kernel),10240k(rootfs),-(rootfs_data)"
     # Dual Cortex-A7: CPU1 released through CRG REG_CPU_SRST_CRG (#34)
     smp: 2

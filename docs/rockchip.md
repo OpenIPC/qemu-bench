@@ -968,15 +968,18 @@ prompt, in about 6 s, from either of its packages. Unlike the vendor
 dumps, its root has no password.
 
 ```
-python3 qemu-boot/rv1106-openipc-image.py openipc.rv1106-nand-lite.tgz nand/
+python3 qemu-boot/rv1106-openipc-image.py openipc.rv1106-nand-ultimate.tgz nand/
 bash qemu-boot/test-rv1106-boot.sh --openipc nand/
-python3 qemu-boot/rv1106-openipc-image.py openipc.rv1106-nor-lite-split.tgz nor/
+python3 qemu-boot/rv1106-openipc-image.py openipc.rv1106-nor-ultimate-split.tgz nor/
 bash qemu-boot/test-rv1106-boot.sh --openipc nor/
 ```
 
 The packages are in the layouts of OpenIPC/firmware#2954 (2026-11-25);
 the older ones (`zboot.img`, a `kernel` UBI volume and a squashfs root
-on ubiblock) are not supported any more.
+on ubiblock) are not supported any more. The release builds these glibc
+boards ultimate only (OpenIPC/firmware#3231), and its NAND package carries
+the root as `rootfs.ubifs`, not a whole UBI image: the script makes that with
+`ubinize` (mtd-utils), with the volumes of the firmware's `ubinize-nand.cfg`.
 
 - **NAND image:** a 128 MiB data-only NAND image with the release's
   UBI at 1 MiB and partitions given by `mtdparts=spi-nand0:…`. The UBI
