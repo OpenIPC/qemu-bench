@@ -933,6 +933,7 @@ qemu/
 ├── hw/i2c/nvp6158.c             # Nextchip NVP6158C AHD receiver
 ├── hw/i2c/tp2830.c              # Techpoint TP2830 AHD receiver
 ├── hw/usb/hcd-dwc2.c            # QEMU's DWC2 host, fixed: core soft reset, IRQ level per host
+├── hw/usb/mt7601u-wifi.c        # MediaTek MT7601U USB Wi-Fi + WPA2 access point, built with FULLHAN
 ├── hw/usb/dev-storage.c         # QEMU's USB stick, fixed: short replies cut at the host's length
 ├── hw/misc/xm-sysctl.c          # XM SYS_CTRL: soft reset, PLL lock
 ├── hw/misc/xm-ddrc.c            # XM510 uPCTL DDR controller (U-Boot)
@@ -1110,6 +1111,7 @@ qemu-boot/
 ├── run-fullhan.sh               # Fullhan: boot a NOR image (dump or OpenIPC) on any fh* machine
 ├── fh-openipc-flash.sh          # Fullhan: OpenIPC release onto a dump's vendor U-Boot
 ├── test-fullhan-boot.sh         # Fullhan OpenIPC kernel: login, DHCP, JFFS2 written back
+├── test-fullhan-wifi.sh         # Fullhan OpenIPC + MT7601U USB Wi-Fi: WPA2, DHCP, driver unload
 ├── test-s3l-boot.sh             # Ambarella S3L: ipctool and load_ambarella on a guest
 ├── test-grainmedia-boot.sh      # Grain Media OpenIPC kernel: login, DHCP, JFFS2 written back
 ├── test-grainmedia-rtsp.sh      # Grain Media camera dump from flash: its RTSP H.264 decodes

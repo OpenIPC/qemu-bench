@@ -564,6 +564,17 @@ descriptor DMA to the model. With the FH8626V100 kernel (`cdc_ether`
 built in) and `-device usb-net`, `usb0` pings the host; the OpenIPC
 kernels have no class drivers built in, but enumerate devices.
 
+`-device mt7601u-wifi,netdev=w[,ssid=S][,psk=P][,channel=N][,trace=on]` is a
+MediaTek MT7601U (148f:7601) with an access point behind it, open or
+WPA2-PSK CCMP, for MediaTek's own driver (`mt7601sta.ko`, OpenIPC/mt7601u).
+The chip's firmware does not run: the model answers the MCU commands itself.
+Not modelled: the radio (every channel hears the access point), A-MPDU,
+transmit status and power save; the mainline `mt7601u` driver has not been
+tried. A board's Wi-Fi power GPIO does not switch the device either.
+`qemu-boot/test-fullhan-wifi.sh` boots an OpenIPC `fh8856v100` release that
+carries the driver, joins the network as a camera does, and unloads the
+driver twice (OpenIPC/firmware#3270).
+
 **RTC** (`fh-rtc`). The V200 / FH865x / V100 block is a wrapper around a
 core reached by command (INT_STATUS bit 5 core idle, CMD, RD_DATA,
 WR_DATA); the core's registers go up to the twelve words of the temperature
