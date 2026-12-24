@@ -500,7 +500,7 @@ driver compares the build digits in the image.
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
 | Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. On infinity6e ports 1 and 2 too, whole buffers (banks `0x1213` from reg `0x50`, `0x1214`) | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
 | CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone |
-| Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) uses it |
+| Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) and `libmi_ive` use it |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
 | DIVP | infinity6e: `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation | — |
 | IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | — |

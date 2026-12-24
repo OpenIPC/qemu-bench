@@ -19,7 +19,8 @@
  * 256 steps of a turn, integral "both" is the 28-bit sum under a 36-bit
  * square sum, an 8-bit SAD is the 16-bit one >> 8 clipped, and YUV input to
  * a filter touches luma only.  MAP's HAL overwrites source 1 with the table,
- * so the image is source 2.
+ * so the image is source 2.  BAT, the adaptive threshold, the matrix, the dot
+ * product and the blend compute what libmi_ive's CPU paths do.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -62,6 +63,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIveState, SSTAR_IVE)
 #define R1_SRC_STRIDE(n) (0x14 + 2 * (n))
 #define R1_DST_STRIDE(n) (0x15 + 2 * (n))
 #define R1_MASK         0x1A
+#define R1_SHIFT        0x26
 #define R1_THRESH1      0x28
 #define R1_THRESH2      0x29
 #define R1_FRACTION     0x2A
@@ -70,6 +72,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIveState, SSTAR_IVE)
 #define R1_CSC          0x30
 #define R1_CSC_OFFSET   0x39
 #define R1_CSC_CLAMP    0x3C
+#define R1_MATRIX       0x40
 
 #define IRQ_FRAME_DONE  1
 
@@ -78,6 +81,7 @@ enum {
     OP_BERNSEN, OP_DILATE, OP_ERODE, OP_THRESH, OP_THRESH_S16, OP_THRESH_U16,
     OP_AND, OP_OR, OP_XOR, OP_ADD, OP_SUB, OP_16TO8, OP_MAP, OP_HIST,
     OP_INTEGRAL, OP_SAD, OP_NCC, OP_LBP = 0x18,
+    OP_BAT, OP_ADP_THRESH, OP_MATRIX = 0x1F, OP_DOT, OP_ALPHA,
 };
 
 enum {
@@ -143,6 +147,11 @@ static void plane_out(IveJob *j, int n, const void *p, int w, int h, int bpp)
     uint32_t stride = (s->bank1[R1_DST_STRIDE(n)] + 1) * bpp;
     int y;
 
+    if (!a) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ive: no address for output "
+                      "plane %d of operation %#x\n", n, j->op);
+        return;
+    }
     for (y = 0; y < h; y++) {
         ive_write(a + y * stride, (const uint8_t *)p + y * w * bpp, w * bpp);
     }
@@ -276,6 +285,24 @@ static void csc_output(IveJob *j, int fmt, const uint8_t *in)
     }
     if (fmt == FMT_B8C3_PACK) {
         plane_out(j, 0, out, j->w * 3, j->h, 1);
+    } else if (fmt == FMT_420SP || fmt == FMT_422SP) {
+        int step = fmt == FMT_420SP ? 2 : 1, l = (j->h + step - 1) / step;
+        int w = j->w & ~1, y, x;
+        g_autofree uint8_t *luma = g_malloc(n);
+        g_autofree uint8_t *uv = g_malloc(w * l);
+
+        for (i = 0; i < n; i++) {
+            luma[i] = out[i * 3];
+        }
+        /* chroma of the pair's first pixel, as the vendor's CPU path has it */
+        for (y = 0; y < l; y++) {
+            for (x = 0; x < w; x++) {
+                uv[y * w + x] = out[(y * step * j->w + (x & ~1)) * 3 + 1 +
+                                    (x & 1)];
+            }
+        }
+        plane_out(j, 0, luma, j->w, j->h, 1);
+        plane_out(j, 1, uv, w, l, 1);
     } else {
         g_autofree uint8_t *pl = g_malloc(n);
 
@@ -685,6 +712,132 @@ static void do_lbp(IveJob *j)
     plane_out(j, 0, dst, j->w, j->h, 1);
 }
 
+static void do_bat(IveJob *j)
+{
+    SstarIveState *s = j->s;
+    g_autofree uint8_t *src = luma_in(j);
+    g_autofree uint8_t *rows = g_new0(uint8_t, j->h);
+    g_autofree uint8_t *cols = g_new0(uint8_t, j->w);
+    int x, y, n;
+
+    for (y = 0; y < j->h; y++) {
+        for (x = 1, n = 0; x < j->w; x++) {
+            n += src[y * j->w + x] != src[y * j->w + x - 1];
+        }
+        rows[y] = n >= s->bank1[R1_THRESH1];
+    }
+    for (x = 0; x < j->w; x++) {
+        for (y = 1, n = 0; y < j->h; y++) {
+            n += src[y * j->w + x] != src[(y - 1) * j->w + x];
+        }
+        cols[x] = n >= s->bank1[R1_THRESH2];
+    }
+    plane_out(j, 0, rows, j->h, 1, 1);
+    plane_out(j, 1, cols, j->w, 1, 1);
+}
+
+/* Source 0 is the integral picture, 1 the same half a window down. */
+static void do_adp_thresh(IveJob *j)
+{
+    SstarIveState *s = j->s;
+    g_autofree uint32_t *sum = plane_in(j, 0, j->w, j->h, 4);
+    g_autofree uint8_t *src = plane_in(j, 2, j->w, j->h, 1);
+    g_autofree uint8_t *dst = g_malloc(j->w * j->h);
+    int hx = s->bank1[R1_MASK] & 0xFF, hy = s->bank1[R1_MASK] >> 8;
+    int offset = (int8_t)s->bank1[R1_SHIFT], value = s->bank1[R1_THRESH1];
+    uint32_t rate = s->bank1[R1_WEIGHT_X];
+    int x, y;
+
+    for (y = 0; y < j->h; y++) {
+        int top = MAX(y - hy, 0) - 1, bottom = MIN(y + hy, j->h - 1);
+
+        for (x = 0; x < j->w; x++) {
+            int left = MAX(x - hx, 0) - 1, right = MIN(x + hx, j->w - 1);
+            int v = src[y * j->w + x];
+            uint32_t area = (right - left) * (bottom - top);
+            uint32_t t = le32_to_cpu(sum[bottom * j->w + right]);
+
+            t -= top >= 0 ? le32_to_cpu(sum[top * j->w + right]) : 0;
+            t -= left >= 0 ? le32_to_cpu(sum[bottom * j->w + left]) : 0;
+            t += top >= 0 && left >= 0 ?
+                 le32_to_cpu(sum[top * j->w + left]) : 0;
+            dst[y * j->w + x] = v >= value ||
+                (int32_t)((v + offset) * area * 10) > (int32_t)(t * rate) ?
+                255 : 0;
+        }
+    }
+    plane_out(j, 0, dst, j->w, j->h, 1);
+}
+
+/* Q15, rounded half away from zero or cut towards it */
+static int32_t mul_q15(int32_t a, int32_t b, bool cut)
+{
+    int64_t p = (int64_t)a * b;
+
+    return cut ? p / 32768 : (p - (p < 0) + 16384) >> 15;
+}
+
+static int32_t matrix_coeff(SstarIveState *s, int n)
+{
+    int reg = n < 3 ? R1_MATRIX + n * 2 : R1_MASK + (n - 3) * 2;
+
+    return bank1_addr(s, reg);
+}
+
+static void do_matrix(IveJob *j, int order)
+{
+    int n = j->w * j->h, i, c, k;
+    int32_t *in[3] = {};
+    g_autofree int32_t *out = g_new(int32_t, n);
+
+    for (c = 0; c < order; c++) {
+        in[c] = plane_in(j, c, j->w, j->h, 4);
+    }
+    for (c = 0; c < order; c++) {
+        for (i = 0; i < n; i++) {
+            uint32_t v = 0;
+
+            for (k = 0; k < order; k++) {
+                v += mul_q15(le32_to_cpu(in[k][i]),
+                             matrix_coeff(j->s, c * order + k), j->mode == 1);
+            }
+            out[i] = cpu_to_le32(v);
+        }
+        plane_out(j, c, out, j->w, j->h, 4);
+    }
+    for (c = 0; c < order; c++) {
+        g_free(in[c]);
+    }
+}
+
+static void do_dot(IveJob *j)
+{
+    g_autofree int32_t *a = plane_in(j, 0, j->w, j->h, 4);
+    g_autofree int32_t *b = plane_in(j, 1, j->w, j->h, 4);
+    int i;
+
+    for (i = 0; i < j->w * j->h; i++) {
+        a[i] = cpu_to_le32(mul_q15(le32_to_cpu(a[i]), le32_to_cpu(b[i]),
+                                   false));
+    }
+    plane_out(j, 0, a, j->w, j->h, 4);
+}
+
+static void do_alpha(IveJob *j)
+{
+    g_autofree uint8_t *a = plane_in(j, 0, j->w, j->h, 1);
+    g_autofree uint8_t *b = plane_in(j, 1, j->w, j->h, 1);
+    g_autofree uint8_t *k = plane_in(j, 2, j->w, j->h, 1);
+    int i;
+
+    for (i = 0; i < j->w * j->h; i++) {
+        uint32_t v = a[i] * k[i] + b[i] * (255 - k[i]);
+
+        a[i] = (v + 1 + (v >> 8)) >> 8;
+    }
+    plane_out(j, 0, a, j->w, j->h, 1);
+}
+
 static void ive_run(SstarIveState *s)
 {
     IveJob job = {
@@ -780,6 +933,21 @@ static void ive_run(SstarIveState *s)
         break;
     case OP_LBP:
         do_lbp(j);
+        break;
+    case OP_BAT:
+        do_bat(j);
+        break;
+    case OP_ADP_THRESH:
+        do_adp_thresh(j);
+        break;
+    case OP_MATRIX:
+        do_matrix(j, CLAMP(infmt - 12, 1, 3));
+        break;
+    case OP_DOT:
+        do_dot(j);
+        break;
+    case OP_ALPHA:
+        do_alpha(j);
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "sstar-ive: operation 0x%x\n", j->op);
