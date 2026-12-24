@@ -3137,8 +3137,12 @@ def test_i6e_media(qemu, tmp):
             qt.writel(wave + 0x34, 0xFFFFFFFF)
             qt.writel(wave + 0x48, 0x100)
             cmd(0x0100, 0x02)
-            check('Wave5: picture %d busy until done' % f,
-                  qt.readl(wave + 0x70), 1)
+            # busy is the command's, taken into the queue at once: a stock
+            # driver spins on it, and must not spin for a whole picture
+            check('Wave5: picture %d accepted at once' % f,
+                  qt.readl(wave + 0x70), 0)
+            check('Wave5: picture %d not done yet' % f,
+                  qt.readl(wave + 0x1E8), 0)
             qt.step(10 * 1000000)
             check('Wave5: picture %d done' % f, qt.readl(wave + 0x70), 0)
             check('Wave5: picture %d in the done-instance bits' % f,
@@ -3592,7 +3596,8 @@ def test_i6_all_machines(qemu, tmp):
     print('every infinity6 family and msc316 machine starts')
     i6 = i6_image(tmp, 'i6all.bin')
     for machine in ('ssc325', 'ssc325de', 'ssc333', 'ssc335', 'ssc335de',
-                    'ssc337', 'ssc337de', 'ssc338q', 'ssc30kd', 'ssc30kq',
+                    'ssc337', 'ssc337de', 'ssc338q', 'ssc339g', 'ssc30kd',
+                    'ssc30kq',
                     'ssc377', 'ssc377d', 'ssc377de', 'ssc377qe', 'ssc378de',
                     'ssc378qe'):
         qt = QTest(qemu, machine + ',flash-file=' + i6, [])
@@ -3601,6 +3606,145 @@ def test_i6_all_machines(qemu, tmp):
             check(machine + ': starts', qt.proc.poll() is None, True)
         finally:
             qt.close()
+
+
+def test_ssc339g(qemu, tmp):
+    print('SSC339G: IDs, pads, the IPU mailbox, DIVP, three scaler ports')
+    path = i6_image(tmp, 'i6g.bin')
+    uuid = 0x123456789ABC
+    qt = QTest(qemu, 'ssc339g,uuid=0x%x,flash-file=%s' % (uuid, path), [])
+    try:
+        check('uuid: 48 bits at bank 0x1018 reg 0x54, low word first',
+              [qt.readw(riu(0x1018, 0x54 + i)) for i in range(4)],
+              [0x9ABC, 0x5678, 0x1234, 0])
+        # a floating pad reads high: low is the reset button held
+        for name, bank in (('PM', 0x003F), ('PADTOP', 0x103C)):
+            pad = riu(bank, 4)
+            qt.writew(pad, 0x0004)
+            check(name + ' pad: an input reads high', qt.readw(pad) & 1, 1)
+            qt.writew(pad, 0x0000)
+            check(name + ' pad: driven low reads low', qt.readw(pad) & 1, 0)
+
+        # the IPU's power switch, polled for ever for bit 2
+        qt.writew(riu(0x101E, 0x6C), 0x0003)
+        check('IPU: held off', qt.readw(riu(0x101E, 0x6C)) & 4, 0)
+        qt.writew(riu(0x101E, 0x6C), 0x0000)
+        check('IPU: on', qt.readw(riu(0x101E, 0x6C)) & 4, 4)
+        ipu = 0x18000000
+        check('IPU: silent before it runs', qt.readl(ipu + 0x410014), 0)
+        qt.writel(ipu + 0x42004C, 1)
+        qt.step(10 * 1000000)
+        check('IPU: says it is up', qt.readl(ipu + 0x410014) & 1, 1)
+        check('IPU: with an empty packet',
+              [qt.readl(ipu + 0x410040 + 4 * i) for i in range(10)], [0] * 10)
+        qt.writel(ipu + 0x410010, 1)
+        check('IPU: doorbell clears', qt.readl(ipu + 0x410014), 0)
+        for i, v in enumerate((0x0103, 4 << 16 | 7, 0x55)):
+            qt.writel(ipu + 0x410018 + 4 * i, v)
+        qt.writel(ipu + 0x410000, 1)
+        qt.step(10 * 1000000)
+        check('IPU: a request is answered', qt.readl(ipu + 0x410014) & 1, 1)
+        check('IPU: with a status that is not success',
+              qt.readl(ipu + 0x410048) != 0, True)
+        qt.writel(ipu + 0x410010, 1)
+        qt.writel(ipu + 0x621020, 2)
+        check('IPU: stops', qt.readl(ipu + 0x621020) & 1, 1)
+
+        # DIVP: NV12 64x32 to 32x16, addresses the CPU's in 16-byte units
+        divp = riu(0x123B, 0)
+        src, dst = DRAM + 0x1000000, DRAM + 0x1100000
+        for y in range(32):
+            for x in range(0, 64, 4):
+                qt.writel(src + y * 64 + x, 0x01010101 * (0x20 + y))
+        for i in range(0, 64 * 16, 4):
+            qt.writel(src + 64 * 32 + i, 0x60906090)
+        for i in range(0, 32 * 24, 4):
+            qt.writel(dst + i, 0)
+
+        def addr(reg, a):
+            qt.writew(divp + reg * 4, (a >> 4) & 0xFFFF)
+            qt.writew(divp + (reg + 1) * 4, a >> 20)
+        addr(0x78, src)
+        addr(0x7A, src + 64 * 32)
+        addr(0x10, dst)
+        addr(0x20, dst + 32 * 16)
+        for reg, v in ((0x01, 3 << 4), (0x7D, 3 << 6), (0x27, 64), (0x37, 32),
+                       (0x74, 64), (0x1F, 32), (0x2F, 16), (0x3F, 32),
+                       (0x59, 1), (0x7C, 0x8000)):
+            qt.writew(divp + reg * 4, v)
+        check('DIVP: not done at once', qt.readw(divp + 0x0A * 4) & 1, 0)
+        qt.step(100 * 1000000)
+        check('DIVP: done', qt.readw(divp + 0x0A * 4) & 1, 1)
+        rows = [qt.readl(dst + y * 32) & 0xFF for y in (0, 8, 15)]
+        check('DIVP: every other row', [0x20 <= rows[0] <= 0x21,
+              0x30 <= rows[1] <= 0x31, 0x3E <= rows[2] <= 0x3F], [True] * 3)
+        check('DIVP: chroma', qt.readl(dst + 32 * 16), 0x60906090)
+        check('DIVP: nothing past the picture', qt.readl(dst + 32 * 24 + 16),
+              qt.readl(dst + 32 * 24 + 32))
+
+        # ports 1 and 2 are drawn when armed (bit 6), at their own stride
+        stride = riu(0x1215, 0)
+        ports = ((1, 0x1213, 0x04, 0x50, 0x58, 0x62, 0x58, 0x1200000, 128),
+                 (2, 0x1214, 0x01, 0x08, 0x10, 0x1A, 0x71, 0x1300000, 64))
+        blank = 0xA5A5A5A5
+        for n, bank, ctl, y, c, size, st, miu, w in ports:
+            b = riu(bank, 0)
+            h, pitch = 32, w + 32
+            for reg, a in ((y, miu), (c, miu + pitch * h)):
+                qt.writew(b + reg * 4, (a >> 3) & 0xFFFF)
+                qt.writew(b + (reg + 1) * 4, a >> 19)
+            qt.writew(b + size * 4, w)
+            qt.writew(b + (size + 1) * 4, h)
+            qt.writew(stride + st * 4, pitch)
+            qt.writew(b + ctl * 4, 0x9880)
+            for a in (0, w, pitch):
+                qt.writel(DRAM + miu + a, blank)
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+        qt.step(200 * 1000000)
+        for p in ports:
+            check('port %d: not armed, not drawn' % p[0],
+                  qt.readl(DRAM + p[7]), blank)
+            qt.writew(riu(p[1], p[2]), 0x98C0)
+        qt.step(200 * 1000000)
+        for p in ports:
+            miu, w = p[7], p[8]
+            check('port %d: drawn once armed' % p[0],
+                  [qt.readl(DRAM + miu) != blank,
+                   qt.readl(DRAM + miu + w + 32) != blank], [True, True])
+            check('port %d: the gap in the stride is left' % p[0],
+                  qt.readl(DRAM + miu + w), blank)
+    finally:
+        qt.close()
+    # a job in the command queue waits for the frame that ends it
+    qt = QTest(qemu, 'ssc339g,flash-file=' + path, [])
+    try:
+        q, buf = riu(0x1123, 0), 0x1400000
+        mark = riu(0x1212, 0x70)
+
+        def put(i, lo, hi):
+            qt.writel(DRAM + buf + 8 * i, lo)
+            qt.writel(DRAM + buf + 8 * i + 4, hi)
+        idx = (mark - 0x1F000000) >> 2
+        ctl = (riu(0x1214, 0x01) - 0x1F000000) >> 2
+        put(0, 0x0040 << 16, 0x10 << 24 | ctl)
+        put(1, 0x1111 << 16, 0x10 << 24 | idx)
+        put(2, 0xFFFB, 0x20 << 24)
+        put(3, 0x2222 << 16, 0x10 << 24 | idx)
+        for off, v in ((0x10, buf), (0x18, buf + 0x1000)):
+            qt.writew(q + off, (v >> 4) & 0xFFFF)
+            qt.writew(q + off + 4, v >> 20)
+        qt.writew(q + 0x04, 1)
+        end = buf + 32
+        qt.writew(q + 0x24, end >> 20)
+        qt.writew(q + 0x20, (end >> 4) & 0xFFFF)
+        check('CMDQ: stops at the wait', qt.readw(mark), 0x1111)
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+        qt.step(200 * 1000000)
+        check('CMDQ: goes on at the frame', qt.readw(mark), 0x2222)
+    finally:
+        qt.close()
 
 
 def test_guest_limits(qemu, tmp):
@@ -5082,6 +5226,7 @@ def main():
     test_i6_mfe(args.qemu, tmp)
     test_i6_mhe(args.qemu, tmp)
     test_i6_all_machines(args.qemu, tmp)
+    test_ssc339g(args.qemu, tmp)
     test_guest_limits(args.qemu, tmp)
     test_i6_stats_audio(args.qemu, tmp)
     test_i6b0_media(args.qemu, tmp)

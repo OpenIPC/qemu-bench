@@ -22,6 +22,7 @@
 #include "qemu/units.h"
 #include "qemu/bswap.h"
 #include "hw/arm/boot.h"
+#include "exec/cputlb.h"
 #include "hw/arm/machines-qom.h"
 #include "hw/arm/sigmastar.h"
 #include "system/runstate.h"
@@ -194,6 +195,8 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_I6_SD        50          /* INT_IRQ_SD, INT_IRQ_FCIE */
 #define SS_SPI_I6E_RTC      40          /* INT_IRQ_RTC */
 #define SS_SPI_I6E_MIIC2    44
+#define SS_SPI_I6E_DIVP     95          /* INT_IRQ_DIP: mi_divp_isr */
+#define SS_SPI_I6E_IPU      85          /* CCIF_RISC2CPU_IRQ */
 #define SS_SPI_M6_UART2     114         /* Mercury6: INT_IRQ_UART_2 */
 #define SS_SPI_M6_ISPSCL    113         /* Mercury6: DTS ispscl */
 #define SS_SPI_M6_CMDQ1     119         /* Mercury6: INT_IRQ_CMDQ_1, cmdq4-7 */
@@ -680,13 +683,13 @@ static const SstarRegDefault ss_i6e_nand_straps[] = {
     }
 
 /* infinity6e: two Cortex-A7s, 184 KiB IMI; the FSP follows the bond */
-#define SS_I6E_SOC(name, ram, bond_, dietxt)                          \
+#define SS_I6E_SOC(name, ram, bond_, dietxt, ram_note)                \
     static const SsSoCConfig name##_soc = {                           \
         .desc               = "SigmaStar " dietxt " (infinity6e, 2x Cortex-A7)", \
         .die                = SS_DIE_INFINITY6E,                      \
         .num_cpus           = 2,                                      \
         .ram_size_default   = ram,                                    \
-        .ram_unknown        = SS_RAM_012B,                            \
+        .ram_unknown        = ram_note,                               \
         .chip_id            = 0xF1,                                   \
         .bond               = bond_,                                  \
         .imi_size           = 184 * KiB,                              \
@@ -694,6 +697,7 @@ static const SstarRegDefault ss_i6e_nand_straps[] = {
         .sd2_bank           = 0x1410,                                 \
         .sd2_spi            = SS_SPI_I6_SD2,                          \
         .sd_cd_addr         = SSTAR_RIU_ADDR(0x103C, 0x11),           \
+        .gpio_bank          = 0x103C,                                 \
         .sd_cd_bit          = 1 << 0,                                 \
         .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103C, 0x26),           \
         .phy_bank           = 0x1514,                                 \
@@ -753,9 +757,15 @@ SS_I6_SOC(ssc337, 64 * MiB, SS_DIE_INFINITY6B0, 0xF2, "SSC337 (infinity6b0",
           NULL);
 SS_I6_SOC(ssc337de, 128 * MiB, SS_DIE_INFINITY6B0, 0xF2,
           "SSC337DE (infinity6b0", NULL);
-SS_I6E_SOC(ssc30kd, 128 * MiB, 0x10, "SSC30KD");
-SS_I6E_SOC(ssc30kq, 128 * MiB, 0x10, "SSC30KQ");
-SS_I6E_SOC(ssc338q, 256 * MiB, 0x10, "SSC338Q");
+SS_I6E_SOC(ssc30kd, 128 * MiB, 0x10, "SSC30KD", SS_RAM_012B);
+SS_I6E_SOC(ssc30kq, 128 * MiB, 0x10, "SSC30KQ", SS_RAM_012B);
+SS_I6E_SOC(ssc338q, 256 * MiB, 0x10, "SSC338Q", SS_RAM_012B);
+/*
+ * SSC013A, a BGA with its DRAM outside.  Read on an Anjoy MC800G: CHIPTOP
+ * reg 0x48 0x3F, LX_MEM=0x1ffe0000, DID key reg 0x70 0x0A04 (SPI NAND,
+ * without the SD card first).
+ */
+SS_I6E_SOC(ssc339g, 512 * MiB, 0x3F, "SSC339G", NULL);
 SS_I6C_SOC(ssc377, 128 * MiB, "SSC377", SS_RAM_027A);
 SS_I6C_SOC(ssc377d, 128 * MiB, "SSC377D", SS_RAM_027A);
 SS_I6C_SOC(ssc377de, 128 * MiB, "SSC377DE", SS_RAM_027D);
@@ -1423,6 +1433,118 @@ static const MemoryRegionOps ss_i6e_window_ops = {
     .impl.unaligned = true,
 };
 
+/*
+ * infinity6e's window as an IOMMU region, so that a CPU's accesses go to DRAM
+ * through its TLB.  As plain I/O each word was an exit from the translated
+ * code, and an SSC339G's 4K pipeline, whose ISP threads copy their statistics
+ * out of such buffers every frame, left the vCPUs no time for anything else.
+ * A page with no entry goes to a hole that reads zero, as ss_i6e_window_read()
+ * does.  [Mercury6's windows stay as they are, untested this way.]
+ */
+#define TYPE_SS_I6E_WINDOW  "sigmastar-i6e-window"
+OBJECT_DECLARE_SIMPLE_TYPE(SsI6eWindow, SS_I6E_WINDOW)
+
+struct SsI6eWindow {
+    IOMMUMemoryRegion parent_obj;
+
+    uint64_t ram_size;
+    MemoryRegion hole;
+    AddressSpace hole_as;
+};
+
+static IOMMUTLBEntry ss_i6e_window_translate(IOMMUMemoryRegion *mr, hwaddr off,
+                                             IOMMUAccessFlags flag,
+                                             int iommu_idx)
+{
+    SsI6eWindow *w = SS_I6E_WINDOW(mr);
+    uint64_t miu = w->ram_size + off, pa, mask;
+    bool missed;
+    IOMMUTLBEntry e = { .perm = IOMMU_RW };
+
+    sstar_miu_cpu_page(miu, &pa, &mask, &missed);
+    e.addr_mask = mask;
+    e.iova = off & ~mask;
+    if (missed) {
+        e.target_as = &w->hole_as;
+        e.translated_addr = e.iova;
+    } else {
+        e.target_as = &address_space_memory;
+        e.translated_addr = (SS_DRAM_BASE + (pa & (w->ram_size - 1))) & ~mask;
+    }
+    return e;
+}
+
+/* TCG calls these two without looking whether they are there */
+static int ss_i6e_window_attrs_to_index(IOMMUMemoryRegion *mr, MemTxAttrs attrs)
+{
+    return 0;
+}
+
+static int ss_i6e_window_num_indexes(IOMMUMemoryRegion *mr)
+{
+    return 1;
+}
+
+static void ss_i6e_window_class_init(ObjectClass *oc, const void *data)
+{
+    IOMMUMemoryRegionClass *imrc = IOMMU_MEMORY_REGION_CLASS(oc);
+
+    imrc->translate = ss_i6e_window_translate;
+    imrc->attrs_to_index = ss_i6e_window_attrs_to_index;
+    imrc->num_indexes = ss_i6e_window_num_indexes;
+}
+
+static const TypeInfo ss_i6e_window_info = {
+    .name = TYPE_SS_I6E_WINDOW,
+    .parent = TYPE_IOMMU_MEMORY_REGION,
+    .instance_size = sizeof(SsI6eWindow),
+    .class_init = ss_i6e_window_class_init,
+};
+
+static uint64_t ss_hole_read(void *opaque, hwaddr off, unsigned size)
+{
+    return 0;
+}
+
+static void ss_hole_write(void *opaque, hwaddr off, uint64_t v, unsigned size)
+{
+}
+
+static const MemoryRegionOps ss_hole_ops = {
+    .read = ss_hole_read,
+    .write = ss_hole_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 8,
+    .valid.unaligned = true,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 8,
+    .impl.unaligned = true,
+};
+
+static void ss_i6e_window_flush(void)
+{
+    CPUState *cpu = current_cpu ? current_cpu : first_cpu;
+
+    if (cpu) {
+        tlb_flush_all_cpus_synced(cpu);
+    }
+}
+
+static MemoryRegion *ss_i6e_window_new(MachineState *machine, uint64_t size)
+{
+    SsI6eWindow *w = g_new0(SsI6eWindow, 1);
+
+    memory_region_init_iommu(w, sizeof(*w), TYPE_SS_I6E_WINDOW, NULL,
+                             "sigmastar.miu-mmu", size);
+    w->ram_size = machine->ram_size;
+    memory_region_init_io(&w->hole, NULL, &ss_hole_ops, NULL,
+                          "sigmastar.miu-hole", size);
+    address_space_init(&w->hole_as, &w->hole, "sigmastar.miu-hole");
+    sstar_miu_set_flush(ss_i6e_window_flush);
+    return MEMORY_REGION(w);
+}
+
 static qemu_irq ss_spi(DeviceState *gic, DeviceState *intc, int spi)
 {
     /*
@@ -1584,16 +1706,22 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         memory_region_add_subregion(sysmem, SS_VPA_BASE, vpa);
     }
 
-    if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
+    if (c->die == SS_DIE_INFINITY6E) {
+        uint64_t size = 3ull * SS_DRAM_WINDOW - machine->ram_size;
+
+        memory_region_add_subregion_overlap(sysmem,
+                                            SS_DRAM_BASE + machine->ram_size,
+                                            ss_i6e_window_new(machine, size),
+                                            1);
+    }
+
+    if (c->die == SS_DIE_MERCURY6) {
         MemoryRegion *win = g_new(MemoryRegion, 1);
 
         /* Mercury6's 512 KiB pages put region 3 at MIU 0x60000000 */
         memory_region_init_io(win, NULL, &ss_i6e_window_ops, machine,
                               "sigmastar.miu-mmu",
-                              c->die == SS_DIE_MERCURY6 ?
-                              SS_IMI_BASE - SS_DRAM_BASE - machine->ram_size :
-                              2 * SS_DRAM_WINDOW - machine->ram_size +
-                              SS_DRAM_WINDOW);
+                              SS_IMI_BASE - SS_DRAM_BASE - machine->ram_size);
         memory_region_add_subregion_overlap(sysmem,
                                             SS_DRAM_BASE + machine->ram_size,
                                             win, 1);
@@ -1686,9 +1814,14 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     qdev_prop_set_bit(riu, "smf-ack", c->smf_ack);
     qdev_prop_set_bit(riu, "infinity3", c->die == SS_DIE_INFINITY3);
     qdev_prop_set_bit(riu, "iford", ss_iford_gen(c));
-    /* Iford's and Mercury6's PM pads: the D80's reset button, PM_GPIO2 */
+    /*
+     * Iford's, Mercury6's and infinity6e's PM pads: a reset button, on
+     * PM_GPIO2 of the D80 and PM_GPIO4 of Anjoy's MC800G.  Read low it is
+     * held: the vendor's application restores the defaults and restarts.
+     */
     qdev_prop_set_bit(riu, "pm-gpio", ss_iford_gen(c) ||
-                                      c->die == SS_DIE_MERCURY6);
+                                      c->die == SS_DIE_MERCURY6 ||
+                                      c->die == SS_DIE_INFINITY6E);
     qdev_prop_set_bit(riu, "miu-bist", ss_i6(c));
     qdev_prop_set_bit(riu, "fcie-ack", ss_i6(c) || c->sd_bank);
     qdev_prop_set_bit(riu, "miu-mmu", ss_iford_gen(c) ||
@@ -1716,6 +1849,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     qdev_prop_set_uint64(riu, "uuid", sms->uuid);
     if (c->die == SS_DIE_MERCURY6) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x101F);
+    } else if (c->die == SS_DIE_INFINITY6E) {
+        qdev_prop_set_uint16(riu, "uuid-bank", 0x1018);
+        qdev_prop_set_uint8(riu, "uuid-reg", 0x54);
+        qdev_prop_set_uint8(riu, "uuid-words", 3);
     }
     if (!c->no_i2m_defaults) {
         sstar_riu_add_defaults(SSTAR_RIU(riu), ss_i2m_defaults);
@@ -2417,6 +2554,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "irq-split", 4);
             qdev_prop_set_uint32(dev, "wait-events", 0x0020);
+        } else if (c->die == SS_DIE_INFINITY6E) {
+            /* the scaler's frame done, between two jobs of mi_vpe */
+            qdev_prop_set_uint32(dev, "wait-events", 0x0004);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
@@ -2493,6 +2633,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             /* the Wave5 encoder (DTS "sstar,venc", INT_IRQ_MHE) */
             dev = qdev_new("sstar-wave5");
             qdev_prop_set_bit(dev, "venc3", c->die == SS_DIE_MERCURY6);
+            qdev_prop_set_bit(dev, "async", c->die == SS_DIE_INFINITY6E);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F345200);
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -2692,6 +2833,20 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             qdev_connect_gpio_out_named(isp0, "frame", 0,
                                         qdev_get_gpio_in(scl, 0));
+        }
+        if (c->die == SS_DIE_INFINITY6E) {
+            DeviceState *divp = qdev_new("sstar-i6e-divp");
+
+            object_property_set_link(OBJECT(divp), "riu", OBJECT(riu),
+                                     &error_fatal);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(divp), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(divp), 0,
+                            SSTAR_RIU_ADDR(0x123B, 0));
+            sysbus_connect_irq(SYS_BUS_DEVICE(divp), 0,
+                               ss_spi(gic, intc, SS_SPI_I6E_DIVP));
+            /* its RISC-V's mailbox (MDRV_IPU_MappingIO) */
+            sysbus_create_simple("sstar-i6e-ipu", 0x18000000,
+                                 ss_spi(gic, intc, SS_SPI_I6E_IPU));
         }
         /* the infinity3 ISP renders its picture from the sensor's */
         if (dev && i3_isp) {
@@ -2986,7 +3141,7 @@ static void ss_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add(oc, "uuid", "uint64",
         ss_machine_get_uuid, ss_machine_set_uuid, NULL, NULL);
     object_class_property_set_description(oc, "uuid",
-        "The die's unique ID in OTP2 (msys_read_uuid), as read from the "
+        "The die's unique ID (msys_read_uuid; 48 bits on infinity6e), as read from the "
         "board; vendor licences are bound to it");
 }
 
@@ -3002,6 +3157,7 @@ static const TypeInfo ss_machine_info = {
 static void ss_machine_register_types(void)
 {
     type_register_static(&ss_machine_info);
+    type_register_static(&ss_i6e_window_info);
 }
 
 type_init(ss_machine_register_types)
@@ -3054,6 +3210,7 @@ DEFINE_SS_MACHINE("ssc337de", ssc337de, ssc337de_soc)
 DEFINE_SS_MACHINE("ssc30kd", ssc30kd, ssc30kd_soc)
 DEFINE_SS_MACHINE("ssc30kq", ssc30kq, ssc30kq_soc)
 DEFINE_SS_MACHINE("ssc338q", ssc338q, ssc338q_soc)
+DEFINE_SS_MACHINE("ssc339g", ssc339g, ssc339g_soc)
 DEFINE_SS_MACHINE("ssc377", ssc377, ssc377_soc)
 DEFINE_SS_MACHINE("ssc377d", ssc377d, ssc377d_soc)
 DEFINE_SS_MACHINE("ssc377de", ssc377de, ssc377de_soc)

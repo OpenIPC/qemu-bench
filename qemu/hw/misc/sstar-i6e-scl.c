@@ -9,6 +9,13 @@
  *   bank 0x1213 reg 0x10/0x11  the C plane
  *   bank 0x1215 reg 0x54       the Y stride in bytes
  *
+ * Ports 1 and 2, whole buffers only, have their size in registers too
+ * (scl_ports[], read off a stock camera whose mi_vpe drives three ports).
+ * Bit 6 of a port's control register arms it for one frame.  mi_vpe queues
+ * several frames' jobs at once in CMDQ engine 1; each arms its ports, waits
+ * for event 0x0004, the frame's end, and disarms them, so a port is drawn
+ * with the registers of its own job and never into a buffer given back.
+ *
  * Addresses are MIU >> 3.  What is modelled is the frame reaching whoever
  * takes it, on the "frame" input (sstar-isp's clock): the ISP's picture
  * (sstar_iford_isp_picture()) as NV12 at the output's size by nearest
@@ -50,6 +57,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 
 #define BANK_DMA            0x1213
 #define BANK_STRIDE         0x1215
+#define R_CTL               0x01
+#define SCL_ARMED           0x0040
+#define EV_FRAME_DONE       0x0004
 #define R_Y_LO              0x08
 #define R_C_LO              0x10
 #define R_Y_STRIDE          0x54
@@ -94,8 +104,9 @@ struct SstarI6eSclState {
     bool trace;
     bool m6;
     int r_mask, r_flag, r_clear;
-    int row_w;
+    int row_w, map_pw;
     uint8_t *row;
+    uint16_t *map;          /* luma x to the picture's, then chroma's pairs */
 };
 
 static SstarI6eSclState *scl_state;
@@ -111,40 +122,77 @@ static uint64_t scl_addr(SstarI6eSclState *s, int reg)
             sstar_riu_get(s->riu, BANK_DMA, reg)) << 3;
 }
 
+/* A 4K frame is 8 million of these divisions, so they are done once */
+static void scl_map(SstarI6eSclState *s, int w, int pw)
+{
+    int x;
+
+    if (s->row_w == w && s->map_pw == pw) {
+        return;
+    }
+    g_free(s->row);
+    g_free(s->map);
+    s->row = g_malloc(w);
+    s->map = g_new(uint16_t, 2 * w);
+    s->row_w = w;
+    s->map_pw = pw;
+    for (x = 0; x < w; x++) {
+        s->map[x] = (int64_t)x * pw / w;
+        s->map[w + x] = MIN(s->map[x], pw - 2) & ~1;
+    }
+}
+
 /* The ISP's picture scaled to @w x @h: into @dy and @duv, or to memory */
 static void scl_draw(SstarI6eSclState *s, int w, int h, uint8_t *dy,
                      uint8_t *duv, uint64_t ya, uint64_t ca)
 {
     const uint8_t *py, *puv;
-    int pw, ph, x, y;
+    int pw, ph, x, y, sy, prev = -1;
 
-    if (s->row_w != w) {
-        g_free(s->row);
-        s->row = g_malloc(w);
-        s->row_w = w;
-    }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map(s, w, pw);
     for (y = 0; y < h; y++) {
-        const uint8_t *in = py + (int64_t)y * ph / h * pw;
         uint8_t *row = dy ? dy + (size_t)y * w : s->row;
+        const uint8_t *in;
 
-        for (x = 0; x < w; x++) {
-            row[x] = in[(int64_t)x * pw / w];
+        sy = (int64_t)y * ph / h;
+        in = py + (int64_t)sy * pw;
+        if (sy == prev) {
+            if (dy) {
+                memcpy(row, row - w, w);
+            }
+        } else if (w == pw) {
+            memcpy(row, in, w);
+        } else {
+            for (x = 0; x < w; x++) {
+                row[x] = in[s->map[x]];
+            }
         }
+        prev = sy;
         if (!dy) {
             scl_put(ya + y * w, row, w);
         }
     }
+    prev = -1;
     for (y = 0; y < h / 2; y++) {
-        const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
         uint8_t *row = duv ? duv + (size_t)y * w : s->row;
+        const uint8_t *in;
 
-        for (x = 0; x + 1 < w; x += 2) {
-            int px = MIN((int64_t)x * pw / w, pw - 2) & ~1;
-
-            row[x] = in[px];
-            row[x + 1] = in[px + 1];
+        sy = (int64_t)y * (ph / 2) / (h / 2);
+        in = puv + (int64_t)sy * pw;
+        if (sy == prev) {
+            if (duv) {
+                memcpy(row, row - w, w);
+            }
+        } else if (w == pw) {
+            memcpy(row, in, w);
+        } else {
+            for (x = 0; x + 1 < w; x += 2) {
+                row[x] = in[s->map[w + x]];
+                row[x + 1] = in[s->map[w + x] + 1];
+            }
         }
+        prev = sy;
         if (!duv) {
             scl_put(ca + y * w, row, w);
         }
@@ -232,17 +280,13 @@ static void scl_draw_stride(SstarI6eSclState *s, int w, int h, int stride,
     const uint8_t *py, *puv;
     int pw, ph, x, y;
 
-    if (s->row_w != w) {
-        g_free(s->row);
-        s->row = g_malloc(w);
-        s->row_w = w;
-    }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map(s, w, pw);
     for (y = 0; y < h; y++) {
         const uint8_t *in = py + (int64_t)y * ph / h * pw;
 
         for (x = 0; x < w; x++) {
-            s->row[x] = in[(int64_t)x * pw / w];
+            s->row[x] = in[s->map[x]];
         }
         scl_put(ya + (uint64_t)y * stride, s->row, w);
     }
@@ -250,10 +294,8 @@ static void scl_draw_stride(SstarI6eSclState *s, int w, int h, int stride,
         const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
 
         for (x = 0; x + 1 < w; x += 2) {
-            int px = MIN((int64_t)x * pw / w, pw - 2) & ~1;
-
-            s->row[x] = in[px];
-            s->row[x + 1] = in[px + 1];
+            s->row[x] = in[s->map[w + x]];
+            s->row[x + 1] = in[s->map[w + x] + 1];
         }
         scl_put(ca + (uint64_t)y * stride, s->row, w & ~1);
     }
@@ -311,10 +353,57 @@ static void scl_frame_m6(SstarI6eSclState *s)
     }
 }
 
+typedef struct SclPort {
+    uint16_t bank;
+    uint8_t ctl, y, c, w, h, stride;    /* the stride in BANK_STRIDE */
+} SclPort;
+
+static const SclPort scl_ports[] = {
+    { 0x1213, 0x04, 0x50, 0x58, 0x62, 0x63, 0x58 },
+    { 0x1214, 0x01, 0x08, 0x10, 0x1A, 0x1B, 0x71 },
+};
+
+static uint64_t scl_port_addr(SstarI6eSclState *s, const SclPort *p, int reg)
+{
+    return ((uint64_t)sstar_riu_get(s->riu, p->bank, reg + 1) << 16 |
+            sstar_riu_get(s->riu, p->bank, reg)) << 3;
+}
+
+/* Port 1 or 2, if its job armed it */
+static bool scl_port_frame(SstarI6eSclState *s, const SclPort *p)
+{
+    uint64_t ya = scl_port_addr(s, p, p->y), ca = scl_port_addr(s, p, p->c);
+    int w = sstar_riu_get(s->riu, p->bank, p->w) & 0x1FFF;
+    int h = sstar_riu_get(s->riu, p->bank, p->h) & 0x1FFF;
+    int stride = sstar_riu_get(s->riu, BANK_STRIDE, p->stride) & 0x1FFF;
+
+    if (!(sstar_riu_get(s->riu, p->bank, p->ctl) & SCL_ARMED)) {
+        return false;
+    }
+    if (!ya || !ca || ca <= ya || w < 2 || h < 2 || w > SCL_MAX_DIM ||
+        h > SCL_MAX_DIM || stride < w) {
+        return true;
+    }
+    if (!s->fresh) {
+        sstar_iford_isp_frame(s->isp);
+        s->fresh = true;
+    }
+    if (!scl_is_ring(ya, ca + (uint64_t)(h / 2) * stride)) {
+        scl_draw_stride(s, w, h, stride, ya, ca);
+    }
+    if (s->trace) {
+        qemu_log("sstar-i6e-scl: frame %u port %d %dx%d at 0x%" PRIx64 "\n",
+                 s->frames, (int)(p - scl_ports) + 1, w, h, ya);
+    }
+    return true;
+}
+
 static void scl_frame(SstarI6eSclState *s)
 {
     uint64_t ya = scl_addr(s, R_Y_LO), ca = scl_addr(s, R_C_LO);
     int w = sstar_riu_get(s->riu, BANK_STRIDE, R_Y_STRIDE);
+    uint16_t ctl = sstar_riu_get(s->riu, BANK_DMA, R_CTL);
+    bool armed = ctl & SCL_ARMED;
     int h, i;
 
     if (s->m6) {
@@ -322,7 +411,7 @@ static void scl_frame(SstarI6eSclState *s)
         return;
     }
     s->fresh = false;
-    if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM) {
+    if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM || (ctl && !armed)) {
         s->ring = false;
     } else {
         h = MIN((ca - ya) / w, SCL_MAX_DIM);
@@ -337,6 +426,16 @@ static void scl_frame(SstarI6eSclState *s)
                      "%s\n", s->frames, w, h, ya, ca,
                      s->ring ? " ring" : "");
         }
+    }
+    for (i = 0; i < ARRAY_SIZE(scl_ports); i++) {
+        armed |= scl_port_frame(s, &scl_ports[i]);
+    }
+    /*
+     * The job is done before the interrupt says so.  An event nobody armed a
+     * port for is not kept: it would end the next job before its frame.
+     */
+    if (armed || sstar_cmdq_waiting(EV_FRAME_DONE)) {
+        sstar_cmdq_trigger(EV_FRAME_DONE);
     }
     /*
      * The scaler's interrupts follow its input, buffer or no buffer: infinity6

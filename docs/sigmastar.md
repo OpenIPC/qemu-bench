@@ -43,6 +43,7 @@ from there too.
 | `ssc335de`, `ssc337de` | infinity6b0 | 1× Cortex-A7 | 128 MiB | — | `0xF2` | IPL → vendor U-Boot |
 | `ssc30kd`, `ssc30kq` | infinity6e | 2× Cortex-A7 | 128 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot |
 | `ssc338q` | infinity6e | 2× Cortex-A7 | 256 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot → OpenIPC login |
+| `ssc339g` | infinity6e | 2× Cortex-A7 | 512 MiB | `0x3F` | `0xF1` | IPL → vendor U-Boot → kernel → stock app, web page, RTSP H.265 in 4K |
 | `ssc377`, `ssc377d`, `ssc377de`, `ssc378de` | infinity6c | 1× Cortex-A35 (`max` here) | 128 MiB⁴ | — | `0xF9` | IPL → vendor U-Boot; `ssc377` to OpenIPC login |
 | `ssc377qe`, `ssc378qe` | infinity6c | 1× Cortex-A35 (`max` here) | 256 MiB⁴ | — | `0xF9` | IPL → vendor U-Boot |
 
@@ -444,6 +445,35 @@ MFE, and:
 Boot with the board's U-Boot for this: under `-kernel`, `insmod mi_sys.ko`
 sleeps forever on `ssc325`. The cause is not known.
 
+### A stock SSC339G camera
+
+`ssc339g` runs the whole SPI NAND of an Anjoy MC800G (IMX415), unmodified, to
+its web page and both RTSP streams, 3840x2160 and 720x480:
+
+```
+qemu-system-arm -M ssc339g,flash-file=cam.nand,uuid=0x0123456789AB \
+    -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,net=10.0.0.0/24,hostfwd=tcp:127.0.0.1:8554-10.0.0.9:554
+```
+
+`-icount` is needed: against the host's clock the guest is too slow for its own
+supervisor, below. `uuid=` is the die's 48-bit ID (bank `0x1018` regs
+`0x54`-`0x56`); the firmware checks its serial number and root password with
+it, so the login works only with that camera's own value. What the stock
+application needs, each found by it failing without:
+
+- **The IPU answering.** Its power switch (bank `0x101E` reg `0x6C`) is polled
+  for bit 2 without a timeout, and a network that never loads holds the streams
+  back 5 s at start and 20 s a request. Detection does not work here.
+- **Wave5's busy (`0x70`) ending when the command is queued**, not with the
+  picture: the driver spins on it. The supervisor, `procman`, restarts the
+  camera when `venc0_P0_MAIN` or `divp0_P0_MAIN` stays above 20% of a CPU.
+- **The reset button reading released**: `PAD_PM_GPIO4`, PM pad bank `0x003F`,
+  bit 0 high as an input. Low is a factory reset and a restart.
+- **CMDQ waits for the scaler's frame** (event `0x0004`). `mi_vpe` queues
+  several frames' jobs at once; run without waiting, only the last job's
+  buffers are ever drawn and the encoder reads the others half written.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -468,9 +498,11 @@ driver compares the build digits in the image.
 | VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E` | `sstar-vif`, bank `0x1308`, Iford's layout |
 | ISP top | `sstar-isp`, bank `0x1302`, five interrupt groups. On infinity6b0 group 0 bit 1 too: `mi_vpe` counts frames on it, and drops a realtime channel's first ten against that count, for ever if it does not move | `sstar-isp`, seven groups |
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
-| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218` | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
+| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. On infinity6e ports 1 and 2 too, whole buffers (banks `0x1213` from reg `0x50`, `0x1214`) | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
 | CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
+| DIVP | infinity6e: `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation | — |
+| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | — |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
 | CPU | Cortex-A7 | QEMU's ARMv8 `max`, saying A35: userland built for the A35 traps on a plain A7 |
 
@@ -695,6 +727,7 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssc333`, `ssc335`, `ssc337` | 6b0 SSC009A | 64 MiB | sourced | vendor DTS `0x04000000` | **unknown**, not read |
 | `ssc335de`, `ssc337de` | 6b0 SSC009B | 128 MiB | sourced | vendor DTS `0x08000000` | **unknown**, not read |
 | `ssc30kd`, `ssc30kq`, `ssc338q` | SSC012B | 128, 128, 256 MiB | **unknown** | SDK builds 128 and 256 | QFN128, bond `0x10` (`CHIP_BOUND_QFN128`) |
+| `ssc339g` | SSC013A | 512 MiB | read | `LX_MEM` of a stock Anjoy MC800G | BGA, bond `0x3F`, read on that camera |
 | `ssc377`, `ssc377d` | SSC027A | 128 MiB | **unknown** | SDK builds 64 and 128 | QFN88 in the SDK's names, not read |
 | `ssc377de`, `ssc378de` | SSC027D | 128 MiB | **unknown** | SDK builds 128 and 256 | QFN128 in the SDK's names, not read |
 | `ssc377qe`, `ssc378qe` | SSC027D | 256 MiB | **unknown** | SDK builds 128 and 256 | QFN128 in the SDK's names, not read |
@@ -1558,7 +1591,7 @@ SSD202D capture: its IPL does not read that fuse.
 ## Not modelled
 
 - HDMI TX: no EDID, so the NVR falls back to its default output mode.
-- The DIVP/DIP scalers (the VPU's own scaler serves the live view) and the
+- The DIVP/DIP scalers but infinity6e's (the VPU's own scaler serves the live view) and the
   remaining GOPs (GOP 0 is programmed but not scanned out).
 - SAR ADC, the MMU block (`HAL_MMU_Reset timeout`), audio output and the
   infinity2m's audio.

@@ -28,6 +28,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/atomic.h"
 #include "qemu/guest-random.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
@@ -237,18 +238,27 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
         if (s->iford && reg == 0x6C && !(v & 0x10)) {
             v |= 0x0100;
         }
+        /*
+         * infinity6e's switch for its IPU: bits 0-1 hold it off, bit 2 says
+         * it is on, which MHAL_IPU_DLA_PowerOn waits for without a timeout.
+         */
+        if (s->i6e_mmu && !s->m6_mmu && reg == 0x6C && !(v & 3)) {
+            v |= 0x0004;
+        }
         break;
     }
     /*
      * OTP2: regs 0x7C-0x7F hold the die's unique ID, low word first.
      * The SSC375 kernel's msys_read_uuid reads them at bank 0x0022
      * (0x1F0045F0), not at the 0x101F bank of the Ifliegen SDK's Ifado
-     * header; Mercury6's at 0x101F ("uuid-bank").  Vendor licences are
+     * header; Mercury6's at 0x101F ("uuid-bank"), Infinity6E's 48 bits at
+     * bank 0x1018 regs 0x54-0x56 (0x1F203150).  Vendor licences are
      * signed for it, so it is the board's own, given as uuid=; unset, the
      * fuses read as stored, zero.
      */
-    if (s->uuid && bank == s->uuid_bank && reg >= 0x7C) {
-        v = s->uuid >> ((reg - 0x7C) * 16);
+    if (s->uuid && bank == s->uuid_bank && reg >= s->uuid_reg &&
+        reg < s->uuid_reg + s->uuid_words) {
+        v = s->uuid >> ((reg - s->uuid_reg) * 16);
     }
     /*
      * Ifado PADTOP GPIO, one register per pad (pad 58 at reg 0x41, the
@@ -390,18 +400,74 @@ bool sstar_miu_missed(uint64_t a)
     return sstar_miu_lookup(sstar_miu_riu, a, &pa, &page) == SSTAR_MIU_MISS;
 }
 
+static void (*sstar_miu_flush)(void);
+
+void sstar_miu_set_flush(void (*flush)(void))
+{
+    sstar_miu_flush = flush;
+}
+
+/*
+ * Called from a vCPU's TLB fill, which does not hold the BQL: the page is
+ * marked before its entry is read, and sstar_miu_changed() looks at the mark
+ * after the entry is written, so a remap is never missed.
+ */
+void sstar_miu_cpu_page(uint64_t a, uint64_t *pa, uint64_t *mask, bool *missed)
+{
+    SstarRiuState *s = sstar_miu_riu;
+    unsigned page, i;
+    int r;
+
+    r = sstar_miu_lookup(s, a, pa, &page);
+    if (s) {
+        if (page) {
+            i = (a >> page) & (I6E_MMU_ENTRIES - 1);
+            qatomic_set(&s->mmu_held[i], true);
+        }
+        qatomic_set(&s->mmu_any_held, true);
+        /* the mark before the entry: pairs with sstar_miu_changed() */
+        smp_mb();
+        r = sstar_miu_lookup(s, a, pa, &page);
+    }
+    *mask = r != SSTAR_MIU_PASS ? (1ull << page) - 1 : 0xFFF;
+    *missed = r == SSTAR_MIU_MISS;
+}
+
+/* Entry @n of the table changed, or with -1 all of it or its control */
+static void sstar_miu_changed(SstarRiuState *s, int n)
+{
+    /* the entry before the mark: pairs with sstar_miu_cpu_page() */
+    smp_mb();
+    if (!sstar_miu_flush || !qatomic_read(&s->mmu_any_held) ||
+        (n >= 0 && !qatomic_read(&s->mmu_held[n]))) {
+        return;
+    }
+    /* the flush drops every page, so none is held after it */
+    memset(s->mmu_held, 0, sizeof(s->mmu_held));
+    qatomic_set(&s->mmu_any_held, false);
+    sstar_miu_flush();
+}
+
 static void sstar_i6e_mmu_write(SstarRiuState *s, uint32_t reg, uint16_t v)
 {
     uint32_t base = I6E_MMU_BANK << 7;
 
-    if (reg == I6E_MMU_CTRL && (v & 0x10)) {
-        memset(s->mmu, 0xFF, sizeof(s->mmu));
+    if (reg == I6E_MMU_CTRL) {
+        if (v & 0x10) {
+            memset(s->mmu, 0xFF, sizeof(s->mmu));
+        }
+        sstar_miu_changed(s, -1);
     } else if (reg == I6E_MMU_ACCESS && (v & 1)) {
         uint16_t e = s->regs[base | I6E_MMU_ENTRY];
         unsigned n = e & (I6E_MMU_ENTRIES - 1);
 
         if (e & 0x8000) {
-            s->mmu[n] = s->regs[base | I6E_MMU_WDATA] & I6E_MMU_INVALID;
+            uint16_t d = s->regs[base | I6E_MMU_WDATA] & I6E_MMU_INVALID;
+
+            if (s->mmu[n] != d) {
+                qatomic_set(&s->mmu[n], d);
+                sstar_miu_changed(s, n);
+            }
         } else {
             s->regs[base | I6E_MMU_RDATA] = s->mmu[n] & I6E_MMU_INVALID;
         }
@@ -764,6 +830,8 @@ static const Property sstar_riu_props[] = {
     DEFINE_PROP_BOOL("pm-gpio", SstarRiuState, pm_gpio, false),
     DEFINE_PROP_UINT64("uuid", SstarRiuState, uuid, 0),
     DEFINE_PROP_UINT16("uuid-bank", SstarRiuState, uuid_bank, 0x0022),
+    DEFINE_PROP_UINT8("uuid-reg", SstarRiuState, uuid_reg, 0x7C),
+    DEFINE_PROP_UINT8("uuid-words", SstarRiuState, uuid_words, 4),
     DEFINE_PROP_STRING("trace", SstarRiuState, trace),
 };
 
