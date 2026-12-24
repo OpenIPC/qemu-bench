@@ -823,6 +823,20 @@ def test_i3_ive(qemu, tmp):
                       regs=ive_mask([0] * 12 + [-1] + [0] * 12))
         check('filter: clips at 0', out[:4], bytes(4))
 
+        # 2x2 matrix in Q15: the second row is in the mask's registers
+        q = [16384, 8192, -16384, 32768]
+        regs = [(r + i, q[k] >> 16 * i & 0xFFFF)
+                for k, r in enumerate((0x40, 0x42, 0x1A, 0x1C))
+                for i in (0, 1)]
+        m, k = (100, -200, 3000, 65536), (4, 800, -1200, 65536)
+        out = ive_run(qt, 0x1F, 0, 4, 1, struct.pack('<4i', *m),
+                      struct.pack('<4i', *k), regs=regs, fmt=14 | 14 << 8)
+        check('matrix 2x2: first plane', struct.unpack('<4i', out[:16]),
+              (51, 100, 1200, 49152))
+        check('matrix 2x2: second plane',
+              struct.unpack('<4i', b64read(qt, IVE_DST2, 16)),
+              (-46, 900, -2700, 32768))
+
         # stride in pixels
         padded = b''.join(ramp[y * w:(y + 1) * w] + b'\xEE' * 4
                           for y in range(h))

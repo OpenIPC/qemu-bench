@@ -777,9 +777,10 @@ static int32_t mul_q15(int32_t a, int32_t b, bool cut)
     return cut ? p / 32768 : (p - (p < 0) + 16384) >> 15;
 }
 
-static int32_t matrix_coeff(SstarIveState *s, int n)
+/* the first row has its own registers, the others share the mask's */
+static int32_t matrix_coeff(SstarIveState *s, int order, int n)
 {
-    int reg = n < 3 ? R1_MATRIX + n * 2 : R1_MASK + (n - 3) * 2;
+    int reg = n < order ? R1_MATRIX + n * 2 : R1_MASK + (n - order) * 2;
 
     return bank1_addr(s, reg);
 }
@@ -799,7 +800,8 @@ static void do_matrix(IveJob *j, int order)
 
             for (k = 0; k < order; k++) {
                 v += mul_q15(le32_to_cpu(in[k][i]),
-                             matrix_coeff(j->s, c * order + k), j->mode == 1);
+                             matrix_coeff(j->s, order, c * order + k),
+                             j->mode == 1);
             }
             out[i] = cpu_to_le32(v);
         }
