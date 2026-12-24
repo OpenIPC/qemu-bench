@@ -36,7 +36,8 @@
  * down to 32 (960 pixels for 720), the chroma as many of those lines
  * below the luma as SRC_C is compressed lines below SRC_Y.  With
  * nvt_h26x_set_sce_standin() (the NA51068 and NA51103 machines, whose
- * captures and VPEs keep SCE pictures in HDAL's 3/4 buffers) it is the
+ * captures and VPEs keep SCE pictures in HDAL's 3/4 buffers, and the
+ * NA51089 / NA51055 ones, whose IME does) it is the
  * nvt-sce.h stand-in instead: each line at the line offsets, kept in
  * ((w + 31) & ~31) * 3 / 4 bytes, stretched back.
  *

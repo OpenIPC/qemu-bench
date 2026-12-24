@@ -39,6 +39,7 @@ typedef struct NvtSoCConfig {
      * two cores and a few blocks added or moved; num_cpus 0 means one.
      */
     bool        na51055;
+    uint64_t    dram2_size;     /* NA51055: DRAM at 0x40000000, 0: none */
     unsigned    num_cpus;
     const NvtA64Map *a64;       /* novatek_a64_init() only */
     const char *alias;          /* another part number of the same die */

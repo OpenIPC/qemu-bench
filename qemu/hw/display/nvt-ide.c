@@ -24,6 +24,8 @@
  *     window       0x0A8 / 0x0B4 / 0x090: width - 1 [12:0], height - 1
  *                  [27:16], format [31:28]; position 0x0AC / 0x0B8 /
  *                  0x094: x [12:0], y [27:16]
+ *   0x18C / 0x1A0  video 1 / 2 exposure warning: bit 3 (cnt_set) loads the
+ *                  blink count [15:8] and clears itself; no blinking here
  *   0x1B4 / 0x1B8  blending: OSD1's alpha select [6:4] and global alpha
  *                  [31:24] (ARGB1555 A = 0: 0x1B8 [7:0]); V2's [1:0] and
  *                  [15:8]
@@ -39,7 +41,8 @@
  * and waits, with no timeout, for frame end; its handler wakes it only
  * if load reads 0 by then.  So each frame latches the registers into the
  * active set, clears load, and only then raises frame end.  Frames run at
- * 60 Hz while the engine is on.
+ * 60 Hz while the engine is on.  The kernel driver's handler also spins,
+ * untimed, until video 1's cnt_set is clear, so the frame clears that too.
  *
  * The EVB's panel is 8-bit serial RGB: 960 clocks a line, one colour
  * each, for 320 pixels, and the windows are 960 wide.  Out of such a
@@ -75,6 +78,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtIdeState, NVT_IDE)
 #define IDE_BLEND2          0x1B8
 #define IDE_CKEY            0x130
 #define IDE_CKEY_CTL        0x138
+#define IDE_V1_BLINK        0x18C
+#define IDE_V2_BLINK        0x1A0
 #define IDE_PALETTE         0x200
 
 #define CTRL_DMA_DIS        (1u << 0)
@@ -86,6 +91,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(NvtIdeState, NVT_IDE)
 #define CTRL_THROUGH        (1u << 26)
 #define CTRL_EN             (1u << 27)
 #define CTRL_LOAD           (1u << 28)
+
+#define BLINK_CNT_SET       (1u << 3)
 
 #define INT_VS              (1u << 0)
 #define INT_FRAME_END       (1u << 7)
@@ -151,6 +158,13 @@ static void nvt_ide_latch(NvtIdeState *s)
     memcpy(s->active, s->regs, sizeof(s->active));
 }
 
+/* the blink counts are taken: at a frame, or at once with the engine off */
+static void nvt_ide_blink_loaded(NvtIdeState *s)
+{
+    *reg(s, IDE_V1_BLINK) &= ~BLINK_CNT_SET;
+    *reg(s, IDE_V2_BLINK) &= ~BLINK_CNT_SET;
+}
+
 static void nvt_ide_frame(void *opaque)
 {
     NvtIdeState *s = opaque;
@@ -163,6 +177,7 @@ static void nvt_ide_frame(void *opaque)
         *reg(s, IDE_CTRL) &= ~CTRL_LOAD;
         nvt_ide_latch(s);
     }
+    nvt_ide_blink_loaded(s);
     *reg(s, IDE_INT) |= (INT_VS | INT_FRAME_END) << 16;
     nvt_ide_update_irq(s);
     timer_mod(s->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -463,6 +478,7 @@ static void nvt_ide_write_word(NvtIdeState *s, hwaddr off, uint32_t val)
         } else if (!(val & CTRL_EN)) {
             timer_del(s->frame);
             s->active[IDE_CTRL / 4] = *reg(s, off);
+            nvt_ide_blink_loaded(s);
         }
         return;
     case IDE_INT:
@@ -475,6 +491,9 @@ static void nvt_ide_write_word(NvtIdeState *s, hwaddr off, uint32_t val)
         return;                         /* read only */
     }
     *reg(s, off) = val;
+    if (!(*reg(s, IDE_CTRL) & CTRL_EN)) {
+        nvt_ide_blink_loaded(s);
+    }
 }
 
 static const MemoryRegionOps nvt_ide_ops = {

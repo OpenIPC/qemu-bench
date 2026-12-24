@@ -233,7 +233,10 @@ Three tests cover the timer:
   interrupt, through a fixed table (`nvt_gpio_irq_table`), all on SPI 24.
   QOM lines `in`/`out` are numbered by pin, at `/machine/nvt-gpio`. An
   `out` line is the pad driver: the latch while the pin is an output, low
-  while it is an input or after a reset.
+  while it is an input or after a reset. An input nothing drives reads 0.
+  On the NT9856x and NT9852x machines `gpio-high=9/0x81` lists the pins
+  the board pulls up instead (numbers as in the device tree, `/` between
+  them: here C_GPIO 9 and D_GPIO 1).
   NA51103 (`layout` 1) has twelve words per array, so DIR/SET/CLR sit at
   `0x30`/`0x60`/`0x90`; its pins are C, J, P, E, D, S at `0x00`–`0xA0`,
   and 99 of them interrupt (its own `nvt_gpio_irq_table`), with status
@@ -856,7 +859,8 @@ Card detect: the generated device tree gives no `cd_gpio`, so the kernel
 takes the slot as full, and an empty one just times out (RSP_TIMEOUT).
 The vendor EVB trees use `cd_gpio = <9 0 0>`, C_GPIO 9 low with a card
 in. The machine drives that pad low when SDIO1 has a card and high
-otherwise.
+otherwise. A board that wires the switch to another pin takes
+`sd-cd-gpio=N`, N numbered as in its tree's `cd_gpio`; the default is 9.
 
 What runs:
 
@@ -1550,10 +1554,24 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
     `0x120` / `0x19C` and `0x1A0`, line offsets `0x8C` and `0x90` /
     `0x114` and `0x118` / `0x194` and `0x198`;
   - the conversion: 2x2 demosaic, BT.601 limited range, nearest-neighbour
-    scaling to the output size.
+    scaling to the output size;
+  - compression: a path whose line offsets are both shorter than its width
+    is taken as compressed (NVX2, HDAL's SCE buffers: 1920 bytes for 2560
+    pixels) and written as the `nvt-sce.h` stand-in, which the encoder
+    reads. NT98528's driver has one enable for path 1's two planes, `0x04`
+    bit 26 (`ime_set_encode_enable_p1_reg`). NA51089's bit is not checked,
+    so the line offsets are what tells on both.
+
+  RAW with lines shorter than the packed samples is compressed too. The
+  SIE does not write that, and its coding is not known, so the picture is
+  the test pattern (not `picture=`'s scene).
 
   The machine links IME to IFE (`ipp-input`). DCE's and IPE's corrections
   are not applied.
+
+  Two waits of the drivers have no timeout: IFE's reset (control bit 0)
+  clears itself, and an IPE gamma load from DRAM (control [9:8] = 1) raises
+  gamma in end (status bit 5) at once. The table is not applied.
 
   The registers take byte and half-word accesses as well as words. The
   engine code reaches them through bit-field structs, and where a field
@@ -1581,6 +1599,16 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
 
   The registers have no shadow: a setup written during one frame applies
   from the next frame end.
+- **Frames started by register.** `kdrv_ipp` can also run a frame from DRAM
+  with neither a list nor the SIE: IFE's mode field is 1, IME's source bit
+  clear, and for each frame the driver writes every engine's load bits and
+  then START, DCE's last. DCE's START, written without a load bit, begins
+  the frame: DCE, IPE and IME raise frame start, and 1 ms later all four
+  raise frame end, with IME's paths written. Clearing IME's START before
+  that drops the frame. A START that a list writes, or one while an engine
+  has a list queued, begins none. IME's single-output enables and DRAM-end
+  status are left alone: NT98528's `kdf_ipp` checks the enables in direct
+  mode only, and its IME driver does not use the status.
 
   The graphics engines and ISE do each job's work when it completes,
   from the register file as the list left it. The driver re-sends only the
@@ -1675,9 +1703,10 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   A compressed (SCE) source, `FUNC_CFG` bits 2 / 3 (what the NA51103 /
   NA51068 drivers set for HDAL's YUV420 SCE buffers, whose line offsets
   are 3/4 of the width: Sofia's 960x1080 streams come at 720), is read
-  from the `nvt-sce.h` stand-in the capture writes on both chips' machines
-  (`nvt-media` `sce-standin`): each line kept, resampled, in
-  `ALIGN32(w) * 3 / 4` bytes at the line offsets and stretched back.
+  from the `nvt-sce.h` stand-in the capture writes on both chips' machines,
+  and IME on NA51089's and NA51055's (`nvt-media` `sce-standin`): each
+  line kept, resampled, in `ALIGN32(w) * 3 / 4` bytes at the line offsets
+  and stretched back.
   Without `sce-standin` it is read as the plain picture it stands for
   (lines of 4/3 of the line offset rounded down to 32, the chroma as many
   of those lines below the luma as `0x028` is compressed lines below
@@ -2516,6 +2545,10 @@ it; the vendor U-Boot has the same driver as source):
   bit 7, write 1 to clear). Its handler wakes the waiter only if load
   reads 0 by then. So each frame latches the registers, clears load,
   and only then raises frame end.
+- The exposure warning's blink count (video 1 `0x18C`, video 2 `0x1A0`)
+  loads through bit 3, `cnt_set`. The kernel driver's interrupt handler
+  spins until video 1's reads 0, so a frame clears both before it raises
+  frame end, and with the engine off they clear at once. Nothing blinks.
 - Frames run at 60 Hz while the engine is on. With it off, the driver
   sleeps a frame instead of waiting.
 
@@ -2726,6 +2759,7 @@ deltas (`cfg_IPCAM1_NOR_EVB` / `cfg_528_IPCAM1_NOR_EVB`
 | AI | NUE, NUE2, CNN2 `0xF0D60000` (SPI 49), CNN1 `0xF0CB0000` | NUE, NUE2, CNN | `nvt-media` `ai`..`ai4`, both CNNs `ipp_cnn` |
 | SIE | five: SIE4 `0xF0D40000` (59), SIE5 `0xF0D80000` (61) | three | `nvt-media` `sie`..`sie5` |
 | ISE | second interrupt, SPI 85 | one | in the tree only |
+| IFE2 | `0xF0D00000`, SPI 9 | — | `nvt-media` `ife2`: job and list ends, no filtering |
 | DDR arbiter | DDR1 + DDR2 (`0xF0100000`, ARB2 `0xF0FD0000`), SPI 33 + 51 | DDR1 | DDR2's windows are storage |
 | Ethernet | `reg` split around the MDIO pair at `+0x200` | one window | `nvt-eqos`, unchanged |
 | CG PLL ratios | own table (PLL8 at `0x1188`) / `CG528_*` (PLL8 at `0x47E0`) | `PLLn + 0x20` | `nvt-cg` `layout` 1 / 2 |
@@ -2752,15 +2786,18 @@ U-Boot never touches the word, so flash boot is unaffected.
 
 **Memory.** The EVBs have 512 MB at 0 and a second 512 MB at
 `0x40000000`, which only the HDAL pool uses (`/hdal-memory/media` lists
-both). The machines model the first only. They give Linux the SDK's
-`0x12800000` and the HDAL the rest, and fall back to 64 MB for Linux
-below 512 MB (the NT98523 board: 128 MB, Linux 64).
+both). `nt98525` and `nt98528` have both; `-m` sizes the first, and one
+above 1 GiB leaves the second out. The generated tree's `/hdal-memory/media`
+still lists the first alone. `nt98523` and `nt98529` have no second DRAM
+(the NT98523 board has none, the NT98529's is not confirmed). The machines
+give Linux the SDK's `0x12800000` and the HDAL the rest, and fall back to
+64 MB for Linux below 512 MB (the NT98523 board: 128 MB, Linux 64).
 
 **SD card detect.** `na51055_mmc.c` re-applies the pads' drive strengths
 at every clock change. With no `cd_gpio` it takes the slot as full, and
 re-initialises an empty one without end. So the NA51055 tree has the
-vendor's `cd_gpio`: SDIO1 polls C_GPIO 9, which the machine drives, and
-SDIO2 has no pin and is scanned once. Even so, `nt98525` logs about 70
+vendor's `cd_gpio`: SDIO1 polls C_GPIO 9 (or `sd-cd-gpio=`), which the
+machine drives, and SDIO2 has no pin and is scanned once. Even so, `nt98525` logs about 70
 `No Valid DS value ... ELSE(51055)` lines while SDIO2 is scanned. The
 driver's own NA51055 defaults (`default_pad_io_driving`, 6 mA) are not
 values `na51055_pad_host.c` accepts for that pad group, so the silicon
@@ -2795,9 +2832,9 @@ python3 qemu-boot/nvtpack2flash.py output/packed/FW98529A.bin nand.bin
 qemu-system-arm -M nt98528,flash-file=nand.bin -nographic -serial mon:stdio -nic user
 ```
 
-**Not done yet.** The second DDR; the AI turnkey on NA51055's CNN pair (the
+**Not done yet.** The AI turnkey on NA51055's CNN pair (the
 v1.01.002 models built for chip ID 1, NT98520, should run here); the
-blocks NA51089 lacks too (ADC, VPE, RHE, IFE2, DIS, IVE, SDE, the DSP).
+blocks NA51089 lacks too (ADC, VPE, RHE, DIS, IVE, SDE, the DSP).
 
 ## NT98533 (NS02501)
 
