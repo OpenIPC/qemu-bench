@@ -25,6 +25,14 @@
  * to TCR (0x10); TSR (0x14) reports every FIFO slot idle (0x1F98) and the
  * kernel's TX-queue count byte at 0x1F2A2290 reads 0.
  *
+ * Scatter-gather transmit, a stock Mercury6 kernel's (MHal_EMAC_SG_WRITE,
+ * the MC-H12S): with G 0x170 bit 20 set the frame's parts come from a FIFO
+ * of 512.  A part's address is in G 0x160's high half and G 0x164's low
+ * one, its length in G 0x164 [26:16], bit 27 marks a frame's last part and
+ * bit 28 rising pushes it (bit 17 of G 0x170 is pulsed after the last).  TAR
+ * then holds only the driver's tag: its count of parts from bit 20, the
+ * number of extra parts from bit 16.
+ *
  * Receive: a ring of 8-byte descriptors at RBQP (0x18): { addr: bit 0
  * DONE, bit 1 WRAP, buffer from bit 2; size: length incl. the 4-byte FCS
  * in [10:0], bit 29 unicast, 30 multicast, 31 broadcast }.  The kernel
@@ -99,6 +107,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarEmacState, SSTAR_EMAC)
 #define G_J108              0x108
 #define G_TXQ               0x148       /* byte 0x1F2A2290: queued TX */
 
+#define G_SG_ADDR           0x160       /* [31:16] the address's low half */
+#define G_SG_LEN            0x164       /* [15:0] its high half */
+#define G_SG_CTL            0x170
+
+#define SG_LEN(v)           (((v) >> 16) & 0x7FF)
+#define SG_LAST             (1u << 27)
+#define SG_PUSH             (1u << 28)
+#define SG_CTL_ON           (1u << 20)
+#define SG_CTL_RESET        (1u << 21)
+#define SG_ENTRIES          512
+
 #define CTL_RE              (1u << 2)
 #define SR_IDLE             (1u << 2)
 #define TSR_ALL_FREE        0x1F98
@@ -133,6 +152,9 @@ struct SstarEmacState {
     uint32_t rx_idx;
     uint32_t pend_g;
     uint16_t pend_lo;
+    uint32_t sg_addr[SG_ENTRIES];
+    uint32_t sg_len[SG_ENTRIES];    /* G_SG_LEN as it was pushed */
+    uint32_t sg_head, sg_count;
 };
 
 /* ---- PHY ------------------------------------------------------------ */
@@ -254,12 +276,65 @@ static void emac_flush_rx(SstarEmacState *s)
 
 /* ---- TX, MDIO -------------------------------------------------------- */
 
+static bool emac_sg_pop(SstarEmacState *s, uint32_t *addr, uint32_t *len)
+{
+    if (!s->sg_count) {
+        return false;
+    }
+    *addr = s->sg_addr[s->sg_head];
+    *len = s->sg_len[s->sg_head];
+    s->sg_head = (s->sg_head + 1) % SG_ENTRIES;
+    s->sg_count--;
+    return true;
+}
+
+/* The frame at the FIFO's head; its length, 0 if there is none */
+static uint32_t emac_sg_frame(SstarEmacState *s, uint8_t *frame, uint32_t max)
+{
+    uint32_t addr, part, len = 0;
+
+    while (emac_sg_pop(s, &addr, &part)) {
+        uint32_t n = MIN(SG_LEN(part), max - len);
+
+        if (dma_memory_read(&address_space_memory,
+                            DRAM_BASE + (addr & 0x1FFFFFFF), frame + len, n,
+                            MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-emac: TX part at 0x%08x "
+                          "is not readable\n", addr);
+            memset(frame + len, 0, n);
+        }
+        len += n;
+        if (part & SG_LAST) {
+            break;
+        }
+    }
+    return len;
+}
+
+static void emac_sg_push(SstarEmacState *s, uint32_t len)
+{
+    uint32_t i;
+
+    if (s->sg_count == SG_ENTRIES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-emac: TX FIFO overrun\n");
+        return;
+    }
+    i = (s->sg_head + s->sg_count++) % SG_ENTRIES;
+    s->sg_addr[i] = (s->regs[G_SG_ADDR / 4] >> 16) | (len << 16);
+    s->sg_len[i] = len;
+}
+
 static void emac_transmit(SstarEmacState *s)
 {
     uint8_t frame[2048];
     uint32_t len = s->regs[G_TCR / 4] & 0x7FF;
 
-    if (len) {
+    if (len && (s->regs[G_SG_CTL / 4] & SG_CTL_ON)) {
+        len = MIN(len, emac_sg_frame(s, frame, sizeof(frame)));
+        if (len) {
+            qemu_send_packet(qemu_get_queue(s->nic), frame, len);
+        }
+    } else if (len) {
         if (dma_memory_read(&address_space_memory,
                             DRAM_BASE + (s->regs[G_TAR / 4] & 0x1FFFFFFF),
                             frame, len, MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
@@ -350,6 +425,18 @@ static void emac_reg_commit(SstarEmacState *s, uint32_t g, uint32_t v)
     case G_TCR:
         *r = v;
         emac_transmit(s);
+        break;
+    case G_SG_CTL:
+        if (v & SG_CTL_RESET) {
+            s->sg_head = s->sg_count = 0;
+        }
+        *r = v;
+        break;
+    case G_SG_LEN:
+        if (v & ~*r & SG_PUSH) {
+            emac_sg_push(s, v);
+        }
+        *r = v;
         break;
     case G_MAN:
         *r = v;
@@ -503,6 +590,7 @@ static void sstar_emac_reset(DeviceState *dev)
     s->regs[0x9C / 4] = m[4] | (m[5] << 8);
     s->rx_idx = 0;
     s->pend_g = UINT32_MAX;
+    s->sg_head = s->sg_count = 0;
     qemu_set_irq(s->irq, 0);
 }
 
@@ -535,13 +623,17 @@ static const Property sstar_emac_props[] = {
 
 static const VMStateDescription vmstate_sstar_emac = {
     .name = TYPE_SSTAR_EMAC,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, SstarEmacState, EMAC_NREGS),
         VMSTATE_UINT32(rx_idx, SstarEmacState),
         VMSTATE_UINT32(pend_g, SstarEmacState),
         VMSTATE_UINT16(pend_lo, SstarEmacState),
+        VMSTATE_UINT32_ARRAY(sg_addr, SstarEmacState, SG_ENTRIES),
+        VMSTATE_UINT32_ARRAY(sg_len, SstarEmacState, SG_ENTRIES),
+        VMSTATE_UINT32(sg_head, SstarEmacState),
+        VMSTATE_UINT32(sg_count, SstarEmacState),
         VMSTATE_END_OF_LIST()
     }
 };

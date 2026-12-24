@@ -72,7 +72,7 @@ Each default is the one profile that matches the part's DRAM size in the SDK
 (`ssc034a.128.qfn128`, `ssc034b.64.qfn88`). Nothing in the boot chain reads the
 chip ID, so `0xF0` is a placeholder.
 
-⁶ A placeholder: nothing in the boot chain checks it. See
+⁶ What `ipctool` reads on a stock SSC359G; nothing in the boot chain checks it. See
 [SSC359G](#ssc359g-mercury6).
 
 The SSR621Q is the infinity2m die in Xiongmai's 4/8/16-channel NVRs, with
@@ -302,6 +302,7 @@ and the input buffer copy waited forever.
 
 **BDMA.** All four channels of the first group share INT_IRQ_BDMA (SPI 72)
 here (DTS); the second group (`0x1F201600`, INT_IRQ_BDMA2) is not modelled.
+Mercury6 has another engine at that address, `sstar-movedma`.
 
 The kernel builds with
 GCC 10.3. The vendor tree needs `scripts/sgs_coding_style_sanitize.py`,
@@ -1243,7 +1244,8 @@ recent x86 core (`sleep=on`: about 6).
   and the stitched panorama comes out straight.
 - **Scaler.** `sstar-m6-scl`: the write DMAs of banks `0x1223`-`0x1225`
   (reg 1 bit 0 kicks, size `04`/`05`, Y `08`/`09`, UV `10`/`11`, stride
-  `30`) from the input in bank `0x1212` and the crop in `0x1292`. The
+  `30`) from the input in bank `0x1212` and the crop in banks
+  `0x1217`-`0x1219` (below). The
   CMDQ's idle is bit 11 alone, as on infinity6: with bit 12 also taken
   as idle, `mi_scl` waited 1.1 s per frame.
 - **Scaler, ISP realtime path** (SCL device 0: write DMAs 0-2 in banks
@@ -1285,8 +1287,60 @@ recent x86 core (`sleep=on`: about 6).
   with the full residual on a worker thread meanwhile. With `trace` the
   model logs every non-zero register `0x000`-`0x1FC` at `INIT_VPU`, which
   is how the stock driver's buffer layout was compared with ours.
-- **Open.** The chip ID (`0xF4`) is a placeholder; the audio path is not
-  checked.
+- **Open.** The audio path is not checked. The chip ID `0xF4` is what a
+  stock SSC359G reads too.
+
+### A stock SSC359G camera
+
+`ssc359g` also runs the whole SPI NAND of an Anjoy MC-H12S (IMX577, 512 MB),
+unmodified, to its web page and both H.265 streams, 4000x3000 and 720x480:
+
+```
+qemu-system-arm -M ssc359g,flash-file=cam.nand,sensor=imx577,uuid=0x0123456789AB \
+    -m 512M -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,net=10.0.0.0/24,hostfwd=tcp:127.0.0.1:8554-10.0.0.9:554
+```
+
+A dump read without the spares becomes `cam.nand` with
+`tools/sstar-nand-image.py --dump`. It must start at the chip's first byte: the
+stock kernel's `mtd0` starts at `0x140000`, and the ROM's flash info is before
+it. U-Boot reads that part (`nand read.e`). As on the SSC339G, `-icount` is
+needed and `uuid=` (bank `0x101F` regs `0x7C`-`0x7F` here) must be the camera's
+own for its serial number and login. What this camera needs beyond the MC-D80:
+
+- **The IPL found through the PNI.** The SNI's two IPL blocks are 0. The page
+  after it, the PNI, has the partitions: a count at `0x0C`, then 8-byte
+  records from `0x10`, first block, blocks a copy, type (3 the IPL), backups.
+  Here block 10.
+- **The scaler's second interrupt.** Bank `0x1210` has four groups of masks
+  (`0x40`-`0x42`) and flags (`0x46`-`0x48`), `0x10` registers apart, over one
+  set of flags with one clear (`0x49`-`0x4B`). Group 0 is the realtime device,
+  SPI 52, done `0x0200`; group 2 the memory-fed one, SPI 91, done `0x0800`.
+  The CMDQ events have the same groups 4 registers apart from `0x20`, done
+  `0x0100` and `0x0400`. The model raises the second done 500 us after the
+  kick [assumed].
+- **The scaler's input crop**, banks `0x1217`-`0x1219` for the memory-fed
+  device's outputs: reg `0x10` bit 0 on, `0x11`/`0x12` source size, `0x13` x,
+  `0x14` width, `0x15` y, `0x16` height (`HalSclHwSetSizeConfig`). Bank
+  `0x1292`, taken for it before, is an overlay layer's window. The MC-D80
+  image was not at hand to run again with this.
+- **MoveDMA** (`sstar-movedma`, bank `0x100B`, SPI 92), a copy of lines at two
+  pitches. `mi_rgn` draws its overlays with it and holds its lock until the
+  interrupt, so without it the application stops at the first one.
+- **Scatter-gather transmit.** The EMAC's driver pushes a frame's parts into a
+  512-entry FIFO (RIU view `0x2C4`/`0x2C8` address, `0x2CC` length, bit 11 the
+  last part, bit 12 rising the push; `0x2E4` bit 4 on). `TAR` then holds only
+  a tag.
+- **The CMDQ ring's last 16 bytes.** The end pointer is `start + size - 16`,
+  and every driver here but infinity6's fills those two commands as well.
+  Wrapping at the end pointer lost one now and then; when it was a fence,
+  `mi_sys` said "CMDQ is idle while u16LastKickOffFence is not written out".
+- **The IVE** (`0x1F232000`, SPI 77) and **the IPU's mailbox**, whose stop
+  registers are at `0x611020`/`0x611120`. No network runs, so there is no
+  detection.
+
+The VIF and ISP run at 30 frames/s, as on the other SigmaStar machines; the
+camera runs this sensor at 25.
 
 ## MSC313E (infinity3)
 

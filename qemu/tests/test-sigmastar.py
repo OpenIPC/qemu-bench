@@ -1022,7 +1022,8 @@ def test_sensor_catalogue(qemu):
                               ('sc2310', 'hisi-smartsens', 0x30),
                               ('sc2315e', 'hisi-smartsens', 0x30),
                               ('gc4653', 'galaxycore-sensor', 0x29),
-                              ('ov2735', 'ingenic-ov2735', 0x3C)):
+                              ('ov2735', 'ingenic-ov2735', 0x3C),
+                              ('imx577', 'imx577-sensor', 0x1A)):
         out = hmp(qemu, ['-M', 'msc313e,sensor=' + name, '-S'], ['info qtree'])
         check('sensor=%s: %s at 0x%02x' % (name, model, addr),
               i2c_device_at(out, model), addr)
@@ -1410,7 +1411,7 @@ def b64read(qt, a, n):
 
 M6_VIF = riu(0x1304, 0)
 M6_LDC0, M6_LDC1 = riu(0x12F0, 0), riu(0x12F1, 0)
-M6_SCL_IN, M6_SCL_CROP = riu(0x1212, 0), riu(0x1292, 0)
+M6_SCL_IN, M6_SCL_CROP = riu(0x1212, 0), riu(0x1217, 0)
 M6_SCL_OUT = riu(0x1223, 0)
 
 
@@ -1470,7 +1471,8 @@ def test_mercury6(qemu, tmp):
                        (0x10, (src + 0x10000) >> 4 & 0xFFFF),
                        (0x11, (src + 0x10000) >> 20)):
             qt.writew(M6_SCL_IN + reg * 4, v)
-        for reg, v in ((0x03, 8), (0x04, 23), (0x05, 2), (0x06, 5)):
+        for reg, v in ((0x13, 8), (0x14, 16), (0x15, 2), (0x16, 4),
+                       (0x10, 1)):
             qt.writew(M6_SCL_CROP + reg * 4, v)
         for reg, v in ((0x04, 8), (0x05, 2), (0x30, 8),
                        (0x08, dst >> 4 & 0xFFFF), (0x09, dst >> 20),
@@ -1499,6 +1501,126 @@ def test_mercury6(qemu, tmp):
                     for x in range(ow - 8)))
         check('LDC: dy is in 1/16 pixel (+4 rows)',
               c[:(oh - 4) * ow], a[4 * ow:])
+    finally:
+        qt.close()
+
+
+def test_ssc359g_nand(qemu, tmp):
+    print('SSC359G on SPI NAND: the PNI\'s IPL, MoveDMA, IVE, the scaler\'s '
+          'second interrupt, scatter-gather transmit')
+    path = os.path.join(tmp, 'm6.nand')
+    pcap = os.path.join(tmp, 'm6.pcap')
+    # as a stock MC-H12S: no IPL blocks in the SNI, copies from 10 by the PNI
+    img = bytearray(b'\xFF' * (64 * NAND_BLOCK))
+    img[0:16] = b'MSTARSEMIUSFDCIS'
+    img[0x10:0x13] = bytes([2, 0xC8, 0x51])
+    img[0x20:0x26] = struct.pack('<HHH', 64, 2048, 64)
+    img[0x2F:0x31] = bytes(2)
+    img[NAND_RAW:NAND_RAW + 0x20] = b'PNI!' + bytes(8) + struct.pack(
+        '<HH4H4H', 2, 0, 0, 10, 1, 0, 10, 1, 3, 5)
+    img[10 * NAND_BLOCK:10 * NAND_BLOCK + 2048] = bytes(2048)
+    img[11 * NAND_BLOCK:11 * NAND_BLOCK + 16] = (
+        b'\x06\x00\x00\xEAIPL_' + struct.pack('<I', 0x200) + b'PNI1')
+    open(path, 'wb').write(img)
+    qt = QTest(qemu, 'ssc359g,sensor=imx577,flash-file=' + path,
+               ['-netdev', 'user,id=n0,restrict=on',
+                '-net', 'nic,netdev=n0,model=sstar-emac',
+                '-object', 'filter-dump,id=f0,netdev=n0,file=' + pcap])
+
+    def spi(n):                                 # through the intc's raw status
+        n -= 32
+        bank = 0x1009 if n < 64 else 0x1015
+        return qt.readw(riu(bank, 0x5C + (n % 64 >> 4))) >> (n % 16) & 1
+
+    def wr(base, regs):
+        for reg, v in regs:
+            qt.writew(base + reg * 4, v)
+
+    try:
+        check('the second copy of the PNI\'s IPL is staged',
+              qt.readl(IMI + 12), int.from_bytes(b'PNI1', 'little'))
+        for n in (77, 91, 92):
+            qt.writew(riu(0x1009, 0x54 + (n - 32 >> 4)), 0)
+
+        # MoveDMA: 4 lines of 8 from a pitch of 16 to one of 32
+        dma, src, dst = riu(0x100B, 0), 0x00100000, 0x00200000
+        ramp = bytes(range(64))
+        b64write(qt, DRAM + src, ramp)
+        b64write(qt, DRAM + dst, bytes(128))
+        wr(dma, ((0x26, 0), (0x01, 1), (0x03, src & 0xFFFF), (0x04, src >> 16),
+                 (0x05, dst & 0xFFFF), (0x06, dst >> 16), (0x07, 32), (0x08, 0),
+                 (0x09, 8), (0x0A, 0), (0x0B, 16), (0x0C, 0),
+                 (0x0D, 8), (0x0E, 0), (0x0F, 32), (0x10, 0), (0x00, 1)))
+        out = b64read(qt, DRAM + dst, 128)
+        check('MoveDMA: lines at both pitches',
+              [out[32 * y:32 * y + 9] for y in range(4)],
+              [ramp[16 * y:16 * y + 8] + b'\0' for y in range(4)])
+        check('MoveDMA: done, SPI 92', (qt.readw(dma + 0x2A * 4), spi(92)),
+              (1, 1))
+        qt.writew(dma + 0x28 * 4, 1)
+        check('MoveDMA: cleared', (qt.readw(dma + 0x2A * 4), spi(92)), (0, 0))
+        wr(dma, ((0x01, 0), (0x07, 64), (0x00, 1)))
+        check('MoveDMA: a plain copy', b64read(qt, DRAM + dst, 64), ramp)
+        qt.writew(dma + 0x28 * 4, 1)
+
+        # IVE at its Mercury6 place: x & x
+        ive0, ive1 = riu(0x1190, 0), riu(0x1191, 0)
+        a = src >> 16
+        wr(ive1, ((0x04, 12), (0x05, 0), (0x06, 15), (0x07, 3),
+                  (0x08, 0), (0x09, a), (0x0C, 0), (0x0D, a),
+                  (0x0A, 0), (0x0B, dst >> 16), (0x14, 15), (0x15, 15),
+                  (0x16, 15)))
+        b64write(qt, DRAM + dst, bytes(64))
+        qt.writew(ive0 + 0x10 * 4, 0xFE)
+        qt.writew(ive0, 1)
+        check('IVE: SPI 77, the picture', (spi(77), b64read(qt, DRAM + dst, 64)),
+              (1, ramp))
+        qt.writew(ive0 + 0x15 * 4, 1)
+        check('IVE: cleared', spi(77), 0)
+
+        # the memory-fed scaler device: its own mask group and interrupt
+        top = riu(0x1210, 0)
+        wr(M6_SCL_IN, ((0x04, 16), (0x05, 4), (0x30, 16), (0x08, src >> 4),
+                       (0x09, src >> 20), (0x10, src >> 4), (0x11, src >> 20)))
+        wr(M6_SCL_OUT, ((0x04, 16), (0x05, 4), (0x30, 16), (0x08, dst >> 4),
+                        (0x09, dst >> 20), (0x10, dst + 0x1000 >> 4 & 0xFFFF),
+                        (0x11, dst >> 20)))
+        qt.writew(M6_SCL_OUT + 4, 1)
+        qt.step(1000000)
+        check('scaler: masked, no interrupt', spi(91), 0)
+        qt.writew(top + 0x60 * 4, 0xF7FF)
+        check('scaler: SPI 91, not the realtime device\'s 52',
+              (spi(91), spi(52)), (1, 0))
+        check('scaler: each group reads the one flag',
+              [qt.readw(top + (0x46 + 0x10 * g) * 4) & 0x0800
+               for g in range(4)], [0x0800] * 4)
+        qt.writew(top + 0x49 * 4, 0x0804)
+        check('scaler: the shared clear drops it', spi(91), 0)
+
+        # two parts through the FIFO; TAR has only the driver's tag
+        frame = bytes.fromhex('ffffffffffff000b3f0000010806') + bytes(range(50))
+        parts = ((0x00300000, frame[:14]), (0x00310040, frame[14:]))
+        qt.writew(EMAC + 0x2E4, 0x10)
+        for i, (addr, data) in enumerate(parts):
+            b64write(qt, DRAM + addr, data)
+            v = len(data) | (0x800 if i == len(parts) - 1 else 0)
+            for reg, val in ((0x2C4, addr & 0xFFFF), (0x2C8, addr >> 16),
+                             (0x2CC, v), (0x2CC, v | 0x1000), (0x2CC, v)):
+                qt.writew(EMAC + reg, val)
+        qt.writel(EMAC_X32 + 2 * 0x00, 0x0C)
+        qt.writel(EMAC_X32 + 2 * 0x0C, 0x00110000)
+        qt.writel(EMAC_X32 + 2 * 0x10, len(frame))
+        time.sleep(0.3)
+        check('EMAC: a frame gathered from two parts',
+              open(pcap, 'rb').read()[-len(frame):], frame)
+
+        # the IPU's mailbox, where infinity6e has it
+        ipu = 0x18000000
+        qt.writel(ipu + 0x42004C, 1)
+        qt.step(10 * 1000000)
+        check('IPU: says it is up', qt.readl(ipu + 0x410014) & 1, 1)
+        qt.writel(ipu + 0x611020, 2)
+        check('IPU: stops', qt.readl(ipu + 0x611020) & 1, 1)
     finally:
         qt.close()
 
@@ -4905,6 +5027,50 @@ def test_i6c_wave5_cascade(qemu, tmp):
         qt.close()
 
 
+def test_cmdq_ring_end(qemu, tmp):
+    print('CMDQ: the ring\'s last 16 bytes, run or wrapped before by the die')
+    path = i6_image(tmp, 'i6re.bin')
+    for machine, inclusive in (('ssc325', False), ('ssc337de', True),
+                               ('ssc338q', True), ('ssc377', True),
+                               ('ssc359g', True)):
+        qt = QTest(qemu, machine + ',flash-file=' + path, [])
+        try:
+            e = riu(0x1123, 0)
+            buf, end = 0x300000, 0x300030       # as programmed: size - 16
+            target = riu(0x1033, 0x10)
+            word = (target - RIU) // 4
+
+            def put(at, v):
+                qt.writel(DRAM + at, v << 16 | 0xFFFF)
+                qt.writel(DRAM + at + 4, 0x10 << 24 | word)
+
+            def kick(at):
+                qt.writew(e + 0x09 * 4, at >> 20)
+                qt.writew(e + 0x08 * 4, at >> 4 & 0xFFFF)
+
+            for at in range(buf, end + 16, 8):
+                put(at, 0)
+            for reg, v in ((0x04, buf), (0x06, end)):
+                qt.writew(e + reg * 4, v >> 4 & 0xFFFF)
+                qt.writew(e + (reg + 1) * 4, v >> 20)
+            qt.writew(e + 0x01 * 4, 1)
+            kick(end)
+            put(end, 0x1111)
+            put(end + 8, 0x2222)
+            kick(buf)
+            check(machine + ': the two commands at the end pointer',
+                  qt.readw(target), 0x2222 if inclusive else 0)
+            check(machine + ': and the read pointer is back at the start',
+                  qt.readw(e + 0x0A * 4) | qt.readw(e + 0x0B * 4) << 16,
+                  buf >> 4)
+            put(buf, 0x3333)
+            put(buf + 8, 0x4444)
+            kick(buf + 16)
+            check(machine + ': the next lap runs', qt.readw(target), 0x4444)
+        finally:
+            qt.close()
+
+
 def test_i6c_cmdq_mask(qemu, tmp):
     print('infinity6c CMDQ: the interrupt mask is reg 0x47')
     path = i6_image(tmp, 'i6cq.bin')
@@ -5313,6 +5479,7 @@ def main():
     test_ive_irq(args.qemu, 'ssc373', IVE0, 85)
     test_ive_irq(args.qemu, 'ssc377d', 0x1F232000, 87)
     test_mercury6(args.qemu, tmp)
+    test_ssc359g_nand(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)
     test_ssc029(args.qemu, tmp)
@@ -5342,6 +5509,7 @@ def main():
     test_i6b0_audio_out(args.qemu, tmp)
     test_i6c_media(args.qemu, tmp)
     test_i6c_cmdq_mask(args.qemu, tmp)
+    test_cmdq_ring_end(args.qemu, tmp)
     test_i6c_wave5_two(args.qemu, tmp)
     test_i6c_wave5_ring_port(args.qemu, tmp)
     test_i6c_wave5_cascade(args.qemu, tmp)

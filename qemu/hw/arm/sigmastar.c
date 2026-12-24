@@ -200,6 +200,9 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_I6E_IPU      85          /* CCIF_RISC2CPU_IRQ */
 #define SS_SPI_M6_UART2     114         /* Mercury6: INT_IRQ_UART_2 */
 #define SS_SPI_M6_ISPSCL    113         /* Mercury6: DTS ispscl */
+#define SS_SPI_M6_SCL_DMA   91          /* Mercury6: DTS scl, the second */
+#define SS_SPI_M6_MOVEDMA   92          /* Mercury6: DTS movdma */
+#define SS_SPI_M6_IVE       77          /* Mercury6: DTS ive */
 #define SS_SPI_M6_CMDQ1     119         /* Mercury6: INT_IRQ_CMDQ_1, cmdq4-7 */
 #define SS_SPI_M6_SD2       51          /* Mercury6: INT_IRQ_SDIO */
 #define SS_SPI_M6_EMAC1     120         /* Mercury6: INT_IRQ_EMAC_1 */
@@ -1190,6 +1193,31 @@ static const uint8_t *ss_nand_block(const uint8_t *img, gsize len,
     return img + off;
 }
 
+/*
+ * Mercury6's SNI leaves both IPL blocks 0 and the PNI, the page after it,
+ * says where the IPL is: a count at 0x0C and 8-byte records from 0x10, first
+ * block, blocks a copy, type (3 the IPL), backups.  On a stock Anjoy MC-H12S
+ * that is block 10, one block, five backups, blank ones here.  Copy @n's
+ * block, or -1.
+ */
+#define SS_PNI_TYPE_IPL     3
+#define SS_PNI_MAX_PARTS    62
+
+static int ss_pni_ipl_block(const uint8_t *pni, int n)
+{
+    int parts = lduw_le_p(pni + 0x0C), i;
+
+    for (i = 0; i < MIN(parts, SS_PNI_MAX_PARTS); i++) {
+        const uint8_t *r = pni + 0x10 + i * 8;
+
+        if (lduw_le_p(r + 4) == SS_PNI_TYPE_IPL) {
+            return n <= lduw_le_p(r + 6) ?
+                   lduw_le_p(r) + n * lduw_le_p(r + 2) : -1;
+        }
+    }
+    return -1;
+}
+
 /* The IPL's bytes without the spares; the CIS goes to IMI on the way. */
 static uint8_t *ss_nand_find_ipl(const uint8_t *img, gsize len,
                                  SsDie die, gsize *out)
@@ -1200,6 +1228,7 @@ static uint8_t *ss_nand_find_ipl(const uint8_t *img, gsize len,
     gsize raw = g.page + g.spare, max = g.block_pages * g.page;
     uint32_t b;
     int copy, p;
+    bool from_pni;
 
     if (!g.page || !g.block_pages || len < raw) {
         return NULL;
@@ -1210,9 +1239,12 @@ static uint8_t *ss_nand_find_ipl(const uint8_t *img, gsize len,
         if (!cis || memcmp(cis, f->magic, f->magic_len)) {
             continue;
         }
-        for (copy = 0; copy < 2; copy++) {
-            const uint8_t *ipl = ss_nand_block(img, len, &g,
-                cis[copy ? f->bl1 : f->bl0]);
+        from_pni = die == SS_DIE_MERCURY6 && !cis[f->bl0] && !cis[f->bl1];
+        for (copy = 0; copy < (from_pni ? SS_NAND_CIS_BLOCKS : 2); copy++) {
+            int at = from_pni ? ss_pni_ipl_block(cis + raw, copy) :
+                     cis[copy ? f->bl1 : f->bl0];
+            const uint8_t *ipl = at < 0 ? NULL :
+                                 ss_nand_block(img, len, &g, at);
 
             if (ipl && ldl_le_p(ipl + 4) == SS_IPL_MAGIC) {
                 uint8_t *buf = g_malloc(max);
@@ -1385,62 +1417,13 @@ static bool ss_i6(const SsSoCConfig *c)
  * 256 MiB part, CPU 0x50000000, where QEMU would otherwise repeat DRAM from 0
  * and its buffers land on the kernel.  Outside the region the window repeats
  * DRAM as the mirrors do, which is how the IPL sizes it; inside, an address
- * with no entry reaches nothing.
- */
-static hwaddr ss_i6e_window(MachineState *machine, hwaddr off)
-{
-    uint64_t miu = machine->ram_size + off;
-
-    return SS_DRAM_BASE + (sstar_miu_xlate(miu) & (machine->ram_size - 1));
-}
-
-static MemTxResult ss_i6e_window_read(void *opaque, hwaddr off, uint64_t *data,
-                                      unsigned size, MemTxAttrs attrs)
-{
-    MachineState *machine = opaque;
-    uint64_t v = 0;
-    MemTxResult r = MEMTX_OK;
-
-    if (!sstar_miu_missed(machine->ram_size + off)) {
-        r = address_space_read(&address_space_memory,
-                               ss_i6e_window(machine, off), attrs, &v, size);
-    }
-    *data = le64_to_cpu(v);
-    return r;
-}
-
-static MemTxResult ss_i6e_window_write(void *opaque, hwaddr off, uint64_t data,
-                                       unsigned size, MemTxAttrs attrs)
-{
-    MachineState *machine = opaque;
-    uint64_t v = cpu_to_le64(data);
-
-    if (sstar_miu_missed(machine->ram_size + off)) {
-        return MEMTX_OK;
-    }
-    return address_space_write(&address_space_memory,
-                               ss_i6e_window(machine, off), attrs, &v, size);
-}
-
-static const MemoryRegionOps ss_i6e_window_ops = {
-    .read_with_attrs = ss_i6e_window_read,
-    .write_with_attrs = ss_i6e_window_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 1,
-    .valid.max_access_size = 8,
-    .valid.unaligned = true,
-    .impl.min_access_size = 1,
-    .impl.max_access_size = 8,
-    .impl.unaligned = true,
-};
-
-/*
- * infinity6e's window as an IOMMU region, so that a CPU's accesses go to DRAM
- * through its TLB.  As plain I/O each word was an exit from the translated
- * code, and an SSC339G's 4K pipeline, whose ISP threads copy their statistics
- * out of such buffers every frame, left the vCPUs no time for anything else.
- * A page with no entry goes to a hole that reads zero, as ss_i6e_window_read()
- * does.  [Mercury6's windows stay as they are, untested this way.]
+ * with no entry reaches nothing: a hole that reads zero.
+ *
+ * It is an IOMMU region, so that a CPU's accesses go to DRAM through its TLB.
+ * As plain I/O each word was an exit from the translated code, and an
+ * SSC339G's 4K pipeline, whose ISP threads copy their statistics out of such
+ * buffers every frame, left the vCPUs no time for anything else.  Mercury6
+ * has two, the second at the MIU's place above 4 GiB, which its kernel uses.
  */
 #define TYPE_SS_I6E_WINDOW  "sigmastar-i6e-window"
 OBJECT_DECLARE_SIMPLE_TYPE(SsI6eWindow, SS_I6E_WINDOW)
@@ -1707,8 +1690,11 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         memory_region_add_subregion(sysmem, SS_VPA_BASE, vpa);
     }
 
-    if (c->die == SS_DIE_INFINITY6E) {
-        uint64_t size = 3ull * SS_DRAM_WINDOW - machine->ram_size;
+    if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
+        /* Mercury6's 512 KiB pages put region 3 at MIU 0x60000000 */
+        uint64_t size = c->die == SS_DIE_MERCURY6 ?
+                        SS_IMI_BASE - SS_DRAM_BASE - machine->ram_size :
+                        3ull * SS_DRAM_WINDOW - machine->ram_size;
 
         memory_region_add_subregion_overlap(sysmem,
                                             SS_DRAM_BASE + machine->ram_size,
@@ -1716,31 +1702,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                             1);
     }
 
-    if (c->die == SS_DIE_MERCURY6) {
-        MemoryRegion *win = g_new(MemoryRegion, 1);
-
-        /* Mercury6's 512 KiB pages put region 3 at MIU 0x60000000 */
-        memory_region_init_io(win, NULL, &ss_i6e_window_ops, machine,
-                              "sigmastar.miu-mmu",
-                              SS_IMI_BASE - SS_DRAM_BASE - machine->ram_size);
-        memory_region_add_subregion_overlap(sysmem,
-                                            SS_DRAM_BASE + machine->ram_size,
-                                            win, 1);
-    }
-
     /* Mercury6's kernel reaches the MIU at CPU 0x1_0000_0000 + MIU too */
     if (c->die == SS_DIE_MERCURY6) {
         MemoryRegion *hi = g_new(MemoryRegion, 1);
-        MemoryRegion *hiwin = g_new(MemoryRegion, 1);
 
         memory_region_init_alias(hi, NULL, "sigmastar.miu-hi", machine->ram,
                                  0, machine->ram_size);
         memory_region_add_subregion(sysmem, SS_M6_MIU_HI, hi);
-        memory_region_init_io(hiwin, NULL, &ss_i6e_window_ops, machine,
-                              "sigmastar.miu-mmu-hi",
-                              SS_DRAM_ALIASED * 2 - machine->ram_size);
-        memory_region_add_subregion(sysmem,
-                                    SS_M6_MIU_HI + machine->ram_size, hiwin);
+        memory_region_add_subregion(sysmem, SS_M6_MIU_HI + machine->ram_size,
+            ss_i6e_window_new(machine,
+                              SS_DRAM_ALIASED * 2 - machine->ram_size));
     }
 
     memory_region_init_ram(imi, NULL, "sigmastar.imi",
@@ -2329,6 +2300,15 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             }
         }
     }
+    if (c->die == SS_DIE_MERCURY6) {
+        /* the kernel's copies and blits (msys_dma_copy, msys_dma_blit) */
+        sysbus_create_simple("sstar-movedma", SSTAR_RIU_ADDR(0x100B, 0),
+                             ss_spi(gic, intc, SS_SPI_M6_MOVEDMA));
+        /* the image engine, banks 0x1190/1 (DTS "sstar,infinity-ive") */
+        dev = sysbus_create_simple("sstar-ive", SSTAR_RIU_ADDR(0x1190, 0),
+                                   ss_spi(gic, intc, SS_SPI_M6_IVE));
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, SSTAR_RIU_ADDR(0x1191, 0));
+    }
 
     /*
      * Ifliegen's encoder is Iford's: the RISC firmware interface at
@@ -2450,6 +2430,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
             /* HalCmdqSetIsrMsk: the mask is reg 0x47 */
             qdev_prop_set_bit(dev, "mask-hi", true);
+            qdev_prop_set_bit(dev, "end-inclusive", true);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
@@ -2555,6 +2536,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (c->die == SS_DIE_INFINITY6 || c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
         }
+        qdev_prop_set_bit(dev, "end-inclusive", c->die != SS_DIE_INFINITY6);
         if (c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "irq-split", 4);
             qdev_prop_set_uint32(dev, "wait-events", 0x0020);
@@ -2637,7 +2619,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             /* the Wave5 encoder (DTS "sstar,venc", INT_IRQ_MHE) */
             dev = qdev_new("sstar-wave5");
             qdev_prop_set_bit(dev, "venc3", c->die == SS_DIE_MERCURY6);
-            qdev_prop_set_bit(dev, "async", c->die == SS_DIE_INFINITY6E);
+            qdev_prop_set_bit(dev, "async", c->die == SS_DIE_INFINITY6E ||
+                                            c->die == SS_DIE_MERCURY6);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F345200);
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -2681,6 +2664,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         bool shared = (ss_gicv3(c) && c->die != SS_DIE_MERCURY6) ||
                       ifl;                      /* the OR gate */
         const char *sensor = sms->sensor ? sms->sensor : c->default_sensor;
+        bool stitched;
         I2CBus *bus[3];
 
         assert(c->miic <= 3 && c->miic_sensor_bus < c->miic);
@@ -2733,7 +2717,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
 
         dev = image_sensor_create(bus[c->miic_sensor_bus], sensor);
-        if (dev && c->miic_sensor2_bus) {
+        /* two sensors are the D80's board; any other has the one */
+        stitched = c->miic_sensor2_bus &&
+                   !g_strcmp0(sensor, c->default_sensor);
+        if (dev && stitched) {
             image_sensor_create(bus[c->miic_sensor2_bus], sensor);
         }
         /*
@@ -2786,13 +2773,14 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                     c->die == SS_DIE_MERCURY6)) {
             DeviceState *scl = qdev_new("sstar-i6e-scl");
             DeviceState *pipe = qdev_new("sstar-iford-isp");
+            DeviceState *m6 = NULL;
 
             qdev_prop_set_bit(pipe, "sensor-window", true);
             qdev_prop_set_bit(pipe, "ae-grid-32", true);
             qdev_prop_set_bit(pipe, "ispscl", c->die == SS_DIE_MERCURY6);
             qdev_prop_set_bit(pipe, "m6-di", c->die == SS_DIE_MERCURY6);
             /* mercury6: two sensors (VIF devs 0 and 8), LDC stitches them */
-            if (c->die == SS_DIE_MERCURY6) {
+            if (stitched) {
                 qdev_prop_set_uint32(pipe, "views", 2);
                 qdev_prop_set_uint32(pipe, "overlap", 152);
             }
@@ -2811,7 +2799,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                     qdev_get_gpio_in_named(pipe, "vif-frame", 0));
 
                 /* LDC (DTS "sstar,ldc") and the scaler's write DMAs */
-                DeviceState *m6 = qdev_new("sstar-m6-ldc");
+                m6 = qdev_new("sstar-m6-ldc");
                 object_property_set_link(OBJECT(m6), "isp", OBJECT(pipe),
                                          &error_fatal);
                 sysbus_realize_and_unref(SYS_BUS_DEVICE(m6), &error_fatal);
@@ -2838,6 +2826,13 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             qdev_connect_gpio_out_named(isp0, "frame", 0,
                                         qdev_get_gpio_in(scl, 0));
+            if (m6) {
+                /* the scaler's second device, fed from memory */
+                qdev_connect_gpio_out_named(m6, "done", 0,
+                    qdev_get_gpio_in_named(scl, "dma-done", 0));
+                sysbus_connect_irq(SYS_BUS_DEVICE(scl), 1,
+                                   ss_spi(gic, intc, SS_SPI_M6_SCL_DMA));
+            }
         }
         if (c->die == SS_DIE_INFINITY6E) {
             DeviceState *divp = qdev_new("sstar-i6e-divp");
@@ -2849,7 +2844,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                             SSTAR_RIU_ADDR(0x123B, 0));
             sysbus_connect_irq(SYS_BUS_DEVICE(divp), 0,
                                ss_spi(gic, intc, SS_SPI_I6E_DIVP));
-            /* its RISC-V's mailbox (MDRV_IPU_MappingIO) */
+        }
+        if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
+            /* the IPU's RISC-V's mailbox (MDRV_IPU_MappingIO) */
             sysbus_create_simple("sstar-i6e-ipu", 0x18000000,
                                  ss_spi(gic, intc, SS_SPI_I6E_IPU));
         }

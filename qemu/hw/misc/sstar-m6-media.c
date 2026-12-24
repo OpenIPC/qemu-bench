@@ -9,6 +9,8 @@
 #include "qemu/osdep.h"
 #include <math.h>
 #include "qemu/module.h"
+#include "qemu/timer.h"
+#include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "hw/misc/sstar-riu.h"
@@ -419,7 +421,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarM6SclState, SSTAR_M6_SCL)
 #define SCL_PORTS           3
 #define SCL_REGS            0x80
 #define SCL_IN_BANK         0x1212
-#define SCL_CROP_BANK       0x1292
+/*
+ * The input's crop, a bank for each output (HalSclHwSetSizeConfig): reg 0x10
+ * bit 0 enables it, 0x13 x, 0x14 width, 0x15 y, 0x16 height.  Banks 0x1214-6
+ * are the realtime device's.
+ */
+#define SCL_CROP_BANK(p)    (0x1217 + (p))
 
 struct SstarM6SclState {
     SysBusDevice parent_obj;
@@ -427,7 +434,12 @@ struct SstarM6SclState {
     MemoryRegion iomem;
     uint16_t regs[SCL_PORTS * SCL_REGS];
     SstarRiuState *riu;
+    qemu_irq done;              /* a pulse: the frame is written */
+    QEMUTimer timer;
 };
+
+/* [assumed] the ports of one job are kicked together: one end for them all */
+#define SCL_FRAME_NS        (500 * SCALE_US)
 
 static uint64_t scl_addr(uint16_t lo, uint16_t hi)
 {
@@ -447,24 +459,23 @@ static void scl_port(SstarM6SclState *s, int p)
     uint32_t is = sstar_riu_get(riu, SCL_IN_BANK, 0x30);
     uint32_t iw = sstar_riu_get(riu, SCL_IN_BANK, 0x04) & 0x1FFF;
     uint32_t ih = sstar_riu_get(riu, SCL_IN_BANK, 0x05) & 0x1FFF;
-    uint32_t cx0 = sstar_riu_get(riu, SCL_CROP_BANK, 0x03);
-    uint32_t cx1 = sstar_riu_get(riu, SCL_CROP_BANK, 0x04);
-    uint32_t cy0 = sstar_riu_get(riu, SCL_CROP_BANK, 0x05);
-    uint32_t cy1 = sstar_riu_get(riu, SCL_CROP_BANK, 0x06);
-    uint32_t cw, ch, x, y;
+    uint32_t cx = 0, cy = 0, cw = iw, ch = ih, x, y;
     g_autofree uint8_t *in = NULL, *out = NULL;
     g_autofree uint32_t *col = NULL;
 
-    if (cx1 <= cx0 || cx1 >= iw) {
-        cx0 = 0;
-        cx1 = iw - 1;
+    if (sstar_riu_get(riu, SCL_CROP_BANK(p), 0x10) & 1) {
+        uint32_t x0 = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x13);
+        uint32_t w = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x14);
+        uint32_t y0 = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x15);
+        uint32_t h = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x16);
+
+        if (w && h && x0 + w <= iw && y0 + h <= ih) {
+            cx = x0;
+            cy = y0;
+            cw = w;
+            ch = h;
+        }
     }
-    if (cy1 <= cy0 || cy1 >= ih) {
-        cy0 = 0;
-        cy1 = ih - 1;
-    }
-    cw = cx1 - cx0 + 1;
-    ch = cy1 - cy0 + 1;
     if (!ow || !oh || iw < 2 || !ih || ow > os || iw > is ||
         ow > M6_MAX_W || is > M6_MAX_W) {
         return;
@@ -473,17 +484,17 @@ static void scl_port(SstarM6SclState *s, int p)
     out = g_malloc(ow);
     col = g_new(uint32_t, ow);
     for (x = 0; x < ow; x++) {
-        col[x] = cx0 + x * cw / ow;
+        col[x] = cx + x * cw / ow;
     }
     for (y = 0; y < oh; y++) {
-        sstar_miu_rw(iy + (uint64_t)(cy0 + y * ch / oh) * is, in, is, false);
+        sstar_miu_rw(iy + (uint64_t)(cy + y * ch / oh) * is, in, is, false);
         for (x = 0; x < ow; x++) {
             out[x] = in[col[x]];
         }
         sstar_miu_rw(oy + (uint64_t)y * os, out, ow, true);
     }
     for (y = 0; y < oh / 2; y++) {
-        sstar_miu_rw(iuv + (uint64_t)((cy0 + 2 * y * ch / oh) / 2) * is,
+        sstar_miu_rw(iuv + (uint64_t)((cy + 2 * y * ch / oh) / 2) * is,
                      in, is, false);
         for (x = 0; x + 1 < ow; x += 2) {
             uint32_t c = MIN(col[x] & ~1, is - 2);
@@ -493,6 +504,13 @@ static void scl_port(SstarM6SclState *s, int p)
         }
         sstar_miu_rw(ouv + (uint64_t)y * os, out, ow & ~1, true);
     }
+}
+
+static void scl_done(void *opaque)
+{
+    SstarM6SclState *s = opaque;
+
+    qemu_irq_pulse(s->done);
 }
 
 static uint64_t scl_read(void *opaque, hwaddr off, unsigned size)
@@ -516,6 +534,8 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         if (s->riu) {
             scl_port(s, reg / SCL_REGS);
         }
+        timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             SCL_FRAME_NS);
         v &= ~1;
     }
     s->regs[reg] = v;
@@ -535,6 +555,7 @@ static void scl_reset(DeviceState *dev)
 {
     SstarM6SclState *s = SSTAR_M6_SCL(dev);
 
+    timer_del(&s->timer);
     memset(s->regs, 0, sizeof(s->regs));
 }
 
@@ -545,6 +566,8 @@ static void scl_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &scl_ops, s, TYPE_SSTAR_M6_SCL,
                           SCL_PORTS * SCL_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->done, "done", 1);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, scl_done, s);
 }
 
 static const Property scl_props[] = {
@@ -558,6 +581,7 @@ static const VMStateDescription vmstate_scl = {
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarM6SclState, SCL_PORTS * SCL_REGS),
+        VMSTATE_TIMER(timer, SstarM6SclState),
         VMSTATE_END_OF_LIST()
     }
 };
