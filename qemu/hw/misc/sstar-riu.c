@@ -340,7 +340,7 @@ static int sstar_miu_lookup(SstarRiuState *s, uint64_t a, uint64_t *pa,
         return SSTAR_MIU_PASS;
     }
     if (s->i6e_mmu) {
-        ctl = s->regs[(I6E_MMU_BANK << 7) | I6E_MMU_CTRL];
+        ctl = qatomic_read(&s->regs[(I6E_MMU_BANK << 7) | I6E_MMU_CTRL]);
         if (!(ctl & 1)) {
             return SSTAR_MIU_PASS;
         }
@@ -357,7 +357,7 @@ static int sstar_miu_lookup(SstarRiuState *s, uint64_t a, uint64_t *pa,
         if ((a >> reach) != region) {
             return SSTAR_MIU_PASS;
         }
-        e = s->mmu[(a >> pg) & (I6E_MMU_ENTRIES - 1)];
+        e = qatomic_read(&s->mmu[(a >> pg) & (I6E_MMU_ENTRIES - 1)]);
         if (e >= I6E_MMU_INVALID) {
             return SSTAR_MIU_MISS;
         }
@@ -410,24 +410,29 @@ void sstar_miu_set_flush(void (*flush)(void))
 /*
  * Called from a vCPU's TLB fill, which does not hold the BQL: the page is
  * marked before its entry is read, and sstar_miu_changed() looks at the mark
- * after the entry is written, so a remap is never missed.
+ * after the entry is written, so a remap is never missed.  The page's number
+ * hangs on the control register: if that changed on the way, the mark is on
+ * another page, and it starts over.
  */
 void sstar_miu_cpu_page(uint64_t a, uint64_t *pa, uint64_t *mask, bool *missed)
 {
     SstarRiuState *s = sstar_miu_riu;
-    unsigned page, i;
+    unsigned page, marked;
     int r;
 
     r = sstar_miu_lookup(s, a, pa, &page);
     if (s) {
-        if (page) {
-            i = (a >> page) & (I6E_MMU_ENTRIES - 1);
-            qatomic_set(&s->mmu_held[i], true);
-        }
-        qatomic_set(&s->mmu_any_held, true);
-        /* the mark before the entry: pairs with sstar_miu_changed() */
-        smp_mb();
-        r = sstar_miu_lookup(s, a, pa, &page);
+        do {
+            marked = page;
+            if (page) {
+                qatomic_set(&s->mmu_held[(a >> page) & (I6E_MMU_ENTRIES - 1)],
+                            true);
+            }
+            qatomic_set(&s->mmu_any_held, true);
+            /* the mark before the entry: pairs with sstar_miu_changed() */
+            smp_mb();
+            r = sstar_miu_lookup(s, a, pa, &page);
+        } while (page != marked);
     }
     *mask = r != SSTAR_MIU_PASS ? (1ull << page) - 1 : 0xFFF;
     *missed = r == SSTAR_MIU_MISS;
@@ -436,6 +441,8 @@ void sstar_miu_cpu_page(uint64_t a, uint64_t *pa, uint64_t *mask, bool *missed)
 /* Entry @n of the table changed, or with -1 all of it or its control */
 static void sstar_miu_changed(SstarRiuState *s, int n)
 {
+    int i;
+
     /* the entry before the mark: pairs with sstar_miu_cpu_page() */
     smp_mb();
     if (!sstar_miu_flush || !qatomic_read(&s->mmu_any_held) ||
@@ -443,7 +450,9 @@ static void sstar_miu_changed(SstarRiuState *s, int n)
         return;
     }
     /* the flush drops every page, so none is held after it */
-    memset(s->mmu_held, 0, sizeof(s->mmu_held));
+    for (i = 0; i < I6E_MMU_ENTRIES; i++) {
+        qatomic_set(&s->mmu_held[i], false);
+    }
     qatomic_set(&s->mmu_any_held, false);
     sstar_miu_flush();
 }
@@ -451,10 +460,11 @@ static void sstar_miu_changed(SstarRiuState *s, int n)
 static void sstar_i6e_mmu_write(SstarRiuState *s, uint32_t reg, uint16_t v)
 {
     uint32_t base = I6E_MMU_BANK << 7;
+    int i;
 
     if (reg == I6E_MMU_CTRL) {
-        if (v & 0x10) {
-            memset(s->mmu, 0xFF, sizeof(s->mmu));
+        for (i = 0; (v & 0x10) && i < ARRAY_SIZE(s->mmu); i++) {
+            qatomic_set(&s->mmu[i], 0xFFFF);
         }
         sstar_miu_changed(s, -1);
     } else if (reg == I6E_MMU_ACCESS && (v & 1)) {
@@ -700,7 +710,8 @@ static void sstar_riu_write(void *opaque, hwaddr off, uint64_t val,
     } else {
         v = val;
     }
-    s->regs[idx] = v;
+    /* atomic: a vCPU's TLB fill reads the MMU's control with no lock */
+    qatomic_set(&s->regs[idx], v);
     /*
      * Iford: the IPL's DRAM access test (MIU_MEMAUTOK): reg 0x50 bit 0
      * starts it, and reg 0x59 [2:0] reads 4 once it has passed, until the

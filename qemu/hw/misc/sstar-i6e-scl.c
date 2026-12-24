@@ -9,7 +9,7 @@
  *   bank 0x1213 reg 0x10/0x11  the C plane
  *   bank 0x1215 reg 0x54       the Y stride in bytes
  *
- * Ports 1 and 2, whole buffers only, have their size in registers too
+ * On infinity6e ("ports") ports 1 and 2, whole buffers only, have their size in registers too
  * (scl_ports[], read off a stock camera whose mi_vpe drives three ports).
  * Bit 6 of a port's control register arms it for one frame.  mi_vpe queues
  * several frames' jobs at once in CMDQ engine 1; each arms its ports, waits
@@ -103,6 +103,7 @@ struct SstarI6eSclState {
     bool fresh;             /* the ISP's picture is this frame's */
     bool trace;
     bool m6;
+    bool ports;                 /* infinity6e: ports 1 and 2, armed by bit 6 */
     int r_mask, r_flag, r_clear;
     int row_w, map_pw;
     uint8_t *row;
@@ -370,7 +371,7 @@ static uint64_t scl_port_addr(SstarI6eSclState *s, const SclPort *p, int reg)
 }
 
 /* Port 1 or 2, if its job armed it */
-static bool scl_port_frame(SstarI6eSclState *s, const SclPort *p)
+static void scl_port_frame(SstarI6eSclState *s, const SclPort *p)
 {
     uint64_t ya = scl_port_addr(s, p, p->y), ca = scl_port_addr(s, p, p->c);
     int w = sstar_riu_get(s->riu, p->bank, p->w) & 0x1FFF;
@@ -378,11 +379,11 @@ static bool scl_port_frame(SstarI6eSclState *s, const SclPort *p)
     int stride = sstar_riu_get(s->riu, BANK_STRIDE, p->stride) & 0x1FFF;
 
     if (!(sstar_riu_get(s->riu, p->bank, p->ctl) & SCL_ARMED)) {
-        return false;
+        return;
     }
     if (!ya || !ca || ca <= ya || w < 2 || h < 2 || w > SCL_MAX_DIM ||
         h > SCL_MAX_DIM || stride < w) {
-        return true;
+        return;
     }
     if (!s->fresh) {
         sstar_iford_isp_frame(s->isp);
@@ -395,7 +396,6 @@ static bool scl_port_frame(SstarI6eSclState *s, const SclPort *p)
         qemu_log("sstar-i6e-scl: frame %u port %d %dx%d at 0x%" PRIx64 "\n",
                  s->frames, (int)(p - scl_ports) + 1, w, h, ya);
     }
-    return true;
 }
 
 static void scl_frame(SstarI6eSclState *s)
@@ -403,7 +403,8 @@ static void scl_frame(SstarI6eSclState *s)
     uint64_t ya = scl_addr(s, R_Y_LO), ca = scl_addr(s, R_C_LO);
     int w = sstar_riu_get(s->riu, BANK_STRIDE, R_Y_STRIDE);
     uint16_t ctl = sstar_riu_get(s->riu, BANK_DMA, R_CTL);
-    bool armed = ctl & SCL_ARMED;
+    /* only infinity6e is known to arm its ports */
+    bool off = s->ports && ctl && !(ctl & SCL_ARMED);
     int h, i;
 
     if (s->m6) {
@@ -411,7 +412,7 @@ static void scl_frame(SstarI6eSclState *s)
         return;
     }
     s->fresh = false;
-    if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM || (ctl && !armed)) {
+    if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM || off) {
         s->ring = false;
     } else {
         h = MIN((ca - ya) / w, SCL_MAX_DIM);
@@ -427,15 +428,12 @@ static void scl_frame(SstarI6eSclState *s)
                      s->ring ? " ring" : "");
         }
     }
-    for (i = 0; i < ARRAY_SIZE(scl_ports); i++) {
-        armed |= scl_port_frame(s, &scl_ports[i]);
-    }
-    /*
-     * The job is done before the interrupt says so.  An event nobody armed a
-     * port for is not kept: it would end the next job before its frame.
-     */
-    if (armed || sstar_cmdq_waiting(EV_FRAME_DONE)) {
-        sstar_cmdq_trigger(EV_FRAME_DONE);
+    if (s->ports) {
+        for (i = 0; i < ARRAY_SIZE(scl_ports); i++) {
+            scl_port_frame(s, &scl_ports[i]);
+        }
+        /* the job is done before the interrupt says so */
+        sstar_cmdq_release(EV_FRAME_DONE);
     }
     /*
      * The scaler's interrupts follow its input, buffer or no buffer: infinity6
@@ -541,6 +539,7 @@ static const Property scl_props[] = {
                      SstarRiuState *),
     DEFINE_PROP_BOOL("trace", SstarI6eSclState, trace, false),
     DEFINE_PROP_BOOL("m6", SstarI6eSclState, m6, false),
+    DEFINE_PROP_BOOL("ports", SstarI6eSclState, ports, false),
 };
 
 static void scl_reset(DeviceState *dev)

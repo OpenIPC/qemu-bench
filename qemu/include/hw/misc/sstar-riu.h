@@ -99,6 +99,6 @@ size_t sstar_miu_page(uint64_t addr, size_t len, uint64_t *pa, bool *missed);
 MemTxResult sstar_miu_rw(uint64_t addr, void *buf, size_t len, bool write);
 MemTxResult sstar_miu_rw_cpu(uint64_t addr, void *buf, size_t len, bool write);
 void sstar_cmdq_trigger(uint16_t events);
-bool sstar_cmdq_waiting(uint16_t events);
+void sstar_cmdq_release(uint16_t events);
 
 #endif /* HW_MISC_SSTAR_RIU_H */

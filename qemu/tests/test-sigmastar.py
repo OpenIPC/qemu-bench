@@ -3171,6 +3171,44 @@ def test_i6e_media(qemu, tmp):
         qt.step(10 * 1000000)
         check('Wave5: survives them', qt.proc.poll() is None, True)
         cmd(0x4000, 0x02)
+        # a header with a picture right behind it, and results nobody took yet
+        q = 3
+        cmd(0x0008, 0, q)
+        qt.writel(wave + 0x11C, 64 << 16 | 64)
+        qt.writel(wave + 0x130, 30 << 16)
+        cmd(0x0200, 0, q)
+
+        def queue(opt, at):
+            qt.writel(wave + 0x118, at)
+            qt.writel(wave + 0x11C, 0x10000)
+            qt.writel(wave + 0x148, src)
+            qt.writel(wave + 0x14C, src + 64 * 64)
+            qt.writel(wave + 0x154, 64 << 16 | 64)
+            cmd(0x0100, opt, q)
+
+        def result():
+            cmd(0x4000, 0x02, q)
+            return [qt.readl(wave + r) for r in (0x168, 0x14C, 0x124)]
+        queue(0x10, bs + 0x20000)
+        queue(0x02, bs + 0x40000)
+        qt.step(6 * 1000000)
+        at, hdr, _ = result()
+        check('Wave5: a header queued before a picture is its own result',
+              [at, 0 < hdr < 256], [bs + 0x20000, True])
+        qt.step(6 * 1000000)
+        at, idr, kind = result()
+        check('Wave5: then the picture, an IDR',
+              [at, idr > hdr, kind], [bs + 0x40000, True, 0])
+        check('Wave5: and it is in its buffer',
+              qt.readl(0x20000000 + bs + 0x40000), 0x01000000)
+        queue(0x02, bs + 0x60000)
+        qt.step(10 * 1000000)
+        queue(0x02, bs + 0x80000)
+        at, n, kind = result()
+        check('Wave5: a new picture leaves the last one\'s result',
+              [at, n > 0, kind], [bs + 0x60000, True, 1])
+        qt.step(10 * 1000000)
+        check('Wave5: until it is done', result()[0], bs + 0x80000)
         # headers asked for mid-GOP, as mi_venc does, leave the stream alone
         mid = 2
         cmd(0x0008, 0, mid)
@@ -3682,6 +3720,29 @@ def test_ssc339g(qemu, tmp):
         check('DIVP: nothing past the picture', qt.readl(dst + 32 * 24 + 16),
               qt.readl(dst + 32 * 24 + 32))
 
+        # RGB565, red and blue swapped on the way in or out
+        def job(fmt, w, h, pitch, swap_in=0, swap_out=0):
+            for reg, v in ((0x01, fmt << 4), (0x7D, fmt << 6), (0x27, w),
+                           (0x37, h), (0x74, pitch), (0x1F, w), (0x2F, h),
+                           (0x3F, pitch), (0x7E, swap_out << 13), (0x59, 1),
+                           (0x7C, 0x8000 | swap_in << 1)):
+                qt.writew(divp + reg * 4, v)
+            qt.step(100 * 1000000)
+        for i in range(0, 64, 4):
+            qt.writel(src + i, 0xF800F800)
+        for a, b, want in ((0, 0, 0xF800F800), (1, 0, 0x001F001F),
+                           (0, 1, 0x001F001F), (1, 1, 0xF800F800)):
+            job(1, 8, 2, 8, a, b)
+            check('DIVP: RGB565, R/B swap in %d out %d' % (a, b),
+                  qt.readl(dst), want)
+        # an odd NV12 row moves one chroma byte more than its width
+        for pitch, drawn in ((3, False), (4, True)):
+            qt.writel(dst, 0xA5A5A5A5)
+            job(3, 3, 2, pitch)
+            check('DIVP: NV12 3 wide at pitch %d %s' % (
+                  pitch, 'is drawn' if drawn else 'is refused'),
+                  qt.readl(dst) != 0xA5A5A5A5, drawn)
+
         # ports 1 and 2 are drawn when armed (bit 6), at their own stride
         stride = riu(0x1215, 0)
         ports = ((1, 0x1213, 0x04, 0x50, 0x58, 0x62, 0x58, 0x1200000, 128),
@@ -3735,14 +3796,46 @@ def test_ssc339g(qemu, tmp):
             qt.writew(q + off, (v >> 4) & 0xFFFF)
             qt.writew(q + off + 4, v >> 20)
         qt.writew(q + 0x04, 1)
-        end = buf + 32
-        qt.writew(q + 0x24, end >> 20)
-        qt.writew(q + 0x20, (end >> 4) & 0xFFFF)
-        check('CMDQ: stops at the wait', qt.readw(mark), 0x1111)
+
+        def kick(n):
+            end = buf + 8 * n
+            qt.writew(q + 0x24, end >> 20)
+            qt.writew(q + 0x20, (end >> 4) & 0xFFFF)
+        # armed, and frames go by before the job gets to its wait
+        kick(2)
         qt.writew(riu(0x1302, 0x28), 0)
         qt.writew(riu(0x1302, 0), 1)
         qt.step(200 * 1000000)
+        qt.writew(riu(0x1302, 0), 0)
+        qt.step(100 * 1000000)
+        kick(4)
+        check('CMDQ: stops at the wait, whatever frames went before',
+              qt.readw(mark), 0x1111)
+        qt.writew(riu(0x1302, 0), 1)
+        qt.step(200 * 1000000)
         check('CMDQ: goes on at the frame', qt.readw(mark), 0x2222)
+    finally:
+        qt.close()
+    # infinity6b0 has the same scaler model, and no known port 1 or arming
+    qt = QTest(qemu, 'ssc337,flash-file=' + path, [])
+    try:
+        b, w, h = riu(0x1213, 0), 128, 32
+        for reg, a in ((0x08, 0x1000000), (0x10, 0x1000000 + w * h),
+                       (0x50, 0x1200000), (0x58, 0x1200000 + w * h)):
+            qt.writew(b + reg * 4, (a >> 3) & 0xFFFF)
+            qt.writew(b + (reg + 1) * 4, a >> 19)
+        for reg, v in ((0x01, 0x9880), (0x04, 0x98C0), (0x62, w), (0x63, h)):
+            qt.writew(b + reg * 4, v)
+        qt.writew(riu(0x1215, 0x54), w)
+        qt.writew(riu(0x1215, 0x58), w)
+        for a in (0x1000000, 0x1200000):
+            qt.writel(DRAM + a, blank)
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+        qt.step(200 * 1000000)
+        check('ssc337: port 0 is drawn, arm bit or not',
+              qt.readl(DRAM + 0x1000000) != blank, True)
+        check('ssc337: no port 1', qt.readl(DRAM + 0x1200000), blank)
     finally:
         qt.close()
 

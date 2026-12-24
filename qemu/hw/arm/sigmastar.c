@@ -2825,6 +2825,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             object_property_set_link(OBJECT(scl), "riu", OBJECT(riu),
                                      &error_fatal);
             qdev_prop_set_bit(scl, "m6", c->die == SS_DIE_MERCURY6);
+            qdev_prop_set_bit(scl, "ports", c->die == SS_DIE_INFINITY6E);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(scl), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(scl), 0,
                             SSTAR_RIU_ADDR(c->die == SS_DIE_MERCURY6 ?

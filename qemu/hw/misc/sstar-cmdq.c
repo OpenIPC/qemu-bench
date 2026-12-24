@@ -442,18 +442,21 @@ static void sstar_cmdq_write(void *opaque, hwaddr off, uint64_t val,
     }
 }
 
-/* Whether an engine stands at a wait for one of @events */
-bool sstar_cmdq_waiting(uint16_t events)
+/*
+ * An event for the engines that stand at a wait for it, and for nobody else:
+ * one kept for later would end a wait for something that came after it.
+ */
+void sstar_cmdq_release(uint16_t events)
 {
     SstarCmdqState *s = sstar_cmdq_dev;
     int n;
 
     for (n = 0; s && n < CMDQ_ENGINES; n++) {
         if (s->eng[n].wait & events) {
-            return true;
+            s->eng[n].events |= events;
+            sstar_cmdq_run(s, n);
         }
     }
-    return false;
 }
 
 void sstar_cmdq_trigger(uint16_t events)

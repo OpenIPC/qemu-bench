@@ -164,9 +164,9 @@ static void divp_get(const DivpPic *in, const uint8_t *l, const uint8_t *c,
         break;
     case FMT_RGB565:
         v = lduw_le_p(l + x * 2);
-        p[0] = (v >> 11) << 3;
+        p[in->swap_rb ? 2 : 0] = (v >> 11) << 3;
         p[1] = ((v >> 5) & 0x3F) << 2;
-        p[2] = (v & 0x1F) << 3;
+        p[in->swap_rb ? 0 : 2] = (v & 0x1F) << 3;
         break;
     default:                    /* ARGB8888: B, G, R, A in memory */
         q = l + x * 4;
@@ -199,7 +199,9 @@ static void divp_set(const DivpPic *out, uint8_t *l, uint8_t *c, int x,
         }
         break;
     case FMT_RGB565:
-        stw_le_p(l + x * 2, (p[0] >> 3) << 11 | (p[1] >> 2) << 5 | p[2] >> 3);
+        stw_le_p(l + x * 2, (p[out->swap_rb ? 2 : 0] >> 3) << 11 |
+                            (p[1] >> 2) << 5 |
+                            p[out->swap_rb ? 0 : 2] >> 3);
         break;
     default:
         q = l + x * 4;
@@ -213,8 +215,11 @@ static void divp_set(const DivpPic *out, uint8_t *l, uint8_t *c, int x,
 
 static bool divp_ok(const DivpPic *p)
 {
+    /* chroma is moved in pairs: an odd NV12 row takes a byte more */
+    int row = p->fmt == FMT_NV12 ? (p->w + 1) & ~1 : p->w;
+
     return p->w >= 2 && p->h >= 2 && p->w <= DIVP_MAX_DIM &&
-           p->h <= DIVP_MAX_DIM && p->pitch >= p->w && p->y &&
+           p->h <= DIVP_MAX_DIM && p->pitch >= row && p->y &&
            (p->fmt != FMT_NV12 || p->c);
 }
 
@@ -281,7 +286,8 @@ static void divp_run(SstarI6eDivpState *s)
         }
     }
 
-    il = g_malloc(DIVP_MAX_DIM * 4);
+    /* zeroed: an odd YUYV row's last chroma is past what is read */
+    il = g_malloc0(DIVP_MAX_DIM * 4);
     ic = g_malloc(DIVP_MAX_DIM + 2);
     ol = g_malloc(DIVP_MAX_DIM * 4);
     oc = g_malloc(DIVP_MAX_DIM + 2);
