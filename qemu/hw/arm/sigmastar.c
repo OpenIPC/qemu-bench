@@ -163,6 +163,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
 #define SS_SPI_IVE          85          /* Ifado: the DTS ive */
+#define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
 #define SS_SPI_I3_SCL       52          /* infinity3: INT_IRQ_SC_TOP */
 #define SS_SPI_I3_ISP       57          /* infinity3: INT_IRQ_ISP */
@@ -2410,14 +2411,17 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_VIF));
 
-        /* Ifado's image engine, banks 0x1520 and 0x1521 */
-        if (c->die == SS_DIE_IFADO) {
+        /* the image engine: banks 0x1520/0x1521, 0x1190/0x1191 on infinity6c */
+        if (c->die == SS_DIE_IFADO || i6c) {
+            hwaddr ive = i6c ? 0x1F232000 : 0x1F2A4000;
+
             dev = qdev_new("sstar-ive");
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F2A4000);
-            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0x1F2A4200);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, ive);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, ive + 0x200);
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                               ss_spi(gic, intc, SS_SPI_IVE));
+                               ss_spi(gic, intc, i6c ? SS_SPI_I6C_IVE
+                                                     : SS_SPI_IVE));
         }
 
         /* the JPEG encoder, bank 0x1237 (the DTS "sstar,cedric-jpe") */

@@ -761,15 +761,16 @@ def ive_mask(values, shift=0):
     return regs
 
 
-def test_ifado_ive(qemu, tmp):
-    print('Ifado IVE: ssc373, frame done on SPI 85')
-    qt = QTest(qemu, 'ssc373', [])
+def test_ive_irq(qemu, machine, IVE0, spi):
+    print('IVE: %s, frame done on SPI %d' % (machine, spi))
+    IVE1 = IVE0 + 0x200
+    qt = QTest(qemu, machine, [])
     try:
         w, h = 16, 5
         ramp = bytes((x * 10 + y) & 0xFF for y in range(h) for x in range(w))
 
-        def irq():                              # GIC SPI 85, intc IRQ 53
-            return qt.readw(riu(0x1009, 0x5C + 3)) >> 5 & 1
+        def irq():                              # main-intc IRQ: the SPI less 32
+            return qt.readw(riu(0x1009, 0x5C + (spi - 32) // 16)) >> spi % 16 & 1
 
         b64write(qt, IVE_SRC, ramp)
         qt.writew(IVE0 + 0x02 * 4, 1)
@@ -789,7 +790,7 @@ def test_ifado_ive(qemu, tmp):
         check('no interrupt before the fire', irq(), 0)
         qt.writew(IVE0, 1)
         check('frame done', qt.readw(IVE0 + 0x13 * 4) & 1, 1)
-        check('raises main-intc IRQ 53', irq(), 1)
+        check('raises main-intc IRQ %d' % (spi - 32), irq(), 1)
         check('filter: identity', b64read(qt, IVE_DST, w * h), ramp)
         qt.writew(IVE0 + 0x15 * 4, 1)
         check('clearing drops it', irq(), 0)
@@ -5295,7 +5296,8 @@ def main():
     test_msc313e(args.qemu, tmp)
     test_msc316(args.qemu, tmp)
     test_i3_ive(args.qemu, tmp)
-    test_ifado_ive(args.qemu, tmp)
+    test_ive_irq(args.qemu, 'ssc373', IVE0, 85)
+    test_ive_irq(args.qemu, 'ssc377d', 0x1F232000, 87)
     test_mercury6(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)
