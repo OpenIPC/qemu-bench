@@ -141,9 +141,9 @@ plays the vendor drivers (docs/novatek.md):
   - nvt-media, what kdrv_ipp waits for with no timeout: IFE's reset, IPE's
     gamma load; a frame from DRAM started by register (starts, ends after
     1 ms, the picture a list job writes, a load carrying START, a stop, the
-    other modes, compressed RAW); an IME path with short line offsets in
-    the nvt-sce.h stand-in, and the encoder reading it back; IFE2 on
-    NA51055;
+    other modes, compressed RAW), and none started over linked lists; an
+    IME path with short line offsets in the nvt-sce.h stand-in, and the
+    encoder reading it back; IFE2 on NA51055;
   - nvt-ide: DMA idle with the engine off; load pending to the frame, then
     frame end and SPI 48, write 1 to clear; a screendump of an NV12 video
     layer and an ARGB4444 OSD box blended over it; the blink counts'
@@ -3737,7 +3737,7 @@ def test_ipp_chain(qt):
     qt.step(1000 * 1000)
     for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
         qt.writel(base + off, 0xFFFFFFFF)
-    for bit in (2, 3, 4):
+    for bit in (2, 3, 4, 5):
         qt.writel(DCE + 0x00, 1 << 1 | 1 << bit)
     qt.step(2 * 1000 * 1000)
     check('a load with START still set starts nothing', ipp_chain_ints(qt),
@@ -3778,19 +3778,54 @@ def test_ipp_chain(qt):
     qt.writel(IME + 0x18, 0)
 
 
+def test_ipp_chain_lists(qt):
+    """Lists that write START, on a chain that START alone would run"""
+    print('nvt-media: a DCE START beside linked lists')
+    w, h = 64, 48
+    engines = ((IFE, 0x50), (DCE, 0x1C), (IPE, 0x1C), (IME, 0x14))
+    ends = (0x49, 0x903, 0x30A, 5 << 29 | 9)        # frame, job, list end
+    for n in range(len(engines)):
+        qt.write(LL + n * 0x100, struct.pack(
+            '<2Q', 4 << 61 | 0xF << 44 | 1 << 1, 0))    # control = START
+    for what, cpu in (('from its list', False), ('by the CPU', True)):
+        ipp_chain_setup(qt, w, h, PX_YUV, w, 96)
+        for base in (DCE, IFE, IPE, IME):   # DCE first: that is no frame
+            qt.writel(base + 0x00, 1 << 1)
+        for n, (base, ll) in enumerate(engines):
+            qt.writel(base + ll, LL + n * 0x100)
+            qt.writel(base + 0x00, 1 << 28 | 1 << 1)
+        if cpu:
+            qt.writel(DCE + 0x00, 1 << 1)
+        check('START %s: no frame start' % what, ipp_chain_ints(qt),
+              (0, 0, 0, 0))
+        qt.step(1000 * 1000)
+        check("START %s: every engine's list ends, IME's too" % what,
+              ipp_chain_ints(qt), ends)
+    for base, off in ((IFE, 0x0C), (DCE, 0x0C), (IPE, 0x54), (IME, 0x1C)):
+        qt.writel(base + off, 0xFFFFFFFF)
+    qt.writel(DCE + 0x00, 1 << 1)
+    qt.step(1000 * 1000)
+    check('the lists done, START runs a frame again', ipp_chain_ints(qt),
+          (0x1, 0x3, 0xA, 5 << 29))
+    for base in (IFE, DCE, IPE, IME):
+        qt.writel(base + 0x00, 0)
+
+
 def test_ime_sce(qt):
     print('nvt-media: a compressed (SCE) IME path')
     w, h = 64, 48
     qt.write(PX_RAW, random.Random(22).randbytes(96 * h))
     pics = []
-    for lofs in (w, 52, 44):                # plain, SCE and a gap, too short
+    # plain; SCE and a gap; too short; one plane plain, the other short
+    for lofs, uvlofs in ((w, w), (52, 52), (44, 44), (w, 52)):
         qt.write(PX_YUV, bytes([0xAA]) * 0x4000)
         ipp_chain_setup(qt, w, h, PX_YUV, lofs, 96)
+        qt.writel(IME + 0x90, uvlofs)
         ipp_chain_run(qt)
         qt.step(1000 * 1000)
         pics.append((qt.read(PX_YUV, lofs * h),
-                     qt.read(PX_YUV + 0x2000, lofs * h // 2)))
-    (y, uv), (sy, suv), (ny, nuv) = pics
+                     qt.read(PX_YUV + 0x2000, uvlofs * h // 2)))
+    (y, uv), (sy, suv), (ny, nuv), (my, muv) = pics
     gap = bytes([0xAA]) * (52 - sce_line(w))
     check('luma: each line the stand-in of the plain one, the gap left',
           sy == b''.join(sce_pack(y[r * w:(r + 1) * w]) + gap
@@ -3799,7 +3834,9 @@ def test_ime_sce(qt):
           suv == b''.join(sce_pack(uv[r * w:(r + 1) * w], True) + gap
                           for r in range(h // 2)), True)
     check('line offsets the stand-in does not fit: nothing written',
-          set(ny + nuv), {0xAA})
+          sorted(set(ny + nuv)), [0xAA])
+    check('one plane short, the other not (no such path): nothing written',
+          sorted(set(my + muv)), [0xAA])
     for base in (IFE, DCE, IPE, IME):
         qt.writel(base + 0x00, 0)
 
@@ -3840,8 +3877,12 @@ def test_h26x_sce(qt, qemu):
             time.sleep(0.01)
         n = struct.unpack('<I', qt.read(nl, 4))[0]
         streams.append(qt.read(bs, min(n, 0x40000)) if n else b'')
-    check('coded, not a filler NAL unit', len(streams[0]) > 1000, True)
+    check("the driver's parameter sets, then a coded IDR slice, no filler",
+          [x[0] & 0x1F for x in re.split(b'\0\0\0?\1', streams[0])[1:]],
+          [7, 8, 5])
     check('the same stream from the stand-in', streams[1] == streams[0], True)
+    venc_decode('H.264 SCE', streams[1], [sce_round_trip(y + uv, w, h)], w, h,
+                True)
 
 
 def test_ipp_list_mode_beside_the_sie(qt):
@@ -7548,12 +7589,11 @@ def test_board_pins(qemu, tmp):
                         'none', '-nodefaults'], capture_output=True,
                        timeout=30)
         data = open(dtb, 'rb').read()
-        at = data.find(want)
-        while at >= 0 and data[at - 12:at - 4] != cells(3, 12):
-            at = data.find(want, at + 1)            # FDT_PROP, 12 bytes
-        name = data[struct.unpack('>I', data[12:16])[0] +
-                    struct.unpack('>I', data[at - 4:at])[0]:][:8]
-        check("the tree's cd_gpio%s" % opt, name, b'cd_gpio\0')
+        # FDT_PROP, 12 bytes, the name's offset: pll_config is <9 0 0> too
+        name = data.find(b'\0cd_gpio\0') + 1 - struct.unpack(
+            '>I', data[12:16])[0]
+        check("the tree's cd_gpio%s" % opt,
+              data.count(cells(3, 12, name) + want), 1)
         os.unlink(dtb)
     for opt in ('sd-cd-gpio=256', 'gpio-high=256', 'gpio-high=9/x',
                 'gpio-high=9//10', 'gpio-high=-1'):
@@ -14264,6 +14304,7 @@ def run(args, tmp):
     try:
         test_ipp_waits(qt)
         test_ipp_chain(qt)
+        test_ipp_chain_lists(qt)
         test_ime_sce(qt)
         test_h26x_sce(qt, args.qemu)
     finally:

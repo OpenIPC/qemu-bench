@@ -1555,10 +1555,12 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
     `0x114` and `0x118` / `0x194` and `0x198`;
   - the conversion: 2x2 demosaic, BT.601 limited range, nearest-neighbour
     scaling to the output size;
-  - compression: a path whose line offsets are shorter than its width is
-    taken as compressed (NVX2, HDAL's SCE buffers: 1920 bytes for 2560
+  - compression: a path whose line offsets are both shorter than its width
+    is taken as compressed (NVX2, HDAL's SCE buffers: 1920 bytes for 2560
     pixels) and written as the `nvt-sce.h` stand-in, which the encoder
-    reads. No enable bit is known; the line offset is what tells.
+    reads. NT98528's driver has one enable for path 1's two planes, `0x04`
+    bit 26 (`ime_set_encode_enable_p1_reg`). NA51089's bit is not checked,
+    so the line offsets are what tells on both.
 
   RAW with lines shorter than the packed samples is compressed too. The
   SIE does not write that, and its coding is not known, so the picture is
@@ -1603,7 +1605,10 @@ x265 (`hw/misc/nvt-h26x.c`). Audio is its own device, `nvt-audio`
   then START, DCE's last. DCE's START, written without a load bit, begins
   the frame: DCE, IPE and IME raise frame start, and 1 ms later all four
   raise frame end, with IME's paths written. Clearing IME's START before
-  that drops the frame.
+  that drops the frame. A START that a list writes, or one while an engine
+  has a list queued, begins none. IME's single-output enables and DRAM-end
+  status are left alone: NT98528's `kdf_ipp` checks the enables in direct
+  mode only, and its IME driver does not use the status.
 
   The graphics engines and ISE do each job's work when it completes,
   from the register file as the list left it. The driver re-sends only the
@@ -2754,7 +2759,7 @@ deltas (`cfg_IPCAM1_NOR_EVB` / `cfg_528_IPCAM1_NOR_EVB`
 | AI | NUE, NUE2, CNN2 `0xF0D60000` (SPI 49), CNN1 `0xF0CB0000` | NUE, NUE2, CNN | `nvt-media` `ai`..`ai4`, both CNNs `ipp_cnn` |
 | SIE | five: SIE4 `0xF0D40000` (59), SIE5 `0xF0D80000` (61) | three | `nvt-media` `sie`..`sie5` |
 | ISE | second interrupt, SPI 85 | one | in the tree only |
-| IFE2 | `0xF0D00000`, SPI 9 | — | `nvt-media` `ife2`: job and list ends, no filtering |
+| IFE2 | `0xF0D00000`, SPI 9 | â€” | `nvt-media` `ife2`: job and list ends, no filtering |
 | DDR arbiter | DDR1 + DDR2 (`0xF0100000`, ARB2 `0xF0FD0000`), SPI 33 + 51 | DDR1 | DDR2's windows are storage |
 | Ethernet | `reg` split around the MDIO pair at `+0x200` | one window | `nvt-eqos`, unchanged |
 | CG PLL ratios | own table (PLL8 at `0x1188`) / `CG528_*` (PLL8 at `0x47E0`) | `PLLn + 0x20` | `nvt-cg` `layout` 1 / 2 |

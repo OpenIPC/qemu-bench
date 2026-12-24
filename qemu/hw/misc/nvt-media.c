@@ -75,6 +75,7 @@ struct NvtMediaState {
     uint32_t phase;             /* where in its frame or job the engine is */
     uint32_t ll_addr;           /* IPP: the linked list being worked through */
     uint32_t ll_hi;             /* IPP: its address bits 35:32 (NA51103 CNN) */
+    bool ll_update;             /* IPP: the current write is a list's */
     uint32_t frames;            /* SIE: frames captured, for the pattern */
     uint32_t direct_out;        /* direct mode: outputs this frame goes to */
     bool direct_frame;          /* direct mode: had this frame's start */
@@ -320,7 +321,7 @@ typedef struct {
 #define IPP_CTRL            0x00
 #define IPP_CTRL_RST        (1u << 0)
 #define IPP_CTRL_START      (1u << 1)
-#define IPP_CTRL_LOADS      (7u << 2)
+#define IPP_CTRL_LOADS      (0xFu << 2)  /* 2..5 */
 #define IPP_LL_FIRE         (1u << 28)
 #define IME_DEND_CFG        0x58        /* direct mode, below */
 #define IME_DEND_STS        0x5C
@@ -357,7 +358,8 @@ static const NvtIppParams ipp_ime = { 0x18, 0x1C, 0x14, 0xA0000008, 0x1 };
  * IFE2, NA51055's second filter engine, DRAM in: control bit 1 runs a job
  * set up in the registers.  Interrupt enables, status and list address
  * are where ISE has them, the status bits IME's (frame end 31, job end 3,
- * list end 0).  No pixels are filtered.
+ * list end 0).  No pixels are filtered.  Reset (bit 0) stays as written,
+ * unlike IFE's: the driver writes 1, then 0, and polls nothing.
  */
 static const NvtIppParams ipp_ife2 = {
     0x08, 0x0C, 0x2C, 1u << 31 | 1u << 3, 0x1, 0, 1u << 1, 1u << 31,
@@ -531,7 +533,8 @@ static uint64_t ipp_write(NvtMediaState *s, hwaddr off, uint64_t val)
         (set & IPE_CTRL_DMA_IN) == IPE_CTRL_GAMMA_LOAD) {
         *reg(s, p->ints) |= IPE_INT_GAMMA_IN_END;
     }
-    if (off == IPP_CTRL && p == &ipp_dce &&
+    /* a list's START belongs to its job: only the CPU's begins a frame */
+    if (off == IPP_CTRL && p == &ipp_dce && !s->ll_update &&
         (set & (IPP_CTRL_START | IPP_CTRL_LOADS | IPP_CTRL_RST |
                 IPP_LL_FIRE)) == IPP_CTRL_START) {
         NvtMediaState *ime = ipp_chain_frame(s, false);
@@ -611,7 +614,9 @@ static IppLlResult ipp_run_job(NvtMediaState *s)
             if ((cmd & IPP_UPD_BASE) && p->ll_base) {
                 val += *reg(s, p->ll_base);
             }
+            s->ll_update = true;
             nvt_media_write(s, off, (*reg(s, off) & ~mask) | (val & mask), 4);
+            s->ll_update = false;
             upd = true;
             if ((cmd & IPP_UPD_FIRE) && p->ll_base) {
                 s->ll_addr = addr + 8;  /* the job's last: run it, go on */
@@ -658,7 +663,9 @@ static const struct {
  * One path: the Bayer frame as YUV 4:2:0 semi-planar at its size.  Line
  * offsets shorter than the width mean a compressed output (NVX2: 1920
  * bytes for 2560 pixels), written as the nvt-sce.h stand-in the H.26x
- * encoder reads such a source as.
+ * encoder reads such a source as.  Both planes are compressed or neither:
+ * NT98528's driver has one enable for path 1 (function control 0 bit 26).
+ * NA51089's is not known to be that bit, so the line offsets decide.
  */
 static void ime_write_path(NvtMediaState *s, int n, const uint16_t *bayer,
                            uint32_t iw, uint32_t ih)
@@ -669,7 +676,7 @@ static void ime_write_path(NvtMediaState *s, int n, const uint16_t *bayer,
     uint32_t uvlofs = *reg(s, ime_path[n].uvlofs) & 0xFFFFC;
     hwaddr ya = *reg(s, ime_path[n].ya) & ~3u;
     hwaddr uva = *reg(s, ime_path[n].uva) & ~3u;
-    bool sce = ylofs < ow || uvlofs < ow;
+    bool sce = ylofs < ow && uvlofs < ow;
     uint32_t len = sce ? nvt_sce_line(ow) : ow;
     g_autofree uint8_t *yp = NULL, *uvp = NULL, *pk = NULL;
 
@@ -846,7 +853,12 @@ static NvtMediaState *ipp_direct_engine(Object *board, const NvtIppDirect *d)
  * report the start at once and the end, with IME's outputs written, some
  * 1 ms later (on IME's timer).  The driver clears the load bits as it
  * sets START, while its load writes carry the old START along, which is
- * how the two differ.
+ * how the two differ.  An engine with a list still to run is list-driven,
+ * and no frame starts over it.
+ *
+ * Unlike in direct mode, IME's single-output enables stay and its DRAM-end
+ * status is not set: NT98528's kdf_ipp reads the enables back in its direct
+ * path only, and its IME driver does not use the DRAM-end registers.
  *
  * s is the engine that starts (DCE) or ends (IME) the frame.  Returns IME,
  * or NULL when the chain is not set up this way.
@@ -864,6 +876,9 @@ static NvtMediaState *ipp_chain_frame(NvtMediaState *s, bool end)
         /* s's own START is only being written at the frame's start */
         if (!e[i] || (e[i] != s && !(*reg(e[i], IPP_CTRL) & IPP_CTRL_START))) {
             return NULL;
+        }
+        if (!end && !e[i]->phase && timer_pending(e[i]->timer)) {
+            return NULL;                    /* a list is queued */
         }
     }
     ime = e[ARRAY_SIZE(ipp_direct) - 1];
