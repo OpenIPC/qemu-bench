@@ -1149,6 +1149,13 @@ marked as assumed.
 - **Camera path** (`sstar-ifado-isp`). One frame clock, the sensor's own
   (HTS x VTS / pixel clock), drives VIF (`0x1308`), the ISP (`0x1302`-`0x1304`)
   and the scaler (`0x1213`, `0x1215`, `0x1218`, port 2 at `0x123A`/`0x123B`).
+  - CSI MACs, banks `0x153B` and `0x153E`: received lines and pixels at
+    `0x7E`/`0x7F`, and two interrupt groups on SPI 65, errors (mask `0x03`,
+    force, clear, status `0x0C`) and reports (`0x06`, `0x0E`). A frame raises
+    report 6, virtual channel 0 done. They are masked after reset [assumed:
+    the stock module never masks them and does not count any], so
+    `echo 0 0 > /proc/mi_modules/mi_sensor/debug_hal/csi_rpt_mask` is what
+    shows them, in `csi_ints` next to it.
   - VIF `0x08`-`0x0A`: bit 0 masks a channel, bit 15 is the mask in force,
     taken over at a frame boundary. The stop path polls it.
   - ISP `0x0E`: bit 0 masks the input, bit 8 is the value in force, taken
@@ -1203,6 +1210,9 @@ marked as assumed.
     are both overdue, and the driver's list has to mask the ISP's input
     between them. When the vsync came first, the ISP took a frame too many,
     its idle ended the next frame's wait, and the pipeline stood still for good.
+- **Interrupts nothing raises.** The PWM groups' hold and round (SPI 47; the
+  PWM banks are storage), MIU protection (81), the RIU timeouts (104, 118),
+  EMAC ESD (117) and the USB device controller (64), which is not modelled.
 - **Encoder** (`sstar-venc`, bank `0x1A68` up, SPI 53) answers the RISC-V
   firmware's mailbox: boot, jobs, the status block, output buffers. Program
   register `0x8C` is 0 for an IDR and `0x55555555` otherwise; `0x88`

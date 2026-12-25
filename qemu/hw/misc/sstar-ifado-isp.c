@@ -47,7 +47,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 #define G1_OUTPUT_DONE      (1u << 14)
 
 #define VIF_CH0_EN          0x8000
+#define CSI_MACS            2           /* banks 0x153B and 0x153E */
 #define CSI_LANES           0x003C
+#define R_CSI_ERR_IRQ       0x03        /* mask, force, clear */
+#define R_CSI_RPT_IRQ       0x06
+#define R_CSI_ERR_SRC       0x0C        /* and raw */
+#define R_CSI_RPT_SRC       0x0E
+#define CSI_RPT_VC0_DONE    (1u << 6)
 #define R_CSI_SIZE_CLEAR    0x7B
 #define R_CSI_LINES         0x7E
 #define R_CSI_PIXELS        0x7F
@@ -285,6 +291,12 @@ typedef struct SgwChannel {
     bool active;
 } SgwChannel;
 
+typedef struct CsiMac {
+    SstarIfadoIspState *isp;
+    MemoryRegion mem;
+    uint16_t r[BANK_REGS];
+} CsiMac;
+
 typedef struct MloadJob {
     uint8_t id, size;           /* bytes an entry */
     uint16_t to;
@@ -298,7 +310,7 @@ struct SstarIfadoIspState {
     SysBusDevice parent_obj;
 
     MemoryRegion isp_mem, vif_mem, scl_mem, sgw_mem, di_mem, sgr_mem, ml_mem;
-    qemu_irq isp_irq, vif_irq, scl_irq, di_irq;
+    qemu_irq isp_irq, vif_irq, scl_irq, di_irq, csi_irq;
     QEMUTimer *timer, *fetch_timer, *ml_timer;
     Object *sensor;
     Object *pipe;
@@ -309,6 +321,7 @@ struct SstarIfadoIspState {
     uint16_t isp[ISP_BANKS * BANK_REGS];
     uint16_t vif[BANK_REGS];
     uint16_t scl[BANK_REGS];
+    CsiMac csi[CSI_MACS];
     uint16_t sgw[BANK_REGS];
     uint16_t di[BANK_REGS];
     uint16_t sgr[BANK_REGS];
@@ -368,6 +381,18 @@ static void ifado_update(SstarIfadoIspState *s)
         level |= !!r[3];
     }
     qemu_set_irq(s->di_irq, level);
+
+    level = false;
+    for (g = 0; g < CSI_MACS; g++) {
+        uint16_t *r = s->csi[g].r;
+
+        r[R_CSI_ERR_SRC] = (r[R_CSI_ERR_SRC + 1] | r[R_CSI_ERR_IRQ + 1]) &
+                           ~r[R_CSI_ERR_IRQ];
+        r[R_CSI_RPT_SRC] = (r[R_CSI_RPT_SRC + 1] | r[R_CSI_RPT_IRQ + 1]) &
+                           ~r[R_CSI_RPT_IRQ];
+        level |= r[R_CSI_ERR_SRC] || r[R_CSI_RPT_SRC];
+    }
+    qemu_set_irq(s->csi_irq, level);
 
     s->vif[R_VIF_IRQ_FINAL] = (s->vif[R_VIF_IRQ_RAW] | s->vif[R_VIF_IRQ_FORCE]) &
                               ~s->vif[R_VIF_IRQ_MASK];
@@ -892,21 +917,20 @@ static void sgw_frame_end(SstarIfadoIspState *s)
 
 static void csi_received(SstarIfadoIspState *s, uint32_t w, uint32_t h)
 {
-    static const uint16_t banks[] = { 0x153B, 0x153E };
-    size_t i;
+    int i;
 
-    for (i = 0; i < ARRAY_SIZE(banks); i++) {
-        uint16_t on = sstar_riu_get(s->riu, banks[i], 0);
-        uint16_t clear = sstar_riu_get(s->riu, banks[i], R_CSI_SIZE_CLEAR);
+    for (i = 0; i < CSI_MACS; i++) {
+        uint16_t *r = s->csi[i].r;
 
-        if (w && (on & CSI_LANES)) {
-            sstar_riu_set(s->riu, banks[i], R_CSI_LINES, h & 0xFFF);
-            sstar_riu_set(s->riu, banks[i], R_CSI_PIXELS, w & 0x3FFF);
-        } else if (clear & 1) {
-            sstar_riu_set(s->riu, banks[i], R_CSI_LINES, 0);
-            sstar_riu_set(s->riu, banks[i], R_CSI_PIXELS, 0);
+        if (w && (r[0] & CSI_LANES)) {
+            r[R_CSI_LINES] = h & 0xFFF;
+            r[R_CSI_PIXELS] = w & 0x3FFF;
+            r[R_CSI_RPT_SRC + 1] |= CSI_RPT_VC0_DONE;
+        } else if (r[R_CSI_SIZE_CLEAR] & 1) {
+            r[R_CSI_LINES] = 0;
+            r[R_CSI_PIXELS] = 0;
         }
-        sstar_riu_set(s->riu, banks[i], R_CSI_SIZE_CLEAR, clear & ~1);
+        r[R_CSI_SIZE_CLEAR] &= ~1;
     }
 }
 
@@ -1458,6 +1482,34 @@ static void di_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     ifado_update(s);
 }
 
+static uint64_t csi_read(void *opaque, hwaddr off, unsigned size)
+{
+    CsiMac *m = opaque;
+
+    return reg_read(m->r[off >> 2], off, size);
+}
+
+static void csi_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    CsiMac *m = opaque;
+    int r = off >> 2;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2 || (r >= R_CSI_ERR_SRC && r <= R_CSI_RPT_SRC + 1)) {
+        return;
+    }
+    v = reg_merge(m->r[r], off, val, size, &mask);
+    if (r == R_CSI_ERR_IRQ + 2) {
+        m->r[R_CSI_ERR_SRC + 1] &= ~(v & mask);
+        v = 0;
+    } else if (r == R_CSI_RPT_IRQ + 2) {
+        m->r[R_CSI_RPT_SRC + 1] &= ~(v & mask);
+        v = 0;
+    }
+    m->r[r] = v;
+    ifado_update(m->isp);
+}
+
 static uint64_t sgr_read(void *opaque, hwaddr off, unsigned size)
 {
     SstarIfadoIspState *s = opaque;
@@ -1575,6 +1627,7 @@ IFADO_OPS(sgw);
 IFADO_OPS(di);
 IFADO_OPS(sgr);
 IFADO_OPS(ml);
+IFADO_OPS(csi);
 
 uint32_t sstar_ifado_scl_ticket(uint64_t miu_y)
 {
@@ -1637,6 +1690,11 @@ static void ifado_reset(DeviceState *dev)
     memset(s->sgr, 0, sizeof(s->sgr));
     memset(s->sg, 0, sizeof(s->sg));
     memset(s->ml, 0, sizeof(s->ml));
+    for (g = 0; g < CSI_MACS; g++) {
+        memset(s->csi[g].r, 0, sizeof(s->csi[g].r));
+        s->csi[g].r[R_CSI_ERR_IRQ] = 0x7FFF;
+        s->csi[g].r[R_CSI_RPT_IRQ] = 0x7F;
+    }
     memset(s->table, 0, sizeof(s->table));
     s->ml_jobs = 0;
     s->ml_waiting = false;
@@ -1679,6 +1737,7 @@ static void ifado_init(Object *obj)
 {
     SstarIfadoIspState *s = SSTAR_IFADO_ISP(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
+    int i;
 
     memory_region_init_io(&s->isp_mem, obj, &isp_ops, s, "sstar-ifado-isp",
                           sizeof(s->isp) * 2);
@@ -1701,10 +1760,17 @@ static void ifado_init(Object *obj)
     sysbus_init_mmio(sbd, &s->di_mem);
     sysbus_init_mmio(sbd, &s->sgr_mem);
     sysbus_init_mmio(sbd, &s->ml_mem);
+    for (i = 0; i < CSI_MACS; i++) {
+        s->csi[i].isp = s;
+        memory_region_init_io(&s->csi[i].mem, obj, &csi_ops, &s->csi[i],
+                              "sstar-ifado-csi", sizeof(s->csi[i].r) * 2);
+        sysbus_init_mmio(sbd, &s->csi[i].mem);
+    }
     sysbus_init_irq(sbd, &s->isp_irq);
     sysbus_init_irq(sbd, &s->vif_irq);
     sysbus_init_irq(sbd, &s->scl_irq);
     sysbus_init_irq(sbd, &s->di_irq);
+    sysbus_init_irq(sbd, &s->csi_irq);
 }
 
 static const Property ifado_props[] = {

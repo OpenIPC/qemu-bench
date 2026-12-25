@@ -188,6 +188,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 /* Iford's numbers: MS_IRQ from SPI 32, MS_FIQ from 160 (irqs.h) */
 #define SS_IPU_BASE         0x19000000
 #define SS_IPU_SIZE         0x390000
+#define SS_SPI_IFADO_CSI    65          /* INT_IRQ_MIPI_CSI2 */
 #define SS_SPI_IFADO_ISP_DMA 84         /* INT_IRQ_ISP_DMA */
 #define SS_SPI_IFORD_ISP_DMA 56         /* INT_IRQ_ISP0_DMA */
 #define SS_SPI_IFORD_RTC    40          /* INT_IRQ_RTC0 */
@@ -2867,6 +2868,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 4, SSTAR_RIU_ADDR(0x130C, 0));
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 5, SSTAR_RIU_ADDR(0x1368, 0));
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 6, SSTAR_RIU_ADDR(0x130D, 0));
+            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 7, SSTAR_RIU_ADDR(0x153B, 0));
+            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 8, SSTAR_RIU_ADDR(0x153E, 0));
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
                                ss_spi(gic, intc, SS_SPI_ISP));
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 1,
@@ -2875,6 +2878,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 3,
                                ss_spi(gic, intc, SS_SPI_IFADO_ISP_DMA));
+            sysbus_connect_irq(SYS_BUS_DEVICE(isp), 4,
+                               ss_spi(gic, intc, SS_SPI_IFADO_CSI));
         }
         if (dev && (iford || c->die == SS_DIE_INFINITY6C)) {
             DeviceState *scl = qdev_new("sstar-iford-scl");

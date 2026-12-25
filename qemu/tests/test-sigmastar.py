@@ -4080,6 +4080,27 @@ def test_ifado(qemu, tmp):
             finally:
                 qt.close()
 
+    big = os.path.join(tmp, 'ifado-32m.bin')
+    with open(path, 'rb') as f, open(big, 'wb') as g:
+        g.write(f.read())
+        g.truncate(32 << 20)
+        g.seek(0x1010000)
+        g.write(b'BANK')
+    qt = QTest(qemu, 'ssc375,flash-file=' + big, [])
+    try:
+        read = ([0x03, 0x01, 0x00, 0x00], (4, 0, 0), (4, 0, 0))
+        words = []
+        for bank in (0, 1):
+            fsp_run(qt, [0x06, 0xC5, bank], (1, 2, 0), (0, 0, 0))
+            bdma_run(qt, 0, 0x0005, 0x10000, 0x100000, 0x40)
+            words.append([bytes(fsp_run(qt, *read)[1][:4]),
+                          struct.pack('<I', qt.readl(DRAM + 0x100000)),
+                          struct.pack('<I', qt.readl(XIU + 0x10000))])
+        check('ssc375: a 32 MiB NOR by its bank register: FSP, BDMA, window',
+              words, [[b'\xFF' * 4] * 3, [b'BANK'] * 3])
+    finally:
+        qt.close()
+
     qt = QTest(qemu, 'ssc373,flash-file=' + path,
                ['-global', 'sstar-adclp.adc1=300',
                 '-global', 'sstar-gpio.gpio30=off'])
@@ -4249,6 +4270,12 @@ def test_ifado_media(qemu, tmp):
         ae, his = 0x1000000, 0x1020000
         ya, ca = 0x1100000, 0x1140000
 
+        csi = riu(0x153B, 0)
+        qt.writew(csi, 0x000C)
+        check('CSI: its interrupts are masked after reset',
+              [qt.readw(csi + r * 4) for r in (3, 6)], [0x7FFF, 0x7F])
+        qt.writew(csi + 6 * 4, 0x3F)
+
         qt.writew(vif + 0x60 * 4, 0)
         qt.writew(vif, 0x8000)
         qt.writew(isp, 1)
@@ -4278,6 +4305,21 @@ def test_ifado_media(qemu, tmp):
         qt.step(200 * 1000000)
         check('VIF: a frame start and end', qt.readw(vif + 0x75 * 4) & 9, 9)
         check('VIF: on SPI 89', intc_raw(qt, 57), 1)
+        check('CSI: channel 0 done, on SPI 65',
+              [qt.readw(csi + 0x0E * 4), intc_raw(qt, 33)], [0x40, 1])
+        qt.writew(csi + 6 * 4, 0x7F)
+        check('CSI: masked, the raw bit stays',
+              [qt.readw(csi + r * 4) for r in (0x0E, 0x0F)] +
+              [intc_raw(qt, 33)], [0, 0x40, 0])
+        check('CSI: the size it received',
+              [qt.readw(csi + r * 4) for r in (0x7E, 0x7F)], [1080, 1920])
+        qt.writew(csi + 8 * 4, 0x40)
+        qt.writew(csi + 4 * 4, 0x80)
+        qt.writew(csi + 3 * 4, 0x7F7F)
+        check('CSI: cleared, and a CRC error forced',
+              [qt.readw(csi + r * 4) for r in (0x0F, 0x0C)] +
+              [intc_raw(qt, 33)], [0, 0x80, 1])
+        qt.writew(csi + 4 * 4, 0)
         check('ISP: vsync and the busy edges',
               qt.readw(isp + 0x48 * 4) & 0x1600, 0x1600)
         check('SCL: the port disarmed', qt.readw(sc13 + 4) & 0x40, 0)
