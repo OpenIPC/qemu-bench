@@ -4673,13 +4673,13 @@ def test_ifado_media(qemu, tmp):
         enc, prog, status, out = 0x1F34C800, 0x1200000, 0x1210000, 0x1300000
         dy, dc = 0x1500000, 0x1580000
 
-        def fire(ref, h265, base=out, units=0x10000, cfg=0):
+        def fire(ref, h265, base=out, units=0x10000, cfg=0, what=0):
             port0(640, 360)
             qt.step(100 * 1000000)
             qt.writel(DRAM + status + 0x20, 0)
             ifado_prog(qt, prog, (
                 (0x00A0, 360 << 16 | 640), (0x008C, ref),
-                (0x00D4, cfg >> 4),
+                (0x00D4, cfg >> 4), (0x0300, what << 5),
                 (0x1080, 2 if h265 else 0), (0x10A8, 0),
                 (0x10BC, status >> 4), (0x0208, base >> 4),
                 (0x020C, units - 1), (0x1254, 640 << 16 | 640),
@@ -4744,6 +4744,14 @@ def test_ifado_media(qemu, tmp):
         fire(0x55555555, False)
         check('VENC: anything else a P frame',
               [t for t in nal_types(stream()) if t in (1, 5, 7)][:1], [1])
+        ack()
+        qt.writel(DRAM + dy, 0)
+        qt.writel(DRAM + out, 0xAAAAAAAA)
+        check('VENC: the smaller picture alone, done',
+              fire(0x55555555, False, 0, 1, 0, 2), 1)
+        check('VENC: is written, and no stream', (
+            qt.readl(DRAM + dy) != 0, qt.readl(enc + 0x210),
+            qt.readl(DRAM + out)), (True, 0, 0xAAAAAAAA))
         ack()
         fire(0, True)
         whole = stream()

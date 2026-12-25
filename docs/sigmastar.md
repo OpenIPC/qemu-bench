@@ -1199,7 +1199,9 @@ marked as assumed.
   register `0x8C` is 0 for an IDR and `0x55555555` otherwise; `0x88`
   [15:14] is a counter, not the picture type. The main stream's job has a
   second output, scaled down (`0xB044`-`0xB098`), from which the SSC373
-  camera encodes its sub stream. Streams are real when QEMU is built with
+  camera encodes its sub stream. `0x0300` [6:5] of 2 asks for that output
+  alone, when the driver has no room for the stream: the frame is not coded
+  and is no reference. Streams are real when QEMU is built with
   libavcodec and its libx264 / libx265, else an access unit delimiter.
   `-global sstar-venc.dump=PREFIX` keeps them as `PREFIX-ctxN.h264` / `.h265`.
 - **JPEG** (`sstar-jpe`, bank `0x1237`, SPI 61). The driver writes the JFIF

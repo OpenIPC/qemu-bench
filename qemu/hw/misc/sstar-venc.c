@@ -207,6 +207,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define PROG_SIZE           0x00A0      /* height << 16 | width */
 #define PROG_FRAME          0x00BC      /* bit 8: an I frame */
 #define FRAME_I             (1u << 8)
+#define PROG_OUTPUT         0x0300      /* Ifado */
+#define   OUTPUT_WHAT(v)    (((v) >> 5) & 3)
+#define   OUTPUT_DOWN_ONLY  2           /* 0: both, 1: the stream */
 #define PROG_CODEC          0x1080      /* bit 1: H.265, else H.264 */
 #define CODEC_H265          (1u << 1)
 #define PROG_RESULT         0x1088      /* program register: result block */
@@ -712,9 +715,7 @@ static void venc_done(SstarVencState *s, int n, uint32_t prog, size_t len,
 /*
  * Ifado: write what is left of slot n's stream into an output buffer.  A
  * buffer that fills up is reported (HalVencIsrHandlerPartA's bit 5) and
- * the job goes on in the next one (HalVencIosAddOutBuffer).  A frame out of
- * the scaler's ring that finds no room in the stream's (bOutputEs 0) is
- * still coded, to keep the references, with address 0: it goes nowhere.
+ * the job goes on in the next one (HalVencIosAddOutBuffer).
  */
 static void ifado_output(SstarVencState *s, int n, uint32_t base,
                          uint32_t last)
@@ -1516,6 +1517,13 @@ static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
     ifado_run_list(prog);
     sstar_gop_venc(&(SstarNv12) { y, uv, pw, pw, w, h });
     ifado_down(prog, y, uv, pw, w, h);
+    if (OUTPUT_WHAT(venc_prog_reg(prog, PROG_OUTPUT)) == OUTPUT_DOWN_ONLY) {
+        cpu_enable_ticks();
+        s->bs[n] = 0;
+        s->bytes[n] = 0;
+        venc_done(s, n, prog, 0, 0);
+        return;
+    }
 #ifdef SSTAR_VENC_LIBAVCODEC
     {
         SstarVencWork work = {
