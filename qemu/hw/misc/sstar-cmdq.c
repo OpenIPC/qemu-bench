@@ -63,8 +63,10 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/bitops.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
@@ -98,6 +100,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarCmdqState, SSTAR_CMDQ)
 #define R_MASK_I3           0x47
 #define R_CLEAR_LO          0x48
 #define R_TRIG_CLR          0x54
+#define R_TRIG_MUX          0x60        /* Ifado, engine 0: 8 bits a line */
+#define TRIG_MUX_MASK       0x3F
+#define CMDQ_BUSES          128
 
 /*
  * Idle, in the status's high half: bits 27 and 28 of the word on Ifado, and
@@ -141,6 +146,10 @@ struct SstarCmdqState {
     uint32_t irq_split;
     uint32_t wait_events;
     bool end_inclusive;
+    bool trig_mux;
+    DECLARE_BITMAP(bus_known, CMDQ_BUSES);
+    DECLARE_BITMAP(bus_level, CMDQ_BUSES);
+    QEMUTimer wake;
 };
 
 static SstarCmdqState *sstar_cmdq_dev;
@@ -227,6 +236,33 @@ static hwaddr cmdq_reg(uint32_t hi)
     return SS_RIU_BASE + (hwaddr)(hi & 0xFFFFFF) * 4;
 }
 
+/*
+ * What a line's mux selects, by the event numbers of the driver's table
+ * (Hal_cmdq_GetPhyTrigEvnt): ISP_CMDQ_DONE, GP_INT0 to 4, SC_LV_TRIG0,
+ * DIP_TRIG, JPE0_TRIG, CODEC_INT, CMDQ_0_INT2.  The driver counts on line n
+ * being input n and never writes the mux for these.
+ */
+static const uint8_t cmdq_inputs[] = {
+    100, 51, 52, 53, 54, 55, 42, 17, 33, 87, 74,
+};
+
+static bool cmdq_lines_up(SstarCmdqState *s, uint16_t lines)
+{
+    int i;
+
+    for (i = 0; i < 16; i++) {
+        uint16_t mux = s->eng[0].regs[R_TRIG_MUX + i / 4 * 2 + (i % 4) / 2];
+        int in = (i & 1 ? mux >> 8 : mux) & TRIG_MUX_MASK;
+
+        if ((lines & (1 << i)) && in < ARRAY_SIZE(cmdq_inputs) &&
+            test_bit(cmdq_inputs[in], s->bus_known) &&
+            !test_bit(cmdq_inputs[in], s->bus_level)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
                             uint32_t hi)
 {
@@ -257,6 +293,10 @@ static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
     case 0x20: {
         uint16_t ev = ~lo & 0xFFFF;
 
+        if (s->trig_mux) {
+            e->wait = cmdq_lines_up(s, ev) ? 0 : ev;
+            return !e->wait;
+        }
         if (!(ev & s->wait_events)) {
             break;
         }
@@ -489,6 +529,33 @@ void sstar_cmdq_trigger(uint16_t events)
     }
 }
 
+static void sstar_cmdq_wake(void *opaque)
+{
+    SstarCmdqState *s = opaque;
+    int n;
+
+    for (n = 0; n < CMDQ_ENGINES; n++) {
+        if (s->eng[n].wait) {
+            sstar_cmdq_run(s, n);
+        }
+    }
+}
+
+void sstar_cmdq_set_bus(int bus, bool level)
+{
+    SstarCmdqState *s = sstar_cmdq_dev;
+
+    if (!s || bus < 0 || bus >= CMDQ_BUSES) {
+        return;
+    }
+    set_bit(bus, s->bus_known);
+    if (!level) {
+        clear_bit(bus, s->bus_level);
+    } else if (!test_and_set_bit(bus, s->bus_level)) {
+        timer_mod(&s->wake, 0);
+    }
+}
+
 static const MemoryRegionOps sstar_cmdq_ops = {
     .read = sstar_cmdq_read,
     .write = sstar_cmdq_write,
@@ -508,6 +575,10 @@ static void sstar_cmdq_reset(DeviceState *dev)
     memset(s->eng, 0, sizeof(s->eng));
     for (n = 0; n < CMDQ_ENGINES; n++) {
         s->eng[n].x32_mask = UINT32_MAX;
+    }
+    for (n = 0; s->trig_mux && n < 16; n++) {
+        s->eng[0].regs[R_TRIG_MUX + n / 4 * 2 + (n % 4) / 2] |=
+            n << (n & 1 ? 8 : 0);
     }
     sstar_cmdq_update_irq(s);
 }
@@ -531,11 +602,15 @@ static void sstar_cmdq_init(Object *obj)
 
 static void sstar_cmdq_realize(DeviceState *dev, Error **errp)
 {
-    sstar_cmdq_dev = SSTAR_CMDQ(dev);
+    SstarCmdqState *s = SSTAR_CMDQ(dev);
+
+    timer_init_ns(&s->wake, QEMU_CLOCK_VIRTUAL, sstar_cmdq_wake, s);
+    sstar_cmdq_dev = s;
 }
 
 static void sstar_cmdq_unrealize(DeviceState *dev)
 {
+    timer_del(&SSTAR_CMDQ(dev)->wake);
     if (sstar_cmdq_dev == SSTAR_CMDQ(dev)) {
         sstar_cmdq_dev = NULL;
     }
@@ -549,6 +624,7 @@ static const Property sstar_cmdq_props[] = {
     DEFINE_PROP_BOOL("end-inclusive", SstarCmdqState, end_inclusive, false),
     DEFINE_PROP_UINT32("irq-split", SstarCmdqState, irq_split, 0),
     DEFINE_PROP_UINT32("wait-events", SstarCmdqState, wait_events, 0),
+    DEFINE_PROP_BOOL("trig-mux", SstarCmdqState, trig_mux, false),
 };
 
 static const VMStateDescription vmstate_sstar_cmdq_engine = {

@@ -337,8 +337,8 @@ device tree pass on the SHA/RSA engine model, to the vendor rootfs. The
 camera application finds its SC431HAI on the modelled I2C bus, its 3A
 runs on the VIF/ISP frame clock, and frames flow VIF → ISP → scaler →
 encoder to its RTSP server: H.264/H.265 from libx264/libx265 and baseline
-JPEG snapshots, of a test pattern (the ISP does not process pixels), and
-microphone capture. `uuid=` gives the die ID its analytics licence is
+JPEG snapshots, of a picture that follows the sensor's exposure and gain,
+and microphone capture. `uuid=` gives the die ID its analytics licence is
 bound to.
 
 ³ The MStar MSC313E (die "infinity3"): an unmodified 8 MiB W25Q64 dump of

@@ -164,6 +164,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
 #define SS_SPI_IVE          85          /* Ifado: the DTS ive */
+#define SS_SPI_IFADO_IPU    86          /* INT_IRQ_DLA_TOP_0 */
 #define SS_SPI_IFADO_AES    55          /* INT_IRQ_AESDMA */
 #define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
@@ -2349,6 +2350,13 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                              ss_spi(gic, intc, SS_SPI_MSPI0));
         sysbus_create_simple("sstar-mspi", 0x1F222200,
                              ss_spi(gic, intc, SS_SPI_MSPI0 + 1));
+        dev = qdev_new("sstar-ifado-ipu");
+        object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F366000);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_IFADO_IPU));
     }
     if (c->die == SS_DIE_MERCURY6) {
         /* the kernel's copies and blits (msys_dma_copy, msys_dma_blit) */
@@ -2410,6 +2418,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         } else {
             dev = qdev_new("sstar-venc");
             qdev_prop_set_bit(dev, "iford", iford);
+            qdev_prop_set_bit(dev, "ifado", c->die == SS_DIE_IFADO);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F34C800);
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -2417,29 +2426,31 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                                        : SS_SPI_VENC));
         }
 
-        /* the ISP0 top, bank 0x1302: its interrupts and the frame clock */
-        dev = qdev_new("sstar-isp");
-        isp0 = dev;
-        /*
-         * infinity6c: HalIspIsr's frame done is group 0 bit 10, armed by
-         * bit 9; without it FrameDoneProc never runs, the statistics stay in
-         * one buffer and /dev/isp_fe never wakes the vendor's 3A.
-         */
-        if (i6c) {
-            qdev_prop_set_uint32(dev, "events0",
-                                 (1u << 12) | (1u << 10) | (1u << 9));
-        }
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1302, 0));
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           ss_spi(gic, intc, SS_SPI_ISP));
+        if (c->die != SS_DIE_IFADO) {
+            /* the ISP0 top, bank 0x1302: its interrupts and the frame clock */
+            dev = qdev_new("sstar-isp");
+            isp0 = dev;
+            /*
+             * infinity6c: HalIspIsr's frame done is group 0 bit 10, armed by
+             * bit 9; without it FrameDoneProc never runs, the statistics stay in
+             * one buffer and /dev/isp_fe never wakes the vendor's 3A.
+             */
+            if (i6c) {
+                qdev_prop_set_uint32(dev, "events0",
+                                     (1u << 12) | (1u << 10) | (1u << 9));
+            }
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1302, 0));
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                               ss_spi(gic, intc, SS_SPI_ISP));
 
-        /* VIF channels 0-3, bank 0x1308: their frame interrupts */
-        dev = qdev_new("sstar-vif");
-        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1308, 0));
-        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           ss_spi(gic, intc, SS_SPI_VIF));
+            /* VIF channels 0-3, bank 0x1308: their frame interrupts */
+            dev = qdev_new("sstar-vif");
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1308, 0));
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                               ss_spi(gic, intc, SS_SPI_VIF));
+        }
 
         /* the image engine: banks 0x1520/0x1521, 0x1190/0x1191 on infinity6c */
         if (c->die == SS_DIE_IFADO || i6c) {
@@ -2456,6 +2467,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 
         /* the JPEG encoder, bank 0x1237 (the DTS "sstar,cedric-jpe") */
         dev = qdev_new("sstar-jpe");
+        qdev_prop_set_bit(dev, "ifado", c->die == SS_DIE_IFADO);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
                         SSTAR_RIU_ADDR(i6c ? 0x1232 : 0x1237, 0));
@@ -2468,6 +2480,13 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             qdev_prop_set_uint32(dev, "unit-shift", 4);
             qdev_prop_set_uint32(dev, "channels", 2);
             qdev_prop_set_uint32(dev, "rate", 64000);
+        }
+        if (c->die == SS_DIE_IFADO) {
+            qdev_prop_set_bit(dev, "rate-sel", true);
+            qdev_prop_set_bit(dev, "playback", true);
+            if (machine->audiodev) {
+                qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+            }
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1502, 0));
@@ -2483,6 +2502,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
         /* _MHal_cmdq_SetBufInfo: the end is the ring's last 16 bytes */
         qdev_prop_set_bit(dev, "end-inclusive", true);
+        qdev_prop_set_bit(dev, "trig-mux", c->die == SS_DIE_IFADO);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
             /* g_halRegCmdCtlBase; Iford has eight, infinity6c twelve */
@@ -2782,6 +2802,36 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             object_property_find(OBJECT(dev), "window")) {
             object_property_set_bool(OBJECT(dev), "window", true,
                                      &error_fatal);
+        }
+        if (c->die == SS_DIE_IFADO) {
+            DeviceState *pipe = qdev_new("sstar-iford-isp");
+            DeviceState *isp = qdev_new("sstar-ifado-isp");
+
+            qdev_prop_set_bit(pipe, "sensor-window", true);
+            if (dev) {
+                object_property_set_link(OBJECT(pipe), "sensor", OBJECT(dev),
+                                         &error_fatal);
+                object_property_set_link(OBJECT(isp), "sensor", OBJECT(dev),
+                                         &error_fatal);
+            }
+            object_property_set_link(OBJECT(pipe), "riu", OBJECT(riu),
+                                     &error_fatal);
+            object_property_add_child(OBJECT(machine), "isp", OBJECT(pipe));
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(pipe), &error_fatal);
+            object_property_set_link(OBJECT(isp), "pipe", OBJECT(pipe),
+                                     &error_fatal);
+            object_property_set_link(OBJECT(isp), "riu", OBJECT(riu),
+                                     &error_fatal);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(isp), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, SSTAR_RIU_ADDR(0x1302, 0));
+            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 1, SSTAR_RIU_ADDR(0x1308, 0));
+            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 2, SSTAR_RIU_ADDR(0x1218, 0));
+            sysbus_connect_irq(SYS_BUS_DEVICE(isp), 0,
+                               ss_spi(gic, intc, SS_SPI_ISP));
+            sysbus_connect_irq(SYS_BUS_DEVICE(isp), 1,
+                               ss_spi(gic, intc, SS_SPI_VIF));
+            sysbus_connect_irq(SYS_BUS_DEVICE(isp), 2,
+                               ss_spi(gic, intc, SS_SPI_SC_TOP));
         }
         if (dev && (iford || c->die == SS_DIE_INFINITY6C)) {
             DeviceState *scl = qdev_new("sstar-iford-scl");

@@ -100,5 +100,7 @@ MemTxResult sstar_miu_rw(uint64_t addr, void *buf, size_t len, bool write);
 MemTxResult sstar_miu_rw_cpu(uint64_t addr, void *buf, size_t len, bool write);
 void sstar_cmdq_trigger(uint16_t events);
 void sstar_cmdq_release(uint16_t events);
+/* A line of the CMDQ's trigger bus ("trig-mux"), as the die numbers them */
+void sstar_cmdq_set_bus(int bus, bool level);
 
 #endif /* HW_MISC_SSTAR_RIU_H */

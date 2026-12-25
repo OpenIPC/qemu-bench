@@ -133,6 +133,7 @@
 #include "system/cpu-timers.h"
 #include "system/dma.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-ifado-isp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-cabac.h"
 #include "hw/qdev-properties.h"
@@ -193,6 +194,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
  * a buffer ready under run, bit 6 a slice done, bit 1 a ring drop.
  */
 #define INT_FRAME_DONE      (1u << 0)
+#define INT_OUT_FULL        (1u << 5)
 #define INT_DONE_ANY        0x63u
 #define CTRL_OUT_ADD        (CTRL + 0x204)  /* 1: an output buffer */
 #define CTRL_BS_END         (CTRL + 0x208)  /* and its start; the end */
@@ -230,6 +232,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define ENCODERS            4           /* streams encoded at once */
 #define PROG_SRC_Y          0x1258
 #define PROG_SRC_C          0x125C
+#define PROG_SRC_PITCH      0x1254      /* chroma << 16 | luma, bytes */
+#define PROG_REF            0x008C      /* 0 in an IDR (Ifado) */
+#define SLOT_HANDSHAKE      (1u << 30)  /* the scaler is still writing */
 #define IFORD_PROG_SRC_Y    0x1210      /* frame mode: NV12 in DRAM */
 #define IFORD_PROG_SRC_C    0x1214
 #define IFORD_PROG_OUT      0x0208      /* the stream, 16-byte units */
@@ -304,6 +309,10 @@ struct SstarVencState {
     char *dump;
     bool trace;
     bool iford;
+    bool ifado;                 /* the picture is the job's source */
+    uint32_t ticket[SLOTS];     /* the scaler frame a job waits for */
+    uint8_t *rest[SLOTS];       /* a job's stream beyond its buffer */
+    uint32_t rest_len[SLOTS], rest_pos[SLOTS];
     bool cmd_ring;              /* Ifliegen's firmware ABI */
     /* the firmware's state, cmd-ring */
     uint32_t ifl_ring;          /* the command ring's MIU address */
@@ -314,6 +323,9 @@ struct SstarVencState {
     H264Enc ifl_h264[IFL_CTXS];
     QEMUTimer *ifl_timer;
     struct VencLite *lite[CONTEXTS];
+    uint32_t ifado_pics[CONTEXTS];
+    HevcEncRef *ifado_ref[CONTEXTS];
+    H264Enc ifado_h264[CONTEXTS];
 };
 
 static uint32_t *venc_reg(SstarVencState *s, hwaddr off)
@@ -374,6 +386,21 @@ static uint32_t venc_prog_reg(uint32_t prog, uint32_t reg)
     return 0;
 }
 
+static void venc_dump_prog(uint32_t prog)
+{
+    uint32_t pair[2];
+    int i;
+
+    for (i = 0; i < PROG_SCAN; i += 8) {
+        venc_mem(prog, i, pair, sizeof(pair), false);
+        if (!pair[0] && !pair[1]) {
+            break;
+        }
+        qemu_log("sstar-venc: prog %04x = %08x\n", le32_to_cpu(pair[1]),
+                 le32_to_cpu(pair[0]));
+    }
+}
+
 /* Report the next finished job, if the last one has been taken. */
 static void sstar_venc_report(SstarVencState *s)
 {
@@ -395,6 +422,9 @@ static void sstar_venc_report(SstarVencState *s)
         s->regs[CTRL_BS_BITS >> 2] = s->bytes[n] * 8;
         s->regs[(s->iford ? IFORD_BS_START : ENC_BS_START) >> 2] = s->bs[n];
         s->regs[CTRL_BS_END >> 2] = s->bs[n] + DIV_ROUND_UP(s->bytes[n], 16);
+    } else if (irq == INT_OUT_FULL) {
+        s->regs[CTRL_BS_BITS >> 2] = s->bytes[n] * 8;
+        s->regs[CTRL_BS_END >> 2] = s->bs[n];
     }
     *venc_int_status(s) |= s->iford && irq == INT_FRAME_DONE ?
                            IFORD_FRAME_DONE : irq;
@@ -478,6 +508,9 @@ static struct SstarVencEncoder *venc_encoder(SstarVencState *s, int ctx,
     e->c->framerate = (AVRational){ 25, 1 };
     e->c->gop_size = 1000;      /* the driver asks for the I frames */
     e->c->max_b_frames = 0;
+    if (!h265) {
+        e->c->thread_count = 1; /* a slice a thread otherwise */
+    }
     av_opt_set(e->c->priv_data, "preset", "ultrafast", 0);
     av_opt_set(e->c->priv_data, "tune", "zerolatency", 0);
     av_opt_set(e->c->priv_data, "crf", "30", 0);
@@ -533,8 +566,45 @@ static void venc_pattern(AVFrame *f, int64_t frame)
     }
 }
 
-/* Encode a job's frame into w->out. */
-static void venc_encode(SstarVencState *s, SstarVencWork *w)
+static void venc_picture(AVFrame *f, const uint8_t *y, const uint8_t *uv,
+                         int pitch)
+{
+    int l, x;
+
+    av_frame_make_writable(f);
+    for (l = 0; l < f->height; l++) {
+        memcpy(f->data[0] + l * f->linesize[0], y + l * pitch, f->width);
+    }
+    for (l = 0; l < f->height / 2; l++) {
+        for (x = 0; x < f->width / 2; x++) {
+            f->data[1][l * f->linesize[1] + x] = uv[l * pitch + 2 * x];
+            f->data[2][l * f->linesize[2] + x] = uv[l * pitch + 2 * x + 1];
+        }
+    }
+}
+
+/* Encode a job's frame into w->out: y (NV12), or the pattern without. */
+/* The coder writes four-byte start codes everywhere, the libraries mix. */
+static void venc_append(GByteArray *au, const uint8_t *p, size_t len)
+{
+    size_t i, from = 0;
+
+    for (i = 0; i + 3 <= len; i++) {
+        if (p[i] || p[i + 1] || p[i + 2] != 1) {
+            continue;
+        }
+        if (!i || p[i - 1]) {
+            g_byte_array_append(au, p + from, i - from);
+            g_byte_array_append(au, (const uint8_t *)"", 1);
+            from = i;
+        }
+        i += 2;
+    }
+    g_byte_array_append(au, p + from, len - from);
+}
+
+static void venc_encode(SstarVencState *s, SstarVencWork *w,
+                        const uint8_t *y, const uint8_t *uv, int pitch)
 {
     int64_t t0 = qemu_clock_get_us(QEMU_CLOCK_REALTIME), t1;
     struct SstarVencEncoder *e;
@@ -545,7 +615,11 @@ static void venc_encode(SstarVencState *s, SstarVencWork *w)
     if (!e) {
         return;
     }
-    venc_pattern(e->pic, e->frames);
+    if (y) {
+        venc_picture(e->pic, y, uv, pitch);
+    } else {
+        venc_pattern(e->pic, e->frames);
+    }
     e->pic->pts = e->frames++;
     e->pic->pict_type = w->intra ? AV_PICTURE_TYPE_I : AV_PICTURE_TYPE_NONE;
     if (avcodec_send_frame(e->c, e->pic) < 0) {
@@ -554,7 +628,7 @@ static void venc_encode(SstarVencState *s, SstarVencWork *w)
     au = g_byte_array_new();
     while (avcodec_receive_packet(e->c, e->pkt) == 0) {
         if (au->len + e->pkt->size <= BS_MAX) {
-            g_byte_array_append(au, e->pkt->data, e->pkt->size);
+            venc_append(au, e->pkt->data, e->pkt->size);
         }
         av_packet_unref(e->pkt);
     }
@@ -574,6 +648,22 @@ static void venc_encode(SstarVencState *s, SstarVencWork *w)
 }
 
 #endif
+
+/* Where the job's write pointer in the program's ring ends up. */
+static uint32_t venc_ring_end(uint32_t prog, size_t len)
+{
+    uint32_t base = venc_prog_reg(prog, PROG_BS);
+    uint32_t limit = venc_prog_reg(prog, PROG_BS_LIMIT);
+    uint32_t wptr = venc_prog_reg(prog, PROG_BS_WPTR);
+    uint32_t units = DIV_ROUND_UP(len, 16);
+
+    if (!wptr || wptr < base || wptr > limit) {
+        wptr = base;
+    }
+    return base && limit >= base ?
+           base + (wptr - base + units - 1) % (limit - base + 1) :
+           wptr + units - 1;
+}
 
 /*
  * Write an access unit into the bitstream ring from its write pointer;
@@ -607,13 +697,72 @@ static uint32_t venc_ring_write(SstarVencState *s, int n, uint32_t prog,
     return (start + len - 1) >> 4;
 }
 
+static void venc_done(SstarVencState *s, int n, uint32_t prog, size_t len,
+                      uint32_t last);
+
+/*
+ * Ifado: write what is left of slot n's stream into an output buffer.  A
+ * buffer that fills up is reported (HalVencIsrHandlerPartA's bit 5) and
+ * the job goes on in the next one (HalVencIosAddOutBuffer).  A frame out of
+ * the scaler's ring that finds no room in the stream's (bOutputEs 0) is
+ * still coded, to keep the references, with address 0: it goes nowhere.
+ */
+static void ifado_output(SstarVencState *s, int n, uint32_t base,
+                         uint32_t last)
+{
+    size_t room = base ? ((size_t)last + 1) * 16 : SIZE_MAX;
+    size_t len = MIN(s->rest_len[n] - s->rest_pos[n], room);
+    uint32_t prog;
+
+    if (base) {
+        venc_mem(base, 0, s->rest[n] + s->rest_pos[n], len, true);
+    }
+    s->bs[n] = base;
+    s->bytes[n] = len;
+    s->rest_pos[n] += len;
+    if (s->trace) {
+        qemu_log("sstar-venc: slot %d ctx %d, %u of %u bytes at 0x%08x\n", n,
+                 s->ctx[n], s->rest_pos[n], s->rest_len[n], base);
+    }
+    if (s->rest_pos[n] < s->rest_len[n]) {
+        venc_queue_report(s, n, INT_OUT_FULL);
+        sstar_venc_report(s);
+        return;
+    }
+    len = s->rest_len[n];
+    g_clear_pointer(&s->rest[n], g_free);
+    prog = s->regs[(CTRL + n * SLOT_STRIDE + 8) >> 2];
+    venc_done(s, n, prog, len, venc_ring_end(prog, len));
+}
+
+/* A job waits for an output buffer, and the engine with it. */
+static bool ifado_waits(SstarVencState *s)
+{
+    int n;
+
+    for (n = 0; n < SLOTS; n++) {
+        if (s->rest[n]) {
+            return true;
+        }
+    }
+    return false;
+}
+
+static void ifado_drop_output(SstarVencState *s)
+{
+    int n;
+
+    for (n = 0; n < SLOTS; n++) {
+        g_clear_pointer(&s->rest[n], g_free);
+    }
+}
+
 /* A job's frame is encoded: write it out and report the slot done. */
 static void venc_finish(SstarVencState *s, int n, uint32_t prog,
                         const uint8_t *out, size_t len)
 {
-    uint32_t *w0 = &s->regs[(CTRL + n * SLOT_STRIDE) >> 2];
     uint8_t placeholder[BS_BYTES];
-    uint32_t res, st, last;
+    uint32_t last;
 
     if (!len) {
         /* an access unit delimiter, then filler */
@@ -628,6 +777,15 @@ static void venc_finish(SstarVencState *s, int n, uint32_t prog,
         len = sizeof(placeholder);
     }
     s->bytes[n] = len;
+    if (s->ifado) {
+        g_free(s->rest[n]);
+        s->rest[n] = g_memdup2(out, len);
+        s->rest_len[n] = len;
+        s->rest_pos[n] = 0;
+        ifado_output(s, n, venc_prog_reg(prog, IFORD_PROG_OUT),
+                     venc_prog_reg(prog, IFORD_PROG_OUT_SIZE));
+        return;
+    }
     if (s->iford) {
         /* the job's own output buffer, regs 0x208/0x20C; no ring */
         uint32_t base = venc_prog_reg(prog, IFORD_PROG_OUT);
@@ -658,6 +816,15 @@ static void venc_finish(SstarVencState *s, int n, uint32_t prog,
         s->bs[n] = s->out_base[c];
         venc_mem(s->out_base[c], 0, (void *)out, len, true);
     }
+    venc_done(s, n, prog, len, last);
+}
+
+/* Fill in the job's status and report slot n done. */
+static void venc_done(SstarVencState *s, int n, uint32_t prog, size_t len,
+                      uint32_t last)
+{
+    uint32_t *w0 = &s->regs[(CTRL + n * SLOT_STRIDE) >> 2];
+    uint32_t res, st;
 
     res = venc_prog_reg(prog, s->iford ? IFORD_PROG_RESULT : PROG_RESULT);
     st = venc_prog_reg(prog, s->iford ? IFORD_PROG_STATUS : PROG_STATUS);
@@ -727,10 +894,13 @@ static void venc_submit(SstarVencState *s, int n, uint32_t w0, bool hold)
     w->width = size & 0xFFFF;
     w->height = size >> 16;
     w->prog = prog;
+    if (s->trace) {
+        venc_dump_prog(prog);
+    }
     if (hold) {
         cpu_disable_ticks();
     }
-    venc_encode(s, w);
+    venc_encode(s, w, NULL, NULL, 0);
     if (hold) {
         cpu_enable_ticks();
     }
@@ -1157,6 +1327,8 @@ static void sstar_venc_next(void *opaque)
     sstar_venc_report(opaque);
 }
 
+static void ifado_encode(SstarVencState *s, int n, uint32_t prog);
+
 static void sstar_venc_job(void *opaque)
 {
     SstarVencState *s = opaque;
@@ -1170,9 +1342,19 @@ static void sstar_venc_job(void *opaque)
             s->due[n] > qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL)) {
             continue;
         }
+        if ((s->ticket[n] && !sstar_ifado_scl_written(s->ticket[n])) ||
+            ifado_waits(s)) {
+            s->due[n] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS;
+            continue;
+        }
+        s->ticket[n] = 0;
         s->pending &= ~(1u << n);
         prog = s->regs[(CTRL + n * SLOT_STRIDE + 8) >> 2];
         s->ctx[n] = (*w0 >> 24) & 0x3F;
+        if (s->ifado) {
+            ifado_encode(s, n, prog);
+            continue;
+        }
 #ifdef SSTAR_VENC_LIBAVCODEC
         if (s->ready[n]) {
             SstarVencWork *w = s->ready[n];
@@ -1216,6 +1398,106 @@ static void ifl_st32(uint32_t miu, uint32_t v)
     ifl_mem(miu, &v, 4, true);
 }
 
+/* A job's NV12 planes, padded to whole macroblocks of pw x ph. */
+static void venc_load(uint64_t ya, uint64_t ca, uint32_t ys, uint32_t cs,
+                      uint32_t w, uint32_t h, uint32_t pw, uint32_t ph,
+                      uint8_t *y, uint8_t *uv, bool ifado)
+{
+    const uint8_t *ry, *rc;
+    uint32_t l, rs;
+    bool ring = ifado && sstar_ifado_scl_ring(ya, w, h, &ry, &rc, &rs);
+
+    for (l = 0; l < ph; l++) {
+        if (ring) {
+            memcpy(y + l * pw, ry + (size_t)MIN(l, h - 1) * rs, w);
+        } else {
+            sstar_miu_rw_cpu(ya + (uint64_t)MIN(l, h - 1) * ys, y + l * pw, w,
+                             false);
+        }
+        memset(y + l * pw + w, y[l * pw + w - 1], pw - w);
+    }
+    for (l = 0; l < ph / 2; l++) {
+        if (ring) {
+            memcpy(uv + l * pw, rc + (size_t)MIN(l, h / 2 - 1) * rs, w & ~1);
+        } else {
+            sstar_miu_rw_cpu(ca + (uint64_t)MIN(l, h / 2 - 1) * cs,
+                             uv + l * pw, w & ~1, false);
+        }
+        memset(uv + l * pw + (w & ~1), 0x80, pw - (w & ~1));
+    }
+}
+
+/* Encode slot n's job from its source, with the virtual clock held. */
+static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
+{
+    uint32_t size = venc_prog_reg(prog, PROG_SIZE);
+    uint32_t w = size & 0xFFFF, h = size >> 16;
+    uint32_t pitch = venc_prog_reg(prog, PROG_SRC_PITCH);
+    uint32_t ys = pitch & 0xFFFF, cs = pitch >> 16;
+    uint64_t ya = (uint64_t)venc_prog_reg(prog, PROG_SRC_Y) << 4;
+    uint64_t ca = (uint64_t)venc_prog_reg(prog, PROG_SRC_C) << 4;
+    uint32_t pw = ROUND_UP(w, 16), ph = ROUND_UP(h, 16);
+    bool intra = !venc_prog_reg(prog, PROG_REF);
+    bool h265 = venc_prog_reg(prog, PROG_CODEC) & CODEC_H265;
+    g_autofree uint8_t *y = NULL, *uv = NULL, *out = NULL;
+    int c = s->ctx[n];
+    size_t len = 0, cap;
+
+    if (w < 16 || h < 16 || w > 8192 || h > 8192 || ys < w || cs < w ||
+        !ya || !ca) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-venc: ctx %d %ux%u, pitch "
+                      "0x%08x, source 0x%" PRIx64 " 0x%" PRIx64 "\n", c, w, h,
+                      pitch, ya, ca);
+        venc_finish(s, n, prog, NULL, 0);
+        return;
+    }
+    y = g_malloc(pw * ph);
+    uv = g_malloc(pw * ph / 2);
+    cpu_disable_ticks();
+    venc_load(ya, ca, ys, cs, w, h, pw, ph, y, uv, true);
+#ifdef SSTAR_VENC_LIBAVCODEC
+    {
+        SstarVencWork work = {
+            .n = n, .ctx = c, .h265 = h265, .intra = intra,
+            .width = w, .height = h, .prog = prog,
+        };
+
+        venc_encode(s, &work, y, uv, pw);
+        out = work.out;
+        len = work.len;
+    }
+#endif
+    if (!len) {
+        cap = (size_t)pw * ph * 2;
+        g_free(out);
+        out = g_malloc(cap);
+        if (!h265) {
+            H264Enc *enc = &s->ifado_h264[c];
+
+            if (intra) {
+                len = h264_enc_baseline_headers(w, h, out);
+                h264_enc_parse_headers(enc, out, len);
+            }
+            len += h264_enc_frame(enc, intra, IFL_QP, pw / 16, ph / 16, y, pw,
+                                  uv, pw, out + len, cap - len);
+        } else {
+            if (!s->ifado_ref[c]) {
+                s->ifado_ref[c] = hevc_enc_ref_new();
+            }
+            if (intra) {
+                s->ifado_pics[c] = 0;
+            }
+            len = hevc_enc_frame(&hevc_params_ctb32_sao, w & ~7, h & ~7,
+                                 IFL_QP, !intra, s->ifado_pics[c],
+                                 s->ifado_ref[c], s->ifado_ref[c], y, pw, ph,
+                                 pw, uv, pw, out, cap);
+            s->ifado_pics[c]++;
+        }
+    }
+    cpu_enable_ticks();
+    venc_finish(s, n, prog, out, len);
+}
+
 /* NV12 from the entry's planes, padded to whole macroblocks for H.264 */
 static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
                          bool idr, uint8_t *out, size_t cap)
@@ -1224,7 +1506,7 @@ static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
     uint32_t ys = ldl_le_p(e + 0x4C), cs = ldl_le_p(e + 0x64);
     uint32_t ya = ldl_le_p(e + 0x58), ca = ldl_le_p(e + 0x70);
     bool avc = e[0x19C] == 1;
-    uint32_t pw = ROUND_UP(w, 16), ph = ROUND_UP(h, 16), l;
+    uint32_t pw = ROUND_UP(w, 16), ph = ROUND_UP(h, 16);
     g_autofree uint8_t *y = NULL, *uv = NULL;
     size_t n = 0;
 
@@ -1234,14 +1516,7 @@ static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
     }
     y = g_malloc0(pw * ph);
     uv = g_malloc0(pw * ph / 2);
-    for (l = 0; l < ph; l++) {
-        ifl_mem(ya + MIN(l, h - 1) * ys, y + l * pw, w, false);
-        memset(y + l * pw + w, y[l * pw + w - 1], pw - w);
-    }
-    for (l = 0; l < ph / 2; l++) {
-        ifl_mem(ca + MIN(l, h / 2 - 1) * cs, uv + l * pw, w & ~1, false);
-        memset(uv + l * pw + (w & ~1), 0x80, pw - (w & ~1));
-    }
+    venc_load(ya, ca, ys, cs, w, h, pw, ph, y, uv, false);
     if (avc) {
         H264Enc *enc = &s->ifl_h264[ctx];
 
@@ -1391,7 +1666,15 @@ static void sstar_venc_reg_write(SstarVencState *s, hwaddr off, uint32_t v)
     case CTRL_OUT_ADD:
         if (v & 1) {
             int c = (s->regs[CTRL_DONE_INFO >> 2] >> 8) & 0x3F;
+            int n;
 
+            for (n = 0; s->ifado && n < SLOTS; n++) {
+                if (s->rest[n] && s->ctx[n] == c) {
+                    ifado_output(s, n, s->regs[CTRL_BS_END >> 2],
+                                 s->regs[CTRL_OUT_LIMIT >> 2]);
+                    return;
+                }
+            }
             s->out_base[c] = s->regs[CTRL_BS_END >> 2];
             s->out_units[c] = s->regs[CTRL_OUT_LIMIT >> 2] + 1;
             s->out_valid |= 1ull << c;
@@ -1409,6 +1692,7 @@ static void sstar_venc_reg_write(SstarVencState *s, hwaddr off, uint32_t v)
 #ifdef SSTAR_VENC_LIBAVCODEC
             venc_drop_ready(s);
 #endif
+            ifado_drop_output(s);
             s->out_valid = 0;
             s->pending = 0;
             s->done = 0;
@@ -1448,8 +1732,20 @@ static void sstar_venc_reg_write(SstarVencState *s, hwaddr off, uint32_t v)
     }
     if (off < CTRL + SLOTS * SLOT_STRIDE && off % SLOT_STRIDE == 0 &&
         (v & SLOT_BUSY) && s->running) {
+        if (s->ifado) {
+            uint32_t prog = s->regs[(off + 8) >> 2];
+
+            s->ticket[off / SLOT_STRIDE] = v & SLOT_HANDSHAKE ?
+                sstar_ifado_scl_ticket((uint64_t)
+                    venc_prog_reg(prog, PROG_SRC_Y) << 4) : 0;
+            if (s->trace) {
+                venc_dump_prog(prog);
+            }
+        }
 #ifdef SSTAR_VENC_LIBAVCODEC
-        venc_submit(s, off / SLOT_STRIDE, v, true);
+        if (!s->ifado) {
+            venc_submit(s, off / SLOT_STRIDE, v, true);
+        }
 #endif
         s->pending |= 1u << (off / SLOT_STRIDE);
         s->due[off / SLOT_STRIDE] = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -1514,7 +1810,9 @@ static void sstar_venc_reset(DeviceState *dev)
 #ifdef SSTAR_VENC_LIBAVCODEC
     venc_drop_ready(s);
 #endif
+    ifado_drop_output(s);
     s->out_valid = 0;
+    memset(s->ticket, 0, sizeof(s->ticket));
     s->pending = s->done = 0;
     s->rq_len = 0;
     timer_del(s->job);
@@ -1558,6 +1856,7 @@ static const Property sstar_venc_props[] = {
     DEFINE_PROP_STRING("dump", SstarVencState, dump),
     DEFINE_PROP_BOOL("trace", SstarVencState, trace, false),
     DEFINE_PROP_BOOL("iford", SstarVencState, iford, false),
+    DEFINE_PROP_BOOL("ifado", SstarVencState, ifado, false),
     DEFINE_PROP_BOOL("cmd-ring", SstarVencState, cmd_ring, false),
 };
 
@@ -1584,7 +1883,7 @@ static int sstar_venc_post_load(void *opaque, int version_id)
 
     venc_drop_ready(s);
     for (n = 0; n < SLOTS; n++) {
-        if (s->pending & (1u << n)) {
+        if (!s->ifado && (s->pending & (1u << n))) {
             venc_submit(s, n, s->regs[(CTRL + n * SLOT_STRIDE) >> 2], false);
         }
     }

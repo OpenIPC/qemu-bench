@@ -47,6 +47,10 @@
  *         never sets on the camera)
  *   0xEE  bit 15 the reader in mono, else two channels interleaved
  *
+ * On Ifado ("rate-sel") the writer has its rate in 0x02 [9:8], 8, 16, 32 or
+ * 48 kHz (HalAudDmaSetRate), and 0xEE bit 14 makes it mono
+ * (HalAudDmaMonoEnable).
+ *
  * Units as the writer's.  An ssc337 playing 8 kHz mono reads 0x1E in
  * 0x90 after a clip and 0x0E while one plays, with a 64 KiB buffer (0x86
  * 0x2000), 0x8A 0 and 0x8C 0x1FD8: RD_UNDERRUN for any level a frame
@@ -134,6 +138,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarBachState, SSTAR_BACH)
 #define RD_FLAGS            (RD_EMPTY | RD_OVERRUN | RD_UNDERRUN)
 #define TEST_CTRL7          R(0xEE)
 #define RD_MONO             (1u << 15)
+#define WR_MONO             (1u << 14)
 #define OUT_RING            (64 * KiB)
 
 struct SstarBachState {
@@ -166,6 +171,7 @@ struct SstarBachState {
     uint32_t unit_shift;        /* log2 of the DMA's address and size unit */
     uint32_t channels;          /* interleaved in the ring: mi_ai takes one */
     bool playback;
+    bool rate_sel;              /* the writer's rate and mode are registers */
     bool trace;
 };
 
@@ -340,6 +346,28 @@ static uint16_t rd_flags(SstarBachState *s)
     return f;
 }
 
+static uint32_t wr_chans(SstarBachState *s)
+{
+    if (s->rate_sel) {
+        return s->regs[TEST_CTRL7] & WR_MONO ? 1 : 2;
+    }
+    return MAX(s->channels, 1);
+}
+
+static uint32_t wr_rate(SstarBachState *s)
+{
+    static const uint32_t rates[4] = { 8000, 16000, 32000, 48000 };
+
+    return s->rate_sel ? rates[(s->regs[SR0_SEL] >> 8) & 3] :
+                         MAX(s->sample_rate, 1);
+}
+
+/* bytes a second */
+static uint32_t wr_byte_rate(SstarBachState *s)
+{
+    return s->rate_sel ? wr_rate(s) * wr_chans(s) * 2 : MAX(s->rate, 1);
+}
+
 static uint64_t bach_base(SstarBachState *s)
 {
     return ((uint64_t)(s->regs[AI_ADDR_HI] & 0x7FFF) << (12 + s->unit_shift)) |
@@ -392,8 +420,8 @@ static void bach_fill(SstarBachState *s, uint32_t n)
         }
         for (i = 0; i < chunk; i += 2) {
             int16_t v = (int16_t)(8000 * sin(2 * M_PI * 1000 *
-                                             (s->sample / MAX(s->channels, 1)) /
-                                             MAX(s->sample_rate, 1)));
+                                             (s->sample / wr_chans(s)) /
+                                             wr_rate(s)));
 
             s->sample++;
             buf[i] = v & 0xFF;
@@ -415,7 +443,7 @@ static void ai_tick(SstarBachState *s, int64_t now)
         return;
     }
     if (s->last) {
-        uint64_t want = (uint64_t)(now - s->last) * s->rate /
+        uint64_t want = (uint64_t)(now - s->last) * wr_byte_rate(s) /
                         NANOSECONDS_PER_SECOND;
         uint64_t n = MIN(want, (uint64_t)(size - s->level)) & ~7ull;
 
@@ -423,7 +451,7 @@ static void ai_tick(SstarBachState *s, int64_t now)
             bach_fill(s, n);
             s->level += n;
             s->last += (int64_t)(n * NANOSECONDS_PER_SECOND /
-                                 MAX(s->rate, 1));
+                                 wr_byte_rate(s));
         }
         if (s->level >= size && want > n) {
             /* full: the microphone drops samples, which is the overrun */
@@ -637,6 +665,7 @@ static const Property sstar_bach_props[] = {
     DEFINE_PROP_UINT32("channels", SstarBachState, channels, 1),
     DEFINE_PROP_BOOL("playback", SstarBachState, playback, false),
     DEFINE_PROP_BOOL("trace", SstarBachState, trace, false),
+    DEFINE_PROP_BOOL("rate-sel", SstarBachState, rate_sel, false),
     DEFINE_AUDIO_PROPERTIES(SstarBachState, audio_be),
 };
 
