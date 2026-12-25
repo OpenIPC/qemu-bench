@@ -60,7 +60,9 @@ struct HisiSmartSensState {
     uint8_t  gain_fine;    /* 0x3E09 at 1x; 0: the SC2336's gain registers */
 
     uint32_t pclk;         /* pixel clock: HTS x VTS / pclk is the frame */
+    uint32_t pclk_20;      /* the same with 0x36E9 = 0x20 (0: no other) */
     uint16_t hts;          /* 0x320C/D at reset (0: none) */
+    uint16_t vts, width, height;    /* 0x320E/F, 0x3208/9, 0x320A/B */
     bool     exp_rows;     /* 0x3E00-02 counts rows, not half rows */
     uint16_t gain_hcg;     /* the SC465SL's gains: its HCG factor, 1/1024 */
     uint8_t reg_801e;  /* SC2336P/SC2337P variant register */
@@ -123,8 +125,10 @@ static void hisi_smartsens_reset_regs(HisiSmartSensState *s)
     s->regs[0x3108 - SS_REG_BASE] = s->id_low;
     s->regs[0x3109 - SS_REG_BASE] = s->disc;
     /* the line length a mode's init table leaves at its reset value */
-    s->regs[0x320C - SS_REG_BASE] = s->hts >> 8;
-    s->regs[0x320D - SS_REG_BASE] = s->hts & 0xFF;
+    stw_be_p(s->regs + 0x320C - SS_REG_BASE, s->hts);
+    stw_be_p(s->regs + 0x320E - SS_REG_BASE, s->vts);
+    stw_be_p(s->regs + 0x3208 - SS_REG_BASE, s->width);
+    stw_be_p(s->regs + 0x320A - SS_REG_BASE, s->height);
     if (s->addr_reg) {
         s->regs[0x3004 - SS_REG_BASE] = s->strap << 1;
     }
@@ -356,10 +360,15 @@ static int64_t smartsens_frame_ns(Object *sensor)
                          s->applied[0x320D - SS_REG_BASE];
     const uint64_t vts = smartsens_vts(s);
 
-    if (!s->pclk || !hts || !vts) {
+    uint32_t pclk = s->pclk;
+
+    if (s->pclk_20 && s->applied[0x36E9 - SS_REG_BASE] == 0x20) {
+        pclk = s->pclk_20;
+    }
+    if (!pclk || !hts || !vts) {
         return 0;
     }
-    return hts * vts * NANOSECONDS_PER_SECOND / s->pclk;
+    return hts * vts * NANOSECONDS_PER_SECOND / pclk;
 }
 
 /*
@@ -567,6 +576,10 @@ static const Property hisi_smartsens_props[] = {
     DEFINE_PROP_UINT32("pclk",   HisiSmartSensState, pclk,    0),
     /* 0x320C/D's reset value, for modes whose init table leaves it: 0
      * for none */
+    DEFINE_PROP_UINT32("pclk-20", HisiSmartSensState, pclk_20, 0),
+    DEFINE_PROP_UINT16("reset-vts", HisiSmartSensState, vts, 0),
+    DEFINE_PROP_UINT16("reset-width", HisiSmartSensState, width, 0),
+    DEFINE_PROP_UINT16("reset-height", HisiSmartSensState, height, 0),
     DEFINE_PROP_UINT16("hts",    HisiSmartSensState, hts,     0),
     /* the exposure registers count whole rows (the SC4336P: its driver
      * bounds them by VTS - 10), not half rows as most parts do */

@@ -41,6 +41,8 @@ typedef struct ImageSensorSpec {
                          * when known:
                          * frame timing */
     uint16_t hts;       /* SMARTSENS: HTS at reset, where a mode leaves it */
+    uint16_t vts, width, height;    /* and the frame length and window */
+    uint32_t pclk_20;   /* SMARTSENS: pixel clock with 0x36E9 = 0x20 */
     bool exp_rows;      /* SMARTSENS: exposure in rows, not half rows */
     uint16_t gain_hcg;  /* SMARTSENS: the SC465SL's gain layout, its HCG
                          * factor in 1/1024 */
@@ -120,8 +122,11 @@ static const ImageSensorSpec image_sensors[] = {
       .exp_rows = true },
     { "sc2336ps1", SMARTSENS, 0x32, 0x9B3A, .pclk = 79200000, .hts = 2200,
       .exp_rows = true },
+    /* SSC373 cameras' driver leaves the timing at reset, 27 MHz in: 1125
+     * rows of 29.629 us */
     { "sc2337p", SMARTSENS, 0x30, 0x9B3A, .pclk = 79200000, .hts = 2200,
-      .exp_rows = true },
+      .exp_rows = true, .vts = 1125, .width = 1920, .height = 1080,
+      .pclk_20 = 74250000 },
     { "sc2337ps1", SMARTSENS, 0x32, 0x9B3A, .pclk = 79200000, .hts = 2200,
       .exp_rows = true },
     /* the SC1346 reads the SC1A4T's ID: AliOS's camera_sc1346 takes it */
@@ -154,7 +159,7 @@ static const ImageSensorSpec image_sensors[] = {
      * HTS is 2800 (0x0af0, which the 2M mode writes) for 30 fps.
      */
     { "sc4336p", SMARTSENS, 0x30, 0x9C42, .pclk = 126000000, .hts = 2800,
-      .exp_rows = true },
+      .exp_rows = true, .vts = 1500, .width = 2560, .height = 1440 },
     /*
      * GK7206 SDK smartsens_sc465sl: 27 MHz in, 2560x1440 12-bit; its 30 fps
      * modes write HTS 0x546 x VTS 0xA6A, so 1350 x 2666 x 30 = 108 Mpixel/s.
@@ -264,7 +269,11 @@ DeviceState *image_sensor_create_at(I2CBus *bus, const char *name,
         qdev_prop_set_uint8(dev, "disc", spec->disc);
         qdev_prop_set_uint8(dev, "gain-fine", spec->gain_fine);
         qdev_prop_set_uint32(dev, "pclk", spec->pclk);
+        qdev_prop_set_uint32(dev, "pclk-20", spec->pclk_20);
         qdev_prop_set_uint16(dev, "hts", spec->hts);
+        qdev_prop_set_uint16(dev, "reset-vts", spec->vts);
+        qdev_prop_set_uint16(dev, "reset-width", spec->width);
+        qdev_prop_set_uint16(dev, "reset-height", spec->height);
         qdev_prop_set_bit(dev, "exp-rows", spec->exp_rows);
         qdev_prop_set_uint16(dev, "gain-hcg", spec->gain_hcg);
         qdev_prop_set_bit(dev, "addr-reg", spec->addr_reg);
