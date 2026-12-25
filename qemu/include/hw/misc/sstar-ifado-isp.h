@@ -25,4 +25,8 @@ bool sstar_ifado_scl_ring(uint64_t miu_y, uint32_t w, uint32_t h,
                           const uint8_t **y, const uint8_t **uv,
                           uint32_t *stride);
 
+/* One plane to w x h bytes; a sample is unit bytes, 2 for interleaved CbCr */
+void sstar_ifado_scale(const uint8_t *in, int stride, int pw, int ph,
+                       uint8_t *out, int w, int h, int unit);
+
 #endif

@@ -285,8 +285,8 @@ static void scl_latch(SstarIfadoIspState *s)
         j->stride = sstar_riu_get(s->riu, p->stride_bank, p->stride) & 0x1FFF;
         j->packed = p->format && !(sstar_riu_get(s->riu, 0x1213, p->format) &
                                    FORMAT_PLANES);
-        if (!j->y || (!j->c && !j->packed) || j->w > SCL_MAX_DIM || j->h > SCL_MAX_DIM ||
-            j->h < 2 || j->stride < j->w) {
+        if (!j->y || (!j->c && !j->packed) || j->w > SCL_MAX_DIM ||
+            j->h > SCL_MAX_DIM || j->h < 2 || j->stride < j->w) {
             qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: port %d %ux%u "
                           "stride %u at 0x%" PRIx64 " 0x%" PRIx64 "\n", i,
                           j->w, j->h, j->stride, j->y, j->c);
@@ -300,8 +300,8 @@ static void scl_latch(SstarIfadoIspState *s)
     }
 }
 
-static void scl_plane(const uint8_t *in, int pw, int ph, uint8_t *out, int w,
-                      int h, int unit)
+void sstar_ifado_scale(const uint8_t *in, int stride, int pw, int ph,
+                       uint8_t *out, int w, int h, int unit)
 {
     g_autofree uint16_t *map = g_new(uint16_t, w);
     int x, y;
@@ -310,7 +310,7 @@ static void scl_plane(const uint8_t *in, int pw, int ph, uint8_t *out, int w,
         map[x] = (x / unit) * (pw / unit) / (w / unit) * unit + x % unit;
     }
     for (y = 0; y < h; y++, out += w) {
-        const uint8_t *line = in + (size_t)(y * ph / h) * pw;
+        const uint8_t *line = in + (size_t)(y * ph / h) * stride;
 
         for (x = 0; x < w; x++) {
             out[x] = line[map[x]];
@@ -368,8 +368,9 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         j->w &= ~1;
         luma = (size_t)j->w * j->h;
         whole = g_malloc0(luma + luma / 2);
-        scl_plane(y, pw, ph, whole, j->w, j->h, 1);
-        scl_plane(uv, pw, ph / 2, whole + luma, j->w, j->h / 2, 2);
+        sstar_ifado_scale(y, pw, pw, ph, whole, j->w, j->h, 1);
+        sstar_ifado_scale(uv, pw, pw, ph / 2, whole + luma, j->w, j->h / 2,
+                          2);
         if (j->packed) {
             g_autofree uint8_t *yuyv = scl_yuyv(whole, j->w, j->h);
 

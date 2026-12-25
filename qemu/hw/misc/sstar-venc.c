@@ -234,6 +234,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define PROG_SRC_C          0x125C
 #define PROG_SRC_PITCH      0x1254      /* chroma << 16 | luma, bytes */
 #define PROG_REF            0x008C      /* 0 in an IDR (Ifado) */
+#define PROG_DOWN_CTRL      0xB048      /* Ifado's second output, NV12 */
+#define DOWN_EN             (1u << 0)
+#define PROG_DOWN_SIZE      0xB078      /* width << 16 | height */
+#define PROG_DOWN_PITCH     0xB07C      /* luma << 16 | chroma, bytes */
+#define PROG_DOWN_Y         0xB080
+#define PROG_DOWN_C         0xB084
 #define SLOT_HANDSHAKE      (1u << 30)  /* the scaler is still writing */
 #define IFORD_PROG_SRC_Y    0x1210      /* frame mode: NV12 in DRAM */
 #define IFORD_PROG_SRC_C    0x1214
@@ -1427,6 +1433,43 @@ static void venc_load(uint64_t ya, uint64_t ca, uint32_t ys, uint32_t cs,
     }
 }
 
+/*
+ * The encoder's scaler writes its source once more, smaller, for a second
+ * channel to encode (_DrvVencCtxSetScdnConfig).
+ */
+static void ifado_down(uint32_t prog, const uint8_t *y, const uint8_t *uv,
+                       int stride, int w, int h)
+{
+    uint32_t size = venc_prog_reg(prog, PROG_DOWN_SIZE);
+    uint32_t pitch = venc_prog_reg(prog, PROG_DOWN_PITCH);
+    int dw = (size >> 16) & 0x3FFE, dh = size & 0x3FFE;
+    uint32_t yto = venc_prog_reg(prog, PROG_DOWN_Y);
+    uint32_t cto = venc_prog_reg(prog, PROG_DOWN_C);
+    g_autofree uint8_t *out = NULL;
+    int i;
+
+    if (!(venc_prog_reg(prog, PROG_DOWN_CTRL) & DOWN_EN)) {
+        return;
+    }
+    if (dw < 16 || dh < 16 || dw > w || dh > h || (pitch >> 16) < dw ||
+        (pitch & 0xFFFF) < dw || !yto || !cto) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-venc: %dx%d scaled down to "
+                      "%dx%d, pitch 0x%08x, at 0x%08x 0x%08x\n", w, h, dw, dh,
+                      pitch, yto, cto);
+        return;
+    }
+    out = g_malloc((size_t)dw * dh * 3 / 2);
+    sstar_ifado_scale(y, stride, w, h, out, dw, dh, 1);
+    sstar_ifado_scale(uv, stride, w, h / 2, out + dw * dh, dw, dh / 2, 2);
+    for (i = 0; i < dh; i++) {
+        venc_mem(yto, (uint64_t)i * (pitch >> 16), out + i * dw, dw, true);
+    }
+    for (i = 0; i < dh / 2; i++) {
+        venc_mem(cto, (uint64_t)i * (pitch & 0xFFFF),
+                 out + (size_t)(dh + i) * dw, dw, true);
+    }
+}
+
 /* Encode slot n's job from its source, with the virtual clock held. */
 static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
 {
@@ -1455,6 +1498,7 @@ static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
     uv = g_malloc(pw * ph / 2);
     cpu_disable_ticks();
     venc_load(ya, ca, ys, cs, w, h, pw, ph, y, uv, true);
+    ifado_down(prog, y, uv, pw, w, h);
 #ifdef SSTAR_VENC_LIBAVCODEC
     {
         SstarVencWork work = {
