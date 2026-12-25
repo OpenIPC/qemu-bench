@@ -788,6 +788,23 @@ ROM). A synthetic ROM does the same: it repeats the ROM's own register writes
 jumps to the IPL QEMU has placed in IMI. `-bios rom.bin` runs a real ROM dump
 instead, which loads the IPL itself through the DID strap, the FSP and BDMA.
 
+On Ifado and infinity6c the synthetic ROM also refuses, with an error, an IPL
+that a chip is expected to refuse:
+
+- its size (+8, 16 bits) must be inside the flash and hold the end mark;
+- the half-word at +0xC must be the CRC-16/MODBUS of `0x10` up to the size;
+- the last four bytes of the size must be `_LPI`.
+
+There is no dump of either ROM. **All three rules are inferred**: every vendor
+IPL seen of the two dies keeps them, three of Ifado and four of infinity6c.
+What a chip has shown is one refusal, `E:CDSPI HDR ERR` on an SSC373 camera
+before any code of the loader ran. That loader had `IPL_`, the size and the
+CRC, but no end mark, and code at `0x10`-`0x1F`, which the vendors' jump over.
+Which of the two the ROM minded is not known, nor whether the flash had been
+written whole. No refusal has been seen on an infinity6c. The content of
+`0x10`-`0x1F` and the 12 zero bytes the vendors have before the mark are not
+checked. The other dies' images are taken with `IPL_` alone.
+
 The IPL brings up the PLLs and the MIU, sizes DRAM by the wrap of the 512 MiB
 window, loads `IPL_CUST`, which unpacks U-Boot (XZ) into DRAM. The NVR's U-Boot
 reads the romfs partition, takes `/boot/uImage` out of the squashfs and boots

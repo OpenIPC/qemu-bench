@@ -61,7 +61,8 @@ warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 Ifado (ssc373, ssc375): chip ID, bond and card detect, the SAR ADC,
 AES against FIPS-197
 and SP 800-38A, SHA-256, the random numbers, an SPI master's transfer, a
-CMDQ list that waits for the scaler; and the camera path: an SC2337P's
+CMDQ list that waits for the scaler, one that waits too long, and the IPLs
+the mask ROM's stand-in refuses; and the camera path: an SC2337P's
 stream-on starts the frames, a scaler port writes one, the 32 x 32 AE grid
 follows the exposure, and the encoder's H.264 and H.265 with its picture
 type, its scaled-down second output and an output buffer that fills up.
@@ -2766,8 +2767,7 @@ def test_iford_storage(qemu, tmp):
         qt.close()
 
     # infinity6c SoC ECC: a decode job copies a sector and its spare
-    i6c = os.path.join(tmp, 'i6c.bin')
-    open(i6c, 'wb').write(img.ljust(0x1000000, b'\xFF'))
+    i6c = i6_image(tmp, 'i6c.bin')
     qt = QTest(qemu, 'ssc377,flash-file=' + i6c, [])
     try:
         nc = lambda n: riu(0x1410, n)
@@ -3227,11 +3227,24 @@ def test_ssc029(qemu, tmp):
         qt.close()
 
 
+def seal_ipl(img, at=0, end=b'_LPI'):
+    """The end mark and the CRC of an image that has its header and size."""
+    size = struct.unpack_from('<H', img, at + 8)[0]
+    img[at + size - 4:at + size] = end
+    crc = 0xFFFF
+    for b in img[at + 0x10:at + size]:
+        crc ^= b
+        for _ in range(8):
+            crc = crc >> 1 ^ (0xA001 if crc & 1 else 0)
+    struct.pack_into('<H', img, at + 12, crc)
+
+
 def i6_image(tmp, name):
     path = os.path.join(tmp, name)
     img = bytearray(b'\xFF' * 0x1000000)
     img[0:12] = b'\x06\x00\x00\xEAIPL_' + struct.pack('<I', 0x200)
     img[0x1234:0x1238] = b'NOR!'
+    seal_ipl(img)
     open(path, 'wb').write(img)
     return path
 
@@ -4379,6 +4392,34 @@ def test_ifado_cmdq_timeout(qemu, tmp):
               qt.readw(cq + 0x44 * 4), 0x100)
     finally:
         qt.close()
+
+
+def test_ipl_seal(qemu, tmp):
+    print('Mask ROM: which IPL it refuses, by the die')
+    good = bytearray(b'\x06\x00\x00\xEAIPL_' + struct.pack('<I', 0x200) +
+                     bytes(0x1F4)).ljust(0x1000000, b'\xFF')
+    seal_ipl(good)
+    crc, mark, cut = bytearray(good), bytearray(good), bytearray(good)
+    crc[0x40] ^= 1
+    seal_ipl(mark, end=bytes(4))
+    cut[8:10] = b'\x10\x00'
+    images = ((good, None), (crc, b"IPL's CRC is"), (mark, b'"_LPI"'),
+              (cut, b'IPL size 0x10'))
+    path = os.path.join(tmp, 'seal.bin')
+    for machine, strict in (('ssc373', True), ('ssc375', True),
+                            ('ssc377', True), ('ssc338q', False),
+                            ('ssc029', False)):
+        got = []
+        for img, says in images:
+            open(path, 'wb').write(img)
+            r = subprocess.run(
+                [qemu, '-M', machine + ',flash-file=' + path, '-machine',
+                 'accel=qtest', '-display', 'none', '-monitor', 'stdio'],
+                input=b'quit\n', stderr=subprocess.PIPE,
+                stdout=subprocess.DEVNULL, timeout=60)
+            got.append(says in r.stderr if r.returncode else 'starts')
+        check(machine + ': an IPL that is good, damaged, unmarked, empty',
+              got, ['starts'] + [True if strict else 'starts'] * 3)
 
 
 def test_ifado_media(qemu, tmp):
@@ -6503,6 +6544,7 @@ def main():
     test_ssc339g(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ifado_cmdq_timeout(args.qemu, tmp)
+    test_ipl_seal(args.qemu, tmp)
     test_ifado_media(args.qemu, tmp)
     test_guest_limits(args.qemu, tmp)
     test_i6_stats_audio(args.qemu, tmp)

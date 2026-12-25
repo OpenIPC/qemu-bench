@@ -1072,7 +1072,9 @@ static const MemoryRegionOps ss_smpctrl_ops = {
  * ROM copies to IMI):
  *
  *   +0x00  branch over the header      +0x04  "IPL_"
- *   +0x08  image size (16 bits)        +0x0C  checksum
+ *   +0x08  image size (16 bits)        +0x0C  CRC-16 of the rest, reflected
+ *                                             0x8005 from 0xFFFF
+ *   last 4 bytes of the size: "_LPI"
  *
  * The mask ROM checks the magic through the XIU window, copies the
  * image into IMI at 0xA0000000 with BDMA and enters it there, the stack
@@ -1081,6 +1083,7 @@ static const MemoryRegionOps ss_smpctrl_ops = {
  * which unpacks U-Boot.
  */
 #define SS_IPL_MAGIC        0x5F4C5049      /* "IPL_" */
+#define SS_IPL_END          0x49504C5F      /* "_LPI" */
 #define SS_IPL_STACK        0xA000D000
 
 /*
@@ -1285,8 +1288,37 @@ static uint8_t *ss_nand_find_ipl(const uint8_t *img, gsize len,
     return NULL;
 }
 
+/* What a chip refuses with "E:CDSPI HDR ERR", inferred: docs/sigmastar.md */
+static bool ss_ipl_sealed(const uint8_t *ipl, uint32_t size, const char *path)
+{
+    uint16_t want = lduw_le_p(ipl + 0x0C), crc = 0xFFFF;
+    uint32_t i, end;
+    int bit;
+
+    for (i = 0x10; i < size; i++) {
+        crc ^= ipl[i];
+        for (bit = 0; bit < 8; bit++) {
+            crc = crc & 1 ? crc >> 1 ^ 0xA001 : crc >> 1;
+        }
+    }
+    if (crc != want) {
+        error_report("sigmastar: %s: the IPL's CRC is 0x%04x, its header says "
+                     "0x%04x: a chip would refuse it", path, crc,
+                     want);
+        return false;
+    }
+    end = ldl_le_p(ipl + size - 4);
+    if (end != SS_IPL_END) {
+        error_report("sigmastar: %s: the IPL's 0x%x bytes end in 0x%08x, not "
+                     "in \"_LPI\": a chip would refuse it", path,
+                     size, end);
+        return false;
+    }
+    return true;
+}
+
 static bool ss_boot_rom_setup(const uint8_t *img, gsize len, const char *path,
-                              uint32_t ipl_offset, bool monitor)
+                              uint32_t ipl_offset, bool monitor, bool sealed)
 {
     GArray *rom = g_array_new(false, false, sizeof(uint32_t));
     const uint32_t end[3] = { 0, 0, SS_IMI_BASE };
@@ -1307,9 +1339,12 @@ static bool ss_boot_rom_setup(const uint8_t *img, gsize len, const char *path,
         return false;
     }
     size = lduw_le_p(img + 8);
-    if (size < 0x10 || size > len) {
+    if (size < (sealed ? 0x14 : 0x10) || size > len) {
         error_report("sigmastar: %s: IPL size 0x%x does not fit IMI",
                      path, size);
+        return false;
+    }
+    if (sealed && !ss_ipl_sealed(img, size, path)) {
         return false;
     }
     /*
@@ -1598,6 +1633,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     const SsSniForm *sni;
     const int ncpus = MIN(machine->smp.cpus, c->num_cpus);
     const uint16_t bond = sms->bond_set ? sms->bond : c->bond;
+    const bool sealed = c->die == SS_DIE_IFADO || c->die == SS_DIE_INFINITY6C;
     /* vendor halSERFLASH.c: only the QFN88 has the flash on the PM FSP */
     const bool nonpm_fsp = c->die == SS_DIE_INFINITY6E && (bond & 0x30);
 
@@ -3226,11 +3262,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             exit(1);
         }
         if (!ss_boot_rom_setup(ipl, ipl_len, sms->flash_file, 0,
-                               ss_gicv3(c))) {
+                               ss_gicv3(c), sealed)) {
             exit(1);
         }
     } else if (img && !ss_boot_rom_setup(img, img_len, sms->flash_file,
-                                         c->ipl_offset, ss_gicv3(c))) {
+                                         c->ipl_offset, ss_gicv3(c),
+                                         sealed)) {
         exit(1);
     }
 }
