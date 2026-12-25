@@ -280,6 +280,7 @@ controller, which `spinand.c` (kernel and U-Boot) switches to NAND mode:
 | Part               | `flash-jedec` | Data only | With OOB | OOB |
 |--------------------|---------------|-----------|----------|-----|
 | FORESEE F35SQA512M | `0xCD7000`    | 64 MiB    | 66 MiB   | 64  |
+| Winbond W25N512GV  | `0xEFAA20`    | 64 MiB    | 66 MiB   | 64  |
 | Winbond W25N01GV   | `0xEFAA21`    | 128 MiB   | 132 MiB  | 64  |
 | Winbond W25N02KV   | `0xEFAA22`    | 256 MiB   | 264 MiB  | 64  |
 
@@ -967,6 +968,36 @@ flash offset `0x1F80000`, the same file offset in an image of the data
 alone. In an image with the OOB every 2 KiB page takes 2112 bytes, so
 `para` is the `0x420000` bytes at file offset `0x207C000`, its OOB
 included.
+
+## Reolink E1 Pro (`board=reolink-e1-pro`)
+
+`-M nt98566,board=reolink-e1-pro` is the Reolink E1 Pro
+(IPC_NT1NA45MP, SD5566_V3). It sets `sensor=gc5603`, `ptz=ms32006` and
+`lens=none` (an explicit `sensor=`, `ptz=` or `lens=`, `none` included,
+overrides them). The default is `board=none`, and only nt98566 has the
+option. The board has a 64 MiB W25N512GV SPI NAND, so pass
+`flash-jedec=0xEFAA20` with a 64 MiB flash image (a 64 MiB image without
+it picks the FORESEE part first), and `-m 128M` for its 128 MB DDR3.
+
+`sensor=gc5603` puts a GalaxyCore GC5603 at 0x31 (0x62 8-bit) on I2C 0,
+the sensor of the E1 Pro. It answers with chip ID 0x5603 at 0x3F0/0x3F1
+and has one linear 2960x1668 (2880x1616 active) 30 fps MIPI 2-lane mode,
+24 MHz MCLK and a 168 MHz pixel clock. The OpenIPC driver for it is
+OpenIPC/opennovatek#45 (the sensor is not in the vendor SDK).
+
+`-device aic8800-wifi` is the AIC8800D80 USB Wi-Fi module of the E1 Pro
+(VID 0xA69C, loader PID 0x8D80). It models the two stages of the OpenIPC
+driver: the loader receives the firmware block writes (DBG_MEM_*_REQ over
+bulk OUT, each acked over bulk IN) and re-enumerates as PID 0x8D81, the
+main driver's device, which answers the LMAC init messages the driver
+sends (MM_VERSION_CFM, MM_GET_MAC_ADDR_CFM, MM_SET_STACK_START_CFM,
+MM_ADD_IF_CFM, MM_START_CFM), SCANU_START_REQ with two scan results
+(SCANU_RESULT_IND carrying beacons for OpenIPC-Test on 2412 MHz and
+OpenIPC-Test5 on 5180 MHz) and SM_CONNECT_REQ
+with SM_CONNECT_CFM and SM_CONNECT_IND, enough for wpa_supplicant (wext)
+to scan and associate. It needs the aic8800 driver built against the
+kernel's own cfg80211: the release modules' struct wiphy layout differs
+from the kernel config's CONFIG_CFG80211_WEXT.
 
 ## Pan / tilt and the IR-cut filter (`ptz=ms32006`)
 

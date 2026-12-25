@@ -101,6 +101,7 @@
 #define NVT_S_GPIO(n)       (0x40 + (n))    /* nvt-gpio.h S_GPIO() */
 #define NVT_DSI_GPIO(n)     (0xE0 + (n))    /* nvt-gpio.h DSI_GPIO() */
 #define NVT_BOARD_E340      "reolink-ipc-566sd664m5mp"
+#define NVT_BOARD_E1PRO     "reolink-e1-pro"
 /* CLK_EN0 bit 2, the SIE MCLK gate (na51089-clk.c "f0c00000.siemck") */
 #define NVT_CG_SIEMCLK      2
 #define NVT_IRQ_ARB         33
@@ -1874,9 +1875,20 @@ static void novatek_common_init(MachineState *machine, const NvtSoCConfig *c)
         if (!nms->lens) {
             nms->lens = g_strdup("an41908");
         }
+    } else if (nms->board && !strcmp(nms->board, NVT_BOARD_E1PRO)) {
+        /* An explicit sensor=, ptz= or lens=, none included, still wins. */
+        if (!nms->sensor) {
+            nms->sensor = g_strdup("gc5603");
+        }
+        if (!nms->ptz) {
+            nms->ptz = g_strdup("ms32006");
+        }
+        if (!nms->lens) {
+            nms->lens = g_strdup("none");
+        }
     } else if (nms->board && strcmp(nms->board, "none")) {
-        error_report("novatek: board=%s: %s or none", nms->board,
-                     NVT_BOARD_E340);
+        error_report("novatek: board=%s: %s, %s or none", nms->board,
+                     NVT_BOARD_E340, NVT_BOARD_E1PRO);
         exit(1);
     }
     /*
@@ -2472,7 +2484,8 @@ static void nvt_machine_add_board(ObjectClass *oc)
     object_class_property_set_description(oc, "board",
         "Camera board (none, " NVT_BOARD_E340 ": the Reolink E340, its "
         "reset key released, sensor=os05a10, ptz=ms32006 and "
-        "lens=an41908); default none");
+        "lens=an41908; " NVT_BOARD_E1PRO ": the Reolink E1 Pro, "
+        "sensor=gc5603, ptz=ms32006, no lens); default none");
 }
 
 static char *nvt_machine_get_lens(Object *obj, Error **errp)

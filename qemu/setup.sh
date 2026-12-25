@@ -55,6 +55,7 @@ cp qemu/hw/misc/xm-jpeg.c qemu/hw/misc/jpeg-enc.c qemu/hw/misc/jpeg-enc.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-audio.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/usb/atbm-wifi.c          "$QEMU_DIR/hw/usb/"
+cp qemu/hw/usb/nvt-aic8800-wifi.c    "$QEMU_DIR/hw/usb/"
 cp qemu/hw/misc/xm-hevc.c qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h \
    qemu/hw/misc/hevc-enc-inter.c.inc \
                                     "$QEMU_DIR/hw/misc/"
@@ -667,6 +668,12 @@ for cfg in XIONGMAI INGENIC; do
         echo "  hw/usb/meson.build: added atbm-wifi.c for $cfg"
     fi
 done
+# the USB AIC8800 dongle: Novatek NT9856x boards (the Reolink E1 Pro)
+if ! grep -q nvt-aic8800-wifi "$QEMU_DIR/hw/usb/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('nvt-aic8800-wifi.c'))" \
+        >> "$QEMU_DIR/hw/usb/meson.build"
+    echo "  hw/usb/meson.build: added nvt-aic8800-wifi.c"
+fi
 if ! grep -q jpeg-enc "$QEMU_DIR/hw/misc/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('jpeg-enc.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
