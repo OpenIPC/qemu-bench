@@ -256,27 +256,51 @@ static void put_yuv(const SstarNv12 *p, uint32_t x, uint32_t y,
     }
 }
 
+static const struct {
+    uint32_t cover_bank, cover, bank, reg;
+} scl_osd[] = {
+    { 0x122D, 0x08, BANK_SCL_GOP, 0x60 },
+    { 0x122D, 0x48, BANK_SCL_GOP, 0x64 },
+    { 0x123D, 0x08, BANK_SCL_GOP2, 0x10 },
+};
+
+static bool scl_gop_on(SstarGopState *s, int port)
+{
+    return (sstar_riu_get(s->riu, scl_osd[port].bank, scl_osd[port].reg) & 1) &&
+           (sstar_riu_get(s->riu, BANK_SCL_GOP, 0x6C) & 3) == port;
+}
+
+bool sstar_gop_scl_on(int port)
+{
+    SstarGopState *s = gops[GOP_SCL];
+    int n;
+
+    if (!s || port >= ARRAY_SIZE(scl_osd)) {
+        return false;
+    }
+    for (n = 0; n < 4; n++) {
+        if (sstar_riu_get(s->riu, scl_osd[port].cover_bank,
+                          scl_osd[port].cover + n * 8) & 1) {
+            return true;
+        }
+    }
+    return scl_gop_on(s, port);
+}
+
 void sstar_gop_scl(int port, const SstarNv12 *p)
 {
-    static const struct { uint32_t bank, reg; } covers[] = {
-        { 0x122D, 0x08 }, { 0x122D, 0x48 }, { 0x123D, 0x08 },
-    };
-    static const struct { uint32_t bank, reg; } on[] = {
-        { BANK_SCL_GOP, 0x60 }, { BANK_SCL_GOP, 0x64 },
-        { BANK_SCL_GOP2, 0x10 },
-    };
     SstarGopState *s = gops[GOP_SCL];
     uint16_t r[7];
     uint32_t x, y;
     int n, i;
 
-    if (!s || port >= ARRAY_SIZE(on)) {
+    if (!s || port >= ARRAY_SIZE(scl_osd)) {
         return;
     }
     for (n = 0; n < 4; n++) {
         for (i = 0; i < ARRAY_SIZE(r); i++) {
-            r[i] = sstar_riu_get(s->riu, covers[port].bank,
-                                 covers[port].reg + n * 8 + i);
+            r[i] = sstar_riu_get(s->riu, scl_osd[port].cover_bank,
+                                 scl_osd[port].cover + n * 8 + i);
         }
         if (r[0] & 1) {
             const uint8_t yuv[] = { r[5] >> 8, r[6], r[5] };
@@ -288,8 +312,7 @@ void sstar_gop_scl(int port, const SstarNv12 *p)
             }
         }
     }
-    if ((sstar_riu_get(s->riu, on[port].bank, on[port].reg) & 1) &&
-        (sstar_riu_get(s->riu, BANK_SCL_GOP, 0x6C) & 3) == port) {
+    if (scl_gop_on(s, port)) {
         gop_blend(s, p);
     }
 }

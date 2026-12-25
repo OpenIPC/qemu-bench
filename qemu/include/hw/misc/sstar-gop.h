@@ -18,6 +18,7 @@ typedef struct SstarNv12 {
 
 /* The regions on an output port of the scaler: covers, then the GOP */
 void sstar_gop_scl(int port, const SstarNv12 *pic);
+bool sstar_gop_scl_on(int port);
 
 /* The regions on a picture the encoder codes, once per trigger */
 void sstar_gop_venc(const SstarNv12 *pic);

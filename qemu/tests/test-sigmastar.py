@@ -4370,6 +4370,143 @@ def test_ifado_media(qemu, tmp):
                   pk[yc::2] == luma and
                   (c[0::2], c[1::2]) == (nv12[uv::2], nv12[1 - uv::2]), True)
 
+        # the raw picture's engine
+        raw, wr = riu(0x1358, 0), 0x1900000
+        for reg, v in ((3, 1080), (4, 240), (5, 480), (6, wr >> 4 & 0xFFFF),
+                       (7, wr >> 20), (0, 1)):
+            qt.writew(raw + reg * 4, v)
+        qt.writew(riu(0x1350, 0x56), 3)
+        qt.step(100 * 1000000)
+        qt.writew(raw, 0)
+
+        def samples(y):
+            return struct.unpack('<1920H', b64read(qt, DRAM + wr + y * 3840,
+                                                   3840))
+
+        even, odd = samples(400), samples(401)
+        check('raw picture: 12 bits at the top of 16',
+              max(even) > 0x1000 and not any(v & 15 for v in even + odd), True)
+        check('raw picture: rows of B G and of G R',
+              even[0::2] != even[1::2] and even[1::2] != odd[1::2], True)
+        qt.step(100 * 1000000)
+        qt.writel(DRAM + wr, 0xAAAAAAAA)
+        qt.step(100 * 1000000)
+        check('raw picture: none while off', qt.readl(DRAM + wr), 0xAAAAAAAA)
+
+        # crops: a port's part of the stream is the same picture's part
+        crop = riu(0x1219, 0)
+
+        def frame(w, h, *regs):
+            port0(w, h)
+            for a, v in regs:
+                qt.writew(a, v)
+            qt.step(100 * 1000000)
+            return [b64read(qt, DRAM + ya + y * w, w) for y in (0, h // 2)]
+
+        def window(base, on, x, w, y, h):
+            return [(crop + (base + i) * 4, v) for i, v in
+                    enumerate((on, 1920, 1080, x, w, y, h))]
+
+        whole = frame(960, 540)
+        part = frame(480, 270, *window(0, 1, 960, 960, 0, 540))
+        check('SCL: port 0 crops', part[0] == whole[0][480:] and
+              part[1] != whole[1][480:], True)
+        check('SCL: and does not when off', frame(
+              960, 540, *window(0, 0, 960, 960, 0, 540)) == whole, True)
+
+        # the DIP, port 2's scaler: the stream, then memory to memory
+        dtop, dip, dsc = riu(0x123A, 0), riu(0x123B, 0), riu(0x123C, 0)
+        dy, dc = 0x1480000, 0x14C0000
+
+        def dip_out(w, h, fmt=0x30):
+            for reg, v in ((0x01, fmt), (0x10, dy >> 4 & 0xFFFF),
+                           (0x11, dy >> 20), (0x20, dc >> 4 & 0xFFFF),
+                           (0x21, dc >> 20), (0x1F, w + 15 & ~15), (0x2F, h),
+                           (0x3F, w + 15 & ~15)):
+                qt.writew(dip + reg * 4, v)
+            qt.writew(dsc + 0x24 * 4, w)
+
+        qt.writew(scl + 3 * 4, 0x8000)
+        qt.writew(dtop + 0x7C * 4, 0x8000)
+        dip_out(960, 540)
+        qt.writew(dtop + 0x33 * 4, 1)
+        qt.step(100 * 1000000)
+        check("DIP: the ISP's stream", b64read(qt, DRAM + dy, 960) == whole[0],
+              True)
+        check('DIP: its output disarms', qt.readw(dtop + 0x33 * 4), 0)
+        for i, v in enumerate((3, 961, 1920, 541, 1080)):
+            qt.writew(dtop + (0x60 + i) * 4, v)
+        dip_out(480, 270)
+        qt.writew(dtop + 0x33 * 4, 1)
+        qt.step(100 * 1000000)
+        check('DIP: cropped', b64read(qt, DRAM + dy, 480) == whole[1][480:],
+              True)
+        for i, v in enumerate((3, 1, 960, 1, 540)):
+            qt.writew(dtop + (0x60 + i) * 4, v)
+        for a, v in window(8, 1, 960, 960, 540, 540):
+            qt.writew(a, v)
+        qt.writew(riu(0x1211, 0x22), 960)
+        qt.writew(riu(0x1211, 0x23), 540)
+        qt.writew(scl + 3 * 4, 0)
+        qt.writel(DRAM + dy, 0)
+        qt.writew(dtop + 0x33 * 4, 1)
+        qt.step(100 * 1000000)
+        check('DIP: cropped before it, in two levels',
+              b64read(qt, DRAM + dy, 480) == whole[1][480:], True)
+        qt.writew(scl + 3 * 4, 0x8000)
+        qt.writew(dtop + 0x60 * 4, 0)
+        qt.writew(dtop + 0x7C * 4, 0)
+        qt.writew(dtop + 0x33 * 4, 1)
+        qt.step(100 * 1000000)
+        check('DIP: no stream with the input at memory',
+              qt.readw(dtop + 0x33 * 4), 1)
+        qt.writew(dtop + 0x33 * 4, 0)
+
+        src = 0x1500000
+        for i in range(0, 64 * 48, 4):
+            qt.writel(DRAM + src + i, (i * 0x01010101 + 0x03020100) & 0x7F7F7F7F)
+
+        def memory(w, h, fmt, *regs):
+            qt.writew(dip + 0x59 * 4, 1)
+            qt.writew(dip + 0x69 * 4, 1)
+            for reg, v in ((0x7D, 0xC0), (0x78, src >> 4 & 0xFFFF),
+                           (0x79, src >> 20),
+                           (0x7A, src + 64 * 32 >> 4 & 0xFFFF),
+                           (0x7B, src + 64 * 32 >> 20), (0x27, 64), (0x37, 32),
+                           (0x74, 64), (0x02, 0), (0x0B, 0)) + regs:
+                qt.writew(dip + reg * 4, v)
+            dip_out(w, h, fmt)
+            qt.writew(dtop + 0x33 * 4, 1)
+            qt.writew(dip + 0x7C * 4, 0x8000)
+            qt.step(10 * 1000000)
+            return qt.readw(dip + 0x5A * 4) & 1
+
+        line = b64read(qt, DRAM + src, 64)
+        uv = b64read(qt, DRAM + src + 64 * 32, 64)
+        qt.writew(dip + 0x58 * 4, 0xFE)
+        check('DIP: memory to memory, done', memory(64, 32, 0x30), 1)
+        check('DIP: on SPI 95', intc_raw(qt, 63), 1)
+        check("DIP: the queue's flag", qt.readw(dip + 0x6A * 4) & 1, 1)
+        qt.writew(dip + 0x59 * 4, 1)
+        check("DIP: the CPU's clear", intc_raw(qt, 63), 0)
+        check('DIP: leaves the other flag', qt.readw(dip + 0x6A * 4) & 1, 1)
+        check('DIP: the picture', b64read(qt, DRAM + dy, 64) == line and
+              b64read(qt, DRAM + dc, 64) == uv, True)
+        memory(56, 32, 0x30)
+        check('DIP: a width of 56 is not stretched to 64',
+              b64read(qt, DRAM + dy, 56) ==
+              bytes(line[x * 64 // 56] for x in range(56)), True)
+        memory(64, 32, 0x30, (0x0B, 0x200))
+        check('DIP: a mirror swaps the chroma pair as well',
+              b64read(qt, DRAM + dc, 64) == uv[::-1], True)
+        memory(64, 32, 0x30, (0x0B, 0x200), (0x02, 0x4000))
+        check('DIP: until told to swap it back',
+              b64read(qt, DRAM + dc, 2) == uv[62:], True)
+        memory(64, 32, 0)
+        got = b64read(qt, DRAM + dy, 128)
+        check('DIP: to YUYV', got[0::2] == line and got[1::2] == uv, True)
+        qt.writew(dtop + 0x7C * 4, 0x8000)
+
         # OSD: a 16 x 8 window of a palette format, and a cover beside it
         canvas = 0x1180000
         for i in range(32):

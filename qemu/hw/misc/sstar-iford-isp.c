@@ -989,6 +989,18 @@ void sstar_iford_isp_view(Object *isp, int view, const uint8_t **y,
     *h = s->h / 2;
 }
 
+void sstar_iford_isp_bayer(Object *isp, const uint16_t **bayer, int *w, int *h)
+{
+    SstarIfordIspState *s = SSTAR_IFORD_ISP(isp);
+
+    if (!s->refl) {
+        isp_frame(s);
+    }
+    *bayer = s->bayer;
+    *w = s->w;
+    *h = s->h;
+}
+
 static void isp_frame_in(void *opaque, int n, int level)
 {
     SstarIfordIspState *s = opaque;

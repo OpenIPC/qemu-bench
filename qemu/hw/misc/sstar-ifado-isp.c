@@ -15,6 +15,7 @@
 #include "hw/irq.h"
 #include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-ifado-isp.h"
+#include "hw/misc/sstar-i6e-divp.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/qdev-properties.h"
@@ -153,8 +154,32 @@ static const SclPortRegs scl_ports[SCL_PORTS] = {
 #define   FMT_PACKED    BIT(7)
 #define BANK_WDMA_CROP  0x133E
 #define R_WDMA_CROP     0x50        /* enable, first and last x, y */
+/*
+ * The raw picture's engine: bank 0x1358 laid out like the one above, but
+ * its width counts four samples; 0x1350 r56 has the precision, 3 for 16
+ * bits, with the sensor's 12 at the top. No event of its own.
+ */
+#define BANK_RAW        0x1358
+#define BANK_RAW_FMT    0x1350
+#define R_RAW_PRECISION 0x56
+#define   RAW_16        0x0003
 #define R_WDMA_DONE     0x5D
 #define   WDMA_DONE     0x8000
+
+/* Bank 0x1219: enable, the input's w and h, then x, w, y, h */
+#define BANK_SCL_CROP   0x1219
+#define R_CROP_PORT0    0x00
+#define R_CROP_TWO_LEVEL 0x08
+#define R_CROP_PORT1    0x10
+#define R_SCL_ROUTE     0x03        /* bank 0x1218 */
+#define   ROUTE_ONE_LEVEL 0x8000    /* 0: port 1's scaler feeds port 2 */
+#define BANK_HVSP1      0x1211
+#define R_HVSP1_OUT     0x22        /* w, h */
+#define PORT_DIP        2
+#define R_DIP_INPUT     0x7C        /* bank 0x123A */
+#define   DIP_INPUT_ISP 0x8000
+#define R_DIP_FORMAT    0x01        /* bank 0x123B */
+#define   DIP_NV12      0x30
 
 typedef struct SclJob {
     uint64_t y, c;
@@ -162,6 +187,7 @@ typedef struct SclJob {
     uint64_t y_end, c_end;      /* a ring's last byte, 0 for a whole picture */
     uint32_t y_ring, c_ring;
     bool packed;
+    SstarSclCrop crop;
 } SclJob;
 
 typedef struct SclRing {
@@ -192,7 +218,7 @@ struct SstarIfadoIspState {
     uint32_t lines;
     uint32_t width;
     uint32_t frames;
-    bool vif_frame, busy, armed, wdma;
+    bool vif_frame, busy, armed, wdma, raw;
     SclJob job[SCL_PORTS];
     SclRing ring[SCL_PORTS];
     uint32_t written[SCL_PORTS];
@@ -297,6 +323,55 @@ static void scl_latch_ring(SstarIfadoIspState *s, SclJob *j, int port)
     }
 }
 
+static void scl_crop(SstarIfadoIspState *s, SstarSclCrop *c, int base)
+{
+    int v[7], i;
+
+    for (i = 0; i < ARRAY_SIZE(v); i++) {
+        v[i] = sstar_riu_get(s->riu, BANK_SCL_CROP, base + i) & 0x1FFF;
+    }
+    if (!(v[0] & 1)) {
+        return;
+    }
+    if (!v[4] || !v[6] || v[3] + v[4] > v[1] || v[5] + v[6] > v[2]) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: crop %dx%d at %d,%d "
+                      "of %dx%d\n", v[4], v[6], v[3], v[5], v[1], v[2]);
+        return;
+    }
+    *c = (SstarSclCrop) { v[1], v[2], v[3], v[5], v[4], v[6] };
+}
+
+/*
+ * The part of the ISP's stream a port scales.  In the two-level mode port
+ * 1's scaler shrinks the stream first and port 2 crops what is left.
+ */
+static void scl_latch_crop(SstarIfadoIspState *s, SstarSclCrop *c, int port)
+{
+    bool one_level = s->scl[R_SCL_ROUTE] & ROUTE_ONE_LEVEL;
+
+    *c = (SstarSclCrop) { s->width, s->lines, 0, 0, s->width, s->lines };
+    if (port == 0) {
+        scl_crop(s, c, R_CROP_PORT0);
+    } else if (port == 1 && one_level) {
+        scl_crop(s, c, R_CROP_PORT1);
+    } else if (!one_level) {
+        scl_crop(s, c, R_CROP_TWO_LEVEL);
+    }
+    if (port == PORT_DIP && !one_level) {
+        int w = sstar_riu_get(s->riu, BANK_HVSP1, R_HVSP1_OUT) & 0x1FFF;
+        int h = sstar_riu_get(s->riu, BANK_HVSP1, R_HVSP1_OUT + 1) & 0xFFF;
+
+        if (w && h) {
+            c->x = (int64_t)c->x * w / c->cw;
+            c->w = (int64_t)c->w * w / c->cw;
+            c->y = (int64_t)c->y * h / c->ch;
+            c->h = (int64_t)c->h * h / c->ch;
+            c->cw = w;
+            c->ch = h;
+        }
+    }
+}
+
 static void scl_latch(SstarIfadoIspState *s)
 {
     int i;
@@ -307,7 +382,9 @@ static void scl_latch(SstarIfadoIspState *s)
         SclJob *j = &s->job[i];
 
         j->w = 0;
-        if (!(arm & p->arm_bit)) {
+        if (!(arm & p->arm_bit) ||
+            (i == PORT_DIP && !(sstar_riu_get(s->riu, p->arm_bank, R_DIP_INPUT) &
+                                DIP_INPUT_ISP))) {
             continue;
         }
         sstar_riu_set(s->riu, p->arm_bank, p->arm, arm & ~p->arm_bit);
@@ -318,6 +395,12 @@ static void scl_latch(SstarIfadoIspState *s)
         j->stride = sstar_riu_get(s->riu, p->stride_bank, p->stride) & 0x1FFF;
         j->packed = p->format && !(sstar_riu_get(s->riu, 0x1213, p->format) &
                                    FORMAT_PLANES);
+        if (i == PORT_DIP) {
+            j->packed = (sstar_riu_get(s->riu, p->addr_bank, R_DIP_FORMAT) &
+                         DIP_NV12) != DIP_NV12;
+            sstar_divp_latch();
+        }
+        scl_latch_crop(s, &j->crop, i);
         if (!j->y || (!j->c && !j->packed) || j->w > SCL_MAX_DIM ||
             j->h > SCL_MAX_DIM || j->h < 2 || j->stride < j->w) {
             qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: port %d %ux%u "
@@ -344,6 +427,27 @@ void sstar_ifado_scale(const uint8_t *in, int stride, int pw, int ph,
     }
     for (y = 0; y < h; y++, out += w) {
         const uint8_t *line = in + (size_t)(y * ph / h) * stride;
+
+        for (x = 0; x < w; x++) {
+            out[x] = line[map[x]];
+        }
+    }
+}
+
+static void scl_sample(const uint8_t *in, int pw, int ph,
+                       const SstarSclCrop *c, uint8_t *out, int w, int h,
+                       int unit)
+{
+    g_autofree uint16_t *map = g_new(uint16_t, w);
+    int x, y;
+
+    for (x = 0; x < w; x++) {
+        map[x] = ((int64_t)c->x * w + (int64_t)(x / unit * unit) * c->cw) *
+                 (pw / unit) / ((int64_t)w * c->w) * unit + x % unit;
+    }
+    for (y = 0; y < h; y++, out += w) {
+        const uint8_t *line = in + ((int64_t)c->y * h + (int64_t)y * c->ch) *
+                                   ph / ((int64_t)h * c->h) * pw;
 
         for (x = 0; x < w; x++) {
             out[x] = line[map[x]];
@@ -398,12 +502,15 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         if (!j->w) {
             continue;
         }
+        if (i == PORT_DIP) {
+            sstar_divp_stream(y, uv, pw, ph, &j->crop);
+            goto written;
+        }
         j->w &= ~1;
         luma = (size_t)j->w * j->h;
         whole = g_malloc0(luma + luma / 2);
-        sstar_ifado_scale(y, pw, pw, ph, whole, j->w, j->h, 1);
-        sstar_ifado_scale(uv, pw, pw, ph / 2, whole + luma, j->w, j->h / 2,
-                          2);
+        scl_sample(y, pw, ph, &j->crop, whole, j->w, j->h, 1);
+        scl_sample(uv, pw, ph / 2, &j->crop, whole + luma, j->w, j->h / 2, 2);
         sstar_gop_scl(i, &(SstarNv12) { whole, whole + luma, j->w, j->w,
                                         j->w, j->h });
         if (j->packed) {
@@ -426,6 +533,7 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         if (i == 0) {
             sstar_riu_set(s->riu, 0x1215, R_OUT_LINES, j->h);
         }
+written:
         if (s->trace) {
             qemu_log("sstar-ifado-isp: frame %u port %d %ux%u at 0x%" PRIx64
                      "\n", s->frames, i, j->w, j->h, j->y);
@@ -440,6 +548,7 @@ static void wdma_latch(SstarIfadoIspState *s)
 {
     int p;
 
+    s->raw = sstar_riu_get(s->riu, BANK_RAW, 0) & 1;
     s->wdma = false;
     for (p = 0; p < 2; p++) {
         uint16_t ctrl = sstar_riu_get(s->riu, BANK_WDMA, R_WDMA_CTRL(p));
@@ -530,6 +639,51 @@ static void wdma_write(SstarIfadoIspState *s)
     s->isp[R_WDMA_DONE] |= WDMA_DONE;
 }
 
+static void raw_write(SstarIfadoIspState *s)
+{
+    uint64_t to = ((uint64_t)sstar_riu_get(s->riu, BANK_RAW,
+                                           R_WDMA_ADDR + 1) << 16 |
+                   sstar_riu_get(s->riu, BANK_RAW, R_WDMA_ADDR)) << 4;
+    int stride = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_STRIDE) << 4;
+    int w = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_WIDTH) * 4;
+    int h = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_HEIGHT);
+    uint16_t fmt = sstar_riu_get(s->riu, BANK_RAW_FMT, R_RAW_PRECISION);
+    g_autofree uint16_t *line = NULL;
+    const uint16_t *bayer;
+    int bw, bh, x, y;
+
+    if (!s->raw) {
+        return;
+    }
+    s->raw = false;
+    if (!to || !w || !h) {
+        return;
+    }
+    if ((fmt & RAW_16) != RAW_16) {
+        qemu_log_mask(LOG_UNIMP, "sstar-ifado-isp: raw picture of "
+                      "precision %d\n", fmt & RAW_16);
+        return;
+    }
+    if (w > s->width || h > s->lines || stride < w * 2) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: raw picture %dx%d "
+                      "stride %d of %ux%u\n", w, h, stride, s->width,
+                      s->lines);
+        return;
+    }
+    sstar_iford_isp_bayer(s->pipe, &bayer, &bw, &bh);
+    line = g_new(uint16_t, w);
+    for (y = 0; y < h; y++) {
+        const uint16_t *in = bayer + (size_t)bw *
+                             ((y * bh / (int)s->lines & ~1) | (y & 1));
+
+        for (x = 0; x < w; x++) {
+            line[x] = cpu_to_le16(in[(x * bw / (int)s->width & ~1) | (x & 1)]
+                                  << 4);
+        }
+        sstar_miu_rw(to + (uint64_t)y * stride, line, w * 2, true);
+    }
+}
+
 static void csi_received(SstarIfadoIspState *s, uint32_t w, uint32_t h)
 {
     static const uint16_t banks[] = { 0x153B, 0x153E };
@@ -608,6 +762,7 @@ static void ifado_frame_end(SstarIfadoIspState *s)
             s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_DONE;
         }
         wdma_write(s);
+        raw_write(s);
         s->isp[R_ISP_RAW + 1] |= G1_OUTPUT_DONE;
         s->isp[R_ISP_RAW] |= G0_BUSY_FALLING;
         for (g = 0; g < CMDQ_GROUPS; g++) {
@@ -898,7 +1053,7 @@ static void ifado_reset(DeviceState *dev)
     }
     s->scl[R_SCL_EV_MASK] = 0xFFFF;
     s->phase = PHASE_START;
-    s->vif_frame = s->busy = s->armed = s->wdma = false;
+    s->vif_frame = s->busy = s->armed = s->wdma = s->raw = false;
     for (g = 0; g < SCL_PORTS; g++) {
         g_free(s->ring[g].data);
         s->ring[g] = (SclRing) { 0 };

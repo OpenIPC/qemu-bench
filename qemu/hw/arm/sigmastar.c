@@ -392,7 +392,7 @@ static const SsSoCConfig ssc375_soc = {
     .chip_id            = 0xFF,
     .bond               = 0x15,
     .flash_jedec        = 0xEF4018,         /* W25Q128 */
-    .imi_size           = 128 * KiB,
+    .imi_size           = 240 * KiB,          /* IMI_SIZE, registers.h */
     .fsp_sw_cs          = true,
     .smf_ack            = true,
     .defaults           = ss_ifado_defaults,
@@ -424,7 +424,7 @@ static const SsSoCConfig ssc373_soc = {
     .chip_id            = 0xFF,
     .bond               = 0x00,             /* QFN68, 64 MiB DDR2 */
     .flash_jedec        = 0xEF4017,         /* W25Q64 */
-    .imi_size           = 128 * KiB,
+    .imi_size           = 240 * KiB,          /* IMI_SIZE, registers.h */
     .fsp_sw_cs          = true,
     .smf_ack            = true,
     .defaults           = ss_ifado_defaults,
@@ -2951,9 +2951,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                    ss_spi(gic, intc, SS_SPI_M6_SCL_DMA));
             }
         }
-        if (c->die == SS_DIE_INFINITY6E) {
+        if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_IFADO) {
             DeviceState *divp = qdev_new("sstar-i6e-divp");
 
+            qdev_prop_set_bit(divp, "ifado", c->die == SS_DIE_IFADO);
             object_property_set_link(OBJECT(divp), "riu", OBJECT(riu),
                                      &error_fatal);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(divp), &error_fatal);

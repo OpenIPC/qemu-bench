@@ -33,6 +33,17 @@
  * driver loads no matrix], and a job takes a fixed time.  Not modelled:
  * rotation, the filters, and the UYVY/RGB dithering bits.  INT_IRQ_DIP.
  *
+ * Ifado ("ifado", hal_scl_dip.c) has the same block as its scaler's port 2:
+ *
+ *   - bank 0x123A r7C bit 15 takes the ISP's stream in place of memory;
+ *   - an output needs bank 0x123A r33 bit 0 with it, which its end clears;
+ *   - the interrupt groups have a flag each, 0x5A and 0x6A, and the CMDQ's
+ *     is line DIP_TRIG;
+ *   - reg 0x1F is the width in whole 16 pixels, 0x123C r24/r25 the picture's;
+ *   - a mirror turns the chroma pairs too, which its driver undoes with the
+ *     U/V swap;
+ *   - the port's GOP is on its output.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -43,6 +54,8 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-gop.h"
+#include "hw/misc/sstar-i6e-divp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
@@ -54,6 +67,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eDivpState, SSTAR_I6E_DIVP)
 
 #define DIVP_REGS       0x80
 #define BANK_TOP        0x123A
+#define BANK_REGS       0x123B
+#define BANK_SCALER     0x123C
 
 #define R_OUT_FMT       0x01
 #define R_OUT_SWAP      0x02
@@ -71,6 +86,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eDivpState, SSTAR_I6E_DIVP)
 #define R_CLEAR         0x59
 #define R_MASK_CMDQ     0x68
 #define R_CLEAR_CMDQ    0x69
+#define R_FLAG_CPU      0x5A        /* Ifado */
+#define R_FLAG_CMDQ     0x6A        /* Ifado */
 #define R_IN_Y          0x78
 #define R_IN_C          0x7A
 #define R_START         0x7C
@@ -79,6 +96,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eDivpState, SSTAR_I6E_DIVP)
 
 #define T_ROTATE        0x10
 #define T_CROP          0x60
+#define T_WRITE         0x33        /* Ifado: bit 0 arms the output */
+#define T_SOURCE        0x7C        /* Ifado: bit 15 the ISP, not memory */
+#define SCALER_OUT      0x24
+
+#define BUS_DIP         17
+#define GOP_PORT        2
 
 #define START           0x8000
 #define FLAG_DONE       0x0001
@@ -91,7 +114,14 @@ typedef struct DivpPic {
     int fmt, w, h, pitch;       /* pitch in pixels */
     uint64_t y, c;
     bool swap_uv, swap_yc, swap_rb;
+    uint8_t *host_y, *host_c;   /* in place of y and c */
 } DivpPic;
+
+typedef struct DivpJob {
+    uint16_t regs[DIVP_REGS];
+    uint16_t crop[5];
+    uint16_t out_w, out_h;
+} DivpJob;
 
 struct SstarI6eDivpState {
     SysBusDevice parent_obj;
@@ -102,17 +132,27 @@ struct SstarI6eDivpState {
     SstarRiuState *riu;
     uint16_t regs[DIVP_REGS];
     bool trace;
+    bool ifado;
     uint32_t jobs;
+    DivpJob stream;
 };
+
+static SstarI6eDivpState *divp_state;
 
 static void divp_update_irq(SstarI6eDivpState *s)
 {
-    qemu_set_irq(s->irq, !!(s->regs[R_FLAG] & ~s->regs[R_MASK] & 0xFF));
+    int flag = s->ifado ? R_FLAG_CPU : R_FLAG;
+
+    qemu_set_irq(s->irq, !!(s->regs[flag] & ~s->regs[R_MASK] & 0xFF));
+    if (s->ifado) {
+        sstar_cmdq_set_bus(BUS_DIP, s->regs[R_FLAG_CMDQ] &
+                                    ~s->regs[R_MASK_CMDQ] & 0xFF);
+    }
 }
 
-static uint64_t divp_addr(SstarI6eDivpState *s, int reg)
+static uint64_t divp_addr(const uint16_t *regs, int reg)
 {
-    return ((uint64_t)(s->regs[reg + 1] & 0x7FF) << 16 | s->regs[reg]) << 4;
+    return ((uint64_t)(regs[reg + 1] & 0x7FF) << 16 | regs[reg]) << 4;
 }
 
 static int divp_bpp(int fmt)
@@ -219,47 +259,151 @@ static bool divp_ok(const DivpPic *p)
     int row = p->fmt == FMT_NV12 ? (p->w + 1) & ~1 : p->w;
 
     return p->w >= 2 && p->h >= 2 && p->w <= DIVP_MAX_DIM &&
-           p->h <= DIVP_MAX_DIM && p->pitch >= row && p->y &&
-           (p->fmt != FMT_NV12 || p->c);
+           p->h <= DIVP_MAX_DIM && p->pitch >= row && (p->host_y ||
+           (p->y && (p->fmt != FMT_NV12 || p->c)));
 }
 
-static void divp_run(SstarI6eDivpState *s)
+static void divp_row(const DivpPic *p, bool chroma, int row, uint8_t *buf,
+                     int len, bool write)
 {
-    uint16_t crop = sstar_riu_get(s->riu, BANK_TOP, T_CROP);
-    uint16_t ctl = s->regs[R_START];
-    bool mirror = s->regs[R_MIRROR] & 0x0200;
-    bool flip = s->regs[R_MIRROR] & 0x0400;
-    DivpPic in = {
-        .fmt = (s->regs[R_IN_FMT] >> 6) & 3,
-        .w = s->regs[R_IN_W] & 0xFFF, .h = s->regs[R_IN_H] & 0xFFF,
-        .pitch = s->regs[R_IN_PITCH] & 0x1FFF,
-        .y = divp_addr(s, R_IN_Y), .c = divp_addr(s, R_IN_C),
-        .swap_yc = ctl & 1, .swap_rb = ctl & 2, .swap_uv = ctl & 4,
-    };
-    DivpPic out = {
-        .fmt = (s->regs[R_OUT_FMT] >> 4) & 3,
-        .w = s->regs[R_OUT_W] & 0xFFF, .h = s->regs[R_OUT_H] & 0xFFF,
-        .pitch = s->regs[R_OUT_PITCH] & 0xFFF,
-        .y = divp_addr(s, R_OUT_Y), .c = divp_addr(s, R_OUT_C),
-        .swap_yc = s->regs[R_OUT_SWAP] & 0x8000,
-        .swap_uv = s->regs[R_OUT_SWAP] & 0x4000,
-        .swap_rb = s->regs[R_OUT_SWAP2] & 0x2000,
-    };
-    int cx = 0, cy = 0, cw = in.w, ch = in.h;
-    bool in_yuv = in.fmt == FMT_NV12 || in.fmt == FMT_YUYV;
-    bool out_yuv = out.fmt == FMT_NV12 || out.fmt == FMT_YUYV;
-    g_autofree uint8_t *il = NULL, *ic = NULL, *ol = NULL, *oc = NULL;
-    int ibpp = divp_bpp(in.fmt), obpp = divp_bpp(out.fmt);
-    g_autofree uint16_t *map = NULL;
+    uint64_t at = (uint64_t)row * p->pitch * (chroma ? 1 : divp_bpp(p->fmt));
+    uint8_t *host = chroma ? p->host_c : p->host_y;
+
+    if (!host) {
+        sstar_miu_rw_cpu((chroma ? p->c : p->y) + at, buf, len, write);
+    } else if (write) {
+        memcpy(host + at, buf, len);
+    } else {
+        memcpy(buf, host + at, len);
+    }
+}
+
+/* @c: the part of @in to take, in a stream that @in stands for */
+static void divp_convert(const DivpPic *in, const DivpPic *out,
+                         const SstarSclCrop *c, bool mirror, bool flip)
+{
+    bool in_yuv = in->fmt == FMT_NV12 || in->fmt == FMT_YUYV;
+    bool out_yuv = out->fmt == FMT_NV12 || out->fmt == FMT_YUYV;
+    /* zeroed: an odd YUYV row's last chroma is past what is read */
+    g_autofree uint8_t *il = g_malloc0(DIVP_MAX_DIM * 4);
+    g_autofree uint8_t *ic = g_malloc(DIVP_MAX_DIM + 2);
+    g_autofree uint8_t *ol = g_malloc(DIVP_MAX_DIM * 4);
+    g_autofree uint8_t *oc = g_malloc(DIVP_MAX_DIM + 2);
+    g_autofree uint16_t *map = g_new(uint16_t, out->w);
+    int ibpp = divp_bpp(in->fmt), obpp = divp_bpp(out->fmt);
     int have_l = -1, have_c = -1;
     bool plain;
     int x, y;
 
+    for (x = 0; x < out->w; x++) {
+        map[x] = ((int64_t)c->x * out->w +
+                  (int64_t)(mirror ? out->w - 1 - x : x) * c->cw) *
+                 in->w / ((int64_t)out->w * c->w);
+    }
+    /* a 4K stream goes through here as a copy, 25 times a second */
+    plain = in->fmt == out->fmt && c->w == in->w && c->cw == out->w &&
+            !mirror && !(c->x & 1) && in->swap_uv == out->swap_uv &&
+            in->swap_yc == out->swap_yc && in->swap_rb == out->swap_rb;
+
+    for (y = 0; y < out->h; y++) {
+        int sy = ((int64_t)c->y * out->h +
+                  (int64_t)(flip ? out->h - 1 - y : y) * c->ch) *
+                 in->h / ((int64_t)out->h * c->h);
+        bool chroma = out->fmt == FMT_NV12 && !(y & 1);
+
+        if (sy != have_l) {
+            divp_row(in, false, sy, il, in->w * ibpp, false);
+            have_l = sy;
+        }
+        if (in->fmt == FMT_NV12 && sy / 2 != have_c) {
+            divp_row(in, true, sy / 2, ic, (in->w + 1) & ~1, false);
+            have_c = sy / 2;
+        }
+        if (plain) {
+            divp_row(out, false, y, il + c->x * ibpp, out->w * obpp, true);
+            if (chroma) {
+                divp_row(out, true, y / 2, ic + c->x, (out->w + 1) & ~1, true);
+            }
+            continue;
+        }
+        for (x = 0; x < out->w; x++) {
+            uint8_t p[3];
+
+            divp_get(in, il, ic, map[x], p);
+            if (in_yuv && !out_yuv) {
+                yuv_to_rgb(p);
+            } else if (!in_yuv && out_yuv) {
+                rgb_to_yuv(p);
+            }
+            divp_set(out, ol, oc, x, p);
+        }
+        divp_row(out, false, y, ol, out->w * obpp, true);
+        if (chroma) {
+            divp_row(out, true, y / 2, oc, (out->w + 1) & ~1, true);
+        }
+    }
+}
+
+static void divp_job(SstarI6eDivpState *s, DivpJob *j)
+{
+    int i;
+
+    memcpy(j->regs, s->regs, sizeof(j->regs));
+    for (i = 0; i < ARRAY_SIZE(j->crop); i++) {
+        j->crop[i] = sstar_riu_get(s->riu, BANK_TOP, T_CROP + i);
+    }
+    j->out_w = s->regs[R_OUT_W] & 0xFFF;
+    j->out_h = s->regs[R_OUT_H] & 0xFFF;
+    if (s->ifado) {
+        int w = sstar_riu_get(s->riu, BANK_SCALER, SCALER_OUT) & 0x1FFF;
+
+        if (w && w < j->out_w) {
+            j->out_w = w;
+        }
+    }
+}
+
+/* @picture stands for a stream cropped to @stream; NULL to read memory */
+static void divp_run(SstarI6eDivpState *s, const DivpJob *j,
+                     const DivpPic *picture, const SstarSclCrop *stream)
+{
+    const uint16_t *r = j->regs;
+    uint16_t ctl = r[R_START];
+    bool mirror = r[R_MIRROR] & 0x0200;
+    bool flip = r[R_MIRROR] & 0x0400;
+    DivpPic in = {
+        .fmt = (r[R_IN_FMT] >> 6) & 3,
+        .w = r[R_IN_W] & 0xFFF, .h = r[R_IN_H] & 0xFFF,
+        .pitch = r[R_IN_PITCH] & 0x1FFF,
+        .y = divp_addr(r, R_IN_Y), .c = divp_addr(r, R_IN_C),
+        .swap_yc = ctl & 1, .swap_rb = ctl & 2, .swap_uv = ctl & 4,
+    };
+    DivpPic out = {
+        .fmt = (r[R_OUT_FMT] >> 4) & 3,
+        .w = j->out_w, .h = j->out_h,
+        .pitch = r[R_OUT_PITCH] & 0xFFF,
+        .y = divp_addr(r, R_OUT_Y), .c = divp_addr(r, R_OUT_C),
+        .swap_yc = r[R_OUT_SWAP] & 0x8000,
+        .swap_uv = r[R_OUT_SWAP] & 0x4000,
+        .swap_rb = r[R_OUT_SWAP2] & 0x2000,
+    };
+    SstarSclCrop c;
+
+    if (picture) {
+        in = *picture;
+        c = *stream;
+    } else {
+        c = (SstarSclCrop) { in.w, in.h, 0, 0, in.w, in.h };
+    }
+    if (s->ifado && mirror) {
+        out.swap_uv = !out.swap_uv;
+    }
     if (s->trace) {
-        qemu_log("sstar-i6e-divp: job %u fmt %d %dx%d/%d 0x%" PRIx64 " 0x%"
+        qemu_log("sstar-i6e-divp: job %u %s fmt %d %dx%d/%d 0x%" PRIx64 " 0x%"
                  PRIx64 " -> fmt %d %dx%d/%d 0x%" PRIx64 " 0x%" PRIx64
-                 " crop %x\n", s->jobs, in.fmt, in.w, in.h, in.pitch, in.y,
-                 in.c, out.fmt, out.w, out.h, out.pitch, out.y, out.c, crop);
+                 " crop %x\n", s->jobs, picture ? "stream" : "memory",
+                 in.fmt, c.w, c.h, in.pitch, in.y, in.c, out.fmt, out.w,
+                 out.h, out.pitch, out.y, out.c, j->crop[0]);
     }
     s->jobs++;
     if (sstar_riu_get(s->riu, BANK_TOP, T_ROTATE) & 0x8000) {
@@ -272,83 +416,90 @@ static void divp_run(SstarI6eDivpState *s)
                       out.pitch);
         return;
     }
-    if (crop & 3) {
-        int x1 = sstar_riu_get(s->riu, BANK_TOP, T_CROP + 2);
-        int y1 = sstar_riu_get(s->riu, BANK_TOP, T_CROP + 4);
+    if (j->crop[0] & 3) {
+        int x = j->crop[1] - 1, y = j->crop[3] - 1;
+        int cw = j->crop[2] - x, ch = j->crop[4] - y;
 
-        cx = sstar_riu_get(s->riu, BANK_TOP, T_CROP + 1) - 1;
-        cy = sstar_riu_get(s->riu, BANK_TOP, T_CROP + 3) - 1;
-        cw = x1 - cx;
-        ch = y1 - cy;
-        if (cx < 0 || cy < 0 || cw < 2 || ch < 2 || x1 > in.w || y1 > in.h) {
+        if (x < 0 || y < 0 || cw < 2 || ch < 2 || x + cw > c.cw ||
+            y + ch > c.ch) {
             qemu_log_mask(LOG_GUEST_ERROR, "sstar-i6e-divp: bad crop\n");
             return;
         }
+        c.x += x;
+        c.y += y;
+        c.cw = cw;
+        c.ch = ch;
     }
+    if (s->ifado && sstar_gop_scl_on(GOP_PORT)) {
+        DivpPic mid = {
+            .fmt = FMT_NV12, .w = out.w, .h = out.h, .pitch = (out.w + 1) & ~1,
+        };
+        g_autofree uint8_t *whole = g_malloc0((size_t)mid.pitch *
+                                              (out.h + (out.h + 1) / 2));
 
-    /* zeroed: an odd YUYV row's last chroma is past what is read */
-    il = g_malloc0(DIVP_MAX_DIM * 4);
-    ic = g_malloc(DIVP_MAX_DIM + 2);
-    ol = g_malloc(DIVP_MAX_DIM * 4);
-    oc = g_malloc(DIVP_MAX_DIM + 2);
-    map = g_new(uint16_t, out.w);
-    for (x = 0; x < out.w; x++) {
-        map[x] = cx + (int64_t)(mirror ? out.w - 1 - x : x) * cw / out.w;
+        mid.host_y = whole;
+        mid.host_c = whole + (size_t)mid.pitch * out.h;
+        divp_convert(&in, &mid, &c, mirror, flip);
+        sstar_gop_scl(GOP_PORT, &(SstarNv12) {
+            mid.host_y, mid.host_c, mid.pitch, mid.pitch, mid.w & ~1,
+            mid.h & ~1 });
+        c = (SstarSclCrop) { mid.w, mid.h, 0, 0, mid.w, mid.h };
+        divp_convert(&mid, &out, &c, false, false);
+        return;
     }
-    /* a 4K stream goes through here as a copy, 25 times a second */
-    plain = in.fmt == out.fmt && cw == out.w && !mirror && !(cx & 1) &&
-            in.swap_uv == out.swap_uv && in.swap_yc == out.swap_yc &&
-            in.swap_rb == out.swap_rb;
+    divp_convert(&in, &out, &c, mirror, flip);
+}
 
-    for (y = 0; y < out.h; y++) {
-        int sy = cy + (int64_t)(flip ? out.h - 1 - y : y) * ch / out.h;
-        bool chroma = out.fmt == FMT_NV12 && !(y & 1);
-
-        if (sy != have_l) {
-            sstar_miu_rw_cpu(in.y + (uint64_t)sy * in.pitch * ibpp, il,
-                         in.w * ibpp, false);
-            have_l = sy;
-        }
-        if (in.fmt == FMT_NV12 && sy / 2 != have_c) {
-            sstar_miu_rw_cpu(in.c + (uint64_t)(sy / 2) * in.pitch, ic,
-                         (in.w + 1) & ~1, false);
-            have_c = sy / 2;
-        }
-        if (plain) {
-            sstar_miu_rw_cpu(out.y + (uint64_t)y * out.pitch * obpp,
-                         il + cx * ibpp, out.w * obpp, true);
-            if (chroma) {
-                sstar_miu_rw_cpu(out.c + (uint64_t)(y / 2) * out.pitch, ic + cx,
-                             (out.w + 1) & ~1, true);
-            }
-            continue;
-        }
-        for (x = 0; x < out.w; x++) {
-            uint8_t p[3];
-
-            divp_get(&in, il, ic, map[x], p);
-            if (in_yuv && !out_yuv) {
-                yuv_to_rgb(p);
-            } else if (!in_yuv && out_yuv) {
-                rgb_to_yuv(p);
-            }
-            divp_set(&out, ol, oc, x, p);
-        }
-        sstar_miu_rw_cpu(out.y + (uint64_t)y * out.pitch * obpp, ol,
-                         out.w * obpp, true);
-        if (chroma) {
-            sstar_miu_rw_cpu(out.c + (uint64_t)(y / 2) * out.pitch, oc,
-                         (out.w + 1) & ~1, true);
-        }
+void sstar_divp_latch(void)
+{
+    if (divp_state) {
+        divp_job(divp_state, &divp_state->stream);
     }
+}
+
+void sstar_divp_stream(const uint8_t *y, const uint8_t *uv, int pw, int ph,
+                       const SstarSclCrop *c)
+{
+    DivpPic in = {
+        .fmt = FMT_NV12, .w = pw, .h = ph, .pitch = pw,
+        .host_y = (uint8_t *)y, .host_c = (uint8_t *)uv,
+    };
+
+    if (divp_state) {
+        divp_run(divp_state, &divp_state->stream, &in, c);
+    }
+}
+
+/* Kept in the RIU as well, for the scaler's side of the block */
+static void divp_set_reg(SstarI6eDivpState *s, int r, uint16_t v)
+{
+    s->regs[r] = v;
+    sstar_riu_set(s->riu, BANK_REGS, r, v);
 }
 
 static void divp_done(void *opaque)
 {
     SstarI6eDivpState *s = opaque;
+    uint16_t write = sstar_riu_get(s->riu, BANK_TOP, T_WRITE);
+    DivpJob j;
 
-    divp_run(s);
-    s->regs[R_START] &= ~START;
+    if (s->ifado && (sstar_riu_get(s->riu, BANK_TOP, T_SOURCE) & 0x8000)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-i6e-divp: started on the ISP's "
+                      "stream\n");
+        return;
+    }
+    if (s->ifado && !(write & 1)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-i6e-divp: no output armed\n");
+        return;
+    }
+    divp_job(s, &j);
+    divp_run(s, &j, NULL, NULL);
+    if (s->ifado) {
+        sstar_riu_set(s->riu, BANK_TOP, T_WRITE, write & ~1);
+        s->regs[R_FLAG_CPU] |= FLAG_DONE;
+        s->regs[R_FLAG_CMDQ] |= FLAG_DONE;
+    }
+    divp_set_reg(s, R_START, s->regs[R_START] & ~START);
     s->regs[R_FLAG] |= FLAG_DONE;
     divp_update_irq(s);
 }
@@ -381,15 +532,18 @@ static void divp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         mask = off & 1 ? 0xFF00 : 0x00FF;
         v = off & 1 ? (val & 0xFF) << 8 : val & 0xFF;
     }
-    if (r == R_FLAG) {
+    if (r == R_FLAG || (s->ifado && (r == R_FLAG_CPU || r == R_FLAG_CMDQ))) {
         return;
     }
-    s->regs[r] = (s->regs[r] & ~mask) | (v & mask);
+    divp_set_reg(s, r, (s->regs[r] & ~mask) | (v & mask));
     switch (r) {
     case R_CLEAR:
     case R_CLEAR_CMDQ:
         s->regs[R_FLAG] &= ~(v & mask);
-        s->regs[r] = 0;
+        if (s->ifado) {
+            s->regs[r + 1] &= ~(v & mask);
+        }
+        divp_set_reg(s, r, 0);
         divp_update_irq(s);
         break;
     case R_MASK:
@@ -424,6 +578,7 @@ static void divp_reset(DeviceState *dev)
     s->regs[R_MASK] = 0xFF;
     s->regs[R_MASK_CMDQ] = 0xFF;
     s->jobs = 0;
+    memset(&s->stream, 0, sizeof(s->stream));
     qemu_set_irq(s->irq, 0);
 }
 
@@ -436,6 +591,15 @@ static void divp_init(Object *obj)
                           DIVP_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+}
+
+static void divp_realize(DeviceState *dev, Error **errp)
+{
+    SstarI6eDivpState *s = SSTAR_I6E_DIVP(dev);
+
+    if (s->ifado) {
+        divp_state = s;
+    }
 }
 
 static const VMStateDescription vmstate_divp = {
@@ -453,6 +617,7 @@ static const Property divp_props[] = {
     DEFINE_PROP_LINK("riu", SstarI6eDivpState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
     DEFINE_PROP_BOOL("trace", SstarI6eDivpState, trace, false),
+    DEFINE_PROP_BOOL("ifado", SstarI6eDivpState, ifado, false),
 };
 
 static void divp_class_init(ObjectClass *oc, const void *data)
@@ -461,6 +626,7 @@ static void divp_class_init(ObjectClass *oc, const void *data)
 
     device_class_set_legacy_reset(dc, divp_reset);
     device_class_set_props(dc, divp_props);
+    dc->realize = divp_realize;
     dc->vmsd = &vmstate_divp;
 }
 

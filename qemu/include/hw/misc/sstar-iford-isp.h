@@ -31,4 +31,8 @@ void sstar_iford_isp_view(Object *isp, int view, const uint8_t **y,
 void sstar_iford_isp_set_lens(Object *isp, int view, int gw, int gh,
                               double aspect, const float *xy);
 
+/* The frame's Bayer samples: 12 bits, BGGR, w x h of the whole window */
+void sstar_iford_isp_bayer(Object *isp, const uint16_t **bayer, int *w,
+                           int *h);
+
 #endif

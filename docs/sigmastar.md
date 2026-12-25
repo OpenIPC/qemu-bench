@@ -25,8 +25,8 @@ from there too.
 | `ssr621q` | infinity2m | 2× Cortex-A7 | 256 MiB | `0x1B` | `0xF0` | yes: IPL → U-Boot → kernel → Sofia GUI |
 | `ssd202d` | infinity2m | 2× Cortex-A7 | 128 MiB | `0x1E` | `0xF0` | — |
 | `ssd201` | infinity2m | 2× Cortex-A7 | 64 MiB | `0x1D` | `0xF0` | — |
-| `ssc375` | Ifado | 1× Cortex-A7 | 128 MiB | `0x15` | `0xF0`¹ | IPL → U-Boot → DHBoot → kernel → rootfs |
-| `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x10` (unknown) | `0xF0` | IPL → U-Boot → kernel → app, RTSP, H.265 |
+| `ssc375` | Ifado | 1× Cortex-A7 | 128 MiB | `0x15` | `0xFF` | IPL → U-Boot → DHBoot → kernel → app, two streams, JPEG |
+| `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x00` (inferred) | `0xFF` | IPL → U-Boot → kernel → app, 3A, OSD, RTSP, H.265 |
 | `ssc359g` | Mercury6 | 2× Cortex-A53 (`max` here) | 1 GiB | — | `0xF4`⁶ | IPL → U-Boot → kernel → app, two sensors stitched by the LDC, RTSP H.265 |
 | `msc313e` | infinity3 | 1× Cortex-A7 | 64 MiB | — | `0xC2` | IPL → U-Boot → kernel → shell |
 | `msc316dc`, `msc316dm` | infinity3 | 1× Cortex-A7 | 128 MiB | — | `0xC2` | IPL → OpenIPC U-Boot: flash, environment, network, SD |
@@ -49,10 +49,6 @@ from there too.
 
 ⁴ A starting value, not a known size: see [Part defaults](#part-defaults).
 The machine warns unless `-m` chooses.
-
-¹ Not checked against silicon: the boot chain to userspace does not look
-at it. The SoC is named by the firmware itself (`CHIP=SSC375` in the Dahua
-rootfs; kernel compatible `sstar,ifado`).
 
 ² QEMU has no Cortex-A32: the cores are QEMU's ARMv8 `max` in AArch32,
 with an A32 MIDR (`0x410FD011`), as the SDK's OP-TEE uses `LDAEX`/`STLEX`,
@@ -715,7 +711,7 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssd202d` | SSC010A | 128 MiB | sourced | kernel `mstar_get_package_type`: SSC010A is `QFN_DDR3_128MB`; DTS `0x07E00000` | QFN, bond `0x1E` from the capture |
 | `ssd201` | SSC011A | 64 MiB | partly | DTS `0x03E00000`; that SSD201 is SSC011A is inferred | bond `0x1D` from the capture |
 | `ssc375` | SSC032B | 128 MiB | sourced | retail Dahua `mem=128M` | bond `0x15`, WB1G DDR3 in its IPL |
-| `ssc373` | SSC032A | 64 MiB | sourced | retail Tiandy `LX_MEM=0x4000000`, DTB model `IFADO SSC032A-S01A` | **unknown**: its IPL gives 64 MiB DDR2 for `0x10`, `0x14` and `0x18` |
+| `ssc373` | SSC032A | 64 MiB | sourced | retail Tiandy `LX_MEM=0x4000000`, DTB model `IFADO SSC032A-S01A` | `0x00` **inferred**, not read from a chip: QFN68 by CHIPTOP `0x48` [5:4], and its IPL gives 64 MiB DDR2 for `0x00` and `0x04` |
 | `msc313e` | | 64 MiB | sourced | SDK `image_QFN64M-MSC313E`; datasheet "up to 512Mb" | QFN, not read |
 | `msc316dc` | | 128 MiB | sourced | SDK `image_QFN128M-MSC316DC` | QFN, not read |
 | `msc316dm` | | 128 MiB | partly | OpenIPC U-Boot only; the SDK has no MSC316DM image | **unknown** |
@@ -1051,60 +1047,16 @@ ID, so it loads only when given that camera's value, e.g.
   bytes through URDMA rings (`sstar-uart` `urdma`, SPIs 93, 94 and 80; on
   this die 93/94 are not BDMA's). The TX interrupt bits differ from
   infinity2m: enable/clear/status are bits 10/11/14 of URDMA `0x0D`.
-- **Media.** No source exists for the media drivers, but the camera's
-  `sstar_mi.ko` keeps its symbols; the models follow it. `sstar-vif` (bank
-  `0x1308`: channel interrupts at regs `0x60`/`0x6A`/`0x70`, SPI 89) and
-  `sstar-isp` (bank `0x1302`: seven groups of mask/force/clear/status
-  from reg `0x28`, SPI 57) are the frame clock: each frame the VIF raises
-  channel 0's events, which hand the ISP its input
-  (`MI_ISP_PASS_OnEnqueueInputTask` → `COMMON_ISP_Open`, after which the
-  "early CameraOpen" refusals stop), and the ISP raises frame start, frame
-  end and the statistics events `HalIspIsr` maps. `sstar-cmdq` runs the
-  four command queues (banks `0x1120`, `0x1123`-`0x1125`, SPI 49): 8-byte
-  commands, pointers in 16-byte MIU units; a write pointer at the ring's
-  end means its start, or the queue replays the whole ring. The scaler's
-  tasks complete on its CMDQ fence, so it needs no model of its own.
-  `sstar-venc` answers the encoder's RISC-V firmware
-  (`0x1F34C800`/`0x1F34CC00`, SPI 53): the boot, the job mailbox, the
-  status block whose recon, side-plane and bitstream end pointers
-  `HalVencDpbDoneFrame` range-checks, the stop/reboot the driver does to
-  switch a stream to H.265, and the output buffer the driver hands over
-  after each frame (`HalVencIosAddOutBuffer`, ctrl `0x204`-`0x20C`).
-  Frame done is enc `0x60` bit 0, which the ISR turns into MI's
-  `FRM_DONE`; bits 5, 6 and 1 are a buffer ready, a slice done and a
-  ring drop (the names are in the Ifliegen SDK's debug information), and
-  none of them hands the stream to `MI_VENC_GetStream`. The ISR clears
-  the status before it reads the shared registers and writes the next
-  output buffer, so the model reports the next done 2 ms later; each job
-  completes 10 ms after it is fired. Built with libavcodec
-  and its libx264/libx265 encoders, it encodes the test pattern of the
-  other targets (the OpenIPC logo on navy, a sliding dot) at each job's size and
-  codec (program registers `0xA0`, `0x1080` bit 1, `0xBC` bit 8 for an I
-  frame) as the job is fired, with the virtual clock stopped: libx265
-  takes tens of milliseconds a frame, and a guest left running meanwhile
-  queues the channel's next frame onto the ring-pool record of the one
-  in flight. `-global
-  sstar-venc.dump=PREFIX` appends each stream to `PREFIX-ctxN.h264` or
-  `.h265` on the host. Without libavcodec a frame is an access unit
-  delimiter. `sstar-jpe` (bank `0x1237`, SPI 61) is the JPEG engine.
-  The driver writes the whole JFIF header (SOI to SOS, regs `0x1D`/`0x1E`,
-  size in `0x1C` [14:8]) to DRAM. The model parses its quantisation
-  and Huffman tables and frame size, codes a baseline scan of a test
-  picture (the same logo pattern) after it into the output window
-  (`0x51`..`0x54`), and reports the result in `0x63`..`0x6C`. Frame done
-  is interrupt bit 0 (`E_JPE_HAL_IRQ_FRAME_DONE`). Bit 1 is
-  `BSPOBUF_FULL`, which the driver reports as "output buff is too
-  small". The register names come from the Ifliegen SDK, whose
-  `sgs_mi.ko` carries debug information (`hal_jpe_ios.c`). That SDK's
-  kernel also holds Ifado's own GPIO, IRQ, I2C and watchdog HALs
-  (`drivers/sgs_common/*/hal/ifado`).
+- **Media.** See [Ifado media](#ifado-media).
 - **Audio input.** `sstar-bach` (bank `0x1502`, SPI 74) is the BACH
   capture DMA, DMA 0 to the driver. `HalBachReadReg` bank index 0 is RIU
   bank `0x1502`, 1 is `0x1503`, 2 is `0x1504` and 3 is `0x1034`. `0x92`
   holds address [14:3], latch (bit 12), read trigger (a change of bit 13)
   and run (bit 15). `0x94` is address [29:15], `0x96` the size, `0x98`
   the bytes read, `0x9A` the threshold and `0x9E` the latched level, all
-  in 8-byte units. The ring fills with a 1 kHz tone at 16 kHz.
+  in 8-byte units. The ring fills with a 1 kHz tone at the
+  rate and channel count the driver programs; playback empties its ring at
+  the same pace.
   `_AudDmaIrq` acts only on a flag (`0x90`) whose enable (`0x80`) is set:
   bit 5 (level at or above the threshold) with bit 11, or bit 1 (overrun)
   with bit 14. Any other condition leaves the interrupt unmasked, and it
@@ -1153,21 +1105,124 @@ qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
   `0x40000` with an xz cpio initramfs `0x1A0000` into it, jffs2 rootfs
   and config. The U-Boot appends `console=null` unless the environment
   has `debugmode=1`: the kernel is silent otherwise.
-- **Bond.** The IPL takes any profile the strap names: `0x10`, `0x14` and
-  `0x18` give 64 MiB DDR2, the odd ones 128 MiB DDR3. Which the board has
-  is unknown (`bond_unknown`); a real boot log's `D-xx` line settles it.
+- **Bond.** `0x00`, inferred: CHIPTOP `0x48` [5:4] is the package (0 QFN68,
+  1 QFN88, 2 QFN128), the camera's IPL sets up its 64 MiB of DDR2 for
+  `0x00` and `0x04`, and its kernel is the SSC032A one. No chip has been
+  read; a real boot log's `D-xx` line settles it.
 - **Network.** The 5.10 EMAC driver takes the internal PHY through
   phylib's Generic PHY, which reports the link down while BMCR's AN
   restart reads set: BMCR reset and AN restart self-clear on every die
-  (`sstar-riu`). The application sets 192.168.2.2 statically.
+  (`sstar-riu`). The application sets 192.168.2.2 statically. `ifconfig`
+  adds up the MAC's statistics registers, which clear on read.
 - **IVE** (`sstar-ive`, banks `0x1520`/`0x1521`, SPI 85): `sstar_mi.ko`'s
   `ive_hal_*` drive infinity3's registers. Without it the application's
   `MI_IVE` jobs time out every 5 s.
-- **Media.** The SC2337P (`sensor=sc2337p`, the default) on MIIC1; the
-  rest is the SSC375's pipeline. `sstar-venc.dump` gives 1920x1080 H.265
-  that decodes on the host; RTSP answers on 554 (Digest), HTTP on 80.
-- **Open.** The audio algorithms (AEC, APC) refuse the chip ("Unexpected
-  IC version").
+- **Media.** The SC2337P (`sensor=sc2337p`, the default) on MIIC1; the rest
+  is [Ifado media](#ifado-media). Under
+  `-icount shift=2,sleep=off` the application streams 1920x1080 and
+  704x576 H.265 with its clock and channel name in the picture, and its AE
+  and AWB settle within 80 frames.
+
+Without `-icount` the guest's time runs on while a loaded host starves it:
+the application resets its sensor when four reads of a stream time out. The
+pipeline drops frames and goes on by itself, but a guest whose watchdog thread
+gets no time for 10 s is reset, as a camera would be. Use `-icount` for
+anything that has to come out the same twice.
+
+### Ifado media
+
+There is no source for the media drivers. The models follow the stock
+`sstar_mi.ko` of an SSC373 and an SSC375 camera: what it polls, waits for
+and writes. Everything here is checked against that code in the emulator
+only; where the silicon's arithmetic cannot be read from a driver it is
+marked as assumed.
+
+- **Camera path** (`sstar-ifado-isp`). One frame clock, the sensor's own
+  (HTS x VTS / pixel clock), drives VIF (`0x1308`), the ISP (`0x1302`-`0x1304`)
+  and the scaler (`0x1213`, `0x1215`, `0x1218`, port 2 at `0x123A`/`0x123B`).
+  - VIF `0x08`-`0x0A`: bit 0 masks a channel, bit 15 is the mask in force,
+    taken over at a frame boundary. The stop path polls it.
+  - ISP `0x0E`: bit 0 masks the input, bit 8 is the value in force, taken
+    over at vsync, or at once while `0x0C` bit 13 is set. The driver opens
+    the mask, has the CMDQ wait for the idle event (bank `0x1304` `0x70` bit 6,
+    raised at the end of a frame), and closes it again.
+  - Three scaler ports write NV12 or YUYV, port 2 RGB565 and ARGB8888 too:
+    whole frames, or the line ring the encoders read in realtime.
+  - Bank `0x1219` crops the stream for ports 0 and 1 (enable, input width and
+    height, x, width, y, height): port 0's at reg `0x00`, port 1's at `0x10`.
+    With `0x1218` `0x03` bit 15 clear port 1's scaler, cropped at `0x08`,
+    shrinks the stream for port 2 first.
+  - Port 2 is the DIP (`sstar-i6e-divp`, banks `0x123A`-`0x123C`), the
+    infinity6e's scaler: with bit 15 of `0x123A` `0x7C` clear it reads its
+    picture from memory (SPI 95, CMDQ line 7) with crop, mirror, flip and
+    format conversion. That is the driver's scaler device 1. A mirror turns
+    the chroma pairs as well: inferred from the driver, which swaps U and V
+    back when it sets one.
+  - `MI_ISP` port 1 is the ISP's own DMA: bank `0x134E`, an engine of `0x20`
+    registers a plane; `0x134F` reg `0x02` the format (bit 0 swaps U and V,
+    1 Y and chroma, 3 4:2:0, 5 two planes 4:2:2, 7 packed); a window at
+    `0x133E` `0x50`. Its done is event bit 15 of `0x1302` `0x5D`.
+  - The raw picture's engine is bank `0x1358`, laid out the same with the
+    width in fours. 16-bit samples are written with the sensor's 12 bits at
+    the top: read from how the driver packs the narrower formats, which are
+    not modelled.
+- **Statistics** (`sstar-iford-isp`). AE has a fixed 32 x 32 grid (its count
+  registers read 0) and a histogram grid of its own, 96 x 90; AWB as on Iford.
+- **CMDQ** (`sstar-cmdq`). A wait names lines of the trigger bus; the mux at
+  `0x60` picks what each is (scaler, ISP groups, JPEG, codec). The ring's end
+  register is its last 16 bytes, on Iford and infinity6c too: taken as the
+  byte after, the model lost two commands at every wrap.
+  - A line that rises lets the queue run before any other timer, an overdue
+    one included. After a pause of the host a frame's end and the next vsync
+    are both overdue, and the driver's list has to mask the ISP's input
+    between them. When the vsync came first, the ISP took a frame too many,
+    its idle ended the next frame's wait, and the pipeline stood still for good.
+- **Encoder** (`sstar-venc`, bank `0x1A68` up, SPI 53) answers the RISC-V
+  firmware's mailbox: boot, jobs, the status block, output buffers. Program
+  register `0x8C` is 0 for an IDR and `0x55555555` otherwise; `0x88`
+  [15:14] is a counter, not the picture type. The main stream's job has a
+  second output, scaled down (`0xB044`-`0xB098`), from which the SSC373
+  camera encodes its sub stream. Streams are real when QEMU is built with
+  libavcodec and its libx264 / libx265, else an access unit delimiter.
+  `-global sstar-venc.dump=PREFIX` keeps them as `PREFIX-ctxN.h264` / `.h265`.
+- **JPEG** (`sstar-jpe`, bank `0x1237`, SPI 61). The driver writes the JFIF
+  header to DRAM; the model takes tables and size from it and codes the
+  scan. The fire bit is a pulse.
+- **OSD** (`sstar-gop`): four windows of ARGB1555 / 4444 / 8888, RGB565, I8,
+  I4 or I2 with palette, constant alpha and colour key, for the scaler
+  (`0x1231`/`0x1232`, the port in the mux at `0x121A` `0x6C`) and the encoder
+  (`0x1683`/`0x1684`); cover windows for each port (`0x122D`, `0x123D`) and for the
+  encoder (`0x1687`). The encoder's are programmed by a command list its
+  RISC-V core runs before the frame: program register `0xD4` << 4 points at
+  the frame's parameters, whose words at `0x106` and `0x10A` are the list's
+  start and end >> 4. Assumed: the RGB matrix (BT.601), rounding, and the
+  pixel order of I4 and I2.
+- **IPU** (`sstar-ifado-ipu`): the job interface only. Jobs end and compute
+  nothing.
+- **Crypto** (`sstar-crypto`): AES ECB / CBC / CTR through the DMA at
+  `0x1122` `0x50`, SHA-1 / 256 with continuation (state in, length so far),
+  RSA and the random generator (`0x02`, ready in `0x03`).
+- **SAR** (`sstar-adclp`, bank `0x0014`, SPI 75): the channels are properties
+  of `/machine/adc` (`adc0` up, 10 bits); a pad nobody drives reads full
+  scale, a released button.
+- **MSPI** (`sstar-mspi`, `0x1F222000` / `0x1F222200`, SPI 70 / 71): FIFO and
+  BDMA transfers on an SSI bus.
+
+Not modelled: VIF frame mode, ISP inputs
+from memory, raw pictures under 16 bits.
+
+[`tools/sstar-media/run.py`](../tools/sstar-media/run.py) loads media
+modules, stock or rebuilt, in a small guest and runs a script on them:
+
+```
+SSTAR_MEDIA_CONF=conf.json tools/sstar-media/run.py --preset NAME \
+    --out DIR --add ./prog --sh './prog'
+```
+
+A scenario passes when every module loaded, the script returned 0 and the
+log has no oops. `files/` has what the guest handed out with `host put`,
+`qemu.log` what the models refused. The configuration names the QEMU binary,
+the modules and libraries, and stays outside the repository.
 
 ## SSC359G (Mercury6)
 
