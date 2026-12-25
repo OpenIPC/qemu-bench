@@ -1158,6 +1158,27 @@ def sd_data(qt, length, blksz=512, dma=True, write=False, addr=0,
 SDIO3 = 0xF0510000
 
 
+
+def test_nand_w25n512gv(qemu, tmp, stub):
+    print('nvt-flash, Winbond W25N512GV (64 MiB)')
+    nand = os.path.join(tmp, 'w25n512gv.bin')
+    open(nand, 'wb').write(b'\xff' * (64 << 20))
+    qt = QTest(qemu, 'nt98566,flash-file=' + nand +
+               ',flash-jedec=0xEFAA20', ['-kernel', stub])
+    try:
+        gic_enable(qt, SPI_FLASH)
+        qt.writel(FLASH + 0x44, 1 << 12)
+        nand_module0(qt, 1)
+        flash_op(qt, OP_READ_ID, 0x9F, length=4)
+        check('READ_ID: W25N512GV (EF AA 20) after the address byte',
+              qt.readl(FLASH + 0x100), 0x0020AAEF)
+        check('configuration B0: on-die ECC, buffer mode',
+              nand_feature(qt, 0xB0), 0x18)
+    finally:
+        qt.close()
+    os.unlink(nand)
+
+
 def test_emmc(qt):
     print('nvt-sdio: SDIO3 with an eMMC')
     qt.writel(SDIO3 + 0x30, 0xFF)
@@ -1417,6 +1438,17 @@ def test_ov_sensor_id(qt, sensor):
         check('0x300A: 53 04 41', ov_read(qt, 0x300A, 3), b'\x53\x04\x41')
         check('0x6000 reads zeros: no second ID', ov_read(qt, 0x6000, 4),
               bytes(4))
+
+
+def test_gc5603_id(qt):
+    print('GalaxyCore GC5603 ID (sensor=gc5603)')
+    gic_enable(qt, SPI_I2C0)
+    qt.writel(I2C0 + 0x00, 2)
+    qt.writel(I2C0 + 0x00, I2C_INTR_ALL)
+    sts = i2c_write(qt, 0x31, [0x03, 0xF0], stop=False)
+    check('register 0x03F0: DT', sts & (I2C_DT | I2C_BERR), I2C_DT)
+    sts, data = i2c_read(qt, 0x31, 2)
+    check('chip ID 0x5603 at 0x03F0/0x03F1', data, b'\x56\x03')
 
 
 # ---- nvt-spi -----------------------------------------------------------------
@@ -3972,6 +4004,16 @@ def test_usb(qt, stick):
            qt.readl(USB + 0x80) & 0x30), (0, 0, 0))
     check('and the EHCI: port disabled again',
           qt.readl(USB + 0x30) >> 2 & 1, 0)
+
+
+
+def test_aic8800_usb(qemu):
+    print('aic8800-wifi USB device')
+    out = hmp(qemu, ['-M', 'nt98566,board=reolink-e1-pro', '-S',
+                     '-device', 'aic8800-wifi'],
+              ['info usb'])
+    check('aic8800-wifi: the AIC8800 USB Wi-Fi device is on the bus',
+          'AIC8800' in out, True)
 
 
 def test_otp(qt):
@@ -12364,6 +12406,31 @@ def test_board_e340(qemu, tmp):
         os.unlink(mon)
 
 
+
+def test_board_e1pro(qemu, tmp):
+    print('board=reolink-e1-pro')
+    e1 = ',board=reolink-e1-pro'
+    for opts, chips, sensor in (
+            (e1, [True, False], 'gc5603'),
+            (e1 + ',ptz=none', [False, False], 'gc5603'),
+            (e1 + ',sensor=os05a10', [True, False], 'os05a10')):
+        mon = os.path.join(tmp, 'board-e1-mon.sock')
+        qt = QTest(qemu, 'nt98566' + opts,
+                   ['-qmp', 'unix:%s,server=on,wait=off' % mon])
+        try:
+            got = [isinstance(qmp(mon, 'qom-get', path=p, property='type'),
+                              str)
+                   for p in ('/machine/ptz-chip', '/machine/lens-chip')]
+            check('nt98566%s: ptz chip, no lens' % opts, got, chips)
+            check('nt98566%s: board and sensor read back' % opts,
+                  (qmp(mon, 'qom-get', path='/machine', property='board'),
+                   qmp(mon, 'qom-get', path='/machine', property='sensor')),
+                  ('reolink-e1-pro', sensor))
+        finally:
+            qt.close()
+        os.unlink(mon)
+
+
 def imx415_answers(qt):
     """ipcinfo's probe: the sensor's 7-bit 0x1A, an empty write."""
     sts = i2c_chunk(qt, 2, 0x1A << 1, start=True, stop=True)
@@ -14200,6 +14267,8 @@ def run(args, tmp):
             qt.close()
         os.unlink(nand)
 
+    test_nand_w25n512gv(args.qemu, tmp, stub)
+
     pcap = os.path.join(tmp, 'eth.pcap')
     qt = QTest(args.qemu, 'nt98562',
                ['-netdev', 'user,id=n0,restrict=on',
@@ -14258,6 +14327,12 @@ def run(args, tmp):
             test_ov_sensor_id(qt, sensor)
         finally:
             qt.close()
+
+    qt = QTest(args.qemu, 'nt98566,sensor=gc5603')
+    try:
+        test_gc5603_id(qt)
+    finally:
+        qt.close()
 
     qt = QTest(args.qemu, 'nt98566',
                ['-device', 'w25q80,bus=spi,id=flash'])
@@ -14507,6 +14582,8 @@ def run(args, tmp):
     test_ptz_option(args.qemu, args.qemu_aarch64)
     test_lens(args.qemu, tmp)
     test_board_e340(args.qemu, tmp)
+    test_board_e1pro(args.qemu, tmp)
+    test_aic8800_usb(args.qemu)
     test_rtc_no_crystal(args.qemu, args.qemu_aarch64)
 
     print('%d failure(s)' % failures)
