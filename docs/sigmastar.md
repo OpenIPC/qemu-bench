@@ -41,7 +41,8 @@ from there too.
 | `ssc327de` | infinity6 | 1× Cortex-A7 | 128 MiB | — | `0xEF` | a Raysharp camera's SPI NAND dump to login |
 | `ssc333`, `ssc335`, `ssc337` | infinity6b0 | 1× Cortex-A7 | 64 MiB | — | `0xF2` | IPL → vendor U-Boot; `ssc337` to OpenIPC login; `ssc335` a [stock camera](#a-stock-ssc335-camera) to its RTSP streams |
 | `ssc335de`, `ssc337de` | infinity6b0 | 1× Cortex-A7 | 128 MiB | — | `0xF2` | IPL → vendor U-Boot |
-| `ssc30kd`, `ssc30kq` | infinity6e | 2× Cortex-A7 | 128 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot |
+| `ssc30kd` | infinity6e | 2× Cortex-A7 | 128 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot |
+| `ssc30kq` | infinity6e | 1× Cortex-A7 | 128 MiB⁴ | `0x11` | `0xF1` | IPL → vendor U-Boot; a [stock camera](#a-stock-ssc30kq-camera), with `-m 256M`, to its web page and RTSP streams |
 | `ssc338q` | infinity6e | 2× Cortex-A7 | 256 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot → OpenIPC login |
 | `ssc339g` | infinity6e | 2× Cortex-A7 | 512 MiB | `0x3F` | `0xF1` | IPL → vendor U-Boot → kernel → stock app, web page, RTSP H.265 in 4K |
 | `ssc377`, `ssc377d`, `ssc377de`, `ssc378de` | infinity6c | 1× Cortex-A35 (`max` here) | 128 MiB⁴ | — | `0xF9` | IPL → vendor U-Boot; `ssc377` to OpenIPC login |
@@ -515,6 +516,44 @@ Limits:
 - The jobs in CMDQ engine 1 poll the engine's own reg `0x01` for a value it never
   has, which looks like a delay; the model goes on at once, and `-d unimp` logs it.
 
+### A stock SSC30KQ camera
+
+`ssc30kq` runs the whole 16 MiB SPI NOR of an Anjoy MC-K45 (IMX347, 256 MB),
+unmodified, to its web page and both H.265 streams, 2592x1944 and 640x360:
+
+```
+qemu-system-arm -M ssc30kq,flash-file=cam.bin,flash-jedec=0x852018,sensor=imx347,uuid=0x0123456789AB \
+    -m 256M -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,net=10.0.0.0/24,hostfwd=tcp:127.0.0.1:8554-10.0.0.9:554
+```
+
+The part is SSC30KQ by the board's page on openipc.org; the firmware says only
+`INFINITY6E SSC012B-S01A`. As on the SSC339G, `-icount` is needed and `uuid=`
+must be the camera's own for its serial number. What it needed beyond the
+SSC339G:
+
+- **One core with a GIC for two.** The SMP kernel finds CPU1 in its device tree
+  and the core never starts (`CPU1: failed to boot: -38` on silicon). With `-smp
+  1` QEMU's GIC reads `GICD_ITARGETSR` as zero, the kernel says `GIC CPU mask not
+  found` and loses its interrupts to itself, and the first change of cpufreq
+  governor waits for one for ever, before the application opens the camera. So the
+  machine has two CPUs, the second always off.
+- **The IMX347**, `hisi-imx335.c` with its own ID registers and window: exposure,
+  frame length and gain are where the IMX335 has them.
+- **The die's revision**, 2: bank `0x001E` reg `0x67`, high byte + 1. All
+  infinity6e machines have it now.
+
+The camera itself stretches the sensor's 16:9 picture to its 4:3 main stream.
+
+Limits:
+
+- Detection does not work: the IPU refuses every request, as on the SSC339G.
+- The overlay (time and title) is not in the pictures.
+- The driver's IMX347 HDR modes, two exposures a frame, were not run: the
+  camera's settings have WDR off.
+- `MhalCameraOpen` prints `VifMask : 3` here and `1` on a real camera; why is not
+  known.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -535,7 +574,7 @@ driver compares the build digits in the image.
 
 | Block | infinity6e, infinity6b0 | infinity6c |
 |---|---|---|
-| Sensor | `sensor=` on MIIC1, as `ipctool` looks for it; `imx415` on infinity6e, `imx307` on infinity6b0 | the same: `imx415`, or `imx335` (exposure and gain decoded as the IMX415's) |
+| Sensor | `sensor=` on MIIC1, as `ipctool` looks for it; `imx415` on infinity6e (`imx347` runs too), `imx307` on infinity6b0 | the same: `imx415`, or `imx335` (exposure and gain decoded as the IMX415's) |
 | VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E` | `sstar-vif`, bank `0x1308`, Iford's layout |
 | ISP top | `sstar-isp`, bank `0x1302`, five interrupt groups. On infinity6b0 group 0 bit 1 too: `mi_vpe` counts frames on it, and drops a realtime channel's first ten against that count, for ever if it does not move | `sstar-isp`, seven groups |
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
@@ -770,7 +809,8 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssc325de` | SSC009B | 256 MiB | **unknown** | vendor DTS `0x0FE00000`, nothing else | **unknown**, not read |
 | `ssc333`, `ssc335`, `ssc337` | 6b0 SSC009A | 64 MiB | sourced | vendor DTS `0x04000000` | **unknown**, not read |
 | `ssc335de`, `ssc337de` | 6b0 SSC009B | 128 MiB | sourced | vendor DTS `0x08000000` | **unknown**, not read |
-| `ssc30kd`, `ssc30kq`, `ssc338q` | SSC012B | 128, 128, 256 MiB | **unknown** | SDK builds 128 and 256 | QFN128, bond `0x10` (`CHIP_BOUND_QFN128`) |
+| `ssc30kd`, `ssc338q` | SSC012B | 128, 256 MiB | **unknown** | SDK builds 128 and 256 | QFN128, bond `0x10` (`CHIP_BOUND_QFN128`) |
+| `ssc30kq` | SSC012B | 128 MiB | **unknown** | SDK builds 128 and 256; a stock Anjoy MC-K45 has 256 | QFN128, bond `0x11`, as that camera's IPL prints it (`D-11`) |
 | `ssc339g` | SSC013A | 512 MiB | read | `LX_MEM` of a stock Anjoy MC800G | BGA, bond `0x3F`, read on that camera |
 | `ssc377`, `ssc377d` | SSC027A | 128 MiB | **unknown** | SDK builds 64 and 128 | QFN88 in the SDK's names, not read |
 | `ssc377de`, `ssc378de` | SSC027D | 128 MiB | **unknown** | SDK builds 128 and 256 | QFN128 in the SDK's names, not read |

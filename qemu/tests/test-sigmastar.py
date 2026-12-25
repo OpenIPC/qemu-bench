@@ -1034,6 +1034,7 @@ def test_sensor_catalogue(qemu):
                               ('sc2315e', 'hisi-smartsens', 0x30),
                               ('gc4653', 'galaxycore-sensor', 0x29),
                               ('ov2735', 'ingenic-ov2735', 0x3C),
+                              ('imx347', 'hisi-imx347', 0x1A),
                               ('imx577', 'imx577-sensor', 0x1A)):
         out = hmp(qemu, ['-M', 'msc313e,sensor=' + name, '-S'], ['info qtree'])
         check('sensor=%s: %s at 0x%02x' % (name, model, addr),
@@ -1056,7 +1057,7 @@ def test_sensor_catalogue(qemu):
                              '{"implements":"image-sensor"}}\n'
                              '{"execute":"quit"}\n')
     for model in ('galaxycore-sensor', 'ingenic-ov2735', 'hisi-smartsens',
-                  'hisi-imx307', 'imx323', 'hisi-jxf22'):
+                  'hisi-imx307', 'hisi-imx347', 'imx323', 'hisi-jxf22'):
         check('%s gives an ISP its exposure' % model,
               '"%s"' % model in p.stdout, True)
 
@@ -4027,6 +4028,102 @@ def test_ssc339g(qemu, tmp):
         qt.close()
 
 
+# CPU0 stores 0x5A000001 at 0x20100000 and wakes CPU1 through smpctrl
+# (entry in regs 0x13/0x14, 0xBABE in 0x16); CPU1 stores 0x5A000002 next to it.
+I6E_SMP_IPL = bytes.fromhex(
+    '060000ea49504c5f000200000000000000000000000000000000000000000000'
+    '68009fe568109fe5b015c0e12128a0e1bc24c0e15c309fe55c409fe5004083e5'
+    '58209fe5b825c0e1feffffea0000000000000000000000000000000000000000'
+    '0000000000000000000000000000000000000000000000000000000000000000'
+    '10309fe518409fe5044083e5feffffea0040201f800000a0000010200100005a'
+    'beba00000200005a')
+
+
+def test_ssc30kq(qemu, tmp):
+    print('SSC30KQ: one core with a GIC for two, straps, the IMX347')
+    path = os.path.join(tmp, 'i6e-smp.bin')
+    open(path, 'wb').write(I6E_SMP_IPL.ljust(0x1000000, b'\xFF'))
+    for machine, cpu1 in (('ssc338q', 0x5A000002), ('ssc30kq', 0)):
+        p = subprocess.Popen([qemu, '-M', machine + ',flash-file=' + path,
+                              '-display', 'none', '-nodefaults',
+                              '-monitor', 'stdio'], stdin=subprocess.PIPE,
+                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             text=True)
+        time.sleep(2)
+        out, _ = p.communicate('xp /2xw 0x20100000\nquit\n', timeout=30)
+        m = re.search(r'0000000020100000: (0x[0-9a-f]+) (0x[0-9a-f]+)', out)
+        check('%s: CPU1 %s' % (machine, 'starts' if cpu1 else 'never starts'),
+              m and [int(m.group(i), 16) for i in (1, 2)], [0x5A000001, cpu1])
+
+    path = i6_image(tmp, 'i6kq.bin')
+    qt = QTest(qemu, 'ssc30kq,sensor=imx347,flash-file=' + path, [])
+    try:
+        # zero, as a one-CPU GIC reads, and the kernel's IPI to itself is lost
+        check('GIC: the distributor names its CPU (ITARGETSR0)',
+              qt.readl(0x16001800), 0x01010101)
+        check('chip revision 2 (bank 0x001E reg 0x67, high byte + 1)',
+              (qt.readw(riu(0x001E, 0x67)) >> 8) + 1, 2)
+        check('bond 0x11', qt.readw(riu(0x101E, 0x48)) & 0x3F, 0x11)
+
+        i2c = 0x1F223200
+
+        def start(*data):
+            qt.writew(i2c + 0x00 * 4, 0)
+            qt.writeb(i2c + 0x01 * 4, 1)
+            for b in data:
+                qt.writew(i2c + 0x02 * 4, b)
+
+        def stop():
+            qt.writeb(i2c + 0x01 * 4 + 1, 1)
+
+        def sensor(reg, val=None):
+            """one IMX347 register over MIIC1"""
+            start(0x1A << 1, reg >> 8, reg & 0xFF)
+            if val is not None:
+                qt.writew(i2c + 0x02 * 4, val)
+            else:
+                start(0x1A << 1 | 1)
+                qt.writew(i2c + 0x03 * 4, 0x0300)
+                val = qt.readw(i2c + 0x03 * 4) & 0xFF
+            stop()
+            return val
+        check('IMX347: what ipctool tells it from an IMX335 by',
+              [sensor(r) for r in (0x3057, 0x3072, 0x3074)],
+              [0x06, 0x14, 0x3C])
+
+        st, base = riu(0x131B, 0), 0x1000000
+        qt.writew(st + 0x02 * 4, 1)
+        qt.writew(st + 0x08 * 4, (base >> 4) & 0xFFFF)
+        qt.writew(st + 0x09 * 4, base >> 20)
+        # the pipe runs for an armed scaler port: port 1, 128x32
+        scl, buf, w, h = riu(0x1213, 0), 0x1200000, 128, 32
+        for reg, v in ((0x50, buf), (0x58, buf + w * h)):
+            qt.writew(scl + reg * 4, (v >> 3) & 0xFFFF)
+            qt.writew(scl + (reg + 1) * 4, v >> 19)
+        for reg, v in ((0x62, w), (0x63, h), (0x04, 0x98C0)):
+            qt.writew(scl + reg * 4, v)
+        qt.writew(riu(0x1215, 0x58), w)
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+
+        def expose(rows, gain):
+            """as imx347_MIPI.ko writes them: VMAX, SHR0 = VMAX - rows, the
+            gain in 0.3 dB steps"""
+            for reg, v in ((0x3030, 1650), (0x3058, 1650 - rows)):
+                for i in range(3):
+                    sensor(reg + i, v >> 8 * i & 0xFF)
+            sensor(0x30E8, gain)
+            qt.step(200 * 1000000)
+            d = [qt.readb(DRAM + base + 4 * i + 3) for i in range(32 * 32)]
+            return sum(d) / len(d)
+        low, rows, gained = expose(50, 0), expose(100, 0), expose(50, 20)
+        for what, v in (('twice the rows', rows), ('6 dB of gain', gained)):
+            check('IMX347: %s, twice the mean Y (%.1f, %.1f)' % (what, low, v),
+                  low > 0 and 1.7 < v / low < 2.3, True)
+    finally:
+        qt.close()
+
+
 def test_ssc335(qemu, tmp):
     print('SSC335: ID, pads, JPEG mask, DIVP, Wave5 sequence, scaler ports')
     path = i6_image(tmp, 'i6b335.bin')
@@ -6584,6 +6681,7 @@ def main():
     test_i6_mhe(args.qemu, tmp)
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
+    test_ssc30kq(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)
