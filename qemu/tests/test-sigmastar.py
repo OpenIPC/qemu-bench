@@ -61,7 +61,7 @@ warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 Ifado (ssc373, ssc375): chip ID, bond and card detect, the SAR ADC,
 AES against FIPS-197
 and SP 800-38A, SHA-256, the random numbers, an SPI master's transfer, a
-CMDQ list that waits for the scaler, one that waits too long, and the IPLs
+CMDQ list that waits for the scaler, and the IPLs
 the mask ROM's stand-in refuses; and the camera path: an SC2337P's
 stream-on starts the frames, a scaler port writes one, the 32 x 32 AE grid
 follows the exposure, and the encoder's H.264 and H.265 with its picture

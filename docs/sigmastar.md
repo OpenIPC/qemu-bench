@@ -797,11 +797,12 @@ that a chip is expected to refuse:
 
 There is no dump of either ROM. **All three rules are inferred**: every vendor
 IPL seen of the two dies keeps them, three of Ifado and four of infinity6c.
-What a chip has shown is one refusal, `E:CDSPI HDR ERR` on an SSC373 camera
-before any code of the loader ran. That loader had `IPL_`, the size and the
-CRC, but no end mark, and code at `0x10`-`0x1F`, which the vendors' jump over.
-Which of the two the ROM minded is not known, nor whether the flash had been
-written whole. No refusal has been seen on an infinity6c. The content of
+What a chip has shown: an SSC375A camera refused a loader with `E:CDSPI HDR
+ERR` before any of its code ran, and took it once three things had changed. It
+got the end mark, `0x10`-`0x1F` free as the vendors' jump leaves them, and 29488
+bytes, where it had been shorter than any vendor's. Which of them the ROM minded
+is not known.
+No refusal has been seen on an infinity6c. The content of
 `0x10`-`0x1F` and the 12 zero bytes the vendors have before the mark are not
 checked. The other dies' images are taken with `IPL_` alone.
 
@@ -1135,7 +1136,8 @@ qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
   prints `D-14` (openipc.org/cameras/boards/tiandy-c2500710v2-0), and the
   SSC373 on its photo has 22 pins a side, QFN88. This agrees with CHIPTOP
   `0x48` [5:4], the package (0 QFN68, 1 QFN88, 2 QFN128). The IPLs also know
-  `0x00` and `0x04`, QFN68 with 64 MiB; no such chip has been seen.
+  `0x00` and `0x04`, QFN68 with 64 MiB; no such chip has been seen. An
+  SSC375A camera prints `0x18`, with 64 MiB of DDR2.
 - **Network.** The 5.10 EMAC driver takes the internal PHY through
   phylib's Generic PHY, which reports the link down while BMCR's AN
   restart reads set: BMCR reset and AN restart self-clear on every die
@@ -1228,6 +1230,10 @@ marked as assumed.
     are both overdue, and the driver's list has to mask the ISP's input
     between them. When the vsync came first, the ISP took a frame too many,
     its idle ended the next frame's wait, and the pipeline stood still for good.
+  - **Not modelled**: the driver's 1 s limit for a wait (status bit 8) and the
+    interrupts of a write (bits 4 to 7). The driver recovers from a wait that
+    never ends by the first, so here the guest hangs: VIF stopped before the
+    rest, or `isp_reset` written while streaming.
 - **Interrupts nothing raises.** The PWM groups' hold and round (SPI 47; the
   PWM banks are storage), MIU protection (81), the RIU timeouts (104, 118),
   EMAC ESD (117) and the USB device controller (64), which is not modelled.
