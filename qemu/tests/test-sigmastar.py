@@ -58,7 +58,8 @@ Mercury6 (ssc359g): the VIF's frame start and its end of active lines as
 two interrupts, the scaler's write DMA (kick, crop, 2:1), and the LDC's
 warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 
-Ifado (ssc373, ssc375): chip ID, bond and card detect, AES against FIPS-197
+Ifado (ssc373, ssc375): chip ID, bond and card detect, the SAR ADC,
+AES against FIPS-197
 and SP 800-38A, SHA-256, the random numbers, an SPI master's transfer, a
 CMDQ list that waits for the scaler; and the camera path: an SC2337P's
 stream-on starts the frames, a scaler port writes one, the 32 x 32 AE grid
@@ -369,6 +370,8 @@ def test_emac(qt, pcap):
     time.sleep(0.3)
     data = open(pcap, 'rb').read()
     check('frame on the wire', data[-len(frame):], frame)
+    check('one frame sent, and the count clears on read',
+          [qt.readl(EMAC_X32 + 2 * 0x40) for _ in range(2)], [1, 0])
 
 
 def test_uhc(qt):
@@ -4077,8 +4080,25 @@ def test_ifado(qemu, tmp):
             finally:
                 qt.close()
 
-    qt = QTest(qemu, 'ssc373,flash-file=' + path, [])
+    qt = QTest(qemu, 'ssc373,flash-file=' + path,
+               ['-global', 'sstar-adclp.adc1=300'])
     try:
+        sar = riu(0x0014, 0)
+        qt.writew(sar, 0x4A20)
+        check('SAR: a pulled-up pad, one set to 300, the die at 46 C',
+              [qt.readw(sar + (0x40 + n) * 4) for n in (0, 1, 6)],
+              [0x3FF, 300, 381])
+        qt.writew(sar + 0x11 * 4, 0xFF00)
+        check('SAR: the same pads as GPIO inputs',
+              qt.readw(sar + 0x12 * 4) >> 8 & 3, 1)
+        qt.writew(sar + 0x14 * 4, 0xFD)
+        qt.writew(sar + 0x31 * 4, 299)
+        check('SAR: within its bounds', intc_raw(qt, 43), 0)
+        qt.writew(sar + 0x31 * 4, 301)
+        check('SAR: under the lower one, on SPI 75',
+              [qt.readw(sar + 0x17 * 4), intc_raw(qt, 43)], [2, 1])
+        qt.writew(sar + 0x15 * 4, 2)
+        check('SAR: cleared', intc_raw(qt, 43), 0)
         aes = riu(0x1122, 0)
         src, dst = 0x200000, 0x210000
 

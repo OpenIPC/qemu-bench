@@ -165,6 +165,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
 #define SS_SPI_IVE          85          /* Ifado: the DTS ive */
 #define SS_SPI_IFADO_IPU    86          /* INT_IRQ_DLA_TOP_0 */
+#define SS_SPI_IFADO_SAR    75          /* INT_IRQ_KEYPAD, the DTS adclp's */
 #define SS_SPI_IFADO_AES    55          /* INT_IRQ_AESDMA */
 #define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
@@ -380,8 +381,6 @@ static const SstarRegDefault ss_ifado_defaults[] = {
      */
     { 0x1F206A44, 0x0180 }, { 0x1F206A48, 0x1088 }, { 0x1F206A64, 0x0001 },
     { 0x1F206B80, 0x6666 }, { 0x1F206B84, 0x0026 }, { 0x1F206B88, 0x0001 },
-    /* SAR channel 7, the die's sensor: 46 C by cpufreq's ms_get_temp */
-    { 0x1F002918, 381 },
     { 0 }
 };
 
@@ -2346,6 +2345,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
     }
     if (c->die == SS_DIE_IFADO) {
+        dev = qdev_new("sstar-adclp");
+        object_property_add_child(OBJECT(machine), "adc", OBJECT(dev));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x0014, 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_IFADO_SAR));
         sysbus_create_simple("sstar-mspi", 0x1F222000,
                              ss_spi(gic, intc, SS_SPI_MSPI0));
         sysbus_create_simple("sstar-mspi", 0x1F222200,

@@ -199,6 +199,7 @@ cp qemu/hw/misc/sstar-iford-scl.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-iford-isp.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-ifado-isp.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-ifado-ipu.c   "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/sstar-adclp.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-jpe.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-bach.c        "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-i3-bach.c     "$QEMU_DIR/hw/misc/"
@@ -1001,7 +1002,7 @@ else
         fi
     done
 fi
-for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-ifado-isp misc/sstar-ifado-ipu misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp ssi/sstar-mspi dma/sstar-bdma dma/sstar-movedma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
+for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-ifado-isp misc/sstar-ifado-ipu misc/sstar-adclp misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp ssi/sstar-mspi dma/sstar-bdma dma/sstar-movedma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_SIGMASTAR', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"
