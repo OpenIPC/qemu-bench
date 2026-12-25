@@ -28,7 +28,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 #define ISP_BANKS           3
 #define ISP_REG(bank, r)    ((bank) * BANK_REGS + (r))
 
-#define R_ISP_GATE          0x0E
+#define R_ISP_SHADOW        0x0C
+#define SHADOW_OFF          0x2000
+#define R_ISP_MASK          0x0E        /* low byte set, high byte in force */
+#define ISP_MASKED          0x0001
+#define ISP_MASK_STATUS     0x0100
 #define R_ISP_LINES         0x27
 #define R_ISP_IRQ           0x28
 #define R_ISP_RAW           0x48
@@ -39,7 +43,6 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 #define G0_BUSY_RISING      (1u << 9)
 #define G0_BUSY_FALLING     (1u << 10)
 #define G0_VSYNC            (1u << 12)
-#define G1_WDMA420_DONE     (1u << 10)
 #define G1_OUTPUT_DONE      (1u << 14)
 
 #define VIF_CH0_EN          0x8000
@@ -81,18 +84,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 typedef struct CmdqGroup {
     uint8_t bank, irq, raw;     /* mask, force, clear, final from irq */
     uint8_t bus;
-    uint16_t idle, done;        /* a level while idle; set at a frame's end */
+    uint16_t done;              /* set at a frame's end */
 } CmdqGroup;
 
 static const CmdqGroup cmdq_groups[] = {
-    { 0, 0x50, 0x5C, 51, 0,      0 },
-    { 0, 0x54, 0x5D, 51, 0,      0 },
-    { 0, 0x58, 0x5E, 51, 0,      0 },
-    { 1, 0x50, 0x60, 52, 0x8002, 0x0080 },
-    { 1, 0x54, 0x61, 52, 0x1000, 0 },
-    { 2, 0x60, 0x70, 53, 0x0840, 0 },
-    { 2, 0x64, 0x71, 54, 0,      0 },
-    { 2, 0x68, 0x72, 55, 0,      0 },
+    { 0, 0x50, 0x5C, 51, 0 },
+    { 0, 0x54, 0x5D, 51, 0 },
+    { 0, 0x58, 0x5E, 51, 0 },
+    { 1, 0x50, 0x60, 52, 0x8082 },
+    { 1, 0x54, 0x61, 52, 0x1000 },
+    { 2, 0x60, 0x70, 53, 0x0840 },
+    { 2, 0x64, 0x71, 54, 0 },
+    { 2, 0x68, 0x72, 55, 0 },
 };
 #define CMDQ_GROUPS         ARRAY_SIZE(cmdq_groups)
 
@@ -127,6 +130,31 @@ static const SclPortRegs scl_ports[SCL_PORTS] = {
     { 0x123A, 0x33, 0x01, 0x123B, 0x10, 0x20, 4, 0x123B, 0x1F, 0x2F,
       0x123B, 0x3F, 0 },
 };
+
+/*
+ * The ISP's own output to memory (MI_ISP port 1): bank 0x134E has an engine
+ * of 0x20 registers a plane, 0x134F r02 the format, 0x133E r50 a window.
+ * Its done is bit 15 of the ISP's second CMDQ group.
+ */
+#define BANK_WDMA       0x134E
+#define R_WDMA_CTRL(p)  ((p) * 0x20)
+#define   WDMA_ARMED    0x0101
+#define   WDMA_START    0x0100
+#define R_WDMA_STRIDE   0x04        /* in 16 bytes */
+#define R_WDMA_WIDTH    0x05        /* in samples */
+#define R_WDMA_HEIGHT   0x03
+#define R_WDMA_ADDR     0x06        /* in 16 bytes */
+#define WDMA_MAX_WIDTH  4096
+#define BANK_WDMA_FMT   0x134F
+#define R_WDMA_FMT      0x02
+#define   FMT_SWAP_UV   BIT(0)
+#define   FMT_SWAP_YC   BIT(1)
+#define   FMT_420       BIT(3)
+#define   FMT_PACKED    BIT(7)
+#define BANK_WDMA_CROP  0x133E
+#define R_WDMA_CROP     0x50        /* enable, first and last x, y */
+#define R_WDMA_DONE     0x5D
+#define   WDMA_DONE     0x8000
 
 typedef struct SclJob {
     uint64_t y, c;
@@ -164,7 +192,7 @@ struct SstarIfadoIspState {
     uint32_t lines;
     uint32_t width;
     uint32_t frames;
-    bool vif_frame, busy, armed;
+    bool vif_frame, busy, armed, wdma;
     SclJob job[SCL_PORTS];
     SclRing ring[SCL_PORTS];
     uint32_t written[SCL_PORTS];
@@ -191,9 +219,6 @@ static void ifado_update(SstarIfadoIspState *s)
         uint16_t *r = s->isp + ISP_REG(c->bank, c->irq);
         uint16_t *raw = s->isp + ISP_REG(c->bank, c->raw);
 
-        if (!s->busy) {
-            *raw |= c->idle;
-        }
         r[3] = (*raw | r[1]) & ~r[0];
         if (r[3]) {
             bus |= 1ull << c->bus;
@@ -213,6 +238,13 @@ static void ifado_update(SstarIfadoIspState *s)
     }
     qemu_set_irq(s->scl_irq, level);
     sstar_cmdq_set_bus(BUS_SCL, s->scl[R_SCL_EV_FLAG] & ~s->scl[R_SCL_EV_MASK]);
+}
+
+static void isp_mask_latch(SstarIfadoIspState *s)
+{
+    uint16_t *r = &s->isp[R_ISP_MASK];
+
+    *r = *r & ISP_MASKED ? *r | ISP_MASK_STATUS : *r & ~ISP_MASK_STATUS;
 }
 
 static bool vif_running(SstarIfadoIspState *s)
@@ -404,6 +436,100 @@ static bool scl_write_ports(SstarIfadoIspState *s)
     return any;
 }
 
+static void wdma_latch(SstarIfadoIspState *s)
+{
+    int p;
+
+    s->wdma = false;
+    for (p = 0; p < 2; p++) {
+        uint16_t ctrl = sstar_riu_get(s->riu, BANK_WDMA, R_WDMA_CTRL(p));
+
+        if ((ctrl & WDMA_ARMED) == WDMA_ARMED) {
+            sstar_riu_set(s->riu, BANK_WDMA, R_WDMA_CTRL(p),
+                          ctrl & ~WDMA_START);
+            s->wdma |= p == 0;
+        }
+    }
+}
+
+static void wdma_plane(SstarIfadoIspState *s, int p, const uint8_t *y,
+                       const uint8_t *uv, int pw, int ph)
+{
+    int base = R_WDMA_CTRL(p);
+    uint16_t fmt = sstar_riu_get(s->riu, BANK_WDMA_FMT, R_WDMA_FMT);
+    uint64_t to = ((uint64_t)sstar_riu_get(s->riu, BANK_WDMA,
+                                           base + R_WDMA_ADDR + 1) << 16 |
+                   sstar_riu_get(s->riu, BANK_WDMA, base + R_WDMA_ADDR)) << 4;
+    int stride = sstar_riu_get(s->riu, BANK_WDMA, base + R_WDMA_STRIDE) << 4;
+    int w = sstar_riu_get(s->riu, BANK_WDMA, base + R_WDMA_WIDTH) & ~1;
+    int h = sstar_riu_get(s->riu, BANK_WDMA, base + R_WDMA_HEIGHT);
+    int swap_uv = !!(fmt & FMT_SWAP_UV), yc = !!(fmt & FMT_SWAP_YC);
+    bool packed = fmt & FMT_PACKED, half = p && (fmt & FMT_420);
+    int x0 = 0, y0 = 0, x, l, bytes = packed ? w * 2 : w;
+    g_autofree uint8_t *line = NULL;
+
+    if (s->trace) {
+        qemu_log("sstar-ifado-isp: output plane %d ctrl %04x format %04x, "
+                 "%dx%d stride %d to 0x%" PRIx64 "\n", p,
+                 sstar_riu_get(s->riu, BANK_WDMA, base), fmt, w, h, stride,
+                 to);
+    }
+    if (!(sstar_riu_get(s->riu, BANK_WDMA, base) & 1) || !to || !w || !h ||
+        w > WDMA_MAX_WIDTH || stride < bytes) {
+        return;
+    }
+    if (sstar_riu_get(s->riu, BANK_WDMA_CROP, R_WDMA_CROP) & 1) {
+        x0 = sstar_riu_get(s->riu, BANK_WDMA_CROP, R_WDMA_CROP + 1) & 0x1FFE;
+        y0 = sstar_riu_get(s->riu, BANK_WDMA_CROP, R_WDMA_CROP + 3) & 0x1FFF;
+    }
+    if (x0 + w > pw || y0 + (half ? h * 2 : h) > ph) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: output %dx%d at "
+                      "%d,%d of %dx%d\n", w, h, x0, y0, pw, ph);
+        return;
+    }
+    line = g_malloc(bytes);
+    for (l = 0; l < h; l++) {
+        const uint8_t *yl = y + (size_t)(y0 + l) * pw + x0;
+        const uint8_t *cl = uv + (size_t)(half ? y0 / 2 + l : (y0 + l) / 2) *
+                            pw + x0;
+
+        for (x = 0; x < w; x++) {
+            uint8_t c = cl[swap_uv ? x ^ 1 : x];
+
+            if (packed) {
+                line[2 * x + yc] = yl[x];
+                line[2 * x + !yc] = c;
+            } else {
+                line[x] = p ? c : yl[x];
+            }
+        }
+        sstar_miu_rw(to + (uint64_t)l * stride, line, bytes, true);
+    }
+}
+
+static void wdma_write(SstarIfadoIspState *s)
+{
+    const uint8_t *y, *uv;
+    g_autofree uint8_t *whole = NULL;
+    int pw, ph, p, w = s->width & ~1, h = s->lines & ~1;
+    size_t luma = (size_t)w * h;
+
+    if (!s->wdma) {
+        return;
+    }
+    s->wdma = false;
+    if (luma) {
+        whole = g_malloc(luma + luma / 2);
+        sstar_iford_isp_picture(s->pipe, &y, &uv, &pw, &ph);
+        sstar_ifado_scale(y, pw, pw, ph, whole, w, h, 1);
+        sstar_ifado_scale(uv, pw, pw, ph / 2, whole + luma, w, h / 2, 2);
+        for (p = 0; p < 2; p++) {
+            wdma_plane(s, p, whole, whole + luma, w, h);
+        }
+    }
+    s->isp[R_WDMA_DONE] |= WDMA_DONE;
+}
+
 static void csi_received(SstarIfadoIspState *s, uint32_t w, uint32_t h)
 {
     static const uint16_t banks[] = { 0x153B, 0x153E };
@@ -444,11 +570,13 @@ static void ifado_frame_start(SstarIfadoIspState *s)
         *r = *r & VIF_MASKED ? *r | VIF_MASK_STATUS : *r & ~VIF_MASK_STATUS;
     }
     s->vif_frame = !(s->vif[R_VIF_MASK] & VIF_MASK_STATUS);
+    isp_mask_latch(s);
     if (s->vif_frame) {
         s->vif[R_VIF_IRQ_RAW] |= VIF_IRQ_START;
         s->isp[R_ISP_RAW] |= G0_FS_RISING;
-        if ((s->isp[0] & 1) && (s->isp[R_ISP_GATE] & 1)) {
+        if ((s->isp[0] & 1) && !(s->isp[R_ISP_MASK] & ISP_MASK_STATUS)) {
             s->busy = true;
+            wdma_latch(s);
             s->isp[R_ISP_RAW] |= G0_VSYNC | G0_BUSY_RISING;
             s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_VSYNC;
             scl_latch(s);
@@ -456,9 +584,9 @@ static void ifado_frame_start(SstarIfadoIspState *s)
     }
     if (s->trace) {
         qemu_log("sstar-ifado-isp: %" PRId64 " us frame %u vif %d isp %d, "
-                 "en %04x gate %04x mask %04x\n",
+                 "en %04x isp mask %04x vif mask %04x\n",
                  qemu_clock_get_us(QEMU_CLOCK_VIRTUAL), s->frames,
-                 s->vif_frame, s->busy, s->isp[0], s->isp[R_ISP_GATE],
+                 s->vif_frame, s->busy, s->isp[0], s->isp[R_ISP_MASK],
                  s->vif[R_VIF_MASK]);
     }
 }
@@ -479,6 +607,7 @@ static void ifado_frame_end(SstarIfadoIspState *s)
             s->scl[R_SCL_EV_FLAG] |= SCL_EV_DONE;
             s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_DONE;
         }
+        wdma_write(s);
         s->isp[R_ISP_RAW + 1] |= G1_OUTPUT_DONE;
         s->isp[R_ISP_RAW] |= G0_BUSY_FALLING;
         for (g = 0; g < CMDQ_GROUPS; g++) {
@@ -611,7 +740,14 @@ static void isp_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             v = 0;
         }
     }
+    if (r == R_ISP_MASK) {
+        v = (v & ~ISP_MASK_STATUS) | (s->isp[r] & ISP_MASK_STATUS);
+    }
     s->isp[r] = v;
+    if ((r == R_ISP_MASK || r == R_ISP_SHADOW) &&
+        (s->isp[R_ISP_SHADOW] & SHADOW_OFF)) {
+        isp_mask_latch(s);
+    }
     ifado_update(s);
 }
 
@@ -762,7 +898,7 @@ static void ifado_reset(DeviceState *dev)
     }
     s->scl[R_SCL_EV_MASK] = 0xFFFF;
     s->phase = PHASE_START;
-    s->vif_frame = s->busy = s->armed = false;
+    s->vif_frame = s->busy = s->armed = s->wdma = false;
     for (g = 0; g < SCL_PORTS; g++) {
         g_free(s->ring[g].data);
         s->ring[g] = (SclRing) { 0 };

@@ -225,7 +225,7 @@ def run_one(a, name, scen):
         q = [a.qemu, "-display", "none", "-monitor", "none", "-nodefaults",
              "-serial", "file:" + os.path.join(out, "log"),
              "-semihosting-config", "enable=on,target=native,userspace=on",
-             "-m", "%dM" % a.mem, "-no-reboot"]
+             "-m", "%dM" % a.mem, "-no-reboot", "-d", "guest_errors"]
         mach = a.machine
         if a.sensor:
             mach += ",sensor=" + a.sensor

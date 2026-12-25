@@ -4218,7 +4218,6 @@ def test_ifado_media(qemu, tmp):
 
         qt.writew(vif + 0x60 * 4, 0)
         qt.writew(vif, 0x8000)
-        qt.writew(isp + 0x0E * 4, 1)
         qt.writew(isp, 1)
         for reg, v in ((0x02, 0x0101), (0x08, ae >> 4 & 0xFFFF),
                        (0x09, ae >> 20), (0x0C, his >> 4 & 0xFFFF),
@@ -4273,6 +4272,103 @@ def test_ifado_media(qemu, tmp):
         ifado_sensor(qt, 0x3E01, 0x40)
         check('AE: nothing past the last block',
               qt.readl(DRAM + ae + 4096), 0xAAAAAAAA)
+
+        # the ISP's input mask, its idle event and its own output
+        def idle():
+            return qt.readw(isp + (0x100 + 0x70) * 4) & 0x40
+
+        def clear_events():
+            qt.writew(isp + (0x100 + 0x62) * 4, 0xFFFF)
+            qt.writew(isp + 0x56 * 4, 0xFFFF)
+
+        clear_events()
+        check('ISP: idle is an event, cleared', idle(), 0)
+        qt.step(100 * 1000000)
+        check('ISP: and set by the next frame', idle(), 0x40)
+        qt.writew(isp + 0x0E * 4, 1)
+        check('ISP: a mask waits for vsync', qt.readw(isp + 0x0E * 4), 1)
+        qt.step(100 * 1000000)
+        check('ISP: then reads back in force', qt.readw(isp + 0x0E * 4), 0x101)
+        clear_events()
+        qt.step(100 * 1000000)
+        check('ISP: no frame while masked', idle(), 0)
+        qt.writew(isp + 0x0C * 4, 0x2000)
+        qt.writew(isp + 0x0E * 4, 0)
+        check('ISP: at once without the shadow', qt.readw(isp + 0x0E * 4), 0)
+        qt.writew(isp + 0x0C * 4, 0)
+
+        # the driver's lists: a frame each, however late the timers run
+        cq, target, buf = riu(0x1120, 0), riu(0x1033, 0x10), 0x300000
+
+        def put(a, v, bits=0xFFFF):
+            keep = 0xFFFF if bits == 0xFFFF else ~bits & 0xFFFF
+            return struct.pack('<2I', v << 16 | keep,
+                               0x10 << 24 | (a - RIU) // 4)
+
+        def wait(line):
+            return struct.pack('<2I', 0xFFFF & ~(1 << line), 0x20 << 24)
+
+        idles = isp + (0x100 + 0x60) * 4
+        qt.writew(isp + 0x0E * 4, 1)
+        qt.step(100 * 1000000)
+        qt.writew(scl + 0x1C * 4, 0)
+        qt.writew(scl + 0x1E * 4, 0xFFFF)
+        clear_events()
+        rounds = b''.join(
+            put(sc13 + 4, 0x40, 0x40) + put(isp + 0x0E * 4, 0, 1) +
+            put(idles, 0xFFBF) + wait(3) + put(idles, 0xFFFF) +
+            put(idles + 8, 0x40) + put(isp + 0x0E * 4, 1, 1) + wait(6) +
+            put(scl + 0x1E * 4, 2) + put(target, n) for n in range(1, 5))
+        qt.write(DRAM + buf, rounds)
+        for reg, v in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(cq + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(cq + (reg + 1) * 4, v >> 20)
+        qt.writew(cq + 4, 1)
+        qt.writew(cq + 0x09 * 4, buf + len(rounds) >> 20)
+        qt.writew(cq + 0x08 * 4, buf + len(rounds) >> 4 & 0xFFFF)
+        qt.step(500 * 1000000)
+        check('CMDQ: four frames, the mask opened and closed for each',
+              qt.readw(target), 4)
+        qt.writew(isp + 0x0C * 4, 0x2000)
+        qt.writew(isp + 0x0E * 4, 0)
+        qt.writew(isp + 0x0C * 4, 0)
+
+        wy, wc = 0x1400000, 0x1700000
+        wdma, wfmt = riu(0x134E, 0), riu(0x134F, 2)
+
+        def output(fmt, sample):
+            for base, a, lines in ((0, wy, 1080), (0x20, wc, 540)):
+                for reg, v in ((4, 1920 * sample // 16), (5, 1920),
+                               (3, lines), (6, a >> 4 & 0xFFFF), (7, a >> 20)):
+                    qt.writew(wdma + (base + reg) * 4, v)
+                qt.writew(wdma + base * 4, 0x101 if sample == 1 or not base
+                          else 0)
+            qt.writew(wfmt, fmt)
+            clear_events()
+            qt.step(100 * 1000000)
+            return qt.readw(isp + 0x5D * 4)
+
+        check('ISP output: done', output(0x0C, 1), 0x8000)
+        check('ISP output: one frame an arm', qt.readw(wdma), 1)
+        clear_events()
+        qt.step(100 * 1000000)
+        check('ISP output: none unarmed', qt.readw(isp + 0x5D * 4), 0)
+        at = 1920 * 400
+        luma = b64read(qt, DRAM + wy + at, 1920)
+        nv12 = b64read(qt, DRAM + wc + at // 2, 1920)
+        check('ISP output: a picture', len(set(luma)) > 4, True)
+        output(0x0D, 1)
+        nv21 = b64read(qt, DRAM + wc + at // 2, 1920)
+        check('ISP output: NV21 swaps the chroma',
+              nv21[0::2] == nv12[1::2] and nv21[1::2] == nv12[0::2], True)
+        for fmt, name, yc, uv in ((0x84, 'YUYV', 0, 0), (0x85, 'YVYU', 0, 1),
+                                  (0x86, 'UYVY', 1, 0), (0x87, 'VYUY', 1, 1)):
+            output(fmt, 2)
+            pk = b64read(qt, DRAM + wy + at * 2, 3840)
+            c = pk[1 - yc::2]
+            check('ISP output: ' + name,
+                  pk[yc::2] == luma and
+                  (c[0::2], c[1::2]) == (nv12[uv::2], nv12[1 - uv::2]), True)
 
         # OSD: a 16 x 8 window of a palette format, and a cover beside it
         canvas = 0x1180000
