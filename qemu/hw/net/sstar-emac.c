@@ -45,9 +45,11 @@
  * ISR (0x24) clears on read (per half in the RIU view), IMR (0x30) reads
  * 1 for masked, IER/IDR (0x28/0x2C) unmask/mask.  MDIO through MAN (0x34)
  * reaches the internal PHY at address 0, the same registers as the
- * Albany window; SR (0x08) bit 2 (MDIO idle) is always set.  Statistics
- * (0x40-0x84) read 0: the kernel accumulates them.  DMA addresses are MIU
- * bus addresses, DRAM from 0.
+ * Albany window; SR (0x08) bit 2 (MDIO idle) is always set.  The
+ * statistics (0x40-0x84) clear on read, as the AT91's: the kernel adds up
+ * what it reads (Dev_EMAC_stats).  Frames sent (0x40) and received (0x4C)
+ * count; the errors stay 0.  DMA addresses are MIU bus addresses, DRAM
+ * from 0.
  *
  * Sources: the vendor U-Boot (drivers/mstar/emac, ALBANY internal PHY,
  * SOFTWARE_DESCRIPTOR) and kernel 4.9 (drivers/sstar/emac, hal/
@@ -103,6 +105,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarEmacState, SSTAR_EMAC)
 #define G_RBRP              0x38
 #define G_STATS_FIRST       0x40
 #define G_STATS_LAST        0x84
+#define G_FRA               0x40        /* frames sent */
+#define G_OK                0x4C        /* frames received */
 #define G_J104              0x104
 #define G_J108              0x108
 #define G_TXQ               0x148       /* byte 0x1F2A2290: queued TX */
@@ -119,6 +123,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarEmacState, SSTAR_EMAC)
 #define SG_ENTRIES          512
 
 #define CTL_RE              (1u << 2)
+#define CTL_CSR             (1u << 5)   /* clear the statistics */
 #define SR_IDLE             (1u << 2)
 #define TSR_ALL_FREE        0x1F98
 #define RSR_REC             (1u << 1)
@@ -263,6 +268,7 @@ static ssize_t emac_receive(NetClientState *nc, const uint8_t *buf,
     s->regs[G_RSR / 4] |= RSR_REC;
     s->regs[G_ISR / 4] |= ISR_RCOM;
     s->regs[G_J108 / 4] |= J108_RXDLY;
+    s->regs[G_OK / 4]++;
     emac_update_irq(s);
     return size;
 }
@@ -333,6 +339,7 @@ static void emac_transmit(SstarEmacState *s)
         len = MIN(len, emac_sg_frame(s, frame, sizeof(frame)));
         if (len) {
             qemu_send_packet(qemu_get_queue(s->nic), frame, len);
+            s->regs[G_FRA / 4]++;
         }
     } else if (len) {
         if (dma_memory_read(&address_space_memory,
@@ -343,6 +350,7 @@ static void emac_transmit(SstarEmacState *s)
             return;
         }
         qemu_send_packet(qemu_get_queue(s->nic), frame, len);
+        s->regs[G_FRA / 4]++;
     }
     s->regs[G_ISR / 4] |= ISR_TCOM;
     emac_update_irq(s);
@@ -393,7 +401,9 @@ static uint32_t emac_reg_read(SstarEmacState *s, uint32_t g, uint32_t mask)
     case G_TXQ:
         return *r & ~0x7F;      /* nothing pending in the TX queue */
     case G_STATS_FIRST ... G_STATS_LAST:
-        return 0;
+        v = *r;
+        *r &= ~mask;
+        return v;
     default:
         return *r;
     }
@@ -408,6 +418,7 @@ static void emac_reg_commit(SstarEmacState *s, uint32_t g, uint32_t v)
     case G_TSR:
     case G_ISR:
     case G_IMR:
+    case G_STATS_FIRST ... G_STATS_LAST:
         break;
     case G_RSR:
         *r &= ~v;               /* write 1 to clear */
@@ -448,6 +459,14 @@ static void emac_reg_commit(SstarEmacState *s, uint32_t g, uint32_t v)
         emac_flush_rx(s);
         break;
     case G_CTL:
+        if (v & CTL_CSR) {
+            memset(&s->regs[G_STATS_FIRST / 4], 0,
+                   G_STATS_LAST + 4 - G_STATS_FIRST);
+        }
+        *r = v & ~CTL_CSR;
+        emac_update_irq(s);
+        emac_flush_rx(s);
+        break;
     case G_RBRP:
     case G_J104:
         *r = v;
