@@ -58,6 +58,13 @@ Mercury6 (ssc359g): the VIF's frame start and its end of active lines as
 two interrupts, the scaler's write DMA (kick, crop, 2:1), and the LDC's
 warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 
+Ifado (ssc373, ssc375): chip ID, bond and card detect, AES against FIPS-197
+and SP 800-38A, SHA-256, the random numbers, an SPI master's transfer, a
+CMDQ list that waits for the scaler; and the camera path: an SC2337P's
+stream-on starts the frames, a scaler port writes one, the 32 x 32 AE grid
+follows the exposure, and the encoder's H.264 and H.265 with its picture
+type, its scaled-down second output and an output buffer that fills up.
+
     python3 qemu/tests/test-sigmastar.py [--qemu PATH]
 """
 import re
@@ -2444,6 +2451,25 @@ def test_infinity2m_rtcpwc(qemu, tmp):
         qt.close()
 
 
+def monitor_word(p, addr, seconds=60):
+    """The word at addr as soon as the guest has stored one there."""
+    word = 0
+    end = time.time() + seconds
+    while not word and time.time() < end:
+        time.sleep(0.2)
+        p.stdin.write('xp /1xw 0x%x\n' % addr)
+        p.stdin.flush()
+        m = None
+        while not m:
+            line = p.stdout.readline()
+            if not line:
+                return 0
+            m = re.search(r'%016x: (0x[0-9a-f]+)' % addr, line)
+        word = int(m.group(1), 16)
+    p.communicate('quit\n', timeout=60)
+    return word
+
+
 def test_ssc029_smp(qemu, tmp):
     print('ssc029: CPU1 wakes through smpctrl')
     path = os.path.join(tmp, 'iford-smp.bin')
@@ -2453,11 +2479,9 @@ def test_ssc029_smp(qemu, tmp):
                           '-monitor', 'stdio'], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True)
-    time.sleep(2)
-    out, _ = p.communicate('xp /1xw 0x20100000\nquit\n', timeout=30)
-    m = re.search(r'0000000020100000: (0x[0-9a-f]+)', out)
+    word = monitor_word(p, 0x20100000)
     check('CPU1 ran from the address in smpctrl, Non-secure SVC or lower',
-          m and int(m.group(1), 16) & 0xFFFFFF00, 0x5A000100)
+          word & 0xFFFFFF00, 0x5A000100)
 
 
 # The same smpctrl wake as Ifliegen's TF-A gives for PSCI CPU_ON, 0x15 = 0x0C;
@@ -2530,11 +2554,9 @@ def test_ssc034(qemu, tmp):
                           '-monitor', 'stdio'], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True)
-    time.sleep(2)
-    out, _ = p.communicate('xp /1xw 0x20100000\nquit\n', timeout=30)
-    m = re.search(r'0000000020100000: (0x[0-9a-f]+)', out)
+    word = monitor_word(p, 0x20100000)
     check('CPU1 woken with 0x0C starts Secure: it reached Monitor mode',
-          m and int(m.group(1), 16), 0x5A000116)
+          word, 0x5A000116)
 
 
 def test_ssc034_sd_venc(qemu, tmp):
@@ -2710,11 +2732,9 @@ def test_iford_storage(qemu, tmp):
                           '-monitor', 'stdio'], stdin=subprocess.PIPE,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True)
-    time.sleep(2)
-    out, _ = p.communicate('xp /1xw 0x20100000\nquit\n', timeout=30)
-    m = re.search(r'0000000020100000: (0x[0-9a-f]+)', out)
+    word = monitor_word(p, 0x20100000)
     check('Iford CPU1 woken Secure (0x15 = 0x04) runs its entry Secure, '
-          'through the ROM stub', m and int(m.group(1), 16), 0x5A000116)
+          'through the ROM stub', word, 0x5A000116)
 
     # W25N: with BUF clear a read runs on into the next page
     nand = nand_image(tmp, 'w25n.nand')
@@ -4013,6 +4033,300 @@ def test_ssc339g(qemu, tmp):
         qt.close()
 
 
+IFADO_MIIC1 = 0x1F223200
+
+
+def ifado_sensor(qt, reg, *vals):
+    """SmartSens registers over MIIC1, byte mode."""
+    qt.writew(IFADO_MIIC1 + 4, 1)
+    for b in (0x60, reg >> 8, reg & 0xFF) + vals:
+        qt.writew(IFADO_MIIC1 + 8, b)
+    qt.writew(IFADO_MIIC1 + 4, 0x100)
+
+
+def ifado_prog(qt, at, regs):
+    """An encoder program: value, register number, up to a pair of zeros."""
+    data = b''.join(struct.pack('<II', v, r) for r, v in regs)
+    qt.write(DRAM + at, data + b'\0' * 8)
+
+
+def nal_types(data, h265=False):
+    return [((data[i + 3] >> 1) & 0x3F) if h265 else data[i + 3] & 0x1F
+            for i in range(len(data) - 4) if data[i:i + 3] == b'\0\0\1']
+
+
+def test_ifado(qemu, tmp):
+    print('Ifado: straps, card detect, crypto, SPI master, CMDQ waits')
+    path = i6_image(tmp, 'ifado.bin')
+    card = os.path.join(tmp, 'ifado-sd.img')
+    open(card, 'wb').truncate(16 << 20)
+    for machine, bond in (('ssc373', 0x00), ('ssc375', 0x15)):
+        for sd in (True, False):
+            qt = QTest(qemu, machine + ',flash-file=' + path,
+                       ['-drive', 'if=sd,format=raw,file=' + card] if sd
+                       else [])
+            try:
+                if sd:
+                    check(machine + ': chip ID', qt.readw(riu(0x001E, 0)) &
+                          0xFF, 0xFF)
+                    check(machine + ': bond', qt.readw(riu(0x101E, 0x48)) &
+                          0xFF, bond)
+                check('%s: card detect with%s a card' %
+                      (machine, '' if sd else 'out'),
+                      qt.readw(riu(0x103E, 0x16)) & 1, 0 if sd else 1)
+            finally:
+                qt.close()
+
+    qt = QTest(qemu, 'ssc373,flash-file=' + path, [])
+    try:
+        aes = riu(0x1122, 0)
+        src, dst = 0x200000, 0x210000
+
+        def words(reg, data):
+            for i in range(0, 16, 2):
+                qt.writew(aes + (reg + 7 - i // 2) * 4,
+                          struct.unpack_from('>H', data, i)[0])
+
+        def crypt(key, mode, data, iv=b'\0' * 16):
+            qt.write(DRAM + src, data)
+            sel = {16: 0, 24: 1, 32: 2}[len(key)] << 12
+            if len(key) > 16:
+                qt.writew(aes + 0x77 * 4, sel | 0x800)
+                words(0x60, key[16:].ljust(16, b'\0'))
+            qt.writew(aes + 0x77 * 4, sel)
+            words(0x60, key[:16])
+            words(0x68, iv)
+            qt.writew(aes + 0x51 * 4, 0x100 | mode)
+            for reg, v in ((0x52, src), (0x54, len(data)), (0x56, dst),
+                           (0x58, dst + len(data) - 1)):
+                qt.writew(aes + reg * 4, v & 0xFFFF)
+                qt.writew(aes + (reg + 1) * 4, v >> 16)
+            qt.writew(aes + 0x50 * 4, 0x180)
+            qt.writew(aes + 0x50 * 4, 0x100)
+            qt.writew(aes + 0x50 * 4, 0x101)
+            qt.step(1000000)
+            return b64read(qt, DRAM + dst, len(data))
+
+        # FIPS-197 appendix C, SP 800-38A F.2.1 and F.5.1
+        pt = bytes.fromhex('00112233445566778899aabbccddeeff')
+        for n, ct in ((16, '69c4e0d86a7b0430d8cdb78070b4c55a'),
+                      (24, 'dda97ca4864cdfe06eaf70a0ec0d7191'),
+                      (32, '8ea2b7ca516745bfeafc49904b496089')):
+            key = bytes(range(n))
+            check('AES-%d: encrypts' % (n * 8), crypt(key, 0, pt).hex(), ct)
+            check('AES-%d: decrypts' % (n * 8),
+                  crypt(key, 0x200, bytes.fromhex(ct)).hex(), pt.hex())
+        key = bytes.fromhex('2b7e151628aed2a6abf7158809cf4f3c')
+        pt = bytes.fromhex('6bc1bee22e409f96e93d7e117393172a'
+                           'ae2d8a571e03ac9c9eb76fac45af8e51')
+        check('AES-CBC: two blocks', crypt(key, 0x2000, pt,
+                                           bytes(range(16))).hex(),
+              '7649abac8119b246cee98e9b12e9197d'
+              '5086cb9b507219ee95db113a917678b2')
+        check('AES-CTR: two blocks', crypt(key, 0x1000, pt,
+                                           bytes(range(0xF0, 0x100))).hex(),
+              '874d6191b620e3261bef6864990db6ce'
+              '9806f66b7970fdff8617187bb9fffdff')
+        qt.writew(aes + 0x5E * 4, 0x80)
+        check('AES: done interrupts on SPI 55', intc_raw(qt, 23), 1)
+        qt.writew(aes + 0x50 * 4, 0x180)
+        check('AES: and its reset clears it', intc_raw(qt, 23), 0)
+
+        qt.write(DRAM + src, b'abc')
+        for reg, v in ((0x0A, src & 0xFFFF), (0x0B, src >> 16), (0x0C, 3),
+                       (0x0D, 0), (0x08, 0x80), (0x08, 0x200), (0x08, 0x201)):
+            qt.writew(aes + reg * 4, v)
+        digest = b''.join(struct.pack('<H', qt.readw(aes + r * 4))
+                          for r in range(0x10, 0x20))[::-1]
+        check('SHA-256: "abc"', digest.hex(), 'ba7816bf8f01cfea414140de5dae'
+              '2223b00361a396177a9cb410ff61f20015ad')
+        qt.writew(aes + 3 * 4, 0)
+        check('random numbers: ready', qt.readw(aes + 3 * 4) & 1, 1)
+        check('random numbers: 16 reads are not one value',
+              len({qt.readw(aes + 2 * 4) for _ in range(16)}) > 1, True)
+
+        spi = 0x1F222000
+        qt.writew(spi + 0x49 * 4, 5)
+        qt.writew(spi + 0x48 * 4, 2)
+        qt.writew(spi + 0x4C * 4, 0x0FFF)
+        qt.writew(spi + 0x40 * 4, 0x1234)
+        qt.writew(spi + 0x5A * 4, 1)
+        check('MSPI: not done before the bits are out',
+              qt.readw(spi + 0x5B * 4) & 1, 0)
+        qt.step(1000000)
+        check('MSPI: done, on SPI 70', [qt.readw(spi + 0x5B * 4) & 1,
+                                        intc_raw(qt, 38)], [1, 1])
+        qt.writew(spi + 0x5C * 4, 1)
+        check('MSPI: cleared', [qt.readw(spi + 0x5B * 4) & 1,
+                                intc_raw(qt, 38)], [0, 0])
+
+        # a list that waits for line 6, by default the scaler's trigger
+        cq, scl = riu(0x1120, 0), riu(0x1218, 0)
+        target = riu(0x1033, 0x10)
+        word = (target - RIU) // 4
+        buf = 0x300000
+        qt.writew(scl + 0x1C * 4, 0)
+        qt.write(DRAM + buf, struct.pack(
+            '<8I', 0x1111 << 16 | 0xFFFF, 0x10 << 24 | word,
+            0xFFFF & ~(1 << 6), 0x20 << 24,
+            0x2222 << 16 | 0xFFFF, 0x10 << 24 | word, 0, 0))
+        for reg, v in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(cq + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(cq + (reg + 1) * 4, v >> 20)
+        qt.writew(cq + 4, 1)
+        qt.writew(cq + 0x09 * 4, buf + 32 >> 20)
+        qt.writew(cq + 0x08 * 4, buf + 32 >> 4 & 0xFFFF)
+        qt.step(1000000)
+        check('CMDQ: a list stops at its wait', qt.readw(target), 0x1111)
+        qt.writew(scl + 0x1D * 4, 2)
+        qt.step(1000000)
+        check('CMDQ: and goes on when the scaler raises the line',
+              qt.readw(target), 0x2222)
+    finally:
+        qt.close()
+
+
+def test_ifado_media(qemu, tmp):
+    print('Ifado media: sensor to VIF, ISP, scaler, 3A and the encoder')
+    path = i6_image(tmp, 'ifado-m.bin')
+    qt = QTest(qemu, 'ssc373,flash-file=' + path, [])
+    try:
+        vif, isp, st = riu(0x1308, 0), riu(0x1302, 0), riu(0x131B, 0)
+        scl, sc13 = riu(0x1218, 0), riu(0x1213, 0)
+        ae, his = 0x1000000, 0x1020000
+        ya, ca = 0x1100000, 0x1140000
+
+        qt.writew(vif + 0x60 * 4, 0)
+        qt.writew(vif, 0x8000)
+        qt.writew(isp + 0x0E * 4, 1)
+        qt.writew(isp, 1)
+        for reg, v in ((0x02, 0x0101), (0x08, ae >> 4 & 0xFFFF),
+                       (0x09, ae >> 20), (0x0C, his >> 4 & 0xFFFF),
+                       (0x0D, his >> 20), (0x30, 59), (0x31, 32),
+                       (0x40, 14), (0x41, 11), (0x42, 127), (0x43, 89),
+                       (0x61, 19), (0x62, 11), (0x63, 95), (0x64, 89)):
+            qt.writew(st + reg * 4, v)
+
+        def port0(w, h):
+            for reg, v in ((0x08, ya >> 3 & 0xFFFF), (0x09, ya >> 19),
+                           (0x10, ca >> 3 & 0xFFFF), (0x11, ca >> 19),
+                           (0x1A, w), (0x1B, h), (0x1E, 8), (0x01, 0x40)):
+                qt.writew(sc13 + reg * 4, v)
+            qt.writew(riu(0x1215, 0x54), w)
+
+        port0(640, 360)
+        qt.step(200 * 1000000)
+        check('VIF: no frame before the sensor streams',
+              qt.readw(vif + 0x75 * 4), 0)
+        for reg, v in ((0x3208, (0x07, 0x80, 0x04, 0x38)),
+                       (0x3E00, (0x00, 0x40, 0x00))):
+            for i, b in enumerate(v):
+                ifado_sensor(qt, reg + i, b)
+        ifado_sensor(qt, 0x0100, 1)
+        qt.step(200 * 1000000)
+        check('VIF: a frame start and end', qt.readw(vif + 0x75 * 4) & 9, 9)
+        check('VIF: on SPI 89', intc_raw(qt, 57), 1)
+        check('ISP: vsync and the busy edges',
+              qt.readw(isp + 0x48 * 4) & 0x1600, 0x1600)
+        check('SCL: the port disarmed', qt.readw(sc13 + 4) & 0x40, 0)
+        check('SCL: its frame done', qt.readw(scl + 0x13 * 4) & 4, 4)
+        row = b64read(qt, DRAM + ya + 100 * 640, 640)
+        check('SCL: port 0 wrote a picture', len(set(row)) > 4, True)
+        check('SCL: and no more than its lines',
+              qt.readl(DRAM + ya + 640 * 360), 0)
+
+        def brightest():
+            return max(b64read(qt, DRAM + ae, 4096)[3::4])
+
+        qt.writel(DRAM + ae + 4096, 0xAAAAAAAA)
+        check('AE: every block of the 32 x 32 is filled',
+              min(b64read(qt, DRAM + ae, 4096)[3::4]) > 0, True)
+        bins = struct.unpack('<128H', b64read(qt, DRAM + his, 256))
+        check('histogram: 96 x 90 blocks', sum(bins), 96 * 90)
+        ifado_sensor(qt, 0x3E01, 0x04)
+        qt.step(200 * 1000000)
+        full = brightest()
+        ifado_sensor(qt, 0x3E01, 0x02)
+        qt.step(200 * 1000000)
+        check('AE: half the exposure, half the level of a block not clipped',
+              16 < full < 255 and abs(brightest() - full / 2) <= 1, True)
+        ifado_sensor(qt, 0x3E01, 0x40)
+        check('AE: nothing past the last block',
+              qt.readl(DRAM + ae + 4096), 0xAAAAAAAA)
+
+        # the encoder: a program of value and register pairs, one job slot
+        enc, prog, status, out = 0x1F34C800, 0x1200000, 0x1210000, 0x1300000
+        dy, dc = 0x1500000, 0x1580000
+
+        def fire(ref, h265, base=out, units=0x10000):
+            port0(640, 360)
+            qt.step(100 * 1000000)
+            qt.writel(DRAM + status + 0x20, 0)
+            ifado_prog(qt, prog, (
+                (0x00A0, 360 << 16 | 640), (0x008C, ref),
+                (0x1080, 2 if h265 else 0), (0x10A8, 0),
+                (0x10BC, status >> 4), (0x0208, base >> 4),
+                (0x020C, units - 1), (0x1254, 640 << 16 | 640),
+                (0x1258, ya >> 4), (0x125C, ca >> 4),
+                (0xB048, 1), (0xB078, 320 << 16 | 176),
+                (0xB07C, 320 << 16 | 320), (0xB080, dy >> 4),
+                (0xB084, dc >> 4)))
+            qt.writel(enc + 0x08, prog >> 4)
+            qt.writel(enc, 1)
+            qt.step(20 * 1000000)
+            return qt.readl(enc + 0x460)
+
+        def stream():
+            n = qt.readl(enc + 0x210) // 8
+            return b64read(qt, DRAM + out, n)
+
+        qt.writel(enc + 0x134, 1)
+        check('VENC: the firmware boots', qt.readl(enc + 0x134) >> 4 & 1, 1)
+        check('VENC: a frame done', fire(0, False), 1)
+        check('VENC: on SPI 53', intc_raw(qt, 21), 1)
+        check('VENC: register 0x8C of 0 is an IDR',
+              [t for t in nal_types(stream()) if t in (1, 5, 7)][:2], [7, 5])
+        a = b64read(qt, DRAM + ya + 90 * 640, 640)
+        b = b64read(qt, DRAM + dy + 44 * 320, 320)
+        check('VENC: the picture scaled down beside it',
+              max(abs(b[x] - a[2 * x]) for x in range(320)) < 64 and
+              len(set(b)) > 4, True)
+
+        def ack():
+            qt.writel(enc + 0x464, 0xFFFFFFFF)
+            qt.step(5 * 1000000)
+
+        ack()
+        check('VENC: and the interrupt clears', intc_raw(qt, 21), 0)
+        fire(0x55555555, False)
+        check('VENC: anything else a P frame',
+              [t for t in nal_types(stream()) if t in (1, 5, 7)][:1], [1])
+        ack()
+        fire(0, True)
+        whole = stream()
+        check('VENC: H.265, its parameter sets and an IDR',
+              [t for t in nal_types(whole, True) if t in (19, 20, 32, 33, 34)
+               ][:3], [32, 33, 34])
+        ack()
+
+        check('VENC: a buffer that is full, bit 5',
+              fire(0, True, out, 4), 0x20)
+        check('VENC: with the bytes it took', qt.readl(enc + 0x210), 64 * 8)
+        got = stream()
+        qt.writel(enc + 0x464, 0xFFFFFFFF)
+        qt.writel(enc + 0x208, (out >> 4) + 0x100)
+        qt.writel(enc + 0x20C, 0xFFFF)
+        qt.writel(enc + 0x204, 1)
+        qt.step(5 * 1000000)
+        check('VENC: goes on in the next one', qt.readl(enc + 0x460), 1)
+        check('VENC: which holds the rest',
+              nal_types(got + b64read(qt, DRAM + out + 0x1000,
+                                      qt.readl(enc + 0x210) // 8), True)[:3],
+              [32, 33, 34])
+    finally:
+        qt.close()
+
+
 def test_guest_limits(qemu, tmp):
     print('what a guest or an image cannot do to the host')
     path = os.path.join(tmp, 'i3-lim.bin')
@@ -5068,7 +5382,8 @@ def test_cmdq_ring_end(qemu, tmp):
     path = i6_image(tmp, 'i6re.bin')
     for machine, inclusive in (('ssc325', False), ('ssc337de', True),
                                ('ssc338q', True), ('ssc377', True),
-                               ('ssc359g', True)):
+                               ('ssc359g', True), ('ssc375', True),
+                               ('ssc029', True)):
         qt = QTest(qemu, machine + ',flash-file=' + path, [])
         try:
             e = riu(0x1123, 0)
@@ -5539,6 +5854,8 @@ def main():
     test_i6_mhe(args.qemu, tmp)
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
+    test_ifado(args.qemu, tmp)
+    test_ifado_media(args.qemu, tmp)
     test_guest_limits(args.qemu, tmp)
     test_i6_stats_audio(args.qemu, tmp)
     test_i6b0_media(args.qemu, tmp)
