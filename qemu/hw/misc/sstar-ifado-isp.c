@@ -92,7 +92,7 @@ static const CmdqGroup cmdq_groups[] = {
     { 0, 0x50, 0x5C, 51, 0 },
     { 0, 0x54, 0x5D, 51, 0 },
     { 0, 0x58, 0x5E, 51, 0 },
-    { 1, 0x50, 0x60, 52, 0x8082 },
+    { 1, 0x50, 0x60, 52, 0x0082 },
     { 1, 0x54, 0x61, 52, 0x1000 },
     { 2, 0x60, 0x70, 53, 0x0840 },
     { 2, 0x64, 0x71, 54, 0 },
@@ -155,14 +155,87 @@ static const SclPortRegs scl_ports[SCL_PORTS] = {
 #define BANK_WDMA_CROP  0x133E
 #define R_WDMA_CROP     0x50        /* enable, first and last x, y */
 /*
- * The raw picture's engine: bank 0x1358 laid out like the one above, but
- * its width counts four samples; 0x1350 r56 has the precision, 3 for 16
- * bits, with the sensor's 12 at the top. No event of its own.
+ * VIF's write DMA and the ISP's raw picture: an engine a channel in bank
+ * 0x1358, with a FIFO of buffers and one of finished frames. A sample's
+ * format is in bank 0x1350. The interrupts are groups of bank 0x130C, a bit
+ * for each channel.
  */
-#define BANK_RAW        0x1358
-#define BANK_RAW_FMT    0x1350
-#define R_RAW_PRECISION 0x56
-#define   RAW_16        0x0003
+#define BANK_SGW        0x1358
+#define SGW_CHANNELS    2
+#define SGW_REGS        0x20
+#define R_SG_CTRL       0x00
+#define   SG_EN         BIT(0)
+#define   SG_CLEAR      BIT(3)
+#define   SG_PUSH       BIT(4)
+#define   SG_STATUS_CLEAR BIT(5)
+#define   SG_PULSES     0x01F8
+#define   SG_TRIGGER    BIT(8)
+#define   SG_RESET      0xF000
+#define R_SG_MODE       0x01
+#define   SG_QUEUE      0x0030      /* 1: buffers queue, 0: one stays */
+#define R_SG_HEIGHT     0x03
+#define R_SG_PITCH      0x04        /* in 16 bytes */
+#define   SG_SKIP       0x8000
+#define R_SG_WIDTH      0x05        /* in samples, or in fours */
+#define R_SG_ADDR       0x06        /* in 16 bytes */
+#define R_SG_INFO       0x0C
+#define   SG_POP        BIT(7)
+#define R_SG_INFO_DATA  0x0E
+#define R_SG_EVENT      0x10        /* clear, status */
+#define   SG_EVENT_LINES 0x01
+#define R_SG_CUSTOM     0x17
+#define R_SG_STATUS     0x1A        /* address, time, flags */
+#define   SG_STATUS_EOF BIT(8)
+#define   SG_STATUS_READY BIT(23)
+#define SG_FIFO         5
+#define SG_DONE_FIFO    4
+#define BANK_SGW_FMT    0x1350
+#define R_SGW_FMT(ch)   ((ch) * 2)
+#define   SGW_FOURS     BIT(2)
+
+#define DI_GROUPS       8
+#define R_DI_RAW        0x20
+#define DI_END          0
+#define DI_LINES        1
+#define DI_START        5
+
+/* The ISP's input from memory: banks 0x1368 and 0x1364 */
+#define BANK_SGR        0x1368
+#define BANK_SGR_FMT    0x1364
+#define R_SGR_START_X   0x05
+#define R_ISP_RAW_PATH  0x10
+#define   RAW_FETCH     BIT(1)
+#define ISP_HZ          288000000
+#define G0_CMDQ_RAW     ISP_REG(0, 0x5C)
+#define   RDMA0_DONE    BIT(14)
+#define G1_CMDQ_RAW     ISP_REG(1, 0x60)
+#define   MLOAD_DONE    BIT(15)
+
+/* The loader of the ISP's tables, bank 0x130D */
+#define R_ML_ID         0x00        /* to load, to read */
+#define R_ML_AMOUNT     0x01        /* entries - 1 */
+#define R_ML_TO         0x02
+#define R_ML_FROM       0x03        /* in 16 bytes */
+#define R_ML_READ_ADDR  0x05
+#define R_ML_READ_DATA  0x06
+#define R_ML_PULSE      0x09
+#define   ML_PUSH       BIT(0)
+#define   ML_START      BIT(1)
+#define   ML_READ       BIT(2)
+#define   ML_ERROR_CLEAR BIT(3)
+#define R_ML_STATUS     0x0A
+#define   ML_ERROR      BIT(0)
+#define   ML_BUSY       BIT(1)
+#define R_ML_MODE       0x0B
+#define   ML_NOT_FULL   BIT(10)
+#define   ML_IS_DONE    BIT(11)
+#define   ML_WAIT_IDLE  BIT(12)
+#define   ML_RESET      BIT(15)
+#define R_ML_READ_HIGH  0x0C
+#define ML_TABLES       32
+#define ML_ENTRIES      1024
+#define ML_JOBS         32
+
 #define R_WDMA_DONE     0x5D
 #define   WDMA_DONE     0x8000
 
@@ -196,14 +269,37 @@ typedef struct SclRing {
     uint8_t *data;              /* the ring port's last whole picture */
 } SclRing;
 
+typedef struct SgBuffer {
+    uint64_t addr;
+    uint32_t stride, w, h;
+    uint8_t custom;
+    bool skip;
+} SgBuffer;
+
+typedef struct SgwChannel {
+    SgBuffer fifo[SG_FIFO];
+    uint32_t done_addr[SG_DONE_FIFO], done_time[SG_DONE_FIFO];
+    uint32_t done_flags[SG_DONE_FIFO];
+    uint32_t last_addr, last_time;
+    uint8_t n, pushed, done_n;
+    bool active;
+} SgwChannel;
+
+typedef struct MloadJob {
+    uint8_t id, size;           /* bytes an entry */
+    uint16_t to;
+    uint32_t n;
+    uint64_t from;
+} MloadJob;
+
 enum { PHASE_START, PHASE_LINES, PHASE_END };
 
 struct SstarIfadoIspState {
     SysBusDevice parent_obj;
 
-    MemoryRegion isp_mem, vif_mem, scl_mem;
-    qemu_irq isp_irq, vif_irq, scl_irq;
-    QEMUTimer *timer;
+    MemoryRegion isp_mem, vif_mem, scl_mem, sgw_mem, di_mem, sgr_mem, ml_mem;
+    qemu_irq isp_irq, vif_irq, scl_irq, di_irq;
+    QEMUTimer *timer, *fetch_timer, *ml_timer;
     Object *sensor;
     Object *pipe;
     SstarRiuState *riu;
@@ -213,12 +309,22 @@ struct SstarIfadoIspState {
     uint16_t isp[ISP_BANKS * BANK_REGS];
     uint16_t vif[BANK_REGS];
     uint16_t scl[BANK_REGS];
+    uint16_t sgw[BANK_REGS];
+    uint16_t di[BANK_REGS];
+    uint16_t sgr[BANK_REGS];
+    SgwChannel sg[SGW_CHANNELS];
+    SgBuffer fetch;
+    uint16_t ml[BANK_REGS];
+    MloadJob ml_job[ML_JOBS];
+    uint32_t ml_jobs;
+    bool ml_waiting;
+    uint64_t table[ML_TABLES][ML_ENTRIES];
     uint32_t phase;
     int64_t start_ns, period_ns;
     uint32_t lines;
     uint32_t width;
     uint32_t frames;
-    bool vif_frame, busy, armed, wdma, raw;
+    bool vif_frame, busy, armed, wdma, fetching;
     SclJob job[SCL_PORTS];
     SclRing ring[SCL_PORTS];
     uint32_t written[SCL_PORTS];
@@ -253,6 +359,15 @@ static void ifado_update(SstarIfadoIspState *s)
     for (i = 51; i <= 55; i++) {
         sstar_cmdq_set_bus(i, bus >> i & 1);
     }
+
+    level = false;
+    for (g = 0; g < DI_GROUPS; g++) {
+        uint16_t *r = s->di + 4 * g;
+
+        r[3] = (s->di[R_DI_RAW + g] | r[1]) & ~r[0];
+        level |= !!r[3];
+    }
+    qemu_set_irq(s->di_irq, level);
 
     s->vif[R_VIF_IRQ_FINAL] = (s->vif[R_VIF_IRQ_RAW] | s->vif[R_VIF_IRQ_FORCE]) &
                               ~s->vif[R_VIF_IRQ_MASK];
@@ -548,7 +663,6 @@ static void wdma_latch(SstarIfadoIspState *s)
 {
     int p;
 
-    s->raw = sstar_riu_get(s->riu, BANK_RAW, 0) & 1;
     s->wdma = false;
     for (p = 0; p < 2; p++) {
         uint16_t ctrl = sstar_riu_get(s->riu, BANK_WDMA, R_WDMA_CTRL(p));
@@ -639,48 +753,140 @@ static void wdma_write(SstarIfadoIspState *s)
     s->isp[R_WDMA_DONE] |= WDMA_DONE;
 }
 
-static void raw_write(SstarIfadoIspState *s)
+static uint32_t sg_time(void)
 {
-    uint64_t to = ((uint64_t)sstar_riu_get(s->riu, BANK_RAW,
-                                           R_WDMA_ADDR + 1) << 16 |
-                   sstar_riu_get(s->riu, BANK_RAW, R_WDMA_ADDR)) << 4;
-    int stride = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_STRIDE) << 4;
-    int w = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_WIDTH) * 4;
-    int h = sstar_riu_get(s->riu, BANK_RAW, R_WDMA_HEIGHT);
-    uint16_t fmt = sstar_riu_get(s->riu, BANK_RAW_FMT, R_RAW_PRECISION);
+    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) * 3 / 64000;
+}
+
+/* bits of a sample in memory, by the format registers' two low bits */
+static const uint8_t sg_bits[] = { 8, 10, 16, 12 };
+
+static void sg_line(uint8_t *mem, uint16_t *bayer, int w, int bits, bool pack)
+{
+    uint32_t acc = 0;
+    int x, n = 0;
+
+    for (x = 0; x < w; x++) {
+        if (pack) {
+            uint32_t v = bits > 12 ? bayer[x] << (bits - 12)
+                                   : bayer[x] >> (12 - bits);
+
+            acc |= v << n;
+            for (n += bits; n >= 8; n -= 8, acc >>= 8) {
+                *mem++ = acc;
+            }
+        } else {
+            for (; n < bits; n += 8) {
+                acc |= (uint32_t)*mem++ << n;
+            }
+            bayer[x] = bits > 12 ? (acc & 0xFFFF) >> (bits - 12)
+                                 : (acc & ((1u << bits) - 1)) << (12 - bits);
+            acc >>= bits;
+            n -= bits;
+        }
+    }
+    if (pack && n) {
+        *mem = acc;
+    }
+}
+
+static uint64_t sg_addr(const uint16_t *r)
+{
+    return ((uint64_t)r[R_SG_ADDR + 1] << 16 | r[R_SG_ADDR]) << 4;
+}
+
+static void sgw_write_frame(SstarIfadoIspState *s, int ch, const SgBuffer *b)
+{
+    int bits = sg_bits[sstar_riu_get(s->riu, BANK_SGW_FMT,
+                                     R_SGW_FMT(ch)) & 3];
+    size_t row = ((size_t)b->w * bits + 7) / 8;
     g_autofree uint16_t *line = NULL;
+    g_autofree uint8_t *mem = NULL;
     const uint16_t *bayer;
     int bw, bh, x, y;
 
-    if (!s->raw) {
+    if (!b->addr || b->skip || !b->w || !b->h) {
         return;
     }
-    s->raw = false;
-    if (!to || !w || !h) {
-        return;
-    }
-    if ((fmt & RAW_16) != RAW_16) {
-        qemu_log_mask(LOG_UNIMP, "sstar-ifado-isp: raw picture of "
-                      "precision %d\n", fmt & RAW_16);
-        return;
-    }
-    if (w > s->width || h > s->lines || stride < w * 2) {
-        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: raw picture %dx%d "
-                      "stride %d of %ux%u\n", w, h, stride, s->width,
-                      s->lines);
+    if (b->w > s->width || b->h > s->lines || b->stride < row) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: raw picture %ux%u "
+                      "of %d bits, stride %u, of %ux%u\n", b->w, b->h, bits,
+                      b->stride, s->width, s->lines);
         return;
     }
     sstar_iford_isp_bayer(s->pipe, &bayer, &bw, &bh);
-    line = g_new(uint16_t, w);
-    for (y = 0; y < h; y++) {
+    line = g_new(uint16_t, b->w);
+    mem = g_malloc(row);
+    for (y = 0; y < b->h; y++) {
         const uint16_t *in = bayer + (size_t)bw *
                              ((y * bh / (int)s->lines & ~1) | (y & 1));
 
-        for (x = 0; x < w; x++) {
-            line[x] = cpu_to_le16(in[(x * bw / (int)s->width & ~1) | (x & 1)]
-                                  << 4);
+        for (x = 0; x < b->w; x++) {
+            line[x] = in[(x * bw / (int)s->width & ~1) | (x & 1)];
         }
-        sstar_miu_rw(to + (uint64_t)y * stride, line, w * 2, true);
+        sg_line(mem, line, b->w, bits, true);
+        sstar_miu_rw(b->addr + (uint64_t)y * b->stride, mem, row, true);
+    }
+}
+
+static void sgw_frame_start(SstarIfadoIspState *s)
+{
+    int ch;
+
+    for (ch = 0; ch < SGW_CHANNELS; ch++) {
+        s->sg[ch].active = false;
+        if (s->sgw[ch * SGW_REGS] & SG_EN) {
+            s->di[R_DI_RAW + DI_START] |= 1u << ch;
+            s->sg[ch].active = s->sg[ch].n;
+        }
+    }
+}
+
+static void sgw_lines(SstarIfadoIspState *s)
+{
+    int ch;
+
+    for (ch = 0; ch < SGW_CHANNELS; ch++) {
+        if (s->sg[ch].active) {
+            s->di[R_DI_RAW + DI_LINES] |= 1u << ch;
+            s->sgw[ch * SGW_REGS + R_SG_EVENT] |= SG_EVENT_LINES << 8;
+        }
+    }
+}
+
+static bool sgw_busy(SstarIfadoIspState *s)
+{
+    return s->sg[0].active || s->sg[1].active;
+}
+
+static void sgw_frame_end(SstarIfadoIspState *s)
+{
+    int ch;
+
+    for (ch = 0; ch < SGW_CHANNELS; ch++) {
+        SgwChannel *c = &s->sg[ch];
+        SgBuffer b = c->fifo[0];
+
+        if (!c->active) {
+            continue;
+        }
+        c->active = false;
+        sgw_write_frame(s, ch, &b);
+        if (s->sgw[ch * SGW_REGS + R_SG_MODE] & SG_QUEUE) {
+            memmove(c->fifo, c->fifo + 1, --c->n * sizeof(b));
+        }
+        c->last_addr = b.addr >> 4;
+        c->last_time = sg_time();
+        if (c->done_n < SG_DONE_FIFO) {
+            c->done_addr[c->done_n] = c->last_addr;
+            c->done_time[c->done_n] = c->last_time;
+            c->done_flags[c->done_n++] = b.custom | SG_STATUS_EOF;
+        }
+        s->di[R_DI_RAW + DI_END] |= 1u << ch;
+        if (s->trace) {
+            qemu_log("sstar-ifado-isp: channel %d wrote %ux%u at 0x%" PRIx64
+                     ", id %u\n", ch, b.w, b.h, b.addr, b.custom);
+        }
     }
 }
 
@@ -702,6 +908,140 @@ static void csi_received(SstarIfadoIspState *s, uint32_t w, uint32_t h)
         }
         sstar_riu_set(s->riu, banks[i], R_CSI_SIZE_CLEAR, clear & ~1);
     }
+}
+
+static void isp_start(SstarIfadoIspState *s)
+{
+    s->busy = true;
+    wdma_latch(s);
+    s->isp[R_ISP_RAW] |= G0_VSYNC | G0_BUSY_RISING;
+    s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_VSYNC;
+    scl_latch(s);
+}
+
+static void mload_start(SstarIfadoIspState *s)
+{
+    uint64_t bytes = 0;
+    uint32_t i;
+
+    s->ml_waiting = s->busy && (s->ml[R_ML_MODE] & ML_WAIT_IDLE);
+    if (s->ml_waiting) {
+        return;
+    }
+    for (i = 0; i < s->ml_jobs; i++) {
+        bytes += s->ml_job[i].n * s->ml_job[i].size;
+    }
+    timer_mod(s->ml_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 1000 +
+              muldiv64(bytes / 16, NANOSECONDS_PER_SECOND, ISP_HZ));
+}
+
+static void mload_timer(void *opaque)
+{
+    SstarIfadoIspState *s = opaque;
+    uint32_t i, k;
+
+    for (i = 0; i < s->ml_jobs; i++) {
+        const MloadJob *j = &s->ml_job[i];
+
+        for (k = 0; k < j->n && j->to + k < ML_ENTRIES; k++) {
+            uint64_t v = 0;
+
+            sstar_miu_rw(j->from + (uint64_t)k * j->size, &v, j->size, false);
+            s->table[j->id][j->to + k] = le64_to_cpu(v);
+        }
+    }
+    s->ml_jobs = 0;
+    s->ml[R_ML_STATUS] &= ~ML_BUSY;
+    s->isp[G1_CMDQ_RAW] |= MLOAD_DONE;
+    ifado_update(s);
+}
+
+static void isp_finish(SstarIfadoIspState *s)
+{
+    int g;
+
+    s->busy = false;
+    if (s->ml_waiting) {
+        mload_start(s);
+    }
+    if (scl_write_ports(s)) {
+        s->scl[R_SCL_EV_FLAG] |= SCL_EV_DONE;
+        s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_DONE;
+    }
+    wdma_write(s);
+    s->isp[R_ISP_RAW + 1] |= G1_OUTPUT_DONE;
+    s->isp[R_ISP_RAW] |= G0_BUSY_FALLING;
+    for (g = 0; g < CMDQ_GROUPS; g++) {
+        s->isp[ISP_REG(cmdq_groups[g].bank, cmdq_groups[g].raw)] |=
+            cmdq_groups[g].done;
+    }
+    s->frames++;
+}
+
+static bool isp_fetches(SstarIfadoIspState *s)
+{
+    return s->isp[R_ISP_RAW_PATH] & RAW_FETCH;
+}
+
+/* the ISP's read DMA is triggered: a frame from memory */
+static void fetch_start(SstarIfadoIspState *s)
+{
+    const uint16_t *r = s->sgr;
+
+    if (!(r[R_SG_CTRL] & SG_EN) || !isp_fetches(s) || !(s->isp[0] & 1) ||
+        s->busy) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: read trigger, enable "
+                      "%d path %d isp %d busy %d\n", !!(r[R_SG_CTRL] & SG_EN),
+                      isp_fetches(s), s->isp[0] & 1, s->busy);
+        return;
+    }
+    s->fetch = (SgBuffer) {
+        .addr = sg_addr(r),
+        .stride = (r[R_SG_PITCH] & ~SG_SKIP) << 4,
+        .w = r[R_SG_WIDTH],
+        .h = r[R_SG_HEIGHT],
+    };
+    s->fetching = true;
+    isp_start(s);
+    timer_mod(s->fetch_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              muldiv64((uint64_t)s->fetch.w * s->fetch.h,
+                       NANOSECONDS_PER_SECOND, ISP_HZ));
+}
+
+static void fetch_timer(void *opaque)
+{
+    SstarIfadoIspState *s = opaque;
+    const SgBuffer *b = &s->fetch;
+    int bits = sg_bits[sstar_riu_get(s->riu, BANK_SGR_FMT, 0) & 3];
+    int skip = sstar_riu_get(s->riu, BANK_SGR_FMT, R_SGR_START_X) & 0x3F;
+    size_t row = ((size_t)b->w * bits + 7) / 8;
+    g_autofree uint16_t *line = g_new0(uint16_t, b->w + 1);
+    g_autofree uint8_t *mem = g_malloc0(row + 4);
+    g_autofree uint16_t *bayer = NULL;
+    const uint16_t *live;
+    int bw, bh, x, y, w = (int)b->w - skip;
+
+    s->fetching = false;
+    sstar_iford_isp_bayer(s->pipe, &live, &bw, &bh);
+    bayer = g_new0(uint16_t, (size_t)bw * bh);
+    for (y = 0; b->addr && w > 1 && b->h > 1 && y < bh; y++) {
+        int from = MIN((y * (int)b->h / bh & ~1) | (y & 1), (int)b->h - 1);
+
+        sstar_miu_rw(b->addr + (uint64_t)from * b->stride, mem, row, false);
+        sg_line(mem, line, b->w, bits, false);
+        for (x = 0; x < bw; x++) {
+            bayer[(size_t)y * bw + x] =
+                line[skip + MIN((x * w / bw & ~1) | (x & 1), w - 1)];
+        }
+    }
+    sstar_iford_isp_process(s->pipe, bayer);
+    s->isp[G0_CMDQ_RAW] |= RDMA0_DONE;
+    isp_finish(s);
+    if (s->trace) {
+        qemu_log("sstar-ifado-isp: ISP read %ux%u of %d bits at 0x%" PRIx64
+                 "\n", b->w, b->h, bits, b->addr);
+    }
+    ifado_update(s);
 }
 
 static void ifado_frame_start(SstarIfadoIspState *s)
@@ -728,12 +1068,10 @@ static void ifado_frame_start(SstarIfadoIspState *s)
     if (s->vif_frame) {
         s->vif[R_VIF_IRQ_RAW] |= VIF_IRQ_START;
         s->isp[R_ISP_RAW] |= G0_FS_RISING;
-        if ((s->isp[0] & 1) && !(s->isp[R_ISP_MASK] & ISP_MASK_STATUS)) {
-            s->busy = true;
-            wdma_latch(s);
-            s->isp[R_ISP_RAW] |= G0_VSYNC | G0_BUSY_RISING;
-            s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_VSYNC;
-            scl_latch(s);
+        sgw_frame_start(s);
+        if ((s->isp[0] & 1) && !isp_fetches(s) &&
+            !(s->isp[R_ISP_MASK] & ISP_MASK_STATUS)) {
+            isp_start(s);
         }
     }
     if (s->trace) {
@@ -747,29 +1085,18 @@ static void ifado_frame_start(SstarIfadoIspState *s)
 
 static void ifado_frame_end(SstarIfadoIspState *s)
 {
-    int g;
-
     csi_received(s, s->width, s->lines);
     if (s->vif_frame) {
         s->vif[R_VIF_IRQ_RAW] |= VIF_IRQ_END;
         s->isp[R_ISP_RAW] |= G0_FS_FALLING;
     }
-    if (s->busy) {
-        s->busy = false;
+    if (s->busy && !s->fetching) {
         sstar_iford_isp_frame(s->pipe);
-        if (scl_write_ports(s)) {
-            s->scl[R_SCL_EV_FLAG] |= SCL_EV_DONE;
-            s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_DONE;
-        }
-        wdma_write(s);
-        raw_write(s);
-        s->isp[R_ISP_RAW + 1] |= G1_OUTPUT_DONE;
-        s->isp[R_ISP_RAW] |= G0_BUSY_FALLING;
-        for (g = 0; g < CMDQ_GROUPS; g++) {
-            s->isp[ISP_REG(cmdq_groups[g].bank, cmdq_groups[g].raw)] |=
-                cmdq_groups[g].done;
-        }
-        s->frames++;
+        sgw_frame_end(s);
+        isp_finish(s);
+    } else if (sgw_busy(s)) {
+        sstar_iford_isp_expose(s->pipe);
+        sgw_frame_end(s);
     }
 }
 
@@ -805,6 +1132,7 @@ static void ifado_timer(void *opaque)
     case PHASE_LINES:
         if (s->vif_frame) {
             s->vif[R_VIF_IRQ_RAW] |= VIF_IRQ_LINES;
+            sgw_lines(s);
         }
         break;
     case PHASE_END:
@@ -972,6 +1300,264 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     ifado_update(s);
 }
 
+static uint32_t sgw_info(SgwChannel *c, int sel)
+{
+    switch (sel) {
+    case 0x00:
+        return c->last_addr;
+    case 0x01:
+        return c->n | (c->pushed & 3) << 14 | (c->n ? c->fifo[0].h << 16 : 0);
+    case 0x02:
+        return c->n ? c->fifo[0].w << 16 : 0;
+    case 0x04:
+        return c->last_time;
+    case 0x05:
+        return c->n ? c->fifo[0].addr >> 4 : c->last_addr;
+    case 0x06:
+        return sg_time();
+    case 0x12:
+        return c->active ? 2 : 1;
+    default:
+        return 0;
+    }
+}
+
+static uint32_t sgw_status(SgwChannel *c, int word)
+{
+    if (!c->done_n) {
+        return 0;
+    }
+    return word == 0 ? c->done_addr[0] : word == 1 ? c->done_time[0] :
+           c->done_flags[0] | c->done_n << 20 | SG_STATUS_READY;
+}
+
+static uint64_t sgw_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2, ch = r / SGW_REGS;
+    uint16_t v = s->sgw[r];
+
+    if (ch < SGW_CHANNELS) {
+        SgwChannel *c = &s->sg[ch];
+
+        r %= SGW_REGS;
+        if (r == R_SG_INFO_DATA || r == R_SG_INFO_DATA + 1) {
+            v = sgw_info(c, s->sgw[ch * SGW_REGS + R_SG_INFO] >> 8 & 0x3F) >>
+                16 * (r - R_SG_INFO_DATA);
+        } else if (r >= R_SG_STATUS) {
+            v = sgw_status(c, (r - R_SG_STATUS) / 2) >>
+                16 * ((r - R_SG_STATUS) & 1);
+        }
+    }
+    return reg_read(v, off, size);
+}
+
+static void sgw_push(SstarIfadoIspState *s, int ch)
+{
+    const uint16_t *r = s->sgw + ch * SGW_REGS;
+    uint16_t fmt = sstar_riu_get(s->riu, BANK_SGW_FMT, R_SGW_FMT(ch));
+    SgwChannel *c = &s->sg[ch];
+
+    if (!(r[R_SG_MODE] & SG_QUEUE)) {
+        c->n = 0;
+    } else if (c->n == SG_FIFO) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: channel %d has no "
+                      "room for a buffer\n", ch);
+        return;
+    }
+    c->fifo[c->n++] = (SgBuffer) {
+        .addr = sg_addr(r),
+        .stride = (r[R_SG_PITCH] & ~SG_SKIP) << 4,
+        .skip = r[R_SG_PITCH] & SG_SKIP,
+        .w = r[R_SG_WIDTH] * (fmt & SGW_FOURS ? 4 : 1),
+        .h = r[R_SG_HEIGHT],
+        .custom = r[R_SG_CUSTOM],
+    };
+    c->pushed++;
+    if (s->trace) {
+        qemu_log("sstar-ifado-isp: channel %d takes 0x%" PRIx64 ", mode %04x, "
+                 "%u wait\n", ch, sg_addr(r), r[R_SG_MODE], c->n);
+    }
+}
+
+static void sgw_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int reg = off >> 2, ch = reg / SGW_REGS, r = reg % SGW_REGS;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2 || ch >= SGW_CHANNELS) {
+        return;
+    }
+    v = reg_merge(s->sgw[reg], off, val, size, &mask);
+    if (r == R_SG_CTRL) {
+        SgwChannel *c = &s->sg[ch];
+
+        if (v & mask & SG_RESET) {
+            memset(c, 0, sizeof(*c));
+        }
+        if (v & mask & SG_CLEAR) {
+            c->n = 0;
+            c->active = false;
+        }
+        if (v & mask & SG_STATUS_CLEAR) {
+            c->done_n = 0;
+        }
+        if (v & mask & SG_PUSH) {
+            sgw_push(s, ch);
+        }
+        if (!(v & SG_EN)) {
+            c->active = false;
+        }
+        v &= ~SG_PULSES;
+    } else if (r == R_SG_INFO) {
+        SgwChannel *c = &s->sg[ch];
+
+        if ((v & mask & SG_POP) && c->done_n) {
+            c->done_n--;
+            memmove(c->done_addr, c->done_addr + 1, c->done_n * 4);
+            memmove(c->done_time, c->done_time + 1, c->done_n * 4);
+            memmove(c->done_flags, c->done_flags + 1, c->done_n * 4);
+        }
+        v &= ~SG_POP;
+    } else if (r == R_SG_EVENT) {
+        v = s->sgw[reg] & 0xFF00 & ~((v & mask & 0xFF) << 8);
+    } else if (r == R_SG_INFO_DATA || r == R_SG_INFO_DATA + 1 ||
+               r >= R_SG_STATUS) {
+        return;
+    }
+    s->sgw[reg] = v;
+}
+
+static uint64_t di_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+
+    return reg_read(s->di[off >> 2], off, size);
+}
+
+static void di_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2 || (r >= R_DI_RAW && r < R_DI_RAW + DI_GROUPS)) {
+        return;
+    }
+    v = reg_merge(s->di[r], off, val, size, &mask);
+    if (r < 4 * DI_GROUPS) {
+        if ((r & 3) == 2) {
+            s->di[R_DI_RAW + r / 4] &= ~(v & mask);
+            v = 0;
+        } else if ((r & 3) == 3) {
+            return;
+        }
+    }
+    s->di[r] = v;
+    ifado_update(s);
+}
+
+static uint64_t sgr_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+
+    return reg_read(s->sgr[off >> 2], off, size);
+}
+
+static void sgr_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2) {
+        return;
+    }
+    v = reg_merge(s->sgr[r], off, val, size, &mask);
+    if (r % SGW_REGS == R_SG_CTRL) {
+        s->sgr[r] = v & ~SG_PULSES;
+        if (r == R_SG_CTRL && (v & mask & SG_TRIGGER)) {
+            fetch_start(s);
+            ifado_update(s);
+        }
+        return;
+    }
+    s->sgr[r] = v;
+}
+
+static uint64_t ml_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2;
+    uint16_t v = s->ml[r];
+
+    if (r == R_ML_MODE) {
+        v |= s->ml_jobs < ML_JOBS ? ML_NOT_FULL : 0;
+        v |= s->ml[R_ML_STATUS] & ML_BUSY ? 0 : ML_IS_DONE;
+    }
+    return reg_read(v, off, size);
+}
+
+static void ml_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2 || r == R_ML_STATUS || r == R_ML_READ_HIGH ||
+        (r >= R_ML_READ_DATA && r < R_ML_PULSE)) {
+        return;
+    }
+    v = reg_merge(s->ml[r], off, val, size, &mask);
+    if (r == R_ML_MODE) {
+        v &= ~(ML_NOT_FULL | ML_IS_DONE);
+        if (v & ML_RESET) {
+            timer_del(s->ml_timer);
+            s->ml_jobs = 0;
+            s->ml_waiting = false;
+            s->ml[R_ML_STATUS] = 0;
+        }
+    }
+    if (r != R_ML_PULSE) {
+        s->ml[r] = v;
+        return;
+    }
+    v &= mask;
+    if (v & ML_ERROR_CLEAR) {
+        s->ml[R_ML_STATUS] &= ~ML_ERROR;
+    }
+    if ((v & ML_PUSH) && s->ml_jobs < ML_JOBS) {
+        int width = s->ml[R_ML_MODE] & 3;
+
+        s->ml_job[s->ml_jobs++] = (MloadJob) {
+            .id = s->ml[R_ML_ID] & 0x1F,
+            .size = width == 3 ? 8 : 2 << width,
+            .to = s->ml[R_ML_TO],
+            .n = s->ml[R_ML_AMOUNT] + 1,
+            .from = ((uint64_t)s->ml[R_ML_FROM + 1] << 16 |
+                     s->ml[R_ML_FROM]) << 4,
+        };
+    }
+    if (v & ML_START) {
+        if (s->ml[R_ML_STATUS] & ML_BUSY) {
+            s->ml[R_ML_STATUS] |= ML_ERROR;
+        } else {
+            s->ml[R_ML_STATUS] |= ML_BUSY;
+            mload_start(s);
+        }
+    }
+    if (v & ML_READ) {
+        uint64_t e = s->table[s->ml[R_ML_ID] >> 8 & 0x1F]
+                             [s->ml[R_ML_READ_ADDR] % ML_ENTRIES];
+
+        s->ml[R_ML_READ_DATA] = e;
+        s->ml[R_ML_READ_DATA + 1] = e >> 16;
+        s->ml[R_ML_READ_DATA + 2] = e >> 32;
+        s->ml[R_ML_READ_HIGH] = e >> 48;
+    }
+}
+
 #define IFADO_OPS(name) \
 static const MemoryRegionOps name ## _ops = { \
     .read = name ## _read, \
@@ -985,6 +1571,10 @@ static const MemoryRegionOps name ## _ops = { \
 IFADO_OPS(isp);
 IFADO_OPS(vif);
 IFADO_OPS(scl);
+IFADO_OPS(sgw);
+IFADO_OPS(di);
+IFADO_OPS(sgr);
+IFADO_OPS(ml);
 
 uint32_t sstar_ifado_scl_ticket(uint64_t miu_y)
 {
@@ -1037,10 +1627,23 @@ static void ifado_reset(DeviceState *dev)
     int g;
 
     timer_del(s->timer);
+    timer_del(s->fetch_timer);
+    timer_del(s->ml_timer);
     memset(s->isp, 0, sizeof(s->isp));
     memset(s->vif, 0, sizeof(s->vif));
     memset(s->scl, 0, sizeof(s->scl));
+    memset(s->sgw, 0, sizeof(s->sgw));
+    memset(s->di, 0, sizeof(s->di));
+    memset(s->sgr, 0, sizeof(s->sgr));
+    memset(s->sg, 0, sizeof(s->sg));
+    memset(s->ml, 0, sizeof(s->ml));
+    memset(s->table, 0, sizeof(s->table));
+    s->ml_jobs = 0;
+    s->ml_waiting = false;
     memset(s->job, 0, sizeof(s->job));
+    for (g = 0; g < DI_GROUPS; g++) {
+        s->di[4 * g] = 0xFFFF;
+    }
     for (g = 0; g < ISP_GROUPS; g++) {
         s->isp[R_ISP_IRQ + 4 * g] = 0xFFFF;
     }
@@ -1053,7 +1656,7 @@ static void ifado_reset(DeviceState *dev)
     }
     s->scl[R_SCL_EV_MASK] = 0xFFFF;
     s->phase = PHASE_START;
-    s->vif_frame = s->busy = s->armed = s->wdma = s->raw = false;
+    s->vif_frame = s->busy = s->armed = s->wdma = s->fetching = false;
     for (g = 0; g < SCL_PORTS; g++) {
         g_free(s->ring[g].data);
         s->ring[g] = (SclRing) { 0 };
@@ -1067,6 +1670,8 @@ static void ifado_realize(DeviceState *dev, Error **errp)
     SstarIfadoIspState *s = SSTAR_IFADO_ISP(dev);
 
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, ifado_timer, s);
+    s->fetch_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, fetch_timer, s);
+    s->ml_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, mload_timer, s);
     isp_state = s;
 }
 
@@ -1081,12 +1686,25 @@ static void ifado_init(Object *obj)
                           sizeof(s->vif) * 2);
     memory_region_init_io(&s->scl_mem, obj, &scl_ops, s, "sstar-ifado-scl",
                           sizeof(s->scl) * 2);
+    memory_region_init_io(&s->sgw_mem, obj, &sgw_ops, s, "sstar-ifado-sgw",
+                          sizeof(s->sgw) * 2);
+    memory_region_init_io(&s->di_mem, obj, &di_ops, s, "sstar-ifado-dmaint",
+                          sizeof(s->di) * 2);
+    memory_region_init_io(&s->sgr_mem, obj, &sgr_ops, s, "sstar-ifado-sgr",
+                          sizeof(s->sgr) * 2);
+    memory_region_init_io(&s->ml_mem, obj, &ml_ops, s, "sstar-ifado-mload",
+                          sizeof(s->ml) * 2);
     sysbus_init_mmio(sbd, &s->isp_mem);
     sysbus_init_mmio(sbd, &s->vif_mem);
     sysbus_init_mmio(sbd, &s->scl_mem);
+    sysbus_init_mmio(sbd, &s->sgw_mem);
+    sysbus_init_mmio(sbd, &s->di_mem);
+    sysbus_init_mmio(sbd, &s->sgr_mem);
+    sysbus_init_mmio(sbd, &s->ml_mem);
     sysbus_init_irq(sbd, &s->isp_irq);
     sysbus_init_irq(sbd, &s->vif_irq);
     sysbus_init_irq(sbd, &s->scl_irq);
+    sysbus_init_irq(sbd, &s->di_irq);
 }
 
 static const Property ifado_props[] = {

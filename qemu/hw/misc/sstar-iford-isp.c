@@ -909,9 +909,8 @@ static const MemoryRegionOps isp_di_ops = {
     .impl.max_access_size = 2,
 };
 
-static void isp_frame(SstarIfordIspState *s)
+static void isp_expose(SstarIfordIspState *s, ImageSensorExposure *e)
 {
-    ImageSensorExposure e = { .lines = 1, .gain = 1024 };
     int w = ((sstar_riu_get(s->riu, BANK_STATS, STS_AE_SIZE_X) & 0x1FFF) + 1) *
             ae_blocks(s, STS_AE_BLOCKS_X);
     int h = ((sstar_riu_get(s->riu, BANK_STATS, STS_AE_SIZE_Y) & 0x1FFF) + 1) *
@@ -921,14 +920,21 @@ static void isp_frame(SstarIfordIspState *s)
         w = ISP_DEF_W;
         h = ISP_DEF_H;
     }
-    image_sensor_exposure(s->sensor, &e);
+    image_sensor_exposure(s->sensor, e);
     /* infinity6e, infinity6c: the sensor gives the window */
-    if (s->sensor_window && e.width && e.height) {
-        w = MIN(e.width / 2, ISP_MAX_DIM) & ~1;
-        h = MIN(e.height / 2, ISP_MAX_DIM) & ~1;
+    if (s->sensor_window && e->width && e->height) {
+        w = MIN(e->width / 2, ISP_MAX_DIM) & ~1;
+        h = MIN(e->height / 2, ISP_MAX_DIM) & ~1;
     }
     isp_window(s, w, h);
-    isp_sensor(s, &e);
+    isp_sensor(s, e);
+}
+
+static void isp_frame(SstarIfordIspState *s)
+{
+    ImageSensorExposure e = { .lines = 1, .gain = 1024 };
+
+    isp_expose(s, &e);
     if (!s->m6_di) {
         isp_vif_dma(s);
     }
@@ -940,6 +946,29 @@ static void isp_frame(SstarIfordIspState *s)
 void sstar_iford_isp_frame(Object *isp)
 {
     isp_frame(SSTAR_IFORD_ISP(isp));
+}
+
+void sstar_iford_isp_expose(Object *isp)
+{
+    ImageSensorExposure e = { .lines = 1, .gain = 1024 };
+    SstarIfordIspState *s = SSTAR_IFORD_ISP(isp);
+
+    isp_expose(s, &e);
+    s->frames++;
+}
+
+void sstar_iford_isp_process(Object *isp, uint16_t *bayer)
+{
+    ImageSensorExposure e = { .lines = 1, .gain = 1024 };
+    SstarIfordIspState *s = SSTAR_IFORD_ISP(isp);
+    uint16_t *live = s->bayer;
+
+    s->bayer = bayer;
+    memset(s->last_wb, 0, sizeof(s->last_wb));
+    isp_stats(s, &e);
+    isp_picture(s);
+    memset(s->last_wb, 0, sizeof(s->last_wb));
+    s->bayer = live;
 }
 
 void sstar_iford_isp_picture(Object *isp, const uint8_t **y,

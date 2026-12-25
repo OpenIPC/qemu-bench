@@ -4370,38 +4370,151 @@ def test_ifado_media(qemu, tmp):
                   pk[yc::2] == luma and
                   (c[0::2], c[1::2]) == (nv12[uv::2], nv12[1 - uv::2]), True)
 
-        # the raw picture's engine
+        # VIF's write DMA: raw frames into queued buffers
         raw, wr = riu(0x1358, 0), 0x1900000
-        for reg, v in ((3, 1080), (4, 240), (5, 480), (6, wr >> 4 & 0xFFFF),
-                       (7, wr >> 20), (0, 1)):
-            qt.writew(raw + reg * 4, v)
-        qt.writew(riu(0x1350, 0x56), 3)
-        qt.step(100 * 1000000)
-        qt.writew(raw, 0)
+        ints = riu(0x130C, 0)
+        step = 0x400000
 
-        def samples(y):
-            return struct.unpack('<1920H', b64read(qt, DRAM + wr + y * 3840,
-                                                   3840))
+        def push(ch, i, pitch, width, height=1080):
+            at = wr + i * step
+            for reg, v in ((3, height), (4, pitch), (5, width),
+                           (6, at >> 4 & 0xFFFF), (7, at >> 20),
+                           (0x17, 0x40 + i), (0, 0x11)):
+                qt.writew(raw + (ch * 0x20 + reg) * 4, v)
+
+        def info(sel, ch=0):
+            qt.writew(raw + (ch * 0x20 + 0x0C) * 4, sel << 8)
+            return (qt.readw(raw + (ch * 0x20 + 0x0E) * 4) |
+                    qt.readw(raw + (ch * 0x20 + 0x0F) * 4) << 16)
+
+        def finished(ch=0):
+            """(address, id, how many) of the oldest finished frame"""
+            r = [qt.readw(raw + (ch * 0x20 + 0x1A + i) * 4) for i in range(6)]
+            if not r[4] & 0x8000 and not r[5] & 0x80:
+                return ()
+            return ((r[0] | r[1] << 16) << 4, r[4] & 0xFF, r[5] >> 4 & 7)
+
+        def unpack(data, bits):
+            v = int.from_bytes(data, 'little')
+            return [v >> i * bits & (1 << bits) - 1
+                    for i in range(len(data) * 8 // bits)]
+
+        qt.writew(riu(0x1350, 0), 2)
+        push(0, 1, 240, 1920)
+        push(0, 0, 240, 1920)
+        check('VIF DMA: without the queue the last push counts',
+              (info(1) & 7, info(5) << 4), (1, wr))
+        for n in range(2):
+            qt.writel(DRAM + wr, 0xAAAAAAAA)
+            qt.step(100 * 1000000)
+            check('VIF DMA: and serves every frame', (
+                info(1) & 7, qt.readl(DRAM + wr) != 0xAAAAAAAA), (1, True))
+        qt.writew(raw, 0x29)
+        qt.writew(raw + 4, 0xD0)
+        push(0, 0, 240, 1920)
+        check('VIF DMA: one buffer waits', info(1) & 7, 1)
+        check('VIF DMA: at its address', info(5) << 4, wr)
+        qt.step(100 * 1000000)
+        check('VIF DMA: and is taken', info(1) & 7, 0)
+        check('VIF DMA: idle', info(0x12), 1)
+        check('VIF DMA: the frame that finished', finished(), (wr, 0x40, 1))
+        check('VIF DMA: frame start and end', (
+            qt.readw(ints + 0x20 * 4) & 1, qt.readw(ints + 0x25 * 4) & 1),
+            (1, 1))
+        check('VIF DMA: masked by its group alone',
+              (qt.writew(ints, 0xFFFE), qt.writew(ints + 4 * 4, 0xFFFF),
+               qt.writew(ints + 0x14 * 4, 0xFFFF), intc_raw(qt, 52))[-1], 1)
+
+        def samples(y, base=wr, bits=16):
+            row = 1920 * bits // 8
+            return unpack(b64read(qt, DRAM + base + y * row, row), bits)
 
         even, odd = samples(400), samples(401)
         check('raw picture: 12 bits at the top of 16',
               max(even) > 0x1000 and not any(v & 15 for v in even + odd), True)
         check('raw picture: rows of B G and of G R',
               even[0::2] != even[1::2] and even[1::2] != odd[1::2], True)
-        qt.step(100 * 1000000)
         qt.writel(DRAM + wr, 0xAAAAAAAA)
         qt.step(100 * 1000000)
-        check('raw picture: none while off', qt.readl(DRAM + wr), 0xAAAAAAAA)
+        check('raw picture: none without a buffer', qt.readl(DRAM + wr),
+              0xAAAAAAAA)
+        for n, (fmt, bits, width) in enumerate(((5, 10, 480), (3, 12, 1920),
+                                                (0, 8, 1920)), 1):
+            qt.writew(riu(0x1350, 0), fmt)
+            push(0, n, 1920 * bits // 128, width)
+            qt.step(100 * 1000000)
+            check('raw picture: the same in %d bits' % bits,
+                  samples(400, wr + n * step, bits) ==
+                  [v >> 16 - bits for v in even], True)
+        check('VIF DMA: four finished', finished(), (wr, 0x40, 4))
+        qt.writew(raw + 0x0C * 4, 0x80)
+        check('VIF DMA: the next after a pop', finished(),
+              (wr + step, 0x41, 3))
+        qt.writew(raw, 0x21)
+        check('VIF DMA: none after a clear', finished(), ())
+        for n in range(3):
+            push(0, n, 120, 1920)
+        check('VIF DMA: three wait', info(1) & 7, 3)
+        qt.writew(raw, 9)
+        check('VIF DMA: and are dropped', info(1) & 7, 0)
+        qt.writew(raw, 0)
 
-        # crops: a port's part of the stream is the same picture's part
-        crop = riu(0x1219, 0)
-
+        # the ISP's read DMA: the picture again, from memory
         def frame(w, h, *regs):
             port0(w, h)
             for a, v in regs:
                 qt.writew(a, v)
             qt.step(100 * 1000000)
             return [b64read(qt, DRAM + ya + y * w, w) for y in (0, h // 2)]
+
+        rd = riu(0x1368, 0)
+        qt.writew(riu(0x1350, 0), 3)
+        push(0, 0, 180, 1920)
+        live = frame(960, 540)
+        port0(960, 540)
+        qt.writew(isp + 0x10 * 4, 2)
+        for a in (DRAM + ya, DRAM + ya + 270 * 960):
+            qt.writel(a, 0)
+        qt.step(100 * 1000000)
+        check('ISP from memory: the sensor does not start it',
+              qt.readl(DRAM + ya + 270 * 960), 0)
+        qt.writew(riu(0x1364, 0), 3)
+        qt.writew(isp + 0x58 * 4, 0xFFFF)
+        for reg, v in ((3, 1080), (4, 180), (5, 1920), (6, wr >> 4 & 0xFFFF),
+                       (7, wr >> 20), (0, 0x101)):
+            qt.writew(rd + reg * 4, v)
+        check('ISP from memory: takes its time',
+              qt.readw(isp + 0x5C * 4) & 0x4000, 0)
+        qt.step(20 * 1000000)
+        check('ISP from memory: read done', qt.readw(isp + 0x5C * 4) & 0x4000,
+              0x4000)
+        again = [b64read(qt, DRAM + ya + y * 960, 960) for y in (0, 270)]
+        check('ISP from memory: the same picture', again == live, True)
+        qt.writew(isp + 0x10 * 4, 0)
+
+        # the loader of the ISP's tables
+        ml, tab = riu(0x130D, 0), 0x1800000
+        for i in range(8):
+            qt.writel(DRAM + tab + 4 * i, 0x01010101 * i + 0x100)
+        qt.writew(isp + (0x80 + 0x52) * 4, 0xFFFF)
+        for reg, v in ((0x0B, 0x201), (0, 0x0403), (1, 7), (2, 16),
+                       (3, tab >> 4 & 0xFFFF), (4, tab >> 20), (9, 1),
+                       (0, 0x0303), (5, 18)):
+            qt.writew(ml + reg * 4, v)
+        check('table loader: waits for its start',
+              qt.readw(isp + (0x80 + 0x60) * 4) & 0x8000, 0)
+        qt.writew(ml + 9 * 4, 2)
+        check('table loader: busy', qt.readw(ml + 0x0A * 4) & 2, 2)
+        qt.step(1000000)
+        check('table loader: done', (
+            qt.readw(ml + 0x0A * 4) & 2,
+            qt.readw(isp + (0x80 + 0x60) * 4) & 0x8000), (0, 0x8000))
+        qt.writew(ml + 9 * 4, 4)
+        check('table loader: the table reads back', (
+            qt.readw(ml + 6 * 4), qt.readw(ml + 7 * 4)), (0x0302, 0x0202))
+
+        # crops: a port's part of the stream is the same picture's part
+        crop = riu(0x1219, 0)
 
         def window(base, on, x, w, y, h):
             return [(crop + (base + i) * 4, v) for i, v in

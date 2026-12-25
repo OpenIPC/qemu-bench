@@ -16,6 +16,12 @@
 /* One frame through the pipe, for an owner with no "frame" input wired. */
 void sstar_iford_isp_frame(Object *isp);
 
+/* The sensor's half of a frame: Bayer data, not yet through the pipe. */
+void sstar_iford_isp_expose(Object *isp);
+
+/* The pipe's half, on @bayer, as large as sstar_iford_isp_bayer()'s. */
+void sstar_iford_isp_process(Object *isp, uint16_t *bayer);
+
 /*
  * The ISP's last picture, 8-bit NV12 at half the sensor's window.  @y has
  * *w x *h bytes, @uv *w x *h / 2.  The pointers hold until the next frame.

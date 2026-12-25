@@ -1162,10 +1162,27 @@ marked as assumed.
     registers a plane; `0x134F` reg `0x02` the format (bit 0 swaps U and V,
     1 Y and chroma, 3 4:2:0, 5 two planes 4:2:2, 7 packed); a window at
     `0x133E` `0x50`. Its done is event bit 15 of `0x1302` `0x5D`.
-  - The raw picture's engine is bank `0x1358`, laid out the same with the
-    width in fours. 16-bit samples are written with the sensor's 12 bits at
-    the top: read from how the driver packs the narrower formats, which are
-    not modelled.
+  - VIF's write DMA, bank `0x1358`, is one engine of `0x20` registers a
+    channel. Reg `0x01` [5:4] of 1 makes its buffers a queue of five, which
+    VIF ports use; at 0 the last address pushed (reg `0x00` bit 4) serves
+    every frame, as the raw picture of the tuning server has it. Finished
+    frames wait in a FIFO at `0x1A`-`0x1F` (address, time in ticks of 12 MHz /
+    256, id and flags) until reg `0x0C` bit 7 drops them; reg `0x0C` [13:8]
+    picks what `0x0E` shows. The sample is in bank `0x1350`, `0x00` and `0x02`:
+    0 / 1 / 2 / 3 = 8 / 10 / 16 / 12 bits, 4 more counts the width in fours.
+    12 bits sit at the top of 16; narrower samples are packed from the lowest
+    bit up, which nothing but this model's own reader confirms.
+  - Its interrupts are bank `0x130C`, SPI 84: eight groups of mask, force,
+    clear and final, raw status at `0x20`; group 0 is a frame's end, 1 the
+    line count, 5 a frame's start, a bit per channel. Assumed: a frame
+    start is reported without a buffer, the other two only with one.
+  - The ISP takes its picture from memory while `0x1302` `0x10` bit 1 is set:
+    the read DMA at bank `0x1368`, laid out like the writer, starts on reg
+    `0x00` bit 8, its sample size in `0x1364` `0x00`. Then the sensor's clock no
+    longer starts the ISP. One pixel a clock of 288 MHz is assumed.
+  - Bank `0x130D` loads the ISP's tables (gamma, ALSC, WDR) from DRAM, and
+    the command list waits for its end, event bit 15 of `0x1303` `0x60`.
+    The tables are kept and read back, but do not change the picture.
 - **Statistics** (`sstar-iford-isp`). AE has a fixed 32 x 32 grid (its count
   registers read 0) and a histogram grid of its own, 96 x 90; AWB as on Iford.
 - **CMDQ** (`sstar-cmdq`). A wait names lines of the trigger bus; the mux at
@@ -1208,8 +1225,12 @@ marked as assumed.
 - **MSPI** (`sstar-mspi`, `0x1F222000` / `0x1F222200`, SPI 70 / 71): FIFO and
   BDMA transfers on an SSI bus.
 
-Not modelled: VIF frame mode, ISP inputs
-from memory, raw pictures under 16 bits.
+- **IVE** (`sstar-ive`, SPI 85). The driver hands nine operations to the
+  engine (threshold, its two 16-bit forms, AND, OR, XOR, add, subtract, SAD)
+  and leaves the others to the CPU.
+
+Not modelled: YUV pictures and lossy frame compression at the ISP's input,
+HDR's second exposure, interlaced fields.
 
 [`tools/sstar-media/run.py`](../tools/sstar-media/run.py) loads media
 modules, stock or rebuilt, in a small guest and runs a script on them:
