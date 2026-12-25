@@ -41,7 +41,8 @@
  * bit 0 AE, bit 4 AWB, bit 8 the histograms.  0x30/0x31 the AE block size
  * - 1, 0x32/0x33 blocks - 1 (32 x 32 of 80 x 45 at 2560x1440); AWB 0x40-0x43
  * the same (128 x 90 of 20 x 16); the histograms 0x61-0x64, here always
- * AWB's grid, which is what the driver sets, so they count 128 x 90 blocks.
+ * AWB's grid, which is what the driver sets, so they count 128 x 90 blocks
+ * ("histo-grid": their own, 96 x 90 on Ifado).
  * Their window registers are not read.  Means are of the WB-free data as 8
  * bits (12 bits >> 4), and Y is 0.30 R + 0.59 G + 0.11 B.
  *
@@ -104,6 +105,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfordIspState, SSTAR_IFORD_ISP)
 #define STS_AWB_SIZE_Y      0x41
 #define STS_AWB_BLOCKS_X    0x42
 #define STS_AWB_BLOCKS_Y    0x43
+#define STS_HISTO_BLOCKS_X  0x63
+#define STS_HISTO_BLOCKS_Y  0x64
 #define EN_AE               (1u << 0)
 #define EN_AWB              (1u << 4)
 #define EN_HISTO            (1u << 8)
@@ -198,6 +201,7 @@ struct SstarIfordIspState {
     uint16_t fence_q[8][2];         /* the buffers in flight, oldest first */
     uint8_t fence_n[8];
     bool ae_grid_32;
+    bool histo_grid;
 };
 
 /* the site's colour: BGGR */
@@ -592,9 +596,9 @@ static inline uint8_t isp_luma(const uint8_t *rgb)
 }
 
 /*
- * The infinity6 family has no block count: HalIspAeSetWin writes the size at
- * 0x30/0x31 and an offset at 0x34/0x35 of a fixed 32 x 32 grid, which is how
- * they add up to the sensor's window on all three dies.
+ * The infinity6 family and Ifado have no block count: HalIspAeSetWin writes
+ * the size at 0x30/0x31 and an offset at 0x34/0x35 of a fixed 32 x 32 grid,
+ * which is how they add up to the sensor's window on all of them.
  */
 static int ae_blocks(SstarIfordIspState *s, int reg)
 {
@@ -633,9 +637,23 @@ static void isp_stats(SstarIfordIspState *s, const ImageSensorExposure *e)
         }
         if ((en & EN_HISTO) && isp_base(s, STS_HISTO_BASE)) {
             uint16_t bins[HISTO_BINS] = { 0 };
+            g_autofree uint8_t *own = NULL;
+            const uint8_t *rgb = awb;
+            int blocks = awx * awy;
 
-            for (i = 0; i < awx * awy; i++) {
-                bins[isp_luma(awb + i * 3) / 2]++;
+            if (s->histo_grid) {
+                int hx = (sstar_riu_get(s->riu, BANK_STATS,
+                                        STS_HISTO_BLOCKS_X) & 0x7F) + 1;
+                int hy = (sstar_riu_get(s->riu, BANK_STATS,
+                                        STS_HISTO_BLOCKS_Y) & 0x7F) + 1;
+
+                blocks = hx * hy;
+                own = g_malloc(blocks * 3);
+                isp_means(s, hx, hy, own, 3);
+                rgb = own;
+            }
+            for (i = 0; i < blocks; i++) {
+                bins[isp_luma(rgb + i * 3) / 2]++;
             }
             isp_write_mem(isp_base(s, STS_HISTO_BASE), bins, sizeof(bins));
             isp_write_mem(isp_base(s, STS_HISTO_BASE) + HISTO1_OFF, bins,
@@ -1060,6 +1078,7 @@ static const Property isp_props[] = {
     DEFINE_PROP_BOOL("ispscl", SstarIfordIspState, ispscl, false),
     DEFINE_PROP_BOOL("m6-di", SstarIfordIspState, m6_di, false),
     DEFINE_PROP_BOOL("ae-grid-32", SstarIfordIspState, ae_grid_32, false),
+    DEFINE_PROP_BOOL("histo-grid", SstarIfordIspState, histo_grid, false),
     DEFINE_PROP_UINT32("views", SstarIfordIspState, views, 1),
     DEFINE_PROP_UINT32("overlap", SstarIfordIspState, overlap, 0),
 };

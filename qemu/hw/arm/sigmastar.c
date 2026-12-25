@@ -2808,6 +2808,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             DeviceState *isp = qdev_new("sstar-ifado-isp");
 
             qdev_prop_set_bit(pipe, "sensor-window", true);
+            qdev_prop_set_bit(pipe, "ae-grid-32", true);
+            qdev_prop_set_bit(pipe, "histo-grid", true);
             if (dev) {
                 object_property_set_link(OBJECT(pipe), "sensor", OBJECT(dev),
                                          &error_fatal);
