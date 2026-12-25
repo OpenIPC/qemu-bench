@@ -167,6 +167,9 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_IFADO_IPU    86          /* INT_IRQ_DLA_TOP_0 */
 #define SS_SPI_IFADO_SAR    75          /* INT_IRQ_KEYPAD, the DTS adclp's */
 #define SS_SPI_IFADO_AES    55          /* INT_IRQ_AESDMA */
+#define SS_SPI_IFADO_SDIO_CDZ 116       /* INT_FIQ_SDIO_CDZ_IN */
+#define SS_SPI_IFADO_SD_CDZ 119         /* INT_FIQ_SD_CDZ, SAR_GPIO_0-3 */
+#define SS_SPI_IFADO_GPI    88          /* INT_IRQ_GPI_OUT */
 #define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
@@ -402,15 +405,11 @@ static const SsSoCConfig ssc375_soc = {
     .miic_sensor_bus    = 1,
     .default_sensor     = "sc431hai",
     .ipc                = true,
-    .gpio_bank          = 0x103E,
     .rtcpwc_spi         = SS_SPI_IFADO_RTC,
     .sd_bank            = 0x1413,           /* DTS sdmmc0 0x1F282600 */
     .sd_spi             = SS_SPI_I6_SD,
-    .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x16),
-    .sd_cd_bit          = 1 << 0,
     .sd2_bank           = 0x1410,           /* DTS sdmmc1 0x1F282000 */
     .sd2_spi            = SS_SPI_I6_SD2,
-    .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x06),
 };
 
 /*
@@ -434,15 +433,11 @@ static const SsSoCConfig ssc373_soc = {
     .miic_sensor_bus    = 1,
     .default_sensor     = "sc2337p",
     .ipc                = true,
-    .gpio_bank          = 0x103E,
     .rtcpwc_spi         = SS_SPI_IFADO_RTC,
     .sd_bank            = 0x1413,           /* DTS sdmmc0 0x1F282600 */
     .sd_spi             = SS_SPI_I6_SD,
-    .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x16),
-    .sd_cd_bit          = 1 << 0,
     .sd2_bank           = 0x1410,           /* DTS sdmmc1 0x1F282000 */
     .sd2_spi            = SS_SPI_I6_SD2,
-    .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x06),
 };
 
 /*
@@ -2346,12 +2341,37 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
     }
     if (c->die == SS_DIE_IFADO) {
+        DeviceState *gpio;
+
         dev = qdev_new("sstar-adclp");
         object_property_add_child(OBJECT(machine), "adc", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x0014, 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_IFADO_SAR));
+
+        gpio = qdev_new("sstar-gpio");
+        object_property_add_child(OBJECT(machine), "gpio", OBJECT(gpio));
+        object_property_set_bool(OBJECT(gpio), "gpio22",
+                                 !drive_get(IF_SD, 0, 0), &error_fatal);
+        object_property_set_bool(OBJECT(gpio), "gpio6",
+                                 !drive_get(IF_SD, 0, 1), &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, SSTAR_RIU_ADDR(0x103E, 0));
+        sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 1, SSTAR_RIU_ADDR(0x103D, 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(gpio), 0,
+                           ss_spi(gic, intc, SS_SPI_IFADO_GPI));
+        for (n = 0; n < 6; n++) {
+            qdev_connect_gpio_out_named(gpio, "direct", n,
+                                        ss_spi(gic, intc, n ?
+                                               SS_SPI_IFADO_SD_CDZ + n - 1 :
+                                               SS_SPI_IFADO_SDIO_CDZ));
+        }
+        for (n = 0; n < 4; n++) {
+            qdev_connect_gpio_out_named(dev, "sar-pad", n,
+                                        qdev_get_gpio_in_named(gpio,
+                                                               "sar-pad", n));
+        }
         for (n = 0; n < 2; n++) {
             dev = qdev_new("sstar-gop");
             qdev_prop_set_uint32(dev, "index", n);

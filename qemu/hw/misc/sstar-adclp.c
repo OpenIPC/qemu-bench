@@ -18,7 +18,8 @@
  * sensor, by default at the 46 C that cpufreq's ms_get_temp works out of 381.
  *
  * A channel interrupts when it goes beyond a bound; one that stays there does
- * not repeat [assumed].
+ * not repeat [assumed].  The pads' levels as GPIO go out on "sar-pad", for
+ * the GPI interrupts.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -38,6 +39,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarAdclpState, SSTAR_ADCLP)
 
 #define ADC_REGS        0x80
 #define ADC_CHANNELS    8
+#define ADC_PADS        4
 #define ADC_MAX         0x3FF
 #define ADC_TEMP        381
 #define ADC_TEMP_CH     6
@@ -59,10 +61,25 @@ struct SstarAdclpState {
 
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq pad[ADC_PADS];
     uint16_t regs[ADC_REGS];
     uint16_t input[ADC_CHANNELS];
     uint8_t beyond;
 };
+
+static uint16_t adclp_pads(SstarAdclpState *s)
+{
+    uint16_t v = s->regs[R_PAD_GPIO];
+    uint8_t off = s->regs[R_PAD_MODE] >> 8, level = 0;
+    int i;
+
+    for (i = 0; i < ADC_CHANNELS; i++) {
+        if (off & (1 << i) ? s->input[i] > ADC_MAX / 2 : v & (1 << i)) {
+            level |= 1 << i;
+        }
+    }
+    return level << 8 | (v & 0xFF);
+}
 
 static void adclp_update(SstarAdclpState *s)
 {
@@ -78,21 +95,10 @@ static void adclp_update(SstarAdclpState *s)
     s->regs[R_INT_STATUS] |= (beyond & ~s->beyond) |
                              (s->regs[R_INT_FORCE] & 0xFF);
     s->beyond = beyond;
-    qemu_set_irq(s->irq, s->regs[R_INT_STATUS] & ~s->regs[R_INT_MASK] & 0xFF);
-}
-
-static uint16_t adclp_pads(SstarAdclpState *s)
-{
-    uint16_t v = s->regs[R_PAD_GPIO];
-    uint8_t off = s->regs[R_PAD_MODE] >> 8, level = 0;
-    int i;
-
-    for (i = 0; i < ADC_CHANNELS; i++) {
-        if (off & (1 << i) ? s->input[i] > ADC_MAX / 2 : v & (1 << i)) {
-            level |= 1 << i;
-        }
+    for (i = 0; i < ADC_PADS; i++) {
+        qemu_set_irq(s->pad[i], adclp_pads(s) >> (8 + i) & 1);
     }
-    return level << 8 | (v & 0xFF);
+    qemu_set_irq(s->irq, s->regs[R_INT_STATUS] & ~s->regs[R_INT_MASK] & 0xFF);
 }
 
 static uint64_t adclp_read(void *opaque, hwaddr off, unsigned size)
@@ -186,6 +192,7 @@ static void adclp_reset(DeviceState *dev)
     for (i = 0; i < ADC_CHANNELS; i++) {
         s->regs[R_UPPER + i] = ADC_MAX;
     }
+    s->regs[R_PAD_MODE] = 0xFF00;
     s->beyond = 0;
     adclp_update(s);
 }
@@ -199,6 +206,7 @@ static void adclp_init(Object *obj)
                           ADC_REGS * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), s->pad, "sar-pad", ADC_PADS);
     for (i = 0; i < ADC_CHANNELS; i++) {
         g_autofree char *name = g_strdup_printf("adc%d", i);
 

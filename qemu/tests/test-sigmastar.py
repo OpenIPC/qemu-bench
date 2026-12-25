@@ -4081,7 +4081,8 @@ def test_ifado(qemu, tmp):
                 qt.close()
 
     qt = QTest(qemu, 'ssc373,flash-file=' + path,
-               ['-global', 'sstar-adclp.adc1=300'])
+               ['-global', 'sstar-adclp.adc1=300',
+                '-global', 'sstar-gpio.gpio30=off'])
     try:
         sar = riu(0x0014, 0)
         qt.writew(sar, 0x4A20)
@@ -4099,6 +4100,38 @@ def test_ifado(qemu, tmp):
               [qt.readw(sar + 0x17 * 4), intc_raw(qt, 43)], [2, 1])
         qt.writew(sar + 0x15 * 4, 2)
         check('SAR: cleared', intc_raw(qt, 43), 0)
+
+        pad, gpi = riu(0x103E, 0), riu(0x103D, 0)
+        qt.writew(pad + 26 * 4, 0x4)
+        qt.writew(pad + 31 * 4, 0x4)
+        check('GPIO: inputs, pulled up and held low',
+              [qt.readw(pad + n * 4) for n in (26, 31)], [5, 4])
+        qt.writew(pad + 26 * 4, 0)
+        qt.writew(gpi + 4, 0xFFFF & ~(1 << 10))
+        check('GPI: a falling edge is not the rising one asked for',
+              [qt.readw(gpi + 0x31 * 4), intc_raw(qt, 56)], [0, 0])
+        qt.writew(pad + 26 * 4, 2)
+        check('GPI: GPIO 25 rises, interrupt 26 on SPI 88',
+              [qt.readw(gpi + 0x31 * 4), intc_raw(qt, 56)], [1 << 10, 1])
+        qt.writew(gpi + 0x0D * 4, 1 << 10)
+        check('GPI: cleared once', [qt.readw(gpi + 0x31 * 4),
+              qt.readw(gpi + 0x0D * 4), intc_raw(qt, 56)], [0, 0, 0])
+        qt.writew(gpi + 0x13 * 4, 1 << 10)
+        qt.writew(pad + 26 * 4, 0)
+        check('GPI: and falls', intc_raw(qt, 56), 1)
+        qt.writew(gpi + 0x0D * 4, 1 << 10)
+        qt.writew(gpi + 5 * 4, 0xFFFF & ~(1 << 8))
+        qt.writew(sar + 0x11 * 4, 0xFE00)
+        qt.writew(sar + 0x12 * 4, 0)
+        qt.writew(sar + 0x12 * 4, 1)
+        check('GPI: SAR_GPIO0 is interrupt 88',
+              [qt.readw(gpi + 0x35 * 4), intc_raw(qt, 56)], [1 << 8, 1])
+        fiq = riu(0x1009, 0)
+        qt.writew(fiq + 0x4D * 4, 0xFFFF)
+        qt.writew(sar + 0x12 * 4, 0)
+        qt.writew(sar + 0x12 * 4, 1)
+        check('GPI: and interrupt 120 of its own',
+              qt.readw(fiq + 0x4D * 4) >> 8 & 1, 1)
         aes = riu(0x1122, 0)
         src, dst = 0x200000, 0x210000
 

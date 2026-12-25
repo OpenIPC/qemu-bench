@@ -1063,9 +1063,18 @@ ID, so it loads only when given that camera's value, e.g.
   storms the CPU: an RCU stall at about 43 s in `sstar_urdma_task`.
 - **Reset button.** The camera's reset key is `PAD_SAR_GPIO0` (gpio 81,
   `pdc` prints it in hex: `keyScanGpio : 51`). Its level is bit 8 of PM SAR
-  register `0x12`, which reads high as an input (`sstar-riu`, with
-  `gpio-bank`); read low, the button is held, and sonia does a factory
+  register `0x12`, which reads high as an input (`sstar-adclp`, input
+  `adc0`); read low, the button is held, and sonia does a factory
   reset and reboots.
+- **Pads and their interrupts** (`sstar-gpio`, `/machine/gpio`). PADTOP bank
+  `0x103E` has a register for each pad, GPIO 24 at `0x19` and GPIO 42 at
+  `0x31`, so numbers above 23 are not register numbers. An input reads high
+  unless `qom-set /machine/gpio gpioN off` pulls it low. The GPI controller,
+  bank `0x103D` and SPI 88, has an edge interrupt for each register number:
+  mask `0x00`, clear `0x0C`, falling `0x12`, status `0x30`. The card detects
+  (GPIO 22, SPI 119; GPIO 6, SPI 116) and SAR_GPIO0-3 (SPI 120-123) have
+  interrupts of their own as well. With a card in slot 0, `gpio22 on` takes
+  it out: the SDK's driver reports it removed.
 - **Status.** The rootfs mounts and Dahua's userspace starts (`CHIP=SSC375`);
   `sonia` finds the sensor, the 3A thread runs on the statistics events, and
   the network services come up: the RTSP server on 554 answers `OPTIONS`
