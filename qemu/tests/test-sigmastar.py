@@ -4025,26 +4025,189 @@ def test_ssc339g(qemu, tmp):
         check('CMDQ: goes on at the frame', qt.readw(mark), 0x2222)
     finally:
         qt.close()
-    # infinity6b0 has the same scaler model, and no known port 1 or arming
-    qt = QTest(qemu, 'ssc337,flash-file=' + path, [])
+
+
+def test_ssc335(qemu, tmp):
+    print('SSC335: ID, pads, JPEG mask, DIVP, Wave5 sequence, scaler ports')
+    path = i6_image(tmp, 'i6b335.bin')
+    uuid = 0x123456789ABC
+    blank = 0xA5A5A5A5
+
+    def pending(qt, spi):                       # the intc's raw status
+        n = spi - 32
+        return qt.readw(riu(0x1009, 0x5C + (n >> 4))) >> (n % 16) & 1
+
+    qt = QTest(qemu, 'ssc335,uuid=0x%x,flash-file=%s' % (uuid, path), [])
+    try:
+        check('uuid: 48 bits at bank 0x0020 reg 0x16, low word first',
+              [qt.readw(riu(0x0020, 0x16 + i)) for i in range(4)],
+              [0x9ABC, 0x5678, 0x1234, 0])
+        # a floating pad reads high: low is the reset button held
+        for name, reg, off, high, ibit in (
+                ('PADTOP', riu(0x103C, 4), 0x20, 0x10, 0),
+                ('PM_GPIO4', riu(0x000F, 4), 0x01, 0x02, 2)):
+            for what, v, want in (('an input reads high', off, 1),
+                                  ('driven low reads low', 0, 0),
+                                  ('driven high reads high', high, 1)):
+                qt.writew(reg, v)
+                check('%s: %s' % (name, what), qt.readw(reg) >> ibit & 1, want)
+        qt.writew(riu(0x000F, 0x05), 0x0001)
+        check('PM: a register that is no pad is storage',
+              qt.readw(riu(0x000F, 0x05)), 0x0001)
+
+        # JPEG: a stock driver unmasks at 0x1C, OpenIPC's at 0x22
+        jpe = 0x1F2C4000
+        for reg, v in ((0x01, 64), (0x02, 64), (0x5E, 0x0404), (0x06, 0x1000),
+                       (0x07, 0), (0x0A, 0x1100), (0x0B, 0)):
+            qt.writew(jpe + reg * 4, v)
+        for addr, name in ((0x200000 >> 2, 0), (0x20FFFF >> 2, 1)):
+            qt.writew(jpe + 0x3C * 4, addr & 0xFFFF)
+            qt.writew(jpe + 0x3D * 4, addr >> 16 | name << 14)
+            qt.writew(jpe + 0x3E * 4, 1)
+        qt.writew(jpe, 3)
+        qt.step(100 * 1000000)
+        check('JPEG: masked from reset', pending(qt, 61), 0)
+        for reg in (0x1C, 0x22):
+            qt.writew(jpe + reg * 4, 0xFE)
+            check('JPEG: unmasked at 0x%X' % reg, pending(qt, 61), 1)
+            qt.writew(jpe + reg * 4, 0xFF)
+            check('JPEG: and masked again', pending(qt, 61), 0)
+
+        # DIVP: infinity6e's, but for the interrupt registers
+        divp = riu(0x123B, 0)
+        src, dst = DRAM + 0x1000000, DRAM + 0x1100000
+        for i in range(0, 32 * 24, 4):
+            qt.writel(src + i, 0x01010101 * (0x20 + i // 32))
+            qt.writel(dst + i, 0)
+        for reg, a in ((0x78, src), (0x7A, src + 512), (0x10, dst),
+                       (0x20, dst + 512)):
+            qt.writew(divp + reg * 4, (a >> 4) & 0xFFFF)
+            qt.writew(divp + (reg + 1) * 4, a >> 20)
+        for reg, v in ((0x01, 3 << 4), (0x7D, 3 << 6), (0x27, 32), (0x37, 16),
+                       (0x74, 32), (0x1F, 32), (0x2F, 16), (0x3F, 32),
+                       (0x7C, 0x8000)):
+            qt.writew(divp + reg * 4, v)
+        qt.step(100 * 1000000)
+        check('DIVP: a picture copied',
+              [qt.readl(dst + y * 32) for y in (0, 15, 23)],
+              [qt.readl(src + y * 32) for y in (0, 15, 23)])
+        check('DIVP: masked from reset', pending(qt, 95), 0)
+        qt.writew(divp + 0x58 * 4, 0xFE)
+        check('DIVP: 0x58 is not the mask here', pending(qt, 95), 0)
+        qt.writew(divp + 0x08 * 4, 0xFE)
+        check('DIVP: 0x08 is', pending(qt, 95), 1)
+        qt.writew(divp + 0x09 * 4, 1)
+        check('DIVP: 0x09 clears it',
+              [qt.readw(divp + 0x0A * 4) & 1, pending(qt, 95)], [0, 0])
+
+        # the older Wave5 firmware interface: option 2 for the sequence too
+        wave = 0x1F345200
+        qt.writel(wave + 0x100, 1)
+        qt.writel(wave + 0x6C, 1)
+
+        def cmd(c, opt):
+            qt.writel(wave + 0x104, opt)
+            qt.writel(wave + 0x110, 0)
+            qt.writel(wave + 0x70, 1)
+            qt.writel(wave + 0x100, c)
+            qt.writel(wave + 0x38, 1)
+        cmd(0x0008, 0)
+        qt.writel(wave + 0x11C, 64 << 16 | 64)
+        qt.writel(wave + 0x130, 1 << 16)
+        cmd(0x0200, 0)
+        cmd(0x0040, 0)
+        for r in (0x11C, 0x120):
+            qt.writel(wave + r, 0xFF)
+        cmd(0x4000, 0x02)
+        check('Wave5: option 2 before a picture is the sequence',
+              [qt.readl(wave + r) for r in (0x11C, 0x120)], [1, 1])
+    finally:
+        qt.close()
+
+    # the ports: 0 and 1 drawn when armed; a short buffer is a ring
+    qt = QTest(qemu, 'ssc335,flash-file=' + path, [])
     try:
         b, w, h = riu(0x1213, 0), 128, 32
-        for reg, a in ((0x08, 0x1000000), (0x10, 0x1000000 + w * h),
-                       (0x50, 0x1200000), (0x58, 0x1200000 + w * h)):
-            qt.writew(b + reg * 4, (a >> 3) & 0xFFFF)
-            qt.writew(b + (reg + 1) * 4, a >> 19)
-        for reg, v in ((0x01, 0x9880), (0x04, 0x98C0), (0x62, w), (0x63, h)):
+        p0, p1 = 0x1000000, 0x1200000
+
+        def planes(reg, a, lines):
+            for r, v in ((reg, a), (reg + 8, a + w * lines)):
+                qt.writew(b + r * 4, (v >> 3) & 0xFFFF)
+                qt.writew(b + (r + 1) * 4, v >> 19)
+
+        def frames():
+            for a in (p0, p1):
+                qt.writel(DRAM + a, blank)
+            qt.step(200 * 1000000)
+            return [qt.readl(DRAM + a) != blank for a in (p0, p1)]
+        planes(0x08, p0, h)
+        planes(0x50, p1, h)
+        for reg, v in ((0x01, 0x9880), (0x04, 0x9880), (0x62, w), (0x63, h)):
             qt.writew(b + reg * 4, v)
         qt.writew(riu(0x1215, 0x54), w)
         qt.writew(riu(0x1215, 0x58), w)
-        for a in (0x1000000, 0x1200000):
-            qt.writel(DRAM + a, blank)
         qt.writew(riu(0x1302, 0x28), 0)
         qt.writew(riu(0x1302, 0), 1)
-        qt.step(200 * 1000000)
-        check('ssc337: port 0 is drawn, arm bit or not',
-              qt.readl(DRAM + 0x1000000) != blank, True)
-        check('ssc337: no port 1', qt.readl(DRAM + 0x1200000), blank)
+        check('scaler: not armed, not drawn', frames(), [False, False])
+        qt.writew(b + 0x01 * 4, 0x98C0)
+        qt.writew(b + 0x04 * 4, 0x98C0)
+        check('scaler: ports 0 and 1 drawn once armed', frames(), [True, True])
+        planes(0x50, p1, h // 2)
+        check('scaler: half the lines is a ring, not a picture',
+              frames(), [True, False])
+
+        # the JPEG engine reads the ring as the scaler's picture
+        jpe = 0x1F2C4000
+        for i in range(0, w * h * 3 // 2, 4):
+            qt.writel(DRAM + p1 + i, 0x80808080)
+
+        def scan():
+            for reg, v in ((0x01, w), (0x02, h), (0x5E, 0x0808),
+                           (0x06, p1 >> 8 & 0xFFFF), (0x07, p1 >> 24),
+                           (0x0A, p1 + w * h >> 8 & 0xFFFF),
+                           (0x0B, p1 >> 24), (0x1D, 0xFF)):
+                qt.writew(jpe + reg * 4, v)
+            for addr, name in ((0x200000 >> 2, 0), (0x20FFFF >> 2, 1)):
+                qt.writew(jpe + 0x3C * 4, addr & 0xFFFF)
+                qt.writew(jpe + 0x3D * 4, addr >> 16 | name << 14)
+                qt.writew(jpe + 0x3E * 4, 1)
+            qt.writew(jpe, 3)
+            qt.step(100 * 1000000)
+            return qt.readw(jpe + 0x44 * 4)
+        qt.writew(riu(0x1302, 0), 0)            # one picture for both scans
+        qt.step(100 * 1000000)
+        ring = scan()
+        # the job zeroes its registers behind it, and the reader comes later
+        planes(0x50, 0, 0)
+        check('scaler: the ring outlives its job\'s registers', scan(), ring)
+
+        def frame(buf, lines):                  # one job on port 1
+            planes(0x50, buf, lines)
+            qt.writew(riu(0x1302, 0), 1)
+            qt.step(200 * 1000000)
+            qt.writew(riu(0x1302, 0), 0)
+            qt.step(100 * 1000000)
+            for i in range(0, w * h * 3 // 2, 4):
+                qt.writel(DRAM + p1 + i, 0x80808080)
+        # port 2 on a ring of its own takes nothing from port 1's
+        p2, b2 = 0x1400000, riu(0x1214, 0)
+        for r, v in ((0x08, p2), (0x10, p2 + w * (h // 2))):
+            qt.writew(b2 + r * 4, (v >> 3) & 0xFFFF)
+            qt.writew(b2 + (r + 1) * 4, v >> 19)
+        qt.writew(b2 + 0x1A * 4, w)
+        qt.writew(b2 + 0x1B * 4, h)
+        qt.writew(riu(0x1215, 0x71), w)
+        qt.writew(b2 + 0x01 * 4, 0x98C0)
+        frame(p1, h // 2)
+        live = scan()
+        for name, buf in (('there', p1), ('elsewhere', 0x1300000)):
+            frame(buf, h)
+            flat = scan()
+            check('scaler: a whole buffer %s ends the ring' % name,
+                  flat < live, True)
+            frame(p1, h // 2)
+            check('scaler: and the ring comes back, beside port 2\'s',
+                  scan() > flat, True)
     finally:
         qt.close()
 
@@ -6421,6 +6584,7 @@ def main():
     test_i6_mhe(args.qemu, tmp)
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
+    test_ssc335(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)
     test_ifado_media(args.qemu, tmp)

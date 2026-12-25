@@ -23,6 +23,8 @@
  * Command 0x4000 fetches results: option 0x40 the sequence's
  * (Wave5VpuEncGetSeqInfo), 0x02 the last picture's (Wave5VpuEncGetResult).
  * They are published then: the registers overlap the commands' inputs.
+ * infinity6b0's older set (an Anjoy MC-J10's mhal.ko) has option 0x02 for
+ * both: it asks for the sequence before the instance's first picture.
  *
  * Commands set a bit in the interrupt reason, the bit being the command's
  * own (1 << log2(command)), if 0x048 enables it: the host polls the others.  Results go in the registers
@@ -178,7 +180,7 @@ typedef struct Wave5Inst {
     uint32_t poc;
     uint32_t pics;
     uint32_t gop;
-    uint32_t last;          /* the command a result query reports */
+    uint32_t last;          /* CMD_ENC_PIC once a picture was asked for */
     uint32_t bytes;
     uint32_t bs;
     bool idr;
@@ -751,7 +753,8 @@ static void wave5_result(SstarWave5State *s, Wave5Inst *in, uint32_t opt)
     *wave5_reg(s, R_ENC_SUCCESS) = 1;
     *wave5_reg(s, R_ENC_FAIL) = 0;
     *wave5_reg(s, R_ENC_WARN) = 0;
-    if (opt == QUERY_SEQ) {
+    /* before the first picture there is only the sequence to ask about */
+    if (opt == QUERY_SEQ || in->last != CMD_ENC_PIC) {
         *wave5_reg(s, 0x11C) = 1;               /* required framebuffers */
         *wave5_reg(s, 0x120) = 1;               /* minimum sources */
         *wave5_reg(s, 0x16C) = 0;
@@ -829,11 +832,9 @@ static void wave5_command(SstarWave5State *s)
             in->height = MIN(size >> 16, WAVE5_MAX_DIM);
             in->gop = intra ? intra : 30;
         }
-        in->last = cmd;
         break;
     case CMD_INIT_SEQ:
     case CMD_SET_FB:
-        in->last = cmd;
         break;
     case CMD_ENC_PIC:
         /* option: 0x10 Wave5VpuEncGetHeader, 0x02 Wave5VpuEncode */

@@ -9,9 +9,8 @@
  *   bank 0x1213 reg 0x10/0x11  the C plane
  *   bank 0x1215 reg 0x54       the Y stride in bytes
  *
- * On infinity6e ("ports") ports 1 and 2, whole buffers only, have their size
- * in registers too (scl_ports[], read off a stock camera whose mi_vpe drives
- * three ports).
+ * On infinity6e and infinity6b0 ("ports") ports 1 and 2 have their size in
+ * registers too (scl_ports[], read off stock cameras whose mi_vpe drives them).
  * Bit 6 of a port's control register arms it for one frame.  mi_vpe queues
  * several frames' jobs at once in CMDQ engine 1; each arms its ports, waits
  * for event 0x0004, the frame's end, and disarms them, so a port is drawn
@@ -33,6 +32,10 @@
  * port) that the scaler fills as the encoder drains them, so no frame is ever
  * in memory.  A ring therefore goes to the encoder directly
  * (sstar_i6e_scl_ring()) and memory is written only for a whole buffer.
+ * infinity6b0 ("short-ring") maps nothing through an MMU, and its encoder is
+ * bound to port 1: there the planes' distance tells, being less than the
+ * port's height (a stock MC-J10 has 540 lines for a 1080-line frame).  The
+ * port's job zeroes its registers behind it, so the ring's address is kept.
  * That goes for the JPEG channel too, which waybeam binds to the same port:
  * the JPE is given the ring's address and reads the same frame.
  *
@@ -64,6 +67,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define R_Y_LO              0x08
 #define R_C_LO              0x10
 #define R_Y_STRIDE          0x54
+#define SCL_PORTS           2       /* scl_ports[]: ports 1 and 2 */
 
 #define IRQ_REGS            0x80
 #define R_IRQ_MASK          0x08
@@ -118,7 +122,9 @@ struct SstarI6eSclState {
     bool fresh;             /* the ISP's picture is this frame's */
     bool trace;
     bool m6;
-    bool ports;                 /* infinity6e: ports 1 and 2, armed by bit 6 */
+    bool ports;                 /* ports 1 and 2, armed by bit 6 */
+    bool short_ring;            /* infinity6b0: a ring is a short buffer */
+    uint64_t ring_ya[SCL_PORTS];    /* port 1's and 2's, 0 for none */
     int r_mask, r_flag, r_clear;
     int row_w, map_pw;
     uint8_t *row;
@@ -224,7 +230,8 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
      * reader still on the ring, and for a real buffer this is the same frame.
      */
     /* 0 is no buffer, not a ring: a realtime reader's source is left at 0 */
-    if (!s || !ya || ya != scl_addr(s, R_Y_LO)) {
+    if (!s || !ya || (ya != scl_addr(s, R_Y_LO) && ya != s->ring_ya[0] &&
+                      ya != s->ring_ya[1])) {
         return false;
     }
     scl_draw(s, w, h, y, uv, 0, 0);
@@ -416,7 +423,7 @@ typedef struct SclPort {
     uint8_t ctl, y, c, w, h, stride;    /* the stride in BANK_STRIDE */
 } SclPort;
 
-static const SclPort scl_ports[] = {
+static const SclPort scl_ports[SCL_PORTS] = {
     { 0x1213, 0x04, 0x50, 0x58, 0x62, 0x63, 0x58 },
     { 0x1214, 0x01, 0x08, 0x10, 0x1A, 0x1B, 0x71 },
 };
@@ -446,8 +453,14 @@ static void scl_port_frame(SstarI6eSclState *s, const SclPort *p)
         sstar_iford_isp_frame(s->isp);
         s->fresh = true;
     }
-    if (!scl_is_ring(ya, ca + (uint64_t)(h / 2) * stride)) {
-        scl_draw_stride(s, w, h, stride, ya, ca);
+    if (s->short_ring && ca - ya < (uint64_t)h * stride) {
+        s->ring_ya[p - scl_ports] = ya;
+    } else {
+        /* the port has left its ring, wherever this buffer is */
+        s->ring_ya[p - scl_ports] = 0;
+        if (!scl_is_ring(ya, ca + (uint64_t)(h / 2) * stride)) {
+            scl_draw_stride(s, w, h, stride, ya, ca);
+        }
     }
     if (s->trace) {
         qemu_log("sstar-i6e-scl: frame %u port %d %dx%d at 0x%" PRIx64 "\n",
@@ -460,7 +473,7 @@ static void scl_frame(SstarI6eSclState *s)
     uint64_t ya = scl_addr(s, R_Y_LO), ca = scl_addr(s, R_C_LO);
     int w = sstar_riu_get(s->riu, BANK_STRIDE, R_Y_STRIDE);
     uint16_t ctl = sstar_riu_get(s->riu, BANK_DMA, R_CTL);
-    /* only infinity6e is known to arm its ports */
+    /* infinity6e and infinity6b0 are known to arm their ports */
     bool off = s->ports && ctl && !(ctl & SCL_ARMED);
     int h, i;
 
@@ -614,6 +627,7 @@ static const Property scl_props[] = {
     DEFINE_PROP_BOOL("trace", SstarI6eSclState, trace, false),
     DEFINE_PROP_BOOL("m6", SstarI6eSclState, m6, false),
     DEFINE_PROP_BOOL("ports", SstarI6eSclState, ports, false),
+    DEFINE_PROP_BOOL("short-ring", SstarI6eSclState, short_ring, false),
 };
 
 static void scl_reset(DeviceState *dev)
@@ -623,11 +637,31 @@ static void scl_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     scl_mask_all(s);
     s->ring = false;
+    memset(s->ring_ya, 0, sizeof(s->ring_ya));
     s->fresh = false;
     s->frames = 0;
     qemu_set_irq(s->irq, 0);
     qemu_set_irq(s->irq_dma, 0);
 }
+
+static bool scl_ring_needed(void *opaque)
+{
+    SstarI6eSclState *s = opaque;
+
+    return s->ring_ya[0] || s->ring_ya[1];
+}
+
+/* A ring outlives the registers of the job that named it */
+static const VMStateDescription vmstate_scl_ring = {
+    .name = TYPE_SSTAR_I6E_SCL "/short-ring",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = scl_ring_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT64_ARRAY(ring_ya, SstarI6eSclState, SCL_PORTS),
+        VMSTATE_END_OF_LIST()
+    }
+};
 
 static const VMStateDescription vmstate_scl = {
     .name = TYPE_SSTAR_I6E_SCL,
@@ -638,6 +672,10 @@ static const VMStateDescription vmstate_scl = {
         VMSTATE_UINT32(frames, SstarI6eSclState),
         VMSTATE_BOOL(ring, SstarI6eSclState),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_scl_ring,
+        NULL
     }
 };
 

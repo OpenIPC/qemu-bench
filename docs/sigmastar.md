@@ -39,7 +39,7 @@ from there too.
 | `ssc325` | infinity6 | 1× Cortex-A7 | 128 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login, NOR and SPI NAND |
 | `ssc325de` | infinity6 | 1× Cortex-A7 | 256 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login from SPI NAND |
 | `ssc327de` | infinity6 | 1× Cortex-A7 | 128 MiB | — | `0xEF` | a Raysharp camera's SPI NAND dump to login |
-| `ssc333`, `ssc335`, `ssc337` | infinity6b0 | 1× Cortex-A7 | 64 MiB | — | `0xF2` | IPL → vendor U-Boot; `ssc337` to OpenIPC login |
+| `ssc333`, `ssc335`, `ssc337` | infinity6b0 | 1× Cortex-A7 | 64 MiB | — | `0xF2` | IPL → vendor U-Boot; `ssc337` to OpenIPC login; `ssc335` a [stock camera](#a-stock-ssc335-camera) to its RTSP streams |
 | `ssc335de`, `ssc337de` | infinity6b0 | 1× Cortex-A7 | 128 MiB | — | `0xF2` | IPL → vendor U-Boot |
 | `ssc30kd`, `ssc30kq` | infinity6e | 2× Cortex-A7 | 128 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot |
 | `ssc338q` | infinity6e | 2× Cortex-A7 | 256 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot → OpenIPC login |
@@ -471,6 +471,50 @@ application needs, each found by it failing without:
   several frames' jobs at once; run without waiting, only the last job's
   buffers are ever drawn and the encoder reads the others half written.
 
+### A stock SSC335 camera
+
+`ssc335` runs the whole 8 MiB SPI NOR of an Anjoy MC-J10 (IMX307, 64 MB),
+unmodified, to both H.265 streams, 1920x1080 and 640x360:
+
+```
+qemu-system-arm -M ssc335,flash-file=cam.bin,flash-jedec=0x207017,uuid=0x0123456789AB \
+    -m 64M -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:8554-:554
+```
+
+The part is SSC335 by the board's page on openipc.org; it was not read off the
+chip, and the firmware says only `INFINITY6B0 SSC009A-S01A QFN88`. The camera
+takes its address by DHCP. As on the SSC339G, `-icount` is needed and `uuid=`
+must be the camera's own for its serial number. What the firmware needs beyond
+OpenIPC's on `ssc337`, each found by it failing without:
+
+- **The die's ID**, 48 bits at bank `0x0020` regs `0x16`-`0x18`, low word first.
+- **The reset button reading released**: `PM_GPIO4`, gpio 66. infinity6b0's pads
+  are not the later dies': PADTOP (bank `0x103C`) has the level in bit 0, the
+  output in bit 4 and output disable in bit 5; the PM pads (bank `0x000F`) in
+  bits 2, 1 and 0, at the registers the kernel's gpio table names. Low is a
+  factory reset and a restart.
+- **Wave5's sequence query with option `0x02`**, where the newer driver has
+  `0x40`: before an instance's first picture it asks about the sequence.
+- **Wave5's busy ending when the command is queued**, as on infinity6e. Spinning
+  on it held `venc0_P0_MAIN` above 20% of the CPU, and `procman` rebooted.
+- **JPEG's interrupt mask at reg `0x1C`.** This driver writes only that one and
+  OpenIPC's `ssc337` only `0x22`, so either lets the interrupt out [inferred].
+- **The DIVP**, infinity6e's but for its interrupt registers.
+- **Scaler ports 1 and 2 and the CMDQ's wait for the frame**, as on infinity6e.
+  The encoder is on port 1, a ring of half a frame.
+
+Limits:
+
+- There is no web page: `procman` and `mainctrl` start a `web_server`, but this
+  dump has no such file, and nothing listens on port 80.
+- The overlay (time and title) is not in the pictures: no scaler model here
+  draws the GOP's planes.
+- Not modelled: the image engine at bank `0x1520`, so no motion detection was
+  looked for.
+- The jobs in CMDQ engine 1 poll the engine's own reg `0x01` for a value it never
+  has, which looks like a delay; the model goes on at once, and `-d unimp` logs it.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -495,11 +539,11 @@ driver compares the build digits in the image.
 | VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E` | `sstar-vif`, bank `0x1308`, Iford's layout |
 | ISP top | `sstar-isp`, bank `0x1302`, five interrupt groups. On infinity6b0 group 0 bit 1 too: `mi_vpe` counts frames on it, and drops a realtime channel's first ten against that count, for ever if it does not move | `sstar-isp`, seven groups |
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
-| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. On infinity6e ports 1 and 2 too, whole buffers (banks `0x1213` from reg `0x50`, `0x1214`) | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
+| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. Ports 1 and 2 too (banks `0x1213` from reg `0x50`, `0x1214`), whole buffers, and on infinity6b0's port 1 a ring | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
 | CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone |
 | Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) and `libmi_ive` use it |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
-| DIVP | infinity6e: `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation | — |
+| DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
 | IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | — |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
 | CPU | Cortex-A7 | QEMU's ARMv8 `max`, saying A35: userland built for the A35 traps on a plain A7 |
@@ -508,9 +552,11 @@ VPE to VENC is a **hardware ring**: on `ssc338q` the port's buffer holds 138
 lines of a 1280x720 stream and the MIU MMU maps nothing beyond them, and on
 infinity6c the ring is at the sensor's pitch and shorter than the frame, so a
 frame is never in memory. The scaler gives the frame straight to the encoder
-(`sstar_i6e_scl_ring()`, `sstar_iford_scl_ring()`). infinity6b0's ring is a
-whole frame, which the encoder reads like a whole-buffer bind; both bind types
-stream there.
+(`sstar_i6e_scl_ring()`, `sstar_iford_scl_ring()`). infinity6b0's ring on
+port 0 is a whole frame, which the encoder reads like a whole-buffer bind; both
+bind types stream there. A stock camera's is on port 1 and half a frame, 540
+lines of 1080: with no MMU to tell by, `"short-ring"` takes a buffer whose
+planes are closer than the port's height for one.
 
 infinity6c's scaler has four outputs, one bank each from `0x1253`, laid out
 alike: reg `0x00` bit 0 enable, bit 4 start of a frame, bit 15 a hardware
