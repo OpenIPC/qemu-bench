@@ -163,6 +163,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
 #define SS_SPI_IVE          85          /* Ifado: the DTS ive */
+#define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
 #define SS_SPI_I3_SCL       52          /* infinity3: INT_IRQ_SC_TOP */
@@ -376,6 +377,8 @@ static const SstarRegDefault ss_ifado_defaults[] = {
      */
     { 0x1F206A44, 0x0180 }, { 0x1F206A48, 0x1088 }, { 0x1F206A64, 0x0001 },
     { 0x1F206B80, 0x6666 }, { 0x1F206B84, 0x0026 }, { 0x1F206B88, 0x0001 },
+    /* SAR channel 7, the die's sensor: 46 C by cpufreq's ms_get_temp */
+    { 0x1F002918, 381 },
     { 0 }
 };
 
@@ -384,7 +387,7 @@ static const SsSoCConfig ssc375_soc = {
     .die                = SS_DIE_IFADO,
     .num_cpus           = 1,
     .ram_size_default   = 128 * MiB,
-    .chip_id            = 0xF0,
+    .chip_id            = 0xFF,
     .bond               = 0x15,
     .flash_jedec        = 0xEF4018,         /* W25Q128 */
     .imi_size           = 128 * KiB,
@@ -397,6 +400,14 @@ static const SsSoCConfig ssc375_soc = {
     .default_sensor     = "sc431hai",
     .ipc                = true,
     .gpio_bank          = 0x103E,
+    .rtcpwc_spi         = SS_SPI_IFADO_RTC,
+    .sd_bank            = 0x1413,           /* DTS sdmmc0 0x1F282600 */
+    .sd_spi             = SS_SPI_I6_SD,
+    .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x16),
+    .sd_cd_bit          = 1 << 0,
+    .sd2_bank           = 0x1410,           /* DTS sdmmc1 0x1F282000 */
+    .sd2_spi            = SS_SPI_I6_SD2,
+    .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x06),
 };
 
 /*
@@ -408,10 +419,8 @@ static const SsSoCConfig ssc373_soc = {
     .die                = SS_DIE_IFADO,
     .num_cpus           = 1,
     .ram_size_default   = 64 * MiB,
-    .chip_id            = 0xF0,
-    .bond               = 0x10,
-    .bond_unknown       = "its IPL gives 64 MiB DDR2 for 0x10, 0x14 and 0x18, "
-                          "and no board's D-xx line is known",
+    .chip_id            = 0xFF,
+    .bond               = 0x00,             /* QFN68, 64 MiB DDR2 */
     .flash_jedec        = 0xEF4017,         /* W25Q64 */
     .imi_size           = 128 * KiB,
     .fsp_sw_cs          = true,
@@ -423,6 +432,14 @@ static const SsSoCConfig ssc373_soc = {
     .default_sensor     = "sc2337p",
     .ipc                = true,
     .gpio_bank          = 0x103E,
+    .rtcpwc_spi         = SS_SPI_IFADO_RTC,
+    .sd_bank            = 0x1413,           /* DTS sdmmc0 0x1F282600 */
+    .sd_spi             = SS_SPI_I6_SD,
+    .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x16),
+    .sd_cd_bit          = 1 << 0,
+    .sd2_bank           = 0x1410,           /* DTS sdmmc1 0x1F282000 */
+    .sd2_spi            = SS_SPI_I6_SD2,
+    .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x06),
 };
 
 /*
@@ -1578,7 +1595,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     gsize img_len = 0;
     DeviceState *gic, *intc, *riu, *fsp, *dev, *i3_isp = NULL, *isp0 = NULL;
     DeviceState *vif = NULL;
-    bool nand;
+    bool nand, one_uhc;
     const SsSniForm *sni;
     const int ncpus = MIN(machine->smp.cpus, c->num_cpus);
     const uint16_t bond = sms->bond_set ? sms->bond : c->bond;
@@ -1623,7 +1640,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     /* The image says which chip the board carries, the straps follow it. */
     sni = img ? ss_sni_form(img, img_len) : NULL;
     nand = sni && (ss_i6(c) || c->die == SS_DIE_INFINITY2M ||
-                   ss_iford_gen(c));
+                   c->die == SS_DIE_IFADO || ss_iford_gen(c));
     if (nand) {
         SsNandGeom g = ss_nand_geom(img, sni);
 
@@ -1797,7 +1814,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     qdev_prop_set_bit(riu, "pm-gpio", ss_iford_gen(c) ||
                                       c->die == SS_DIE_MERCURY6 ||
                                       c->die == SS_DIE_INFINITY6E);
-    qdev_prop_set_bit(riu, "miu-bist", ss_i6(c));
+    qdev_prop_set_bit(riu, "miu-bist", ss_i6(c) || c->die == SS_DIE_IFADO);
     qdev_prop_set_bit(riu, "fcie-ack", ss_i6(c) || c->sd_bank);
     qdev_prop_set_bit(riu, "miu-mmu", ss_iford_gen(c) ||
                                       c->die == SS_DIE_INFINITY6C);
@@ -1960,8 +1977,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                            c->die == SS_DIE_IFORD ? iford_ur_spi : ur_spi;
         bool ur = c->urdma && n < 3;
 
-        /* Ifliegen has uart0, uart1 and fuart only */
-        if (c->die == SS_DIE_IFLIEGEN && n == 3) {
+        /* Ifliegen and Ifado have uart0, uart1 and fuart only */
+        if ((c->die == SS_DIE_IFLIEGEN || c->die == SS_DIE_IFADO) && n == 3) {
             break;
         }
         dev = qdev_new("sstar-uart");
@@ -2069,7 +2086,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     if (c->rtcpwc_spi) {
         dev = qdev_new("sstar-rtcpwc");
         /* the IPL on 6e checks the handshake; 6c is Iford's, without it */
-        qdev_prop_set_bit(dev, "iso-fsm", c->die == SS_DIE_INFINITY6E);
+        qdev_prop_set_bit(dev, "iso-fsm", c->die == SS_DIE_INFINITY6E ||
+                                           c->die == SS_DIE_IFADO);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x0034, 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
@@ -2277,7 +2295,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             SS_SPI_BDMA0, SS_SPI_BDMA1, SS_SPI_BDMA2, SS_SPI_BDMA3,
         };
 
-        if (c->die == SS_DIE_IFLIEGEN || c->die == SS_DIE_INFINITY6C) {
+        if (c->die == SS_DIE_IFLIEGEN || c->die == SS_DIE_INFINITY6C ||
+            c->die == SS_DIE_IFADO) {
             /*
              * bdma0-3 share INT_IRQ_BDMA (DTS); msys copies on channel 2.
              * infinity6c likewise: its kernel's HalBdma device 0 is
@@ -2296,11 +2315,26 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                    qdev_get_gpio_in(or, n));
             }
         } else {
-            /* On Ifado SPIs 93/94 are URDMA's; its DTS gives BDMA 72/73 */
-            for (n = 0; n < (c->urdma ? 2 : 4); n++) {
+            for (n = 0; n < 4; n++) {
                 sysbus_connect_irq(SYS_BUS_DEVICE(dev), n,
                                    ss_spi(gic, intc, spi[n]));
             }
+        }
+    }
+    if (c->die == SS_DIE_IFADO) {
+        DeviceState *or = qdev_new(TYPE_OR_IRQ);
+
+        /* DTS bdma4-7 */
+        dev = qdev_new("sstar-bdma");
+        object_property_set_link(OBJECT(dev), "fsp", OBJECT(fsp),
+                                 &error_fatal);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F201600);
+        qdev_prop_set_uint16(or, "num-lines", 4);
+        qdev_realize_and_unref(or, NULL, &error_fatal);
+        qdev_connect_gpio_out(or, 0, ss_spi(gic, intc, SS_SPI_BDMA1));
+        for (n = 0; n < 4; n++) {
+            sysbus_connect_irq(SYS_BUS_DEVICE(dev), n, qdev_get_gpio_in(or, n));
         }
     }
     if (c->die == SS_DIE_MERCURY6) {
@@ -2998,7 +3032,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
      * UTMI PHY and USBC wrapper banks (ehci-mstar-chip.h).  -device
      * usb-tablet / usb-kbd / usb-storage attach as USB 2.0 devices.
      */
-    for (n = 0; n < (ss_iford_gen(c) || ss_i6(c) ? 1 : 3); n++) {
+    one_uhc = ss_iford_gen(c) || ss_i6(c) || c->die == SS_DIE_IFADO;
+    for (n = 0; n < (one_uhc ? 1 : 3); n++) {
         static const uint32_t bank[3] = { 0x1424, 0x1428, 0x1432 };
         static const int spi[3] = { SS_SPI_UHC0, SS_SPI_UHC1, SS_SPI_UHC2 };
 
@@ -3006,8 +3041,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(bank[n], 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                           ss_spi(gic, intc, ss_iford_gen(c) || ss_i6(c) ?
-                                  SS_SPI_IFORD_UHC : spi[n]));
+                           ss_spi(gic, intc, one_uhc ? SS_SPI_IFORD_UHC :
+                                                        spi[n]));
     }
 
     /*
