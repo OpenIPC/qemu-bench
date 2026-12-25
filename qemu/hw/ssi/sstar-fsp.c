@@ -413,6 +413,14 @@ static void spi_select(SstarFspState *s)
     s->col = 0;
 }
 
+/* A mapped window shows the first bank only: with another one, reads trap. */
+static void flash_window(SstarFspState *s)
+{
+    if (!s->nand && s->size > 16 * MiB) {
+        memory_region_rom_device_set_romd(&s->xiu, !s->ear);
+    }
+}
+
 static void spi_deselect(SstarFspState *s)
 {
     if (!s->selected) {
@@ -555,6 +563,7 @@ static uint8_t spi_xfer(SstarFspState *s, uint8_t tx)
     case 0xC5:                              /* WREAR, after WREN */
         if (s->wel && pos == 1) {
             s->ear = tx;
+            flash_window(s);
         }
         break;
     case 0xC8:                              /* RDEAR */
@@ -949,6 +958,7 @@ static void sstar_fsp_reset(DeviceState *dev)
     memset(s->rbf, 0, sizeof(s->rbf));
     memset(s->sr, 0, sizeof(s->sr));
     s->ear = 0;
+    flash_window(s);
     s->feat_prot = NAND_PROT_BP;
     s->feat_conf = NAND_CONF_ECC_EN;
     if (nand_continuous(s)) {
@@ -1099,6 +1109,12 @@ static const Property sstar_fsp_props[] = {
     DEFINE_PROP_UINT32("fail-block", SstarFspState, fail_block, UINT32_MAX),
 };
 
+static int fsp_post_load(void *opaque, int version_id)
+{
+    flash_window(opaque);
+    return 0;
+}
+
 /*
  * The NOR array is the XIU ROM device's RAM, which migrates by itself; a
  * file-backed flash or a NAND array blocks migration.
@@ -1107,6 +1123,7 @@ static const VMStateDescription vmstate_sstar_fsp = {
     .name = TYPE_SSTAR_FSP,
     .version_id = 3,
     .minimum_version_id = 3,
+    .post_load = fsp_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(isp, SstarFspState, 0x80),
         VMSTATE_UINT16_ARRAY(fsp, SstarFspState, 0x80),
