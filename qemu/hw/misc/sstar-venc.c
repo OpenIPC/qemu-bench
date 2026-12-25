@@ -133,6 +133,7 @@
 #include "system/cpu-timers.h"
 #include "system/dma.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-ifado-isp.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-cabac.h"
@@ -233,6 +234,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define PROG_SRC_Y          0x1258
 #define PROG_SRC_C          0x125C
 #define PROG_SRC_PITCH      0x1254      /* chroma << 16 | luma, bytes */
+#define PROG_FRAME_CFG      0x00D4      /* the firmware's frame parameters */
+#define   FRAME_CFG_LIST    0x106       /* first and last + 1 of a CMDQ list */
 #define PROG_REF            0x008C      /* 0 in an IDR (Ifado) */
 #define PROG_DOWN_CTRL      0xB048      /* Ifado's second output, NV12 */
 #define DOWN_EN             (1u << 0)
@@ -1471,6 +1474,18 @@ static void ifado_down(uint32_t prog, const uint8_t *y, const uint8_t *uv,
 }
 
 /* Encode slot n's job from its source, with the virtual clock held. */
+/* The frame's own command list, by which MI_RGN sets the overlays */
+static void ifado_run_list(uint32_t prog)
+{
+    uint32_t cfg = venc_prog_reg(prog, PROG_FRAME_CFG), at[2];
+
+    if (cfg) {
+        venc_mem(cfg, FRAME_CFG_LIST, at, sizeof(at), false);
+        sstar_gop_run_list((uint64_t)le32_to_cpu(at[0]) << 4,
+                           (uint64_t)le32_to_cpu(at[1]) << 4);
+    }
+}
+
 static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
 {
     uint32_t size = venc_prog_reg(prog, PROG_SIZE);
@@ -1498,6 +1513,8 @@ static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
     uv = g_malloc(pw * ph / 2);
     cpu_disable_ticks();
     venc_load(ya, ca, ys, cs, w, h, pw, ph, y, uv, true);
+    ifado_run_list(prog);
+    sstar_gop_venc(&(SstarNv12) { y, uv, pw, pw, w, h });
     ifado_down(prog, y, uv, pw, w, h);
 #ifdef SSTAR_VENC_LIBAVCODEC
     {

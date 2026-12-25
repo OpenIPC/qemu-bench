@@ -4274,16 +4274,66 @@ def test_ifado_media(qemu, tmp):
         check('AE: nothing past the last block',
               qt.readl(DRAM + ae + 4096), 0xAAAAAAAA)
 
+        # OSD: a 16 x 8 window of a palette format, and a cover beside it
+        canvas = 0x1180000
+        for i in range(32):
+            qt.writel(DRAM + canvas + 4 * i, 0x02020101)
+
+        def palette(gop, index, argb):
+            qt.writew(riu(gop, 3), argb & 0xFFFF)
+            qt.writew(riu(gop, 4), argb >> 16)
+            qt.writew(riu(gop, 5), 0x8000 | index)
+            qt.writew(riu(gop, 5), 0x8100 | index)
+            qt.writew(riu(gop, 5), 0x8000 | index)
+
+        gwin = (0x0003, canvas >> 4 & 0xFFFF, canvas >> 20, 32, 47, 40, 47, 1)
+
+        def picture(y, x, n=16):
+            return b64read(qt, DRAM + ya + y * 640 + x, n)
+
+        def colour(y, x):
+            return b64read(qt, DRAM + ca + y // 2 * 640 + x, 2)
+
+        palette(0x1231, 1, 0xFFFFFFFF)
+        palette(0x1231, 2, 0xFF0000FF)
+        for i, v in enumerate(gwin):
+            qt.writew(riu(0x1232, i), v)
+        for i, v in enumerate((1, 64, 80, 40, 48, 100 << 8 | 30, 200)):
+            qt.writew(riu(0x122D, 8 + i), v)
+        qt.writew(riu(0x121A, 0x60), 1)
+        qt.writew(riu(0x121A, 0x6C), 1)
+        port0(640, 360)
+        qt.step(100 * 1000000)
+        before = picture(40, 32)
+        check('OSD: not on a port the GOP is not routed to',
+              before == b'\xff\xff\x1d\x1d' * 4, False)
+        check('OSD: a cover', picture(40, 63, 18)[1:17] == b'\x64' * 16 and
+              picture(39, 64)[0] != 100 and picture(48, 64)[0] != 100, True)
+        check('OSD: its colour, U then V', colour(40, 64), b'\xc8\x1e')
+        qt.writew(riu(0x121A, 0x6C), 0)
+        port0(640, 360)
+        qt.step(100 * 1000000)
+        check('OSD: a window of a palette format',
+              picture(40, 32), b'\xff\xff\x1d\x1d' * 4)
+        check('OSD: to its last line and no further',
+              (picture(47, 32) == picture(40, 32),
+               picture(48, 32) == picture(40, 32)), (True, False))
+        check('OSD: colour of white and blue', b64read(
+            qt, DRAM + ca + 20 * 640 + 32, 4), b'\x80\x80\xff\x6b')
+        qt.writew(riu(0x1232, 0), 0)
+        qt.writew(riu(0x122D, 8), 0)
+
         # the encoder: a program of value and register pairs, one job slot
         enc, prog, status, out = 0x1F34C800, 0x1200000, 0x1210000, 0x1300000
         dy, dc = 0x1500000, 0x1580000
 
-        def fire(ref, h265, base=out, units=0x10000):
+        def fire(ref, h265, base=out, units=0x10000, cfg=0):
             port0(640, 360)
             qt.step(100 * 1000000)
             qt.writel(DRAM + status + 0x20, 0)
             ifado_prog(qt, prog, (
                 (0x00A0, 360 << 16 | 640), (0x008C, ref),
+                (0x00D4, cfg >> 4),
                 (0x1080, 2 if h265 else 0), (0x10A8, 0),
                 (0x10BC, status >> 4), (0x0208, base >> 4),
                 (0x020C, units - 1), (0x1254, 640 << 16 | 640),
@@ -4315,6 +4365,33 @@ def test_ifado_media(qemu, tmp):
         def ack():
             qt.writel(enc + 0x464, 0xFFFFFFFF)
             qt.step(5 * 1000000)
+
+        def second(y, x, n):
+            return b64read(qt, DRAM + dy + y * 320 + x, n)
+
+        # the frame's own command list puts a window on what is encoded
+        cfg, cmds = 0x1190000, 0x1191000
+        palette(0x1683, 1, 0xFFFFFFFF)
+        palette(0x1683, 2, 0xFF0000FF)
+        regs = [(0x1684, i, v) for i, v in enumerate(gwin)]
+        regs += [(0x1683, 0x30, 640), (0x1683, 0x48, 1)]
+        for i, (bank, reg, v) in enumerate(regs):
+            qt.writel(DRAM + cmds + 8 * i, v << 16 | 0xFFFF)
+            qt.writel(DRAM + cmds + 8 * i + 4,
+                      0x10 << 24 | (bank * 0x200 + reg * 4) >> 2)
+        for i, v in enumerate((cmds >> 4, (cmds + 8 * len(regs)) >> 4)):
+            qt.writew(DRAM + cfg + 0x106 + 4 * i, v & 0xFFFF)
+            qt.writew(DRAM + cfg + 0x108 + 4 * i, v >> 16)
+        ack()
+        fire(0x55555555, False, cfg=cfg)
+        check('OSD: on the picture that is encoded', second(20, 16, 8),
+              b'\xff\x1d' * 4)
+        check('OSD: the trigger serves one picture',
+              qt.readw(riu(0x1683, 0x48)) & 1, 0)
+        ack()
+        fire(0x55555555, False)
+        check('OSD: and the next one is without',
+              second(20, 16, 8) == b'\xff\x1d' * 4, False)
 
         ack()
         check('VENC: and the interrupt clears', intc_raw(qt, 21), 0)

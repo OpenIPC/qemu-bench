@@ -13,6 +13,7 @@
 #include "qemu/timer.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-ifado-isp.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "hw/misc/sstar-riu.h"
@@ -371,6 +372,8 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         sstar_ifado_scale(y, pw, pw, ph, whole, j->w, j->h, 1);
         sstar_ifado_scale(uv, pw, pw, ph / 2, whole + luma, j->w, j->h / 2,
                           2);
+        sstar_gop_scl(i, &(SstarNv12) { whole, whole + luma, j->w, j->w,
+                                        j->w, j->h });
         if (j->packed) {
             g_autofree uint8_t *yuyv = scl_yuyv(whole, j->w, j->h);
 

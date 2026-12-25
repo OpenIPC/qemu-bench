@@ -2351,6 +2351,15 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x0014, 0));
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_IFADO_SAR));
+        for (n = 0; n < 2; n++) {
+            dev = qdev_new("sstar-gop");
+            qdev_prop_set_uint32(dev, "index", n);
+            object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                     &error_fatal);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                            SSTAR_RIU_ADDR(n ? 0x1683 : 0x1231, 0));
+        }
         sysbus_create_simple("sstar-mspi", 0x1F222000,
                              ss_spi(gic, intc, SS_SPI_MSPI0));
         sysbus_create_simple("sstar-mspi", 0x1F222200,
