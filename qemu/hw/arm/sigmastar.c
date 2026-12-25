@@ -2574,12 +2574,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
         /* _MHal_cmdq_SetBufInfo: the end is the ring's last 16 bytes */
         qdev_prop_set_bit(dev, "end-inclusive", true);
-        if (c->die == SS_DIE_IFADO) {
-            qdev_prop_set_bit(dev, "mask-hi", true);
-            qdev_prop_set_bit(dev, "trig-mux", true);
-            qdev_prop_set_bit(dev, "int-sel", true);
-            qdev_prop_set_bit(dev, "wait-timeout", true);
-        }
+        qdev_prop_set_bit(dev, "trig-mux", c->die == SS_DIE_IFADO);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
             /* g_halRegCmdCtlBase; Iford has eight, infinity6c twelve */

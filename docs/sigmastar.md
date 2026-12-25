@@ -1228,33 +1228,6 @@ marked as assumed.
     are both overdue, and the driver's list has to mask the ISP's input
     between them. When the vsync came first, the ISP took a frame too many,
     its idle ended the next frame's wait, and the pipeline stood still for good.
-  - A wait times out. The driver programs `base * count * 4` ticks of `CLK_mcu`
-    (reg `0x29` [15:8], and `0x29` [3:0] with `0x28`): 1 s by default, 2.2 s
-    with the `u32CmdqTimeout` of the SSC373 camera's `modparam.json`. Then
-    status bit 8 raises SPI 49, open in the mask at reg `0x47`, and `0x3D`
-    says that the command was a wait. `mi_sys` resets the engine and goes on
-    with the next frame. It needs this when VIF is switched off before the
-    ISP, and after a write to `isp_reset`: both hung the guest before.
-  - The clock is the one the device tree's `CLK_mcu` selects at `0x1F207004`:
-    432, 320, 216 or 108 MHz, or the crystal while bit 4 is clear, as with
-    `--boot direct`, which runs no boot loader. The tick is taken from the
-    driver's arithmetic, not measured on a chip.
-  - The queue stays at the wait, and its event still ends it: reg `0x29` bit 7,
-    with which Mercury6's driver has the queue go on after a delay, stays clear
-    here. Assumed: one report for each wait, and none with a period of 0.
-  - The period is counted in 100 slices of guest time (`QEMU_CLOCK_VIRTUAL`),
-    each from when the one before was seen to end. A guest stopped in the
-    monitor does not count at all, and a QEMU that the host holds up loses one
-    slice for each time, not the whole period.
-  - Polls do not wait, so they have no timeout: a register that does not
-    match is logged and passed. The scaler driver has one poll with a period
-    of its own, 60 ms, for the encoder's ring in its multi-ring mode.
-  - The other dies' drivers program a period too: `0xFF0FFFFF` on infinity6,
-    `0xFF070000` on infinity6e, infinity6b0, infinity6c and Mercury6, Ifado's
-    formula on Iford. The model has it on Ifado alone (`wait-timeout`); on the
-    others most waits do not hold the queue in the first place.
-  - A write can raise an interrupt: types `0x11`, `0x12`, `0x14` and `0x18`
-    are status bits 4 to 7. `mi_sys` ends each list with `0x12`.
 - **Interrupts nothing raises.** The PWM groups' hold and round (SPI 47; the
   PWM banks are storage), MIU protection (81), the RIU timeouts (104, 118),
   EMAC ESD (117) and the USB device controller (64), which is not modelled.
