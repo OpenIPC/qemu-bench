@@ -572,6 +572,12 @@ static uint8_t spi_xfer(SstarFspState *s, uint8_t tx)
     return rx;
 }
 
+/* The chip has three address bytes: the bank is its own register's. */
+static uint32_t flash_bank(SstarFspState *s, uint32_t off)
+{
+    return off < 16 * MiB ? off | (uint32_t)s->ear << 24 : off;
+}
+
 void sstar_fsp_read_flash(SstarFspState *s, uint32_t off, uint8_t *buf,
                           uint32_t len)
 {
@@ -591,6 +597,7 @@ void sstar_fsp_read_flash(SstarFspState *s, uint32_t off, uint8_t *buf,
         }
         return;
     }
+    off = flash_bank(s, off);
     while (len--) {
         *buf++ = s->array[off++ & (s->size - 1)];
     }
@@ -919,12 +926,9 @@ static uint64_t xiu_read(void *opaque, hwaddr off, unsigned size)
     uint64_t v = 0;
     unsigned i;
 
-    if (s->nand) {
-        sstar_fsp_read_flash(s, off, buf, size);
-    }
+    sstar_fsp_read_flash(s, off, buf, size);
     for (i = 0; i < size; i++) {
-        v |= (uint64_t)(s->nand ? buf[i] :
-                        s->array[(off + i) & (s->size - 1)]) << (8 * i);
+        v |= (uint64_t)buf[i] << (8 * i);
     }
     return v;
 }
