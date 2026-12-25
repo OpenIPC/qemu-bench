@@ -163,6 +163,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
 #define SS_SPI_IVE          85          /* Ifado: the DTS ive */
+#define SS_SPI_IFADO_AES    55          /* INT_IRQ_AESDMA */
 #define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
@@ -2256,10 +2257,15 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                            ss_spi(gic, intc, SS_SPI_I3_VHE));
     }
 
-    /* SHA and RSA (and the AES DMA's registers), bank 0x1122 */
+    /* SHA, RSA, AES and Ifado's random generator, bank 0x1122 */
     dev = qdev_new("sstar-crypto");
+    qdev_prop_set_bit(dev, "rng", c->die == SS_DIE_IFADO);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1122, 0));
+    if (c->die == SS_DIE_IFADO) {
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_IFADO_AES));
+    }
 
     dev = qdev_new("sstar-bdma");
     object_property_set_link(OBJECT(dev), "fsp", OBJECT(fsp), &error_fatal);
