@@ -75,6 +75,7 @@ import lzma
 import atexit
 import os
 import shutil
+import signal
 import socket
 import struct
 import subprocess
@@ -4260,6 +4261,126 @@ def test_ifado(qemu, tmp):
         qt.close()
 
 
+def test_ifado_cmdq_timeout(qemu, tmp):
+    print('Ifado CMDQ: the interrupts of a wait that lasts and of a write')
+    path = i6_image(tmp, 'ifado-q.bin')
+    cq, scl, ckg = riu(0x1123, 0), riu(0x1218, 0), RIU + 0x207004
+    top, target = riu(0x1120, 0), riu(0x1033, 0x10)
+    word, buf = (target - RIU) // 4, 0x300000
+
+    def put(v, kind=0x10):
+        return struct.pack('<2I', v << 16 | 0xFFFF, kind << 24 | word)
+
+    def queue(qt, cmds, base=1, count=27000):
+        qt.write(DRAM + buf, cmds)
+        qt.writew(scl + 0x1C * 4, 0)
+        qt.writew(scl + 0x1E * 4, 0xFFFF)
+        qt.writew(cq + 0x28 * 4, count & 0xFFFF)
+        qt.writew(cq + 0x29 * 4, base << 8 | count >> 16)
+        for reg, v in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(cq + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(cq + (reg + 1) * 4, v >> 20)
+        qt.writew(cq + 4, 1)
+        qt.writew(cq + 0x09 * 4, buf + len(cmds) >> 20)
+        qt.writew(cq + 0x08 * 4, buf + len(cmds) >> 4 & 0xFFFF)
+
+    def status():
+        return [qt.readw(cq + 0x44 * 4), intc_raw(qt, 17)]
+
+    wait6 = struct.pack('<2I', 0xFFFF & ~(1 << 6), 0x20 << 24)
+    held = put(1) + wait6 + put(2) + bytes(8)
+    qt = QTest(qemu, 'ssc373,flash-file=' + path, [])
+    try:
+        qt.writew(ckg, 0x10)
+        for sel, kind in enumerate((0x11, 0x12, 0x14, 0x18)):
+            qt.writew(cq + 0x47 * 4, 0xFEFF)
+            queue(qt, put(sel + 1, kind) + bytes(8))
+            check('CMDQ: interrupt SEL%d masked, in the raw status' % sel,
+                  status() + [qt.readw(cq + 0x45 * 4) & 0xF0],
+                  [0, 0, 0x10 << sel])
+            qt.writew(cq + 0x47 * 4, 0xFE0F)
+            check('CMDQ: open, and the write done',
+                  status() + [qt.readw(target)], [0x10 << sel, 1, sel + 1])
+            qt.writew(cq + 0x48 * 4, 0xF0)
+            check('CMDQ: cleared', status(), [0, 0])
+
+        # 27000 * 4 ticks of 432 MHz: 250 us
+        queue(qt, held)
+        qt.step(240000)
+        check('CMDQ: no timeout before the period ends', status(), [0, 0])
+        qt.step(20000)
+        check('CMDQ: then status bit 8 and the interrupt', status(),
+              [0x100, 1])
+        check('CMDQ: of a wait', qt.readw(cq + 0x3D * 4) & 0xFF, 0x20)
+        qt.writew(top + 0x3E * 4, 1)
+        part = []
+        for n in range(4):
+            qt.writew(top + 0x43 * 4, n)
+            part.append(qt.readw(top + 0x40 * 4))
+        check('CMDQ: the command itself, through engine 0', part,
+              [0xFFBF, 0, 0, 0x2000])
+        check('CMDQ: the queue stays at it and is not idle',
+              [qt.readw(target), qt.readw(cq + 0x45 * 4) & 0x1800], [1, 0])
+        qt.writew(cq + 0x48 * 4, 0x100)
+        qt.step(1000000)
+        check('CMDQ: cleared, and one report a wait', status(), [0, 0])
+        qt.writew(scl + 0x1D * 4, 2)
+        qt.step(1000)
+        check('CMDQ: the event still ends it', qt.readw(target), 2)
+
+        queue(qt, held)
+        qt.step(100000)
+        qt.writew(scl + 0x1D * 4, 2)
+        qt.step(1000000)
+        check('CMDQ: none when the event comes in time',
+              [qt.readw(target)] + status(), [2, 0, 0])
+
+        queue(qt, held)
+        qt.writew(cq + 0x31 * 4, 0)
+        qt.writew(cq + 0x31 * 4, 1)
+        for reg in (0x04, 0x08):
+            qt.writew(cq + (reg + 1) * 4, buf >> 20)
+            qt.writew(cq + reg * 4, buf >> 4 & 0xFFFF)
+        qt.step(1000000)
+        check('CMDQ: an engine reset ends the wait and its timeout',
+              status() + [qt.readw(cq + 0x45 * 4) & 0x1800], [0, 0, 0x1800])
+
+        for v, name, ns in ((0x14, '320 MHz', 337500), (0x18, '216 MHz', 5e5),
+                            (0x1C, '108 MHz', 1e6), (0, 'the crystal', 9e6)):
+            qt.writew(ckg, v)
+            queue(qt, held)
+            qt.step(int(ns * .98))
+            early = status()
+            qt.step(int(ns * .04))
+            check('CMDQ: the period at ' + name, early + status(),
+                  [0, 0, 0x100, 1])
+            qt.writew(cq + 0x48 * 4, 0x100)
+        queue(qt, held, 0, 0)
+        qt.step(100 * 1000000)
+        check('CMDQ: no period, no timeout', status(), [0, 0])
+    finally:
+        qt.close()
+
+    # 1 s on the running clock, with the process stopped for longer
+    qt = QTest(qemu, 'ssc373,flash-file=' + path, ['-machine', 'accel=tcg'])
+    try:
+        qt.writew(ckg, 0x10)
+        queue(qt, held, 240, 450000)
+        qt.proc.send_signal(signal.SIGSTOP)
+        time.sleep(1.5)
+        qt.proc.send_signal(signal.SIGCONT)
+        time.sleep(0.1)
+        check('CMDQ: a QEMU held up for 1.5 s reports no timeout',
+              qt.readw(cq + 0x44 * 4), 0)
+        end = time.time() + 30
+        while not qt.readw(cq + 0x44 * 4) and time.time() < end:
+            time.sleep(0.1)
+        check('CMDQ: and one when the period has run',
+              qt.readw(cq + 0x44 * 4), 0x100)
+    finally:
+        qt.close()
+
+
 def test_ifado_media(qemu, tmp):
     print('Ifado media: sensor to VIF, ISP, scaler, 3A and the encoder')
     path = i6_image(tmp, 'ifado-m.bin')
@@ -6381,6 +6502,7 @@ def main():
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
+    test_ifado_cmdq_timeout(args.qemu, tmp)
     test_ifado_media(args.qemu, tmp)
     test_guest_limits(args.qemu, tmp)
     test_i6_stats_audio(args.qemu, tmp)
