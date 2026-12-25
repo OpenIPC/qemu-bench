@@ -40,7 +40,10 @@
  * 0x2010 bit 4 lets it run -- both together drive "arc-run" to hw/misc/
  * fh-arc.c.  0x1E4 is the doorbell to it (a non-zero write pulses
  * "arc-kick"), 0x1F0 bits 1:0 the one to the ARM ("arc-irq" while set):
- * plain registers both sides read-modify-write.
+ * plain registers both sides read-modify-write.  The vendor's rtvbus.ko
+ * resets the ARC with another bit of 0x1C4, writing 0xFFBFFFFF and then all
+ * ones: clearing bit 22 where it was set holds the core as well.  OpenIPC's
+ * driver never sets bit 22, so a 0 there alone does not.
  *
  * FH885xV200's and FH865x's ARC625 ("arc-rst-reg" 0x078, "arc-rst-bit" 22,
  * mach-fh/pmu.c fh_pmu_arxc_reset(): SWRSTN_NSR) is served by hw/misc/
@@ -111,6 +114,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPmuState, FH_PMU)
 #define PMU_PLL2_CTRL       0x068
 #define PMU_WDT_CTRL        0x1FC
 #define PMU_ARC_RST         0x1C4
+#define PMU_ARC_RST_VENDOR  (1u << 22)
 #define PMU_DB_TO_ARC       0x1E4
 #define PMU_DB_TO_ARM       0x1F0
 #define PMU_VEU_CAUSES      0x40000081u
@@ -133,6 +137,7 @@ struct FhPmuState {
     qemu_irq arc_kick;
     qemu_irq arc_irq;
     bool arc;
+    bool arc_held;
     uint32_t arc_rst_reg;
     uint32_t arc_rst_bit;
     uint32_t arc_db_mask;
@@ -224,7 +229,7 @@ static void fh_pmu_update_arc(FhPmuState *s)
     if (!s->arc) {
         return;
     }
-    qemu_set_irq(s->arc_run,
+    qemu_set_irq(s->arc_run, !s->arc_held &&
                  (s->regs[s->arc_rst_reg >> 2] & (1u << s->arc_rst_bit)) &&
                  (s->regs[PMU_ARC_CTRL >> 2] & PMU_ARC_CTRL_RUN));
     qemu_set_irq(s->arc_irq, !!(s->regs[PMU_DB_TO_ARM >> 2] & s->arc_db_mask));
@@ -328,6 +333,13 @@ static void fh_pmu_write(void *opaque, hwaddr off, uint64_t val,
         }
         return;
     }
+    if (s->arc && off == PMU_ARC_RST && off == s->arc_rst_reg) {
+        if (val & PMU_ARC_RST_VENDOR) {
+            s->arc_held = false;
+        } else if (s->regs[off >> 2] & PMU_ARC_RST_VENDOR) {
+            s->arc_held = true;
+        }
+    }
     s->regs[off >> 2] = val;
     if (s->veu_done_reg && off == s->veu_done_reg) {
         *fh_pmu_veu_word(s) &= val | ~PMU_VEU_CAUSES;
@@ -411,6 +423,7 @@ static void fh_pmu_reset(DeviceState *dev)
         }
     }
     s->pts_latch = 0;
+    s->arc_held = false;
     qemu_set_irq(s->wdt_pause, 0);
     fh_pmu_update_arc(s);
     fh_pmu_update_veu(s);
@@ -490,13 +503,14 @@ static int fh_pmu_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_pmu = {
     .name = TYPE_FH_PMU,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = fh_pmu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, FhPmuState, FH_PMU_SIZE / 4),
         VMSTATE_UINT64(pts_latch, FhPmuState),
         VMSTATE_CLOCK(tmr_clk, FhPmuState),
+        VMSTATE_BOOL_V(arc_held, FhPmuState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

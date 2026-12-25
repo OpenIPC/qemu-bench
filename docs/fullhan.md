@@ -79,9 +79,14 @@ qemu-system-arm -M fh8856v200,flash-file=dump.bin -nographic -nic user
 `flash-file=` is the camera's whole SPI NOR, booted the way the mask ROM
 does. Erases and programs are written back to it, so boot a copy. The flash
 is QEMU's m25p80 as a part the vendor drivers know, by image size (8 MiB
-`w25q64`, 16 MiB `mx25l12805d`; the cameras' Boya BY25Q64AS is in no
-vendor table); `flash-type=` overrides it. `-drive if=mtd` works instead of
-`flash-file=`. `-kernel` boots a kernel directly with ATAGs for machine
+`w25q64`, 16 MiB `mx25l12805d`; the V200 cameras' Boya BY25Q64AS is in no
+vendor table of theirs); `flash-type=` overrides it. It has to be the
+camera's own chip when the erase size differs: the FH8626V100 vendor kernel
+erases a W25Q64 in 64 KiB blocks and a `by25q64as` (`0x684017`, QEMU patch
+0038) in 4 KiB ones, finds a JFFS2 laid out for the other empty and formats
+the camera's settings away. An `ipctool backup` records it as `block: 4K`;
+`qemu-boot/ipctool-backup2flash.py` turns such a backup into the raw image.
+`-drive if=mtd` works instead of `flash-file=`. `-kernel` boots a kernel directly with ATAGs for machine
 number 9999, which every Fullhan board file uses. `-drive if=sd,index=N`
 puts a card in SD slot N.
 
@@ -330,6 +335,55 @@ announces its channel. Through `rpmsg_char` (bound by `driver_override`;
 unchanged, and the firmware's own diagnostics read ECHO_RUNNING with no
 error.
 
+**Vendor ARC services** (`fh-vbus`, FH8626V100). The stock cameras load an
+RT-Thread image instead (`rtthread_arc_human_detect.bin`, 16-bit code with
+a kernel of its own), which `fh-arc` does not run: its services are
+answered in C. `fh-vbus` sits between the PMU and `fh-arc` and looks at what
+the ARM loaded. An image with VBUS reads its rings' address and size from
+its own last two words, and that pair of loads is what identifies it and
+finds the rings; anything else is passed on to `fh-arc`.
+- `rtvbus.ko` maps 64 KiB at 0xA3E00000 as two rings of 255 128-byte blocks
+  and rings PMU 0x1E4 / 0x1F0 (IRQ 32). The ARC marks both rings ready with
+  `0xA4B7C9F8` at +0x7C.
+- Channel 0 opens and closes the others by name. A message is `{code,
+  cookie, length, data, 0xA753357A}`, answered with the return value for
+  the code; one over 1020 bytes takes several packets.
+- `v_score` and `v_venc` (`media_process.ko`) are opened with an empty call.
+  Their commands (macroblock resize, confidence map, smart tables) are not
+  computed and return -1; the IF26C53 camera never sends one.
+- `H264_CB` (`enc.ko`) is accepted and answered neutrally.
+- The codes are the driver's file operations: 0 open, 1 close, 2 read and
+  3 write (data in the message), 4 and 11 control (`{command, arguments}`,
+  the arguments alone come back), 7 and 8 read and write by DMA.
+- `audio_serv` (`vbus_ac.ko`) is the codec. Capture is a tone
+  (`-global fh-vbus.tone=HZ`, 1000), a period at a time as on the wire;
+  playback is paced by the same clock, and `-global fh-vbus.out-wav=FILE`
+  keeps it. The application's 8 kHz, 40 ms periods reach RTSP as PCMU.
+- `usr_vbus_serv` is the application's person detector: Y8 images (create,
+  fill, crop, free), a detector with its models, detect, and the merge of
+  overlapping boxes. Nothing is detected: `hd-boxes` is what the first
+  model finds, and the picture is read for `hd-luma` only, its mean, which
+  shows a wrong address. `hd-detects` counts the calls:
+
+  ```
+  qom-set /machine/vbus hd-boxes 100,600,800,350,90    # x,y,w,h per mille, %
+  qom-get /machine/vbus hd-detects
+  ```
+
+  A box out of range is refused. The IF26C53's application asks only while
+  it sees motion and keeps only a box that meets the moving area, here the
+  test scene's box at 70-84 % of the height; one elsewhere is dropped
+  without a word. Fill (0x44F), border, resize and the tracker are not
+  there.
+
+`qemu-boot/test-fullhan-vendor.sh --flash nor.bin` boots an IF26C53's dump
+and checks both RTSP streams (20 frames/s), sound, web page, snapshot,
+motion alarm, detector and that it does not reboot. It is not in CI: a dump
+holds its camera's passwords.
+
+The protocol is read from `rtvbus.ko` and from the image; the channel
+numbers and message counts are as on a real IF26C53.
+
 **CSI-2 receiver** (`fh-csi`, FH8626V100). The DesignWare CSI-2 host at
 0xF1100000 and Fullhan's wrapper at 0xF1000000, as `fh8626-csi.c` drives
 them: storage, which that driver only writes (but for the wrapper's
@@ -345,7 +399,8 @@ gives them the frames, interrupts and statistics they are written for.
 Frames flow while the ISP runs (0x18), its input is open (0x68 bit 0), the
 CSI is up and the sensor streams, at the sensor's frame length.
 - **At a frame's start:** the status (0x04, write one to clear; 0x08
-  enables) gets PICTURE_START and VPU_START. Each VPU channel with its
+  enables) gets PICTURE_START, bit 14 (the second stage's, which the
+  vendor's `isp.ko` counts) and VPU_START. Each VPU channel with its
   write enable set in 0x2C latches its Y and CbCr addresses
   (0x9AC / 0x9B0 + 12c), as does the statistics target (0x1D8). That
   matches `vpu_chan_irq()`: the address written at an interrupt applies to
@@ -355,7 +410,12 @@ CSI is up and the sensor streams, at the sensor's frame length.
   statistics go to the target: four 4 KiB banks, one per Bayer site in
   physical order, of 16x16 {sum, count, max, min} cells. The nine AWB blocks
   go to 0xAE0 and, with bit 16 set, the 24x16 motion bitmap to 0x1F4.
-  Then FRAME_END and VPU_END.
+  The block means of channel 0's picture go to 0x600 (Y, a byte a block)
+  and 0x608 (a Cb / Cr pair) if those are set: `isp.ko` puts the block size
+  in 0x5FC (0, 1, 2 for 16, 8, 4) and the strides in 0x604 / 0x60C. An
+  IF26C53 ends them for every picture, also for those the channel drops.
+  The order in a pair and the rounding are assumed.
+  Then FRAME_END, bit 1, VPU_END and, with means, bit 10.
 The pixels are a synthetic scene:
 - **Content:** a grey gradient, six colour bars, a lamp that clips, and a
   box that moves every frame.
@@ -377,8 +437,10 @@ On the release, streaming 100 frames with the daemon running:
 
 Everything else in the pipeline -- noise filters, tone curves, colour
 matrix, NR3D and its history DMA, the second statistics bank (0x1E8), the
-VPU's block means, logo and mask overlays and register-load lists, overflow
--- is storage.
+VPU's logo and mask overlays and register-load lists, overflow -- is
+storage. The light is the GC1054's in front of any sensor, so the vendor's
+white balance, which is calibrated for the IF26C53's GC2053, leaves its
+picture pink.
 
 **H.264 encoder** (`fh-pae`, FH8626V100), at 0xE7000000, IRQ 4, as
 OpenIPC's `fh8626-pae-hw.c` drives it. It codes Main profile with CABAC,
@@ -392,7 +454,10 @@ one reference and one slice per picture.
   and ring addresses in 1 KiB units. The engine is on a bus that starts at
   DDR (the DT's `dma-ranges`), so 0 there is 0xA0000000 (`dma-base`).
 - **Output:** the slice NAL's payload goes into the ring from byte 16,
-  behind the start code and NAL header the driver writes there itself.
+  behind the start code and NAL header the driver writes there itself. The
+  vendor's `enc.ko` shares a ring between its channels and gives each
+  picture a window in it: byte offset and size / 16 at TAE 0xA4 / 0xA8,
+  taken by 0x00100000 on 0x3D0.
   That is the driver's header bits, then slice data from the shared
   encoder (`hantro-h264.c`: I_16x16, P_Skip, P_L0_16x16 with motion search),
   with emulation prevention.
@@ -401,6 +466,9 @@ one reference and one slice per picture.
   from their own picture. The engine's reference, motion and macroblock
   buffers in guest memory are not written, and CABAC state saved at SRAM
   0x7A00 is left alone: every slice starts from `cabac_init_idc` 0.
+- **Time:** a thread codes the picture, so the guest runs on meanwhile; it
+  is done after 10 ms, or when the thread is. An IF26C53 reports 41 ms for
+  1920x1088 and 5 ms for 640x368.
 
 **JPEG encoder** (`fh-jpeg`, FH8626V100), at 0xE8300000, IRQ 8, as
 `fh8626-jpeg.c` drives it. The HW ID at 0x00 reads 0x00038401, which the
@@ -412,6 +480,8 @@ driver checks at probe and after every picture.
   set.
 - **Rotation:** the input is read turned by ENC_CTRL[9:8], 90 degrees
   clockwise per step.
+- **Size:** the height may be a multiple of 8 only: `jpeg.ko` codes the
+  IF26C53's 640x360 snapshot as it is.
 
 On the release, 20 camera frames through `fh8626-encoder` with a GOP of 10
 decode in ffmpeg as Main profile 1280x720, IDR every tenth frame. Each
@@ -1202,10 +1272,10 @@ Not covered yet:
 ## Not modelled
 
 The FH885xV200's ARC625 firmware and VEU firmware themselves (their
-services are answered, above), and on V100 / FH8626V100 the vendor ARC's
-rtvbus: there `media_process.ko` fails and `media_process_no_sc.ko`,
-shipped alongside, loads without it. OpenIPC's FH8626V100 ARC runs its own
-firmware, and that is modelled (**ARC**, above).
+services are answered, above), and on V100 the vendor ARC's rtvbus: there
+`media_process.ko` fails and `media_process_no_sc.ko`, shipped alongside,
+loads without it. FH8626V100 has both ARC firmwares, the vendor's as
+services (**Vendor ARC services**) and OpenIPC's as code (**ARC**).
 
 Also: PWM (registers read as zero; the drivers only program it), the IR
 receiver, the internal Ethernet PHY's training. The V100 U-Boot reads the

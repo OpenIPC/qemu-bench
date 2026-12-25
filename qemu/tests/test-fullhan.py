@@ -66,6 +66,11 @@ vendor drivers (docs/fullhan.md):
     boot words, run and reset bits -- ALU, shifts, flags and conditions,
     BL / J / BRcc, loads and stores, LR, the doorbells both ways and IRQ
     32, the instruction-error exception, a second boot after a reset;
+  - fh8626v100's vendor ARC firmware (fh-vbus), from rtvbus.ko's side: the
+    rings found through the image, the ready words, channels opened,
+    refused and closed, calls answered later and never in the doorbell,
+    messages in several packets, around the rings' end and with the ARM
+    not reading, the vendor's own reset bit, a call across a migration;
   - fh8626v100's CSI, ISP and VPU (fh-csi, fh-isp) behind a GC1054,
     programmed as OpenIPC's drivers do: frames only with the CSI out of
     reset, at the sensor's 40 ms, their interrupts, NV12 at the address
@@ -91,6 +96,7 @@ vendor drivers (docs/fullhan.md):
 """
 import argparse
 import atexit
+import json
 import os
 import shutil
 import socket
@@ -179,10 +185,13 @@ failures = 0
 
 
 def shown(v):
-    if isinstance(v, (bool, str)):
+    if isinstance(v, (bool, str)) or v is None:
         return v
-    if isinstance(v, tuple):
-        return '(' + ', '.join(hex(x) for x in v) + ')'
+    if isinstance(v, tuple) or (isinstance(v, list) and
+                                not all(isinstance(x, int) for x in v)):
+        return '(' + ', '.join(str(shown(x)) for x in v) + ')'
+    if isinstance(v, list) and any(x > 255 for x in v):
+        return ', '.join(hex(x) for x in v)
     if isinstance(v, (bytes, list)):
         return bytes(v)[:8].hex() + ('...' if len(v) > 8 else '')
     return hex(v)
@@ -2219,6 +2228,376 @@ def test_fh8626_arc(qemu):
         qt.close()
 
 
+class VBus:
+    """The ARM's side of the vendor ARC's rings, as rtvbus.ko plays it."""
+    FW, RINGS, SIZE = 0xA3F00000, 0xA3E00000, 0x10000
+    MAGIC = 0xA753357A
+
+    def __init__(self, qt, size=SIZE):
+        self.qt, self.size = qt, size
+        self.a, self.b = self.RINGS, self.RINGS + size // 2
+        self.nr = (size // 2 - 128) // 128
+        self.data = b''
+
+    def load(self):
+        """An image that reads its rings' place from its last two words, and
+        driver_load() and the start of init_module()"""
+        qt, end = self.qt, 0x1000
+
+        def limm(v):
+            return struct.pack('<HH', v >> 16, v & 0xFFFF)
+        img = bytearray(end)
+        at = 0x7F0
+        img[at:at + 8] = b'\x00\x16\x02\x70' + limm(self.FW + end - 4)
+        img[at + 8:at + 16] = b'\x00\x16\x01\x70' + limm(self.FW + end - 8)
+        img[end - 8:] = struct.pack('<II', self.RINGS, self.size)
+        qt.write(self.FW, bytes(img))
+        qt.write(self.a, b'\xEE' * self.size)       # what DDR held before
+        qt.writel(self.a + 124, 0)
+        qt.writel(self.b + 124, 0)
+        ror = (self.FW >> 16 | self.FW << 16) & 0xFFFFFFFF
+        qt.writel(PMU + 0x1C4, 0xFFBFFFFF)
+        for i, w in enumerate((0x7940266B, ror, 0x0F802020, ror)):
+            qt.writel(PMU + 0x2000 + 4 * i, w)
+        qt.writel(PMU + 0x1C4, 0xFFFFFFFF)
+        qt.writel(PMU + 0x2010, 0x10)
+
+    def post(self, chan, data, ring=True):
+        qt = self.qt
+        while data:
+            part, data = data[:1020], data[1020:]
+            put = qt.readl(self.b)
+            pkt = struct.pack('<BBH', chan, 0, len(part)) + part
+            room = (self.nr - put) * 128
+            qt.write(self.b + 128 + put * 128, pkt[:room])
+            if pkt[room:]:
+                qt.write(self.b + 128, pkt[room:])
+            put += (len(part) + 4 + 127) // 128
+            qt.writel(self.b, put % self.nr)
+        if ring:
+            qt.writel(PMU + 0x1E4, 1)
+
+    def get(self):
+        """The next packet: (channel, data), or None"""
+        qt = self.qt
+        get, put = qt.readl(self.b + 4), qt.readl(self.a)
+        if get == put:
+            return None
+        head = qt.readl(self.a + 128 + get * 128)
+        n = head >> 16
+        room = (self.nr - get) * 128 - 4
+        data = qt.read(self.a + 132 + get * 128, min(n, room))
+        if n > room:
+            data += qt.read(self.a + 128, n - room)
+        qt.writel(self.b + 4, (get + (n + 131) // 128) % self.nr)
+        return head & 0xFF, data
+
+    def open(self, name):
+        self.post(0, b'\x00' + name + b'\0')
+        self.qt.step(1000000)
+        self.qt.writel(PMU + 0x1F0, 0)
+        r = self.get()
+        if r and r[1][:1] == b'\x02':
+            self.post(0, b'\x03' + r[1])
+        return r
+
+    def msg(self, code, cookie, data=b''):
+        return (struct.pack('<III', code, cookie, len(data)) + data +
+                bytes(-len(data) % 4) + struct.pack('<I', self.MAGIC))
+
+
+def check_vbus_detector(qt, v):
+    """libvbus's image buffer and person detector calls, on channel 5"""
+    def usr(cmd, *a):
+        v.post(5, v.msg(4, 0x55, struct.pack('<I%dI' % len(a), cmd, *a)))
+        qt.step(1000000)
+        got = b''
+        while True:
+            p = v.get()
+            if not p:
+                break
+            got += p[1]
+        qt.writel(PMU + 0x1F0, 0)
+        return struct.unpack('<i%dI' % (len(got) // 4 - 1), got)
+
+    pic, model, w, h = 0xA1000000, 0xA1100000, 640, 368
+    qt.write(pic, bytes([200]) * (w * h))
+    qt.write(pic, bytes([40]) * (w * h // 2))
+    ids = 86185422, 86185770
+    for i, n in enumerate(ids):
+        qt.write(model + i * 0x1000, bytes(16) + struct.pack('<I', n) +
+                 bytes(108))
+    ret, _, n, _, _, im, _ = usr(0x453, w, h, 0)
+    check('image buffer: arguments back, a handle in them',
+          (ret, n, im != 0), (0, 12, True))
+    check('its picture', usr(0x455, im, pic, 9)[5], 0)
+    part = usr(0x450, im, 0, 0, w, h, *[0] * 7)[3:15]
+    check('all of it', part[5:], (im, pic, 0, 0, w, h, 0))
+    check('a part past the edge is cut', usr(0x450, im, 600, 100, 100, 100,
+                                             *[0] * 7)[8:15],
+          (im, pic + 100 * w + 600, 600, 100, 40, 100, 0))
+    mk = usr(0x190, w, h, 2, model, model + 0x1000, 0, 0, 0, 128, 128, 0, 0,
+             0, *[0] * 13)[3:29]
+    hd = mk[24]
+    check('detector: both models taken, a handle', (mk[3:8], hd != 0),
+          ((0, 0, 0, 0, 0), True))
+    bad = usr(0x190, w, h, 1, ISP, 0, 0, 0, 0, 128, 0, 0, 0, 0,
+              *[0] * 13)[3:29]
+    check('a model outside RAM: its error, no handle',
+          (bad[3] != 0, bad[24]), (True, 0))
+
+    def detect(sub):
+        rec = [0] * 26
+        r = usr(0x194, hd, im, sub, 0, 0, w, h, 2, ids[0], *rec[1:],
+                ids[1], *rec[1:])[3:63]
+        return r[3], r[9], r[10:13], r[9 + 26]
+    check('nobody there', detect(pic), (0, 0, (0, 0, 0), 0))
+    usr(0x191, hd, 0)
+    check('a destroyed detector: an error', detect(pic)[0], 0xFFFFFE6E)
+    n = 3
+    boxes = [100, 100, 50, 100, 70, 105, 100, 50, 100, 90,
+             400, 10, 50, 100, 60]
+    r = usr(0x19A, n, *boxes, *[0] * 42)[3:]
+    check('two overlapping boxes and one apart: two left', (r[0], r[16],
+          r[17:27]), (0, 2, tuple(boxes[5:10] + boxes[10:15])))
+
+
+def check_vbus_audio(qt, v, wav):
+    """vbus_ac.ko's ioctls, reads and writes, on channel 3"""
+    def answers():
+        got = []
+        while True:
+            p = v.get()
+            if not p:
+                break
+            got.append(p[1])
+        qt.writel(PMU + 0x1F0, 0)
+        return got
+
+    def ctl(cmd, *a, ms=1):
+        v.post(3, v.msg(4, 0x66, struct.pack('<I%dI' % len(a), cmd, *a)))
+        qt.step(ms * 1000000)
+        return [struct.unpack('<i%dI' % (len(p) // 4 - 1), p)
+                for p in answers()]
+
+    buf, out = 0xA1200000, 0xA1210000
+    cfg = (0, 60, 8000, 16, 1, 2560, 320, 0)
+    check('audio: no settings before the open', ctl(0, *cfg)[0][0], -12)
+    v.post(3, v.msg(0, 1))
+    qt.step(1000000)
+    check('opened', answers(), [v.msg(0, 1)])
+    check('no start before the settings', ctl(5)[0][0], -22)
+    check('microphone off: a frame of 0 bytes at once',
+          ctl(23, 0x2000, buf, 9, 9)[0][:5], (0, 0x66, 16, 0, buf))
+    check('settings taken', ctl(0, *cfg)[0][:11], (0, 0x66, 32) + cfg)
+    check('microphone on', ctl(5)[0][0], 0)
+    check('settings refused while it runs', ctl(0, *cfg)[0][0], -22)
+    check('no frame for the first 40 ms', ctl(23, 0x2000, buf, 0, 0, ms=30),
+          [])
+    qt.step(10000000)
+    a = [struct.unpack('<iIIIIQ', p[:28]) for p in answers()]
+    qt.step(40000000)
+    v.post(3, v.msg(4, 0x66, struct.pack('<IIIII', 23, 0x2000, buf, 0, 0)))
+    qt.step(1000000)
+    a += [struct.unpack('<iIIIIQ', p[:28]) for p in answers()]
+    check('then one of 640 bytes, and another', [r[:5] for r in a],
+          [(0, 0x66, 16, 640, buf)] * 2)
+    check('the next is 40 ms on', a[1][5] - a[0][5], 40000)
+    pcm = struct.unpack('<320h', qt.read(buf, 640))
+    check('a 1 kHz tone at 8 kHz', (pcm[:3], pcm[:8] == pcm[8:16]),
+          ((0, 5657, 8000), True))
+    qt.step(500000000)
+    v.post(3, v.msg(7, 5, struct.pack('<III', 0, 0x2000, buf)))
+    qt.step(1000000)
+    check('a read: the size, no data', answers(), [struct.pack(
+        '<IIII', 640, 5, 0, v.MAGIC)])
+    for _ in range(7):                          # 8 periods are kept
+        ctl(23, 0x2000, buf, 0, 0)
+    n = len(answers())
+    v.post(3, v.msg(4, 7, struct.pack('<IIIII', 23, 0x2000, buf, 0, 0)))
+    qt.step(1000000)
+    v.post(3, v.msg(4, 8, struct.pack('<I', 7)))
+    qt.step(1000000)
+    got = [struct.unpack_from('<iIII', p) for p in answers()]
+    check('off: a waiting call has nothing, and nobody is left waiting',
+          (n, sorted(got)),
+          (0, [(0, 7, 16, 0), (0, 8, 0, v.MAGIC)]))
+
+    # the speaker: 12 periods, 8 of which fit
+    want = struct.pack('<3840h', *[(i * 37) % 20000 - 10000
+                                   for i in range(3840)])
+    qt.write(out, want)
+    ctl(1, 2, *cfg[1:])
+    check('speaker on', ctl(6)[0][0], 0)
+    t = 0
+    v.post(3, v.msg(8, 6, struct.pack('<III', 0, 7680, out)))
+    while t < 400:
+        qt.step(10000000)
+        t += 10
+        r = answers()
+        if r:
+            break
+    check('a write of 12 periods returns when the last is in, 160 ms',
+          (r, 150 <= t <= 170), ([struct.pack('<IIII', 7680, 6, 0, v.MAGIC)],
+                                 True))
+    qt.step(400000000)
+    with open(wav, 'rb') as f:
+        f = f.read()
+    check('out-wav: 8 kHz, and every sample', (struct.unpack_from(
+          '<I', f, 24)[0], f[44:] == want), (8000, True))
+    ctl(8)
+    r = ctl(1, 2, 60, 16000, 16, 1, 5120, 640, 0)[0]
+    check('16 kHz is made from 8: the settings say so', (r[0], r[5], r[9]),
+          (0, 8000, 320))
+
+
+def test_hd_boxes(qemu):
+    """The detectors' hd-boxes: what a setter takes and what it refuses."""
+    print('fh-vbus, fh-xbus: hd-boxes')
+    for dev, machine in (('fh-vbus', 'fh8626v100'), ('fh-xbus', 'fh8852v200')):
+        for val, ok in (('', True), ('""', True), ('0,0,1000,1000,100', True),
+                        ('"1,2,3,4,5;6,7,8,9,10"', True),
+                        ('1,2,3,4,101', False), ('600,0,401,10,50', False),
+                        ('1,2,3,4', False), ('1,2,3,4,5x', False),
+                        (';'.join(['1,2,3,4,5'] * 9), False)):
+            r = subprocess.run(
+                [qemu, '-M', machine, '-display', 'none', '-serial', 'null',
+                 '-monitor', 'none', '-kernel', '/dev/null', '-global',
+                 'driver=%s,property=hd-boxes,value=%s' % (
+                     dev, val.replace(',', ',,'))],
+                capture_output=True, text=True, timeout=20)
+            check('%s hd-boxes=%.24s' % (dev, val),
+                  'hd-boxes:' in r.stderr, not ok)
+
+
+def test_fh8626_vbus(qemu, tmp):
+    """FH8626V100's vendor ARC firmware: rtvbus.ko against fh-vbus."""
+    print("fh8626v100: the vendor ARC's services (fh-vbus)")
+    wav = os.path.join(tmp, 'vbus.wav')
+    qt = QTest(qemu, 'fh8626v100', extra=['-global', 'fh-vbus.out-wav=' + wav])
+    try:
+        v = VBus(qt)
+        v.load()
+        check('not ready at once', qt.readl(v.a + 124), 0)
+        qt.step(10000000)
+        check('ready in both rings', (qt.readl(v.a + 124) ==
+              qt.readl(v.b + 124) == 0xA4B7C9F8), True)
+        check('rings cleared', [qt.readl(v.a), qt.readl(v.a + 4),
+              qt.readl(v.b), qt.readl(v.b + 0x84)], [0, 0, 0, 0])
+        for i, name in enumerate((b'v_score', b'v_venc', b'audio_serv',
+                                  b'H264_CB', b'usr_vbus_serv'), 1):
+            check('open %s' % name.decode(), v.open(name),
+                  (0, b'\x02' + name + b'\0' + bytes([i])))
+        check('nobody serves "nope": NAK', v.open(b'nope'),
+              (0, b'\x04\x00nope\0'))
+        # media_process.ko's first call on each
+        v.post(1, v.msg(0, 0xC1234567))
+        check('no answer inside the doorbell', v.get(), None)
+        qt.step(1000000)
+        check('IRQ 32', qt.readl(INTC + 0x1C) & 1, 1)
+        check('the empty call answered', v.get(), (1, v.msg(0, 0xC1234567)))
+        qt.writel(PMU + 0x1F0, 0)
+        check('IRQ cleared by the ARM', qt.readl(INTC + 0x1C) & 1, 0)
+        v.post(1, v.msg(4, 1, struct.pack('<II', 0x00304301, 7)))
+        qt.step(1000000)
+        check('a command not computed: -1',
+              v.get()[1][:12], struct.pack('<iII', -1, 1, 4))
+        # a message of three packets, both ways: a control on audio_serv,
+        # whose arguments come back without the command
+        big = bytes((i * 7) & 0xFF for i in range(2501))
+        v.post(3, v.msg(4, 2, b'\x18\0\0\0' + big))
+        qt.step(1000000)
+        got = [v.get() for _ in range(3)]
+        check('2501 bytes come back in packets of 1020',
+              [len(p[1]) for p in got if p], [1020, 1020, 480])
+        check('and whole', b''.join(p[1] for p in got) ==
+              v.msg(0, 2, big), True)
+        # past the end of both rings, several times
+        good = 0
+        for i in range(120):
+            d = bytes((i + k) & 0xFF for k in range(900))
+            v.post(3, v.msg(4, i, b'\x18\0\0\0' + d))
+            qt.step(1000000)
+            good += v.get() == (3, v.msg(0, i, d))
+        check('120 calls of 8 blocks around a ring of 255', good, 120)
+        # the ARM not reading: nothing lost, nothing overwritten
+        d = bytes(1000)
+        sent = 0
+        for i in range(100):
+            put, get = qt.readl(v.b), qt.readl(v.a + 4)
+            if (get - put - 1) % v.nr < 8:
+                break
+            v.post(3, v.msg(4, 1000 + i, b'\x18\0\0\0' + d))
+            sent += 1
+            qt.step(1000000)
+        check('31 answers a ring, 16 held by the ARC, 31 calls a ring',
+              sent, 78)
+        check('the ARC says it waits', qt.readl(v.a + 8), 1)
+        qt.writel(v.b + 8, 1)
+        qt.writel(PMU + 0x1F0, 0)
+        seen = []
+        while True:
+            p = v.get()
+            if not p:
+                qt.step(3000000)
+                p = v.get()
+            if not p:
+                break
+            seen.append(struct.unpack_from('<I', p[1], 4)[0])
+        check('every answer, in order', seen ==
+              list(range(1000, 1000 + sent)), True)
+        check('and the waiting ARM was rung', qt.readl(PMU + 0x1F0), 1)
+        # a bad message is dropped, the next one is not
+        v.post(5, v.msg(0, 9)[:-4] + b'\0\0\0\0')
+        v.post(5, v.msg(0, 10))
+        qt.step(1000000)
+        check('a wrong magic is not answered', v.get(), (5, v.msg(0, 10)))
+        v.post(0, b'\x01\x05')
+        qt.step(1000000)
+        check('close acknowledged', v.get(), (0, b'\x03\x01\x05'))
+        v.post(5, v.msg(0, 11))
+        qt.step(1000000)
+        check('nothing on a closed channel', v.get(), None)
+        check('opened again on the free number', v.open(b'usr_vbus_serv'),
+              (0, b'\x02usr_vbus_serv\0\x05'))
+        check_vbus_detector(qt, v)
+        check_vbus_audio(qt, v, wav)
+        # rmmod, insmod: the vendor's reset bit, the run bit left set
+        v.load()
+        qt.step(10000000)
+        check('the driver loaded again: ready',
+              qt.readl(v.a + 124), 0xA4B7C9F8)
+        check('with every channel free', v.open(b'v_venc'),
+              (0, b'\x02v_venc\0\x01'))
+    finally:
+        qt.close()
+
+    # a call under way goes with the machine
+    mig = os.path.join(tmp, 'vbus.mig')
+    qt = QTest(qemu, 'fh8626v100', ['-qmp', 'unix:%s,server,wait=off' %
+                                    os.path.join(tmp, 'vbus.qmp')])
+    try:
+        v = VBus(qt)
+        v.load()
+        qt.step(10000000)
+        v.open(b'v_score')
+        v.post(1, v.msg(0, 0x77))
+        qmp_migrate(os.path.join(tmp, 'vbus.qmp'), mig)
+    finally:
+        qt.close()
+    qt = QTest(qemu, 'fh8626v100', ['-incoming', 'file:' + mig])
+    try:
+        v = VBus(qt)
+        for _ in range(100):
+            if qt.readl(v.a + 124):
+                break
+            time.sleep(0.05)
+        qt.step(50000000)           # qtest's clock starts at 0 again
+        check('a call answered after migration', v.get(), (1, v.msg(0, 0x77)))
+    finally:
+        qt.close()
+
+
 ISP = 0xE8400000
 CSI = 0xF1100000
 
@@ -2265,6 +2644,13 @@ def test_fh8626_isp(qemu):
         qt.writel(ISP + 0x9B4 + 24, w2 | w2 << 16)
         qt.writel(ISP + 0x9AC + 24, buf_c)
         qt.writel(ISP + 0x9B0 + 24, buf_c + w2 * h2)
+        # block means of channel 0 as vpu_set_stat_mean_*() sets them up
+        mean_y, mean_c, cols, rows = 0xA1700000, 0xA1704000, w // 16, h // 16
+        qt.writel(ISP + 0x5FC, 0)                   # 16x16 blocks
+        qt.writel(ISP + 0x600, mean_y)
+        qt.writel(ISP + 0x604, cols << 16)
+        qt.writel(ISP + 0x608, mean_c)
+        qt.writel(ISP + 0x60C, 2 * cols << 16)
         qt.writel(ISP + 0x2C, 1 << 17 | 1 << 19)    # channels 0 and 2
         qt.writel(ISP + 0x08, ~(1 << 3) & 0xFFFFFFFF)
         qt.writel(ISP + 0x18, 1)
@@ -2276,7 +2662,7 @@ def test_fh8626_isp(qemu):
             qt.writel(CSI + off, 1)
         qt.step(1000)
         st = qt.readl(ISP + 0x04)
-        check('frame start: PICTURE_START | VPU_START', st, 1 << 13 | 1 << 15)
+        check('frame start: PICTURE_START, stage 2, VPU_START', st, 7 << 13)
         check('ISP IRQ 5', qt.readl(INTC + 0x18) & (1 << 5), 1 << 5)
         qt.writel(ISP + 0x04, st)
         check('write one to clear', qt.readl(INTC + 0x18) & (1 << 5), 0)
@@ -2284,8 +2670,8 @@ def test_fh8626_isp(qemu):
         qt.writel(ISP + 0x9AC, buf_b)
         qt.writel(ISP + 0x9B0, buf_b + w * h)
         qt.step(33000000)                       # 720 of 896 rows: 32.1 ms
-        check('frame end: FRAME_END | VPU_END', qt.readl(ISP + 0x04),
-              1 << 0 | 1 << 2)
+        check('frame end: FRAME_END, stage 2, VPU_END, means',
+              qt.readl(ISP + 0x04), 1 << 0 | 1 << 1 | 1 << 2 | 1 << 10)
         y = qt.read(buf_a, w * h)
         c = qt.read(buf_a + w * h, w * h // 2)
         check('the frame went to the address latched at its start',
@@ -2293,6 +2679,16 @@ def test_fh8626_isp(qemu):
         check('Y plane: picture, limited range',
               16 < sum(y[::97]) // len(y[::97]) < 235 and min(y) >= 16, True)
         check('CbCr plane written', c[0] != 0 and c[1] != 0, True)
+        want = bytes(sum(sum(y[(by * 16 + j) * w + bx * 16:][:16])
+                         for j in range(16)) // 256
+                     for by in range(rows) for bx in range(cols))
+        check('Y means of the 16x16 blocks',
+              qt.read(mean_y, cols * rows) == want, True)
+        want = bytes(sum(sum(c[(by * 8 + j) * w + bx * 16 + k:][:16:2])
+                         for j in range(8)) // 64
+                     for by in range(rows) for bx in range(cols)
+                     for k in range(2))
+        check('CbCr means', qt.read(mean_c, 2 * cols * rows) == want, True)
         y2 = qt.read(buf_c, w2 * h2 * 3 // 2)
         check('channel 2, 320x180: its last row and CbCr written',
               min(y2[(h2 - 1) * w2:h2 * w2]) >= 16 and
@@ -2328,6 +2724,24 @@ def test_fh8626_isp(qemu):
         if os.environ.get('FH_ISP_PPM'):
             with open(os.environ['FH_ISP_PPM'], 'wb') as f:
                 f.write(b'P5 %d %d 255\n' % (w, h) + y)
+        # with channel 0 off its frame is not written, its means are
+        qt.writel(ISP + 0x2C, 1 << 19)
+        qt.step(40000000)
+        qt.write(buf_b, bytes(64))
+        qt.write(mean_y, bytes(cols))
+        qt.writel(ISP + 0x04, 0xFFFFFFFF)
+        qt.step(80000000)
+        check('channel 0 off: not written, its means still taken',
+              (qt.read(buf_b, 64) == bytes(64), min(qt.read(mean_y, cols)) > 0,
+               qt.readl(ISP + 0x04) & (1 << 10)), (True, True, 1 << 10))
+        qt.writel(ISP + 0x2C, 1 << 17 | 1 << 19)
+        # no means with lines too short for them
+        qt.writel(ISP + 0x604, (cols - 1) << 16)
+        qt.step(80000000)
+        qt.writel(ISP + 0x04, 0xFFFFFFFF)
+        qt.step(80000000)
+        check('means with a stride too short: refused',
+              qt.readl(ISP + 0x04) & (1 << 10), 0)
         # a stride past the largest frame is not written (host memory)
         qt.write(buf_c, bytes(64))
         qt.writel(ISP + 0x9B4 + 24, 0xFFFF)
@@ -2543,6 +2957,21 @@ def test_fh8626_jpeg(qemu):
                   True)
         except ImportError:
             pass
+        # 40 rows, two and a half macroblocks, as jpeg.ko codes 640x360
+        qt.write(src, bytes(4 * y for y in range(40) for x in range(w)) +
+                 bytes([128]) * (w * 40 // 2))
+        n, data, sof = jpeg_picture(qt, w, 40, 0, src, dst)
+        check('a height of 40: SOF0, a whole JFIF', (sof, data[-2:]),
+              (struct.pack('>HH', 40, w), b'\xff\xd9'))
+        try:
+            from PIL import Image
+            import io
+            im = Image.open(io.BytesIO(data)).convert('L')
+            col = [im.getpixel((16, y)) for y in (2, 20, 38)]
+            check('its last rows too', im.size == (w, 40) and
+                  col[0] < col[1] < col[2] and abs(col[2] - 152) < 12, True)
+        except ImportError:
+            pass
         # 180 degrees from rows padded to 96 bytes with white: the padding
         # stays out of the picture
         st = 96
@@ -2581,7 +3010,8 @@ def pae_bits(fields):
     return bytes(int(bits[i:i + 8], 2) for i in range(0, len(bits), 8))
 
 
-def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30):
+def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30,
+                at=None):
     """Program a picture the way program_frame() does; the payload."""
     bus = 0xA0000000
     p = bytearray(0x1BC)
@@ -2596,6 +3026,10 @@ def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30):
     qt.write(0x10007E00, bytes(p))
     qt.writel(PAE + 0x08, 3)
     qt.writel(PAE + 0x0C, 0x3F)
+    if at is not None:                  # enc.ko's setBufferReg()
+        qt.writel(PAE + 0x3000 + 0xA4, at)
+        qt.writel(PAE + 0x3000 + 0xA8, (ring_bytes - at) >> 4)
+        qt.writel(PAE + 0x3000 + 0xD0, 0x100000)
     qt.writel(PAE + 0x3000 + 0xD0, 0x01011000)
     for i in range(0, len(hdr), 4):
         chunk = hdr[i:i + 4]
@@ -2604,7 +3038,8 @@ def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30):
     qt.writel(PAE + 0x3000 + 0xD0, 0x10000000)
     qt.step(11000000)
     bits = qt.readl(PAE + 0x3000 + 0x110)
-    return qt.readl(PAE + 0x08), bits, qt.read(ring + 16, (bits + 7) // 8)
+    return (qt.readl(PAE + 0x08), bits,
+            qt.read(ring + (16 if at is None else at), (bits + 7) // 8))
 
 
 def test_fh8626_pae(qemu):
@@ -2634,6 +3069,12 @@ def test_fh8626_pae(qemu):
               any(out[i:i + 2] == b'\0\0' and out[i + 2] <= 3
                   for i in range(len(out) - 2)), False)
         idr_len = len(out)
+        # the vendor's enc.ko: behind another picture in the same ring
+        before = qt.read(ring, 0x5010)
+        st, bits, there = pae_picture(qt, True, idr_hdr, src, w, h, ring,
+                                      64 * 1024, at=0x5010)
+        check('at its output window: the same picture', there == out, True)
+        check('and nothing before it', qt.read(ring, 0x5010) == before, True)
         # P, frame_num 1, POC 2; the same picture: it codes much smaller
         p_hdr = pae_bits([('ue', 0), ('ue', 5), ('ue', 0), (1, 16),
                           (2, 16), (0, 2), (0, 1), ('ue', 0), ('se', 4)])
@@ -2684,6 +3125,30 @@ def hmp(qemu, args, cmds):
                        input='\n'.join(cmds + ['quit']) + '\n',
                        capture_output=True, text=True, timeout=60)
     return p.stdout + p.stderr
+
+
+def qmp_migrate(path, to):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(30)
+    s.connect(path)
+    f = s.makefile('rw', buffering=1)
+
+    def cmd(name, **a):
+        f.write(json.dumps({'execute': name, 'arguments': a}) + '\n')
+        while True:
+            r = json.loads(f.readline())
+            if 'return' in r or 'error' in r:
+                return r
+    f.readline()
+    cmd('qmp_capabilities')
+    cmd('migrate', uri='file:' + to)
+    for _ in range(300):
+        st = cmd('query-migrate')['return'].get('status')
+        if st in ('completed', 'failed'):
+            break
+        time.sleep(0.05)
+    s.close()
+    check('state saved', st, 'completed')
 
 
 # Every machine, with its PMU chip ID and the package register that tells
@@ -2781,6 +3246,8 @@ def main():
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)
     test_fh8626_arc(args.qemu)
+    test_fh8626_vbus(args.qemu, tmp)
+    test_hd_boxes(args.qemu)
     test_fh8626_isp(args.qemu)
     test_fh8626_gc2083(args.qemu)
     test_fh8626_gc2083_vts_delay(args.qemu)
