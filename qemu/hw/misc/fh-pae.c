@@ -11,7 +11,9 @@
  *   0x3000 TAE        0xB0 / 0xD0 the slice header FIFO: 0x01011000 on
  *                     0xD0 empties it, 2 x bits - 1 pushes that many bits
  *                     of 0xB0, the last ones; 0x10000000 starts the
- *                     picture.  0x110 the bits written.
+ *                     picture.  0x110 the bits written.  0xA4 / 0xA8 the
+ *                     output window, bytes into the ring and its size over
+ *                     16, taken by 0x00100000 on 0xD0
  * working (0xE7010000) the QP and policy tables: storage
  * SRAM (0x10000000, the machine's) 0x7E00 the frame's parameters as the
  *                     driver lays them out: coded size (0x04 / 0x06), the
@@ -26,8 +28,11 @@
  * A picture is the slice NAL's payload, after the 00 00 00 01 and NAL
  * header byte the driver puts in the ring's bytes 11-15: the header bits
  * the driver pushed, the slice data, emulation prevention bytes, written
- * from the ring's byte 16 on, and its length in bits at TAE 0x110.  A
- * picture that does not fit the ring is written as far as it goes, and
+ * from the start of the output window on (the ring's byte 16 when none was
+ * given), and its length in bits at TAE 0x110.  The vendor's enc.ko puts
+ * one picture behind the other in a ring its channels share, each at its
+ * window (setBufferReg()).  A
+ * picture that does not fit is written as far as it goes, and
  * the bits it needed are reported -- more than the ring holds, which the
  * driver takes as -ENOSPC and codes again at a higher QP -- with the
  * reference left as it was.  The
@@ -40,6 +45,13 @@
  * driver saves at SRAM 0x7A00 is left as it is: each slice starts from
  * cabac_init_idc 0, as its header says.
  *
+ * A picture is read when it is started, coded by a thread of its own --
+ * 1920x1080 takes a host tens of ms, which the guest would lose if its
+ * write to START waited -- and its bytes and interrupt appear together,
+ * ENCODE_NS later or once the thread is through.  With -icount and under
+ * qtest the thread is waited for, so that runs repeat.  (An IF26C53 camera
+ * reports 41 ms for 1920x1088 and 5 ms for 640x368.)
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -48,11 +60,15 @@
 #include "qemu/osdep.h"
 #include "qemu/module.h"
 #include "qemu/log.h"
+#include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "exec/icount.h"
+#include "system/qtest.h"
+#include "system/runstate.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
 #include "system/address-spaces.h"
@@ -70,6 +86,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPaeState, FH_PAE)
 #define R_CTRL              0x18
 #define R_RESET_DONE        0x20
 #define R_TAE               0x3000
+#define R_TAE_WIN           (R_TAE + 0xA4)
+#define R_TAE_WIN_SIZE      (R_TAE + 0xA8)
 #define R_TAE_FIFO          (R_TAE + 0xB0)
 #define R_TAE_CMD           (R_TAE + 0xD0)
 #define R_TAE_BITS          (R_TAE + 0x110)
@@ -77,6 +95,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPaeState, FH_PAE)
 #define CTRL_RESET          (1u << 16)
 #define IRQ_SLICE           1u
 #define CMD_HDR_RESET       0x01011000
+#define CMD_WINDOW          0x00100000
 #define CMD_START           0x10000000
 
 #define PARAMS_ADDR         0x10007E00
@@ -86,6 +105,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhPaeState, FH_PAE)
 #define MAX_MB              (1920 / 16)
 /* a picture takes this long to come out */
 #define ENCODE_NS           (10 * SCALE_MS)
+#define POLL_NS             (500 * SCALE_US)
 
 typedef struct FhPaeRef {
     uint32_t key;               /* the context's reference ring */
@@ -93,6 +113,24 @@ typedef struct FhPaeRef {
     uint8_t *y, *uv;            /* NV12 at stride mbw * 16 */
     uint64_t used;
 } FhPaeRef;
+
+/* a picture on its way: the thread's alone from its start until "done" */
+typedef struct FhPaeJob {
+    QemuThread thread;
+    bool done;                  /* atomic */
+    int mbw, mbh, qp;
+    bool idr, has_ref;
+    uint32_t key;
+    H264Deblock db;
+    uint8_t *in;                /* NV12 */
+    uint8_t *y, *uv;            /* the reference, replaced if it fits */
+    uint8_t hdr[HDR_MAX];
+    size_t hdr_bytes, cap;
+    uint32_t out;               /* the window's address */
+    uint8_t *nal;
+    size_t len;
+    bool fits;
+} FhPaeJob;
 
 struct FhPaeState {
     SysBusDevice parent_obj;
@@ -106,6 +144,11 @@ struct FhPaeState {
     uint32_t status;
     uint8_t hdr[HDR_MAX];
     uint32_t hdr_bits;
+    uint32_t win_at;            /* the output window, bytes into the ring */
+    uint32_t win_size;          /* 0: none given */
+
+    FhPaeJob *job;
+    VMChangeStateEntry *vmstate;
 
     FhPaeRef ref[CONTEXTS];
     uint64_t pictures;
@@ -197,19 +240,97 @@ static size_t fh_pae_escape(const uint8_t *in, size_t n, uint8_t *out,
     return o;
 }
 
+static void *fh_pae_thread(void *opaque)
+{
+    FhPaeJob *j = opaque;
+    int w = j->mbw * 16, h = j->mbh * 16;
+    bool p = !j->idr && j->has_ref;
+    /*
+     * Room for the slice: the ring, but no more than a picture of I_PCM
+     * macroblocks takes (384 bytes and a little each), whatever the
+     * guest says the ring holds.
+     */
+    size_t room = MIN(j->cap, (size_t)j->mbw * j->mbh * 400 + 1024), n;
+    g_autofree uint8_t *rbsp = g_malloc(room);
+    H264Pic *pic = h264_pic_new(j->mbw, j->mbh, j->in, w,
+                                j->in + (size_t)w * h, w, p ? j->y : NULL,
+                                p ? j->uv : NULL, 0, false);
+
+    memcpy(rbsp, j->hdr, j->hdr_bytes);
+    n = h264_pic_slice_cabac(pic, !j->idr, 0, j->mbh, j->qp, 0,
+                             rbsp + j->hdr_bytes, room - j->hdr_bytes, NULL);
+    n += j->hdr_bytes;
+    j->fits = n <= room;
+    if (j->fits) {
+        /* escaping at most adds a byte in three */
+        j->nal = g_malloc(n * 3 / 2 + 16);
+        j->len = fh_pae_escape(rbsp, n, j->nal, n * 3 / 2 + 16);
+        j->fits = j->len <= j->cap;
+    } else {
+        j->nal = g_malloc(room);
+        j->len = fh_pae_escape(rbsp, room, j->nal, room);
+    }
+    if (j->fits) {
+        h264_pic_finish(pic, &j->db, j->y, j->uv);
+    }
+    h264_pic_free(pic);
+    qatomic_store_release(&j->done, true);
+    return NULL;
+}
+
+/* Wait for the thread; "keep": the picture and its length go to the guest */
+static void fh_pae_collect(FhPaeState *s, bool keep)
+{
+    FhPaeJob *j = s->job;
+
+    if (!j) {
+        return;
+    }
+    s->job = NULL;
+    qemu_thread_join(&j->thread);
+    if (keep) {
+        dma_memory_write(&address_space_memory, j->out, j->nal,
+                         MIN(j->len, j->cap), MEMTXATTRS_UNSPECIFIED);
+        s->regs[R_TAE_BITS >> 2] = j->len * 8;
+        if (!j->fits) {
+            qemu_log_mask(LOG_GUEST_ERROR, "fh-pae: the picture does not fit "
+                          "its %zu bytes\n", j->cap);
+            /* more than the ring: the driver's -ENOSPC */
+            s->regs[R_TAE_BITS >> 2] = (MAX(j->len, j->cap) + 1) * 8;
+        }
+    }
+    if (!j->has_ref) {
+        if (keep && j->fits) {
+            FhPaeRef *r = fh_pae_ref(s, j->key, j->mbw, j->mbh, true);
+
+            g_free(r->y);
+            g_free(r->uv);
+            r->y = j->y;
+            r->uv = j->uv;
+        } else {
+            g_free(j->y);
+            g_free(j->uv);
+        }
+    }
+    g_free(j->in);
+    g_free(j->nal);
+    g_free(j);
+}
+
 static void fh_pae_encode(FhPaeState *s)
 {
     uint8_t p[PARAMS_SIZE];
     int w, h, mbw, mbh, qp;
     bool idr;
     uint32_t y, uv, ring, ring_bytes, key;
-    size_t hdr_bytes, n, len = 0, cap, room;
-    bool fits;
-    g_autofree uint8_t *in = NULL, *rbsp = NULL, *nal = NULL;
-    H264Deblock db = { 0 };
-    H264Pic *pic;
+    size_t at;
     FhPaeRef *r;
+    FhPaeJob *j;
 
+    if (s->job) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-pae: started while it runs\n");
+        fh_pae_collect(s, true);
+    }
     s->regs[R_TAE_BITS >> 2] = 0;
     dma_memory_read(&address_space_memory, PARAMS_ADDR, p, sizeof(p),
                     MEMTXATTRS_UNSPECIFIED);
@@ -222,81 +343,69 @@ static void fh_pae_encode(FhPaeState *s)
     key = ldl_le_p(p + 0x140);
     ring = s->dma_base + (ldl_le_p(p + 0x14C) << 10);
     ring_bytes = lduw_le_p(p + 0x15A) << 10;
+    at = s->win_size ? s->win_at : 16;
     mbw = w / 16;
     mbh = h / 16;
     if (!mbw || !mbh || (w & 15) || (h & 15) || mbw > MAX_MB ||
-        mbh > MAX_MB || qp > 51 || ring_bytes <= 16 || (s->hdr_bits & 7)) {
+        mbh > MAX_MB || qp > 51 || ring_bytes <= at || (s->hdr_bits & 7)) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-pae: %dx%d QP %d, ring of %u, "
                       "header of %u bits\n", w, h, qp, ring_bytes,
                       s->hdr_bits);
         return;
     }
-    if (p[0x10]) {
-        db.idc = p[0x11] & 3;
-        db.alpha_off = 2 * (((int8_t)(p[0x12] << 4)) >> 4);
-        db.beta_off = 2 * (((int8_t)(p[0x13] << 4)) >> 4);
-    }
 
-    in = g_malloc((size_t)w * h * 3 / 2);
-    dma_memory_read(&address_space_memory, y, in, (size_t)w * h,
+    j = g_new0(FhPaeJob, 1);
+    j->mbw = mbw;
+    j->mbh = mbh;
+    j->qp = qp;
+    j->idr = idr;
+    j->key = key;
+    if (p[0x10]) {
+        j->db.idc = p[0x11] & 3;
+        j->db.alpha_off = 2 * (((int8_t)(p[0x12] << 4)) >> 4);
+        j->db.beta_off = 2 * (((int8_t)(p[0x13] << 4)) >> 4);
+    }
+    j->hdr_bytes = s->hdr_bits / 8;
+    memcpy(j->hdr, s->hdr, j->hdr_bytes);
+    j->out = ring + at;
+    j->cap = ring_bytes - at;
+    if (s->win_size) {
+        j->cap = MIN(j->cap, s->win_size);
+    }
+    j->in = g_malloc((size_t)w * h * 3 / 2);
+    dma_memory_read(&address_space_memory, y, j->in, (size_t)w * h,
                     MEMTXATTRS_UNSPECIFIED);
-    dma_memory_read(&address_space_memory, uv, in + (size_t)w * h,
+    dma_memory_read(&address_space_memory, uv, j->in + (size_t)w * h,
                     (size_t)w * h / 2, MEMTXATTRS_UNSPECIFIED);
     r = fh_pae_ref(s, key, mbw, mbh, idr);
-    pic = h264_pic_new(mbw, mbh, in, w, in + (size_t)w * h, w,
-                       !idr && r ? r->y : NULL, !idr && r ? r->uv : NULL,
-                       0, false);
-
-    /*
-     * Room for the slice: the ring, but no more than a picture of I_PCM
-     * macroblocks takes (384 bytes and a little each), whatever the
-     * guest says the ring holds.
-     */
-    cap = ring_bytes - 16;
-    hdr_bytes = s->hdr_bits / 8;
-    room = MIN(cap, (size_t)mbw * mbh * 400 + 1024);
-    rbsp = g_malloc(room);
-    memcpy(rbsp, s->hdr, hdr_bytes);
-    n = h264_pic_slice_cabac(pic, !idr, 0, mbh, qp, 0, rbsp + hdr_bytes,
-                             room - hdr_bytes, NULL);
-    fits = hdr_bytes + n <= room;
-    if (fits) {
-        /* escaping at most adds a byte in three */
-        nal = g_malloc((hdr_bytes + n) * 3 / 2 + 16);
-        len = fh_pae_escape(rbsp, hdr_bytes + n, nal,
-                            (hdr_bytes + n) * 3 / 2 + 16);
-        fits = len <= cap;
-    }
-    if (!fits) {
-        qemu_log_mask(LOG_GUEST_ERROR, "fh-pae: the picture does not fit "
-                      "the %u-byte ring\n", ring_bytes);
-        if (!nal) {
-            nal = g_malloc(room);
-            len = fh_pae_escape(rbsp, room, nal, room);
-        }
-        dma_memory_write(&address_space_memory, ring + 16, nal,
-                         MIN(len, cap), MEMTXATTRS_UNSPECIFIED);
-        /* more than the ring: the driver's -ENOSPC */
-        s->regs[R_TAE_BITS >> 2] = (MAX(len, cap) + 1) * 8;
-        h264_pic_free(pic);
-        return;
-    }
-    if (!r) {
-        r = fh_pae_ref(s, key, mbw, mbh, true);
-    }
-    h264_pic_finish(pic, &db, r->y, r->uv);
-    h264_pic_free(pic);
-    dma_memory_write(&address_space_memory, ring + 16, nal, len,
-                     MEMTXATTRS_UNSPECIFIED);
-    s->regs[R_TAE_BITS >> 2] = len * 8;
+    j->has_ref = r;
+    j->y = r ? r->y : g_malloc0((size_t)w * h);
+    j->uv = r ? r->uv : g_malloc0((size_t)w * h / 2);
+    s->job = j;
+    qemu_thread_create(&j->thread, "fh-pae", fh_pae_thread, j,
+                       QEMU_THREAD_JOINABLE);
 }
 
 static void fh_pae_done(void *opaque)
 {
     FhPaeState *s = opaque;
 
+    if (s->job && !qatomic_load_acquire(&s->job->done) &&
+        !icount_enabled() && !qtest_enabled()) {
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + POLL_NS);
+        return;
+    }
+    fh_pae_collect(s, true);
     s->status |= IRQ_SLICE;
     fh_pae_update_irq(s);
+}
+
+/* What is saved with the machine is all in its RAM and registers */
+static void fh_pae_vm_state(void *opaque, bool running, RunState state)
+{
+    if (!running) {
+        fh_pae_collect(opaque, true);
+    }
 }
 
 static uint64_t fh_pae_read(void *opaque, hwaddr off, unsigned size)
@@ -331,8 +440,10 @@ static void fh_pae_write(void *opaque, hwaddr off, uint64_t val,
     case R_CTRL:
         if (val & CTRL_RESET) {
             timer_del(s->timer);
+            fh_pae_collect(s, false);
             s->status = 0;
             s->hdr_bits = 0;
+            s->win_size = 0;
             s->regs[R_RESET_DONE >> 2] = 1;
             fh_pae_update_irq(s);
         }
@@ -343,8 +454,12 @@ static void fh_pae_write(void *opaque, hwaddr off, uint64_t val,
             memset(s->hdr, 0, sizeof(s->hdr));
         } else if (val >= 1 && val <= 63 && (val & 1)) {
             fh_pae_push_bits(s, fh_pae_r(s, R_TAE_FIFO), (val + 1) / 2);
+        } else if (val == CMD_WINDOW) {
+            s->win_at = fh_pae_r(s, R_TAE_WIN);
+            s->win_size = MIN(fh_pae_r(s, R_TAE_WIN_SIZE), 1u << 24) * 16;
         } else if (val == CMD_START) {
             fh_pae_encode(s);
+            s->win_size = 0;
             timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                       ENCODE_NS);
         }
@@ -365,9 +480,11 @@ static void fh_pae_reset(DeviceState *dev)
     FhPaeState *s = FH_PAE(dev);
     int i;
 
+    fh_pae_collect(s, false);
     memset(s->regs, 0, sizeof(s->regs));
     s->status = 0;
     s->hdr_bits = 0;
+    s->win_size = 0;
     for (i = 0; i < CONTEXTS; i++) {
         g_free(s->ref[i].y);
         g_free(s->ref[i].uv);
@@ -397,6 +514,7 @@ static void fh_pae_realize(DeviceState *dev, Error **errp)
         return;
     }
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->work);
+    s->vmstate = qemu_add_vm_change_state_handler(fh_pae_vm_state, s);
 }
 
 /*
@@ -411,7 +529,7 @@ static int fh_pae_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_pae = {
     .name = TYPE_FH_PAE,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = fh_pae_post_load,
     .fields = (const VMStateField[]) {
@@ -420,6 +538,8 @@ static const VMStateDescription vmstate_fh_pae = {
         VMSTATE_UINT8_ARRAY(hdr, FhPaeState, HDR_MAX),
         VMSTATE_UINT32(hdr_bits, FhPaeState),
         VMSTATE_TIMER_PTR(timer, FhPaeState),
+        VMSTATE_UINT32_V(win_at, FhPaeState, 2),
+        VMSTATE_UINT32_V(win_size, FhPaeState, 2),
         VMSTATE_END_OF_LIST()
     },
 };

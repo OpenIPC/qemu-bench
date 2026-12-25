@@ -13,7 +13,8 @@
  * sensor streams: its frame length (image_sensor_frame_ns(), non-zero
  * once the GC1054 has its MIPI output on) is the frame period, and the
  * frame ends after its active rows.  At each frame's start
- *   - the status gets PICTURE_START (13) and VPU_START (15);
+ *   - the status gets PICTURE_START (13), the ISP's second stage's start
+ *     (14) and VPU_START (15);
  *   - each VPU channel whose write enable is set in 0x2C (bits 17-19)
  *     latches its Y / CbCr addresses (0x9AC + 12c, 0x9B0 + 12c), so the
  *     driver's writes at that interrupt apply to the next frame, as its
@@ -27,7 +28,15 @@
  *     isp_grid_snapshot() reads;
  *   - the nine AWB blocks' {R, G, B, count} sums at 0xAE0, before white
  *     balance; with 0x24 bit 16 set, the 24x16 motion bitmap at 0x1F4;
- *   - the status gets FRAME_END (0) and VPU_END (2).
+ *   - with an address in 0x600, the block means of channel 0's frame: a
+ *     byte of Y a block at 0x600, a Cb / Cr pair at 0x608, lines 0x604 /
+ *     0x60C [31:16] bytes apart, blocks of 16, 8 or 4 pixels (0x5FC 0, 1,
+ *     2); both addresses latch at the start like the channels'.  This is
+ *     how the vendor's isp.ko sets them up (vpu_set_stat_mean_*()); a
+ *     camera ends them for every picture, those channel 0 drops too; the
+ *     order in a pair and the rounding are assumed;
+ *   - the status gets FRAME_END (0), the second stage's end (1), VPU_END
+ *     (2) and, with means, their end (10).
  * 0x04 is write-one-to-clear, 0x08 enables, and IRQ 5 is their AND.
  *
  * The scene is lit as the sensor's exposure says: its level is the
@@ -40,9 +49,9 @@
  * events later, the ISP gain two -- the frame integrated in the period
  * before it starts, the digital gain applied at its start.
  *
- * Not modelled: the VPU's block means, logo and mask overlays, register
- * load lists and scaler filters; NR3D's history DMA; overflow and pipe
- * conflict; the ISP's second statistics bank (0x1E8).
+ * Not modelled: the VPU's logo and mask overlays, register load lists and
+ * scaler filters; NR3D's history DMA; overflow and pipe conflict; the
+ * ISP's second statistics bank (0x1E8).
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -84,13 +93,21 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhIspState, FH_ISP)
 #define ISP_AWB_STATS       0xAE0
 
 #define INT_FRAME_END       (1u << 0)
+#define INT_STAGE2_END      (1u << 1)
 #define INT_VPU_END         (1u << 2)
+#define INT_MEAN_END        (1u << 10)
 #define INT_PICTURE_START   (1u << 13)
+#define INT_STAGE2_START    (1u << 14)
 #define INT_VPU_START       (1u << 15)
 
 #define BAYER_STATS_EN      (1u << 13)
 #define BAYER_MOTION_STAT   (1u << 16)
 
+#define VPU_MEAN_BLOCK      0x5FC
+#define VPU_MEAN_ADDR_Y     0x600
+#define VPU_MEAN_STRIDE_Y   0x604
+#define VPU_MEAN_ADDR_C     0x608
+#define VPU_MEAN_STRIDE_C   0x60C
 #define VPU_CH0_OUT_WIDTH   0x62C
 #define VPU_CH0_OUT_HEIGHT  0x634
 #define VPU_CH1_OUT_WIDTH   0x654
@@ -108,7 +125,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhIspState, FH_ISP)
 #define AWB_BLOCKS          9
 #define LEVEL_MAX           4095
 #define FRAME_MAX_W         1920
-#define FRAME_MAX_H         1080
+#define FRAME_MAX_H         1088            /* whole macroblocks */
 #define POLL_NS             (10 * SCALE_MS)  /* no sensor frames yet */
 
 /* fh8626-isp.c's isp_bayer_slot: colour (R, G, B, second G) -> site */
@@ -143,6 +160,7 @@ struct FhIspState {
     /* latched at the frame's start */
     FhIspChan chan[VPU_CHANNELS];
     uint32_t stat_addr;
+    uint32_t mean_y, mean_c;    /* 0: no block means */
     bool stats_on;
     uint32_t dgain;             /* Q6 */
     /* the sensor's exposure, sampled at each frame start: the frame
@@ -239,12 +257,65 @@ static uint8_t fh_isp_gamma(double v)
     return v <= 0 ? 0 : v >= LEVEL_MAX ? 255 : sqrt(v / LEVEL_MAX) * 255;
 }
 
+/* The means of a w x h NV12 frame's blocks; false: they cannot be */
+static bool fh_isp_means(FhIspState *s, const uint8_t *yb, const uint8_t *cb,
+                         uint32_t w, uint32_t h, uint32_t stride)
+{
+    uint32_t code = fh_isp_r(s, VPU_MEAN_BLOCK);
+    uint32_t ys = fh_isp_r(s, VPU_MEAN_STRIDE_Y) >> 16;
+    uint32_t cs = fh_isp_r(s, VPU_MEAN_STRIDE_C) >> 16;
+    uint32_t blk = 16 >> MIN(code, 2);
+    uint32_t cols = DIV_ROUND_UP(w, blk), rows = DIV_ROUND_UP(h, blk);
+    g_autofree uint8_t *line = g_malloc(cols * 2);
+    uint32_t bx, by, x, y;
+
+    if (code > 2 || ys < cols || cs < cols * 2) {
+        qemu_log_mask(LOG_GUEST_ERROR, "fh-isp: means of %u blocks, code %u, "
+                      "strides %u / %u\n", cols, code, ys, cs);
+        return false;
+    }
+    for (by = 0; by < rows; by++) {
+        uint32_t y1 = MIN((by + 1) * blk, h);
+
+        for (bx = 0; bx < cols; bx++) {
+            uint32_t x1 = MIN((bx + 1) * blk, w), sum = 0, n = 0;
+
+            for (y = by * blk; y < y1; y++) {
+                for (x = bx * blk; x < x1; x++) {
+                    sum += yb[(size_t)y * stride + x];
+                    n++;
+                }
+            }
+            line[bx] = sum / n;
+        }
+        dma_memory_write(&address_space_memory, s->mean_y + by * ys, line,
+                         cols, MEMTXATTRS_UNSPECIFIED);
+        for (bx = 0; bx < cols; bx++) {
+            uint32_t x1 = MIN((bx + 1) * blk, w), sum[2] = { 0 }, n = 0;
+
+            for (y = by * blk / 2; y < y1 / 2; y++) {
+                for (x = bx * blk; x < x1; x += 2) {
+                    sum[0] += cb[(size_t)y * stride + x];
+                    sum[1] += cb[(size_t)y * stride + x + 1];
+                    n++;
+                }
+            }
+            line[2 * bx] = sum[0] / n;
+            line[2 * bx + 1] = sum[1] / n;
+        }
+        dma_memory_write(&address_space_memory, s->mean_c + by * cs, line,
+                         cols * 2, MEMTXATTRS_UNSPECIFIED);
+    }
+    return true;
+}
+
 /*
  * One channel's frame, NV12, in 8x8 blocks of the scene (it is flat at
  * that scale), the last ones clipped to the frame.  BT.601, limited range,
- * as the driver reports it.
+ * as the driver reports it.  A channel that is off is not written; channel
+ * 0's block means are taken either way.  True if they were.
  */
-static void fh_isp_render(FhIspState *s, FhIspChan *ch)
+static bool fh_isp_render(FhIspState *s, FhIspChan *ch)
 {
     uint32_t w = ch->w & ~1u, h = ch->h & ~1u, stride = ch->stride;
     uint32_t nbx = DIV_ROUND_UP(w, 8);
@@ -258,7 +329,7 @@ static void fh_isp_render(FhIspState *s, FhIspChan *ch)
         stride > FRAME_MAX_W) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-isp: channel %ux%u stride %u\n",
                       ch->w, ch->h, stride);
-        return;
+        return false;
     }
     fh_isp_wb(s, wb);
     yb = g_malloc0((size_t)stride * h);
@@ -295,10 +366,14 @@ static void fh_isp_render(FhIspState *s, FhIspChan *ch)
             }
         }
     }
-    dma_memory_write(&address_space_memory, ch->y, yb, (size_t)stride * h,
-                     MEMTXATTRS_UNSPECIFIED);
-    dma_memory_write(&address_space_memory, ch->c, cb,
-                     (size_t)stride * h / 2, MEMTXATTRS_UNSPECIFIED);
+    if (ch->on) {
+        dma_memory_write(&address_space_memory, ch->y, yb, (size_t)stride * h,
+                         MEMTXATTRS_UNSPECIFIED);
+        dma_memory_write(&address_space_memory, ch->c, cb,
+                         (size_t)stride * h / 2, MEMTXATTRS_UNSPECIFIED);
+    }
+    return ch == &s->chan[0] && s->mean_y && s->mean_c &&
+           fh_isp_means(s, yb, cb, w, h, stride);
 }
 
 /* The zone statistics, the AWB blocks and the motion bitmap. */
@@ -422,6 +497,8 @@ static void fh_isp_frame_start(FhIspState *s, int64_t now)
     s->dgain = (fh_isp_r(s, ISP_GAIN_0) >> 3) & 0x3FF;
     s->stat_addr = fh_isp_r(s, ISP_STAT_ADDR0);
     s->stats_on = fh_isp_r(s, ISP_BAYER_FMT) & BAYER_STATS_EN;
+    s->mean_y = fh_isp_r(s, VPU_MEAN_ADDR_Y);
+    s->mean_c = fh_isp_r(s, VPU_MEAN_ADDR_C);
     for (c = 0; c < VPU_CHANNELS; c++) {
         FhIspChan *ch = &s->chan[c];
 
@@ -442,7 +519,7 @@ static void fh_isp_frame_start(FhIspState *s, int64_t now)
     }
     s->in_frame = true;
     s->frame_start_ns = now;
-    s->status |= INT_PICTURE_START | INT_VPU_START;
+    s->status |= INT_PICTURE_START | INT_STAGE2_START | INT_VPU_START;
     fh_isp_update_irq(s);
 }
 
@@ -451,13 +528,14 @@ static void fh_isp_frame_end(FhIspState *s)
     int c;
 
     for (c = 0; c < VPU_CHANNELS; c++) {
-        if (s->chan[c].on) {
-            fh_isp_render(s, &s->chan[c]);
+        if ((s->chan[c].on || (c == 0 && s->mean_y && s->mean_c)) &&
+            fh_isp_render(s, &s->chan[c])) {
+            s->status |= INT_MEAN_END;
         }
     }
     fh_isp_statistics(s);
     s->in_frame = false;
-    s->status |= INT_FRAME_END | INT_VPU_END;
+    s->status |= INT_FRAME_END | INT_STAGE2_END | INT_VPU_END;
     fh_isp_update_irq(s);
 }
 
@@ -609,7 +687,7 @@ static int fh_isp_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_isp = {
     .name = TYPE_FH_ISP,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .post_load = fh_isp_post_load,
     .fields = (const VMStateField[]) {
@@ -634,6 +712,8 @@ static const VMStateDescription vmstate_fh_isp = {
         VMSTATE_UINT16_ARRAY(motion_prev, FhIspState,
                              MOTION_COLS * MOTION_ROWS),
         VMSTATE_TIMER_PTR(timer, FhIspState),
+        VMSTATE_UINT32_V(mean_y, FhIspState, 2),
+        VMSTATE_UINT32_V(mean_c, FhIspState, 2),
         VMSTATE_END_OF_LIST()
     },
 };
