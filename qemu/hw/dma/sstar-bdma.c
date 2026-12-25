@@ -22,10 +22,11 @@
  *
  * Ports: 0/1 MIU (DRAM from bus address 0, or IMI), 4 memory fill
  * (source), 5 the SPI NOR (source), 6 the XZ decoder (destination, Iford),
- * 11 the FSP's outside write buffer (destination).  The boot ROM copies the IPL from flash to IMI with
- * source 5; U-Boot programs pages with MIU -> FSP (HAL_FSP_Write_BDMA:
- * path 0x2B40) and fires the FSP after triggering the channel.
- * Transfers complete inside the trigger write.
+ * 8 the MSPI (either side), 11 the FSP's outside write buffer (destination).
+ * The boot ROM copies the IPL from flash to IMI with source 5; U-Boot
+ * programs pages with MIU -> FSP (HAL_FSP_Write_BDMA: path 0x2B40) and fires
+ * the FSP after triggering the channel.  Transfers complete inside the
+ * trigger write, the MSPI's when that block moves the data.
  *
  * The MIU ports are a bus master behind the MIU's MMU where the die
  * has one (sstar_miu_page), taken one MMU page at a time while the MMU is
@@ -51,6 +52,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "hw/ssi/sstar-fsp.h"
+#include "hw/ssi/sstar-mspi.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-xzdec.h"
 #include "migration/vmstate.h"
@@ -84,6 +86,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarBdmaState, SSTAR_BDMA)
 #define PORT_FILL           4
 #define PORT_SPI            5
 #define PORT_XZDEC          6       /* destination, Iford */
+#define PORT_MSPI           8       /* waits for hw/ssi/sstar-mspi.c */
 #define PORT_FSP            11
 
 #define DRAM_BASE           0x20000000
@@ -98,6 +101,7 @@ struct SstarBdmaState {
     uint32_t addr_mask;     /* MIU addresses it reaches, 512 MiB by default */
     uint32_t chan_regs;     /* RIU registers from one channel to the next */
     uint16_t regs[BDMA_NUM_CHAN][BDMA_CHAN_REGS];
+    int32_t mspi_ch;        /* the channel that waits for the MSPI, or -1 */
     qemu_irq irq[BDMA_NUM_CHAN];
 };
 
@@ -105,6 +109,9 @@ static uint32_t reg32(uint16_t *r, int lo)
 {
     return r[lo] | ((uint32_t)r[lo + 1] << 16);
 }
+
+/* The BDMA whose channel waits for the MSPI: there is one MSPI port. */
+static SstarBdmaState *mspi_bdma;
 
 /*
  * An MIU port's address on the bus; *n is cut to what fits in the MMU's
@@ -144,6 +151,12 @@ static void bdma_run(SstarBdmaState *s, int ch)
     uint32_t len = reg32(r, R_SIZE_L);
     uint8_t buf[4096];
 
+    if (src == PORT_MSPI || dst == PORT_MSPI) {
+        r[R_STATUS] |= ST_BUSY;
+        s->mspi_ch = ch;
+        mspi_bdma = s;
+        return;
+    }
     while (len) {
         uint32_t n = MIN(len, sizeof(buf));
         uint32_t i;
@@ -216,6 +229,42 @@ static void bdma_run(SstarBdmaState *s, int ch)
 done:
     r[R_STATUS] = (r[R_STATUS] & ~ST_BUSY) | ST_INT | ST_DONE | ST_RESULT;
     bdma_update_irq(s, ch);
+}
+
+bool sstar_bdma_mspi_xfer(uint8_t *buf, uint32_t len, bool to_mspi)
+{
+    SstarBdmaState *s = mspi_bdma;
+    uint16_t *r;
+    uint32_t a;
+
+    if (!s || s->mspi_ch < 0) {
+        return false;
+    }
+    r = s->regs[s->mspi_ch];
+    if (((r[R_PATH] & 0xF) == PORT_MSPI) == to_mspi) {
+        return false;
+    }
+    a = reg32(r, to_mspi ? R_SRC_L : R_DST_L);
+    len = MIN(len, reg32(r, R_SIZE_L));
+    while (len) {
+        uint32_t n = len;
+        bool missed;
+        hwaddr p = bdma_mem_addr(s, r, a, &n, &missed);
+
+        if (!missed) {
+            dma_memory_rw(&address_space_memory, p, buf, n,
+                          to_mspi ? DMA_DIRECTION_TO_DEVICE
+                                  : DMA_DIRECTION_FROM_DEVICE,
+                          MEMTXATTRS_UNSPECIFIED);
+        }
+        a += n;
+        buf += n;
+        len -= n;
+    }
+    r[R_STATUS] = (r[R_STATUS] & ~ST_BUSY) | ST_INT | ST_DONE | ST_RESULT;
+    bdma_update_irq(s, s->mspi_ch);
+    s->mspi_ch = -1;
+    return true;
 }
 
 static uint64_t sstar_bdma_read(void *opaque, hwaddr off, unsigned size)
@@ -296,6 +345,7 @@ static void sstar_bdma_reset(DeviceState *dev)
     int ch;
 
     memset(s->regs, 0, sizeof(s->regs));
+    s->mspi_ch = -1;
     for (ch = 0; ch < BDMA_NUM_CHAN; ch++) {
         qemu_set_irq(s->irq[ch], 0);
     }
@@ -335,11 +385,12 @@ static const Property sstar_bdma_props[] = {
 
 static const VMStateDescription vmstate_sstar_bdma = {
     .name = TYPE_SSTAR_BDMA,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_2DARRAY(regs, SstarBdmaState, BDMA_NUM_CHAN,
                                BDMA_CHAN_REGS),
+        VMSTATE_INT32_V(mspi_ch, SstarBdmaState, 2),
         VMSTATE_END_OF_LIST()
     }
 };

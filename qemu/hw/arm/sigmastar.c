@@ -159,6 +159,7 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_MIIC0        68          /* Ifado */
 #define SS_SPI_MIIC1        69
 #define SS_SPI_MIIC2        92
+#define SS_SPI_MSPI0        70          /* Ifado; MSPI1 is the next */
 #define SS_SPI_FURDMA       80          /* Ifado */
 #define SS_SPI_URDMA0       93          /* Ifado; BDMA2 on infinity2m */
 #define SS_SPI_URDMA1       94          /* Ifado; BDMA3 on infinity2m */
@@ -2342,6 +2343,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         for (n = 0; n < 4; n++) {
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), n, qdev_get_gpio_in(or, n));
         }
+    }
+    if (c->die == SS_DIE_IFADO) {
+        sysbus_create_simple("sstar-mspi", 0x1F222000,
+                             ss_spi(gic, intc, SS_SPI_MSPI0));
+        sysbus_create_simple("sstar-mspi", 0x1F222200,
+                             ss_spi(gic, intc, SS_SPI_MSPI0 + 1));
     }
     if (c->die == SS_DIE_MERCURY6) {
         /* the kernel's copies and blits (msys_dma_copy, msys_dma_blit) */
