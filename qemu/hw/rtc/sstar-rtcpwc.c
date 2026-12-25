@@ -242,6 +242,7 @@ static uint64_t rtcpwc_read(void *opaque, hwaddr off, unsigned size)
     }
     if (s->iso_fsm && reg == R_ALARM_INT) {
         v = ctpop8(s->regs[R_ISO_CTRL] & ISO_STATES) & 1 ? ISO_FSM_ACK : 0;
+        v |= s->regs[reg] & (AI_ENABLED | AI_INT);
         return off & 1 ? v >> 8 : (size == 1 ? (v & 0xFF) : v);
     }
     if (s->iso_fsm && reg == R_TESTBUS) {
@@ -418,6 +419,7 @@ static void rtcpwc_realize(DeviceState *dev, Error **errp)
         qemu_get_timedate(&tm, 0);
         s->base = mktimegm(&tm);
         s->sw[0] = RTC_PASSWORD;
+        s->sw[1] = s->base & 0xFFFF;
     } else {
         qemu_register_wakeup_support();
     }

@@ -256,6 +256,9 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
      * signed for it, so it is the board's own, given as uuid=; unset, the
      * fuses read as stored, zero.
      */
+    if (s->uuid && s->smf_ack && bank == 0x0023 && reg == 0x7C) {
+        v = s->uuid;
+    }
     if (s->uuid && bank == s->uuid_bank && reg >= s->uuid_reg &&
         reg < s->uuid_reg + s->uuid_words) {
         v = s->uuid >> ((reg - s->uuid_reg) * 16);
