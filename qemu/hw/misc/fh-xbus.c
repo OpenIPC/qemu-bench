@@ -197,6 +197,7 @@ struct FhXbusState {
     uint32_t hd_handle;             /* the last one made, for the harness */
     uint32_t hd_detects;            /* detectObject calls answered */
     uint32_t hd_luma;               /* the last picture's mean luma */
+    uint32_t hd_mode;               /* the last create's model mode */
     /* what it "finds", per mille: set by the harness, migrated so a
      * restored detector finds what it found before */
     uint8_t hd_boxes[XB_HD_BOXES];
@@ -1267,7 +1268,8 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
  *
  *   00 create   args: FH_ODET_cfg_t (88 bytes: max w, max h, model count
  *               1-5, model addresses, lengths, thresholds, rotation,
- *               scale rate / layers / slide step, mode, model mode), then
+ *               scale rate / layers / slide step, mode, model mode -- 1
+ *               for the FH0.6 models, 2 for the SDK's "YS" ones), then
  *               the work buffer the library took from vmm, {phys, size},
  *               maxW * maxH * 5 / 2 bytes.  Reply {cmd, ret, handle}; the
  *               library returns the handle and nothing else, 0 a failure.
@@ -1404,6 +1406,7 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
         if (!ret) {
             s->hd[slot] = (XbHd){ true, w, h, cnt };
             s->hd_handle = HD_HANDLE0 + slot;
+            s->hd_mode = ldl_le_p(pl + 8 + 84);
         }
         stl_le_p(pl + 4, ret);
         stl_le_p(pl + 8, ret ? 0 : HD_HANDLE0 + slot);
@@ -1705,6 +1708,7 @@ static void fh_xbus_reset(DeviceState *dev)
     s->hd_handle = 0;
     s->hd_detects = 0;
     s->hd_luma = 0;
+    s->hd_mode = 0;
     timer_del(&s->boot_timer);
     timer_del(&s->rx_timer);
     xb_audio_stop(s);
@@ -1754,6 +1758,8 @@ static void fh_xbus_init(Object *obj)
     object_property_add_uint32_ptr(obj, "hd-luma", &s->hd_luma,
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "hd-handle", &s->hd_handle,
+                                   OBJ_PROP_FLAG_READ);
+    object_property_add_uint32_ptr(obj, "hd-mode", &s->hd_mode,
                                    OBJ_PROP_FLAG_READ);
 
     qdev_init_gpio_in_named(dev, xb_run, "run", 1);
@@ -1853,7 +1859,7 @@ static int fh_xbus_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_fh_xbus = {
     .name = TYPE_FH_XBUS,
-    .version_id = 4,
+    .version_id = 5,
     .minimum_version_id = 1,
     .post_load = fh_xbus_post_load,
     .fields = (const VMStateField[]) {
@@ -1904,6 +1910,7 @@ static const VMStateDescription vmstate_fh_xbus = {
         VMSTATE_UINT32_V(hd_detects, FhXbusState, 4),
         VMSTATE_UINT32_V(hd_luma, FhXbusState, 4),
         VMSTATE_UINT8_ARRAY_V(hd_boxes, FhXbusState, XB_HD_BOXES, 4),
+        VMSTATE_UINT32_V(hd_mode, FhXbusState, 5),
         VMSTATE_VALIDATE("raw ring in range", xb_raw_valid),
         VMSTATE_END_OF_LIST()
     }

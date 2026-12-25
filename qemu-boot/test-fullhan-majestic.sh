@@ -37,7 +37,13 @@
 #     cleared.  The stand-in sits in /etc/majestic under the stock name,
 #     model_human_<id>.bin, and carries the id where the stock files do (a
 #     little-endian u32 at 0x10), the id the twin installs it as (--hd-model
-#     ID, fh-xbus hd-model; 86185770 is "body 2").  --model-file-id ID writes
+#     ID, fh-xbus hd-model; 86185770 is "body 2"), and the detector is
+#     made in mode 1 (fh-xbus hd-mode).  The SDK's "YS" person models
+#     (89724714, 91952938, 93787946) are refused before the ARC is asked
+#     -- in their mode 2 an FH8856V200's ARC corrupted the main stream
+#     until a reboot -- so with one of those ids the checks are that
+#     majestic says why, detection reports the reason, and no detector is
+#     ever made (hd-mode stays 0).  --model-file-id ID writes
 #     another id into the file: the camera then asks for a model the ARC was
 #     not given and, as on a camera, nobody is ever found
 #     (OpenIPC/majestic#479); the person checks are expected to fail then.
@@ -633,6 +639,20 @@ door_still() {
     curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=balanced" >/dev/null
     [ "$seen" = 0 ] || { echo "    (the door was listed in $seen of 18 polls)"; return 1; }
 }
+# hd_mode_is N: the detector was made with model mode N (fh-xbus hd-mode)
+hd_mode_is() {
+    local m
+    m=$(mon "qom-get /machine/xbus hd-mode" | tr -d '\r' | grep -oE '^[0-9]+' | tail -1)
+    [ "$m" = "$1" ] || { echo "    (hd-mode is $m)"; return 1; }
+}
+detect_refused() {
+    analytics | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["detection"]
+if "YS" not in d.get("reason", ""):
+    print("    (detection: %s)" % d)
+    sys.exit(1)'
+}
 detect_started() {
     analytics | python3 -c '
 import json, sys
@@ -684,11 +704,20 @@ if [ -n "$DETECT" ]; then
         86185770) HD_NAME="body 2" ;;
         73733582) HD_NAME="head" ;;
         86185422) HD_NAME="head 2" ;;
+        89724714|91952938|93787946) HD_NAME="YS" ;;
         *) HD_NAME="?" ;;
     esac
+fi
+if [ -n "$DETECT" ] && [ "$HD_NAME" = YS ]; then
+    check "detect: a YS model is refused, and the log says why" \
+        waitfor "one of the SDK's YS models" 60
+    check "detect: detection reports the reason" pollfor 20 detect_refused
+    check "detect: the ARC never made a detector for it" hd_mode_is 0
+elif [ -n "$DETECT" ]; then
     check "detect: the ARC takes the model, the $HD_NAME model" \
         waitfor "ARC detect: the vendor's $HD_NAME model" 60
     check "detect: the ARC is handed the scaler's picture" pollfor 20 hd_sees
+    check "detect: the model runs in mode 1" hd_mode_is 1
     mon "qom-set /machine/xbus hd-boxes 400,200,150,500,60" >/dev/null
     check "detect: a person reaches /api/v1/analytics where it is" \
         pollfor 30 person_at 0.400 0.200 0.150 0.500
