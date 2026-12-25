@@ -4064,7 +4064,7 @@ def test_ifado(qemu, tmp):
     path = i6_image(tmp, 'ifado.bin')
     card = os.path.join(tmp, 'ifado-sd.img')
     open(card, 'wb').truncate(16 << 20)
-    for machine, bond in (('ssc373', 0x00), ('ssc375', 0x15)):
+    for machine, bond in (('ssc373', 0x14), ('ssc375', 0x15)):
         for sd in (True, False):
             qt = QTest(qemu, machine + ',flash-file=' + path,
                        ['-drive', 'if=sd,format=raw,file=' + card] if sd

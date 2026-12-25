@@ -26,7 +26,7 @@ from there too.
 | `ssd202d` | infinity2m | 2× Cortex-A7 | 128 MiB | `0x1E` | `0xF0` | — |
 | `ssd201` | infinity2m | 2× Cortex-A7 | 64 MiB | `0x1D` | `0xF0` | — |
 | `ssc375` | Ifado | 1× Cortex-A7 | 128 MiB | `0x15` | `0xFF` | IPL → U-Boot → DHBoot → kernel → app, two streams, JPEG |
-| `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x00` (inferred) | `0xFF` | IPL → U-Boot → kernel → app, 3A, OSD, RTSP, H.265 |
+| `ssc373` | Ifado | 1× Cortex-A7 | 64 MiB | `0x14` | `0xFF` | IPL → U-Boot → kernel → app, 3A, OSD, RTSP, H.265 |
 | `ssc359g` | Mercury6 | 2× Cortex-A53 (`max` here) | 1 GiB | — | `0xF4`⁶ | IPL → U-Boot → kernel → app, two sensors stitched by the LDC, RTSP H.265 |
 | `msc313e` | infinity3 | 1× Cortex-A7 | 64 MiB | — | `0xC2` | IPL → U-Boot → kernel → shell |
 | `msc316dc`, `msc316dm` | infinity3 | 1× Cortex-A7 | 128 MiB | — | `0xC2` | IPL → OpenIPC U-Boot: flash, environment, network, SD |
@@ -711,7 +711,7 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssd202d` | SSC010A | 128 MiB | sourced | kernel `mstar_get_package_type`: SSC010A is `QFN_DDR3_128MB`; DTS `0x07E00000` | QFN, bond `0x1E` from the capture |
 | `ssd201` | SSC011A | 64 MiB | partly | DTS `0x03E00000`; that SSD201 is SSC011A is inferred | bond `0x1D` from the capture |
 | `ssc375` | SSC032B | 128 MiB | sourced | retail Dahua `mem=128M` | bond `0x15`, WB1G DDR3 in its IPL |
-| `ssc373` | SSC032A | 64 MiB | sourced | retail Tiandy `LX_MEM=0x4000000`, DTB model `IFADO SSC032A-S01A` | `0x00` **inferred**, not read from a chip: QFN68 by CHIPTOP `0x48` [5:4], and its IPL gives 64 MiB DDR2 for `0x00` and `0x04` |
+| `ssc373` | SSC032A | 64 MiB | sourced | retail Tiandy `LX_MEM=0x4000000`, DTB model `IFADO SSC032A-S01A` | bond `0x14`, printed by a real SSC373's IPL (`D-14`) |
 | `msc313e` | | 64 MiB | sourced | SDK `image_QFN64M-MSC313E`; datasheet "up to 512Mb" | QFN, not read |
 | `msc316dc` | | 128 MiB | sourced | SDK `image_QFN128M-MSC316DC` | QFN, not read |
 | `msc316dm` | | 128 MiB | partly | OpenIPC U-Boot only; the SDK has no MSC316DM image | **unknown** |
@@ -1114,10 +1114,11 @@ qemu-system-arm -M ssc373,flash-file=cam.bin -serial mon:stdio \
   `0x40000` with an xz cpio initramfs `0x1A0000` into it, jffs2 rootfs
   and config. The U-Boot appends `console=null` unless the environment
   has `debugmode=1`: the kernel is silent otherwise.
-- **Bond.** `0x00`, inferred: CHIPTOP `0x48` [5:4] is the package (0 QFN68,
-  1 QFN88, 2 QFN128), the camera's IPL sets up its 64 MiB of DDR2 for
-  `0x00` and `0x04`, and its kernel is the SSC032A one. No chip has been
-  read; a real boot log's `D-xx` line settles it.
+- **Bond.** `0x14`, measured: the boot log of a Tiandy C2500710V2.0 with 64 MiB
+  prints `D-14` (openipc.org/cameras/boards/tiandy-c2500710v2-0), and the
+  SSC373 on its photo has 22 pins a side, QFN88. This agrees with CHIPTOP
+  `0x48` [5:4], the package (0 QFN68, 1 QFN88, 2 QFN128). The IPLs also know
+  `0x00` and `0x04`, QFN68 with 64 MiB; no such chip has been seen.
 - **Network.** The 5.10 EMAC driver takes the internal PHY through
   phylib's Generic PHY, which reports the link down while BMCR's AN
   restart reads set: BMCR reset and AN restart self-clear on every die
