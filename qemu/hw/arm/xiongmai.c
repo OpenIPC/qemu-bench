@@ -607,6 +607,14 @@ static const XmSoCConfig *xm535_config(void)
         c.nn_irq = 43;
         /* rgn.ko writes 2-bit colours 1 and 2 the other way round */
         c.osd_swap12 = true;
+        /* The clock registers below +0x80 take writes only while +0 is 1,
+         * and the sensors answer only once GPIO37 is muxed to MCLK: both
+         * seen on an X6E-WEQ (OpenIPC/firmware#3376).  That the divider
+         * +0x44 has to be set too is measured on XM530V200's die, not here.
+         * The vendor's D1, D2 and W1 firmware all do this. */
+        c.sys_lock_size = 0x80;
+        c.mclk_pad = 37;
+        c.mclk_div = 0x44;
     }
     return &c;
 }
@@ -937,6 +945,31 @@ static void xm_attach_sensors(const XmSoCConfig *c, XmMachineState *ms,
         i2c_slave_realize_and_unref(sns, bus, &error_fatal);
     }
 }
+
+/*
+ * The sensors' clock: a pad muxed to MCLK (xm-gpio) and the divider
+ * (xm-sysctl).  Without it a part answers no address, as on the camera.
+ * Models without an "mclk" input stay clocked.
+ */
+static void xm_clock_sensors(DeviceState *sys, DeviceState *gpio,
+                             I2CBus **buses, int num_buses)
+{
+    int line = 0;
+
+    qdev_connect_gpio_out_named(gpio, "mclk", 0,
+                                qdev_get_gpio_in_named(sys, "mclk-pad", 0));
+    for (int i = 0; i < num_buses; i++) {
+        BusChild *kid;
+
+        QTAILQ_FOREACH(kid, &BUS(buses[i])->children, sibling) {
+            if (object_property_find(OBJECT(kid->child), "mclk[0]")) {
+                qdev_connect_gpio_out_named(sys, "mclk", line++,
+                    qdev_get_gpio_in_named(kid->child, "mclk", 0));
+            }
+        }
+    }
+}
+
 /*
  * REG_SC_REMAP: address 0 is the boot flash until the guest asks for RAM
  * there, which the kernel does to plant CPU1's trampoline.
@@ -1140,6 +1173,8 @@ static void xm_reset_secondary(ARMCPU *cpu, const struct arm_boot_info *info)
 static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 {
     DeviceState *sys = NULL;
+    I2CBus *sensor_bus[2];
+    int num_sensor_buses = 0;
     static struct arm_boot_info binfo;
     MemoryRegion *sysmem = get_system_memory();
     const int smp_cpus = machine->smp.cpus;
@@ -1255,6 +1290,8 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         qdev_prop_set_uint32(sys, "read-or", c->sys_read_or);
         qdev_prop_set_uint32(sys, "remap-offset", c->sys_remap);
         qdev_prop_set_uint32(sys, "cpu1-offset", c->sys_cpu1_rst);
+        qdev_prop_set_uint32(sys, "lock-size", c->sys_lock_size);
+        qdev_prop_set_uint32(sys, "mclk-div-offset", c->mclk_div);
         if (c->num_sys_init) {
             QList *offs = qlist_new(), *vals = qlist_new();
             for (n = 0; n < c->num_sys_init; n++) {
@@ -1446,6 +1483,8 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
 
         xm_attach_sensors(c, XM_MACHINE(machine),
                           I2C_BUS(qdev_get_child_bus(i2c, "i2c")), 0);
+        sensor_bus[num_sensor_buses++] =
+            I2C_BUS(qdev_get_child_bus(i2c, "i2c"));
     }
     if (c->codec_i2c_base) {
         DeviceState *i2c = qdev_new("xm-i2c");
@@ -1477,6 +1516,8 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         xm_attach_sensors(c, XM_MACHINE(machine),
                           I2C_BUS(qdev_get_child_bus(i2c, "i2c")),
                           (c->i2c2_base >> 12) & 0xf);
+        sensor_bus[num_sensor_buses++] =
+            I2C_BUS(qdev_get_child_bus(i2c, "i2c"));
         xm_attach_ahd(c, XM_MACHINE(machine), 2,
                       I2C_BUS(qdev_get_child_bus(i2c, "i2c")));
     }
@@ -1622,7 +1663,13 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
             qdev_prop_set_uint32(gpio, "i2c-scl", c->eeprom_scl);
             qdev_prop_set_uint32(gpio, "i2c-sda", c->eeprom_sda);
         }
+        if (c->mclk_div) {
+            qdev_prop_set_uint32(gpio, "mclk-pad", c->mclk_pad);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(gpio), &error_fatal);
+        if (c->mclk_div) {
+            xm_clock_sensors(sys, gpio, sensor_bus, num_sensor_buses);
+        }
         if (c->eeprom_scl) {
             /* AT24C16: 2 KiB as eight 256-byte slaves, 0x50..0x57 */
             I2CBus *bus = I2C_BUS(qdev_get_child_bus(gpio, "i2c"));
