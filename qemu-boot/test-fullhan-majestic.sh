@@ -37,7 +37,13 @@
 #     cleared.  The stand-in sits in /etc/majestic under the stock name,
 #     model_human_<id>.bin, and carries the id where the stock files do (a
 #     little-endian u32 at 0x10), the id the twin installs it as (--hd-model
-#     ID, fh-xbus hd-model; 86185770 is "body 2").  --model-file-id ID writes
+#     ID, fh-xbus hd-model; 86185770 is "body 2"), and the detector is
+#     made in mode 1 (fh-xbus hd-mode).  The SDK's "YS" person models
+#     (89724714, 91952938, 93787946) are refused before the ARC is asked
+#     -- in their mode 2 an FH8856V200's ARC corrupted the main stream
+#     until a reboot -- so with one of those ids the checks are that
+#     majestic says why, detection reports the reason, and no detector is
+#     ever made (hd-mode stays 0).  --model-file-id ID writes
 #     another id into the file: the camera then asks for a model the ARC was
 #     not given and, as on a camera, nobody is ever found
 #     (OpenIPC/majestic#479); the person checks are expected to fail then.
@@ -162,6 +168,9 @@ fi
 OBJECTS=
 if [ -n "$DETECT" ]; then
     OBJECTS="objectDetect:
+  enabled: true
+  debug: true
+motionDetect:
   enabled: true
   debug: true"
     # the vendor's models are 200772 bytes; this one's bytes mean nothing to
@@ -583,13 +592,75 @@ for s in d.get("sources", []):
 print("    (analytics: %s)" % json.dumps(d)[:300])
 sys.exit(1)' "$@"
 }
+# no_person: no object box is listed; a reply that does not parse (the
+# guest too busy to answer in time) is asked again, and is never a person.
+# 2 when none of three parses: nothing was seen, either way.
 no_person() {
-    analytics | python3 -c '
+    local rc
+    for _ in 1 2 3; do
+        rc=0
+        analytics | python3 -c '
 import json, sys
-d = json.load(sys.stdin)
+try:
+    d = json.load(sys.stdin)
+except ValueError:
+    sys.exit(2)
 for s in d.get("sources", []):
     if s.get("src") == "object" and s.get("r"):
-        sys.exit(1)'
+        sys.exit(1)' || rc=$?
+        [ "$rc" = 2 ] || return "$rc"
+        sleep 1
+    done
+    echo "    (no analytics reply that parses)"
+    return 2
+}
+# door_still: an FH8856V200's false person on a door edge that never moved
+# (OpenIPC/majestic#479) -- four boxes the detector stepped between, held a
+# few seconds each, in a still part of the picture.  Under catchEverything a
+# box that has not moved must score what balanced asks for, so at a score
+# between the two presets' thresholds the door is listed only if the camera
+# takes its steps for movement.
+door_still() {
+    local conf
+    case ${FILE_ID:-$HD_MODEL} in
+        86185770) conf=30 ;;    # body 2: catch 0.23, balanced 0.35
+        73733930) conf=15 ;;    # body: 0.13 / 0.20
+        *) conf=4 ;;            # head: 0.03 / 0.05
+    esac
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=catchEverything" >/dev/null
+    sleep 3
+    local seen=0 deaf=0 b rc
+    for b in 94,361,78,347 113,511,63,278 94,361,78,347 113,511,63,278 88,378,88,394 109,444,78,347; do
+        mon "qom-set /machine/xbus hd-boxes $b,$conf" >/dev/null
+        for _ in 1 2 3; do
+            sleep 1
+            rc=0
+            no_person || rc=$?
+            case $rc in
+                0) ;;
+                2) deaf=$((deaf + 1)) ;;
+                *) seen=$((seen + 1)); echo "    (listed at $(date +%T) under $b: $(analytics | head -c 300))" ;;
+            esac
+        done
+    done
+    mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
+    curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=balanced" >/dev/null
+    [ "$seen" = 0 ] || { echo "    (the door was listed in $seen of 18 polls)"; return 1; }
+    [ "$deaf" = 0 ] || { echo "    ($deaf of 18 polls had no answer)"; return 1; }
+}
+# hd_mode_is N: the detector was made with model mode N (fh-xbus hd-mode)
+hd_mode_is() {
+    local m
+    m=$(mon "qom-get /machine/xbus hd-mode" | tr -d '\r' | grep -oE '^[0-9]+' | tail -1)
+    [ "$m" = "$1" ] || { echo "    (hd-mode is $m)"; return 1; }
+}
+detect_refused() {
+    analytics | python3 -c '
+import json, sys
+d = json.load(sys.stdin)["detection"]
+if "YS" not in d.get("reason", ""):
+    print("    (detection: %s)" % d)
+    sys.exit(1)'
 }
 detect_started() {
     analytics | python3 -c '
@@ -642,17 +713,28 @@ if [ -n "$DETECT" ]; then
         86185770) HD_NAME="body 2" ;;
         73733582) HD_NAME="head" ;;
         86185422) HD_NAME="head 2" ;;
+        89724714|91952938|93787946) HD_NAME="YS" ;;
         *) HD_NAME="?" ;;
     esac
+fi
+if [ -n "$DETECT" ] && [ "$HD_NAME" = YS ]; then
+    check "detect: a YS model is refused, and the log says why" \
+        waitfor "one of the SDK's YS models" 60
+    check "detect: detection reports the reason" pollfor 20 detect_refused
+    check "detect: the ARC never made a detector for it" hd_mode_is 0
+elif [ -n "$DETECT" ]; then
     check "detect: the ARC takes the model, the $HD_NAME model" \
         waitfor "ARC detect: the vendor's $HD_NAME model" 60
     check "detect: the ARC is handed the scaler's picture" pollfor 20 hd_sees
+    check "detect: the model runs in mode 1" hd_mode_is 1
     mon "qom-set /machine/xbus hd-boxes 400,200,150,500,60" >/dev/null
     check "detect: a person reaches /api/v1/analytics where it is" \
         pollfor 30 person_at 0.400 0.200 0.150 0.500
     mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
     check "detect: and goes when it leaves" pollfor 30 no_person
     check "detect: started, no fault" detect_started
+    check "detect: a box that only steps between the window's sizes, with no motion under it, is no person" \
+        door_still
 fi
 # after the streams: isp.ko never had to reset the ISP -- by a count it
 # printed after the checks above, not one from before the last of them
