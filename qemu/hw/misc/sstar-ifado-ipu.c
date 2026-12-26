@@ -1,5 +1,11 @@
 /*
- * SigmaStar Ifado IPU: the job interface of the neural network unit.
+ * SigmaStar Ifado and infinity6c IPU: the job interface of the neural network
+ * unit.  A job ends, and computes nothing: its outputs are left as they are.
+ *
+ * Ifado shows the unit's space through a 512-byte page; infinity6c ("flat")
+ * maps it whole at 0x19000000, with the same registers (Hal_Ipu_Trigger,
+ * Hal_Ipu_GetIpuDoneIrqStat and MI_IPU_Mapping_Riu_ChipTop_IPU_Space in a
+ * stock camera's mi_ipu.ko).
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -7,6 +13,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -51,6 +58,7 @@ struct SstarIfadoIpuState {
     uint32_t *mem;
     uint32_t done_us;
     bool trace;
+    bool flat;
 };
 
 static uint32_t *ipu_reg(SstarIfadoIpuState *s, uint32_t a)
@@ -75,8 +83,12 @@ static void ipu_done(void *opaque)
 
 static uint32_t ipu_addr(SstarIfadoIpuState *s, hwaddr off)
 {
-    uint32_t page = sstar_riu_get(s->riu, PAGE_BANK, PAGE_REG);
+    uint32_t page;
 
+    if (s->flat) {
+        return off;
+    }
+    page = sstar_riu_get(s->riu, PAGE_BANK, PAGE_REG);
     return page < PAGE_BASE ? SPACE_BYTES :
            (page - PAGE_BASE) * PAGE_BYTES + off;
 }
@@ -159,6 +171,14 @@ static void ipu_realize(DeviceState *dev, Error **errp)
 {
     SstarIfadoIpuState *s = SSTAR_IFADO_IPU(dev);
 
+    if (!s->flat && !s->riu) {
+        error_setg(errp, "sstar-ifado-ipu: the page needs the riu link");
+        return;
+    }
+    memory_region_init_io(&s->iomem, OBJECT(dev), &ipu_ops, s,
+                          TYPE_SSTAR_IFADO_IPU,
+                          s->flat ? SPACE_BYTES : PAGE_BYTES);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     s->mem = g_malloc0(SPACE_BYTES);
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_done, s);
 }
@@ -167,9 +187,6 @@ static void ipu_init(Object *obj)
 {
     SstarIfadoIpuState *s = SSTAR_IFADO_IPU(obj);
 
-    memory_region_init_io(&s->iomem, obj, &ipu_ops, s, TYPE_SSTAR_IFADO_IPU,
-                          PAGE_BYTES);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
 }
 
@@ -178,6 +195,7 @@ static const Property ipu_props[] = {
                      SstarRiuState *),
     DEFINE_PROP_UINT32("done-us", SstarIfadoIpuState, done_us, 5000),
     DEFINE_PROP_BOOL("trace", SstarIfadoIpuState, trace, false),
+    DEFINE_PROP_BOOL("flat", SstarIfadoIpuState, flat, false),
 };
 
 static void ipu_class_init(ObjectClass *oc, const void *data)

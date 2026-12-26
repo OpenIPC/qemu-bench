@@ -156,9 +156,16 @@ static const ImageSensorSpec image_sensors[] = {
     /*
      * AX630C Uniview IPC_G6218 boards (OpenIPC/firmware#3176):
      * maix_ax620e_sdk sc850sl_reg.h, SC850SL_SENSOR_ID 0x9d1e at
-     * 0x3107:0x3108, slave 0x30 (0x32 with SID1 high).
+     * 0x3107:0x3108, slave 0x30 (0x32 with SID1 high).  The rest is
+     * SigmaStar's infinity6c driver (sc850sl_MIPI_30FPS_20230821.ko of an
+     * Anjoy MC-J86): HTS 1100, VTS 2250 at 30 fps, a line of 14815 ns, so
+     * 74.25 MHz; the window stays at reset.  pCus_SetAEUSecs writes rows;
+     * pCus_SetAEGain has the SC2310's coarse steps in 0x3E08, 0x40 = 1x in
+     * 0x3E09, and an HCG of 3200 / 1024.
      */
-    SC("sc850sl", 0x9D1E),
+    { "sc850sl", SMARTSENS, 0x30, 0x9D1E, .pclk = 74250000, .hts = 1100,
+      .exp_rows = true, .vts = 2250, .width = 3840, .height = 2160,
+      .gain_fine = 0x40, .gain_hcg = 3200 },
     /*
      * hi3516cv6xx: load_hisilicon's default.  Its 4M mode (sc4336p_cfg.h,
      * "27M input, 2 lanes, 10 bit, 630 Mbps, 2560x1440 30 fps") writes VTS
