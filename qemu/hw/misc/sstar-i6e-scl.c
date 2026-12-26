@@ -93,6 +93,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define M6_R_EV_FLAG        0x22
 #define M6_R_EV_CLEAR       0x23
 #define M6_EV_ISP_WDMA      0x0100
+#define M6_CMDQ_WDMA0       0x0400      /* the CMDQ's WDMA_0_DONE */
 /*
  * The flags are one set, cleared in one place; each interrupt has its own
  * masks, and reads the flags again, 0x10 registers on.  Group 2 is the device
@@ -459,6 +460,11 @@ static void scl_frame_m6(SstarI6eSclState *s)
         s->regs[s->r_flag] |= M6_IRQ_RT;
         s->regs[M6_R_EV_FLAG] |= M6_EV_ISP_WDMA;
         scl_update_irq(s);
+        /*
+         * Last: the queue goes on to the next job, which programs the next
+         * buffers.  Several may be queued within one frame.
+         */
+        sstar_cmdq_release(M6_CMDQ_WDMA0);
     }
 }
 
@@ -611,6 +617,9 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->regs[r] = 0;
     } else if (s->m6 && r == M6_R_EV_FORCE) {
         s->regs[M6_R_EV_FLAG] |= v & mask;
+        if (v & mask & M6_EV_ISP_WDMA) {
+            sstar_cmdq_release(M6_CMDQ_WDMA0);
+        }
     }
     if (r >= s->r_clear && r < s->r_clear + IRQ_WORDS) {
         s->regs[s->r_flag + r - s->r_clear] &= ~(v & mask);

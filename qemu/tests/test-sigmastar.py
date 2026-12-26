@@ -1517,6 +1517,78 @@ def test_mercury6(qemu, tmp):
         qt.close()
 
 
+def test_m6_scl_jobs(qemu, tmp):
+    print('Mercury6: scaler jobs queued within one frame, a buffer each')
+    path = i6_image(tmp, 'm6jobs.bin')
+    qt = QTest(qemu, 'ssc359g,flash-file=' + path, [])
+    try:
+        w, h, cq, ring = 64, 32, riu(0x1123, 0), 0x300000
+        bufs = (0x1000000, 0x1100000, 0x1200000)
+        cmds = []
+
+        def reg(bank, r, v):
+            cmds.append((v << 16 | 0xFFFF,
+                         0x10 << 24 | (riu(bank, r) - RIU) // 4))
+        for ya in bufs:
+            for r, v in ((0x04, w), (0x05, h), (0x30, w),
+                         (0x08, ya >> 4 & 0xFFFF), (0x09, ya >> 20),
+                         (0x10, ya + w * h >> 4 & 0xFFFF),
+                         (0x11, ya + w * h >> 20)):
+                reg(0x1220, r, v)
+            reg(0x1210, 0x23, 0x0100)
+            reg(0x1220, 0x01, 0x800F)
+            cmds.append((0xFFFF & ~0x0400, 0x20 << 24))     # WDMA_0_DONE
+        reg(0x1033, 0x10, 0x1234)
+        reg(0x1033, 0x11, 0)
+        for i, (lo, hi) in enumerate(cmds):
+            qt.writel(DRAM + ring + 8 * i, lo)
+            qt.writel(DRAM + ring + 8 * i + 4, hi)
+        for r, v in ((0x04, ring), (0x06, ring + 0x1000)):
+            qt.writew(cq + r * 4, v >> 4 & 0xFFFF)
+            qt.writew(cq + (r + 1) * 4, v >> 20)
+
+        def state():
+            return ([qt.readl(DRAM + a) != 0x01010101 for a in bufs],
+                    qt.readw(riu(0x1033, 0x10)) == 0x1234,
+                    qt.readw(cq + 0x45 * 4) >> 11 & 1)
+        for a in bufs:
+            for i in range(0, w * h, 4):
+                qt.writel(DRAM + a + i, 0x01010101)
+        qt.writew(riu(0x1033, 0x10), 0)
+        end = ring + 8 * len(cmds)
+        qt.writew(cq + 0x01 * 4, 1)
+        qt.writew(cq + 0x09 * 4, end >> 20)
+        qt.writew(cq + 0x08 * 4, end >> 4 & 0xFFFF)
+        check('no frame yet: the queue waits, not idle', state(),
+              ([False] * 3, False, 0))
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+        seen = []
+        for _ in range(60):
+            qt.step(5 * 1000000)
+            v = state()
+            if not seen or seen[-1] != v:
+                seen.append(v)
+        check('a frame fills one buffer, and the next job follows',
+              seen[-3:], [([True, False, False], False, 0),
+                          ([True, True, False], False, 0),
+                          ([True] * 3, True, 1)])
+        # the driver's way out of a wait with no frame to come
+        qt.writew(riu(0x1302, 0), 0)
+        qt.step(100 * 1000000)
+        qt.writel(DRAM + end, 0xFFFF & ~0x0400)
+        qt.writel(DRAM + end + 4, 0x20 << 24)
+        qt.writel(DRAM + end + 8, 0)
+        qt.writel(DRAM + end + 12, 0)
+        qt.writew(cq + 0x08 * 4, end + 16 >> 4 & 0xFFFF)
+        idle = [qt.readw(cq + 0x45 * 4) >> 11 & 1]
+        qt.writew(riu(0x1210, 0x21), 0x0100)
+        check('a forced event ends the wait',
+              idle + [qt.readw(cq + 0x45 * 4) >> 11 & 1], [0, 1])
+    finally:
+        qt.close()
+
+
 def test_ssc359g_nand(qemu, tmp):
     print('SSC359G on SPI NAND: the PNI\'s IPL, MoveDMA, IVE, the scaler\'s '
           'second interrupt, scatter-gather transmit')
@@ -7069,6 +7141,7 @@ def main():
     test_ive_irq(args.qemu, 'ssc373', IVE0, 85)
     test_ive_irq(args.qemu, 'ssc377d', 0x1F232000, 87)
     test_mercury6(args.qemu, tmp)
+    test_m6_scl_jobs(args.qemu, tmp)
     test_ssc359g_nand(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)

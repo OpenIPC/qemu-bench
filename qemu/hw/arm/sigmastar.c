@@ -2769,7 +2769,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         qdev_prop_set_bit(dev, "end-inclusive", c->die != SS_DIE_INFINITY6);
         if (c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "irq-split", 4);
-            qdev_prop_set_uint32(dev, "wait-events", 0x0020);
+            /* JPE_TRIG, WDMA_0_DONE of mhal.ko's gstCmd0TrigEvt */
+            qdev_prop_set_uint32(dev, "wait-events", 0x0420);
         } else if (c->die == SS_DIE_INFINITY6E ||
                    c->die == SS_DIE_INFINITY6B0) {
             /* the scaler's frame done, between two jobs of mi_vpe */
