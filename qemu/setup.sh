@@ -33,6 +33,7 @@ fi
 echo "Copying HiSilicon SoC sources..."
 
 cp qemu/hw/arm/hisilicon.c          "$QEMU_DIR/hw/arm/"
+cp qemu/hw/arm/hisilicon-dv500.c.inc "$QEMU_DIR/hw/arm/"
 cp qemu/hw/arm/hisilicon-hi3520v100.c "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/hisilicon.h  "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/arm/xiongmai.c           "$QEMU_DIR/hw/arm/"

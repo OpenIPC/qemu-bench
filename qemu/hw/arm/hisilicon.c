@@ -3380,6 +3380,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .desc               = "HiSilicon Hi3519DV500 (Cortex-A55, V5/aarch64)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a55"),
     .soc_id             = HISI_SOC_ID_DV500,
+    .arch_timer_freq    = 24000000,     /* hi3519dv500.dtsi armv8-timer */
     .aarch64            = true,
     .max_cpus           = 2,            /* dual Cortex-A55 */
     .default_cpus       = 2,            /* boot both cores by default */
@@ -6272,6 +6273,8 @@ static void hisilicon_maskrom_cpu_reset(void *opaque)
     cpu_set_pc(cs, info->entry);
 }
 
+#include "hisilicon-dv500.c.inc"
+
 /*
  * SC_CTRL bit 8 ("clear boot remap"), driven by hisi-sysctl.  The
  * mask-ROM sets it in its last step before jumping to the loaded image;
@@ -6486,6 +6489,8 @@ static void hisilicon_common_init(MachineState *machine,
     bool fmc_nand_boot = false; /* true when the FMC boot flash is SPI NAND */
     bool snfc_boot = false;
     bool bios_boot = machine->firmware && machine->firmware[0];
+    bool dv500_rom = bios_boot && c->soc_id == HISI_SOC_ID_DV500;
+    bool dv500_rom_nand = false;
     HisiMaskromReset *maskrom = NULL;
                                 /* true when -bios loads a mask-ROM ELF */
 
@@ -6575,6 +6580,7 @@ static void hisilicon_common_init(MachineState *machine,
                     st.st_size > 16 * 1024 * 1024) {
                     qdev_prop_set_uint32(fmc, "flash-type", 1 /* SPI NAND */);
                     fmc_nand_boot = true;
+                    dv500_rom_nand = dv500_rom;
                 }
             }
         }
@@ -6599,6 +6605,7 @@ static void hisilicon_common_init(MachineState *machine,
             char *nf = object_property_get_str(OBJECT(fmc), "nand-file", NULL);
             if (nf && nf[0]) {
                 fmc_nand_boot = true;
+                dv500_rom_nand = false;
             }
             g_free(nf);
         }
@@ -6651,7 +6658,18 @@ static void hisilicon_common_init(MachineState *machine,
      * Address 0 page — either a boot ROM (for flash boot) or a trap page
      * (for normal -kernel boot where NULL function pointers must be safe).
      */
-    if (flash_boot) {
+    if (dv500_rom) {
+        /* A NAND image on the primary FMC can supply the ROM boot window
+         * as well as the normal page interface. Do not mix in NOR or a
+         * second flash device, or bypass the ROM with a Linux payload. */
+        if (((flash_boot || fmc_nand_boot) && !dv500_rom_nand) ||
+            machine->kernel_filename ||
+            smp_cpus != 2 || strcmp(machine->cpu_type, c->cpu_type)) {
+            error_report("hi3519dv500: -bios requires two Cortex-A55 CPUs "
+                         "and no -kernel, NOR or secondary flash image");
+            exit(1);
+        }
+    } else if (flash_boot) {
         hisilicon_write_bootrom(sysmem, c, machine,
                                 snfc_boot ? c->snfc_mem_base
                                           : c->fmc_mem_base);
@@ -6701,14 +6719,17 @@ static void hisilicon_common_init(MachineState *machine,
      */
     if (c->ram_base && is_power_of_2(machine->ram_size) &&
         !(c->v1_xip_boot && flash_boot)) {
-        for (uint64_t off = machine->ram_size; off < 1 * GiB;
+        /* DV500 GSL probes beyond 1 GiB, starting at 0x40000000. */
+        uint64_t window = dv500_rom ? 3 * GiB : GiB;
+
+        for (uint64_t off = machine->ram_size; off < window;
              off += machine->ram_size) {
             MemoryRegion *mirror = g_new(MemoryRegion, 1);
             char *name = g_strdup_printf("hisilicon.ram-wrap@0x%" PRIx64,
                                          (uint64_t)c->ram_base + off);
 
             memory_region_init_alias(mirror, NULL, name, machine->ram, 0,
-                                     machine->ram_size);
+                                     MIN(machine->ram_size, window - off));
             memory_region_add_subregion_overlap(sysmem, c->ram_base + off,
                                                 mirror, -1000);
             g_free(name);
@@ -6744,7 +6765,8 @@ static void hisilicon_common_init(MachineState *machine,
                                      &error_fatal);
         }
         if (c->aarch64) {
-            /* Reset straight into EL1 (no EL2, no EL3).  Two reasons:
+            /*
+             * Without a ROM, reset straight into EL1. Two reasons:
              *  - qemu -kernel: entering at EL2 makes the kernel turn on VHE and
              *    use the EL2 (hyp) physical timer (PPI 10), which the vendor dtb's
              *    arm,armv8-timer does not declare (only sec-EL1 PPI 13 / NS-EL1
@@ -6753,9 +6775,15 @@ static void hisilicon_common_init(MachineState *machine,
              *  - Flash boot: U-Boot would otherwise reset at EL3 and its bootm
              *    EL-drop ("exception return") to the (now absent) EL2 faults
              *    with "Illegal exception return at EL3".  At EL1 U-Boot just
-             *    jumps to the kernel directly. */
-            object_property_set_bool(cpuobj[n], "has_el2", false, &error_fatal);
-            object_property_set_bool(cpuobj[n], "has_el3", false, &error_fatal);
+             *    jumps to the kernel directly.
+             *
+             * In -bios mode GSL and TF-A own EL3 and execute their own
+             * exception returns. Keep EL2 for their EL1 setup.
+             */
+            object_property_set_bool(cpuobj[n], "has_el2", dv500_rom,
+                                     &error_fatal);
+            object_property_set_bool(cpuobj[n], "has_el3", dv500_rom,
+                                     &error_fatal);
             /* Match the vendor dtb's MPIDR scheme: each core is its own
              * cluster (cpu@0 reg=0x0, cpu@1 reg=0x100, ... i.e. Aff1=index).
              * QEMU would otherwise default to Aff0=index (0,1,...), so PSCI
@@ -6770,7 +6798,7 @@ static void hisilicon_common_init(MachineState *machine,
              * trap as an Undefined instruction at EL1 (no EL3 to service
              * it) and the kernel panics in psci_get_version().  Setting it
              * here covers both boot paths. */
-            if (c->psci_conduit) {
+            if (c->psci_conduit && !dv500_rom) {
                 object_property_set_int(cpuobj[n], "psci-conduit",
                                         c->psci_conduit, &error_fatal);
             }
@@ -6794,7 +6822,9 @@ static void hisilicon_common_init(MachineState *machine,
 
     /* Mask-ROM ELF (-bios) is loaded once CPU 0 exists; the registered
      * reset hook fires after cpu_reset() to redirect PC to the ELF entry. */
-    if (bios_boot) {
+    if (dv500_rom) {
+        dv500_init_rom(machine, sysmem, cpu);
+    } else if (bios_boot) {
         maskrom = hisilicon_load_maskrom(sysmem, c, machine, cpu[0]);
     }
 
@@ -6823,6 +6853,7 @@ static void hisilicon_common_init(MachineState *machine,
             QList *redist_region_count = qlist_new();
             gicdev = qdev_new(gicv3_class_name());
             qdev_prop_set_uint32(gicdev, "revision", 3);
+            qdev_prop_set_bit(gicdev, "has-security-extensions", dv500_rom);
             qdev_prop_set_uint32(gicdev, "num-cpu", smp_cpus);
             qdev_prop_set_uint32(gicdev, "num-irq", num_irq);
             qlist_append_int(redist_region_count, smp_cpus);
@@ -8059,7 +8090,24 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(SYS_BUS_DEVICE(vgs), 0, pic[c->vgs_v2_irq]);
     }
 
-    if (flash_boot) {
+    if (dv500_rom) {
+        /* SIP-K585K5 board switch and development-mode boot profile. */
+        address_space_stl_le(&address_space_memory, 0x11020018,
+                             (7U << 27) | (dv500_rom_nand ? 4 : 0),
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+        if (dv500_rom_nand) {
+            /* ROM data channel. A UART download can override this value
+             * with -device loader while keeping the same NAND straps. */
+            address_space_stl_le(&address_space_memory, 0x1102031c,
+                                 0x96a54b78, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+        address_space_stl_le(&address_space_memory, 0x101e0120,
+                             0x220101, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(&address_space_memory, 0x101e0010,
+                             0x420000, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(&address_space_memory, 0x101e8154,
+                             0x424242, MEMTXATTRS_UNSPECIFIED, NULL);
+    } else if (flash_boot) {
         if (c->aarch64) {
             /* aarch64 V5 (Hi3519DV500/Hi3516DV500): place the gzip
              * self-extracting u-boot-z.bin at its DDR link address and start
