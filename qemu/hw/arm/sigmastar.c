@@ -1674,6 +1674,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     DeviceState *gic, *intc, *riu, *fsp, *dev, *i3_isp = NULL, *isp0 = NULL;
     DeviceState *vif = NULL;
     DeviceState *i6e_vif[2] = { NULL };
+    const char *sensor1 = sms->sensor ? sms->sensor : c->default_sensor;
     const char *sensor2 = sms_sensor2(machine);
     bool nand, one_uhc;
     const SsSniForm *sni;
@@ -1695,8 +1696,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                         SS_DRAM_WINDOW) / MiB);
         exit(1);
     }
-    if (sensor2 && (c->die != SS_DIE_INFINITY6E || !sms->sensor ||
-                    !strcmp(sms->sensor, "none"))) {
+    if (sensor2 && (c->die != SS_DIE_INFINITY6E || !sensor1 ||
+                    !strcmp(sensor1, "none"))) {
         error_report("sigmastar: sensor2= is infinity6e's, next to sensor=");
         exit(1);
     }
@@ -2719,12 +2720,13 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             vif = frame_or;
         } else {
             DeviceState *irq_or = qdev_new(TYPE_OR_IRQ);
+            const int channels = c->die == SS_DIE_INFINITY6E ? 2 : 1;
 
-            qdev_prop_set_uint16(irq_or, "num-lines", 2);
+            qdev_prop_set_uint16(irq_or, "num-lines", channels);
             qdev_realize_and_unref(irq_or, NULL, &error_fatal);
             qdev_connect_gpio_out(irq_or, 0, ss_spi(gic, intc, SS_SPI_VIF));
             /* the driver's physical channels 0 and 1; 1 is a second sensor's */
-            for (n = 0; n < 2; n++) {
+            for (n = 0; n < channels; n++) {
                 dev = qdev_new("sstar-vif");
                 qdev_prop_set_bit(dev, "i6e", true);
                 qdev_prop_set_uint32(dev, "fps", 30);
@@ -2734,7 +2736,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                              &error_fatal);
                     qdev_prop_set_uint32(dev, "channel", n);
                     /* gc2053_MIPI_master.ko pCus_SetFPS: VTS = 33750 / fps */
-                    if (sensor2 && !strcmp(sensor2, "gc2053")) {
+                    if (sensor2 && !strcmp(n ? sensor2 : sensor1, "gc2053")) {
                         qdev_prop_set_uint32(dev, "line-hz", 33750);
                     }
                     i6e_vif[n] = dev;
@@ -2897,7 +2899,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         bool ifl = c->die == SS_DIE_IFLIEGEN;
         bool shared = (ss_gicv3(c) && c->die != SS_DIE_MERCURY6) ||
                       ifl;                      /* the OR gate */
-        const char *sensor = sms->sensor ? sms->sensor : c->default_sensor;
+        const char *sensor = sensor1;
         bool stitched;
         I2CBus *bus[3];
 

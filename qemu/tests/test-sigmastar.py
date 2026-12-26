@@ -4136,6 +4136,31 @@ def test_i6e_two_sensors(qemu, tmp):
         check('sensor2= refused: %s' % why,
               (r.returncode, 'sensor2=' in r.stderr), (1, True))
 
+    def vif_frames(qt, chan, bank=0x1304):
+        """a VIF channel's frame starts in a second"""
+        v, got = riu(bank, chan * 0x40), 0
+        qt.writew(v + 0x0B * 4, 0xFFFE)
+        qt.writew(v, 0x8000)
+        for _ in range(200):
+            qt.writew(v + 0x0D * 4, 0xFF)
+            qt.step(5 * 1000000)
+            got += qt.readw(v + 0x0E * 4) & 1
+        return got
+    # the first sensor left to the machine: an IMX415, with its own timing
+    qt = QTest(qemu, 'ssc30kq,sensor2=gc2053,flash-file=' + path, [])
+    try:
+        check('sensor2= next to the default sensor: that one at 30 fps',
+              29 <= vif_frames(qt, 0) <= 31, True)
+    finally:
+        qt.close()
+    for args, chans in (('ssc335', 1), ('ssc30kq', 2)):
+        qt = QTest(qemu, args + ',flash-file=' + path, [])
+        try:
+            check('%s: VIF channels with a frame clock' % args,
+                  sum(vif_frames(qt, n) > 0 for n in (0, 1)), chans)
+        finally:
+            qt.close()
+
     qt = QTest(qemu, 'ssc30kq,sensor=gc2053,sensor2=gc2053,flash-file=' + path,
                [])
     try:

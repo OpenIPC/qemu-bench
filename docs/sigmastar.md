@@ -595,8 +595,9 @@ where the page answers and nothing gets out.
 
 Limits:
 
-- The raw frames in memory are not written: the scene is painted where the ISP
-  writes, the same light for both sensors.
+- The raw frames in memory are not written. Each sensor has its own view of the
+  one test scene, the two overlapping as the LDC expects, painted where the ISP
+  writes and lit by the first sensor's exposure.
 - Bit 15 of the ISP's second group is taken for "nothing in the ISP", and a frame
   is given 8 ms there. Neither is confirmed on a camera.
 - The 4G modem, night mode and the detection were not tried.

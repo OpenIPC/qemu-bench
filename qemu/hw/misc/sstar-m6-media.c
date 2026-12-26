@@ -630,6 +630,8 @@ static void scl_class_init(ObjectClass *oc, const void *data)
  * reg 0x55 the stride; the outputs are the ports sstar-i6e-scl draws, on
  * with bit 15 of their control instead of bit 6; crops in bank 0x1219.
  * Bank 0x1211 reg 0x5D bit 1 starts it, and its end is CMDQ event 0x0008.
+ * The bit is a level: each job sets it and, at its end, clears it itself (the
+ * register = 0, mask 3), so its rise is the start.
  */
 #define TYPE_SSTAR_I6E_MSCL "sstar-i6e-mscl"
 OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eMsclState, SSTAR_I6E_MSCL)
