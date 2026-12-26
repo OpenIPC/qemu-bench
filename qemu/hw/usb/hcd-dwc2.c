@@ -862,6 +862,38 @@ static void dwc2_id_arm(DWC2State *s)
 }
 
 /*
+ * no-vbus-valid: a PHY that never reports VBUS valid. 100 ms after the port
+ * is powered the core drops the power itself and latches "overcurrent
+ * changed", overcurrent active never set. Measured on an XM8536D (HPRT0
+ * 0x21403, then 0x20422), where GOTGCTL's VBUS-valid override, bits 2 and 3,
+ * keeps the port up (OpenIPC/openxiongmai#119).
+ *
+ * That the core only looks at VBUS with HNP or SRP enabled in GUSBCFG is
+ * inferred, not measured: the vendor's dwc2.ko works on an XM535D1 where
+ * open_dwc2 does not (OpenIPC/firmware#3377) and sets no override. On an
+ * OTG core its writes up to enumeration differ in those two bits, the DMA
+ * burst and HFIR's reload bit; only the two bits concern VBUS.
+ */
+#define DWC2_VBUS_TIMEOUT_MS    100
+#define GOTGCTL_VBVALID_OV      (BIT(2) | BIT(3))   /* enable, value */
+
+static void dwc2_vbus_timeout(void *opaque)
+{
+    DWC2State *s = opaque;
+
+    if (!(s->hprt0 & HPRT0_PWR) ||
+        (s->gotgctl & GOTGCTL_VBVALID_OV) == GOTGCTL_VBVALID_OV ||
+        !(s->gusbcfg & (GUSBCFG_HNPCAP | GUSBCFG_SRPCAP))) {
+        return;
+    }
+    dwc2_bus_stop(s);
+    s->hprt0 &= ~(HPRT0_PWR | HPRT0_CONNSTS | HPRT0_ENA | HPRT0_RST |
+                  HPRT0_SUSP | HPRT0_RES);
+    s->hprt0 |= HPRT0_OVRCURRCHG;
+    dwc2_raise_global_irq(s, GINTSTS_PRTINT);
+}
+
+/*
  * Core soft reset (GRSTCTL.CSftRst): the channels halt and the host port's
  * state machine starts over, so port reset, enable and suspend clear and a
  * device still on the port is detected anew (Connect Detected).  U-Boot's
@@ -1207,6 +1239,15 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
 
     *mmio = val;
 
+    if (addr == HPRT0 && s->no_vbus_valid) {
+        if (!(val & HPRT0_PWR)) {
+            timer_del(s->vbus_timer);
+        } else if (!(old & HPRT0_PWR)) {
+            timer_mod(s->vbus_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                      DWC2_VBUS_TIMEOUT_MS * SCALE_MS);
+        }
+    }
+
     if (iflg > 0) {
         trace_usb_dwc2_hreg0_action("enable PRTINT");
         dwc2_raise_global_irq(s, GINTSTS_PRTINT);
@@ -1500,6 +1541,7 @@ static void dwc2_reset_enter(Object *obj, ResetType type)
 
     timer_del(s->frame_timer);
     timer_del(s->id_timer);
+    timer_del(s->vbus_timer);
     s->id_reported = false;
     qemu_bh_cancel(s->async_bh);
 
@@ -1611,7 +1653,8 @@ static void dwc2_reset_exit(Object *obj, ResetType type)
         c->parent_phases.exit(obj, type);
     }
 
-    s->hprt0 = HPRT0_PWR;
+    /* with no-vbus-valid the guest's own power-on must start the timeout */
+    s->hprt0 = s->no_vbus_valid ? 0 : HPRT0_PWR;
     if (s->uport.dev && s->uport.dev->attached) {
         usb_attach(&s->uport);
         usb_device_reset(s->uport.dev);
@@ -1660,6 +1703,7 @@ static void dwc2_realize(DeviceState *dev, Error **errp)
     s->fi = USB_FRMINTVL - 1;
     s->eof_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dwc2_frame_boundary, s);
     s->frame_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dwc2_work_timer, s);
+    s->vbus_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dwc2_vbus_timeout, s);
     s->id_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, dwc2_id_debounced, s);
     s->async_bh = qemu_bh_new_guarded(dwc2_work_bh, s,
                                       &dev->mem_reentrancy_guard);
@@ -1754,6 +1798,22 @@ static const VMStateDescription vmstate_dwc2_otg_a_device = {
     }
 };
 
+static bool dwc2_no_vbus_valid_needed(void *opaque)
+{
+    return ((DWC2State *)opaque)->no_vbus_valid;
+}
+
+static const VMStateDescription vmstate_dwc2_no_vbus_valid = {
+    .name = "dwc2/no-vbus-valid",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = dwc2_no_vbus_valid_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER_PTR(vbus_timer, DWC2State),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 const VMStateDescription vmstate_dwc2_state = {
     .name = "dwc2",
     .version_id = 1,
@@ -1790,6 +1850,7 @@ const VMStateDescription vmstate_dwc2_state = {
     .subsections = (const VMStateDescription * const []) {
         &vmstate_dwc2_more_channels,
         &vmstate_dwc2_otg_a_device,
+        &vmstate_dwc2_no_vbus_valid,
         NULL
     }
 };
@@ -1802,6 +1863,8 @@ static const Property dwc2_usb_properties[] = {
     DEFINE_PROP_UINT32("ghwcfg4", DWC2State, cfg_ghwcfg4, 0),
     DEFINE_PROP_UINT32("hptxfsiz", DWC2State, cfg_hptxfsiz, 0),
     DEFINE_PROP_BOOL("otg-a-device", DWC2State, otg_a_device, false),
+    /* a PHY that never reports VBUS valid: see dwc2_vbus_timeout() */
+    DEFINE_PROP_BOOL("no-vbus-valid", DWC2State, no_vbus_valid, false),
     DEFINE_PROP_UINT32("host-channels", DWC2State, num_chan, 8),
 };
 

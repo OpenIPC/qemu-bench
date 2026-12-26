@@ -20,11 +20,20 @@
 #                     (pad 96) enumerate the dongle.  --wlandev NAME with an
 #                     image that has a profile (firmware#2316) runs the full
 #                     check instead.
+#   --soc xm535d1     the X6E-WEQ's profile (atbm603x-xm535d1-x6e-weq) with
+#                     its ATBM6012B-X, the same full check.
+#                     --no-vbus-valid adds the fault of OpenIPC/firmware#3377:
+#                     an OTG core (GHWCFG2 op mode 0, assumed: not read from
+#                     a chip) whose PHY never reports VBUS valid.  The
+#                     release's open_dwc2 / open_xm_usb0 must then survive
+#                     it; --usb vendor takes them out of the image, so the
+#                     profile falls back to the vendor's dwc2 / xm_usb0.
 #
 # No login and no claim: one init script is added to a copy of the root
 # (as in test-ingenic-eth-reboot.sh) and reports on the console.
 #
-#   bash qemu-boot/test-xm-usb-wifi.sh [--soc xm530v200|xm530]
+#   bash qemu-boot/test-xm-usb-wifi.sh [--soc xm530v200|xm530|xm535d1]
+#       [--usb open|vendor] [--no-vbus-valid]
 #       [--kernel uImage] [--rootfs rootfs.squashfs] [--wlandev NAME]
 #       [--qemu PATH] [--dir qemu-boot] [--timeout 300] [--keep DIR]
 set -euo pipefail
@@ -35,6 +44,8 @@ DIR=qemu-boot
 KERNEL=
 ROOTFS=
 WLANDEV=
+USB=open
+NOVBUS=
 TIMEOUT=300
 KEEP=
 PSK=openipc-twin
@@ -44,6 +55,8 @@ while [ $# -gt 0 ]; do
         --kernel) KERNEL=$2; shift 2 ;;
         --rootfs) ROOTFS=$2; shift 2 ;;
         --wlandev) WLANDEV=$2; shift 2 ;;
+        --usb) USB=$2; shift 2 ;;
+        --no-vbus-valid) NOVBUS=1; shift ;;
         --qemu) QEMU=$2; shift 2 ;;
         --dir) DIR=$2; shift 2 ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
@@ -51,14 +64,26 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
+SMP=2 USBID=007a:8888 DONGLE=
 case $SOC in
     xm530v200)
         MACHINE=xm530v200; MEM=63M; RAM=128M
         WLANDEV=${WLANDEV:-atbm603x-xm530v200-x2-wq2} ;;
     xm530)
         MACHINE=xm550; MEM=32M; RAM=128M ;;
-    *) echo "--soc is xm530v200 or xm530" >&2; exit 2 ;;
+    xm535d1)
+        MACHINE=xm535; MEM=32M; RAM=64M; SMP=1; USBID=007a:888b
+        DONGLE=,pid=0x888b,chip-version=0x4a
+        WLANDEV=${WLANDEV:-atbm603x-xm535d1-x6e-weq} ;;
+    *) echo "--soc is xm530v200, xm530 or xm535d1" >&2; exit 2 ;;
 esac
+case $USB in
+    open|vendor) ;;
+    *) echo "--usb is open or vendor" >&2; exit 2 ;;
+esac
+FAULT=()
+[ -n "$NOVBUS" ] && FAULT=(-global dwc2-usb.no-vbus-valid=on
+    -global dwc2-usb.ghwcfg2=0x250dc050)
 KERNEL=${KERNEL:-$DIR/uImage.$SOC}
 ROOTFS=${ROOTFS:-$DIR/rootfs.squashfs.$SOC}
 for f in "$KERNEL" "$ROOTFS"; do
@@ -78,6 +103,8 @@ cleanup() {
 trap cleanup EXIT
 
 unsquashfs -q -n -d "$WORK/root" "$ROOTFS" > /dev/null
+[ "$USB" = vendor ] &&
+    find "$WORK/root/lib/modules" \( -name open_dwc2.ko -o -name open_xm_usb0.ko \) -delete
 cat > "$WORK/root/etc/init.d/S99zqemuwifi" <<'EOF'
 #!/bin/sh
 # qemu-boot/test-xm-usb-wifi.sh: report what S40network made of the dongle.
@@ -142,10 +169,11 @@ dd if="$WORK/rootfs.sqfs" of="$WORK/flash.bin" bs=1k seek=$((256 + 64 + 2048)) \
     conv=notrunc status=none
 MTD="xm_sfc:256k(boot),64k(env),2048k(kernel),${KB}k(rootfs),-(rootfs_data)"
 
-timeout "$TIMEOUT" "$QEMU" -M "$MACHINE,flash-file=$WORK/flash.bin" -smp 2 \
+timeout "$TIMEOUT" "$QEMU" -M "$MACHINE,flash-file=$WORK/flash.bin" -smp $SMP \
     -m $RAM -kernel "$KERNEL" -nic none \
     -netdev user,id=w,net=10.0.2.0/24,host=10.0.2.2 \
-    -device atbm-wifi,bus=usb-bus.0,port=1,netdev=w,ssid=OpenIPC,psk=$PSK,trace=on \
+    -device atbm-wifi,bus=usb-bus.0,port=1,netdev=w,ssid=OpenIPC,psk=$PSK,trace=on$DONGLE \
+    "${FAULT[@]}" \
     -append "mem=$MEM console=ttyAMA0,115200 root=/dev/mtdblock3 rootfstype=squashfs init=/init mtdparts=$MTD" \
     -display none -monitor none -serial "file:$WORK/console.log" \
     -d guest_errors -D "$WORK/qemu.log" < /dev/null &
@@ -163,13 +191,13 @@ C=$WORK/console.log
 fail=0
 pass() { echo "  PASS: $1"; }
 bad() { echo "  FAIL: $1"; fail=1; }
-echo "$SOC on -M $MACHINE, atbm-wifi${WLANDEV:+, wlandev=$WLANDEV}:"
+echo "$SOC on -M $MACHINE, atbm-wifi${WLANDEV:+, wlandev=$WLANDEV}, $USB USB host modules${NOVBUS:+, no VBUS valid}:"
 # what the profile could not load; none on a good image, and an empty grep
 # must not end the script under errexit / pipefail
 grep -a 'not found in modules.dep' "$C" | sort -u | sed 's/^/    /' || true
 grep -aq 'QEMU-WIFI: done' "$C" && pass "the report ran" || bad "no report"
-grep -aq 'QEMU-WIFI: usb 007a:8888' "$C" && pass "the dongle enumerated" ||
-    bad "no 007a:8888 on the USB bus"
+grep -aq "QEMU-WIFI: usb $USBID" "$C" && pass "the dongle enumerated" ||
+    bad "no $USBID on the USB bus"
 if [ -n "$WLANDEV" ]; then
     grep -aq 'EAPOL message 4 ok' "$WORK/qemu.log" &&
         pass "access point: WPA2 handshake completed" ||

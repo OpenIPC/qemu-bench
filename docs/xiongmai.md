@@ -539,7 +539,7 @@ stock X6C-WEQ firmware's `6012B_x.ko` loads its firmware into a
 `psk=`-configured dongle and runs its WSM exchange as before; Sofia does
 not scan without provisioning (above).
 
-`qemu-boot/test-xm-usb-wifi.sh --soc xm530v200|xm530` takes the release
+`qemu-boot/test-xm-usb-wifi.sh --soc xm530v200|xm530|xm535d1` takes the release
 bundle instead (`fetch-openipc-lite.sh`) and brings Wi-Fi up the way a
 camera does: the U-Boot environment (written at 0x40000 with its CRC, as
 OpenIPC's `fw_printenv` scans for it) names the profile and the network
@@ -553,6 +553,25 @@ so every `modprobe` in the profile failed). `xm530` boots on `-M xm550`,
 whose release has no ATBM driver: there it checks that `dwc_otg` and
 `wifi_pdn value=96` enumerate the dongle, or runs the full check with
 `--wlandev` on an image that has a profile (firmware#2316).
+`xm535d1` runs the X6E-WEQ's profile with its ATBM6012B-X.
+
+**A PHY without VBUS valid** (`-global dwc2-usb.no-vbus-valid=on`, off by
+default). On an XM8536D and an XM8536E the PHY never reports VBUS valid:
+100 ms after the port is powered the core drops the power and latches
+"overcurrent changed", and `dwc2` logs `Overcurrent change detected`
+(OpenIPC/openxiongmai#119, #139). An XM535D1 with `open_dwc2` logs the same,
+and the vendor's `dwc2.ko` works there (OpenIPC/firmware#3377). The default
+core hides this: VBUS is always valid, and its GHWCFG2 (0x250dc056) is a
+host without OTG, so `open_dwc2` leaves HNP and SRP off. With
+`-global dwc2-usb.ghwcfg2=0x250dc050` it turns them on, as the vendor's
+module never does. Two parts of this are inferred from the report, not read
+from a chip: that GHWCFG2 value, and that the core only looks at VBUS with
+HNP or SRP on. GOTGCTL's VBUS-valid override (bits 2 and 3) keeps the port
+up either way. The hub driver powers the port again after each drop, so the
+message repeats in the guest; how often a board logs it was not compared.
+`test-xm-usb-wifi.sh --soc xm535d1 --no-vbus-valid` runs the release on it
+(`--usb vendor` for the vendor's modules), `qemu/tests/test-xm-dwc2-vbus.py`
+the registers alone.
 
 Not modelled: WPA3-SAE and 802.1X (the guests' `wpa_supplicant` has
 neither; see `docs/ingenic.md`) and XM533's SDIO SSV6158. The ATBM6132CU

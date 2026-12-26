@@ -178,6 +178,8 @@ struct DWC2State {
     bool otg_a_device;      /* the ID pin grounded: an A-device, host */
     QEMUTimer *id_timer;    /* the core's ID debounce */
     bool id_reported;       /* ConIDStsChng raised since power-on */
+    bool no_vbus_valid;     /* the PHY never reports VBUS valid */
+    QEMUTimer *vbus_timer;  /* port power on to the core dropping it */
     uint8_t *usb_buf_hi;    /* &usb_buf[DWC2_NB_CHAN_V1]: migration */
     uint16_t frame_number;
     uint16_t fi;

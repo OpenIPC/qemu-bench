@@ -425,6 +425,12 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm510-gpio.py']
         run: python3 qemu/tests/test-xm510-gpio.py
 
+      # The V200 series' USB host on a PHY that never reports VBUS valid:
+      # the core drops the port power after 100 ms (OpenIPC/firmware#3377).
+      - name: DWC2 port without VBUS valid (dwc2-usb)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-dwc2-vbus.py']
+        run: python3 qemu/tests/test-xm-dwc2-vbus.py
+
       # The XM510/XM530 watchdog: SP805 identity, so Linux's sp805_wdt
       # binds; fed it stays armed, unfed it resets the machine.
       - name: XM SP805 watchdog (arm-sp805)
@@ -1770,15 +1776,25 @@ jobs:
   # end to end -- the regression test for OpenIPC/firmware#2854, whose
   # modules.dep left every modprobe in it failing; xm530 on -M xm550 has no
   # driver in the release, so it checks the vendor USB path enumerates.
+  # xm535d1 runs its profile twice: as shipped, and with the vendor's USB
+  # host modules on a PHY that never reports VBUS valid, which they survive.
+  # The release's open modules do not yet (OpenIPC/firmware#3377): once a
+  # release has the fix, that row should drop its `--usb vendor`.
   wifi-xiongmai:
-    name: USB Wi-Fi ${{ matrix.soc }}
+    name: USB Wi-Fi ${{ matrix.soc }}${{ matrix.tag }}
     needs: [select, build]
     if: fromJSON(needs.select.outputs.jobs)['wifi-xiongmai']
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        soc: [xm530v200, xm530]
+        include:
+          - soc: xm530v200
+          - soc: xm530
+          - soc: xm535d1
+          - soc: xm535d1
+            tag: -no-vbus-valid
+            args: --usb vendor --no-vbus-valid
     steps:
       - uses: actions/checkout@v4
 
@@ -1803,15 +1819,15 @@ jobs:
       - name: Wi-Fi through S40network
         timeout-minutes: 8
         run: |
-          bash qemu-boot/test-xm-usb-wifi.sh --soc ${{ matrix.soc }} \
-            --timeout 300 --keep "$RUNNER_TEMP/wifi-${{ matrix.soc }}"
+          bash qemu-boot/test-xm-usb-wifi.sh --soc ${{ matrix.soc }} ${{ matrix.args }} \
+            --timeout 300 --keep "$RUNNER_TEMP/wifi-${{ matrix.soc }}${{ matrix.tag }}"
 
       - name: Upload logs
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: wifi-${{ matrix.soc }}-logs
-          path: ${{ runner.temp }}/wifi-${{ matrix.soc }}
+          name: wifi-${{ matrix.soc }}${{ matrix.tag }}-logs
+          path: ${{ runner.temp }}/wifi-${{ matrix.soc }}${{ matrix.tag }}
 
   boot-novatek-recovery:
     name: Novatek recovery ${{ matrix.soc }} (defib, mask ROM UART and Ethernet)
