@@ -1534,8 +1534,13 @@ recent x86 core (`sleep=on`: about 6).
   `MI_SYS_IMPL_FlushInputPortTasks`.
 - **CMDQ.** Eight engines, banks `0x1120` and `0x1123`-`0x1129`
   (`mhal` `gHalRegCmdCtlBase`); engines 4-7 interrupt on SPI 119
-  (`INT_IRQ_CMDQ_1`, `sstar-cmdq` `irq-split`). A wait for the JPE's
-  event (`0x0020`, `wait-events`) stops the engine until the JPE's frame
+  (`INT_IRQ_CMDQ_1`, `sstar-cmdq` `irq-split`). `mhal.ko`'s
+  `gstCmd0TrigEvt` names the events: `0x0001` ISP_TRIG, `0x0002` ISP_VSYNC,
+  `0x0020` JPE_TRIG, `0x0400` / `0x0800` / `0x1000` / `0x2000` WDMA 0 to 3
+  done. `wait-events` has the two the model stops at, the others are run
+  past. WDMA_0_DONE is the realtime scaler's: `mi_scl` queues several frames'
+  jobs at once, each with its buffers, and each waits there for its frame.
+  A wait for the JPE's event stops the engine until the JPE's frame
   done (`sstar-i3-jpe` `cmdq-event`); a write of event bits to the
   engine's reg `0x54` drops those already raised. The JPEG driver queues
   that wait before the writes that end its job, so the engine reads busy
