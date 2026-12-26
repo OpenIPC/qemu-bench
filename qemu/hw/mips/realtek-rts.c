@@ -96,7 +96,13 @@ static void rts3903_machine_init(MachineClass *mc)
 {
     mc->desc = "Realtek RTS3903 (RLX4181/Taroko, WIP)";
     mc->init = rts3903_init;
-    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("24Kc"); /* WIP: placeholder until RLX4181 CPU is wired */
+    /*
+     * WIP: should become "rlx4181" after porting the Lexra CPU patch to
+     * QEMU 10.2 (see docs/rts3903/reference-rlx4181-qemu-8.2.2.patch).
+     * 24Kc is a temporary placeholder (MIPS32r2) and is NOT ABI-compatible
+     * with the RTS3903 vendor kernel/userland.
+     */
+    mc->default_cpu_type = MIPS_CPU_TYPE_NAME("24Kc");
     mc->default_ram_id = "rts3903.ddr";
     mc->default_ram_size = RTS3903_RAM_DEFAULT;
 }

@@ -1,0 +1,87 @@
+From: WIP (ported from lostallmymoney/lexra_rlx4181_qemu_8.2.2_project)
+Subject: [WIP] target/mips: add Lexra RLX4181 CPU (for RTS3903 bring-up)
+
+Ported/adapted from the QEMU 8.2.2 RLX4181 reference patch. UNTESTED on
+QEMU 10.2.0; apply manually and fix rejects. Only the minimal CPU identity /
+ASID / LOPI pieces are included; mflxc0/mtlxc0 and translate quirks still
+need to be ported from docs/rts3903/reference-rlx4181-qemu-8.2.2.patch.
+
+---
+ target/mips/cpu-defs.c.inc | 48 ++++++++++++++++++++++++++++++++++++++
+ target/mips/cpu.c          | 13 ++++++++++
+ target/mips/cpu.h          |  2 ++
+ hw/mips/mips_int.c         | 56 ++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 119 insertions(+)
+
+diff --git a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+index 1111111..2222222 100644
+--- a/target/mips/cpu-defs.c.inc
++++ b/target/mips/cpu-defs.c.inc
+@@ -76,6 +76,54 @@ const mips_def_t mips_defs[] =
+         .insn_flags = CPU_MIPS32R1,
+         .mmu_type = MMU_TYPE_R4000,
+     },
++    {
++        /*
++         * Lexra RLX4181 (Realtek RTL8196E/RTS39xx core class).
++         * PRid from vendor kernel (PRID_IMP_RLX4181 = 0xcd00, Lexra
++         * company field 0x0b). No FPU (Config1.FP = 0). MIPS16 present.
++         *
++         * RTS3903 stock kernel reports: "cpu model: Taroko V0.2  FPU V0.1"
++         * / "system type: RLX Linux for IPCam Platform", PRId 0xdc02.
++         * This def is a starting point; PRid/mask may need adjustment.
++         */
++        .name = "rlx4181",
++        .CP0_PRid = 0x0000cd01,
++        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (15 << CP0C1_MMU) |
++                       (0 << CP0C1_IS) | (3 << CP0C1_IL) | (1 << CP0C1_IA) |
++                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA) |
++                       (0 << CP0C1_CA),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        /* All six KU/IE stack bits guest-writable (see reference patch). */
++        .CP0_Status_rw_bitmask = 0x1278FF3F,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16,
++        .mmu_type = MMU_TYPE_R4000,
++    },
+     {
+         .name = "4Km",
+         .CP0_PRid = 0x00018300,
+diff --git a/target/mips/cpu.c b/target/mips/cpu.c
+index 1111111..2222222 100644
+--- a/target/mips/cpu.c
++++ b/target/mips/cpu.c
+@@ -305,6 +305,19 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
+     env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
+             0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
++    if (strcmp(env->cpu_model->name, "rlx4181") == 0) {
++        /*
++         * RLX4181 keeps ASID in EntryHi bits [11:6] (ASID_MASK 0xfc0).
++         * The generic 0xff mask aliases contexts and breaks TLB matching.
++         */
++        env->CP0_EntryHi_ASID_mask = 0xfc0;
++        memset(env->CP0_LXReg, 0, sizeof(env->CP0_LXReg));
++    }
+     env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+     if (env->insn_flags & INSN_LOONGSON2F) {
+         /* Loongson-2F has those bits hardcoded to 1 */
+diff --git a/target/mips/cpu.h b/target/mips/cpu.h
+index 1111111..2222222 100644
+--- a/target/mips/cpu.h
++++ b/target/mips/cpu.h
+@@ -800,6 +800,8 @@ struct CPUArchState {
+     target_ulong CP0_EBase;
+     target_ulong CP0_EBaseWG_rw_bitmask;
+ #define CP0EBase_WG 11
++    /* Lexra LX coprocessor registers (RLX4181): EStatus/ECause/IntVec. */
++    uint32_t CP0_LXReg[32];
+     target_ulong CP0_CMGCRBase;
+ /*
+  * Note: We use 64bit for 64bit CPU. For 32bit CPU, we only use lower

@@ -53,3 +53,17 @@ Use `r-vhhi3ksf-backup.bin` (ipctool backup from a working twin camera): kernel 
   `qemu-system-mipsel -M rts3903 -m 64M -nographic -kernel <uImage|vmlinux> -drive if=mtd,file=flash16m.bin,format=raw -append "..."`
 - Once vendor kernel boots to shell, switch rootfs to OpenIPC (squashfs/overlay) built with Realtek RSDK 4.8.5 for mips32r1/uClibc.
 - Develop own OpenIPC-compatible Linux 3.10.27 kernel for RTS3903 (RLX4181/Taroko + RTS3903 platform drivers) as source becomes available.
+
+## QEMU 10.2 porting map (from reference 8.2.2 patch)
+
+Reference: `reference-rlx4181-qemu-8.2.2.patch` (RTL8196E / RLX4181).
+
+Key CPU pieces to port into qemu-bench's QEMU 10.2 base:
+- `target/mips/cpu-defs.c.inc` — add `rlx4181` CPU def (PRid 0x0000cd01, MIPS32R1+MIPS16, no FPU, Status_rw_bitmask keeps KU/IE stack bits [5:0] including bit 3).
+- `target/mips/cpu.c` — reset `CP0_LXReg[]`; force `CP0_EntryHi_ASID_mask=0xfc0` for RLX4181.
+- `target/mips/cpu.h` — add `CP0_LXReg[32]`, `lx_irq[8]`, `cpu_mips_lx_irq_init_cpu()`.
+- `hw/mips/mips_int.c` — add LOPI/ExtInt interrupt delivery for RLX4181 (LOPI lines reflected into ECause[23:16]).
+- `target/mips/tcg/translate.c` / helper files — mflxc0/mtlxc0, SLEEP, LOPI-related behavior, RLX4181-specific quirks.
+- `target/mips/tcg/sysemu/tlb_helper.c` — EntryHi ASID mask handling compatible with RLX4181.
+
+RTS3903-specific (new, not in reference patch): RTS quad-SPI NOR controller, UART base/IRQ map, timer/INTC, memory map for RTS3903 (different from RTL8196E).
