@@ -3464,6 +3464,25 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .xhci_slots         = 4,
     .xhci_intrs         = 1,
 
+    /* vendor/hi3519dv500.dtsi. Port 0 on SIP-K585K5 uses I2C3. */
+    .num_i2c            = 8,
+    .i2c_bases          = { 0x11060000, 0x11061000, 0x11062000, 0x11063000,
+                            0x11064000, 0x11065000, 0x11066000, 0x11067000 },
+    .media_gen          = 5,
+    .mipi_rx_base       = 0x173c0000,
+    .mipi_rx_irq        = 72,
+    .vi_cap_base        = 0x17400000,
+    .vi_cap_irq         = 73,
+    .vi_proc_base       = 0x17800000,
+    .vi_proc_irq        = 75,
+    .vpss_base          = 0x17900000,
+    .vpss_irq           = 77,
+    .vedu_base          = 0x17140000,
+    .vedu_irq           = 101,
+    .jpge_base          = 0x171c0000,
+    .jpge_irq           = 103,
+    .crg_rst_ack        = { 0x9b40, 0x9ec0, 0x6680 },
+
     .num_regbanks       = 12,
     .regbanks           = {
         /* GMAC's second resource, speed/duplex and interface selection. */
@@ -6955,6 +6974,9 @@ static void hisilicon_common_init(MachineState *machine,
 
         sysctl_dev = sysctl;
         qdev_prop_set_uint32(sysctl, "soc-id", c->soc_id);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_uint32(sysctl, "media-clock", c->arch_timer_freq);
+        }
         qdev_prop_set_bit(sysctl, "byte-layout-id", c->chipid_byte_layout);
         qdev_prop_set_uint8(sysctl, "chip-variant", c->chip_variant);
         qdev_prop_set_uint32(sysctl, "v1-chip-id-88", c->v1_chip_id_88);
@@ -7444,9 +7466,13 @@ static void hisilicon_common_init(MachineState *machine,
     }
 
     /* MIPI RX */
+    DeviceState *mipi = NULL;
     if (c->mipi_rx_base) {
-        DeviceState *mipi = qdev_new("hisi-mipi-rx");
+        mipi = qdev_new("hisi-mipi-rx");
         SysBusDevice *busdev = SYS_BUS_DEVICE(mipi);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(mipi, "dv500", true);
+        }
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->mipi_rx_base);
         sysbus_connect_irq(busdev, 0, pic[c->mipi_rx_irq]);
@@ -7465,6 +7491,9 @@ static void hisilicon_common_init(MachineState *machine,
     if (c->vedu_base) {
         DeviceState *vedu = qdev_new("hisi-vedu");
         SysBusDevice *busdev = SYS_BUS_DEVICE(vedu);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vedu, "dv500", true);
+        }
         if (c->vedu_gen || c->media_gen) {
             qdev_prop_set_uint8(vedu, "gen", c->vedu_gen ?: c->media_gen);
         }
@@ -7496,6 +7525,11 @@ static void hisilicon_common_init(MachineState *machine,
     DeviceState *scene = NULL;
     if (c->vi_cap_base || c->lotus_media || c->viu_irq) {
         scene = qdev_new("hisi-scene");
+        if (c == &hi3519dv500_soc) {
+            /* IMX585 starts at 2692 rows and +5.4 dB. Give the grey
+             * chart headroom at that integration time (units/row). */
+            object_property_set_uint(OBJECT(scene), "light", 8, &error_fatal);
+        }
         object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
         qdev_realize_and_unref(scene, NULL, &error_fatal);
     }
@@ -7517,6 +7551,10 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->media_gen) {
             qdev_prop_set_uint8(vi, "gen", c->media_gen);
         }
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vi, "dv500", true);
+            qdev_prop_set_uint32(vi, "media-clock", c->arch_timer_freq);
+        }
         object_property_set_link(OBJECT(vi), "scene", OBJECT(scene),
                                  &error_fatal);
         sysbus_realize_and_unref(busdev, &error_fatal);
@@ -7524,6 +7562,16 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_mmio_map(busdev, 1, c->vi_proc_base);
         sysbus_connect_irq(busdev, 0, pic[c->vi_cap_irq]);
         sysbus_connect_irq(busdev, 1, pic[c->vi_proc_irq]);
+        if (c == &hi3519dv500_soc) {
+            for (int i = 0; i < 2; i++) {
+                qdev_connect_gpio_out_named(mipi, "ready", i,
+                    qdev_get_gpio_in_named(vi, "rx-ready", i));
+            }
+            qdev_connect_gpio_out_named(vi, "timestamp", 0,
+                qdev_get_gpio_in_named(sysctl_dev, "vi-frame", 0));
+            qdev_connect_gpio_out_named(vi, "rx-frame", 0,
+                qdev_get_gpio_in_named(mipi, "frame", 0));
+        }
     }
 
     /* VPSS, the online pipeline's frame source */
@@ -7532,6 +7580,9 @@ static void hisilicon_common_init(MachineState *machine,
         SysBusDevice *busdev = SYS_BUS_DEVICE(vpss);
         if (c->media_gen) {
             qdev_prop_set_uint8(vpss, "gen", c->media_gen);
+        }
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vpss, "dv500", true);
         }
         if (scene) {
             object_property_set_link(OBJECT(vpss), "scene", OBJECT(scene),
@@ -7545,6 +7596,10 @@ static void hisilicon_common_init(MachineState *machine,
                 qdev_get_gpio_in_named(vpss, "vi-frame", 0));
             qdev_connect_gpio_out_named(vpss, "running", 0,
                 qdev_get_gpio_in_named(vi, "run", 0));
+            if (c == &hi3519dv500_soc) {
+                qdev_connect_gpio_out_named(vpss, "busy", 0,
+                    qdev_get_gpio_in_named(vi, "vpss-busy", 0));
+            }
         }
     }
 
@@ -8028,8 +8083,9 @@ static void hisilicon_common_init(MachineState *machine,
             DeviceState *sensor = qdev_new("hisi-imx122");
             qdev_realize_and_unref(sensor, ssi_bus, &error_fatal);
         } else if (sensor_name && c->num_i2c > 0 && i2c_devs[0]) {
+            unsigned bus = c == &hi3519dv500_soc ? 3 : 0;
             DeviceState *sensor = image_sensor_create(
-                I2C_BUS(qdev_get_child_bus(i2c_devs[0], "i2c")), sensor_name);
+                I2C_BUS(qdev_get_child_bus(i2c_devs[bus], "i2c")), sensor_name);
 
             if (viu && sensor) {
                 object_property_set_link(OBJECT(viu), "sensor",
