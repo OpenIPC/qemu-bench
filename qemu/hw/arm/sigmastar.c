@@ -1849,6 +1849,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     qdev_prop_set_bit(riu, "pm-gpio", ss_iford_gen(c) ||
                                       c->die == SS_DIE_MERCURY6 ||
                                       c->die == SS_DIE_INFINITY6E);
+    /* the same button on infinity6b0's PM_GPIO4 (an Anjoy MC-J10) */
+    qdev_prop_set_bit(riu, "i6b0-gpio", c->die == SS_DIE_INFINITY6B0);
     qdev_prop_set_bit(riu, "miu-bist", ss_i6(c) || c->die == SS_DIE_IFADO);
     qdev_prop_set_bit(riu, "fcie-ack", ss_i6(c) || c->sd_bank);
     qdev_prop_set_bit(riu, "miu-mmu", ss_iford_gen(c) ||
@@ -1879,6 +1881,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     } else if (c->die == SS_DIE_INFINITY6E) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x1018);
         qdev_prop_set_uint8(riu, "uuid-reg", 0x54);
+        qdev_prop_set_uint8(riu, "uuid-words", 3);
+    } else if (c->die == SS_DIE_INFINITY6B0) {
+        qdev_prop_set_uint16(riu, "uuid-bank", 0x0020);
+        qdev_prop_set_uint8(riu, "uuid-reg", 0x16);
         qdev_prop_set_uint8(riu, "uuid-words", 3);
     }
     if (!c->no_i2m_defaults) {
@@ -2683,7 +2689,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "irq-split", 4);
             qdev_prop_set_uint32(dev, "wait-events", 0x0020);
-        } else if (c->die == SS_DIE_INFINITY6E) {
+        } else if (c->die == SS_DIE_INFINITY6E ||
+                   c->die == SS_DIE_INFINITY6B0) {
             /* the scaler's frame done, between two jobs of mi_vpe */
             qdev_prop_set_uint32(dev, "wait-events", 0x0004);
         }
@@ -2730,6 +2737,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         qdev_prop_set_uint64(dev, "dram-size", machine->ram_size);
         qdev_prop_set_bit(dev, "i6-irq", true);
         qdev_prop_set_bit(dev, "mask-1c", c->die == SS_DIE_INFINITY6);
+        qdev_prop_set_bit(dev, "mask-both", c->die == SS_DIE_INFINITY6B0);
         if (c->die == SS_DIE_MERCURY6) {
             qdev_prop_set_uint32(dev, "cmdq-event", 0x0020);
         }
@@ -2763,6 +2771,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             dev = qdev_new("sstar-wave5");
             qdev_prop_set_bit(dev, "venc3", c->die == SS_DIE_MERCURY6);
             qdev_prop_set_bit(dev, "async", c->die == SS_DIE_INFINITY6E ||
+                                            c->die == SS_DIE_INFINITY6B0 ||
                                             c->die == SS_DIE_MERCURY6);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F345200);
@@ -3002,7 +3011,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             object_property_set_link(OBJECT(scl), "riu", OBJECT(riu),
                                      &error_fatal);
             qdev_prop_set_bit(scl, "m6", c->die == SS_DIE_MERCURY6);
-            qdev_prop_set_bit(scl, "ports", c->die == SS_DIE_INFINITY6E);
+            qdev_prop_set_bit(scl, "ports", c->die == SS_DIE_INFINITY6E ||
+                                            c->die == SS_DIE_INFINITY6B0);
+            qdev_prop_set_bit(scl, "short-ring", c->die == SS_DIE_INFINITY6B0);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(scl), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(scl), 0,
                             SSTAR_RIU_ADDR(c->die == SS_DIE_MERCURY6 ?
@@ -3019,10 +3030,12 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                    ss_spi(gic, intc, SS_SPI_M6_SCL_DMA));
             }
         }
-        if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_IFADO) {
+        if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_INFINITY6B0 ||
+            c->die == SS_DIE_IFADO) {
             DeviceState *divp = qdev_new("sstar-i6e-divp");
 
             qdev_prop_set_bit(divp, "ifado", c->die == SS_DIE_IFADO);
+            qdev_prop_set_bit(divp, "i6b0", c->die == SS_DIE_INFINITY6B0);
             object_property_set_link(OBJECT(divp), "riu", OBJECT(riu),
                                      &error_fatal);
             sysbus_realize_and_unref(SYS_BUS_DEVICE(divp), &error_fatal);

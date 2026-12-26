@@ -55,6 +55,7 @@ struct SstarRiuState {
     bool mmu_any_held;
     uint16_t gpio_bank;         /* Ifado PADTOP GPIO: input levels */
     bool pm_gpio;               /* bank 0x003F's PM pads in that format */
+    bool i6b0_gpio;             /* infinity6b0's PADTOP and PM pads */
     uint64_t uuid;              /* the die's unique ID, in its fuses */
     uint16_t uuid_bank;         /* their bank */
     uint8_t uuid_reg;           /* the low word's register */

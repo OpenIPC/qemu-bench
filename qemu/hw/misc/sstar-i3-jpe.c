@@ -50,6 +50,9 @@
  * The infinity6 family drives the same engine (mhal.ko _EncFire, _IsrFunc)
  * with the interrupt mask at 0x22 ("i6-irq"); 0x1D and 0x1E stay.  infinity6
  * proper keeps it at 0x1C ("mask-1c": ssc325's mhal.ko writes only that).
+ * infinity6b0 has drivers of both kinds, an Anjoy MC-J10's writing 0x1C and
+ * OpenIPC's ssc337 0x22, and neither touches the other's: with "mask-both"
+ * either register lets the interrupt out [inferred from the two drivers].
  *
  * infinity6e's driver also keeps a 256-byte block it clears per picture and
  * sets at 0x52 (low) and 0x53 [10:0] (high) in 16-byte units, 0x53 bit 15
@@ -158,18 +161,22 @@ struct SstarI3JpeState {
     bool trace;
     bool i6_irq;
     bool mask_1c;               /* infinity6: the mask stays at 0x1C */
+    bool mask_both;             /* infinity6b0: 0x1C or 0x22 unmasks */
     uint16_t fired[4];          /* the source, as the frame was started */
 };
 
 /* infinity6 itself keeps infinity3's mask; its successors moved it */
-static int jpe_mask_reg(SstarI3JpeState *s)
+static uint16_t jpe_irq_mask(SstarI3JpeState *s)
 {
-    return s->i6_irq && !s->mask_1c ? R_IRQ_MASK_I6 : R_IRQ_MASK;
+    if (s->mask_both) {
+        return s->regs[R_IRQ_MASK] & s->regs[R_IRQ_MASK_I6];
+    }
+    return s->regs[s->i6_irq && !s->mask_1c ? R_IRQ_MASK_I6 : R_IRQ_MASK];
 }
 
 static void jpe_update(SstarI3JpeState *s)
 {
-    qemu_set_irq(s->irq, !!(s->raw & ~s->regs[jpe_mask_reg(s)] & 0xFF));
+    qemu_set_irq(s->irq, !!(s->raw & ~jpe_irq_mask(s) & 0xFF));
 }
 
 /* The high half of a 4-byte-unit address: wider on infinity6 */
@@ -493,7 +500,7 @@ static uint64_t jpe_read(void *opaque, hwaddr off, unsigned size)
     }
     switch (reg) {
     case R_IRQ_STATUS:
-        v = s->raw & ~s->regs[jpe_mask_reg(s)] & 0xFF;
+        v = s->raw & ~jpe_irq_mask(s) & 0xFF;
         break;
     case R_WPTR_LO:
     case R_WPTR_HI:
@@ -612,7 +619,12 @@ static void sstar_i3_jpe_reset(DeviceState *dev)
     memset(s->qtab, 0, sizeof(s->qtab));
     memset(s->obuf, 0, sizeof(s->obuf));
     s->regs[R_CTRL] = CTRL_RSTZ;
-    s->regs[jpe_mask_reg(s)] = 0xFF;
+    if (s->mask_both || !s->i6_irq || s->mask_1c) {
+        s->regs[R_IRQ_MASK] = 0xFF;
+    }
+    if (s->mask_both || (s->i6_irq && !s->mask_1c)) {
+        s->regs[R_IRQ_MASK_I6] = 0xFF;
+    }
     s->raw = 0;
     timer_del(s->timer);
     qemu_set_irq(s->irq, 0);
@@ -634,6 +646,7 @@ static const Property sstar_i3_jpe_props[] = {
     DEFINE_PROP_BOOL("trace", SstarI3JpeState, trace, false),
     DEFINE_PROP_UINT32("cmdq-event", SstarI3JpeState, cmdq_event, 0),
     DEFINE_PROP_BOOL("mask-1c", SstarI3JpeState, mask_1c, false),
+    DEFINE_PROP_BOOL("mask-both", SstarI3JpeState, mask_both, false),
     DEFINE_PROP_BOOL("i6-irq", SstarI3JpeState, i6_irq, false),
 };
 

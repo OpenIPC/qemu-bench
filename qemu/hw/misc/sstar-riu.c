@@ -79,6 +79,23 @@ void sstar_riu_set(SstarRiuState *s, uint32_t bank, uint32_t reg,
     s->regs[(bank << 7) | (reg & 0x7F)] = val;
 }
 
+/* The registers of bank 0x000F that are pads on infinity6b0 */
+static bool sstar_i6b0_pm_pad(uint32_t reg)
+{
+    switch (reg) {
+    case 0x00 ... 0x04:     /* gpio 62-66: PM_GPIO0-4 */
+    case 0x07 ... 0x09:     /* 67-69 */
+    case 0x14:              /* 61 */
+    case 0x18 ... 0x1B:     /* 70-73 */
+    case 0x44 ... 0x45:     /* 74, 75 */
+    case 0x47:              /* 60 */
+    case 0x4A ... 0x4B:     /* 76, 77 */
+        return true;
+    default:
+        return false;
+    }
+}
+
 /*
  * What reads differently from what was written: status bits the boot
  * chain spins on and read-only straps, on banks no model claims.  The
@@ -252,9 +269,10 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
      * The SSC375 kernel's msys_read_uuid reads them at bank 0x0022
      * (0x1F0045F0), not at the 0x101F bank of the Ifliegen SDK's Ifado
      * header; Mercury6's at 0x101F ("uuid-bank"), Infinity6E's 48 bits at
-     * bank 0x1018 regs 0x54-0x56 (0x1F203150).  Vendor licences are
-     * signed for it, so it is the board's own, given as uuid=; unset, the
-     * fuses read as stored, zero.
+     * bank 0x1018 regs 0x54-0x56 (0x1F203150), infinity6b0's 48 at
+     * bank 0x0020 regs 0x16-0x18 (0x1F004058).  Vendor licences are signed
+     * for it, so it is the board's own, given as uuid=; unset, the fuses
+     * read as stored, zero.
      */
     if (s->uuid && s->smf_ack && bank == 0x0023 && reg == 0x7C) {
         v = s->uuid;
@@ -275,6 +293,17 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
         (s->pm_gpio && bank == 0x003F)) {  /* PM pads, the same format */
         v &= ~1;
         v |= (v & 0xC) ? 1 : (v >> 1) & 1;
+    }
+    /*
+     * infinity6b0's pads, from the gpio table of a stock camera's kernel:
+     * PADTOP (bank 0x103C) bit 0 the level read, bit 4 the level driven and
+     * bit 5 output disabled; PM (bank 0x000F) bit 2, bit 1 and bit 0.  An
+     * input reads high, as above.
+     */
+    if (s->i6b0_gpio && bank == 0x103C) {
+        v = (v & ~0x0001) | ((v & 0x0020) ? 1 : (v >> 4) & 1);
+    } else if (s->i6b0_gpio && bank == 0x000F && sstar_i6b0_pm_pad(reg)) {
+        v = (v & ~0x0004) | ((v & 0x0001) ? 0x0004 : (v & 0x0002) << 1);
     }
     /*
      * The SAR pads as GPIOs (gpio 81.., PAD_SAR_GPIO0..), in the PM SAR
@@ -842,6 +871,7 @@ static const Property sstar_riu_props[] = {
     DEFINE_PROP_UINT16("pad1-level", SstarRiuState, pad_level[1], 0),
     DEFINE_PROP_UINT16("gpio-bank", SstarRiuState, gpio_bank, 0),
     DEFINE_PROP_BOOL("pm-gpio", SstarRiuState, pm_gpio, false),
+    DEFINE_PROP_BOOL("i6b0-gpio", SstarRiuState, i6b0_gpio, false),
     DEFINE_PROP_UINT64("uuid", SstarRiuState, uuid, 0),
     DEFINE_PROP_UINT16("uuid-bank", SstarRiuState, uuid_bank, 0x0022),
     DEFINE_PROP_UINT8("uuid-reg", SstarRiuState, uuid_reg, 0x7C),
