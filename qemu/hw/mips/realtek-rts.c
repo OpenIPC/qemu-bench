@@ -23,7 +23,6 @@
 #include "hw/boards.h"
 #include "hw/char/serial-mm.h"
 #include "hw/loader.h"
-#include "hw/mips/bootloader.h"
 #include "hw/mips/realtek-rts.h"
 #include "hw/qdev-properties.h"
 #include "hw/ssi/ssi.h"
