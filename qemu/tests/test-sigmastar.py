@@ -4224,6 +4224,123 @@ def test_ssc30kq(qemu, tmp):
         qt.close()
 
 
+def test_ssc378de(qemu, tmp):
+    print('SSC378DE: die ID, pads, IPU, the MMU window and the SC850SL')
+    path = i6_image(tmp, 'i6c378.bin')
+    uuid = 0x0123456789ABCDEF
+    qt = QTest(qemu, 'ssc378de,sensor=sc850sl,uuid=0x%x,flash-file=%s' %
+               (uuid, path), [])
+    try:
+        # msys_read_uuid: phys 0x1F203FF0..0x1F203FFC, low word first
+        check('die ID, bank 0x101F regs 0x7C-0x7F',
+              sum(qt.readw(riu(0x101F, 0x7C + i)) << 16 * i
+                  for i in range(4)), uuid)
+
+        # the kernel's gpio table: every pad in bank 0x103E, PM ones too
+        button = riu(0x103E, 0x1F)
+        qt.writew(button, 4)
+        check('PAD_PM_GPIO4, the reset button, reads released',
+              qt.readw(button) & 1, 1)
+        for level in (0, 1):
+            qt.writew(button, level << 1)
+            check('a pad driven %d reads it' % level,
+                  qt.readw(button) & 1, level)
+
+        # Hal_Ipu_Trigger, then Hal_Ipu_GetIpuDoneIrqStat and its clear
+        ipu = 0x19000000
+        qt.writel(ipu + 0x70, 0xFFFFFFFE)
+        qt.writel(ipu + 0x0C, 0x20000000)
+        qt.writel(ipu + 0x10, 4)
+        check('IPU: idle', qt.readl(ipu + 0x6C) & 1, 0)
+        qt.writel(ipu + 0x24, 1)
+        qt.step(20 * 1000000)
+        check('IPU: a fired job is done', qt.readl(ipu + 0x6C) & 1, 1)
+        qt.writel(ipu + 0x74, 1)
+        check('IPU: and acknowledged', qt.readl(ipu + 0x6C) & 1, 0)
+
+        # the CPU's window on the MMU: 32 KiB pages, region 8 (MIU
+        # 0x40000000, CPU 0x60000000), as mi_sys sets it
+        mmu = riu(0x1659, 0)
+
+        def entry(n, page):
+            qt.writew(mmu + 0x03 * 4, page)
+            qt.writew(mmu + 0x02 * 4, 0x8000 | n)
+            qt.writew(mmu + 0x0A * 4, 3)
+        cpu, first, second = 0x60000000 + 5 * 0x8000 + 0x10, 0x200, 0x300
+        qt.writel(cpu, 0x11111111)
+        check('MMU off: nothing in the window', qt.readl(cpu), 0)
+        qt.writew(mmu + 0x05 * 4, 8)
+        qt.writew(mmu + 0x06 * 4, 0)
+        qt.writew(mmu, 1)
+        entry(5, first)
+        qt.writel(cpu, 0x22222222)
+        check('MMU: a write lands in the entry\'s page',
+              qt.readl(DRAM + first * 0x8000 + 0x10), 0x22222222)
+        entry(5, second)
+        qt.writel(cpu, 0x33333333)
+        check('MMU: remapped, in the new page',
+              [qt.readl(DRAM + p * 0x8000 + 0x10) for p in (first, second)],
+              [0x22222222, 0x33333333])
+        check('MMU: a page with no entry reads 0',
+              qt.readl(cpu + 0x8000), 0)
+        qt.writel(0x68000010, 0x44444444)
+        check('MMU: nothing past the region', qt.readl(0x68000010), 0)
+
+        i2c = 0x1F222A00
+
+        def start(*data):
+            qt.writew(i2c, 0)
+            qt.writeb(i2c + 0x01 * 4, 1)
+            for b in data:
+                qt.writew(i2c + 0x02 * 4, b)
+
+        def sensor(reg, val=None):
+            """one SC850SL register over MIIC1"""
+            start(0x30 << 1, reg >> 8, reg & 0xFF)
+            if val is not None:
+                qt.writew(i2c + 0x02 * 4, val)
+            else:
+                start(0x30 << 1 | 1)
+                qt.writew(i2c + 0x03 * 4, 0x0300)
+                val = qt.readw(i2c + 0x03 * 4) & 0xFF
+            qt.writeb(i2c + 0x01 * 4 + 1, 1)
+            return val
+        check('SC850SL: chip ID', sensor(0x3107) << 8 | sensor(0x3108),
+              0x9D1E)
+        check('SC850SL: a 2250-row frame',
+              sensor(0x320E) << 8 | sensor(0x320F), 2250)
+
+        scl, buf, w, h = riu(0x1253, 0), 0x600000, 640, 360
+        qt.writew(riu(0x1302, 0x28), 0)
+        qt.writew(riu(0x1302, 0), 1)
+
+        def mean(rows, coarse, fine):
+            """the mean Y of a frame at @rows of exposure, the gain as
+            pCus_SetAEGain writes it"""
+            for reg, v in ((0x3E00, rows >> 12), (0x3E01, rows >> 4 & 0xFF),
+                           (0x3E02, rows << 4 & 0xF0), (0x3E08, coarse),
+                           (0x3E09, fine), (0x3E06, 0), (0x3E07, 0x80)):
+                sensor(reg, v)
+            qt.step(200 * 1000000)
+            for reg, v in ((0x02, w // 16), (0x03, h), (0x05, w),
+                           (0x06, buf >> 4 & 0xFFFF), (0x07, buf >> 20)):
+                qt.writew(scl + reg * 4, v)
+            qt.writew(scl, 0x11)
+            r = qt.cmd('read 0x%x 0x%x' % (DRAM + buf, w * h))
+            y = bytes.fromhex(r.split()[1][2:])
+            return sum(y) / len(y)
+        dark = mean(100, 0x03, 0x40)
+        for what, args in (('rows', (400, 0x03, 0x40)),
+                           ('coarse gain', (100, 0x07, 0x40)),
+                           ('fine gain', (100, 0x03, 0x7F)),
+                           ('the HCG', (100, 0x23, 0x40))):
+            v = mean(*args)
+            check('SC850SL: more %s, a brighter picture (%.1f, %.1f)' %
+                  (what, dark, v), v > dark + 1, True)
+    finally:
+        qt.close()
+
+
 def test_i6e_two_sensors(qemu, tmp):
     print('infinity6e with two sensors: raw frames to memory, ISP, LDC and '
           'scaler from memory')
@@ -6301,6 +6418,80 @@ def test_i6c_jpe_queue(qemu, tmp):
         qt.close()
 
 
+def test_i6c_cmdq_frame(qemu, tmp):
+    print('infinity6c CMDQ: a scaler job takes a frame, not no time')
+    path = i6_image(tmp, 'i6cf.bin')
+    qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+    try:
+        e = riu(0x1120, 0)                          # engine 0, with its mux
+        isp, line, scl = riu(0x1302, 0), riu(0x1304, 0x60), riu(0x1210, 0x20)
+        target = riu(0x1033, 0x10)
+        word = (target - RIU) // 4
+        buf = 0x300000
+
+        def job(n, v):
+            """MI_SCL's end of a list: wait for the ISP, then for the ports"""
+            qt.write(DRAM + buf + n * 32, struct.pack(
+                '<8I', 0xFFFF & ~1, 0x20 << 24, 0xFFFF & ~2, 0x20 << 24,
+                v << 16 | 0xFFFF, 0x10 << 24 | word, 0, 0))
+            qt.writew(e + 0x09 * 4, buf + n * 32 + 32 >> 20)
+            qt.writew(e + 0x08 * 4, buf + n * 32 + 32 >> 4 & 0xFFFF)
+
+        for reg, v in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(e + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(e + (reg + 1) * 4, v >> 20)
+        qt.writew(e + 0x60 * 4, 0x0703)     # ISP0_GP_INT2, SC_LV_TRIG0
+        qt.writew(e + 4, 1)
+        job(0, 0x1111)
+        qt.step(1000000)
+        check('CMDQ: nothing to wait for while no frames come',
+              qt.readw(target), 0x1111)
+
+        qt.writew(isp + 0x28 * 4, 0xEFFF)           # HalIspIsr's frame start
+        qt.writew(line + 0x08, 0xFFFF)
+        qt.writew(line, 0xFFBF)                     # event 0x400: bit 6
+        qt.writew(scl + 4, 0x0400)
+        qt.writew(scl, 0x00FB)
+        job(1, 0x2222)
+        qt.step(20 * 1000000)
+        check('CMDQ: held in the middle of a frame', qt.readw(target), 0x1111)
+        qt.step(30 * 1000000)
+        check('CMDQ: on at its end', qt.readw(target), 0x2222)
+        check('ISP: idle in the status', qt.readw(line + 0x0C) & 0x40, 0x40)
+
+        qt.writew(line + 0x08, 0x0040)              # the scaler's is left
+        check('ISP: and cleared', qt.readw(line + 0x0C) & 0x40, 0)
+        job(2, 0x3333)
+        qt.step(10 * 1000000)
+        check('CMDQ: held by the ISP alone', qt.readw(target), 0x2222)
+        qt.step(40 * 1000000)
+        check('CMDQ: until the next frame', qt.readw(target), 0x3333)
+
+        qt.writew(scl + 4, 0x0400)                  # the ISP's is left
+        job(3, 0x4444)
+        qt.step(1000000)
+        check('CMDQ: held by the scaler alone', qt.readw(target), 0x3333)
+        qt.writew(isp + 0x28 * 4, 0xFFFF)
+        qt.step(100 * 1000000)
+        check('CMDQ: let go when the frames stop', qt.readw(target), 0x4444)
+
+        si = riu(0x1211, 0x40)
+        check('SCL: masked, no interrupt', intc_raw(qt, 20), 0)
+        check('SCL: the frame\'s start and end in the status',
+              qt.readw(si + 0x09 * 4) & 5, 5)
+        qt.writew(si + 0x03 * 4, 0xFEFA)            # as mi_scl leaves it
+        check('SCL: MS_IRQ 20, SPI 52, the DTS\'s vpe', intc_raw(qt, 20), 1)
+        qt.writew(si, 0x0001)
+        check('SCL: the end alone keeps it up', intc_raw(qt, 20), 1)
+        qt.writew(si, 0x0004)
+        check('SCL: cleared', intc_raw(qt, 20), 0)
+        qt.writew(isp + 0x28 * 4, 0xEFFF)
+        qt.step(50 * 1000000)
+        check('SCL: raised again by the next frame', intc_raw(qt, 20), 1)
+    finally:
+        qt.close()
+
+
 def test_i6c_mmu_miss(qemu, tmp):
     print('infinity6c: a page with no MMU entry takes nothing')
     path = i6_image(tmp, 'i6cm.bin')
@@ -6382,6 +6573,44 @@ def test_i6c_scl_unset(qemu, tmp):
         qt.close()
 
 
+def test_i6c_scl_pitch(qemu, tmp):
+    print('infinity6c scaler: 720 pixels in rows of 736 bytes')
+    path = i6_image(tmp, 'i6cp.bin')
+    qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+    try:
+        scl, ya, ca = riu(0x1254, 0), 0x600000, 0x700000
+        mark = 0xC0DEC0DE
+        for a in (ya, ca):
+            for y in range(4):
+                qt.writel(DRAM + a + y * 736 + 720, mark)
+        qt.writew(scl + 0x03 * 4, 8)
+        for n, a in ((0, ya), (0x20, ca)):
+            qt.writew(scl + (n + 0x02) * 4, 45)         # as on an MC-J86
+            qt.writew(scl + (n + 0x04) * 4, 46)
+            qt.writew(scl + (n + 0x05) * 4, 720)
+            qt.writew(scl + (n + 0x06) * 4, (a >> 4) & 0xFFFF)
+            qt.writew(scl + (n + 0x07) * 4, a >> 20)
+        qt.writew(scl, 0x11)
+        for name, a in (('luma', ya), ('chroma', ca)):
+            check('SCL: %s rows start 736 bytes apart' % name,
+                  sum(qt.readl(DRAM + a + y * 736) != 0 for y in range(4)), 4)
+            check('SCL: and the 16 bytes after each are left alone',
+                  sum(qt.readl(DRAM + a + y * 736 + 720) == mark
+                      for y in range(4)), 4)
+        # OpenIPC's driver: 512 pixels of two bytes, at an address of the
+        # kernel's.  Drawn as NV12 it was the end of the kernel.
+        qt.writel(DRAM + 0x38800, mark)
+        qt.writew(scl, 0)
+        for r, v in ((0x01, 0x0200), (0x02, 0x40), (0x03, 8), (0x04, 0x40),
+                     (0x05, 0x200), (0x06, 0x3880), (0x07, 0)):
+            qt.writew(scl + r * 4, v)
+        qt.writew(scl, 0x11)
+        check('SCL: a format of two bytes a pixel is not drawn',
+              qt.readl(DRAM + 0x38800), mark)
+    finally:
+        qt.close()
+
+
 def test_i6c_scl_ring(qemu, tmp):
     print('infinity6c scaler: a ring port writes no frame to memory')
     path = i6_image(tmp, 'i6cr2.bin')
@@ -6400,6 +6629,13 @@ def test_i6c_scl_ring(qemu, tmp):
         qt.writew(p2, 0x8011)
         check('SCL: a ring port\'s start writes no frame to memory',
               qt.readl(0x20000000 + y2), 0)
+        # a stock SSC378DE camera's port 0: the ring is regs 0x18 / 0x19
+        # (length, bit 15 on) alone, bit 15 of the control register clear
+        qt.writew(p2 + 0x19 * 4, 0x8001)
+        qt.writew(p2, 0x0011)
+        check('SCL: a ring by its length registers writes none either',
+              qt.readl(0x20000000 + y2), 0)
+        qt.writew(p2 + 0x19 * 4, 0)
         qt.writew(p2, 0x0011)
         check('SCL: the same port in frame mode writes it',
               qt.readl(0x20000000 + y2) != 0, True)
@@ -7195,6 +7431,7 @@ def main():
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
     test_ssc30kq(args.qemu, tmp)
+    test_ssc378de(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
     test_i6_osd(args.qemu, tmp)
@@ -7213,9 +7450,11 @@ def main():
     test_i6c_wave5_cascade(args.qemu, tmp)
     test_i6c_jpe_mmu(args.qemu, tmp)
     test_i6c_jpe_queue(args.qemu, tmp)
+    test_i6c_cmdq_frame(args.qemu, tmp)
     test_i6c_ispscl(args.qemu, tmp)
     test_i6c_mmu_miss(args.qemu, tmp)
     test_i6c_scl_unset(args.qemu, tmp)
+    test_i6c_scl_pitch(args.qemu, tmp)
     test_i6c_scl_ring(args.qemu, tmp)
     test_i6c_imx335_window(args.qemu, tmp)
     test_i6c_bdma_irq(args.qemu, tmp)

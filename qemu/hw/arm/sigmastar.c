@@ -171,6 +171,8 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_IFADO_SD_CDZ 119         /* INT_FIQ_SD_CDZ, SAR_GPIO_0-3 */
 #define SS_SPI_IFADO_GPI    88          /* INT_IRQ_GPI_OUT */
 #define SS_SPI_IFADO_RTC    43          /* INT_IRQ_RTC_PWRGD, the DTS rtcpwc's */
+#define SS_SPI_I6C_SCL      52          /* infinity6c: the DTS's vpe, first */
+#define SS_SPI_I6C_IPU      85          /* infinity6c: the DTS's "sstar,dla" */
 #define SS_SPI_I6C_IVE      87          /* infinity6c: INT_IRQ_IVE */
 #define SS_SPI_RTC          76          /* infinity3: INT_IRQ_RTC */
 #define SS_SPI_I3_SCL       52          /* infinity3: INT_IRQ_SC_TOP */
@@ -763,6 +765,7 @@ static const SstarRegDefault ss_i6e_nand_straps[] = {
         .sd_cd_addr         = SSTAR_RIU_ADDR(0x103E, 0x06),           \
         .sd_cd_bit          = 1 << 0,                                 \
         .sd_cd2_addr        = SSTAR_RIU_ADDR(0x103E, 0x16),           \
+        .gpio_bank          = 0x103E,                                 \
         .phy_bank           = 0x1518,                                 \
         .rtcpwc_spi         = SS_SPI_I6C_RTC,                         \
         .miic               = 3,                                      \
@@ -1425,54 +1428,13 @@ static void ss_reset_secondary(ARMCPU *cpu, const struct arm_boot_info *info)
 }
 
 /*
- * Iford's and infinity6c's MIU MMU seen from the CPU: mi_sys maps its buffers at 0x60000000
- * on, MIU 0x40000000, the MMU's VPA region, and the CPU's accesses go
- * through the table as a bus master's do (sstar_miu_xlate).
+ * Iford's and infinity6c's MIU MMU seen from the CPU: mi_sys maps its buffers
+ * at 0x60000000 on, MIU 0x40000000, the MMU's VPA region, and the CPU's
+ * accesses go through the table as a bus master's do.
  */
 #define SS_VPA_BASE         0x60000000
 #define SS_VPA_SIZE         (512 * MiB)
 #define SS_M6_MIU_HI        0x100000000ULL
-
-static MemTxResult ss_vpa_read(void *opaque, hwaddr off, uint64_t *data,
-                               unsigned size, MemTxAttrs attrs)
-{
-    uint64_t pa = sstar_miu_xlate(SS_VPA_BASE - SS_DRAM_BASE + off);
-    uint64_t v = 0;
-    MemTxResult r = MEMTX_OK;
-
-    /* a miss leaves the address in this window: nothing behind it */
-    if (pa < SS_VPA_BASE - SS_DRAM_BASE) {
-        r = address_space_read(&address_space_memory, SS_DRAM_BASE + pa,
-                               attrs, &v, size);
-    }
-    *data = le64_to_cpu(v);
-    return r;
-}
-
-static MemTxResult ss_vpa_write(void *opaque, hwaddr off, uint64_t data,
-                                unsigned size, MemTxAttrs attrs)
-{
-    uint64_t pa = sstar_miu_xlate(SS_VPA_BASE - SS_DRAM_BASE + off);
-    uint64_t v = cpu_to_le64(data);
-
-    if (pa >= SS_VPA_BASE - SS_DRAM_BASE) {
-        return MEMTX_OK;
-    }
-    return address_space_write(&address_space_memory, SS_DRAM_BASE + pa,
-                               attrs, &v, size);
-}
-
-static const MemoryRegionOps ss_vpa_ops = {
-    .read_with_attrs = ss_vpa_read,
-    .write_with_attrs = ss_vpa_write,
-    .endianness = DEVICE_LITTLE_ENDIAN,
-    .valid.min_access_size = 1,
-    .valid.max_access_size = 8,
-    .valid.unaligned = true,
-    .impl.min_access_size = 1,
-    .impl.max_access_size = 8,
-    .impl.unaligned = true,
-};
 
 /* Iford's generation: a GICv3 and 128 MS_IRQ lines */
 static bool ss_gicv3(const SsSoCConfig *c)
@@ -1514,6 +1476,8 @@ static bool ss_i6(const SsSoCConfig *c)
  * SSC339G's 4K pipeline, whose ISP threads copy their statistics out of such
  * buffers every frame, left the vCPUs no time for anything else.  Mercury6
  * has two, the second at the MIU's place above 4 GiB, which its kernel uses.
+ * Iford's and infinity6c's window is the VPA region alone (vpa_only): nothing
+ * is there while the MMU is off.
  */
 #define TYPE_SS_I6E_WINDOW  "sigmastar-i6e-window"
 OBJECT_DECLARE_SIMPLE_TYPE(SsI6eWindow, SS_I6E_WINDOW)
@@ -1522,6 +1486,8 @@ struct SsI6eWindow {
     IOMMUMemoryRegion parent_obj;
 
     uint64_t ram_size;
+    uint64_t miu_base;      /* the window's first MIU address */
+    bool vpa_only;          /* no DRAM repeats outside the MMU's region */
     MemoryRegion hole;
     AddressSpace hole_as;
 };
@@ -1531,14 +1497,14 @@ static IOMMUTLBEntry ss_i6e_window_translate(IOMMUMemoryRegion *mr, hwaddr off,
                                              int iommu_idx)
 {
     SsI6eWindow *w = SS_I6E_WINDOW(mr);
-    uint64_t miu = w->ram_size + off, pa, mask;
+    uint64_t miu = w->miu_base + off, pa, mask;
     bool missed;
     IOMMUTLBEntry e = { .perm = IOMMU_RW };
 
     sstar_miu_cpu_page(miu, &pa, &mask, &missed);
     e.addr_mask = mask;
     e.iova = off & ~mask;
-    if (missed) {
+    if (missed || (w->vpa_only && pa >= w->miu_base)) {
         e.target_as = &w->hole_as;
         e.translated_addr = e.iova;
     } else {
@@ -1605,13 +1571,16 @@ static void ss_i6e_window_flush(void)
     }
 }
 
-static MemoryRegion *ss_i6e_window_new(MachineState *machine, uint64_t size)
+static MemoryRegion *ss_miu_window_new(MachineState *machine, uint64_t base,
+                                       uint64_t size, bool vpa_only)
 {
     SsI6eWindow *w = g_new0(SsI6eWindow, 1);
 
     memory_region_init_iommu(w, sizeof(*w), TYPE_SS_I6E_WINDOW, NULL,
                              "sigmastar.miu-mmu", size);
     w->ram_size = machine->ram_size;
+    w->miu_base = base;
+    w->vpa_only = vpa_only;
     memory_region_init_io(&w->hole, NULL, &ss_hole_ops, NULL,
                           "sigmastar.miu-hole", size);
     address_space_init(&w->hole_as, &w->hole, "sigmastar.miu-hole");
@@ -1791,11 +1760,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     }
 
     if (c->die == SS_DIE_IFORD || c->die == SS_DIE_INFINITY6C) {
-        MemoryRegion *vpa = g_new(MemoryRegion, 1);
-
-        memory_region_init_io(vpa, NULL, &ss_vpa_ops, NULL,
-                              "sigmastar.miu-vpa", SS_VPA_SIZE);
-        memory_region_add_subregion(sysmem, SS_VPA_BASE, vpa);
+        memory_region_add_subregion(sysmem, SS_VPA_BASE,
+            ss_miu_window_new(machine, SS_VPA_BASE - SS_DRAM_BASE,
+                              SS_VPA_SIZE, true));
     }
 
     if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_MERCURY6) {
@@ -1806,7 +1773,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 
         memory_region_add_subregion_overlap(sysmem,
                                             SS_DRAM_BASE + machine->ram_size,
-                                            ss_i6e_window_new(machine, size),
+                                            ss_miu_window_new(machine,
+                                                machine->ram_size, size, false),
                                             1);
     }
 
@@ -1818,8 +1786,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                  0, machine->ram_size);
         memory_region_add_subregion(sysmem, SS_M6_MIU_HI, hi);
         memory_region_add_subregion(sysmem, SS_M6_MIU_HI + machine->ram_size,
-            ss_i6e_window_new(machine,
-                              SS_DRAM_ALIASED * 2 - machine->ram_size));
+            ss_miu_window_new(machine, machine->ram_size,
+                              SS_DRAM_ALIASED * 2 - machine->ram_size, false));
     }
 
     memory_region_init_ram(imi, NULL, "sigmastar.imi",
@@ -1929,7 +1897,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     sms->gicv3 = ss_gicv3(c);
     qdev_prop_set_uint16(riu, "gpio-bank", c->gpio_bank);
     qdev_prop_set_uint64(riu, "uuid", sms->uuid);
-    if (c->die == SS_DIE_MERCURY6) {
+    if (c->die == SS_DIE_MERCURY6 || c->die == SS_DIE_INFINITY6C) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x101F);
     } else if (c->die == SS_DIE_INFINITY6E) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x1018);
@@ -2572,8 +2540,21 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             if (i6c) {
                 qdev_prop_set_uint32(dev, "events0",
                                      (1u << 12) | (1u << 10) | (1u << 9));
+                qdev_prop_set_bit(dev, "cmdq-lines", true);
             }
             sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            if (i6c) {
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2,
+                                SSTAR_RIU_ADDR(0x1303, 0x50));
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3,
+                                SSTAR_RIU_ADDR(0x1304, 0x60));
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 4,
+                                SSTAR_RIU_ADDR(0x1210, 0x20));
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 5,
+                                SSTAR_RIU_ADDR(0x1211, 0x40));
+                sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                                   ss_spi(gic, intc, SS_SPI_I6C_SCL));
+            }
             sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1302, 0));
             sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                                ss_spi(gic, intc, SS_SPI_ISP));
@@ -3183,6 +3164,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             /* the IPU's RISC-V's mailbox (MDRV_IPU_MappingIO) */
             sysbus_create_simple("sstar-i6e-ipu", 0x18000000,
                                  ss_spi(gic, intc, SS_SPI_I6E_IPU));
+        }
+        if (c->die == SS_DIE_INFINITY6C) {
+            /* Ifado's job registers, mapped whole */
+            DeviceState *ipu = qdev_new("sstar-ifado-ipu");
+
+            qdev_prop_set_bit(ipu, "flat", true);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(ipu), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(ipu), 0, 0x19000000);
+            sysbus_connect_irq(SYS_BUS_DEVICE(ipu), 0,
+                               ss_spi(gic, intc, SS_SPI_I6C_IPU));
         }
         /* the infinity3 ISP renders its picture from the sensor's */
         if (dev && i3_isp) {

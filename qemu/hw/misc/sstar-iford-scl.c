@@ -14,9 +14,17 @@
  *        ports: both firmwares' commands, and /proc/mi_modules/mi_scl's
  *        "Ring" and "Frame" on a camera)
  *   0x02 the width in 16-pixel units   0x03 the height in rows
- *   0x05 the pitch in bytes
+ *   0x04 the pitch in 16-byte units (HalSclHwSetDmaBufConfig), 0 on a ring
+ *   0x05 the width in pixels (HalSclHwSetSizeConfig), the pitch when 0x04 is
+ *   0: a buffer's rows are padded, 736 bytes for 720 pixels
  *   0x06/0x07 the buffer, a MIU address in 16-byte units, which the MIU
  *   MMU may translate (0x08/0x09 repeat it: the second buffer slot)
+ *   0x18/0x19 a ring's length in 16-byte units, 0x19 bit 15 its enable;
+ *   0x1C/0x1D its last unit
+ *
+ * A stock SSC378DE camera (Anjoy MC-J86) binds port 0, 3840x2160, as a ring
+ * by 0x18/0x19 alone, bit 15 of reg 0 clear: 0x1FE00 units, 544 rows, ending
+ * where 0x1C/0x1D say.  Its frame ports leave those four registers 0.
  *
  * What is modelled is the frame reaching memory: on the Y plane's start
  * the ISP's last picture (sstar_iford_isp_picture()) is written to those
@@ -56,9 +64,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfordSclState, SSTAR_IFORD_SCL)
 #define R_CTRL              0x00
 #define R_WIDTH16           0x02
 #define R_HEIGHT            0x03
-#define R_PITCH             0x05
+#define R_PITCH16           0x04
+#define R_WIDTH             0x05
 #define R_ADDR_LO           0x06
 #define R_ADDR_HI           0x07
+#define R_RING_HI           0x19
+#define RING_ENABLE         (1u << 15)
 #define CTRL_START          (1u << 4)
 #define CTRL_RING           (1u << 15)
 
@@ -73,6 +84,8 @@ struct SstarIfordSclState {
     bool ring;          /* infinity6c: ring ports feed the encoder directly */
     int w;
     uint8_t *row;
+    int map_w, map_pw;
+    uint16_t *map_y, *map_c;
 };
 
 static SstarIfordSclState *scl_state;
@@ -82,19 +95,84 @@ static void scl_write_mem(uint64_t miu, const uint8_t *p, size_t len)
     sstar_miu_rw(miu, (void *)p, len, true);
 }
 
+static bool scl_is_ring(const uint16_t *pr)
+{
+    return (pr[R_CTRL] & CTRL_RING) || (pr[R_RING_HI] & RING_ENABLE);
+}
+
+/*
+ * Nearest neighbour, @w x @h NV12 from the ISP's @pw x @ph.  The columns are
+ * worked out once: a division a pixel was most of a 4K frame's time.
+ */
+static void scl_map_columns(SstarIfordSclState *s, int w, int pw)
+{
+    int x;
+
+    if (s->map_w == w && s->map_pw == pw) {
+        return;
+    }
+    s->map_y = g_renew(uint16_t, s->map_y, w);
+    s->map_c = g_renew(uint16_t, s->map_c, w);
+    for (x = 0; x < w; x++) {
+        s->map_y[x] = (int64_t)x * pw / w;
+        s->map_c[x] = MIN((int64_t)(x & ~1) * pw / w, pw - 2) & ~1;
+    }
+    s->map_w = w;
+    s->map_pw = pw;
+}
+
+static void scl_row_y(SstarIfordSclState *s, uint8_t *d, const uint8_t *in,
+                      int w)
+{
+    int x;
+
+    for (x = 0; x < w; x++) {
+        d[x] = in[s->map_y[x]];
+    }
+}
+
+static void scl_row_c(SstarIfordSclState *s, uint8_t *d, const uint8_t *in,
+                      int w)
+{
+    int x;
+
+    for (x = 0; x + 1 < w; x += 2) {
+        d[x] = in[s->map_c[x]];
+        d[x + 1] = in[s->map_c[x] + 1];
+    }
+}
+
+/* the pitch of the plane whose registers are at @r, @unset if it has none */
+static uint32_t scl_pitch(const uint16_t *r, int w, uint32_t unset)
+{
+    uint32_t pitch = r[R_PITCH16] * 16;
+
+    return pitch >= w ? pitch : unset;
+}
+
 static void scl_frame(SstarIfordSclState *s, int port)
 {
     const uint16_t *pr = s->regs + port * SCL_REGS;
     int w = pr[R_WIDTH16] * 16, h = pr[R_HEIGHT];
-    uint32_t pitch = pr[R_PITCH];
+    uint64_t pitch = scl_pitch(pr, w, pr[R_WIDTH]);
+    uint64_t cpitch = scl_pitch(pr + PLANE_C, w, pitch);
     uint64_t ya = ((uint64_t)pr[R_ADDR_HI] << 16 | pr[R_ADDR_LO]) << 4;
     uint64_t ca = ((uint64_t)pr[PLANE_C + R_ADDR_HI] << 16 |
                    pr[PLANE_C + R_ADDR_LO]) << 4;
     const uint8_t *py, *puv;
-    int pw, ph, x, y;
+    int pw, ph, y;
 
     if (!w || !h || w > 4096 || h > 4096 || pitch < w ||
-        (s->ring && (pr[R_CTRL] & CTRL_RING))) {
+        (s->ring && scl_is_ring(pr))) {
+        return;
+    }
+    /*
+     * More bytes a row than pixels: not NV12, and not modelled.  OpenIPC's
+     * ssc377 sets a port up so before it streams, 512 pixels in 1024 bytes
+     * and no chroma, at MIU 0x38800, where its kernel is: what memory that
+     * goes to on silicon is not known.
+     */
+    if (w > pr[R_WIDTH]) {
         return;
     }
     if (s->w != w) {
@@ -103,6 +181,7 @@ static void scl_frame(SstarIfordSclState *s, int port)
         s->w = w;
     }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map_columns(s, w, pw);
     for (y = 0; ya && y < h; y++) {
         const uint8_t *in = py + (int64_t)y * ph / h * pw;
 
@@ -110,25 +189,18 @@ static void scl_frame(SstarIfordSclState *s, int port)
             scl_write_mem(ya + y * pitch, in, w);
             continue;
         }
-        for (x = 0; x < w; x++) {
-            s->row[x] = in[(int64_t)x * pw / w];
-        }
+        scl_row_y(s, s->row, in, w);
         scl_write_mem(ya + y * pitch, s->row, w);
     }
     for (y = 0; ca && y < h / 2; y++) {
         const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
 
         if (w == pw) {
-            scl_write_mem(ca + y * pitch, in, w);
+            scl_write_mem(ca + y * cpitch, in, w);
             continue;
         }
-        for (x = 0; x < w; x += 2) {
-            int px = MIN((int64_t)x * pw / w, pw - 2) & ~1;
-
-            s->row[x] = in[px];
-            s->row[x + 1] = in[px + 1];
-        }
-        scl_write_mem(ca + y * pitch, s->row, w);
+        scl_row_c(s, s->row, in, w);
+        scl_write_mem(ca + y * cpitch, s->row, w);
     }
     if (s->trace) {
         qemu_log("sstar-iford-scl: port %d frame %u %dx%d from %dx%d\n", port,
@@ -152,7 +224,7 @@ static bool scl_ring_port(SstarIfordSclState *s, uint64_t ya)
         const uint16_t *pr = s->regs + port * SCL_REGS;
 
         /* port 0 as before; ports 1 to 3 when bound as a ring */
-        if ((port == 0 || (s->ring && (pr[R_CTRL] & CTRL_RING))) &&
+        if ((port == 0 || (s->ring && scl_is_ring(pr))) &&
             ya == ((uint64_t)pr[R_ADDR_HI] << 16 | pr[R_ADDR_LO]) << 4) {
             return true;
         }
@@ -164,28 +236,22 @@ bool sstar_iford_scl_ring(uint64_t ya, int w, int h, uint8_t *dy, uint8_t *duv)
 {
     SstarIfordSclState *s = scl_state;
     const uint8_t *py, *puv;
-    int pw, ph, x, y;
+    int pw, ph, y;
 
     if (!s || !scl_ring_port(s, ya)) {
         return false;
     }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map_columns(s, w, pw);
     for (y = 0; y < h; y++) {
         const uint8_t *in = py + (int64_t)y * ph / h * pw;
 
-        for (x = 0; x < w; x++) {
-            dy[(size_t)y * w + x] = in[(int64_t)x * pw / w];
-        }
+        scl_row_y(s, dy + (size_t)y * w, in, w);
     }
     for (y = 0; y < h / 2; y++) {
         const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
 
-        for (x = 0; x + 1 < w; x += 2) {
-            int px = MIN((int64_t)x * pw / w, pw - 2) & ~1;
-
-            duv[(size_t)y * w + x] = in[px];
-            duv[(size_t)y * w + x + 1] = in[px + 1];
-        }
+        scl_row_c(s, duv + (size_t)y * w, in, w);
     }
     return true;
 }

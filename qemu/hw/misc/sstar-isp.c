@@ -17,6 +17,24 @@
  * HalIspSetSensorFrameCount).  The line is the OR of status & ~mask over
  * the groups.  Everything else in the bank is storage.
  *
+ * "cmdq-lines" (infinity6c): the lines of the CMDQ's trigger bus that keep
+ * MI's jobs to the frame.  mi_isp's list opens the input, waits for the ISP
+ * to be idle and closes it (HalIspMaskCmdqIrq and its neighbours: bank
+ * 0x1303 regs 0x50 and 0x54, bank 0x1304 reg 0x60, each a mask, force, clear
+ * and status as above); mi_scl's starts the ports, waits for the ISP and then
+ * for its own frame done (HalSclHwWaitDone: bank 0x1210 reg 0x20 the mask in
+ * the low byte, reg 0x21 the clear in the high one, bit 2 device 0's).  The
+ * bits are Ifado's.  With waits that never held, mi_scl ran some hundred jobs
+ * a frame and its threads took the whole CPU.  A line reads high while the
+ * frame clock stands, so that a list does not hang on a stopped sensor.
+ *
+ * With it comes the scaler's own interrupt, HalSclIrqGetFlag's 48 flags in
+ * bank 0x1211: three registers each of clear (0x40), mask (0x43), force
+ * (0x46, by the place left for it) and status (0x49).  Device 0's flag 0 is a
+ * frame's start and flag 2 its end, where _MI_SCL_IMPL_Isr takes the time that
+ * MI_SCL_PASS_DequeueOutputTask puts on the pictures: without it every one of
+ * them was from time 0.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -63,6 +81,28 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIspState, SSTAR_ISP)
 #define TRIG_IDLE           0x8000      /* group 1 */
 #define FETCH_SWTRIG        0x0001
 #define FETCH_NS            (8 * SCALE_MS)  /* [assumed] a 1080p frame */
+/* infinity6c's lines to the CMDQ, by HalCmdqGetPhyTrigEvnt's event numbers */
+#define LINE_GROUPS         3
+#define LINE_SCL            42          /* SC_LV_TRIG0 */
+#define SCL_LINE_DONE       (1u << 2)
+#define SCL_INT_WORDS       3
+#define SCL_INT_CLEAR       0
+#define SCL_INT_MASK        1
+#define SCL_INT_FORCE       2
+#define SCL_INT_STATUS      3
+#define SCL_INT_FRAME       0x0005      /* device 0: started, done */
+
+typedef struct SstarIspLine {
+    int event;
+    uint16_t done;              /* raised at a frame's end */
+} SstarIspLine;
+
+static const SstarIspLine isp_lines[LINE_GROUPS] = {
+    { 52, 0x0082 },             /* ISP0_GP_INT1: bank 0x1303 reg 0x50 */
+    { 52, 0x1000 },             /* and reg 0x54 */
+    { 53, 0x0840 },             /* ISP0_GP_INT2: bank 0x1304 reg 0x60 */
+};
+
 #define INT_BASE_OF(s, g)   ((s)->i6_layout ? i6_group_base[g] : \
                              INT_BASE + 4 * (g))
 #define INT_MASK(g)         INT_BASE_OF(s, g)
@@ -98,6 +138,14 @@ struct SstarIspState {
     uint16_t fetch_trig;
     qemu_irq fetched;           /* pulsed: a frame from memory is processed */
     bool trig_line;
+
+    MemoryRegion line_mmio[4];
+    uint16_t line[LINE_GROUPS][4];      /* mask, force, clear, status */
+    uint16_t scl_line[2];
+    uint16_t scl_done;
+    uint16_t scl_int[4][SCL_INT_WORDS];
+    qemu_irq scl_irq;
+    bool cmdq_lines;
 };
 
 /* infinity6e, the die of five groups in one run */
@@ -148,6 +196,35 @@ static void sstar_isp_update_trig(SstarIspState *s)
     }
 }
 
+static void sstar_isp_update_lines(SstarIspState *s)
+{
+    bool idle = !timer_pending(s->frame);
+    bool up[LINE_GROUPS];
+    int g;
+
+    if (!s->cmdq_lines) {
+        return;
+    }
+    for (g = 0; g < LINE_GROUPS; g++) {
+        up[g] = idle || (s->line[g][3] & ~s->line[g][0]);
+    }
+    sstar_cmdq_set_bus(isp_lines[0].event, up[0] || up[1]);
+    sstar_cmdq_set_bus(isp_lines[2].event, up[2]);
+    sstar_cmdq_set_bus(LINE_SCL,
+                       idle || (s->scl_done & ~s->scl_line[0] & 0xFF));
+}
+
+static void sstar_isp_update_scl_irq(SstarIspState *s)
+{
+    uint16_t pending = 0;
+    int n;
+
+    for (n = 0; n < SCL_INT_WORDS; n++) {
+        pending |= s->scl_int[SCL_INT_STATUS][n] & ~s->scl_int[SCL_INT_MASK][n];
+    }
+    qemu_set_irq(s->scl_irq, s->cmdq_lines && pending);
+}
+
 static bool sstar_isp_streaming(SstarIspState *s)
 {
     int g;
@@ -174,6 +251,7 @@ static void sstar_isp_schedule(SstarIspState *s)
     if (sstar_isp_streaming(s) && !timer_pending(s->frame)) {
         timer_mod(s->frame, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   NANOSECONDS_PER_SECOND / MAX(s->fps, 1));
+        sstar_isp_update_lines(s);
     }
 }
 
@@ -200,8 +278,162 @@ static void sstar_isp_frame(void *opaque)
         timer_mod(s->frame_end, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                   NANOSECONDS_PER_SECOND / MAX(s->fps, 1) / 2);
     }
+    for (g = 0; g < LINE_GROUPS; g++) {
+        s->line[g][3] |= isp_lines[g].done;
+    }
+    s->scl_done |= SCL_LINE_DONE;
+    s->scl_int[SCL_INT_STATUS][0] |= SCL_INT_FRAME;
+    sstar_isp_update_scl_irq(s);        /* the time, before the list goes on */
     sstar_isp_schedule(s);
+    sstar_isp_update_lines(s);
 }
+
+static uint16_t sstar_isp_merge(uint16_t old, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    if (size > 1) {
+        return val;
+    }
+    return off & 1 ? (old & 0x00FF) | (val & 0xFF) << 8
+                   : (old & 0xFF00) | (val & 0xFF);
+}
+
+static uint64_t sstar_isp_line_read(SstarIspState *s, int g, hwaddr off,
+                                    unsigned size)
+{
+    uint16_t v;
+
+    if ((off & 3) >= 2) {
+        return 0;
+    }
+    v = s->line[g + (off >> 4)][off >> 2 & 3];
+    return off & 1 ? v >> 8 : size == 1 ? (v & 0xFF) : v;
+}
+
+static void sstar_isp_line_write(SstarIspState *s, int g, hwaddr off,
+                                 uint64_t val, unsigned size)
+{
+    uint16_t *r = s->line[g + (off >> 4)];
+    int n = off >> 2 & 3;
+
+    if ((off & 3) >= 2 || n == 3) {
+        return;
+    }
+    if (n == 2) {
+        r[3] &= ~sstar_isp_merge(0, off, val, size);
+    } else {
+        r[n] = sstar_isp_merge(r[n], off, val, size);
+        r[3] |= n == 1 ? r[1] : 0;
+    }
+    sstar_isp_update_lines(s);
+}
+
+static uint64_t sstar_isp_line1_read(void *opaque, hwaddr off, unsigned size)
+{
+    return sstar_isp_line_read(opaque, 0, off, size);
+}
+
+static void sstar_isp_line1_write(void *opaque, hwaddr off, uint64_t val,
+                                  unsigned size)
+{
+    sstar_isp_line_write(opaque, 0, off, val, size);
+}
+
+static uint64_t sstar_isp_line2_read(void *opaque, hwaddr off, unsigned size)
+{
+    return sstar_isp_line_read(opaque, 2, off, size);
+}
+
+static void sstar_isp_line2_write(void *opaque, hwaddr off, uint64_t val,
+                                  unsigned size)
+{
+    sstar_isp_line_write(opaque, 2, off, val, size);
+}
+
+static uint64_t sstar_isp_scl_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIspState *s = opaque;
+    uint16_t v;
+
+    if ((off & 3) >= 2) {
+        return 0;
+    }
+    v = s->scl_line[off >> 2];
+    return off & 1 ? v >> 8 : size == 1 ? (v & 0xFF) : v;
+}
+
+static void sstar_isp_scl_write(void *opaque, hwaddr off, uint64_t val,
+                                unsigned size)
+{
+    SstarIspState *s = opaque;
+    int n = off >> 2;
+
+    if ((off & 3) >= 2) {
+        return;
+    }
+    s->scl_line[n] = sstar_isp_merge(s->scl_line[n], off, val, size);
+    if (n == 1) {
+        s->scl_done &= ~(s->scl_line[1] >> 8);
+        s->scl_line[1] &= 0x00FF;
+    }
+    sstar_isp_update_lines(s);
+}
+
+static uint64_t sstar_isp_sclint_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIspState *s = opaque;
+    int n = off >> 2;
+    uint16_t v;
+
+    if ((off & 3) >= 2) {
+        return 0;
+    }
+    v = s->scl_int[n / SCL_INT_WORDS][n % SCL_INT_WORDS];
+    return off & 1 ? v >> 8 : size == 1 ? (v & 0xFF) : v;
+}
+
+static void sstar_isp_sclint_write(void *opaque, hwaddr off, uint64_t val,
+                                   unsigned size)
+{
+    SstarIspState *s = opaque;
+    int n = off >> 2, w = n % SCL_INT_WORDS;
+    uint16_t *r = &s->scl_int[n / SCL_INT_WORDS][w];
+
+    if ((off & 3) >= 2) {
+        return;
+    }
+    switch (n / SCL_INT_WORDS) {
+    case SCL_INT_CLEAR:
+        s->scl_int[SCL_INT_STATUS][w] &= ~sstar_isp_merge(0, off, val, size);
+        break;
+    case SCL_INT_FORCE:
+        *r = sstar_isp_merge(*r, off, val, size);
+        s->scl_int[SCL_INT_STATUS][w] |= *r;
+        break;
+    case SCL_INT_MASK:
+        *r = sstar_isp_merge(*r, off, val, size);
+        break;
+    default:
+        return;
+    }
+    sstar_isp_update_scl_irq(s);
+}
+
+#define LINE_OPS(name)                                          \
+    static const MemoryRegionOps name##_ops = {                 \
+        .read = name##_read,                                    \
+        .write = name##_write,                                  \
+        .endianness = DEVICE_LITTLE_ENDIAN,                     \
+        .impl.min_access_size = 1,                              \
+        .impl.max_access_size = 2,                              \
+        .valid.min_access_size = 1,                             \
+        .valid.max_access_size = 4,                             \
+    }
+
+LINE_OPS(sstar_isp_line1);
+LINE_OPS(sstar_isp_line2);
+LINE_OPS(sstar_isp_scl);
+LINE_OPS(sstar_isp_sclint);
 
 static void sstar_isp_frame_end(void *opaque)
 {
@@ -366,6 +598,17 @@ static void sstar_isp_reset(DeviceState *dev)
     timer_del(s->fetch);
     timer_del(s->frame);
     timer_del(s->frame_end);
+    memset(s->line, 0, sizeof(s->line));
+    for (g = 0; g < LINE_GROUPS; g++) {
+        s->line[g][0] = 0xFFFF;
+    }
+    s->scl_line[0] = 0x00FF;
+    s->scl_line[1] = 0;
+    s->scl_done = 0;
+    memset(s->scl_int, 0, sizeof(s->scl_int));
+    memset(s->scl_int[SCL_INT_MASK], 0xFF, sizeof(s->scl_int[0]));
+    sstar_isp_update_scl_irq(s);
+    sstar_isp_update_lines(s);
     qemu_set_irq(s->irq, 0);
 }
 
@@ -381,6 +624,7 @@ static void sstar_isp_realize(DeviceState *dev, Error **errp)
 static void sstar_isp_init(Object *obj)
 {
     SstarIspState *s = SSTAR_ISP(obj);
+    int n;
 
     memory_region_init_io(&s->iomem, obj, &sstar_isp_ops, s,
                           TYPE_SSTAR_ISP, ISP_REGS * 4);
@@ -388,7 +632,19 @@ static void sstar_isp_init(Object *obj)
     memory_region_init_io(&s->fetch_mmio, obj, &sstar_isp_fetch_ops, s,
                           "sstar-isp-fetch", 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->fetch_mmio);
+    memory_region_init_io(&s->line_mmio[0], obj, &sstar_isp_line1_ops, s,
+                          "sstar-isp-line1", 0x20);
+    memory_region_init_io(&s->line_mmio[1], obj, &sstar_isp_line2_ops, s,
+                          "sstar-isp-line2", 0x10);
+    memory_region_init_io(&s->line_mmio[2], obj, &sstar_isp_scl_ops, s,
+                          "sstar-isp-scl-line", 0x08);
+    memory_region_init_io(&s->line_mmio[3], obj, &sstar_isp_sclint_ops, s,
+                          "sstar-isp-scl-int", 0x30);
+    for (n = 0; n < ARRAY_SIZE(s->line_mmio); n++) {
+        sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->line_mmio[n]);
+    }
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->scl_irq);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame", 1);
     qdev_init_gpio_in_named(DEVICE(obj), sstar_isp_stored, "stored", 2);
     qdev_init_gpio_in_named(DEVICE(obj), sstar_isp_storing, "storing", 2);
@@ -412,20 +668,25 @@ static const Property sstar_isp_props[] = {
     DEFINE_PROP_UINT32("events6", SstarIspState, events[6], 0),
     DEFINE_PROP_BOOL("trace", SstarIspState, trace, false),
     DEFINE_PROP_BOOL("gated", SstarIspState, gated, false),
+    DEFINE_PROP_BOOL("cmdq-lines", SstarIspState, cmdq_lines, false),
     DEFINE_PROP_BOOL("i6-layout", SstarIspState, i6_layout, false),
     DEFINE_PROP_UINT32("groups", SstarIspState, groups, INT_GROUPS),
 };
 
 static const VMStateDescription vmstate_sstar_isp = {
     .name = TYPE_SSTAR_ISP,
-    .version_id = 3,
-    .minimum_version_id = 3,
+    .version_id = 4,
+    .minimum_version_id = 4,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarIspState, ISP_REGS),
         VMSTATE_UINT32(frames, SstarIspState),
         VMSTATE_UINT8(storing, SstarIspState),
         VMSTATE_UINT16(fetch_trig, SstarIspState),
         VMSTATE_BOOL(trig_line, SstarIspState),
+        VMSTATE_UINT16_2DARRAY(line, SstarIspState, LINE_GROUPS, 4),
+        VMSTATE_UINT16_ARRAY(scl_line, SstarIspState, 2),
+        VMSTATE_UINT16(scl_done, SstarIspState),
+        VMSTATE_UINT16_2DARRAY(scl_int, SstarIspState, 4, SCL_INT_WORDS),
         VMSTATE_TIMER_PTR(fetch, SstarIspState),
         VMSTATE_TIMER_PTR(frame, SstarIspState),
         VMSTATE_TIMER_PTR(frame_end, SstarIspState),

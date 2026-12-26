@@ -64,7 +64,8 @@ struct HisiSmartSensState {
     uint16_t hts;          /* 0x320C/D at reset (0: none) */
     uint16_t vts, width, height;    /* 0x320E/F, 0x3208/9, 0x320A/B */
     bool     exp_rows;     /* 0x3E00-02 counts rows, not half rows */
-    uint16_t gain_hcg;     /* the SC465SL's gains: its HCG factor, 1/1024 */
+    uint16_t gain_hcg;     /* HCG factor, 1/1024: the SC465SL's gains, or
+                            * with gain_fine the SC2310's layout */
     uint8_t reg_801e;  /* SC2336P/SC2337P variant register */
     bool    addr_reg;  /* 0x3004 moves the part on the bus (the SC1346) */
     uint8_t strap;     /* the address its SID pin gives it, at realize */
@@ -281,6 +282,12 @@ bool smartsens_exposure(Object *sensor, IngenicSensorExposure *e)
     return true;
 }
 
+/* the SC465SL's registers: its own gain layout, and more exposure bits */
+static bool smartsens_is_sc465sl(HisiSmartSensState *s)
+{
+    return s->gain_hcg && !s->gain_fine;
+}
+
 /*
  * The frame length the frame in progress uses: 0x320E/F, with the
  * SC465SL's bits 23:16 in 0x326D (sc465sl.c).
@@ -290,7 +297,7 @@ static uint32_t smartsens_vts(HisiSmartSensState *s)
     uint32_t vts = s->applied[0x320E - SS_REG_BASE] << 8 |
                    s->applied[0x320F - SS_REG_BASE];
 
-    if (s->gain_hcg) {
+    if (smartsens_is_sc465sl(s)) {
         vts |= (uint32_t)s->applied[0x326D - SS_REG_BASE] << 16;
     }
     return vts;
@@ -315,20 +322,22 @@ static void smartsens_sensor_exposure(Object *sensor, ImageSensorExposure *e)
          * The SC2310's pCus_GetAEGain, with the half rows its
          * pCus_SetAEUSecs writes (capped at twice the frame less 6):
          * coarse 0x3E08[4:2] + 1 (bit 5: HCG, x2.72), fine 0x3E09, digital
-         * 0x3E07 / 0x80 and 0x3E06[3:0] + 1.
+         * 0x3E07 / 0x80 and 0x3E06[3:0] + 1.  The SC850SL's has the same,
+         * its HCG x3.125, and whole rows.
          */
         uint8_t fine = R(0x3E09) ? R(0x3E09) : s->gain_fine;
         uint8_t dig = R(0x3E07) ? R(0x3E07) : 0x80;
         double gain = (((R(0x3E08) >> 2) & 7) + 1) *
                       ((double)fine / s->gain_fine) * (dig / 128.0) *
                       ((R(0x3E06) & 0xF) + 1) *
-                      (R(0x3E08) & 0x20 ? 2.72 : 1.0);
+                      (!(R(0x3E08) & 0x20) ? 1.0 :
+                       s->gain_hcg ? s->gain_hcg / 1024.0 : 2.72);
 
-        e->lines = x.lines / 2;
+        e->lines = s->exp_rows ? x.lines : x.lines / 2;
         e->gain = gain * 1024;
     }
     e->vts = smartsens_vts(s);
-    if (s->gain_hcg) {
+    if (smartsens_is_sc465sl(s)) {
         /*
          * The SC465SL (GK7206 SDK sc465sl.c): rows in 0x3E20:0x3E00:
          * 0x3E01:0x3E02[7:4] (sc465sl_update_inttime), the frame length's
@@ -404,7 +413,7 @@ static bool smartsens_frame_start(Object *sensor)
     }
     IMAGE_SENSOR_GET_CLASS(sensor)->exposure(sensor, &e);
     smartsens_exposure(sensor, &raw);
-    if (s->gain_hcg) {
+    if (smartsens_is_sc465sl(s)) {
         /* the SC465SL: rows with 0x3E20's high bits (sc465sl.c) */
         raw.lines = e.lines;
     }

@@ -248,8 +248,14 @@ static const uint8_t cmdq_inputs[] = {
     100, 51, 52, 53, 54, 55, 42, 17, 33, 87, 74,
 };
 
-/* infinity6c (HalCmdqGetPhyTrigEvnt): only JPE0_TRIG is followed. */
+/*
+ * infinity6c (HalCmdqGetPhyTrigEvnt): ISP0_GP_INT1 and 2 and SC_LV_TRIG0
+ * (sstar-isp "cmdq-lines") and JPE0_TRIG are followed.
+ */
 static const uint8_t cmdq_inputs_i6c[] = {
+    [2] = 52,
+    [3] = 53,
+    [7] = 42,
     [12] = 33,
 };
 

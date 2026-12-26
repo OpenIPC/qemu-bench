@@ -51,7 +51,7 @@ struct SstarRiuState {
     uint16_t pad_mask[2];
     uint16_t pad_level[2];
     uint16_t mmu[4096];         /* Iford's MIU MMU */
-    bool mmu_held[1024];        /* infinity6e: in a CPU's TLB */
+    bool mmu_held[4096];        /* the page is in a CPU's TLB */
     bool mmu_any_held;
     uint16_t gpio_bank;         /* Ifado PADTOP GPIO: input levels */
     bool pm_gpio;               /* bank 0x003F's PM pads in that format */

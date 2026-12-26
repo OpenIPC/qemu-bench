@@ -597,6 +597,53 @@ Limits:
   is given 8 ms there. Neither is confirmed on a camera.
 - The 4G modem, night mode and the detection were not tried.
 
+### A stock SSC378DE camera
+
+`ssc378de` runs the whole 16 MiB SPI NOR of an Anjoy MC-J86 (SC850SL, 128 MB),
+unmodified, to its web page and both H.265 streams, 3840x2160 and 720x480:
+
+```
+qemu-system-arm -M ssc378de,sensor=sc850sl,flash-file=cam.bin \
+    -m 128M -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:8554-:554
+```
+
+An `ipctool backup` file is not a flash image: `qemu-boot/ipctool-backup2flash.py`
+makes one, checking each partition's length and SHA-1. The camera takes its
+address by DHCP, so its web page needs a network with a gateway, as for the
+camera with two sensors above. `-icount` is needed. The two units tried came up
+without `uuid=`. What the firmware needs beyond OpenIPC's on `ssc377`:
+
+- **CMDQ waits for the frame.** `mi_isp`'s list waits for the ISP to be idle and
+  `mi_scl`'s for its own frame, on three lines of the trigger bus (inputs 3, 2
+  and 7 of the mux: ISP0_GP_INT2, ISP0_GP_INT1 and SC_LV_TRIG0). With
+  waits that never held, the scaler ran about a hundred jobs a frame, its
+  threads took the whole CPU, and `procman` restarted the application some
+  120 s after boot.
+- **The scaler's frame interrupt.** `_MI_SCL_IMPL_Isr` keeps the time of the last
+  frame's end, and `MI_SCL_PASS_DequeueOutputTask` puts it on the pictures.
+  Without it every picture of the second stream was from time 0.
+- **The main stream's ring** is told by scaler regs `0x18`/`0x19`, not by reg
+  `0x00` bit 15: 544 rows of 2160.
+- **The scaler's pitch**, reg `0x04`: the second stream's 720 pixels are in rows
+  of 736 bytes. Taken for 720, the picture came out skewed.
+- **The IPU.** `mi_ipu` starts jobs in the unit's own space and waits for their
+  end.
+- **The CPU's window on the MIU MMU as an IOMMU**, not as MMIO: the 4K pipeline
+  copies its statistics through it every frame.
+- **The SC850SL**: its clock and frame length, exposure in whole rows, and the
+  SC2310's gain registers with an HCG of 3.125.
+- **The reset button reading released** and the pads at bank `0x103E`, and the
+  die's ID at bank `0x101F` regs `0x7C`-`0x7F`.
+
+Limits:
+
+- Detection does not work: the IPU's jobs compute nothing.
+- The time and title are missing from the pictures: infinity6c's overlay planes
+  are not modelled.
+- Each stream has some 14 pictures a second of the guest's time, not the 20 it
+  is set to: at `shift=2` the CPU has no idle time left.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -621,13 +668,13 @@ driver compares the build digits in the image.
 | VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E`. The sensor mask, reg `0x08`, reads as the one in force, which on infinity6e follows a write at the next frame: a channel without a sensor keeps reading 0 | `sstar-vif`, bank `0x1308`, Iford's layout |
 | ISP top | `sstar-isp`, bank `0x1302`, five interrupt groups. On infinity6b0 group 0 bit 1 too: `mi_vpe` counts frames on it, and drops a realtime channel's first ten against that count, for ever if it does not move | `sstar-isp`, seven groups |
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
-| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. Ports 1 and 2 too (banks `0x1213` from reg `0x50`, `0x1214`), whole buffers, and on infinity6b0's port 1 a ring | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
-| CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone |
+| Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. Ports 1 and 2 too (banks `0x1213` from reg `0x50`, `0x1214`), whole buffers, and on infinity6b0's port 1 a ring | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256`; the frame's interrupt, bank `0x1211` regs `0x40`-`0x4B`, SPI 52, is `sstar-isp`'s |
+| CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone. Waits hold to the frame: `sstar-isp`'s `cmdq-lines` (banks `0x1303`, `0x1304`, `0x1210`) |
 | Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) and `libmi_ive` use it |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
 | OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | — |
 | DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
-| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | — |
+| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: jobs end and compute nothing |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
 | CPU | Cortex-A7 | QEMU's ARMv8 `max`, saying A35: userland built for the A35 traps on a plain A7 |
 
@@ -643,9 +690,10 @@ planes are closer than the port's height for one.
 
 infinity6c's scaler has four outputs, one bank each from `0x1253`, laid out
 alike: reg `0x00` bit 0 enable, bit 4 start of a frame, bit 15 a hardware
-ring; `0x02` the width in 16-pixel units, `0x03` the height, `0x05` the
-pitch, `0x06`/`0x07` the Y buffer in 16-byte units, the C plane `0x20`
-registers on. A port in frame mode gets the picture written on its start; a
+ring (or `0x19` bit 15, the length in `0x18`/`0x19`); `0x02` the width in
+16-pixel units, `0x03` the height, `0x04` the pitch in 16-byte units (0 on a
+ring), `0x05` the width in pixels, `0x06`/`0x07` the Y buffer in 16-byte units,
+the C plane `0x20` registers on. A port in frame mode gets the picture written on its start; a
 ring port gets none, since the encoder takes the picture from the scaler.
 The start bit does not stay set. OpenIPC's majestic runs its second stream
 from port 2.
@@ -1363,7 +1411,8 @@ marked as assumed.
 - **CMDQ** (`sstar-cmdq`). A wait names lines of the trigger bus; the mux at
   `0x60` picks what each is (scaler, ISP groups, JPEG, codec). infinity6c has
   a mux for every four engines, in the first of them, with inputs of its own
-  (`mux-i6c`); only the JPEG encoder's is followed there. The ring's end
+  (`mux-i6c`); the JPEG encoder's, two of the ISP's and the scaler's are
+  followed there. The ring's end
   register is its last 16 bytes, on Iford and infinity6c too: taken as the
   byte after, the model lost two commands at every wrap.
   - A line that rises lets the queue run before any other timer, an overdue

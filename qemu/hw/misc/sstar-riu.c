@@ -268,11 +268,11 @@ static uint16_t sstar_riu_status(SstarRiuState *s, uint32_t bank,
      * OTP2: regs 0x7C-0x7F hold the die's unique ID, low word first.
      * The SSC375 kernel's msys_read_uuid reads them at bank 0x0022
      * (0x1F0045F0), not at the 0x101F bank of the Ifliegen SDK's Ifado
-     * header; Mercury6's at 0x101F ("uuid-bank"), Infinity6E's 48 bits at
-     * bank 0x1018 regs 0x54-0x56 (0x1F203150), infinity6b0's 48 at
-     * bank 0x0020 regs 0x16-0x18 (0x1F004058).  Vendor licences are signed
-     * for it, so it is the board's own, given as uuid=; unset, the fuses
-     * read as stored, zero.
+     * header; Mercury6's and infinity6c's at 0x101F ("uuid-bank"),
+     * Infinity6E's 48 bits at bank 0x1018 regs 0x54-0x56 (0x1F203150),
+     * infinity6b0's 48 at bank 0x0020 regs 0x16-0x18 (0x1F004058).  Vendor licences
+     * are signed for it, so it is the board's own, given as uuid=; unset,
+     * the fuses read as stored, zero.
      */
     if (s->uuid && s->smf_ack && bank == 0x0023 && reg == 0x7C) {
         v = s->uuid;
@@ -394,7 +394,7 @@ static int sstar_miu_lookup(SstarRiuState *s, uint64_t a, uint64_t *pa,
             return SSTAR_MIU_MISS;
         }
     } else {
-        ctl = s->regs[MMU_BANK << 7];
+        ctl = qatomic_read(&s->regs[MMU_BANK << 7]);
         if (!(ctl & 1)) {
             return SSTAR_MIU_PASS;
         }
@@ -412,7 +412,7 @@ static int sstar_miu_lookup(SstarRiuState *s, uint64_t a, uint64_t *pa,
         if ((a >> reach) != region) {
             return SSTAR_MIU_PASS;
         }
-        e = s->mmu[(a >> pg) & (MMU_ENTRIES - 1)];
+        e = qatomic_read(&s->mmu[(a >> pg) & (MMU_ENTRIES - 1)]);
         /* a reset leaves all ones, wider than an entry the driver writes */
         if (e >= MMU_INVALID) {
             return SSTAR_MIU_MISS;
@@ -450,6 +450,7 @@ void sstar_miu_cpu_page(uint64_t a, uint64_t *pa, uint64_t *mask, bool *missed)
 {
     SstarRiuState *s = sstar_miu_riu;
     unsigned page, marked;
+    unsigned entries = s && s->i6e_mmu ? I6E_MMU_ENTRIES : MMU_ENTRIES;
     int r;
 
     r = sstar_miu_lookup(s, a, pa, &page);
@@ -457,8 +458,7 @@ void sstar_miu_cpu_page(uint64_t a, uint64_t *pa, uint64_t *mask, bool *missed)
         do {
             marked = page;
             if (page) {
-                qatomic_set(&s->mmu_held[(a >> page) & (I6E_MMU_ENTRIES - 1)],
-                            true);
+                qatomic_set(&s->mmu_held[(a >> page) & (entries - 1)], true);
             }
             qatomic_set(&s->mmu_any_held, true);
             /* the mark before the entry: pairs with sstar_miu_changed() */
@@ -482,7 +482,7 @@ static void sstar_miu_changed(SstarRiuState *s, int n)
         return;
     }
     /* the flush drops every page, so none is held after it */
-    for (i = 0; i < I6E_MMU_ENTRIES; i++) {
+    for (i = 0; i < ARRAY_SIZE(s->mmu_held); i++) {
         qatomic_set(&s->mmu_held[i], false);
     }
     qatomic_set(&s->mmu_any_held, false);
@@ -592,13 +592,24 @@ static void sstar_miu_mmu_write(SstarRiuState *s, uint32_t reg, uint16_t v)
     uint32_t base = MMU_BANK << 7;
 
     if (reg == 0x00 && (v & 0x0010)) {
-        memset(s->mmu, 0xFF, sizeof(s->mmu));
+        for (int i = 0; i < ARRAY_SIZE(s->mmu); i++) {
+            qatomic_set(&s->mmu[i], 0xFFFF);
+        }
+    }
+    if (reg == 0x00 || reg == 0x01 || reg == 0x05 || reg == 0x06) {
+        /* on or off, the page size, the regions */
+        sstar_miu_changed(s, -1);
     } else if (reg == 0x0A && (v & 3) == 3) {
         uint16_t e = s->regs[base | 2];
         unsigned n = e & (MMU_ENTRIES - 1);
 
         if (e & 0x8000) {
-            s->mmu[n] = s->regs[base | 3] & MMU_INVALID;
+            uint16_t d = s->regs[base | 3] & MMU_INVALID;
+
+            if (s->mmu[n] != d) {
+                qatomic_set(&s->mmu[n], d);
+                sstar_miu_changed(s, n);
+            }
         } else {
             s->regs[base | 4] = s->mmu[n] & MMU_INVALID;
         }
