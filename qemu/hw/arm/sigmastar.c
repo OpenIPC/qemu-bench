@@ -2736,6 +2736,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                     object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
                                              &error_fatal);
                     qdev_prop_set_uint32(dev, "channel", n);
+                    qdev_prop_set_bit(dev, "mask-latch", true);
                     /* gc2053_MIPI_master.ko pCus_SetFPS: VTS = 33750 / fps */
                     if (sensor2 && !strcmp(n ? sensor2 : sensor1, "gc2053")) {
                         qdev_prop_set_uint32(dev, "line-hz", 33750);

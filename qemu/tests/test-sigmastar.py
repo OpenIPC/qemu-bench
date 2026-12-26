@@ -3355,6 +3355,21 @@ def test_i6e_media(qemu, tmp):
               qt.readw(vif + 0x0E * 4) & 0x21, 0x21)
         qt.writew(vif + 0x0D * 4, 0x21)
         check('VIF: status clears', qt.readw(vif + 0x0E * 4) & 0x21, 0)
+        # the sensor mask reads as in force: MHal_VIF_InputMask waits for it,
+        # and channel 1, masked by MHal_VIF_Init with no sensor, stays 0
+        vif1 = riu(0x1304, 0x40)
+        for v in (vif, vif1):
+            qt.writeb(v + 0x08 * 4, 1)
+        check('VIF: a sensor mask waits for the frame',
+              [qt.readw(v + 0x08 * 4) for v in (vif, vif1)], [0, 0])
+        qt.step(50 * 1000000)
+        check('VIF: and without frames never applies',
+              [qt.readw(v + 0x08 * 4) for v in (vif, vif1)], [1, 0])
+        qt.writeb(vif + 0x08 * 4, 0)
+        check('VIF: unmasking waits too', qt.readw(vif + 0x08 * 4), 1)
+        qt.step(50 * 1000000)
+        check('VIF: unmasked', qt.readw(vif + 0x08 * 4), 0)
+        qt.writew(vif + 0x0D * 4, 0x21)
         qt.writew(vif, 0)
         # ISP: five groups, so reg 0x40 is not a mask reset to all ones
         isp = riu(0x1302, 0)
