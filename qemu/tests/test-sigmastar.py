@@ -4530,6 +4530,17 @@ def test_ssc335(qemu, tmp):
             frame(p1, h // 2)
             check('scaler: and the ring comes back, beside port 2\'s',
                   scan() > flat, True)
+
+        # port 0 at the address of port 1's ring: whose covers are on it
+        live = scan()
+        for i, v in enumerate((1, 0, w, 0, h, 128 << 8 | 128, 128)):
+            qt.writew(riu(0x122D, 0x48 + i), v)
+        check('scaler: port 1\'s ring under its cover', scan() < live, True)
+        planes(0x08, p1, h)
+        check('scaler: the same address is port 0\'s once it writes there',
+              scan(), live)
+        qt.writew(b + 0x01 * 4, 0x9880)
+        check('scaler: and port 1\'s while port 0 is off', scan() < live, True)
     finally:
         qt.close()
 
@@ -4625,7 +4636,7 @@ def test_i6_osd(qemu, tmp):
             # the scaler from memory; the binding says whose plane it is
             src, dst = 0x1000000, 0x1200000
 
-            def scaled(bind):
+            def scaled(bind, iw=32):
                 qt.writew(riu(0x1218, 0x03), bind)
                 for bank, r, v in ((0x122F, 0x20, src),
                                    (0x122F, 0x28, src + 512),
@@ -4633,7 +4644,7 @@ def test_i6_osd(qemu, tmp):
                                    (0x1213, 0x10, dst + 512)):
                     qt.writew(riu(bank, r), v >> 3 & 0xFFFF)
                     qt.writew(riu(bank, r + 1), v >> 19)
-                for bank, r, v in ((0x122F, 0x32, 32), (0x122F, 0x33, 16),
+                for bank, r, v in ((0x122F, 0x32, iw), (0x122F, 0x33, 16),
                                    (0x1215, 0x55, 32), (0x1215, 0x54, 32),
                                    (0x1213, 0x1A, 32), (0x1213, 0x1B, 16),
                                    (0x1213, 0x01, 0x8000), (0x1211, 0x5D, 0),
@@ -4647,6 +4658,8 @@ def test_i6_osd(qemu, tmp):
                   scaled(0x10) == drawn(), True)
             check('%s port 0: not when it is bound to port 1' % soc,
                   scaled(0x20) == plain, True)
+            check('%s port 0: nor on what a refused job left there' % soc,
+                  scaled(0x10, 40) == plain, True)
             qt.writew(riu(0x123A, 0x10), 1)
             check('%s DIVP: the third plane given to the LDC' % soc,
                   (qt.writew(riu(0x1218, 0x03), 0x80), divp(qt) == plain)[1],

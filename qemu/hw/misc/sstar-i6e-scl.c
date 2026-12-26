@@ -233,6 +233,26 @@ static void scl_draw_port(SstarI6eSclState *s, int port, int w, int h,
     sstar_gop_port(port, &(SstarNv12) { y, uv, w, w, w & ~1, h & ~1 });
 }
 
+/*
+ * The port whose ring is at @ya.  Port 1's and 2's addresses outlive their
+ * jobs, so one of them can be where port 0 writes by now: it is port 0's then,
+ * unless that port is off.
+ */
+static int scl_ring_port(SstarI6eSclState *s, uint64_t ya)
+{
+    int i;
+
+    if (ya != scl_addr(s, R_Y_LO) ||
+        !(sstar_riu_get(s->riu, BANK_DMA, R_CTL) & SCL_ARMED)) {
+        for (i = 0; i < SCL_PORTS; i++) {
+            if (ya == s->ring_ya[i]) {
+                return SSTAR_GOP_PORT1 + i;
+            }
+        }
+    }
+    return SSTAR_GOP_PORT0;
+}
+
 bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
 {
     SstarI6eSclState *s = scl_state;
@@ -250,9 +270,7 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
     if (s->memory) {
         return false;
     }
-    scl_draw_port(s, ya == s->ring_ya[0] ? SSTAR_GOP_PORT1 :
-                     ya == s->ring_ya[1] ? SSTAR_GOP_PORT2 : SSTAR_GOP_PORT0,
-                  w, h, y, uv);
+    scl_draw_port(s, scl_ring_port(s, ya), w, h, y, uv);
     return true;
 }
 

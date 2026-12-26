@@ -679,14 +679,37 @@ static void gop_realize(DeviceState *dev, Error **errp)
     }
 }
 
+static bool gop_has_bank3(void *opaque)
+{
+    SstarGopState *s = opaque;
+
+    return s->i6e;
+}
+
+static const VMStateDescription gop_vmstate_bank3 = {
+    .name = TYPE_SSTAR_GOP "/bank3",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = gop_has_bank3,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16_SUB_ARRAY(regs, SstarGopState, GOP_REGS_IFADO,
+                                 GOP_REGS - GOP_REGS_IFADO),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription gop_vmstate = {
     .name = TYPE_SSTAR_GOP,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 1,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT16_ARRAY(regs, SstarGopState, GOP_REGS),
+        VMSTATE_UINT16_SUB_ARRAY(regs, SstarGopState, 0, GOP_REGS_IFADO),
         VMSTATE_UINT32_ARRAY(palette, SstarGopState, 256),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &gop_vmstate_bank3,
+        NULL
     },
 };
 

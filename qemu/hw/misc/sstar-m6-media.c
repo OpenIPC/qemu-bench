@@ -466,7 +466,8 @@ static void scl_crop(SclJob *j, uint32_t x, uint32_t w, uint32_t y, uint32_t h)
     }
 }
 
-static void scl_run(const SclJob *j)
+/* False for a job that writes nothing */
+static bool scl_run(const SclJob *j)
 {
     g_autofree uint8_t *in = NULL, *out = NULL;
     g_autofree uint32_t *col = NULL;
@@ -474,7 +475,7 @@ static void scl_run(const SclJob *j)
 
     if (!j->ow || !j->oh || j->iw < 2 || !j->ih || j->ow > j->os ||
         j->iw > j->is || j->ow > M6_MAX_W || j->is > M6_MAX_W) {
-        return;
+        return false;
     }
     in = g_malloc(j->is);
     out = g_malloc(j->ow);
@@ -502,6 +503,7 @@ static void scl_run(const SclJob *j)
         }
         sstar_miu_rw(j->ouv + (uint64_t)y * j->os, out, j->ow & ~1, true);
     }
+    return true;
 }
 
 static void scl_port(SstarM6SclState *s, int p)
@@ -698,9 +700,10 @@ static void mscl_port(SstarI6eMsclState *s, const MsclPort *p)
                  sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 5),
                  sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 6));
     }
-    scl_run(&j);
-    sstar_gop_port_mem(SSTAR_GOP_PORT0 + (p - mscl_ports), j.oy, j.ouv, j.ow,
-                       j.oh, j.os);
+    if (scl_run(&j)) {
+        sstar_gop_port_mem(SSTAR_GOP_PORT0 + (p - mscl_ports), j.oy, j.ouv,
+                           j.ow, j.oh, j.os);
+    }
 }
 
 static void mscl_done(void *opaque)
