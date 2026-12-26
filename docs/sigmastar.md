@@ -509,8 +509,6 @@ Limits:
 
 - There is no web page: `procman` and `mainctrl` start a `web_server`, but this
   dump has no such file, and nothing listens on port 80.
-- The overlay (time and title) is not in the pictures: no scaler model here
-  draws the GOP's planes.
 - Not modelled: the image engine at bank `0x1520`, so no motion detection was
   looked for.
 - The jobs in CMDQ engine 1 poll the engine's own reg `0x01` for a value it never
@@ -548,7 +546,6 @@ The camera itself stretches the sensor's 16:9 picture to its 4:3 main stream.
 Limits:
 
 - Detection does not work: the IPU refuses every request, as on the SSC339G.
-- The overlay (time and title) is not in the pictures.
 - The driver's IMX347 HDR modes, two exposures a frame, were not run: the
   camera's settings have WDR off.
 - `MhalCameraOpen` prints `VifMask : 3` here and `1` on a real camera; why is not
@@ -630,6 +627,7 @@ driver compares the build digits in the image.
 | CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone |
 | Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) and `libmi_ive` use it |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
+| OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | — |
 | DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
 | IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | — |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
@@ -1391,8 +1389,7 @@ marked as assumed.
   encoder (`0x1687`). The encoder's are programmed by a command list its
   RISC-V core runs before the frame: program register `0xD4` << 4 points at
   the frame's parameters, whose words at `0x106` and `0x10A` are the list's
-  start and end >> 4. Assumed: the RGB matrix (BT.601), rounding, and the
-  pixel order of I4 and I2.
+  start and end >> 4. Assumed: the RGB matrix (BT.601) and rounding.
 - **IPU** (`sstar-ifado-ipu`): the job interface only. Jobs end and compute
   nothing.
 - **Crypto** (`sstar-crypto`): AES ECB / CBC / CTR through the DMA at

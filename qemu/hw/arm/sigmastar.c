@@ -3146,6 +3146,25 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (c->die == SS_DIE_INFINITY6E || c->die == SS_DIE_INFINITY6B0 ||
             c->die == SS_DIE_IFADO) {
             DeviceState *divp = qdev_new("sstar-i6e-divp");
+            /* MI_RGN's planes; infinity6b0's go to one place each */
+            static const uint32_t gop_bank[] = {
+                0x1231, 0x1234, 0x1237, 0x1220,
+            };
+            int gops = c->die == SS_DIE_INFINITY6E ? 3 :
+                       c->die == SS_DIE_INFINITY6B0 ? 4 : 0;
+
+            for (n = 0; n < gops; n++) {
+                dev = qdev_new("sstar-gop");
+                qdev_prop_set_bit(dev, "i6e", true);
+                qdev_prop_set_bit(dev, "fixed-bind",
+                                  c->die == SS_DIE_INFINITY6B0);
+                qdev_prop_set_uint32(dev, "index", n);
+                object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                                SSTAR_RIU_ADDR(gop_bank[n], 0));
+            }
 
             qdev_prop_set_bit(divp, "ifado", c->die == SS_DIE_IFADO);
             qdev_prop_set_bit(divp, "i6b0", c->die == SS_DIE_INFINITY6B0);

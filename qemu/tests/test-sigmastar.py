@@ -4530,8 +4530,142 @@ def test_ssc335(qemu, tmp):
             frame(p1, h // 2)
             check('scaler: and the ring comes back, beside port 2\'s',
                   scan() > flat, True)
+
+        # port 0 at the address of port 1's ring: whose covers are on it
+        live = scan()
+        for i, v in enumerate((1, 0, w, 0, h, 128 << 8 | 128, 128)):
+            qt.writew(riu(0x122D, 0x48 + i), v)
+        check('scaler: port 1\'s ring under its cover', scan() < live, True)
+        planes(0x08, p1, h)
+        check('scaler: the same address is port 0\'s once it writes there',
+              scan(), live)
+        qt.writew(b + 0x01 * 4, 0x9880)
+        check('scaler: and port 1\'s while port 0 is off', scan() < live, True)
     finally:
         qt.close()
+
+
+def test_i6_osd(qemu, tmp):
+    print('infinity6e and 6b0 overlays: planes, colour key, binding, covers')
+    path = i6_image(tmp, 'i6osd.bin')
+    canvas = 0x1800000
+    inked = b'\x60\xff\x00\xff'             # key, white, black, white
+
+    def setup(qt, gop):
+        """a plane with a 16x4 I2 window at 8, 4 and a 4x1 one at 0, 0"""
+        for i in range(0, 256, 4):
+            qt.writel(DRAM + canvas + i, 0x64646464)
+        for i, argb in enumerate((0xFF232323, 0xFFFFFFFF, 0xFF000000)):
+            qt.writew(riu(gop, 3), argb & 0xFFFF)
+            qt.writew(riu(gop, 4), argb >> 16)
+            for v in (0x8000, 0x8100, 0x8000):
+                qt.writew(riu(gop, 5), v | i)
+        for r, v in ((0x24, 0x2323), (0x25, 0x23), (0, 0x0C02)):
+            qt.writew(riu(gop, r), v)
+        for bank, win in ((gop + 1, (8, 23, 4, 7)), (gop + 2, (0, 3, 0, 0))):
+            for i, v in enumerate((canvas >> 4 & 0xFFFF, canvas >> 20) + win +
+                                  (1,)):
+                qt.writew(riu(bank, 1 + i), v)
+            qt.writew(riu(bank, 0), 0x0023)
+
+    def divp(qt):
+        """a flat 32x16 picture through the DIVP, its luma"""
+        src, dst = DRAM + 0x1000000, DRAM + 0x1100000
+        for i in range(0, 32 * 24, 4):
+            qt.writel(src + i, 0x60606060)
+        for r, at in ((0x78, src), (0x7A, src + 512), (0x10, dst),
+                      (0x20, dst + 512)):
+            qt.writew(riu(0x123B, r), (at >> 4) & 0xFFFF)
+            qt.writew(riu(0x123B, r + 1), at >> 20)
+        for r, v in ((0x01, 3 << 4), (0x7D, 3 << 6), (0x27, 32), (0x37, 16),
+                     (0x74, 32), (0x1F, 32), (0x2F, 16), (0x3F, 32),
+                     (0x59, 1), (0x09, 1), (0x7C, 0x8000)):
+            qt.writew(riu(0x123B, r), v)
+        qt.step(100 * 1000000)
+        return b64read(qt, dst, 512)
+
+    plain = b'\x60' * 512
+
+    def drawn(cover=False):
+        want = bytearray(plain)
+        for y in range(4, 8):
+            want[y * 32 + 8:y * 32 + 24] = inked * 4
+        want[0:4] = inked
+        if cover:
+            for y in (10, 11):
+                want[y * 32 + 26:y * 32 + 30] = b'\x64' * 4
+        return bytes(want)
+
+    for args, gop, wrong in (
+            ('ssc30kq,sensor=gc2053,sensor2=gc2053', 0x1237, 0x1231),
+            ('ssc335', 0x1220, 0x1237)):
+        soc = args.split(',')[0]
+        qt = QTest(qemu, args + ',flash-file=' + path, [])
+        try:
+            qt.writew(riu(0x123A, 0x10), 1)
+            setup(qt, wrong)
+            check('%s DIVP: not the plane of a port' % soc, divp(qt) == plain,
+                  True)
+            setup(qt, gop)
+            check('%s DIVP: the overlay, its key see-through' % soc,
+                  divp(qt) == drawn(), True)
+            for i, v in enumerate((1, 26, 30, 10, 12, 100 << 8 | 30, 200)):
+                qt.writew(riu(0x123D, 8 + i), v)
+            check('%s DIVP: a cover' % soc, divp(qt) == drawn(True), True)
+            qt.writew(riu(0x123D, 8), 0)
+            qt.writew(riu(0x123A, 0x10), 0)
+            check('%s DIVP: switched off' % soc, divp(qt) == plain, True)
+            if soc == 'ssc335':
+                # a port the ISP feeds: port 1's plane is the second
+                w, h, ya = 640, 360, 0x1300000
+                setup(qt, 0x1234)
+                qt.writew(riu(0x121A, 0x64), 1)
+                for r, v in ((0x50, ya), (0x58, ya + w * h)):
+                    qt.writew(riu(0x1213, r), (v >> 3) & 0xFFFF)
+                    qt.writew(riu(0x1213, r + 1), v >> 19)
+                for bank, r, v in ((0x1213, 0x62, w), (0x1213, 0x63, h),
+                                   (0x1215, 0x58, w), (0x1213, 0x04, 0x98C0),
+                                   (0x1302, 0x28, 0), (0x1302, 0, 1)):
+                    qt.writew(riu(bank, r), v)
+                qt.step(200 * 1000000)
+                row = b64read(qt, DRAM + ya + 4 * w + 8, 16)
+                check('ssc335 port 1: the overlay', [row[i::4] for i in
+                      (1, 2, 3)], [b'\xff' * 4, b'\0' * 4, b'\xff' * 4])
+                continue
+
+            # the scaler from memory; the binding says whose plane it is
+            src, dst = 0x1000000, 0x1200000
+
+            def scaled(bind, iw=32):
+                qt.writew(riu(0x1218, 0x03), bind)
+                for bank, r, v in ((0x122F, 0x20, src),
+                                   (0x122F, 0x28, src + 512),
+                                   (0x1213, 0x08, dst),
+                                   (0x1213, 0x10, dst + 512)):
+                    qt.writew(riu(bank, r), v >> 3 & 0xFFFF)
+                    qt.writew(riu(bank, r + 1), v >> 19)
+                for bank, r, v in ((0x122F, 0x32, iw), (0x122F, 0x33, 16),
+                                   (0x1215, 0x55, 32), (0x1215, 0x54, 32),
+                                   (0x1213, 0x1A, 32), (0x1213, 0x1B, 16),
+                                   (0x1213, 0x01, 0x8000), (0x1211, 0x5D, 0),
+                                   (0x1211, 0x5D, 2)):
+                    qt.writew(riu(bank, r), v)
+                qt.step(100 * 1000000)
+                return b64read(qt, DRAM + dst, 512)
+            check('%s port 0: off' % soc, scaled(0x10) == plain, True)
+            qt.writew(riu(0x121A, 0x60), 1)
+            check('%s port 0: the first plane' % soc,
+                  scaled(0x10) == drawn(), True)
+            check('%s port 0: not when it is bound to port 1' % soc,
+                  scaled(0x20) == plain, True)
+            check('%s port 0: nor on what a refused job left there' % soc,
+                  scaled(0x10, 40) == plain, True)
+            qt.writew(riu(0x123A, 0x10), 1)
+            check('%s DIVP: the third plane given to the LDC' % soc,
+                  (qt.writew(riu(0x1218, 0x03), 0x80), divp(qt) == plain)[1],
+                  True)
+        finally:
+            qt.close()
 
 
 IFADO_MIIC1 = 0x1F223200
@@ -6909,6 +7043,7 @@ def main():
     test_ssc30kq(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
+    test_i6_osd(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)
     test_ifado_media(args.qemu, tmp)
