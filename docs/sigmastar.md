@@ -679,19 +679,22 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
   lists the parts (offset, bytes): groups of filters, and in a group the input
   channels 16, 32 or 48 at a time, padded to 32 bytes. A 3x3 part has four
   filters, eight channels of each in turn; a 1x1 part a filter's channels
-  together, but 48 wide ones 16 filters, 16 channels of each in turn. Each
-  filter's smallest and largest weight, which the file records, agree with this
-  for all 62 convolutions of the stock detector (three filters of 2,815 are
-  off by one).
+  together, but 48 wide ones 16 filters, 16 channels of each in turn. The
+  table does not say how many filters and channels a part has, and more than one
+  answer can fit its sizes. The file records each filter's smallest and largest
+  weight, and the model takes the answer that agrees with them. All 62
+  convolutions of the stock detector do (three filters of 2,815 are off by one).
 - **Operators**: 1x1 and 3x3 convolution, addition, concatenation, max pool,
-  nearest resize, reshape and transpose. A network with anything else, or in
-  another input format, is refused as a whole: `-d unimp` says why, the job
+  nearest resize, reshape (the custom `Reshape_Alias`) and transpose, one
+  picture at a time. A network with anything else, in another input format, or
+  too large (128 M values and weights, 16 G multiply-adds) is refused as a whole: `-d unimp` says why, the job
   ends and its outputs are left as they were.
 - **Assumed**: that each shift rounds to nearest. A result can differ from the
   silicon's in the last bits.
 - **Time**: a job takes `done-us` (5 ms) of the guest's time or, if that is
-  longer, until the network has run on a worker thread of the host. The stock
-  detector, 800x480, takes 0.2 s, and the driver waits 3 s.
+  longer, until the network has run on a thread of the host. The stock detector,
+  800x480, takes 0.2 s. The driver waits 3 s of the guest's time, so when a job
+  is 1 s old the machine stops until its network is done.
 
 `qemu/tests/test-sigmastar.py` runs a small network of its own making through
 all of this.

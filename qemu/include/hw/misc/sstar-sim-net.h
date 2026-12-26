@@ -30,7 +30,12 @@ size_t sstar_sim_net_input_bytes(SstarSimNet *net);
 int sstar_sim_net_outputs(SstarSimNet *net);
 const SstarSimTensor *sstar_sim_net_output(SstarSimNet *net, int n);
 
-/* Takes a while (0.2 s for a stock camera's detector): not for the main loop */
-void sstar_sim_net_run(SstarSimNet *net, const uint8_t *in);
+/*
+ * Takes a while (0.2 s for a stock camera's detector): not for the main loop.
+ * Once another thread sets @cancel, atomically, it returns soon, with the
+ * outputs unfinished.
+ */
+void sstar_sim_net_run(SstarSimNet *net, const uint8_t *in,
+                       const bool *cancel);
 
 #endif

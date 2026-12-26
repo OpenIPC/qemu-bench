@@ -4315,10 +4315,19 @@ class SimNet:
     def pad(b, n=32):
         return b + bytes(-len(b) % n)
 
-    def pack(self, w, k, ci):
-        """filters of k pixels of ci channels, as the unit loads them"""
+    def pack(self, w, k, ci, group=0):
+        """
+        filters of k pixels of ci channels, as the unit loads them: a list
+        of parts for each group
+        """
+        if group:
+            return [self.pack(w[i:i + group], k, ci)[0]
+                    for i in range(0, len(w), group)]
+        if k == 1 and ci <= 32:         # one part: padded filters
+            return [[self.pad(b''.join(self.pad(bytes(
+                x & 255 for x in g[0]), 16) for g in w))]]
         parts = []
-        width = 16 if k > 1 else 48 if ci > 40 else 32
+        width = 16 if k > 1 else 48 if ci == 60 else 32
         for c0 in range(0, ci, width):
             c1, b = min(ci, c0 + width), b''
             if k == 1 and width == 48:
@@ -4340,9 +4349,10 @@ class SimNet:
                         if ci > 3:      # the first layer has no padding
                             b = self.pad(b)
             parts.append(self.pad(b))
-        return parts
+        return [parts]
 
-    def conv(self, x, n, k, stride, kind, low, scale):
+    def conv(self, x, n, k, stride, kind, low, scale, group=0, marks=False,
+             ranges=True):
         (_, h, w, ci), xs = self.tensors[x][0], self.tensors[x][2]
         top = k // 2
         oh, ow = [(d + 2 * top - k) // stride + 1 for d in (h, w)]
@@ -4354,13 +4364,21 @@ class SimNet:
         after = [r.randint(16, 18) for _ in range(n)]
         mult = [r.randint(9000, 32767) for _ in range(n)]
         bias = [r.randint(-900, 900) for _ in range(n)]
-        parts, table, at = self.pack(weights, k * k, ci), [], 0
-        for p in parts:
-            table.append({0: ('i', at), 1: ('i', len(p))})
-            at += len(p)
-        table.append({3: ('i', 1)})
+        groups, table, at = self.pack(weights, k * k, ci, group), [], 0
+        for parts in groups:
+            for p in parts:
+                table.append({0: ('i', at), 1: ('i', len(p))})
+                at += len(p)
+            if marks:
+                table.append({3: ('b', 1)})
         wt = self.tensor([n, k, k, ci], self.S8, 0.01, -1,
-                         b''.join(parts))
+                         b''.join(p for g in groups for p in g))
+        if ranges:
+            flat = [[v for px in w for v in px] for w in weights]
+            self.tensors[wt][4][4] = {
+                0: [('f', min(w) * 0.01) for w in flat],
+                1: [('f', max(w) * 0.01) for w in flat],
+                2: [('f', 0.01)] * n}
         bt = self.tensor([n * 4], self.S16, 0, 0,
                          struct.pack('<%dh%dh' % (n, n), *bias, *mult) +
                          bytes(before) + bytes(after) + bytes(2 * n))
@@ -4464,12 +4482,14 @@ class SimNet:
         self.x = x
         return x
 
-    def file(self, outputs):
+    def file(self, outputs, custom=b'Reshape_Alias'):
         out = bytearray(8)
         out[4:8] = b'SIM2'
         graph = {0: [t[4] for t in self.tensors], 1: [('i', self.x)],
                  2: [('i', o) for o in outputs], 3: self.ops}
-        root = {0: ('i', 3), 1: [{3: ('i', c)} for c in self.CODES.values()],
+        root = {0: ('i', 3), 1: [
+            {1: custom if c == 32 else b'', 3: ('i', c)}
+            for c in self.CODES.values()],
                 2: [graph], 4: [{0: b} if b else {} for b in self.buffers]}
         struct.pack_into('<I', out, 0, self.write(out, root))
         return bytes(self.pad(bytes(out)))
@@ -4486,14 +4506,20 @@ def test_i6c_ipu_net(qemu, tmp):
     nv12 = bytes(rnd.randrange(256) for _ in range(12 * 16 * 3 // 2))
     n = SimNet()
     x = n.input(12, 12, nv12, 16)
-    a = n.conv(x, 20, 3, 2, n.U8, 0, 0.02)          # 3x3, a part of 3
-    b = n.conv(a, 20, 3, 1, n.S16, 0, 0.001)        # parts of 16 and 4, ReLU
-    c = n.conv(a, 20, 3, 1, n.S16, -6, 0.001)       # and signed
+    # 3x3: a part of 3 channels; parts of 16 and 4 in one group, a ReLU; in
+    # groups of 16 filters and 4
+    a = n.conv(x, 20, 3, 2, n.U8, 0, 0.02)
+    b = n.conv(a, 20, 3, 1, n.S16, 0, 0.001, marks=True)
+    c = n.conv(a, 20, 3, 1, n.S16, -6, 0.001, group=16)
     d = n.add(b, c, 0.002)
     e = n.concat([a, n.pool(a, 5), n.pool(a, 3)], 0.03)     # 60 channels
-    f = n.conv(e, 20, 1, 1, n.U8, 0, 0.02)          # 1x1, parts of 48, 12
-    g = n.concat([f, a], 0.02)                      # 40 channels
-    h = n.conv(n.resize(g), 21, 1, 1, n.S16, -20, 0.001)    # parts of 32, 8
+    # 1x1: parts of 48 and 12 channels in groups of 16 filters; one part of
+    # 20 and one of 12; parts of 32 and 12
+    f = n.conv(e, 20, 1, 1, n.U8, 0, 0.02, group=16, marks=True)
+    f = n.conv(n.conv(f, 12, 1, 1, n.U8, 0, 0.02), 24, 1, 1, n.U8,
+               0, 0.02)
+    g = n.concat([f, a], 0.02)                      # 44 channels
+    h = n.conv(n.resize(g), 21, 1, 1, n.S16, -20, 0.001)
     outs = [n.split(h, 7), d]
     net = n.file(outs)
     check('the test\'s ReLU has something to cut', (
@@ -4521,13 +4547,15 @@ def test_i6c_ipu_net(qemu, tmp):
         qt.writel(ipu + 0x10, 4)
         qt.writel(ipu + 0x24, 1)
 
-    def ends():
+    def ends(wait=False):
         qt.step(6 * 1000000)
-        for _ in range(500):            # the network runs in host time
+        for _ in range(500 if wait else 0):
             if qt.readl(ipu + 0x6C) & 1:
                 return True
             time.sleep(0.01)
-        return False
+        # a second of the guest's time after it was fired, whatever the host
+        qt.step(1000 * 1000000)
+        return bool(qt.readl(ipu + 0x6C) & 1)
 
     def outputs():
         return [bytes.fromhex(qt.cmd('read 0x%x %d' % (o, 2 * k + 2))
@@ -4538,7 +4566,7 @@ def test_i6c_ipu_net(qemu, tmp):
         qt.write(pic, nv12)
         for run in ('a job', 'a second job, the network kept'):
             fire(net)
-            check('%s ends' % run, ends(), True)
+            check('%s ends' % run, ends(run == 'a job'), True)
             got = outputs()
             for i, name in enumerate(('int16, split in three',
                                       'the sum of two')):
@@ -4556,11 +4584,55 @@ def test_i6c_ipu_net(qemu, tmp):
             'a table of nonsense':
                 net[:root] + b'\xff' * 64 + net[root + 64:],
             'half of the file': net[:len(net) // 2 & ~31],
+            'another custom operator': n.file(outs, b'Reshape_Other'),
         }
+
+        def other(change):
+            """a file with the network's tables changed, then restored"""
+            saved = [(t[4], dict(t[4])) for t in n.tensors]
+            change()
+            f = n.file(outs)
+            for t, was in saved:
+                t.clear()
+                t.update(was)
+            return f
+
+        def batch_of_two():
+            for t in (b, c, d):
+                n.tensors[t][4][0] = [('i', 2)] + n.tensors[t][4][0][1:]
+
+        def scaled_pool():
+            pool = next(o for o in n.ops if o[0][1] == 3)
+            n.tensors[pool[2][0][1]][4][4] = {0: [('f', 0)], 2: [('f', 0.5)]}
+        bad['two pictures at once'] = other(batch_of_two)
+        bad['a pool that scales'] = other(scaled_pool)
+        # 32 filters of 64 channels in four parts of 512 bytes: two groups of
+        # 16 filters, or one with parts of 16 channels
+        twins = {}
+        for told in ('marks', 'ranges', 'nothing'):
+            m = SimNet()
+            t = m.input(12, 12, nv12, 16)
+            t = m.conv(t, 64, 3, 2, m.U8, 0, 0.02)
+            o = m.conv(t, 32, 1, 1, m.S16, -6, 0.001, group=16,
+                       marks=told == 'marks', ranges=told == 'ranges')
+            twins[told] = m.file([o, o]), m.val[o]
+        bad['weights in one of two orders'] = twins.pop('nothing')[0]
+        m = SimNet()
+        o = m.conv(m.input(12, 12, nv12, 16), 16, 3, 1, m.S16, -6, 0.001)
+        wt = m.tensors[m.ops[0][1][1][1]][4]
+        wt[4][1] = [('f', 0.5)] * 16
+        bad['weights that are not in the ranges'] = m.file([o, o])
         for name, graph in bad.items():
             fire(graph)
             check('%s: the job ends' % name, ends(), True)
             check('%s: the outputs are left' % name, outputs() == left, True)
+        for told, (graph, val) in twins.items():
+            fire(graph)
+            k = 2 * len(val)
+            check('two orders, but the file has %s: runs' % told, (
+                ends(), bytes.fromhex(qt.cmd('read 0x%x %d' % (out[0], k))
+                                      .split()[1][2:]) ==
+                struct.pack('<%dh' % (k // 2), *val)), (True, True))
         fire(net, 0x4000000)
         check('commands far off: the job ends', ends(), True)
         check('commands far off: the outputs are left', outputs() == left,
@@ -4576,6 +4648,14 @@ def test_i6c_ipu_net(qemu, tmp):
                 break
         check('damaged networks: every job ends', qt.readl(ipu + 0x6C) & 1, 1)
 
+        # fired and ended over and over: each job is stopped, none piles up
+        for _ in range(200):
+            fire(net)
+            qt.writel(ipu + 0xD0, 1)
+        threads = os.listdir('/proc/%d/task' % qt.proc.pid) \
+            if os.path.isdir('/proc/%d/task' % qt.proc.pid) else []
+        check('200 jobs ended at once: no threads left', len(threads) < 20,
+              True)
         fire(net)
         time.sleep(0.2)
         check('the network done before the job\'s time is over: nothing '

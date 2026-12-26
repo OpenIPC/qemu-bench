@@ -23,10 +23,11 @@
 #include "qemu/osdep.h"
 #include "qapi/error.h"
 #include "qemu/log.h"
+#include "qemu/main-loop.h"
 #include "qemu/module.h"
+#include "qemu/thread.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
-#include "block/thread-pool.h"
 #include "exec/cpu-common.h"
 #include "hw/irq.h"
 #include "hw/misc/sstar-riu.h"
@@ -67,6 +68,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIpuState, SSTAR_IFADO_IPU)
 
 #define DRAM_BASE           0x20000000  /* the CPU's address of MIU 0 */
 #define GRAPH_MAX           (32 * MiB)
+/* mi_ipu gives a job 3 s; at this age the machine waits for the network */
+#define DEADLINE_MS         1000
 
 /* A network and the bytes it was read from */
 typedef struct IpuModel {
@@ -76,14 +79,15 @@ typedef struct IpuModel {
 } IpuModel;
 
 /*
- * A job on the worker thread, which has the model until it is back.  Its
- * outputs are written when the job ends: when the work is done and the job's
- * guest time is over.
+ * A job on a thread of its own, which has the model until it is joined.  Its
+ * outputs are written when the job ends: when the network has run and the
+ * job's guest time is over.
  */
 typedef struct IpuWork {
-    SstarIfadoIpuState *s;      /* NULL once detached */
-    IpuModel *model;
-    bool done;
+    SstarIfadoIpuState *s;
+    QemuThread thread;
+    bool cancel;                /* atomic */
+    bool done;                  /* atomic */
     uint8_t *in;
     hwaddr out[SLOTS];
 } IpuWork;
@@ -98,6 +102,8 @@ struct SstarIfadoIpuState {
     uint32_t *mem;
     IpuModel *model;
     IpuWork *work;
+    QEMUBH *bh;                 /* the thread is done */
+    int64_t fired;
     bool ended;                 /* the job's time is over, its work is not */
     uint32_t done_us;
     bool trace;
@@ -178,12 +184,24 @@ static bool ipu_load_model(SstarIfadoIpuState *s)
 
 static void ipu_end(SstarIfadoIpuState *s);
 
-static int ipu_work_run(void *opaque)
+static void *ipu_work_run(void *opaque)
 {
     IpuWork *w = opaque;
 
-    sstar_sim_net_run(w->model->net, w->in);
-    return 0;
+    sstar_sim_net_run(w->s->model->net, w->in, &w->cancel);
+    qatomic_store_release(&w->done, true);
+    qemu_bh_schedule(w->s->bh);
+    return NULL;
+}
+
+static void ipu_work_done(void *opaque)
+{
+    SstarIfadoIpuState *s = opaque;
+
+    /* a job may have been stopped, and another fired, since */
+    if (s->work && s->ended && qatomic_load_acquire(&s->work->done)) {
+        ipu_end(s);
+    }
 }
 
 static void ipu_work_free(IpuWork *w)
@@ -192,32 +210,20 @@ static void ipu_work_free(IpuWork *w)
     g_free(w);
 }
 
-static void ipu_work_done(void *opaque, int ret)
+static void ipu_write_outputs(SstarIfadoIpuState *s)
 {
-    IpuWork *w = opaque;
-
-    w->done = true;
-    if (!w->s) {
-        model_free(w->model);
-        ipu_work_free(w);
-    } else if (w->s->ended) {
-        ipu_end(w->s);
-    }
-}
-
-static void ipu_write_outputs(IpuWork *w)
-{
+    SstarSimNet *net = s->model->net;
     int i;
 
-    for (i = 0; i < sstar_sim_net_outputs(w->model->net); i++) {
-        const SstarSimTensor *t = sstar_sim_net_output(w->model->net, i);
+    for (i = 0; i < sstar_sim_net_outputs(net); i++) {
+        const SstarSimTensor *t = sstar_sim_net_output(net, i);
         g_autofree uint16_t *buf = g_new(uint16_t, t->count);
         size_t k;
 
         for (k = 0; k < t->count; k++) {
             buf[k] = cpu_to_le16(t->data[k]);
         }
-        ipu_dma(w->out[i], buf, t->count * sizeof(*buf), true);
+        ipu_dma(s->work->out[i], buf, t->count * sizeof(*buf), true);
     }
 }
 
@@ -241,36 +247,31 @@ static void ipu_work_start(SstarIfadoIpuState *s)
         w->out[i] = ipu_slot(s, SLOT_IO + 1 + i);
     }
     w->s = s;
-    w->model = g_steal_pointer(&s->model);
     s->work = w;
-    thread_pool_submit_aio(ipu_work_run, w, ipu_work_done, w);
-}
-
-/* The model back from work that is done; other work comes back to nothing */
-static void ipu_work_drop(SstarIfadoIpuState *s)
-{
-    if (s->work && s->work->done) {
-        s->model = s->work->model;
-        ipu_work_free(s->work);
-    } else if (s->work) {
-        s->work->s = NULL;
-    }
-    s->work = NULL;
+    qemu_thread_create(&w->thread, "sstar-ipu", ipu_work_run, w,
+                       QEMU_THREAD_JOINABLE);
 }
 
 static void ipu_stop(SstarIfadoIpuState *s)
 {
     timer_del(s->done);
     s->ended = false;
-    ipu_work_drop(s);
+    if (s->work) {
+        qatomic_set(&s->work->cancel, true);
+        qemu_thread_join(&s->work->thread);
+        g_clear_pointer(&s->work, ipu_work_free);
+    }
 }
 
 static void ipu_end(SstarIfadoIpuState *s)
 {
+    timer_del(s->done);
     s->ended = false;
     if (s->work) {
-        ipu_write_outputs(s->work);
-        ipu_work_drop(s);
+        /* at the deadline this waits for the network */
+        qemu_thread_join(&s->work->thread);
+        ipu_write_outputs(s);
+        g_clear_pointer(&s->work, ipu_work_free);
     }
     *ipu_reg(s, R_CYCLES) = s->done_us * 600;
     *ipu_reg(s, R_CYCLES + 4) = 0;
@@ -282,8 +283,10 @@ static void ipu_done(void *opaque)
 {
     SstarIfadoIpuState *s = opaque;
 
-    if (s->work && !s->work->done) {
+    if (s->work && !s->ended && !qatomic_load_acquire(&s->work->done)) {
+        /* the network's thread ends the job, or the deadline does */
         s->ended = true;
+        timer_mod(s->done, s->fired + DEADLINE_MS * SCALE_MS);
     } else {
         ipu_end(s);
     }
@@ -335,7 +338,9 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
             if (s->flat) {
                 ipu_work_start(s);
             }
-            timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+            s->fired = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+            s->ended = false;
+            timer_mod(s->done, s->fired +
                                (int64_t)s->done_us * SCALE_US);
             if (s->trace) {
                 qemu_log("sstar-ifado-ipu: job at 0x%08x, %u bytes\n",
@@ -395,6 +400,8 @@ static void ipu_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     s->mem = g_malloc0(SPACE_BYTES);
     s->done = timer_new_ns(QEMU_CLOCK_VIRTUAL, ipu_done, s);
+    s->bh = qemu_bh_new_guarded(ipu_work_done, s,
+                                &dev->mem_reentrancy_guard);
 }
 
 static void ipu_init(Object *obj)
