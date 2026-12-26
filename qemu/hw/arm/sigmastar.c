@@ -2601,7 +2601,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 
         /* the JPEG encoder, bank 0x1237 (the DTS "sstar,cedric-jpe") */
         dev = qdev_new("sstar-jpe");
-        qdev_prop_set_bit(dev, "ifado", c->die == SS_DIE_IFADO);
+        qdev_prop_set_bit(dev, "ifado", c->die == SS_DIE_IFADO || i6c);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
                         SSTAR_RIU_ADDR(i6c ? 0x1232 : 0x1237, 0));
@@ -2636,7 +2636,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
         /* _MHal_cmdq_SetBufInfo: the end is the ring's last 16 bytes */
         qdev_prop_set_bit(dev, "end-inclusive", true);
-        qdev_prop_set_bit(dev, "trig-mux", c->die == SS_DIE_IFADO);
+        qdev_prop_set_bit(dev, "trig-mux", c->die == SS_DIE_IFADO || i6c);
+        qdev_prop_set_bit(dev, "mux-i6c", i6c);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
             /* g_halRegCmdCtlBase; Iford has eight, infinity6c twelve */

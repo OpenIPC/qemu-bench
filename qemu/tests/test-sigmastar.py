@@ -6148,6 +6148,59 @@ def test_i6c_jpe_mmu(qemu, tmp):
         qt.close()
 
 
+def test_i6c_jpe_queue(qemu, tmp):
+    print('infinity6c JPE: a list waits for it, and its record in DRAM')
+    path = i6_image(tmp, 'i6cw.bin')
+    qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+    try:
+        mux, e = riu(0x1126, 0), riu(0x1127, 0)     # engines 4 and 5
+        jpe = riu(0x1232, 0)
+        target = riu(0x1033, 0x10)
+        word = (target - RIU) // 4
+        buf, out, rec = 0x300000, 0x320000, 0x310000
+        qt.writel(DRAM + rec, 0)
+        qt.write(DRAM + buf, struct.pack(
+            '<8I', 0x1111 << 16 | 0xFFFF, 0x10 << 24 | word,
+            0xFFFF & ~1, 0x20 << 24,
+            0x2222 << 16 | 0xFFFF, 0x10 << 24 | word, 0, 0))
+        qt.writew(mux + 0x60 * 4, 12)               # line 0 is JPE0_TRIG
+        for reg, v in ((0x51, out), (0x53, out + 0xFFF0), (0x61, rec)):
+            qt.writew(jpe + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(jpe + (reg + 1) * 4, v >> 20)
+        qt.writew(jpe + 0x60 * 4, 1)
+        qt.writew(jpe + 0x28 * 4, 0)
+        for reg, v in ((0x04, buf), (0x06, buf + 0xFF0)):
+            qt.writew(e + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(e + (reg + 1) * 4, v >> 20)
+        qt.writew(e + 4, 1)
+        qt.writew(e + 0x09 * 4, buf + 32 >> 20)
+        qt.writew(e + 0x08 * 4, buf + 32 >> 4 & 0xFFFF)
+        qt.step(1000000)
+        check('CMDQ: a list stops at its wait for the JPE',
+              qt.readw(target), 0x1111)
+        qt.writew(jpe, 1)
+        qt.step(100 * 1000000)
+        check('CMDQ: and goes on at frame done', qt.readw(target), 0x2222)
+        check('JPE: frame done and the size in the record',
+              (qt.readl(DRAM + rec) & 1, qt.readl(DRAM + rec + 12)), (1, 16))
+        # no header to copy: one flat MCU, Y 138 / 16, Cb 132 / 32, Cr 124 / 8
+        src, qtab = 0x330000, 0x340000
+        b64write(qt, DRAM + src, bytes([138] * 128 + [132, 124] * 32))
+        b64write(qt, DRAM + qtab, bytes([16] * 64 + [32] * 64 + [8] * 64))
+        for reg, v in ((0x08, src), (0x0A, src + 128), (0x41, qtab)):
+            qt.writew(jpe + reg * 4, v >> 4 & 0xFFFF)
+            qt.writew(jpe + (reg + 1) * 4, v >> 20)
+        for reg, v in ((0x01, 16), (0x02, 8), (0x03, 1), (0x0C, 1), (0x0D, 1),
+                       (0x0E, 0x24), (0x40, 1), (0x00, 1)):
+            qt.writew(jpe + reg * 4, v)
+        qt.step(100 * 1000000)
+        check('JPE: a scan coded from the registers and the tables in memory',
+              (b64read(qt, DRAM + out, 6), qt.readl(DRAM + rec + 12)),
+              (bytes.fromhex('968a6667ffd9'), 6))
+    finally:
+        qt.close()
+
+
 def test_i6c_mmu_miss(qemu, tmp):
     print('infinity6c: a page with no MMU entry takes nothing')
     path = i6_image(tmp, 'i6cm.bin')
@@ -7058,6 +7111,7 @@ def main():
     test_i6c_wave5_ring_port(args.qemu, tmp)
     test_i6c_wave5_cascade(args.qemu, tmp)
     test_i6c_jpe_mmu(args.qemu, tmp)
+    test_i6c_jpe_queue(args.qemu, tmp)
     test_i6c_ispscl(args.qemu, tmp)
     test_i6c_mmu_miss(args.qemu, tmp)
     test_i6c_scl_unset(args.qemu, tmp)

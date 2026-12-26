@@ -794,7 +794,16 @@ none full.
 `ssc325` streams MJPEG through the vendor driver on a `mitest` pipeline: 1017
 frames, with `0x1C` still its interrupt mask (`mask-1c`) and rate mode 6 for
 fixed-QP JPEG on that SDK. Without 3A running the picture is dark. One early
-frame of 1017 was flat. `ssc377` keeps `sstar-jpe`, not run.
+frame of 1017 was flat.
+`ssc377` has Ifado's JPE (`sstar-jpe`, bank `0x1232`). Its driver starts a
+picture from a command list that waits for the frame's end (JPE0_TRIG, input 12
+of the mux), then reads the size from the record at `0x61`. It writes the JFIF
+header itself, so the model codes the scan from the registers: the size at
+`0x01` / `0x02` less the padding of `0x0E`, the quantisers from DRAM at `0x41`.
+With `mi_venc` built from opensigmastar and with SigmaStar's own, 640x352
+and 1280x1088 pictures decode without an error, alone and beside H.264 or
+H.265. A second program after the first crashes SigmaStar's modules in
+`_MI_VIF_IMPL_FrameStartCallback`, with JPEG or without.
 
 Audio capture reaches `waybeam` on `ssc337`, `ssc338q` and `ssc377`: a 1 kHz tone
 at amplitude 8000 with no RTP gaps. `mi_ai` reads the ring as two interleaved
@@ -1354,7 +1363,9 @@ marked as assumed.
 - **Statistics** (`sstar-iford-isp`). AE has a fixed 32 x 32 grid (its count
   registers read 0) and a histogram grid of its own, 96 x 90; AWB as on Iford.
 - **CMDQ** (`sstar-cmdq`). A wait names lines of the trigger bus; the mux at
-  `0x60` picks what each is (scaler, ISP groups, JPEG, codec). The ring's end
+  `0x60` picks what each is (scaler, ISP groups, JPEG, codec). infinity6c has
+  a mux for every four engines, in the first of them, with inputs of its own
+  (`mux-i6c`); only the JPEG encoder's is followed there. The ring's end
   register is its last 16 bytes, on Iford and infinity6c too: taken as the
   byte after, the model lost two commands at every wrap.
   - A line that rises lets the queue run before any other timer, an overdue
@@ -1381,7 +1392,8 @@ marked as assumed.
   `-global sstar-venc.dump=PREFIX` keeps them as `PREFIX-ctxN.h264` / `.h265`.
 - **JPEG** (`sstar-jpe`, bank `0x1237`, SPI 61). The driver writes the JFIF
   header to DRAM; the model takes tables and size from it and codes the
-  scan. The fire bit is a pulse.
+  scan, or from the registers when no header is to be copied. The fire bit
+  is a pulse.
 - **OSD** (`sstar-gop`): four windows of ARGB1555 / 4444 / 8888, RGB565, I8,
   I4 or I2 with palette, constant alpha and colour key, for the scaler
   (`0x1231`/`0x1232`, the port in the mux at `0x121A` `0x6C`) and the encoder

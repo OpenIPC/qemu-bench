@@ -25,9 +25,15 @@
  * (sstar_miu_rw_cpu), a page at a time, a page with no entry skipped:
  * infinity6c's buffers are MMA, VPA addresses.
  *
- * Here a fired frame completes "done-us" later with a placeholder in the
- * output buffer: the end-of-image marker, no picture.  Everything else in
- * the bank is storage.
+ * The driver gives the engine a whole header to copy in front of the scan
+ * (0x1C), or writes the header itself and gives the scan's place alone:
+ * infinity6c without its stream ring.  The scan is then coded from the
+ * registers: the size at 0x01 / 0x02 less the padding of 0x0E, the
+ * quantisers from the memory at 0x41 (Y, Cb, Cr, in DQT order), 4:2:2 and
+ * the Annex K.3 Huffman tables, as in the header hal_jpe's driver writes.
+ *
+ * A fired frame completes "done-us" later.  Everything else in the bank is
+ * storage.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -58,12 +64,15 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarJpeState, SSTAR_JPE)
 #define CTRL_FIRE           (1u << 0)
 #define CTRL_YUYV           (1u << 2)
 #define CTRL_CR_FIRST       (1u << 3)
+#define R_WIDTH             0x01
+#define R_HEIGHT            0x02
 #define R_MODE              0x03
 #define MODE_NO_HANDSHAKE   (1u << 0)
 #define R_SRC_Y             0x08
 #define R_SRC_C             0x0A
 #define R_SRC_PITCH_Y       0x0C
 #define R_SRC_PITCH_C       0x0D
+#define R_PADDING           0x0E        /* [3:0] right, [7:4] bottom */
 #define R_SRC_MODE          0x11        /* [1:0]: 2 a ring of lines, 3 IMI */
 #define SRC_RING            2
 #define R_RESTART           0x1A
@@ -71,6 +80,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarJpeState, SSTAR_JPE)
 #define R_CMDQ_CLEAR        0x29
 #define R_CMDQ_STATUS       0x2A
 #define R_CMDQ_FORCE        0x2B
+#define R_QTAB              0x40        /* bit 0, its address after */
+#define R_QTAB_ADDR         0x41
 #define R_CTX               0x48
 #define R_FRAME_NUM         0x4A
 #define R_ES_RING           0x5A        /* bit 0, the entry's address after */
@@ -365,6 +376,33 @@ static bool jpe_load(SstarJpeState *s, JpeSource *src, int w, int h)
     return true;
 }
 
+/* The tables of a scan whose header the driver writes itself. */
+static bool jpe_reg_tables(SstarJpeState *s, JpeTables *t)
+{
+    int c;
+
+    memset(t, 0, sizeof(*t));
+    t->w = s->regs[R_WIDTH] - (s->regs[R_PADDING] & 15);
+    t->h = s->regs[R_HEIGHT] - (s->regs[R_PADDING] >> 4 & 15);
+    if (!(s->regs[R_QTAB] & 1) || t->w <= 0 || t->h <= 0 ||
+        t->w > DIM_MAX || t->h > DIM_MAX) {
+        return false;
+    }
+    if (jpe_mem(jpe_get32(s, R_QTAB_ADDR), t->q, 3 * 64, false) !=
+        MEMTX_OK) {
+        return false;
+    }
+    t->ncomp = 3;
+    for (c = 0; c < 3; c++) {
+        t->hs[c] = c ? 1 : 2;
+        t->vs[c] = 1;
+        t->tq[c] = c;
+        t->td[c] = t->ta[c] = !!c;
+    }
+    sstar_jpeg_annex_k(t);
+    return true;
+}
+
 typedef struct JpeEsRing {
     uint32_t end, magic, rd, base, wr;
 } JpeEsRing;
@@ -414,9 +452,10 @@ static void sstar_jpe_frame_done(void *opaque)
     s->ticket = 0;
     /*
      * The driver's header (SOI .. SOS) is copied in front of the scan
-     * (reg_header_copy_enable); a frame that cannot be coded (a header
-     * that is not 3-component baseline up to 8192x8192), or does not fit
-     * the output buffer or OUT_MAX, is the end-of-image marker alone.
+     * (reg_header_copy_enable), or the scan is written alone; a frame that
+     * cannot be coded (a header that is not 3-component baseline up to
+     * 8192x8192), or does not fit the output buffer or OUT_MAX, is the
+     * end-of-image marker alone.
      */
     cap = MIN(cap, OUT_MAX);
     if (out && cap > HDR_MAX && copy && ha && hlen <= HDR_MAX) {
@@ -433,6 +472,13 @@ static void sstar_jpe_frame_done(void *opaque)
                            buf + hlen, cap - hlen);
             len = n ? hlen + n : 0;
         }
+    } else if (s->ifado && out && cap && !copy && jpe_reg_tables(s, &t)) {
+        buf = g_malloc(cap);
+        if (jpe_load(s, &src, t.w, t.h)) {
+            sy = src.y;
+            suv = src.uv;
+        }
+        len = jpe_encode(&t, &src, s->regs[R_RESTART], s->frames, buf, cap);
     }
     if (!len) {
         static const uint8_t eoi[JPE_BYTES] = {
