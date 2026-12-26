@@ -852,6 +852,7 @@ struct SsMachineState {
     bool bond_set;
     uint32_t flash_nand_id;
     char *sensor;
+    char *sensor2;
     char *rtc;
     uint64_t uuid;
     bool night;
@@ -911,6 +912,20 @@ static void ss_machine_set_sensor(Object *obj, const char *value,
 
     g_free(s->sensor);
     s->sensor = g_strdup(value);
+}
+
+static char *ss_machine_get_sensor2(Object *obj, Error **errp)
+{
+    return g_strdup(SS_MACHINE(obj)->sensor2);
+}
+
+static void ss_machine_set_sensor2(Object *obj, const char *value,
+                                  Error **errp)
+{
+    SsMachineState *s = SS_MACHINE(obj);
+
+    g_free(s->sensor2);
+    s->sensor2 = g_strdup(value);
 }
 
 static void ss_machine_get_flash_jedec(Object *obj, Visitor *v,
@@ -1638,6 +1653,14 @@ static void ss_sd_host(uint32_t bank, qemu_irq irq, int index)
     }
 }
 
+/* The second sensor's name, or NULL without one */
+static const char *sms_sensor2(MachineState *machine)
+{
+    const char *name = SS_MACHINE(machine)->sensor2;
+
+    return name && strcmp(name, "none") ? name : NULL;
+}
+
 static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
 {
     SsMachineState *sms = SS_MACHINE(machine);
@@ -1650,6 +1673,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     gsize img_len = 0;
     DeviceState *gic, *intc, *riu, *fsp, *dev, *i3_isp = NULL, *isp0 = NULL;
     DeviceState *vif = NULL;
+    DeviceState *i6e_vif[2] = { NULL };
+    const char *sensor2 = sms_sensor2(machine);
     bool nand, one_uhc;
     const SsSniForm *sni;
     const int ncpus = MIN(machine->smp.cpus, c->num_cpus);
@@ -1668,6 +1693,11 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         error_report("sigmastar: DRAM must be a power of two up to %" PRIu64
                      " MiB", (uint64_t)(ss_i6(c) ? SS_DRAM_ALIASED :
                                         SS_DRAM_WINDOW) / MiB);
+        exit(1);
+    }
+    if (sensor2 && (c->die != SS_DIE_INFINITY6E || !sms->sensor ||
+                    !strcmp(sms->sensor, "none"))) {
+        error_report("sigmastar: sensor2= is infinity6e's, next to sensor=");
         exit(1);
     }
     if (sms->flash_file) {
@@ -2688,18 +2718,41 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             }
             vif = frame_or;
         } else {
-            dev = qdev_new("sstar-vif");
-            qdev_prop_set_bit(dev, "i6e", true);
-            qdev_prop_set_uint32(dev, "fps", 30);
-            /* DrvVif_ISR: bit 0 frame start; frame end bit 5, i6 bit 1 */
-            qdev_prop_set_uint32(dev, "events",
-                                 c->die == SS_DIE_INFINITY6 ? 0x03 : 0x21);
-            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
-                            SSTAR_RIU_ADDR(c->die == SS_DIE_INFINITY6 ? 0x1319 :
-                                           0x1304, 0));
-            sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
-                               ss_spi(gic, intc, SS_SPI_VIF));
+            DeviceState *irq_or = qdev_new(TYPE_OR_IRQ);
+
+            qdev_prop_set_uint16(irq_or, "num-lines", 2);
+            qdev_realize_and_unref(irq_or, NULL, &error_fatal);
+            qdev_connect_gpio_out(irq_or, 0, ss_spi(gic, intc, SS_SPI_VIF));
+            /* the driver's physical channels 0 and 1; 1 is a second sensor's */
+            for (n = 0; n < 2; n++) {
+                dev = qdev_new("sstar-vif");
+                qdev_prop_set_bit(dev, "i6e", true);
+                qdev_prop_set_uint32(dev, "fps", 30);
+                qdev_prop_set_bit(dev, "sync", sensor2 != NULL);
+                if (c->die == SS_DIE_INFINITY6E) {
+                    object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                             &error_fatal);
+                    qdev_prop_set_uint32(dev, "channel", n);
+                    /* gc2053_MIPI_master.ko pCus_SetFPS: VTS = 33750 / fps */
+                    if (sensor2 && !strcmp(sensor2, "gc2053")) {
+                        qdev_prop_set_uint32(dev, "line-hz", 33750);
+                    }
+                    i6e_vif[n] = dev;
+                }
+                /* DrvVif_ISR: bit 0 frame start; frame end bit 5, i6 bit 1 */
+                qdev_prop_set_uint32(dev, "events",
+                                     c->die == SS_DIE_INFINITY6 ? 0x03 : 0x21);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                                SSTAR_RIU_ADDR(c->die == SS_DIE_INFINITY6 ?
+                                               0x1319 : 0x1304, n * 0x40));
+                sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                                   qdev_get_gpio_in(irq_or, n));
+                qdev_connect_gpio_out_named(dev, "stored", 0,
+                    qdev_get_gpio_in_named(isp0, "stored", n));
+                qdev_connect_gpio_out_named(dev, "store", 0,
+                    qdev_get_gpio_in_named(isp0, "storing", n));
+            }
         }
 
         dev = qdev_new("sstar-cmdq");
@@ -2718,6 +2771,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                    c->die == SS_DIE_INFINITY6B0) {
             /* the scaler's frame done, between two jobs of mi_vpe */
             qdev_prop_set_uint32(dev, "wait-events", 0x0004);
+            /* and from memory: the ISP's (sstar-isp), the scaler's */
+            if (sensor2) {
+                qdev_prop_set_uint32(dev, "wait-events", 0x000D);
+            }
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         {
@@ -2900,6 +2957,14 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         if (dev && stitched) {
             image_sensor_create(bus[c->miic_sensor2_bus], sensor);
         }
+        if (dev && sensor2) {
+            /* sensor pad 2, on the first bus (an Anjoy MC-040-4G) */
+            object_property_set_link(OBJECT(i6e_vif[0]), "sensor",
+                                     OBJECT(dev), &error_fatal);
+            object_property_set_link(OBJECT(i6e_vif[1]), "sensor",
+                OBJECT(image_sensor_create(bus[0], sensor2)),
+                &error_fatal);
+        }
         /*
          * infinity6c's ISP takes its window from the sensor: the IMX335
          * gives the one its mode registers set
@@ -2999,7 +3064,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             qdev_prop_set_bit(pipe, "ispscl", c->die == SS_DIE_MERCURY6);
             qdev_prop_set_bit(pipe, "m6-di", c->die == SS_DIE_MERCURY6);
             /* mercury6: two sensors (VIF devs 0 and 8), LDC stitches them */
-            if (stitched) {
+            if (stitched || sensor2) {
                 qdev_prop_set_uint32(pipe, "views", 2);
                 qdev_prop_set_uint32(pipe, "overlap", 152);
             }
@@ -3047,6 +3112,27 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             qdev_connect_gpio_out_named(isp0, "frame", 0,
                                         qdev_get_gpio_in(scl, 0));
+            if (sensor2) {
+                /* the ISP works from memory: LDC stitches, the scaler reads */
+                sysbus_mmio_map(SYS_BUS_DEVICE(isp0), 1,
+                                SSTAR_RIU_ADDR(0x130A, 0x10));
+                qdev_connect_gpio_out_named(isp0, "fetched", 0,
+                                            qdev_get_gpio_in(pipe, 0));
+                dev = qdev_new("sstar-m6-ldc");
+                object_property_set_link(OBJECT(dev), "isp", OBJECT(pipe),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                                SSTAR_RIU_ADDR(0x143C, 0));
+                dev = qdev_new("sstar-i6e-mscl");
+                object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                                SSTAR_RIU_ADDR(0x1211, 0x5D));
+                qdev_connect_gpio_out_named(dev, "done", 0,
+                    qdev_get_gpio_in_named(scl, "dma-done", 0));
+            }
             if (m6) {
                 /* the scaler's second device, fed from memory */
                 qdev_connect_gpio_out_named(m6, "done", 0,
@@ -3359,6 +3445,11 @@ static void ss_machine_class_init(ObjectClass *oc, const void *data)
         "Image sensor on the sensor I2C bus, by its catalogue name "
         "(hw/i2c/image-sensor.c; ssc375: sc431hai, the "
         "default; ssc373: sc2337p, the default; msc313e: jxf22, the default; or none)");
+    object_class_property_add_str(oc, "sensor2",
+        ss_machine_get_sensor2, ss_machine_set_sensor2);
+    object_class_property_set_description(oc, "sensor2",
+        "infinity6e: a second image sensor, on the first I2C bus (sensor pad "
+        "2), by its catalogue name; none is the default");
     object_class_property_add_str(oc, "daynight",
         ss_machine_get_daynight, ss_machine_set_daynight);
     object_class_property_set_description(oc, "daynight",

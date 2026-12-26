@@ -1427,7 +1427,7 @@ M6_SCL_IN, M6_SCL_CROP = riu(0x1212, 0), riu(0x1217, 0)
 M6_SCL_OUT = riu(0x1223, 0)
 
 
-def m6_ldc_block(qt, ix, iy, ow, oh, out, delta):
+def m6_ldc_block(qt, ix, iy, ow, oh, out, delta, ldc0=M6_LDC0, ldc1=M6_LDC1):
     pos, dt = 0x00300000, 0x003000A0
     hdr = [0, 16, 32] + [0xFFFF] * 45 + [0, 16] + [0xFFFF] * 30
     b64write(qt, DRAM + pos, struct.pack('<80H', *hdr))
@@ -1436,13 +1436,13 @@ def m6_ldc_block(qt, ix, iy, ow, oh, out, delta):
                    (0x05, 0x00400000 // 32 & 0xFFFF), (0x06, 0),
                    (0x10, pos // 32 & 0xFFFF), (0x11, pos // 32 >> 16),
                    (0x03, dt // 32 & 0xFFFF), (0x04, dt // 32 >> 16)):
-        qt.writew(M6_LDC1 + reg * 4, v)
+        qt.writew(ldc1 + reg * 4, v)
     for reg, v in ((0x0F, ow), (0x10, oh), (0x4C, ow), (0x4D, ow),
                    (0x24, out // 8 & 0xFFFF), (0x25, out // 8 >> 16),
                    (0x26, (out + 0x10000) // 8 & 0xFFFF),
                    (0x27, (out + 0x10000) // 8 >> 16)):
-        qt.writew(M6_LDC0 + reg * 4, v)
-    qt.writew(M6_LDC1 + 0x01 * 4, 1)
+        qt.writew(ldc0 + reg * 4, v)
+    qt.writew(ldc1 + 0x01 * 4, 1)
     return b64read(qt, DRAM + out, ow * oh)
 
 
@@ -4124,6 +4124,206 @@ def test_ssc30kq(qemu, tmp):
         qt.close()
 
 
+def test_i6e_two_sensors(qemu, tmp):
+    print('infinity6e with two sensors: raw frames to memory, ISP, LDC and '
+          'scaler from memory')
+    path = i6_image(tmp, 'i6e2s.bin')
+    for args, why in (('ssc335,sensor=gc2053,sensor2=gc2053', 'another die'),
+                      ('ssc30kq,sensor=none,sensor2=gc2053', 'no first one')):
+        r = subprocess.run([qemu, '-M', args + ',flash-file=' + path,
+                            '-display', 'none', '-nodefaults'],
+                           capture_output=True, text=True, timeout=30)
+        check('sensor2= refused: %s' % why,
+              (r.returncode, 'sensor2=' in r.stderr), (1, True))
+
+    qt = QTest(qemu, 'ssc30kq,sensor=gc2053,sensor2=gc2053,flash-file=' + path,
+               [])
+    try:
+        def group_write(i2c, pairs, group):
+            """register/value pairs in one DMA, as N_Write_Register sends"""
+            buf = 0x300000
+            data = bytes(b for p in pairs for b in p)
+            b64write(qt, DRAM + buf, data)
+            for reg, v in ((0x00, 0x6A), (0x20, 4), (0x21, buf & 0xFFFF),
+                           (0x22, buf >> 16), (0x23, 0), (0x29, 0),
+                           (0x2A, len(data)), (0x2B, 0), (0x2E, 0x37),
+                           (0x32, group), (0x33, 1 if group else 0),
+                           (0x2F, 1)):
+                qt.writew(i2c + reg * 4, v)
+            done = qt.readw(i2c + 0x24 * 4) & 1
+            qt.writew(i2c + 0x24 * 4, 1)
+            qt.writew(i2c + 0x33 * 4, 0)
+            return done
+
+        def sensor(i2c, reg):
+            qt.writew(i2c, 0)
+            for data in ((0x37 << 1, reg), (0x37 << 1 | 1,)):
+                qt.writeb(i2c + 0x01 * 4, 1)
+                for b in data:
+                    qt.writew(i2c + 0x02 * 4, b)
+            qt.writew(i2c + 0x03 * 4, 0x0300)
+            v = qt.readw(i2c + 0x03 * 4) & 0xFF
+            qt.writeb(i2c + 0x01 * 4 + 1, 1)
+            return v
+        buses = {'first': 0x1F223200, 'second': 0x1F223000}
+        for name, i2c in buses.items():
+            check('%s sensor: a GC2053' % name,
+                  [sensor(i2c, r) for r in (0xF0, 0xF1)], [0x20, 0x53])
+        for name, i2c in buses.items():
+            check('%s sensor: a grouped DMA write' % name,
+                  group_write(i2c, ((0xFE, 0), (0x41, 0x08), (0x42, 0xCA)), 2),
+                  1)
+            check('%s sensor: each pair its own message' % name,
+                  [sensor(i2c, r) for r in (0x41, 0x42)], [0x08, 0xCA])
+        # not grouped, one message: the bytes after the first run on from it
+        group_write(buses['first'], ((0x03, 0x01), (0x55, 0x66)), 0)
+        check('an ungrouped write is one message',
+              [sensor(buses['first'], r) for r in (0x03, 0x04)], [0x01, 0x55])
+
+        vif = [riu(0x1304, 0), riu(0x1304, 0x40)]
+        top, store = riu(0x1302, 0), riu(0x1308, 0)
+        st4 = top + 0x3B * 4                    # group 4's status
+        frame = 1000000000 * 2250 // 33750      # VTS 0x8CA at 33750 rows/s
+        for v in vif:
+            qt.writew(v + 0x0B * 4, 0xFFDE)
+            qt.writew(v, 0x8000)                # HalVif_SensorChannelEnable
+        qt.step(2 * frame + frame // 2)         # between two frames
+
+        def frames(v, n):
+            """frame starts in n steps of an eighth of a frame"""
+            got = 0
+            for _ in range(n):
+                qt.writew(v + 0x0D * 4, 0xFF)
+                qt.step(frame // 8)
+                got += qt.readw(v + 0x0E * 4) & 1
+            return got
+        for n, v in enumerate(vif):
+            check('VIF channel %d: frames of VTS rows (15 fps)' % n,
+                  frames(v, 32), 4)
+
+        qt.writew(top + 0x3A * 4, 0xFFFF)
+        qt.step(2 * frame)
+        check('nothing stored, no interrupt', qt.readw(st4) & 0x1B, 0)
+        for n, bits in ((1, 0x18), (0, 0x03)):
+            qt.writew(store + n * 0x20 * 4, 1)
+            qt.step(2 * frame + frame // 4)
+            check('channel %d stored: its frame and sensor bits' % n,
+                  qt.readw(st4) & 0x1B, bits)
+            qt.writew(store + n * 0x20 * 4, 0)
+            qt.step(2 * frame)
+            qt.writew(top + 0x3A * 4, 0xFFFF)
+
+        # the ISP from memory
+        for n in (0, 1):
+            qt.writew(store + n * 0x20 * 4, 1)
+        qt.step(2 * frame)
+        qt.writew(top, 1)
+        for g in (0, 1):
+            qt.writew(top + (0x28 + 4 * g) * 4, 0)
+            qt.writew(top + (0x2A + 4 * g) * 4, 0xFFFF)
+        qt.step(3 * frame)
+        check('ISP: no frames of its own while they go to memory',
+              [qt.readw(top + (0x2B + 4 * g) * 4) for g in (0, 1)], [0, 0])
+        trig = top + 0x57 * 4
+        qt.writew(top + 0x56 * 4, 0xFFFF)
+        check('ISP: idle before a fetch', qt.readw(trig), 0x8000)
+        qt.writew(riu(0x130A, 0x10), 1)
+        qt.writew(top + 0x56 * 4, 0xFFFF)
+        check('fetch: the trigger clears itself, a frame starts, not idle',
+              (qt.readw(riu(0x130A, 0x10)) & 1,
+               qt.readw(top + 0x2B * 4) != 0, qt.readw(top + 0x2F * 4),
+               qt.readw(trig)), (0, True, 0, 0))
+        qt.step(20 * 1000000)
+        check('fetch: the frame ends', (qt.readw(top + 0x2F * 4) != 0,
+                                        qt.readw(trig)), (True, 0x8002))
+
+        # LDC, Mercury6's block at another address
+        ldc0, ldc1 = riu(0x143C, 0), riu(0x143D, 0)
+        a = m6_ldc_block(qt, 24, 14, 32, 16, 0x00500000, (0, 0), ldc0, ldc1)
+        check('LDC: done where its jobs poll, the kick cleared',
+              (qt.readw(ldc1 + 0x2F * 4) & 1, qt.readw(ldc1 + 0x01 * 4) & 1),
+              (1, 0))
+        check('LDC: a picture', len(set(a)) > 4, True)
+
+        # the scaler from memory: 32x8, one port cropped, one off
+        iw, ih, src, dst = 32, 8, 0x00100000, 0x00200000
+        ramp = bytes((y * 32 + x) & 0xFF for y in range(ih) for x in range(iw))
+        b64write(qt, DRAM + src, ramp)
+        b64write(qt, DRAM + src + 0x10000, bytes(range(iw * ih // 2)))
+        b64write(qt, DRAM + dst, bytes([0xEE]) * 0x100)
+        b64write(qt, DRAM + dst + 0x20000, bytes([0xEE]) * 0x100)
+
+        def plane(bank, reg, a):
+            qt.writew(riu(bank, reg), a >> 3 & 0xFFFF)
+            qt.writew(riu(bank, reg + 1), a >> 19)
+        plane(0x122F, 0x20, src)
+        plane(0x122F, 0x28, src + 0x10000)
+        for bank, y, c, out in ((0x1213, 0x08, 0x10, dst),
+                                (0x1213, 0x50, 0x58, dst + 0x20000)):
+            plane(bank, y, out)
+            plane(bank, c, out + 0x10000)
+        for bank, reg, v in ((0x122F, 0x32, iw), (0x122F, 0x33, ih),
+                             (0x1215, 0x55, iw), (0x1215, 0x54, 8),
+                             (0x1215, 0x58, iw), (0x1213, 0x1A, 8),
+                             (0x1213, 0x1B, 2), (0x1213, 0x62, iw),
+                             (0x1213, 0x63, ih), (0x1219, 0x00, 1),
+                             (0x1219, 0x03, 8), (0x1219, 0x04, 16),
+                             (0x1219, 0x05, 2), (0x1219, 0x06, 4),
+                             (0x1213, 0x01, 0x8000), (0x1213, 0x04, 0)):
+            qt.writew(riu(bank, reg), v)
+        qt.writew(riu(0x1211, 0x5D), 2)
+        qt.step(100 * 1000000)
+        check('scaler: port 0, the crop scaled 2:1',
+              b64read(qt, DRAM + dst, 16),
+              bytes(ramp[(2 + 2 * y) * iw + 8 + 2 * x]
+                    for y in range(2) for x in range(8)))
+        check('scaler: its chroma, pairs kept',
+              b64read(qt, DRAM + dst + 0x10000, 8),
+              bytes(iw + c + i for c in (8, 12, 16, 20) for i in (0, 1)))
+        check('scaler: a port that is off writes nothing',
+              b64read(qt, DRAM + dst + 0x20000, 16), bytes([0xEE]) * 16)
+
+        # whoever reads port 0's buffer gets what is in it, not the ISP's
+        # picture of the first sensor: flat here, and the scene is not
+        w, h, src, out, ref = 1280, 720, 0x800000, 0xA00000, 0xC00000
+        for base in (src, ref):
+            qt.cmd('memset 0x%x 0x%x 0x80' % (DRAM + base, w * h * 3 // 2))
+        plane(0x122F, 0x20, src)
+        plane(0x122F, 0x28, src + w * h)
+        plane(0x1213, 0x08, out)
+        plane(0x1213, 0x10, out + w * h)
+        for bank, reg, v in ((0x122F, 0x32, w), (0x122F, 0x33, h),
+                             (0x1215, 0x55, w), (0x1215, 0x54, w),
+                             (0x1213, 0x1A, w), (0x1213, 0x1B, h),
+                             (0x1219, 0x00, 0)):
+            qt.writew(riu(bank, reg), v)
+        qt.writew(riu(0x1211, 0x5D), 0)
+        qt.writew(riu(0x1211, 0x5D), 2)
+        qt.step(100 * 1000000)
+        jpe, bits = 0x1F2C4000, 0x2000000 >> 2
+        for reg, v in ((0x01, w), (0x02, h), (0x5E, 0x5050), (0x22, 0xFE)):
+            qt.writew(jpe + reg * 4, v)
+        for addr, name in ((bits, 0), (0x20FFFFF >> 2, 1)):
+            qt.writew(jpe + 0x3C * 4, addr & 0xFFFF)
+            qt.writew(jpe + 0x3D * 4, addr >> 16 | name << 14)
+            qt.writew(jpe + 0x3E * 4, 1)
+
+        def jpeg(y):
+            for reg, v in ((0x06, y >> 8 & 0xFFFF), (0x07, y >> 24),
+                           (0x0A, y + w * h >> 8 & 0xFFFF),
+                           (0x0B, y + w * h >> 24), (0x1D, 0xFF), (0, 3)):
+                qt.writew(jpe + reg * 4, v)
+            qt.step(300 * 1000000)
+            return (qt.readw(jpe + 0x1E * 4) & 1,
+                    (qt.readw(jpe + 0x44 * 4) |
+                     qt.readw(jpe + 0x45 * 4) << 16) - bits)
+        flat = jpeg(ref)
+        check('an encoder on port 0 reads its buffer, not the ISP',
+              jpeg(out), flat)
+    finally:
+        qt.close()
+
+
 def test_ssc335(qemu, tmp):
     print('SSC335: ID, pads, JPEG mask, DIVP, Wave5 sequence, scaler ports')
     path = i6_image(tmp, 'i6b335.bin')
@@ -6682,6 +6882,7 @@ def main():
     test_i6_all_machines(args.qemu, tmp)
     test_ssc339g(args.qemu, tmp)
     test_ssc30kq(args.qemu, tmp)
+    test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)

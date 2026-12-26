@@ -1,5 +1,7 @@
 /*
- * SigmaStar Mercury6 LDC and scaler write-out, run at their CMDQ kicks.
+ * SigmaStar Mercury6 LDC and scaler write-out, run at their CMDQ kicks, and
+ * the same for infinity6e with two sensors: its LDC (bank 0x143C, the driver
+ * HAL_LDC_SetBlockAttrEx) has Mercury6's registers, its scaler its own.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -356,6 +358,7 @@ static void ldc_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     if (reg == LDC_B1(0x01) && (v & 1)) {
         ldc_block(s);
         s->regs[LDC_B1(0x38)] |= 0x400;
+        s->regs[LDC_B1(0x2F)] |= 1;     /* what infinity6e's jobs poll */
         v &= ~1;
     }
     s->regs[reg] = v;
@@ -446,64 +449,88 @@ static uint64_t scl_addr(uint16_t lo, uint16_t hi)
     return ((uint64_t)hi << 16 | lo) << 4;
 }
 
-static void scl_port(SstarM6SclState *s, int p)
+/* A port's job: an NV12 picture's crop, resized by nearest neighbour */
+typedef struct SclJob {
+    uint64_t iy, iuv, oy, ouv;
+    uint32_t is, iw, ih, cx, cy, cw, ch, os, ow, oh;
+} SclJob;
+
+static void scl_crop(SclJob *j, uint32_t x, uint32_t w, uint32_t y, uint32_t h)
 {
-    const uint16_t *r = s->regs + p * SCL_REGS;
-    SstarRiuState *riu = s->riu;
-    uint32_t ow = r[0x04] & 0x1FFF, oh = r[0x05] & 0x1FFF, os = r[0x30];
-    uint64_t oy = scl_addr(r[0x08], r[0x09]), ouv = scl_addr(r[0x10], r[0x11]);
-    uint64_t iy = scl_addr(sstar_riu_get(riu, SCL_IN_BANK, 0x08),
-                           sstar_riu_get(riu, SCL_IN_BANK, 0x09));
-    uint64_t iuv = scl_addr(sstar_riu_get(riu, SCL_IN_BANK, 0x10),
-                            sstar_riu_get(riu, SCL_IN_BANK, 0x11));
-    uint32_t is = sstar_riu_get(riu, SCL_IN_BANK, 0x30);
-    uint32_t iw = sstar_riu_get(riu, SCL_IN_BANK, 0x04) & 0x1FFF;
-    uint32_t ih = sstar_riu_get(riu, SCL_IN_BANK, 0x05) & 0x1FFF;
-    uint32_t cx = 0, cy = 0, cw = iw, ch = ih, x, y;
+    if (w && h && x + w <= j->iw && y + h <= j->ih) {
+        j->cx = x;
+        j->cy = y;
+        j->cw = w;
+        j->ch = h;
+    }
+}
+
+static void scl_run(const SclJob *j)
+{
     g_autofree uint8_t *in = NULL, *out = NULL;
     g_autofree uint32_t *col = NULL;
+    uint32_t x, y;
 
-    if (sstar_riu_get(riu, SCL_CROP_BANK(p), 0x10) & 1) {
-        uint32_t x0 = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x13);
-        uint32_t w = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x14);
-        uint32_t y0 = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x15);
-        uint32_t h = sstar_riu_get(riu, SCL_CROP_BANK(p), 0x16);
-
-        if (w && h && x0 + w <= iw && y0 + h <= ih) {
-            cx = x0;
-            cy = y0;
-            cw = w;
-            ch = h;
-        }
-    }
-    if (!ow || !oh || iw < 2 || !ih || ow > os || iw > is ||
-        ow > M6_MAX_W || is > M6_MAX_W) {
+    if (!j->ow || !j->oh || j->iw < 2 || !j->ih || j->ow > j->os ||
+        j->iw > j->is || j->ow > M6_MAX_W || j->is > M6_MAX_W) {
         return;
     }
-    in = g_malloc(is);
-    out = g_malloc(ow);
-    col = g_new(uint32_t, ow);
-    for (x = 0; x < ow; x++) {
-        col[x] = cx + x * cw / ow;
+    in = g_malloc(j->is);
+    out = g_malloc(j->ow);
+    col = g_new(uint32_t, j->ow);
+    for (x = 0; x < j->ow; x++) {
+        col[x] = j->cx + x * j->cw / j->ow;
     }
-    for (y = 0; y < oh; y++) {
-        sstar_miu_rw(iy + (uint64_t)(cy + y * ch / oh) * is, in, is, false);
-        for (x = 0; x < ow; x++) {
+    for (y = 0; y < j->oh; y++) {
+        sstar_miu_rw(j->iy + (uint64_t)(j->cy + y * j->ch / j->oh) * j->is,
+                     in, j->is, false);
+        for (x = 0; x < j->ow; x++) {
             out[x] = in[col[x]];
         }
-        sstar_miu_rw(oy + (uint64_t)y * os, out, ow, true);
+        sstar_miu_rw(j->oy + (uint64_t)y * j->os, out, j->ow, true);
     }
-    for (y = 0; y < oh / 2; y++) {
-        sstar_miu_rw(iuv + (uint64_t)((cy + 2 * y * ch / oh) / 2) * is,
-                     in, is, false);
-        for (x = 0; x + 1 < ow; x += 2) {
-            uint32_t c = MIN(col[x] & ~1, is - 2);
+    for (y = 0; y < j->oh / 2; y++) {
+        sstar_miu_rw(j->iuv +
+                     (uint64_t)((j->cy + 2 * y * j->ch / j->oh) / 2) * j->is,
+                     in, j->is, false);
+        for (x = 0; x + 1 < j->ow; x += 2) {
+            uint32_t c = MIN(col[x] & ~1, j->is - 2);
 
             out[x] = in[c];
             out[x + 1] = in[c + 1];
         }
-        sstar_miu_rw(ouv + (uint64_t)y * os, out, ow & ~1, true);
+        sstar_miu_rw(j->ouv + (uint64_t)y * j->os, out, j->ow & ~1, true);
     }
+}
+
+static void scl_port(SstarM6SclState *s, int p)
+{
+    const uint16_t *r = s->regs + p * SCL_REGS;
+    SstarRiuState *riu = s->riu;
+    SclJob j = {
+        .iy = scl_addr(sstar_riu_get(riu, SCL_IN_BANK, 0x08),
+                       sstar_riu_get(riu, SCL_IN_BANK, 0x09)),
+        .iuv = scl_addr(sstar_riu_get(riu, SCL_IN_BANK, 0x10),
+                        sstar_riu_get(riu, SCL_IN_BANK, 0x11)),
+        .is = sstar_riu_get(riu, SCL_IN_BANK, 0x30),
+        .iw = sstar_riu_get(riu, SCL_IN_BANK, 0x04) & 0x1FFF,
+        .ih = sstar_riu_get(riu, SCL_IN_BANK, 0x05) & 0x1FFF,
+        .oy = scl_addr(r[0x08], r[0x09]),
+        .ouv = scl_addr(r[0x10], r[0x11]),
+        .ow = r[0x04] & 0x1FFF,
+        .oh = r[0x05] & 0x1FFF,
+        .os = r[0x30],
+    };
+
+    j.cw = j.iw;
+    j.ch = j.ih;
+    if (sstar_riu_get(riu, SCL_CROP_BANK(p), 0x10) & 1) {
+        scl_crop(&j, sstar_riu_get(riu, SCL_CROP_BANK(p), 0x13),
+                 sstar_riu_get(riu, SCL_CROP_BANK(p), 0x14),
+                 sstar_riu_get(riu, SCL_CROP_BANK(p), 0x15),
+                 sstar_riu_get(riu, SCL_CROP_BANK(p), 0x16));
+    }
+    scl_run(&j);
 }
 
 static void scl_done(void *opaque)
@@ -595,7 +622,179 @@ static void scl_class_init(ObjectClass *oc, const void *data)
     dc->vmsd = &vmstate_scl;
 }
 
+/*
+ * infinity6e's scaler fed from memory, for a camera of two sensors: one
+ * scaler, whose input is bank 0x122F here and the ISP otherwise.  mi_vpe's
+ * jobs in CMDQ engine 3 set reg 0x20/0x21 the Y plane, 0x28/0x29 the C
+ * plane (MIU >> 3, like the outputs), 0x32 / 0x33 the size and bank 0x1215
+ * reg 0x55 the stride; the outputs are the ports sstar-i6e-scl draws, on
+ * with bit 15 of their control instead of bit 6; crops in bank 0x1219.
+ * Bank 0x1211 reg 0x5D bit 1 starts it, and its end is CMDQ event 0x0008.
+ */
+#define TYPE_SSTAR_I6E_MSCL "sstar-i6e-mscl"
+OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eMsclState, SSTAR_I6E_MSCL)
+
+#define MSCL_KICK           0x0002
+#define MSCL_ON             0x8000
+#define MSCL_EV_DONE        0x0008
+#define MSCL_BANK_IN        0x122F
+#define MSCL_BANK_STRIDE    0x1215
+#define MSCL_BANK_CROP      0x1219
+
+typedef struct MsclPort {
+    uint16_t bank;
+    uint8_t ctl, y, c, w, h, stride, crop;
+} MsclPort;
+
+static const MsclPort mscl_ports[] = {
+    { 0x1213, 0x01, 0x08, 0x10, 0x1A, 0x1B, 0x54, 0x00 },
+    { 0x1213, 0x04, 0x50, 0x58, 0x62, 0x63, 0x58, 0x10 },
+    { 0x1214, 0x01, 0x08, 0x10, 0x1A, 0x1B, 0x71, 0x18 },
+};
+
+struct SstarI6eMsclState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion iomem;
+    uint16_t kick;
+    SstarRiuState *riu;
+    qemu_irq done;              /* a pulse: the frame is written */
+    QEMUTimer timer;
+};
+
+static uint64_t mscl_addr(SstarI6eMsclState *s, uint32_t bank, int reg)
+{
+    return ((uint64_t)sstar_riu_get(s->riu, bank, reg + 1) << 16 |
+            sstar_riu_get(s->riu, bank, reg)) << 3;
+}
+
+static void mscl_port(SstarI6eMsclState *s, const MsclPort *p)
+{
+    SclJob j = {
+        .iy = mscl_addr(s, MSCL_BANK_IN, 0x20),
+        .iuv = mscl_addr(s, MSCL_BANK_IN, 0x28),
+        .iw = sstar_riu_get(s->riu, MSCL_BANK_IN, 0x32) & 0x1FFF,
+        .ih = sstar_riu_get(s->riu, MSCL_BANK_IN, 0x33) & 0x1FFF,
+        .is = sstar_riu_get(s->riu, MSCL_BANK_STRIDE, 0x55) & 0x1FFF,
+        .oy = mscl_addr(s, p->bank, p->y),
+        .ouv = mscl_addr(s, p->bank, p->c),
+        .ow = sstar_riu_get(s->riu, p->bank, p->w) & 0x1FFF,
+        .oh = sstar_riu_get(s->riu, p->bank, p->h) & 0x1FFF,
+        .os = sstar_riu_get(s->riu, MSCL_BANK_STRIDE, p->stride) & 0x1FFF,
+    };
+
+    if (!(sstar_riu_get(s->riu, p->bank, p->ctl) & MSCL_ON) ||
+        !j.iy || !j.iuv || !j.oy || !j.ouv) {
+        return;
+    }
+    j.cw = j.iw;
+    j.ch = j.ih;
+    if (sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop) & 1) {
+        scl_crop(&j, sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 3),
+                 sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 4),
+                 sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 5),
+                 sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 6));
+    }
+    scl_run(&j);
+}
+
+static void mscl_done(void *opaque)
+{
+    SstarI6eMsclState *s = opaque;
+
+    qemu_irq_pulse(s->done);
+    sstar_cmdq_trigger(MSCL_EV_DONE);
+}
+
+static uint64_t mscl_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarI6eMsclState *s = opaque;
+
+    return m6_get(&s->kick, off, size);
+}
+
+static void mscl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarI6eMsclState *s = opaque;
+    uint16_t v;
+    int i;
+
+    if (off >= 2) {
+        return;
+    }
+    v = m6_merge(s->kick, off, val, size);
+    if ((v & MSCL_KICK) && !(s->kick & MSCL_KICK) && s->riu) {
+        for (i = 0; i < ARRAY_SIZE(mscl_ports); i++) {
+            mscl_port(s, &mscl_ports[i]);
+        }
+        timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                             SCL_FRAME_NS);
+    }
+    s->kick = v;
+}
+
+static const MemoryRegionOps mscl_ops = {
+    .read = mscl_read,
+    .write = mscl_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 1,
+    .impl.max_access_size = 2,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+static void mscl_reset(DeviceState *dev)
+{
+    SstarI6eMsclState *s = SSTAR_I6E_MSCL(dev);
+
+    timer_del(&s->timer);
+    s->kick = 0;
+}
+
+static void mscl_init(Object *obj)
+{
+    SstarI6eMsclState *s = SSTAR_I6E_MSCL(obj);
+
+    memory_region_init_io(&s->iomem, obj, &mscl_ops, s, TYPE_SSTAR_I6E_MSCL,
+                          4);
+    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->done, "done", 1);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, mscl_done, s);
+}
+
+static const Property mscl_props[] = {
+    DEFINE_PROP_LINK("riu", SstarI6eMsclState, riu, TYPE_SSTAR_RIU,
+                     SstarRiuState *),
+};
+
+static const VMStateDescription vmstate_mscl = {
+    .name = TYPE_SSTAR_I6E_MSCL,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT16(kick, SstarI6eMsclState),
+        VMSTATE_TIMER(timer, SstarI6eMsclState),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void mscl_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    device_class_set_legacy_reset(dc, mscl_reset);
+    device_class_set_props(dc, mscl_props);
+    dc->vmsd = &vmstate_mscl;
+}
+
 static const TypeInfo sstar_m6_media_types[] = {
+    {
+        .name           = TYPE_SSTAR_I6E_MSCL,
+        .parent         = TYPE_SYS_BUS_DEVICE,
+        .instance_size  = sizeof(SstarI6eMsclState),
+        .instance_init  = mscl_init,
+        .class_init     = mscl_class_init,
+    },
     {
         .name           = TYPE_SSTAR_M6_LDC,
         .parent         = TYPE_SYS_BUS_DEVICE,
