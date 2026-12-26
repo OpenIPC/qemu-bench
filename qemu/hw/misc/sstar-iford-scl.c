@@ -41,6 +41,9 @@
  * plane whose address is still 0 is not written [assumed: MIU 0 is the
  * kernel's, so the hardware cannot be writing a frame there].
  *
+ * infinity6c's covers and overlay plane (sstar-gop) go on a port's picture
+ * here, on its way to memory or to the encoder.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -49,6 +52,7 @@
 #include "qemu/osdep.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-i6e-scl.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "hw/misc/sstar-riu.h"
@@ -142,6 +146,25 @@ static void scl_row_c(SstarIfordSclState *s, uint8_t *d, const uint8_t *in,
     }
 }
 
+/* The ISP's picture as @port gives it: @w x @h NV12, the regions on it */
+static void scl_picture(SstarIfordSclState *s, int port, int w, int h,
+                        uint8_t *dy, uint8_t *duv)
+{
+    const uint8_t *py, *puv;
+    int pw, ph, y;
+
+    sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map_columns(s, w, pw);
+    for (y = 0; y < h; y++) {
+        scl_row_y(s, dy + (size_t)y * w, py + (int64_t)y * ph / h * pw, w);
+    }
+    for (y = 0; y < h / 2; y++) {
+        scl_row_c(s, duv + (size_t)y * w,
+                  puv + (int64_t)y * (ph / 2) / (h / 2) * pw, w);
+    }
+    sstar_gop_scl(port, &(SstarNv12) { dy, duv, w, w, w & ~1, h & ~1 });
+}
+
 /* the pitch of the plane whose registers are at @r, @unset if it has none */
 static uint32_t scl_pitch(const uint16_t *r, int w, uint32_t unset)
 {
@@ -159,6 +182,7 @@ static void scl_frame(SstarIfordSclState *s, int port)
     uint64_t ya = ((uint64_t)pr[R_ADDR_HI] << 16 | pr[R_ADDR_LO]) << 4;
     uint64_t ca = ((uint64_t)pr[PLANE_C + R_ADDR_HI] << 16 |
                    pr[PLANE_C + R_ADDR_LO]) << 4;
+    g_autofree uint8_t *pic = NULL;
     const uint8_t *py, *puv;
     int pw, ph, y;
 
@@ -181,6 +205,14 @@ static void scl_frame(SstarIfordSclState *s, int port)
         s->w = w;
     }
     sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    if (sstar_gop_scl_on(port)) {
+        pic = g_malloc((size_t)w * h + (size_t)w * (h / 2));
+        scl_picture(s, port, w, h, pic, pic + (size_t)w * h);
+        py = pic;
+        puv = pic + (size_t)w * h;
+        pw = w;
+        ph = h;
+    }
     scl_map_columns(s, w, pw);
     for (y = 0; ya && y < h; y++) {
         const uint8_t *in = py + (int64_t)y * ph / h * pw;
@@ -216,7 +248,7 @@ static void scl_frame(SstarIfordSclState *s, int port)
  * encoder's size.  Both firmwares seen bind port 0 so; with "ring", any port
  * with the ring bit is taken too, since scl_frame() writes no frame for it.
  */
-static bool scl_ring_port(SstarIfordSclState *s, uint64_t ya)
+static int scl_ring_port(SstarIfordSclState *s, uint64_t ya)
 {
     int port;
 
@@ -226,33 +258,21 @@ static bool scl_ring_port(SstarIfordSclState *s, uint64_t ya)
         /* port 0 as before; ports 1 to 3 when bound as a ring */
         if ((port == 0 || (s->ring && scl_is_ring(pr))) &&
             ya == ((uint64_t)pr[R_ADDR_HI] << 16 | pr[R_ADDR_LO]) << 4) {
-            return true;
+            return port;
         }
     }
-    return false;
+    return -1;
 }
 
 bool sstar_iford_scl_ring(uint64_t ya, int w, int h, uint8_t *dy, uint8_t *duv)
 {
     SstarIfordSclState *s = scl_state;
-    const uint8_t *py, *puv;
-    int pw, ph, y;
+    int port = s ? scl_ring_port(s, ya) : -1;
 
-    if (!s || !scl_ring_port(s, ya)) {
+    if (port < 0) {
         return false;
     }
-    sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
-    scl_map_columns(s, w, pw);
-    for (y = 0; y < h; y++) {
-        const uint8_t *in = py + (int64_t)y * ph / h * pw;
-
-        scl_row_y(s, dy + (size_t)y * w, in, w);
-    }
-    for (y = 0; y < h / 2; y++) {
-        const uint8_t *in = puv + (int64_t)y * (ph / 2) / (h / 2) * pw;
-
-        scl_row_c(s, duv + (size_t)y * w, in, w);
-    }
+    scl_picture(s, port, w, h, dy, duv);
     return true;
 }
 

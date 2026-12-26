@@ -73,6 +73,13 @@
  * last, scaled by nearest neighbour; a high half of 0x0000 names no
  * neighbours (wave5_cascaded()).
  *
+ * With each picture infinity6c names a command list, 0x1B0 its start and
+ * 0x1B4 its end in 16-byte units (0: none): mi_rgn's writes to the encoder's
+ * overlay plane, then the driver's to the encoder's bridge (banks 0x168B and
+ * 0x168C).  It is run before the picture is coded, and the plane drawn on it
+ * (sstar-gop).  A channel cascaded off another gets the picture without the
+ * main's overlay [assumed].
+ *
  * Mercury6's driver ("venc3": mhal.ko codec_irq_handler) issues pictures
  * directly but reads the done register as infinity6c's does, in up to three
  * slots: instance in byte n, bit 24 + n valid; the host writes back what is
@@ -103,6 +110,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-i6e-scl.h"
 #include "hw/misc/sstar-riu.h"
 #include "hevc-enc.h"
@@ -149,6 +157,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarWave5State, SSTAR_WAVE5)
 #define R_CQ_RD             0x1F4
 #define R_CQ_WR             0x1F8
 #define R_CQ_DUMP           0x14C
+#define R_CQ_LIST           0x1B0
+#define R_CQ_LIST_END       0x1B4
 #define R_CQ_FIRE_ID        0x1C0
 #define R_ENC_SUCCESS       0x1DC
 #define R_ENC_FAIL          0x1D8
@@ -510,8 +520,9 @@ static void wave5_source_read(SstarWave5State *s, Wave5Inst *in, uint8_t **y,
         *ys = *cs = in->width;
         return;
     }
-    wave5_mem(s, *wave5_reg(s, R_SRC_Y) - s->mem_base, *y, ylen, false);
-    wave5_mem(s, *wave5_reg(s, R_SRC_CB) - s->mem_base, *uv, clen, false);
+    /* not relative to mem-base, and maybe below it */
+    sstar_miu_rw(*wave5_reg(s, R_SRC_Y), *y, ylen, false);
+    sstar_miu_rw(*wave5_reg(s, R_SRC_CB), *uv, clen, false);
 }
 
 static void wave5_inst_clear(Wave5Inst *in)
@@ -602,6 +613,12 @@ static void wave5_source(SstarWave5State *s, Wave5Inst *in, uint8_t **y,
         wave5_source_read(s, in, y, uv, ys, cs);
     }
     wave5_cascade_keep(s, in, *y, *uv, *ys, *cs);
+    if (s->cq_busy) {
+        sstar_gop_run_list((uint64_t)*wave5_reg(s, R_CQ_LIST) << 4,
+                           (uint64_t)*wave5_reg(s, R_CQ_LIST_END) << 4);
+        sstar_gop_venc(&(SstarNv12) { *y, *uv, *ys, *cs, in->width & ~1,
+                                      in->height & ~1 });
+    }
 }
 
 /* One access unit into the instance's buffer; returns its bytes */
