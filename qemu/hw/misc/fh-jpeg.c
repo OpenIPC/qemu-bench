@@ -9,7 +9,9 @@
  *   0x08 MODE           3, read back after every frame
  *   0x0C STREAM_SIZE    the bytes written for the last picture
  *   0x10 CTRL           0x80000001 starts a picture
- *   0x14 / 0x1C         [31:16] the coded height / width, MCU-aligned
+ *   0x14 / 0x1C         [31:16] the coded height / width, a multiple of 16,
+ *                       or of 8 across the input's rows: the vendor's
+ *                       jpeg.ko codes 640x360 as it is
  *   0x34 / 0x38         the bitstream's start / write pointer
  *   0x3C / 0x40         the NV12 input's luma / interleaved chroma
  *   0x50 BS_LIMIT       the room for it
@@ -172,8 +174,8 @@ static void fh_jpeg_encode(FhJpegState *s)
     int i;
 
     s->regs[R_STREAM_SIZE >> 2] = 0;
-    if (w < 16 || h < 16 || w > MAX_DIM || h > MAX_DIM || (w & 15) ||
-        (h & 15) || st < iw || st > MAX_DIM) {
+    if (w < 16 || h < 16 || w > MAX_DIM || h > MAX_DIM || (w & 7) ||
+        (h & 7) || st < iw || st > MAX_DIM) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-jpeg: %dx%d from rows of %d, "
                       "rotation %d\n", w, h, st, rot);
         return;

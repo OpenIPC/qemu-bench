@@ -270,8 +270,24 @@ static void mc_mb(const PPic *p, int mx, int my, const int16_t mv[2],
 /* full-pel luma SAD (the integer search) */
 static int sad_mb(const PPic *p, int mx, int my, int dx, int dy, int best)
 {
+    const int rx = mx * 16 + dx, ry = my * 16 + dy + p->ry0;
     int x, y, s = 0;
 
+    if (rx >= 0 && rx + 16 <= p->f.w && ry >= 0 && ry + 16 <= p->rh) {
+        /* all inside the reference: whole rows, nothing to clamp */
+        for (y = 0; y < 16; y++) {
+            const uint8_t *src = p->f.sy + (my * 16 + y) * p->f.sys + mx * 16;
+            const uint8_t *ref = p->ry + (ry + y) * p->f.w + rx;
+
+            for (x = 0; x < 16; x++) {
+                s += abs(src[x] - ref[x]);
+            }
+            if (s >= best) {
+                return s;
+            }
+        }
+        return s;
+    }
     for (y = 0; y < 16; y++) {
         const uint8_t *src = p->f.sy + (my * 16 + y) * p->f.sys + mx * 16;
 
@@ -351,27 +367,27 @@ static void qwin_fill(const PPic *p, int mx, int my, int dx, int dy, QWin *w)
     }
 }
 
-/* luma_q() from the window: (u, v) is (x, y) in it, (u + 1, v + 1) too */
-static int qwin_luma(const QWin *w, int u, int v, int fx, int fy)
+/*
+ * luma_q() from the window: every fraction is the rounded average of two of
+ * its samples (of one with itself where luma_q() takes that one alone), so
+ * a block is two planes and an offset in each.  (u, v) is (x, y) in the
+ * window, (u + 1, v + 1) too.
+ */
+static void qwin_planes(const QWin *w, int u, int v, int fx, int fy,
+                        const uint8_t **a, const uint8_t **b)
 {
-    switch (fy * 4 + fx) {
-    case 0:  return w->g[v][u];
-    case 1:  return (w->g[v][u] + w->b[v][u] + 1) >> 1;
-    case 2:  return w->b[v][u];
-    case 3:  return (w->g[v][u + 1] + w->b[v][u] + 1) >> 1;
-    case 4:  return (w->g[v][u] + w->h[v][u] + 1) >> 1;
-    case 5:  return (w->b[v][u] + w->h[v][u] + 1) >> 1;
-    case 6:  return (w->b[v][u] + w->j[v][u] + 1) >> 1;
-    case 7:  return (w->b[v][u] + w->h[v][u + 1] + 1) >> 1;
-    case 8:  return w->h[v][u];
-    case 9:  return (w->h[v][u] + w->j[v][u] + 1) >> 1;
-    case 10: return w->j[v][u];
-    case 11: return (w->j[v][u] + w->h[v][u + 1] + 1) >> 1;
-    case 12: return (w->g[v + 1][u] + w->h[v][u] + 1) >> 1;
-    case 13: return (w->h[v][u] + w->b[v + 1][u] + 1) >> 1;
-    case 14: return (w->j[v][u] + w->b[v + 1][u] + 1) >> 1;
-    default: return (w->h[v][u + 1] + w->b[v + 1][u] + 1) >> 1;
-    }
+    const uint8_t *g0 = &w->g[v][u], *b0 = &w->b[v][u];
+    const uint8_t *h0 = &w->h[v][u], *j0 = &w->j[v][u];
+    const uint8_t *const pair[16][2] = {
+        { g0, g0 }, { g0, b0 }, { b0, b0 }, { g0 + 1, b0 },
+        { g0, h0 }, { b0, h0 }, { b0, j0 }, { b0, h0 + 1 },
+        { h0, h0 }, { h0, j0 }, { j0, j0 }, { j0, h0 + 1 },
+        { g0 + QWIN, h0 }, { h0, b0 + QWIN }, { j0, b0 + QWIN },
+        { h0 + 1, b0 + QWIN },
+    };
+
+    *a = pair[fy * 4 + fx][0];
+    *b = pair[fy * 4 + fx][1];
 }
 
 /* sad_mb_q() for a vector whose samples the window holds, else sad_mb_q() */
@@ -381,16 +397,18 @@ static int sad_mb_qw(const PPic *p, const QWin *w, int mx, int my,
     const int fx = mv[0] & 3, fy = mv[1] & 3;
     const int u0 = mx * 16 + (mv[0] >> 2) - w->x0;
     const int v0 = my * 16 + (mv[1] >> 2) - w->y0;
+    const uint8_t *a, *b;
     int x, y, s = 0;
 
     if (u0 < 0 || v0 < 0 || u0 + 17 > QWIN || v0 + 17 > QWIN) {
         return sad_mb_q(p, mx, my, mv);
     }
-    for (y = 0; y < 16; y++) {
+    qwin_planes(w, u0, v0, fx, fy, &a, &b);
+    for (y = 0; y < 16; y++, a += QWIN, b += QWIN) {
         const uint8_t *src = p->f.sy + (my * 16 + y) * p->f.sys + mx * 16;
 
         for (x = 0; x < 16; x++) {
-            s += abs(src[x] - qwin_luma(w, u0 + x, v0 + y, fx, fy));
+            s += abs(src[x] - ((a[x] + b[x] + 1) >> 1));
         }
     }
     return s;
@@ -542,11 +560,46 @@ static void fdct4(const int *r, int stride, int out[16])
 static int quant_inter(int v, int qp, int cls, int extra, int w)
 {
     const int qbits = 15 + qp / 6 + extra;
-    const int64_t mf = ((int64_t)q_mf[qp % 6][cls] * 16 + w / 2) / w;
+    /* a flat list, the usual one, needs no division */
+    const int64_t mf = w == 16 ? q_mf[qp % 6][cls]
+                       : ((int64_t)q_mf[qp % 6][cls] * 16 + w / 2) / w;
     const int a = (int)MIN(((int64_t)abs(v) * mf + ((1 << qbits) / 6)) >>
                            qbits, 2047);          /* CAVLC's escape */
 
     return v < 0 ? -a : a;
+}
+
+/*
+ * quant_inter() of a 4x4 block (raster) with list "list" of ws; returns
+ * the OR of the levels.  A flat list's factors are worked out once.
+ */
+static int quant_block(const int coef[16], int qp, const uint8_t (*ws)[16],
+                       int list, int out[16])
+{
+    const int qbits = 15 + qp / 6, f = (1 << qbits) / 6;
+    const int *q = q_mf[qp % 6];
+    const int mf[16] = {
+        q[0], q[2], q[0], q[2], q[2], q[1], q[2], q[1],
+        q[0], q[2], q[0], q[2], q[2], q[1], q[2], q[1],
+    };
+    int i, sum = 0;
+
+    if (ws) {
+        for (i = 0; i < 16; i++) {
+            out[i] = quant_inter(coef[i], qp, q_class(i), 0,
+                                 ws4(ws, list, i));
+            sum |= out[i];
+        }
+        return sum;
+    }
+    /* |coef| <= 36 * 255 and mf <= 13107: an int holds the product */
+    for (i = 0; i < 16; i++) {
+        const int a = MIN((abs(coef[i]) * mf[i] + f) >> qbits, 2047);
+
+        out[i] = coef[i] < 0 ? -a : a;
+        sum |= a;
+    }
+    return sum;
 }
 
 /* 8.5.12.1: d for a coefficient other than a DC that went through its
@@ -615,15 +668,9 @@ static void residual_mb(PPic *p, int mx, int my, const uint8_t py[256],
     }
     for (b = 0; b < 16; b++) {
         const int bx = b & 3, by = b >> 2;
-        int sum = 0;
 
         fdct4(diff + by * 4 * 16 + bx * 4, 16, coef);
-        for (i = 0; i < 16; i++) {
-            r->luma[b][i] = quant_inter(coef[i], qp, q_class(i), 0,
-                                        ws4(p->f.ws, 3, i));
-            sum |= r->luma[b][i];
-        }
-        if (sum) {
+        if (quant_block(coef, qp, p->f.ws, 3, r->luma[b])) {
             r->nz |= 1 << b;
             r->cbp_luma |= 1 << ((by >> 1) * 2 + (bx >> 1));
         }
@@ -668,12 +715,9 @@ static void residual_mb(PPic *p, int mx, int my, const uint8_t py[256],
         for (b = 0; b < 4; b++) {
             fdct4(cd + (b >> 1) * 4 * 8 + (b & 1) * 4, 8, coef);
             dc[b] = coef[0];
-            for (i = 1; i < 16; i++) {
-                r->cac[comp][b][i] = quant_inter(coef[i], qpc, q_class(i), 0,
-                                                 ws4(p->f.ws, 4 + comp, i));
-                if (r->cac[comp][b][i]) {
-                    r->cbp_chroma = 2;
-                }
+            coef[0] = 0;
+            if (quant_block(coef, qpc, p->f.ws, 4 + comp, r->cac[comp][b])) {
+                r->cbp_chroma = 2;
             }
         }
         const int f[4] = { dc[0] + dc[1] + dc[2] + dc[3],
@@ -1958,7 +2002,6 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
                     goto next;
                 }
             }
-            mc_mb(p, mx, my, mv, py, pc);
             residual_mb(p, mx, my, py, pc, p->qp_target, &r);
             if (mv[0] == mvs[0] && mv[1] == mvs[1] && !r.cbp_luma &&
                 !r.cbp_chroma) {

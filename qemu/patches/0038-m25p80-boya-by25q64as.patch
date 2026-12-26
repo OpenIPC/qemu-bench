@@ -1,0 +1,29 @@
+m25p80: add Boya BY25Q64AS SPI NOR
+
+An 8 MiB part with 4 KiB and 32 KiB erases and the Winbond command set
+(fast-read dummy cycles, SR2 quad enable).  A Vatilon IF26C53 camera
+(FH8626V100) carries it: its kernel reads JEDEC 0x684017, whose table
+entry has 4 KiB erase blocks, and keeps its settings in a JFFS2 laid out
+for them.
+
+---
+--- a/hw/block/m25p80.c
++++ b/hw/block/m25p80.c
+@@ -377,6 +377,9 @@
+ 
+     /* XMC */
+     { INFO("xm25qh64c",    0x204017,      0,  64 << 10, 128, ER_4K | ER_32K) },
++
++    /* Boya */
++    { INFO("by25q64as",    0x684017,      0,  64 << 10, 128, ER_4K | ER_32K) },
+ };
+ 
+ typedef enum {
+@@ -553,6 +556,7 @@
+         return MAN_NUMONYX;
+     case 0xEF:
+     case 0x5E:
++    case 0x68:
+     case 0x85:
+         return MAN_WINBOND;
+     case 0x01:

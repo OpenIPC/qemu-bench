@@ -954,14 +954,25 @@ static void fullhan_common_init(MachineState *machine, const FhSoCConfig *c)
     sysbus_mmio_map(SYS_BUS_DEVICE(pmu), 0, FH_PMU_BASE);
 
     if (c->arc_irq) {
-        /* /machine/arc; the ARM starts it through the PMU */
+        /*
+         * The ARM starts the ARC through the PMU.  /machine/vbus answers for
+         * the vendor's RT-Thread image and hands any other to /machine/arc.
+         */
+        DeviceState *vbus = qdev_new("fh-vbus");
+
         dev = qdev_new("fh-arc");
         object_property_add_child(OBJECT(machine), "arc", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
-        qdev_connect_gpio_out_named(pmu, "arc-run", 0,
+        object_property_add_child(OBJECT(machine), "vbus", OBJECT(vbus));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(vbus), &error_fatal);
+        qdev_connect_gpio_out_named(vbus, "arc-run", 0,
                                     qdev_get_gpio_in_named(dev, "run", 0));
-        qdev_connect_gpio_out_named(pmu, "arc-kick", 0,
+        qdev_connect_gpio_out_named(vbus, "arc-kick", 0,
                                     qdev_get_gpio_in_named(dev, "kick", 0));
+        qdev_connect_gpio_out_named(pmu, "arc-run", 0,
+                                    qdev_get_gpio_in_named(vbus, "run", 0));
+        qdev_connect_gpio_out_named(pmu, "arc-kick", 0,
+                                    qdev_get_gpio_in_named(vbus, "kick", 0));
         qdev_connect_gpio_out_named(pmu, "arc-irq", 0,
                                     fh_irq(fms, c->arc_irq));
     }

@@ -89,6 +89,8 @@
 #include "system/address-spaces.h"
 #include "system/dma.h"
 #include "fh-bgm-confid.h"
+#include "fh-hd-boxes.h"
+#include "fh-wav.h"
 
 #define TYPE_FH_XBUS "fh-xbus"
 OBJECT_DECLARE_SIMPLE_TYPE(FhXbusState, FH_XBUS)
@@ -772,43 +774,6 @@ static uint32_t ac_period_bytes(FhXbusState *s, int d)
     return s->ac[d].period * 2;
 }
 
-static void ac_wav_header(FhXbusState *s)
-{
-    uint8_t h[44];
-
-    memcpy(h, "RIFF", 4);
-    stl_le_p(h + 4, 36 + s->wav_bytes);
-    memcpy(h + 8, "WAVEfmt ", 8);
-    stl_le_p(h + 16, 16);
-    stw_le_p(h + 20, 1);
-    stw_le_p(h + 22, 1);
-    stl_le_p(h + 24, s->wav_rate);
-    stl_le_p(h + 28, s->wav_rate * 2);
-    stw_le_p(h + 32, 2);
-    stw_le_p(h + 34, 16);
-    memcpy(h + 36, "data", 4);
-    stl_le_p(h + 40, s->wav_bytes);
-    if (fseek(s->wav, 0, SEEK_SET) == 0) {
-        fwrite(h, 1, sizeof(h), s->wav);
-    }
-}
-
-static void ac_wav_write(FhXbusState *s, const uint8_t *pcm, uint32_t n)
-{
-    if (!s->wav || !n) {
-        return;
-    }
-    if (!s->wav_rate) {
-        s->wav_rate = s->ac[1].rate;
-    }
-    if (fseeko(s->wav, 44 + (off_t)s->wav_bytes, SEEK_SET) == 0 &&
-        fwrite(pcm, 1, n, s->wav) == n) {
-        s->wav_bytes += n;
-        ac_wav_header(s);
-        fflush(s->wav);
-    }
-}
-
 /*
  * FT-C20X: the microphone as 10 ms records in the raw ring.  Samples are
  * carried over between periods (a period need not be a whole number of
@@ -914,7 +879,7 @@ static void ac_ao_tick(void *opaque)
     xb_read(s->audio_addr + AC_AO_OFF, pcm + first, n - first);
     s->ao_rd = (s->ao_rd + n) % AC_AO_SIZE;
     s->ao_fill -= n;
-    ac_wav_write(s, pcm, n);
+    fh_wav_write(s->wav, &s->wav_rate, &s->wav_bytes, s->ac[1].rate, pcm, n);
     s->ao_due += ac_period_ns(s, 1);
     timer_mod(&s->ao_timer, s->ao_due);
     xb_audio_drain(s);
@@ -1253,7 +1218,7 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
                              s->out_wav);
             return;
         }
-        ac_wav_header(s);
+        fh_wav_header(s->wav, s->wav_rate, s->wav_bytes);
     }
 }
 
@@ -1308,33 +1273,6 @@ static void xb_audio_realize(FhXbusState *s, Error **errp)
 #define HD_FAILED           ((uint32_t)-101)
 #define HD_INVALID          ((uint32_t)-102)
 #define HD_TOOSMALL         ((uint32_t)-110)
-
-/* the boxes "hd-boxes" names, scaled to a w x h picture */
-static int hd_boxes(FhXbusState *s, uint32_t w, uint32_t h, uint8_t *out)
-{
-    g_auto(GStrv) items = NULL;
-    int n = 0;
-
-    if (!s->hd_boxes[0]) {
-        return 0;
-    }
-    items = g_strsplit((const char *)s->hd_boxes, ";", 0);
-    for (int i = 0; items[i] && n < 8; i++) {
-        unsigned x, y, bw, bh, c;
-
-        if (sscanf(items[i], "%u,%u,%u,%u,%u", &x, &y, &bw, &bh, &c) != 5 ||
-            x + bw > 1000 || y + bh > 1000 || c > 100) {
-            continue;
-        }
-        stw_le_p(out + n * 10 + 0, x * w / 1000);
-        stw_le_p(out + n * 10 + 2, y * h / 1000);
-        stw_le_p(out + n * 10 + 4, bw * w / 1000);
-        stw_le_p(out + n * 10 + 6, bh * h / 1000);
-        stw_le_p(out + n * 10 + 8, c);
-        n++;
-    }
-    return n;
-}
 
 /* whether [a, a + len) is RAM the ARC could read: no hole, no device */
 static bool hd_in_ram(hwaddr a, uint64_t len)
@@ -1470,7 +1408,7 @@ static uint16_t xb_hd_rpc(FhXbusState *s, uint8_t *pl, uint16_t len)
             s->hd_luma = sum / ((uint64_t)w * h);
             s->hd_detects++;
             memset(boxes, 0, sizeof(boxes));
-            nb = hd_boxes(s, w, h, boxes);
+            nb = fh_hd_boxes((const char *)s->hd_boxes, w, h, boxes);
         }
         {
             uint32_t ids[5];
@@ -1736,13 +1674,17 @@ static char *xb_get_hd_boxes(Object *obj, Error **errp)
 static void xb_set_hd_boxes(Object *obj, const char *v, Error **errp)
 {
     FhXbusState *s = FH_XBUS(obj);
+    g_autofree char *spec = fh_hd_boxes_parse(v, errp);
 
-    if (strlen(v) >= XB_HD_BOXES) {
+    if (!spec) {
+        return;
+    }
+    if (strlen(spec) >= XB_HD_BOXES) {
         error_setg(errp, "hd-boxes: at most %d characters", XB_HD_BOXES - 1);
         return;
     }
     memset(s->hd_boxes, 0, sizeof(s->hd_boxes));
-    pstrcpy((char *)s->hd_boxes, sizeof(s->hd_boxes), v);
+    pstrcpy((char *)s->hd_boxes, sizeof(s->hd_boxes), spec);
 }
 
 static void fh_xbus_init(Object *obj)
