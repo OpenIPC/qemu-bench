@@ -25,6 +25,9 @@
  * child bus "i2c" holds SDA low.  XM8536E boards hang an AT24C16 there,
  * which at24c.ko checks at load.
  *
+ * The pad "mclk-pad" can carry the sensors' clock: its "mclk" line is high
+ * while the pad's function (bits 3:0) is 2 and it is not a GPIO output.
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -47,6 +50,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmGpioState, XM_GPIO)
 #define XM_GPIO_SIZE        0x10000
 #define XM_GPIO_MAX_PADS    256
 
+#define PAD_FUNC            0xf
+#define PAD_FUNC_MCLK       2
 #define PAD_OUT_EN          (1u << 10)
 #define PAD_OUT_HIGH        (1u << 11)
 #define PAD_IN_EN           (1u << 12)
@@ -61,6 +66,8 @@ struct XmGpioState {
     bool in_level[XM_GPIO_MAX_PADS];
     qemu_irq out[XM_GPIO_MAX_PADS];
     uint32_t i2c_scl, i2c_sda;  /* bit-banged I2C pads, or UINT32_MAX */
+    uint32_t mclk_pad;          /* the sensors' clock, or UINT32_MAX */
+    qemu_irq mclk;
     I2CBus *i2c;
     bitbang_i2c_interface bb;
 };
@@ -114,6 +121,10 @@ static void xm_gpio_write(void *opaque, hwaddr off, uint64_t val,
     const int before = xm_gpio_driven(s->regs[pad]);
 
     s->regs[pad] = val & ~PAD_IN_LEVEL;
+    if (pad == s->mclk_pad) {
+        qemu_set_irq(s->mclk, (val & PAD_FUNC) == PAD_FUNC_MCLK &&
+                              !(val & PAD_OUT_EN));
+    }
 
     const int after = xm_gpio_driven(s->regs[pad]);
 
@@ -166,6 +177,7 @@ static void xm_gpio_reset(DeviceState *dev)
     for (pad = 0; pad < s->pads; pad++) {
         qemu_set_irq(s->out[pad], 0);
     }
+    qemu_set_irq(s->mclk, 0);
     if (s->i2c) {
         s->in_level[s->i2c_scl] = 1;
         s->in_level[s->i2c_sda] = 1;
@@ -186,6 +198,7 @@ static void xm_gpio_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qdev_init_gpio_in(dev, xm_gpio_set_input, s->pads);
     qdev_init_gpio_out(dev, s->out, s->pads);
+    qdev_init_gpio_out_named(dev, &s->mclk, "mclk", 1);
     if (s->i2c_scl < s->pads && s->i2c_sda < s->pads) {
         s->i2c = i2c_init_bus(dev, "i2c");
         bitbang_i2c_init(&s->bb, s->i2c);
@@ -199,6 +212,7 @@ static const Property xm_gpio_props[] = {
     DEFINE_PROP_UINT32("adc-offset", XmGpioState, adc_off, 0),
     DEFINE_PROP_UINT32("i2c-scl", XmGpioState, i2c_scl, UINT32_MAX),
     DEFINE_PROP_UINT32("i2c-sda", XmGpioState, i2c_sda, UINT32_MAX),
+    DEFINE_PROP_UINT32("mclk-pad", XmGpioState, mclk_pad, UINT32_MAX),
 };
 
 static void xm_gpio_class_init(ObjectClass *klass, const void *data)

@@ -414,6 +414,12 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-regtrace.py']
         run: python3 qemu/tests/test-xm-regtrace.py
 
+      # XM535's locked clock registers and the sensors' clock: no sensor
+      # answers until the pad is muxed and the divider set.
+      - name: XM535 clock lock and sensor clock (xm-sysctl, xm-gpio)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-mclk.py']
+        run: python3 qemu/tests/test-xm-mclk.py
+
       # The XM530 pad controller as the gpio-xm530 kernel driver and the
       # vendor ISP drive it: output levels, input lines, mux bits kept.
       - name: XM530 pad GPIO (xm-gpio)

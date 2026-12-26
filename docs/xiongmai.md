@@ -292,6 +292,15 @@ logo with a moving dot, as the Allwinner models do:
     computed). Without it Sofia times out (`cnn wait for timeout`) and,
     on XM530V200, crashes.
 
+On `xm535` the sensors need their clock (OpenIPC/firmware#3376). The clock
+registers, 0x20000000 below +0x80, drop a write unless +0 is 1, and a sensor
+answers on I2C only while GPIO37 (0x10020094) is muxed to MCLK (0x82) and the
+divider +0x44 is not 0. The vendor's ISP daemon does this just before its first
+probe. An OpenIPC image without openxiongmai#161 finds no sensor here, as on
+the camera. `-d guest_errors` names each dropped write, and `XM_REGTRACE` logs
+it as `sysctl-locked`. The capture blocks still draw a picture without a
+sensor, so frames alone do not prove a working one.
+
 Some boards need flags: XM535W1 `sensor-id=da4d` and
 `-global xm-isp2.vicus=1 -global xm-isp2.sensor-width=1280 -global xm-isp2.sensor-lines=728`,
 XM533 `-global xm-isp2.vicus=1 -global xm-isp2.sensor-width=1920 -global xm-isp2.sensor-lines=1088`,

@@ -223,6 +223,11 @@ typedef struct XmSoCConfig {
     int vo2_irqs[4];            /* display 0, display 1, write-back, HDMI */
     uint32_t sys_read_or_offset;
     uint32_t sys_read_or;
+    /* The sensors' clock: xm-sysctl lock-size and mclk-div-offset, and
+     * xm-gpio mclk-pad. mclk_div 0: the sensors are always clocked. */
+    uint32_t sys_lock_size;
+    uint32_t mclk_div;
+    uint32_t mclk_pad;
     uint32_t dvr_vi_vports;     /* layout 1: the AHD port on VI lane A
                                  * [3:0] and B [7:4], 0xFF none */
 } XmSoCConfig;

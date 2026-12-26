@@ -30,6 +30,14 @@
  *    with no U-Boot in front of it under -kernel, so init-offsets /
  *    init-values give them values at reset.
  *
+ * XM535's clock registers, the first lock-size bytes, are write-protected:
+ * a write is dropped unless +0 has bit 0 set, which the vendor's sys.ko
+ * does around each one (1 to +0, the register, 0 to +0).  Measured on an
+ * XM535D1 (OpenIPC/firmware#3376).  The vendor writes +0x90 and up locked.
+ *
+ * mclk-div-offset names the sensor clock's divider.  The "mclk" lines are
+ * high while it is not 0 and "mclk-pad" (the pad muxed to MCLK) is high.
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -52,6 +60,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmSysctlState, XM_SYSCTL)
 #define XM_SOFT_RST_MAGIC   0xca110000
 #define XM_CPU1_HOLD        0xca11c100
 #define XM_MAX_INIT         8
+#define XM_NUM_MCLK         4
 
 struct XmSysctlState {
     SysBusDevice parent_obj;
@@ -69,7 +78,32 @@ struct XmSysctlState {
     uint32_t *init_offsets, *init_values;
     qemu_irq remap;
     qemu_irq cpu1_reset;
+    uint32_t lock_size;         /* 0: no write protection */
+    uint32_t mclk_div_offset;   /* 0: none */
+    bool mclk_pad;
+    qemu_irq mclk[XM_NUM_MCLK];
 };
+
+static void xm_sysctl_update_mclk(XmSysctlState *s)
+{
+    const bool on = s->mclk_pad && s->regs[s->mclk_div_offset / 4];
+    int n;
+
+    if (!s->mclk_div_offset) {
+        return;
+    }
+    for (n = 0; n < XM_NUM_MCLK; n++) {
+        qemu_set_irq(s->mclk[n], on);
+    }
+}
+
+static void xm_sysctl_set_mclk_pad(void *opaque, int n, int level)
+{
+    XmSysctlState *s = XM_SYSCTL(opaque);
+
+    s->mclk_pad = level;
+    xm_sysctl_update_mclk(s);
+}
 
 static uint64_t xm_sysctl_read(void *opaque, hwaddr offset, unsigned size)
 {
@@ -92,6 +126,12 @@ static void xm_sysctl_write(void *opaque, hwaddr offset, uint64_t val,
 {
     XmSysctlState *s = XM_SYSCTL(opaque);
 
+    if (offset && offset < s->lock_size && !(s->regs[0] & 1)) {
+        xm_regtrace("sysctl-locked", offset, val);
+        qemu_log_mask(LOG_GUEST_ERROR, "xm-sysctl: write to locked +0x%02x "
+                      "dropped\n", (unsigned)offset);
+        return;
+    }
     xm_regtrace("sysctl", offset, val);
     const bool unlocked = s->regs[s->rsten_offset / 4] & 1;
 
@@ -110,6 +150,9 @@ static void xm_sysctl_write(void *opaque, hwaddr offset, uint64_t val,
         qemu_set_irq(s->remap, val & 1);
     }
     s->regs[offset / 4] = val;
+    if (offset == s->mclk_div_offset) {
+        xm_sysctl_update_mclk(s);
+    }
 }
 
 static const MemoryRegionOps xm_sysctl_ops = {
@@ -136,6 +179,7 @@ static void xm_sysctl_reset(DeviceState *dev)
         qemu_irq_raise(s->cpu1_reset);
     }
     qemu_irq_lower(s->remap);
+    xm_sysctl_update_mclk(s);
 }
 
 static void xm_sysctl_realize(DeviceState *dev, Error **errp)
@@ -162,8 +206,9 @@ static void xm_sysctl_realize(DeviceState *dev, Error **errp)
             return;
         }
     }
-    if (s->remap_offset >= XM_SYSCTL_SIZE || s->cpu1_offset >= XM_SYSCTL_SIZE) {
-        error_setg(errp, "xm-sysctl: remap/cpu1 offset outside the block");
+    if (s->remap_offset >= XM_SYSCTL_SIZE || s->cpu1_offset >= XM_SYSCTL_SIZE ||
+        s->mclk_div_offset >= XM_SYSCTL_SIZE) {
+        error_setg(errp, "xm-sysctl: remap/cpu1/mclk offset outside the block");
         return;
     }
     memory_region_init_io(&s->iomem, OBJECT(dev), &xm_sysctl_ops, s,
@@ -171,6 +216,8 @@ static void xm_sysctl_realize(DeviceState *dev, Error **errp)
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qdev_init_gpio_out_named(dev, &s->remap, "remap", 1);
     qdev_init_gpio_out_named(dev, &s->cpu1_reset, "cpu1-reset", 1);
+    qdev_init_gpio_out_named(dev, s->mclk, "mclk", XM_NUM_MCLK);
+    qdev_init_gpio_in_named(dev, xm_sysctl_set_mclk_pad, "mclk-pad", 1);
 }
 
 static const Property xm_sysctl_properties[] = {
@@ -182,6 +229,8 @@ static const Property xm_sysctl_properties[] = {
     DEFINE_PROP_UINT32("read-or", XmSysctlState, read_or, 0),
     DEFINE_PROP_UINT32("remap-offset", XmSysctlState, remap_offset, 0),
     DEFINE_PROP_UINT32("cpu1-offset", XmSysctlState, cpu1_offset, 0),
+    DEFINE_PROP_UINT32("lock-size", XmSysctlState, lock_size, 0),
+    DEFINE_PROP_UINT32("mclk-div-offset", XmSysctlState, mclk_div_offset, 0),
     DEFINE_PROP_ARRAY("init-offsets", XmSysctlState, num_init_offsets,
                       init_offsets, qdev_prop_uint32, uint32_t),
     DEFINE_PROP_ARRAY("init-values", XmSysctlState, num_init_values,
