@@ -1,5 +1,5 @@
 /*
- * SigmaStar Ifado overlays: the GOPs and cover windows of MI_RGN
+ * SigmaStar Ifado and infinity6 overlays: the GOPs and cover windows of MI_RGN
  * (hw/misc/sstar-gop.c).
  *
  * Copyright (c) 2026 OpenIPC.
@@ -19,6 +19,20 @@ typedef struct SstarNv12 {
 /* The regions on an output port of the scaler: covers, then the GOP */
 void sstar_gop_scl(int port, const SstarNv12 *pic);
 bool sstar_gop_scl_on(int port);
+
+/*
+ * infinity6e and infinity6b0: the regions on an output of the scaler or on
+ * the DIVP's, in the host's memory or in a buffer at MIU addresses.  Nothing
+ * is drawn on a machine without these planes.
+ */
+enum {
+    SSTAR_GOP_PORT0, SSTAR_GOP_PORT1, SSTAR_GOP_PORT2, SSTAR_GOP_DIVP,
+    SSTAR_GOP_PORTS
+};
+bool sstar_gop_port_on(int port);
+void sstar_gop_port(int port, const SstarNv12 *pic);
+void sstar_gop_port_mem(int port, uint64_t y, uint64_t uv, uint32_t w,
+                        uint32_t h, uint32_t stride);
 
 /* The regions on a picture the encoder codes, once per trigger */
 void sstar_gop_venc(const SstarNv12 *pic);

@@ -434,7 +434,9 @@ static void divp_run(SstarI6eDivpState *s, const DivpJob *j,
         c.cw = cw;
         c.ch = ch;
     }
-    if (s->ifado && sstar_gop_scl_on(GOP_PORT)) {
+    if (s->ifado ? sstar_gop_scl_on(GOP_PORT) :
+                   sstar_gop_port_on(SSTAR_GOP_DIVP)) {
+        SstarNv12 pic;
         DivpPic mid = {
             .fmt = FMT_NV12, .w = out.w, .h = out.h, .pitch = (out.w + 1) & ~1,
         };
@@ -444,9 +446,15 @@ static void divp_run(SstarI6eDivpState *s, const DivpJob *j,
         mid.host_y = whole;
         mid.host_c = whole + (size_t)mid.pitch * out.h;
         divp_convert(&in, &mid, &c, mirror, flip);
-        sstar_gop_scl(GOP_PORT, &(SstarNv12) {
+        pic = (SstarNv12) {
             mid.host_y, mid.host_c, mid.pitch, mid.pitch, mid.w & ~1,
-            mid.h & ~1 });
+            mid.h & ~1,
+        };
+        if (s->ifado) {
+            sstar_gop_scl(GOP_PORT, &pic);
+        } else {
+            sstar_gop_port(SSTAR_GOP_DIVP, &pic);
+        }
         c = (SstarSclCrop) { mid.w, mid.h, 0, 0, mid.w, mid.h };
         divp_convert(&mid, &out, &c, false, false);
         return;

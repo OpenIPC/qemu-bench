@@ -15,6 +15,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-riu.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "migration/vmstate.h"
@@ -698,6 +699,8 @@ static void mscl_port(SstarI6eMsclState *s, const MsclPort *p)
                  sstar_riu_get(s->riu, MSCL_BANK_CROP, p->crop + 6));
     }
     scl_run(&j);
+    sstar_gop_port_mem(SSTAR_GOP_PORT0 + (p - mscl_ports), j.oy, j.ouv, j.ow,
+                       j.oh, j.os);
 }
 
 static void mscl_done(void *opaque)

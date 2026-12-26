@@ -49,6 +49,7 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-i6e-scl.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "hw/misc/sstar-riu.h"
@@ -70,6 +71,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define SCL_PORTS           2       /* scl_ports[]: ports 1 and 2 */
 
 #define IRQ_REGS            0x80
+#define BANK_SC_TOP         0x1218
+#define R_GOP_BIND          0x03
 #define R_IRQ_MASK          0x08
 #define R_IRQ_CLEAR         0x10
 #define R_IRQ_FLAG          0x13
@@ -222,6 +225,14 @@ static void scl_draw(SstarI6eSclState *s, int w, int h, uint8_t *dy,
     }
 }
 
+/* What @port's reader gets without a buffer: the overlays are on it */
+static void scl_draw_port(SstarI6eSclState *s, int port, int w, int h,
+                          uint8_t *y, uint8_t *uv)
+{
+    scl_draw(s, w, h, y, uv, 0, 0);
+    sstar_gop_port(port, &(SstarNv12) { y, uv, w, w, w & ~1, h & ~1 });
+}
+
 bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
 {
     SstarI6eSclState *s = scl_state;
@@ -239,7 +250,9 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
     if (s->memory) {
         return false;
     }
-    scl_draw(s, w, h, y, uv, 0, 0);
+    scl_draw_port(s, ya == s->ring_ya[0] ? SSTAR_GOP_PORT1 :
+                     ya == s->ring_ya[1] ? SSTAR_GOP_PORT2 : SSTAR_GOP_PORT0,
+                  w, h, y, uv);
     return true;
 }
 
@@ -259,7 +272,7 @@ bool sstar_i6e_scl_picture(int w, int h, uint8_t *y, uint8_t *uv)
         sstar_iford_isp_frame(s->isp);
         s->fresh = true;
     }
-    scl_draw(s, w, h, y, uv, 0, 0);
+    scl_draw_port(s, SSTAR_GOP_PORT0, w, h, y, uv);
     return true;
 }
 
@@ -473,6 +486,8 @@ static void scl_port_frame(SstarI6eSclState *s, const SclPort *p)
         s->ring_ya[p - scl_ports] = 0;
         if (!scl_is_ring(ya, ca + (uint64_t)(h / 2) * stride)) {
             scl_draw_stride(s, w, h, stride, ya, ca);
+            sstar_gop_port_mem(SSTAR_GOP_PORT1 + (p - scl_ports), ya, ca, w, h,
+                               stride);
         }
     }
     if (s->trace) {
@@ -505,6 +520,7 @@ static void scl_frame(SstarI6eSclState *s)
         s->ring = scl_is_ring(ya, ca + (uint64_t)(h / 2) * w);
         if (!s->ring) {
             scl_draw(s, w, h, NULL, NULL, ya, ca);
+            sstar_gop_port_mem(SSTAR_GOP_PORT0, ya, ca, w, h, w);
         }
         if (s->trace) {
             qemu_log("sstar-i6e-scl: frame %u %dx%d at 0x%" PRIx64 " 0x%" PRIx64
@@ -568,6 +584,10 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         r = scl_m6_reg(s, r);
     }
     s->regs[r] = (s->regs[r] & ~mask) | (v & mask);
+    if (!s->m6 && r == R_GOP_BIND) {
+        /* sstar-gop reads it from the RIU */
+        sstar_riu_set(s->riu, BANK_SC_TOP, r, s->regs[r]);
+    }
     if (s->m6 && r == M6_R_EV_CLEAR) {
         s->regs[M6_R_EV_FLAG] &= ~(v & mask);
         s->regs[r] = 0;

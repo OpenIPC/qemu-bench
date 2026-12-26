@@ -1,6 +1,7 @@
 /*
- * SigmaStar Ifado overlays: the graphics planes (GOP) and cover windows
- * that MI_RGN puts on the scaler's outputs and on the encoder's pictures.
+ * SigmaStar Ifado and infinity6 overlays: the graphics planes (GOP) and cover
+ * windows that MI_RGN puts on the scaler's outputs and on the encoder's
+ * pictures.
  *
  * The registers are those of the HAL in sstar_mi.ko (HAL_RGN_GOP_* and
  * HAL_RGN_MFF_*), 16 bits on a 4-byte stride; r is a register of the bank.
@@ -37,9 +38,24 @@
  *        at 0x14, the rectangle, ends included, at 0x18
  *   r50 + 2 * i  U << 8 | Y, V: the palette
  *
+ * infinity6e and infinity6b0 ("i6e") have the same plane with a third bank,
+ * four more windows, and none for the encoder (HalGop*, HalOsd* and HalCover*
+ * in mhal.ko):
+ *   infinity6e   0x1231, 0x1234, 0x1237.  0x1218 r03 [5:4] says where the
+ *                first two go: 0 ports 0 and 1, 1 ports 0 and 2, 2 ports 1
+ *                and 2; [7:6] the third: 0 DIVP, 1 port 2, 2 LDC
+ *   infinity6b0  0x1231, 0x1234, 0x1237, 0x1220: ports 0, 1, 2 and the DIVP
+ *                ("fixed-bind")
+ * 0x121A r60 / r64 / r68 bit 0 turn the plane on at a port, 0x123A r10 bit 0
+ * at the DIVP.  The covers are at 0x122D r08 and r48, 0x122E r08 and 0x123D
+ * r08.  The colour key is a colour for palette formats too: a stock camera
+ * gives its background's.  r7F latches a bank's registers for the next frame;
+ * here a write is seen at once.
+ *
  * How the hardware rounds a blend is not known: these are plain weighted
- * means, with full-range BT.601 for the RGB of a window, the lowest bits
- * the first pixel of a palette format, and the higher window on top.
+ * means, with full-range BT.601 for the RGB of a window and the higher window
+ * on top.  The lowest bits are a palette format's first pixel: a stock
+ * MC-J10's I2 plane, read from memory, is legible only that way.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -63,7 +79,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarGopState, SSTAR_GOP)
 
 enum { GOP_SCL, GOP_VENC, GOPS };
 
-#define GOP_REGS        0x100       /* two banks */
+#define GOP_REGS        0x180       /* three banks; Ifado has two */
+#define GOP_REGS_IFADO  0x100
 #define R_CTRL          0x00
 #define   CTRL_KEY      (1 << 11)
 #define   CTRL_INVERT   (1 << 15)
@@ -75,13 +92,18 @@ enum { GOP_SCL, GOP_VENC, GOPS };
 #define R_KEY_R         0x25
 #define R_ENC           0x48
 #define   ENC_TRIGGER   (1 << 0)
-#define R_GWIN(n)       (0x80 + (n) * 0x10)
-#define GWINS           4
+#define R_GWIN(n)       (0x80 + (n) / 4 * 0x80 + (n) % 4 * 0x10)
+#define GWINS           8
+#define GWINS_IFADO     4
+#define   GWIN_X_OFFSET 0x3F00      /* in +8 */
 #define GOP_MAX_LINE    (8192 * 4)
 
 #define BANK_SCL_GOP    0x121A
 #define BANK_SCL_GOP2   0x123A
 #define BANK_VENC_MFF   0x1687
+#define BANK_SC_TOP     0x1218
+#define R_BIND          0x03
+#define I6E_GOPS        4
 #define MFF_WINDOWS     16
 
 struct SstarGopState {
@@ -91,10 +113,13 @@ struct SstarGopState {
     uint16_t regs[GOP_REGS];
     uint32_t palette[256];          /* ARGB */
     uint32_t index;
+    bool i6e;
+    bool fixed_bind;
     SstarRiuState *riu;
 };
 
 static SstarGopState *gops[GOPS];
+static SstarGopState *i6e_gops[I6E_GOPS];
 
 typedef struct Yuva {
     int y, u, v, a;
@@ -167,8 +192,8 @@ static uint32_t gop_pixel(SstarGopState *s, const uint16_t *win, int format,
         alpha = pixel_alpha ? v >> 24 : alpha;
         break;
     default:
-        key = v * 0x010101;
         c = s->palette[(v + (((win[0] >> 8) & 0x3F) << bpp)) & 0xFF];
+        key = s->i6e ? c & 0xFFFFFF : v * 0x010101;
         alpha = pixel_alpha ? c >> 24 : alpha;
         break;
     }
@@ -205,11 +230,19 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
     if (bytes > GOP_MAX_LINE) {
         return;
     }
+    if (s->i6e && (win[8] & GWIN_X_OFFSET)) {
+        qemu_log_mask(LOG_UNIMP, "sstar-gop: a window's x offset\n");
+    }
     line = g_malloc(bytes);
     sum = g_new0(int32_t, (p->w / 2 + 1) * 3);
     for (y = y0; y <= y1; y++) {
-        sstar_miu_rw_cpu(base + (uint64_t)(y - y0) * stride, line, bytes,
-                         false);
+        uint64_t at = base + (uint64_t)(y - y0) * stride;
+
+        if (s->i6e) {
+            sstar_miu_rw(at, line, bytes, false);
+        } else {
+            sstar_miu_rw_cpu(at, line, bytes, false);
+        }
         for (x = x0; x <= x1; x++) {
             Yuva c = gop_yuva(gop_pixel(s, win, format, line, x - x0));
             uint8_t *to = p->y + (size_t)y * p->y_stride + x;
@@ -239,7 +272,7 @@ static void gop_blend(SstarGopState *s, const SstarNv12 *p)
 {
     int n;
 
-    for (n = 0; n < GWINS; n++) {
+    for (n = 0; n < (s->i6e ? GWINS : GWINS_IFADO); n++) {
         gop_window(s, &s->regs[R_GWIN(n)], p);
     }
 }
@@ -256,9 +289,35 @@ static void put_yuv(const SstarNv12 *p, uint32_t x, uint32_t y,
     }
 }
 
-static const struct {
+/* The four cover windows whose registers start at @reg */
+static void cover_blend(SstarRiuState *riu, uint32_t bank, uint32_t reg,
+                        const SstarNv12 *p)
+{
+    uint16_t r[7];
+    uint32_t x, y;
+    int n, i;
+
+    for (n = 0; n < 4; n++) {
+        for (i = 0; i < ARRAY_SIZE(r); i++) {
+            r[i] = sstar_riu_get(riu, bank, reg + n * 8 + i);
+        }
+        if (r[0] & 1) {
+            const uint8_t yuv[] = { r[5] >> 8, r[6], r[5] };
+
+            for (y = r[3] & 0x1FFF; y < MIN(r[4] & 0x1FFF, p->h); y++) {
+                for (x = r[1] & 0x1FFF; x < MIN(r[2] & 0x1FFF, p->w); x++) {
+                    put_yuv(p, x, y, yuv);
+                }
+            }
+        }
+    }
+}
+
+typedef struct GopOsd {
     uint32_t cover_bank, cover, bank, reg;
-} scl_osd[] = {
+} GopOsd;
+
+static const GopOsd scl_osd[] = {
     { 0x122D, 0x08, BANK_SCL_GOP, 0x60 },
     { 0x122D, 0x48, BANK_SCL_GOP, 0x64 },
     { 0x123D, 0x08, BANK_SCL_GOP2, 0x10 },
@@ -290,30 +349,138 @@ bool sstar_gop_scl_on(int port)
 void sstar_gop_scl(int port, const SstarNv12 *p)
 {
     SstarGopState *s = gops[GOP_SCL];
-    uint16_t r[7];
-    uint32_t x, y;
-    int n, i;
 
     if (!s || port >= ARRAY_SIZE(scl_osd)) {
         return;
     }
-    for (n = 0; n < 4; n++) {
-        for (i = 0; i < ARRAY_SIZE(r); i++) {
-            r[i] = sstar_riu_get(s->riu, scl_osd[port].cover_bank,
-                                 scl_osd[port].cover + n * 8 + i);
-        }
-        if (r[0] & 1) {
-            const uint8_t yuv[] = { r[5] >> 8, r[6], r[5] };
-
-            for (y = r[3] & 0x1FFF; y < MIN(r[4] & 0x1FFF, p->h); y++) {
-                for (x = r[1] & 0x1FFF; x < MIN(r[2] & 0x1FFF, p->w); x++) {
-                    put_yuv(p, x, y, yuv);
-                }
-            }
-        }
-    }
+    cover_blend(s->riu, scl_osd[port].cover_bank, scl_osd[port].cover, p);
     if (scl_gop_on(s, port)) {
         gop_blend(s, p);
+    }
+}
+
+static const GopOsd port_osd[SSTAR_GOP_PORTS] = {
+    [SSTAR_GOP_PORT0] = { 0x122D, 0x08, BANK_SCL_GOP, 0x60 },
+    [SSTAR_GOP_PORT1] = { 0x122D, 0x48, BANK_SCL_GOP, 0x64 },
+    [SSTAR_GOP_PORT2] = { 0x122E, 0x08, BANK_SCL_GOP, 0x68 },
+    [SSTAR_GOP_DIVP]  = { 0x123D, 0x08, BANK_SCL_GOP2, 0x10 },
+};
+
+/* The plane shown at @port, NULL for none */
+static SstarGopState *port_gop(int port)
+{
+    SstarGopState *s = i6e_gops[0];
+    const GopOsd *o = &port_osd[port];
+    int bind, to[3];
+    int n;
+
+    if (!(sstar_riu_get(s->riu, o->bank, o->reg) & 1)) {
+        return NULL;
+    }
+    if (s->fixed_bind) {
+        return i6e_gops[port];
+    }
+    bind = sstar_riu_get(s->riu, BANK_SC_TOP, R_BIND) >> 4;
+    to[0] = (bind & 3) == 2 ? SSTAR_GOP_PORT1 : SSTAR_GOP_PORT0;
+    to[1] = (bind & 3) ? SSTAR_GOP_PORT2 : SSTAR_GOP_PORT1;
+    to[2] = (bind & 0xC) == 0 ? SSTAR_GOP_DIVP :
+            (bind & 0xC) == 4 ? SSTAR_GOP_PORT2 : SSTAR_GOP_PORTS;
+    for (n = 0; n < ARRAY_SIZE(to); n++) {
+        if (to[n] == port) {
+            return i6e_gops[n];
+        }
+    }
+    return NULL;
+}
+
+/* The rows of a picture @h high that a region at @port touches, or false */
+static bool port_rows(int port, uint32_t h, uint32_t *first, uint32_t *end)
+{
+    const GopOsd *o = &port_osd[port];
+    SstarRiuState *riu;
+    SstarGopState *s;
+    int n;
+
+    if (!i6e_gops[0]) {
+        return false;
+    }
+    riu = i6e_gops[0]->riu;
+    *first = h;
+    *end = 0;
+    for (n = 0; n < 4; n++) {
+        uint32_t r = o->cover + n * 8;
+
+        if (sstar_riu_get(riu, o->cover_bank, r) & 1) {
+            *first = MIN(*first,
+                         sstar_riu_get(riu, o->cover_bank, r + 3) & 0x1FFF);
+            *end = MAX(*end,
+                       sstar_riu_get(riu, o->cover_bank, r + 4) & 0x1FFF);
+        }
+    }
+    s = port_gop(port);
+    for (n = 0; s && n < GWINS; n++) {
+        const uint16_t *win = &s->regs[R_GWIN(n)];
+
+        if (win[0] & 1) {
+            *first = MIN(*first, win[5]);
+            *end = MAX(*end, win[6] + 1u);
+        }
+    }
+    *end = MIN(*end, h);
+    return *first < *end;
+}
+
+bool sstar_gop_port_on(int port)
+{
+    uint32_t first, end;
+
+    return port_rows(port, UINT32_MAX, &first, &end);
+}
+
+void sstar_gop_port(int port, const SstarNv12 *p)
+{
+    const GopOsd *o = &port_osd[port];
+    SstarGopState *s;
+
+    if (!sstar_gop_port_on(port)) {
+        return;
+    }
+    cover_blend(i6e_gops[0]->riu, o->cover_bank, o->cover, p);
+    s = port_gop(port);
+    if (s) {
+        gop_blend(s, p);
+    }
+}
+
+void sstar_gop_port_mem(int port, uint64_t y, uint64_t uv, uint32_t w,
+                        uint32_t h, uint32_t stride)
+{
+    g_autofree uint8_t *luma = NULL, *chroma = NULL;
+    uint32_t first, end, r;
+    int pass;
+
+    w &= ~1;
+    h &= ~1;
+    if (!w || stride < w || w > 8192 || h > 8192 ||
+        !port_rows(port, h, &first, &end)) {
+        return;
+    }
+    first &= ~1;
+    end = ROUND_UP(end, 2);
+    luma = g_malloc((size_t)w * h);
+    chroma = g_malloc((size_t)w * h / 2);
+    for (pass = 0; pass < 2; pass++) {
+        for (r = first; r < end; r++) {
+            sstar_miu_rw(y + (uint64_t)r * stride, luma + (size_t)r * w, w,
+                         pass);
+        }
+        for (r = first / 2; r < end / 2; r++) {
+            sstar_miu_rw(uv + (uint64_t)r * stride, chroma + (size_t)r * w, w,
+                         pass);
+        }
+        if (!pass) {
+            sstar_gop_port(port, &(SstarNv12) { luma, chroma, w, w, w, h });
+        }
     }
 }
 
@@ -498,26 +665,24 @@ static void gop_realize(DeviceState *dev, Error **errp)
 {
     SstarGopState *s = SSTAR_GOP(dev);
 
-    if (s->index >= GOPS || !s->riu) {
-        error_setg(errp, "sstar-gop: index is 0 or 1 and riu is required");
+    if (s->index >= (s->i6e ? I6E_GOPS : GOPS) || !s->riu) {
+        error_setg(errp, "sstar-gop: bad index, or no riu");
         return;
     }
-    gops[s->index] = s;
-}
-
-static void gop_init(Object *obj)
-{
-    SstarGopState *s = SSTAR_GOP(obj);
-
-    memory_region_init_io(&s->iomem, obj, &gop_ops, s, TYPE_SSTAR_GOP,
-                          GOP_REGS * 4);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    memory_region_init_io(&s->iomem, OBJECT(s), &gop_ops, s, TYPE_SSTAR_GOP,
+                          (s->i6e ? GOP_REGS : GOP_REGS_IFADO) * 4);
+    sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
+    if (s->i6e) {
+        i6e_gops[s->index] = s;
+    } else {
+        gops[s->index] = s;
+    }
 }
 
 static const VMStateDescription gop_vmstate = {
     .name = TYPE_SSTAR_GOP,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarGopState, GOP_REGS),
         VMSTATE_UINT32_ARRAY(palette, SstarGopState, 256),
@@ -527,6 +692,8 @@ static const VMStateDescription gop_vmstate = {
 
 static const Property gop_props[] = {
     DEFINE_PROP_UINT32("index", SstarGopState, index, GOP_SCL),
+    DEFINE_PROP_BOOL("i6e", SstarGopState, i6e, false),
+    DEFINE_PROP_BOOL("fixed-bind", SstarGopState, fixed_bind, false),
     DEFINE_PROP_LINK("riu", SstarGopState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
 };
@@ -545,7 +712,6 @@ static const TypeInfo gop_info = {
     .name = TYPE_SSTAR_GOP,
     .parent = TYPE_SYS_BUS_DEVICE,
     .instance_size = sizeof(SstarGopState),
-    .instance_init = gop_init,
     .class_init = gop_class_init,
 };
 
