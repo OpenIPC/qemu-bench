@@ -3355,7 +3355,35 @@ def test_i6e_media(qemu, tmp):
               qt.readw(vif + 0x0E * 4) & 0x21, 0x21)
         qt.writew(vif + 0x0D * 4, 0x21)
         check('VIF: status clears', qt.readw(vif + 0x0E * 4) & 0x21, 0)
+        # the sensor mask reads as in force: MHal_VIF_InputMask waits for it,
+        # and channel 1, masked by MHal_VIF_Init with no sensor, stays 0
+        vif1 = riu(0x1304, 0x40)
+        for v in (vif, vif1):
+            qt.writeb(v + 0x08 * 4, 1)
+        check('VIF: a sensor mask waits for the frame',
+              [qt.readw(v + 0x08 * 4) for v in (vif, vif1)], [0, 0])
+        qt.step(50 * 1000000)
+        check('VIF: and without frames never applies',
+              [qt.readw(v + 0x08 * 4) for v in (vif, vif1)], [1, 0])
+        qt.writeb(vif + 0x08 * 4, 0)
+        check('VIF: unmasking waits too', qt.readw(vif + 0x08 * 4), 1)
+        qt.step(50 * 1000000)
+        check('VIF: unmasked', qt.readw(vif + 0x08 * 4), 0)
+        # disabled before the frame that was due: no frame, no new mask
+        qt.writeb(vif + 0x08 * 4, 1)
         qt.writew(vif, 0)
+        qt.writew(vif + 0x0D * 4, 0x21)
+        qt.step(100 * 1000000)
+        check('VIF: a disabled channel has no late frame',
+              [qt.readw(vif + r * 4) for r in (0x0E, 0x08)], [0, 0])
+        qt.writew(vif, 0x8000)
+        qt.step(50 * 1000000)
+        check('VIF: enabled again, a frame and the mask',
+              [qt.readw(vif + r * 4) for r in (0x0E, 0x08)], [0x21, 1])
+        qt.writeb(vif + 0x08 * 4, 0)
+        qt.step(50 * 1000000)
+        qt.writew(vif, 0)
+        qt.writew(vif + 0x0D * 4, 0x21)
         # ISP: five groups, so reg 0x40 is not a mask reset to all ones
         isp = riu(0x1302, 0)
         check('ISP: group 1 masked from reset', qt.readw(isp + 0x28 * 4), 0xFFFF)

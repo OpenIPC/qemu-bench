@@ -548,8 +548,6 @@ Limits:
 - Detection does not work: the IPU refuses every request, as on the SSC339G.
 - The driver's IMX347 HDR modes, two exposures a frame, were not run: the
   camera's settings have WDR off.
-- `MhalCameraOpen` prints `VifMask : 3` here and `1` on a real camera; why is not
-  known.
 
 ### An SSC30KQ camera with two sensors
 
@@ -620,7 +618,7 @@ driver compares the build digits in the image.
 | Block | infinity6e, infinity6b0 | infinity6c |
 |---|---|---|
 | Sensor | `sensor=` on MIIC1, as `ipctool` looks for it; `imx415` on infinity6e (`imx347` runs too), `imx307` on infinity6b0 | the same: `imx415`, or `imx335` (exposure and gain decoded as the IMX415's) |
-| VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E` | `sstar-vif`, bank `0x1308`, Iford's layout |
+| VIF | `sstar-vif` with `i6e`, bank `0x1304`: per channel, mask reg `0x0B`, clear `0x0D`, status `0x0E`. The sensor mask, reg `0x08`, reads as the one in force, which on infinity6e follows a write at the next frame: a channel without a sensor keeps reading 0 | `sstar-vif`, bank `0x1308`, Iford's layout |
 | ISP top | `sstar-isp`, bank `0x1302`, five interrupt groups. On infinity6b0 group 0 bit 1 too: `mi_vpe` counts frames on it, and drops a realtime channel's first ten against that count, for ever if it does not move | `sstar-isp`, seven groups |
 | Picture | `sstar-iford-isp` with `sensor-window`: the scene through the sensor's exposure | the same |
 | Scaler output | `sstar-i6e-scl`: bank `0x1213`, `0x1215`; interrupts bank `0x1218`. Ports 1 and 2 too (banks `0x1213` from reg `0x50`, `0x1214`), whole buffers, and on infinity6b0's port 1 a ring | `sstar-iford-scl`, ports 0 to 3 in banks `0x1253`-`0x1256` |
