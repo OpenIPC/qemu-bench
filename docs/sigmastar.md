@@ -611,8 +611,11 @@ qemu-system-arm -M ssc378de,sensor=sc850sl,flash-file=cam.bin \
 An `ipctool backup` file is not a flash image: `qemu-boot/ipctool-backup2flash.py`
 makes one, checking each partition's length and SHA-1. The camera takes its
 address by DHCP, so its web page needs a network with a gateway, as for the
-camera with two sensors above. `-icount` is needed. The two units tried came up
-without `uuid=`. What the firmware needs beyond OpenIPC's on `ssc377`:
+camera with two sensors above. `-icount` is needed. The two units tried stream
+without `uuid=`, but the firmware checks the die's ID: with none, or with one
+that is not the camera's own, it turns the time off and puts "Copyright check
+failed" in the title's place. What the firmware needs beyond OpenIPC's on
+`ssc377`:
 
 - **CMDQ waits for the frame.** `mi_isp`'s list waits for the ISP to be idle and
   `mi_scl`'s for its own frame, on three lines of the trigger bus (inputs 3, 2
@@ -627,6 +630,11 @@ without `uuid=`. What the firmware needs beyond OpenIPC's on `ssc377`:
   `0x00` bit 15: 544 rows of 2160.
 - **The scaler's pitch**, reg `0x04`: the second stream's 720 pixels are in rows
   of 736 bytes. Taken for 720, the picture came out skewed.
+- **The overlay planes.** The second stream's text is on the scaler's plane
+  (bank `0x1281`), one two-bit window over the whole picture. The main stream's
+  is on the encoder's (bank `0x1687`), whose registers `mi_rgn` does not write
+  itself: they are in a command list that goes with each picture, Wave5 regs
+  `0x1B0` (start) and `0x1B4` (end), in 16-byte units.
 - **The IPU.** `mi_ipu` starts jobs in the unit's own space and waits for their
   end.
 - **The CPU's window on the MIU MMU as an IOMMU**, not as MMIO: the 4K pipeline
@@ -639,8 +647,11 @@ without `uuid=`. What the firmware needs beyond OpenIPC's on `ssc377`:
 Limits:
 
 - Detection does not work: the IPU's jobs compute nothing.
-- The time and title are missing from the pictures: infinity6c's overlay planes
-  are not modelled.
+- The time and title have not been seen: that needs the unit's own `uuid=`,
+  which a flash dump does not hold. What the planes were seen to draw is the
+  notice above.
+- The overlay planes of the JPEG encoders (banks `0x1235`, `0x1239`) and of the
+  LDC are not modelled. This firmware does not write them.
 - Each stream has some 14 pictures a second of the guest's time, not the 20 it
   is set to: at `shift=2` the CPU has no idle time left.
 
@@ -672,7 +683,7 @@ driver compares the build digits in the image.
 | CMDQ | `sstar-cmdq`, Ifado's four banks | twelve, banks `0x1120`, `0x1123`-`0x1129`, `0x1360`-`0x1363`; idle is status bit 27 alone. Waits hold to the frame: `sstar-isp`'s `cmdq-lines` (banks `0x1303`, `0x1304`, `0x1210`) |
 | Image engine | not modelled; the DTS has it at banks `0x1520` and `0x1521` | `sstar-ive`, banks `0x1190` and `0x1191`, SPI 87 (`INT_IRQ_IVE`), behind `/dev/mstar_ive0`; SigmaStar's motion library (`libMD_LINUX`) and `libmi_ive` use it |
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
-| OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | — |
+| OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | `sstar-gop` (`i6c`): the same registers, the scaler's plane at bank `0x1281` and the encoder's at `0x1687`. `0x1210` `0x0F` bits 11:9 say which port has the scaler's, bank `0x1215` + port reg `0x50` turns it on there, and that bank's regs `0x20` up are the port's covers. The encoder's is set by the list that goes with each picture (Wave5 regs `0x1B0`, `0x1B4`) and drawn on it |
 | DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
 | IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: jobs end and compute nothing |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |

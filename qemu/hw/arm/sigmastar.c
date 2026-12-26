@@ -3029,6 +3029,18 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             object_property_set_link(OBJECT(scl), "isp", OBJECT(pipe),
                                      &error_fatal);
             qdev_prop_set_bit(scl, "ring", c->die == SS_DIE_INFINITY6C);
+            /* MI_RGN's planes: the scaler's and the encoder's */
+            for (n = 0; c->die == SS_DIE_INFINITY6C && n < 2; n++) {
+                DeviceState *gop = qdev_new("sstar-gop");
+
+                qdev_prop_set_bit(gop, "i6c", true);
+                qdev_prop_set_uint32(gop, "index", n);
+                object_property_set_link(OBJECT(gop), "riu", OBJECT(riu),
+                                         &error_fatal);
+                sysbus_realize_and_unref(SYS_BUS_DEVICE(gop), &error_fatal);
+                sysbus_mmio_map(SYS_BUS_DEVICE(gop), 0,
+                                SSTAR_RIU_ADDR(n ? 0x1687 : 0x1281, 0));
+            }
             sysbus_realize_and_unref(SYS_BUS_DEVICE(scl), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(scl), 0,
                             SSTAR_RIU_ADDR(0x1253, 0));

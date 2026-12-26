@@ -6611,6 +6611,141 @@ def test_i6c_scl_pitch(qemu, tmp):
         qt.close()
 
 
+def i6c_plane(put, bank, canvas, win, on=True):
+    """infinity6c's plane at bank: an I2 window, 16 bytes a row"""
+    for i, argb in enumerate((0xFF232323, 0xFFFFFFFF, 0xFF000000)):
+        put(bank, 0x03, argb & 0xFFFF)
+        put(bank, 0x04, argb >> 16)
+        put(bank, 0x05, 0x100 | i)
+        put(bank, 0x05, i)
+    for r, v in ((0x24, 0x2323), (0x25, 0x23), (0x00, 0x0C02)):
+        put(bank, r, v)
+    for i, v in enumerate((canvas >> 4 & 0xFFFF, canvas >> 20) + win +
+                          (1,)):
+        put(bank + 1, 1 + i, v)
+    put(bank + 1, 0, 0x0022 | on)
+
+
+def test_i6c_osd(qemu, tmp):
+    print("infinity6c overlays: the scaler's plane and covers, the encoder's")
+    path = i6_image(tmp, 'i6co.bin')
+    canvas, w, h = 0x1800000, 64, 16
+    qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+
+    def put(bank, r, v):
+        qt.writew(riu(bank, r), v)
+
+    def drawn(plain):
+        """key, white, black, white; the key see-through"""
+        want = bytearray(plain)
+        for y in range(4, 8):
+            for x in range(8, 24):
+                if x % 4:
+                    want[y * w + x] = 0 if x % 4 == 2 else 0xFF
+        return bytes(want)
+
+    try:
+        for i in range(0, 64, 4):
+            qt.writel(DRAM + canvas + i, 0x64646464)
+
+        def scaled(port, ya=0x600000):
+            for r, v in ((0x02, w // 16), (0x03, h), (0x05, w),
+                         (0x06, ya >> 4 & 0xFFFF), (0x07, ya >> 20)):
+                put(0x1253 + port, r, v)
+            put(0x1253 + port, 0, 0x11)
+            return b64read(qt, DRAM + ya, w * h)
+
+        plain = scaled(1)
+        i6c_plane(put, 0x1281, canvas, (8, 23, 4, 7))
+        put(0x1210, 0x0F, 0x0300)                   # port 1, as on an MC-J86
+        check('SCL: the plane is off at its port', scaled(1) == plain, True)
+        put(0x1216, 0x50, 1)
+        check("SCL port 1: the overlay, its key see-through",
+              scaled(1) == drawn(plain), True)
+        put(0x1217, 0x50, 1)
+        check('SCL port 2: not the plane of port 1', scaled(2) == plain, True)
+        put(0x1210, 0x0F, 2 << 9)
+        check('SCL port 2: the plane sent there',
+              scaled(2) == drawn(plain), True)
+        check('SCL port 1: and gone from here', scaled(1) == plain, True)
+        for r, v in enumerate((1, 40, 44, 10, 12, 100 << 8 | 30, 200)):
+            put(0x1216, 0x28 + r, v)                # port 1's second cover
+        want = bytearray(plain)
+        for y in (10, 11):
+            want[y * w + 40:y * w + 44] = bytes([100]) * 4
+        check('SCL port 1: a cover', scaled(1) == bytes(want), True)
+    finally:
+        qt.close()
+
+    # the encoder: its plane is set by the list that comes with a picture
+    wave, dram, bs = 0x1F34D000, 0x22000000, 0x40000
+    src, lst = 0x01100000, 0x01200000
+    qt = QTest(qemu, 'ssc377,flash-file=' + path, [])
+    try:
+        i6c_mmu(qt, (0x100, 0x101, 0x102))
+        for r, v in ((0x48, 0xBD40), (0x16C, 0), (0x100, 1), (0x6C, 1)):
+            qt.writel(wave + r, v)
+        for c, regs in ((0x0008, ((0x14C, 0x20000),)),
+                        (0x0200, ((0x11C, 64 << 16 | 64),
+                                  (0x130, 1 << 16)))):  # every one intra
+            for r, v in regs + ((0x104, 0), (0x110, 0), (0x70, 1),
+                                (0x100, c), (0x38, 1)):
+                qt.writel(wave + r, v)
+        # a white square: the coder keeps the means of large blocks
+        for i in range(0, 32 * 16, 4):
+            qt.writel(DRAM + canvas + i, 0x55555555)
+        flat = b'\x60' * (64 * 64)
+        done = [0]
+
+        def picture(luma, cmds=()):
+            for i in range(0, len(luma), 4):
+                qt.writel(DRAM + src + i, struct.unpack_from('<I', luma, i)[0])
+            for i in range(0, 64 * 32, 4):
+                qt.writel(DRAM + src + 64 * 64 + i, 0x80808080)
+            for i, (bank, r, v) in enumerate(cmds):
+                qt.writel(DRAM + lst + i * 8, v << 16)
+                qt.writel(DRAM + lst + i * 8 + 4, 0x10 << 24 | bank << 7 | r)
+            end = lst + len(cmds) * 8
+            p = dram + done[0] * 0x100
+            for i in range(0, 0x100, 4):
+                qt.writel(p + i, 0)
+            for r, v in ((0x00, 0x0100), (0x04, 0x02), (0x18, bs),
+                         (0x1C, 0x10000), (0x48, src), (0x4C, src + 64 * 64),
+                         (0x54, 64 << 16 | 64),
+                         (0xB0, lst >> 4 if cmds else 0),
+                         (0xB4, end >> 4 if cmds else 0)):
+                qt.writel(p + r, v)
+            for i in range(0, 0x800, 4):
+                qt.writel(dram + bs + i, 0)
+            done[0] += 1
+            qt.writel(wave + 0x1F8, done[0])
+            qt.step(20 * 1000000)
+            qt.writel(wave + 0x3C, 1)
+            qt.step(1000000)
+            return b64read(qt, dram + bs, 0x800)
+
+        def plane(on, trigger=True):
+            cmds = []
+            i6c_plane(lambda *c: cmds.append(c), 0x1687, canvas,
+                      (32, 63, 0, 31), on)
+            cmds.append((0x1687, 0x48, 5 if trigger else 4))
+            return cmds + [(0x168C, 0x25, 0xC3D9)] * (len(cmds) % 2)
+
+        bare = picture(flat)
+        inked = picture((b'\x60' * 32 + b'\xFF' * 32) * 32 + flat[:32 * 64])
+        check('Wave5: the two pictures differ', bare != inked and any(bare),
+              True)
+        check("Wave5: a list's overlay is on the picture",
+              picture(flat, plane(True)) == inked, True)
+        check('Wave5: and on that one alone', picture(flat) == bare, True)
+        check('Wave5: a list without the trigger draws none',
+              picture(flat, plane(True, False)) == bare, True)
+        check('Wave5: nor does one with the window off',
+              picture(flat, plane(False)) == bare, True)
+    finally:
+        qt.close()
+
+
 def test_i6c_scl_ring(qemu, tmp):
     print('infinity6c scaler: a ring port writes no frame to memory')
     path = i6_image(tmp, 'i6cr2.bin')
@@ -7456,6 +7591,7 @@ def main():
     test_i6c_scl_unset(args.qemu, tmp)
     test_i6c_scl_pitch(args.qemu, tmp)
     test_i6c_scl_ring(args.qemu, tmp)
+    test_i6c_osd(args.qemu, tmp)
     test_i6c_imx335_window(args.qemu, tmp)
     test_i6c_bdma_irq(args.qemu, tmp)
     test_i6c_bdma_mmu(args.qemu, tmp)

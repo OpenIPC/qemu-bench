@@ -52,6 +52,16 @@
  * gives its background's.  r7F latches a bank's registers for the next frame;
  * here a write is seen at once.
  *
+ * infinity6c ("i6c", HalGop* and HalCover* in mi_rgn.ko) has infinity6e's
+ * plane twice, three banks each: 0x1281 for the scaler and 0x1687 for the
+ * encoder.  0x1210 r0F [11:9] names the scaler's port, 0 to 3 (7: the LDC),
+ * and r50 bit 0 of bank 0x1215 + port turns it on there; the port's covers
+ * are at r20 of the same bank.  The encoder's is set by a command list that
+ * comes with each picture (sstar-wave5).  A stock camera has one I2 window
+ * over the whole picture on each, its second stream's on the scaler and its
+ * 4K stream's on the encoder.  Two more, for the JPEG encoder at 0x1235 and
+ * 0x1239, are not modelled: nothing seen uses them.
+ *
  * How the hardware rounds a blend is not known: these are plain weighted
  * means, with full-range BT.601 for the RGB of a window and the higher window
  * on top.  The lowest bits are a palette format's first pixel: a stock
@@ -104,6 +114,12 @@ enum { GOP_SCL, GOP_VENC, GOPS };
 #define BANK_SC_TOP     0x1218
 #define R_BIND          0x03
 #define I6E_GOPS        4
+#define BANK_I6C_PORT   0x1215      /* one a port */
+#define I6C_PORTS       4
+#define R_I6C_COVER     0x20
+#define R_I6C_OSD       0x50
+#define BANK_I6C_TOP    0x1210
+#define R_I6C_BIND      0x0F
 #define MFF_WINDOWS     16
 
 struct SstarGopState {
@@ -114,6 +130,7 @@ struct SstarGopState {
     uint32_t palette[256];          /* ARGB */
     uint32_t index;
     bool i6e;
+    bool i6c;
     bool fixed_bind;
     SstarRiuState *riu;
 };
@@ -207,6 +224,24 @@ static uint32_t gop_pixel(SstarGopState *s, const uint16_t *win, int format,
     return alpha << 24 | (c & 0xFFFFFF);
 }
 
+/* Which bytes of a palette format's line hold transparent pixels alone */
+static void gop_clear_bytes(SstarGopState *s, const uint16_t *win, int format,
+                            int bpp, bool *clear)
+{
+    uint32_t v, x;
+
+    for (v = 0; v < 256; v++) {
+        uint8_t byte = v;
+
+        clear[v] = true;
+        for (x = 0; x < 8 / bpp; x++) {
+            if (gop_pixel(s, win, format, &byte, x) >> 24) {
+                clear[v] = false;
+            }
+        }
+    }
+}
+
 static uint8_t blend(int under, int over, int alpha, int full)
 {
     return (under * (full - alpha) + over + full / 2) / full;
@@ -220,6 +255,7 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
     uint32_t stride = (win[7] & 0x7FFF) << 4;
     uint32_t x0 = win[3], x1 = MIN(win[4], p->w - 1);
     uint32_t y0 = win[5], y1 = MIN(win[6], p->h - 1), x, y, bytes;
+    bool clear[256] = { false }, drawn = false;
     g_autofree uint8_t *line = NULL;
     g_autofree int32_t *sum = NULL;
 
@@ -233,6 +269,9 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
     if (s->i6e && (win[8] & GWIN_X_OFFSET)) {
         qemu_log_mask(LOG_UNIMP, "sstar-gop: a window's x offset\n");
     }
+    if (bpp <= 8) {
+        gop_clear_bytes(s, win, format, bpp, clear);
+    }
     line = g_malloc(bytes);
     sum = g_new0(int32_t, (p->w / 2 + 1) * 3);
     for (y = y0; y <= y1; y++) {
@@ -244,18 +283,26 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
             sstar_miu_rw_cpu(at, line, bytes, false);
         }
         for (x = x0; x <= x1; x++) {
-            Yuva c = gop_yuva(gop_pixel(s, win, format, line, x - x0));
             uint8_t *to = p->y + (size_t)y * p->y_stride + x;
             int32_t *t = sum + x / 2 * 3;
+            Yuva c;
 
+            if (bpp <= 8 && (x - x0) % (8 / bpp) == 0 &&
+                clear[line[(x - x0) * bpp / 8]]) {
+                x += 8 / bpp - 1;
+                continue;
+            }
+            c = gop_yuva(gop_pixel(s, win, format, line, x - x0));
+            drawn = true;
             *to = blend(*to, c.y * c.a, c.a, 255);
             t[0] += c.a;
             t[1] += c.a * c.u;
             t[2] += c.a * c.v;
         }
-        if (!(y & 1) && y != y1) {
+        if ((!(y & 1) && y != y1) || !drawn) {
             continue;
         }
+        drawn = false;
         for (x = x0 / 2; x <= x1 / 2 && x < p->w / 2 && y / 2 < p->h / 2;
              x++) {
             uint8_t *to = p->uv + (size_t)(y / 2) * p->uv_stride + x * 2;
@@ -323,8 +370,29 @@ static const GopOsd scl_osd[] = {
     { 0x123D, 0x08, BANK_SCL_GOP2, 0x10 },
 };
 
+/* Where the four covers and the switch of the scaler's @port are */
+static bool scl_port_osd(SstarGopState *s, int port, GopOsd *osd)
+{
+    if (s && s->i6c && port < I6C_PORTS) {
+        *osd = (GopOsd) {
+            BANK_I6C_PORT + port, R_I6C_COVER, BANK_I6C_PORT + port, R_I6C_OSD,
+        };
+        return true;
+    }
+    if (s && !s->i6c && port < ARRAY_SIZE(scl_osd)) {
+        *osd = scl_osd[port];
+        return true;
+    }
+    return false;
+}
+
 static bool scl_gop_on(SstarGopState *s, int port)
 {
+    if (s->i6c) {
+        return (sstar_riu_get(s->riu, BANK_I6C_PORT + port, R_I6C_OSD) & 1) &&
+               ((sstar_riu_get(s->riu, BANK_I6C_TOP, R_I6C_BIND) >> 9) & 7) ==
+               port;
+    }
     return (sstar_riu_get(s->riu, scl_osd[port].bank, scl_osd[port].reg) & 1) &&
            (sstar_riu_get(s->riu, BANK_SCL_GOP, 0x6C) & 3) == port;
 }
@@ -332,14 +400,14 @@ static bool scl_gop_on(SstarGopState *s, int port)
 bool sstar_gop_scl_on(int port)
 {
     SstarGopState *s = gops[GOP_SCL];
+    GopOsd o;
     int n;
 
-    if (!s || port >= ARRAY_SIZE(scl_osd)) {
+    if (!scl_port_osd(s, port, &o)) {
         return false;
     }
     for (n = 0; n < 4; n++) {
-        if (sstar_riu_get(s->riu, scl_osd[port].cover_bank,
-                          scl_osd[port].cover + n * 8) & 1) {
+        if (sstar_riu_get(s->riu, o.cover_bank, o.cover + n * 8) & 1) {
             return true;
         }
     }
@@ -349,11 +417,12 @@ bool sstar_gop_scl_on(int port)
 void sstar_gop_scl(int port, const SstarNv12 *p)
 {
     SstarGopState *s = gops[GOP_SCL];
+    GopOsd o;
 
-    if (!s || port >= ARRAY_SIZE(scl_osd)) {
+    if (!scl_port_osd(s, port, &o)) {
         return;
     }
-    cover_blend(s->riu, scl_osd[port].cover_bank, scl_osd[port].cover, p);
+    cover_blend(s->riu, o.cover_bank, o.cover, p);
     if (scl_gop_on(s, port)) {
         gop_blend(s, p);
     }
@@ -577,7 +646,9 @@ void sstar_gop_venc(const SstarNv12 *p)
     if (!s) {
         return;
     }
-    venc_covers(s->riu, p);
+    if (!s->i6c) {
+        venc_covers(s->riu, p);
+    }
     if ((s->regs[R_ENC] & ENC_TRIGGER)) {
         s->regs[R_ENC] &= ~ENC_TRIGGER;
         gop_blend(s, p);
@@ -665,14 +736,16 @@ static void gop_realize(DeviceState *dev, Error **errp)
 {
     SstarGopState *s = SSTAR_GOP(dev);
 
-    if (s->index >= (s->i6e ? I6E_GOPS : GOPS) || !s->riu) {
+    /* infinity6e's registers, but one plane for each engine as on Ifado */
+    s->i6e |= s->i6c;
+    if (s->index >= (s->i6e && !s->i6c ? I6E_GOPS : GOPS) || !s->riu) {
         error_setg(errp, "sstar-gop: bad index, or no riu");
         return;
     }
     memory_region_init_io(&s->iomem, OBJECT(s), &gop_ops, s, TYPE_SSTAR_GOP,
                           (s->i6e ? GOP_REGS : GOP_REGS_IFADO) * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
-    if (s->i6e) {
+    if (s->i6e && !s->i6c) {
         i6e_gops[s->index] = s;
     } else {
         gops[s->index] = s;
@@ -716,6 +789,7 @@ static const VMStateDescription gop_vmstate = {
 static const Property gop_props[] = {
     DEFINE_PROP_UINT32("index", SstarGopState, index, GOP_SCL),
     DEFINE_PROP_BOOL("i6e", SstarGopState, i6e, false),
+    DEFINE_PROP_BOOL("i6c", SstarGopState, i6c, false),
     DEFINE_PROP_BOOL("fixed-bind", SstarGopState, fixed_bind, false),
     DEFINE_PROP_LINK("riu", SstarGopState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),
