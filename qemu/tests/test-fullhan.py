@@ -146,7 +146,11 @@ class QTest:
         self.f.write(line + '\n')
         self.f.flush()
         while True:
-            r = self.f.readline().strip()
+            r = self.f.readline()
+            if not r:
+                with open(os.path.join(self.dir, 'qemu.err')) as f:
+                    raise RuntimeError('QEMU died: ' + f.read()[-300:])
+            r = r.strip()
             if r.startswith('IRQ raise'):
                 self.irq = 1
             elif r.startswith('IRQ lower'):
@@ -2446,9 +2450,31 @@ def check_vbus_audio(qt, v, wav):
     check('out-wav: 8 kHz, and every sample', (struct.unpack_from(
           '<I', f, 24)[0], f[44:] == want), (8000, True))
     ctl(8)
-    r = ctl(1, 2, 60, 16000, 16, 1, 5120, 640, 0)[0]
-    check('16 kHz is made from 8: the settings say so', (r[0], r[5], r[9]),
+    def wide():
+        r = ctl(1, 2, 60, 16000, 16, 1, 5120, 640, 0)[0]
+        return r[0], r[5], r[9]
+
+    def users(code):
+        v.post(3, v.msg(code, 1))
+        qt.step(1000000)
+        answers()
+    check('16 kHz is made from 8: the settings say so', wide(),
           (0, 8000, 320))
+    ctl(22, 1)
+    check('or not, when told', wide(), (0, 16000, 640))
+    users(0)
+    users(1)
+    check('still, while somebody has it open', wide(), (0, 16000, 640))
+    users(1)
+    users(0)
+    check('the next first open forgets that', wide(), (0, 8000, 320))
+    ctl(0, *cfg)
+    ctl(5)
+    users(1)
+    users(0)
+    check('a close stops nothing: the settings are still refused',
+          ctl(0, *cfg)[0][0], -22)
+    ctl(7)
 
 
 def test_hd_boxes(qemu):
@@ -2581,6 +2607,20 @@ def test_fh8626_vbus(qemu, tmp):
         v.load()
         qt.step(10000000)
         v.open(b'v_score')
+        # a full output ring, stopped, then settings with a shorter period
+        v.open(b'audio_serv')
+        for m in (v.msg(0, 1),
+                  v.msg(4, 1, struct.pack('<9I', 1, 2, 60, 8000, 16, 1, 2560,
+                                          320, 0)),
+                  v.msg(4, 1, struct.pack('<I', 6)),
+                  v.msg(8, 1, struct.pack('<III', 0, 5120, 0xA1210000)),
+                  v.msg(4, 1, struct.pack('<I', 8)),
+                  v.msg(4, 1, struct.pack('<9I', 1, 2, 60, 8000, 16, 1, 1280,
+                                          160, 0))):
+            v.post(2, m)
+            qt.step(1000000)
+            ret = struct.unpack_from('<i', v.get()[1])[0]
+        check('the settings after a stop', ret, 0)
         v.post(1, v.msg(0, 0x77))
         qmp_migrate(os.path.join(tmp, 'vbus.qmp'), mig)
     finally:
@@ -3011,7 +3051,7 @@ def pae_bits(fields):
 
 
 def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30,
-                at=None):
+                at=None, win=None, run=True):
     """Program a picture the way program_frame() does; the payload."""
     bus = 0xA0000000
     p = bytearray(0x1BC)
@@ -3028,7 +3068,7 @@ def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30,
     qt.writel(PAE + 0x0C, 0x3F)
     if at is not None:                  # enc.ko's setBufferReg()
         qt.writel(PAE + 0x3000 + 0xA4, at)
-        qt.writel(PAE + 0x3000 + 0xA8, (ring_bytes - at) >> 4)
+        qt.writel(PAE + 0x3000 + 0xA8, (win or ring_bytes - at) >> 4)
         qt.writel(PAE + 0x3000 + 0xD0, 0x100000)
     qt.writel(PAE + 0x3000 + 0xD0, 0x01011000)
     for i in range(0, len(hdr), 4):
@@ -3036,6 +3076,8 @@ def pae_picture(qt, idr, hdr, src, w, h, ring, ring_bytes, qp=30,
         qt.writel(PAE + 0x3000 + 0xB0, int.from_bytes(chunk, 'big'))
         qt.writel(PAE + 0x3000 + 0xD0, 2 * 8 * len(chunk) - 1)
     qt.writel(PAE + 0x3000 + 0xD0, 0x10000000)
+    if not run:
+        return None
     qt.step(11000000)
     bits = qt.readl(PAE + 0x3000 + 0x110)
     return (qt.readl(PAE + 0x08), bits,
@@ -3082,6 +3124,28 @@ def test_fh8626_pae(qemu):
                                     64 * 1024)
         check('P from the IDR\'s reconstruction: smaller', len(out) <
               idr_len // 2 and out[:len(p_hdr)] == p_hdr, True)
+        # a P picture lost to a reset is not what the next one refers to
+        other = src + 0x10000
+        qt.write(other, bytes([16, 235] * (w * h // 2)) +
+                 bytes([128]) * (w * h // 2))
+        pae_picture(qt, True, idr_hdr, src, w, h, ring, 64 * 1024)
+        pae_picture(qt, False, p_hdr, other, w, h, ring, 64 * 1024, run=False)
+        qt.writel(PAE + 0x18, 1 << 16)
+        st, bits, again = pae_picture(qt, False, p_hdr, src, w, h, ring,
+                                      64 * 1024)
+        check('P after a reset refers to the last picture that came out',
+              again == out, True)
+        # a window smaller than the slice header
+        long_hdr = idr_hdr + bytes([0x55]) * (60 - len(idr_hdr))
+        qt.write(ring, b'\xa5' * 256)
+        st, bits, _ = pae_picture(qt, True, long_hdr, src, w, h, ring,
+                                  64 * 1024, at=64, win=16)
+        check('a 16-byte window and a 60-byte header: does not fit',
+              (st & 1, bits > 16 * 8), (1, True))
+        check('16 bytes of it there, no more',
+              (qt.read(ring, 64), qt.read(ring + 64, 16),
+               qt.read(ring + 80, 176)),
+              (b'\xa5' * 64, long_hdr[:16], b'\xa5' * 176))
         # noise at QP 0, 256x128: far more than a 1 KiB ring
         qt.write(src, bytes((i * 7919 + (i >> 5) * 104729) & 0xFF
                             for i in range(256 * 128 * 3 // 2)))

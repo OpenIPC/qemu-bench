@@ -204,6 +204,7 @@ struct FhVbusState {
     VbCodec ac[2];
     VbCall call[AC_CALLS];
     bool ac_native;                 /* 16 kHz is not made from 8 kHz */
+    uint32_t ac_users;              /* opens not closed yet */
     uint64_t ac_n;                  /* samples made, for the tone's phase */
     uint32_t tone;
     char *out_wav;
@@ -703,10 +704,13 @@ static int32_t vb_user(FhVbusState *s, uint32_t cmd, uint8_t *a, uint32_t len)
  *   23 {size, address, pts64}: the next period of the input, its time in us;
  *     a read gives the same without the time
  * A read waits for a period and has 0 bytes when the input does not run or
- * stops; a write waits until the last of it is in the output's ring, which
- * is what paces a player, and returns what went in.  Unless told otherwise
- * (22, 25) the firmware runs 16 kHz as 8 kHz, resampled; the settings come
- * back saying so, and the sizes and times stay those of 16 kHz.
+ * stops.  It gets the whole period whatever size it asked for: the firmware
+ * takes the size and does not use it (0xa3f251dc), and vbus_ac.ko reads into
+ * a buffer of 8 KiB and cuts what is too long ("small buffer!").  A write
+ * waits until the last of it is in the output's ring, which is what paces a
+ * player, and returns what went in.  Unless told otherwise (22, 25) the
+ * firmware runs 16 kHz as 8 kHz, resampled; the settings come back saying
+ * so, and the sizes and times stay those of 16 kHz.
  *
  * The input is a sine at "tone" Hz (1 kHz; 0 for silence); what the output
  * plays goes to "out-wav", when that is set.
@@ -742,8 +746,8 @@ static int32_t ac_config(FhVbusState *s, uint8_t *a, uint32_t len)
     if (!period || (period & 3) || c->state > AC_READY) {
         return -EINVAL;
     }
-    if (bits != 16 || chans != 1 || ldl_le_p(a + 28) || rate < 8000 || rate > 48000 ||
-        period > AC_PERIOD_MAX / 2) {
+    if (bits != 16 || chans != 1 || ldl_le_p(a + 28) || rate < 8000 ||
+        rate > 48000 || period > AC_PERIOD_MAX / 2) {
         qemu_log_mask(LOG_UNIMP, "fh-vbus: audio at %u Hz, %u bits, %u "
                       "channels, %u samples a period\n", rate, bits, chans,
                       period);
@@ -754,6 +758,7 @@ static int32_t ac_config(FhVbusState *s, uint8_t *a, uint32_t len)
     }
     c->rate = rate;
     c->period = period * 2;
+    c->rd = c->have = 0;                /* counted in the old periods */
     c->state = AC_READY;
     if (rate == 16000 && !s->ac_native) {
         stl_le_p(a + 8, 8000);
@@ -1019,10 +1024,26 @@ static void vb_message(FhVbusState *s, uint8_t chan, const uint8_t *m,
             ret = -1;
         }
         break;
+    case MSG_CLOSE:
+        /*
+         * Nothing stops: the firmware's audio device only counts its users
+         * down (0xa3f25e40), and usr_vbus_serv's open and close do nothing
+         * (0xa3f50a34).  So an application that dies leaves its codec
+         * running and its images and detectors taken, in the camera's ARC
+         * too, until that is reset.
+         */
+        if (service == SERV_AUDIO && s->ac_users) {
+            s->ac_users--;
+        }
+        break;
     case MSG_OPEN:
         if (service == SERV_AUDIO) {
             s->ac[0].state = MAX(s->ac[0].state, AC_IDLE);
             s->ac[1].state = MAX(s->ac[1].state, AC_IDLE);
+            /* the first user finds the clocking as it was (0xa3f254b4) */
+            if (++s->ac_users == 1) {
+                s->ac_native = false;
+            }
         }
         break;
     }
@@ -1253,6 +1274,7 @@ static void vb_drop(FhVbusState *s)
     memset(s->ac, 0, sizeof(s->ac));
     memset(s->call, 0, sizeof(s->call));
     s->ac_native = false;
+    s->ac_users = 0;
     memset(s->img, 0, sizeof(s->img));
     memset(s->hd, 0, sizeof(s->hd));
     timer_del(s->boot_timer);
@@ -1537,6 +1559,7 @@ static const VMStateDescription vmstate_fh_vbus = {
         VMSTATE_STRUCT_ARRAY(call, FhVbusState, AC_CALLS, 1, vmstate_vb_call,
                              VbCall),
         VMSTATE_BOOL(ac_native, FhVbusState),
+        VMSTATE_UINT32(ac_users, FhVbusState),
         VMSTATE_UINT64(ac_n, FhVbusState),
         VMSTATE_UINT32(wav_rate, FhVbusState),
         VMSTATE_UINT32(wav_bytes, FhVbusState),

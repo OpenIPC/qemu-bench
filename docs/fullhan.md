@@ -359,6 +359,11 @@ finds the rings; anything else is passed on to `fh-arc`.
   (`-global fh-vbus.tone=HZ`, 1000), a period at a time as on the wire;
   playback is paced by the same clock, and `-global fh-vbus.out-wav=FILE`
   keeps it. The application's 8 kHz, 40 ms periods reach RTSP as PCMU.
+  As in the firmware, a read gets a whole period whatever size it asked for
+  (`vbus_ac.ko` reads into a buffer of its own), and a close stops nothing:
+  an application that dies leaves its codec running, and its images and
+  detectors taken, until the ARC is reset. The first open after the last
+  close only forgets the clocking (commands 22 and 25).
 - `usr_vbus_serv` is the application's person detector: Y8 images (create,
   fill, crop, free), a detector with its models, detect, and the merge of
   overlapping boxes. Nothing is detected: `hd-boxes` is what the first
@@ -463,9 +468,11 @@ one reference and one slice per picture.
   with emulation prevention.
 - **Reference:** each context keeps its own deblocked reconstruction, keyed
   by its reference-ring address, so contexts sharing the engine predict
-  from their own picture. The engine's reference, motion and macroblock
-  buffers in guest memory are not written, and CABAC state saved at SRAM
-  0x7A00 is left alone: every slice starts from `cabac_init_idc` 0.
+  from their own picture. Only a picture the guest got becomes one, so a
+  reset or a full window does not put the stream out of step. The engine's
+  reference, motion and macroblock buffers in guest memory are not written,
+  and CABAC state saved at SRAM 0x7A00 is left alone: every slice starts
+  from `cabac_init_idc` 0.
 - **Time:** a thread codes the picture, so the guest runs on meanwhile; it
   is done after 10 ms, or when the thread is. An IF26C53 reports 41 ms for
   1920x1088 and 5 ms for 640x368.

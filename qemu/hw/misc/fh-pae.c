@@ -123,7 +123,8 @@ typedef struct FhPaeJob {
     uint32_t key;
     H264Deblock db;
     uint8_t *in;                /* NV12 */
-    uint8_t *y, *uv;            /* the reference, replaced if it fits */
+    uint8_t *ref_y, *ref_uv;    /* the context's, read only */
+    uint8_t *y, *uv;            /* the reconstruction: its next reference */
     uint8_t hdr[HDR_MAX];
     size_t hdr_bytes, cap;
     uint32_t out;               /* the window's address */
@@ -186,11 +187,26 @@ static void fh_pae_push_bits(FhPaeState *s, uint32_t val, unsigned bits)
     }
 }
 
-/* the reference of the context whose ring is at key, made fit for mbw x mbh */
-static FhPaeRef *fh_pae_ref(FhPaeState *s, uint32_t key, int mbw, int mbh,
-                            bool fresh)
+/* the reference of the context whose ring is at key, if it is mbw x mbh */
+static FhPaeRef *fh_pae_ref(FhPaeState *s, uint32_t key, int mbw, int mbh)
 {
-    FhPaeRef *r = NULL, *old = &s->ref[0];
+    int i;
+
+    for (i = 0; i < CONTEXTS; i++) {
+        FhPaeRef *r = &s->ref[i];
+
+        if (r->y && r->key == key) {
+            return r->mbw == mbw && r->mbh == mbh ? r : NULL;
+        }
+    }
+    return NULL;
+}
+
+/* A picture the guest got is its context's reference: takes y and uv */
+static void fh_pae_keep_ref(FhPaeState *s, uint32_t key, int mbw, int mbh,
+                            uint8_t *y, uint8_t *uv)
+{
+    FhPaeRef *r = &s->ref[0];
     int i;
 
     for (i = 0; i < CONTEXTS; i++) {
@@ -198,25 +214,14 @@ static FhPaeRef *fh_pae_ref(FhPaeState *s, uint32_t key, int mbw, int mbh,
             r = &s->ref[i];
             break;
         }
-        if (!s->ref[i].y || s->ref[i].used < old->used) {
-            old = &s->ref[i];
+        if (!s->ref[i].y || s->ref[i].used < r->used) {
+            r = &s->ref[i];             /* free, or the longest unused */
         }
     }
-    if (!r || r->mbw != mbw || r->mbh != mbh) {
-        if (!fresh) {
-            return NULL;        /* no reference: code the P slice intra */
-        }
-        r = r ? r : old;
-        g_free(r->y);
-        g_free(r->uv);
-        r->key = key;
-        r->mbw = mbw;
-        r->mbh = mbh;
-        r->y = g_malloc0(mbw * mbh * 256);
-        r->uv = g_malloc0(mbw * mbh * 128);
-    }
-    r->used = ++s->pictures;
-    return r;
+    g_free(r->y);
+    g_free(r->uv);
+    *r = (FhPaeRef) { .key = key, .mbw = mbw, .mbh = mbh, .y = y, .uv = uv,
+                      .used = ++s->pictures };
 }
 
 /* RBSP to NAL payload: 0x03 after two zeros that a byte <= 3 follows */
@@ -248,13 +253,15 @@ static void *fh_pae_thread(void *opaque)
     /*
      * Room for the slice: the ring, but no more than a picture of I_PCM
      * macroblocks takes (384 bytes and a little each), whatever the
-     * guest says the ring holds.
+     * guest says the ring holds.  The header has its own room: a window
+     * may be smaller than that, and such a picture does not fit.
      */
-    size_t room = MIN(j->cap, (size_t)j->mbw * j->mbh * 400 + 1024), n;
+    size_t room = j->hdr_bytes +
+                  MIN(j->cap, (size_t)j->mbw * j->mbh * 400 + 1024), n;
     g_autofree uint8_t *rbsp = g_malloc(room);
     H264Pic *pic = h264_pic_new(j->mbw, j->mbh, j->in, w,
-                                j->in + (size_t)w * h, w, p ? j->y : NULL,
-                                p ? j->uv : NULL, 0, false);
+                                j->in + (size_t)w * h, w, p ? j->ref_y : NULL,
+                                p ? j->ref_uv : NULL, 0, false);
 
     memcpy(rbsp, j->hdr, j->hdr_bytes);
     n = h264_pic_slice_cabac(pic, !j->idr, 0, j->mbh, j->qp, 0,
@@ -299,18 +306,15 @@ static void fh_pae_collect(FhPaeState *s, bool keep)
             s->regs[R_TAE_BITS >> 2] = (MAX(j->len, j->cap) + 1) * 8;
         }
     }
-    if (!j->has_ref) {
-        if (keep && j->fits) {
-            FhPaeRef *r = fh_pae_ref(s, j->key, j->mbw, j->mbh, true);
-
-            g_free(r->y);
-            g_free(r->uv);
-            r->y = j->y;
-            r->uv = j->uv;
-        } else {
-            g_free(j->y);
-            g_free(j->uv);
-        }
+    /*
+     * Only a picture the guest got is predicted from: one lost to a reset
+     * or too long for its window leaves the reference it had.
+     */
+    if (keep && j->fits) {
+        fh_pae_keep_ref(s, j->key, j->mbw, j->mbh, j->y, j->uv);
+    } else {
+        g_free(j->y);
+        g_free(j->uv);
     }
     g_free(j->in);
     g_free(j->nal);
@@ -377,10 +381,14 @@ static void fh_pae_encode(FhPaeState *s)
                     MEMTXATTRS_UNSPECIFIED);
     dma_memory_read(&address_space_memory, uv, j->in + (size_t)w * h,
                     (size_t)w * h / 2, MEMTXATTRS_UNSPECIFIED);
-    r = fh_pae_ref(s, key, mbw, mbh, idr);
-    j->has_ref = r;
-    j->y = r ? r->y : g_malloc0((size_t)w * h);
-    j->uv = r ? r->uv : g_malloc0((size_t)w * h / 2);
+    r = idr ? NULL : fh_pae_ref(s, key, mbw, mbh);
+    if (r) {
+        j->has_ref = true;
+        j->ref_y = r->y;
+        j->ref_uv = r->uv;
+    }
+    j->y = g_malloc((size_t)w * h);
+    j->uv = g_malloc((size_t)w * h / 2);
     s->job = j;
     qemu_thread_create(&j->thread, "fh-pae", fh_pae_thread, j,
                        QEMU_THREAD_JOINABLE);
