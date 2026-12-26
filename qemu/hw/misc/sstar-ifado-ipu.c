@@ -1,11 +1,19 @@
 /*
  * SigmaStar Ifado and infinity6c IPU: the job interface of the neural network
- * unit.  A job ends, and computes nothing: its outputs are left as they are.
+ * unit, and on infinity6c the job itself.
  *
  * Ifado shows the unit's space through a 512-byte page; infinity6c ("flat")
  * maps it whole at 0x19000000, with the same registers (Hal_Ipu_Trigger,
  * Hal_Ipu_GetIpuDoneIrqStat and MI_IPU_Mapping_Riu_ChipTop_IPU_Space in a
  * stock camera's mi_ipu.ko).
+ *
+ * The encoding of the unit's commands is not known, so a job does not run
+ * them.  Hal_Ipu_SetIO gives the unit a table of addresses / 16 at 0x10600:
+ * word 0 the model as loaded, word 4 on the inputs, then the outputs.  The
+ * model starts with the graph its commands were compiled from, which ends
+ * before the commands, and sstar-sim-net.c runs that.  An output is int16
+ * elements without gaps.  A job whose graph it cannot run, and any job on
+ * Ifado, ends with the outputs left as they were.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -17,10 +25,15 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "qemu/units.h"
+#include "block/thread-pool.h"
+#include "exec/cpu-common.h"
 #include "hw/irq.h"
 #include "hw/misc/sstar-riu.h"
+#include "hw/misc/sstar-sim-net.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "system/address-spaces.h"
 #include "qom/object.h"
 
 #define TYPE_SSTAR_IFADO_IPU "sstar-ifado-ipu"
@@ -41,12 +54,39 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIpuState, SSTAR_IFADO_IPU)
 #define R_CLEAR             0x74
 #define R_END_TASK          0xD0
 #define R_CYCLES            0x32C
+#define R_SLOT(n)           (0x10600 + 4 * (n))
+#define SLOT_MODEL          0
+#define SLOT_IO             4
+#define SLOTS               64
 #define R_LOG_CLEAR         0x37001C
 #define R_LOG_STATUS        0x370020
 #define LOG_DONE            (1u << 2)
 
 #define INT_DONE            (1u << 0)
 #define INT_END_TASK        (1u << 6)
+
+#define DRAM_BASE           0x20000000  /* the CPU's address of MIU 0 */
+#define GRAPH_MAX           (32 * MiB)
+
+/* A network and the bytes it was read from */
+typedef struct IpuModel {
+    uint8_t *graph;
+    size_t len;
+    SstarSimNet *net;           /* NULL if it cannot be run */
+} IpuModel;
+
+/*
+ * A job on the worker thread, which has the model until it is back.  Its
+ * outputs are written when the job ends: when the work is done and the job's
+ * guest time is over.
+ */
+typedef struct IpuWork {
+    SstarIfadoIpuState *s;      /* NULL once detached */
+    IpuModel *model;
+    bool done;
+    uint8_t *in;
+    hwaddr out[SLOTS];
+} IpuWork;
 
 struct SstarIfadoIpuState {
     SysBusDevice parent_obj;
@@ -56,6 +96,9 @@ struct SstarIfadoIpuState {
     QEMUTimer *done;
     SstarRiuState *riu;
     uint32_t *mem;
+    IpuModel *model;
+    IpuWork *work;
+    bool ended;                 /* the job's time is over, its work is not */
     uint32_t done_us;
     bool trace;
     bool flat;
@@ -71,14 +114,179 @@ static void ipu_update(SstarIfadoIpuState *s)
     qemu_set_irq(s->irq, !!(*ipu_reg(s, R_STATUS) & ~*ipu_reg(s, R_MASK)));
 }
 
-static void ipu_done(void *opaque)
+static void model_free(IpuModel *m)
 {
-    SstarIfadoIpuState *s = opaque;
+    if (m) {
+        sstar_sim_net_free(m->net);
+        g_free(m->graph);
+        g_free(m);
+    }
+}
 
+static hwaddr ipu_slot(SstarIfadoIpuState *s, int n)
+{
+    return DRAM_BASE + ((hwaddr)*ipu_reg(s, R_SLOT(n)) << 4);
+}
+
+static bool ipu_dma(hwaddr addr, void *buf, size_t len, bool write)
+{
+    if (address_space_rw(&address_space_memory, addr, MEMTXATTRS_UNSPECIFIED,
+                         buf, len, write) != MEMTX_OK) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-ipu: no memory at 0x%"
+                      HWADDR_PRIx "\n", addr);
+        return false;
+    }
+    return true;
+}
+
+/* The model of the job in the registers: the last job's, if it is the same */
+static bool ipu_load_model(SstarIfadoIpuState *s)
+{
+    hwaddr base = ipu_slot(s, SLOT_MODEL);
+    hwaddr entry = DRAM_BASE + ((hwaddr)*ipu_reg(s, R_ENTRY) << 4);
+    g_autofree uint8_t *graph = NULL;
+    const char *why = NULL;
+    uint8_t head[8];
+    size_t len;
+
+    if (entry <= base + sizeof(head) || entry - base > GRAPH_MAX ||
+        !ipu_dma(base, head, sizeof(head), false) ||
+        memcmp(head + 4, "SIM2", 4)) {
+        qemu_log_mask(LOG_UNIMP, "sstar-ifado-ipu: a job without a graph\n");
+        return false;
+    }
+    len = entry - base;
+    graph = g_malloc(len);
+    if (!ipu_dma(base, graph, len, false)) {
+        return false;
+    }
+    if (!s->model || s->model->len != len ||
+        memcmp(s->model->graph, graph, len)) {
+        model_free(s->model);
+        s->model = g_new0(IpuModel, 1);
+        s->model->len = len;
+        s->model->net = sstar_sim_net_new(graph, len, &why);
+        s->model->graph = g_steal_pointer(&graph);
+        if (!s->model->net) {
+            qemu_log_mask(LOG_UNIMP,
+                          "sstar-ifado-ipu: this network is not run: %s\n",
+                          why);
+        }
+    }
+    return s->model->net;
+}
+
+static void ipu_end(SstarIfadoIpuState *s);
+
+static int ipu_work_run(void *opaque)
+{
+    IpuWork *w = opaque;
+
+    sstar_sim_net_run(w->model->net, w->in);
+    return 0;
+}
+
+static void ipu_work_free(IpuWork *w)
+{
+    g_free(w->in);
+    g_free(w);
+}
+
+static void ipu_work_done(void *opaque, int ret)
+{
+    IpuWork *w = opaque;
+
+    w->done = true;
+    if (!w->s) {
+        model_free(w->model);
+        ipu_work_free(w);
+    } else if (w->s->ended) {
+        ipu_end(w->s);
+    }
+}
+
+static void ipu_write_outputs(IpuWork *w)
+{
+    int i;
+
+    for (i = 0; i < sstar_sim_net_outputs(w->model->net); i++) {
+        const SstarSimTensor *t = sstar_sim_net_output(w->model->net, i);
+        g_autofree uint16_t *buf = g_new(uint16_t, t->count);
+        size_t k;
+
+        for (k = 0; k < t->count; k++) {
+            buf[k] = cpu_to_le16(t->data[k]);
+        }
+        ipu_dma(w->out[i], buf, t->count * sizeof(*buf), true);
+    }
+}
+
+static void ipu_work_start(SstarIfadoIpuState *s)
+{
+    IpuWork *w;
+    size_t len;
+    int i;
+
+    if (!ipu_load_model(s)) {
+        return;
+    }
+    len = sstar_sim_net_input_bytes(s->model->net);
+    w = g_new0(IpuWork, 1);
+    w->in = g_malloc(len);
+    if (!ipu_dma(ipu_slot(s, SLOT_IO), w->in, len, false)) {
+        ipu_work_free(w);
+        return;
+    }
+    for (i = 0; i < sstar_sim_net_outputs(s->model->net); i++) {
+        w->out[i] = ipu_slot(s, SLOT_IO + 1 + i);
+    }
+    w->s = s;
+    w->model = g_steal_pointer(&s->model);
+    s->work = w;
+    thread_pool_submit_aio(ipu_work_run, w, ipu_work_done, w);
+}
+
+/* The model back from work that is done; other work comes back to nothing */
+static void ipu_work_drop(SstarIfadoIpuState *s)
+{
+    if (s->work && s->work->done) {
+        s->model = s->work->model;
+        ipu_work_free(s->work);
+    } else if (s->work) {
+        s->work->s = NULL;
+    }
+    s->work = NULL;
+}
+
+static void ipu_stop(SstarIfadoIpuState *s)
+{
+    timer_del(s->done);
+    s->ended = false;
+    ipu_work_drop(s);
+}
+
+static void ipu_end(SstarIfadoIpuState *s)
+{
+    s->ended = false;
+    if (s->work) {
+        ipu_write_outputs(s->work);
+        ipu_work_drop(s);
+    }
     *ipu_reg(s, R_CYCLES) = s->done_us * 600;
     *ipu_reg(s, R_CYCLES + 4) = 0;
     *ipu_reg(s, R_STATUS) |= INT_DONE;
     ipu_update(s);
+}
+
+static void ipu_done(void *opaque)
+{
+    SstarIfadoIpuState *s = opaque;
+
+    if (s->work && !s->work->done) {
+        s->ended = true;
+    } else {
+        ipu_end(s);
+    }
 }
 
 static uint32_t ipu_addr(SstarIfadoIpuState *s, hwaddr off)
@@ -120,7 +328,13 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     case R_FIRE:
         *ipu_reg(s, a) = val & ~1u;
-        if (val & 1) {
+        if ((val & 1) && s->work) {
+            qemu_log_mask(LOG_GUEST_ERROR,
+                          "sstar-ifado-ipu: fired while it runs a job\n");
+        } else if (val & 1) {
+            if (s->flat) {
+                ipu_work_start(s);
+            }
             timer_mod(s->done, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                                (int64_t)s->done_us * SCALE_US);
             if (s->trace) {
@@ -132,7 +346,7 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         break;
     case R_END_TASK:
         if (val & 1) {
-            timer_del(s->done);
+            ipu_stop(s);
             *ipu_reg(s, R_STATUS) |= INT_END_TASK;
         }
         break;
@@ -159,7 +373,7 @@ static void ipu_reset(DeviceState *dev)
 {
     SstarIfadoIpuState *s = SSTAR_IFADO_IPU(dev);
 
-    timer_del(s->done);
+    ipu_stop(s);
     memset(s->mem, 0, SPACE_BYTES);
     *ipu_reg(s, R_MASK) = UINT32_MAX;
     *ipu_reg(s, R_DEC_STATUS) = 1;

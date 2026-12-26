@@ -635,8 +635,8 @@ failed" in the title's place. What the firmware needs beyond OpenIPC's on
   is on the encoder's (bank `0x1687`), whose registers `mi_rgn` does not write
   itself: they are in a command list that goes with each picture, Wave5 regs
   `0x1B0` (start) and `0x1B4` (end), in 16-byte units.
-- **The IPU.** `mi_ipu` starts jobs in the unit's own space and waits for their
-  end.
+- **The IPU**, which runs the application's person detector:
+  [below](#networks-on-the-ipu-infinity6c).
 - **The CPU's window on the MIU MMU as an IOMMU**, not as MMIO: the 4K pipeline
   copies its statistics through it every frame.
 - **The SC850SL**: its clock and frame length, exposure in whole rows, and the
@@ -646,7 +646,9 @@ failed" in the title's place. What the firmware needs beyond OpenIPC's on
 
 Limits:
 
-- Detection does not work: the IPU's jobs compute nothing.
+- The test scene has nobody in it, so the detector finds nobody. With a
+  photograph in its place (a private build: the scene is not an option) the
+  application draws its boxes around the people in it, on both units.
 - The time and title have not been seen: that needs the unit's own `uuid=`,
   which a flash dump does not hold. What the planes were seen to draw is the
   notice above.
@@ -654,6 +656,45 @@ Limits:
   LDC are not modelled. This firmware does not write them.
 - Each stream has some 14 pictures a second of the guest's time, not the 20 it
   is set to: at `shift=2` the CPU has no idle time left.
+
+### Networks on the IPU (infinity6c)
+
+The encoding of the IPU's commands is not known. The file SigmaStar's compiler
+writes (`*_sgsimg.img`) also carries the graph they were made from, and
+`mi_ipu` loads both, so `sstar-ifado-ipu` runs the graph (`sstar-sim-net.c`).
+
+| What | Where |
+|---|---|
+| Addresses / 16 of a job | IPU `0x10600`: word 0 the model, word 4 on the input, then the outputs (`Hal_Ipu_SetIO`) |
+| Commands | IPU `0x0C`, / 16. The graph lies between the model's address and this one |
+| The graph | a FlatBuffer, identifier `SIM2`, laid out like a TensorFlow Lite model with its operator numbers |
+| Input | NV12 (tensor field 8 = 5), made RGB (field 11 = 1) by the unit; full-range BT.709, the inverse of the SDK's matrix |
+| Outputs | int16, no gaps |
+
+- **A convolution's bias tensor** has rows of one element a filter: int16 bias,
+  int16 multiplier, a byte of shift before and a byte of shift after.
+  `out = ((sum >> before) + bias) * multiplier >> after`, then the output
+  type's range, from 0 up if the tensor's recorded range starts at 0.
+- **Weights** are packed as the unit loads them. Option 40 of the convolution
+  lists the parts (offset, bytes): groups of filters, and in a group the input
+  channels 16, 32 or 48 at a time, padded to 32 bytes. A 3x3 part has four
+  filters, eight channels of each in turn; a 1x1 part a filter's channels
+  together, but 48 wide ones 16 filters, 16 channels of each in turn. Each
+  filter's smallest and largest weight, which the file records, agree with this
+  for all 62 convolutions of the stock detector (three filters of 2,815 are
+  off by one).
+- **Operators**: 1x1 and 3x3 convolution, addition, concatenation, max pool,
+  nearest resize, reshape and transpose. A network with anything else, or in
+  another input format, is refused as a whole: `-d unimp` says why, the job
+  ends and its outputs are left as they were.
+- **Assumed**: that each shift rounds to nearest. A result can differ from the
+  silicon's in the last bits.
+- **Time**: a job takes `done-us` (5 ms) of the guest's time or, if that is
+  longer, until the network has run on a worker thread of the host. The stock
+  detector, 800x480, takes 0.2 s, and the driver waits 3 s.
+
+`qemu/tests/test-sigmastar.py` runs a small network of its own making through
+all of this.
 
 ### H.264 on the Wave5
 
@@ -685,7 +726,7 @@ driver compares the build digits in the image.
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
 | OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | `sstar-gop` (`i6c`): the same registers, the scaler's plane at bank `0x1281` and the encoder's at `0x1687`. `0x1210` `0x0F` bits 11:9 say which port has the scaler's, bank `0x1215` + port reg `0x50` turns it on there, and that bank's regs `0x20` up are the port's covers. The encoder's is set by the list that goes with each picture (Wave5 regs `0x1B0`, `0x1B4`) and drawn on it |
 | DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
-| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: jobs end and compute nothing |
+| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: [runs the network's graph](#networks-on-the-ipu-infinity6c) |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
 | CPU | Cortex-A7 | QEMU's ARMv8 `max`, saying A35: userland built for the A35 traps on a plain A7 |
 
@@ -1461,7 +1502,8 @@ marked as assumed.
   the frame's parameters, whose words at `0x106` and `0x10A` are the list's
   start and end >> 4. Assumed: the RGB matrix (BT.601) and rounding.
 - **IPU** (`sstar-ifado-ipu`): the job interface only. Jobs end and compute
-  nothing.
+  nothing; on infinity6c they do
+  ([Networks on the IPU](#networks-on-the-ipu-infinity6c)).
 - **Crypto** (`sstar-crypto`): AES ECB / CBC / CTR through the DMA at
   `0x1122` `0x50`, SHA-1 / 256 with continuation (state in, length so far),
   RSA and the random generator (`0x02`, ready in `0x03`).
