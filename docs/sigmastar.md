@@ -42,7 +42,7 @@ from there too.
 | `ssc333`, `ssc335`, `ssc337` | infinity6b0 | 1× Cortex-A7 | 64 MiB | — | `0xF2` | IPL → vendor U-Boot; `ssc337` to OpenIPC login; `ssc335` a [stock camera](#a-stock-ssc335-camera) to its RTSP streams |
 | `ssc335de`, `ssc337de` | infinity6b0 | 1× Cortex-A7 | 128 MiB | — | `0xF2` | IPL → vendor U-Boot |
 | `ssc30kd` | infinity6e | 2× Cortex-A7 | 128 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot |
-| `ssc30kq` | infinity6e | 1× Cortex-A7 | 128 MiB⁴ | `0x11` | `0xF1` | IPL → vendor U-Boot; a [stock camera](#a-stock-ssc30kq-camera), with `-m 256M`, to its web page and RTSP streams |
+| `ssc30kq` | infinity6e | 1× Cortex-A7 | 128 MiB⁴ | `0x11` | `0xF1` | IPL → vendor U-Boot; a [stock camera](#a-stock-ssc30kq-camera), with `-m 256M`, to its web page and RTSP streams; [another with two sensors](#an-ssc30kq-camera-with-two-sensors) |
 | `ssc338q` | infinity6e | 2× Cortex-A7 | 256 MiB⁴ | `0x10` | `0xF1` | IPL → vendor U-Boot → OpenIPC login |
 | `ssc339g` | infinity6e | 2× Cortex-A7 | 512 MiB | `0x3F` | `0xF1` | IPL → vendor U-Boot → kernel → stock app, web page, RTSP H.265 in 4K |
 | `ssc377`, `ssc377d`, `ssc377de`, `ssc378de` | infinity6c | 1× Cortex-A35 (`max` here) | 128 MiB⁴ | — | `0xF9` | IPL → vendor U-Boot; `ssc377` to OpenIPC login |
@@ -554,6 +554,54 @@ Limits:
 - `MhalCameraOpen` prints `VifMask : 3` here and `1` on a real camera; why is not
   known.
 
+### An SSC30KQ camera with two sensors
+
+The same machine runs the 16 MiB SPI NOR of an Anjoy MC-040-4G, unmodified, to
+its web page and both H.265 streams, 3840x1080 and 1280x360. The camera has two
+GC2053, one on each I2C bus, and joins their pictures side by side;
+`sensor2=` is the second one:
+
+```
+qemu-system-arm -M ssc30kq,flash-file=cam.bin,flash-jedec=0xc84018,sensor=gc2053,sensor2=gc2053,uuid=0x0123456789AB \
+    -m 256M -icount shift=2,sleep=off -nographic \
+    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:8554-:554
+```
+
+With two sensors the vendor's driver works in frames, not in real time, so
+`sensor2=` also turns on:
+
+- **Raw frames to memory.** VIF channel n's writer is bank `0x1308` at reg
+  `n * 0x20`; its end is ISP interrupt group 4, three bits a channel. Bit 0 is
+  the stored frame, bit 1 the sensor's frame end, on which the driver sends the
+  exposure and the frame length to the sensor.
+- **The ISP's fetch**, bank `0x130A` reg `0x10` bit 0. Its two groups at
+  bank `0x1302` regs `0x50` and `0x54` are CMDQ event `0x0001`.
+- **The LDC**, banks `0x143C`/`0x143D`: Mercury6's registers. It joins the two
+  pictures.
+- **The scaler from memory**, bank `0x122F` its input and `0x1211` reg `0x5D`
+  bit 1 its start; its end is CMDQ event `0x0008`. The encoder reads the buffer
+  it wrote, not the ISP's picture as it does with one sensor.
+- **Grouped I2C DMA writes**, MIIC regs `0x32` and `0x33`: a message for each
+  register and value. Sent as one, the frame length never reached the sensor,
+  which stayed at 30 frames a second instead of the camera's 15, and the
+  driver's work queue overflowed.
+
+The web server opens its port only when the camera has a default gateway. This
+camera takes its address by DHCP, and QEMU's `restrict=on` gives no gateway, so
+the command above has the streams and no web page. Without `restrict=on` the
+application reaches for its cloud services with the camera's identity: run QEMU
+in a network namespace of its own instead (`unshare -rn`, `ip link set lo up`),
+where the page answers and nothing gets out.
+
+Limits:
+
+- The raw frames in memory are not written. Each sensor has its own view of the
+  one test scene, the two overlapping as the LDC expects, painted where the ISP
+  writes and lit by the first sensor's exposure.
+- Bit 15 of the ISP's second group is taken for "nothing in the ISP", and a frame
+  is given 8 ms there. Neither is confirmed on a camera.
+- The 4G modem, night mode and the detection were not tried.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -810,7 +858,7 @@ print a warning naming the evidence unless `-m` sets the size.
 | `ssc333`, `ssc335`, `ssc337` | 6b0 SSC009A | 64 MiB | sourced | vendor DTS `0x04000000` | **unknown**, not read |
 | `ssc335de`, `ssc337de` | 6b0 SSC009B | 128 MiB | sourced | vendor DTS `0x08000000` | **unknown**, not read |
 | `ssc30kd`, `ssc338q` | SSC012B | 128, 256 MiB | **unknown** | SDK builds 128 and 256 | QFN128, bond `0x10` (`CHIP_BOUND_QFN128`) |
-| `ssc30kq` | SSC012B | 128 MiB | **unknown** | SDK builds 128 and 256; a stock Anjoy MC-K45 has 256 | QFN128, bond `0x11`, as that camera's IPL prints it (`D-11`) |
+| `ssc30kq` | SSC012B | 128 MiB | **unknown** | SDK builds 128 and 256; stock Anjoy MC-K45 and MC-040-4G have 256 | QFN128, bond `0x11`, as that camera's IPL prints it (`D-11`) |
 | `ssc339g` | SSC013A | 512 MiB | read | `LX_MEM` of a stock Anjoy MC800G | BGA, bond `0x3F`, read on that camera |
 | `ssc377`, `ssc377d` | SSC027A | 128 MiB | **unknown** | SDK builds 64 and 128 | QFN88 in the SDK's names, not read |
 | `ssc377de`, `ssc378de` | SSC027D | 128 MiB | **unknown** | SDK builds 128 and 256 | QFN128 in the SDK's names, not read |

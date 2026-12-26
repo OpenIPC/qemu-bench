@@ -120,6 +120,7 @@ struct SstarI6eSclState {
     uint32_t frames;
     bool ring;
     bool fresh;             /* the ISP's picture is this frame's */
+    bool memory;            /* the last frame came from memory, not the ISP */
     bool trace;
     bool m6;
     bool ports;                 /* ports 1 and 2, armed by bit 6 */
@@ -234,6 +235,10 @@ bool sstar_i6e_scl_ring(uint64_t ya, int w, int h, uint8_t *y, uint8_t *uv)
                       ya != s->ring_ya[1])) {
         return false;
     }
+    /* fed from memory the buffer holds the frame, the ISP's picture is not it */
+    if (s->memory) {
+        return false;
+    }
     scl_draw(s, w, h, y, uv, 0, 0);
     return true;
 }
@@ -279,12 +284,20 @@ static void scl_update_irq(SstarI6eSclState *s)
     }
 }
 
-/* Mercury6: the device fed from memory wrote its frame */
+/* The scaler fed from memory (sstar-m6-media.c) wrote its frame */
 static void scl_dma_done_in(void *opaque, int n, int level)
 {
     SstarI6eSclState *s = opaque;
+    int i;
 
-    if (level) {
+    if (level && !s->m6) {
+        s->memory = true;
+        s->frames++;
+        for (i = 0; i < IRQ_WORDS; i++) {
+            s->regs[s->r_flag + i] |= ~s->regs[s->r_mask + i];
+        }
+        scl_update_irq(s);
+    } else if (level) {
         s->regs[s->r_flag] |= M6_IRQ_DMA;
         s->regs[M6_R_EV_FLAG] |= M6_EV_DMA;
         scl_update_irq(s);
@@ -482,6 +495,7 @@ static void scl_frame(SstarI6eSclState *s)
         return;
     }
     s->fresh = false;
+    s->memory = false;
     if (!ya || !ca || ca <= ya || !w || w > SCL_MAX_DIM || off) {
         s->ring = false;
     } else {
@@ -639,6 +653,7 @@ static void scl_reset(DeviceState *dev)
     s->ring = false;
     memset(s->ring_ya, 0, sizeof(s->ring_ya));
     s->fresh = false;
+    s->memory = false;
     s->frames = 0;
     qemu_set_irq(s->irq, 0);
     qemu_set_irq(s->irq_dma, 0);
@@ -665,12 +680,13 @@ static const VMStateDescription vmstate_scl_ring = {
 
 static const VMStateDescription vmstate_scl = {
     .name = TYPE_SSTAR_I6E_SCL,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarI6eSclState, IRQ_REGS),
         VMSTATE_UINT32(frames, SstarI6eSclState),
         VMSTATE_BOOL(ring, SstarI6eSclState),
+        VMSTATE_BOOL(memory, SstarI6eSclState),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {

@@ -12,8 +12,15 @@
  * channel at +0x100: mask at reg 0x0B, clear at 0x0D, status at 0x0E
  * (mhal.ko HalVif_IrqMask, HalVif_IrqClr, HalVif_IrqFinalStatus), and
  * DrvVif_ISR takes bit 0 for the frame start.  The "i6e" property picks
- * that layout; this model covers channel 0.  Mercury6 is back on the
+ * that layout, one device a channel.  Mercury6 is back on the
  * Ifado layout, channels 0-15 in banks 0x1304-0x1307 (DrvVif_ITU_TDM_ISR).
+ *
+ * infinity6e, bank 0x1308: with bit 0 of a channel's reg 0x00 set the raw
+ * frame goes to memory (reg 0x08/0x09 the buffer, MIU >> 4; 0x01 the pitch,
+ * 0x04/0x05 the size), for an ISP that works from memory.  The driver sets
+ * the next frame's buffer during this one.  At the end of a frame that began
+ * with the bit set "stored" is pulsed; the ISP has the interrupt
+ * (sstar-isp).  The pixels are not written: the picture is painted downstream (sstar-m6-media).
  *
  * There is no sensor, so this is the frame clock: while any bit of
  * "events" is unmasked, a timer at "fps" raises those bits each frame
@@ -31,7 +38,9 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
+#include "hw/i2c/image-sensor.h"
 #include "hw/irq.h"
+#include "hw/misc/sstar-riu.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
@@ -41,6 +50,12 @@
 OBJECT_DECLARE_SIMPLE_TYPE(SstarVifState, SSTAR_VIF)
 
 #define ISP_REGS            0x80
+#define I6E_CH_REGS         0x40        /* infinity6e: one channel */
+/* infinity6e's raw frame store: mhal.ko VifIsp_WdmaEnable, a channel each */
+#define BANK_STORE          0x1308
+#define R_STORE_CTL(ch)     ((ch) * 0x20)
+#define STORE_EN            0x0001
+
 #define INT_GROUPS          1
 #define INT_MASK(g)         (s->i6e ? 0x0B : 0x60)
 #define INT_CLEAR(g)        (s->i6e ? 0x0D : 0x6A)
@@ -63,6 +78,14 @@ struct SstarVifState {
     bool trace;
     bool i6e;
     bool sync;
+
+    SstarRiuState *riu;
+    Object *sensor;         /* whose frame length to keep, or fps */
+    uint32_t channel;
+    qemu_irq stored;
+    qemu_irq store;         /* a level: frames go to memory */
+    uint32_t line_hz;       /* rows a second, for a sensor without a clock */
+    bool storing;           /* this frame goes to memory */
 };
 
 static int isp_group(SstarVifState *s, int reg)
@@ -99,10 +122,23 @@ static bool sstar_vif_streaming(SstarVifState *s)
     return false;
 }
 
+static int64_t sstar_vif_period(SstarVifState *s)
+{
+    int64_t ns = s->sensor ? image_sensor_frame_ns(s->sensor) : 0;
+    ImageSensorExposure e = { 0 };
+
+    if (!ns && s->sensor && s->line_hz &&
+        image_sensor_exposure(s->sensor, &e)) {
+        ns = (int64_t)e.vts * NANOSECONDS_PER_SECOND / s->line_hz;
+    }
+
+    return ns > 0 ? ns : NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+}
+
 static void sstar_vif_schedule(SstarVifState *s)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
-    int64_t period = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+    int64_t period = sstar_vif_period(s);
 
     if (sstar_vif_streaming(s) && !timer_pending(s->frame)) {
         timer_mod(s->frame, s->sync ? (now / period + 1) * period
@@ -117,6 +153,9 @@ static void sstar_vif_frame(void *opaque)
     int g;
 
     s->frames++;
+    s->storing = s->riu &&
+        (sstar_riu_get(s->riu, BANK_STORE, R_STORE_CTL(s->channel)) & STORE_EN);
+    qemu_set_irq(s->store, s->storing);
     for (g = 0; g < INT_GROUPS; g++) {
         s->regs[INT_STATUS(g)] |= s->events[g];
     }
@@ -128,8 +167,8 @@ static void sstar_vif_frame(void *opaque)
     }
     sstar_vif_update_irq(s);
     qemu_irq_pulse(s->frame_out);
-    if (s->end_events) {
-        int64_t period = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+    if (s->end_events || s->storing) {
+        int64_t period = sstar_vif_period(s);
 
         timer_mod(s->end, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
                           period - period / 16);
@@ -141,6 +180,10 @@ static void sstar_vif_frame_end(void *opaque)
 {
     SstarVifState *s = opaque;
 
+    if (s->storing) {
+        s->storing = false;
+        qemu_irq_pulse(s->stored);
+    }
     s->regs[INT_STATUS(0)] |= s->end_events;
     sstar_vif_update_irq(s);
 }
@@ -214,6 +257,7 @@ static void sstar_vif_reset(DeviceState *dev)
         s->regs[INT_MASK(g)] = 0xFFFF;
     }
     s->frames = 0;
+    s->storing = false;
     timer_del(s->frame);
     timer_del(s->end);
     qemu_set_irq(s->irq, 0);
@@ -223,6 +267,10 @@ static void sstar_vif_realize(DeviceState *dev, Error **errp)
 {
     SstarVifState *s = SSTAR_VIF(dev);
 
+    memory_region_init_io(&s->iomem, OBJECT(dev), &sstar_vif_ops, s,
+                          TYPE_SSTAR_VIF,
+                          (s->i6e ? I6E_CH_REGS : ISP_REGS) * 4);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_vif_frame, s);
     s->end = timer_new_ns(QEMU_CLOCK_VIRTUAL, sstar_vif_frame_end, s);
 }
@@ -231,11 +279,14 @@ static void sstar_vif_init(Object *obj)
 {
     SstarVifState *s = SSTAR_VIF(obj);
 
-    memory_region_init_io(&s->iomem, obj, &sstar_vif_ops, s,
-                          TYPE_SSTAR_VIF, ISP_REGS * 4);
-    sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->stored, "stored", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->store, "store", 1);
+    /* the machine has its sensors after its VIF */
+    object_property_add_link(obj, "sensor", TYPE_IMAGE_SENSOR, &s->sensor,
+                             object_property_allow_set_link,
+                             OBJ_PROP_LINK_STRONG);
 }
 
 static const Property sstar_vif_props[] = {
@@ -246,15 +297,21 @@ static const Property sstar_vif_props[] = {
     DEFINE_PROP_BOOL("trace", SstarVifState, trace, false),
     DEFINE_PROP_BOOL("i6e", SstarVifState, i6e, false),
     DEFINE_PROP_BOOL("sync", SstarVifState, sync, false),
+    /* infinity6e: whose store registers to follow, and the channel */
+    DEFINE_PROP_LINK("riu", SstarVifState, riu, TYPE_SSTAR_RIU,
+                     SstarRiuState *),
+    DEFINE_PROP_UINT32("channel", SstarVifState, channel, 0),
+    DEFINE_PROP_UINT32("line-hz", SstarVifState, line_hz, 0),
 };
 
 static const VMStateDescription vmstate_sstar_isp = {
     .name = TYPE_SSTAR_VIF,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT16_ARRAY(regs, SstarVifState, ISP_REGS),
         VMSTATE_UINT32(frames, SstarVifState),
+        VMSTATE_BOOL(storing, SstarVifState),
         VMSTATE_TIMER_PTR(frame, SstarVifState),
         VMSTATE_TIMER_PTR(end, SstarVifState),
         VMSTATE_END_OF_LIST()

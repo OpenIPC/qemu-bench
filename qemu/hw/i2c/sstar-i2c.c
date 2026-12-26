@@ -20,9 +20,15 @@
  *   0x2A/0x2B data length, 0x2C/0x2D bytes moved
  *   0x2E [9:0] slave address (7-bit unless bit 10)
  *   0x2F bit 0 DMA trigger
+ *   0x32 bytes in a group, 0x33 bit 0 grouped write, 0x34 the pause between
+ *        groups (stored).  Read off a camera's traffic: mhal.ko
+ *        N_Write_Register's register/value pairs come with 2 and 1 here,
+ *        and only mean anything to the sensor as messages of their own.
  *
  * A DMA job sends START, the address, the command bytes and then writes
  * the buffer, or (repeated START) reads into it; STOP unless 0x23 bit 5.
+ * A grouped write sends each group as a message: STOP, START and the address
+ * again in between.
  * It completes at once, leaving the slave's answer in 0x02 bit 8 as a byte
  * does (HAL_HWI2C_DMA_WaitDone reads it to tell a NACK from data, so a probe
  * of an empty address must not look like a read).  The interrupt line is the DMA done flag with
@@ -66,6 +72,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI2cState, SSTAR_I2C)
 #define R_TC_HI             0x2D
 #define R_SLAVE             0x2E
 #define R_DMA_TRIGGER       0x2F
+#define R_GROUP_LEN         0x32
+#define R_GROUP_CTRL        0x33
 
 #define CONFIG_INT_EN       (1u << 2)
 #define WDATA_NACK          (1u << 8)
@@ -180,6 +188,7 @@ static void sstar_i2c_dma(SstarI2cState *s)
     int cmd_len = s->regs[R_CMD_LEN] & 0xF;
     bool read = s->regs[R_DMA_CTRL] & DMACTRL_READ;
     bool ten = s->regs[R_SLAVE] & (1u << 10);
+    uint32_t group = s->regs[R_GROUP_CTRL] & 1 ? s->regs[R_GROUP_LEN] : 0;
     g_autofree uint8_t *buf = NULL;
     uint32_t done = 0;
     bool acked = false;
@@ -223,6 +232,13 @@ static void sstar_i2c_dma(SstarI2cState *s)
             dma_memory_read(&address_space_memory, addr, buf, len,
                             MEMTXATTRS_UNSPECIFIED);
             for (done = 0; done < len; done++) {
+                if (group && done && done % group == 0) {
+                    sstar_i2c_stop(s);
+                    if (!sstar_i2c_start(s, slave, false)) {
+                        acked = false;
+                        break;
+                    }
+                }
                 if (i2c_send(s->bus, buf[done])) {
                     acked = false;
                     break;
