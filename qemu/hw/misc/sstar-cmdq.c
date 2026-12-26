@@ -100,7 +100,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarCmdqState, SSTAR_CMDQ)
 #define R_MASK_I3           0x47
 #define R_CLEAR_LO          0x48
 #define R_TRIG_CLR          0x54
-#define R_TRIG_MUX          0x60        /* Ifado, engine 0: 8 bits a line */
+#define R_TRIG_MUX          0x60        /* 8 bits a line, in engine 0 on Ifado
+                                         * and in each fourth on infinity6c */
 #define TRIG_MUX_MASK       0x3F
 #define CMDQ_BUSES          128
 
@@ -147,6 +148,7 @@ struct SstarCmdqState {
     uint32_t wait_events;
     bool end_inclusive;
     bool trig_mux;
+    bool mux_i6c;
     DECLARE_BITMAP(bus_known, CMDQ_BUSES);
     DECLARE_BITMAP(bus_level, CMDQ_BUSES);
     QEMUTimer wake;
@@ -246,17 +248,26 @@ static const uint8_t cmdq_inputs[] = {
     100, 51, 52, 53, 54, 55, 42, 17, 33, 87, 74,
 };
 
-static bool cmdq_lines_up(SstarCmdqState *s, uint16_t lines)
+/* infinity6c (HalCmdqGetPhyTrigEvnt): only JPE0_TRIG is followed. */
+static const uint8_t cmdq_inputs_i6c[] = {
+    [12] = 33,
+};
+
+static bool cmdq_lines_up(SstarCmdqState *s, int n, uint16_t lines)
 {
+    const uint8_t *inputs = s->mux_i6c ? cmdq_inputs_i6c : cmdq_inputs;
+    int count = s->mux_i6c ? ARRAY_SIZE(cmdq_inputs_i6c)
+                           : ARRAY_SIZE(cmdq_inputs);
+    const uint16_t *regs = s->eng[s->mux_i6c ? n & ~3 : 0].regs;
     int i;
 
     for (i = 0; i < 16; i++) {
-        uint16_t mux = s->eng[0].regs[R_TRIG_MUX + i / 4 * 2 + (i % 4) / 2];
+        uint16_t mux = regs[R_TRIG_MUX + i / 4 * 2 + (i % 4) / 2];
         int in = (i & 1 ? mux >> 8 : mux) & TRIG_MUX_MASK;
 
-        if ((lines & (1 << i)) && in < ARRAY_SIZE(cmdq_inputs) &&
-            test_bit(cmdq_inputs[in], s->bus_known) &&
-            !test_bit(cmdq_inputs[in], s->bus_level)) {
+        if ((lines & (1 << i)) && in < count && inputs[in] &&
+            test_bit(inputs[in], s->bus_known) &&
+            !test_bit(inputs[in], s->bus_level)) {
             return false;
         }
     }
@@ -294,7 +305,7 @@ static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
         uint16_t ev = ~lo & 0xFFFF;
 
         if (s->trig_mux) {
-            e->wait = cmdq_lines_up(s, ev) ? 0 : ev;
+            e->wait = cmdq_lines_up(s, n, ev) ? 0 : ev;
             return !e->wait;
         }
         if (!(ev & s->wait_events)) {
@@ -576,7 +587,7 @@ static void sstar_cmdq_reset(DeviceState *dev)
     for (n = 0; n < CMDQ_ENGINES; n++) {
         s->eng[n].x32_mask = UINT32_MAX;
     }
-    for (n = 0; s->trig_mux && n < 16; n++) {
+    for (n = 0; s->trig_mux && !s->mux_i6c && n < 16; n++) {
         s->eng[0].regs[R_TRIG_MUX + n / 4 * 2 + (n % 4) / 2] |=
             n << (n & 1 ? 8 : 0);
     }
@@ -625,6 +636,7 @@ static const Property sstar_cmdq_props[] = {
     DEFINE_PROP_UINT32("irq-split", SstarCmdqState, irq_split, 0),
     DEFINE_PROP_UINT32("wait-events", SstarCmdqState, wait_events, 0),
     DEFINE_PROP_BOOL("trig-mux", SstarCmdqState, trig_mux, false),
+    DEFINE_PROP_BOOL("mux-i6c", SstarCmdqState, mux_i6c, false),
 };
 
 static const VMStateDescription vmstate_sstar_cmdq_engine = {
