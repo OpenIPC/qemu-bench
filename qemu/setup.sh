@@ -2023,6 +2023,29 @@ if ! grep -q "'rockchip.c'" "$QEMU_DIR/hw/arm/meson.build"; then
     echo "  hw/arm/meson.build: added rockchip.c"
 fi
 
+# Realtek RTS39xx: Lexra RLX4181/Taroko MIPS camera SoCs (WIP).
+mkdir -p "$QEMU_DIR/include/hw/mips"
+for f in $(cd qemu && find hw include -name 'realtek-rts*' 2>/dev/null); do
+    cp "qemu/$f" "$QEMU_DIR/$f"
+done
+if ! grep -q "^config REALTEK_RTS$" "$QEMU_DIR/hw/mips/Kconfig" 2>/dev/null; then
+    cat >> "$QEMU_DIR/hw/mips/Kconfig" <<'KCONFIG'
+
+config REALTEK_RTS
+    bool
+    default y
+    depends on MIPS && !MIPS64 && TCG
+    select SERIAL_MM
+    select UNIMP
+KCONFIG
+    echo "  hw/mips/Kconfig: added REALTEK_RTS"
+fi
+if ! grep -q "'realtek-rts.c'" "$QEMU_DIR/hw/mips/meson.build" 2>/dev/null; then
+    echo "mips_ss.add(when: 'CONFIG_REALTEK_RTS', if_true: files('realtek-rts.c'))" \
+        >> "$QEMU_DIR/hw/mips/meson.build"
+    echo "  hw/mips/meson.build: added realtek-rts.c"
+fi
+
 # Ingenic T-series: little-endian XBurst MIPS camera SoCs (hw/mips/ingenic.c),
 # the one non-ARM family.  It shares the LZMA decoder with Novatek.  Same
 # guarded appends as the ARM families, for a fresh tree and an existing one.
