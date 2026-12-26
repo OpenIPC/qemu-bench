@@ -3419,6 +3419,11 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .gmac_desc_size     = 16,
     .gmac_rx_offset     = 2,            /* gmac-v5 driver reserves NET_IP_ALIGN */
 
+    /* hi3519dv500.dtsi: port_reset clears GMAC DMA queues independently
+     * of macif_reset (0x37c0) and phy_reset (0x37cc). */
+    .gmac_crg_rst_offset = 0x37c4,
+    .gmac_crg_rst_mask  = 1u << 0,
+
     /* U-Boot udelay() polls an SP804-style countdown timer at 0x11000000
      * (vendor platform.h CFG_TIMERBASE, 3 MHz) — wire one so the flash boot
      * path's SPI-NOR probe doesn't spin forever (same as CV610). */
@@ -3459,8 +3464,10 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .xhci_slots         = 4,
     .xhci_intrs         = 1,
 
-    .num_regbanks       = 11,
+    .num_regbanks       = 12,
     .regbanks           = {
+        /* GMAC's second resource, speed/duplex and interface selection. */
+        { "hisi-macif",      0x1029300C, 0x4     },
         { "hisi-usb-dwc3",   0x1032C000, 0x4000  },   /* DWC3 globals */
         { "hisi-usb2phy",    0x17350000, 0x1000  },
         { "hisi-usb3misc",   0x17A40000, 0x5000  },

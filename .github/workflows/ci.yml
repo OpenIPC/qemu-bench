@@ -302,6 +302,10 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-dv500.py']
         run: python3 qemu/tests/test-hisi-dv500.py
 
+      - name: Hi3519DV500 GMAC Ethernet DMA and reset
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-dv500-gmac.py']
+        run: python3 qemu/tests/test-hisi-dv500-gmac.py
+
       # V5 IVE: ops as tasks on the SVP NPU's scheduler, a ring that links
       # its tasks, the finish on IVE's interrupt group, the ops' outputs
       - name: HiSilicon V5 IVE (hisi-ive-npu)
