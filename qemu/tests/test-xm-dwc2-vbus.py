@@ -18,7 +18,13 @@ BASE = 0x50300000                       # -M xm535's USB host
 GOTGCTL, GUSBCFG, HPRT0 = BASE, BASE + 0x0c, BASE + 0x440
 OVERRIDE = 0xc                          # GOTGCTL: enable, value
 HNP_SRP = 0x300                         # GUSBCFG
-CONNSTS, OCACT, OCCHG, PWR = 1 << 0, 1 << 4, 1 << 5, 1 << 12
+CONNSTS, ENA, OCACT, OCCHG = 1 << 0, 1 << 2, 1 << 4, 1 << 5
+PRTRST, PWR = 1 << 8, 1 << 12
+HCCHAR0, HCINT0 = BASE + 0x500, BASE + 0x508
+HCTSIZ0, HCDMA0 = BASE + 0x510, BASE + 0x514
+NAK, CHENA = 1 << 4, 1 << 31
+FAULT = ('-device', 'usb-kbd,bus=usb-bus.0,port=1',
+         '-global', 'dwc2-usb.no-vbus-valid=on')
 
 
 def main():
@@ -36,7 +42,7 @@ def main():
     def port(fault, caps, override):
         """HPRT0 99 ms and 101 ms after the port is powered."""
         q = QTest(a.qemu, 'xm535', (
-            '-device', 'usb-kbd,bus=usb-bus.0', '-global',
+            '-device', 'usb-kbd,bus=usb-bus.0,port=1', '-global',
             'dwc2-usb.no-vbus-valid=' + ('on' if fault else 'off')))
         try:
             q.writel(GUSBCFG, 0x1408 | (HNP_SRP if caps else 0))
@@ -63,6 +69,59 @@ def main():
           'no VBUS, HNP/SRP off: the port stays up')
     check(up(port(False, True, False)[1]),
           'VBUS valid (default), HNP/SRP on: the port stays up')
+
+    # an exemption taken away from a powered port starts the timeout
+    q = QTest(a.qemu, 'xm535', FAULT)
+    try:
+        q.writel(GUSBCFG, 0x1408 | HNP_SRP)
+        q.writel(GOTGCTL, OVERRIDE)
+        q.writel(HPRT0, PWR)
+        q.cmd('clock_step 300000000')
+        q.writel(GOTGCTL, 0)
+        q.cmd('clock_step 99000000')
+        check(up(q.readl(HPRT0)), 'override removed at 300 ms: up 99 ms later')
+        q.cmd('clock_step 2000000')
+        check(not q.readl(HPRT0) & PWR, '... no power 101 ms later')
+        q.writel(HPRT0, OCCHG)
+        q.writel(GUSBCFG, 0x1408)
+        q.writel(HPRT0, PWR)
+        q.cmd('clock_step 300000000')
+        check(up(q.readl(HPRT0)), 'HNP/SRP off: the port stays up')
+        q.writel(GUSBCFG, 0x1408 | HNP_SRP)
+        q.cmd('clock_step 101000000')
+        check(not q.readl(HPRT0) & PWR, '... HNP/SRP turned on: no power after 101 ms')
+    finally:
+        q.close()
+
+    # a transfer still polling the keyboard when the power goes: none is
+    # left to complete on the disabled port
+    q = QTest(a.qemu, 'xm535', FAULT)
+    try:
+        q.writel(GUSBCFG, 0x1408 | HNP_SRP)
+        q.writel(HPRT0, PWR)
+        q.writel(HPRT0, PWR | PRTRST)
+        q.writel(HPRT0, PWR)
+        check(q.readl(HPRT0) & ENA, 'the port is enabled after a reset')
+        # device 0, IN endpoint 1, 8 bytes, as bulk: the core retries NAKs.
+        # The keyboard has at most one report, so the second one waits.  Its
+        # port=1 keeps QEMU from putting a hub, which always answers, there
+        for _ in range(2):
+            q.writel(HCINT0, 0xffffffff)
+            q.writel(HCTSIZ0, 1 << 19 | 8)
+            q.writel(HCDMA0, 0x80001000)
+            q.writel(HCCHAR0, CHENA | 2 << 18 | 1 << 15 | 1 << 11 | 8)
+            q.cmd('clock_step 5000000')
+        q.writel(HCINT0, 0xffffffff)
+        q.cmd('clock_step 5000000')
+        check(q.readl(HCINT0) & NAK and q.readl(HCCHAR0) & CHENA,
+              'a transfer waits for the keyboard')
+        q.cmd('clock_step 86000000')
+        check(not q.readl(HPRT0) & PWR, '... no power at 101 ms')
+        q.writel(HCINT0, 0xffffffff)
+        q.cmd('clock_step 50000000')
+        check(not q.readl(HCINT0), '... and it does not run on the dead port')
+    finally:
+        q.close()
     return 1 if fails else 0
 
 

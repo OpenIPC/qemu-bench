@@ -877,15 +877,52 @@ static void dwc2_id_arm(DWC2State *s)
 #define DWC2_VBUS_TIMEOUT_MS    100
 #define GOTGCTL_VBVALID_OV      (BIT(2) | BIT(3))   /* enable, value */
 
+/* A powered port the core gives up on for want of VBUS valid */
+static bool dwc2_vbus_missed(DWC2State *s)
+{
+    return s->no_vbus_valid && (s->hprt0 & HPRT0_PWR) &&
+           (s->gotgctl & GOTGCTL_VBVALID_OV) != GOTGCTL_VBVALID_OV &&
+           (s->gusbcfg & (GUSBCFG_HNPCAP | GUSBCFG_SRPCAP));
+}
+
+/* After a write to HPRT0, GOTGCTL or GUSBCFG: start or stop the timeout */
+static void dwc2_vbus_update(DWC2State *s)
+{
+    if (!dwc2_vbus_missed(s)) {
+        timer_del(s->vbus_timer);
+    } else if (!timer_pending(s->vbus_timer)) {
+        timer_mod(s->vbus_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  DWC2_VBUS_TIMEOUT_MS * SCALE_MS);
+    }
+}
+
+/* Drop every transfer, in flight or queued, before the port goes away */
+static void dwc2_cancel_packets(DWC2State *s)
+{
+    int i;
+
+    for (i = 0; i < DWC2_NB_CHAN; i++) {
+        DWC2Packet *p = &s->packet[i];
+
+        if (p->async == DWC2_ASYNC_INFLIGHT &&
+            usb_packet_is_inflight(&p->packet)) {
+            usb_cancel_packet(&p->packet);
+            usb_packet_cleanup(&p->packet);
+        }
+        p->async = DWC2_ASYNC_NONE;
+        p->needs_service = false;
+        p->ddma_active = false;
+    }
+}
+
 static void dwc2_vbus_timeout(void *opaque)
 {
     DWC2State *s = opaque;
 
-    if (!(s->hprt0 & HPRT0_PWR) ||
-        (s->gotgctl & GOTGCTL_VBVALID_OV) == GOTGCTL_VBVALID_OV ||
-        !(s->gusbcfg & (GUSBCFG_HNPCAP | GUSBCFG_SRPCAP))) {
+    if (!dwc2_vbus_missed(s)) {
         return;
     }
+    dwc2_cancel_packets(s);
     dwc2_bus_stop(s);
     s->hprt0 &= ~(HPRT0_PWR | HPRT0_CONNSTS | HPRT0_ENA | HPRT0_RST |
                   HPRT0_SUSP | HPRT0_RES);
@@ -905,20 +942,8 @@ static void dwc2_vbus_timeout(void *opaque)
 static void dwc2_core_soft_reset(DWC2State *s)
 {
     USBDevice *dev = s->uport.dev;
-    int i;
 
-    for (i = 0; i < DWC2_NB_CHAN; i++) {
-        DWC2Packet *p = &s->packet[i];
-
-        if (p->async == DWC2_ASYNC_INFLIGHT &&
-            usb_packet_is_inflight(&p->packet)) {
-            usb_cancel_packet(&p->packet);
-            usb_packet_cleanup(&p->packet);
-        }
-        p->async = DWC2_ASYNC_NONE;
-        p->needs_service = false;
-        p->ddma_active = false;
-    }
+    dwc2_cancel_packets(s);
     memset(s->hreg1, 0, sizeof(s->hreg1));
     s->gintmsk = 0;
     s->haintmsk = 0;
@@ -1069,6 +1094,10 @@ static void dwc2_glbreg_write(void *ptr, hwaddr addr, int index, uint64_t val,
 
     trace_usb_dwc2_glbreg_write(addr, glbregnm[index], orig, old, val);
     *mmio = val;
+
+    if (addr == GOTGCTL || addr == GUSBCFG) {
+        dwc2_vbus_update(s);
+    }
 
     if (iflg) {
         dwc2_update_irq(s);
@@ -1239,13 +1268,8 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
 
     *mmio = val;
 
-    if (addr == HPRT0 && s->no_vbus_valid) {
-        if (!(val & HPRT0_PWR)) {
-            timer_del(s->vbus_timer);
-        } else if (!(old & HPRT0_PWR)) {
-            timer_mod(s->vbus_timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
-                      DWC2_VBUS_TIMEOUT_MS * SCALE_MS);
-        }
+    if (addr == HPRT0) {
+        dwc2_vbus_update(s);
     }
 
     if (iflg > 0) {
