@@ -23,6 +23,19 @@
  * MI_IPU_IMPL_InitFirmware and 20 s for every reply, and an application that
  * loads a detection network before it starts its streams never gets to them.
  *
+ * Ifliegen has no such core: the CPU drives the unit itself (its mi_ipu,
+ * ipu_v2).  sstar-ifl-ipu is that register space, storage but for the two
+ * core control blocks, at 0x1000000 and 0x1800000:
+ *
+ *   0x24  bit 0 written: a job starts, reads 0
+ *   0x68  the decoder's state, 1 idle
+ *   0x6C  interrupts: bit 0 a job is done, bit 6 a task was ended
+ *   0x70  their masks, 0x74 clears them
+ *   0xD0  bit 0 written: end the task, reads 0 once it has
+ *
+ * A job is reported done with nothing computed, so its outputs are what the
+ * driver left in the buffer and a detector sees nothing.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -33,6 +46,7 @@
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -220,8 +234,186 @@ static const TypeInfo ipu_info = {
     .class_init = ipu_class_init,
 };
 
+#define TYPE_SSTAR_IFL_IPU "sstar-ifl-ipu"
+OBJECT_DECLARE_SIMPLE_TYPE(SstarIflIpuState, SSTAR_IFL_IPU)
+
+#define IFL_SIZE        0x1C00000
+#define IFL_CORES       2
+#define IFL_CORE(n)     (0x1000000 + (n) * 0x800000)
+#define IFL_CTRL_STATE  0x4068          /* the other decoder's, from the core */
+#define IFL_CCTRL_SIZE  0x1000
+#define IFL_TRIGGER     0x24
+#define IFL_STATE       0x68
+#define IFL_IDLE        1
+#define IFL_IRQ_STATUS  0x6C
+#define IFL_IRQ_MASK    0x70
+#define IFL_IRQ_CLEAR   0x74
+#define IFL_JOB_DONE    (1u << 0)
+#define IFL_END_DONE    (1u << 6)
+#define IFL_END_TASK    0xD0
+
+typedef struct IflIpuCore {
+    MemoryRegion iomem;
+    qemu_irq irq;
+    QEMUTimer timer;
+    uint32_t regs[IFL_CCTRL_SIZE / 4];
+} IflIpuCore;
+
+struct SstarIflIpuState {
+    SysBusDevice parent_obj;
+
+    MemoryRegion space;
+    IflIpuCore core[IFL_CORES];
+    uint32_t job_us;
+};
+
+static void ifl_ipu_update(IflIpuCore *c)
+{
+    qemu_set_irq(c->irq, !!(c->regs[IFL_IRQ_STATUS / 4] &
+                            ~c->regs[IFL_IRQ_MASK / 4]));
+}
+
+static void ifl_ipu_done(void *opaque)
+{
+    IflIpuCore *c = opaque;
+
+    c->regs[IFL_IRQ_STATUS / 4] |= IFL_JOB_DONE;
+    ifl_ipu_update(c);
+}
+
+static uint64_t ifl_ipu_read(void *opaque, hwaddr off, unsigned size)
+{
+    IflIpuCore *c = opaque;
+
+    return off == IFL_STATE ? IFL_IDLE : c->regs[off / 4];
+}
+
+static void ifl_ipu_write(void *opaque, hwaddr off, uint64_t val,
+                          unsigned size)
+{
+    IflIpuCore *c = opaque;
+
+    switch (off) {
+    case IFL_IRQ_STATUS:
+        return;
+    case IFL_IRQ_CLEAR:
+        c->regs[IFL_IRQ_STATUS / 4] &= ~val;
+        ifl_ipu_update(c);
+        return;
+    case IFL_TRIGGER:
+        if (val & 1) {
+            SstarIflIpuState *s = SSTAR_IFL_IPU(c->iomem.owner);
+
+            timer_mod(&c->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                 (int64_t)s->job_us * SCALE_US);
+        }
+        val &= ~1;
+        break;
+    case IFL_END_TASK:
+        if (val & 1) {
+            timer_del(&c->timer);
+            c->regs[IFL_IRQ_STATUS / 4] |= IFL_END_DONE;
+        }
+        val &= ~1;
+        break;
+    }
+    c->regs[off / 4] = val;
+    ifl_ipu_update(c);
+}
+
+static const MemoryRegionOps ifl_ipu_ops = {
+    .read = ifl_ipu_read,
+    .write = ifl_ipu_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,
+};
+
+static void ifl_ipu_reset(DeviceState *dev)
+{
+    SstarIflIpuState *s = SSTAR_IFL_IPU(dev);
+    uint8_t *space = memory_region_get_ram_ptr(&s->space);
+    int n;
+
+    for (n = 0; n < IFL_CORES; n++) {
+        IflIpuCore *c = &s->core[n];
+
+        timer_del(&c->timer);
+        memset(c->regs, 0, sizeof(c->regs));
+        c->regs[IFL_IRQ_MASK / 4] = UINT32_MAX;
+        qemu_set_irq(c->irq, 0);
+        stl_le_p(space + IFL_CORE(n) + IFL_CTRL_STATE, IFL_IDLE);
+    }
+}
+
+static void ifl_ipu_realize(DeviceState *dev, Error **errp)
+{
+    SstarIflIpuState *s = SSTAR_IFL_IPU(dev);
+    int n;
+
+    if (!memory_region_init_ram(&s->space, OBJECT(dev), "sstar-ifl-ipu",
+                                IFL_SIZE, errp)) {
+        return;
+    }
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->space);
+    for (n = 0; n < IFL_CORES; n++) {
+        IflIpuCore *c = &s->core[n];
+
+        memory_region_init_io(&c->iomem, OBJECT(dev), &ifl_ipu_ops, c,
+                              "sstar-ifl-ipu-core", IFL_CCTRL_SIZE);
+        memory_region_add_subregion(&s->space, IFL_CORE(n), &c->iomem);
+        sysbus_init_irq(SYS_BUS_DEVICE(dev), &c->irq);
+        timer_init_ns(&c->timer, QEMU_CLOCK_VIRTUAL, ifl_ipu_done, c);
+    }
+}
+
+static const Property ifl_ipu_props[] = {
+    DEFINE_PROP_UINT32("job-us", SstarIflIpuState, job_us, 5000),
+};
+
+static const VMStateDescription vmstate_ifl_core = {
+    .name = "sstar-ifl-ipu-core",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_TIMER(timer, IflIpuCore),
+        VMSTATE_UINT32_ARRAY(regs, IflIpuCore, IFL_CCTRL_SIZE / 4),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_ifl_ipu = {
+    .name = TYPE_SSTAR_IFL_IPU,
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(core, SstarIflIpuState, IFL_CORES, 1,
+                             vmstate_ifl_core, IflIpuCore),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static void ifl_ipu_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+
+    dc->desc = "SigmaStar Ifliegen IPU registers";
+    dc->realize = ifl_ipu_realize;
+    dc->vmsd = &vmstate_ifl_ipu;
+    device_class_set_props(dc, ifl_ipu_props);
+    device_class_set_legacy_reset(dc, ifl_ipu_reset);
+}
+
+static const TypeInfo ifl_ipu_info = {
+    .name = TYPE_SSTAR_IFL_IPU,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(SstarIflIpuState),
+    .class_init = ifl_ipu_class_init,
+};
+
 static void ipu_register_types(void)
 {
     type_register_static(&ipu_info);
+    type_register_static(&ifl_ipu_info);
 }
 type_init(ipu_register_types)

@@ -62,6 +62,19 @@
  * 4K stream's on the encoder.  Two more, for the JPEG encoder at 0x1235 and
  * 0x1239, are not modelled: nothing seen uses them.
  *
+ * Ifliegen ("ifliegen", HAL_RGN_GOP_Sc*, _Ven*, _Jpe* and HAL_RGN_MFF_*):
+ *   the scaler   one plane of one window, bank 0x1281: r00 as above, key at
+ *                r01 / r02 (bit 15 on), palette port r08-r0A, the window's
+ *                format r10, alpha r11 (a 0 bit's low, a 1 bit's high), size
+ *                r12 / r13, stride r14, buffer r15 / r16, place r18-r1B.
+ *                0x1210 r0F [11:9] is the port, 0x1215 + port r50 bit 0
+ *                turns it on there, and four covers are at r20 of the same
+ *                bank, their colour U << 8 | Y, then V.
+ *   the encoder  "GE": eight windows and sixteen covers, set for each picture
+ *                by a list of value / register pairs that goes with the
+ *                encode command (sstar_gop_ge).
+ *   JPEG         the plane of Ifado's encoder, at bank 0x1235.
+ *
  * How the hardware rounds a blend is not known: these are plain weighted
  * means, with full-range BT.601 for the RGB of a window and the higher window
  * on top.  The lowest bits are a palette format's first pixel: a stock
@@ -77,6 +90,7 @@
 #include "qapi/error.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/units.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "hw/misc/sstar-gop.h"
@@ -87,7 +101,7 @@
 #define TYPE_SSTAR_GOP "sstar-gop"
 OBJECT_DECLARE_SIMPLE_TYPE(SstarGopState, SSTAR_GOP)
 
-enum { GOP_SCL, GOP_VENC, GOPS };
+enum { GOP_SCL, GOP_VENC, GOP_JPE, GOPS };
 
 #define GOP_REGS        0x180       /* three banks; Ifado has two */
 #define GOP_REGS_IFADO  0x100
@@ -95,9 +109,7 @@ enum { GOP_SCL, GOP_VENC, GOPS };
 #define   CTRL_KEY      (1 << 11)
 #define   CTRL_INVERT   (1 << 15)
 #define R_PAL_GB        0x03
-#define R_PAL_AR        0x04
-#define R_PAL_INDEX     0x05
-#define   PAL_STORE     (1 << 8)
+#define   PAL_STORE     (1 << 8)     /* the third of the palette's registers */
 #define R_KEY_GB        0x24
 #define R_KEY_R         0x25
 #define R_ENC           0x48
@@ -122,15 +134,58 @@ enum { GOP_SCL, GOP_VENC, GOPS };
 #define R_I6C_BIND      0x0F
 #define MFF_WINDOWS     16
 
+/* Ifliegen's plane for the scaler */
+#define IFL_KEY_GB      0x01
+#define IFL_KEY_R       0x02
+#define   IFL_KEY_EN    (1 << 15)
+#define IFL_PAL         0x08
+#define IFL_WIN         0x10
+#define IFL_WIN_ALPHA   0x11
+#define IFL_WIN_STRIDE  0x14
+#define IFL_WIN_BUF     0x15
+#define IFL_WIN_PLACE   0x18
+#define IFL_COVER       0x20
+#define IFL_PORT_ON     0x50
+#define BANK_IFL_PORT(n) (0x1215 + (n))
+#define BANK_IFL_TOP    0x1210
+#define R_IFL_GOP_PORT  0x0F
+
+/* its encoder's registers, by byte offset */
+#define GE_REGS         0x400
+#define GE_LIST_MAX     (64 * KiB)
+#define GE_MFF          0x10
+#define   GE_MFF_MEM    (1 << 9)
+#define   GE_MFF_EN     (1 << 11)
+#define GE_MFF_BUF      0x14
+#define GE_MFF_COLOUR   0x3C
+#define GE_PAL_CTRL     0xC0
+#define   GE_PAL_MEM    3
+#define GE_PAL_BUF      0xC4
+#define GE_WIN_EN       0xD4
+#define GE_WIN_PLACE    0xD8
+#define GE_WIN_FORMAT   0x11C
+#define GE_WIN_BUF      0x120
+#define GE_WIN_STRIDE   0x140
+#define GE_WIN_ALPHA    0x150
+#define GE_WIN_TYPE     0x160
+#define GE_KEY          0x168
+#define   GE_KEY_EN     (1 << 6)
+
+/* A plane: its registers and palette, and whether it is a later die's */
+typedef struct GopPlane {
+    uint16_t regs[GOP_REGS];
+    uint32_t palette[256];          /* ARGB */
+    bool i6e;
+} GopPlane;
+
 struct SstarGopState {
     SysBusDevice parent_obj;
 
     MemoryRegion iomem;
-    uint16_t regs[GOP_REGS];
-    uint32_t palette[256];          /* ARGB */
+    GopPlane p;
     uint32_t index;
-    bool i6e;
     bool i6c;
+    bool ifliegen;
     bool fixed_bind;
     SstarRiuState *riu;
 };
@@ -173,7 +228,7 @@ static int gop_bpp(int format)
     return format < ARRAY_SIZE(bpp) ? bpp[format] : 0;
 }
 
-static uint32_t gop_pixel(SstarGopState *s, const uint16_t *win, int format,
+static uint32_t gop_pixel(const GopPlane *s, const uint16_t *win, int format,
                           const uint8_t *line, uint32_t x)
 {
     bool pixel_alpha = win[0] & 2;
@@ -225,7 +280,7 @@ static uint32_t gop_pixel(SstarGopState *s, const uint16_t *win, int format,
 }
 
 /* Which bytes of a palette format's line hold transparent pixels alone */
-static void gop_clear_bytes(SstarGopState *s, const uint16_t *win, int format,
+static void gop_clear_bytes(const GopPlane *s, const uint16_t *win, int format,
                             int bpp, bool *clear)
 {
     uint32_t v, x;
@@ -247,7 +302,7 @@ static uint8_t blend(int under, int over, int alpha, int full)
     return (under * (full - alpha) + over + full / 2) / full;
 }
 
-static void gop_window(SstarGopState *s, const uint16_t *win,
+static void gop_window(const GopPlane *s, const uint16_t *win,
                        const SstarNv12 *p)
 {
     int format = (win[0] >> 4) & 0xF, bpp = gop_bpp(format), i;
@@ -317,7 +372,7 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
     }
 }
 
-static void gop_blend(SstarGopState *s, const SstarNv12 *p)
+static void gop_blend(const GopPlane *s, const SstarNv12 *p)
 {
     int n;
 
@@ -340,7 +395,7 @@ static void put_yuv(const SstarNv12 *p, uint32_t x, uint32_t y,
 
 /* The four cover windows whose registers start at @reg */
 static void cover_blend(SstarRiuState *riu, uint32_t bank, uint32_t reg,
-                        const SstarNv12 *p)
+                        bool y_low, const SstarNv12 *p)
 {
     uint16_t r[7];
     uint32_t x, y;
@@ -351,7 +406,9 @@ static void cover_blend(SstarRiuState *riu, uint32_t bank, uint32_t reg,
             r[i] = sstar_riu_get(riu, bank, reg + n * 8 + i);
         }
         if (r[0] & 1) {
-            const uint8_t yuv[] = { r[5] >> 8, r[6], r[5] };
+            const uint8_t vy[] = { r[5] >> 8, r[6], r[5] };
+            const uint8_t uy[] = { r[5], r[5] >> 8, r[6] };
+            const uint8_t *yuv = y_low ? uy : vy;
 
             for (y = r[3] & 0x1FFF; y < MIN(r[4] & 0x1FFF, p->h); y++) {
                 for (x = r[1] & 0x1FFF; x < MIN(r[2] & 0x1FFF, p->w); x++) {
@@ -375,7 +432,7 @@ static const GopOsd scl_osd[] = {
 /* Where the four covers and the switch of the scaler's @port are */
 static bool scl_port_osd(SstarGopState *s, int port, GopOsd *osd)
 {
-    if (s && s->i6c && port < I6C_PORTS) {
+    if (s && (s->i6c || s->ifliegen) && port < I6C_PORTS) {
         *osd = (GopOsd) {
             BANK_I6C_PORT + port, R_I6C_COVER, BANK_I6C_PORT + port, R_I6C_OSD,
         };
@@ -399,6 +456,50 @@ static bool scl_gop_on(SstarGopState *s, int port)
            (sstar_riu_get(s->riu, BANK_SCL_GOP, 0x6C) & 3) == port;
 }
 
+/* Ifliegen: is the plane on at the port, are there covers */
+static bool ifl_gop_on(SstarGopState *s, int port)
+{
+    return (sstar_riu_get(s->riu, BANK_IFL_PORT(port), IFL_PORT_ON) & 1) &&
+           (sstar_riu_get(s->riu, BANK_IFL_TOP, R_IFL_GOP_PORT) >> 9 & 7) ==
+           port;
+}
+
+static bool ifl_covers_on(SstarGopState *s, int port)
+{
+    int n;
+
+    for (n = 0; n < 4; n++) {
+        if (sstar_riu_get(s->riu, BANK_IFL_PORT(port),
+                          IFL_COVER + n * 8) & 1) {
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Its one window as a plane of the usual layout */
+static void ifl_blend(SstarGopState *s, const SstarNv12 *p)
+{
+    g_autofree GopPlane *g = g_new0(GopPlane, 1);
+    const uint16_t *r = s->p.regs;
+    uint16_t *win = &g->regs[R_GWIN(0)];
+
+    g->i6e = true;
+    memcpy(g->palette, s->p.palette, sizeof(g->palette));
+    g->regs[R_CTRL] = (r[R_CTRL] & CTRL_INVERT) |
+                      (r[IFL_KEY_R] & IFL_KEY_EN ? CTRL_KEY : 0);
+    g->regs[R_KEY_GB] = r[IFL_KEY_GB];
+    g->regs[R_KEY_R] = r[IFL_KEY_R] & 0xFF;
+    win[0] = r[IFL_WIN];
+    win[1] = r[IFL_WIN_BUF];
+    win[2] = r[IFL_WIN_BUF + 1];
+    memcpy(&win[3], &r[IFL_WIN_PLACE], 4 * sizeof(*win));
+    win[7] = r[IFL_WIN_STRIDE];
+    win[8] = r[IFL_WIN_ALPHA] & 0xFF;
+    win[9] = r[IFL_WIN_ALPHA] >> 8;
+    gop_blend(g, p);
+}
+
 bool sstar_gop_scl_on(int port)
 {
     SstarGopState *s = gops[GOP_SCL];
@@ -407,6 +508,9 @@ bool sstar_gop_scl_on(int port)
 
     if (!scl_port_osd(s, port, &o)) {
         return false;
+    }
+    if (s->ifliegen) {
+        return ifl_gop_on(s, port) || ifl_covers_on(s, port);
     }
     for (n = 0; n < 4; n++) {
         if (sstar_riu_get(s->riu, o.cover_bank, o.cover + n * 8) & 1) {
@@ -424,9 +528,16 @@ void sstar_gop_scl(int port, const SstarNv12 *p)
     if (!scl_port_osd(s, port, &o)) {
         return;
     }
-    cover_blend(s->riu, o.cover_bank, o.cover, p);
+    if (s->ifliegen) {
+        cover_blend(s->riu, BANK_IFL_PORT(port), IFL_COVER, true, p);
+        if (ifl_gop_on(s, port)) {
+            ifl_blend(s, p);
+        }
+        return;
+    }
+    cover_blend(s->riu, o.cover_bank, o.cover, false, p);
     if (scl_gop_on(s, port)) {
-        gop_blend(s, p);
+        gop_blend(&s->p, p);
     }
 }
 
@@ -490,7 +601,7 @@ static bool port_rows(int port, uint32_t h, uint32_t *first, uint32_t *end)
     }
     s = port_gop(port);
     for (n = 0; s && n < GWINS; n++) {
-        const uint16_t *win = &s->regs[R_GWIN(n)];
+        const uint16_t *win = &s->p.regs[R_GWIN(n)];
 
         if (win[0] & 1) {
             *first = MIN(*first, win[5]);
@@ -516,10 +627,10 @@ void sstar_gop_port(int port, const SstarNv12 *p)
     if (!sstar_gop_port_on(port)) {
         return;
     }
-    cover_blend(i6e_gops[0]->riu, o->cover_bank, o->cover, p);
+    cover_blend(i6e_gops[0]->riu, o->cover_bank, o->cover, false, p);
     s = port_gop(port);
     if (s) {
-        gop_blend(s, p);
+        gop_blend(&s->p, p);
     }
 }
 
@@ -651,10 +762,106 @@ void sstar_gop_venc(const SstarNv12 *p)
     if (!s->i6c) {
         venc_covers(s->riu, p);
     }
-    if ((s->regs[R_ENC] & ENC_TRIGGER)) {
-        s->regs[R_ENC] &= ~ENC_TRIGGER;
-        gop_blend(s, p);
+    if ((s->p.regs[R_ENC] & ENC_TRIGGER)) {
+        s->p.regs[R_ENC] &= ~ENC_TRIGGER;
+        gop_blend(&s->p, p);
     }
+}
+
+void sstar_gop_jpe(const SstarNv12 *p)
+{
+    if (gops[GOP_JPE]) {
+        gop_blend(&gops[GOP_JPE]->p, p);
+    }
+}
+
+/* The registers a picture's list leaves: pairs of a value and 0xC000 + reg */
+static void ge_run_list(uint64_t list, uint32_t bytes, uint32_t *ge)
+{
+    uint32_t cmd[2], at;
+
+    for (at = 0; at + sizeof(cmd) <= bytes; at += sizeof(cmd)) {
+        uint32_t reg;
+
+        sstar_miu_rw_cpu(list + at, cmd, sizeof(cmd), false);
+        reg = le32_to_cpu(cmd[1]) & 0xFFFF;
+        if ((reg & 0xF000) == 0xC000 && (reg & 0xFFF) / 4 < GE_REGS) {
+            ge[(reg & 0xFFF) / 4] = le32_to_cpu(cmd[0]);
+        }
+    }
+}
+
+void sstar_gop_ge(uint64_t list, uint32_t bytes, const SstarNv12 *p)
+{
+    g_autofree uint32_t *ge = NULL;
+    g_autofree GopPlane *g = NULL;
+    uint32_t mff, key;
+    uint8_t w[32];
+    int n;
+
+    if (!list || !bytes || bytes > GE_LIST_MAX) {
+        return;
+    }
+    ge = g_new0(uint32_t, GE_REGS);
+    ge_run_list(list, bytes, ge);
+
+    mff = ge[GE_MFF / 4];
+    if ((mff & GE_MFF_EN) && !(mff & GE_MFF_MEM)) {
+        qemu_log_mask(LOG_UNIMP, "sstar-gop: encoder covers without a window "
+                      "buffer\n");
+    } else if (mff & GE_MFF_EN) {
+        for (n = 0; n < MIN(mff & 0xFF, MFF_WINDOWS); n++) {
+            uint32_t set, c;
+
+            sstar_miu_rw_cpu(((uint64_t)ge[GE_MFF_BUF / 4] << 4) +
+                             n * sizeof(w), w, sizeof(w), false);
+            set = ldl_le_p(w + 0x10);
+            c = ge[GE_MFF_COLOUR / 4 + (set >> 21 & 15)];
+            venc_window(w, set >> 29 & 1, (set >> 25 & 15) + 1,
+                        (const uint8_t []) { c, c >> 8, c >> 16 }, p);
+        }
+    }
+
+    if (!ge[GE_WIN_EN / 4]) {
+        return;
+    }
+    g = g_new0(GopPlane, 1);
+    g->i6e = true;
+    key = ge[GE_KEY / 4];
+    g->regs[R_CTRL] = key & GE_KEY_EN ? CTRL_KEY : 0;
+    g->regs[R_KEY_GB] = key >> 8;
+    g->regs[R_KEY_R] = key >> 24;
+    if ((ge[GE_PAL_CTRL / 4] & GE_PAL_MEM) == GE_PAL_MEM) {
+        sstar_miu_rw_cpu((uint64_t)ge[GE_PAL_BUF / 4] << 4, g->palette,
+                         16 * sizeof(uint32_t), false);
+        for (n = 0; n < 16; n++) {
+            g->palette[n] = le32_to_cpu(g->palette[n]);
+        }
+    }
+    for (n = 0; n < GWINS; n++) {
+        uint16_t *win = &g->regs[R_GWIN(n)];
+        uint32_t type = ge[GE_WIN_TYPE / 4 + n / 4] >> (3 - n % 4) * 8;
+        uint32_t pair = n & 1 ? 0 : 16;
+        uint32_t alpha = ge[GE_WIN_ALPHA / 4 + n / 2] >> pair;
+        uint32_t across = ge[GE_WIN_PLACE / 4 + n * 2];
+        uint32_t down = ge[GE_WIN_PLACE / 4 + n * 2 + 1];
+
+        if (!(ge[GE_WIN_EN / 4] >> (31 - n * 4) & 1)) {
+            continue;
+        }
+        win[0] = 1 | (type & 0x40 ? 2 : 0) | (type & 0x3F) << 8 |
+                 (ge[GE_WIN_FORMAT / 4] >> n * 4 & 0xF) << 4;
+        win[1] = ge[GE_WIN_BUF / 4 + n];
+        win[2] = ge[GE_WIN_BUF / 4 + n] >> 16;
+        win[3] = across >> 16;
+        win[4] = across;
+        win[5] = down >> 16;
+        win[6] = down;
+        win[7] = ge[GE_WIN_STRIDE / 4 + n / 2] >> pair;
+        win[8] = alpha >> 8 & 0xFF;
+        win[9] = alpha & 0xFF;
+    }
+    gop_blend(g, p);
 }
 
 void sstar_gop_run_list(uint64_t start, uint64_t end)
@@ -688,7 +895,7 @@ void sstar_gop_run_list(uint64_t start, uint64_t end)
 static uint64_t gop_read(void *opaque, hwaddr off, unsigned size)
 {
     SstarGopState *s = opaque;
-    uint16_t v = s->regs[off >> 2];
+    uint16_t v = s->p.regs[off >> 2];
 
     if (off & 2) {
         return 0;
@@ -700,7 +907,8 @@ static void gop_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     SstarGopState *s = opaque;
     uint32_t r = off >> 2;
-    uint16_t *reg = &s->regs[r], old = *reg;
+    uint32_t pal = s->ifliegen && s->index == GOP_SCL ? IFL_PAL : R_PAL_GB;
+    uint16_t *reg = &s->p.regs[r], old = *reg;
 
     if (off & 2) {
         return;
@@ -711,10 +919,9 @@ static void gop_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     } else {
         *reg = val;
     }
-    if (r == R_PAL_INDEX && (*reg & ~old & PAL_STORE)) {
-        s->palette[*reg & 0xFF] = (uint32_t)(s->regs[R_PAL_AR] >> 8) << 24 |
-                                  (s->regs[R_PAL_AR] & 0xFF) << 16 |
-                                  s->regs[R_PAL_GB];
+    if (r == pal + 2 && (*reg & ~old & PAL_STORE)) {
+        s->p.palette[*reg & 0xFF] = (uint32_t)s->p.regs[pal + 1] << 16 |
+                                    s->p.regs[pal];
     }
 }
 
@@ -730,8 +937,8 @@ static void gop_reset(DeviceState *dev)
 {
     SstarGopState *s = SSTAR_GOP(dev);
 
-    memset(s->regs, 0, sizeof(s->regs));
-    memset(s->palette, 0, sizeof(s->palette));
+    memset(s->p.regs, 0, sizeof(s->p.regs));
+    memset(s->p.palette, 0, sizeof(s->p.palette));
 }
 
 static void gop_realize(DeviceState *dev, Error **errp)
@@ -739,15 +946,15 @@ static void gop_realize(DeviceState *dev, Error **errp)
     SstarGopState *s = SSTAR_GOP(dev);
 
     /* infinity6e's registers, but one plane for each engine as on Ifado */
-    s->i6e |= s->i6c;
-    if (s->index >= (s->i6e && !s->i6c ? I6E_GOPS : GOPS) || !s->riu) {
+    s->p.i6e |= s->i6c;
+    if (s->index >= (s->p.i6e && !s->i6c ? I6E_GOPS : GOPS) || !s->riu) {
         error_setg(errp, "sstar-gop: bad index, or no riu");
         return;
     }
     memory_region_init_io(&s->iomem, OBJECT(s), &gop_ops, s, TYPE_SSTAR_GOP,
-                          (s->i6e ? GOP_REGS : GOP_REGS_IFADO) * 4);
+                          (s->p.i6e ? GOP_REGS : GOP_REGS_IFADO) * 4);
     sysbus_init_mmio(SYS_BUS_DEVICE(s), &s->iomem);
-    if (s->i6e && !s->i6c) {
+    if (s->p.i6e && !s->i6c) {
         i6e_gops[s->index] = s;
     } else {
         gops[s->index] = s;
@@ -758,7 +965,7 @@ static bool gop_has_bank3(void *opaque)
 {
     SstarGopState *s = opaque;
 
-    return s->i6e;
+    return s->p.i6e;
 }
 
 static const VMStateDescription gop_vmstate_bank3 = {
@@ -767,7 +974,7 @@ static const VMStateDescription gop_vmstate_bank3 = {
     .minimum_version_id = 1,
     .needed = gop_has_bank3,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT16_SUB_ARRAY(regs, SstarGopState, GOP_REGS_IFADO,
+        VMSTATE_UINT16_SUB_ARRAY(p.regs, SstarGopState, GOP_REGS_IFADO,
                                  GOP_REGS - GOP_REGS_IFADO),
         VMSTATE_END_OF_LIST()
     },
@@ -778,8 +985,8 @@ static const VMStateDescription gop_vmstate = {
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
-        VMSTATE_UINT16_SUB_ARRAY(regs, SstarGopState, 0, GOP_REGS_IFADO),
-        VMSTATE_UINT32_ARRAY(palette, SstarGopState, 256),
+        VMSTATE_UINT16_SUB_ARRAY(p.regs, SstarGopState, 0, GOP_REGS_IFADO),
+        VMSTATE_UINT32_ARRAY(p.palette, SstarGopState, 256),
         VMSTATE_END_OF_LIST()
     },
     .subsections = (const VMStateDescription * const []) {
@@ -790,8 +997,9 @@ static const VMStateDescription gop_vmstate = {
 
 static const Property gop_props[] = {
     DEFINE_PROP_UINT32("index", SstarGopState, index, GOP_SCL),
-    DEFINE_PROP_BOOL("i6e", SstarGopState, i6e, false),
+    DEFINE_PROP_BOOL("i6e", SstarGopState, p.i6e, false),
     DEFINE_PROP_BOOL("i6c", SstarGopState, i6c, false),
+    DEFINE_PROP_BOOL("ifliegen", SstarGopState, ifliegen, false),
     DEFINE_PROP_BOOL("fixed-bind", SstarGopState, fixed_bind, false),
     DEFINE_PROP_LINK("riu", SstarGopState, riu, TYPE_SSTAR_RIU,
                      SstarRiuState *),

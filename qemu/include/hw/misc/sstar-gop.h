@@ -37,6 +37,13 @@ void sstar_gop_port_mem(int port, uint64_t y, uint64_t uv, uint32_t w,
 /* The regions on a picture the encoder codes, once per trigger */
 void sstar_gop_venc(const SstarNv12 *pic);
 
+/*
+ * Ifliegen: the regions on a picture for the encoder, from the picture's list
+ * of register values at a MIU address, and on one for the JPEG encoder.
+ */
+void sstar_gop_ge(uint64_t list, uint32_t bytes, const SstarNv12 *pic);
+void sstar_gop_jpe(const SstarNv12 *pic);
+
 /* A command list in the CMDQ's format that an engine runs by itself */
 void sstar_gop_run_list(uint64_t start, uint64_t end);
 

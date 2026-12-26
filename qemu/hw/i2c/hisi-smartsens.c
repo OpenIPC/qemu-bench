@@ -241,6 +241,9 @@ static uint8_t hisi_smartsens_recv(I2CSlave *i2c)
         val = s->streaming;
     } else if (s->cur_reg == 0x801e) {
         val = s->reg_801e;
+    } else if (s->cur_reg == 0x8037) {
+        /* the SC535HAI's SigmaStar driver gives up unless it reads 0 */
+        val = 0;
     } else if (s->cur_reg >= SS_REG_BASE &&
                s->cur_reg < SS_REG_BASE + SS_REG_COUNT) {
         val = s->regs[s->cur_reg - SS_REG_BASE];
