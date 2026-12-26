@@ -699,6 +699,55 @@ writes (`*_sgsimg.img`) also carries the graph they were made from, and
 `qemu/tests/test-sigmastar.py` runs a small network of its own making through
 all of this.
 
+### Networks on Ifado's IPU
+
+The same approach, with another table, another file and another weight order.
+All of it was read from the object detector (YOLOv6, 512x288) in an SSC375
+camera's vendor firmware and the driver that runs it.
+
+| What | Where |
+|---|---|
+| Addresses / 16 of a job | IPU `0x10080`: word 0 the constants, word 4 on the input, then the outputs |
+| Commands | IPU `0x0C`, / 16 |
+| The file | `SGSI`, which the library loads whole: the constants' offset and size at `0x0C` and `0x10`, the commands' offset at `0x44`, the graph at `0x2000` |
+| Constants | outside the graph: a buffer's fields 1 and 2 are the offset in the file and the size, 64 bits each |
+| Outputs | int16 or float32, no gaps |
+
+No register has the file's address. The model looks for the header in the
+4 MiB below the constants and takes the one whose offsets agree with both
+addresses.
+
+- **Bias**: as on infinity6c, but the two shifts of a filter are next to each
+  other.
+- **Weights** come in tiles of option 12 filters by option 10 input channels
+  (16 where the option is missing), all channels of the first filters first. A
+  tile is made of blocks of 8 filters by 8 channels: for each pixel, 8 filters
+  with 8 channels each. Thirteen of the 3x3 convolutions have blocks of 2
+  filters by 4 channels instead: 9 pixels of a filter together, 72 bytes
+  padded to 80.
+- **Checked** without silicon. This file records no ranges, but the scale of a
+  filter is its largest weight / 127, so one weight of each must be 127 or
+  -127: true for all 5,550 filters of the 69 convolutions, against 3,004 in
+  infinity6c's order. The multipliers and shifts give the recorded scales
+  within 0.004 %. With the order of a kernel's pixels transposed the detector
+  finds nothing.
+- **Operators** besides infinity6c's: subtraction, multiplication, sigmoid,
+  concatenation on any axis, constants as operands, and SigmaStar's
+  `PostProcess_Unpack`, `TFLite_Detection_NMS` and `Fix2Float`. A box is
+  `y1, x1, y2, x2`, as the vendor application reads it.
+- **Assumed**: rounding to nearest everywhere; the sigmoid as the exact
+  function, where the unit probably uses a table; and the NMS as TensorFlow
+  Lite's fast one: classes suppress each other, equal scores keep their order,
+  the rest of the lists is 0. None of this was compared with silicon.
+- **Not run**: the same firmware's sound detector, whose input is int16 and not
+  a picture. Its jobs end with the output left as it was, and `-d unimp` says
+  so.
+
+The stock application runs both networks for as long as it is up. The test
+scene has nobody in it; with a photograph of a street in its place (a private
+build: the scene is not an option) the detector finds the people and vehicles.
+A run of the detector takes some 0.1 s of the host's time.
+
 ### H.264 on the Wave5
 
 These dies' drivers ask for it in the instance register's high half, 3 for AVC.
@@ -1504,9 +1553,9 @@ marked as assumed.
   RISC-V core runs before the frame: program register `0xD4` << 4 points at
   the frame's parameters, whose words at `0x106` and `0x10A` are the list's
   start and end >> 4. Assumed: the RGB matrix (BT.601) and rounding.
-- **IPU** (`sstar-ifado-ipu`): the job interface only. Jobs end and compute
-  nothing; on infinity6c they do
-  ([Networks on the IPU](#networks-on-the-ipu-infinity6c)).
+- **IPU** (`sstar-ifado-ipu`): a job runs the network's graph
+  ([Networks on Ifado's IPU](#networks-on-ifados-ipu)). The commands
+  themselves are not decoded.
 - **Crypto** (`sstar-crypto`): AES ECB / CBC / CTR through the DMA at
   `0x1122` `0x50`, SHA-1 / 256 with continuation (state in, length so far),
   RSA and the random generator (`0x02`, ready in `0x03`).
