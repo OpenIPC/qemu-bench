@@ -171,7 +171,7 @@ static bool ipu_load_model(SstarIfadoIpuState *s)
         model_free(s->model);
         s->model = g_new0(IpuModel, 1);
         s->model->len = len;
-        s->model->net = sstar_sim_net_new(graph, len, &why);
+        s->model->net = sstar_sim_net_new(graph, len, false, &why);
         s->model->graph = g_steal_pointer(&graph);
         if (!s->model->net) {
             qemu_log_mask(LOG_UNIMP,
