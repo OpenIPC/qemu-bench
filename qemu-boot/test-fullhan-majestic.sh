@@ -593,7 +593,8 @@ print("    (analytics: %s)" % json.dumps(d)[:300])
 sys.exit(1)' "$@"
 }
 # no_person: no object box is listed; a reply that does not parse (the
-# guest too busy to answer in time) is asked again, and is never a person
+# guest too busy to answer in time) is asked again, and is never a person.
+# 2 when none of three parses: nothing was seen, either way.
 no_person() {
     local rc
     for _ in 1 2 3; do
@@ -610,7 +611,8 @@ for s in d.get("sources", []):
         [ "$rc" = 2 ] || return "$rc"
         sleep 1
     done
-    return 0
+    echo "    (no analytics reply that parses)"
+    return 2
 }
 # door_still: an FH8856V200's false person on a door edge that never moved
 # (OpenIPC/majestic#479) -- four boxes the detector stepped between, held a
@@ -627,17 +629,24 @@ door_still() {
     esac
     curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=catchEverything" >/dev/null
     sleep 3
-    local seen=0 b
+    local seen=0 deaf=0 b rc
     for b in 94,361,78,347 113,511,63,278 94,361,78,347 113,511,63,278 88,378,88,394 109,444,78,347; do
         mon "qom-set /machine/xbus hd-boxes $b,$conf" >/dev/null
         for _ in 1 2 3; do
             sleep 1
-            no_person || { seen=$((seen + 1)); echo "    (listed at $(date +%T) under $b: $(analytics | head -c 300))"; }
+            rc=0
+            no_person || rc=$?
+            case $rc in
+                0) ;;
+                2) deaf=$((deaf + 1)) ;;
+                *) seen=$((seen + 1)); echo "    (listed at $(date +%T) under $b: $(analytics | head -c 300))" ;;
+            esac
         done
     done
     mon "qom-set /machine/xbus hd-boxes \"\"" >/dev/null
     curl -s -m 10 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/set?objectDetect.sensitivity=balanced" >/dev/null
     [ "$seen" = 0 ] || { echo "    (the door was listed in $seen of 18 polls)"; return 1; }
+    [ "$deaf" = 0 ] || { echo "    ($deaf of 18 polls had no answer)"; return 1; }
 }
 # hd_mode_is N: the detector was made with model mode N (fh-xbus hd-mode)
 hd_mode_is() {
