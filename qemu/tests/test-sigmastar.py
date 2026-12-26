@@ -6648,12 +6648,12 @@ def test_i6c_osd(qemu, tmp):
         for i in range(0, 64, 4):
             qt.writel(DRAM + canvas + i, 0x64646464)
 
-        def scaled(port, ya=0x600000):
-            for r, v in ((0x02, w // 16), (0x03, h), (0x05, w),
+        def scaled(port, ya=0x600000, rows=h):
+            for r, v in ((0x02, w // 16), (0x03, rows), (0x05, w),
                          (0x06, ya >> 4 & 0xFFFF), (0x07, ya >> 20)):
                 put(0x1253 + port, r, v)
             put(0x1253 + port, 0, 0x11)
-            return b64read(qt, DRAM + ya, w * h)
+            return b64read(qt, DRAM + ya, w * rows)
 
         plain = scaled(1)
         i6c_plane(put, 0x1281, canvas, (8, 23, 4, 7))
@@ -6674,6 +6674,17 @@ def test_i6c_osd(qemu, tmp):
         for y in (10, 11):
             want[y * w + 40:y * w + 44] = bytes([100]) * 4
         check('SCL port 1: a cover', scaled(1) == bytes(want), True)
+        # one row has no NV12 picture to draw on; the window's height, or its
+        # end, must not be taken for the picture's
+        put(0x1216, 0x28, 0)
+        put(0x1210, 0x0F, 1 << 9)
+        for r, v in ((0x03, 0), (0x04, w - 1), (0x05, 0), (0x06, 8000),
+                     (0x07, 0)):                    # row 0 again and again
+            put(0x1282, r, v)
+        check('SCL port 1: a picture of one row, a window of 8001',
+              scaled(1, rows=1) == plain[:w], True)
+        check('SCL port 1: and a whole one after it', scaled(1) != plain,
+              True)
     finally:
         qt.close()
 

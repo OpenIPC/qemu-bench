@@ -259,7 +259,9 @@ static void gop_window(SstarGopState *s, const uint16_t *win,
     g_autofree uint8_t *line = NULL;
     g_autofree int32_t *sum = NULL;
 
-    if (!(win[0] & 1) || !bpp || !base || x0 > x1 || y0 > y1) {
+    /* a picture of no rows or columns: x1, y1 have wrapped */
+    if (!p->w || !p->h ||
+        !(win[0] & 1) || !bpp || !base || x0 > x1 || y0 > y1) {
         return;
     }
     bytes = DIV_ROUND_UP((x1 - x0 + 1) * bpp, 8);
