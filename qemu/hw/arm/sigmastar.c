@@ -643,6 +643,15 @@ static const SstarRegDefault ss_i6_defaults[] = {
 };
 
 /*
+ * The kernel's mstar_get_revision: the high byte + 1.  It says 2 on every
+ * infinity6e read, an MC-K45 and two MC800Gs.
+ */
+static const SstarRegDefault ss_i6e_revision[] = {
+    { SSTAR_RIU_ADDR(0x001E, 0x67), 0x0100 },
+    { 0 }
+};
+
+/*
  * The boot straps on SPI NAND, each reader its own: U-Boot's
  * ms_devinfo_boot_type and the kernel's mstar_get_storage_type.  On
  * infinity6 and 6b0 U-Boot wants PM clkgen +0x7C [14:10] STORAGE_SPI_NAND
@@ -702,12 +711,17 @@ static const SstarRegDefault ss_i6e_nand_straps[] = {
         SS_I6_COMMON,                                                 \
     }
 
-/* infinity6e: two Cortex-A7s, 184 KiB IMI; the FSP follows the bond */
-#define SS_I6E_SOC(name, ram, bond_, dietxt, ram_note)                \
+/*
+ * infinity6e: two Cortex-A7s, 184 KiB IMI; the FSP follows the bond.  A part
+ * with one core has the GIC of two, and a CPU1 that never starts.
+ */
+#define SS_I6E_SOC(name, cores, ram, bond_, dietxt, ram_note)         \
     static const SsSoCConfig name##_soc = {                           \
-        .desc               = "SigmaStar " dietxt " (infinity6e, 2x Cortex-A7)", \
+        .desc               = "SigmaStar " dietxt " (infinity6e, "    \
+                              #cores "x Cortex-A7)",                  \
         .die                = SS_DIE_INFINITY6E,                      \
         .num_cpus           = 2,                                      \
+        .cpu1_dead          = (cores) == 1,                           \
         .ram_size_default   = ram,                                    \
         .ram_unknown        = ram_note,                               \
         .chip_id            = 0xF1,                                   \
@@ -777,15 +791,21 @@ SS_I6_SOC(ssc337, 64 * MiB, SS_DIE_INFINITY6B0, 0xF2, "SSC337 (infinity6b0",
           NULL);
 SS_I6_SOC(ssc337de, 128 * MiB, SS_DIE_INFINITY6B0, 0xF2,
           "SSC337DE (infinity6b0", NULL);
-SS_I6E_SOC(ssc30kd, 128 * MiB, 0x10, "SSC30KD", SS_RAM_012B);
-SS_I6E_SOC(ssc30kq, 128 * MiB, 0x10, "SSC30KQ", SS_RAM_012B);
-SS_I6E_SOC(ssc338q, 256 * MiB, 0x10, "SSC338Q", SS_RAM_012B);
+SS_I6E_SOC(ssc30kd, 2, 128 * MiB, 0x10, "SSC30KD", SS_RAM_012B);
+/*
+ * One core: the stock SMP kernel of an Anjoy MC-K45, listed as an SSC30KQ,
+ * says "CPU1: failed to boot: -38", and OpenIPC's ssc30kq board has one CPU
+ * too.  The bond is the MC-K45's, whose IPL prints it ("D-11"); that camera
+ * has 256 MiB.
+ */
+SS_I6E_SOC(ssc30kq, 1, 128 * MiB, 0x11, "SSC30KQ", SS_RAM_012B);
+SS_I6E_SOC(ssc338q, 2, 256 * MiB, 0x10, "SSC338Q", SS_RAM_012B);
 /*
  * SSC013A, a BGA with its DRAM outside.  Read on an Anjoy MC800G: CHIPTOP
  * reg 0x48 0x3F, LX_MEM=0x1ffe0000, DID key reg 0x70 0x0A04 (SPI NAND,
  * without the SD card first).
  */
-SS_I6E_SOC(ssc339g, 512 * MiB, 0x3F, "SSC339G", NULL);
+SS_I6E_SOC(ssc339g, 2, 512 * MiB, 0x3F, "SSC339G", NULL);
 SS_I6C_SOC(ssc377, 128 * MiB, "SSC377", SS_RAM_027A);
 SS_I6C_SOC(ssc377d, 128 * MiB, "SSC377D", SS_RAM_027A);
 SS_I6C_SOC(ssc377de, 128 * MiB, "SSC377DE", SS_RAM_027D);
@@ -839,6 +859,7 @@ struct SsMachineState {
     ARMCPU *cpus[SS_MAX_CPUS];
     MemoryRegion smpctrl;
     uint16_t smpctrl_regs[0x80];
+    bool cpu1_dead;
     bool iford;
     bool gicv3;
     bool cpu1_stub;             /* SS_IFORD_CPU1_STUB is installed */
@@ -1012,7 +1033,7 @@ static void ss_smpctrl_write(void *opaque, hwaddr off, uint64_t val,
     } else {
         *r = val;
     }
-    if (s->cpus[1] && (s->iford ?
+    if (s->cpus[1] && !s->cpu1_dead && (s->iford ?
                        reg == SMPCTRL_WAKE && (*r & SMPCTRL_WAKE_CPU1) :
                        reg == SMPCTRL_UNLOCK && *r == SMPCTRL_MAGIC)) {
         uint32_t entry = s->smpctrl_regs[SMPCTRL_BOOT_LO] |
@@ -1686,6 +1707,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         }
     }
 
+    sms->cpu1_dead = c->cpu1_dead;
     for (n = 0; n < ncpus; n++) {
         Object *o = object_new(machine->cpu_type);
 
@@ -1899,6 +1921,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         miu_size[0].addr = SS_MIU_DRAM_SIZE;
         miu_size[0].val = ctz64(machine->ram_size / MiB);
         sstar_riu_add_defaults(SSTAR_RIU(riu), miu_size);
+    }
+    if (c->die == SS_DIE_INFINITY6E) {
+        sstar_riu_add_defaults(SSTAR_RIU(riu), ss_i6e_revision);
     }
     if (nand) {
         sstar_riu_add_defaults(SSTAR_RIU(riu),

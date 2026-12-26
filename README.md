@@ -311,7 +311,7 @@ the vendor's L2-resident code and the watchdog, as on the chip.
 | `ssc029` | Cortex-A32 ×2 (run as `max`), 128 MB | GICv3 | 5.10.117 vendor | to RTSP (synthetic scene, vendor AE/AWB beside it), suspend/resume, 2 CPUs |
 | `ssc029a`, `ssc029b` | Cortex-A32 ×2 (run as `max`), 512 / 256 MB | GICv3 | 5.10.117 vendor | `ssc029a`: SDK SPI NAND through OP-TEE to a shell; `ssc029b`: U-Boot with `bond=` |
 | `ssc034a`, `ssc034b` | Cortex-A7 ×2, 128 / 64 MB | GIC-400 + main-intc | 4.9.84 vendor (SDK build) | SDK IPL → TF-A → U-Boot → kernel → shell from NOR and SPI NAND, 2 CPUs, Ethernet, SD, SDK `venc_demo` to H.264/H.265 |
-| `ssc325`, `ssc325de`, `ssc327de`, `ssc333`, `ssc335`, `ssc335de`, `ssc337`, `ssc337de`, `ssc30kd`, `ssc30kq`, `ssc338q`, `ssc339g`, `ssc377`, `ssc377d`, `ssc377de`, `ssc377qe`, `ssc378de`, `ssc378qe` | Cortex-A7 / A35 (A35 run as QEMU's ARMv8 `max`) ×1-2, 64-512 MB | GIC-400 / GICv3 | OpenIPC 4.9.84 / 5.10.61 | vendor and OpenIPC U-Boot, OpenIPC to login on `ssc325`, `ssc337`, `ssc338q`, `ssc377`; H.265 through the vendor stack on `ssc337`, `ssc338q`, `ssc377`; a stock camera to RTSP on `ssc335`, `ssc339g` |
+| `ssc325`, `ssc325de`, `ssc327de`, `ssc333`, `ssc335`, `ssc335de`, `ssc337`, `ssc337de`, `ssc30kd`, `ssc30kq`, `ssc338q`, `ssc339g`, `ssc377`, `ssc377d`, `ssc377de`, `ssc377qe`, `ssc378de`, `ssc378qe` | Cortex-A7 / A35 (A35 run as QEMU's ARMv8 `max`) ×1-2, 64-512 MB | GIC-400 / GICv3 | OpenIPC 4.9.84 / 5.10.61 | vendor and OpenIPC U-Boot, OpenIPC to login on `ssc325`, `ssc337`, `ssc338q`, `ssc377`; H.265 through the vendor stack on `ssc337`, `ssc338q`, `ssc377`; a stock camera to RTSP on `ssc30kq`, `ssc335`, `ssc339g` |
 
 SigmaStar's (formerly MStar's) infinity2m, Ifado, infinity3, Iford, Ifliegen and infinity6 family dies, in `hw/arm/sigmastar.c`:
 every peripheral behind the RIU's 16-bit register banks at `0x1F000000`. An
@@ -923,7 +923,7 @@ qemu/
 ├── hw/i2c/nextchip-nvp1104.c    # NVP1104 4-channel analog video decoder (Hi3520 V100 DVR)
 ├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
 ├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
-├── hw/i2c/hisi-imx335.c         # IMX335 image sensor I2C device
+├── hw/i2c/hisi-imx335.c         # IMX335 and IMX347 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs
 ├── hw/misc/xm-vo2.c             # NVR/DVR display: windows, GUI, cursor on HDMI

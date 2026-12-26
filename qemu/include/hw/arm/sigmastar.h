@@ -38,6 +38,7 @@ typedef struct SsSoCConfig {
     const char *desc;
     SsDie       die;
     uint32_t    num_cpus;
+    bool        cpu1_dead;      /* one core and a GIC for two: CPU1 is off */
     uint64_t    ram_size_default;
     /* the evidence there is, for a part with no part-level size */
     const char *ram_unknown;

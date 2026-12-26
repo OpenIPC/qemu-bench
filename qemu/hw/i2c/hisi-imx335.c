@@ -1,5 +1,5 @@
 /*
- * Sony IMX335 image sensor I2C stub.
+ * Sony IMX335 and IMX347 image sensor I2C stub.
  *
  * Emulates the I2C register interface of the IMX335 sensor so that
  * ipctool (and similar tools) can detect it.  Only the identification
@@ -19,6 +19,12 @@
  * sensor's window): elsewhere hisi-viu and hisi-vi keep the size their own
  * registers set.
  *
+ * The IMX347 ("hisi-imx347") has VMAX, SHR0, the exposure and the 0.3 dB
+ * gain at the same places: a stock Anjoy MC-K45's imx347_MIPI.ko
+ * (pCus_SetAEUSecs, pCus_SetAEGain, Sensor_init_table_4lane_linear).  That
+ * driver reads no ID.  Its modes, 2688x1520, 2560x1440 and 1920x1080, all
+ * load one table, so the sensor's picture is the largest one.
+ *
  * Register space: 16-bit addresses (0x3000-0x3FFF), 8-bit data.
  * Protocol: master sends 2-byte register address, then reads/writes data.
  *
@@ -36,6 +42,7 @@
 #include <math.h>
 
 #define TYPE_HISI_IMX335 "hisi-imx335"
+#define TYPE_HISI_IMX347 "hisi-imx347"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiIMX335State, HISI_IMX335)
 
 #define IMX335_REG_BASE  0x3000
@@ -48,11 +55,23 @@ struct HisiIMX335State {
     uint16_t cur_reg;       /* current register address */
     uint8_t  regs[IMX335_REG_COUNT];
     bool     window;        /* report the window the mode registers set */
+    bool     imx347;
 };
 
 static void hisi_imx335_reset_regs(HisiIMX335State *s)
 {
     memset(s->regs, 0, sizeof(s->regs));
+
+    if (s->imx347) {
+        /*
+         * What ipctool tells it from an IMX335 by: Y_OUT_SIZE's high byte
+         * and two optical-black bounds (datasheet defaults).
+         */
+        s->regs[0x3057 - IMX335_REG_BASE] = 0x06;
+        s->regs[0x3072 - IMX335_REG_BASE] = 0x14;
+        s->regs[0x3074 - IMX335_REG_BASE] = 0x3C;
+        return;
+    }
 
     /* IMX335 identification registers */
     s->regs[0x3057 - IMX335_REG_BASE] = 0x07;  /* chip_id (not 0x06=IMX347) */
@@ -147,7 +166,10 @@ static void hisi_imx335_exposure(Object *sensor, ImageSensorExposure *e)
     e->lines = vmax > shr ? vmax - shr : 1;
     e->vts = vmax;
     e->gain = lrint(1024 * pow(10, MIN(g, 240) * 0.3 / 20));   /* 72 dB */
-    if (s->window) {
+    if (s->imx347) {
+        e->width = 2688;
+        e->height = 1520;
+    } else if (s->window) {
         uint32_t hnum = imx335_reg13(s, 0x302E);
         uint32_t vout = imx335_reg13(s, 0x3056);
 
@@ -208,9 +230,21 @@ static const TypeInfo hisi_imx335_info = {
     },
 };
 
+static void hisi_imx347_init(Object *obj)
+{
+    HISI_IMX335(obj)->imx347 = true;
+}
+
+static const TypeInfo hisi_imx347_info = {
+    .name          = TYPE_HISI_IMX347,
+    .parent        = TYPE_HISI_IMX335,
+    .instance_init = hisi_imx347_init,
+};
+
 static void hisi_imx335_register_types(void)
 {
     type_register_static(&hisi_imx335_info);
+    type_register_static(&hisi_imx347_info);
 }
 
 type_init(hisi_imx335_register_types)
