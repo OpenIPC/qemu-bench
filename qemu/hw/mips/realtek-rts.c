@@ -24,9 +24,12 @@
 #include "hw/char/serial-mm.h"
 #include "hw/loader.h"
 #include "hw/mips/realtek-rts.h"
+#include "hw/qdev-clock.h"
 #include "hw/qdev-properties.h"
 #include "hw/ssi/ssi.h"
 #include "hw/sysbus.h"
+#include "system/block-backend-global-state.h"
+#include "system/block-backend-io.h"
 #include "system/system.h"
 #include "target/mips/cpu.h"
 
@@ -39,9 +42,8 @@ static const char *const rts3903_bootargs =
 
 static void rts3903_init(MachineState *machine)
 {
-    MIPSCPU *cpu;
+    DeviceState *cpu;
     Clock *cpuclk;
-    MemoryRegion *ddr = g_new(MemoryRegion, 1);
     DriveInfo *dinfo;
     const char *kernel_filename = machine->kernel_filename;
     const char *kernel_cmdline = machine->kernel_cmdline;
@@ -49,33 +51,30 @@ static void rts3903_init(MachineState *machine)
     cpuclk = clock_new(OBJECT(machine), "cpuclk");
     clock_set_hz(cpuclk, 500000000);
 
-    cpu = MIPS_CPU(cpu_create_with_clock(machine->cpu_type, cpuclk));
-    /* RTS3903 is reported as RLX/Taroko MIPS32r1 in stock Linux. */
+    cpu = qdev_new(machine->cpu_type);
+    qdev_connect_clock_in(cpu, "clk-in", cpuclk);
+    qdev_realize(DEVICE(cpu), NULL, &error_fatal);
 
-    memory_region_init_ram(ddr, NULL, "rts3903.ddr", machine->ram_size,
-                           &error_fatal);
-    memory_region_add_subregion(get_system_memory(), 0, ddr);
+    /* RAM is provided by machine->ram (default_ram_id). */
+    memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
     /* UARTs (placeholder base addresses, 16550 4-byte regshift). */
+    /* WIP: IRQ routing needs RTS3903 INTC model. */
     serial_mm_init(get_system_memory(), RTS3903_UART1_BASE, 2,
-                   qdev_get_gpio_in(DEVICE(cpu), 2), 115200,
-                   serial_hd(0), DEVICE_NATIVE_ENDIAN);
+                   NULL, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
 
-    /* SPI NOR: map a flash image if provided via pflash0/if=mtd drive. */
+    /* SPI NOR: WIP - RTS quad-SPI controller not modeled yet.
+     * Accept -drive if=mtd/pflash for future wiring. */
     dinfo = drive_get(IF_PFLASH, 0, 0);
     if (!dinfo) {
         dinfo = drive_get(IF_MTD, 0, 0);
     }
     if (dinfo) {
-        /* WIP: hook up RTS quad-SPI controller model. For now, expose
-         * the image as a ROM so boot experiments can reference it. */
         BlockBackend *blk = blk_by_legacy_dinfo(dinfo);
-        uint64_t size = blk_getlength(blk);
-        MemoryRegion *rom = g_new(MemoryRegion, 1);
-        memory_region_init_rom_from_file(rom, NULL, "rts3903.flash",
-                                         blk_name(blk), size, 0,
-                                         &error_fatal);
-        memory_region_add_subregion(get_system_memory(), 0x1c000000, rom);
+        if (blk) {
+            error_report("rts3903: flash image attached (%s) but RTS quad-SPI not modeled yet",
+                         blk_name(blk));
+        }
     }
 
     if (kernel_filename) {
