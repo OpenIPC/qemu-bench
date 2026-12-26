@@ -3369,8 +3369,21 @@ def test_i6e_media(qemu, tmp):
         check('VIF: unmasking waits too', qt.readw(vif + 0x08 * 4), 1)
         qt.step(50 * 1000000)
         check('VIF: unmasked', qt.readw(vif + 0x08 * 4), 0)
-        qt.writew(vif + 0x0D * 4, 0x21)
+        # disabled before the frame that was due: no frame, no new mask
+        qt.writeb(vif + 0x08 * 4, 1)
         qt.writew(vif, 0)
+        qt.writew(vif + 0x0D * 4, 0x21)
+        qt.step(100 * 1000000)
+        check('VIF: a disabled channel has no late frame',
+              [qt.readw(vif + r * 4) for r in (0x0E, 0x08)], [0, 0])
+        qt.writew(vif, 0x8000)
+        qt.step(50 * 1000000)
+        check('VIF: enabled again, a frame and the mask',
+              [qt.readw(vif + r * 4) for r in (0x0E, 0x08)], [0x21, 1])
+        qt.writeb(vif + 0x08 * 4, 0)
+        qt.step(50 * 1000000)
+        qt.writew(vif, 0)
+        qt.writew(vif + 0x0D * 4, 0x21)
         # ISP: five groups, so reg 0x40 is not a mask reset to all ones
         isp = riu(0x1302, 0)
         check('ISP: group 1 masked from reset', qt.readw(isp + 0x28 * 4), 0xFFFF)

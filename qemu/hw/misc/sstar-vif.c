@@ -254,6 +254,10 @@ static void sstar_vif_write(void *opaque, hwaddr off, uint64_t val,
         }
         sstar_vif_update_irq(s);
     }
+    /* a disabled channel starts no more frames, not even the one due */
+    if (s->i6e && !(s->regs[R_CTL] & CTL_ENABLE)) {
+        timer_del(s->frame);
+    }
     /* enabled with its interrupts masked: frames, but no clock here for them */
     if ((s->regs[R_CTL] & CTL_ENABLE) && !sstar_vif_streaming(s)) {
         s->mask_pending = 0;
