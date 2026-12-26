@@ -58,6 +58,9 @@ Mercury6 (ssc359g): the VIF's frame start and its end of active lines as
 two interrupts, the scaler's write DMA (kick, crop, 2:1), and the LDC's
 warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 
+infinity6c's IPU (ssc378de): a small network in the format of SigmaStar's
+compiler, written and worked out here, run by a job, and damaged ones.
+
 Ifado (ssc373, ssc375): chip ID, bond and card detect, the SAR ADC,
 AES against FIPS-197
 and SP 800-38A, SHA-256, the random numbers, an SPI master's transfer, a
@@ -73,8 +76,10 @@ import re
 import argparse
 import base64
 import lzma
+import math
 import atexit
 import os
+import random
 import shutil
 import socket
 import struct
@@ -4224,6 +4229,451 @@ def test_ssc30kq(qemu, tmp):
         qt.close()
 
 
+class SimNet:
+    """
+    A small network as SigmaStar's compiler writes its graph (a "SIM2"
+    FlatBuffer), and its results worked out here, so that the model is
+    compared with the format's rules and not with itself.
+    """
+
+    U8, S16, S8, S32 = 3, 7, 9, 2
+    CODES = {'add': 0, 'concat': 2, 'conv': 3, 'pool': 17, 'reshape': 32,
+             'transpose': 39, 'resize': 97}
+
+    def __init__(self):
+        self.tensors, self.buffers, self.ops, self.val = [], [b''], [], {}
+        self.rnd = random.Random(555)
+
+    # FlatBuffers, parents before children: a table is {field: value}, a
+    # value ('b'|'i'|'f', number), a list (of a scalar kind or of tables),
+    # bytes or a table
+    def write(self, out, v):
+        def align(n, extra=0):
+            while (len(out) + extra) % n:
+                out.append(0)
+        if isinstance(v, dict):
+            n = max(v) + 1 if v else 0
+            align(4)
+            vt = len(out)
+            out.extend(bytes(4 + 2 * n))
+            align(4)
+            at = len(out)
+            out.extend(struct.pack('<i', at - vt))
+            later = []
+            for k, x in sorted(v.items()):
+                struct.pack_into('<H', out, vt + 4 + 2 * k, len(out) - at)
+                if isinstance(x, tuple):
+                    out.extend(struct.pack('<Bxxx' if x[0] == 'b' else
+                                           '<' + x[0], x[1]))
+                else:
+                    later.append((len(out), x))
+                    out.extend(bytes(4))
+            struct.pack_into('<HH', out, vt, 4 + 2 * n, len(out) - at)
+        elif isinstance(v, bytes):
+            align(32, 4)
+            at = len(out)
+            out.extend(struct.pack('<I', len(v)) + v)
+            later = []
+        else:
+            align(4)
+            at = len(out)
+            out.extend(struct.pack('<I', len(v)))
+            later = []
+            for x in v:
+                if isinstance(x, tuple):
+                    out.extend(struct.pack('<' + x[0], x[1]))
+                else:
+                    later.append((len(out), x))
+                    out.extend(bytes(4))
+        for where, x in later:
+            struct.pack_into('<I', out, where, self.write(out, x) - where)
+        return at
+
+    def tensor(self, shape, kind, scale=0.0, low=0.0, data=None, extra=None):
+        t = {0: [('i', n) for n in shape], 1: ('b', kind),
+             2: ('i', len(self.buffers) if data is not None else 0)}
+        if scale:
+            t[4] = {0: [('f', low)], 2: [('f', scale)]}
+        t.update(extra or {})
+        if data is not None:
+            self.buffers.append(data)
+        self.tensors.append((shape, kind, scale, low, t))
+        return len(self.tensors) - 1
+
+    def op(self, name, inputs, out, options=None):
+        self.ops.append({0: ('i', list(self.CODES).index(name)),
+                         1: [('i', n) for n in inputs], 2: [('i', out)],
+                         4: options or {0: ('i', 0)}})
+
+    def clamp(self, t, v):
+        shape, kind, scale, low, _ = self.tensors[t]
+        lo, hi = (0, 255) if kind == self.U8 else \
+            (0 if low >= 0 else -32768, 32767)
+        return max(lo, min(hi, v))
+
+    @staticmethod
+    def pad(b, n=32):
+        return b + bytes(-len(b) % n)
+
+    def pack(self, w, k, ci, group=0):
+        """
+        filters of k pixels of ci channels, as the unit loads them: a list
+        of parts for each group
+        """
+        if group:
+            return [self.pack(w[i:i + group], k, ci)[0]
+                    for i in range(0, len(w), group)]
+        if k == 1 and ci <= 32:         # one part: padded filters
+            return [[self.pad(b''.join(self.pad(bytes(
+                x & 255 for x in g[0]), 16) for g in w))]]
+        parts = []
+        width = 16 if k > 1 else 48 if ci == 60 else 32
+        for c0 in range(0, ci, width):
+            c1, b = min(ci, c0 + width), b''
+            if k == 1 and width == 48:
+                for f in range(0, len(w), 16):
+                    for c in range(c0, c1, 16):
+                        for g in w[f:f + 16]:
+                            b += bytes(x & 255 for x in g[0][c:min(c + 16,
+                                                                   c1)])
+            elif k == 1:
+                for g in w:
+                    b += bytes(x & 255 for x in g[0][c0:c1])
+            else:
+                for f in range(0, len(w), 4):
+                    for c in range(c0, c1, 8):
+                        for g in w[f:f + 4]:
+                            for px in g:
+                                r = px[c:min(c + 8, c1)]
+                                b += self.pad(bytes(x & 255 for x in r), 4)
+                        if ci > 3:      # the first layer has no padding
+                            b = self.pad(b)
+            parts.append(self.pad(b))
+        return [parts]
+
+    def conv(self, x, n, k, stride, kind, low, scale, group=0, marks=False,
+             ranges=True):
+        (_, h, w, ci), xs = self.tensors[x][0], self.tensors[x][2]
+        top = k // 2
+        oh, ow = [(d + 2 * top - k) // stride + 1 for d in (h, w)]
+        o = self.tensor([1, oh, ow, n], kind, scale, low)
+        r = self.rnd
+        weights = [[[r.randint(-127, 127) for _ in range(ci)]
+                    for _ in range(k * k)] for _ in range(n)]
+        before = [r.randint(2, 5) for _ in range(n)]
+        after = [r.randint(16, 18) for _ in range(n)]
+        mult = [r.randint(9000, 32767) for _ in range(n)]
+        bias = [r.randint(-900, 900) for _ in range(n)]
+        groups, table, at = self.pack(weights, k * k, ci, group), [], 0
+        for parts in groups:
+            for p in parts:
+                table.append({0: ('i', at), 1: ('i', len(p))})
+                at += len(p)
+            if marks:
+                table.append({3: ('b', 1)})
+        wt = self.tensor([n, k, k, ci], self.S8, 0.01, -1,
+                         b''.join(p for g in groups for p in g))
+        if ranges:
+            flat = [[v for px in w for v in px] for w in weights]
+            self.tensors[wt][4][4] = {
+                0: [('f', min(w) * 0.01) for w in flat],
+                1: [('f', max(w) * 0.01) for w in flat],
+                2: [('f', 0.01)] * n}
+        bt = self.tensor([n * 4], self.S16, 0, 0,
+                         struct.pack('<%dh%dh' % (n, n), *bias, *mult) +
+                         bytes(before) + bytes(after) + bytes(2 * n))
+        self.op('conv', [x, wt, bt], o,
+                {1: ('i', stride), 2: ('i', stride), 6: ('i', top),
+                 7: ('i', top), 8: ('i', top), 9: ('i', top), 40: table})
+        v, out = self.val[x], []
+        for y in range(oh):
+            for z in range(ow):
+                px = []
+                for i in range(k):
+                    for j in range(k):
+                        a, b = y * stride - top + i, z * stride - top + j
+                        at = (a * w + b) * ci
+                        px.append(v[at:at + ci] if 0 <= a < h and
+                                  0 <= b < w else [0] * ci)
+                for f in range(n):
+                    t = sum(p * q for a, b in zip(px, weights[f])
+                            for p, q in zip(a, b))
+                    t = ((t + (1 << before[f] - 1)) >> before[f]) + bias[f]
+                    t = (t * mult[f] + (1 << after[f] - 1)) >> after[f]
+                    out.append(self.clamp(o, t))
+        self.val[o] = out
+        return o
+
+    def requant(self, o, terms):
+        return self.clamp(o, math.floor(sum(
+            v * (f32(self.tensors[t][2]) / f32(self.tensors[o][2]))
+            for t, v in terms) + 0.5))
+
+    def add(self, a, b, scale):
+        o = self.tensor(self.tensors[a][0], self.S16, scale, -1)
+        self.op('add', [a, b], o)
+        self.val[o] = [self.requant(o, [(a, p), (b, q)])
+                       for p, q in zip(self.val[a], self.val[b])]
+        return o
+
+    def concat(self, xs, scale):
+        shape = self.tensors[xs[0]][0]
+        n = [self.tensors[x][0][3] for x in xs]
+        o = self.tensor(shape[:3] + [sum(n)], self.U8, scale)
+        self.op('concat', xs, o)
+        self.val[o] = [self.requant(o, [(x, v)])
+                       for i in range(shape[1] * shape[2])
+                       for x, c in zip(xs, n)
+                       for v in self.val[x][i * c:i * c + c]]
+        return o
+
+    def pool(self, x, k):
+        shape, kind, scale, low, _ = self.tensors[x]
+        _, h, w, n = shape
+        o = self.tensor(shape, kind, scale, low)
+        self.op('pool', [x], o, {1: ('i', 1), 2: ('i', 1), 3: ('i', k),
+                                 4: ('i', k)})
+        v, e = self.val[x], k // 2
+        self.val[o] = [max(v[(a * w + b) * n + c]
+                           for a in range(max(0, y - e), min(h, y + e + 1))
+                           for b in range(max(0, z - e), min(w, z + e + 1)))
+                       for y in range(h) for z in range(w) for c in range(n)]
+        return o
+
+    def resize(self, x):
+        (_, h, w, n), kind, scale, low, _ = self.tensors[x]
+        o = self.tensor([1, 2 * h, 2 * w, n], kind, scale, low)
+        self.op('resize', [x], o)
+        v = self.val[x]
+        self.val[o] = [v[(y // 2 * w + z // 2) * n + c]
+                       for y in range(2 * h) for z in range(2 * w)
+                       for c in range(n)]
+        return o
+
+    def split(self, x, n):
+        """[1, h, w, 3 * n] to [1, 3, h, w, n], as a detector's outputs"""
+        (_, h, w, _), kind, scale, low, _ = self.tensors[x]
+        a = self.tensor([1, h, w, 3, n], kind, scale, low)
+        self.op('reshape', [x], a)
+        order = self.tensor([5], self.S32, 0, 0,
+                            struct.pack('<5i', 0, 3, 1, 2, 4))
+        o = self.tensor([1, 3, h, w, n], kind, scale, low)
+        self.op('transpose', [a, order], o)
+        v = self.val[x]
+        self.val[a] = v
+        self.val[o] = [v[((y * w + z) * 3 + k) * n + c] for k in range(3)
+                       for y in range(h) for z in range(w) for c in range(n)]
+        return o
+
+    def input(self, h, w, nv12, pitch):
+        x = self.tensor([1, h, w, 3], self.U8, 1 / 255, 0, None,
+                        {8: ('b', 5), 11: ('b', 1)})
+        v = []
+        for y in range(h):
+            for z in range(w):
+                luma = nv12[y * pitch + z]
+                u, c = [nv12[(h + y // 2) * pitch + (z & ~1) + i] - 128
+                        for i in (0, 1)]
+                v += [max(0, min(255, k)) for k in (
+                    luma + (1613 * c + 512 >> 10),
+                    luma - (192 * u + 479 * c + 512 >> 10),
+                    luma + (1900 * u + 512 >> 10))]
+        self.val[x] = v
+        self.x = x
+        return x
+
+    def file(self, outputs, custom=b'Reshape_Alias'):
+        out = bytearray(8)
+        out[4:8] = b'SIM2'
+        graph = {0: [t[4] for t in self.tensors], 1: [('i', self.x)],
+                 2: [('i', o) for o in outputs], 3: self.ops}
+        root = {0: ('i', 3), 1: [
+            {1: custom if c == 32 else b'', 3: ('i', c)}
+            for c in self.CODES.values()],
+                2: [graph], 4: [{0: b} if b else {} for b in self.buffers]}
+        struct.pack_into('<I', out, 0, self.write(out, root))
+        return bytes(self.pad(bytes(out)))
+
+
+def f32(v):
+    return struct.unpack('<f', struct.pack('<f', v))[0]
+
+
+def test_i6c_ipu_net(qemu, tmp):
+    print('infinity6c IPU: a job runs the graph in front of its commands')
+    rnd = random.Random(1)
+    # 12 pixels a line, 16 bytes apart
+    nv12 = bytes(rnd.randrange(256) for _ in range(12 * 16 * 3 // 2))
+    n = SimNet()
+    x = n.input(12, 12, nv12, 16)
+    # 3x3: a part of 3 channels; parts of 16 and 4 in one group, a ReLU; in
+    # groups of 16 filters and 4
+    a = n.conv(x, 20, 3, 2, n.U8, 0, 0.02)
+    b = n.conv(a, 20, 3, 1, n.S16, 0, 0.001, marks=True)
+    c = n.conv(a, 20, 3, 1, n.S16, -6, 0.001, group=16)
+    d = n.add(b, c, 0.002)
+    e = n.concat([a, n.pool(a, 5), n.pool(a, 3)], 0.03)     # 60 channels
+    # 1x1: parts of 48 and 12 channels in groups of 16 filters; one part of
+    # 20 and one of 12; parts of 32 and 12
+    f = n.conv(e, 20, 1, 1, n.U8, 0, 0.02, group=16, marks=True)
+    f = n.conv(n.conv(f, 12, 1, 1, n.U8, 0, 0.02), 24, 1, 1, n.U8,
+               0, 0.02)
+    g = n.concat([f, a], 0.02)                      # 44 channels
+    h = n.conv(n.resize(g), 21, 1, 1, n.S16, -20, 0.001)
+    outs = [n.split(h, 7), d]
+    net = n.file(outs)
+    check('the test\'s ReLU has something to cut', (
+        0 in n.val[b], min(n.val[c]) < 0), (True, True))
+
+    ipu, mem = 0x19000000, DRAM + 0x1000000
+    model, pic, out = mem, mem + 0x100000, [mem + 0x200000, mem + 0x300000]
+    size = [len(n.val[o]) for o in outs]
+    want = [struct.pack('<%dh' % len(n.val[o]), *n.val[o]) for o in outs]
+    path = i6_image(tmp, 'i6cnet.bin')
+    qt = QTest(qemu, 'ssc378de,flash-file=%s' % path, [])
+
+    def slot(addr):
+        return (addr - DRAM) >> 4
+
+    def fire(graph, length=None):
+        qt.write(model, graph)
+        for o, k in zip(out, size):
+            qt.write(o, b'\xa5' * (2 * k + 2))
+        qt.writel(ipu + 0x70, 0xFFFFFFFE)
+        qt.writel(ipu + 0x74, 1)
+        for i, v in ((0, model), (4, pic), (5, out[0]), (6, out[1])):
+            qt.writel(ipu + 0x10600 + 4 * i, slot(v))
+        qt.writel(ipu + 0x0C, slot(model + (length or len(graph))))
+        qt.writel(ipu + 0x10, 4)
+        qt.writel(ipu + 0x24, 1)
+
+    def ends(wait=False):
+        qt.step(6 * 1000000)
+        for _ in range(500 if wait else 0):
+            if qt.readl(ipu + 0x6C) & 1:
+                return True
+            time.sleep(0.01)
+        # a second of the guest's time after it was fired, whatever the host
+        qt.step(1000 * 1000000)
+        return bool(qt.readl(ipu + 0x6C) & 1)
+
+    def outputs():
+        return [bytes.fromhex(qt.cmd('read 0x%x %d' % (o, 2 * k + 2))
+                              .split()[1][2:]) for o, k in zip(out, size)]
+
+    left = [b'\xa5' * (2 * k + 2) for k in size]
+    try:
+        qt.write(pic, nv12)
+        for run in ('a job', 'a second job, the network kept'):
+            fire(net)
+            check('%s ends' % run, ends(run == 'a job'), True)
+            got = outputs()
+            for i, name in enumerate(('int16, split in three',
+                                      'the sum of two')):
+                check('%s: output %d, %s, is right' % (run, i, name),
+                      got[i][:-2] == want[i], True)
+            check('%s: nothing past the outputs' % run,
+                  [g[-2:] for g in got], [b'\xa5\xa5'] * 2)
+
+        # what it cannot run ends too, and writes nothing
+        root = struct.unpack_from('<I', net)[0]
+        bad = {
+            'another file': net[:4] + b'TFL3' + net[8:],
+            'an offset past the end':
+                struct.pack('<I', 0x7FFFFFF0) + net[4:],
+            'a table of nonsense':
+                net[:root] + b'\xff' * 64 + net[root + 64:],
+            'half of the file': net[:len(net) // 2 & ~31],
+            'another custom operator': n.file(outs, b'Reshape_Other'),
+        }
+
+        def other(change):
+            """a file with the network's tables changed, then restored"""
+            saved = [(t[4], dict(t[4])) for t in n.tensors]
+            change()
+            f = n.file(outs)
+            for t, was in saved:
+                t.clear()
+                t.update(was)
+            return f
+
+        def batch_of_two():
+            for t in (b, c, d):
+                n.tensors[t][4][0] = [('i', 2)] + n.tensors[t][4][0][1:]
+
+        def scaled_pool():
+            pool = next(o for o in n.ops if o[0][1] == 3)
+            n.tensors[pool[2][0][1]][4][4] = {0: [('f', 0)], 2: [('f', 0.5)]}
+        bad['two pictures at once'] = other(batch_of_two)
+        bad['a pool that scales'] = other(scaled_pool)
+        # 32 filters of 64 channels in four parts of 512 bytes: two groups of
+        # 16 filters, or one with parts of 16 channels
+        twins = {}
+        for told in ('marks', 'ranges', 'nothing'):
+            m = SimNet()
+            t = m.input(12, 12, nv12, 16)
+            t = m.conv(t, 64, 3, 2, m.U8, 0, 0.02)
+            o = m.conv(t, 32, 1, 1, m.S16, -6, 0.001, group=16,
+                       marks=told == 'marks', ranges=told == 'ranges')
+            twins[told] = m.file([o, o]), m.val[o]
+        bad['weights in one of two orders'] = twins.pop('nothing')[0]
+        m = SimNet()
+        o = m.conv(m.input(12, 12, nv12, 16), 16, 3, 1, m.S16, -6, 0.001)
+        wt = m.tensors[m.ops[0][1][1][1]][4]
+        wt[4][1] = [('f', 0.5)] * 16
+        bad['weights that are not in the ranges'] = m.file([o, o])
+        for name, graph in bad.items():
+            fire(graph)
+            check('%s: the job ends' % name, ends(), True)
+            check('%s: the outputs are left' % name, outputs() == left, True)
+        for told, (graph, val) in twins.items():
+            fire(graph)
+            k = 2 * len(val)
+            check('two orders, but the file has %s: runs' % told, (
+                ends(), bytes.fromhex(qt.cmd('read 0x%x %d' % (out[0], k))
+                                      .split()[1][2:]) ==
+                struct.pack('<%dh' % (k // 2), *val)), (True, True))
+        fire(net, 0x4000000)
+        check('commands far off: the job ends', ends(), True)
+        check('commands far off: the outputs are left', outputs() == left,
+              True)
+
+        # every byte of the tables damaged in turn must not hurt QEMU
+        for _ in range(150):
+            graph = bytearray(net)
+            for _ in range(3):
+                graph[rnd.randrange(len(graph))] = rnd.randrange(256)
+            fire(bytes(graph))
+            if not ends():
+                break
+        check('damaged networks: every job ends', qt.readl(ipu + 0x6C) & 1, 1)
+
+        # fired and ended over and over: each job is stopped, none piles up
+        for _ in range(200):
+            fire(net)
+            qt.writel(ipu + 0xD0, 1)
+        threads = os.listdir('/proc/%d/task' % qt.proc.pid) \
+            if os.path.isdir('/proc/%d/task' % qt.proc.pid) else []
+        check('200 jobs ended at once: no threads left', len(threads) < 20,
+              True)
+        fire(net)
+        time.sleep(0.2)
+        check('the network done before the job\'s time is over: nothing '
+              'written yet', outputs() == left, True)
+        qt.writel(ipu + 0xD0, 1)
+        qt.step(6 * 1000000)
+        time.sleep(0.2)
+        qt.step(1000000)
+        check('a job ended by software: not reported done',
+              qt.readl(ipu + 0x6C) & 1, 0)
+        check('and its outputs are left', outputs() == left, True)
+        fire(net)
+        check('the next one runs', (ends(), outputs()[1][:-2] == want[1]),
+              (True, True))
+    finally:
+        qt.close()
+
+
 def test_ssc378de(qemu, tmp):
     print('SSC378DE: die ID, pads, IPU, the MMU window and the SC850SL')
     path = i6_image(tmp, 'i6c378.bin')
@@ -7578,6 +8028,7 @@ def main():
     test_ssc339g(args.qemu, tmp)
     test_ssc30kq(args.qemu, tmp)
     test_ssc378de(args.qemu, tmp)
+    test_i6c_ipu_net(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
     test_i6_osd(args.qemu, tmp)
