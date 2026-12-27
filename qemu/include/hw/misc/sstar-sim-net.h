@@ -15,13 +15,17 @@ typedef struct SstarSimNet SstarSimNet;
 typedef struct SstarSimTensor {
     int nd;
     int dim[6];
-    int bytes;                  /* an element: 1 (unsigned) or 2 (signed) */
+    int bytes;                  /* 1 (unsigned), 2 (signed) or 4 (float) */
     size_t count;
-    const int16_t *data;        /* the elements, after a run */
+    float scale;
+    const int16_t *data;        /* after a run; a float is this x scale */
 } SstarSimTensor;
 
-/* NULL, with the reason in *why, for a file this cannot run */
-SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len,
+/*
+ * NULL, with the reason in *why, for a file this cannot run.  @fb is the graph
+ * with its constants; for @ifado, the whole file.
+ */
+SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len, bool ifado,
                                const char **why);
 void sstar_sim_net_free(SstarSimNet *net);
 
