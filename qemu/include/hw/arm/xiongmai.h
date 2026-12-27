@@ -163,6 +163,8 @@ typedef struct XmSoCConfig {
     int         eeprom_sda;     /* 0 = none */
     hwaddr      usb2_base;      /* a second DWC2 (XM8536E); 0 = none */
     int         usb2_irq;
+    uint32_t    usb_ghwcfg2;    /* the DWC2s' GHWCFG2 and 4 as read from the */
+    uint32_t    usb_ghwcfg4;    /* chip; 0 = not read, dwc2-usb's own */
     int         nn_irq;
     hwaddr      jpeg_base;      /* xm-jpeg (jpeg.ko's engine); 0 = none */
     const char *jpeg_layout;    /* its register layout; NULL: XM530V200's */
