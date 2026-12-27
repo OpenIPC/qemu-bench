@@ -2895,6 +2895,22 @@ def test_sfc_nand_v2(qt, page):
           bytes(range(128)))
 
 
+def test_sfc_nand_a1(qt, page):
+    """What mainline's SPI NAND core sends: READ ID with a dummy byte and
+    the 1-4-4 cache read; and the ECC bits of the injected pages."""
+    print('A1: READ ID dummies, quad I/O read and injected ECC states')
+    sfc_v1(qt, 0x9F, length=2, dummy=8)
+    check('READ ID after 8 dummy clocks', qt.readl(SFC + 0x1000) & 0xFFFF,
+          0xD1C8)
+    for row, ecc in ((100, 0), (101, 1), (102, 2), (103, 0)):
+        sfc_v1(qt, 0x13, addr=row, alen=3)
+        check('page %d: ECC status' % row, nand_feature(qt, 0xC0) >> 4 & 3,
+              ecc)
+    sfc_v1(qt, 0x13, addr=100, alen=3)
+    sfc_v1(qt, 0xEB, alen=2, length=NAND_PAGE, dma=SCRATCH, dummy=2)
+    check('EB, two dummy clocks', qt.read(SCRATCH, NAND_PAGE), page)
+
+
 # --- small blocks ----------------------------------------------------------
 
 def test_gpio(qt):
@@ -5761,6 +5777,13 @@ def main():
                    ['-global', 'gd5f1gq4ub.busy-polls=2'])
         test_nand_boot_rom(qt, spl)
         test_sfc_nand_v2(qt, page)
+        qt.close()
+        qt = QTest(a.qemu, 'a1,flash-file=%s' % nand,
+                   ['-global', 'gd5f1gq4ub.ecc-corrected=101-102',
+                    '-global', 'gd5f1gq4ub.ecc-fail=102'])
+        test_nand_boot_rom(qt, spl)
+        test_sfc_nand_v2(qt, page)
+        test_sfc_nand_a1(qt, page)
         qt.close()
         qt = QTest(a.qemu, 't41', ['-drive', 'if=mtd,index=1,format=raw,'
                                    'file=%s' % nand])

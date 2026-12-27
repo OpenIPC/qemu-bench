@@ -794,9 +794,10 @@ static void ingenic_nand_boot(IngenicMachineState *ims)
     }
 
     rom_add_blob_fixed("ingenic.spl", spl, spl_len,
-                       CAR_BASE + (SPL_LOAD & (CAR_SIZE - 1)));
-    bl_gen_jump_kernel(&p, true, SPL_SP, false, 0, false, 0, false, 0,
-                       false, 0, SPL_ENTRY);
+                       CAR_BASE + (SPL_LOAD &
+                                   (ingenic_car_size(ims->info) - 1)));
+    bl_gen_jump_kernel(&p, true, ingenic_spl_sp(ims->info), false, 0, false, 0,
+                       false, 0, false, 0, SPL_ENTRY);
     rom_add_blob_fixed("ingenic.bootrom", rom, (uint8_t *)p - rom,
                        BOOTROM_BASE);
 }

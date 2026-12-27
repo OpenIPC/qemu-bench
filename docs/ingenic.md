@@ -335,7 +335,7 @@ Follow `sample_aes`, `sample_hash`, `sample_rsa`, `sample_dtrng`, `sample_des`, 
 - **`POLL_EN` phase**: Polls status (`OIP`) and leaves the final byte in `DEV_STA_RT` (`0x0C`) for `P_FAIL`, `E_FAIL`, and ECC extraction.
 
 **`ingenic-spinand` (`hw/block/ingenic-spinand.c`)**: One QOM type per part (`w25n01gv`, `gd5f1gq4ub`, `gd5f2gq4ub`, `mx35lf2ge4ab`, `gd5f1gq5ue`):
-- **Commands**: `READ ID` (with or without dummy byte), page read to cache (`0x13`), cache reads (`0x03`/`0x0B`/`0x3B`/`0x6B` with 2-byte column + plane-select bit ignored by 1-plane chips despite 4.4 setting it from page number + 8 dummy clocks), program load (`0x02`/`0x32` clearing cache to `0xFF`), random load (`0x84`/`0x34`), program execute (`0x10`, requires `WEL`), block erase (`0xD8`), features `A0` (block lock on at power-up; any `BP` bit causes `P_FAIL`/`E_FAIL`), `B0` (`ECC`/`BUF`/`QE`), `C0` (status), `D0`/`F0`, write enable/disable, and reset. `busy-polls=n` keeps `OIP` set for `n` status reads.
+- **Commands**: `READ ID` (with or without dummy byte), page read to cache (`0x13`), cache reads (`0x03`/`0x0B`/`0x3B`/`0x6B` with 2-byte column + plane-select bit ignored by 1-plane chips despite 4.4 setting it from page number + 8 dummy clocks), the same with the column on 2 or 4 lines (`0xBB`/`0xEB`, dummy clocks per part as in Linux's chip tables; not on `mx35lf2ge4ab`), program load (`0x02`/`0x32` clearing cache to `0xFF`), random load (`0x84`/`0x34`), program execute (`0x10`, requires `WEL`), block erase (`0xD8`), features `A0` (block lock on at power-up; any `BP` bit causes `P_FAIL`/`E_FAIL`), `B0` (`ECC`/`BUF`/`QE`), `C0` (status), `D0`/`F0`, write enable/disable, and reset. `busy-polls=n` keeps `OIP` set for `n` status reads.
 - **Unknown IDs and ONFI (`jedec=`, `onfi=on`)**: `jedec=0xMMDDxx` answers `READ ID` with those three bytes instead of the part's, keeping its geometry; `onfi=on` puts an ONFI parameter page for that geometry (manufacturer byte from the ID, three copies) in OTP page 1, read with `B0` bit `6` set. With `B0` bit `6` set a page read gives the OTP area, erased apart from that page, not the array. For a bootloader's unknown-part fallback (OpenIPC/u-boot#391): `-global w25n01gv.jedec=0xab1200 -global w25n01gv.onfi=on`.
 - **ECC fault injection (`ecc-fail=`)**: Sets status ECC bits `5:4` to `10b` (uncorrectable) while ECC (`B0` bit `4`) is enabled for listed pages/ranges (`4470,16190-16191`), still transferring cache data. Matches OpenIPC/ipctool#283 where 3.10 `jz_sfc_nand` returns `-EBADMSG` from `mtd_read` (for `C8 51` and `D1..D4` GigaDevice chips; `B1..B4` expect `111b`), causing `mtdblock` `Buffer I/O error` while `/dev/mtdN` `read()` ignores it:
 
@@ -344,6 +344,7 @@ Follow `sample_aes`, `sample_hash`, `sample_rsa`, `sample_dtrng`, `sample_des`, 
     -global gd5f1gq5ue.ecc-fail=4470,16190 -kernel uImage -initrd rootfs.squashfs ...
 ```
 
+- **Corrected bit errors (`ecc-corrected=`)**: Takes the same list as `ecc-fail=` and reports status ECC `01b` with the data as stored; `ecc-fail` wins where both name a page.
 - **Factory bad blocks (`bad-blocks=`)**: Marks listed blocks/ranges (block numbers, `186,1536-1537`) with the factory marker (`00` in OOB bytes `0`-`1` of pages `0` and `1`), keeps their image data, and fails program/erase on them (`P_FAIL`/`E_FAIL`), so guest code that reads the flash through the SFC (U-Boot, Linux) skips them in a raw dump with bad blocks left in place (`-global <part>.bad-blocks=...`). The boot ROM stand-in reads the image file directly, so the SPL it loads from the first block must be intact. Without the property no markers are added; a data + OOB image still shows the markers its OOB holds, but only listed blocks refuse program and erase. See `docs/rockchip.md` (RV1109).
 
 `gd5f1gq5ue` (`C8 51`, `GD5F1GQ5UEYIGR`, 136 MiB image size matching `gd5f1gq4ub`) is in Linux 3.10's table but absent from SPL and U-Boot, so it boots only via `-kernel` with `flash-type=`.
@@ -836,6 +837,11 @@ qemu-system-mipsel -M a1,flash-file=nvr.bin -display gtk \
 | PWM | `ingenic-pwm` `a1=on` | Sixteen channels at `0x13460000`, INTC 31 |
 | USB | `dwc2-usb` x 3 | `0x13600000`, `0x13640000`, `0x13680000` (INTC 21, 28, 29) |
 
+SPI NAND: a NAND-sized `flash-file=` on SFC0 boots the OpenIPC U-Boot's A1
+NAND image, and `-drive if=mtd,index=1` puts one on SFC1. The boot ROM's part
+is the T40's, with the A1's 64 KiB of cache-as-RAM and stack pointer: the A1
+ROM's own NAND code has not been seen.
+
 With the stock application, under QEMU:
 
 - The GUI, the setup wizard, disk formatting on SATA and the web UI work.
@@ -862,6 +868,7 @@ With the stock application, under QEMU:
 |---|---|---|
 | OpenIPC `t10`, `t20`, `t21`, `t23`, `t30`, `t31`, `t40`, `t41` | Own machine, `-kernel` + NOR, flash & split NOR layout (`test-ingenic-boot.sh`) | Login, DHCP lease, U-Boot environment, and JFFS2 overlay persist across boots; `--reset` verifies fast warm reboot (`ingenic_tb_reset`) |
 | OpenIPC `t40` PHY power-down on reboot | `t40`, `test-ingenic-eth-reboot.sh` | `reboot -f` keeps `eth0`; `reboot` reproduces `firmware#2839` SWR timeout; `--phy-rst-gpio 71` (with `--expect-fixed`) keeps `eth0` across both |
+| OpenIPC A1 SPI NAND (`w25n01gv`, `gd5f1gq4ub`, with OOB) | OpenIPC U-Boot 2022.10, mainline Linux 7.3 (`spi-ingenic-sfc`, SPI NAND core), UBI | SPL, U-Boot, UBIFS root and overlay, bad blocks, ECC states |
 | OpenIPC T31 SPI NAND (`w25n01gv`) | U-Boot `isvp_t31_sfcnand` (+ patch), Linux 3.10 (`MTD_JZ_SFC_NAND`), UBI, `test-ingenic-nand.sh` | SPL, U-Boot environment save, UBI SquashFS `ubiblock` root, UBIFS overlay, and login; written files persist on reboot |
 | OpenIPC T41 SPI NAND (`gd5f1gq4ub` with OOB) | Vendor `isvp_t41n_sfc0_nand`, SDK 4.4 `isvp_tomcat_nand_defconfig` (+ `UBI_BLOCK`, `maxcpus=1`), `test-ingenic-nand.sh --soc t41` | SPL, U-Boot, Linux 4.4 CDT + descriptor DMA, UBIFS root, and login; written files persist on reboot |
 | Vendor SDK 1.2.0 (`t41lq`, `t41nq`, `t41xq`; `t40,variant=t40n/t40xp`) & 1.0.5 (`t30,variant=t30x`) | Full 8 / 16 MiB flash (`-m 64M`/`128M`/`256M`), `test-ingenic-sdk-boot.sh` | Dual-core 4.4 boot (`t40`/`t41`), `Ingenic-uc1_1 login:`, telnet over GMAC, `carrier-server` H.265 RTSP scene (`gc4663`/`gc2053`, 20 frames copied before host decode; counter read from bottom four rows beneath OSD), WDT reboot back to login |
