@@ -45,6 +45,12 @@
  * fgB fgA grown by a pixel.  That is what a still picture and a moving one
  * need to look like to the driver, not the engine's arithmetic.
  *
+ * Molchip's FY01 (0x11806000, hw/misc/mc-vpu.c in front) has the block with
+ * the package a word shorter -- {0x2100180E, 33 words for 0x38..0xB8} --
+ * and 0x38 at its start, so the interrupt enable in it counts; and 0xB8's
+ * buffer starts with the counts at 0xBC.., 0x50 bytes of them.  Which of the
+ * two it is shows in the header 0x38 points at.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -98,6 +104,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200BgmState, FH_V200_BGM)
 #define PKG_H1          0x8100180Cu     /* -> 0x30 */
 #define PKG_H2          0x2200180Du     /* -> 0x34..0xB8 */
 
+#define MC_PKG_WORDS    38
+#define MC_PKG_H2       0x2100180Eu     /* -> 0x38..0xB8 */
+#define MC_RUN1_HEAD    0x50
+
 #define DONE_NS         (2 * SCALE_MS)
 
 struct FhV200BgmState {
@@ -127,6 +137,30 @@ static bool bgm_ram(hwaddr a, hwaddr len)
     mr = address_space_translate(&address_space_memory, a, &xlat, &l, true,
                                  MEMTXATTRS_UNSPECIFIED);
     return memory_region_is_ram(mr) && l >= len;
+}
+
+/* Molchip's package, if that is what 0x38 points at */
+static bool bgm_load_mc(FhV200BgmState *s)
+{
+    uint32_t w[MC_PKG_WORDS];
+    int i;
+
+    if (!bgm_ram(s->regs[R_IMAGE / 4], sizeof(w))) {
+        return false;
+    }
+    dma_memory_read(&address_space_memory, s->regs[R_IMAGE / 4], w, sizeof(w),
+                    MEMTXATTRS_UNSPECIFIED);
+    for (i = 0; i < MC_PKG_WORDS; i++) {
+        w[i] = le32_to_cpu(w[i]);
+    }
+    if (w[0] != PKG_H0 || w[2] != PKG_H1 || w[4] != MC_PKG_H2) {
+        return false;
+    }
+    s->regs[R_INTEN / 4] = w[1];
+    for (i = 6; i < MC_PKG_WORDS; i++) {
+        s->regs[(R_IMAGE + 4 * (i - 5)) / 4] = w[i];
+    }
+    return true;
 }
 
 /* the package the image belongs to, its words where the headers say */
@@ -182,7 +216,7 @@ static int bgm_runs(const uint8_t *m, int w, uint32_t *out)
     return n;
 }
 
-static void bgm_run(FhV200BgmState *s)
+static void bgm_run(FhV200BgmState *s, hwaddr run1_head)
 {
     const uint32_t *R = s->regs;
     const int w = extract32(R[R_SIZE / 4], 0, 9) + 1;
@@ -259,7 +293,7 @@ static void bgm_run(FhV200BgmState *s)
     }
 
     if (!bgm_ram(R[R_RUN0 / 4], 4 * (hwaddr)MAX(k0, 1)) ||
-        !bgm_ram(R[R_RUN1 / 4], 4 * (hwaddr)MAX(k1, 1))) {
+        !bgm_ram(R[R_RUN1 / 4], run1_head + 4 * (hwaddr)MAX(k1, 1))) {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-bgm: %d / %d runs do not fit "
                       "the run buffers, nothing done\n", k0, k1);
         return;
@@ -270,7 +304,8 @@ static void bgm_run(FhV200BgmState *s)
                      MEMTXATTRS_UNSPECIFIED);
     dma_memory_write(&address_space_memory, R[R_RUN0 / 4], r0, 4 * k0,
                      MEMTXATTRS_UNSPECIFIED);
-    dma_memory_write(&address_space_memory, R[R_RUN1 / 4], r1, 4 * k1,
+    dma_memory_write(&address_space_memory, R[R_RUN1 / 4] + run1_head, r1,
+                     4 * k1,
                      MEMTXATTRS_UNSPECIFIED);
     if (bgm_ram(R[R_DIFF / 4], (n + 1) / 2)) {
         dma_memory_write(&address_space_memory, R[R_DIFF / 4], diff,
@@ -288,14 +323,28 @@ static void bgm_run(FhV200BgmState *s)
     s->regs[R_FRM_DIFF / 4] = nd;
     s->regs[R_RUN0_SUM / 4] = MIN(s0, 0xFFFF) << 16;
     s->regs[R_RUN1_SUM / 4] = MIN(s1, 0xFFFF) << 16;
+    if (run1_head) {
+        /* all but the run totals, which come last */
+        uint32_t head[MC_RUN1_HEAD / 4] = { 0 };
+
+        head[0] = cpu_to_le32(na);
+        head[1] = cpu_to_le32(na);
+        head[2] = cpu_to_le32(nd);
+        head[0x12] = cpu_to_le32(MIN(s0, 0xFFFF));
+        head[0x13] = cpu_to_le32(MIN(s1, 0xFFFF));
+        dma_memory_write(&address_space_memory, R[R_RUN1 / 4], head,
+                         sizeof(head), MEMTXATTRS_UNSPECIFIED);
+    }
 }
 
 static void bgm_done(void *opaque)
 {
     FhV200BgmState *s = opaque;
 
-    if (bgm_load(s)) {
-        bgm_run(s);
+    if (bgm_load_mc(s)) {
+        bgm_run(s, MC_RUN1_HEAD);
+    } else if (bgm_load(s)) {
+        bgm_run(s, 0);
     } else {
         qemu_log_mask(LOG_GUEST_ERROR, "fh-v200-bgm: no package at 0x%x - %d,"
                       " done with nothing\n", s->regs[R_IMAGE / 4], PKG_BACK);

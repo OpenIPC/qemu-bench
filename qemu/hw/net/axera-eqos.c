@@ -66,6 +66,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraEqosState, AXERA_EQOS)
 
 /* channel 0, relative to DMA_CH0 */
 #define CH_CR               0x00
+/*
+ * The AXI bus is 64 bits wide.  The descriptor skip length counts in that,
+ * and the tail pointers do not hold the bits below it: Synopsys' dwc_eth_qos
+ * driver writes 0xF to one and reads it back to learn the width.
+ */
+#define BUS_BYTES           8
 #define CH_TCR              0x04
 #define CH_RCR              0x08
 #define CH_TDLAR            0x14
@@ -144,6 +150,7 @@ struct AxeraEqosState {
     uint16_t phy[32];
     uint8_t phy_addr;                   /* property, MDIO address */
     uint8_t snps_ver;                   /* property, MAC_VR SNPSVER */
+    uint32_t phy_id;                    /* property, MII_PHYID1 / 2 */
 };
 
 static uint32_t *reg(AxeraEqosState *s, hwaddr off)
@@ -166,8 +173,8 @@ static void axera_eqos_phy_reset(AxeraEqosState *s)
                        MII_BMSR_10T_FD | MII_BMSR_10T_HD | MII_BMSR_MFPS |
                        MII_BMSR_AN_COMP | MII_BMSR_AUTONEG |
                        MII_BMSR_LINK_ST | MII_BMSR_EXTCAP;
-    s->phy[MII_PHYID1] = 0x0044;        /* matches the real devicetree's */
-    s->phy[MII_PHYID2] = 0x1400;        /* "ethernet-phy-id0044.1400" */
+    s->phy[MII_PHYID1] = s->phy_id >> 16;
+    s->phy[MII_PHYID2] = s->phy_id;
     s->phy[MII_ANAR] = MII_ANAR_TXFD | MII_ANAR_TX | MII_ANAR_10FD |
                        MII_ANAR_10 | MII_ANAR_CSMACD;
     s->phy[MII_ANLPAR] = MII_ANLPAR_ACK | MII_ANLPAR_TXFD | MII_ANLPAR_TX |
@@ -232,7 +239,7 @@ static void axera_eqos_update_irq(AxeraEqosState *s)
 
 static uint32_t axera_eqos_desc_size(AxeraEqosState *s)
 {
-    return 16 + ((*ch(s, CH_CR) >> 18) & 7) * 8;
+    return 16 + ((*ch(s, CH_CR) >> 18) & 7) * BUS_BYTES;
 }
 
 static dma_addr_t axera_eqos_desc(AxeraEqosState *s, bool rx, uint32_t idx)
@@ -615,11 +622,14 @@ static void axera_eqos_write(void *opaque, hwaddr off, uint64_t val,
             axera_eqos_tx(s);
             return;
         case CH_TDTP:
-            *ch(s, CH_TDTP) = val;
+            *ch(s, CH_TDTP) = val & ~(BUS_BYTES - 1);
             axera_eqos_tx(s);
             return;
         case CH_RCR:
         case CH_RDTP:
+            if (off - DMA_CH0 == CH_RDTP) {
+                val &= ~(uint64_t)(BUS_BYTES - 1);
+            }
             *reg(s, off) = val;
             if (*ch(s, CH_RCR) & RCR_SR) {
                 s->rps = RPS_WAITING;
@@ -698,6 +708,8 @@ static const Property axera_eqos_properties[] = {
     /* the same core elsewhere: RV1106's dwmac-4.20a has its PHY at 2 */
     DEFINE_PROP_UINT8("phy-addr", AxeraEqosState, phy_addr, 1),
     DEFINE_PROP_UINT8("snps-ver", AxeraEqosState, snps_ver, 0x41),
+    /* the AX620E devicetree's "ethernet-phy-id0044.1400" */
+    DEFINE_PROP_UINT32("phy-id", AxeraEqosState, phy_id, 0x00441400),
 };
 
 static void axera_eqos_class_init(ObjectClass *klass, const void *data)

@@ -374,6 +374,14 @@ aw-ve.dump=DIR` saves the streams for checking with a decoder. `aw-g2d`
 runs the 2D engine's register queue (scale + convert, for the app's
 motion detection). `aw-audio` captures silence so the AAC encoder and recorder run.
 
+Molchip (`hw/arm/molchip.c`, `docs/molchip.md`), Fullhan's DVR / NVR line,
+is two dies in one `McSoCConfig` table (FY01, FY10P), its own devices the
+`hw/*/mc-*.c` files under MOLCHIP; it borrows `fh-uart`, `fh-timer`,
+`fh-aes`, `fh-efuse`, `fh-v200-veu`, `fh-v200-bgm`, `axera-eqos`, `dw-i2c`
+and `dwc2-usb`, so a change there reaches it. A DMA channel starts on
+whichever comes last of its enable, its request map entry and the request. Dumps are booted by hand
+(`run-molchip.sh`); CI has `test-molchip.py`.
+
 Fullhan (`hw/arm/fullhan.c`, `docs/fullhan.md`) is one memory map of
 DesignWare blocks across five generations (FH885xV200, FH865x, FH885x V100,
 FH8626V100, FH8632), its own devices the `hw/*/fh-*.c` files under
