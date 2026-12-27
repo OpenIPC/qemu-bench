@@ -241,6 +241,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define A1_HDMI_PHY_BASE 0x10075000
 #define A1_VGA_PHY_BASE 0x10076000
 #define IRQ_A1_VDE      20
+#define IRQ_A1_HDMI     18
 #define A1_AIC1_BASE    0x10021000
 #define A1_CODEC_BASE   0x10022000
 #define IRQ_A1_AIC1     0
@@ -1200,6 +1201,7 @@ static void ingenic_a1_video(IngenicMachineState *ims)
     sysbus_mmio_map(sbd, 1, A1_HDMI_PHY_BASE);
     sysbus_mmio_map(sbd, 2, A1_VGA_PHY_BASE);
     sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_A1_VDE));
+    sysbus_connect_irq(sbd, 1, ingenic_irq(ims, IRQ_A1_HDMI));
 }
 
 static void ingenic_init(MachineState *ms)

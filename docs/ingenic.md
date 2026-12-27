@@ -825,7 +825,7 @@ qemu-system-mipsel -M a1,flash-file=nvr.bin -display gtk \
 | Ethernet | `ingenic-xgmac` | Two DWC XGMAC 2.x cores, `0x130B0000` (INTC 56, first `-nic`) and `0x130C0000` (55), RMII PHY at MDIO address 0 |
 | SATA | QEMU AHCI | Two ports at `0x130D0000`, INTC 43; `bus=ide.0` / `ide.1` |
 | Video decoder | `ingenic-vc8000d` | VC8000D at `0x13100000` (INTC 42) behind the VCMD command-buffer unit; the core is `xm-vc8000d` with libavcodec. `hw-build` (default `0x1F87`) is the build ID libimp looks up |
-| Display | `ingenic-vde` | VDE at `0x13300000` (INTC 20), HDMI controller and PHYs; two video layers (36 + 2 NV12 windows), graphics and cursor, mixer alpha and colour keys; console `vde` |
+| Display | `ingenic-vde` | VDE at `0x13300000` (INTC 20), HDMI controller and PHYs; two video layers (36 + 2 NV12 windows), graphics and cursor, mixer alpha and colour keys; console `vde`. The HDMI controller (INTC 18) is a DesignWare HDMI TX at `+0x80000`, registers 4 bytes apart; its DDC master reads a 1080p monitor's EDID, and PB31, the hot-plug pin, is high. The IDs, the EDID and the PLL lock bits are what mainline's drivers need, not read from a chip |
 | RTC | `ingenic-rtc` `a1=on` | The A1 block: `VERSION` `0x81`, 32768 Hz `CLKCNTINFO` |
 | Audio | `ingenic-aic` x 2 | AIC0 (`0x10020000`, codec at `0x10022000`) is `audio.ko`'s line out, AIC1 (`0x10021000`, INTC 0, PDMA request 4) `hdmi_audio.ko`'s HDMI out; both play to the machine's `audiodev`, each at the rate of its own CPM divider (I2S0 `0xA0`, I2S1 `0x100`) |
 | USB | `dwc2-usb` x 3 | `0x13600000`, `0x13640000`, `0x13680000` (INTC 21, 28, 29) |
