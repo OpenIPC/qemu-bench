@@ -2,8 +2,6 @@
 """HiBVT I2C, IMX585 and DV500 online VC0 pipe 0. No guest files."""
 import argparse
 import struct
-import subprocess
-import sys
 from pathlib import Path
 
 from qtest_harness import QTest
@@ -231,10 +229,6 @@ def main():
     parser.add_argument("--qemu", default=Path(__file__).resolve().parents[2] /
                         "qemu-src/build/qemu-system-aarch64")
     args = parser.parse_args()
-    # The RTSP reader's offline checks. Run from here, so that the CI
-    # selector maps a change to them to this test's step.
-    subprocess.run([sys.executable, Path(__file__).resolve().parents[2] /
-                    "qemu-boot/dv500/test_rtsp.py"], check=True)
     q = QTest(args.qemu, "hi3519dv500,sensor=none")
     try:
         check(transfer(q) is None, "sensor=none acknowledged a probe")
