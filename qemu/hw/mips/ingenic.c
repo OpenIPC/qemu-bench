@@ -520,6 +520,9 @@ static void ingenic_vpu_create(IngenicMachineState *ims, DeviceState *cpm,
     case INGENIC_T41:
         ingenic_jpeg_t41(ims, cpm);
         break;
+    case INGENIC_A1:                /* HELIX's JPEG half; SRBC0 bits 22..20 */
+        ingenic_vpu_one(ims, cpm, 0x13200000, 33, 0, 0x84, 22);
+        break;
     default:
         break;                      /* T31, T40: the AVPU does JPEG too */
     }

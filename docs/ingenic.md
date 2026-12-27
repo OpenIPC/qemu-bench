@@ -747,6 +747,7 @@ Models T10/T20 `jz-vpu.0`, T21/T23/T30 HELIX, T30 RADIX (`kind 1`), and T41 JPEG
 | `HUFB` / `HUFM` / `QMEM` / `HUFS` | `0xE1200` / `0xE1300` / `0xE1400` / `0xE1800` | `9-bit` `HUFS` starts (`HUFB`), `36-bit` top-packed canonical codes (`HUFM`: `AC0`, `DC0`, `AC1`, `DC1`), `4 x 64` zigzag quantizers (`QMEM`), and Huffman symbols (`HUFS`: `AC0` @ `0`, `AC1` @ `174`, `DC0`/`DC1` nibbles @ `162` with `DC0` low) |
 
 - **T41 standalone HELIX JPEG (`0x13280000`, `ingenic,t41-jpeg`, `drivers/video/ingenic_vpu/helix`, core INTC `0`)**: Selected via `IMP_ENC_TPYE_IVPU` (`ijpege_*`, instead of `AVPU` core 1; reset via SRBC `28`/`27`/`26`). Maps renumbered 64 KiB `helix.h` `HID_*` units (`SCH = 0`, `VDMA = 1`, `EFE = 2`, `JPGC = 3`, remainder `7`, address bit `19` set) back to HELIX offsets (`JPGC_STAT` at `+0x30008`). Tested via `test-ingenic-avpu.sh --soc t41 --ivpu` (`2560x1440` + `640x360`).
+- **A1 HELIX JPEG (`0x13200000`, INTC `33`)**: HELIX's register layout unchanged (`EFE` `0x40000`, `JPGC` `0xE0000`), the chain at `0x84`, reset via `SRBC0` (CPM `0xF0`) bits `22`/`21`/`20`. No H.264 encoder on this SoC.
 - **Tests**: `qemu/tests/test-ingenic-vpu.py`, `qemu/tests/test-ingenic-vpu-feed.py` (`i264e_*`, `i265e_*`, `ijpege_*` via `qemu/tests/ingenic-vpu-feed.c`), `qemu/tests/test-ingenic-vpu-e2e.sh` (T21 FrameSource -> `IMP_Encoder`), and `qemu-boot/test-ingenic-jpegd.sh --soc t23|t30` (`qemu-boot/ingenic-jpegd-test.c`).
 
 ### Allegro AVPU (`ingenic-avpu` on T31, T40, T41)
