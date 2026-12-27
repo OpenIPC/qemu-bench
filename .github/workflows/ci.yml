@@ -2174,6 +2174,17 @@ jobs:
           bash qemu-boot/test-ingenic-majestic.sh --audio --reboot
           --work "$RUNNER_TEMP/majestic"
 
+      # failed/ holds the recording of each stream that did not decode
+      - name: Upload the failed streams and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: majestic-t40-logs
+          path: |
+            ${{ runner.temp }}/majestic/failed/
+            ${{ runner.temp }}/majestic/console.*.log
+            ${{ runner.temp }}/majestic/isp-trace.log
+
   # docs/fullhan.md, "FH885xV200: the media stack and majestic": the
   # release's own load_fullhan, vendor modules and majestic on fh8852v200 --
   # the ARC625's services, ISP, VPU, VEU and JPEG -- stream both RTSP

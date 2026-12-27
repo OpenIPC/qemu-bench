@@ -662,7 +662,11 @@ The checks:
   too its streams stalled after a power cycle;
 - 50 pictures of each RTSP stream decode -- ffmpeg's own count, exit
   status 0, nothing at error level -- and `/image.jpg` is a JPEG of the
-  main stream's size;
+  main stream's size. Each stream is recorded and the recording decoded, so
+  one that fails is kept in `failed/` under `--work` with ffmpeg's messages
+  (CI uploads it as `majestic-t40-logs`). H.264 damage is mostly silent: a
+  slice cut short is reported ("error while decoding MB x y, bytestream
+  -n"), overwritten bytes seldom are;
 - the host pulls PB17 low (`qom-set /machine/gpio pb 0xfffdffff`), and
   majestic changes to night; it lets it go, and majestic changes back.
   The test reads that from `night_enabled` in `/metrics`, not from the
