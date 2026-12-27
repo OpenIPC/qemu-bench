@@ -1,0 +1,377 @@
+diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
+index 26fdb93..2677d3a 100644
+--- a/hw/mips/mips_int.c
++++ b/hw/mips/mips_int.c
+@@ -76,3 +76,53 @@ void cpu_mips_soft_irq(CPUMIPSState *env, int irq, int level)
+ 
+     qemu_set_irq(env->irq[irq], level);
+ }
++
++/*
++ * Lexra RLX4181 LOPI (Level-0 Programmable Interrupt) inputs.
++ * LOPI lines are reflected into LX ECause bits [23:16] and drive
++ * CPU IRQ2 when any is pending and ESTATUS.IL accepts it.
++ */
++static void cpu_mips_lx_irq_request(void *opaque, int irq, int level)
++{
++    MIPSCPU *cpu = opaque;
++    CPUMIPSState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    uint32_t mask;
++
++    if (irq < 0 || irq > 7) {
++        return;
++    }
++    mask = 1u << (irq + 16); /* ECause.IP[irq] */
++
++    BQL_LOCK_GUARD();
++
++    if (level) {
++        env->CP0_LXReg[1] |= mask;   /* ECause */
++    } else {
++        env->CP0_LXReg[1] &= ~mask;
++    }
++
++    /* Drive CPU IRQ2 when any LOPI line is pending (simplified). */
++    if (env->CP0_LXReg[1] & 0x00ff0000u) {
++        env->CP0_Cause |= 1 << (2 + CP0Ca_IP);
++        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++    } else {
++        env->CP0_Cause &= ~(1 << (2 + CP0Ca_IP));
++        if (!(env->CP0_Cause & CP0Ca_IP_mask)) {
++            cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++        }
++    }
++}
++
++void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu)
++{
++    CPUMIPSState *env = &cpu->env;
++    qemu_irq *qi;
++    int i;
++
++    qi = qemu_allocate_irqs(cpu_mips_lx_irq_request, cpu, 8);
++    for (i = 0; i < 8; i++) {
++        env->lx_irq[i] = qi[i];
++    }
++    g_free(qi);
++}
+diff --git a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+index d93b9d3..4877bc0 100644
+--- a/target/mips/cpu-defs.c.inc
++++ b/target/mips/cpu-defs.c.inc
+@@ -75,6 +75,33 @@ const mips_def_t mips_defs[] =
+         .insn_flags = CPU_MIPS32R1,
+         .mmu_type = MMU_TYPE_R4000,
+     },
++    {
++        /*
++         * Lexra RLX4181 (Realtek RTL8196E/RTS39xx core class).
++         * PRid from vendor kernel (PRID_IMP_RLX4181 = 0xcd00, Lexra company 0x0b).
++         * RTS3903 stock reports Taroko V0.2 / PRId 0xdc02; keep as separate alias later.
++         * No FPU (Config1.FP = 0). MIPS16 present.
++         */
++        .name = "rlx4181",
++        .CP0_PRid = 0x0000cd01,
++        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (15 << CP0C1_MMU) |
++                       (0 << CP0C1_IS) | (3 << CP0C1_IL) | (1 << CP0C1_IA) |
++                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA) |
++                       (0 << CP0C1_CA),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        /* All six KU/IE stack bits guest-writable (Lexra behavior). */
++        .CP0_Status_rw_bitmask = 0x1278FF3F,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16,
++        .mmu_type = MMU_TYPE_R4000,
++    },
+     {
+         .name = "4Km",
+         .CP0_PRid = 0x00018300,
+@@ -343,6 +370,88 @@ const mips_def_t mips_defs[] =
+         .insn_flags = CPU_MIPS32R2 | ASE_MIPS16 | ASE_DSP | ASE_DSP_R2,
+         .mmu_type = MMU_TYPE_R4000,
+     },
++    {
++        /*
++         * Ingenic XBurst1 as the T10..T31 camera SoCs have it: the
++         * XBurstR1 core plus what their 3.10 kernels take for granted --
++         * a 32-bit FPU (FR=0, OpenIPC userspace is hard-float), 32 TLB
++         * entries, 32 KiB 8-way caches, and WAIT that wakes on a pending
++         * interrupt with IE=0 (Config7.WII, the kernel idles that way).
++         * The ISA is R2 so that $12 sel 2, which the SPL clears on its
++         * first instructions, decodes; the kernels themselves are R1.
++         *
++         * Coprocessor 2 is the Ingenic MXU2 128-bit SIMD unit (ASE_MXU2,
++         * not the 64-bit MXU1 of earlier JZ parts): the XBurst1 core
++         * manual's SOC table lists "Ingenic MXU2: Yes" only for the
++         * T-series, and the 3.10 kernel's cpu_probe sees Config1.C2 and
++         * enables XBURSTMXUV2.  C2 is advertised so the kernel takes the
++         * lazy-enable path (a CU2 Coprocessor-Unusable trap arms the unit
++         * per thread), and Status.CU2 is writable for that handler.
++         */
++        .name = "XBurst1",
++        /* the T10, T21 and T31 boot logs' "CPU0 revision is: 00d00100" */
++        .CP0_PRid = 0x00d00100,
++        .CP0_Config0 = MIPS_CONFIG0 | (0x1 << CP0C0_AR) |
++                       (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (1 << CP0C1_FP) | (31 << CP0C1_MMU) |
++                       (1 << CP0C1_IS) | (4 << CP0C1_IL) | (7 << CP0C1_IA) |
++                       (1 << CP0C1_DS) | (4 << CP0C1_DL) | (7 << CP0C1_DA) |
++                       (1 << CP0C1_C2) | (1 << CP0C1_WR),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_Config7 = 1 << CP0C7_WII,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        /* CU2 (bit 30) writable so the kernel can set it in the CU2 trap */
++        .CP0_Status_rw_bitmask = 0x7278FF17,
++        /* F64 for COP1X (MADD.D...: OpenIPC's musl libm); FR stays 0 */
++        .CP1_fcr0 = (1 << FCR0_F64) | (1 << FCR0_W) | (1 << FCR0_D) |
++                    (1 << FCR0_S) | (0x93 << FCR0_PRID),
++        .CP1_fcr31_rw_bitmask = 0xFF83FFFF,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R2 | ASE_MXU2,
++        .mmu_type = MMU_TYPE_R4000,
++    },
++    {
++        /*
++         * Ingenic XBurst2 (T40, T41): MIPS32R2 with an FPU, RI/XI,
++         * UserLocal and TLBINV/TLBINVF (Config4.IE=2) -- the 4.4 kernel
++         * flushes the whole TLB with one tlbinvf.  PRid company 0x13 with
++         * bits 15:13 = 1 is what the kernel's probe calls XBurst2.
++         */
++        .name = "XBurst2",
++        .CP0_PRid = 0x00132100,
++        .CP0_Config0 = MIPS_CONFIG0 | (0x1 << CP0C0_AR) |
++                       (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (1 << CP0C1_FP) | (31 << CP0C1_MMU) |
++                       (1 << CP0C1_IS) | (4 << CP0C1_IL) | (7 << CP0C1_IA) |
++                       (1 << CP0C1_DS) | (4 << CP0C1_DL) | (7 << CP0C1_DA) |
++                       (1 << CP0C1_C2) | (1 << CP0C1_PC) | (1 << CP0C1_WR),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3 | (1U << CP0C3_M) | (1 << CP0C3_ULRI) |
++                       (1 << CP0C3_RXI),
++        .CP0_Config4 = MIPS_CONFIG4 | (2 << CP0C4_IE) |
++                       (1 << CP0C4_MMUExtDef) | (4 << CP0C4_MMUSizeExt),
++        .CP0_Config7 = 1 << CP0C7_WII,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        .CP0_Status_rw_bitmask = 0x7678FF1F,
++        .CP0_PageGrain_rw_bitmask = (1U << CP0PG_RIE) | (1 << CP0PG_XIE),
++        .CP1_fcr0 = (1 << FCR0_F64) | (1 << FCR0_L) | (1 << FCR0_W) |
++                    (1 << FCR0_D) | (1 << FCR0_S) | (1 << FCR0_HAS2008) |
++                    (0x93 << FCR0_PRID),
++        .CP1_fcr31 = (1 << FCR31_ABS2008) | (1 << FCR31_NAN2008),
++        .CP1_fcr31_rw_bitmask = 0xFF83FFFF,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R2 | ASE_MXU3 | ASE_MXU3_1,
++        .mmu_type = MMU_TYPE_R4000,
++    },
+     {
+         .name = "XBurstR2",
+         .CP0_PRid = 0x2ed1024f,
+diff --git a/target/mips/cpu.c b/target/mips/cpu.c
+index 5989c3b..ac1d406 100644
+--- a/target/mips/cpu.c
++++ b/target/mips/cpu.c
+@@ -193,6 +193,7 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
+     if (mcc->parent_phases.hold) {
+         mcc->parent_phases.hold(obj, type);
+     }
++    cpu->car_active = cpu->car_size != 0;
+ 
+     memset(env, 0, offsetof(CPUMIPSState, end_reset_fields));
+ 
+@@ -201,7 +202,18 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
+     env->CP0_Config0 = deposit32(env->cpu_model->CP0_Config0,
+                                  CP0C0_BE, 1, cpu->is_big_endian);
+     env->CP0_Config1 = env->cpu_model->CP0_Config1;
+-    env->CP0_Config2 = env->cpu_model->CP0_Config2;
++    if (cpu->prid) {
++        env->CP0_PRid = cpu->prid;
++    }
++    if (cpu->l1_kib) {
++        /* sets = 64 << S: KiB * 1024 / 32-byte lines / 8 ways */
++        int sets = ctz32(cpu->l1_kib * 1024 / 32 / 8) - 6;
++
++        env->CP0_Config1 = deposit32(env->CP0_Config1, CP0C1_IS, 3, sets);
++        env->CP0_Config1 = deposit32(env->CP0_Config1, CP0C1_DS, 3, sets);
++    }
++    env->CP0_Config2 = cpu->config2 ? cpu->config2
++                                    : env->cpu_model->CP0_Config2;
+     env->CP0_Config3 = env->cpu_model->CP0_Config3;
+     env->CP0_Config4 = env->cpu_model->CP0_Config4;
+     env->CP0_Config4_rw_bitmask = env->cpu_model->CP0_Config4_rw_bitmask;
+@@ -299,6 +311,11 @@ static void mips_cpu_reset_hold(Object *obj, ResetType type)
+     }
+     env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
+             0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
++    if (env->CP0_PRid == 0x0000cd01) {
++        /* Lexra RLX4181: ASID in EntryHi bits [11:6] (ASID_MASK 0xfc0). */
++        env->CP0_EntryHi_ASID_mask = 0xfc0;
++        memset(env->CP0_LXReg, 0, sizeof(env->CP0_LXReg));
++    }
+     env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+     if (env->insn_flags & INSN_LOONGSON2F) {
+         /* Loongson-2F has those bits hardcoded to 1 */
+@@ -539,6 +556,12 @@ static const struct SysemuCPUOps mips_sysemu_ops = {
+ 
+ static const Property mips_cpu_properties[] = {
+     DEFINE_PROP_BOOL("big-endian", MIPSCPU, is_big_endian, TARGET_BIG_ENDIAN),
++    DEFINE_PROP_UINT32("car-size", MIPSCPU, car_size, 0),
++    DEFINE_PROP_UINT64("car-phys", MIPSCPU, car_phys, 0),
++    DEFINE_PROP_UINT32("prid", MIPSCPU, prid, 0),
++    DEFINE_PROP_UINT32("l1-kib", MIPSCPU, l1_kib, 0),
++    DEFINE_PROP_UINT32("config2", MIPSCPU, config2, 0),
++    DEFINE_PROP_BOOL("tlb-shadow", MIPSCPU, tlb_shadow, true),
+ };
+ 
+ #ifdef CONFIG_TCG
+diff --git a/target/mips/cpu.h b/target/mips/cpu.h
+index 5cd4c6c..ae95481 100644
+--- a/target/mips/cpu.h
++++ b/target/mips/cpu.h
+@@ -25,6 +25,19 @@ union wr_t {
+     int64_t d[MSA_WRLEN / 64];
+ };
+ 
++/*
++ * Ingenic MXU2 vector register.  Stored as two host-endian 64-bit halves,
++ * d[0] holding bytes 0..7 of the little-endian memory image (what LU1Q
++ * loads); the narrower views are accessed through the MXU2_H* macros of
++ * mxu2_helper.c / mxu2_translate.c so element n is the same on any host.
++ */
++typedef union MXU2Reg {
++    uint64_t d[2];
++    uint32_t w[4];
++    uint16_t h[8];
++    uint8_t  b[16];
++} MXU2Reg;
++
+ typedef union fpr_t fpr_t;
+ union fpr_t {
+     float64  fd;   /* ieee double precision */
+@@ -827,6 +840,12 @@ typedef struct CPUArchState {
+     target_ulong CP0_EBase;
+     target_ulong CP0_EBaseWG_rw_bitmask;
+ #define CP0EBase_WG 11
++    /*
++     * Lexra LX coprocessor registers (RLX4181): EStatus/ECause/IntVec.
++     * ECause bits 16..23 reflect LOPI input lines.
++     */
++    uint32_t CP0_LXReg[32];
++    qemu_irq lx_irq[8];
+     target_ulong CP0_CMGCRBase;
+ /*
+  * CP0 Register 16 (after Release 1)
+@@ -1103,7 +1122,7 @@ typedef struct CPUArchState {
+ #define EXCP_INST_NOTAVAIL 0x2 /* No valid instruction word for BadInstr */
+     uint32_t hflags;    /* CPU State */
+     /* TMASK defines different execution modes */
+-#define MIPS_HFLAG_TMASK  0x3F5807FF
++#define MIPS_HFLAG_TMASK  0x7F5807FF
+ #define MIPS_HFLAG_MODE   0x00007 /* execution modes                    */
+     /*
+      * The KSU flags must be the lowest bits in hflags. The flag order
+@@ -1161,6 +1180,7 @@ typedef struct CPUArchState {
+ #define MIPS_HFLAG_ELPA  0x4000000
+ #define MIPS_HFLAG_ITC_CACHE  0x8000000 /* CACHE instr. operates on ITC tag */
+ #define MIPS_HFLAG_ERL   0x10000000 /* error level flag */
++#define MIPS_HFLAG_CU2   0x40000000 /* Status.CU2 on a CPU with MXU2 */
+     target_ulong btarget;        /* Jump / branch target               */
+     target_ulong bcond;          /* Branch condition (if needed)       */
+ 
+@@ -1170,6 +1190,23 @@ typedef struct CPUArchState {
+     uint32_t CP0_TCStatus_rw_bitmask; /* Read/write bits in CP0_TCStatus */
+     uint64_t insn_flags; /* Supported instruction set */
+ 
++    /* Ingenic MXU2 (ASE_MXU2): 32 x 128-bit registers and MCSR ($31) */
++    struct {
++        MXU2Reg vr[32] QEMU_ALIGNED(16);
++        uint32_t mcsr;
++    } mxu2;
++
++    /*
++     * Ingenic XBurst2 MXU3 (ASE_MXU3): 32 x 512-bit vector registers
++     * (vpr0..31), 4 x 512-bit accumulators (vsr0..3), 32 scalar VWR
++     * registers and the MXU control/status register (mcs31), as
++     * little-endian byte lanes.  (See target/mips/tcg/mxu3_helper.c.)
++     */
++    uint64_t mxu3_vr[32][8];
++    uint64_t mxu3_acc[4][8];
++    uint32_t mxu3_vwr[32];
++    uint32_t mxu3_csr;
++
+     /* Fields up to this point are cleared by a CPU reset */
+     struct {} end_reset_fields;
+ 
+@@ -1211,6 +1248,32 @@ struct ArchCPU {
+ 
+     /* Properties */
+     bool is_big_endian;
++    /*
++     * Cache-as-RAM: while car_active, KSEG0 [0x80000000, +car_size) is
++     * the RAM at car_phys instead of DDR (the boot ROM loads the SPL into
++     * locked cache lines).  The first instruction fetch from KSEG0
++     * outside that window -- the jump to the next stage -- ends it.
++     */
++    uint32_t car_size;
++    uint64_t car_phys;
++    bool car_active;
++    /*
++     * Per-SoC overrides of a model's PRId and L1 cache size (one model,
++     * several dies); 0 keeps the model's.  l1_kib describes both L1
++     * caches as 8-way with 32-byte lines.
++     */
++    uint32_t prid;
++    uint32_t l1_kib;
++    /* Config2 as a die reports it (its L2 cache); 0 keeps the model's */
++    uint32_t config2;
++    /*
++     * tlbwr keeps the entry it replaces as a hidden "shadow" translation,
++     * which saves QEMU TLB flushes as long as the guest drops mappings
++     * only through tlbp/tlbwi/tlbinv(f).  false turns that off: a guest
++     * whose TLB is replaced underneath it then sees exactly what a real
++     * TLB holds.
++     */
++    bool tlb_shadow;
+ };
+ 
+ /**
+@@ -1328,6 +1391,15 @@ static inline bool ase_msa_available(CPUMIPSState *env)
+     return env->CP0_Config3 & (1 << CP0C3_MSAP);
+ }
+ 
++/* Ingenic XBurst2 MXU3 is present when the CPU model sets ASE_MXU3 in
++ * insn_flags and advertises Coprocessor 2 in Config1.C2 -- what the
++ * T40/T41 kernel's cpu-probe checks. */
++static inline bool ase_mxu3_available(CPUMIPSState *env)
++{
++    return (env->insn_flags & ASE_MXU3) &&
++           (env->CP0_Config1 & (1 << CP0C1_C2));
++}
++
+ /* Check presence of Loongson CSR instructions */
+ static inline bool ase_lcsr_available(CPUMIPSState *env)
+ {
+@@ -1361,6 +1433,7 @@ void cpu_mips_soft_irq(CPUMIPSState *env, int irq, int level);
+ void cpu_mips_irq_init_cpu(MIPSCPU *cpu);
+ void cpu_mips_clock_init(MIPSCPU *cpu);
+ 
++void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu);
+ #endif /* !CONFIG_USER_ONLY */
+ 
+ /* helper.c */
