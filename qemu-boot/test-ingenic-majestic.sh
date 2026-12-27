@@ -315,6 +315,7 @@ QPID=
 # the last run's, and the checks would read its "Ingenic SDK started" and
 # go on against a camera still booting.
 rm -f "$WORK"/console.*.log
+rm -rf "$WORK/failed"
 # With --audio the speaker plays into a wav. QEMU writes its header only at
 # exit, so the checks read the samples after the 44-byte header themselves.
 AUDIODEV=
@@ -380,21 +381,37 @@ check() {       # check DESCRIPTION COMMAND...
     if "$@"; then echo "  PASS: $what"; else echo "  FAIL: $what"; fail=1; fi
 }
 URL=rtsp://root:12345@127.0.0.1:$RTSP
+NFAILED=0
 # decodes STREAM: 50 pictures by ffmpeg's own count, ffmpeg exiting 0 and
 # saying nothing at error level (bar the RTP timestamps it complains about
 # on any live stream).  The video track only: -frames:v ends the video, and
-# with the microphone's track live too ffmpeg would read it until killed
+# with the microphone's track live too ffmpeg would read it until killed.
+# The stream is recorded first, from the first packet the camera sends
+# (-copyinkf), and the recording is what gets decoded: a failure leaves the
+# very bytes that failed in $WORK/failed, with ffmpeg's messages.  It is 100
+# packets long because the camera may start it inside a group of pictures,
+# and H.264 packets before the first keyframe decode to nothing, silently
 decodes() {
-    local out rc=0 n err
-    out=$(timeout -k 10 180 ffmpeg -nostdin -v error -progress pipe:1 \
+    local out="" rc=0 n err cap=$WORK/stream.nut
+    rm -f "$cap"
+    timeout -k 10 300 ffmpeg -nostdin -v error \
         -rtsp_transport tcp -allowed_media_types video -i "$URL/$1" \
-        -frames:v 50 -f null - \
-        2>"$WORK/ffmpeg.err") || rc=$?
+        -map 0:v:0 -c copy -copyinkf -frames:v 100 -f nut -y "$cap" \
+        2>"$WORK/ffmpeg.err" || rc=$?
+    if [ "$rc" = 0 ]; then
+        out=$(timeout -k 10 180 ffmpeg -nostdin -v error -progress pipe:1 \
+            -i "$cap" -f null - 2>>"$WORK/ffmpeg.err") || rc=$?
+    fi
     n=$(printf '%s\n' "$out" | sed -n 's/^frame=//p' | tail -1)
     err=$(grep -v 'non monotonically increasing dts' "$WORK/ffmpeg.err" || true)
     [ -z "$err" ] || echo "$err" | head -3
     if [ "$rc" != 0 ] || [ -n "$err" ] || [ "${n:-0}" -lt 50 ]; then
         echo "    ($1: ffmpeg exit $rc, ${n:-0} pictures)"
+        mkdir -p "$WORK/failed"
+        NFAILED=$((NFAILED + 1))
+        cp "$WORK/ffmpeg.err" "$WORK/failed/$NFAILED-$1.err"
+        [ ! -e "$cap" ] || cp "$cap" "$WORK/failed/$NFAILED-$1.nut"
+        echo "    (recorded in $WORK/failed/$NFAILED-$1.nut)"
         return 1
     fi
 }
