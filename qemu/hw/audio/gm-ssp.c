@@ -33,9 +33,24 @@
  * Capture is a tone ("tone-hz", 0 for silence) fed into the RX FIFO;
  * playback drains the TX FIFO to the machine's audiodev, if it has one.
  * The model keeps more than 16 samples behind the FIFO, so emulation
- * jitter never overruns it: overrun and underrun -- which make the driver
- * tear the stream down -- are never raised.  The codec's other registers
- * (gains, power, mutes) hold what is written.
+ * jitter never overruns it, and playback time that found the TX FIFO empty
+ * is owed and caught up as the DMA refills it: overrun and underrun, which
+ * make the driver tear the stream down, are never raised.
+ *
+ * Of the codec's other registers (adda308_i2s_reset() writes them all):
+ *   reg4 bit 29    the codec's clocks: clear, SSP0 gets no bit clock and
+ *                  neither captures nor plays (measured on a GM8135S,
+ *                  OpenIPC/firmware#3348).  adda308.ko only ever preserves
+ *                  it, so it is taken to be set at reset
+ *   reg1 [11:6]    the microphone's analog gain, dB + 27 (LIV), and [24:18]
+ *                  its digital gain, dB + 97 (LADV); the tone is what the
+ *                  driver's defaults, +15 and 0 dB, give
+ *   reg3 [6:0]     the output's digital gain, dB + 97 (LDAV), 97 at reset
+ *   reg4 bit 0     speaker (1) or line output; reg0 bit 27 switches the
+ *                  speaker's off.  adda308_i2s_reset() leaves it off, and so
+ *                  does every write to /proc/adda308; audio_drv.ko switches
+ *                  it on at every start of playback
+ * The rest hold what is written.
  *
  * The GM8126's FTSSP010 is an older one ("gm8126"): CTRL2 bit 0 alone runs
  * both directions, the thresholds are INTRCTRL [11:8] / [15:12], and the
@@ -90,6 +105,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmSspState, GM_SSP)
 #define CTRL2_RXEN          (1u << 7)
 #define CTRL2_TXEN          (1u << 8)
 #define CTRL2_PULSES        (CTRL2_RXFCLR | CTRL2_TXFCLR | CTRL2_RESET)
+#define ADDA0_SPK_OFF       (1u << 27)
+#define ADDA4_SPEAKER       (1u << 0)
+#define ADDA4_CLOCKS        (1u << 29)
+#define ADDA_LIV_0DB        27
+#define ADDA_LIV_DEFAULT    (ADDA_LIV_0DB + 15)
+#define ADDA_DIG_0DB        97
+
 #define ICR_RXDMA           (1u << 4)
 #define ICR_TXDMA           (1u << 5)
 
@@ -117,6 +139,7 @@ struct GmSspState {
     GmSspFifo rx, tx;
     int64_t last_ns;
     uint64_t rx_frac, tx_frac;  /* sample time carried over, ns * rate */
+    uint32_t tx_owed;           /* samples whose time passed with no data */
     uint64_t phase;             /* tone samples produced */
 
     int16_t out[GM_SSP_OUT_RING];
@@ -176,6 +199,37 @@ static bool gm_ssp_rx_on(GmSspState *s)
 static bool gm_ssp_tx_on(GmSspState *s)
 {
     return s->ctrl2 & (s->gm8126 ? CTRL2_EN : CTRL2_TXEN);
+}
+
+/* SSP0 runs on the codec's clocks */
+static bool gm_ssp_clocked(GmSspState *s)
+{
+    return !s->has_adda || (s->adda[4] & ADDA4_CLOCKS);
+}
+
+static double gm_ssp_rx_gain(GmSspState *s)
+{
+    if (!s->has_adda) {
+        return 1;
+    }
+    return pow(10, ((int)extract32(s->adda[1], 6, 6) - ADDA_LIV_DEFAULT +
+                    (int)extract32(s->adda[1], 18, 7) - ADDA_DIG_0DB) / 20.0);
+}
+
+static double gm_ssp_tx_gain(GmSspState *s)
+{
+    if (!s->has_adda) {
+        return 1;
+    }
+    if ((s->adda[4] & ADDA4_SPEAKER) && (s->adda[0] & ADDA0_SPK_OFF)) {
+        return 0;
+    }
+    return pow(10, ((int)extract32(s->adda[3], 0, 7) - ADDA_DIG_0DB) / 20.0);
+}
+
+static int16_t gm_ssp_scale(double v)
+{
+    return MAX(MIN(v, 32767), -32768);
 }
 
 static int gm_ssp_channels(GmSspState *s)
@@ -281,6 +335,27 @@ static uint32_t gm_ssp_samples(uint64_t *frac, int64_t dt, uint32_t rate,
     return n * ch;
 }
 
+/*
+ * Play what the time passed so far has asked for.  The FIFO is 2 ms deep at
+ * 8 kHz and this timer runs late on a busy host, so time that found the FIFO
+ * empty is owed, up to 100 ms, and taken as the DMA refills it: silicon's
+ * clock is never late, and dropping the time made the speaker slow instead.
+ */
+static void gm_ssp_play(GmSspState *s)
+{
+    const double gain = gm_ssp_tx_gain(s);
+
+    while (s->tx_owed && s->tx.count) {
+        const int16_t v = gm_ssp_scale(gm_ssp_pop(&s->tx) * gain);
+
+        s->tx_owed--;
+        if (s->vout && s->out_count < GM_SSP_OUT_RING) {
+            s->out[(s->out_head + s->out_count) % GM_SSP_OUT_RING] = v;
+            s->out_count++;
+        }
+    }
+}
+
 static void gm_ssp_advance(GmSspState *s)
 {
     const int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -289,31 +364,31 @@ static void gm_ssp_advance(GmSspState *s)
     uint32_t n;
 
     s->last_ns = now;
-    if (dt <= 0) {
+    if (dt <= 0 || !gm_ssp_clocked(s)) {
         return;
     }
     if (gm_ssp_rx_on(s)) {
         const uint32_t rate = gm_ssp_rx_rate(s);
+        const double gain = gm_ssp_rx_gain(s);
 
         n = gm_ssp_samples(&s->rx_frac, dt, rate, ch);
         while (n--) {
             const double t = (double)(s->phase++ / ch) / rate;
             const int16_t v = s->tone_hz ?
-                (int16_t)(8000 * sin(2 * M_PI * s->tone_hz * t)) : 0;
+                gm_ssp_scale(8000 * gain * sin(2 * M_PI * s->tone_hz * t)) :
+                0;
 
             gm_ssp_push(&s->rx, v, GM_SSP_RING);
         }
     }
     if (gm_ssp_tx_on(s)) {
-        n = gm_ssp_samples(&s->tx_frac, dt, gm_ssp_tx_rate(s), ch);
-        while (n-- && s->tx.count) {
-            const int16_t v = gm_ssp_pop(&s->tx);
+        const uint32_t rate = gm_ssp_tx_rate(s);
 
-            if (s->vout && s->out_count < GM_SSP_OUT_RING) {
-                s->out[(s->out_head + s->out_count) % GM_SSP_OUT_RING] = v;
-                s->out_count++;
-            }
-        }
+        n = gm_ssp_samples(&s->tx_frac, dt, rate, ch);
+        s->tx_owed = MIN(s->tx_owed + n, rate * ch / 10);
+        gm_ssp_play(s);
+    } else {
+        s->tx_owed = 0;
     }
     gm_ssp_update(s);
 }
@@ -399,6 +474,9 @@ static void gm_ssp_write(void *opaque, hwaddr off, uint64_t val,
         break;
     case R_DATA:
         gm_ssp_push(&s->tx, val, GM_SSP_FIFO);
+        if (gm_ssp_tx_on(s)) {
+            gm_ssp_play(s);
+        }
         break;
     default:
         qemu_log_mask(LOG_UNIMP, "%s: write 0x%" HWADDR_PRIx "\n", __func__,
@@ -454,9 +532,13 @@ static void gm_ssp_reset(DeviceState *dev)
     timer_del(s->timer);
     s->ctrl0 = s->ctrl1 = s->ctrl2 = s->intrctrl = 0;
     memset(s->adda, 0, sizeof(s->adda));
+    s->adda[1] = (ADDA_LIV_DEFAULT << 6) | (ADDA_DIG_0DB << 18);
+    s->adda[3] = ADDA_DIG_0DB;
+    s->adda[4] = ADDA4_CLOCKS;
     s->rx.head = s->rx.count = 0;
     s->tx.head = s->tx.count = 0;
     s->rx_frac = s->tx_frac = s->phase = 0;
+    s->tx_owed = 0;
     s->out_head = s->out_count = 0;
     s->last_ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
     gm_ssp_voice(s);

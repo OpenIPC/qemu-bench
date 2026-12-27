@@ -28,6 +28,10 @@
  * -- unless the path control byte's bit 7 blocks the DMA -- then writes
  * the status slot (ready, frame mode, the frame count; DMA write done) and
  * sets the channel's LL done bit (0x55B0, the cascade's 0x55B4 bit 0).
+ * The channel's +0x08 bits 28 / 29 turn the picture over left to right /
+ * top to bottom (vcap_dev_set_ch_flip(); a running channel gets them in its
+ * tables' UPDATE commands), after the scaler and before the target crop:
+ * inferred, as no user of it crops.
  * The picture is drawn to the scaler output size (+0x10 + 4p), so every
  * path shows the same scene.  Once the ISP measures the scene in front of
  * the camera (hisi-scene, the "scene" link; gm-isp publishes each frame's
@@ -98,6 +102,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(GmVcapState, GM_VCAP)
 #define CTRL1_FIRE          (1u << 28)
 #define CTRL1_CAP_EN        (1u << 31)
 
+#define CH_SUBCH            0x08
+#define SUBCH_H_FLIP        (1u << 28)
+#define SUBCH_V_FLIP        (1u << 29)
+
 #define STS_DMA_DISABLED    ((1u << 2) | (1u << 10))
 
 /* status registers that clear by writing back, with masks 0x80 below */
@@ -142,10 +150,16 @@ static void gm_vcap_update(GmVcapState *s)
  */
 #define GM_VCAP_SCENE_MAX   2048
 
+/* where the picture's sample v of n comes from */
+static int gm_vcap_flip(int v, int n, bool flip)
+{
+    return flip ? n - 1 - v : v;
+}
+
 /* the scene as the ISP renders it, UYVY, the frame number on top */
 static void gm_vcap_paint_scene(GmVcapState *s, hwaddr dst, int w, int h,
                                 int x0, int y0, int sw, int sh,
-                                uint32_t gap, uint8_t *line)
+                                uint32_t gap, uint8_t *line, uint32_t flip)
 {
     const int gw = MIN(sw, GM_VCAP_SCENE_MAX), gh = MIN(sh, GM_VCAP_SCENE_MAX);
     const float *grid = hisi_scene_grid(s->scene, gw, gh);
@@ -156,19 +170,23 @@ static void gm_vcap_paint_scene(GmVcapState *s, hwaddr dst, int w, int h,
     int x, y;
 
     for (y = 0; y < h; y++) {
-        if (y0 + y < sh / 12) {
+        const int py = gm_vcap_flip(y0 + y, sh, flip & SUBCH_V_FLIP);
+
+        if (py < sh / 12) {
             for (x = 0; x < w; x++) {
-                yl[x] = (s->frames >> (15 - MIN((x0 + x) / sq, 15))) & 1 ?
+                const int px = gm_vcap_flip(x0 + x, sw, flip & SUBCH_H_FLIP);
+
+                yl[x] = (s->frames >> (15 - MIN(px / sq, 15))) & 1 ?
                         235 : 16;
             }
             memset(vu, 128, w);
         } else {
-            const float *g = grid + (size_t)((int64_t)(y0 + y) * gh / sh) *
-                                    gw * 3;
+            const float *g = grid + (size_t)((int64_t)py * gh / sh) * gw * 3;
 
             for (x = 0; x < w; x++) {
-                memcpy(&row[x * 3],
-                       &g[(int64_t)(x0 + x) * gw / sw * 3],
+                const int px = gm_vcap_flip(x0 + x, sw, flip & SUBCH_H_FLIP);
+
+                memcpy(&row[x * 3], &g[(int64_t)px * gw / sw * 3],
                        3 * sizeof(float));
             }
             hisi_scene_display_row(s->scene, row, w, yl, vu);
@@ -192,6 +210,7 @@ static void gm_vcap_paint(GmVcapState *s, uint32_t base, int p)
     const uint32_t ty = s->regs[(base + 0x164 + 8 * p) / 4];
     const uint32_t sd = s->regs[(base + 0x10 + 4 * p) / 4];
     const hwaddr dst = s->regs[(base + 0x198 + 8 * p) / 4] & ~7u;
+    const uint32_t flip = s->regs[(base + CH_SUBCH) / 4];
     const uint32_t gap = extract32(s->regs[(base + 0x19C + 8 * p) / 4], 0, 13);
     const int x0 = extract32(tx, 0, 13), x1 = extract32(tx, 16, 13);
     const int y0 = extract32(ty, 0, 13), y1 = extract32(ty, 16, 13);
@@ -215,17 +234,21 @@ static void gm_vcap_paint(GmVcapState *s, uint32_t base, int p)
     }
     line = g_malloc(w * 2);
     if (s->scene && hisi_scene_frame_seq(s->scene) != s->scene_seq) {
-        gm_vcap_paint_scene(s, dst, w, h, x0, y0, sw, sh, gap, line);
+        gm_vcap_paint_scene(s, dst, w, h, x0, y0, sw, sh, gap, line,
+                            flip);
         return;
     }
     for (y = 0; y < h; y++) {
-        const int py = (int64_t)(y0 + y) * PAT_H / sh;
+        const int py = (int64_t)gm_vcap_flip(y0 + y, sh, flip & SUBCH_V_FLIP) *
+                       PAT_H / sh;
 
         for (x = 0; x < w; x += 2) {
+            const int xa = gm_vcap_flip(x0 + x, sw, flip & SUBCH_H_FLIP);
+            const int xb = gm_vcap_flip(x0 + x + 1, sw, flip & SUBCH_H_FLIP);
             uint8_t a[3], b[3];
 
-            gm_vcap_pixel((int64_t)(x0 + x) * PAT_W / sw, py, dot_x, a);
-            gm_vcap_pixel((int64_t)(x0 + x + 1) * PAT_W / sw, py, dot_x, b);
+            gm_vcap_pixel((int64_t)xa * PAT_W / sw, py, dot_x, a);
+            gm_vcap_pixel((int64_t)xb * PAT_W / sw, py, dot_x, b);
             line[x * 2 + 0] = (a[1] + b[1]) / 2;       /* UYVY */
             line[x * 2 + 1] = a[0];
             line[x * 2 + 2] = (a[2] + b[2]) / 2;
