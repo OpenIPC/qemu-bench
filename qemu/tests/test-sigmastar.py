@@ -2881,7 +2881,20 @@ def test_ssc385(qemu, tmp):
                   (0xF64, 64 << 16), (0xF68, 64), (0xF70, small),
                   (0xF78, small + 0x400), (0xF80, 0x400), (0xF84, 0x200),
                   (0xFC4, 128 | 128 << 16)))
+        # At start the ring holds the firmware's parameters, and the firmware
+        # answers with the default rate control the driver gives a channel
+        rc = 0x4C0000
+        for off, v in ((0, 0xF1F2F3FA), (0x1E8, 0x1900), (0x1F8, rc)):
+            qt.writel(DRAM + ring + off, v)
         qt.writel(ctrl + 0x04, ring)
+        for name, at, codec in (('H.264', rc, 2), ('H.265', rc + 0xC80, 1)):
+            check('VENC: %s default rate control: codec, VBR change '
+                  'position, QP bounds' % name,
+                  (qt.readb(DRAM + at + 0xA05), qt.readb(DRAM + at + 0xFA),
+                   qt.readl(DRAM + at + 0x120), qt.readl(DRAM + at + 0x124)),
+                  (codec, 80, 12, 48))
+        for off in (0, 0x1E8, 0x1F8):           # the stream, then nothing
+            qt.writel(DRAM + ring + off, 1 if off == 0 else 0)
         qt.writel(ctrl + 0x04, 2)
         for _ in range(4):
             qt.step(6000000)
@@ -2912,6 +2925,30 @@ def test_ssc385(qemu, tmp):
             check('VENC: stream %d %s' % (n, 'has no overlay of the other'
                                           if n else 'has its overlay'),
                   at(24, 24) > 200, n == 0)
+
+        # The firmware counts the GOP: the driver only says how long it is,
+        # and learns each picture's type and the next one's from the result
+        bs, ct, at0 = 0x4D0000, 0x4E0000, DRAM + ring + 7 * 0x1B40 + 4 * 0x180
+        qt.writel(DRAM + ct, bs)
+        qt.writel(DRAM + ct + 8, 0x10000)
+        qt.writel(DRAM + ct + 0x40, 0)
+        kinds = []
+        for n, force in enumerate((0, 0, 0, 0, 1, 0)):
+            idx = 2 + n
+            entry(idx % 6, ((0x00, 2 | force << 24), (0x10, 8), (0x4C, 64),
+                            (0x58, small), (0x64, 64), (0x70, small + 0x400),
+                            (0xD0, ct), (0x19C, 2), (0xFC4, 64 | 64 << 16),
+                            (0x1014, 3)))
+            qt.writel(ctrl + 0x04, idx + 1)
+            qt.step(6000000)
+            first = b64read(qt, qt.readl(at0 + 0x10) + DRAM, 8)
+            nal = first[first.index(b'\0\0\1') + 3] >> 1 & 0x3F
+            kinds.append((nal in (19, 20, 32), qt.readl(at0 + 0x94),
+                          qt.readl(at0 + 0x98), qt.readw(at0 + 0x0C)))
+        i, p = (True, 0, 2, 0), lambda k, last: (False, 2, 0 if last else 2, k)
+        check('VENC: a GOP of 3, and an I picture on request (IDR, type, '
+              'next, place)', kinds,
+              [i, p(1, False), p(2, True), i, i, p(1, False)])
     finally:
         qt.close()
 

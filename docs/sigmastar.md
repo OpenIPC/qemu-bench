@@ -347,6 +347,16 @@ differences, from the vendor modules' sources and the stock cameras below:
   command is queued before the one that feeds it.
 - **The firmware's state**, ctrl+0x14: the host writes 4 (end) or 6 (suspend)
   and waits for 5 or `0xF7`.
+- **The firmware's defaults.** While it starts, the firmware fills a buffer the
+  driver names (descriptor at ring +0x1E8) with its default rate control, and
+  `mi_venc` gives that to a new channel. Left at zero, they fail the
+  driver's own check when a VBR channel's parameters are set ("Vbr err advance
+  param ... changPos 0"), and majestic stopped there. The model writes
+  the values of firmware 3.1.5-20251119, read by running it.
+- **The GOP is the firmware's.** The driver gives its length (+0x1014) and may
+  force an I picture (+0x03). The result says what each picture was (+0x94, 0
+  for an IDR) and what the next will be (+0x98). A player that joins later
+  waits for the next IDR.
 - **Overlays** (`sstar-gop`, `ifliegen`): one plane for the scaler at bank
   `0x1281`, one for JPEG at `0x1235`, and for the encoder a list of register
   values with each command (entry +0x118, bytes +0x12C). The encoder's list and
@@ -381,6 +391,11 @@ qemu-system-arm -M ssc385d,flash-file=cam.bin -icount shift=2,sleep=off \
   2560x1440 mode is HTS 1388 x VTS 1728 at 30 fps, so 72 MHz.
 - **SC535HAI.** ID `0xCE78`. The driver reads `0x8037` before its mode table
   and gives up unless it is 0. HTS 1500 x VTS 2000 at 30 fps, 90 MHz.
+
+OpenIPC's own image for the OS03A10 board (OpenIPC/firmware release
+`test-ssc385d-3383-1`, the full 16 MB one) runs on `ssc385d` too: majestic
+streams 2560x1440 H.265 over RTSP and serves `/image.jpg` once root has a
+password.
 
 ## infinity6 dies
 
