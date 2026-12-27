@@ -78,16 +78,49 @@ static void rts3903_init(MachineState *machine)
     }
 
     if (kernel_filename) {
-        /*
-         * WIP: load uImage/ELF once RLX4181 CPU + memory map are confirmed.
-         * Stock boot: sf read ${loadaddr} 0x050000 0x1B0000; bootm
-         * (uImage load/entry 0x804bfc10, uncompressed).
-         */
+        uint64_t entry = 0;
+        ssize_t ksize;
         if (!kernel_cmdline || !*kernel_cmdline) {
             kernel_cmdline = rts3903_bootargs;
         }
-        error_report("rts3903: kernel loading not implemented yet (image=%s)",
-                     kernel_filename);
+        /*
+         * WIP loader: RTS3903 stock uImage is uncompressed, load=entry=0x804bfc10.
+         * For now load the full image file at phys(load) and set PC=entry.
+         * TODO: parse uImage header properly and strip 64-byte header.
+         */
+        {
+            g_autofree uint8_t *buf = NULL;
+            gsize len = 0;
+            if (g_file_get_contents(kernel_filename, (gchar **)&buf, &len, NULL)) {
+                hwaddr paddr = 0x004bfc10; /* KSEG0 0x804bfc10 */
+                if (len > 64 && buf[0] == 0x27 && buf[1] == 0x05 && buf[2] == 0x19 && buf[3] == 0x56) {
+                    uint32_t ih_load = ((uint32_t)buf[16] << 24) | ((uint32_t)buf[17] << 16) | ((uint32_t)buf[18] << 8) | buf[19];
+                    uint32_t ih_ep   = ((uint32_t)buf[20] << 24) | ((uint32_t)buf[21] << 16) | ((uint32_t)buf[22] << 8) | buf[23];
+                    uint32_t ih_size = ((uint32_t)buf[12] << 24) | ((uint32_t)buf[13] << 16) | ((uint32_t)buf[14] << 8) | buf[15];
+                    paddr = ih_load & 0x1fffffff; /* KSEG0/KSEG1 -> phys */
+                    entry = ih_ep;
+                    rom_add_blob_fixed("kernel", buf + 64, ih_size, paddr);
+                    ksize = ih_size;
+                    error_report("rts3903: loaded uImage payload size=0x%x load=0x%08x entry=0x%08x",
+                                 ih_size, ih_load, ih_ep);
+                } else {
+                    entry = 0x804bfc10;
+                    rom_add_blob_fixed("kernel", buf, len, paddr);
+                    ksize = len;
+                    error_report("rts3903: loaded raw kernel size=%zd at 0x%08x entry=0x%08x",
+                                 ksize, (uint32_t)paddr, (uint32_t)entry);
+                }
+            } else {
+                ksize = -1;
+            }
+        }
+        if (ksize > 0) {
+            MIPSCPU *mcpu = MIPS_CPU(cpu);
+            mcpu->env.active_tc.PC = entry;
+            /* WIP: set a0-a3/bootargs like U-Boot bootm would. */
+        } else {
+            error_report("rts3903: failed to load kernel %s", kernel_filename);
+        }
     }
 }
 
