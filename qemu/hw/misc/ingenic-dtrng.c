@@ -95,6 +95,11 @@ static uint64_t ingenic_dtrng_read(void *opaque, hwaddr off, unsigned size)
         }
         return v;
     case R_STAT:
+        /* a busy host may run the timer later than a guest's timeout */
+        if (timer_expired(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+            timer_del(s->timer);
+            dtrng_ready(s);
+        }
         return s->ready;
     }
     return 0;
