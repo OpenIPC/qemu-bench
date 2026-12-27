@@ -41,6 +41,12 @@
  * so with "done-via-arc" a frame done pulses "arc-done" and leaves the
  * mailbox's bit 0 alone; the boot and ping answers stay in the mailbox.
  *
+ * Molchip's FY01 (hw/arm/molchip.c) has the same block under another
+ * memory map: "fw-size" and "job-offset" say where the job is, "linear"
+ * that its input's pitch is the coded width, there being no F+0x1E8, and
+ * that a compressed input with a chroma plane of its own is NV12
+ * (hw/misc/mc-media.h).  Its driver does not look at the NAL table.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -66,10 +72,10 @@
 #define TYPE_FH_V200_VEU "fh-v200-veu"
 OBJECT_DECLARE_SIMPLE_TYPE(FhV200VeuState, FH_V200_VEU)
 
-#define FW_SIZE         0x8000
-#define F_OFF           0x7500
+#define FW_SIZE         0x8000  /* "fw-size" */
+#define F_OFF           0x7500  /* "job-offset" */
 #define F_SIZE          0x3C0
-#define NALTAB_OFF      0x7B00
+#define NALTAB_OFF      0x600   /* from the job */
 
 #define MB_STATUS       0x00
 #define MB_SET          0x04
@@ -109,6 +115,8 @@ struct FhV200VeuState {
     qemu_irq irq;
     qemu_irq arc_done;
     bool done_via_arc;
+    bool linear;
+    uint32_t fw_size, job_off;
     QEMUTimer boot_timer, job_timer;
     uint32_t mb[0x40 / 4];
     uint32_t topr[0x100 / 4];
@@ -145,7 +153,7 @@ static void veu_done(FhV200VeuState *s)
 
 static uint8_t *veu_f(FhV200VeuState *s)
 {
-    return (uint8_t *)memory_region_get_ram_ptr(&s->fw) + F_OFF;
+    return (uint8_t *)memory_region_get_ram_ptr(&s->fw) + s->job_off;
 }
 
 static void veu_chan_free(VeuChan *c)
@@ -191,12 +199,12 @@ static void veu_input(FhV200VeuState *s, const uint8_t *F, int w, int h,
     const hwaddr ya = base + ((hwaddr)(ldl_le_p(F + 0x174) & 0x3FFFFF) << 10);
     const hwaddr ca = base + ((hwaddr)(ldl_le_p(F + 0x178) & 0x3FFFFF) << 10);
     const uint32_t fmt = ldl_le_p(F + 0x100);
-    const int sw = MAX(lduw_le_p(F + 0x1E8) * 16, 16);
+    const int sw = s->linear ? w : MAX(lduw_le_p(F + 0x1E8) * 16, 16);
     int r, x;
 
-    if (fmt & 1) {
+    if ((fmt & 1) && (!s->linear || ya == ca)) {
         const unsigned t2 = extract32(fmt, 2, 2), t3 = extract32(fmt, 4, 3);
-        const unsigned unit = t3 == 2 ? 256 : t2 ? 224 : 192;
+        const unsigned unit = t3 == 2 || t2 == 2 ? 256 : t2 ? 224 : 192;
         const int aw = ROUND_UP(sw, 64), ah = ROUND_UP(h, 4);
         const unsigned stride = fh_tile_stride(unit, sw);
         g_autofree uint8_t *ty = g_malloc((size_t)aw * ah);
@@ -329,7 +337,7 @@ static void veu_job(void *opaque)
 {
     FhV200VeuState *s = opaque;
     uint8_t *F = veu_f(s);
-    uint8_t *tab = (uint8_t *)memory_region_get_ram_ptr(&s->fw) + NALTAB_OFF;
+    uint8_t *tab = F + NALTAB_OFF;
     const bool h265 = !(F[0x50] & 2), idr = extract32(F[0x50], 4, 2) == 2;
     const int qp = F[0x51] & 0x3F;
     const int w = ((lduw_le_p(F + 0x40) & 0xFFF) + 1) & ~15;
@@ -627,8 +635,14 @@ static void fh_v200_veu_realize(DeviceState *dev, Error **errp)
     FhV200VeuState *s = FH_V200_VEU(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
+    if (s->fw_size < NALTAB_OFF + 8 ||
+        s->job_off > s->fw_size - NALTAB_OFF - 8) {
+        error_setg(errp, "fh-v200-veu: job at 0x%x of 0x%x", s->job_off,
+                   s->fw_size);
+        return;
+    }
     if (!memory_region_init_ram(&s->fw, OBJECT(dev), "fh-v200-veu.fw",
-                                FW_SIZE, errp)) {
+                                s->fw_size, errp)) {
         return;
     }
     /* appended to: a reboot the guest asks for is the same run.  A path
@@ -699,6 +713,9 @@ static const Property fh_v200_veu_props[] = {
     DEFINE_PROP_STRING("job-log", FhV200VeuState, job_log),
     /* a frame done goes to "arc-done", not the mailbox (FT-C203) */
     DEFINE_PROP_BOOL("done-via-arc", FhV200VeuState, done_via_arc, false),
+    DEFINE_PROP_UINT32("fw-size", FhV200VeuState, fw_size, FW_SIZE),
+    DEFINE_PROP_UINT32("job-offset", FhV200VeuState, job_off, F_OFF),
+    DEFINE_PROP_BOOL("linear", FhV200VeuState, linear, false),
     /* the bus it reads its pictures through, when not the system's
      * (FT-C203's loop window, hw/arm/fullhan.c); the stream is DDR's */
     DEFINE_PROP_LINK("media-bus", FhV200VeuState, media_bus,

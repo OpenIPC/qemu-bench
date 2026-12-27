@@ -116,6 +116,11 @@ for f in $(cd qemu && find hw include -name 'aw-*' 2>/dev/null); do
     cp "qemu/$f" "$QEMU_DIR/$f"
 done
 cp qemu/hw/arm/fullhan.c            "$QEMU_DIR/hw/arm/"
+cp qemu/hw/arm/molchip.c            "$QEMU_DIR/hw/arm/"
+for f in $(cd qemu && find hw include -name 'mc-*' 2>/dev/null); do
+    mkdir -p "$QEMU_DIR/$(dirname "$f")"
+    cp "qemu/$f" "$QEMU_DIR/$f"
+done
 for f in $(cd qemu && find hw include -name 'fh-*' 2>/dev/null); do
     cp "qemu/$f" "$QEMU_DIR/$f"
 done
@@ -1900,6 +1905,73 @@ for b in jpeg-enc.c hantro-h264.c; do
         echo "  hw/misc/meson.build: added $b for FULLHAN"
     fi
 done
+
+# Molchip (hw/arm/molchip.c): FY01 / FY10P DVR and NVR SoCs.  Its own
+# devices are the hw/*/mc-*.c files.  The UART, AES engine and eFuse are
+# Fullhan's (fh-*.c), so it needs FULLHAN; the Ethernet is axera-eqos.c and
+# the I2C dw-i2c.c.
+if ! grep -q "^config MOLCHIP$" "$QEMU_DIR/hw/arm/Kconfig"; then
+    cat >> "$QEMU_DIR/hw/arm/Kconfig" <<'KCONFIG'
+
+config MOLCHIP
+    bool
+    default y
+    depends on TCG && ARM && FULLHAN
+    select UNIMP
+    select PTIMER
+    select A15MPCORE
+    select SSI
+    select SSI_M25P80
+    select HISI_I2C
+    select AHCI_SYSBUS
+    select USB_DWC2
+    select EDID
+KCONFIG
+    echo "  hw/arm/Kconfig: added MOLCHIP"
+fi
+# mc-vdu and mc-vdu2 decode with libavcodec when it is there (pkg-config)
+if ! grep -q MC_VDU_LIBAVCODEC "$QEMU_DIR/hw/misc/meson.build"; then
+    cat >> "$QEMU_DIR/hw/misc/meson.build" <<'EOF'
+mc_avcodec = dependency('libavcodec', version: '>=58', required: false)
+mc_avutil = dependency('libavutil', version: '>=56', required: false)
+if mc_avcodec.found() and mc_avutil.found()
+  system_ss.add(when: 'CONFIG_MOLCHIP', if_true: [files('mc-vdu.c',
+    'mc-vdu2.c'), mc_avcodec, mc_avutil,
+    declare_dependency(compile_args: '-DMC_VDU_LIBAVCODEC')])
+else
+  system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('mc-vdu.c', 'mc-vdu2.c'))
+endif
+EOF
+    echo "  hw/misc/meson.build: added mc-vdu.c, mc-vdu2.c"
+fi
+for f in $(cd qemu && find hw -name 'mc-*.c' 2>/dev/null); do
+    d=$(dirname "$f"); b=$(basename "$f")
+    if ! grep -q "'$b'" "$QEMU_DIR/$d/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('$b'))" \
+            >> "$QEMU_DIR/$d/meson.build"
+        echo "  $d/meson.build: added $b"
+    fi
+done
+# the shared JPEG codec behind mc-jpeg
+for b in jpeg-enc.c jpeg-dec.c; do
+    if ! grep -q "CONFIG_MOLCHIP', if_true: files('$b')" \
+            "$QEMU_DIR/hw/misc/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('$b'))" \
+            >> "$QEMU_DIR/hw/misc/meson.build"
+        echo "  hw/misc/meson.build: added $b for MOLCHIP"
+    fi
+done
+if ! grep -q "CONFIG_MOLCHIP', if_true: files('axera-eqos.c')" \
+        "$QEMU_DIR/hw/net/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('axera-eqos.c'))" \
+        >> "$QEMU_DIR/hw/net/meson.build"
+    echo "  hw/net/meson.build: axera-eqos.c for MOLCHIP too"
+fi
+if ! grep -q "'molchip.c'" "$QEMU_DIR/hw/arm/meson.build"; then
+    echo "arm_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('molchip.c'))" \
+        >> "$QEMU_DIR/hw/arm/meson.build"
+    echo "  hw/arm/meson.build: added molchip.c"
+fi
 
 # Grain Media (hw/arm/grainmedia.c): FA626TE camera SoCs with Faraday
 # peripherals.  Its own devices are the hw/*/gm-*.c files, each built

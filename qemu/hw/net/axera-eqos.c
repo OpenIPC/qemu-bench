@@ -66,6 +66,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraEqosState, AXERA_EQOS)
 
 /* channel 0, relative to DMA_CH0 */
 #define CH_CR               0x00
+/*
+ * The AXI bus is 64 bits wide.  The descriptor skip length counts in that,
+ * and the tail pointers do not hold the bits below it: Synopsys' dwc_eth_qos
+ * driver writes 0xF to one and reads it back to learn the width.
+ */
+#define BUS_BYTES           8
 #define CH_TCR              0x04
 #define CH_RCR              0x08
 #define CH_TDLAR            0x14
@@ -125,6 +131,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(AxeraEqosState, AXERA_EQOS)
 
 #define EQOS_MAX_FRAME      9018
 
+#define PHY_PAGES           4
+#define PHY_PAGE_SEL        31
+#define PHY_P4_PCS          0x14
+#define   PHY_P4_PCS_LOCKED (1 << 15)
+
 struct AxeraEqosState {
     SysBusDevice parent_obj;
 
@@ -142,8 +153,11 @@ struct AxeraEqosState {
     uint32_t tx_len;
     bool tx_overflow;
     uint16_t phy[32];
+    uint16_t phy_page[PHY_PAGES][16];   /* registers 16 to 31, pages 1 up */
     uint8_t phy_addr;                   /* property, MDIO address */
     uint8_t snps_ver;                   /* property, MAC_VR SNPSVER */
+    uint32_t phy_id;                    /* property, MII_PHYID1 / 2 */
+    bool phy_paged;                     /* property, see axera_eqos_phy_reg */
 };
 
 static uint32_t *reg(AxeraEqosState *s, hwaddr off)
@@ -158,6 +172,21 @@ static uint32_t *ch(AxeraEqosState *s, hwaddr off)
 
 /* ---- PHY ----------------------------------------------------------- */
 
+/*
+ * The PHY inside Molchip's FY01 has pages of registers 16 to 30, chosen by
+ * register 31. Its drivers wait for a bit on page 4 at 100 Mbit/s, the
+ * descrambler's lock, and reset the PHY until it is set.
+ */
+static uint16_t *axera_eqos_phy_reg(AxeraEqosState *s, int ra)
+{
+    const int page = s->phy_paged ? s->phy[PHY_PAGE_SEL] : 0;
+
+    if (ra < 16 || ra == PHY_PAGE_SEL || page == 0 || page > PHY_PAGES) {
+        return &s->phy[ra];
+    }
+    return &s->phy_page[page - 1][ra - 16];
+}
+
 static void axera_eqos_phy_reset(AxeraEqosState *s)
 {
     memset(s->phy, 0, sizeof(s->phy));
@@ -166,12 +195,14 @@ static void axera_eqos_phy_reset(AxeraEqosState *s)
                        MII_BMSR_10T_FD | MII_BMSR_10T_HD | MII_BMSR_MFPS |
                        MII_BMSR_AN_COMP | MII_BMSR_AUTONEG |
                        MII_BMSR_LINK_ST | MII_BMSR_EXTCAP;
-    s->phy[MII_PHYID1] = 0x0044;        /* matches the real devicetree's */
-    s->phy[MII_PHYID2] = 0x1400;        /* "ethernet-phy-id0044.1400" */
+    s->phy[MII_PHYID1] = s->phy_id >> 16;
+    s->phy[MII_PHYID2] = s->phy_id;
     s->phy[MII_ANAR] = MII_ANAR_TXFD | MII_ANAR_TX | MII_ANAR_10FD |
                        MII_ANAR_10 | MII_ANAR_CSMACD;
     s->phy[MII_ANLPAR] = MII_ANLPAR_ACK | MII_ANLPAR_TXFD | MII_ANLPAR_TX |
                          MII_ANLPAR_10FD | MII_ANLPAR_10 | MII_ANLPAR_CSMACD;
+    memset(s->phy_page, 0, sizeof(s->phy_page));
+    s->phy_page[3][PHY_P4_PCS - 16] = PHY_P4_PCS_LOCKED;
 }
 
 static void axera_eqos_mdio(AxeraEqosState *s, uint32_t val)
@@ -179,7 +210,8 @@ static void axera_eqos_mdio(AxeraEqosState *s, uint32_t val)
     const int pa = (val >> 21) & 0x1F, ra = (val >> 16) & 0x1F;
 
     if ((val & MDIO_GOC_READ) == MDIO_GOC_READ) {
-        *reg(s, MAC_MDIO_DATA) = pa == s->phy_addr ? s->phy[ra] : 0xFFFF;
+        *reg(s, MAC_MDIO_DATA) = pa == s->phy_addr ?
+                                 *axera_eqos_phy_reg(s, ra) : 0xFFFF;
     } else if (pa == s->phy_addr) {
         uint16_t v = *reg(s, MAC_MDIO_DATA);
 
@@ -197,7 +229,7 @@ static void axera_eqos_mdio(AxeraEqosState *s, uint32_t val)
         case MII_ANLPAR:
             break;
         default:
-            s->phy[ra] = v;
+            *axera_eqos_phy_reg(s, ra) = v;
             break;
         }
     }
@@ -232,7 +264,7 @@ static void axera_eqos_update_irq(AxeraEqosState *s)
 
 static uint32_t axera_eqos_desc_size(AxeraEqosState *s)
 {
-    return 16 + ((*ch(s, CH_CR) >> 18) & 7) * 8;
+    return 16 + ((*ch(s, CH_CR) >> 18) & 7) * BUS_BYTES;
 }
 
 static dma_addr_t axera_eqos_desc(AxeraEqosState *s, bool rx, uint32_t idx)
@@ -615,11 +647,14 @@ static void axera_eqos_write(void *opaque, hwaddr off, uint64_t val,
             axera_eqos_tx(s);
             return;
         case CH_TDTP:
-            *ch(s, CH_TDTP) = val;
+            *ch(s, CH_TDTP) = val & ~(BUS_BYTES - 1);
             axera_eqos_tx(s);
             return;
         case CH_RCR:
         case CH_RDTP:
+            if (off - DMA_CH0 == CH_RDTP) {
+                val &= ~(uint64_t)(BUS_BYTES - 1);
+            }
             *reg(s, off) = val;
             if (*ch(s, CH_RCR) & RCR_SR) {
                 s->rps = RPS_WAITING;
@@ -677,8 +712,8 @@ static void axera_eqos_init(Object *obj)
 
 static const VMStateDescription vmstate_axera_eqos = {
     .name = TYPE_AXERA_EQOS,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, AxeraEqosState, EQOS_SIZE / 4),
         VMSTATE_UINT32(cur_tx, AxeraEqosState),
@@ -689,6 +724,7 @@ static const VMStateDescription vmstate_axera_eqos = {
         VMSTATE_UINT32(tx_len, AxeraEqosState),
         VMSTATE_BOOL(tx_overflow, AxeraEqosState),
         VMSTATE_UINT16_ARRAY(phy, AxeraEqosState, 32),
+        VMSTATE_UINT16_2DARRAY(phy_page, AxeraEqosState, PHY_PAGES, 16),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -698,6 +734,9 @@ static const Property axera_eqos_properties[] = {
     /* the same core elsewhere: RV1106's dwmac-4.20a has its PHY at 2 */
     DEFINE_PROP_UINT8("phy-addr", AxeraEqosState, phy_addr, 1),
     DEFINE_PROP_UINT8("snps-ver", AxeraEqosState, snps_ver, 0x41),
+    /* the AX620E devicetree's "ethernet-phy-id0044.1400" */
+    DEFINE_PROP_UINT32("phy-id", AxeraEqosState, phy_id, 0x00441400),
+    DEFINE_PROP_BOOL("phy-paged", AxeraEqosState, phy_paged, false),
 };
 
 static void axera_eqos_class_init(ObjectClass *klass, const void *data)

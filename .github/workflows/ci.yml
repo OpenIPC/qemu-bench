@@ -186,6 +186,10 @@ jobs:
                    fh8852v201 fh8852v100 fh8856v100 fh8626v100 fh8632; do
             ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
           done
+          # Molchip DVR / NVR (hw/arm/molchip.c)
+          for m in fy01 fy10p; do
+            ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
+          done
           # Rockchip RV1103 / RV1106 (hw/arm/rockchip.c)
           for m in rv1103 rv1106 rv1106g3 rv1103b rv1126 rv1109; do
             ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
@@ -593,6 +597,14 @@ jobs:
       - name: Fullhan devices (fh-spi, fh-axi-dmac, fh-ahb-dmac, fh-rtc, ...)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-fullhan.py']
         run: python3 qemu/tests/test-fullhan.py
+
+      # The Molchip DVR / NVR SoCs over qtest, the way the vendor SPL, U-Boot
+      # and kernel drive them, and a synthetic flash image whose SPL releases
+      # the second core, and both chips' media blocks from decoder to screen
+      # and encoder.  Booting an NVR's dump needs vendor firmware.
+      - name: Molchip devices (mc-spic, mc-dma64, mc-vdu, mc-vou, mc-vpu, ...)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-molchip.py']
+        run: python3 qemu/tests/test-molchip.py
 
       # The AX630C NAND boards' flash (OpenIPC/firmware#3176): axera-spi-nand
       # as a GD5F2GM7 read with its spare area, behind spi4, and an SC850SL
