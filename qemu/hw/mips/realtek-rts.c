@@ -32,6 +32,144 @@
 #include "system/block-backend-io.h"
 #include "system/system.h"
 #include "target/mips/cpu.h"
+#include "qemu/timer.h"
+#include "hw/irq.h"
+
+#define RTS3903_INTC_BASE      0x18003000
+#define RTS3903_TIMER_BASE     0x18003100
+#define RTS3903_UART0_PHYS     0x18002000
+#define RTS3903_UART1_PHYS     0x18002100
+#define RTS3903_UART1_FALLBACK 0x18102000
+
+/* RTL8196E-family IRQ guesses (NOT RTS3903-verified). */
+#define RTS3903_IRQ_TC0   8
+#define RTS3903_IRQ_TC1   9
+#define RTS3903_IRQ_UART0 12
+#define RTS3903_IRQ_UART1 13
+
+typedef struct Rts3903State {
+    MemoryRegion intc_mmio;
+    MemoryRegion timer_mmio;
+    qemu_irq cpu_irq;
+    qemu_irq irq_inputs[32];
+    uint32_t gimr;
+    uint32_t gisr;
+    uint32_t tccnr;
+    uint32_t tcir;
+    uint32_t tcdata[2];
+    uint32_t tccnt[2];
+    QEMUTimer *timer;
+} Rts3903State;
+
+static Rts3903State rts3903_state;
+
+static void rts3903_intc_update(Rts3903State *s)
+{
+    qemu_set_irq(s->cpu_irq, (s->gimr & s->gisr) != 0);
+}
+
+static void rts3903_intc_set_irq(void *opaque, int irq, int level)
+{
+    Rts3903State *s = opaque;
+    if (irq < 0 || irq >= 32) {
+        return;
+    }
+    if (level) {
+        s->gisr |= (1u << irq);
+    } else {
+        s->gisr &= ~(1u << irq);
+    }
+    rts3903_intc_update(s);
+}
+
+static uint64_t rts3903_intc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Rts3903State *s = opaque;
+    switch (addr) {
+    case 0x00: return s->gimr;
+    case 0x04: return s->gisr;
+    default: return 0;
+    }
+}
+
+static void rts3903_intc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    Rts3903State *s = opaque;
+    switch (addr) {
+    case 0x00:
+        s->gimr = (uint32_t)val;
+        rts3903_intc_update(s);
+        break;
+    case 0x04:
+        /* WIP: family guess - write-1-to-clear pending bits. */
+        s->gisr &= ~(uint32_t)val;
+        rts3903_intc_update(s);
+        break;
+    default:
+        break;
+    }
+}
+
+static const MemoryRegionOps rts3903_intc_ops = {
+    .read = rts3903_intc_read,
+    .write = rts3903_intc_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
+static void rts3903_timer_cb(void *opaque)
+{
+    Rts3903State *s = opaque;
+    /* WIP: TC0 tick -> set pending bit 8. */
+    s->gisr |= (1u << RTS3903_IRQ_TC0);
+    rts3903_intc_update(s);
+    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10 * 1000000); /* 10ms */
+}
+
+static uint64_t rts3903_timer_read(void *opaque, hwaddr addr, unsigned size)
+{
+    Rts3903State *s = opaque;
+    switch (addr) {
+    case 0x00: return s->tcdata[0];
+    case 0x04: return s->tcdata[1];
+    case 0x08: return s->tccnt[0];
+    case 0x0c: return s->tccnt[1];
+    case 0x10: return s->tccnr;
+    case 0x14: return s->tcir;
+    default: return 0;
+    }
+}
+
+static void rts3903_timer_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    Rts3903State *s = opaque;
+    switch (addr) {
+    case 0x00: s->tcdata[0] = val; break;
+    case 0x04: s->tcdata[1] = val; break;
+    case 0x08: s->tccnt[0] = val; break;
+    case 0x0c: s->tccnt[1] = val; break;
+    case 0x10: s->tccnr = val; break;
+    case 0x14:
+        s->tcir = (uint32_t)val;
+        /* WIP: clear timer pending on TCIR write bits (family guess). */
+        if (val & (1u << 29)) { /* TC0IP */
+            s->gisr &= ~(1u << RTS3903_IRQ_TC0);
+        }
+        if (val & (1u << 28)) { /* TC1IP */
+            s->gisr &= ~(1u << RTS3903_IRQ_TC1);
+        }
+        rts3903_intc_update(s);
+        break;
+    default: break;
+    }
+}
+
+static const MemoryRegionOps rts3903_timer_ops = {
+    .read = rts3903_timer_read,
+    .write = rts3903_timer_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
 
 static const char *const rts3903_bootargs =
     "console=ttyS1,115200 "
@@ -60,28 +198,45 @@ static void rts3903_init(MachineState *machine)
     /* RAM is provided by machine->ram (default_ram_id). */
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
-    /* UARTs (WIP: RTS3903 base/IRQ guessed). Stock console ttyS1@115200.
-     * Try both RTL819x-family map and RTS3903 WIP stub map as aliases. */
+    /* Minimal INTC + timer (RTL8196E-family guesses, WIP). */
     {
         MIPSCPU *mcpu = MIPS_CPU(cpu);
         CPUMIPSState *env = &mcpu->env;
-        qemu_irq uart_irq = env->irq[2]; /* WIP: direct CPU IRQ2 */
-        /* RTL8196E-family guess: UART0 0x18002000, UART1 0x18002100 */
+        Rts3903State *s = &rts3903_state;
+        qemu_irq *irq_inputs;
+
+        memset(s, 0, sizeof(*s));
+        s->cpu_irq = env->irq[2]; /* WIP: route INTC to CPU HW IRQ2 */
+
+        memory_region_init_io(&s->intc_mmio, OBJECT(machine), &rts3903_intc_ops,
+                              s, "rts3903.intc", 0x100);
+        memory_region_add_subregion(get_system_memory(), RTS3903_INTC_BASE, &s->intc_mmio);
+
+        memory_region_init_io(&s->timer_mmio, OBJECT(machine), &rts3903_timer_ops,
+                              s, "rts3903.timer", 0x100);
+        memory_region_add_subregion(get_system_memory(), RTS3903_TIMER_BASE, &s->timer_mmio);
+
+        irq_inputs = qemu_allocate_irqs(rts3903_intc_set_irq, s, 32);
+        for (int i = 0; i < 32; i++) {
+            s->irq_inputs[i] = irq_inputs[i];
+        }
+        g_free(irq_inputs);
+
+        s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rts3903_timer_cb, s);
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10 * 1000000);
+
+        /* UARTs (WIP). Stock console is ttyS1@115200. */
         if (serial_hd(0)) {
-            serial_mm_init(get_system_memory(), 0x18002000, 2,
-                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+            /* Map serial_hd(0) to UART1 (ttyS1) at RTL8196E-family address. */
+            serial_mm_init(get_system_memory(), RTS3903_UART1_PHYS, 2,
+                           s->irq_inputs[RTS3903_IRQ_UART1], 115200,
+                           serial_hd(0), DEVICE_NATIVE_ENDIAN);
         }
         if (serial_hd(1)) {
-            serial_mm_init(get_system_memory(), 0x18002100, 2,
-                           uart_irq, 115200, serial_hd(1), DEVICE_NATIVE_ENDIAN);
-        } else if (serial_hd(0)) {
-            serial_mm_init(get_system_memory(), 0x18002100, 2,
-                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
-        }
-        /* RTS3903 WIP-stub fallback: UART1 0x18102000 */
-        if (serial_hd(0)) {
-            serial_mm_init(get_system_memory(), 0x18102000, 2,
-                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+            /* Optional second chardev as UART0. */
+            serial_mm_init(get_system_memory(), RTS3903_UART0_PHYS, 2,
+                           s->irq_inputs[RTS3903_IRQ_UART0], 115200,
+                           serial_hd(1), DEVICE_NATIVE_ENDIAN);
         }
     }
 
