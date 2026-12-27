@@ -1456,22 +1456,23 @@ def m6_ldc_block(qt, ix, iy, ow, oh, out, delta, ldc0=M6_LDC0, ldc1=M6_LDC1):
     return b64read(qt, DRAM + out, ow * oh)
 
 
+def m6_sensor(qt, reg, val):
+    """one GC5623 register over MIIC1, 16-bit address"""
+    i2c = 0x1F223200
+    qt.writew(i2c + 0x00 * 4, 0)
+    qt.writeb(i2c + 0x01 * 4, 1)
+    for v in (0x31 << 1, reg >> 8, reg & 0xFF, val):
+        qt.writew(i2c + 0x02 * 4, v)
+    qt.writeb(i2c + 0x01 * 4 + 1, 1)
+
+
 def test_mercury6(qemu, tmp):
     print('Mercury6 (ssc359g): VIF frame start / end, scaler write DMA, '
           'LDC warp map')
     qt = QTest(qemu, 'ssc359g', [])
     try:
-        def sensor(reg, val):
-            """one GC5623 register over MIIC1, 16-bit address"""
-            i2c = 0x1F223200
-            qt.writew(i2c + 0x00 * 4, 0)
-            qt.writeb(i2c + 0x01 * 4, 1)
-            for v in (0x31 << 1, reg >> 8, reg & 0xFF, val):
-                qt.writew(i2c + 0x02 * 4, v)
-            qt.writeb(i2c + 0x01 * 4 + 1, 1)
-
-        sensor(0x0202, 0x00)                    # exposure: 64 lines
-        sensor(0x0203, 0x40)
+        m6_sensor(qt, 0x0202, 0x00)             # exposure: 64 lines
+        m6_sensor(qt, 0x0203, 0x40)
         period = 1000000000 // 30
         qt.writew(M6_VIF + 0x60 * 4, 0xFFFC)
         qt.step(period + period // 8)
@@ -1597,6 +1598,61 @@ def test_m6_scl_jobs(qemu, tmp):
               idle + [qt.readw(cq + 0x45 * 4) >> 11 & 1], [0, 1])
     finally:
         qt.close()
+
+
+def test_m6_scl_rgb(qemu, tmp):
+    print('Mercury6: a realtime scaler port with 4 bytes a pixel')
+    path = i6_image(tmp, 'm6rgb.bin')
+
+    def clip(v):
+        return min(max(v >> 8, 0), 255)
+    # reg 3 as the driver has it for ARGB, ABGR, BGRA, RGBA; B, G, R's bytes
+    for fmt, b, g, r in ((0xA100, 0, 1, 2), (0x8900, 2, 1, 0),
+                         (0x9E00, 3, 2, 1), (0xB600, 1, 2, 3)):
+        qt = QTest(qemu, 'ssc359g,flash-file=' + path, [])
+        try:
+            w, h, pitch = 64, 32, 80
+            nv12, rgb = 0x1000000, 0x1100000
+            # an NV12 port of twice the size has a chroma pair a pixel
+            for bank, at, second, ow, oh, stride, f in (
+                    (0x1220, nv12, nv12 + 4 * w * h, 2 * w, 2 * h, 2 * w, 0),
+                    (0x1222, rgb, rgb + 16, w, h, pitch, fmt)):
+                for reg, v in ((0x03, f), (0x04, ow), (0x05, oh),
+                               (0x30, stride),
+                               (0x08, at >> 4 & 0xFFFF), (0x09, at >> 20),
+                               (0x10, second >> 4 & 0xFFFF),
+                               (0x11, second >> 20), (0x01, 0x800F)):
+                    qt.writew(riu(bank, reg), v)
+            b64write(qt, DRAM + rgb, b'\x11' * (pitch * h * 4))
+            m6_sensor(qt, 0x0202, 0x01)         # or the picture is black
+            m6_sensor(qt, 0x0203, 0x00)
+            qt.writew(riu(0x1302, 0x28), 0)
+            qt.writew(riu(0x1302, 0), 1)
+            for _ in range(60):
+                qt.step(5 * 1000000)
+                if not qt.readw(riu(0x1222, 1)) & 1:
+                    break
+            y = b64read(qt, DRAM + nv12, w * h * 6)
+            got = b64read(qt, DRAM + rgb, pitch * h * 4)
+            bad, colours = 0, set()
+            for i in range(h):
+                for j in range(w):
+                    k = 4 * w * h + i * 2 * w + 2 * j
+                    l = 298 * (y[4 * i * w + 2 * j] - 16)
+                    u, v = y[k] - 128, y[k + 1] - 128
+                    want = [255] * 4
+                    want[r] = clip(l + 409 * v + 128)
+                    want[g] = clip(l - 100 * u - 208 * v + 128)
+                    want[b] = clip(l + 516 * u + 128)
+                    at = (i * pitch + j) * 4
+                    bad += got[at:at + 4] != bytes(want)
+                    colours.add(bytes(want))
+            check('format 0x%04x: pixels unlike the NV12 port\'s' % fmt,
+                  (bad, min(len(colours), 9)), (0, 9))
+            check('format 0x%04x: nothing past the width' % fmt,
+                  got[w * 4:pitch * 4], b'\x11' * ((pitch - w) * 4))
+        finally:
+            qt.close()
 
 
 def test_ssc359g_nand(qemu, tmp):
@@ -5239,7 +5295,7 @@ class I6eNet(SimNet):
         bias = [r.randint(-900, 900) for _ in range(n)]
         cuts = cuts or {}
         steps = [(cuts.get(13, n), cuts.get(11, ci)),
-                 (cuts.get(12, 16), cuts.get(10, ci)), (16, 16)]
+                 (cuts.get(12, 16), cuts.get(10, 16)), (16, 16)]
 
         def pack(f0, f1, c0, c1, level):
             if level == 3:
@@ -5358,6 +5414,111 @@ class I6eNet(SimNet):
         return b'SGSI'.ljust(0x2000, b'\0') + bytes(out)
 
 
+class M6Net(I6eNet):
+    """
+    The same from Mercury6's older compiler: shifts a filter, a ReLU in the
+    convolution, rows of 3 and 12 channels padded, one 3x3 layout without
+    cuts, a scale for a whole tensor, a real upsampling
+    """
+
+    CODES = {**I6eNet.CODES, 'resize': 97, 'mul': 18}
+
+    def conv(self, x, n, k, stride, relu=True, whole=False, mid=None):
+        (_, h, w, ci), r = self.tensors[x][0], self.rnd
+        top = k // 2
+        oh, ow = [(d + 2 * top - k) // stride + 1 for d in (h, w)]
+        o = self.tensor([1, oh, ow, n], self.S16, 0.001, 0)
+        weights = [[[r.randint(-126, 126) for _ in range(ci)]
+                    for _ in range(k * k)] for _ in range(n)]
+        # a filter in each row of 16 whose ends tell its place
+        for f in weights:
+            f[0][0], f[-1][-1] = r.randint(-126, -90), r.randint(90, 126)
+        before = [r.randint(2, 4) for _ in range(n)]
+        after = [r.randint(15, 17) for _ in range(n)]
+        mult = [r.randint(9000, 32767) for _ in range(n)]
+        bias = [r.randint(-900, 900) for _ in range(n)]
+        step, data = mid or 16, b''
+        if whole:
+            data = b''.join(bytes(v & 255 for v in px)
+                            for f in weights for px in f)
+        for f in range(0, 0 if whole else n, 16):
+            for c0 in range(0, ci, step):
+                for c in range(c0, min(ci, c0 + step), 16):
+                    nc = min(16, c0 + step - c, ci - c)
+                    wide = {3: 4, 12: 16}.get(nc, nc)
+                    for j in range(k * k):
+                        data += self.pad(b''.join(
+                            bytes(v & 255 for v in g[j][c:c + nc]).ljust(
+                                wide, b'\0') for g in weights[f:f + 16]))
+        wt = self.tensor([n, k, k, ci], self.S8, 0.01, -1, data)
+        flat = [[v for px in f for v in px] for f in weights]
+        self.tensors[wt][4][4] = {
+            0: [('f', min(f) * 0.01) for f in flat],
+            1: [('f', max(f) * 0.01) for f in flat],
+            2: [('f', 0.01)] * n, 3: [('q', 0)] * n}
+        bt = self.tensor([4, n], self.S16, 0, 0, b''.join(
+            self.pad(v, 16) for v in (
+                struct.pack('<%dh' % n, *bias),
+                struct.pack('<%dh' % n, *mult), bytes(before),
+                bytes(after))))
+        self.op('conv', [x, wt, bt], o,
+                {1: ('i', stride), 2: ('i', stride), 3: ('b', int(relu)),
+                 6: ('i', top), 7: ('i', top), 8: ('i', top), 9: ('i', top),
+                 **({10: ('i', mid)} if mid else {})})
+        v, out = self.val[x], []
+        for y in range(oh):
+            for z in range(ow):
+                px = []
+                for i in range(k):
+                    for j in range(k):
+                        a, b = y * stride - top + i, z * stride - top + j
+                        at = (a * w + b) * ci
+                        px += v[at:at + ci] if 0 <= a < h and 0 <= b < w \
+                            else [0] * ci
+                for f in range(n):
+                    t = sum(p * q for p, q in zip(px, flat[f]))
+                    t = ((t + (1 << before[f] - 1)) >> before[f]) + bias[f]
+                    t = (t * mult[f] + (1 << after[f] - 1)) >> after[f]
+                    out.append(self.clamp(o, max(t, 0) if relu else t))
+        self.val[o] = out
+        return o
+
+    def resize(self, x):
+        (_, h, w, n), kind, scale, low, _ = self.tensors[x]
+        size = self.tensor([2], self.S32, 0, 0,
+                           struct.pack('<2i', 2 * h, 2 * w))
+        o = self.tensor([1, 2 * h, 2 * w, n], kind, scale, low)
+        self.op('resize', [x, size], o)
+        v = self.val[x]
+        self.val[o] = [v[(y // 2 * w + z // 2) * n + c]
+                       for y in range(2 * h) for z in range(2 * w)
+                       for c in range(n)]
+        return o
+
+    def scaled(self, x, factor, scale):
+        """to U8, by a constant for all elements"""
+        c = self.tensor([1], self.S16, 0.0001, -1, struct.pack(
+            '<h', factor).ljust(64, b'\0'))
+        o = self.tensor(self.tensors[x][0], self.U8, scale)
+        self.op('mul', [x, c], o)
+        k = f32(self.tensors[x][2]) * f32(0.0001) / f32(scale)
+        self.val[o] = [self.clamp(o, math.floor(v * factor * k + 0.5))
+                       for v in self.val[x]]
+        return o
+
+
+def m6_net(bgra):
+    n = M6Net()
+    x = n.picture(12, 12, bgra)
+    a = n.conv(x, 16, 3, 2)                 # rows of 3 channels
+    b = n.conv(n.scaled(a, 9000, 0.05), 12, 3, 1, whole=True)
+    c = n.conv(n.scaled(b, 11000, 0.05), 24, 1, 2)      # and of 12
+    d = n.conv(n.scaled(c, 10000, 0.05), 40, 1, 1, mid=16)
+    e = n.scaled(n.resize(d), 9000, 0.05)
+    return n, [n.split(n.conv(e, 33, 1, 1, relu=False, mid=32), 11),
+               n.conv(e, 8, 1, 1)]
+
+
 def i6e_net(bgra):
     n = I6eNet()
     x = n.picture(12, 12, bgra)
@@ -5370,7 +5531,7 @@ def i6e_net(bgra):
     c = n.concat([n.upsample(b), a], [1, 6, 6], 0.05, 60)
     d = n.leaky(n.conv(c, 20, 1, 1), n.S16, 0.002)
     e = n.add(a, d, 0.05, 110)
-    f = n.conv(e, 33, 1, 1)
+    f = n.conv(e, 33, 1, 1, {12: 32})       # 20 channels: 16, then 4
     g = n.sigmoid(e, 1 / 200, 30)
     return n, [n.split(f, 11), n.conv(g, 8, 1, 1)]
 
@@ -5605,12 +5766,17 @@ def test_i6e_ipu_net(qemu, tmp):
         m.tensors[m.ops[0][1][1][1]][4][4][1] = [('f', 0.5)] * 20
         bad['weights that are not in the ranges'] = m.file(mo)
         m, mo = i6e_net(pics[0])
+        q = m.tensors[m.ops[0][1][1][1]][4][4]
+        q[0], q[1] = ([('f', s * 127 * q[2][0][1])] * 20 for s in (-1, 1))
+        bad['no filter with a range to check'] = m.file(mo)
+        m, mo = i6e_net(pics[0])
         m.tensors[mo[0]][4][4][3] = [('q', 1)]
         bad['an int16 with a zero point'] = m.file(mo)
         for name, field in (('conv', 3), ('pool', 5), ('concat', 1)):
             m, mo = i6e_net(pics[0])
             code = list(m.CODES).index(name)
-            next(o for o in m.ops if o[0][1] == code)[4][field] = ('b', 1)
+            next(o for o in m.ops if o[0][1] == code)[4][field] = (
+                'b', 2 if name == 'conv' else 1)    # a conv may have a ReLU
             bad['a %s with an activation' % name] = m.file(mo)
         for name, data in bad.items():
             check('%s: refused' % name, create(data), 1)
@@ -5645,6 +5811,81 @@ def test_i6e_ipu_net(qemu, tmp):
         check('and it starts again', (create(net), run()), (0, 0))
     finally:
         qt.close()
+
+
+def test_m6_ipu_net(qemu, tmp):
+    print('mercury6 IPU: its registers, older interface and network format')
+    rnd = random.Random(6)
+    pic = bytes(rnd.randrange(256) for _ in range(12 * 12 * 4))
+    n, outs = m6_net(pic)
+    # one filter's recorded range may be wider than its weights
+    q = n.tensors[n.ops[0][1][1][1]][4][4]
+    q[0][3], q[1][3] = ('f', -1.27), ('f', 1.27)
+    flat = [v for o in outs for v in n.val[o]]
+    check('the test\'s network has an answer', len(set(flat)) > 200, True)
+    ipu, mem = 0x18000000, DRAM + 0x1000000
+    fw, model, desc, at, block, ver, out0, out1 = (
+        mem + i * 0x100000 for i in range(8))
+
+    def asked(digits, entry, window):
+        """describes the network and runs it, with this interface"""
+        qt = QTest(qemu, 'ssc359g', [])
+
+        def ask(cmd, *arg, ms=1):
+            for i, v in enumerate((0x100, 4 * len(arg) << 16 | 0xB00 | cmd) +
+                                  arg):
+                qt.writel(ipu + 0x410018 + 4 * i, v)
+            qt.writel(ipu + 0x410000, 1)
+            qt.step(ms * 1000000)
+            if not qt.readl(ipu + 0x410014) & 1:
+                return -1
+            qt.writel(ipu + 0x410010, 1)
+            return qt.readl(ipu + 0x410048)
+
+        def read(addr, k):
+            return bytes.fromhex(qt.cmd('read 0x%x %d' % (addr, k))
+                                 .split()[1][2:])
+        try:
+            qt.write(fw, b'\0version=0\0' + digits + b'\0')
+            qt.write(model, n.file(outs))
+            qt.write(at, pic)
+            for i, v in enumerate((0x20000000, 0x20000FFF, fw - DRAM)):
+                qt.writel(ipu + window + 4 * i, v)
+            qt.writel(ipu + 0x42004C, 1)
+            qt.step(2000000)
+            qt.writel(ipu + 0x410010, 1)
+            if ask(6, ver - DRAM, 128) or \
+                    ask(0, 0, model - DRAM, desc - DRAM, 0, 0):
+                return None
+            names = [read(desc + 8 + i * entry + 64, 12).split(b'\0')[0]
+                     for i in (0, 61, 62)]
+            b = bytearray(1984)
+            struct.pack_into('<II', b, 8, 1, 0)
+            struct.pack_into('<Q', b, 16, at - DRAM)
+            struct.pack_into('<II4Q', b, 992, 2, 0, out0 - DRAM, 0,
+                             out1 - DRAM, 0)
+            qt.write(block, bytes(b))
+            if ask(2, block - DRAM, ms=40) == -1:
+                qt.step(1000000000)
+                qt.writel(ipu + 0x410010, 1)
+            got = []
+            for o, to in zip(outs, (out0, out1)):
+                k, v = n.tensors[o][0][-1], n.val[o]
+                want = b''.join(struct.pack('<%dh' % k, *v[i:i + k]).ljust(
+                    2 * (k + -k % 8), b'\0') for i in range(0, len(v), k))
+                got.append(read(to, len(want)) == want)
+            return names, got
+        finally:
+            qt.close()
+    names = [b'tensor %d' % t for t in (n.x, *outs)]
+    old = b'579e2d5fa321b41c4f00ea5d76ec9fc8'
+    check('the older interface: 328 bytes a tensor, the outputs right',
+          asked(old, 328, 0x614114) == (names, [True, True]), True)
+    other = b'0123456789abcdef' * 2
+    check('another interface, named as infinity6e does: 320 bytes',
+          asked(other, 320, 0x624114) == (names, [True, True]), True)
+    check('another of Mercury6\'s: the network refused',
+          asked(other, 320, 0x614114) is None, True)
 
 
 def test_ifado_ipu_net(qemu, tmp):
@@ -9156,6 +9397,7 @@ def main():
     test_ive_irq(args.qemu, 'ssc377d', 0x1F232000, 87)
     test_mercury6(args.qemu, tmp)
     test_m6_scl_jobs(args.qemu, tmp)
+    test_m6_scl_rgb(args.qemu, tmp)
     test_ssc359g_nand(args.qemu, tmp)
     test_sensor_catalogue(args.qemu)
     test_msc313e_sd(args.qemu, tmp)
@@ -9186,6 +9428,7 @@ def main():
     test_ssc378de(args.qemu, tmp)
     test_i6c_ipu_net(args.qemu, tmp)
     test_i6e_ipu_net(args.qemu, tmp)
+    test_m6_ipu_net(args.qemu, tmp)
     test_ifado_ipu_net(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)

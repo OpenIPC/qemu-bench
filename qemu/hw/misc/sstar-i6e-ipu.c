@@ -22,8 +22,8 @@
  *
  *   0x624114, 0x624118, 0x62411C
  *             the firmware's data as the RISC-V sees it, first and last byte,
- *             and what to add for its address in DRAM (infinity6e; Mercury6's
- *             are not known, so there every request is refused)
+ *             and what to add for its address in DRAM; Mercury6 has them at
+ *             0x614114 on
  *
  * The firmware, a TensorFlow Lite interpreter, is not run.  Its requests, from
  * the library and the live requests of a stock SSC30KQ camera (addresses are
@@ -105,6 +105,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eIpuState, SSTAR_I6E_IPU)
 #define R_FW_FIRST      0x624114
 #define R_FW_LAST       0x624118
 #define R_FW_OFFSET     0x62411C
+#define R_M6_FW_FIRST   0x614114
+#define R_M6_FW_LAST    0x614118
+#define R_M6_FW_OFFSET  0x61411C
 
 #define IPU_BOOT_NS     SCALE_MS
 #define IPU_REPLY_NS    (50 * SCALE_US)
@@ -124,11 +127,13 @@ enum { CMD_CREATE = 0, CMD_DESTROY = 1, CMD_INVOKE = 2, CMD_PARAMETERS = 4,
 #define HASH_LOOK       0x1000          /* how far into the firmware's data */
 
 /* The tensors' description, and the block of a run */
-#define DESC_BYTES      39048
 #define DESC_TENSOR     320
+#define DESC_TENSOR_OLD 328
 #define DESC_SIDE       61              /* inputs, then as many outputs */
 #define DESC_NAME       256
 #define DESC_INT16      2
+/* the interface whose library steps by DESC_TENSOR_OLD, a stock SSC359G's */
+#define OLD_INTERFACE   "579e2d5fa321b41c4f00ea5d76ec9fc8-"
 #define DESC_ALIGN      8               /* elements of an output's row */
 #define RUN_BYTES       1984
 #define RUN_OUTPUTS     992
@@ -155,6 +160,8 @@ struct SstarI6eIpuState {
     bool running;
     bool booting;
     bool known;                 /* the firmware's digits were found */
+    bool m6;                    /* named through Mercury6's registers */
+    unsigned desc_tensor;       /* a tensor's entry, 0 if not known */
 
     IpuChannel channel[CHANNELS];
     /* the run of the request, on a thread until it is joined */
@@ -257,6 +264,9 @@ static size_t ipu_row(const SstarSimTensor *t)
  * 320 bytes a tensor: +0 the rank, +4 the bytes from one row to the next, +8
  * the buffer's, +12 the type, +16 whether the library gives the application
  * floats, +20 the scale, +24 the zero point, +32 the shape, +64 the name.
+ * An older interface has 328, the same and eight more at the end, use not
+ * known.  Mercury6 is known with that one only, and a wrong length makes its
+ * driver stop the kernel, so any other there has its networks refused.
  *
  * For floats a buffer has twice the size, and the elements go into its upper
  * half, whose address is the one in a run's block; the library converts them
@@ -283,22 +293,24 @@ static void ipu_describe_tensor(uint8_t *d, const SstarSimTensor *t, bool out)
     pstrcpy((char *)d + 64, DESC_NAME, t->name);
 }
 
-static bool ipu_describe(SstarSimNet *net, uint32_t to)
+static bool ipu_describe(SstarSimNet *net, uint32_t to, unsigned step)
 {
-    g_autofree uint8_t *d = g_malloc0(DESC_BYTES);
+    size_t bytes = 8 + 2 * DESC_SIDE * step;
+    g_autofree uint8_t *d = g_malloc0(bytes);
     int n = sstar_sim_net_outputs(net), i;
 
     stl_le_p(d, 1);
     stl_le_p(d + 4, n);
     ipu_describe_tensor(d + 8, sstar_sim_net_input(net), false);
     for (i = 0; i < n; i++) {
-        ipu_describe_tensor(d + 8 + (DESC_SIDE + i) * DESC_TENSOR,
+        ipu_describe_tensor(d + 8 + (DESC_SIDE + i) * step,
                             sstar_sim_net_output(net, i), true);
     }
-    return ipu_dma(to, d, DESC_BYTES, true);
+    return ipu_dma(to, d, bytes, true);
 }
 
-static bool ipu_create(IpuChannel *c, const uint32_t *arg)
+static bool ipu_create(SstarI6eIpuState *s, IpuChannel *c,
+                       const uint32_t *arg)
 {
     g_autofree uint8_t *file = NULL;
     const char *why = NULL;
@@ -328,7 +340,7 @@ static bool ipu_create(IpuChannel *c, const uint32_t *arg)
         qemu_log_mask(LOG_UNIMP,
                       "sstar-i6e-ipu: this network is not run: %s\n", why);
     }
-    if (why || !ipu_describe(c->net, arg[2])) {
+    if (why || !ipu_describe(c->net, arg[2], s->desc_tensor)) {
         ipu_channel_free(c);
         return false;
     }
@@ -479,6 +491,12 @@ static void ipu_request(SstarI6eIpuState *s)
     if (!s->known || cmd == CMD_VERSION) {
         version = ipu_firmware_version(s);
         s->known = version;
+        s->desc_tensor = version && g_str_has_prefix(version, OLD_INTERFACE) ?
+                         DESC_TENSOR_OLD : s->m6 ? 0 : DESC_TENSOR;
+        if (version && !s->desc_tensor) {
+            qemu_log_mask(LOG_UNIMP, "sstar-i6e-ipu: interface %s is not "
+                          "known, its networks are refused\n", version);
+        }
     }
     if (!s->known) {
         ipu_reply(s, false);
@@ -494,7 +512,7 @@ static void ipu_request(SstarI6eIpuState *s)
         ipu_reply(s, len <= arg[1] && ipu_dma(arg[0], version, len, true));
         break;
     case CMD_CREATE:
-        ipu_reply(s, c && ipu_create(c, arg));
+        ipu_reply(s, c && s->desc_tensor && ipu_create(s, c, arg));
         break;
     case CMD_DESTROY:
         if (c) {
@@ -580,6 +598,13 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     case R_FW_LAST:
     case R_FW_OFFSET:
         s->firmware[(off - R_FW_FIRST) / 4] = val;
+        s->m6 = false;
+        break;
+    case R_M6_FW_FIRST:
+    case R_M6_FW_LAST:
+    case R_M6_FW_OFFSET:
+        s->firmware[(off - R_M6_FW_FIRST) / 4] = val;
+        s->m6 = true;
         break;
     case R_TO_RISCV:
         if ((val & 1) && s->running && s->queued < QUEUE) {
@@ -682,7 +707,7 @@ static const Property ipu_props[] = {
 
 static const VMStateDescription vmstate_ipu = {
     .name = TYPE_SSTAR_I6E_IPU,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
@@ -695,6 +720,7 @@ static const VMStateDescription vmstate_ipu = {
         VMSTATE_UINT32(status, SstarI6eIpuState),
         VMSTATE_BOOL(running, SstarI6eIpuState),
         VMSTATE_BOOL(booting, SstarI6eIpuState),
+        VMSTATE_BOOL_V(m6, SstarI6eIpuState, 3),
         VMSTATE_END_OF_LIST()
     }
 };

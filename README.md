@@ -368,7 +368,7 @@ panorama, then the scaler and the Wave5, to H.265 over RTSP at 29.9 fps of
 guest time (`-icount shift=0,sleep=off`;
 [docs/sigmastar.md](docs/sigmastar.md#ssc359g-mercury6)). A stock Anjoy
 MC-H12S (IMX577) runs its whole, unmodified SPI NAND to its web page and both
-H.265 streams, 4000x3000 and 720x480
+H.265 streams, 4000x3000 and 720x480, and its person detection at night
 ([how](docs/sigmastar.md#a-stock-ssc359g-camera)).
 
 ### Allwinner V831 / V833 family (`qemu-system-arm`)

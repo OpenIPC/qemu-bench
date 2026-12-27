@@ -776,6 +776,8 @@ all of this.
 
 ### Networks on the IPU (infinity6e)
 
+Mercury6 has the same unit; [what differs](#mercury6s-networks) is below.
+
 Here a RISC-V core stands between the CPU and the unit, and its firmware
 (`ipu_firmware.bin`, a TensorFlow Lite interpreter) takes requests through a
 mailbox. `sstar-i6e-ipu` answers them in its place; the core is not run. A
@@ -808,8 +810,9 @@ the application goes on without detection.
 - **A convolution's bias tensor** is int16 bias and int16 multiplier, each row
   padded to eight; the two shifts are options 35 and 37, for all filters.
 - **Weights** are in nested cuts of filters by channels: options 13 and 11, then
-  12 and 10 (16 filters if there is none), then 16 by 16, each row of a pixel
-  padded to 32 bytes. All 12,065 filters of the stock detector have the smallest
+  12 and 10 (16 if there is none; the files seen name option 10 wherever there
+  are more than 16 channels), then 16 by 16, each row of a pixel padded to 32
+  bytes. All 12,065 filters of the stock detector have the smallest
   and largest weight that the file records.
 - **Operators** beyond infinity6c's: leaky ReLU, zero points, and an upsampling
   made of a `TILE` and a concatenation that takes its output for another shape.
@@ -823,7 +826,7 @@ the application goes on without detection.
   requests.
 
 The networks of the MC-K45 and the MC-040-4G detect at night only, as shipped
-(`EnableDay="0"`). `qom-set /machine/isp light 1` on the monitor makes it night:
+(`EnableDay="0"`), as does the MC-H12S's. `qom-set /machine/isp light 1` on the monitor makes it night:
 the application goes by the brightness its exposure control works out. The test
 scene has nobody in it. With a photograph of a street in its place (a private
 build: the scene is not an option) both applications get to their "Human shape
@@ -832,8 +835,32 @@ MC-040-4G squeezes its double-wide picture into the network's input, so people
 must be large or wide in the scene for it to find them.
 
 An SSC339G camera, the MC800G, loads its network too; it was not made night
-there. Mercury6's requests are still refused: where its driver tells the RISC-V
-of the firmware's data is not modelled.
+there.
+
+#### Mercury6's networks
+
+From a stock SSC359G camera, the MC-H12S, whose SDK is older:
+
+- **Registers.** The driver tells the RISC-V where the firmware's data is at
+  `0x614114`, `0x614118` and `0x61411C`, for infinity6e's `0x6241xx`.
+- **The description** has 328 bytes a tensor, eight more at the end, use not
+  known. The library belongs to an interface, so the model goes by the
+  firmware's 32 digits. With 320 the library read a size of 0 for the second
+  output, and `mi_sys` stopped the kernel at it. So with any other digits
+  behind these registers the network is refused, and the log names them
+  (`-d unimp`).
+- **A convolution's bias tensor** has four rows: after bias and multiplier a
+  byte a filter of shifts before, and one of shifts after, each row padded to 16
+  bytes. They give the scales of all 2,815 filters to 0.003%.
+- **Weights** are in the same cuts, 16 channels where option 10 is missing, but
+  rows of 3 channels are padded to 4 and rows of 12 to 16. One 3x3 convolution
+  has whole filters one after another, nine pixels of 16 channels. Nothing in the
+  file tells that order from others: it is the one of five tried with which the
+  detector finds people.
+- **Operators**: a ReLU in the convolution (option 3), a product with one constant
+  for all elements, and nearest-neighbour resizing for the `TILE`.
+
+The network is given 800x480 and takes about 0.25 s of the host's time.
 
 ### Networks on Ifado's IPU
 
@@ -1815,7 +1842,11 @@ recent x86 core (`sleep=on`: about 6).
   bank `0x1210`. A port's reg 1 bit 15 enables it and bit 0 asks for one
   frame (the hardware clears it, as an SSC359G reads `0x800e` while
   streaming). At each ISP frame an asked-for port gets the ISP's picture
-  as NV12 at its size and stride; then its bit is set in the RT done
+  as NV12 at its size and stride, or with reg 3 bit 15 as 4 bytes a pixel:
+  bits 9:8, 11:10 and 13:12 are the bytes of G, B and R, the stride is in
+  pixels, and the second address is the first plus 16 bytes. A stock
+  MC-H12S takes its detector's 800x480 ARGB8888 so, from port 2 (`0xA100`).
+  Then its bit is set in the RT done
   register (bank `0x121B` reg `0x58`, active ports in `0x59`), the RT
   interrupt group (SPI 52; mask regs `0x40`-`0x42`, flags `0x46`-`0x48`,
   clear `0x49`-`0x4B`, a pulse) takes vsync `0x1` and done `0x200`, and
@@ -1903,8 +1934,9 @@ own for its serial number and login. What this camera needs beyond the MC-D80:
   Wrapping at the end pointer lost one now and then; when it was a fence,
   `mi_sys` said "CMDQ is idle while u16LastKickOffFence is not written out".
 - **The IVE** (`0x1F232000`, SPI 77) and **the IPU's mailbox**, whose stop
-  registers are at `0x611020`/`0x611120`. No network runs, so there is no
-  detection.
+  registers are at `0x611020`/`0x611120`.
+  [Detection](#networks-on-the-ipu-infinity6e) runs at night only, as the
+  camera ships.
 
 The VIF and ISP run at 30 frames/s, as on the other SigmaStar machines; the
 camera runs this sensor at 25.

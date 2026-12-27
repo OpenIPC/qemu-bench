@@ -24,4 +24,7 @@ void sstar_divp_latch(void);
 void sstar_divp_stream(const uint8_t *y, const uint8_t *uv, int pw, int ph,
                        const SstarSclCrop *c);
 
+/* Y, Cb, Cr to R, G, B in place: BT.601, limited range */
+void sstar_yuv_to_rgb(uint8_t *p);
+
 #endif
