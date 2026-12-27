@@ -33,12 +33,13 @@
 #include "system/system.h"
 #include "target/mips/cpu.h"
 #include "qemu/timer.h"
+#include "qemu/log.h"
 #include "hw/irq.h"
 
 #define RTS3903_INTC_BASE      0x18003000
 #define RTS3903_TIMER_BASE     0x18003100
-#define RTS3903_UART0_PHYS     0x18002000
-#define RTS3903_UART1_PHYS     0x18002100
+#define RTS3903_UART0_PHYS     0x18810000
+#define RTS3903_UART1_PHYS     0x18810100
 #define RTS3903_UART1_FALLBACK 0x18102000
 
 /* RTL8196E-family IRQ guesses (NOT RTS3903-verified). */
@@ -171,6 +172,28 @@ static const MemoryRegionOps rts3903_timer_ops = {
     .valid = { .min_access_size = 4, .max_access_size = 4 },
 };
 
+static uint64_t rts3903_mmio_log_read(void *opaque, hwaddr addr, unsigned size)
+{
+    hwaddr base = (hwaddr)(uintptr_t)opaque;
+    qemu_log_mask(LOG_UNIMP, "rts3903: mmio read  base=0x%08x off=0x%08x size=%u\n",
+                  (uint32_t)base, (uint32_t)addr, size);
+    return 0;
+}
+
+static void rts3903_mmio_log_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
+{
+    hwaddr base = (hwaddr)(uintptr_t)opaque;
+    qemu_log_mask(LOG_UNIMP, "rts3903: mmio write base=0x%08x off=0x%08x size=%u val=0x%08x\n",
+                  (uint32_t)base, (uint32_t)addr, size, (uint32_t)val);
+}
+
+static const MemoryRegionOps rts3903_mmio_log_ops = {
+    .read = rts3903_mmio_log_read,
+    .write = rts3903_mmio_log_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
 static const char *const rts3903_bootargs =
     "console=ttyS1,115200 "
     "rts-quadspi.channels=dual "
@@ -246,17 +269,28 @@ static void rts3903_init(MachineState *machine)
         CPUMIPSState *env = &mcpu->env;
         Rts3903State *s = &rts3903_state;
         qemu_irq *irq_inputs;
+        static MemoryRegion mmio_log[4];
 
         memset(s, 0, sizeof(*s));
         s->cpu_irq = env->irq[2]; /* WIP: route INTC to CPU HW IRQ2 */
 
+        /* WIP: log unmapped SoC MMIO accesses. */
+        for (int i = 0; i < 4; i++) {
+            hwaddr base = 0x18000000 + (hwaddr)i * 0x01000000;
+            char name[32];
+            snprintf(name, sizeof(name), "rts3903.mmio.%d", i);
+            memory_region_init_io(&mmio_log[i], OBJECT(machine), &rts3903_mmio_log_ops,
+                                  (void *)(uintptr_t)base, name, 0x01000000);
+            memory_region_add_subregion_overlap(get_system_memory(), base, &mmio_log[i], -1);
+        }
+
         memory_region_init_io(&s->intc_mmio, OBJECT(machine), &rts3903_intc_ops,
                               s, "rts3903.intc", 0x100);
-        memory_region_add_subregion(get_system_memory(), RTS3903_INTC_BASE, &s->intc_mmio);
+        memory_region_add_subregion_overlap(get_system_memory(), RTS3903_INTC_BASE, &s->intc_mmio, 1);
 
         memory_region_init_io(&s->timer_mmio, OBJECT(machine), &rts3903_timer_ops,
                               s, "rts3903.timer", 0x100);
-        memory_region_add_subregion(get_system_memory(), RTS3903_TIMER_BASE, &s->timer_mmio);
+        memory_region_add_subregion_overlap(get_system_memory(), RTS3903_TIMER_BASE, &s->timer_mmio, 1);
 
         irq_inputs = qemu_allocate_irqs(rts3903_intc_set_irq, s, 32);
         for (int i = 0; i < 32; i++) {
@@ -269,7 +303,7 @@ static void rts3903_init(MachineState *machine)
 
         /* UARTs (WIP). Stock console is ttyS1@115200. */
         if (serial_hd(0)) {
-            /* Map serial_hd(0) to UART1 (ttyS1) at RTL8196E-family address. */
+            /* Map serial_hd(0) to UART1 (ttyS1) at RTS3903 XB2 UART1 (from MMIO trace). */
             serial_mm_init(get_system_memory(), RTS3903_UART1_PHYS, 2,
                            s->irq_inputs[RTS3903_IRQ_UART1], 115200,
                            serial_hd(0), DEVICE_NATIVE_ENDIAN);
