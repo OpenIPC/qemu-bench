@@ -2011,6 +2011,7 @@ static void ingenic_init(MachineState *ms)
     memory_region_add_subregion(sysmem, USBPHY_BASE, usbphy);
 
     dev = qdev_new("ingenic-efuse");
+    object_property_add_child(OBJECT(ims), "efuse", OBJECT(dev));
     /* the chip ID's first word: the SoC ID, unless -global set one */
     if (!object_property_get_uint(OBJECT(dev), "chipid0", NULL)) {
         qdev_prop_set_uint32(dev, "chipid0", soc_id);

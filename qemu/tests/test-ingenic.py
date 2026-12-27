@@ -5131,6 +5131,25 @@ def test_rtc_a1(qt):
     check('RTCSR is read-only', qt.readl(RTC + 0x04) - s0, 2)
 
 
+def test_efuse_a1(qemu):
+    """the fuses as the A1's SPL reads them, directly"""
+    print('ingenic-efuse (A1)')
+    for var, code in (('a1n', 0x1111), ('a1l', 0x3333)):
+        qt = QTest(qemu, 'a1,variant=' + var)
+        check('%s: the chip type at 0x250' % var,
+              qt.readl(EFUSE + 0x250) >> 16, code)
+        check('no DDR parameters', (qt.readl(EFUSE + 0x244),
+                                    qt.readl(EFUSE + 0x248)), (0, 0))
+        n = lambda: qt.qom_get('/machine/efuse', 'ctrl-writes')
+        qt.writel(EFUSE + 0x250, 0xFFFFFFFF)
+        check('the array takes no writes',
+              (qt.readl(EFUSE + 0x250) >> 16, n()), (code, 0))
+        qt.writel(EFUSE + 0x00, 2)
+        check('a program is counted and changes nothing',
+              (qt.readl(EFUSE + 0x250) >> 16, n()), (code, 1))
+        qt.close()
+
+
 def test_ids(qemu):
     print('SoC identification (HARB0 0x2C, CPPSR, EFUSE grade words)')
     want = {'t10': 0x10005003, 't20': 0x12000002, 't21': 0x10021003,
@@ -5735,6 +5754,7 @@ def main():
         os.unlink(nand)
 
         test_ids(a.qemu)
+        test_efuse_a1(a.qemu)
         test_migration(a.qemu, 't31', tmp)
         test_migration(a.qemu, 't31,sensor=gc2053', tmp)
         test_migration(a.qemu, 't31,wifi=atbm6441', tmp)
