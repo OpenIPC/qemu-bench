@@ -579,14 +579,15 @@ static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci,
 /*
  * Whether each filter's smallest and largest weight are the ones the file
  * records, give or take the rounding.  Weights in a wrong order are not.
- * A range of -127 to 127 may be wider than the weights: Mercury6's network has
- * one such filter in 2,815.
+ * With @wide a recorded -127 to 127 may be wider than the weights, as for one
+ * filter in 2,815 of Mercury6's network, but not for half of them or more: the
+ * others are what tells an order from another.
  */
 static bool weights_in_range(Fb *f, const Tensor *t, const int8_t *w, int n,
-                             size_t size)
+                             size_t size, bool wide)
 {
     size_t k;
-    int i;
+    int i, unchecked = 0;
 
     for (i = 0; i < n; i++, w += size) {
         double scale = fb_float(f, t->scales.at + 4 * i);
@@ -599,12 +600,16 @@ static bool weights_in_range(Fb *f, const Tensor *t, const int8_t *w, int n,
             b = MAX(b, w[k]);
         }
         /* this way round a NaN is out of range */
-        if (!(fabs(low + INT8_MAX) < 0.01 && fabs(high - INT8_MAX) < 0.01) &&
-            !(fabs(a - low) < 1.6 && fabs(b - high) < 1.6)) {
+        if (fabs(a - low) < 1.6 && fabs(b - high) < 1.6) {
+            continue;
+        }
+        if (!wide || !(fabs(low + INT8_MAX) < 0.01 &&
+                       fabs(high - INT8_MAX) < 0.01)) {
             return false;
         }
+        unchecked++;
     }
-    return true;
+    return unchecked < n - unchecked;
 }
 
 static void parts_copy(int8_t *to, const int8_t *w, const Part *p, int count,
@@ -643,7 +648,7 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
         }
         for (i = 0; i < 2; i++) {
             if (cuts_unpack(f, op, raw, options, n, ci, i) &&
-                weights_in_range(f, t, op->weights, n, size)) {
+                weights_in_range(f, t, op->weights, n, size, true)) {
                 return true;
             }
         }
@@ -651,7 +656,7 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
             return false;
         }
         memcpy(op->weights, w, raw.n);
-        return weights_in_range(f, t, op->weights, n, size);
+        return weights_in_range(f, t, op->weights, n, size, true);
     }
     if (f->bad || !v.n || v.n > MAX_PARTS) {
         return false;
@@ -693,7 +698,8 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
             return false;
         }
         parts_copy(op->weights, w, parts, 1, n, k, ci, n, ci, step);
-        return !ranges || weights_in_range(f, t, op->weights, n, size);
+        return !ranges ||
+               weights_in_range(f, t, op->weights, n, size, false);
     }
     for (c = 16; c <= (k == 1 ? 48 : 16); c += 16) {
         for (g = 16; g < n + 16; g += 16) {
@@ -705,7 +711,7 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
                        0);
             if (!ranges) {
                 found++;
-            } else if (weights_in_range(f, t, op->weights, n, size)) {
+            } else if (weights_in_range(f, t, op->weights, n, size, false)) {
                 return true;
             }
         }

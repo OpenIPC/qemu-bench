@@ -810,8 +810,9 @@ the application goes on without detection.
 - **A convolution's bias tensor** is int16 bias and int16 multiplier, each row
   padded to eight; the two shifts are options 35 and 37, for all filters.
 - **Weights** are in nested cuts of filters by channels: options 13 and 11, then
-  12 and 10 (16 filters if there is none), then 16 by 16, each row of a pixel
-  padded to 32 bytes. All 12,065 filters of the stock detector have the smallest
+  12 and 10 (16 if there is none; the files seen name option 10 wherever there
+  are more than 16 channels), then 16 by 16, each row of a pixel padded to 32
+  bytes. All 12,065 filters of the stock detector have the smallest
   and largest weight that the file records.
 - **Operators** beyond infinity6c's: leaky ReLU, zero points, and an upsampling
   made of a `TILE` and a concatenation that takes its output for another shape.
@@ -845,7 +846,9 @@ From a stock SSC359G camera, the MC-H12S, whose SDK is older:
 - **The description** has 328 bytes a tensor, eight more at the end, use not
   known. The library belongs to an interface, so the model goes by the
   firmware's 32 digits. With 320 the library read a size of 0 for the second
-  output, and `mi_sys` stopped the kernel at it.
+  output, and `mi_sys` stopped the kernel at it. So with any other digits
+  behind these registers the network is refused, and the log names them
+  (`-d unimp`).
 - **A convolution's bias tensor** has four rows: after bias and multiplier a
   byte a filter of shifts before, and one of shifts after, each row padded to 16
   bytes. They give the scales of all 2,815 filters to 0.003%.

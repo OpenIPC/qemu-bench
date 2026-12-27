@@ -5295,7 +5295,7 @@ class I6eNet(SimNet):
         bias = [r.randint(-900, 900) for _ in range(n)]
         cuts = cuts or {}
         steps = [(cuts.get(13, n), cuts.get(11, ci)),
-                 (cuts.get(12, 16), cuts.get(10, ci)), (16, 16)]
+                 (cuts.get(12, 16), cuts.get(10, 16)), (16, 16)]
 
         def pack(f0, f1, c0, c1, level):
             if level == 3:
@@ -5531,7 +5531,7 @@ def i6e_net(bgra):
     c = n.concat([n.upsample(b), a], [1, 6, 6], 0.05, 60)
     d = n.leaky(n.conv(c, 20, 1, 1), n.S16, 0.002)
     e = n.add(a, d, 0.05, 110)
-    f = n.conv(e, 33, 1, 1)
+    f = n.conv(e, 33, 1, 1, {12: 32})       # 20 channels: 16, then 4
     g = n.sigmoid(e, 1 / 200, 30)
     return n, [n.split(f, 11), n.conv(g, 8, 1, 1)]
 
@@ -5766,6 +5766,10 @@ def test_i6e_ipu_net(qemu, tmp):
         m.tensors[m.ops[0][1][1][1]][4][4][1] = [('f', 0.5)] * 20
         bad['weights that are not in the ranges'] = m.file(mo)
         m, mo = i6e_net(pics[0])
+        q = m.tensors[m.ops[0][1][1][1]][4][4]
+        q[0], q[1] = ([('f', s * 127 * q[2][0][1])] * 20 for s in (-1, 1))
+        bad['no filter with a range to check'] = m.file(mo)
+        m, mo = i6e_net(pics[0])
         m.tensors[mo[0]][4][4][3] = [('q', 1)]
         bad['an int16 with a zero point'] = m.file(mo)
         for name, field in (('conv', 3), ('pool', 5), ('concat', 1)):
@@ -5814,6 +5818,9 @@ def test_m6_ipu_net(qemu, tmp):
     rnd = random.Random(6)
     pic = bytes(rnd.randrange(256) for _ in range(12 * 12 * 4))
     n, outs = m6_net(pic)
+    # one filter's recorded range may be wider than its weights
+    q = n.tensors[n.ops[0][1][1][1]][4][4]
+    q[0][3], q[1][3] = ('f', -1.27), ('f', 1.27)
     flat = [v for o in outs for v in n.val[o]]
     check('the test\'s network has an answer', len(set(flat)) > 200, True)
     ipu, mem = 0x18000000, DRAM + 0x1000000
@@ -5874,9 +5881,11 @@ def test_m6_ipu_net(qemu, tmp):
     old = b'579e2d5fa321b41c4f00ea5d76ec9fc8'
     check('the older interface: 328 bytes a tensor, the outputs right',
           asked(old, 328, 0x614114) == (names, [True, True]), True)
-    check('another interface: 320 bytes', asked(
-        b'0123456789abcdef' * 2, 320, 0x614114) == (names, [True, True]),
-          True)
+    other = b'0123456789abcdef' * 2
+    check('another interface, named as infinity6e does: 320 bytes',
+          asked(other, 320, 0x624114) == (names, [True, True]), True)
+    check('another of Mercury6\'s: the network refused',
+          asked(other, 320, 0x614114) is None, True)
 
 
 def test_ifado_ipu_net(qemu, tmp):

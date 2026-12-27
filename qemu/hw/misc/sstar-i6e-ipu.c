@@ -160,7 +160,8 @@ struct SstarI6eIpuState {
     bool running;
     bool booting;
     bool known;                 /* the firmware's digits were found */
-    unsigned desc_tensor;       /* and say how long a tensor's entry is */
+    bool m6;                    /* named through Mercury6's registers */
+    unsigned desc_tensor;       /* a tensor's entry, 0 if not known */
 
     IpuChannel channel[CHANNELS];
     /* the run of the request, on a thread until it is joined */
@@ -264,7 +265,8 @@ static size_t ipu_row(const SstarSimTensor *t)
  * the buffer's, +12 the type, +16 whether the library gives the application
  * floats, +20 the scale, +24 the zero point, +32 the shape, +64 the name.
  * An older interface has 328, the same and eight more at the end, use not
- * known.
+ * known.  Mercury6 is known with that one only, and a wrong length makes its
+ * driver stop the kernel, so any other there has its networks refused.
  *
  * For floats a buffer has twice the size, and the elements go into its upper
  * half, whose address is the one in a run's block; the library converts them
@@ -490,7 +492,11 @@ static void ipu_request(SstarI6eIpuState *s)
         version = ipu_firmware_version(s);
         s->known = version;
         s->desc_tensor = version && g_str_has_prefix(version, OLD_INTERFACE) ?
-                         DESC_TENSOR_OLD : DESC_TENSOR;
+                         DESC_TENSOR_OLD : s->m6 ? 0 : DESC_TENSOR;
+        if (version && !s->desc_tensor) {
+            qemu_log_mask(LOG_UNIMP, "sstar-i6e-ipu: interface %s is not "
+                          "known, its networks are refused\n", version);
+        }
     }
     if (!s->known) {
         ipu_reply(s, false);
@@ -506,7 +512,7 @@ static void ipu_request(SstarI6eIpuState *s)
         ipu_reply(s, len <= arg[1] && ipu_dma(arg[0], version, len, true));
         break;
     case CMD_CREATE:
-        ipu_reply(s, c && ipu_create(s, c, arg));
+        ipu_reply(s, c && s->desc_tensor && ipu_create(s, c, arg));
         break;
     case CMD_DESTROY:
         if (c) {
@@ -592,11 +598,13 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     case R_FW_LAST:
     case R_FW_OFFSET:
         s->firmware[(off - R_FW_FIRST) / 4] = val;
+        s->m6 = false;
         break;
     case R_M6_FW_FIRST:
     case R_M6_FW_LAST:
     case R_M6_FW_OFFSET:
         s->firmware[(off - R_M6_FW_FIRST) / 4] = val;
+        s->m6 = true;
         break;
     case R_TO_RISCV:
         if ((val & 1) && s->running && s->queued < QUEUE) {
@@ -699,7 +707,7 @@ static const Property ipu_props[] = {
 
 static const VMStateDescription vmstate_ipu = {
     .name = TYPE_SSTAR_I6E_IPU,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 2,
     .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
@@ -712,6 +720,7 @@ static const VMStateDescription vmstate_ipu = {
         VMSTATE_UINT32(status, SstarI6eIpuState),
         VMSTATE_BOOL(running, SstarI6eIpuState),
         VMSTATE_BOOL(booting, SstarI6eIpuState),
+        VMSTATE_BOOL_V(m6, SstarI6eIpuState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
