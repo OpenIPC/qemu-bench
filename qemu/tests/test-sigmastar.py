@@ -60,6 +60,7 @@ warp map: a block's DELTA table moves it by dx/16 and dy/16 pixels.
 
 infinity6c's IPU (ssc378de): a small network in the format of SigmaStar's
 compiler, written and worked out here, run by a job, and damaged ones.
+infinity6e's (ssc30kq): the same in its file, by requests to the firmware.
 Ifado's (ssc373, ssc375): the same in its own file, a detector down to its
 list of boxes.
 
@@ -5190,6 +5191,462 @@ def test_i6c_ipu_net(qemu, tmp):
         qt.close()
 
 
+class I6eNet(SimNet):
+    """
+    The same as infinity6e's compiler writes it, a "TFL3" graph 0x2000 bytes
+    into its file: zero points, one pair of shifts a convolution, weights in
+    nested cuts, upsampling by a tile
+    """
+
+    CODES = {'add': 0, 'concat': 2, 'conv': 3, 'pool': 17, 'reshape': 32,
+             'transpose': 39, 'tile': 69, 'leaky': 98, 'logistic': 14}
+
+    def tensor(self, shape, kind, scale=0.0, low=0.0, data=None, extra=None,
+               zero=0):
+        # recorded ranges are no ReLU here: low is only passed on
+        t = super().tensor(shape, kind, scale, low, data, extra)
+        table = self.tensors[t][4]
+        table[3] = b'tensor %d' % t
+        if scale:
+            table[4][3] = [('q', zero)]
+        return t
+
+    def zero(self, t):
+        q = self.tensors[t][4].get(4)
+        return q[3][0][1] if q else 0
+
+    def clamp(self, t, v):
+        lo, hi = (0, 255) if self.tensors[t][1] == self.U8 else \
+            (-32768, 32767)
+        return max(lo, min(hi, v))
+
+    def requant(self, o, terms):
+        return self.clamp(o, math.floor(sum(
+            (v - self.zero(t)) *
+            (f32(self.tensors[t][2]) / f32(self.tensors[o][2]))
+            for t, v in terms) + self.zero(o) + 0.5))
+
+    def conv(self, x, n, k, stride, cuts=None):
+        """@cuts: options 13 and 11, 12 and 10; filters by channels"""
+        (_, h, w, ci), zero = self.tensors[x][0], self.zero(x)
+        top, r = k // 2, self.rnd
+        oh, ow = [(d + 2 * top - k) // stride + 1 for d in (h, w)]
+        o = self.tensor([1, oh, ow, n], self.S16, 0.001, -20)
+        weights = [[[r.randint(-127, 127) for _ in range(ci)]
+                    for _ in range(k * k)] for _ in range(n)]
+        before, after = r.randint(2, 4), r.randint(15, 16)
+        mult = [r.randint(9000, 32767) for _ in range(n)]
+        bias = [r.randint(-900, 900) for _ in range(n)]
+        cuts = cuts or {}
+        steps = [(cuts.get(13, n), cuts.get(11, ci)),
+                 (cuts.get(12, 16), cuts.get(10, ci)), (16, 16)]
+
+        def pack(f0, f1, c0, c1, level):
+            if level == 3:
+                return b''.join(self.pad(b''.join(
+                    bytes(v & 255 for v in weights[f][j][c0:c1])
+                    for f in range(f0, f1))) for j in range(k * k))
+            df, dc = steps[level]
+            return b''.join(
+                pack(f, min(f + df, f1), c, min(c + dc, c1), level + 1)
+                for f in range(f0, f1, df) for c in range(c0, c1, dc))
+        wt = self.tensor([n, k, k, ci], self.S8, 0.01, -1,
+                         pack(0, n, 0, ci, 0))
+        flat = [[v for px in f for v in px] for f in weights]
+        self.tensors[wt][4][4] = {
+            0: [('f', min(f) * 0.01) for f in flat],
+            1: [('f', max(f) * 0.01) for f in flat],
+            2: [('f', 0.01)] * n, 3: [('q', 0)] * n}
+        rows = n + -n % 8
+        bt = self.tensor([2, rows], self.S16, 0, 0, struct.pack(
+            '<%dh' % (2 * rows), *bias, *[0] * (rows - n), *mult,
+            *[0] * (rows - n)))
+        self.op('conv', [x, wt, bt], o,
+                {1: ('i', stride), 2: ('i', stride), 6: ('i', top),
+                 7: ('i', top), 8: ('i', top), 9: ('i', top),
+                 35: ('i', before), 37: ('i', after),
+                 **{i: ('i', c) for i, c in cuts.items()}})
+        v, out = self.val[x], []
+        for y in range(oh):
+            for z in range(ow):
+                px = []
+                for i in range(k):
+                    for j in range(k):
+                        a, b = y * stride - top + i, z * stride - top + j
+                        at = (a * w + b) * ci
+                        px += v[at:at + ci] if 0 <= a < h and 0 <= b < w \
+                            else [zero] * ci
+                for f in range(n):
+                    t = sum(p * q for p, q in zip(px, flat[f]))
+                    t = ((t + (1 << before - 1)) >> before) + bias[f]
+                    out.append(self.clamp(o, (t * mult[f] +
+                                              (1 << after - 1)) >> after))
+        self.val[o] = out
+        return o
+
+    def leaky(self, x, kind, scale, zero=0):
+        o = self.tensor(self.tensors[x][0], kind, scale, -1, zero=zero)
+        self.op('leaky', [x], o, {0: ('f', 0.1)})
+        k = f32(self.tensors[x][2]) / f32(scale)
+        self.val[o] = [self.clamp(o, math.floor(
+            v * (k * f32(0.1) if v < 0 else k) + zero + 0.5))
+            for v in self.val[x]]
+        return o
+
+    def sigmoid(self, x, scale, zero):
+        o = self.tensor(self.tensors[x][0], self.U8, scale, -1, zero=zero)
+        self.op('logistic', [x], o)
+        k = f32(self.tensors[x][2])
+        self.val[o] = [self.clamp(o, math.floor(
+            1 / (1 + math.exp(-(v - self.zero(x)) * k)) / f32(scale) + zero +
+            0.5)) for v in self.val[x]]
+        return o
+
+    def add(self, a, b, scale, zero):
+        o = self.tensor(self.tensors[a][0], self.U8, scale, -1, zero=zero)
+        self.op('add', [a, b], o)
+        self.val[o] = [self.requant(o, [(a, p), (b, q)])
+                       for p, q in zip(self.val[a], self.val[b])]
+        return o
+
+    def pool(self, x, k):
+        o = super().pool(x, k)
+        self.tensors[o][4][4][3] = [('q', self.zero(x))]
+        return o
+
+    def upsample(self, x):
+        """[1, h, w, n] to [1, h, 2 * w, 2 * n], in fact [1, 2h, 2w, n]"""
+        (_, h, w, n), kind, scale, low, _ = self.tensors[x]
+        times = self.tensor([4], self.S32, 0, 0,
+                            struct.pack('<4i', 1, 1, 2, 2))
+        o = self.tensor([1, h, 2 * w, 2 * n], kind, scale, low,
+                        zero=self.zero(x))
+        self.op('tile', [x, times], o)
+        v = self.val[x]
+        self.val[o] = [v[(y // 2 * w + z // 2) * n + c]
+                       for y in range(2 * h) for z in range(2 * w)
+                       for c in range(n)]
+        return o
+
+    def concat(self, xs, shape, scale, zero):
+        pixels = shape[0] * shape[1] * shape[2]
+        n = [len(self.val[x]) // pixels for x in xs]
+        o = self.tensor(shape[:3] + [sum(n)], self.U8, scale, zero=zero)
+        self.op('concat', xs, o, {0: ('i', 3)})
+        self.val[o] = [self.requant(o, [(x, v)]) for i in range(pixels)
+                       for x, c in zip(xs, n)
+                       for v in self.val[x][i * c:i * c + c]]
+        return o
+
+    def picture(self, h, w, bgra):
+        x = self.tensor([1, h, w, 3], self.U8, 1 / 255)
+        self.val[x] = [bgra[i + c] for i in range(0, len(bgra), 4)
+                       for c in (2, 1, 0)]
+        self.x = x
+        return x
+
+    def file(self, outputs, custom=b'Reshape_Alias', magic=b'TFL3'):
+        graph = {0: [t[4] for t in self.tensors], 1: [('i', self.x)],
+                 2: [('i', o) for o in outputs], 3: self.ops}
+        root = {0: ('i', 3), 1: [
+            {0: ('b', c), 1: custom if c == 32 else b''}
+            for c in self.CODES.values()],
+                2: [graph], 4: [{0: b} if b else {} for b in self.buffers]}
+        out = bytearray(8)
+        out[4:8] = magic
+        struct.pack_into('<I', out, 0, self.write(out, root))
+        return b'SGSI'.ljust(0x2000, b'\0') + bytes(out)
+
+
+def i6e_net(bgra):
+    n = I6eNet()
+    x = n.picture(12, 12, bgra)
+    a = n.leaky(n.conv(x, 20, 3, 2), n.U8, 0.02, 7)             # 6x6
+    b = n.leaky(n.conv(a, 40, 3, 2, {12: 24, 10: 8}), n.U8, 0.03, 90)
+    b = n.concat([b, n.pool(b, 3), n.pool(b, 5)], [1, 3, 3], 0.04, 80)
+    # 120 channels, 40 filters: every cut in use
+    b = n.conv(b, 40, 1, 1, {13: 24, 11: 80, 12: 16, 10: 48})
+    b = n.leaky(b, n.U8, 0.05, 100)
+    c = n.concat([n.upsample(b), a], [1, 6, 6], 0.05, 60)
+    d = n.leaky(n.conv(c, 20, 1, 1), n.S16, 0.002)
+    e = n.add(a, d, 0.05, 110)
+    f = n.conv(e, 33, 1, 1)
+    g = n.sigmoid(e, 1 / 200, 30)
+    return n, [n.split(f, 11), n.conv(g, 8, 1, 1)]
+
+
+def test_i6e_ipu_net(qemu, tmp):
+    print('infinity6e IPU: a network is run by requests to its firmware')
+    rnd = random.Random(3)
+    size = 12 * 12 * 4
+    pics = [bytes(rnd.randrange(256) for _ in range(size)) for _ in range(2)]
+    n, outs = i6e_net(pics[0])
+    net, second = n.file(outs), i6e_net(pics[1])
+    ipu, mem = 0x18000000, DRAM + 0x1000000
+    digits = b'0123456789abcdef0123456789abcdef'
+    fw, model, desc, pic, block, ver = (
+        mem + i * 0x100000 for i in (0, 1, 2, 3, 4, 5))
+    out = [mem + 0x600000, mem + 0x700000]
+
+    def rows(net, o):
+        """an output as the unit writes it, rows a multiple of eight long"""
+        k, v = net.tensors[o][0][-1], net.val[o]
+        return b''.join(struct.pack('<%dh' % k, *v[i:i + k]).ljust(
+            2 * (k + -k % 8), b'\0') for i in range(0, len(v), k))
+    want = [[rows(m, o) for o in p] for m, p in ((n, outs), second)]
+    check('the test\'s two pictures differ in what they give',
+          want[0][0] != want[1][0], True)
+    path = i6_image(tmp, 'i6enet.bin')
+    mon = os.path.join(tmp, 'i6enet.mon')
+    qt = QTest(qemu, 'ssc30kq,flash-file=%s' % path,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+
+    def monitor(cmd):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(mon)
+            got = b''
+            for line in (b'', cmd.encode() + b'\n'):
+                s.sendall(line)
+                while not got.endswith(b'(qemu) '):
+                    got += s.recv(4096)
+                got = got[:-1]
+
+    def read(addr, k):
+        return bytes.fromhex(qt.cmd('read 0x%x %d' % (addr, k))
+                             .split()[1][2:])
+
+    def start(first=0xA0000000 | (fw - DRAM), last=0xFFF):
+        qt.writel(ipu + 0x621020, 2)
+        qt.writel(ipu + 0x410010, 1)
+        for i, v in enumerate((first, first + last, 0)):
+            qt.writel(ipu + 0x624114 + 4 * i, v)
+        qt.writel(ipu + 0x42004C, 1)
+        qt.step(2 * 1000000)
+        qt.writel(ipu + 0x410010, 1)
+
+    def send(cmd, *arg, channel=0):
+        for i, v in enumerate((0x100 | channel, 4 * len(arg) << 16 | 0xB00 |
+                               cmd) + arg):
+            qt.writel(ipu + 0x410018 + 4 * i, v)
+        qt.writel(ipu + 0x410000, 1)
+
+    def reply(wait=0):
+        """the status, None without an answer"""
+        qt.step(1000000 if not wait else 40 * 1000000)
+        if wait:
+            # a second of the guest's time later, whatever the host does
+            qt.step(1000 * 1000000)
+        if not qt.readl(ipu + 0x410014) & 1:
+            return None
+        qt.writel(ipu + 0x410010, 1)
+        return qt.readl(ipu + 0x410048)
+
+    def ask(cmd, *arg, **kw):
+        send(cmd, *arg, **kw)
+        return reply()
+
+    def create(data, channel=0):
+        qt.write(model, data)
+        return ask(0, 0, model - DRAM, desc - DRAM, 0, 0, channel=channel)
+
+    def run_send(channel=0, inputs=1, outputs=2, at=None):
+        b = bytearray(b'\xee' * 1984)
+        struct.pack_into('<Q', b, 0, channel)
+        struct.pack_into('<IIQQ', b, 8, inputs, 0,
+                         (pic if at is None else at) - DRAM, 0)
+        struct.pack_into('<IIQQQQ', b, 992, outputs, 0, out[0] - DRAM, 0,
+                         out[1] - DRAM, 0)
+        qt.write(block, bytes(b))
+        for o, w in zip(out, want[0]):
+            qt.write(o, b'\xa5' * (len(w) + 2))
+        send(2, block - DRAM, channel=channel)
+
+    def run(**kw):
+        run_send(**kw)
+        return reply(wait=1)
+
+    def outputs():
+        return [read(o, len(w) + 2) for o, w in zip(out, want[0])]
+
+    def right(k):
+        return outputs() == [w + b'\xa5\xa5' for w in want[k]]
+    try:
+        qt.write(fw, b'%s\n\0version=1\0' + digits + b'\0')
+        qt.write(pic, pics[0])
+        # without its firmware's digits nothing is done
+        start(last=0x10)
+        check('firmware not known: refused', (ask(7), ask(6, ver - DRAM, 128),
+                                              create(net)), (1, 1, 1))
+        start()
+        check('the first request', ask(7), 0)
+        check('the version', (ask(6, ver - DRAM, 128), read(ver, 43)),
+              (0, digits + b'-version=1\0'))
+        check('a buffer it does not fit in: refused',
+              ask(6, ver - DRAM, 42), 1)
+        check('parameters', ask(4, 0x10, 2, 0x10, 0, 0, 0, 0, 0xFFC), 0)
+        check('a channel that is not there: refused', run(), 1)
+        check('a network is taken', create(net), 0)
+
+        def bits(v):
+            return struct.unpack('<I', struct.pack('<f', v))[0]
+
+        def described(at):
+            v = struct.unpack('<6IqI', read(desc + at, 36))
+            nd = v[0]
+            return (v, struct.unpack('<%dI' % nd, read(desc + at + 32,
+                                                       4 * nd)),
+                    read(desc + at + 64, 16).split(b'\0')[0])
+        check('it has 1 input, 2 outputs',
+              (qt.readl(desc), qt.readl(desc + 4)), (1, 2))
+        check('its input', described(8),
+              ((4, 3, 432, 0, 0, bits(1 / 255), 0, 1), (1, 12, 12, 3),
+               b'tensor 0'))
+        # 11 elements a row padded to 16, room for floats
+        check('its first output', described(8 + 61 * 320),
+              ((5, 32, 2 * 3 * 36 * 32, 2, 1, bits(0.001), 0, 1),
+               (1, 3, 6, 6, 11), b'tensor %d' % outs[0]))
+        check('its second', described(8 + 62 * 320)[0][:5],
+              (4, 16, 2 * 36 * 16, 2, 1))
+        for k, what in ((0, 'a run'), (0, 'the same picture again'),
+                        (1, 'another picture')):
+            qt.write(pic, pics[k])
+            check('%s: ends' % what, run(), 0)
+            check('%s: the outputs are right' % what, right(k), True)
+        check('two inputs: refused', run(inputs=2), 1)
+        check('three outputs: refused', run(outputs=3), 1)
+        # mi_sys hands out buffers in the MIU MMU's region: 128 KiB pages,
+        # here MIU 0x30000000, its pages 0 and 1 mapped the wrong way round
+        mmu, big = riu(0x1013, 0), 0x20000
+        qt.writew(mmu + 0x50 * 4, 6 << 8 | 1)
+        for page, to in ((0, 0x91), (1, 0x90)):
+            qt.writew(mmu + 0x52 * 4, to)
+            qt.writew(mmu + 0x51 * 4, 0x8000 | page)
+            qt.writew(mmu + 0x5B * 4, 1)
+        mapped, half = 0x30000000, big - size // 2
+        for i, v in enumerate((pics[0][:size // 2], pics[0][size // 2:])):
+            qt.write(DRAM + (0x91 - i) * big + (0 if i else half), v)
+        check('a picture across two mapped pages', (
+            run(at=DRAM + mapped + half), right(0)), (0, True))
+        check('a picture in a page that is not mapped: refused',
+              run(at=DRAM + mapped + 2 * big), 1)
+        check('the version, to a mapped page', (
+            ask(6, mapped + 0x100, 128), read(DRAM + 0x91 * big + 0x100, 43)),
+              (0, digits + b'-version=1\0'))
+        qt.write(DRAM + 0x90 * big, net)
+        check('a network whose mapping ends soon after it is taken',
+              ask(0, 0, mapped + big, desc - DRAM, 0, 0, channel=5), 0)
+        short = mapped + 2 * big - len(net)
+        qt.write(DRAM + 0x91 * big - len(net), net)
+        check('a file that ends where its mapping does', (short % 0x1000 > 0,
+              ask(0, 0, short, desc - DRAM, 0, 0, channel=5)), (True, 0))
+
+        # one channel's request while another's network runs
+        def answer():
+            """who is answered: channel, command and status"""
+            for _ in range(1200):
+                if qt.readl(ipu + 0x410014) & 1:
+                    v = [qt.readl(ipu + 0x410040 + 4 * i) for i in range(3)]
+                    return v[0] & 0xFF, v[1] & 0xFF, v[2]
+                qt.step(1000000)
+        qt.write(pic, pics[1])
+        run_send()
+        qt.step(1000000)
+        send(6, ver - DRAM, 128, channel=5)
+        send(9, channel=7)
+        check('two requests during a run are taken',
+              qt.readl(ipu + 0x410008) & 1, 0)
+        got = []
+        for _ in range(3):
+            got.append(answer())
+            qt.step(1000000)
+            # the reply stays until the CPU has cleared the doorbell
+            check('its reply stays', answer(), got[-1])
+            qt.writel(ipu + 0x410010, 1)
+        check('all three are answered, in turn', got,
+              [(0, 2, 0), (5, 6, 0), (7, 9, 1)])
+        check('and the run\'s outputs are right', right(1), True)
+        check('nothing more comes', reply() is None, True)
+
+        # a machine that stops, as before its state is saved
+        qt.write(pic, pics[0])
+        run_send()
+        qt.step(1000000)
+        check('a run has not ended yet', qt.readl(ipu + 0x410014) & 1, 0)
+        monitor('stop')
+        check('a stopped machine has its outputs and the reply',
+              (qt.readl(ipu + 0x410014) & 1, qt.readl(ipu + 0x410048),
+               right(0)), (1, 0, True))
+        monitor('cont')
+        qt.writel(ipu + 0x410010, 1)
+        qt.write(pic, pics[1])
+        check('and goes on', (run(), right(1)), (0, True))
+
+        check('another channel: refused', run(channel=3), 1)
+        check('and takes the network too', create(net, channel=3), 0)
+        check('the first one ends', ask(1), 0)
+        check('and is gone', run(), 1)
+        qt.write(pic, pics[0])
+        check('the other one runs', (run(channel=3), right(0)), (0, True))
+        check('no such channel: refused', create(net, channel=200), 1)
+        check('no such request: refused', ask(9), 1)
+
+        # what it cannot run is refused when the channel is made
+        root = 0x2000 + struct.unpack_from('<I', net, 0x2000)[0]
+        bad = {
+            'another file': n.file(outs, magic=b'SIM2'),
+            'an offset past the end': net[:0x2000] +
+                struct.pack('<I', 0x7FFFFFF0) + net[0x2004:],
+            'a table of nonsense':
+                net[:root] + b'\xff' * 64 + net[root + 64:],
+            'another custom operator': n.file(outs, b'Reshape_Other'),
+        }
+        m, mo = i6e_net(pics[0])
+        m.tensors[m.ops[0][1][1][1]][4][4][1] = [('f', 0.5)] * 20
+        bad['weights that are not in the ranges'] = m.file(mo)
+        m, mo = i6e_net(pics[0])
+        m.tensors[mo[0]][4][4][3] = [('q', 1)]
+        bad['an int16 with a zero point'] = m.file(mo)
+        for name, field in (('conv', 3), ('pool', 5), ('concat', 1)):
+            m, mo = i6e_net(pics[0])
+            code = list(m.CODES).index(name)
+            next(o for o in m.ops if o[0][1] == code)[4][field] = ('b', 1)
+            bad['a %s with an activation' % name] = m.file(mo)
+        for name, data in bad.items():
+            check('%s: refused' % name, create(data), 1)
+            check('%s: no channel' % name, run(), 1)
+        for _ in range(150):
+            data = bytearray(net)
+            for _ in range(3):
+                data[rnd.randrange(0x2000, len(data))] = rnd.randrange(256)
+            ok = create(bytes(data))
+            if ok is None or (ok == 0 and run() is None):
+                break
+        check('damaged networks: every request is answered', ok is not None,
+              True)
+
+        # stopped while it runs: nothing is written, no thread is left
+        for i in range(50):
+            start()
+            create(net)
+            qt.write(pic, pics[i & 1])
+            run_send()
+            qt.step(1000000)
+        qt.writel(ipu + 0x621020, 2)
+        qt.step(1100 * 1000000)
+        check('stopped: no answer', qt.readl(ipu + 0x410014) & 1, 0)
+        check('stopped: the outputs are left',
+              outputs() == [b'\xa5' * (len(w) + 2) for w in want[0]], True)
+        task = '/proc/%d/task' % qt.proc.pid
+        check('stopped 50 times: no threads left', not os.path.isdir(task) or
+              len(os.listdir(task)) < 20, True)
+        start()
+        check('its channels are gone', run(), 1)
+        check('and it starts again', (create(net), run()), (0, 0))
+    finally:
+        qt.close()
+
+
 def test_ifado_ipu_net(qemu, tmp):
     print('Ifado IPU: a job runs the graph in the file its table points into')
     rnd = random.Random(2)
@@ -8680,6 +9137,7 @@ def main():
     test_ssc30kq(args.qemu, tmp)
     test_ssc378de(args.qemu, tmp)
     test_i6c_ipu_net(args.qemu, tmp)
+    test_i6e_ipu_net(args.qemu, tmp)
     test_ifado_ipu_net(args.qemu, tmp)
     test_i6e_two_sensors(args.qemu, tmp)
     test_ssc335(args.qemu, tmp)
