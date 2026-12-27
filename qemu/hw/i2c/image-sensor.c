@@ -150,9 +150,12 @@ static const ImageSensorSpec image_sensors[] = {
      * SigmaStar's drv_ss_sc431hai_mipi.c: 2560x1440 at 30 fps is VTS 1500 of
      * 22.222 us rows, with HTS left at reset; 4 lanes of 315 Mbps at 10 bits
      * are 126 Mpixel/s, so HTS is 2800.  The exposure counts half rows.
+     * Its gains are the SC465SL's layout with an HCG factor of 1.54, as
+     * OpenIPC's Ifado driver, Rockchip's kernel and openhisilicon's
+     * hi3516cv6xx driver write them.
      */
     { "sc431hai", SMARTSENS, 0x30, 0xCD6B, .pclk = 126000000, .hts = 2800,
-      .vts = 1500, .width = 2560, .height = 1440 },
+      .vts = 1500, .width = 2560, .height = 1440, .gain_hcg = 1577 },
     /* the AX620E camera boards' (sc450ai_reg.h: 0x3107:0x3108 = 0xbd2f) */
     SC("sc450ai", 0xBD2F),
     /*

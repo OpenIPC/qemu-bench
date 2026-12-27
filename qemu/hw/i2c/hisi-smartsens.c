@@ -347,7 +347,8 @@ static void smartsens_sensor_exposure(Object *sensor, ImageSensorExposure *e)
          * bits 23:16 in 0x326D; analog gain 0x3E08:0x3E09 as its
          * again_table: coarse 0x3E08[3:0] + 1 (0, 1, 3, 7, F: x1 .. x16),
          * bit 7 the HCG (x3.41), fine 0x3E09 / 0x20; digital gain
-         * 0x3E06[3:0] + 1 times 0x3E07 / 0x80 (dgain_table).
+         * 0x3E06[3:0] + 1 times 0x3E07 / 0x80 (dgain_table).  The
+         * SC431HAI's gains are the same, its exposure in half rows.
          */
         uint8_t fine = R(0x3E09) ? R(0x3E09) : 0x20;
         uint8_t dig = R(0x3E07) ? R(0x3E07) : 0x80;
@@ -357,6 +358,9 @@ static void smartsens_sensor_exposure(Object *sensor, ImageSensorExposure *e)
 
         e->lines = (uint32_t)R(0x3E20) << 20 | R(0x3E00) << 12 |
                    R(0x3E01) << 4 | R(0x3E02) >> 4;
+        if (!s->exp_rows) {
+            e->lines /= 2;
+        }
         e->gain = gain * 1024;
     }
     e->width = R16(0x3208);
@@ -418,7 +422,7 @@ static bool smartsens_frame_start(Object *sensor)
     smartsens_exposure(sensor, &raw);
     if (smartsens_is_sc465sl(s)) {
         /* the SC465SL: rows with 0x3E20's high bits (sc465sl.c) */
-        raw.lines = e.lines;
+        raw.lines = s->exp_rows ? e.lines : e.lines * 2;
     }
     if (!s->exp_rows) {
         /* most parts count half rows (decoded before any conversion) */

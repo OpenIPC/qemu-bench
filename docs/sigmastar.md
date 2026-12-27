@@ -1446,7 +1446,17 @@ qemu-system-arm -M ssc375,flash-file=cam.bin -serial mon:stdio \
 `sensor=` picks the image sensor on MIIC1 at `0x30` (the DTB's sensorif
 `snr0_mipi_i2c = <1>`): `sc431hai`, the board's and the default (ID
 `0xCD6B` in `0x3107`/`0x3108`, as its `sc431hai_mipi.ko` reads it), or
-`none`. It is the generic `hisi-smartsens` model.
+`none`. It is the generic `hisi-smartsens` model. OpenIPC's image has a
+driver for `sc4336p` as well.
+
+majestic runs on both Ifado machines
+([OpenIPC/majestic#506](https://github.com/OpenIPC/majestic/issues/506)) under
+`-icount shift=2,sleep=off`: H.265 and H.264 over RTSP, a sub-stream and
+`/image.jpg`, 1920x1080 on `ssc373` and 2560x1440 on `ssc375`. The scene is
+the ISP model's own (`-global sstar-iford-isp.light=N`, 8000 by default), not
+`hisi-scene`. When the frame rate drops, look at the exposure first: majestic
+lengthens the frame once 33 ms at its gain limit is too dark, and with the
+SC2337P the default light is just below that (27 fps; 30 at 20000).
 
 `uuid=` is the die's unique ID, which the kernel's `msys_read_uuid` reads
 from OTP2 (bank `0x0022`, regs `0x7C`-`0x7F` at `0x1F0045F0`, low word

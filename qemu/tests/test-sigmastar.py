@@ -6692,6 +6692,54 @@ def test_ipl_seal(qemu, tmp):
               got, ['starts'] + [True if strict else 'starts'] * 3)
 
 
+def test_ifado_sc431hai(qemu, tmp):
+    print("Ifado's SC431HAI: AE sees its gain registers and half rows")
+    path = i6_image(tmp, 'ifado-sc431.bin')
+    qt = QTest(qemu, 'ssc375,flash-file=' + path, [])
+    try:
+        st, ae = riu(0x131B, 0), 0x1000000
+        qt.writew(riu(0x1308, 0x60), 0)
+        qt.writew(riu(0x1308, 0), 0x8000)
+        qt.writew(riu(0x1302, 0), 1)
+        for reg, v in ((0x02, 0x0001), (0x08, ae >> 4 & 0xFFFF),
+                       (0x09, ae >> 20), (0x30, 79), (0x31, 44)):
+            qt.writew(st + reg * 4, v)
+        ifado_sensor(qt, 0x0100, 1)
+
+        def level(half_rows, again=0x00, fine=0x20, coarse=0x00, dig=0x80):
+            """mean and highest Y, the registers as sc431hai_set_gain() has
+            them"""
+            for reg, v in ((0x3E00, half_rows >> 12),
+                           (0x3E01, half_rows >> 4 & 0xFF),
+                           (0x3E02, half_rows << 4 & 0xF0),
+                           (0x3E06, coarse), (0x3E07, dig),
+                           (0x3E08, again), (0x3E09, fine)):
+                ifado_sensor(qt, reg, v)
+            qt.step(200 * 1000000)
+            d = b64read(qt, DRAM + ae, 4096)[3::4]
+            return sum(d) / len(d), max(d)
+
+        # a white is full scale after 125 rows (light 8000, mLSB a row)
+        top = level(100)[1]
+        check('SC431HAI: 100 half rows are 50 rows, at most 0.4 of full '
+              'scale (%d)' % top, 0.2 * 255 < top <= 0.4 * 255, True)
+        # a gain gives what as much more exposure does
+        for what, gain, regs in (
+                ('fine 0x3E09 = 0x3F', 63 / 32, {'fine': 0x3F}),
+                ('the HCG, 0x3E08 = 0x80', 1.54, {'again': 0x80}),
+                ('8x, 0x3E08 = 0x83 and 0x3E09 = 0x29', 1.54 * 4 * 41 / 32,
+                 {'again': 0x83, 'fine': 0x29}),
+                ('digital 0x3E06 = 1', 2, {'coarse': 1}),
+                ('digital 0x3E07 = 0xC0', 1.5, {'dig': 0xC0})):
+            got = level(200, **regs)[0]
+            want = level(round(200 * gain))[0]
+            check('SC431HAI: %s is x%.2f (mean Y %.1f, %.1f)' %
+                  (what, gain, got, want),
+                  want > 0 and abs(got / want - 1) < 0.03, True)
+    finally:
+        qt.close()
+
+
 def test_ifado_media(qemu, tmp):
     print('Ifado media: sensor to VIF, ISP, scaler, 3A and the encoder')
     path = i6_image(tmp, 'ifado-m.bin')
@@ -9144,6 +9192,7 @@ def main():
     test_i6_osd(args.qemu, tmp)
     test_ifado(args.qemu, tmp)
     test_ipl_seal(args.qemu, tmp)
+    test_ifado_sc431hai(args.qemu, tmp)
     test_ifado_media(args.qemu, tmp)
     test_guest_limits(args.qemu, tmp)
     test_i6_stats_audio(args.qemu, tmp)
