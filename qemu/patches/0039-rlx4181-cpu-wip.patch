@@ -409,22 +409,21 @@ index 9d4d292..5ad10d0 100644
  /* MIPS CPU defines. */
  #define CPU_MIPS1       (ISA_MIPS1)
 diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
-index 54849e9..0a1a906 100644
+index 54849e9..04c34a2 100644
 --- a/target/mips/tcg/translate.c
 +++ b/target/mips/tcg/translate.c
-@@ -10568,6 +10568,11 @@ static void gen_flt3_ldst(DisasContext *ctx, uint32_t opc,
-     TCGv t0 = tcg_temp_new();
- 
-     gen_base_index_addr(ctx, t0, base, index);
-+    /* RLX4181: COP1X indexed ld/st used as cache/diag path; don't trap. */
+@@ -1495,6 +1495,10 @@ void check_cp1_enabled(DisasContext *ctx)
+  */
+ void check_cop1x(DisasContext *ctx)
+ {
++    /* RLX4181 uses COP1X space for cache/diag ops; don't trap. */
 +    if (ctx->insn_flags & INSN_RLX4181) {
-+        /* Treat as NOP for bring-up (WIP). */
 +        return;
 +    }
-     /*
-      * Don't do NOP if destination is zero: we must perform the actual
-      * memory access.
-@@ -10887,6 +10892,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+     if (unlikely(!(ctx->hflags & MIPS_HFLAG_COP1X))) {
+         gen_reserved_instruction(ctx);
+     }
+@@ -10887,6 +10891,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_store_gpr(t0, rt);
          break;
      case 4:
@@ -437,7 +436,7 @@ index 54849e9..0a1a906 100644
          check_insn(ctx, ISA_MIPS_R6);
          if (sel != 0) {
              /*
-@@ -10903,6 +10914,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+@@ -10903,6 +10913,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_helper_rdhwr_xnp(t0, tcg_env);
          gen_store_gpr(t0, rt);
          break;
@@ -453,7 +452,7 @@ index 54849e9..0a1a906 100644
      case 29:
  #if defined(CONFIG_USER_ONLY)
          tcg_gen_ld_tl(t0, tcg_env,
-@@ -15050,6 +15070,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+@@ -15050,6 +15069,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
      if (ase_msa_available(env) && decode_ase_msa(ctx, ctx->opcode)) {
          return;
      }
