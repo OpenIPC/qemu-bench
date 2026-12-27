@@ -110,6 +110,7 @@ typedef struct XmVcInst {
     uint64_t used;
 #ifdef XM_VC8000D_LIBAVCODEC
     AVCodecContext *ctx;
+    AVFrame *cur;
 #endif
 } XmVcInst;
 
@@ -146,6 +147,19 @@ static uint64_t xm_vc8000d_read(void *opaque, hwaddr offset, unsigned size)
 }
 
 #ifdef XM_VC8000D_LIBAVCODEC
+/* the picture being decoded, which libavcodec may hold back for its order */
+static int xm_vc8000d_get_buffer(AVCodecContext *ctx, AVFrame *f, int flags)
+{
+    XmVcInst *in = ctx->opaque;
+    int ret = avcodec_default_get_buffer2(ctx, f, flags);
+
+    if (ret >= 0 && (in->mode != MODE_HEVC || !in->cur->buf[0])) {
+        av_frame_unref(in->cur);
+        av_frame_ref(in->cur, f);
+    }
+    return ret;
+}
+
 static XmVcInst *xm_vc8000d_inst(XmVc8000dState *s, uint32_t key, int mode)
 {
     XmVcInst *in = NULL, *lru = &s->inst[0];
@@ -174,6 +188,12 @@ static XmVcInst *xm_vc8000d_inst(XmVc8000dState *s, uint32_t key, int mode)
         }
         /* a picture comes out of the run that decoded it */
         in->ctx->flags |= AV_CODEC_FLAG_LOW_DELAY;
+        if (!in->cur) {
+            in->cur = av_frame_alloc();
+        }
+        in->mode = mode;
+        in->ctx->opaque = in;
+        in->ctx->get_buffer2 = xm_vc8000d_get_buffer;
         in->ctx->thread_type = FF_THREAD_SLICE;
         in->ctx->thread_count = 4;
         if (avcodec_open2(in->ctx, codec, NULL) < 0) {
@@ -411,14 +431,20 @@ static void xm_vc8000d_decode(XmVc8000dState *s, int mode)
 
     s->pkt->data = s->buf + ps;
     s->pkt->size = data - ps;
+    av_frame_unref(in->cur);
     ret = avcodec_send_packet(in->ctx, s->pkt);
     if (ret < 0) {
         qemu_log_mask(LOG_GUEST_ERROR, "xm-vc8000d: decode error %d\n", ret);
         return;
     }
     while (avcodec_receive_frame(in->ctx, s->frame) >= 0) {
-        xm_vc8000d_pp_out(s, s->frame);
         av_frame_unref(s->frame);
+    }
+    if (in->cur->buf[0]) {
+        in->cur->width = in->ctx->width;
+        in->cur->height = in->ctx->height;
+        xm_vc8000d_pp_out(s, in->cur);
+        av_frame_unref(in->cur);
     }
 }
 #endif
