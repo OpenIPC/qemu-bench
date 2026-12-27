@@ -732,9 +732,70 @@ Limits:
 - Each stream has some 14 pictures a second of the guest's time, not the 20 it
   is set to: at `shift=2` the CPU has no idle time left.
 
+### The IPU by die
+
+Two designs, told apart by who runs the network. This is read from drivers,
+firmware and network files, not from a datasheet or the silicon, and the order
+of the rows is not a release order.
+
+| Die | Runs the network | Base | Interrupt | The graph in its files | Here |
+|---|---|---|---|---|---|
+| infinity3, infinity2m, infinity6 | no IPU found | - | none | - | - |
+| infinity6b0 | no IPU by the kernel, though one driver has code for it: see below | - | none | - | - |
+| Mercury6 | a RISC-V, asked through a mailbox | `0x18000000` | SPI 85 | `TFL3` | [computed](#mercury6s-networks) |
+| infinity6e | the same | `0x18000000` | SPI 85 | `TFL3` | [computed](#networks-on-the-ipu-infinity6e) |
+| infinity6c | the CPU's driver, one core | `0x19000000` | SPI 85 | `SIM2` | [computed](#networks-on-the-ipu-infinity6c) |
+| Ifado | the same | through a 512-byte page | SPI 86 | `SIM2` | [computed](#networks-on-ifados-ipu) |
+| Ifliegen | the same, two cores | `0x18000000` | SPI 85, 67 | not examined | jobs end, nothing computed |
+| Iford | not examined | `0x19000000` | not examined | not examined | plain storage |
+
+- **The boundary** is firm: a mailbox with `ipu_firmware.bin` on one side, job
+  registers on the other. It does not follow the names: infinity6e and
+  infinity6c are on different sides. A network file is for one side only.
+- **infinity6c, Ifado and Ifliegen** have the start, state and interrupt
+  registers at the same offsets (`0x24`, `0x68`, `0x6C`-`0x74`). Their weights
+  are packed differently, by the chip's need or the compiler's choice.
+- **No IPU found** means: no such interrupt or clock in OpenIPC's kernels for
+  these dies. infinity6's `mhal.ko` and an infinity2m NVR's have no IPU code
+  either.
+- **infinity6b0**: everything the kernel says of the hardware is against an
+  IPU. Its memory controller's list of clients has none: the slot that is
+  `DLA_RW` on infinity6e (group 2, `0xB`) is a dummy, and the dies with an IPU
+  (infinity6e, Mercury6, infinity6c) all list it. There is no IPU interrupt
+  or clock either, and the vendor's board configurations build no `mi_ipu` for
+  it (`INTERFACE_IPU`, on for infinity6e and Mercury6). Still, OpenIPC's
+  `mhal.ko` of October 2020 has code to start a RISC-V IPU at `0x18000000`; a
+  stock SSC335 camera's of July 2020 has not. It is infinity6e's sequence and
+  registers with two writes more, one to the UART clocks (bank `0x1038` reg
+  `0x31`) and one to bank `0x103C` reg `0x6D`, and nothing in the package calls
+  it. Only a board can show that the silicon has nothing there.
+- **A compiled network does not move between infinity6c and Ifado.** Compared:
+  two public infinity6c files (`S1.1.6`) and the one a stock SSC375 camera has
+  in RAM (`L10.0.3`).
+  - `mi_ipu` refuses it by the version in the file: `S1` on infinity6c, `L10`
+    on Ifado.
+  - The header has the same fields, but packed on infinity6c and not on Ifado,
+    so they part after `0xC0` (the version is at `0xDA` and `0xE0`).
+  - The commands are in the same container: 16 codes, one a nibble, read from
+    the low bit, in the first `0x60` bytes, then the packed length / 16 and the
+    count of nibbles. Unpacked, infinity6c's are packets, `0xF00000n1` and n
+    words, 13,384 of them in one file from the first word to the last. Ifado's
+    have no such packets, and set other registers.
+  - Of the infinity6c file's instructions of two words and more, 65% start
+    with a form (the low 16 bits) that is nowhere in Ifado's; in the other
+    infinity6c file none is missing. So changing the version and the header is
+    not enough. That was not tried on a board.
+
+  The network the file was made from can be compiled again, with a compiler
+  that has an `L10` target.
+- **Not known**: SigmaStar's own generation numbers. The drivers of Ifado and
+  Ifliegen call the unit `ipu_v2`; that the mailbox design is v1 is a guess.
+  Nor is it known what the commands mean on any die, and so whether the engines
+  behind the two interfaces differ. mercury5 was not looked at.
+
 ### Networks on the IPU (infinity6c)
 
-The encoding of the IPU's commands is not known. The file SigmaStar's compiler
+What the IPU's commands mean is not known. The file SigmaStar's compiler
 writes (`*_sgsimg.img`) also carries the graph they were made from, and
 `mi_ipu` loads both, so `sstar-ifado-ipu` runs the graph (`sstar-sim-net.c`).
 
@@ -849,6 +910,9 @@ From a stock SSC359G camera, the MC-H12S, whose SDK is older:
   output, and `mi_sys` stopped the kernel at it. So with any other digits
   behind these registers the network is refused, and the log names them
   (`-d unimp`).
+- **The version** ends in one to four zeros, as the digits behind it are aligned
+  to a word. The MC-D80's (`Q_0.1.0_verified_21110517`) has two. Read as empty,
+  it made the library close the unit before it had loaded a network.
 - **A convolution's bias tensor** has four rows: after bias and multiplier a
   byte a filter of shifts before, and one of shifts after, each row padded to 16
   bytes. They give the scales of all 2,815 filters to 0.003%.

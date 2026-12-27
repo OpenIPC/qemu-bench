@@ -5645,6 +5645,14 @@ def test_i6e_ipu_net(qemu, tmp):
               (0, digits + b'-version=1\0'))
         check('a buffer it does not fit in: refused',
               ask(6, ver - DRAM, 42), 1)
+        # the digits are aligned, so the version has one to four zeros after it
+        for v in (b'version=22', b'version=333', b'version=4444'):
+            pad = 4 - len(v) % 4
+            qt.write(fw, b'%s\n\0\0\0\0\0' + v + b'\0' * pad + digits + b'\0')
+            check('the version, %d zeros before the digits' % pad,
+                  (ask(6, ver - DRAM, 128), read(ver, 34 + len(v))),
+                  (0, digits + b'-' + v + b'\0'))
+        qt.write(fw, b'%s\n\0version=1\0' + digits + b'\0')
         check('parameters', ask(4, 0x10, 2, 0x10, 0, 0, 0, 0, 0xFFC), 0)
         check('a channel that is not there: refused', run(), 1)
         check('a network is taken', create(net), 0)

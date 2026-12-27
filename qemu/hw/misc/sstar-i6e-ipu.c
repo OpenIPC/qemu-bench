@@ -212,6 +212,10 @@ static char *ipu_firmware_version(SstarI6eIpuState *s)
         } else if (run == HASH_DIGITS && !buf[i] && i > run &&
                    !buf[i - run - 1]) {
             from = i - run - 1;
+            /* the digits are aligned to a word: up to three more zeros */
+            while (from && !buf[from - 1] && i - run - from < 4) {
+                from--;
+            }
             while (from && g_ascii_isprint(buf[from - 1])) {
                 from--;
             }
