@@ -60,12 +60,24 @@ static void rts3903_init(MachineState *machine)
     /* RAM is provided by machine->ram (default_ram_id). */
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
-    /* UARTs (WIP: RTS3903 base/IRQ guessed). Stock console is ttyS1@115200. */
+    /* UARTs (WIP: RTS3903 base/IRQ guessed from RTL819x family). Stock console ttyS1. */
     {
         MIPSCPU *mcpu = MIPS_CPU(cpu);
         CPUMIPSState *env = &mcpu->env;
-        serial_mm_init(get_system_memory(), 0x18002000, 2,
-                       env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+        /* UART0 @ 0x18002000 */
+        if (serial_hd(0)) {
+            serial_mm_init(get_system_memory(), 0x18002000, 2,
+                           env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+        }
+        /* UART1 @ 0x18002100 (stock console ttyS1) */
+        if (serial_hd(1)) {
+            serial_mm_init(get_system_memory(), 0x18002100, 2,
+                           env->irq[2], 115200, serial_hd(1), DEVICE_NATIVE_ENDIAN);
+        } else if (serial_hd(0)) {
+            /* Route ttyS1 to same chardev as convenience for bring-up. */
+            serial_mm_init(get_system_memory(), 0x18002100, 2,
+                           env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+        }
     }
 
     /* SPI NOR: WIP - RTS quad-SPI controller not modeled yet.
@@ -102,12 +114,17 @@ static void rts3903_init(MachineState *machine)
                     uint32_t ih_load = ((uint32_t)buf[16] << 24) | ((uint32_t)buf[17] << 16) | ((uint32_t)buf[18] << 8) | buf[19];
                     uint32_t ih_ep   = ((uint32_t)buf[20] << 24) | ((uint32_t)buf[21] << 16) | ((uint32_t)buf[22] << 8) | buf[23];
                     uint32_t ih_size = ((uint32_t)buf[12] << 24) | ((uint32_t)buf[13] << 16) | ((uint32_t)buf[14] << 8) | buf[15];
-                    paddr = ih_load & 0x1fffffff; /* KSEG0/KSEG1 -> phys */
+                    /*
+                     * Stock RTS3903 uImage: uncompressed, load=entry=0x804bfc10.
+                     * Entry stub clears BSS and jumps to internal decompressor/relocator
+                     * which then jumps to the real kernel entry (observed 0x803bb550).
+                     */
+                    paddr = ih_load & 0x1fffffff;
                     entry = ih_ep;
                     rom_add_blob_fixed("kernel", buf + 64, ih_size, paddr);
                     ksize = ih_size;
-                    error_report("rts3903: loaded uImage payload size=0x%x load=0x%08x entry=0x%08x",
-                                 ih_size, ih_load, ih_ep);
+                    error_report("rts3903: loaded uImage payload size=0x%x load=0x%08x entry=0x%08x (paddr=0x%08x)",
+                                 ih_size, ih_load, ih_ep, (uint32_t)paddr);
                 } else {
                     entry = 0x804bfc10;
                     rom_add_blob_fixed("kernel", buf, len, paddr);
