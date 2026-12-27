@@ -353,6 +353,7 @@ static const IngenicVariant ingenic_variants[] = {
     { "a1n",   INGENIC_A1,  0x01, 0x1111 },
     { "a1x",   INGENIC_A1,  0x01, 0x2222 },
     { "a1l",   INGENIC_A1,  0x01, 0x3333 },
+    { "a1a",   INGENIC_A1,  0x01, 0x4444 },
     { "a1nt",  INGENIC_A1,  0x01, 0x5555 },
 };
 

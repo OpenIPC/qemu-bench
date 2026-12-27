@@ -817,7 +817,7 @@ qemu-system-mipsel -M a1,flash-file=nvr.bin -display gtk \
     -device usb-mouse -audiodev wav,id=snd,path=out.wav -machine audiodev=snd
 ```
 
-`variant=` picks the SPL's DDR parameter set (`a1n`, `a1x`, `a1l`, `a1nt`).
+`variant=` picks the SPL's DDR parameter set (`a1n`, `a1x`, `a1l`, `a1a`, `a1nt`).
 
 | Block | Model | Notes |
 |---|---|---|

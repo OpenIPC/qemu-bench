@@ -290,7 +290,7 @@ static ssize_t xgmac_receive(NetClientState *nc, const uint8_t *buf,
                              size_t size)
 {
     IngenicXgmacState *s = qemu_get_nic_opaque(nc);
-    uint32_t rbsz = extract32(*xgmac_reg(s, DMA_CH_RX_CONTROL), 4, 11);
+    uint32_t rbsz = extract32(*xgmac_reg(s, DMA_CH_RX_CONTROL), 1, 14);
     uint32_t n = xgmac_ring_len(s, true);
     uint8_t frame[FRAME_MAX + 4];
     size_t len, done = 0;
