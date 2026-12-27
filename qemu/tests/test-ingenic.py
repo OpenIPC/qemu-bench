@@ -2187,6 +2187,45 @@ def test_ssi(qt, intc=INTC):
     qt.writel(SSI1 + 0x04, 0)
 
 
+def test_ssi_a1_tail(qt):
+    """ingenic_spi.c's receive DMA: 300 frames in bursts of 16, a tail of 12"""
+    print('ingenic-ssi (A1): receive DMA with a tail')
+    n = 300
+    data = bytes((7 * i + 1) & 0xff for i in range(n))
+    src, dst = SCRATCH, SCRATCH + 0x1000
+    dcm8 = (1 << 14) | (1 << 12) | (1 << 8)
+    rxc, txc = PDMA + 0x20 * 6, PDMA + 0x20 * 7
+    qt.writel(PDMA + 0x1000, 1)
+
+    def run(tail):
+        qt.write(src, data)
+        qt.write(dst, bytes(n))
+        qt.writel(SSI1 + 0x04, 0)
+        qt.writel(SSI1 + 0x08, (6 << 3) | (1 << 23) | (2 << 16) | (2 << 8))
+        qt.writel(SSI1 + 0x04, (1 << 15) | (1 << 10) | 0x6)
+        if tail:
+            qt.writel(SSI1 + 0x20, 0x11)
+            qt.writel(SSI1 + 0x28, n | ((n % 16) << 16))
+            qt.writel(SSI1 + 0x24, 0x11)
+        for ch, sa, da, drt, dcm in ((rxc, SSI1, dst, 0x19, dcm8 | 1 << 22),
+                                     (txc, src, SSI1, 0x18, dcm8 | 1 << 23)):
+            qt.writel(ch + 0x00, sa)
+            qt.writel(ch + 0x04, da)
+            qt.writel(ch + 0x08, n)
+            qt.writel(ch + 0x0C, drt)
+            qt.writel(ch + 0x14, dcm)
+            qt.writel(ch + 0x10, (1 << 31) | 1)
+        res = qt.readl(rxc + 0x10) & 8, qt.read(dst, n) == data
+        for ch in (rxc, txc):
+            qt.writel(ch + 0x10, 0)
+        qt.writel(SSI1 + 0x20, 0)
+        qt.writel(SSI1 + 0x04, 0)
+        return res
+
+    check('with the tail count: all 300', run(True), (8, True))
+    check('without it the last frames stay behind', run(False)[1], False)
+
+
 def test_des(qt):
     print('ingenic-des')
     DES = 0x10061000
@@ -5540,6 +5579,10 @@ def main():
         test_aic_a1(qt)
         test_xgmac_a1(qt)
         test_pwm_a1(qt)
+        qt.close()
+        qt = QTest(a.qemu, 'a1', ['-device', 'w25q80,bus=ssi0'])
+        test_ssi(qt, CORE_INTC)
+        test_ssi_a1_tail(qt)
         qt.close()
         qt = QTest(a.qemu, 't30')
         test_dmic(qt, 0x10023000, 0x21, 'T30')

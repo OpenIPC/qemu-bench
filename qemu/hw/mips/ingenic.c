@@ -1794,6 +1794,7 @@ static void ingenic_init(MachineState *ms)
         }
         dev = ssi[i] = qdev_new("ingenic-ssi");
         qdev_prop_set_string(dev, "bus-name", i ? "ssi1" : "ssi0");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
         sbd = SYS_BUS_DEVICE(dev);
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, i ? SSI1_BASE : SSI0_BASE);
