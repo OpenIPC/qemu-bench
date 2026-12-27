@@ -408,8 +408,63 @@ index 9d4d292..5ad10d0 100644
  
  /* MIPS CPU defines. */
  #define CPU_MIPS1       (ISA_MIPS1)
+diff --git a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
+index 566924b..bd43484 100644
+--- a/target/mips/tcg/system/tlb_helper.c
++++ b/target/mips/tcg/system/tlb_helper.c
+@@ -164,7 +164,7 @@ static void r4k_helper_tlbwr(CPUMIPSState *env)
+ {
+     int r = cpu_mips_get_random(env);
+ 
+-    r4k_invalidate_tlb(env, r, 1);
++    r4k_invalidate_tlb(env, r, env_archcpu(env)->tlb_shadow);
+     r4k_fill_tlb(env, r);
+ }
+ 
+@@ -458,6 +458,12 @@ static void fixed_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+ static void r4k_mmu_init(CPUMIPSState *env, const mips_def_t *def)
+ {
+     env->tlb->nb_tlb = 1 + ((def->CP0_Config1 >> CP0C1_MMU) & 63);
++    /* Config4.MMUExtDef 1: MMUSizeExt counts further 64-entry blocks */
++    if ((def->CP0_Config3 & (1u << CP0C3_M)) &&
++        extract32(def->CP0_Config4, CP0C4_MMUExtDef, 2) == 1) {
++        env->tlb->nb_tlb += 64 * extract32(def->CP0_Config4,
++                                           CP0C4_MMUSizeExt, 8);
++    }
+     env->tlb->map_address = &r4k_map_address;
+     env->tlb->helper_tlbwi = r4k_helper_tlbwi;
+     env->tlb->helper_tlbwr = r4k_helper_tlbwr;
+@@ -962,6 +968,15 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+         return false;
+     }
+ 
++    /* WIP: RLX4181 bring-up hack - identity-map USEG misses into low RAM. */
++    if (!probe && (env->CP0_PRid == 0x0000cd01) && ret == TLBRET_NOMATCH && address < 0x80000000) {
++        hwaddr phys = (hwaddr)address & 0x07ffffff;
++        tlb_set_page(cs, address & TARGET_PAGE_MASK,
++                     phys & TARGET_PAGE_MASK, PAGE_READ | PAGE_WRITE | PAGE_EXEC,
++                     mmu_idx, TARGET_PAGE_SIZE);
++        return true;
++    }
++
+     raise_mmu_exception(env, address, access_type, ret);
+     do_raise_exception_err(env, cs->exception_index, env->error_code, retaddr);
+ }
+@@ -981,6 +996,12 @@ hwaddr cpu_mips_translate_address(CPUMIPSState *env, target_ulong address,
+         return physical;
+     }
+ 
++    /* WIP: RLX4181 bring-up hack - identity-map USEG misses into low RAM. */
++    if ((env->CP0_PRid == 0x0000cd01) && ret == TLBRET_NOMATCH && address < 0x80000000) {
++        hwaddr phys = (hwaddr)address & 0x07ffffff;
++        return phys;
++    }
++
+     raise_mmu_exception(env, address, access_type, ret);
+     cpu_loop_exit_restore(cs, retaddr);
+ }
 diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
-index 54849e9..f8ae3d9 100644
+index 54849e9..59e3d8a 100644
 --- a/target/mips/tcg/translate.c
 +++ b/target/mips/tcg/translate.c
 @@ -894,9 +894,11 @@ enum {
@@ -435,7 +490,32 @@ index 54849e9..f8ae3d9 100644
      if (unlikely(!(ctx->hflags & MIPS_HFLAG_COP1X))) {
          gen_reserved_instruction(ctx);
      }
-@@ -8632,6 +8638,19 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
+@@ -5122,6 +5128,12 @@ static void gen_mfc0(DisasContext *ctx, TCGv arg, int reg, int sel)
+ {
+     const char *register_name = "invalid";
+ 
++    /* RLX4181 CCTL (CP0 $20) WIP: return 0. */
++    if ((ctx->insn_flags & INSN_RLX4181) && reg == 20) {
++        tcg_gen_movi_tl(arg, 0);
++        return;
++    }
++
+     if (sel != 0) {
+         check_insn(ctx, ISA_MIPS_R1);
+     }
+@@ -5875,6 +5887,11 @@ cp0_unimplemented:
+ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
+ {
+     const char *register_name = "invalid";
++
++    /* RLX4181 CCTL (CP0 $20) WIP: ignore writes. */
++    if ((ctx->insn_flags & INSN_RLX4181) && reg == 20) {
++        return;
++    }
+     bool icount;
+ 
+     if (sel != 0) {
+@@ -8632,6 +8649,19 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
          }
          gen_helper_tlbr(tcg_env);
          break;
@@ -455,7 +535,7 @@ index 54849e9..f8ae3d9 100644
      case OPC_ERET: /* OPC_ERETNC */
          if ((ctx->insn_flags & ISA_MIPS_R6) &&
              (ctx->hflags & MIPS_HFLAG_BMASK)) {
-@@ -8667,6 +8686,18 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
+@@ -8667,6 +8697,18 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
              ctx->base.is_jmp = DISAS_EXIT;
          }
          break;
@@ -474,7 +554,7 @@ index 54849e9..f8ae3d9 100644
      case OPC_WAIT:
          opn = "wait";
          check_insn(ctx, ISA_MIPS3 | ISA_MIPS_R1);
-@@ -10565,6 +10596,11 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
+@@ -10565,6 +10607,11 @@ static void gen_farith(DisasContext *ctx, enum fopcode op1,
  static void gen_flt3_ldst(DisasContext *ctx, uint32_t opc,
                            int fd, int fs, int base, int index)
  {
@@ -486,7 +566,7 @@ index 54849e9..f8ae3d9 100644
      TCGv t0 = tcg_temp_new();
  
      gen_base_index_addr(ctx, t0, base, index);
-@@ -10887,6 +10923,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+@@ -10887,6 +10934,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_store_gpr(t0, rt);
          break;
      case 4:
@@ -499,7 +579,7 @@ index 54849e9..f8ae3d9 100644
          check_insn(ctx, ISA_MIPS_R6);
          if (sel != 0) {
              /*
-@@ -10903,6 +10945,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+@@ -10903,6 +10956,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_helper_rdhwr_xnp(t0, tcg_env);
          gen_store_gpr(t0, rt);
          break;
@@ -515,7 +595,7 @@ index 54849e9..f8ae3d9 100644
      case 29:
  #if defined(CONFIG_USER_ONLY)
          tcg_gen_ld_tl(t0, tcg_env,
-@@ -14439,6 +14490,34 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+@@ -14439,6 +14501,34 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
              gen_cp0(env, ctx, op1, rt, rd);
  #endif /* !CONFIG_USER_ONLY */
              break;
@@ -550,7 +630,7 @@ index 54849e9..f8ae3d9 100644
          case OPC_C0:
          case OPC_C0_1:
          case OPC_C0_2:
-@@ -14866,23 +14945,28 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+@@ -14866,23 +14956,28 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
          break;
  
      case OPC_CP3:
@@ -584,7 +664,7 @@ index 54849e9..f8ae3d9 100644
                  /* Treat as NOP. */
                  break;
              case OPC_ALNV_PS:
-@@ -15050,6 +15134,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+@@ -15050,6 +15145,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
      if (ase_msa_available(env) && decode_ase_msa(ctx, ctx->opcode)) {
          return;
      }
