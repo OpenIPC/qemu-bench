@@ -1642,13 +1642,40 @@ def test_hash(qt, intc=INTC):
             qt.writel(HASH + 0x0C, SCRATCH + off)
             qt.writel(HASH + 0x00, qt.readl(HASH + 0x00) | 1 << 6)
         want = hashlib.new(alg, msg).digest()
-        got = b''.join(struct.pack('<I', qt.readl(HASH + 0x18))
+        # sample_hash's test prints the words with %x
+        got = b''.join(struct.pack('>I', qt.readl(HASH + 0x18))
                        for i in range(len(want) // 4))
         check('%s of %d bytes' % (alg, len(msg)), got, want)
     check('all rounds done and the INTC line',
           (qt.readl(HASH + 0x04) & 3, (qt.readl(intc) >> 22) & 1), (3, 1))
     qt.writel(HASH + 0x04, 3)
     check('HSSR write 1 clears the line', (qt.readl(intc) >> 22) & 1, 0)
+
+
+def test_crypto_faults(qt):
+    """block-ns=1000, hang-dma=2 on both engines"""
+    print('ingenic-aes and ingenic-hash: time and lost runs')
+    key, data = bytes(range(16)), bytes(64)
+    _, st, _ = aes_dma(qt, key, data, 'ecb')
+    check('AES: not done at once', st & 4, 0)
+    qt.cmd('clock_step 5000')
+    check('AES: done after its blocks', qt.readl(AES + 0x04) & 4, 4)
+    for name, base, done in (('AES', AES, 4), ('HASH', HASH, 2)):
+        for run in range(3 if name == 'HASH' else 2):
+            if name == 'AES':
+                aes_dma(qt, key, data, 'ecb')
+            else:
+                qt.writel(HASH + 0x00, 3 << 28 | 1 << 5 | 1)
+                qt.writel(HASH + 0x04, 3)
+                qt.writel(HASH + 0x10, 1)
+                qt.writel(HASH + 0x0C, SCRATCH)
+                qt.writel(HASH + 0x00, 3 << 28 | 1 << 6 | 1 << 5 | 1)
+            qt.cmd('clock_step 10000')
+            lost = run == (1 if name == 'HASH' else 0)
+            check('%s: run %d %s' % (name, run, 'lost' if lost else 'done'),
+                  qt.readl(base + 0x04) & done, 0 if lost else done)
+            qt.writel(base + 0x04, 7)
+            qt.writel(base + 0x00, 3 << 28)
 
 
 def test_hash_cpu(qt, intc=INTC):
@@ -5636,6 +5663,12 @@ def main():
         test_dtrng_a1(qt)
         test_aes(qt, CORE_INTC)
         test_hash(qt, CORE_INTC)
+        qt.close()
+        qt = QTest(a.qemu, 'a1', sum((['-global', 'ingenic-%s.%s' % (d, o)]
+                                      for d in ('aes', 'hash')
+                                      for o in ('block-ns=1000', 'hang-dma=2')),
+                                     []))
+        test_crypto_faults(qt)
         qt.close()
         qt = QTest(a.qemu, 'a1', ['-device', 'w25q80,bus=ssi0'])
         test_ssi(qt, CORE_INTC)
