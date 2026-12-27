@@ -772,6 +772,10 @@ static void sstar_riu_write(void *opaque, hwaddr off, uint64_t val,
             sstar_iford_fill(s, bank);
         }
     }
+    /* Ifliegen's IPU ring, "end task": each bit clears once it has ended */
+    if (s->iford && bank == 0x1532 && reg == 0x01) {
+        s->regs[idx] = v & ~0xF;
+    }
     if (s->miu_bist && bank == 0x1012 && reg == 0x70 && (v & 1)) {
         sstar_miu_bist(s);
     }

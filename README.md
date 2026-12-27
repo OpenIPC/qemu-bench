@@ -29,7 +29,7 @@ Builds three QEMU targets:
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (149 total)
+## Supported Machines (151 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -311,6 +311,7 @@ the vendor's L2-resident code and the watchdog, as on the chip.
 | `ssc029` | Cortex-A32 ×2 (run as `max`), 128 MB | GICv3 | 5.10.117 vendor | to RTSP (synthetic scene, vendor AE/AWB beside it), suspend/resume, 2 CPUs |
 | `ssc029a`, `ssc029b` | Cortex-A32 ×2 (run as `max`), 512 / 256 MB | GICv3 | 5.10.117 vendor | `ssc029a`: SDK SPI NAND through OP-TEE to a shell; `ssc029b`: U-Boot with `bond=` |
 | `ssc034a`, `ssc034b` | Cortex-A7 ×2, 128 / 64 MB | GIC-400 + main-intc | 4.9.84 vendor (SDK build) | SDK IPL → TF-A → U-Boot → kernel → shell from NOR and SPI NAND, 2 CPUs, Ethernet, SD, SDK `venc_demo` to H.264/H.265 |
+| `ssc385`, `ssc385d` | Cortex-A7 ×2, 64 / 128 MB | GIC-400 + main-intc | 4.9.84 vendor | stock Anjoy cameras (SC535HAI, OS03A10) to their app's main and sub H.265 ([how](docs/sigmastar.md#stock-ssc385-and-ssc385d-cameras)) |
 | `ssc325`, `ssc325de`, `ssc327de`, `ssc333`, `ssc335`, `ssc335de`, `ssc337`, `ssc337de`, `ssc30kd`, `ssc30kq`, `ssc338q`, `ssc339g`, `ssc377`, `ssc377d`, `ssc377de`, `ssc377qe`, `ssc378de`, `ssc378qe` | Cortex-A7 / A35 (A35 run as QEMU's ARMv8 `max`) ×1-2, 64-512 MB | GIC-400 / GICv3 | OpenIPC 4.9.84 / 5.10.61 | vendor and OpenIPC U-Boot, OpenIPC to login on `ssc325`, `ssc337`, `ssc338q`, `ssc377`; H.265 through the vendor stack on `ssc337`, `ssc338q`, `ssc377`; a stock camera to RTSP on `ssc30kq`, `ssc335`, `ssc339g`, `ssc378de` |
 
 SigmaStar's (formerly MStar's) infinity2m, Ifado, infinity3, Iford, Ifliegen and infinity6 family dies, in `hw/arm/sigmastar.c`:

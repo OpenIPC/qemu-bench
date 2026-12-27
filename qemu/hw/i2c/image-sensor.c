@@ -37,7 +37,7 @@ typedef struct ImageSensorSpec {
     bool reg16;         /* GALAXYCORE: 16-bit register addresses */
     uint8_t disc;       /* SMARTSENS: 0x3109 where parts share an ID */
     uint8_t gain_fine;  /* SMARTSENS: 0x3E09 at 1x, on the SC2310's layout */
-    uint32_t pclk;      /* SMARTSENS, GALAXYCORE, OV2710: pixel clock,
+    uint32_t pclk;      /* SMARTSENS, GALAXYCORE, OV2710, OMNIVISION: clock,
                          * when known:
                          * frame timing */
     uint16_t hts;       /* SMARTSENS: HTS at reset, where a mode leaves it */
@@ -186,6 +186,13 @@ static const ImageSensorSpec image_sensors[] = {
     { "sc465sl", SMARTSENS, 0x30, 0xBD82, .pclk = 108000000, .hts = 1350,
       .exp_rows = true, .gain_hcg = 3492 },
     SC("sc501ai", 0xCE1F),
+    /*
+     * An SSC385 Anjoy camera's driver: 2592x1944 at 30 fps is HTS 1500 x
+     * VTS 2000, 90 Mpixel/s.  Exposure in rows, the SC465SL's gain layout
+     * with an HCG factor of 2.53.
+     */
+    { "sc535hai", SMARTSENS, 0x30, 0xCE78, .pclk = 90000000, .hts = 1500,
+      .exp_rows = true, .gain_hcg = 2591 },
     SC("sc5035", 0x5035),
     SC("sc5238", 0x5235),
 
@@ -210,6 +217,10 @@ static const ImageSensorSpec image_sensors[] = {
     /* the AX620U boards' (Axera SDK ov_os04a10/os04a10.c: 0x36, chip ID
      * 0x300A:0x300B:0x300C = 0x530441) */
     { "os04a10", OMNIVISION, 0x36, 0x530441, 0x300A },
+    /* SSC385D Anjoy cameras' driver: it compares 0x300A:0x300B = 0x5304 and
+     * no third byte, here the OS04A10's.  Its 2560x1440 30 fps mode is
+     * HTS 1388 x VTS 1728: 72 MHz */
+    { "os03a10", OMNIVISION, 0x36, 0x530441, 0x300A, .pclk = 72000000 },
     /* the Reolink E340's, as its sensor reads: 0x530541 at 0x300A, and
      * 0x1c050a01 at 0x6000, the ID Novatek's nvt_sen_os05a10.ko probes */
     { "os05a10", OMNIVISION, 0x36, 0x530541, 0x300A,
@@ -300,6 +311,7 @@ DeviceState *image_sensor_create_at(I2CBus *bus, const char *name,
         qdev_prop_set_uint8(dev, "id2", spec->id & 0xFF);
         qdev_prop_set_uint16(dev, "id_alt_reg", spec->alt_id_reg);
         qdev_prop_set_uint32(dev, "id_alt", spec->alt_id);
+        qdev_prop_set_uint32(dev, "pclk", spec->pclk);
     } else if (!strcmp(spec->type, OV2710)) {
         qdev_prop_set_uint16(dev, "id-reg", spec->id_reg);
         qdev_prop_set_uint16(dev, "id", spec->id);

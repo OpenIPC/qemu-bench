@@ -23,6 +23,11 @@
  * The OS05A10 answers with a second, four-byte ID at 0x6000..0x6003 (read
  * from a Reolink E340's sensor), and that one is what Novatek's
  * nvt_sen_os05a10.ko probes (its SENSOR_ID 0x1c050a01).
+ *   OS03A10   as the OS04A10, with pclk=72000000
+ * With "pclk" the part keeps its frame timing: a frame is HTS (0x380C) x VTS
+ * (0x380E) pixels, it streams while 0x0100 bit 0 is set, and exposure, gain
+ * and VTS take effect at the next frame's start, a group hold (0x3208: 0x00
+ * opens, 0x10 closes, 0xA0 launches) keeping them back.
  * Machines take them from the sensor catalogue (hw/i2c/image-sensor.c,
  * sensor "os04a10"), which sets these properties.
  *
@@ -36,10 +41,12 @@
 #include "hw/i2c/image-sensor.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
+#include "hw/i2c/sensor-sync.h"
 #include "migration/vmstate.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "qemu/timer.h"
 #include "qapi/visitor.h"
 
 #define TYPE_AXERA_OV_SENSOR "axera-ov-sensor"
@@ -70,9 +77,32 @@ struct AxeraOvSensorState {
      * raised while the sensor is streaming, so the capture model behind
      * it can stay quiet until frames could really exist. */
     qemu_irq streaming;
+    bool     on;
+
+    uint32_t pclk;         /* with it, frames: their length and latching */
+    SensorSync sync;
+    uint8_t  used[0x10 + 2];    /* 0x3500.. and VTS as this frame uses them */
 };
 
 #define OV_REG_MODE_SELECT 0x0100
+#define OV_REG_GROUP       0x3208
+#define OV_REG_AEC         0x3500
+#define OV_REG_HTS         0x380C
+#define OV_REG_VTS         0x380E
+
+static void axera_ov_sensor_written(AxeraOvSensorState *s, uint8_t *to)
+{
+    memcpy(to, &s->regs[OV_REG_AEC - OV_REG_BASE], 0x10);
+    memcpy(to + 0x10, &s->regs[OV_REG_VTS - OV_REG_BASE], 2);
+}
+
+/* The registers a frame uses, unless a hold or the frame keeps them back */
+static void axera_ov_sensor_apply(AxeraOvSensorState *s)
+{
+    if (!s->sync.latching) {
+        axera_ov_sensor_written(s, s->used);
+    }
+}
 
 static void axera_ov_sensor_reset_regs(AxeraOvSensorState *s)
 {
@@ -122,8 +152,16 @@ static int axera_ov_sensor_send(I2CSlave *i2c, uint8_t data)
             fprintf(stderr, "axera-ov-sensor: [0x%04x] = 0x%02x\n", addr, data);
         }
         if (addr == OV_REG_MODE_SELECT) {
+            s->on = data & 1;
             qemu_set_irq(s->streaming, data & 1);
         }
+        if (s->pclk) {
+            sensor_sync_write(&s->sync, addr, data);
+            if (addr == OV_REG_GROUP) {
+                sensor_sync_hold(&s->sync, !(data & 0xF0));
+            }
+        }
+        axera_ov_sensor_apply(s);
         s->reg_buf[1]++;
         if (s->reg_buf[1] == 0) {
             s->reg_buf[0]++;
@@ -152,11 +190,15 @@ static void axera_ov_sensor_reset(DeviceState *dev)
     s->cur_reg = 0;
     memset(s->reg_buf, 0, sizeof(s->reg_buf));
     axera_ov_sensor_reset_regs(s);
+    sensor_sync_reset(&s->sync);
+    axera_ov_sensor_written(s, s->used);
+    s->on = false;
     qemu_set_irq(s->streaming, 0);
 }
 
 #define OVR(a) (s->regs[(a) - OV_REG_BASE])
 #define OVR16(a) ((OVR(a) << 8) | OVR((a) + 1))
+#define OVU(a) (s->used[(a) - OV_REG_AEC])
 
 /*
  * What the AE last programmed. The OS04A10's coding (its SDK
@@ -167,11 +209,11 @@ static void axera_ov_sensor_reset(DeviceState *dev)
  */
 static uint64_t axera_ov_sensor_gain16(AxeraOvSensorState *s, uint32_t *rows)
 {
-    uint32_t ag = ((OVR(0x3508) & 0x1f) << 4) | (OVR(0x3509) >> 4);
-    uint32_t dg = ((OVR(0x350a) & 0xf) << 10) | (OVR(0x350b) << 2) |
-                  (OVR(0x350c) >> 6);
+    uint32_t ag = ((OVU(0x3508) & 0x1f) << 4) | (OVU(0x3509) >> 4);
+    uint32_t dg = ((OVU(0x350a) & 0xf) << 10) | (OVU(0x350b) << 2) |
+                  (OVU(0x350c) >> 6);
 
-    *rows = OVR16(0x3501);
+    *rows = OVU(0x3501) << 8 | OVU(0x3502);
     return (uint64_t)(ag ? ag : 16) * (dg ? dg : 1024);
 }
 
@@ -186,9 +228,50 @@ static void axera_ov_sensor_exposure(Object *obj, ImageSensorExposure *e)
     AxeraOvSensorState *s = AXERA_OV_SENSOR(obj);
 
     e->gain = axera_ov_sensor_gain16(s, &e->lines) / 16;
-    e->vts = OVR16(0x380e);
+    e->vts = s->used[0x10] << 8 | s->used[0x11];
     e->width = OVR16(0x3808);
     e->height = OVR16(0x380a);
+}
+
+static bool axera_ov_sensor_frame_start(Object *obj)
+{
+    AxeraOvSensorState *s = AXERA_OV_SENSOR(obj);
+    uint8_t written[sizeof(s->used)];
+    ImageSensorExposure e = { 0 };
+
+    if (!s->pclk) {
+        return false;
+    }
+    axera_ov_sensor_written(s, written);
+    if (sensor_sync_frame_start(&s->sync, 0, 0,
+                                memcmp(written, s->used, sizeof(written)))) {
+        memcpy(s->used, written, sizeof(written));
+    }
+    axera_ov_sensor_exposure(obj, &e);
+    s->sync.vts = e.vts;
+    if (e.vts && e.lines > e.vts) {
+        sensor_sync_violation(&s->sync, "exposure %u rows beyond the frame "
+                              "(VTS %u)", e.lines, e.vts);
+    }
+    return true;
+}
+
+static int64_t axera_ov_sensor_frame_ns(Object *obj)
+{
+    AxeraOvSensorState *s = AXERA_OV_SENSOR(obj);
+    uint32_t pixels = OVR16(OV_REG_HTS) * (s->used[0x10] << 8 | s->used[0x11]);
+
+    if (!s->pclk || !s->on) {
+        return 0;
+    }
+    return muldiv64(pixels, NANOSECONDS_PER_SECOND, s->pclk);
+}
+
+static bool axera_ov_sensor_streaming(Object *obj)
+{
+    AxeraOvSensorState *s = AXERA_OV_SENSOR(obj);
+
+    return s->on || !s->pclk;
 }
 
 /*
@@ -207,6 +290,7 @@ static void axera_ov_sensor_get_exposure(Object *obj, Visitor *v,
     visit_type_uint64(v, name, &e, errp);
 }
 
+#undef OVU
 #undef OVR16
 #undef OVR
 
@@ -215,6 +299,8 @@ static void axera_ov_sensor_init(Object *obj)
     AxeraOvSensorState *s = AXERA_OV_SENSOR(obj);
 
     qdev_init_gpio_out_named(DEVICE(obj), &s->streaming, "streaming", 1);
+    s->sync.name = "os-sensor";
+    sensor_sync_add_properties(obj, &s->sync);
     object_property_add(obj, "exposure", "uint64",
                         axera_ov_sensor_get_exposure, NULL, NULL, NULL);
 }
@@ -227,7 +313,18 @@ static const Property axera_ov_sensor_props[] = {
     DEFINE_PROP_UINT8("id2", AxeraOvSensorState, id2, 0x00),
     DEFINE_PROP_UINT16("id_alt_reg", AxeraOvSensorState, id_alt_reg, 0),
     DEFINE_PROP_UINT32("id_alt", AxeraOvSensorState, id_alt, 0),
+    DEFINE_PROP_UINT32("pclk", AxeraOvSensorState, pclk, 0),
 };
+
+static int axera_ov_sensor_post_load(void *opaque, int version_id)
+{
+    AxeraOvSensorState *s = opaque;
+
+    if (version_id < 3) {
+        axera_ov_sensor_written(s, s->used);
+    }
+    return 0;
+}
 
 static const VMStateDescription vmstate_axera_ov_sensor = {
     .name = TYPE_AXERA_OV_SENSOR,
@@ -236,9 +333,11 @@ static const VMStateDescription vmstate_axera_ov_sensor = {
      * place in the stream so that a version 1 stream (an OS04A10's) still
      * loads; the registers above them, up to 0x6FFF, follow as a version 2
      * field, and a version 1 stream leaves them as reset set them.
+     * Version 3 adds what the frame in progress uses.
      */
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
+    .post_load = axera_ov_sensor_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_I2C_SLAVE(parent_obj, AxeraOvSensorState),
         VMSTATE_UINT8_ARRAY(reg_buf, AxeraOvSensorState, 2),
@@ -248,6 +347,10 @@ static const VMStateDescription vmstate_axera_ov_sensor = {
         VMSTATE_SUB_ARRAY(regs, AxeraOvSensorState, OV_REG_COUNT_V1,
                           OV_REG_COUNT - OV_REG_COUNT_V1, 2,
                           vmstate_info_uint8, uint8_t),
+        VMSTATE_BOOL_V(on, AxeraOvSensorState, 3),
+        VMSTATE_UINT8_ARRAY_V(used, AxeraOvSensorState, 0x10 + 2, 3),
+        VMSTATE_BOOL_V(sync.latching, AxeraOvSensorState, 3),
+        VMSTATE_BOOL_V(sync.hold, AxeraOvSensorState, 3),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -264,6 +367,9 @@ static void axera_ov_sensor_class_init(ObjectClass *klass, const void *data)
     k->recv  = axera_ov_sensor_recv;
     k->send  = axera_ov_sensor_send;
     IMAGE_SENSOR_CLASS(klass)->exposure = axera_ov_sensor_exposure;
+    IMAGE_SENSOR_CLASS(klass)->frame_start = axera_ov_sensor_frame_start;
+    IMAGE_SENSOR_CLASS(klass)->frame_ns = axera_ov_sensor_frame_ns;
+    IMAGE_SENSOR_CLASS(klass)->streaming = axera_ov_sensor_streaming;
 }
 
 static const TypeInfo axera_ov_sensor_info = {

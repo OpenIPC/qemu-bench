@@ -1042,7 +1042,9 @@ def test_sensor_catalogue(qemu):
                               ('gc4653', 'galaxycore-sensor', 0x29),
                               ('ov2735', 'ingenic-ov2735', 0x3C),
                               ('imx347', 'hisi-imx347', 0x1A),
-                              ('imx577', 'imx577-sensor', 0x1A)):
+                              ('imx577', 'imx577-sensor', 0x1A),
+                              ('sc535hai', 'hisi-smartsens', 0x30),
+                              ('os03a10', 'axera-ov-sensor', 0x36)):
         out = hmp(qemu, ['-M', 'msc313e,sensor=' + name, '-S'], ['info qtree'])
         check('sensor=%s: %s at 0x%02x' % (name, model, addr),
               i2c_device_at(out, model), addr)
@@ -2754,6 +2756,209 @@ def test_ssc034_sd_venc(qemu, tmp):
 # ROM through the model's stub, then stores its mode as above.
 IFORD_SMP_SECURE_IPL = IFLIEGEN_SMP_IPL.replace(bytes.fromhex('0c20a0e3'),
                                                 bytes.fromhex('0420a0e3'))
+
+
+def ifl_cmdq(qt, bank, buf, cmds):
+    """Give an engine a ring of (type, address, data) commands and start it."""
+    e = riu(bank, 0)
+    for i, (kind, addr, data) in enumerate(cmds):
+        qt.writel(DRAM + buf + i * 8, data << 16 | 0xFFFF)
+        qt.writel(DRAM + buf + i * 8 + 4, kind << 24 | (addr - RIU) // 4)
+    end, wptr = buf + 0x1000 - 16, buf + len(cmds) * 8
+    for reg, v in ((0x04, buf), (0x06, end)):
+        qt.writew(e + reg * 4, v >> 4 & 0xFFFF)
+        qt.writew(e + (reg + 1) * 4, v >> 20)
+    qt.writew(e + 0x47 * 4, 0xFF0F)             # EnableRunCmdInt
+    qt.writew(e + 0x01 * 4, 1)
+    qt.writew(e + 0x09 * 4, wptr >> 20)
+    qt.writew(e + 0x08 * 4, wptr >> 4 & 0xFFFF)
+
+
+def hevc_luma(path, data, w, h):
+    """A stream's first picture's luma, None where there is no ffmpeg."""
+    if not shutil.which('ffmpeg'):
+        return None
+    open(path, 'wb').write(data)
+    p = subprocess.run(['ffmpeg', '-v', 'error', '-f', 'hevc', '-i', path,
+                        '-frames:v', '1', '-pix_fmt', 'yuv420p', '-f',
+                        'rawvideo', '-'], capture_output=True, timeout=60)
+    return p.stdout[:w * h] if len(p.stdout) >= w * h else b''
+
+
+def test_ssc385(qemu, tmp):
+    print('ssc385/ssc385d (Ifliegen): bonds, sensors, CMDQ, IPU, the '
+          'encoder\'s scaled-down picture and overlays')
+    path = os.path.join(tmp, 'ssc385.bin')
+    img = b'\x06\x00\x00\xEAIPL_' + struct.pack('<I', 0x200)
+    open(path, 'wb').write(img.ljust(0x1000000, b'\xFF'))
+    for m, bond, model, addr in (('ssc385', 0, 'hisi-smartsens', 0x30),
+                                 ('ssc385d', 1, 'axera-ov-sensor', 0x36)):
+        qt = QTest(qemu, m + ',flash-file=' + path, [])
+        try:
+            check(m + ': bond', qt.readw(riu(0x101E, 0x48)), bond)
+        finally:
+            qt.close()
+        out = hmp(qemu, ['-M', m, '-S'], ['info qtree'])
+        check('%s: its sensor, %s at 0x%02x' % (m, model, addr),
+              i2c_device_at(out, model), addr)
+
+    qt = QTest(qemu, 'ssc385d,flash-file=' + path, [])
+    try:
+        # The ISP's engines: one polls for what another writes, then writes
+        # its fence with the interrupt the driver collects the job on
+        flag, fence = riu(0x1033, 0x10), riu(0x1033, 0x11)
+        ifl_cmdq(qt, 0x1120, 0x300000, ((0x30, flag, 5), (0x11, fence, 0x77)))
+        check('CMDQ: engine 0 waits for a register', qt.readw(fence), 0)
+        ifl_cmdq(qt, 0x1123, 0x310000, ((0x10, flag, 5), (0x00, RIU, 0)))
+        check('CMDQ: and goes on as soon as engine 1 writes it',
+              qt.readw(fence), 0x77)
+        for bank, line in ((0x1120, 17), (0x1126, 45)):
+            if bank == 0x1126:              # the second group
+                ifl_cmdq(qt, bank, 0x320000,
+                         ((0x12, fence, 0x78), (0x00, RIU, 0)))
+            bit = 0x20 if bank == 0x1126 else 0x10
+            check('CMDQ: bank 0x%04x, status bit %d on MS_IRQ %d'
+                  % (bank, bit.bit_length() - 1, line),
+                  (qt.readw(riu(bank, 0x44)) & 0xF0, intc_raw(qt, line)),
+                  (bit, 1))
+            qt.writew(riu(bank, 0x48), bit)
+            check('CMDQ: cleared', intc_raw(qt, line), 0)
+
+        for n, line in ((0, 53), (1, 35)):
+            core = 0x18000000 + 0x1000000 + n * 0x800000
+            qt.writel(core + 0x70, 0xFFFFFFFE)
+            qt.writel(core + 0x24, 1)
+            check('IPU core %d: a job runs' % n, intc_raw(qt, line), 0)
+            qt.step(6000000)
+            check('IPU core %d: and is done' % n,
+                  (qt.readl(core + 0x6C), intc_raw(qt, line)), (1, 1))
+            qt.writel(core + 0x74, 1)
+            check('IPU core %d: cleared' % n, intc_raw(qt, line), 0)
+
+        ctrl = 0x1F34C800
+        for ask, state in ((4, 5), (6, 0xF7), (0, 2)):
+            qt.writel(ctrl + 0x14, ask)
+            check('VENC: firmware state %d brings 0x%x' % (ask, state),
+                  qt.readl(ctrl + 0x14), state)
+
+        # A 128x128 picture, dark above and bright below, and a 64x64 stream
+        # bound to it: its command comes first, and the encoder's scaler
+        # hands it the picture through a ring of only 16 rows.
+        ring, src, small = 0x100000, 0x200000, 0x240000
+        for i in range(0, 0x4000, 4):
+            qt.writel(DRAM + src + i, 0x40404040 if i < 0x2000 else 0xC0C0C0C0)
+        for i in range(0x4000, 0x6000, 4):
+            qt.writel(DRAM + src + i, 0x80808080)
+        osd, ge = 0x250000, 0x260000
+        for i in range(0, 512, 4):
+            qt.writel(DRAM + osd + i, 0xFFFFFFFF)       # 16x16, RGB565
+        regs = ((0xD4, 1 << 31), (0xD8, 16 << 16 | 31), (0xDC, 16 << 16 | 31),
+                (0x11C, 5), (0x120, osd >> 4), (0x140, 2 << 16),
+                (0x150, 0xFFFF0000))
+        for i, (reg, v) in enumerate(regs):
+            qt.writel(DRAM + ge + i * 8, v)
+            qt.writel(DRAM + ge + i * 8 + 4, 0xC000 + reg)
+
+        def entry(n, regs):
+            e = DRAM + ring + n * 0x1B40
+            for off in range(0, 0x1B40, 4):
+                qt.writel(e + off, 0)
+            for off, v in regs:
+                qt.writel(e + off, v)
+
+        bsb, ctl = (0x400000, 0x440000), (0x480000, 0x481000)
+        for n in range(2):
+            qt.writel(DRAM + ctl[n], bsb[n])
+            qt.writel(DRAM + ctl[n] + 8, 0x40000)
+            qt.writel(DRAM + ctl[n] + 0x40, 0)
+        entry(0, ((0x00, 1), (0x10, 8), (0x4C, 64), (0x58, small),
+                  (0x64, 64), (0x70, small + 0x400), (0xD0, ctl[1]),
+                  (0x19C, 2), (0xFC4, 64 | 64 << 16)))
+        entry(1, ((0x00, 0), (0x04, 1), (0x10, 8), (0x14, 64 << 16),
+                  (0x18, 64), (0x4C, 128), (0x58, src), (0x64, 128),
+                  (0x70, src + 0x4000), (0xD0, ctl[0]), (0x118, ge),
+                  (0x12C, len(regs) * 8), (0x19C, 2),
+                  (0xF64, 64 << 16), (0xF68, 64), (0xF70, small),
+                  (0xF78, small + 0x400), (0xF80, 0x400), (0xF84, 0x200),
+                  (0xFC4, 128 | 128 << 16)))
+        qt.writel(ctrl + 0x04, ring)
+        qt.writel(ctrl + 0x04, 2)
+        for _ in range(4):
+            qt.step(6000000)
+        check('VENC: both commands taken', qt.readl(ctrl + 0x08), 2)
+        check('VENC: the small picture\'s ring holds its last rows',
+              (qt.readl(DRAM + small), qt.readl(DRAM + small + 0x3FC)),
+              (0xC0C0C0C0, 0xC0C0C0C0))
+        check('VENC: and nothing went past it',
+              qt.readl(DRAM + small + 0x600), 0)
+        for n, w in ((0, 128), (1, 64)):
+            res = DRAM + ring + 7 * 0x1B40 + n * 2 * 0x180
+            size = qt.readl(res + 0x18) // 8
+            check('VENC: stream %d done' % n,
+                  (qt.readl(res + 0x160), size > 0), (2, True))
+            y = hevc_luma(os.path.join(tmp, 'ifl%d.h265' % n),
+                          b64read(qt, DRAM + bsb[n], size), w, w)
+            if y is None:
+                print('  (no ffmpeg: the pictures are not checked)')
+                continue
+            check('VENC: stream %d decodes' % n, len(y), w * w)
+            if len(y) != w * w:
+                continue
+            at = lambda a, b: y[b * w // 128 * w + a * w // 128]
+            check('VENC: stream %d is dark above, bright below' % n,
+                  [abs(at(100, r) - v) < 12 for r, v in
+                   ((8, 0x40), (50, 0x40), (80, 0xC0), (120, 0xC0))],
+                  [True] * 4)
+            check('VENC: stream %d %s' % (n, 'has no overlay of the other'
+                                          if n else 'has its overlay'),
+                  at(24, 24) > 200, n == 0)
+    finally:
+        qt.close()
+
+
+def test_ssc385_scl_overlay(qemu, tmp):
+    print('ssc385: the scaler\'s overlay, on the port 0x1210 reg 0x0F names')
+    path = os.path.join(tmp, 'ssc385o.bin')
+    img = b'\x06\x00\x00\xEAIPL_' + struct.pack('<I', 0x200)
+    open(path, 'wb').write(img.ljust(0x1000000, b'\xFF'))
+    qt = QTest(qemu, 'ssc385,flash-file=' + path, [])
+    try:
+        w, h, osd = 640, 360, 0x1080000
+        qt.writew(riu(0x1308, 0x60), 0)
+        qt.writew(riu(0x1308, 0), 0x8000)
+        qt.writew(riu(0x1302, 0), 1)
+        for reg, v in ((0x3208, (0x07, 0x80, 0x04, 0x38)),
+                       (0x3E00, (0x00, 0x40, 0x00)), (0x0100, (1,))):
+            for i, b in enumerate(v):
+                ifado_sensor(qt, reg + i, b, miic=0x1F222A00)
+        # a black window of 16x16 at (16, 16), RGB565, for one port
+        qt.write(DRAM + osd, bytes(512))
+        for reg, v in ((0x11, 0xFFFF), (0x12, 16), (0x13, 16), (0x14, 2),
+                       (0x15, osd >> 4 & 0xFFFF), (0x16, osd >> 20),
+                       (0x18, 16), (0x19, 31), (0x1A, 16), (0x1B, 31),
+                       (0x10, 0x51)):
+            qt.writew(riu(0x1281, reg), v)
+        for port in range(3):
+            qt.writew(riu(0x1215 + port, 0x50), 1)
+        for bound in (1, 2, 0):
+            qt.writew(riu(0x1210, 0x0F), bound << 9)
+            for port in range(3):
+                y = 0x1100000 + port * 0x100000
+                for reg, v in ((0x03, h), (0x04, w // 16), (0x05, w),
+                               (0x06, y >> 4 & 0xFFFF), (0x07, y >> 20),
+                               (0x26, y + w * h >> 4 & 0xFFFF),
+                               (0x27, y + w * h >> 20), (0x00, 0x11)):
+                    qt.writew(riu(0x1253 + port, reg), v)
+            qt.step(200 * 1000000)
+            seen = []
+            for port in range(3):
+                row = b64read(qt, DRAM + 0x1100000 + port * 0x100000 +
+                              24 * w, w)
+                seen.append(max(row[16:32]) < 32 < min(row[40:56]))
+            check('SCL: a window for port %d is on that one only' % bound,
+                  seen, [port == bound for port in range(3)])
+    finally:
+        qt.close()
 
 
 def test_iford_storage(qemu, tmp):
@@ -5744,12 +5949,12 @@ def test_i6_osd(qemu, tmp):
 IFADO_MIIC1 = 0x1F223200
 
 
-def ifado_sensor(qt, reg, *vals):
+def ifado_sensor(qt, reg, *vals, miic=IFADO_MIIC1):
     """SmartSens registers over MIIC1, byte mode."""
-    qt.writew(IFADO_MIIC1 + 4, 1)
+    qt.writew(miic + 4, 1)
     for b in (0x60, reg >> 8, reg & 0xFF) + vals:
-        qt.writew(IFADO_MIIC1 + 8, b)
-    qt.writew(IFADO_MIIC1 + 4, 0x100)
+        qt.writew(miic + 8, b)
+    qt.writew(miic + 4, 0x100)
 
 
 def ifado_prog(qt, at, regs):
@@ -8009,7 +8214,7 @@ def test_i6c_cmdq_mask(qemu, tmp):
         target = riu(0x1033, 0x10)
         word = (target - RIU) // 4
         qt.writel(DRAM + buf, 0x1234 << 16 | 0xFFFF)
-        qt.writel(DRAM + buf + 4, 0x11 << 24 | word)   # write, raising SW 1
+        qt.writel(DRAM + buf + 4, 0x11 << 24 | word)   # write, INT_SEL0
         qt.writel(DRAM + buf + 8, 0)
         qt.writel(DRAM + buf + 12, 0)
         qt.writew(e + 0x47 * 4, 0xFFFF)     # HalCmdqSetIsrMsk(all)
@@ -8021,16 +8226,17 @@ def test_i6c_cmdq_mask(qemu, tmp):
         qt.writew(e + 0x09 * 4, (buf + 16) >> 20)
         qt.writew(e + 0x08 * 4, ((buf + 16) >> 4) & 0xFFFF)
         check('CMDQ: the command ran', qt.readw(target), 0x1234)
-        check('CMDQ: its software interrupt in the raw status, reg 0x45',
-              qt.readw(e + 0x45 * 4) & 2, 2)
+        check('CMDQ: its run-command interrupt in the raw status, reg 0x45',
+              qt.readw(e + 0x45 * 4) & 0x10, 0x10)
         check('CMDQ: not in the final status, reg 0x44, while masked',
-              qt.readw(e + 0x44 * 4) & 2, 0)
+              qt.readw(e + 0x44 * 4) & 0x10, 0)
         check('CMDQ: masked in reg 0x47, no interrupt (MS_IRQ 17, SPI 49)',
               intc_raw(qt, 17), 0)
-        qt.writew(e + 0x47 * 4, 0xFFFD)
+        qt.writew(e + 0x47 * 4, 0xFF0F)
         check('CMDQ: unmasked there, it is raised', intc_raw(qt, 17), 1)
-        check('CMDQ: and in the final status', qt.readw(e + 0x44 * 4) & 2, 2)
-        qt.writew(e + 0x48 * 4, 2)
+        check('CMDQ: and in the final status',
+              qt.readw(e + 0x44 * 4) & 0x10, 0x10)
+        qt.writew(e + 0x48 * 4, 0x10)
         check('CMDQ: and the clear drops it', intc_raw(qt, 17), 0)
     finally:
         qt.close()
@@ -8418,6 +8624,8 @@ def main():
     test_ssc029_smp(args.qemu, tmp)
     test_ssc034(args.qemu, tmp)
     test_ssc034_sd_venc(args.qemu, tmp)
+    test_ssc385(args.qemu, tmp)
+    test_ssc385_scl_overlay(args.qemu, tmp)
     test_iford_storage(args.qemu, tmp)
     test_infinity2m_rtcpwc(args.qemu, tmp)
     test_i6(args.qemu, tmp)

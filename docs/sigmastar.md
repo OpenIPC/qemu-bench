@@ -1,4 +1,4 @@
-# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `ssc373`, `ssc359g`, `msc313e`, `ssc029`, `ssc034`, infinity6 dies)
+# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `ssc373`, `ssc359g`, `msc313e`, `ssc029`, `ssc034`, `ssc385`, infinity6 dies)
 
 SigmaStar's (formerly MStar's) Cortex-A7 SoCs share one memory map whatever
 the family: DRAM (the MIU0 window) at `0x20000000`, the SPI NOR read window at
@@ -35,6 +35,8 @@ from there too.
 | `ssc029b` | Iford | 2× Cortex-A32 (`max` here)² | 256 MiB | none: `bond=` needed³ | `0xF0`³ | IPL → U-Boot with `bond=0x10` |
 | `ssc034a` | Ifliegen | 2× Cortex-A7 | 128 MiB | `0x09`⁵ | `0xF0`⁵ | SDK IPL → TF-A → U-Boot → SDK kernel → shell from NOR and SPI NAND, 2 CPUs, Ethernet, SD, SDK `venc_demo` H.264/H.265 |
 | `ssc034b` | Ifliegen | 2× Cortex-A7 | 64 MiB | `0x00`⁵ | `0xF0`⁵ | the same, from its QFN88 IPL |
+| `ssc385` | Ifliegen | 2× Cortex-A7 | 64 MiB | `0x00` | `0xAC` | a [stock camera](#stock-ssc385-and-ssc385d-cameras), SC535HAI: IPL → app, main and sub H.265 |
+| `ssc385d` | Ifliegen | 2× Cortex-A7 | 128 MiB | `0x01` | `0xAC` | [two of them](#stock-ssc385-and-ssc385d-cameras), OS03A10: the same |
 
 | `ssc325` | infinity6 | 1× Cortex-A7 | 128 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login, NOR and SPI NAND |
 | `ssc325de` | infinity6 | 1× Cortex-A7 | 256 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login from SPI NAND |
@@ -319,10 +321,66 @@ What differs from Iford:
 | Encoder | `sstar-venc`, a command-ring firmware ABI | `sstar-venc`, job slots |
 | Crypto | the AES and RSA reset-done bits (`0x7F` bit 4, `0x29` bit 3), which its driver waits for at probe | |
 
-Not done: the rest of the media path (VIF, ISP, scaler): no sensor runs
-on this machine, so the encoder is fed from memory only. U-Boot's `DRAM: 48 MiB` is its
+U-Boot's `DRAM: 48 MiB` is its
 build's `CONFIG_UBOOT_RAM_SIZE`; mstar-88 found SP_MIN stays resident at
 `0x23FE0000`, so a U-Boot relocating above it overwrites it.
+
+### Ifliegen media
+
+The camera path from the sensor to H.265 is [Ifado's](#ifado-media) blocks
+(CSI, VIF, ISP, JPE, `sstar-ifado-isp` with `ifliegen`) with these
+differences, from the vendor modules' sources and the stock cameras below:
+
+- **Scaler.** Ports at banks `0x1253` + n, formats `0x1227` + n, crops and
+  covers `0x1215` + n, interrupts and CMDQ events `0x1210` / `0x1211`.
+- **CMDQ.** Eight engines in two groups of four, each with an interrupt (SPI
+  49 and 77) and a trigger mux. A write command's low type bits raise status
+  bits 4 to 7 (`WriteRegCmdqMaskWithInt`, on every die that has them), and
+  `mi_isp` collects a finished frame on that interrupt: without it the ISP
+  took two frames of four. Polls wait, and see at once what another engine
+  writes. A write to an engine's own reg `0x5A` puts a time stamp in its FIFO.
+- **The encoder's scaled-down picture ("SCDN").** The sub stream is not a
+  scaler port: `mi_venc` binds it to the main one, and the encoder makes its
+  picture smaller as it codes it (entry +0x04, sizes +0x16 / +0x18, strides
+  +0xF66 / +0xF68, addresses +0xF70 / +0xF78). They share a ring of 144 rows
+  for a 640x360 picture, so it is never whole in memory, and the sub stream's
+  command is queued before the one that feeds it.
+- **The firmware's state**, ctrl+0x14: the host writes 4 (end) or 6 (suspend)
+  and waits for 5 or `0xF7`.
+- **Overlays** (`sstar-gop`, `ifliegen`): one plane for the scaler at bank
+  `0x1281`, one for JPEG at `0x1235`, and for the encoder a list of register
+  values with each command (entry +0x118, bytes +0x12C). The encoder's list and
+  the scaler's plane are tested; JPEG's follows the sources. No camera has
+  drawn the last two yet.
+- **IPU** (`sstar-ifl-ipu`, `0x18000000`): the CPU drives it, no DLA core. Jobs
+  complete and compute nothing, so detection finds nothing.
+- **Audio.** BACH counts in 16-byte units with period interrupts.
+
+`-global sstar-venc.dump=PREFIX` writes each channel's stream to
+`PREFIX-ctxN.h264` or `.h265`.
+
+### Stock SSC385 and SSC385D cameras
+
+`ssc385d` runs the whole NOR image of an Anjoy MC-J40H (OS03A10,
+OpenIPC/firmware#3383), unmodified, from the IPL to the vendor application's
+two H.265 streams, 2880x1616 and 640x360. `ssc385` does the same with an
+SC535HAI camera's, 2592x1944 and 704x576:
+
+```
+qemu-system-arm -M ssc385d,flash-file=cam.bin -icount shift=2,sleep=off \
+    -global sstar-venc.dump=/path/cam -display none -serial mon:stdio \
+    -nic user,restrict=on
+```
+
+- **No web page or RTSP yet.** `mainctrl` checks the camera's serial number
+  against the die's 128-bit ID (`uuid=`, OTP2 bank `0x101F` regs
+  `0x7C`-`0x7F`) and starts the network only when they agree. That takes the
+  camera's own ID, which a flash dump does not hold; until then the streams
+  are seen through `dump`.
+- **OS03A10.** The driver compares `0x300A`:`0x300B` with `0x5304`. Its
+  2560x1440 mode is HTS 1388 x VTS 1728 at 30 fps, so 72 MHz.
+- **SC535HAI.** ID `0xCE78`. The driver reads `0x8037` before its mode table
+  and gives up unless it is 0. HTS 1500 x VTS 2000 at 30 fps, 90 MHz.
 
 ## infinity6 dies
 

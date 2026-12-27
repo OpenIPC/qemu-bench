@@ -2,6 +2,12 @@
  * SigmaStar Ifado (SSC373, SSC375) realtime camera path: VIF, the ISP's
  * interrupts and the scaler's ports, on the sensor's frame clock.
  *
+ * "ifliegen" (SSC385, SSC385D): the same VIF, ISP, DMA, table loader and CSI
+ * registers, the ISP in two halves with a frame done each, and another
+ * scaler, whose ports are Iford's: a bank each from 0x1253 with a DMA engine
+ * a plane, a format bank each from 0x1227 and a crop each in 0x1215 to
+ * 0x1217; its interrupts and CMDQ event are in banks 0x1210 and 0x1211.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -41,6 +47,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 
 #define G0_FS_RISING        (1u << 0)
 #define G0_FS_FALLING       (1u << 1)
+#define G0_FRAME_DONE       (1u << 5)
 #define G0_BUSY_RISING      (1u << 9)
 #define G0_BUSY_FALLING     (1u << 10)
 #define G0_VSYNC            (1u << 12)
@@ -83,6 +90,55 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarIfadoIspState, SSTAR_IFADO_ISP)
 #define SCL_IRQ_VSYNC       0x0020
 #define SCL_IRQ_DONE        0x0004
 #define SCL_EV_DONE         0x0002
+
+#define G1_FE_DONE          (1u << 6)   /* Ifliegen's ISP halves */
+#define G1_BE_DONE          (1u << 12)
+#define G3_FE_IDLE          (1u << 14)
+#define G3_BE_IDLE          (1u << 15)
+#define G6_FE_START         (1u << 0)
+#define G6_BE_START         (1u << 1)
+
+/* Ifliegen's scaler, an input at a time: the ISP, VIF, memory */
+#define IFL_INPUTS          3
+#define BANK_IFL_SCL        0x1210
+#define IFL_SCL_BANKS       2
+#define R_IFL_CLEAR         ISP_REG(1, 0x30)
+#define IFL_IRQ_WORDS       3
+typedef struct IflSclInput {
+    uint16_t mask, flag;        /* three words each */
+    uint16_t event;             /* mask and force; flag and clear */
+    uint8_t bus;
+    uint32_t vsync, done;
+} IflSclInput;
+
+static const IflSclInput ifl_inputs[IFL_INPUTS] = {
+    { ISP_REG(1, 0x33), ISP_REG(1, 0x39), 0x20, 42, 1u << 0, 1u << 3 },
+    { ISP_REG(1, 0x3C), ISP_REG(1, 0x42), 0x22, 43, 1u << 1, 1u << 4 },
+    { ISP_REG(1, 0x57), ISP_REG(1, 0x5D), 0x28, 46, 1u << 26, 1u << 6 },
+};
+#define IFL_EV_DONE         0x04
+
+#define BANK_IFL_PORT(n)    (0x1253 + (n))
+#define BANK_IFL_FORMAT(n)  (0x1227 + (n))
+#define BANK_IFL_CROP(n)    (0x1215 + (n))
+#define IFL_PLANE_C         0x20
+#define R_IFL_CTRL          0x00
+#define   IFL_ARMED         0x0011      /* enable and trigger */
+#define   IFL_TRIGGER       0x0010
+#define R_IFL_HEIGHT        0x03
+#define R_IFL_PITCH         0x04        /* in 16 bytes */
+#define R_IFL_WIDTH         0x05
+#define R_IFL_ADDR          0x06        /* in 16 bytes */
+#define R_IFL_RING_LINES    0x13        /* less 1, for the JPEG encoder */
+#define R_IFL_RING_MODE     0x14
+#define   IFL_RING_LINES    0x0010
+#define R_IFL_RING_SIZE     0x18        /* in 16 bytes */
+#define   IFL_RING_EN       0x8000      /* in its high half */
+#define R_IFL_RING_END      0x1C
+#define R_IFL_FORMAT        0x02
+#define   IFL_SWAP_UV       BIT(0)
+#define   IFL_PACKED        BIT(7)
+#define R_IFL_CROP          0x10
 
 #define BUS_SCL             42
 #define SCL_PORTS           3
@@ -265,7 +321,7 @@ typedef struct SclJob {
     uint32_t w, h, stride;      /* w is 0 for a port that is not armed */
     uint64_t y_end, c_end;      /* a ring's last byte, 0 for a whole picture */
     uint32_t y_ring, c_ring;
-    bool packed;
+    bool packed, swap_uv;
     SstarSclCrop crop;
 } SclJob;
 
@@ -317,6 +373,12 @@ struct SstarIfadoIspState {
     SstarRiuState *riu;
     uint32_t fps;
     bool trace;
+    bool ifliegen;
+
+    MemoryRegion ifl_mem;
+    uint16_t ifl[IFL_SCL_BANKS * BANK_REGS];
+    uint64_t ifl_raw;           /* the scaler's interrupts */
+    uint8_t ifl_event[IFL_INPUTS];
 
     uint16_t isp[ISP_BANKS * BANK_REGS];
     uint16_t vif[BANK_REGS];
@@ -344,6 +406,28 @@ struct SstarIfadoIspState {
 };
 
 static SstarIfadoIspState *isp_state;
+
+static void ifl_scl_update(SstarIfadoIspState *s)
+{
+    int n, i;
+
+    for (n = 0; n < IFL_INPUTS; n++) {
+        const IflSclInput *in = &ifl_inputs[n];
+        bool level = false;
+
+        for (i = 0; i < IFL_IRQ_WORDS; i++) {
+            uint16_t v = s->ifl_raw >> 16 * i & ~s->ifl[in->mask + i];
+
+            s->ifl[in->flag + i] = v;
+            level |= !!v;
+        }
+        if (n == 0) {
+            qemu_set_irq(s->scl_irq, level);
+        }
+        sstar_cmdq_set_bus(in->bus, (s->ifl_event[n] & ~s->ifl[in->event]) |
+                                    s->ifl[in->event] >> 8);
+    }
+}
 
 static void ifado_update(SstarIfadoIspState *s)
 {
@@ -398,6 +482,10 @@ static void ifado_update(SstarIfadoIspState *s)
                               ~s->vif[R_VIF_IRQ_MASK];
     qemu_set_irq(s->vif_irq, s->vif[R_VIF_IRQ_FINAL]);
 
+    if (s->ifliegen) {
+        ifl_scl_update(s);
+        return;
+    }
     level = false;
     for (i = 0; i < SCL_IRQ_WORDS; i++) {
         level |= !!(s->scl[R_SCL_IRQ_FLAG + i] & ~s->scl[R_SCL_IRQ_MASK + i]);
@@ -463,12 +551,13 @@ static void scl_latch_ring(SstarIfadoIspState *s, SclJob *j, int port)
     }
 }
 
-static void scl_crop(SstarIfadoIspState *s, SstarSclCrop *c, int base)
+static void scl_crop(SstarIfadoIspState *s, SstarSclCrop *c, int bank,
+                     int base)
 {
     int v[7], i;
 
     for (i = 0; i < ARRAY_SIZE(v); i++) {
-        v[i] = sstar_riu_get(s->riu, BANK_SCL_CROP, base + i) & 0x1FFF;
+        v[i] = sstar_riu_get(s->riu, bank, base + i) & 0x1FFF;
     }
     if (!(v[0] & 1)) {
         return;
@@ -491,11 +580,11 @@ static void scl_latch_crop(SstarIfadoIspState *s, SstarSclCrop *c, int port)
 
     *c = (SstarSclCrop) { s->width, s->lines, 0, 0, s->width, s->lines };
     if (port == 0) {
-        scl_crop(s, c, R_CROP_PORT0);
+        scl_crop(s, c, BANK_SCL_CROP, R_CROP_PORT0);
     } else if (port == 1 && one_level) {
-        scl_crop(s, c, R_CROP_PORT1);
+        scl_crop(s, c, BANK_SCL_CROP, R_CROP_PORT1);
     } else if (!one_level) {
-        scl_crop(s, c, R_CROP_TWO_LEVEL);
+        scl_crop(s, c, BANK_SCL_CROP, R_CROP_TWO_LEVEL);
     }
     if (port == PORT_DIP && !one_level) {
         int w = sstar_riu_get(s->riu, BANK_HVSP1, R_HVSP1_OUT) & 0x1FFF;
@@ -512,9 +601,88 @@ static void scl_latch_crop(SstarIfadoIspState *s, SstarSclCrop *c, int port)
     }
 }
 
+static uint32_t ifl_get(SstarIfadoIspState *s, int port, int reg)
+{
+    return sstar_riu_get(s->riu, BANK_IFL_PORT(port), reg);
+}
+
+static uint64_t ifl_get32(SstarIfadoIspState *s, int port, int reg)
+{
+    return (uint64_t)ifl_get(s, port, reg + 1) << 16 | ifl_get(s, port, reg);
+}
+
+/*
+ * A plane's ring: the encoder's says its size and its last 16 bytes, the
+ * JPEG encoder's starts at the picture and has a number of lines.
+ */
+static void ifl_latch_ring(SstarIfadoIspState *s, int port, int plane,
+                           uint64_t addr, uint32_t stride, uint64_t *end,
+                           uint32_t *size)
+{
+    uint64_t v = ifl_get32(s, port, plane + R_IFL_RING_SIZE);
+
+    if (v >> 16 & IFL_RING_EN) {
+        *size = (v & 0xFFFFFF) << 4;
+        *end = ifl_get32(s, port, plane + R_IFL_RING_END) << 4 | 0xF;
+    } else if (ifl_get(s, port, plane + R_IFL_RING_MODE) & IFL_RING_LINES) {
+        *size = (ifl_get(s, port, plane + R_IFL_RING_LINES) + 1) * stride;
+        *end = addr + *size - 1;
+    }
+}
+
+static void ifl_latch(SstarIfadoIspState *s)
+{
+    int i;
+
+    for (i = 0; i < SCL_PORTS; i++) {
+        SclJob *j = &s->job[i];
+        uint16_t ctrl = ifl_get(s, i, R_IFL_CTRL);
+        uint16_t format = sstar_riu_get(s->riu, BANK_IFL_FORMAT(i),
+                                        R_IFL_FORMAT);
+
+        *j = (SclJob) { 0 };
+        if ((ctrl & IFL_ARMED) != IFL_ARMED) {
+            continue;
+        }
+        sstar_riu_set(s->riu, BANK_IFL_PORT(i), R_IFL_CTRL,
+                      ctrl & ~IFL_TRIGGER);
+        j->y = ifl_get32(s, i, R_IFL_ADDR) << 4;
+        j->c = ifl_get32(s, i, IFL_PLANE_C + R_IFL_ADDR) << 4;
+        j->w = ifl_get(s, i, R_IFL_WIDTH);
+        j->h = ifl_get(s, i, R_IFL_HEIGHT);
+        j->stride = (ifl_get(s, i, R_IFL_PITCH) & 0x7FFF) << 4;
+        j->packed = format & IFL_PACKED;
+        j->swap_uv = format & IFL_SWAP_UV;
+        j->crop = (SstarSclCrop) { s->width, s->lines, 0, 0, s->width,
+                                   s->lines };
+        scl_crop(s, &j->crop, BANK_IFL_CROP(i), R_IFL_CROP);
+        s->armed = true;
+        ifl_latch_ring(s, i, 0, j->y, j->stride, &j->y_end, &j->y_ring);
+        ifl_latch_ring(s, i, IFL_PLANE_C, j->c, j->stride, &j->c_end,
+                       &j->c_ring);
+        if (!j->y || (!j->c && !j->packed) || j->w > SCL_MAX_DIM ||
+            j->h > SCL_MAX_DIM || j->h < 2 ||
+            j->stride < j->w << j->packed ||
+            (j->y_end && (j->y_end < j->y || j->y_ring < j->stride)) ||
+            (j->c_end && !j->packed &&
+             (j->c_end < j->c || j->c_ring < j->stride))) {
+            qemu_log_mask(LOG_GUEST_ERROR, "sstar-ifado-isp: port %d %ux%u "
+                          "stride %u at 0x%" PRIx64 " 0x%" PRIx64 ", rings "
+                          "0x%x 0x%x\n", i, j->w, j->h, j->stride, j->y, j->c,
+                          j->y_ring, j->c_ring);
+            j->w = 0;
+        }
+    }
+}
+
 static void scl_latch(SstarIfadoIspState *s)
 {
     int i;
+
+    if (s->ifliegen) {
+        ifl_latch(s);
+        return;
+    }
 
     for (i = 0; i < SCL_PORTS; i++) {
         const SclPortRegs *p = &scl_ports[i];
@@ -642,7 +810,7 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         if (!j->w) {
             continue;
         }
-        if (i == PORT_DIP) {
+        if (i == PORT_DIP && !s->ifliegen) {
             sstar_divp_stream(y, uv, pw, ph, &j->crop);
             goto written;
         }
@@ -653,6 +821,12 @@ static bool scl_write_ports(SstarIfadoIspState *s)
         scl_sample(uv, pw, ph / 2, &j->crop, whole + luma, j->w, j->h / 2, 2);
         sstar_gop_scl(i, &(SstarNv12) { whole, whole + luma, j->w, j->w,
                                         j->w, j->h });
+        for (size_t k = luma; j->swap_uv && k + 1 < luma + luma / 2; k += 2) {
+            uint8_t cb = whole[k];
+
+            whole[k] = whole[k + 1];
+            whole[k + 1] = cb;
+        }
         if (j->packed) {
             g_autofree uint8_t *yuyv = scl_yuyv(whole, j->w, j->h);
 
@@ -670,7 +844,7 @@ static bool scl_write_ports(SstarIfadoIspState *s)
             s->ring[i] = (SclRing) { j->y, j->w, j->h, g_steal_pointer(&whole) };
         }
         g_free(whole);
-        if (i == 0) {
+        if (i == 0 && !s->ifliegen) {
             sstar_riu_set(s->riu, 0x1215, R_OUT_LINES, j->h);
         }
 written:
@@ -939,6 +1113,10 @@ static void isp_start(SstarIfadoIspState *s)
     s->busy = true;
     wdma_latch(s);
     s->isp[R_ISP_RAW] |= G0_VSYNC | G0_BUSY_RISING;
+    if (s->ifliegen) {
+        s->isp[R_ISP_RAW + 6] |= G6_FE_START | G6_BE_START;
+        s->ifl_raw |= ifl_inputs[0].vsync;
+    }
     s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_VSYNC;
     scl_latch(s);
 }
@@ -991,6 +1169,13 @@ static void isp_finish(SstarIfadoIspState *s)
     if (scl_write_ports(s)) {
         s->scl[R_SCL_EV_FLAG] |= SCL_EV_DONE;
         s->scl[R_SCL_IRQ_FLAG] |= SCL_IRQ_DONE;
+        s->ifl_raw |= ifl_inputs[0].done;
+        s->ifl_event[0] |= IFL_EV_DONE;
+    }
+    if (s->ifliegen) {
+        s->isp[R_ISP_RAW] |= G0_FRAME_DONE;
+        s->isp[R_ISP_RAW + 1] |= G1_FE_DONE | G1_BE_DONE;
+        s->isp[R_ISP_RAW + 3] |= G3_FE_IDLE | G3_BE_IDLE;
     }
     wdma_write(s);
     s->isp[R_ISP_RAW + 1] |= G1_OUTPUT_DONE;
@@ -1324,6 +1509,51 @@ static void scl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     ifado_update(s);
 }
 
+static uint64_t ifl_read(void *opaque, hwaddr off, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2, n;
+    uint16_t v = s->ifl[r];
+
+    for (n = 0; n < IFL_INPUTS; n++) {
+        if (r == ifl_inputs[n].event + 1) {
+            v = s->ifl_event[n];
+        }
+    }
+    return reg_read(v, off, size);
+}
+
+static void ifl_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
+{
+    SstarIfadoIspState *s = opaque;
+    int r = off >> 2, n;
+    uint16_t mask, v;
+
+    if ((off & 3) >= 2) {
+        return;
+    }
+    v = reg_merge(s->ifl[r], off, val, size, &mask);
+    if (r >= R_IFL_CLEAR && r < R_IFL_CLEAR + IFL_IRQ_WORDS) {
+        s->ifl_raw &= ~((uint64_t)(v & mask) << 16 * (r - R_IFL_CLEAR));
+        v = 0;
+    }
+    for (n = 0; n < IFL_INPUTS; n++) {
+        const IflSclInput *in = &ifl_inputs[n];
+
+        if (r >= in->flag && r < in->flag + IFL_IRQ_WORDS) {
+            return;
+        }
+        if (r == in->event + 1) {
+            s->ifl_event[n] &= ~((v & mask) >> 8);
+            v = 0;
+        }
+    }
+    s->ifl[r] = v;
+    /* sstar-gop reads the overlay's port, 0x1210 reg 0x0F, from there */
+    sstar_riu_set(s->riu, BANK_IFL_SCL + r / BANK_REGS, r % BANK_REGS, v);
+    ifado_update(s);
+}
+
 static uint32_t sgw_info(SgwChannel *c, int sel)
 {
     switch (sel) {
@@ -1628,6 +1858,19 @@ IFADO_OPS(di);
 IFADO_OPS(sgr);
 IFADO_OPS(ml);
 IFADO_OPS(csi);
+IFADO_OPS(ifl);
+
+static bool scl_port_armed_at(SstarIfadoIspState *s, int i, uint64_t miu_y)
+{
+    const SclPortRegs *p = &scl_ports[i];
+
+    if (s->ifliegen) {
+        return (ifl_get(s, i, R_IFL_CTRL) & IFL_ARMED) == IFL_ARMED &&
+               ifl_get32(s, i, R_IFL_ADDR) << 4 == miu_y;
+    }
+    return (sstar_riu_get(s->riu, p->arm_bank, p->arm) & p->arm_bit) &&
+           scl_addr(s, p, p->y) == miu_y;
+}
 
 uint32_t sstar_ifado_scl_ticket(uint64_t miu_y)
 {
@@ -1635,11 +1878,8 @@ uint32_t sstar_ifado_scl_ticket(uint64_t miu_y)
     int i;
 
     for (i = 0; s && miu_y && i < SCL_PORTS; i++) {
-        const SclPortRegs *p = &scl_ports[i];
-
         if ((s->job[i].w && s->job[i].y == miu_y) ||
-            ((sstar_riu_get(s->riu, p->arm_bank, p->arm) & p->arm_bit) &&
-             scl_addr(s, p, p->y) == miu_y)) {
+            scl_port_armed_at(s, i, miu_y)) {
             return (s->written[i] + 1) << 2 | (i + 1);
         }
     }
@@ -1685,6 +1925,13 @@ static void ifado_reset(DeviceState *dev)
     memset(s->isp, 0, sizeof(s->isp));
     memset(s->vif, 0, sizeof(s->vif));
     memset(s->scl, 0, sizeof(s->scl));
+    memset(s->ifl, 0, sizeof(s->ifl));
+    memset(s->ifl_event, 0, sizeof(s->ifl_event));
+    s->ifl_raw = 0;
+    for (g = 0; g < IFL_INPUTS; g++) {
+        memset(&s->ifl[ifl_inputs[g].mask], 0xFF, IFL_IRQ_WORDS * 2);
+        s->ifl[ifl_inputs[g].event] = 0x00FF;
+    }
     memset(s->sgw, 0, sizeof(s->sgw));
     memset(s->di, 0, sizeof(s->di));
     memset(s->sgr, 0, sizeof(s->sgr));
@@ -1766,6 +2013,9 @@ static void ifado_init(Object *obj)
                               "sstar-ifado-csi", sizeof(s->csi[i].r) * 2);
         sysbus_init_mmio(sbd, &s->csi[i].mem);
     }
+    memory_region_init_io(&s->ifl_mem, obj, &ifl_ops, s, "sstar-ifliegen-scl",
+                          sizeof(s->ifl) * 2);
+    sysbus_init_mmio(sbd, &s->ifl_mem);
     sysbus_init_irq(sbd, &s->isp_irq);
     sysbus_init_irq(sbd, &s->vif_irq);
     sysbus_init_irq(sbd, &s->scl_irq);
@@ -1781,6 +2031,7 @@ static const Property ifado_props[] = {
                      SstarRiuState *),
     DEFINE_PROP_UINT32("fps", SstarIfadoIspState, fps, 25),
     DEFINE_PROP_BOOL("trace", SstarIfadoIspState, trace, false),
+    DEFINE_PROP_BOOL("ifliegen", SstarIfadoIspState, ifliegen, false),
 };
 
 static void ifado_class_init(ObjectClass *oc, const void *data)
