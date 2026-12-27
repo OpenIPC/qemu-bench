@@ -34,6 +34,18 @@
  * while enabled and the RX FIFO has room for what a frame brings back,
  * "drq-rx" (0x17 / 0x19) while the RX FIFO holds a frame.
  *
+ * The A1 ("a1" property; its ingenic_spi.c) adds a tail count for receive
+ * DMA, which the driver sets so that bursts of RTRG frames are followed by
+ * the few that are left:
+ *
+ *   0x20 SPEN    0x11 on, 0 off
+ *   0x24 SPLOAD  0x11 takes SPCNT
+ *   0x28 SPCNT   15:0 frames in all, 31:16 those after the last full burst
+ *
+ * Assumed from that: "drq-rx" there needs RTRG * 8 frames in the FIFO (one
+ * with RTRG 0) and lets that many through, or any once only the tail is
+ * left to read.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -59,6 +71,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicSsiState, INGENIC_SSI)
 #define R_ICR           0x14
 #define R_GR            0x18
 #define R_RCNT          0x1C
+#define R_SPEN          0x20
+#define R_SPLOAD        0x24
+#define R_SPCNT         0x28
 
 #define CR0_SSIE        (1u << 15)
 #define CR0_TIE         (1u << 14)
@@ -95,6 +110,10 @@ struct IngenicSsiState {
     uint32_t rx[FIFO_DEPTH];
     uint32_t rx_head, rx_count;
     int32_t cs_on;                  /* the CE asserted, -1: none */
+    uint32_t spen, spcnt;
+    uint32_t left, tail;            /* frames to read, those in the tail */
+    uint32_t burst;                 /* what a request still lets through */
+    bool a1;
 };
 
 static uint32_t ssi_frame_mask(IngenicSsiState *s)
@@ -139,6 +158,22 @@ static uint32_t ssi_sr(IngenicSsiState *s)
     return sr;
 }
 
+static bool ssi_drq_rx(IngenicSsiState *s)
+{
+    uint32_t trig = MAX(extract32(s->cr1, 8, 4) * 8, 1);
+
+    if (!s->a1) {
+        return s->rx_count;
+    }
+    if (s->spen && s->left && s->left <= s->tail) {
+        return s->rx_count;
+    }
+    if (!s->burst && s->rx_count >= trig) {
+        s->burst = trig;
+    }
+    return s->rx_count && s->burst;
+}
+
 static void ssi_update(IngenicSsiState *s)
 {
     uint32_t sr = ssi_sr(s);
@@ -150,7 +185,7 @@ static void ssi_update(IngenicSsiState *s)
                                 ((s->cr0 & CR0_REIE) && (sr & SR_OVER))));
     qemu_set_irq(s->drq_tx, on && ((s->cr0 & CR0_DISREV) ||
                                    s->rx_count < FIFO_DEPTH));
-    qemu_set_irq(s->drq_rx, on && s->rx_count);
+    qemu_set_irq(s->drq_rx, on && ssi_drq_rx(s));
 }
 
 /* the TX FIFO is empty again: an underrun, or the end of the transfer */
@@ -200,6 +235,12 @@ static uint64_t ingenic_ssi_read(void *opaque, hwaddr off, unsigned size)
             v = s->rx[s->rx_head];
             s->rx_head = (s->rx_head + 1) % FIFO_DEPTH;
             s->rx_count--;
+            if (s->burst) {
+                s->burst--;
+            }
+            if (s->left) {
+                s->left--;
+            }
             ssi_update(s);
         }
         return v;
@@ -217,6 +258,10 @@ static uint64_t ingenic_ssi_read(void *opaque, hwaddr off, unsigned size)
         return s->gr;
     case R_RCNT:
         return s->rcnt;
+    case R_SPEN:
+        return s->spen;
+    case R_SPCNT:
+        return s->spcnt;
     }
     return 0;
 }
@@ -234,6 +279,7 @@ static void ingenic_ssi_write(void *opaque, hwaddr off, uint64_t val,
         s->cr0 = val & ~(CR0_TFLUSH | CR0_RFLUSH);
         if (val & CR0_RFLUSH) {
             s->rx_head = s->rx_count = 0;
+            s->burst = 0;
         }
         if (!(s->cr0 & CR0_SSIE)) {
             ssi_set_cs(s, -1);
@@ -263,6 +309,21 @@ static void ingenic_ssi_write(void *opaque, hwaddr off, uint64_t val,
     case R_RCNT:
         s->rcnt = val;
         break;
+    case R_SPEN:
+        s->spen = s->a1 ? val & 0x11 : 0;
+        if (!s->spen) {
+            s->left = s->tail = 0;
+        }
+        break;
+    case R_SPLOAD:
+        if (s->spen && (val & 0x11)) {
+            s->left = extract32(s->spcnt, 0, 16);
+            s->tail = extract32(s->spcnt, 16, 16);
+        }
+        break;
+    case R_SPCNT:
+        s->spcnt = s->a1 ? val : 0;
+        break;
     }
     ssi_update(s);
 }
@@ -285,6 +346,7 @@ static void ingenic_ssi_reset(DeviceState *dev)
     s->flags = SR_END;
     s->rx_head = s->rx_count = 0;
     s->cs_on = -1;
+    s->spen = s->spcnt = s->left = s->tail = s->burst = 0;
     ssi_update(s);
 }
 
@@ -311,12 +373,13 @@ static void ingenic_ssi_init(Object *obj)
 
 static const Property ingenic_ssi_props[] = {
     DEFINE_PROP_STRING("bus-name", IngenicSsiState, bus_name),
+    DEFINE_PROP_BOOL("a1", IngenicSsiState, a1, false),
 };
 
 static const VMStateDescription vmstate_ingenic_ssi = {
     .name = TYPE_INGENIC_SSI,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cr0, IngenicSsiState),
         VMSTATE_UINT32(cr1, IngenicSsiState),
@@ -329,6 +392,11 @@ static const VMStateDescription vmstate_ingenic_ssi = {
         VMSTATE_UINT32(rx_head, IngenicSsiState),
         VMSTATE_UINT32(rx_count, IngenicSsiState),
         VMSTATE_INT32(cs_on, IngenicSsiState),
+        VMSTATE_UINT32(spen, IngenicSsiState),
+        VMSTATE_UINT32(spcnt, IngenicSsiState),
+        VMSTATE_UINT32(left, IngenicSsiState),
+        VMSTATE_UINT32(tail, IngenicSsiState),
+        VMSTATE_UINT32(burst, IngenicSsiState),
         VMSTATE_END_OF_LIST()
     }
 };

@@ -13,6 +13,8 @@
  * reset -- clears at once, bit 2 start the chain, T: bit 4 start a step),
  * 0x04 status (bit 0 job done, bit 1 chain done, bit 2 timeout; write 1
  * to clear), 0x08 CFG, 0x0C interrupt enable (the library writes ~0).
+  CFG bits 0 and 1
+ *    say that the source and the destination are in the on-chip RAM.
  *
  *  T (+0x000, "convert"): NV12 to 4-byte colour.  0x10 step source Y,
  *    0x14 Y, 0x18 CbCr, 0x1C destination, 0x20 dst stride << 16 | src
@@ -21,10 +23,10 @@
  *    terms), 0x4C order << 24 | C offset << 8 | Y offset.
  *  F (+0x200, "resize"): bilinear scaling of a box.  0x10 / 0x14 x / y
  *    step (src per dst pixel, Q16), 0x18 / 0x1C x / y start (half-pixel
- *    phase, Q16, +16), 0x20 / 0x24 source Y / CbCr (box origin), 0x28 /
- *    0x2C destination Y / CbCr, 0x30 box h << 16 | w, 0x34 dst h << 16
- *    | w, 0x38 dst stride << 16 | src stride, 0x3C / 0x40 chain address /
- *    length; CFG [9:7] the format: 0 / 1 one byte, 2 four, 3 eight,
+ *    phase, signed Q16, +16: negative when enlarging), 0x20 / 0x24
+ *    source Y / CbCr (box origin), 0x28 / 0x2C destination Y / CbCr,
+ *    0x30 box h << 16 | w, 0x34 dst h << 16 | w, 0x38 dst stride << 16 |
+ *    src stride, 0x3C / 0x40 chain address / length; CFG [9:7] the format: 0 / 1 one byte, 2 four, 3 eight,
  *    4 sixteen, 5 thirty-two, 6 sixteen bytes a pixel (8-bit channels,
  *    NNA feature maps), 7 NV12 (both planes).  The output has the
  *    input's format.
@@ -196,7 +198,6 @@ static void aip_run_t(IngenicAipState *s, bool step)
     hwaddr dst = REG(s, AIP_T, 0x1C);
     uint8_t *yp, *uvp, *out;
     uint32_t x, y;
-    bool swap = REG(s, AIP_T, R_CFG) & 1;
 
     if (step && REG(s, AIP_T, 0x10)) {
         /* a step: the same picture layout from another source */
@@ -216,7 +217,7 @@ static void aip_run_t(IngenicAipState *s, bool step)
             const uint8_t *c = &uvp[(y / 2) * (w & ~1u) + (x & ~1u)];
 
             aip_yuv_bgra(&REG(s, AIP_T, 0x28), REG(s, AIP_T, 0x4C),
-                         yp[y * w + x], c[swap], c[!swap], &out[x * 4]);
+                         yp[y * w + x], c[0], c[1], &out[x * 4]);
         }
         dma_memory_write(&address_space_memory, dst + (hwaddr)y * dstride,
                          out, w * 4, MEMTXATTRS_UNSPECIFIED);
@@ -265,8 +266,8 @@ static void aip_run_f(IngenicAipState *s)
     uint32_t sstride = REG(s, AIP_F, 0x38) & 0xffff;
     uint32_t dstride = REG(s, AIP_F, 0x38) >> 16;
     int64_t sx = REG(s, AIP_F, 0x10), sy = REG(s, AIP_F, 0x14);
-    int64_t x0 = (int64_t)REG(s, AIP_F, 0x18) - 16;
-    int64_t y0 = (int64_t)REG(s, AIP_F, 0x1C) - 16;
+    int64_t x0 = (int64_t)(int32_t)REG(s, AIP_F, 0x18) - 16;
+    int64_t y0 = (int64_t)(int32_t)REG(s, AIP_F, 0x1C) - 16;
 
     if (!bw || !bh || !dw || !dh || MAX(MAX(bw, bh), MAX(dw, dh)) > MAX_DIM) {
         qemu_log_mask(LOG_GUEST_ERROR, "ingenic-aip: F: bad size %ux%u -> "

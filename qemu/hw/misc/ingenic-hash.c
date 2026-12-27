@@ -7,8 +7,8 @@
  *
  *   0x00 HSCR   bit 0 enable, 3:1 the algorithm (MD5, SHA-1, SHA-224,
  *               SHA-256, SHA-384, SHA-512), 4 load the initial state,
- *               5 DMA enable, 6 DMA start, 8:7 byte order (the drivers
- *               set what each algorithm needs; nothing to do here);
+ *               5 DMA enable, 6 DMA start, 7 (DIRVS) swap the bytes of
+ *               each input word, 8 (DORVS) those of each output word;
  *               4 and 6 are commands and read back 0
  *   0x04 HSSR   bit 0 a round done, 1 all rounds done; write 1 clears
  *   0x08 HSINTM bit n enables HSSR bit n's interrupt
@@ -20,10 +20,13 @@
  *
  * The engine hashes blocks the drivers have already padded, carrying the
  * state from one DMA run to the next until the state is loaded again.
- * Each HSDO read gives the next four bytes of the digest as a little-
- * endian word: the 4.4 driver stores the words as they come and hands
- * the bytes to the crypto API, whose self-tests compare them with the
- * standard digests.
+ * The core takes MD5's words as they lie in memory and SHA's with DIRVS
+ * set, and HSDO gives the state's words, which DORVS swaps.  Bits 8:7
+ * are described in Ingenic's X1600 and X2000 programming manuals (same
+ * registers, "Hash Ctrl Register"), and both drivers fit: 4.4 sets 3 for
+ * SHA and 0 for MD5 and copies the words out as the digest's bytes;
+ * sample_hash sets DIRVS for SHA and DORVS for MD5, and its test prints
+ * the words with %x.
  *
  * CPU mode (HSDI) is inferred: no driver, sample or document here feeds
  * HSDI (the 4.4 driver defines HASH_FLAGS_CPU and never uses it).  It
@@ -33,10 +36,11 @@
  * and SHA-512) run a block: HSSR bit 0 a round done, and after HSTC
  * blocks (when HSTC is non-zero) bit 1 all rounds done, as at the end of
  * a DMA run.  Loading the state (HSCR bit 4) empties a part-filled
- * block.  HSCR bits 8:7 (byte order) are not acted on in either mode:
- * the 4.4 driver sets 3 for SHA and 0 for MD5, sample_hash sets 1 (bit
- * 7) for SHA and 2 (bit 8) for MD5, and both expect the standard digest,
- * so their meaning cannot be told from these sources.
+ * block.
+ *
+ * Everything completes at once, unless block-ns gives a 64-byte unit a
+ * time.  hang-dma=N makes the Nth DMA start (and hang-count - 1 after it)
+ * never finish, for testing a driver's timeout.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -48,7 +52,9 @@
 #include "qemu/module.h"
 #include "qemu/bswap.h"
 #include "qemu/host-utils.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "system/dma.h"
 #include "migration/vmstate.h"
@@ -70,6 +76,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicHashState, INGENIC_HASH)
 #define HSCR_INIT       (1u << 4)
 #define HSCR_DMAE       (1u << 5)
 #define HSCR_DMAS       (1u << 6)
+#define HSCR_DIRVS      (1u << 7)
+#define HSCR_DORVS      (1u << 8)
 #define HSCR_CMDS       (HSCR_INIT | HSCR_DMAS)
 
 #define HSSR_ORD        (1u << 0)
@@ -89,6 +97,9 @@ struct IngenicHashState {
     uint32_t nout;
     uint8_t cpu_blk[128];           /* CPU mode: the block being filled */
     uint32_t cpu_fill, cpu_blocks;
+
+    QEMUTimer timer;                /* the end of a DMA run */
+    uint32_t block_ns, hang_dma, hang_count, starts;
 };
 
 /* --- the block functions ------------------------------------------------- */
@@ -369,9 +380,28 @@ static void hash_init_state(IngenicHashState *s)
     s->cpu_fill = s->cpu_blocks = 0;
 }
 
-static void hash_block(IngenicHashState *s, const uint8_t *blk)
+static void hash_block(IngenicHashState *s, const uint8_t *data)
 {
-    switch (hash_alg(s)) {
+    int alg = hash_alg(s), i;
+    uint8_t blk[128];
+
+    /*
+     * The functions below take a standard byte stream: big-endian words
+     * for SHA, which the core sees once DIRVS has swapped them.
+     */
+    for (i = 0; i < (alg >= ALG_SHA384 ? 128 : 64); i += 4) {
+        uint32_t w = ldl_le_p(data + i);
+
+        if (s->hscr & HSCR_DIRVS) {
+            w = bswap32(w);
+        }
+        if (alg == ALG_MD5) {
+            stl_le_p(blk + i, w);
+        } else {
+            stl_be_p(blk + i, w);
+        }
+    }
+    switch (alg) {
     case ALG_MD5:
         md5_block(s->h, blk);
         break;
@@ -432,25 +462,41 @@ static void hash_dma(IngenicHashState *s)
     s->hssr |= HSSR_ORD | HSSR_MRD;
 }
 
-/* the digest's bytes 4 n .. 4 n + 3, as a little-endian word */
+static void hash_dma_end(void *opaque)
+{
+    IngenicHashState *s = opaque;
+
+    if (s->hscr & HSCR_EN) {
+        hash_dma(s);
+        hash_update(s);
+    }
+}
+
+static void hash_dma_start(IngenicHashState *s)
+{
+    if (++s->starts >= s->hang_dma && s->hang_dma &&
+        s->starts - s->hang_dma < s->hang_count) {
+        return;
+    }
+    if (!s->block_ns) {
+        hash_dma(s);
+        return;
+    }
+    timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (uint64_t)s->hstc * s->block_ns);
+}
+
+/* word n of the state */
 static uint32_t hash_out(IngenicHashState *s, uint32_t n)
 {
-    int alg = hash_alg(s);
-    uint8_t b[4];
+    uint32_t w;
 
-    switch (alg) {
-    case ALG_MD5:
-        return n < 4 ? s->h[n] : 0;
-    case ALG_SHA1:
-    case ALG_SHA224:
-    case ALG_SHA256:
-        stl_be_p(b, n < 8 ? s->h[n] : 0);
-        break;
-    default:
-        stl_be_p(b, n < 16 ? s->h[n / 2] >> (n & 1 ? 0 : 32) : 0);
-        break;
+    if (hash_alg(s) >= ALG_SHA384) {
+        w = n < 16 ? s->h[n / 2] >> (n & 1 ? 0 : 32) : 0;
+    } else {
+        w = n < 8 ? s->h[n] : 0;
     }
-    return ldl_le_p(b);
+    return s->hscr & HSCR_DORVS ? bswap32(w) : w;
 }
 
 static uint64_t ingenic_hash_read(void *opaque, hwaddr off, unsigned size)
@@ -484,12 +530,15 @@ static void ingenic_hash_write(void *opaque, hwaddr off, uint64_t val,
     switch (off) {
     case R_HSCR:
         s->hscr = val & ~HSCR_CMDS;
+        if (!(val & HSCR_EN)) {
+            timer_del(&s->timer);
+        }
         if ((val & HSCR_INIT) && (s->hscr & HSCR_EN)) {
             hash_init_state(s);
         }
         if ((val & HSCR_DMAS) && (s->hscr & (HSCR_EN | HSCR_DMAE)) ==
                                  (HSCR_EN | HSCR_DMAE)) {
-            hash_dma(s);
+            hash_dma_start(s);
         }
         break;
     case R_HSSR:
@@ -531,6 +580,8 @@ static void ingenic_hash_reset(DeviceState *dev)
     memset(s->h, 0, sizeof(s->h));
     s->nout = 0;
     s->cpu_fill = s->cpu_blocks = 0;
+    s->starts = 0;
+    timer_del(&s->timer);
     hash_update(s);
 }
 
@@ -542,12 +593,19 @@ static void ingenic_hash_init(Object *obj)
                           TYPE_INGENIC_HASH, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, hash_dma_end, s);
 }
+
+static const Property ingenic_hash_props[] = {
+    DEFINE_PROP_UINT32("block-ns", IngenicHashState, block_ns, 0),
+    DEFINE_PROP_UINT32("hang-dma", IngenicHashState, hang_dma, 0),
+    DEFINE_PROP_UINT32("hang-count", IngenicHashState, hang_count, 1),
+};
 
 static const VMStateDescription vmstate_ingenic_hash = {
     .name = TYPE_INGENIC_HASH,
-    .version_id = 2,
-    .minimum_version_id = 2,
+    .version_id = 3,
+    .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(hscr, IngenicHashState),
         VMSTATE_UINT32(hssr, IngenicHashState),
@@ -560,6 +618,8 @@ static const VMStateDescription vmstate_ingenic_hash = {
         VMSTATE_UINT8_ARRAY(cpu_blk, IngenicHashState, 128),
         VMSTATE_UINT32(cpu_fill, IngenicHashState),
         VMSTATE_UINT32(cpu_blocks, IngenicHashState),
+        VMSTATE_TIMER(timer, IngenicHashState),
+        VMSTATE_UINT32(starts, IngenicHashState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -570,6 +630,7 @@ static void ingenic_hash_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_legacy_reset(dc, ingenic_hash_reset);
     dc->vmsd = &vmstate_ingenic_hash;
+    device_class_set_props(dc, ingenic_hash_props);
 }
 
 static const TypeInfo ingenic_hash_info = {

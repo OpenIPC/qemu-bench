@@ -356,6 +356,7 @@ static void vc8000d_realize(DeviceState *dev, Error **errp)
     object_property_add_child(OBJECT(dev), "core", OBJECT(s->core));
     qdev_prop_set_uint32(s->core, "id", s->id);
     qdev_prop_set_uint32(s->core, "build-id", s->hw_build);
+    qdev_prop_set_bit(s->core, "pp-in-halves", true);
     sysbus_realize_and_unref(SYS_BUS_DEVICE(s->core), errp);
 }
 

@@ -90,6 +90,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicCpmState, INGENIC_CPM)
 #define SRBC_ISP_STP    (1u << 21)
 #define SRBC_HELIX_ACK  (1u << 29)
 #define SRBC_RADIX_ACK  (1u << 26)
+#define SRBC0_A1_JPEG_ACK (1u << 20)
 #define R_SRBC1_T30     0xAC
 #define SRBC1_T30_ACKS  ((1u << 6) | (1u << 3) | (1u << 0))
 #define R_DRCG          0xD0
@@ -382,6 +383,8 @@ static uint64_t ingenic_cpm_read(void *opaque, hwaddr off, unsigned size)
     } else if ((off & ~3) == R_SRBC && map->srbc == R_SRBC) {
         /* stop requests are acknowledged at once, in the bit below */
         v |= (v >> 1) & (SRBC_ISP_ACK | SRBC_HELIX_ACK | SRBC_RADIX_ACK);
+    } else if ((off & ~3) == map->srbc && s->soc == INGENIC_A1) {
+        v |= (v >> 1) & SRBC0_A1_JPEG_ACK;
     } else if ((off & ~3) == R_SRBC1_T30 && s->soc == INGENIC_T30) {
         v |= (v >> 1) & SRBC1_T30_ACKS;
     }
