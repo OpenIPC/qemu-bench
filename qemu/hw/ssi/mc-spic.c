@@ -23,6 +23,17 @@
  * plain READ (or READ4): the bus here has neither lanes nor dummy clocks.
  * The NAND is part of this model, its image without OOB.
  *
+ * The controller's ECC (CMD_MODE bit 2) covers each KiB of data and the
+ * CMD_SET2 31:24 bytes of its spare before the code, which starts at
+ * CMD_SET2 23:16.  The code here is a checksum of the same 14 bytes, not the
+ * hardware's BCH: a page read with another layout than it was written with,
+ * or written without ECC, is uncorrectable, as on the chip, and so is an
+ * erased one; a flipped bit is not corrected.  The image's pages get the
+ * code at start, in the layout the mask ROM reads.
+ *
+ * With nand-planes=2, the odd blocks' pages are in the second plane's cache,
+ * which bit 12 of the column selects.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -33,6 +44,7 @@
 #include "qemu/module.h"
 #include "qemu/units.h"
 #include "qapi/error.h"
+#include "qemu/crc32c.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
@@ -69,6 +81,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(McSpicState, MC_SPIC)
 #define SR_TFE              (1u << 2)
 #define INT_CMD_DONE        (1u << 5)
 #define MODE_WRITE          (1u << 0)
+#define MODE_ECC            (1u << 2)
 #define MODE_DMA            (1u << 10)
 #define MODE_TYPE(m)        (((m) >> 3) & 3)
 #define TYPE_DATA_ONLY      1
@@ -77,11 +90,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(McSpicState, MC_SPIC)
 #define NAND_PAGE           2048
 #define NAND_OOB            64
 #define NAND_BLOCK_PAGES    64
+#define NAND_STEP           1024
+#define NAND_STEP_OOB       32
+#define NAND_ECC_BYTES      14
+#define NAND_ECC_POS        18
 #define NAND_RAW            (NAND_PAGE + NAND_OOB)
 
 #define FEAT_LOCK           0xA0
 #define FEAT_CFG            0xB0
 #define FEAT_STATUS         0xC0
+#define CFG_ECC             (1u << 4)
 #define LOCK_BP             0x78
 #define ST_WEL              (1u << 1)
 #define ST_E_FAIL           (1u << 2)
@@ -99,11 +117,13 @@ struct McSpicState {
     BlockBackend *blk;
     uint32_t id;
     uint32_t pages;
+    uint32_t planes;
 
     uint32_t regs[NFC_NREGS];
     uint8_t data[NFC_DATA_SIZE];
     uint8_t spare[NFC_SPARE_SIZE];
     uint8_t cache[NAND_RAW];
+    uint8_t plane;
     uint8_t lock, cfg, status;
     bool addr4;
     uint8_t *main;
@@ -111,9 +131,53 @@ struct McSpicState {
     uint32_t oob_size;
 };
 
+static uint8_t nand_plane(McSpicState *s, uint32_t page)
+{
+    return s->planes > 1 ? page / NAND_BLOCK_PAGES & 1 : 0;
+}
+
+/* Of one KiB and its spare, the code that belongs at oob + pos */
+static void nfc_code(const uint8_t *data, const uint8_t *oob, uint32_t info,
+                     uint8_t *code)
+{
+    uint32_t a = crc32c(0xffffffff, data, NAND_STEP);
+    uint32_t b;
+
+    a = crc32c(a, oob, info);
+    for (int i = 0; i < NAND_ECC_BYTES; i++) {
+        b = crc32c(a, (uint8_t[]) { i, info }, 2);
+        code[i] = b;
+    }
+}
+
+static void nfc_ecc(McSpicState *s, uint32_t spare, bool write)
+{
+    uint32_t set2 = s->regs[R_CMD_SET2];
+    uint32_t pos = (set2 >> 16) & 0xFF, info = set2 >> 24;
+    uint8_t code[NAND_ECC_BYTES];
+
+    if (pos + NAND_ECC_BYTES > spare || info > pos) {
+        qemu_log_mask(LOG_GUEST_ERROR, "mc-spic: ECC at %u of %u spare bytes, "
+                      "%u covered\n", pos, spare, info);
+        s->regs[R_ECC_INFO] = write ? 0 : 0xA;
+        return;
+    }
+    for (int i = 0; i < NAND_PAGE / NAND_STEP; i++) {
+        uint8_t *oob = s->spare + i * NFC_SPARE_STRIDE;
+
+        nfc_code(s->data + i * NAND_STEP, oob, info, code);
+        if (write) {
+            memcpy(oob + pos, code, sizeof(code));
+        } else if (memcmp(oob + pos, code, sizeof(code))) {
+            s->regs[R_ECC_INFO] |= 2 << 2 * i;
+        }
+    }
+}
+
 static void nand_read_page(McSpicState *s, uint32_t page)
 {
     page %= s->pages;
+    s->plane = nand_plane(s, page);
     if (s->main) {
         memcpy(s->cache, s->main + (size_t)page * NAND_PAGE, NAND_PAGE);
     } else if (blk_pread(s->blk, (int64_t)page * NAND_PAGE, NAND_PAGE,
@@ -149,6 +213,11 @@ static void nand_program(McSpicState *s, uint32_t page)
     uint8_t new[NAND_RAW];
 
     s->status &= ~ST_P_FAIL;
+    if (s->plane != nand_plane(s, page % s->pages)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "mc-spic: page %u programmed from the "
+                      "other plane's cache\n", page);
+        memset(s->cache, 0xFF, NAND_RAW);
+    }
     if (nand_writable(s, ST_P_FAIL)) {
         page %= s->pages;
         memcpy(new, s->cache, NAND_RAW);
@@ -275,7 +344,9 @@ static void nand_start(McSpicState *s)
     uint32_t row = a[0] << 16 | a[1] << 8 | a[2];
     uint32_t col = (a[0] << 8 | a[1]) & 0xFFF;
     uint32_t len = 0, spare = 0;
+    uint8_t plane = a[0] >> 4 & 1;
     bool spares = MODE_TYPE(mode) == TYPE_DATA_SPARE;
+    bool ecc = spares && (mode & MODE_ECC);
     uint8_t *feat;
 
     if (MODE_TYPE(mode)) {
@@ -317,9 +388,27 @@ static void nand_start(McSpicState *s)
         break;
     case 0x03: case 0x0B: case 0x3B: case 0x6B: case 0xBB: case 0xEB:
         nfc_xfer(s, col, len, spare, spares, false);
+        if (s->planes > 1 && plane != s->plane) {
+            qemu_log_mask(LOG_GUEST_ERROR, "mc-spic: read from the other "
+                          "plane's cache\n");
+            memset(s->data, 0xFF, sizeof(s->data));
+            memset(s->spare, 0xFF, sizeof(s->spare));
+        }
+        if (ecc) {
+            nfc_ecc(s, spare, false);
+        }
         break;
     case 0x02: case 0x32:
         memset(s->cache, 0xFF, NAND_RAW);
+        s->plane = s->planes > 1 ? plane : 0;
+        if (ecc) {
+            nfc_ecc(s, spare, true);
+        }
+        if (ecc && (s->cfg & CFG_ECC)) {
+            qemu_log_mask(LOG_GUEST_ERROR, "mc-spic: the chip's ECC is on as "
+                          "well, and writes over the controller's\n");
+            memset(s->spare, 0, sizeof(s->spare));
+        }
         nfc_xfer(s, col, len, spare, spares, true);
         break;
     case 0x84: case 0x34: case 0xC4:
@@ -454,6 +543,30 @@ static void mc_spic_reset(DeviceState *dev)
     qemu_set_irq(s->cs, 1);
 }
 
+/* An image has no OOB: its pages get what a programmer writes there */
+static void nand_image_ecc(McSpicState *s)
+{
+    g_autofree uint8_t *block = g_malloc(NAND_BLOCK_PAGES * NAND_PAGE);
+
+    for (uint32_t p = 0; p < s->pages; p++) {
+        uint8_t *data = block + p % NAND_BLOCK_PAGES * NAND_PAGE;
+        uint8_t *oob = s->oob + p * NAND_OOB;
+
+        if (!(p % NAND_BLOCK_PAGES) &&
+            blk_pread(s->blk, (int64_t)p * NAND_PAGE,
+                      NAND_BLOCK_PAGES * NAND_PAGE, block, 0) < 0) {
+            return;
+        }
+        if (data[0] == 0xFF && !memcmp(data, data + 1, NAND_PAGE - 1)) {
+            continue;
+        }
+        for (int i = 0; i < NAND_PAGE / NAND_STEP; i++) {
+            nfc_code(data + i * NAND_STEP, oob + i * NAND_STEP_OOB,
+                     NAND_ECC_POS, oob + i * NAND_STEP_OOB + NAND_ECC_POS);
+        }
+    }
+}
+
 static void mc_spic_realize(DeviceState *dev, Error **errp)
 {
     McSpicState *s = MC_SPIC(dev);
@@ -486,7 +599,9 @@ static void mc_spic_realize(DeviceState *dev, Error **errp)
     if (!s->blk) {
         s->main = g_malloc(size);
         memset(s->main, 0xFF, size);
+        return;
     }
+    nand_image_ecc(s);
 }
 
 static void mc_spic_init(Object *obj)
@@ -514,6 +629,7 @@ static const VMStateDescription vmstate_mc_spic = {
         VMSTATE_UINT8_ARRAY(data, McSpicState, NFC_DATA_SIZE),
         VMSTATE_UINT8_ARRAY(spare, McSpicState, NFC_SPARE_SIZE),
         VMSTATE_UINT8_ARRAY(cache, McSpicState, NAND_RAW),
+        VMSTATE_UINT8(plane, McSpicState),
         VMSTATE_UINT8(lock, McSpicState),
         VMSTATE_UINT8(cfg, McSpicState),
         VMSTATE_UINT8(status, McSpicState),
@@ -527,6 +643,7 @@ static const Property mc_spic_props[] = {
     DEFINE_PROP_BOOL("nor", McSpicState, nor, false),
     DEFINE_PROP_DRIVE("drive", McSpicState, blk),
     DEFINE_PROP_UINT32("nand-id", McSpicState, id, 0xEFAA21),
+    DEFINE_PROP_UINT32("nand-planes", McSpicState, planes, 1),
 };
 
 static void mc_spic_class_init(ObjectClass *oc, const void *data)
