@@ -495,7 +495,7 @@ static void xgmac_realize(DeviceState *dev, Error **errp)
 
 static const Property xgmac_props[] = {
     DEFINE_NIC_PROPERTIES(IngenicXgmacState, conf),
-    DEFINE_PROP_UINT32("version", IngenicXgmacState, version, 0x21),
+    DEFINE_PROP_UINT32("version", IngenicXgmacState, version, 0x7621),
     DEFINE_PROP_UINT32("phy-addr", IngenicXgmacState, phy_addr, 0),
     DEFINE_PROP_UINT32("phy-id", IngenicXgmacState, phy_id, 0x02430c54),
 };

@@ -2092,6 +2092,10 @@ static void ingenic_init(MachineState *ms)
                                         &error_fatal);
                 qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
                                        &error_fatal);
+                if (i == 0 && info->nvr) {
+                    /* the A1 boards' card detect, PC11, low with a card */
+                    qemu_irq_lower(qdev_get_gpio_in(gpio, 2 * 32 + 11));
+                }
             } else if (i == 1 && ingenic_has_wifi(ims)) {
                 /* the SDIO Wi-Fi chip on MSC1, as on the XBurst1 parts */
                 ingenic_wifi_card(ims, dev);
