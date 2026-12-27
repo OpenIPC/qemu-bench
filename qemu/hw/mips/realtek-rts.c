@@ -198,6 +198,43 @@ static void rts3903_init(MachineState *machine)
     /* RAM is provided by machine->ram (default_ram_id). */
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
+    /* WIP: minimal BEV exception handler stub at 0xBFC00380.
+     * Skips faulting instruction (EPC+=4) and returns. This is NOT a real
+     * boot ROM; it only helps stock kernel probes (e.g. FPU) survive when
+     * no real exception vectors are installed yet.
+     */
+    {
+        static const uint32_t bev_stub[] = {
+            0x401a7000, /* mfc0 k0, EPC    */
+            0x275a0004, /* addiu k0,k0,4   */
+            0x409a7000, /* mtc0 k0, EPC    */
+            0x00000000, /* nop             */
+            0x42000010, /* rfe/eret (RLX)  */
+            0x00000000, /* nop             */
+        };
+        uint8_t *rom = g_malloc0(0x1000);
+        for (int base = 0x0; base < 0x1000; base += 0x80) {
+            for (int i = 0; i < 6; i++) {
+                uint32_t w = bev_stub[i];
+                int o = base + i * 4;
+                if (o + 4 <= 0x1000) {
+                    rom[o + 0] = w & 0xff;
+                    rom[o + 1] = (w >> 8) & 0xff;
+                    rom[o + 2] = (w >> 16) & 0xff;
+                    rom[o + 3] = (w >> 24) & 0xff;
+                }
+            }
+        }
+        {
+            MemoryRegion *mr = g_new(MemoryRegion, 1);
+            memory_region_init_ram(mr, NULL, "rts3903.bev", 0x1000, &error_fatal);
+            memcpy(memory_region_get_ram_ptr(mr), rom, 0x1000);
+            memory_region_set_readonly(mr, true);
+            memory_region_add_subregion(get_system_memory(), 0x1fc00000, mr);
+        }
+        g_free(rom);
+    }
+
     /* Minimal INTC + timer (RTL8196E-family guesses, WIP). */
     {
         MIPSCPU *mcpu = MIPS_CPU(cpu);
