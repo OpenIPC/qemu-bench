@@ -253,6 +253,11 @@ static void scene_render(HisiSceneState *s, float *rgb, int w, int h)
     }
 }
 
+bool hisi_scene_is_bars(HisiSceneState *s)
+{
+    return !s->img;
+}
+
 const float *hisi_scene_grid(HisiSceneState *s, int w, int h)
 {
     SceneGrid *g;

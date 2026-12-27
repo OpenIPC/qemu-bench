@@ -20,6 +20,7 @@ typedef struct ImageSensorExposure {
     uint32_t gain;          /* total gain, 1.0 = 1024 */
     uint32_t width;         /* output window; 0 if unset */
     uint32_t height;
+    uint8_t raw_bits;       /* VC0 Bayer sample width, 0 if unknown */
 } ImageSensorExposure;
 
 typedef struct ImageSensorClass {

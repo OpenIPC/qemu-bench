@@ -152,7 +152,13 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiViState, HISI_VI)
 #define V5_CAP_PORT0        0x1000      /* VI dev 0: bit 31 enable */
 #define V5_FE_INT_FEND      (1u << 8)
 #define V5_PROC_INT_MASK    0x00f0
-#define V5_PROC_INT_STAT    0x0314
+/* DV500 B040: 64-bit FE/WCH accesses, FE AE at +0x2000, two
+ * VIPROC status banks at +0x360 and +0x368. The CV610 offline
+ * second-slot start at +0x360 would consume the driver's W1C. */
+#define DV500_PROC_INT      0x0360
+#define DV500_WCH_SYNC      (1u << 21)
+#define DV500_STT_AE_HIST   0x0780
+#define DV500_PORT0_MASK    0x1010
 #define V5_PROC_INT_END     (1u << 0)
 /*
  * V5's ISP statistics (the open isp_viproc_reg_define.h, isp_stt_define.h,
@@ -207,7 +213,6 @@ typedef struct ViStrip5 {
 
 #define PROC_START          0x0300  /* offline: 1 / 3 starts the node list */
 #define PROC_INT            0x0310
-#define PROC_INT2           0x0318
 #define PROC_INT_FEND       (1u << 1)
 #define PROC_INT_FSTART     (1u << 10)
 
@@ -263,6 +268,14 @@ struct HisiViState {
     uint32_t fps;
     bool run;
     bool offline;               /* the driver starts the pipe per frame */
+    bool dv500;
+    uint32_t media_clock;
+    bool rx_ready[2];
+    bool wch_pending;
+    bool vpss_busy;
+    qemu_irq rx_frame;
+    qemu_irq timestamp;
+    uint64_t rx_count;
     bool trace;
     bool stats_trace;           /* a line of what AE / AWB see, each second */
     Object *sensor;             /* what the statistics measure */
@@ -284,7 +297,7 @@ struct HisiViState {
     uint32_t cap_size;
     /* gen 5: the statistics addresses the frame in progress started with
      * (AE histogram, R:Gr, Gb:B, AWB; the FE histogram) */
-    uint32_t stt_latch[4], fe_latch;
+    uint32_t stt_latch[4], fe_latch, fe_rgr, fe_gbb;
     bool stt_latched;           /* false until a run's first frame start */
     /* gen 5 offline: the job running and the slot queued behind it */
     ViStrip5 strip5[2][PROC_NODE_MAX];
@@ -298,6 +311,11 @@ struct HisiViState {
 static uint32_t vi_cap_status(HisiViState *s)
 {
     if (s->gen == 5) {
+        uint32_t wch = s->cap[CAP_WCH_INT(0) / 4];
+
+        if (s->dv500) {
+            wch &= s->cap[CAP_WCH_INT(0) / 4 + 2];
+        }
         /*
          * FE's bit is what FE lets out: its status under its own mask, as
          * V4 below. The driver leaves that mask 0 until the ISP is up
@@ -306,7 +324,7 @@ static uint32_t vi_cap_status(HisiViState *s)
          * frame: ~100000 spurious interrupts, "irq 52: nobody cared", the
          * capture interrupt disabled, and the guest starved meanwhile.
          */
-        return (s->cap[CAP_WCH_INT(0) / 4] ? V5_CAP_INT_WCH0 : 0) |
+        return (wch ? V5_CAP_INT_WCH0 : 0) |
                (s->cap[CAP_WCH_INT(1) / 4] ? V5_CAP_INT_WCH0 << 1 : 0) |
                ((s->cap[CAP_FE_INT(0) / 4] & s->cap[CAP_FE_INT_MASK(0) / 4]) ?
                 V5_CAP_INT_FE0 : 0);
@@ -326,14 +344,21 @@ static uint32_t vi_cap_status(HisiViState *s)
             CAP_INT_PIPE0 : 0);
 }
 
+static unsigned vi_proc_raw(HisiViState *s)
+{
+    return s->dv500 ? DV500_PROC_INT : PROC_INT;
+}
+
 static void vi_update(HisiViState *s)
 {
     if (s->gen == 5) {
+        unsigned raw = vi_proc_raw(s);
+
         qemu_set_irq(s->cap_irq,
                      (vi_cap_status(s) & s->cap[CAP_INT_MASK / 4]) != 0);
         qemu_set_irq(s->proc_irq,
-                     ((s->proc[PROC_INT / 4] & s->proc[V5_PROC_INT_MASK / 4]) |
-                      (s->proc[PROC_INT2 / 4] &
+                     ((s->proc[raw / 4] & s->proc[V5_PROC_INT_MASK / 4]) |
+                      (s->proc[raw / 4 + 2] &
                        s->proc[V5_PROC_INT_MASK / 4 + 1]) |
                       (s->proc[V5_PROC_INT1 / 4] &
                        s->proc[V5_PROC_INT1_MASK / 4]) |
@@ -359,6 +384,14 @@ static void vi_arm(HisiViState *s)
 
     if (ns < NANOSECONDS_PER_SECOND / 240 || ns > NANOSECONDS_PER_SECOND * 2) {
         ns = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
+    }
+    if (s->media_clock) {
+        /* Use the guest's counter timebase, like hisi-sysctl. At 25 Hz
+         * a frame spans 960000 ticks of the 24 MHz SYS clock. */
+        int64_t ticks = (ns * s->media_clock + NANOSECONDS_PER_SECOND / 2) /
+                        NANOSECONDS_PER_SECOND;
+
+        ns = ticks * MAX(1, NANOSECONDS_PER_SECOND / s->media_clock);
     }
     timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
 }
@@ -717,9 +750,14 @@ static void vi_stt_latch(HisiViState *s)
     int i;
 
     for (i = 0; i < 4; i++) {
-        s->stt_latch[i] = s->proc[v5[i] / 4];
+        /* viproc_reg_define.h: lo,hi pairs. DDR is below 4 GiB. */
+        int reg = s->dv500 ? DV500_STT_AE_HIST + i * 8 : v5[i];
+
+        s->stt_latch[i] = s->proc[reg / 4];
     }
     s->fe_latch = s->cap[FE_STT_AE_HIST / 4];
+    s->fe_rgr = s->cap[FE_STT_AE_RGR / 4];
+    s->fe_gbb = s->cap[FE_STT_AE_GBB / 4];
 }
 
 static void awb_grid(uint32_t zone, int *nx, int *ny)
@@ -732,31 +770,38 @@ static void awb_grid(uint32_t zone, int *nx, int *ny)
 static void vi_fe_stats(HisiViState *s)
 {
     uint32_t *p = s->cap;
+    /* DV500 uses the same AE offsets in the FE and BE windows. */
+    const int zone = s->dv500 ? BE_AE_ZONE : FE_AE_ZONE;
+    const int total = s->dv500 ? BE_AE_TOTAL : FE_AE_TOTAL;
     uint32_t rgr[AE_ZONES_MAX], gbb[AE_ZONES_MAX];
     int nx, ny;
 
+    const uint32_t ra = s->dv500 ? s->fe_rgr : p[FE_STT_AE_RGR / 4];
+    const uint32_t ga = s->dv500 ? s->fe_gbb : p[FE_STT_AE_GBB / 4];
     const uint32_t fe_hist = s->gen == 5 ? s->fe_latch
                                          : p[FE_STT_AE_HIST / 4];
 
     if (fe_hist) {
-        uint32_t hist[FE_AE_BINS] = { 0 };
+        /* ISP_PIPE_FE_AE_HIST_NUM: pipe 0 has 1024 bins on DV500. */
+        const int bins = s->dv500 ? AE_BINS : FE_AE_BINS;
+        uint32_t hist[AE_BINS] = { 0 };
         int b;
 
-        raw_hist(s, hist, FE_AE_BINS, 0, s->gw);
-        for (b = 0; b < FE_AE_BINS; b++) {
+        raw_hist(s, hist, bins, 0, s->gw);
+        for (b = 0; b < bins; b++) {
             hist[b] = cpu_to_le32(hist[b]);
         }
-        stt_write(fe_hist, hist, sizeof(hist));
+        stt_write(fe_hist, hist, bins * sizeof(*hist));
     }
-    ae_grid(s, p[FE_AE_ZONE / 4], &nx, &ny);
+    ae_grid(s, p[zone / 4], &nx, &ny);
     scene_ae_zones(s, nx, ny, 0, nx, rgr, gbb);
-    if (p[FE_STT_AE_RGR / 4]) {
-        stt_write(p[FE_STT_AE_RGR / 4], rgr, nx * ny * 4);
+    if (ra) {
+        stt_write(ra, rgr, nx * ny * 4);
     }
-    if (p[FE_STT_AE_GBB / 4]) {
-        stt_write(p[FE_STT_AE_GBB / 4], gbb, nx * ny * 4);
+    if (ga) {
+        stt_write(ga, gbb, nx * ny * 4);
     }
-    scene_ae_global(s, p + FE_AE_TOTAL / 4, 0, s->gw);
+    scene_ae_global(s, p + total / 4, 0, s->gw);
 }
 
 /* the backend's statistics of the frame the pipe finishes now */
@@ -1095,6 +1140,41 @@ static void vi_frame(void *opaque)
     if (!vi_running(s)) {
         return;                     /* the pipeline was stopped */
     }
+    if (s->dv500) {
+        ImageSensorExposure format;
+        if (!s->sensor || !image_sensor_streaming(s->sensor) ||
+            !image_sensor_exposure(s->sensor, &format) ||
+            !((s->rx_ready[0] && format.width == 3840 && format.height == 2160) ||
+              (s->rx_ready[1] && format.width == 1920 && format.height == 1080)) ||
+            !(s->cap[V5_CAP_PORT0 / 4] & (1u << 31)) ||
+            !format.raw_bits || format.raw_bits > 16 ||
+            s->cap[DV500_PORT0_MASK / 4] != (UINT32_MAX << (32 - format.raw_bits))) {
+            vi_arm(s);
+            return;
+        }
+        vi_arm(s);                  /* time from frame start, before rendering */
+        qemu_irq_pulse(s->rx_frame);
+        /*
+         * B040 has one VI0 timestamp latch. A slow host can run two
+         * timer callbacks before the guest services either interrupt.
+         * Do not overwrite an in-flight frame's PTS or submit its buffer
+         * twice. A missed sensor period remains visible in the next PTS.
+         */
+        if (s->wch_pending || s->vpss_busy) {
+            if (getenv("HISI_DV500_TRACE")) {
+                fprintf(stderr, "dv500: skipped VC0 period waiting for %s\n",
+                        s->wch_pending ? "WCH" : "VPSS");
+            }
+            return;
+        }
+        qemu_irq_pulse(s->timestamp);
+        if (++s->rx_count % 25 == 1 && getenv("HISI_DV500_TRACE")) {
+            fprintf(stderr, "dv500: VC0 frame=%" PRIu64 " period_ns=%" PRId64
+                    " t_ns=%" PRId64 "\n", s->rx_count,
+                    image_sensor_frame_ns(s->sensor),
+                    qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
+        }
+    }
     vi_scene_frame(s);
     if (s->gen == 5) {
         /*
@@ -1114,13 +1194,25 @@ static void vi_frame(void *opaque)
         }
         vi_stt_latch(s);
         s->cap[CAP_WCH_INT(0) / 4] |= WCH_INT_FSTART | WCH_INT_FEND;
+        if (s->dv500) {
+            s->cap[CAP_WCH_INT(0) / 4] |= DV500_WCH_SYNC;
+        }
         s->cap[CAP_FE_INT(0) / 4] |= FE_INT_FSTART | V5_FE_INT_FEND;
         if (!s->offline && s->run) {
-            s->proc[PROC_INT / 4] |= PROC_INT_FSTART | V5_PROC_INT_END;
-            qemu_irq_pulse(s->frame_out);
+            s->proc[vi_proc_raw(s) / 4] |= PROC_INT_FSTART |
+                                             V5_PROC_INT_END;
+            if (s->dv500 && (vi_cap_status(s) & s->cap[CAP_INT_MASK / 4] &
+                             V5_CAP_INT_WCH0)) {
+                /* VPSS consumes the buffer programmed by the early ISR. */
+                s->wch_pending = true;
+            } else {
+                qemu_irq_pulse(s->frame_out);
+            }
         }
         vi_update(s);
-        vi_arm(s);
+        if (!s->dv500) {
+            vi_arm(s);
+        }
         return;
     }
     vi_fe_stats(s);
@@ -1173,12 +1265,18 @@ static void vi_proc_done(void *opaque)
     vi_update(s);
 }
 
+static void vi_vpss_busy(void *opaque, int n, int level)
+{
+    HISI_VI(opaque)->vpss_busy = level;
+}
+
 static void vi_run(void *opaque, int n, int level)
 {
     HisiViState *s = opaque;
 
     s->run = level;
     if (!level) {
+        s->wch_pending = false;
         s->stt_latched = false;
     }
     if (vi_running(s) && !timer_pending(s->timer)) {
@@ -1233,20 +1331,24 @@ static void vi_cap_write(void *opaque, hwaddr offset, uint64_t val,
             vi_arm(s);              /* capture into DDR enabled */
         }
     }
+    if (s->wch_pending && !(vi_cap_status(s) & s->cap[CAP_INT_MASK / 4] &
+                            V5_CAP_INT_WCH0)) {
+        s->wch_pending = false;
+        qemu_irq_pulse(s->frame_out);
+    }
     vi_update(s);
 }
 
 static uint64_t vi_proc_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiViState *s = HISI_VI(opaque);
+    const unsigned raw = vi_proc_raw(s);
     uint32_t val = s->proc[offset / 4];
 
-    if (s->gen == 5 && (offset == V5_PROC_INT_STAT ||
-                        offset == V5_PROC_INT_STAT + 8)) {
-        /* masked: 0x314 = 0x310 & 0xf0, 0x31c = 0x318 & 0xf4 */
-        const int hi = offset == V5_PROC_INT_STAT + 8;
+    if (s->gen == 5 && (offset == raw + 4 || offset == raw + 12)) {
+        const int hi = offset == raw + 12;
 
-        val = s->proc[(PROC_INT + hi * 8) / 4] &
+        val = s->proc[(raw + hi * 8) / 4] &
               s->proc[V5_PROC_INT_MASK / 4 + hi];
     } else if (s->gen == 5 && (offset == V5_PROC_INT1_STAT ||
                                offset == V5_PROC_INT1_STAT + 8)) {
@@ -1271,12 +1373,16 @@ static void vi_proc_write(void *opaque, hwaddr offset, uint64_t val,
         fprintf(stderr, "vi-proc W %05x : %08x\n", (int)offset,
                 (uint32_t)val);
     }
-    if (offset == PROC_INT || offset == PROC_INT2 ||
+    if (offset == vi_proc_raw(s) || offset == vi_proc_raw(s) + 8 ||
         (s->gen == 5 && (offset == V5_PROC_INT1 ||
                          offset == V5_PROC_INT1 + 8))) {
         s->proc[offset / 4] &= ~(uint32_t)val;
     } else {
         s->proc[offset / 4] = val;
+    }
+    if (s->dv500) {
+        vi_update(s);               /* online only */
+        return;
     }
     if (s->gen == 5 && (offset == PROC_START || offset == V5_PROC_START1) &&
         (val & 1)) {
@@ -1298,12 +1404,15 @@ static void vi_proc_write(void *opaque, hwaddr offset, uint64_t val,
     vi_update(s);
 }
 
+/* The B040 AArch64 ISP uses 64-bit accesses, including for the FE
+ * interrupt status and mask. Dispatch low and high halves separately. */
 static const MemoryRegionOps vi_cap_ops = {
     .read = vi_cap_read,
     .write = vi_cap_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
+    .impl.max_access_size = 4,
 };
 
 static const MemoryRegionOps vi_proc_ops = {
@@ -1311,14 +1420,26 @@ static const MemoryRegionOps vi_proc_ops = {
     .write = vi_proc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,
+    .impl.max_access_size = 4,
 };
+
+static void vi_rx_ready(void *opaque, int n, int level)
+{
+    HisiViState *s = opaque;
+
+    s->rx_ready[n] = level;
+}
 
 static void hisi_vi_init(Object *obj)
 {
     HisiViState *s = HISI_VI(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
+    qdev_init_gpio_in_named(DEVICE(obj), vi_vpss_busy, "vpss-busy", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), vi_rx_ready, "rx-ready", 2);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->timestamp, "timestamp", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->rx_frame, "rx-frame", 1);
     sysbus_init_irq(sbd, &s->cap_irq);
     sysbus_init_irq(sbd, &s->proc_irq);
     qdev_init_gpio_out_named(DEVICE(obj), &s->frame_out, "frame", 1);
@@ -1344,7 +1465,7 @@ static void hisi_vi_realize(DeviceState *dev, Error **errp)
         error_setg(errp, "hisi-vi: gen must be 4 or 5");
         return;
     }
-    s->cap_size = s->gen == 5 ? V5_CAP_SIZE : VI_CAP_SIZE;
+    s->cap_size = s->gen == 5 && !s->dv500 ? V5_CAP_SIZE : VI_CAP_SIZE;
     s->cap = g_new0(uint32_t, s->cap_size / 4);
     s->proc = g_new0(uint32_t, VI_PROC_SIZE / 4);
     memory_region_init_io(&s->cap_iomem, OBJECT(dev), &vi_cap_ops, s,
@@ -1367,10 +1488,13 @@ static void hisi_vi_reset(DeviceState *dev)
     memset(&s->frame_expo, 0, sizeof(s->frame_expo));
     s->level = 0;
     s->stat_frames = 0;
+    s->rx_count = 0;
+    s->wch_pending = false;
+    s->vpss_busy = false;
     memset(s->cap, 0, s->cap_size);
     memset(s->proc, 0, VI_PROC_SIZE);
     memset(s->stt_latch, 0, sizeof(s->stt_latch));
-    s->fe_latch = 0;
+    s->fe_latch = s->fe_rgr = s->fe_gbb = 0;
     s->stt_latched = false;
     s->slot5 = -1;
     s->queued5[0] = s->queued5[1] = false;
@@ -1384,6 +1508,8 @@ static const Property hisi_vi_properties[] = {
     DEFINE_PROP_BOOL("stats-trace", HisiViState, stats_trace, false),
     DEFINE_PROP_STRING("record", HisiViState, record),
     /* register layout: 4 (Hi3516EV200 family) or 5 (Hi3516CV610) */
+    DEFINE_PROP_UINT32("media-clock", HisiViState, media_clock, 0),
+    DEFINE_PROP_BOOL("dv500", HisiViState, dv500, false),
     DEFINE_PROP_UINT8("gen", HisiViState, gen, 4),
 };
 

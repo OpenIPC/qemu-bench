@@ -17,6 +17,7 @@
 #include "hw/qdev-properties.h"
 #include "migration/vmstate.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "system/runstate.h"
 #include "qapi/visitor.h"
 
@@ -75,6 +76,7 @@ struct HisiSysctlState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     uint32_t soc_id;
+    uint32_t media_clock;
     bool byte_layout;
     uint8_t chip_variant;
     /*
@@ -131,6 +133,39 @@ static void hisi_sysctl_update_timer_clk(HisiSysctlState *s)
     for (n = 0; n < HISI_SYSCTL_NTIMERS; n++) {
         qemu_set_irq(s->timer_clk_sel[n],
                      !!(s->regs[0] & SC_CTRL_TIMEREN_OV(n)));
+    }
+}
+
+/*
+ * DV500 SYS B040. sys_hal_get_local_sys_cnt snapshots the free-running
+ * clock by writing 0xc3 to +0x104c. sys_hal_vi_get_sys_cnt reads a
+ * different pair, latched on each channel's incoming frame. Both
+ * callers divide 24 MHz ticks by 24 for microsecond PTS.
+ */
+#define SYS_SNAPSHOT     0x104c
+#define SYS_LOCAL_CNT    0x1050
+#define SYS_VI0_CNT      0x1058
+
+static void sysctl_latch_counter(HisiSysctlState *s, unsigned reg)
+{
+    /*
+     * Match target/arm/cpu.c:gt_cntfrq_period_ns. TCG uses whole ns per
+     * tick (41 at 24 MHz). B040 compares SYS_GET_SCT with sched_clock,
+     * so using an exact rational here causes spurious VEDU resets.
+     */
+    uint32_t period = MAX(1, NANOSECONDS_PER_SECOND / s->media_clock);
+    uint64_t count = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / period;
+
+    s->regs[reg / 4] = count;
+    s->regs[reg / 4 + 1] = count >> 32;
+}
+
+static void hisi_sysctl_frame(void *opaque, int n, int level)
+{
+    HisiSysctlState *s = opaque;
+
+    if (level && s->media_clock) {
+        sysctl_latch_counter(s, SYS_VI0_CNT);
     }
 }
 
@@ -194,6 +229,9 @@ static void hisi_sysctl_write(void *opaque, hwaddr offset,
 {
     HisiSysctlState *s = HISI_SYSCTL(opaque);
 
+    if (s->media_clock && offset == SYS_SNAPSHOT && (val & 0xff) == 0xc3) {
+        sysctl_latch_counter(s, SYS_LOCAL_CNT);
+    }
     if (offset == s->sysres_offset) {   /* SC_SYSRES — system reset */
         qemu_log_mask(LOG_UNIMP,
                       "hisi-sysctl: SC_SYSRES reset triggered (val=0x%08x)\n",
@@ -246,6 +284,7 @@ static void hisi_sysctl_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &hisi_sysctl_ops, s,
                           TYPE_HISI_SYSCTL, HISI_SYSCTL_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_sysctl_frame, "vi-frame", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->remap_clear, "remap-clear", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->timer_clk_sel, "timer-clk-sel",
                              HISI_SYSCTL_NTIMERS);
@@ -279,6 +318,7 @@ static void hisi_sysctl_reset(DeviceState *dev)
 }
 
 static const Property hisi_sysctl_properties[] = {
+    DEFINE_PROP_UINT32("media-clock", HisiSysctlState, media_clock, 0),
     DEFINE_PROP_UINT32("soc-id", HisiSysctlState, soc_id, 0),
     DEFINE_PROP_BOOL("byte-layout-id", HisiSysctlState, byte_layout, false),
     DEFINE_PROP_UINT8("chip-variant", HisiSysctlState, chip_variant, 0),

@@ -807,7 +807,7 @@ or `loader=off`: the stand-in). Notes in
 
 | Machine | Generation | CPU | IRQ | Boot tested |
 |---------|-----------|-----|-----|-------------|
-| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GIC | U-Boot¹ |
+| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GICv3 | U-Boot¹, [SIP-K585K5 RAM to OpenIPC](qemu-boot/dv500/), IMX585 4K25 |
 | `hi3516dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GIC | U-Boot¹ |
 | `gk7606v1` | Goke/XMedia | **Cortex-A55** (ARMv8) | GICv3 | no² |
 
@@ -815,6 +815,17 @@ The two Hi35xxDV500 parts share the V5/SS626 0x11xxxxxx peripheral map with
 CV610 but are 64-bit and boot the gzip self-extracting vendor U-Boot
 (`u-boot-z.bin`) via the on-die HW gzip engine — run locally with
 `qemu-boot/run-hi3519dv500.sh <u-boot-z.bin>`.
+
+Hi3519DV500 also accepts a [development ROM](qemu-boot/dv500/README.md)
+with `-bios`. The dual-core UART test executes the guest GSL, U-Boot and
+BL31 in one machine through the Linux shell. It requires a local RAM bundle
+and a defib build with `burn --fit`. With `--camera`, the same
+[RAM test](qemu-boot/dv500/README.md#imx585-and-majestic) probes the IMX585
+on I²C3, starts Majestic and decodes the 3840 × 2160 HEVC stream received
+over RTSP/TCP on guest loopback. Add `--rtsp-port 8554` to [test Ethernet
+from the host](qemu-boot/dv500/README.md#host-rtsp-over-ethernet) or use
+`--rtsp-port 8554 --serve` for a local player. The default configuration
+has no attached sensor or forwarded port.
 
 ¹ Boot-tested by OpenIPC/u-boot-hi3519dv500's `qemu_smoke` CI, which builds the
 U-Boot image fresh and boots it on this machine (so no vendor binary is vendored
@@ -923,6 +934,7 @@ qemu/
 ├── hw/i2c/nextchip-nvp1104.c    # NVP1104 4-channel analog video decoder (Hi3520 V100 DVR)
 ├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
 ├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
+├── hw/i2c/hisi-imx585.c         # IMX585 linear RAW12 and exposure timing
 ├── hw/i2c/hisi-imx335.c         # IMX335 and IMX347 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs

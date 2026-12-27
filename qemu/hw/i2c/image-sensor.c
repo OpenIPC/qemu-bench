@@ -67,6 +67,7 @@ static const ImageSensorSpec image_sensors[] = {
     { "imx347", "hisi-imx347", 0x1A },
     { "imx385", "hisi-imx385", 0x1A },
     { "imx415", "hisi-imx415", 0x1A },
+    { "imx585", "hisi-imx585", 0x1A },
     { "imx577", "imx577-sensor", 0x1A },
 
     /* SOI / JX */
