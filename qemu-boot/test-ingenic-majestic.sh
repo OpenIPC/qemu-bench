@@ -388,13 +388,15 @@ NFAILED=0
 # with the microphone's track live too ffmpeg would read it until killed.
 # The stream is recorded first, from the first packet the camera sends
 # (-copyinkf), and the recording is what gets decoded: a failure leaves the
-# very bytes that failed in $WORK/failed, with ffmpeg's messages
+# very bytes that failed in $WORK/failed, with ffmpeg's messages.  It is 100
+# packets long because the camera may start it inside a group of pictures,
+# and H.264 packets before the first keyframe decode to nothing, silently
 decodes() {
     local out="" rc=0 n err cap=$WORK/stream.nut
     rm -f "$cap"
-    timeout -k 10 180 ffmpeg -nostdin -v error \
+    timeout -k 10 300 ffmpeg -nostdin -v error \
         -rtsp_transport tcp -allowed_media_types video -i "$URL/$1" \
-        -map 0:v:0 -c copy -copyinkf -frames:v 50 -f nut -y "$cap" \
+        -map 0:v:0 -c copy -copyinkf -frames:v 100 -f nut -y "$cap" \
         2>"$WORK/ffmpeg.err" || rc=$?
     if [ "$rc" = 0 ]; then
         out=$(timeout -k 10 180 ffmpeg -nostdin -v error -progress pipe:1 \
