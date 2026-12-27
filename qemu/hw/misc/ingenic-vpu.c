@@ -211,6 +211,7 @@ struct IngenicVpuState {
     uint32_t taskrg;            /* where the chain address goes */
     uint32_t layout;            /* VPU_LAYOUT_*: the units' addresses */
     bool debug;
+    bool jpeg_decode;               /* off: a JPGC that can only encode */
     bool t8x8;                  /* libimp's PPS sets transform_8x8_mode */
 
     uint32_t regs[VPU_NREGS];
@@ -1039,6 +1040,10 @@ static void vpu_done(void *opaque)
     } else {
         uint32_t st = STAT_ENDF;
 
+        if (s->jpgc_run && !s->efe_run && !s->jpeg_decode) {
+            return;                 /* assumed: busy until it is reset */
+        }
+
         if (s->efe_run && EFE_ID(vpu_reg(s, R_EFE_CTRL)) == 1) {
             vpu_jpeg(s);
             st |= STAT_JPGEND;
@@ -1231,6 +1236,7 @@ static const Property vpu_props[] = {
     DEFINE_PROP_UINT32("taskrg", IngenicVpuState, taskrg, R_VDMA_TASKRG),
     DEFINE_PROP_UINT32("layout", IngenicVpuState, layout, VPU_LAYOUT_HELIX),
     DEFINE_PROP_BOOL("debug", IngenicVpuState, debug, false),
+    DEFINE_PROP_BOOL("jpeg-decode", IngenicVpuState, jpeg_decode, true),
     DEFINE_PROP_BOOL("transform-8x8", IngenicVpuState, t8x8, true),
 };
 
