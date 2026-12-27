@@ -272,6 +272,21 @@ def test_devices(qemu, m):
         qt.writel(g + 0x200, pa << 21 | ra << 16 | 1 << 8 | 0xD)
         phy.append(qt.readl(g + 0x204) & 0xFFFF)
     check(m + ': the PHY', phy[0] << 16 | phy[1], ident)
+    if m == 'fy01':
+        def mdio(ra, val=None):
+            if val is not None:
+                qt.writel(g + 0x204, val)
+            op = 0xD if val is None else 5
+            qt.writel(g + 0x200, pa << 21 | ra << 16 | 1 << 8 | op)
+            return qt.readl(g + 0x204) & 0xFFFF
+        mdio(0x14, 0x2000)
+        mdio(31, 1)
+        mdio(0x14, 0x3780)
+        mdio(31, 4)
+        lock = mdio(0x14)
+        mdio(31, 0)
+        check(m + ': its pages, and the lock on page 4', (lock, mdio(0x14)),
+              (0x8000, 0x2000))
 
     t0 = qt.readl(SYSTIMER + 4)
     qt.cmd('clock_step 250000000')

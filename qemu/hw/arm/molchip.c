@@ -83,6 +83,8 @@
 #define TYPE_MOLCHIP_MACHINE MACHINE_TYPE_NAME("molchip")
 OBJECT_DECLARE_TYPE(MolchipMachineState, MolchipMachineClass, MOLCHIP_MACHINE)
 
+#define MC_EPHY_ID          0x00177C01  /* the PHY inside FY01 */
+
 typedef struct McWired {
     hwaddr base;
     int irq;                    /* SPI number; -1: not wired */
@@ -182,7 +184,7 @@ static const McSoCConfig fy01_soc = {
     .i2c       = { { 0x18D00000, 14 }, { 0x18E00000, 15 } },
     .gmac      = { { 0x1B900000, 32 } },
     .phy_addr  = { 10 },
-    .phy_id    = { 0x00177C01 },            /* the embedded PHY */
+    .phy_id    = { MC_EPHY_ID },
     .usb       = { { 0x10D00000, 36 }, { 0x10E00000, 37 } },
     .sata      = { { 0x27000000, 35 } },
     .aes       = { 0x11700000, 33 },
@@ -642,6 +644,7 @@ static void molchip_init(MachineState *machine)
         qemu_configure_nic_device(dev, true, NULL);
         qdev_prop_set_uint8(dev, "phy-addr", c->phy_addr[i]);
         qdev_prop_set_uint32(dev, "phy-id", c->phy_id[i]);
+        qdev_prop_set_bit(dev, "phy-paged", c->phy_id[i] == MC_EPHY_ID);
         mc_place(mms, dev, c->gmac[i]);
     }
     for (int i = 0; i < ARRAY_SIZE(c->usb) && c->usb[i].base; i++) {
