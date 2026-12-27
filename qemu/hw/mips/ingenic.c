@@ -1994,8 +1994,12 @@ static void ingenic_init(MachineState *ms)
         info->soc != INGENIC_T30) {
         sysbus_create_simple("ingenic-hash", HASH_BASE,
                              ingenic_irq(ims, IRQ_HASH));
-        sysbus_create_simple("ingenic-dtrng", DTRNG_BASE,
-                             ingenic_irq(ims, IRQ_DTRNG));
+        dev = qdev_new("ingenic-dtrng");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, DTRNG_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ingenic_irq(ims, IRQ_DTRNG));
         if (info->soc != INGENIC_T21) {
             sysbus_create_simple("ingenic-rsa", RSA_BASE, NULL);
         }

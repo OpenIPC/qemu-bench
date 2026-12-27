@@ -1517,6 +1517,25 @@ def test_dtrng(qt, intc=INTC):
           (qt.readl(DTRNG + 0x08), (qt.readl(intc + 0x20) >> 2) & 1), (0, 0))
 
 
+def test_dtrng_a1(qt):
+    """the A1's ingenic-rng.c: poll ready, read, pulse CFG bit 12"""
+    print('ingenic-dtrng (A1)')
+    qt.writel(DTRNG, 1)
+    check('not ready at once', qt.readl(DTRNG + 0x08), 0)
+    qt.step(100000)
+    check('ready, source 34 raised', (qt.readl(DTRNG + 0x08),
+          (qt.readl(CORE_INTC + 0x20) >> 2) & 1), (1, 1))
+    a = qt.readl(DTRNG + 0x04)
+    check('the same number until ready is cleared', qt.readl(DTRNG + 0x04), a)
+    qt.writel(DTRNG, 1 | (1 << 12))
+    qt.writel(DTRNG, 1)
+    check('cleared', qt.readl(DTRNG + 0x08), 0)
+    qt.step(100000)
+    check('the next one', (qt.readl(DTRNG + 0x08), qt.readl(DTRNG + 0x04) != a),
+          (1, True))
+    qt.writel(DTRNG, 0)
+
+
 def be_words(data):
     """the AES DMA's memory format: each word's top byte comes first"""
     return b''.join(data[i:i + 4][::-1] for i in range(0, len(data), 4))
@@ -5598,6 +5617,9 @@ def main():
         test_aic_a1(qt)
         test_xgmac_a1(qt)
         test_pwm_a1(qt)
+        test_dtrng_a1(qt)
+        test_aes(qt, CORE_INTC)
+        test_hash(qt, CORE_INTC)
         qt.close()
         qt = QTest(a.qemu, 'a1', ['-device', 'w25q80,bus=ssi0'])
         test_ssi(qt, CORE_INTC)
