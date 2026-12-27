@@ -167,6 +167,9 @@ enum {
 #define R_JPGC_NMCU         0xE0028
 #define R_JPGC_NRSM         0xE002C
 #define R_JPGC_P0C          0xE0030
+#define R_JPGC_OFMT         0xE0040         /* the decoded picture's layout */
+#define  OFMT_NV12          (1u << 15)
+#define  OFMT_MBW(v)        (extract32(v, 0, 15) + 1)
 #define R_JPGC_MCUS         0xE0064         /* MCUs decoded */
 #define R_JPGC_HUFB         0xE1200
 #define R_JPGC_HUFM         0xE1300
@@ -613,6 +616,10 @@ static void vpu_jpeg(IngenicVpuState *s)
  * the other in macroblock order -- exact for 4:2:0, libimp's own encoder's
  * format.  Other layouts (an MCU of 1 or 2 luma blocks) put an MCU's blocks
  * in its macroblock's quadrants in order: that is an inference.
+ *   OFMT     bit 15: NV12 at P0A/P1A instead, [14:0] its width in macroblocks
+ *            - 1, which is its stride too (the A1 SDK kernel's X2000
+ *            helix_jpeg_dec.h, where the register is called WIDTH; assumed
+ *            to be the A1's OFMT at the same offset)
  * Completion: JPGC_STAT ENDF and SCH_STAT bit 4, as for encoding, and
  * MCUS the number of MCUs decoded -- the kernel's helix.c takes it as the
  * task's output length and fails a decode that leaves it 0.
@@ -772,6 +779,7 @@ static void vpu_jpeg_decode(IngenicVpuState *s)
     const int rst = (glbi & GLBI_RSTER) ? vpu_reg(s, R_JPGC_NRSM) + 1 : 0;
     const uint32_t bsa = vpu_reg(s, R_JPGC_BSA);
     const uint32_t p0a = vpu_reg(s, R_JPGC_P0A), p1a = vpu_reg(s, R_JPGC_P1A);
+    const uint32_t ofmt = vpu_reg(s, R_JPGC_OFMT);
     const size_t cap = 4 * MiB;
     g_autofree uint8_t *bs = g_malloc(cap);
     uint8_t mby[256], mbc[128], blk[64];
@@ -861,6 +869,27 @@ static void vpu_jpeg_decode(IngenicVpuState *s)
                     }
                 }
             }
+        }
+        if (ofmt & OFMT_NV12) {
+            const uint32_t st = 16 * OFMT_MBW(ofmt);
+            const uint32_t mx = k % OFMT_MBW(ofmt), my = k / OFMT_MBW(ofmt);
+            uint8_t uv[16];
+            int r;
+
+            for (r = 0; r < 16; r++) {
+                vpu_write_mem(s, VPU_U_JPGC,
+                              p0a + (16 * my + r) * st + 16 * mx,
+                              mby + 16 * r, 16);
+            }
+            for (r = 0; r < 8; r++) {
+                for (i = 0; i < 8; i++) {
+                    uv[2 * i] = mbc[16 * r + i];
+                    uv[2 * i + 1] = mbc[16 * r + 8 + i];
+                }
+                vpu_write_mem(s, VPU_U_JPGC,
+                              p1a + (8 * my + r) * st + 16 * mx, uv, 16);
+            }
+            continue;
         }
         vpu_write_mem(s, VPU_U_JPGC, p0a + 256 * k, mby, sizeof(mby));
         vpu_write_mem(s, VPU_U_JPGC, p1a + 128 * k, mbc, sizeof(mbc));
