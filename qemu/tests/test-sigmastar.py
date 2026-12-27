@@ -4756,7 +4756,7 @@ def ifado_detector(nv12, most):
         cls = n.logistic(n.tiled(y, 6, 1, 1, n.S16, 0.0002, tf=6, tc=48,
                                  relu=False), one)
         sure = n.constant([1, size, size, 1], one, [16384] * size * size)
-        rows.append(n.flat(n.join([reg, sure, cls], 3, one),
+        rows.append(n.flat(n.join([reg, sure, cls], -1, one),
                            [1, size * size, 11]))
     u = n.unpack(n.join(rows, 1, one), 6)
     at = [(i, j, s) for s in (8, 4) for j in range(s) for i in range(s)]
@@ -5043,8 +5043,11 @@ def test_ifado_ipu_net(qemu, tmp):
                 'constants cut short': net[:16] + struct.pack('<I', 64) +
                                        net[20:],
             }
+            far = 0xFFFFFFF0        # far + bytes is the file's length again
+            bad['constants 4 GiB away'] = net[:12] + struct.pack(
+                '<2I', far, len(net) + 16) + net[20:]
             for name, f in bad.items():
-                fire(f, n.cmds, n.consts)
+                fire(f, n.cmds, far if 'away' in name else n.consts)
                 check('%s: the job ends' % name, ends(), True)
                 check('%s: the outputs are left' % name,
                       outputs(want) == left, True)

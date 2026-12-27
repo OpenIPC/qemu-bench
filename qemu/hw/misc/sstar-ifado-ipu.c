@@ -187,6 +187,7 @@ static hwaddr ipu_find_file(hwaddr consts, hwaddr entry, size_t *len)
             }
             if (head[SGSI_CONST] == consts - low - at &&
                 head[SGSI_CMD] == entry - low - at &&
+                head[SGSI_CONST] <= GRAPH_MAX &&
                 head[SGSI_CONST_BYTES] <= GRAPH_MAX) {
                 *len = head[SGSI_CONST] + head[SGSI_CONST_BYTES];
                 return low + at;

@@ -822,6 +822,9 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
                "a sigmoid's shape";
     case OP_CONCATENATION:
         op->axis = net->ifado ? (int)fb_int(f, options, 0) : o->t.nd - 1;
+        if (op->axis < 0) {
+            op->axis += o->t.nd;        /* counted from the end */
+        }
         if (o->t.nd < 2 || op->axis < 0 || op->axis >= o->t.nd) {
             return "a concatenation's axis";
         }
