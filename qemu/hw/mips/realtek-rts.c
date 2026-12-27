@@ -214,22 +214,20 @@ static void rts3903_init(MachineState *machine)
         };
         uint8_t *rom = g_malloc0(0x1000);
         for (int base = 0x0; base < 0x1000; base += 0x80) {
-            int skip = (base == 0x380); /* skip faulting insn only for general exception */
-            const uint32_t retry_stub[] = {
-                0x42000010, /* rfe/eret (RLX) - retry without advancing EPC */
-                0x00000000,
-            };
-            const uint32_t *stub = skip ? bev_stub : retry_stub;
-            int n = skip ? 6 : 2;
-            for (int i = 0; i < n; i++) {
-                uint32_t w = stub[i];
-                int o = base + i * 4;
-                if (o + 4 <= 0x1000) {
-                    rom[o + 0] = w & 0xff;
-                    rom[o + 1] = (w >> 8) & 0xff;
-                    rom[o + 2] = (w >> 16) & 0xff;
-                    rom[o + 3] = (w >> 24) & 0xff;
+            if (base == 0x380) {
+                /* General exception: skip faulting insn (FPU/CpU probe hack). */
+                for (int i = 0; i < 6; i++) {
+                    uint32_t w = bev_stub[i];
+                    int o = base + i * 4;
+                    rom[o + 0] = w & 0xff; rom[o + 1] = (w >> 8) & 0xff;
+                    rom[o + 2] = (w >> 16) & 0xff; rom[o + 3] = (w >> 24) & 0xff;
                 }
+            } else {
+                /* TLB refill/other: eret retry (WIP; needs real TLB refill). */
+                uint32_t w0 = 0x42000010, w1 = 0x00000000;
+                int o = base;
+                rom[o+0]=w0&0xff; rom[o+1]=(w0>>8)&0xff; rom[o+2]=(w0>>16)&0xff; rom[o+3]=(w0>>24)&0xff;
+                rom[o+4]=w1&0xff; rom[o+5]=(w1>>8)&0xff; rom[o+6]=(w1>>16)&0xff; rom[o+7]=(w1>>24)&0xff;
             }
         }
         {
