@@ -786,6 +786,20 @@ def test_aip(qt, intc=CORE_INTC):
           (qt.readl(F + 0x04), (qt.readl(intc + 0x20) >> 7) & 1), (0, 0))
     check('the units also at 0x13090000', qt.readl(AIP_ALIAS + 0x208), 0x14)
 
+    # 1:2: the phase is negative, and the edge pixels repeat outwards
+    qt.write(src, bytes([0, 100, 200, 40]))
+    for r, v in {0x10: 0x8000, 0x14: 0x8000, 0x18: -0x4000 + 16 & 0xffffffff,
+                 0x1C: -0x4000 + 16 & 0xffffffff, 0x20: src, 0x28: dst,
+                 0x30: (1 << 16) | 4, 0x34: (1 << 16) | 8,
+                 0x38: (8 << 16) | 4}.items():
+        qt.writel(F + r, v)
+    qt.writel(F, 1)
+    qt.step(100000)
+    check('F: 4 pixels enlarged to 8', qt.read(dst, 8),
+          bytes([0, 25, 75, 125, 175, 160, 80, 40]))
+    qt.writel(F + 0x04, 1)
+    qt.write(src, pic)
+
     # a chain of two nodes through the 0x1309xxxx addresses
     words = []
     for d in (dst, dst2):

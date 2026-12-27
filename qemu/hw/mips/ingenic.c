@@ -246,6 +246,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define A1_CODEC_BASE   0x10022000
 #define IRQ_A1_AIC1     0
 #define IRQ_A1_VC8000D  42
+#define A1_AIP_BASE     0x13090000  /* T41's units and interrupts */
 
 /* the SPL's place in the boot ROM's world (U-Boot isvp_<soc>.h) */
 #define SPL_LOAD        0x80001000
@@ -1191,6 +1192,13 @@ static void ingenic_a1_video(IngenicMachineState *ims)
 {
     SysBusDevice *sbd;
 
+    sbd = SYS_BUS_DEVICE(qdev_new("ingenic-aip"));
+    object_property_add_child(OBJECT(ims), "aip", OBJECT(sbd));
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, A1_AIP_BASE);
+    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_AIP_T));
+    sysbus_connect_irq(sbd, 1, ingenic_irq(ims, IRQ_AIP_F));
+    sysbus_connect_irq(sbd, 2, ingenic_irq(ims, IRQ_AIP_P));
     sysbus_create_simple("ingenic-vc8000d", A1_VC8000D_BASE,
                          ingenic_irq(ims, IRQ_A1_VC8000D));
     sbd = SYS_BUS_DEVICE(qdev_new("ingenic-vde"));
