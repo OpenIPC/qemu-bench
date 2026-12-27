@@ -60,23 +60,28 @@ static void rts3903_init(MachineState *machine)
     /* RAM is provided by machine->ram (default_ram_id). */
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
-    /* UARTs (WIP: RTS3903 base/IRQ guessed from RTL819x family). Stock console ttyS1. */
+    /* UARTs (WIP: RTS3903 base/IRQ guessed). Stock console ttyS1@115200.
+     * Try both RTL819x-family map and RTS3903 WIP stub map as aliases. */
     {
         MIPSCPU *mcpu = MIPS_CPU(cpu);
         CPUMIPSState *env = &mcpu->env;
-        /* UART0 @ 0x18002000 */
+        qemu_irq uart_irq = env->irq[2]; /* WIP: direct CPU IRQ2 */
+        /* RTL8196E-family guess: UART0 0x18002000, UART1 0x18002100 */
         if (serial_hd(0)) {
             serial_mm_init(get_system_memory(), 0x18002000, 2,
-                           env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
         }
-        /* UART1 @ 0x18002100 (stock console ttyS1) */
         if (serial_hd(1)) {
             serial_mm_init(get_system_memory(), 0x18002100, 2,
-                           env->irq[2], 115200, serial_hd(1), DEVICE_NATIVE_ENDIAN);
+                           uart_irq, 115200, serial_hd(1), DEVICE_NATIVE_ENDIAN);
         } else if (serial_hd(0)) {
-            /* Route ttyS1 to same chardev as convenience for bring-up. */
             serial_mm_init(get_system_memory(), 0x18002100, 2,
-                           env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+        }
+        /* RTS3903 WIP-stub fallback: UART1 0x18102000 */
+        if (serial_hd(0)) {
+            serial_mm_init(get_system_memory(), 0x18102000, 2,
+                           uart_irq, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
         }
     }
 
