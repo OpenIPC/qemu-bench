@@ -1462,6 +1462,126 @@ static void ak_isp_osd(AkIspState *s, const AkIspPlanes *p, bool nv12,
     }
 }
 
+/*
+ * aspen's OSD (OpenIPC/majestic#511), as the AK3918EV300L / AV100 vendor
+ * ak_isp.ko programs it (ak_isp_vpp_set_*_channel_osd_*, applied from its
+ * frame interrupt into the register table): four regions on each of main and
+ * sub, each its own bit depth, from one 16-entry colour table.
+ *
+ *   0xD88 + 4k   colour k: A << 24 | Y << 16 | U << 8 | V, as the vendor
+ *                libmpi_osd builds it (alpha 0xFF on its visible entries,
+ *                entry 0 all zero)
+ *   0xDD8 / 0xDDC  main strides, bytes - 1: regions 0 / 2 in 11:0, 1 / 3 in
+ *                27:16; 0xDE0 / 0xDE4 the sub's
+ *   0xDE8 + 8r   main region r start: x 12:0, y 25:13
+ *   0xDEC + 8r   its end, inclusive: x 12:0, y 25:13, depth 29:28 (0 1 bit,
+ *                1 2 bits, 2 4 bits a pixel), mode 31:30 (0 off; the vendor
+ *                draws with 2, colour)
+ *   0xE08 + 8r / 0xE0C + 8r  the sub's regions
+ *   0xFF8 + 4r   main region r's bitmap address, bits 31:30 stripped (so DDR
+ *                at 0x80000000 is put back); 0x1008 + 4r the sub's
+ *
+ * A pixel's colour is mixed with the picture by its alpha byte, a / 255 of
+ * the colour: the vendor's entries are 0 or 0xFF, and what silicon does in
+ * between is not known. Pixel 2n of a row is the low nibble at 4 bits, as
+ * the vendor packs it; at 1 and 2 bits the lowest bits are taken to be the
+ * leftmost pixel. Mode 1 ("mono") is drawn as mode 2. Chroma takes the
+ * top-left pixel of each 2x2 block, as ak_isp_osd() does.
+ */
+#define AS_OSD_CTAB     0xD88
+#define AS_OSD_STRIDE   0xDD8
+#define AS_OSD_MAIN     0xDE8
+#define AS_OSD_SUB      0xE08
+#define AS_OSD_ADDR     0xFF8
+#define AS_OSD_SUB_ADDR 0x1008
+
+static unsigned aspen_osd_px(const uint8_t *row, uint32_t i, unsigned bpp)
+{
+    uint32_t bit = i * bpp;
+
+    return (row[bit / 8] >> (bit % 8)) & ((1u << bpp) - 1);
+}
+
+static void ak_isp_osd_aspen(AkIspState *s, const AkIspPlanes *p, uint32_t w,
+                             uint32_t h, bool sub, unsigned r)
+{
+    uint32_t w0 = tbl_word(s, (sub ? AS_OSD_SUB : AS_OSD_MAIN) + 8 * r);
+    uint32_t w1 = tbl_word(s, (sub ? AS_OSD_SUB : AS_OSD_MAIN) + 8 * r + 4);
+    uint32_t sw = tbl_word(s, AS_OSD_STRIDE + (sub ? 8 : 0) + 4 * (r / 2));
+    uint32_t addr = tbl_word(s, (sub ? AS_OSD_SUB_ADDR : AS_OSD_ADDR) + 4 * r);
+    uint32_t x0 = w0 & 0x1FFF, y0 = (w0 >> 13) & 0x1FFF;
+    uint32_t x1 = w1 & 0x1FFF, y1 = (w1 >> 13) & 0x1FFF;
+    unsigned depth = (w1 >> 28) & 3, mode = w1 >> 30;
+    unsigned bpp = depth == 2 ? 4 : depth == 1 ? 2 : 1;
+    uint32_t stride = (((r & 1) ? sw >> 16 : sw) & 0xFFF) + 1;
+    uint8_t yv[16], uv[16], vv[16], av[16];
+    uint8_t bm[MAX_W / 2], row[MAX_W];
+
+    if (!mode || !addr || x1 < x0 || y1 < y0 || depth == 3) {
+        return;
+    }
+    if (addr < 0x40000000) {
+        addr += 0x80000000;         /* the DDR the driver's mask took off */
+    }
+    if (x1 - x0 + 1 > MAX_W || stride > sizeof(bm)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ak-isp: %s OSD region %u (%u wide, "
+                      "stride %u) is larger than modelled\n",
+                      sub ? "sub" : "main", r, x1 - x0 + 1, stride);
+        return;
+    }
+    for (unsigned k = 0; k < 16; k++) {
+        uint32_t c = tbl_word(s, AS_OSD_CTAB + 4 * k);
+
+        av[k] = c >> 24;
+        yv[k] = c >> 16;
+        uv[k] = c >> 8;
+        vv[k] = c;
+    }
+    for (uint32_t y = y0; y <= y1 && y < h; y++) {
+        uint32_t n = MIN(x1 + 1, w) - MIN(x0, w);
+
+        if (!n) {
+            break;
+        }
+        dma_memory_read(&address_space_memory,
+                        addr + (hwaddr)(y - y0) * stride, bm, stride,
+                        MEMTXATTRS_UNSPECIFIED);
+        dma_memory_read(&address_space_memory, p->y + (hwaddr)y * w + x0,
+                        row, n, MEMTXATTRS_UNSPECIFIED);
+        for (uint32_t i = 0; i < n; i++) {
+            unsigned k = aspen_osd_px(bm, i, bpp);
+
+            row[i] = (yv[k] * av[k] + row[i] * (255 - av[k])) / 255;
+        }
+        dma_memory_write(&address_space_memory, p->y + (hwaddr)y * w + x0,
+                         row, n, MEMTXATTRS_UNSPECIFIED);
+
+        /* chroma, NV12 (aspen writes it interleaved), from the top-left
+         * pixel of each 2x2 block inside the region */
+        if ((y & 1) || y / 2 >= h / 2 || !p->u || w < 2) {
+            continue;
+        }
+        uint32_t c0 = (x0 + 1) / 2, c1 = MIN(x1 / 2, w / 2 - 1);
+
+        if (c0 > c1) {
+            continue;
+        }
+        uint32_t m = 2 * (c1 - c0 + 1);
+        hwaddr pa = p->u + (hwaddr)(y / 2) * w + 2 * c0;
+
+        dma_memory_read(&address_space_memory, pa, row, m,
+                        MEMTXATTRS_UNSPECIFIED);
+        for (uint32_t i = 0; i < m; i++) {
+            unsigned k = aspen_osd_px(bm, 2 * (c0 + i / 2) - x0, bpp);
+            uint8_t col = (i & 1) ? vv[k] : uv[k];
+
+            row[i] = (col * av[k] + row[i] * (255 - av[k])) / 255;
+        }
+        dma_memory_write(&address_space_memory, pa, row, m,
+                         MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
 static bool write_channel(AkIspState *s, unsigned buf, bool sub,
                           uint32_t fw, uint32_t fh)
 {
@@ -1495,6 +1615,9 @@ static bool write_channel(AkIspState *s, unsigned buf, bool sub,
                          (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),
                   w, h, fw, fh);
     /* no picture written, as write_picture() skips it: nothing to draw on */
+    for (unsigned r = 0; s->aspen && p.y && r < 4; r++) {
+        ak_isp_osd_aspen(s, &p, w, h, sub, r);
+    }
     for (unsigned r = 0; p.y && r < s->l->osd_regions; r++) {
         ak_isp_osd(s, &p, s->aspen || (s->regs[REG_GEN_CTRL / 4] &
                           (sub ? GEN_SUB_UV_MODE : GEN_MAIN_UV_MODE)),

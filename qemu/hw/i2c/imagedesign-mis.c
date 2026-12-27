@@ -142,27 +142,44 @@ static uint16_t mis_reg16(const uint8_t *r, uint16_t a, uint16_t mask)
     return (r[a] << 8 | r[a + 1]) & mask;
 }
 
+/*
+ * The MIS4001 (ID 0x1311) keeps exposure and gain where the MIS2009 does but
+ * moves the timing: VTS at 0x310C:0x310D, HTS at 0x310E:0x310F, and the
+ * output window at 0x3110..0x3117 -- row start / end, column start / end,
+ * 16 bits each, high byte first. Its init tables write those and not
+ * 0x3200..0x320B (the AV100 tuning's: rows 0xFC..0x69D, columns
+ * 0x10..0xA0F; the open AV100 driver's REG_VTS_H / REG_FLIP_*START), and
+ * its line rate is the table's PLL setup, which is not modelled.
+ */
+#define MIS4001_ID  0x1311
+
 static void mis_exposure(Object *sensor, ImageSensorExposure *e)
 {
     MisSensorState *s = IMAGEDESIGN_MIS(sensor);
     const uint8_t *r = s->applied;
-    uint16_t r0 = mis_reg16(r, 0x3204, 0x7FF), r1 = mis_reg16(r, 0x3206, 0x7FF);
-    uint16_t c0 = mis_reg16(r, 0x3208, 0x7FF), c1 = mis_reg16(r, 0x320A, 0x7FF);
+    const bool m4 = s->id == MIS4001_ID;
+    const uint16_t win = m4 ? 0x3110 : 0x3204, mask = m4 ? 0x1FFF : 0x7FF;
+    uint16_t r0 = mis_reg16(r, win, mask), r1 = mis_reg16(r, win + 2, mask);
+    uint16_t c0 = mis_reg16(r, win + 4, mask), c1 = mis_reg16(r, win + 6, mask);
 
     e->lines = mis_reg16(r, 0x3100, 0xFFFF);
-    e->vts = mis_reg16(r, 0x3200, 0xFFFF);
+    e->vts = mis_reg16(r, m4 ? 0x310C : 0x3200, 0xFFFF);
     e->gain = mis_again(r[0x3102]);
     e->width = c1 > c0 ? c1 - c0 + 1 : 0;
     e->height = r1 > r0 ? r1 - r0 + 1 : 0;
 }
 
-/* VMAX rows at the fixed line rate; 0 in standby or before the init table */
+/*
+ * VMAX rows at the fixed line rate; 0 in standby or before the init table,
+ * and on the MIS4001, whose line rate is not known: the ISP model times its
+ * frames
+ */
 static int64_t mis_frame_ns(Object *sensor)
 {
     MisSensorState *s = IMAGEDESIGN_MIS(sensor);
     ImageSensorExposure e = { 0 };
 
-    if (s->regs[0x3006] & 0x02) {
+    if ((s->regs[0x3006] & 0x02) || s->id == MIS4001_ID) {
         return 0;
     }
     mis_exposure(sensor, &e);
@@ -192,7 +209,8 @@ static bool mis_frame_start(Object *sensor)
     mis_exposure(sensor, &e);
     s->sync.vts = e.vts;
     s->sync.frame_ns = mis_frame_ns(sensor);    /* the VMAX just latched */
-    if (e.vts && e.lines + MIS_EXP_MARGIN > e.vts) {
+    /* the MIS2009 drivers' margin; the MIS4001's is not known */
+    if (s->id != MIS4001_ID && e.vts && e.lines + MIS_EXP_MARGIN > e.vts) {
         sensor_sync_violation(&s->sync, "exposure %u rows beyond the frame "
                               "(VMAX %u - %u)", e.lines, e.vts,
                               MIS_EXP_MARGIN);

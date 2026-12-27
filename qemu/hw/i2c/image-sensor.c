@@ -234,8 +234,9 @@ static const ImageSensorSpec image_sensors[] = {
     { "mis2009", IMAGEDESIGN, 0x30, 0x2008 },
     /* MIS4001, 2560x1440 MIPI: the same 16-bit register file at 0x30, its
      * ID 0x1311 at 0x3000 (the Tuya F1602-D2's FH8852V200 library probes
-     * 8-bit 0x60 then 0x62).  The MIS2009 map's timing registers do not
-     * apply to it; on FH885xV200 the ISP model times the frames itself. */
+     * 8-bit 0x60 then 0x62).  Its window and VTS are at 0x3110 / 0x310C
+     * (imagedesign-mis.c); its line rate is not modelled, so the ISP
+     * model times the frames itself. */
     { "mis4001", IMAGEDESIGN, 0x30, 0x1311 },
 
     /* others */

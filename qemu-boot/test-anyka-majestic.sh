@@ -167,7 +167,16 @@ ev200) CHIP=ak3918ev200; REPO=OpenIPC/firmware
        ASSET=openipc.ak3918ev200-nor-lite.tgz ;;
 ev300) CHIP=ak3918ev300; REPO=OpenIPC/builder
        ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz ;;
-*) echo "--soc ev200 or ev300" >&2; exit 2 ;;
+av100) CHIP=ak3918av100; REPO=OpenIPC/builder
+       ASSET=ak3918av100_lite_oqo-icf001-nor-split.tgz
+       # the oQo ICF001 as released: its MIS5001, which answers MIS4001's
+       # ID, with its reset on GPIO 23 (ak3918av100-oqo-icf001.dts). The
+       # board has no Ethernet (its tree disables the MAC; the camera is on
+       # a USB Wi-Fi dongle), so the checks reach majestic from inside the
+       # guest, through a shell on UART 2 (gsh below), not over the network.
+       SENSORS=${SENSORS:-mis4001@0x30:23}
+       NONET=1 ;;
+*) echo "--soc ev200, ev300 or av100" >&2; exit 2 ;;
 esac
 case $CODEC in
 h264) PROBED=h264 ;;
@@ -187,7 +196,7 @@ esac
 case $SOC in
 ev200) OFFERED=h264
        if [ "$CODEC" = h265 ]; then PROBED=h264; fi ;;
-ev300) OFFERED="h264 h265" ;;
+ev300|av100) OFFERED="h264 h265" ;;
 esac
 for t in ffmpeg ffprobe curl jq unsquashfs mksquashfs openssl file; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
@@ -221,6 +230,26 @@ else
         { echo "no $ASSET on $REPO's latest release" >&2; exit 1; }
     tar xzf "$FW" -C "$WORK/pkg"
 fi
+# builder's split package is one firmware.bin: the uImage, then the root
+if [ -f "$WORK/pkg/firmware.bin.$CHIP" ] && [ ! -f "$WORK/pkg/uImage.$CHIP" ]; then
+    # the split layout: firmware.bin goes to flash 0x50000 as it is, and
+    # the kernel takes the root from where it follows the uImage
+    SPLIT_ROOT=$(python3 - "$WORK/pkg/firmware.bin.$CHIP" "$WORK/pkg/uImage.$CHIP" \
+        "$WORK/pkg/rootfs.squashfs.$CHIP" <<'PY'
+
+import struct, sys
+src, kout, rout = sys.argv[1:]
+d = open(src, 'rb').read()
+assert d[:4] == b'\x27\x05\x19\x56', 'no uImage at the start'
+klen = 64 + struct.unpack('>I', d[12:16])[0]
+root = d.find(b'hsqs', klen)
+assert root > 0, 'no squashfs after the uImage'
+open(kout, 'wb').write(d[:klen])
+open(rout, 'wb').write(d[root:])
+print(hex(root))
+PY
+) || { echo "$NAME: cannot split firmware.bin.$CHIP" >&2; exit 1; }
+fi
 KERNEL=${KERNEL:-$WORK/pkg/uImage.$CHIP}
 ROOT=$WORK/pkg/rootfs.squashfs.$CHIP
 [ -f "$KERNEL" ] && [ -f "$ROOT" ] ||
@@ -235,11 +264,15 @@ if [ -n "$BIN" ]; then
 fi
 [ -x "$RFS/usr/bin/majestic" ] ||
     { echo "FAIL: $NAME has no /usr/bin/majestic"; exit 1; }
-cat > "$RFS/etc/majestic.yaml" <<'EOF'
+# the AV100 keeps the second stream at the camera's default (off): with the
+# main stream at 2560x1440 the board's reserved memory holds two encoders,
+# not three (checked below)
+if [ -n "${NONET:-}" ]; then V1=false; else V1=true; fi
+cat > "$RFS/etc/majestic.yaml" <<EOF
 system:
   logLevel: debug
 video1:
-  enabled: true
+  enabled: $V1
 jpeg:
   enabled: true
 nightMode:
@@ -247,6 +280,10 @@ nightMode:
   autoNightDelay: 5
   autoDayDelay: 5
 EOF
+if [ -n "${NONET:-}" ]; then
+    # the checks' way in: a root shell on UART 2 (the third -serial)
+    echo 'ttySAK2::respawn:-/bin/sh' >> "$RFS/etc/inittab"
+fi
 # the codec asked for, over the customizer's (S30) and before majestic (S95);
 # and day/night from the picture: the PE3020-W's customizer switches on its
 # photocell (adcReadout and a threshold pair on AIN0), which the twin holds
@@ -273,12 +310,20 @@ grep -q '^logread -f' "$RFS/etc/rc.local" ||
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "$RFS"
 
-python3 - "$WORK/nor.bin" "$UBOOT" "$KERNEL" "$WORK/root.sq" <<'PY'
+python3 - "$WORK/nor.bin" "$UBOOT" "$KERNEL" "$WORK/root.sq" "${SPLIT_ROOT:-}" <<'PY'
 import sys
-nor, uboot, kernel, root = sys.argv[1:]
+nor, uboot, kernel, root, split = sys.argv[1:]
 img = bytearray(b'\xff' * (8 << 20))
-for path, off, room in ((uboot, 0, 0x40000), (kernel, 0x50000, 0x200000),
-                        (root, 0x250000, 0x500000)):
+# fixed: the kernel at 0x50000, the root at 0x250000; split: the root right
+# after the uImage, on the next 64 KiB, where U-Boot's mtdparts put it
+# (firmware.bin's own uImage ends there too), and room to the chip's end
+import os
+rat = (0x50000 + ((os.path.getsize(kernel) + 0xFFFF) & ~0xFFFF) if split
+       else 0x250000)
+kroom = rat - 0x50000
+rroom = (8 << 20) - rat if split else 0x500000
+for path, off, room in ((uboot, 0, 0x40000), (kernel, 0x50000, kroom),
+                        (root, rat, rroom)):
     data = open(path, 'rb').read()
     assert len(data) <= room, '%s: %d bytes, the slot has %d' % (path, len(data), room)
     img[off:off + len(data)] = data
@@ -297,14 +342,14 @@ QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
-"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}" -display none \
-    -serial file:"$CON" -monitor none \
+"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSORS:+,sensors=$SENSORS}${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}" -display none \
+    -serial file:"$CON" ${NONET:+-serial null -serial unix:"$QMPDIR/gsh.sock",server=on,wait=off} -monitor none \
     -qmp unix:"$QMP",server=on,wait=off \
     -global ak-adda.dac-sink="$WORK/dac.raw" \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
     </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
-trap 'kill $QPID 2>/dev/null; rm -f "$QMP"; rmdir "$QMPDIR" 2>/dev/null' EXIT
+trap 'kill $QPID 2>/dev/null; rm -f "$QMP" "$QMPDIR/gsh.sock"; rmdir "$QMPDIR" 2>/dev/null' EXIT
 DEADLINE=$((SECONDS + TIMEOUT))
 
 # waitfor PATTERN: until the boot's one deadline
@@ -960,11 +1005,200 @@ can_turn() {
     [ "$(schema | jq -r '.properties.image.properties.rotate != null')" = true ]
 }
 
+# The overlay (OpenIPC/majestic#495, #511): two lines in opposite corners on
+# a solid plate, which the AV100 draws in two of the ISP's regions. Each
+# rectangle /api/v1/osd reports for the main stream (bar majestic's own mark)
+# must show in the picture as the plate (mostly dark) with the text on it:
+# bright pixels that are not there with the overlay off, whatever the
+# picture behind it.
+osd_rects_main() {
+    curl -s -m 30 -u root:12345 "http://127.0.0.1:$HTTP/api/v1/osd" |
+        jq -r '.overlays[] | select(.chn == 0 and (.mark | not)) | .rect | map(tostring) | join(" ")'
+}
+# rect_shown ON OFF X Y W H: the overlay's rectangle in the picture with it
+# (ON) and without (OFF): mostly the plate (luma < 40), with text on it
+# (> 200), and unlike the picture without it (mean difference >= 20,
+# whatever was behind it). Prints the three numbers; true when all hold.
+rect_shown() {
+    local a b rc
+    a=$(mktemp) b=$(mktemp)
+    ffmpeg -nostdin -v error -i "$1" -vf "crop=$5:$6:$3:$4,format=gray" -f rawvideo -y "$a" 2>/dev/null
+    ffmpeg -nostdin -v error -i "$2" -vf "crop=$5:$6:$3:$4,format=gray" -f rawvideo -y "$b" 2>/dev/null
+    python3 - "$a" "$b" <<'PY'
+import sys
+on, off = (open(p, 'rb').read() for p in sys.argv[1:3])
+n = min(len(on), len(off)) or 1
+dark = sum(1 for v in on[:n] if v < 40) * 100 // n
+text = sum(1 for v in on[:n] if v > 200) * 1000 // n
+diff = sum(abs(x - y) for x, y in zip(on[:n], off[:n])) // n
+print('plate %d%%, text %d per mille, %d from the picture without it' % (dark, text, diff))
+sys.exit(0 if dark >= 40 and text >= 20 and diff >= 20 else 1)
+PY
+    rc=$?
+    rm -f "$a" "$b"
+    return $rc
+}
+osd_shown() {
+    local rects n=0 r x y w h ok=0
+    cfg '{"osd":{"enabled":true,"template":"TWIN OSD %H:%M:%S","anchor":"top-left","bgAlpha":100,"overlays":{"1":{"template":"SECOND 0123456789","anchor":"bottom-right","bgAlpha":100}}}}'
+    sleep 8
+    rects=$(osd_rects_main)
+    curl -s -m 60 -u root:12345 -o "$WORK/osd_on.jpg" "http://127.0.0.1:$HTTP/image.jpg"
+    cfg '{"osd":{"enabled":false}}'
+    sleep 8
+    curl -s -m 60 -u root:12345 -o "$WORK/osd_off.jpg" "http://127.0.0.1:$HTTP/image.jpg"
+    [ -n "$rects" ] || { echo "    (/api/v1/osd reports no main-stream overlay)"; return 1; }
+    while read -r x y w h; do
+        n=$((n + 1))
+        if r=$(rect_shown "$WORK/osd_on.jpg" "$WORK/osd_off.jpg" "$x" "$y" "$w" "$h"); then
+            ok=$((ok + 1))
+        else
+            echo "    (rect $x,$y ${w}x$h: $r)"
+        fi
+    done <<< "$rects"
+    [ "$n" -ge 2 ] && [ "$ok" = "$n" ] ||
+        { echo "    ($ok of $n rectangles shown; rects: $(echo $rects))"; return 1; }
+}
+
+# --- the AV100's way in (NONET): a root shell on UART 2 -------------------
+# gsh CMD: run CMD in the guest's shell, print its output (stdout and
+# stderr) and return its status. The shell's own echo is dropped by markers
+# the echoed command line cannot contain.
+gsh() {
+    python3 - "$QMPDIR/gsh.sock" "$1" <<'PY'
+import base64, re, socket, sys, time
+path, cmd = sys.argv[1:]
+# QEMU's chardev takes one client at a time; the last may still be leaving
+for attempt in range(30):
+    s = socket.socket(socket.AF_UNIX)
+    s.settimeout(5)
+    try:
+        s.connect(path)
+        break
+    except OSError:
+        s.close()
+        time.sleep(1)
+else:
+    sys.exit('gsh: cannot connect to %s' % path)
+buf = b''
+def until(pat, secs):
+    global buf
+    end = time.time() + secs
+    while time.time() < end:
+        m = re.search(pat, buf)
+        if m:
+            return m
+        try:
+            d = s.recv(65536)
+        except socket.timeout:
+            continue
+        if not d:
+            sys.exit('gsh: the shell went away during %r' % cmd)
+        buf += d
+    sys.exit('gsh: no answer to %r' % cmd)
+# The UART has no flow control: a long line sent at once loses bytes in its
+# receive FIFO, and the shell then waits inside a quote. Pace it, and clear
+# whatever a previous call left with ^C first.
+def send(b):
+    for i in range(0, len(b), 16):
+        s.sendall(b[i:i + 16])
+        time.sleep(0.02)
+send(b'\x03\n')
+time.sleep(0.5)
+send(b'stty -echo 2>/dev/null; ( %s ) > /tmp/gsh.out 2>&1; '
+     b'printf "%%s:%%s\\n" __GSH_D""ONE $?\n' % cmd.encode())
+rc = int(until(rb'__GSH_DONE:(\d+)', 600).group(1))
+buf = b''
+send(b'printf "\\n%s\\n" __GSH_B""EGIN; base64 /tmp/gsh.out; '
+     b'printf "%s\\n" __GSH_E""ND\n')
+until(rb'__GSH_BEGIN\r?\n(?s:.*)__GSH_END', 300)
+body = buf.split(b'__GSH_BEGIN', 1)[1].split(b'__GSH_END', 1)[0]
+lines = [l.strip() for l in body.split(b'\n')]
+data = b''.join(l for l in lines if re.fullmatch(rb'[A-Za-z0-9+/=]{1,76}', l))
+sys.stdout.buffer.write(base64.b64decode(data))
+sys.exit(rc)
+PY
+}
+# gfetch PATH OUT: a file from the guest
+gfetch() { gsh "cat $1" > "$2"; }
+# web PATH OUT [JSON]: majestic's HTTP, from inside the guest; a POST of
+# JSON when JSON is given (passed through base64, so no quoting survives)
+web() {
+    if [ -n "${3:-}" ]; then
+        gsh "echo $(printf %s "$3" | base64 -w0) | base64 -d > /tmp/gsh.in; curl -s -m 60 -u root:12345 -X POST -H 'Content-Type: application/json' --data-binary @/tmp/gsh.in -o /tmp/gsh.bin http://127.0.0.1$1" >/dev/null
+    else
+        gsh "curl -s -m 120 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1$1" >/dev/null
+    fi || return 1
+    gfetch /tmp/gsh.bin "$2"
+}
+gweb_ready() {
+    local i
+    for i in $(seq 60); do
+        gsh 'true' >/dev/null 2>&1 && return 0
+        sleep 2
+    done
+    return 1
+}
+# the main stream, as majestic's fragmented MP4: eight seconds of it decode
+# to at least 50 pictures and say nothing at error level
+g_main_decodes() {
+    local n
+    gsh 'curl -s -m 8 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/video.mp4; true' >/dev/null &&
+        gfetch /tmp/gsh.bin "$WORK/main.mp4" || return 1
+    n=$(ffprobe -v error -count_frames -select_streams v -show_entries \
+        stream=nb_read_frames -of csv=p=0 "$WORK/main.mp4" 2>/dev/null | head -1)
+    [ "${n:-0}" -ge 50 ] || { echo "    (${n:-no} pictures in eight seconds)"; return 1; }
+}
+# g_frame OUT: a picture of the main stream (the last of four seconds of
+# majestic's fragmented MP4), as a JPEG for rect_shown
+g_frame() {
+    gsh 'curl -s -m 4 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/video.mp4; true' >/dev/null &&
+        gfetch /tmp/gsh.bin "$WORK/frame.mp4" || return 1
+    ffmpeg -nostdin -v error -y -sseof -0.5 -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1" 2>/dev/null ||
+        ffmpeg -nostdin -v error -y -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1"
+}
+g_snapshot() {
+    local got
+    web /image.jpg "$WORK/snap.jpg" || return 1
+    got=$(file "$WORK/snap.jpg" | grep -o 'JPEG image data.*' |
+        grep -oE '[0-9]+x[0-9]+' | tail -1)
+    [ "$got" = 2560x1440 ] || { echo "    (/image.jpg: ${got:-not a JPEG})"; return 1; }
+}
+# the overlay over the guest's HTTP, as osd_shown() below
+g_osd_shown() {
+    local rects n=0 r x y w h ok=0
+    web /api/v1/config "$WORK/cfg.out" '{"osd":{"enabled":true,"template":"TWIN OSD %H:%M:%S","anchor":"top-left","bgAlpha":100,"overlays":{"1":{"template":"SECOND 0123456789","anchor":"bottom-right","bgAlpha":100}}}}'
+    sleep 8
+    web /api/v1/osd "$WORK/osd.json"
+    rects=$(jq -r '.overlays[] | select(.chn == 0 and (.mark | not)) | .rect | map(tostring) | join(" ")' "$WORK/osd.json" 2>/dev/null)
+    g_frame "$WORK/osd_on.jpg" || return 1
+    web /api/v1/config "$WORK/cfg.out" '{"osd":{"enabled":false}}'
+    sleep 8
+    g_frame "$WORK/osd_off.jpg" || return 1
+    [ -n "$rects" ] || { echo "    (/api/v1/osd: $(head -c 300 "$WORK/osd.json"))"; return 1; }
+    while read -r x y w h; do
+        n=$((n + 1))
+        if r=$(rect_shown "$WORK/osd_on.jpg" "$WORK/osd_off.jpg" "$x" "$y" "$w" "$h"); then
+            ok=$((ok + 1))
+        else
+            echo "    (rect $x,$y ${w}x$h: $r)"
+        fi
+    done <<< "$rects"
+    [ "$n" -ge 2 ] && [ "$ok" = "$n" ] ||
+        { echo "    ($ok of $n rectangles shown; rects: $(echo $rects))"; return 1; }
+}
+
 echo "$SOC: $NAME"
 check 'boots to the login prompt' waitfor 'login:'
-[ $fail = 0 ] && check 'majestic gets the first frame' waitfor 'anyka: first frame'
+[ $fail = 0 ] && check 'majestic gets the first frame' waitfor 'anyka: (video0: )?first frame'
 check 'majestic starts its SDK and the encoder answers' no_sdk_error
-if [ $fail = 0 ]; then
+if [ $fail = 0 ] && [ -n "${NONET:-}" ]; then
+    check 'the shell on UART 2 answers' gweb_ready
+    check 'main stream decodes (fragmented MP4, 50 pictures)' g_main_decodes
+    check '/image.jpg is a 2560x1440 JPEG' g_snapshot
+    check 'the overlay: two lines on their plates in the picture, gone when off' g_osd_shown
+    check 'still no SDK or encoder error' no_sdk_error
+elif [ $fail = 0 ]; then
     check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered
     check "main stream is $PROBED" main_codec
     check 'main stream decodes (50 pictures)' decodes stream=0
@@ -1028,6 +1262,12 @@ if [ $fail = 0 ]; then
     fi
     check 'SDR: the stream carries no HLG label' sdr_labelled
     check 'isp.hdr hlg: the stream says BT.709 / ARIB STD-B67' hlg_labelled
+    if grep -aq 'OSD colour table: Not a tty' "$CON"; then
+        # the open kernel's /dev/isp_char before OpenIPC/linux#848
+        echo "  (the overlay not checked: this image's kernel has no ISP OSD ioctls)"
+    else
+        check 'the overlay: two lines on their plates in the picture, gone when off' osd_shown
+    fi
     check 'still no SDK or encoder error' no_sdk_error
 fi
 if [ $fail != 0 ]; then

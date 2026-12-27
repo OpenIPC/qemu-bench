@@ -217,6 +217,7 @@ static const AkSoCConfig ak3918ev300l_soc = {
     .i2c_layout         = 2,
     .aspen              = true,
     .venc_regmode       = true,
+    .venc_id3           = 0xE2BF9BBC,
 };
 
 /*
@@ -238,6 +239,8 @@ static const AkSoCConfig ak3918av100_soc = {
     .has_efuse          = true,
     .aspen              = true,
     .av100              = true,
+    .venc_regmode       = true,
+    .venc_id3           = 0x2FB246AF,
 };
 
 /*
@@ -276,6 +279,8 @@ static const AkSoCConfig ak3918av100x_soc = {
     .has_efuse          = true,
     .aspen              = true,
     .av100              = true,
+    .venc_regmode       = true,
+    .venc_id3           = 0x2FB246AF,
 };
 
 #define TYPE_AK_MACHINE MACHINE_TYPE_NAME("anyka")
@@ -1184,9 +1189,10 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                                     qdev_get_gpio_in_named(dev, "reset", 0));
     }
     /*
-     * EV300L's video encoder (anycloud_ak3918ev300l_common.dtsi venc,
-     * interrupt 2): the Allegro core ak_venc_adapter.ko drives in register
-     * mode, and beside it the bridge that hands it the ISP's frames
+     * EV300L's and AV100's video encoder (anycloud_ak3918ev300l_common.dtsi
+     * venc, interrupt 2): the Allegro core ak_venc_adapter.ko drives in
+     * register mode (EV300L) or from command lists (AV100), told apart by
+     * its ID3, and beside it the bridge that hands it the ISP's frames
      * (ak_venc_bridge.ko), registers only: nothing reads a timeout there.
      */
     if (c->venc_regmode) {
@@ -1196,7 +1202,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         qdev_prop_set_uint32(dev, "reg-base", 0);
         qdev_prop_set_uint8(dev, "gen", 2);
         qdev_prop_set_bit(dev, "regmode", true);
-        qdev_prop_set_uint32(dev, "id3", 0xE2BF9BBC);
+        qdev_prop_set_uint32(dev, "id3", c->venc_id3);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_EV300L_VENC_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
