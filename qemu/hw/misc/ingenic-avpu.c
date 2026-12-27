@@ -134,19 +134,28 @@
  * the 64-bit counters at 0x158-0x16C high word first.  The bus is 32 bits
  * (DDR at 0x80000000).  libakv reads no ID register: the IDs are gen 1's.
  *
- * "regmode": the AK3918EV300L's core (its vendor ak_venc_adapter.ko, which
- * runs Allegro's control software in the kernel: "AKV AV100 Encoder Lib").
- * Gen 2's pages, start / busy offsets, done bits and 4 KiB entry layout,
- * but no command lists: the driver builds an entry in memory and copies
- * its words into the core's page itself, entry word x to page + 0x40 + x
- * (Enc1's at 0x40.., Enc2's at 0x840..), starts each slice with a 1 at
- * +0x18 / +0x818 whatever the half, and reads the status back from the
- * page the same way (Enc1's at 0x600.., entropy status / bytes at 0xE00 /
- * 0xE04).  One video core and the JPEG core after it (page 0x2000,
- * gen 2's JPEG layout).  The scheduler checks ID3 (0x0C) for 0xE2BF9BBC
- * ("id3") and fails without it; the bus is 32 bits (DDR at 0x80000000).
- * The model takes a copy of the page at each start, codes it as a list of
- * one entry, and puts the status into the page when the batch is done.
+ * "regmode": the AK3918EV300L's and AK3918AV100's core (their vendor
+ * ak_venc_adapter.ko, which runs Allegro's control software in the kernel:
+ * "AKV AV100 Encoder Lib").  Gen 2's pages, start / busy offsets, done
+ * bits and 4 KiB entry layout, and the page is the core's register file:
+ * entry word x is page + 0x40 + x (Enc1's at 0x40.., Enc2's at 0x840..).
+ * The EV300L's library (V1.0.31) uses no command lists: it builds an entry
+ * in memory, copies its words into the page itself, starts each slice with
+ * a 1 at +0x18 / +0x818 whatever the half, and reads the status back from
+ * the page the same way (Enc1's at 0x600.., entropy status / bytes at
+ * 0xE00 / 0xE04).  The AV100's (V1.1.06) starts the video halves as gen 2
+ * does, from a list (address at +0x00 / +0x800, its status area at +0x08 /
+ * +0x808, 2 at the start), and still reads a few registers from the page
+ * after the done interrupt, which the core leaves holding the last
+ * entry's words and status; its JPEG is started from the page, with a 1,
+ * on either part.  One video core and the JPEG core after it (page 0x2000,
+ * gen 2's JPEG layout).  The scheduler tells the parts apart by ID3
+ * (0x0C, "id3") and fails on any other: 0xE2BF9BBC is the EV300L's core
+ * (V1.0.31), 0x2FB246AF the AV100's (V1.1.06, which refuses the EV300L's);
+ * the bus is 32 bits (DDR at 0x80000000).  The model takes a copy of the
+ * page at a start of 1, codes it as a list of one entry, and puts the
+ * status into the page when the batch is done; a start of 2 codes the list
+ * in memory and then copies its last entry into the page.
  *
  * "-global ingenic-avpu.dump=DIR" appends each channel's H.264 / HEVC
  * output to DIR/avpu-<w>x<h>.h264 / .h265 and writes JPEGs to
@@ -576,12 +585,12 @@ static void avpu_load_entry(IngenicAvpuState *s, hwaddr ea, uint32_t *e)
     if (s->gen == 2) {
         g_autofree uint32_t *r = g_malloc(CL_ENTRY2);
 
-        if (s->regmode) {
+        if (s->regmode && s->cur && s->cur->ent) {
             /*
              * the one entry the start copied, the last of its "list": the
              * driver starts every slice on its own
              */
-            if (s->cur && s->cur->ent && ea == s->cur->addr) {
+            if (ea == s->cur->addr) {
                 memcpy(r, s->cur->ent, CL_ENTRY2);
             } else {
                 memset(r, 0, CL_ENTRY2);
@@ -646,9 +655,9 @@ static void avpu_status(IngenicAvpuState *s, hwaddr ea, uint32_t off,
         } else {
             return;                     /* not in gen 2's status */
         }
-        if (s->regmode) {
+        if (s->regmode && s->cur && s->cur->ent) {
             /* into the copy; avpu_finish() puts it in the page */
-            if (s->cur && s->cur->ent && off < CL_ENTRY2) {
+            if (off < CL_ENTRY2) {
                 s->cur->ent[off / 4] = v;
             }
             return;
@@ -2095,6 +2104,50 @@ static void *avpu_thread(void *opaque)
     return NULL;
 }
 
+/*
+ * regmode, a job from a command list: the core ran the list's entries
+ * through its registers, so its page holds the last entry's words and the
+ * status it wrote back -- what the driver reads from the page after the
+ * done interrupt (the AV100 library's HandleCoreInterrupt: Enc1's status
+ * word 0 and +0x30 and command words 0x10 / 0x234, at page 0x600 / 0x630 /
+ * 0x50 / 0x274), as after a start from the page.  Enc1's words and status
+ * go to page 0x40..0x6AF, Enc2's to 0x840..0xE07.
+ */
+static void avpu_list_to_page(IngenicAvpuState *s, const AvpuJob *j)
+{
+    const bool enc2 = j->kind == START_ENC2;
+    const uint32_t from = enc2 ? G2_ENC2 : 0;
+    const uint32_t n = (enc2 ? G2_STATUS2 + 8 : G2_STATUS1 + 0xB0) - from;
+    uint32_t *page = &s->regs[(G2_CORE(j->core) + 0x40 + from) / 4];
+    g_autofree uint32_t *w = g_malloc(n);
+    uint32_t e[CL_ENTRY / 4];
+    hwaddr ea = j->addr, last = j->addr;
+    uint32_t i, k;
+
+    /* the list's end as the coders find it: bit 31 of word 0, or an
+     * all-zero entry past the slices, whose predecessor was the last */
+    for (k = 0; k < CL_MAX_ENTRIES; k++) {
+        ea = j->addr + (hwaddr)k * avpu_entry_size(s);
+        avpu_load_entry(s, ea, e);
+        if (e[0] & (1u << 31)) {
+            last = ea;
+            break;
+        }
+        if (!e[0] && !e[0x78 / 4] && !e[0xF0 / 4]) {
+            break;
+        }
+        last = ea;
+    }
+    if (k == CL_MAX_ENTRIES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-avpu: a command list of "
+                      "%u entries with no last one\n", CL_MAX_ENTRIES);
+    }
+    avpu_read(s, last + from, w, n);
+    for (i = 0; i < n / 4; i++) {
+        page[i] = le32_to_cpu(w[i]);
+    }
+}
+
 /* a coded batch: its results to the registers, its done bits raised */
 static void avpu_finish(IngenicAvpuState *s)
 {
@@ -2120,6 +2173,8 @@ static void avpu_finish(IngenicAvpuState *s)
             }
             g_free(j->ent);
             j->ent = NULL;
+        } else if (s->regmode && j->kind != START_JPEG) {
+            avpu_list_to_page(s, j);
         }
         if (s->anyka) {
             uint32_t *ak = &s->regs[AK_CORE(j->core) / 4];
@@ -2286,11 +2341,14 @@ static void avpu_start2(IngenicAvpuState *s, int core, bool enc2,
     const uint32_t list = s->regs[(G2_CORE(core) + (enc2 ? G2_ENC2 : 0)) / 4]
                           & s->dma_mask;
     /*
-     * regmode writes 1 to start any half: the video core is core 0, the
-     * JPEG core the one after it
+     * regmode: 1 starts either half from the registers the driver wrote
+     * into the page (the video core is core 0, the JPEG core the one after
+     * it), 2 a video half from its command list as gen 2 does (the AV100's
+     * library); the core loads the list's words into its page
      */
+    const bool from_page = s->regmode && !(val & 2);
     const uint32_t kind = enc2 ? START_ENC2 :
-                          s->regmode ? (core ? START_JPEG : START_ENC1) :
+                          from_page ? (core ? START_JPEG : START_ENC1) :
                           (val & 2) ? START_ENC1 : START_JPEG;
 
     if (s->trace) {
@@ -2315,14 +2373,15 @@ static void avpu_start2(IngenicAvpuState *s, int core, bool enc2,
         avpu_queue_full(s);
     }
     s->job_kind[s->njobs] = kind;
-    if (s->regmode) {
+    g_free(s->job_ent[s->njobs]);
+    s->job_ent[s->njobs] = NULL;
+    if (from_page) {
         /* the page as the start found it, word x of the entry at 0x40 + x */
         if (kind != START_JPEG) {
             uint32_t *ent = g_malloc0(CL_ENTRY2);
 
             memcpy(ent, &s->regs[(G2_CORE(core) + 0x40) / 4],
                    CL_ENTRY2 - 0x40);
-            g_free(s->job_ent[s->njobs]);
             s->job_ent[s->njobs] = ent;
         }
         s->job_addr[s->njobs] = G2_CORE(core);
@@ -2768,7 +2827,8 @@ static const Property avpu_props[] = {
     DEFINE_PROP_UINT8("gen", IngenicAvpuState, gen, 1),
     DEFINE_PROP_BOOL("anyka", IngenicAvpuState, anyka, false),
     DEFINE_PROP_BOOL("regmode", IngenicAvpuState, regmode, false),
-    /* ID3, the date word; the AK3918EV300L's scheduler wants 0xE2BF9BBC */
+    /* ID3, the date word; Anyka's schedulers check it (EV300L 0xE2BF9BBC,
+     * AV100 0x2FB246AF) */
     DEFINE_PROP_UINT32("id3", IngenicAvpuState, id3, 0x20220825),
     DEFINE_PROP_UINT32("hw-id", IngenicAvpuState, hw_id, 0x72000460),
     DEFINE_PROP_STRING("dump", IngenicAvpuState, dump),
