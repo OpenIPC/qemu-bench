@@ -211,7 +211,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define IRQ_HASH        22
 #define IRQ_AES         23
 #define IRQ_DTRNG       34
-#define PWM_BASE        0x13460000  /* T41; the others use TCU channels */
+#define PWM_BASE        0x13460000  /* T41, A1; the others use TCU channels */
 #define AIP_BASE        0x12B00000  /* T41: T, F, P at +0, +0x200, +0x300 */
 #define AIP_ALIAS       0x13090000  /* the same units, as libaip maps them */
 #define IRQ_AIP_T       40
@@ -1893,9 +1893,10 @@ static void ingenic_init(MachineState *ms)
                                     qdev_get_gpio_in_named(pdma, "drq", 9));
     }
 
-    /* T41's PWM controller: /machine/pwm */
-    if (info->soc == INGENIC_T41) {
+    /* T41's and A1's PWM controller: /machine/pwm */
+    if (info->soc == INGENIC_T41 || info->soc == INGENIC_A1) {
         dev = qdev_new("ingenic-pwm");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
         object_property_add_child(OBJECT(ims), "pwm", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PWM_BASE);

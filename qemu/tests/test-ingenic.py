@@ -1431,6 +1431,35 @@ def test_pwm(qt):
     check('other channels untouched', chan(0), '0')
 
 
+def test_pwm_a1(qt):
+    """pwm-ingenic-v2.c's register sequence: config, enable, config, disable"""
+    print('ingenic-pwm (A1)')
+    PWM = 0x13460000
+    chan = lambda n: qt.qom_get('/machine/pwm', 'chan%d' % n)
+    check('output off after reset', chan(9), 'z')
+    qt.writel(PWM + 0x04, 2 << 4)                   # channel 9: a quarter
+    qt.writel(PWM + 0x30, (1 << 9) | (0 << 25))     # starts high, ends low
+    qt.writel(PWM + 0xB0 + 36, (3125 << 16) | 9375)
+    qt.writel(PWM + 0x300, 1 << 9)
+    check('before it runs: the initial level', chan(9), '1')
+    qt.writel(PWM + 0x10, 1 << 9)
+    check('enabling takes WCFG: 1 kHz, 25 %', chan(9), '3125/12500 x4')
+    qt.step(300000)
+    qt.writel(PWM + 0xB0 + 36, (6250 << 16) | 6250)
+    qt.writel(PWM + 0x20, 1 << 9)
+    check('an update waits for the period to end',
+          (qt.readl(PWM + 0x24), chan(9)), (1 << 9, '3125/12500 x4'))
+    qt.step(600000)
+    check('still in it', qt.readl(PWM + 0x24), 1 << 9)
+    qt.step(200000)
+    check('and is taken there', (qt.readl(PWM + 0x24), chan(9)),
+          (0, '6250/12500 x4'))
+    qt.writel(PWM + 0x14, 1 << 9)
+    check('stopped: the finish level', (qt.readl(PWM + 0x18), chan(9)),
+          (0, '0'))
+    check('sixteen channels, the others untouched', chan(15), 'z')
+
+
 # --- TCU channels as PWM ----------------------------------------------------
 
 def test_tcu_pwm(qt):
@@ -5510,6 +5539,7 @@ def main():
         test_vde_a1(qt)
         test_aic_a1(qt)
         test_xgmac_a1(qt)
+        test_pwm_a1(qt)
         qt.close()
         qt = QTest(a.qemu, 't30')
         test_dmic(qt, 0x10023000, 0x21, 'T30')
