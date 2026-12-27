@@ -409,7 +409,7 @@ index 9d4d292..5ad10d0 100644
  /* MIPS CPU defines. */
  #define CPU_MIPS1       (ISA_MIPS1)
 diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
-index 54849e9..47d7917 100644
+index 54849e9..55c7942 100644
 --- a/target/mips/tcg/translate.c
 +++ b/target/mips/tcg/translate.c
 @@ -894,9 +894,11 @@ enum {
@@ -435,7 +435,46 @@ index 54849e9..47d7917 100644
      if (unlikely(!(ctx->hflags & MIPS_HFLAG_COP1X))) {
          gen_reserved_instruction(ctx);
      }
-@@ -10887,6 +10893,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+@@ -8632,6 +8638,19 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
+         }
+         gen_helper_tlbr(tcg_env);
+         break;
++    case OPC_RFE:
++        if (ctx->insn_flags & INSN_RLX4181) {
++            /* Lexra RLX4181 encodes ERET as RFE (0x42000010). */
++            opn = "eret";
++            check_insn(ctx, ISA_MIPS2);
++            gen_helper_eret(tcg_env);
++            ctx->base.is_jmp = DISAS_EXIT;
++            break;
++        }
++        /* Standard RFE not implemented; fall through to reserved/invalid. */
++        MIPS_INVAL("rfe");
++        gen_reserved_instruction(ctx);
++        break;
+     case OPC_ERET: /* OPC_ERETNC */
+         if ((ctx->insn_flags & ISA_MIPS_R6) &&
+             (ctx->hflags & MIPS_HFLAG_BMASK)) {
+@@ -8667,6 +8686,18 @@ static void gen_cp0(CPUMIPSState *env, DisasContext *ctx, uint32_t opc,
+             ctx->base.is_jmp = DISAS_EXIT;
+         }
+         break;
++    case 0x38 | OPC_C0:
++        if (!(ctx->insn_flags & INSN_RLX4181)) {
++            goto die;
++        }
++        /* Lexra SLEEP: treat as WAIT for bring-up. */
++        opn = "sleep";
++        ctx->base.pc_next += 4;
++        save_cpu_state(ctx, 1);
++        ctx->base.pc_next -= 4;
++        gen_helper_wait(tcg_env);
++        ctx->base.is_jmp = DISAS_NORETURN;
++        break;
+     case OPC_WAIT:
+         opn = "wait";
+         check_insn(ctx, ISA_MIPS3 | ISA_MIPS_R1);
+@@ -10887,6 +10918,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_store_gpr(t0, rt);
          break;
      case 4:
@@ -448,7 +487,7 @@ index 54849e9..47d7917 100644
          check_insn(ctx, ISA_MIPS_R6);
          if (sel != 0) {
              /*
-@@ -10903,6 +10915,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+@@ -10903,6 +10940,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
          gen_helper_rdhwr_xnp(t0, tcg_env);
          gen_store_gpr(t0, rt);
          break;
@@ -464,7 +503,7 @@ index 54849e9..47d7917 100644
      case 29:
  #if defined(CONFIG_USER_ONLY)
          tcg_gen_ld_tl(t0, tcg_env,
-@@ -14439,6 +14460,34 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
+@@ -14439,6 +14485,34 @@ static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
              gen_cp0(env, ctx, op1, rt, rd);
  #endif /* !CONFIG_USER_ONLY */
              break;
@@ -499,7 +538,7 @@ index 54849e9..47d7917 100644
          case OPC_C0:
          case OPC_C0_1:
          case OPC_C0_2:
-@@ -15050,6 +15099,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+@@ -15050,6 +15124,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
      if (ase_msa_available(env) && decode_ase_msa(ctx, ctx->opcode)) {
          return;
      }
