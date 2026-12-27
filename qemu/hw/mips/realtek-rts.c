@@ -116,8 +116,13 @@ static void rts3903_init(MachineState *machine)
         }
         if (ksize > 0) {
             MIPSCPU *mcpu = MIPS_CPU(cpu);
-            mcpu->env.active_tc.PC = entry;
-            /* WIP: set a0-a3/bootargs like U-Boot bootm would. */
+            CPUMIPSState *env = &mcpu->env;
+            env->active_tc.PC = entry;
+            /* Minimal MIPS/Linux boot args (WIP). */
+            env->active_tc.gpr[4] = 0; /* a0 */
+            env->active_tc.gpr[5] = 0; /* a1 */
+            env->active_tc.gpr[6] = 0; /* a2 */
+            env->active_tc.gpr[7] = 0; /* a3 */
         } else {
             error_report("rts3903: failed to load kernel %s", kernel_filename);
         }
