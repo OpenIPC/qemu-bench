@@ -131,6 +131,7 @@ struct XmVc8000dState {
     uint32_t id;                /* swreg0: 0x9001xxxx VC8000D, 0x8001xxxx G2 */
     uint32_t trace_reads;       /* -global ...trace-reads=N: log N reads */
     uint32_t build_id;          /* swreg309 */
+    bool pp_in_halves;
 };
 
 static uint64_t xm_vc8000d_read(void *opaque, hwaddr offset, unsigned size)
@@ -286,10 +287,11 @@ static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f, int vis_w,
             cs = u[329] & 0xffff;
             ow = u[332] >> 16;
             oh = u[332] & 0xffff;
-            /* the input's crop and size, the size halved when it scales */
+            /* the input's crop and size, the size halved when it scales; the
+             * A1's library halves it always */
             iw = u[331] >> 16;
             ih = u[331] & 0x3fff;
-            if (extract32(u[322], 23, 4)) {
+            if (s->pp_in_halves || extract32(u[322], 23, 4)) {
                 iw *= 2;
                 ih *= 2;
             }
@@ -570,6 +572,7 @@ static const Property xm_vc8000d_props[] = {
     DEFINE_PROP_UINT32("id", XmVc8000dState, id, VC8000D_ID),
     DEFINE_PROP_UINT32("trace-reads", XmVc8000dState, trace_reads, 0),
     DEFINE_PROP_UINT32("build-id", XmVc8000dState, build_id, 0x1f9f),
+    DEFINE_PROP_BOOL("pp-in-halves", XmVc8000dState, pp_in_halves, false),
 };
 
 static void xm_vc8000d_class_init(ObjectClass *klass, const void *data)
