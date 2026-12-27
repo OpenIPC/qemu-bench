@@ -7,7 +7,9 @@
  * hal_ccif_*), offsets from 0x18000000:
  *
  *   0x410000  bit n written: doorbell n to the RISC-V
- *   0x410008  bit 0 while the RISC-V has not taken the last request
+ *   0x410008  bit 0 while the RISC-V has not taken the last request.  The
+ *             driver sends for one channel while another waits, and gives
+ *             up after 10000 reads of a 1
  *   0x410010  bit n written: clears doorbell n to the CPU
  *   0x410014  doorbells to the CPU, the interrupt (INT 85)
  *   0x410018  request, ten words: [0] channel, bits 15:8 not 0;
@@ -38,8 +40,10 @@
  *   1  the channel's end
  *   2  run it: [0] a block with the addresses of inputs and outputs
  *
- * sstar-sim-net.c runs the network on a thread of its own, and the reply waits
- * for it.  A network it cannot run is refused, as is every request when no
+ * Requests are taken at once and answered in turn, each reply once the CPU has
+ * cleared the doorbell of the one before.  sstar-sim-net.c runs the network on
+ * a thread of its own, and the reply waits for it; it ends when the machine
+ * stops, too, while its outputs can still go into the RAM that is saved.  A network it cannot run is refused, as is every request when no
  * firmware was found: the driver would wait 20 s for a reply, and an
  * application that loads a detection network before it starts its streams
  * would never get to them.  Networks are not migrated.
@@ -78,6 +82,7 @@
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
+#include "system/runstate.h"
 
 #define TYPE_SSTAR_I6E_IPU "sstar-i6e-ipu"
 OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eIpuState, SSTAR_I6E_IPU)
@@ -114,6 +119,7 @@ enum { CMD_CREATE = 0, CMD_DESTROY = 1, CMD_INVOKE = 2, CMD_PARAMETERS = 4,
 #define FILE_MAX        (32 * MiB)
 #define FILE_STEP       (4 * KiB)
 #define CHANNELS        48              /* MI_IPU_MAX_CHN_NUM */
+#define QUEUE           CHANNELS        /* a channel waits for its reply */
 #define HASH_DIGITS     32
 #define HASH_LOOK       0x1000          /* how far into the firmware's data */
 
@@ -140,13 +146,14 @@ struct SstarI6eIpuState {
     MemoryRegion iomem;
     qemu_irq irq;
     QEMUTimer timer;
-    uint32_t request[PKT_WORDS];
+    uint32_t request[PKT_WORDS];        /* the mailbox */
+    uint32_t queue[QUEUE][PKT_WORDS];   /* taken, the first in progress */
+    uint32_t queued;
     uint32_t reply[PKT_WORDS];
     uint32_t firmware[3];       /* R_FW_FIRST on */
     uint32_t status;
     bool running;
     bool booting;
-    bool busy;
     bool known;                 /* the firmware's digits were found */
 
     IpuChannel channel[CHANNELS];
@@ -234,7 +241,8 @@ static void ipu_stop(SstarI6eIpuState *s)
     qatomic_set(&s->cancel, true);
     ipu_join(s);
     s->job = NULL;
-    s->running = s->booting = s->busy = s->ended = s->known = false;
+    s->queued = 0;
+    s->running = s->booting = s->ended = s->known = false;
     for (i = 0; i < CHANNELS; i++) {
         ipu_channel_free(&s->channel[i]);
     }
@@ -294,15 +302,17 @@ static bool ipu_create(IpuChannel *c, const uint32_t *arg)
 {
     g_autofree uint8_t *file = NULL;
     const char *why = NULL;
-    size_t len;
+    size_t len, step;
     int i;
 
     ipu_channel_free(c);
     /* the request does not have the file's length: up to the mapping's end */
     file = g_malloc(FILE_MAX);
-    for (len = 0; len < FILE_MAX; len += FILE_STEP) {
+    for (len = 0; len < FILE_MAX; len += step) {
+        /* no step across two pages, of which one may be missing */
+        step = MIN(FILE_STEP - (arg[1] + len) % FILE_STEP, FILE_MAX - len);
         if (sstar_miu_missed((uint64_t)arg[1] + len) ||
-            !ipu_dma(arg[1] + len, file + len, FILE_STEP, false)) {
+            !ipu_dma(arg[1] + len, file + len, step, false)) {
             break;
         }
     }
@@ -401,23 +411,34 @@ static bool ipu_write_outputs(SstarI6eIpuState *s)
     return ok;
 }
 
+/* Starts on the first request, unless the CPU has yet to take a reply */
+static void ipu_next(SstarI6eIpuState *s)
+{
+    if (s->queued && !(s->status & 1)) {
+        timer_mod(&s->timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + IPU_REPLY_NS);
+    }
+}
+
 static void ipu_reply(SstarI6eIpuState *s, bool ok)
 {
+    const uint32_t *request = s->queue[0];
+
     if (!ok) {
         qemu_log_mask(LOG_UNIMP, "sstar-i6e-ipu: channel %u command %u "
-                      "refused\n", s->request[0] & 0xFF,
-                      s->request[1] & 0xFF);
+                      "refused\n", request[0] & 0xFF, request[1] & 0xFF);
     }
     if (s->trace) {
         qemu_log("sstar-i6e-ipu: %" PRId64 " ms channel %u command %u: %s\n",
-                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), s->request[0] & 0xFF,
-                 s->request[1] & 0xFF, ok ? "done" : "refused");
+                 qemu_clock_get_ms(QEMU_CLOCK_VIRTUAL), request[0] & 0xFF,
+                 request[1] & 0xFF, ok ? "done" : "refused");
     }
     memset(s->reply, 0, sizeof(s->reply));
-    s->reply[0] = s->request[0];
-    s->reply[1] = (s->request[1] & 0xFFFF) | 4 << 16;
+    s->reply[0] = request[0];
+    s->reply[1] = (request[1] & 0xFFFF) | 4 << 16;
     s->reply[2] = ok ? 0 : IPU_REFUSED;
-    s->busy = false;
+    s->queued--;
+    memmove(s->queue[0], s->queue[1], s->queued * sizeof(s->queue[0]));
     s->status |= 1;
     qemu_set_irq(s->irq, 1);
 }
@@ -446,11 +467,11 @@ static void ipu_thread_done(void *opaque)
     }
 }
 
-/* The request is taken: answers it, or starts the run that will */
+/* Answers the first request, or starts the run that will */
 static void ipu_request(SstarI6eIpuState *s)
 {
-    const uint32_t *arg = s->request + 2;
-    unsigned n = s->request[0] & 0xFF, cmd = s->request[1] & 0xFF;
+    const uint32_t *arg = s->queue[0] + 2;
+    unsigned n = s->queue[0][0] & 0xFF, cmd = s->queue[0][1] & 0xFF;
     IpuChannel *c = n < CHANNELS ? &s->channel[n] : NULL;
     g_autofree char *version = NULL;
     size_t len;
@@ -506,7 +527,9 @@ static void ipu_event(void *opaque)
         s->status |= 1;
         qemu_set_irq(s->irq, 1);
     } else if (!s->job) {
-        ipu_request(s);
+        if (s->queued) {
+            ipu_request(s);
+        }
     } else if (s->threaded && !s->ended &&
                !qatomic_load_acquire(&s->finished)) {
         /* the network's thread ends the job, or the deadline does */
@@ -530,7 +553,7 @@ static uint64_t ipu_read(void *opaque, hwaddr off, unsigned size)
     }
     switch (off) {
     case R_BUSY:
-        return s->busy;
+        return s->queued == QUEUE;
     case R_CPU_STATUS:
         return s->status;
     case R_STOP0:
@@ -546,6 +569,7 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
 {
     SstarI6eIpuState *s = opaque;
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    bool taken;
 
     if (off >= R_REQUEST && off < R_REQUEST + 4 * PKT_WORDS) {
         s->request[(off - R_REQUEST) / 4] = val;
@@ -558,14 +582,20 @@ static void ipu_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->firmware[(off - R_FW_FIRST) / 4] = val;
         break;
     case R_TO_RISCV:
-        if ((val & 1) && s->running && !s->busy) {
-            s->busy = true;
-            timer_mod(&s->timer, now + IPU_REPLY_NS);
+        if ((val & 1) && s->running && s->queued < QUEUE) {
+            memcpy(s->queue[s->queued++], s->request, sizeof(s->request));
+            if (s->queued == 1) {
+                ipu_next(s);
+            }
         }
         break;
     case R_CPU_CLEAR:
+        taken = s->status & val & 1;
         s->status &= ~val;
         qemu_set_irq(s->irq, !!s->status);
+        if (taken) {
+            ipu_next(s);
+        }
         break;
     case R_RUN:
         if ((val & 1) && !s->running) {
@@ -615,23 +645,33 @@ static void ipu_init(Object *obj)
     timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, ipu_event, s);
 }
 
+/*
+ * A run is not part of a saved state.  It ends here and not in a pre_save,
+ * which comes after RAM and perhaps the interrupt controller were saved.
+ */
+static void ipu_vm_state(void *opaque, bool running, RunState state)
+{
+    SstarI6eIpuState *s = opaque;
+
+    if (!running && s->job) {
+        ipu_job_end(s);
+    }
+}
+
 static void ipu_realize(DeviceState *dev, Error **errp)
 {
     SstarI6eIpuState *s = SSTAR_I6E_IPU(dev);
 
+    qemu_add_vm_change_state_handler(ipu_vm_state, s);
     s->bh = qemu_bh_new_guarded(ipu_thread_done, s,
                                 &dev->mem_reentrancy_guard);
 }
 
-/* A run is over before the state is saved */
-static int ipu_pre_save(void *opaque)
+static int ipu_post_load(void *opaque, int version_id)
 {
     SstarI6eIpuState *s = opaque;
 
-    if (s->job) {
-        ipu_job_end(s);
-    }
-    return 0;
+    return s->queued > QUEUE ? -EINVAL : 0;
 }
 
 static const Property ipu_props[] = {
@@ -644,16 +684,17 @@ static const VMStateDescription vmstate_ipu = {
     .name = TYPE_SSTAR_I6E_IPU,
     .version_id = 2,
     .minimum_version_id = 2,
-    .pre_save = ipu_pre_save,
+    .post_load = ipu_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_TIMER(timer, SstarI6eIpuState),
         VMSTATE_UINT32_ARRAY(request, SstarI6eIpuState, PKT_WORDS),
+        VMSTATE_UINT32_2DARRAY(queue, SstarI6eIpuState, QUEUE, PKT_WORDS),
+        VMSTATE_UINT32(queued, SstarI6eIpuState),
         VMSTATE_UINT32_ARRAY(reply, SstarI6eIpuState, PKT_WORDS),
         VMSTATE_UINT32_ARRAY(firmware, SstarI6eIpuState, 3),
         VMSTATE_UINT32(status, SstarI6eIpuState),
         VMSTATE_BOOL(running, SstarI6eIpuState),
         VMSTATE_BOOL(booting, SstarI6eIpuState),
-        VMSTATE_BOOL(busy, SstarI6eIpuState),
         VMSTATE_END_OF_LIST()
     }
 };

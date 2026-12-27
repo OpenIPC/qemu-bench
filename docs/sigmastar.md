@@ -793,6 +793,9 @@ Addresses are the bus's, the CPU's less `0x20000000`. Without a firmware every
 request is refused, as is a network that cannot be run (`-d unimp` says why):
 the application goes on without detection.
 
+- **Several channels**: the driver sends for one while another waits, and gives
+  up after 10,000 reads of a busy mailbox. Requests are taken at once and
+  answered in turn, a run included.
 - **The file** (`*_sgsimg.img`) has its graph at `0x2000`, identifier `TFL3`: a
   TensorFlow Lite model again, older than infinity6c's. A second one behind it,
   of another layout, is not read.

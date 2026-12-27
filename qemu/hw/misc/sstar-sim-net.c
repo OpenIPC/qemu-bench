@@ -728,6 +728,8 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
             return "a convolution's activation";
         }
         o->relu = fb_byte(f, options, 3) == ACT_RELU;
+    } else if (i6e && fb_byte(f, options, 3)) {
+        return "a convolution's activation";
     }
     rows = i6e ? QEMU_ALIGN_UP(n, I6E_BIAS_ALIGN) : n;
     if (b->raw.n < (size_t)rows * (i6e ? 4 : 6) || !w->raw.n) {
@@ -921,6 +923,9 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
         if (net->format == SSTAR_SIM_I6E) {
             size_t rows = o->t.count / o->t.dim[o->t.nd - 1], all = 0;
 
+            if (fb_byte(f, options, 1)) {
+                return "a concatenation's activation";
+            }
             for (i = 0; i < op->n_in; i++) {
                 all += net->tensors[op->in[i]].t.count;
                 if (net->tensors[op->in[i]].t.count % rows) {
@@ -952,6 +957,9 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
             op->kw < 1 || op->kw > 31 || op->kh < 1 || op->kh > 31 ||
             x->t.nd != 4 || x->t.dim[0] != 1 || !same_shape(x, o)) {
             return "a pool's shape";
+        }
+        if (net->format == SSTAR_SIM_I6E && fb_byte(f, options, 5)) {
+            return "a pool's activation";
         }
         if (!same_values(x, o)) {
             return "a pool that scales";
@@ -1468,8 +1476,9 @@ static void run_logistic(SstarSimNet *net, Op *op)
     size_t i;
 
     for (i = 0; i < o->t.count; i++) {
-        o->data[i] = quantise(o, 1 / (1 + exp(-(double)x->data[i] *
-                                              x->scale)) / o->scale);
+        double v = (double)(x->data[i] - x->t.zero) * x->scale;
+
+        o->data[i] = quantise(o, 1 / (1 + exp(-v)) / o->scale + o->t.zero);
     }
 }
 

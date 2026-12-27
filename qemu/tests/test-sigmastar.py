@@ -5199,7 +5199,7 @@ class I6eNet(SimNet):
     """
 
     CODES = {'add': 0, 'concat': 2, 'conv': 3, 'pool': 17, 'reshape': 32,
-             'transpose': 39, 'tile': 69, 'leaky': 98}
+             'transpose': 39, 'tile': 69, 'leaky': 98, 'logistic': 14}
 
     def tensor(self, shape, kind, scale=0.0, low=0.0, data=None, extra=None,
                zero=0):
@@ -5293,6 +5293,15 @@ class I6eNet(SimNet):
             for v in self.val[x]]
         return o
 
+    def sigmoid(self, x, scale, zero):
+        o = self.tensor(self.tensors[x][0], self.U8, scale, -1, zero=zero)
+        self.op('logistic', [x], o)
+        k = f32(self.tensors[x][2])
+        self.val[o] = [self.clamp(o, math.floor(
+            1 / (1 + math.exp(-(v - self.zero(x)) * k)) / f32(scale) + zero +
+            0.5)) for v in self.val[x]]
+        return o
+
     def add(self, a, b, scale, zero):
         o = self.tensor(self.tensors[a][0], self.U8, scale, -1, zero=zero)
         self.op('add', [a, b], o)
@@ -5362,7 +5371,8 @@ def i6e_net(bgra):
     d = n.leaky(n.conv(c, 20, 1, 1), n.S16, 0.002)
     e = n.add(a, d, 0.05, 110)
     f = n.conv(e, 33, 1, 1)
-    return n, [n.split(f, 11), n.conv(e, 8, 1, 1)]
+    g = n.sigmoid(e, 1 / 200, 30)
+    return n, [n.split(f, 11), n.conv(g, 8, 1, 1)]
 
 
 def test_i6e_ipu_net(qemu, tmp):
@@ -5387,7 +5397,20 @@ def test_i6e_ipu_net(qemu, tmp):
     check('the test\'s two pictures differ in what they give',
           want[0][0] != want[1][0], True)
     path = i6_image(tmp, 'i6enet.bin')
-    qt = QTest(qemu, 'ssc30kq,flash-file=%s' % path, [])
+    mon = os.path.join(tmp, 'i6enet.mon')
+    qt = QTest(qemu, 'ssc30kq,flash-file=%s' % path,
+               ['-monitor', 'unix:%s,server=on,wait=off' % mon])
+
+    def monitor(cmd):
+        with socket.socket(socket.AF_UNIX) as s:
+            s.settimeout(20)
+            s.connect(mon)
+            got = b''
+            for line in (b'', cmd.encode() + b'\n'):
+                s.sendall(line)
+                while not got.endswith(b'(qemu) '):
+                    got += s.recv(4096)
+                got = got[:-1]
 
     def read(addr, k):
         return bytes.fromhex(qt.cmd('read 0x%x %d' % (addr, k))
@@ -5513,6 +5536,52 @@ def test_i6e_ipu_net(qemu, tmp):
         qt.write(DRAM + 0x90 * big, net)
         check('a network whose mapping ends soon after it is taken',
               ask(0, 0, mapped + big, desc - DRAM, 0, 0, channel=5), 0)
+        short = mapped + 2 * big - len(net)
+        qt.write(DRAM + 0x91 * big - len(net), net)
+        check('a file that ends where its mapping does', (short % 0x1000 > 0,
+              ask(0, 0, short, desc - DRAM, 0, 0, channel=5)), (True, 0))
+
+        # one channel's request while another's network runs
+        def answer():
+            """who is answered: channel, command and status"""
+            for _ in range(1200):
+                if qt.readl(ipu + 0x410014) & 1:
+                    v = [qt.readl(ipu + 0x410040 + 4 * i) for i in range(3)]
+                    return v[0] & 0xFF, v[1] & 0xFF, v[2]
+                qt.step(1000000)
+        qt.write(pic, pics[1])
+        run_send()
+        qt.step(1000000)
+        send(6, ver - DRAM, 128, channel=5)
+        send(9, channel=7)
+        check('two requests during a run are taken',
+              qt.readl(ipu + 0x410008) & 1, 0)
+        got = []
+        for _ in range(3):
+            got.append(answer())
+            qt.step(1000000)
+            # the reply stays until the CPU has cleared the doorbell
+            check('its reply stays', answer(), got[-1])
+            qt.writel(ipu + 0x410010, 1)
+        check('all three are answered, in turn', got,
+              [(0, 2, 0), (5, 6, 0), (7, 9, 1)])
+        check('and the run\'s outputs are right', right(1), True)
+        check('nothing more comes', reply() is None, True)
+
+        # a machine that stops, as before its state is saved
+        qt.write(pic, pics[0])
+        run_send()
+        qt.step(1000000)
+        check('a run has not ended yet', qt.readl(ipu + 0x410014) & 1, 0)
+        monitor('stop')
+        check('a stopped machine has its outputs and the reply',
+              (qt.readl(ipu + 0x410014) & 1, qt.readl(ipu + 0x410048),
+               right(0)), (1, 0, True))
+        monitor('cont')
+        qt.writel(ipu + 0x410010, 1)
+        qt.write(pic, pics[1])
+        check('and goes on', (run(), right(1)), (0, True))
+
         check('another channel: refused', run(channel=3), 1)
         check('and takes the network too', create(net, channel=3), 0)
         check('the first one ends', ask(1), 0)
@@ -5538,6 +5607,11 @@ def test_i6e_ipu_net(qemu, tmp):
         m, mo = i6e_net(pics[0])
         m.tensors[mo[0]][4][4][3] = [('q', 1)]
         bad['an int16 with a zero point'] = m.file(mo)
+        for name, field in (('conv', 3), ('pool', 5), ('concat', 1)):
+            m, mo = i6e_net(pics[0])
+            code = list(m.CODES).index(name)
+            next(o for o in m.ops if o[0][1] == code)[4][field] = ('b', 1)
+            bad['a %s with an activation' % name] = m.file(mo)
         for name, data in bad.items():
             check('%s: refused' % name, create(data), 1)
             check('%s: no channel' % name, run(), 1)
