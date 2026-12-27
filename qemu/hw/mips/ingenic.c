@@ -121,6 +121,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 
 #define BOOTROM_BASE    0x1FC00000
 #define BOOTROM_SIZE    0x10000
+#define LOW_RAM_MAX     (256 * MiB)
+#define A1_DDR_BASE     0x20000000  /* all of the A1's DDR, from 0 */
 #define CAR_BASE        0x1F000000  /* the cache lines the ROM locks */
 #define CAR_SIZE        0x8000
 #define ORAM_BASE       0x12600000  /* XBurst2 ORAM: the NNA's, 1 MiB */
@@ -866,6 +868,12 @@ static char *ingenic_mem_args(uint64_t ram)
 {
     uint64_t os = ram >= 128 * MiB ? ram / 2 : ram * 5 / 8;
 
+    if (ram > LOW_RAM_MAX) {
+        os = 254 * MiB;
+        return g_strdup_printf("mem=%" PRIu64 "M rmem=%" PRIu64 "M@0x%" PRIx64,
+                               os / MiB, (ram - os) / MiB,
+                               (uint64_t)A1_DDR_BASE + os);
+    }
     return g_strdup_printf("mem=%" PRIu64 "M rmem=%" PRIu64 "M@0x%" PRIx64,
                            os / MiB, (ram - os) / MiB, os);
 }
@@ -876,6 +884,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
     const IngenicSocInfo *info = ims->info;
     g_autofree char *cmdline = NULL, *mem = NULL, *rd = NULL;
     const char *append = ms->kernel_cmdline;
+    uint64_t low_ram = MIN(ms->ram_size, LOW_RAM_MAX);
     hwaddr kend, uimage_start, args, initrd = 0;
     int64_t initrd_size = 0;
     uint64_t entry;
@@ -894,7 +903,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
             initrd = ROUND_UP(kend, 64 * KiB);
         }
         initrd_size = load_image_targphys(ms->initrd_filename, initrd,
-                                          ms->ram_size - initrd -
+                                          low_ram - initrd -
                                           KERNEL_ARGS_RESERVE, NULL);
         if (initrd_size < 0) {
             error_report("ingenic: cannot load initrd %s",
@@ -932,14 +941,14 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
         }
         g_free(s);
     }
-    if (initrd && initrd + initrd_size > ms->ram_size * 5 / 8 &&
+    if (initrd && initrd + initrd_size > low_ram * 5 / 8 &&
         ims->auto_mem && !(append && strstr(append, "mem="))) {
         warn_report("ingenic: the initrd ends past mem=; pass a larger "
                     "-m or a mem= that covers 0x%" PRIx64,
                     (uint64_t)(initrd + initrd_size));
     }
 
-    args = ms->ram_size - KERNEL_ARGS_RESERVE;
+    args = low_ram - KERNEL_ARGS_RESERVE;
     if (ms->dtb) {
         int dt_size, len = 0;
         void *fdt = load_device_tree(ms->dtb, &dt_size);
@@ -1228,9 +1237,9 @@ static void ingenic_init(MachineState *ms)
         exit(1);
     }
     soc_id = var->soc_id ? var->soc_id : info->soc_id;
-    if (ms->ram_size > 256 * MiB) {
-        error_report("ingenic: at most 256 MiB of RAM fit below the I/O "
-                     "space");
+    if (ms->ram_size > (info->nvr ? 2 * GiB : LOW_RAM_MAX)) {
+        error_report("ingenic: at most %s of RAM",
+                     info->nvr ? "2 GiB" : "256 MiB");
         exit(1);
     }
 
@@ -1286,7 +1295,19 @@ static void ingenic_init(MachineState *ms)
     qemu_register_reset(ingenic_tb_reset, ims->cpu[0]);
     env = &ims->cpu[0]->env;
 
-    memory_region_add_subregion(sysmem, 0, ms->ram);
+    if (info->nvr) {
+        MemoryRegion *low = g_new(MemoryRegion, 1);
+        MemoryRegion *all = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(low, NULL, "ingenic.ram-low", ms->ram, 0,
+                                 MIN(ms->ram_size, LOW_RAM_MAX));
+        memory_region_add_subregion(sysmem, 0, low);
+        memory_region_init_alias(all, NULL, "ingenic.ram-all", ms->ram, 0,
+                                 ms->ram_size);
+        memory_region_add_subregion(sysmem, A1_DDR_BASE, all);
+    } else {
+        memory_region_add_subregion(sysmem, 0, ms->ram);
+    }
     memory_region_init_rom(rom, NULL, "ingenic.bootrom", BOOTROM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, BOOTROM_BASE, rom);

@@ -45,7 +45,7 @@ All of these SoCs boot cleanly; see [Tested](#tested).
 | `t41` | 2 x XBurst2 | 128 MiB | 4.4 (built-in DT) | v2 | SDHCI | Dedicated T41 PLL encoding; RTC moved to `0x10003000` |
 | `a1` | 2 x XBurst2 | 256 MiB | 4.4 (built-in DT) | v2 | none | NVR part: no camera blocks; XGMAC, SATA, VC8000D decoder, VDE display; see [A1 NVR](#a1-nvr-a1) |
 
-Variants within each family (`T31N`/`L`/`X`/`A`/`AL`/`LC`, `T23N`/`LP`/`HP`, `T40N`/`XP`/`A`, `T41LQ`/`NQ`/`XQ`) differ only in DRAM capacity and clock settings, which the bootloader programs and the kernel reads back. A single QEMU machine serves all variants when combined with `-m` and `variant=`. Supported DRAM is at most 256 MiB, all mapped below the I/O space.
+Variants within each family (`T31N`/`L`/`X`/`A`/`AL`/`LC`, `T23N`/`LP`/`HP`, `T40N`/`XP`/`A`, `T41LQ`/`NQ`/`XQ`) differ only in DRAM capacity and clock settings, which the bootloader programs and the kernel reads back. A single QEMU machine serves all variants when combined with `-m` and `variant=`. Supported DRAM is at most 256 MiB, all mapped below the I/O space, except on the A1: up to 2 GiB, the first 256 MiB at 0 and all of it at `0x20000000`.
 
 ### SoC identification and variants
 
