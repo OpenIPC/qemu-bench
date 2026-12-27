@@ -807,7 +807,7 @@ or `loader=off`: the stand-in). Notes in
 
 | Machine | Generation | CPU | IRQ | Boot tested |
 |---------|-----------|-----|-----|-------------|
-| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GICv3 | U-Boot¹, [development ROM](qemu-boot/dv500/) |
+| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GICv3 | U-Boot¹ |
 | `hi3516dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GIC | U-Boot¹ |
 | `gk7606v1` | Goke/XMedia | **Cortex-A55** (ARMv8) | GICv3 | no² |
 
@@ -817,8 +817,8 @@ CV610 but are 64-bit and boot the gzip self-extracting vendor U-Boot
 `qemu-boot/run-hi3519dv500.sh <u-boot-z.bin>`.
 
 Hi3519DV500 also accepts a [development ROM](qemu-boot/dv500/README.md)
-with `-bios`: the guest's own GSL, U-Boot and BL31 then run on both cores, from
-UART or SPI NAND. `sensor=imx585` attaches an IMX585 on I²C3; the default
+with `-bios`, which starts the guest's own GSL and BL31 on CPU0 and U-Boot on
+CPU1, from UART or SPI NAND. CI tests its registers, not a whole boot. `sensor=imx585` attaches an IMX585 on I²C3; the default
 configuration has no sensor.
 
 ¹ Boot-tested by OpenIPC/u-boot-hi3519dv500's `qemu_smoke` CI, which builds the
