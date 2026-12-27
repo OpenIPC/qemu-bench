@@ -1135,6 +1135,16 @@ the root as `rootfs.ubifs`, not a whole UBI image: the script makes that with
   doesn't fit, so the image adds `rk_dma_heap_cma=24M` (Rockchip's
   DMA-heap reservation, which the vendor U-Boot passes). With it,
   majestic runs the whole camera pipeline with no frames lost.
+- **RV1109 (eMMC):** the release's `openipc.<soc>-emmc-ultimate.tgz`
+  (zboot.img, rootfs.ext2) builds the camera's eMMC image instead of a
+  flash -- `python3 qemu-boot/rv1109-openipc-image.py
+  openipc.rv1109-emmc-ultimate.tgz emmc/`, booted with `--openipc-emmc
+  emmc/`. Its loaders cannot run here (above), so the package's own
+  kernel and devicetree (`rv1109-38x38-v10-emmc`) go to -kernel and the
+  image carries the camera's GPT: system_a, `/dev/mmcblk0p6`, is the
+  root the vendor U-Boot mounts, and boot_a and boot_b hold zboot.img.
+  With `sensor=imx335,gmac-phy=1` (the board's PHY) the boot reaches the
+  login prompt with user networking.
 - **First login:** OpenIPC asks the camera's owner to set a root
   password and to accept the Majestic EULA in person. The test stops at
   the login prompt.

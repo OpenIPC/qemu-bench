@@ -2704,7 +2704,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        soc: [rv1106, rv1103]
+        soc: [rv1106, rv1103, rv1109]
     steps:
       - uses: actions/checkout@v4
 
@@ -2729,18 +2729,32 @@ jobs:
       # NAND image and the split NOR one (firmware.bin) as a 16 MiB SPI NOR
       # image, each booted with -kernel; the milestones run from the
       # kernel to the login prompt.
+      #
+      # The rv1109 is the eMMC package (zboot.img, rootfs.ext2): its
+      # loaders cannot boot here, so rv1109-openipc-image.py builds the
+      # camera's GPT eMMC image from it, and the test boots -kernel with
+      # that image on the eMMC slot.
       - name: OpenIPC ${{ matrix.soc }} to the login prompt
         timeout-minutes: 15
         run: |
           W="$RUNNER_TEMP/openipc"
           mkdir -p "$W"
-          for t in nand-ultimate nor-ultimate-split; do
+          if [ "${{ matrix.soc }}" = rv1109 ]; then
+            t=emmc-ultimate
             curl -fsSL --retry 3 -o "$W/$t.tgz" \
               "https://github.com/OpenIPC/firmware/releases/download/latest/openipc.${{ matrix.soc }}-$t.tgz"
-            python3 qemu-boot/rv1106-openipc-image.py "$W/$t.tgz" "$W/$t"
-            bash qemu-boot/test-rv1106-boot.sh --machine ${{ matrix.soc }} \
-              --openipc "$W/$t" --timeout 240
-          done
+            python3 qemu-boot/rv1109-openipc-image.py "$W/$t.tgz" "$W/$t"
+            bash qemu-boot/test-rv1106-boot.sh \
+              --openipc-emmc "$W/$t" --timeout 240
+          else
+            for t in nand-ultimate nor-ultimate-split; do
+              curl -fsSL --retry 3 -o "$W/$t.tgz" \
+                "https://github.com/OpenIPC/firmware/releases/download/latest/openipc.${{ matrix.soc }}-$t.tgz"
+              python3 qemu-boot/rv1106-openipc-image.py "$W/$t.tgz" "$W/$t"
+              bash qemu-boot/test-rv1106-boot.sh --machine ${{ matrix.soc }} \
+                --openipc "$W/$t" --timeout 240
+            done
+          fi
 
   ci-gate:
     name: CI Gate

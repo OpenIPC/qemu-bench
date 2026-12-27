@@ -73,6 +73,7 @@ PREFIX_FAMILY = {
     "amb-": "ambarella", "ambarella": "ambarella",
     "aw-": "allwinner", "allwinner": "allwinner",
     "rk-": "rockchip", "rockchip": "rockchip", "rv1106": "rockchip",
+    "rv1109": "rockchip",
     "axera": "axera",
 }
 
