@@ -57,7 +57,7 @@ index 26fdb93..2677d3a 100644
 +    g_free(qi);
 +}
 diff --git a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
-index d93b9d3..4877bc0 100644
+index d93b9d3..73e89cb 100644
 --- a/target/mips/cpu-defs.c.inc
 +++ b/target/mips/cpu-defs.c.inc
 @@ -75,6 +75,33 @@ const mips_def_t mips_defs[] =
@@ -88,7 +88,7 @@ index d93b9d3..4877bc0 100644
 +        .CP0_Status_rw_bitmask = 0x1278FF3F,
 +        .SEGBITS = 32,
 +        .PABITS = 32,
-+        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16,
++        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16 | INSN_RLX4181,
 +        .mmu_type = MMU_TYPE_R4000,
 +    },
      {
@@ -375,3 +375,95 @@ index 5cd4c6c..ae95481 100644
  #endif /* !CONFIG_USER_ONLY */
  
  /* helper.c */
+diff --git a/target/mips/mips-defs.h b/target/mips/mips-defs.h
+index 9d4d292..5ad10d0 100644
+--- a/target/mips/mips-defs.h
++++ b/target/mips/mips-defs.h
+@@ -2,7 +2,7 @@
+ #define QEMU_MIPS_DEFS_H
+ 
+ /* Real pages are variable size... */
+-#define MIPS_TLB_MAX 128
++#define MIPS_TLB_MAX 512
+ 
+ /*
+  * bit definitions for insn_flags (ISAs/ASEs flags)
+@@ -41,6 +41,7 @@
+ #define INSN_LOONGSON2F   0x0000080000000000ULL
+ #define INSN_LOONGSON3A   0x0000100000000000ULL
+ #define INSN_OCTEON       0x0000200000000000ULL
++#define INSN_RLX4181      0x0000400000000000ULL
+ /*
+  *   bits 52-63: vendor-specific ASEs
+  */
+@@ -52,6 +53,11 @@
+ #define ASE_LMMI          0x0040000000000000ULL
+ /* Loongson EXTensions */
+ #define ASE_LEXT          0x0080000000000000ULL
++/* Ingenic MXU2: 128-bit SIMD unit of the XBurst1 T-series, on COP2 */
++#define ASE_MXU2          0x0100000000000000ULL
++/* Ingenic XBurst2 MXU3 512-bit SIMD (T40); MXU3_1 is the T41 revision */
++#define ASE_MXU3          0x0200000000000000ULL
++#define ASE_MXU3_1        0x0400000000000000ULL
+ 
+ /* MIPS CPU defines. */
+ #define CPU_MIPS1       (ISA_MIPS1)
+diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
+index 54849e9..0a1a906 100644
+--- a/target/mips/tcg/translate.c
++++ b/target/mips/tcg/translate.c
+@@ -10568,6 +10568,11 @@ static void gen_flt3_ldst(DisasContext *ctx, uint32_t opc,
+     TCGv t0 = tcg_temp_new();
+ 
+     gen_base_index_addr(ctx, t0, base, index);
++    /* RLX4181: COP1X indexed ld/st used as cache/diag path; don't trap. */
++    if (ctx->insn_flags & INSN_RLX4181) {
++        /* Treat as NOP for bring-up (WIP). */
++        return;
++    }
+     /*
+      * Don't do NOP if destination is zero: we must perform the actual
+      * memory access.
+@@ -10887,6 +10892,12 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+         gen_store_gpr(t0, rt);
+         break;
+     case 4:
++        if (ctx->insn_flags & ASE_MXU3) {
++            /* XBurst2: the physical address of the last LL */
++            gen_helper_rdhwr_xburst2(t0, tcg_env, tcg_constant_i32(rd));
++            gen_store_gpr(t0, rt);
++            break;
++        }
+         check_insn(ctx, ISA_MIPS_R6);
+         if (sel != 0) {
+             /*
+@@ -10903,6 +10914,15 @@ void gen_rdhwr(DisasContext *ctx, int rt, int rd, int sel)
+         gen_helper_rdhwr_xnp(t0, tcg_env);
+         gen_store_gpr(t0, rt);
+         break;
++    case 8 ... 12:
++        if (ctx->insn_flags & ASE_MXU3) {
++            /* XBurst2: wait for an NNA DMA channel */
++            gen_helper_rdhwr_xburst2(t0, tcg_env, tcg_constant_i32(rd));
++            gen_store_gpr(t0, rt);
++            break;
++        }
++        generate_exception(ctx, EXCP_RI);
++        break;
+     case 29:
+ #if defined(CONFIG_USER_ONLY)
+         tcg_gen_ld_tl(t0, tcg_env,
+@@ -15050,6 +15070,13 @@ static void decode_opc(CPUMIPSState *env, DisasContext *ctx)
+     if (ase_msa_available(env) && decode_ase_msa(ctx, ctx->opcode)) {
+         return;
+     }
++    if (TARGET_LONG_BITS == 32 && (ctx->insn_flags & ASE_MXU2) &&
++        decode_ase_mxu2(ctx, ctx->opcode)) {
++        return;
++    }
++    if (ase_mxu3_available(env) && decode_ase_mxu3(ctx, ctx->opcode)) {
++        return;
++    }
+ 
+     /* ISA (from latest to oldest) */
+     if (cpu_supports_isa(env, ISA_MIPS_R6) && decode_isa_rel6(ctx, ctx->opcode)) {
