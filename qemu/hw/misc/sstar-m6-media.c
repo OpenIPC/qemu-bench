@@ -9,6 +9,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include <math.h>
 #include "qemu/module.h"
 #include "qemu/timer.h"
@@ -525,6 +526,11 @@ static void scl_port(SstarM6SclState *s, int p)
         .os = r[0x30],
     };
 
+    if (r[0x03] & 0x8000) {
+        /* 4 bytes a pixel, which sstar-i6e-scl does for the realtime ports */
+        qemu_log_mask(LOG_UNIMP, "sstar-m6-scl: port %d: RGB output\n", p);
+        return;
+    }
     j.cw = j.iw;
     j.ch = j.ih;
     if (sstar_riu_get(riu, SCL_CROP_BANK(p), 0x10) & 1) {

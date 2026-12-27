@@ -49,8 +49,9 @@
  *   options: classes suppress each other, equal scores keep the input's order,
  *   and what is past the last detection is zero.
  *
- * infinity6e's files, found in two stock SSC30KQ cameras' person detectors,
- * have a graph with the identifier "TFL3" and are older than both:
+ * infinity6e's files, found in the stock person detectors of an SSC30KQ and an
+ * SSC338Q camera, have a graph with the identifier "TFL3" and are older than
+ * both:
  *
  * - A bias is two int16 rows, bias and multiplier, each padded to a multiple of
  *   eight.  The shifts are the convolution's options 35 and 37, for all of its
@@ -65,6 +66,20 @@
  * - A picture arrives as B, G, R, A.  That the network is given R, G, B is
  *   assumed: it finds people either way, with RGB a little more surely.
  *
+ * Mercury6's, found in a stock SSC359G camera's person detector, are the same
+ * from an older compiler:
+ *
+ * - A bias tensor has four rows for two: after bias and multiplier come a byte
+ *   a filter of shifts before and one of shifts after, each padded to 16.
+ *   They give the scales of the tensors exactly.
+ * - Weights are in the same cuts, but the rows of the last cut are padded to
+ *   4 channels for 3 and 16 for 12 (taken for: a power of two).  One 3x3
+ *   convolution of 16 channels has none, one filter after another, each pixel
+ *   its 16 channels; nobody is found with any other order of these.
+ * - A convolution's option 3 is 1 for a ReLU.
+ * - An upsampling is the usual operator, and a product may have one constant
+ *   for all elements.  A constant is padded with zeros to 64 bytes.
+ *
  * The file comes from the guest: every offset is checked, and a network with
  * anything not known here is refused as a whole.
  *
@@ -78,6 +93,7 @@
 #include "qemu/atomic.h"
 #include "qemu/bitops.h"
 #include "qemu/bswap.h"
+#include "qemu/host-utils.h"
 #include "hw/misc/sstar-sim-net.h"
 
 #define MAX_TENSORS     4096
@@ -101,6 +117,8 @@
 #define FILE_GRAPH      0x2000      /* the graph's place in a whole file */
 #define I6E_CUT         16          /* infinity6e: weights a filter, a row */
 #define I6E_BIAS_ALIGN  8
+#define I6E_SHIFT_ALIGN 16              /* bytes */
+#define I6E_CONSTANT_ALIGN 64
 #define IFADO_TILE      16
 #define ACT_RELU        1
 
@@ -505,8 +523,9 @@ static void part_copy(int8_t *to, int k, int ci, int g, int c0, int c,
     }
 }
 
-/* infinity6e */
-static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
+/* infinity6e, and with @padded Mercury6 */
+static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci,
+                        bool padded)
 {
     const int8_t *w = (const int8_t *)f->d + raw.at;
     int k = op->kh * op->kw, fg, cg, ft, ct, fi, c, j, u;
@@ -517,7 +536,7 @@ static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
     big_c = big_f && big_c ? MIN(big_c, ci) : ci;
     big_f = big_f ? MIN(big_f, n) : n;
     mid_f = mid_f ? MIN(mid_f, n) : I6E_CUT;
-    mid_c = mid_c ? MIN(mid_c, ci) : ci;
+    mid_c = mid_c ? MIN(mid_c, ci) : I6E_CUT;
     for (fg = 0; fg < n; fg += big_f) {
         int fg_end = MIN(n, fg + big_f);
 
@@ -535,7 +554,8 @@ static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
 
                         for (c = ct; c < ct_end; c += I6E_CUT) {
                             int nc = MIN(I6E_CUT, ct_end - c);
-                            size_t step = part_align(nf * nc);
+                            int row = padded ? pow2ceil(nc) : nc;
+                            size_t step = part_align(nf * row);
 
                             if (step * k > raw.n - pos) {
                                 return false;
@@ -544,7 +564,7 @@ static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
                                 for (u = 0; u < nf; u++) {
                                     memcpy(op->weights +
                                            ((size_t)(fi + u) * k + j) * ci + c,
-                                           w + pos + u * nc, nc);
+                                           w + pos + u * row, nc);
                                 }
                             }
                         }
@@ -559,6 +579,8 @@ static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
 /*
  * Whether each filter's smallest and largest weight are the ones the file
  * records, give or take the rounding.  Weights in a wrong order are not.
+ * A range of -127 to 127 may be wider than the weights: Mercury6's network has
+ * one such filter in 2,815.
  */
 static bool weights_in_range(Fb *f, const Tensor *t, const int8_t *w, int n,
                              size_t size)
@@ -577,7 +599,8 @@ static bool weights_in_range(Fb *f, const Tensor *t, const int8_t *w, int n,
             b = MAX(b, w[k]);
         }
         /* this way round a NaN is out of range */
-        if (!(fabs(a - low) < 1.6 && fabs(b - high) < 1.6)) {
+        if (!(fabs(low + INT8_MAX) < 0.01 && fabs(high - INT8_MAX) < 0.01) &&
+            !(fabs(a - low) < 1.6 && fabs(b - high) < 1.6)) {
             return false;
         }
     }
@@ -615,8 +638,20 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
 
     if (format == SSTAR_SIM_I6E) {
         op->weights = g_malloc0(n * size);
-        return cuts_unpack(f, op, raw, options, n, ci) && ranges &&
-               weights_in_range(f, t, op->weights, n, size);
+        if (!ranges) {
+            return false;
+        }
+        for (i = 0; i < 2; i++) {
+            if (cuts_unpack(f, op, raw, options, n, ci, i) &&
+                weights_in_range(f, t, op->weights, n, size)) {
+                return true;
+            }
+        }
+        if (k != 9 || ci > I6E_CUT || raw.n != n * size) {
+            return false;
+        }
+        memcpy(op->weights, w, raw.n);
+        return weights_in_range(f, t, op->weights, n, size);
     }
     if (f->bad || !v.n || v.n > MAX_PARTS) {
         return false;
@@ -685,7 +720,7 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
 {
     Tensor *x = &net->tensors[op->in[0]], *w, *b;
     Tensor *o = &net->tensors[op->out];
-    int n, ci, i, right, bottom, rows;
+    int n, ci, i, right, bottom, rows, shifts = 0;
     bool i6e = net->format == SSTAR_SIM_I6E;
 
     if (op->n_in != 3) {
@@ -723,16 +758,22 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
                        1) {
         return "a convolution's padding";
     }
-    if (net->format == SSTAR_SIM_IFADO) {
+    if (net->format != SSTAR_SIM_I6C) {
         if (fb_byte(f, options, 3) > ACT_RELU) {
             return "a convolution's activation";
         }
         o->relu = fb_byte(f, options, 3) == ACT_RELU;
-    } else if (i6e && fb_byte(f, options, 3)) {
-        return "a convolution's activation";
+    }
+    if (o->t.zero) {
+        return "a convolution's zero point";
     }
     rows = i6e ? QEMU_ALIGN_UP(n, I6E_BIAS_ALIGN) : n;
-    if (b->raw.n < (size_t)rows * (i6e ? 4 : 6) || !w->raw.n) {
+    if (i6e && b->t.nd == 2 && b->t.dim[0] == 4) {
+        shifts = QEMU_ALIGN_UP(n, I6E_SHIFT_ALIGN);
+    } else if (i6e && (b->t.nd != 2 || b->t.dim[0] != 2)) {
+        return "a convolution's bias";
+    }
+    if (b->raw.n < (size_t)rows * (i6e ? 4 : 6) + 2 * shifts || !w->raw.n) {
         return "a convolution's constants";
     }
     net->total += w->t.count;
@@ -749,7 +790,10 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
 
         op->bias[i] = lduw_le_p(r + 2 * i);
         op->mult[i] = lduw_le_p(r + 2 * rows + 2 * i);
-        if (i6e) {
+        if (shifts) {
+            op->before[i] = r[4 * rows + i];
+            op->after[i] = r[4 * rows + shifts + i];
+        } else if (i6e) {
             op->before[i] = MIN(fb_int(f, options, 35), UINT8_MAX);
             op->after[i] = MIN(fb_int(f, options, 37), UINT8_MAX);
         } else if (net->format == SSTAR_SIM_IFADO) {
@@ -782,11 +826,14 @@ static bool same_values(const Tensor *a, const Tensor *b)
            a->t.zero == b->t.zero;
 }
 
-/* As TensorFlow Lite broadcasts, but only axes of 1 in front */
+/* As TensorFlow Lite broadcasts, but only axes of 1 in front, or one value */
 static bool same_end(const Tensor *a, const Tensor *b)
 {
     int i;
 
+    if (a->t.count == 1) {
+        return true;
+    }
     if (a->t.nd > b->t.nd || a->t.count != b->t.count) {
         return false;
     }
@@ -1110,9 +1157,13 @@ static bool has_values(const Tensor *t)
 }
 
 /* A constant that is worked with like a result */
-static bool tensor_constant(Tensor *t)
+static bool tensor_constant(Tensor *t, SstarSimFormat format)
 {
-    if (has_values(t) && t->raw.n && t->raw.n == t->t.count * t->t.bytes) {
+    size_t n = t->t.count * t->t.bytes;
+
+    if (has_values(t) && t->raw.n && (t->raw.n == n ||
+        (format == SSTAR_SIM_I6E &&
+         t->raw.n == QEMU_ALIGN_UP(n, I6E_CONSTANT_ALIGN)))) {
         t->constant = t->set = true;
     }
     return t->constant;
@@ -1256,7 +1307,7 @@ SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len,
         /* inputs made before they are used, each tensor made once */
         for (j = 0; j < data_inputs(op); j++) {
             if (!net->tensors[op->in[j]].set &&
-                !tensor_constant(&net->tensors[op->in[j]])) {
+                !tensor_constant(&net->tensors[op->in[j]], format)) {
                 bad = "the operators' order";
                 goto fail;
             }
@@ -1463,7 +1514,8 @@ static void run_binary(SstarSimNet *net, Op *op)
         kb = -kb;
     }
     for (i = 0; i < o->t.count; i++) {
-        double p = a->data[i] - a->t.zero, q = b->data[i] - b->t.zero;
+        double p = a->data[a->t.count == 1 ? 0 : i] - a->t.zero;
+        double q = b->data[b->t.count == 1 ? 0 : i] - b->t.zero;
 
         o->data[i] = quantise(o, (op->code == OP_MUL ? p * q * k :
                                   p * ka + q * kb) + o->t.zero);
