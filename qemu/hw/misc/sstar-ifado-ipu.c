@@ -234,7 +234,8 @@ static IpuModel *ipu_get_model(SstarIfadoIpuState *s, uint8_t *graph,
         m = g_new0(IpuModel, 1);
         m->graph = graph;
         m->len = len;
-        m->net = sstar_sim_net_new(graph, len, !s->flat, &why);
+        m->net = sstar_sim_net_new(graph, len, s->flat ? SSTAR_SIM_I6C :
+                                   SSTAR_SIM_IFADO, &why);
         if (!m->net) {
             qemu_log_mask(LOG_UNIMP,
                           "sstar-ifado-ipu: this network is not run: %s\n",

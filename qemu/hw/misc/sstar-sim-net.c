@@ -49,6 +49,22 @@
  *   options: classes suppress each other, equal scores keep the input's order,
  *   and what is past the last detection is zero.
  *
+ * infinity6e's files, found in two stock SSC30KQ cameras' person detectors,
+ * have a graph with the identifier "TFL3" and are older than both:
+ *
+ * - A bias is two int16 rows, bias and multiplier, each padded to a multiple of
+ *   eight.  The shifts are the convolution's options 35 and 37, for all of its
+ *   filters.
+ * - A tensor has a zero point.  A convolution pads with it; its bias takes it
+ *   out of the sum.
+ * - Weights come in four nested cuts, each of filters by input channels:
+ *   options 13 and 11 (else all), then 12 and 10 (else 16), then 16 by 16.
+ *   Each pixel of the last has 16 channels a filter, padded to 32 bytes.
+ * - An upsampling is a TILE of the channels and the columns, and the
+ *   concatenation after it takes its output as the shape it was meant to have.
+ * - A picture arrives as B, G, R, A.  That the network is given R, G, B is
+ *   assumed: it finds people either way, with RGB a little more surely.
+ *
  * The file comes from the guest: every offset is checked, and a network with
  * anything not known here is refused as a whole.
  *
@@ -72,6 +88,7 @@
 #define MAX_WORK        (16LL << 30)            /* multiply-adds */
 #define MAX_FILTERS     4096
 #define MAX_DIMS        6
+#define MAX_NAME        255
 #define MAX_INPUTS      8
 #define MAX_DETECTIONS  4096
 #define BOX_WORK        16              /* to compare two boxes */
@@ -81,7 +98,9 @@
 #define INPUT_NV12      5
 #define TRAINED_RGB     1
 
-#define IFADO_GRAPH     0x2000      /* the graph's place in Ifado's file */
+#define FILE_GRAPH      0x2000      /* the graph's place in a whole file */
+#define I6E_CUT         16          /* infinity6e: weights a filter, a row */
+#define I6E_BIAS_ALIGN  8
 #define IFADO_TILE      16
 #define ACT_RELU        1
 
@@ -91,7 +110,7 @@ enum { T_FLOAT32 = 0, T_INT32 = 2, T_UINT8 = 3, T_INT16 = 7, T_INT8 = 9 };
 enum {
     OP_ADD = 0, OP_CONCATENATION = 2, OP_CONV_2D = 3, OP_LOGISTIC = 14,
     OP_MAX_POOL_2D = 17, OP_MUL = 18, OP_CUSTOM = 32, OP_TRANSPOSE = 39,
-    OP_SUB = 41, OP_RESIZE_NEAREST = 97,
+    OP_SUB = 41, OP_TILE = 69, OP_RESIZE_NEAREST = 97, OP_LEAKY_RELU = 98,
     /* custom operators by name */
     OP_UNPACK = 0x10000, OP_NMS, OP_FIX2FLOAT,
 };
@@ -132,6 +151,7 @@ typedef struct Tensor {
     Vec raw;                    /* a constant's bytes in the file */
     Vec low, high, scales;      /* recorded, one or one a filter */
     int16_t *data;
+    char *name;
     bool set;
     bool constant;              /* data comes from raw */
 } Tensor;
@@ -146,13 +166,14 @@ typedef struct Op {
     int8_t *weights;            /* filter, row, column, channel */
     int16_t *bias, *mult;
     uint8_t *before, *after;
-    int perm[MAX_DIMS];
+    int perm[MAX_DIMS];         /* of a tile, the repeats */
+    float slope;
     Unpack unpack;
     Nms nms;
 } Op;
 
 struct SstarSimNet {
-    bool ifado;
+    SstarSimFormat format;
     int n_tensors, n_ops, n_outputs;
     int input;
     int outputs[MAX_INPUTS];
@@ -484,6 +505,57 @@ static void part_copy(int8_t *to, int k, int ci, int g, int c0, int c,
     }
 }
 
+/* infinity6e */
+static bool cuts_unpack(Fb *f, Op *op, Vec raw, size_t options, int n, int ci)
+{
+    const int8_t *w = (const int8_t *)f->d + raw.at;
+    int k = op->kh * op->kw, fg, cg, ft, ct, fi, c, j, u;
+    uint32_t big_f = fb_int(f, options, 13), big_c = fb_int(f, options, 11);
+    uint32_t mid_f = fb_int(f, options, 12), mid_c = fb_int(f, options, 10);
+    size_t pos = 0;
+
+    big_c = big_f && big_c ? MIN(big_c, ci) : ci;
+    big_f = big_f ? MIN(big_f, n) : n;
+    mid_f = mid_f ? MIN(mid_f, n) : I6E_CUT;
+    mid_c = mid_c ? MIN(mid_c, ci) : ci;
+    for (fg = 0; fg < n; fg += big_f) {
+        int fg_end = MIN(n, fg + big_f);
+
+        for (cg = 0; cg < ci; cg += big_c) {
+            int cg_end = MIN(ci, cg + big_c);
+
+            for (ft = fg; ft < fg_end; ft += mid_f) {
+                int ft_end = MIN(fg_end, ft + mid_f);
+
+                for (ct = cg; ct < cg_end; ct += mid_c) {
+                    int ct_end = MIN(cg_end, ct + mid_c);
+
+                    for (fi = ft; fi < ft_end; fi += I6E_CUT) {
+                        int nf = MIN(I6E_CUT, ft_end - fi);
+
+                        for (c = ct; c < ct_end; c += I6E_CUT) {
+                            int nc = MIN(I6E_CUT, ct_end - c);
+                            size_t step = part_align(nf * nc);
+
+                            if (step * k > raw.n - pos) {
+                                return false;
+                            }
+                            for (j = 0; j < k; j++, pos += step) {
+                                for (u = 0; u < nf; u++) {
+                                    memcpy(op->weights +
+                                           ((size_t)(fi + u) * k + j) * ci + c,
+                                           w + pos + u * nc, nc);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return pos == raw.n;
+}
+
 /*
  * Whether each filter's smallest and largest weight are the ones the file
  * records, give or take the rounding.  Weights in a wrong order are not.
@@ -530,7 +602,7 @@ static void parts_copy(int8_t *to, const int8_t *w, const Part *p, int count,
  * ranges.  Without ranges, it must be the only one that fits.
  */
 static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
-                           int n, int ci, bool ifado)
+                           int n, int ci, SstarSimFormat format)
 {
     Vec raw = t->raw;
     Vec v = fb_vec(f, options, 40, 4);
@@ -541,6 +613,11 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
     bool marked = false;
     bool ranges = t->low.n == n && t->high.n == n && t->scales.n == n;
 
+    if (format == SSTAR_SIM_I6E) {
+        op->weights = g_malloc0(n * size);
+        return cuts_unpack(f, op, raw, options, n, ci) && ranges &&
+               weights_in_range(f, t, op->weights, n, size);
+    }
     if (f->bad || !v.n || v.n > MAX_PARTS) {
         return false;
     }
@@ -567,7 +644,7 @@ static bool weights_unpack(Fb *f, Op *op, const Tensor *t, size_t options,
         return false;
     }
     op->weights = g_malloc0(n * size);
-    if (ifado) {
+    if (format == SSTAR_SIM_IFADO) {
         return tiles_unpack(op, parts, count, w,
                             fb_field(f, options, 12) ?
                             fb_int(f, options, 12) : IFADO_TILE,
@@ -608,7 +685,8 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
 {
     Tensor *x = &net->tensors[op->in[0]], *w, *b;
     Tensor *o = &net->tensors[op->out];
-    int n, ci, i, right, bottom;
+    int n, ci, i, right, bottom, rows;
+    bool i6e = net->format == SSTAR_SIM_I6E;
 
     if (op->n_in != 3) {
         return "a convolution without three inputs";
@@ -645,13 +723,14 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
                        1) {
         return "a convolution's padding";
     }
-    if (net->ifado) {
+    if (net->format == SSTAR_SIM_IFADO) {
         if (fb_byte(f, options, 3) > ACT_RELU) {
             return "a convolution's activation";
         }
         o->relu = fb_byte(f, options, 3) == ACT_RELU;
     }
-    if (b->raw.n < (size_t)n * 6 || !w->raw.n) {
+    rows = i6e ? QEMU_ALIGN_UP(n, I6E_BIAS_ALIGN) : n;
+    if (b->raw.n < (size_t)rows * (i6e ? 4 : 6) || !w->raw.n) {
         return "a convolution's constants";
     }
     net->total += w->t.count;
@@ -667,14 +746,22 @@ static const char *conv_load(Fb *f, SstarSimNet *net, Op *op, size_t options)
         const uint8_t *r = f->d + b->raw.at;
 
         op->bias[i] = lduw_le_p(r + 2 * i);
-        op->mult[i] = lduw_le_p(r + 2 * n + 2 * i);
-        op->before[i] = r[4 * n + (net->ifado ? 2 * i : i)];
-        op->after[i] = r[net->ifado ? 4 * n + 2 * i + 1 : 5 * n + i];
+        op->mult[i] = lduw_le_p(r + 2 * rows + 2 * i);
+        if (i6e) {
+            op->before[i] = MIN(fb_int(f, options, 35), UINT8_MAX);
+            op->after[i] = MIN(fb_int(f, options, 37), UINT8_MAX);
+        } else if (net->format == SSTAR_SIM_IFADO) {
+            op->before[i] = r[4 * n + 2 * i];
+            op->after[i] = r[4 * n + 2 * i + 1];
+        } else {
+            op->before[i] = r[4 * n + i];
+            op->after[i] = r[5 * n + i];
+        }
         if (op->before[i] > 31 || op->after[i] > 47) {
             return "a convolution's shifts";
         }
     }
-    if (!weights_unpack(f, op, w, options, n, ci, net->ifado)) {
+    if (!weights_unpack(f, op, w, options, n, ci, net->format)) {
         return "a convolution's weight order";
     }
     return NULL;
@@ -689,7 +776,8 @@ static bool same_shape(const Tensor *a, const Tensor *b)
 /* For the operators that move values and do not scale them */
 static bool same_values(const Tensor *a, const Tensor *b)
 {
-    return a->type == b->type && a->scale == b->scale;
+    return a->type == b->type && a->scale == b->scale &&
+           a->t.zero == b->t.zero;
 }
 
 /* As TensorFlow Lite broadcasts, but only axes of 1 in front */
@@ -799,6 +887,7 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
 {
     Tensor *x = &net->tensors[op->in[0]], *o = &net->tensors[op->out], *c;
     int i, k, sum = 0, seen = 0;
+    size_t slope;
 
     if (op->code != OP_UNPACK && op->code != OP_NMS && op->n_out != 1) {
         return "an operator's outputs";
@@ -813,7 +902,7 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
             !same_end(&net->tensors[op->in[1]], o)) {
             return "a sum's or product's shape";
         }
-        if (net->ifado && fb_byte(f, options, 0)) {
+        if (net->format != SSTAR_SIM_I6C && fb_byte(f, options, 0)) {
             return "a sum's or product's activation";
         }
         return NULL;
@@ -821,12 +910,25 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
         return op->n_in == 1 && x->t.count == o->t.count ? NULL :
                "a sigmoid's shape";
     case OP_CONCATENATION:
-        op->axis = net->ifado ? (int)fb_int(f, options, 0) : o->t.nd - 1;
+        op->axis = net->format == SSTAR_SIM_I6C ? o->t.nd - 1 :
+                   (int)fb_int(f, options, 0);
         if (op->axis < 0) {
             op->axis += o->t.nd;        /* counted from the end */
         }
         if (o->t.nd < 2 || op->axis < 0 || op->axis >= o->t.nd) {
             return "a concatenation's axis";
+        }
+        if (net->format == SSTAR_SIM_I6E) {
+            size_t rows = o->t.count / o->t.dim[o->t.nd - 1], all = 0;
+
+            for (i = 0; i < op->n_in; i++) {
+                all += net->tensors[op->in[i]].t.count;
+                if (net->tensors[op->in[i]].t.count % rows) {
+                    return "a concatenation's shape";
+                }
+            }
+            return op->axis == o->t.nd - 1 && all == o->t.count ? NULL :
+                   "a concatenation's shape";
         }
         for (i = 0; i < op->n_in; i++) {
             c = &net->tensors[op->in[i]];
@@ -878,6 +980,26 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
     case OP_FIX2FLOAT:
         o->scale = x->scale;
         return x->t.count == o->t.count ? NULL : "a conversion's size";
+    case OP_LEAKY_RELU:
+        slope = fb_field(f, options, 0);
+        op->slope = slope ? fb_float(f, slope) : 0;
+        return x->t.count == o->t.count && isfinite(op->slope) ? NULL :
+               "a leaky ReLU's shape";
+    case OP_TILE:
+        c = op->n_in == 2 ? &net->tensors[op->in[1]] : NULL;
+        if (!c || c->type != T_INT32 || x->t.nd != o->t.nd ||
+            c->raw.n < 4 * x->t.nd || !same_values(x, o)) {
+            return "a tile's shape";
+        }
+        for (i = 0; i < x->t.nd; i++) {
+            uint32_t p = fb_u32(f, c->raw.at + 4 * i);
+
+            if (!p || p > o->t.dim[i] || o->t.dim[i] / p != x->t.dim[i] ||
+                o->t.dim[i] % p) {
+                return "a tile's shape";
+            }
+        }
+        return NULL;
     case OP_TRANSPOSE:
         c = op->n_in == 2 ? &net->tensors[op->in[1]] : NULL;
         if (!c || c->type != T_INT32 || x->t.nd != o->t.nd ||
@@ -901,12 +1023,12 @@ static const char *op_load(Fb *f, SstarSimNet *net, Op *op, size_t options,
 }
 
 /* A buffer's bytes: in the graph, or for Ifado at an offset in the file */
-static Vec buffer_bytes(Fb *f, size_t t, bool ifado)
+static Vec buffer_bytes(Fb *f, size_t t, SstarSimFormat format)
 {
     size_t at = fb_field(f, t, 1), n = fb_field(f, t, 2);
     Vec v = { 0 };
 
-    if (!ifado) {
+    if (format != SSTAR_SIM_IFADO) {
         return fb_vec(f, t, 0, 1);
     }
     if (at && n && fb_ok(f, at, 8) && fb_ok(f, n, 8)) {
@@ -920,7 +1042,7 @@ static Vec buffer_bytes(Fb *f, size_t t, bool ifado)
 }
 
 static const char *tensor_load(Fb *f, Tensor *t, size_t at, Vec buffers,
-                               bool ifado)
+                               SstarSimFormat format)
 {
     Vec shape = fb_vec(f, at, 0, 4);
     uint32_t buffer = fb_int(f, at, 2);
@@ -952,10 +1074,24 @@ static const char *tensor_load(Fb *f, Tensor *t, size_t at, Vec buffers,
         t->relu = t->low.n == 1 && fb_float(f, t->low.at) >= 0;
         t->scale = t->scales.n ? fb_float(f, t->scales.at) : 0;
     }
+    if (format == SSTAR_SIM_I6E) {
+        Vec zero = q ? fb_vec(f, q, 3, 8) : (Vec) { 0 };
+        Vec name = fb_vec(f, at, 3, 1);
+        int64_t z = zero.n ? (int64_t)ldq_le_p(f->d + zero.at) : 0;
+
+        if (z < 0 || z > (t->type == T_UINT8 ? UINT8_MAX : 0)) {
+            return "a tensor's zero point";
+        }
+        t->t.zero = z;
+        t->relu = false;
+        t->name = name.n ? g_strndup((const char *)f->d + name.at,
+                                     MIN(name.n, MAX_NAME)) : g_strdup("");
+        t->t.name = t->name;
+    }
     if (buffer >= buffers.n) {
         return "a tensor's buffer";
     }
-    t->raw = buffer_bytes(f, fb_ref(f, buffers.at + 4 * buffer), ifado);
+    t->raw = buffer_bytes(f, fb_ref(f, buffers.at + 4 * buffer), format);
     return NULL;
 }
 
@@ -1009,19 +1145,21 @@ static int data_inputs(const Op *op)
     }
 }
 
-SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len, bool ifado,
-                               const char **why)
+SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len,
+                               SstarSimFormat format, const char **why)
 {
     Fb file = { .d = fb, .len = len }, *f = &file;
     SstarSimNet *net = g_new0(SstarSimNet, 1);
     Vec codes, graphs, buffers, tensors, ops, in, out;
     const char *bad = NULL;
-    size_t start = ifado ? IFADO_GRAPH : 0, root, graph;
+    size_t start = format == SSTAR_SIM_I6C ? 0 : FILE_GRAPH, root, graph;
+    bool ifado = format == SSTAR_SIM_IFADO, i6e = format == SSTAR_SIM_I6E;
     int i, j;
 
-    net->ifado = ifado;
-    if (len < start + 8 || memcmp(fb + start + 4, "SIM2", 4)) {
-        bad = "no SIM2 graph";
+    net->format = format;
+    if (len < start + 8 || memcmp(fb + start + 4,
+                                        i6e ? "TFL3" : "SIM2", 4)) {
+        bad = "no graph";
         goto fail;
     }
     root = fb_ref(f, start);
@@ -1046,7 +1184,7 @@ SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len, bool ifado,
     net->tensors = g_new0(Tensor, tensors.n);
     for (i = 0; i < tensors.n && !bad; i++) {
         bad = tensor_load(f, &net->tensors[i],
-                          fb_ref(f, tensors.at + 4 * i), buffers, ifado);
+                          fb_ref(f, tensors.at + 4 * i), buffers, format);
     }
     net->input = fb_u32(f, in.at);
     net->n_outputs = out.n;
@@ -1069,9 +1207,10 @@ SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len, bool ifado,
         size_t t = fb_ref(f, tensors.at + 4 * net->input);
         const SstarSimTensor *x = &net->tensors[net->input].t;
 
-        if (fb_byte(f, t, 8) != INPUT_NV12 ||
-            fb_byte(f, t, 11) != (ifado ? 0 : TRAINED_RGB) || x->nd != 4 ||
-            x->dim[0] != 1 || x->dim[3] != 3 || (x->dim[1] | x->dim[2]) & 1) {
+        if (fb_byte(f, t, 8) != (i6e ? 0 : INPUT_NV12) ||
+            fb_byte(f, t, 11) != (ifado || i6e ? 0 : TRAINED_RGB) ||
+            x->nd != 4 || x->dim[0] != 1 || x->dim[3] != 3 ||
+            (x->dim[1] | x->dim[2]) & 1) {
             bad = "the input's format";
             goto fail;
         }
@@ -1089,7 +1228,8 @@ SstarSimNet *sstar_sim_net_new(const uint8_t *fb, size_t len, bool ifado,
             bad = "an operator's inputs";
             goto fail;
         }
-        op->code = fb_int(f, fb_ref(f, codes.at + 4 * code), 3);
+        op->code = i6e ? fb_byte(f, fb_ref(f, codes.at + 4 * code), 0) :
+                   fb_int(f, fb_ref(f, codes.at + 4 * code), 3);
         if (op->code == OP_CUSTOM) {
             op->code = custom_code(f, fb_ref(f, codes.at + 4 * code));
             if (op->code < 0 || (!ifado && op->code != OP_CUSTOM)) {
@@ -1183,6 +1323,7 @@ void sstar_sim_net_free(SstarSimNet *net)
     }
     for (i = 0; net->tensors && i < net->n_tensors; i++) {
         g_free(net->tensors[i].data);
+        g_free(net->tensors[i].name);
     }
     g_free(net->tensors);
     g_free(net->ops);
@@ -1193,7 +1334,15 @@ size_t sstar_sim_net_input_bytes(SstarSimNet *net)
 {
     const SstarSimTensor *x = &net->tensors[net->input].t;
 
+    if (net->format == SSTAR_SIM_I6E) {
+        return (size_t)x->dim[1] * x->dim[2] * 4;
+    }
     return (size_t)x->dim[1] * 3 / 2 * QEMU_ALIGN_UP(x->dim[2], NV12_PITCH);
+}
+
+const SstarSimTensor *sstar_sim_net_input(SstarSimNet *net)
+{
+    return &net->tensors[net->input].t;
 }
 
 int sstar_sim_net_outputs(SstarSimNet *net)
@@ -1267,7 +1416,9 @@ static void run_conv(SstarSimNet *net, Op *op)
                         int16_t *p = patch + (size_t)(y * op->kw + i) * ci;
 
                         if (py < 0 || py >= ih || px < 0 || px >= iw) {
-                            memset(p, 0, ci * sizeof(*p));
+                            for (f = 0; f < ci; f++) {
+                                p[f] = x->t.zero;
+                            }
                         } else {
                             memcpy(p, x->data + ((size_t)py * iw + px) * ci,
                                    ci * sizeof(*p));
@@ -1304,10 +1455,10 @@ static void run_binary(SstarSimNet *net, Op *op)
         kb = -kb;
     }
     for (i = 0; i < o->t.count; i++) {
-        double p = a->data[i], q = b->data[i];
+        double p = a->data[i] - a->t.zero, q = b->data[i] - b->t.zero;
 
-        o->data[i] = quantise(o, op->code == OP_MUL ? p * q * k :
-                                                      p * ka + q * kb);
+        o->data[i] = quantise(o, (op->code == OP_MUL ? p * q * k :
+                                  p * ka + q * kb) + o->t.zero);
     }
 }
 
@@ -1319,6 +1470,43 @@ static void run_logistic(SstarSimNet *net, Op *op)
     for (i = 0; i < o->t.count; i++) {
         o->data[i] = quantise(o, 1 / (1 + exp(-(double)x->data[i] *
                                               x->scale)) / o->scale);
+    }
+}
+
+static void run_leaky_relu(SstarSimNet *net, Op *op)
+{
+    Tensor *x = &net->tensors[op->in[0]], *o = &net->tensors[op->out];
+    double k = (double)x->scale / o->scale;
+    size_t i;
+
+    for (i = 0; i < o->t.count; i++) {
+        int v = x->data[i] - x->t.zero;
+
+        o->data[i] = quantise(o, v * (v < 0 ? k * op->slope : k) +
+                                 o->t.zero);
+    }
+}
+
+static void run_tile(SstarSimNet *net, Op *op)
+{
+    Tensor *x = &net->tensors[op->in[0]], *o = &net->tensors[op->out];
+    int nd = x->t.nd, at[MAX_DIMS] = { 0 }, d;
+    size_t step[MAX_DIMS], i;
+
+    for (d = nd - 1, i = 1; d >= 0; d--) {
+        step[d] = i;
+        i *= x->t.dim[d];
+    }
+    for (i = 0; i < o->t.count; i++) {
+        size_t from = 0;
+
+        for (d = 0; d < nd; d++) {
+            from += at[d] % x->t.dim[d] * step[d];
+        }
+        o->data[i] = x->data[from];
+        for (d = nd - 1; d >= 0 && ++at[d] == o->t.dim[d]; d--) {
+            at[d] = 0;
+        }
     }
 }
 
@@ -1452,12 +1640,13 @@ static void run_concatenation(SstarSimNet *net, Op *op)
     for (i = 0; i < op->n_in; i++) {
         Tensor *x = &net->tensors[op->in[i]];
         double k = (double)x->scale / o->scale;
-        size_t n = step * x->t.dim[op->axis];
+        size_t n = x->t.count / rows;
 
         for (r = 0; r < rows; r++) {
             for (c = 0; c < n; c++) {
-                o->data[r * row + at + c] = quantise(o, x->data[r * n + c] *
-                                                        k);
+                int v = x->data[r * n + c] - x->t.zero;
+
+                o->data[r * row + at + c] = quantise(o, v * k + o->t.zero);
             }
         }
         at += n;
@@ -1535,8 +1724,19 @@ static void run_transpose(SstarSimNet *net, Op *op)
     }
 }
 
+static void load_bgra(Tensor *t, const uint8_t *in)
+{
+    int16_t *to = t->data, *end = to + t->t.count;
+
+    for (; to < end; to += 3, in += 4) {
+        to[0] = in[2];
+        to[1] = in[1];
+        to[2] = in[0];
+    }
+}
+
 /* NV12 to the RGB the network was trained on */
-static void load_input(Tensor *t, const uint8_t *in)
+static void load_nv12(Tensor *t, const uint8_t *in)
 {
     int h = t->t.dim[1], w = t->t.dim[2], r, c;
     size_t pitch = QEMU_ALIGN_UP(w, NV12_PITCH);
@@ -1562,7 +1762,11 @@ void sstar_sim_net_run(SstarSimNet *net, const uint8_t *in, const bool *cancel)
     int i;
 
     net->cancel = cancel;
-    load_input(&net->tensors[net->input], in);
+    if (net->format == SSTAR_SIM_I6E) {
+        load_bgra(&net->tensors[net->input], in);
+    } else {
+        load_nv12(&net->tensors[net->input], in);
+    }
     for (i = 0; i < net->n_ops && !cancelled(net); i++) {
         Op *op = &net->ops[i];
 
@@ -1598,6 +1802,12 @@ void sstar_sim_net_run(SstarSimNet *net, const uint8_t *in, const bool *cancel)
             memcpy(net->tensors[op->out].data,
                    net->tensors[op->in[0]].data,
                    net->tensors[op->out].t.count * sizeof(int16_t));
+            break;
+        case OP_LEAKY_RELU:
+            run_leaky_relu(net, op);
+            break;
+        case OP_TILE:
+            run_tile(net, op);
             break;
         case OP_TRANSPOSE:
             run_transpose(net, op);
