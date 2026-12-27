@@ -55,13 +55,18 @@ static void rts3903_init(MachineState *machine)
     qdev_connect_clock_in(cpu, "clk-in", cpuclk);
     qdev_realize(DEVICE(cpu), NULL, &error_fatal);
 
+    cpu_mips_irq_init_cpu(MIPS_CPU(cpu));
+
     /* RAM is provided by machine->ram (default_ram_id). */
     memory_region_add_subregion(get_system_memory(), 0, machine->ram);
 
-    /* UARTs (placeholder base addresses, 16550 4-byte regshift). */
-    /* WIP: IRQ routing needs RTS3903 INTC model. */
-    serial_mm_init(get_system_memory(), RTS3903_UART1_BASE, 2,
-                   NULL, 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+    /* UARTs (WIP: RTS3903 base/IRQ guessed). Stock console is ttyS1@115200. */
+    {
+        MIPSCPU *mcpu = MIPS_CPU(cpu);
+        CPUMIPSState *env = &mcpu->env;
+        serial_mm_init(get_system_memory(), 0x18002000, 2,
+                       env->irq[2], 115200, serial_hd(0), DEVICE_NATIVE_ENDIAN);
+    }
 
     /* SPI NOR: WIP - RTS quad-SPI controller not modeled yet.
      * Accept -drive if=mtd/pflash for future wiring. */
