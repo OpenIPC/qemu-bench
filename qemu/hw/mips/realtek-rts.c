@@ -214,8 +214,15 @@ static void rts3903_init(MachineState *machine)
         };
         uint8_t *rom = g_malloc0(0x1000);
         for (int base = 0x0; base < 0x1000; base += 0x80) {
-            for (int i = 0; i < 6; i++) {
-                uint32_t w = bev_stub[i];
+            int skip = (base == 0x380); /* skip faulting insn only for general exception */
+            const uint32_t retry_stub[] = {
+                0x42000010, /* rfe/eret (RLX) - retry without advancing EPC */
+                0x00000000,
+            };
+            const uint32_t *stub = skip ? bev_stub : retry_stub;
+            int n = skip ? 6 : 2;
+            for (int i = 0; i < n; i++) {
+                uint32_t w = stub[i];
                 int o = base + i * 4;
                 if (o + 4 <= 0x1000) {
                     rom[o + 0] = w & 0xff;
