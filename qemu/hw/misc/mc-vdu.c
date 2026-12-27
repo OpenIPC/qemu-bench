@@ -175,11 +175,6 @@ struct McVduState {
 
 #define REG(s, a) ((s)->regs[(a) / 4])
 
-static bool mc_seq_same(const McVduSeq *a, const McVduSeq *b)
-{
-    return a->w == b->w && a->h == b->h;
-}
-
 /* ---- completion ---- */
 
 static void mc_vdu_update_irq(McVduState *s)
@@ -304,6 +299,11 @@ static uint32_t mc_vdu_advance(McVduInst *in, size_t n)
 }
 
 #ifdef MC_VDU_LIBAVCODEC
+
+static bool mc_seq_same(const McVduSeq *a, const McVduSeq *b)
+{
+    return a->w == b->w && a->h == b->h;
+}
 
 static AVCodecContext *mc_vdu_open(uint16_t std)
 {
@@ -1000,10 +1000,29 @@ static const VMStateDescription vmstate_mc_vdu = {
     },
 };
 
+/* Whether pictures are decoded (built with libavcodec), for the tests */
+static bool mc_vdu_get_libavcodec(Object *obj, Error **errp)
+{
+#ifdef MC_VDU_LIBAVCODEC
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void mc_vdu_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    object_class_property_add_bool(klass, "libavcodec",
+                                   mc_vdu_get_libavcodec, NULL);
+    object_class_property_set_description(klass, "libavcodec",
+#ifdef MC_VDU_LIBAVCODEC
+                                          "read-only, on: pictures decode");
+#else
+                                          "read-only, off: pictures are "
+                                          "skipped, nothing written");
+#endif
     dc->realize = mc_vdu_realize;
     dc->vmsd = &vmstate_mc_vdu;
     device_class_set_legacy_reset(dc, mc_vdu_reset);

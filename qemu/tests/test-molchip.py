@@ -1173,6 +1173,24 @@ def test_vpu2(qt):
     qt.writel(VPU + 8, 0xFFFFFFFF)
 
 
+def decodes(qemu, dev):
+    """Whether the decoder was built with libavcodec."""
+    out = subprocess.run([qemu, '-M', 'none', '-device', dev + ',help'],
+                         capture_output=True, text=True).stdout
+    return any('libavcodec=' in line and 'read-only, on:' in line
+               for line in out.splitlines())
+
+
+def test_picture(qt, w, h, pitch):
+    """A picture in memory for the display, where nothing decodes one."""
+    pic = ffmpeg('-f', 'lavfi', '-i', 'testsrc2=s=%dx%d' % (w, h),
+                 '-frames:v', '1', '-pix_fmt', 'nv12', '-f', 'rawvideo', '-')
+    rows = b''.join(pic[k * w:(k + 1) * w].ljust(pitch, b'\0')
+                    for k in range(h * 3 // 2))
+    qt.write(MEDIA, rows)
+    return MEDIA, MEDIA + pitch * h, pitch
+
+
 def test_media_fy10p(qemu, tmp):
     global MEDIA
     MEDIA = 0x50000000
@@ -1185,8 +1203,11 @@ def test_media_fy10p(qemu, tmp):
     if not shutil.which('ffmpeg'):
         print('skip fy10p: the decoder and the encoders: no ffmpeg')
     else:
-        test_vdu2(qt, True, 320, 176, False)
-        test_vdu2(qt, False, 256, 128, True)
+        if decodes(qemu, 'mc-vdu2'):
+            test_vdu2(qt, True, 320, 176, False)
+            test_vdu2(qt, False, 256, 128, True)
+        else:
+            print('skip fy10p: the decoder: built without libavcodec')
         test_encoders(qt, 'fy10p')
     qt.close()
 
@@ -1202,11 +1223,14 @@ def test_media(qemu, tmp):
     if not shutil.which('ffmpeg'):
         print('skip fy01: the decoder and the display: no ffmpeg')
     else:
-        vdu = Vdu(qt)
-        test_vdu(qt, vdu, 0, 2, 640, 360)
-        luma, chroma, pitch = test_vdu(qt, vdu, 1, 0, 320, 180)
-        test_vou(qt, qmp, tmp, luma, chroma, pitch)
-        test_vdu_buffers(qt, vdu, 0, 2)
+        if decodes(qemu, 'mc-vdu'):
+            vdu = Vdu(qt)
+            test_vdu(qt, vdu, 0, 2, 640, 360)
+            test_vou(qt, qmp, tmp, *test_vdu(qt, vdu, 1, 0, 320, 180))
+            test_vdu_buffers(qt, vdu, 0, 2)
+        else:
+            print('skip fy01: the decoder: built without libavcodec')
+            test_vou(qt, qmp, tmp, *test_picture(qt, 320, 180, 320))
         test_encoders(qt, 'fy01')
     qt.close()
     with open(os.path.join(tmp, 'out-i2s3.wav'), 'rb') as f:

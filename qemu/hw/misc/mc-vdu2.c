@@ -686,10 +686,29 @@ static const VMStateDescription vmstate_mc_vdu2 = {
     .unmigratable = 1,
 };
 
+/* Whether pictures are decoded (built with libavcodec), for the tests */
+static bool mc_vdu2_get_libavcodec(Object *obj, Error **errp)
+{
+#ifdef MC_VDU_LIBAVCODEC
+    return true;
+#else
+    return false;
+#endif
+}
+
 static void mc_vdu2_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    object_class_property_add_bool(klass, "libavcodec",
+                                   mc_vdu2_get_libavcodec, NULL);
+    object_class_property_set_description(klass, "libavcodec",
+#ifdef MC_VDU_LIBAVCODEC
+                                          "read-only, on: pictures decode");
+#else
+                                          "read-only, off: pictures are "
+                                          "skipped, nothing written");
+#endif
     dc->desc = "Molchip FY10P slice decoder";
     dc->vmsd = &vmstate_mc_vdu2;
     device_class_set_legacy_reset(dc, mc_vdu2_reset);
