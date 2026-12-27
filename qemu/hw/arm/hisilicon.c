@@ -6675,6 +6675,14 @@ static void hisilicon_common_init(MachineState *machine,
             char *ff = object_property_get_str(OBJECT(fmc), "flash-file", NULL);
             if (ff && ff[0]) {
                 flash_boot = true;
+                /* -global hisi-fmc.flash-file= with flash-type=1. A
+                 * nand-file has set fmc_nand_boot: still two devices. */
+                if (dv500_rom && !fmc_nand_boot &&
+                    object_property_get_uint(OBJECT(fmc), "flash-type",
+                                             &error_abort) == 1) {
+                    fmc_nand_boot = true;
+                    dv500_rom_nand = true;
+                }
             }
             g_free(ff);
         }

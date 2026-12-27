@@ -935,7 +935,6 @@ qemu/
 ├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
 ├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
 ├── hw/i2c/hisi-imx585.c         # IMX585 linear RAW12 and exposure timing
-├── hw/i2c/hisi-imx335.c         # IMX335 image sensor I2C device
 ├── hw/i2c/hisi-imx335.c         # IMX335 and IMX347 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs

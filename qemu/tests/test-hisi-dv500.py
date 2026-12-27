@@ -80,14 +80,25 @@ def test_nand(qemu, rom, image):
     with image.open("wb") as stream:
         stream.write(b"NAND")
         stream.truncate(128 << 20)
-    vm = QTest(qemu, f"hi3519dv500,flash-file={image}",
-               ["-bios", rom, "-m", "1G", "-smp", "2"])
-    try:
-        check(vm.readl(0x11020018) == 0x38000004, "NAND strap, board switch 7")
-        check(vm.readl(0x1102031c) == 0x96a54b78, "GSL flash channel")
-        check(vm.readl(0x0f000000) == int.from_bytes(b"NAND", "little"), "boot window")
-    finally:
-        vm.close()
+    opts = ["-bios", rom, "-m", "1G", "-smp", "2"]
+    device = ["-global", f"hisi-fmc.flash-file={image}",
+              "-global", "hisi-fmc.flash-type=1"]
+    for machine, extra in ((f"hi3519dv500,flash-file={image}", []),
+                           ("hi3519dv500", device)):
+        vm = QTest(qemu, machine, opts + extra)
+        try:
+            check(vm.readl(0x11020018) == 0x38000004, "NAND strap, board switch 7")
+            check(vm.readl(0x1102031c) == 0x96a54b78, "GSL flash channel")
+            check(vm.readl(0x0f000000) == int.from_bytes(b"NAND", "little"), "boot window")
+        finally:
+            vm.close()
+    # A second flash device is still refused.
+    result = subprocess.run([qemu, "-M", "hi3519dv500", "-display", "none",
+                             "-nodefaults", *opts, *device,
+                             "-global", f"hisi-fmc.nand-file={image}"],
+                            timeout=5, capture_output=True)
+    check(result.returncode == 1 and b"-bios requires" in result.stderr,
+          f"secondary flash accepted: {result.stderr!r}")
     print("PASS: DV500 SPI NAND straps, GSL channel and boot window")
 
 
