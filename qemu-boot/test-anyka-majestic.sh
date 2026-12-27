@@ -1063,11 +1063,13 @@ osd_shown() {
 # --- the AV100's way in (NONET): a root shell on UART 2 -------------------
 # gsh CMD: run CMD in the guest's shell, print its output (stdout and
 # stderr) and return its status. The shell's own echo is dropped by markers
-# the echoed command line cannot contain.
+# the echoed command line cannot contain. GSH_TIMEOUT (seconds, 300) bounds
+# the command and the transfer of its output each: QEMU's socket takes the
+# connection whether or not a shell is listening on the UART.
 gsh() {
-    python3 - "$QMPDIR/gsh.sock" "$1" <<'PY'
+    python3 - "$QMPDIR/gsh.sock" "$1" "${GSH_TIMEOUT:-300}" <<'PY'
 import base64, re, socket, sys, time
-path, cmd = sys.argv[1:]
+path, cmd, limit = sys.argv[1], sys.argv[2], int(sys.argv[3])
 # QEMU's chardev takes one client at a time; the last may still be leaving
 for attempt in range(30):
     s = socket.socket(socket.AF_UNIX)
@@ -1107,11 +1109,11 @@ send(b'\x03\n')
 time.sleep(0.5)
 send(b'stty -echo 2>/dev/null; ( %s ) > /tmp/gsh.out 2>&1; '
      b'printf "%%s:%%s\\n" __GSH_D""ONE $?\n' % cmd.encode())
-rc = int(until(rb'__GSH_DONE:(\d+)', 600).group(1))
+rc = int(until(rb'__GSH_DONE:(\d+)', limit).group(1))
 buf = b''
 send(b'printf "\\n%s\\n" __GSH_B""EGIN; base64 /tmp/gsh.out; '
      b'printf "%s\\n" __GSH_E""ND\n')
-until(rb'__GSH_BEGIN\r?\n(?s:.*)__GSH_END', 300)
+until(rb'__GSH_BEGIN\r?\n(?s:.*)__GSH_END', limit)
 body = buf.split(b'__GSH_BEGIN', 1)[1].split(b'__GSH_END', 1)[0]
 lines = [l.strip() for l in body.split(b'\n')]
 data = b''.join(l for l in lines if re.fullmatch(rb'[A-Za-z0-9+/=]{1,76}', l))
@@ -1131,12 +1133,15 @@ web() {
     fi || return 1
     gfetch /tmp/gsh.bin "$2"
 }
+# the shell comes up with init, after the boot's login prompt: ten seconds a
+# try, up to the boot's deadline
 gweb_ready() {
-    local i
-    for i in $(seq 60); do
-        gsh 'true' >/dev/null 2>&1 && return 0
+    while :; do
+        GSH_TIMEOUT=10 gsh 'true' >/dev/null 2>&1 && return 0
+        [ $SECONDS -lt $DEADLINE ] || break
         sleep 2
     done
+    echo "    (no shell on UART 2 by the deadline)"
     return 1
 }
 # the main stream, as majestic's fragmented MP4: eight seconds of it decode
@@ -1164,7 +1169,9 @@ g_snapshot() {
         grep -oE '[0-9]+x[0-9]+' | tail -1)
     [ "$got" = 2560x1440 ] || { echo "    (/image.jpg: ${got:-not a JPEG})"; return 1; }
 }
-# the overlay over the guest's HTTP, as osd_shown() below
+# the overlay over the guest's HTTP, as osd_shown() below, but judged on the
+# main stream's pictures: /image.jpg is that picture, and on the AV100 its
+# JPEG channel does not open yet (docs/anyka.md, the AV100 encoder)
 g_osd_shown() {
     local rects n=0 r x y w h ok=0
     web /api/v1/config "$WORK/cfg.out" '{"osd":{"enabled":true,"template":"TWIN OSD %H:%M:%S","anchor":"top-left","bgAlpha":100,"overlays":{"1":{"template":"SECOND 0123456789","anchor":"bottom-right","bgAlpha":100}}}}'

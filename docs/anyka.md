@@ -388,11 +388,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     rate control (`0x6010c`) divides its block counts by zero in the
     interrupt and the kernel loops on "Division by zero".
   On the oQo ICF001 image majestic's 2560x1440 main stream decodes, H.264
-  (125 pictures) and HEVC (351), fetched as `/video.mp4` inside the guest;
-  the 800x448 stream codes without a model error. The JPEG channel does
-  not open: its 1.2 MB buffer does not fit in the ION heap (33 MB, all
-  taken by the VI and the two video channels), which is the firmware's
-  memory budget, not the encoder.
+  (125 pictures) and HEVC (351), fetched as `/video.mp4` inside the guest.
+  The JPEG channel does not open. With the second stream off, as the
+  harness runs it, the vendor heap already holds the ISP's buffers
+  (6.9 + 11.1 + 1.1 MB) and the main encoder's 12.6 MB (two 6.1 MB
+  references), and the JPEG encoder's 2.16 MB does not fit; with the
+  second stream on, its buffers come first and the JPEG asks for 1.2 MB
+  and still fails. The camera serves snapshots, so whether the twin
+  allocates more than silicon somewhere is open until the camera's own
+  allocation lines are compared (OpenIPC/majestic#511).
 - **ISP2** (`ak-isp`, EV200 and AK3918EV300): the frames of the ISP2 as
   OpenIPC's kernel drives it through the SDK-derived `ak39_isp2.c` -- on
   EV200 from `ak-cam`, on EV300 from the soc_camera host `ak_camera.c` --
@@ -602,8 +606,9 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   window at `0x3110`..`0x3117` and VTS at `0x310C`, not where the MIS2009's
   are, which its tuning's 165-register table writes (rows `0xFC`..`0x69D`,
   columns `0x10`..`0xA0F`); `imagedesign-mis` reads them there for ID
-  `0x1311`, and leaves the frame period to the ISP model, its line rate
-  being unknown.
+  `0x1311`, latches the VTS at frame start as the MIS2009's, and times
+  the frame at 30000 rows a second: with that table the camera's driver
+  reads VTS 1500 back and reports 20 fps (OpenIPC/firmware#3242).
   - **Two SC1346 behind a MIPI switch**, the V380 dual-lens board
     (OpenIPC/firmware#3312, `hwname=EV3L_V2`):
     `sensors=sc1346@0x30:19;sc1346@0x30:18`. Both answer at 0x30 out of
@@ -829,7 +834,7 @@ latest nightly as released and checks Majestic end to end; CI's
 |---|---|---|---|
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
-| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG; two OSD lines in opposite corners show on their plates in the picture and go when the OSD is off |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (fails, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an

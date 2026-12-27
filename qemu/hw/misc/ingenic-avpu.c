@@ -2120,18 +2120,29 @@ static void avpu_list_to_page(IngenicAvpuState *s, const AvpuJob *j)
     const uint32_t n = (enc2 ? G2_STATUS2 + 8 : G2_STATUS1 + 0xB0) - from;
     uint32_t *page = &s->regs[(G2_CORE(j->core) + 0x40 + from) / 4];
     g_autofree uint32_t *w = g_malloc(n);
-    hwaddr ea = j->addr;
+    uint32_t e[CL_ENTRY / 4];
+    hwaddr ea = j->addr, last = j->addr;
     uint32_t i, k;
 
-    for (k = 0; k < 256; k++, ea += CL_ENTRY2) {
-        uint32_t w0;
-
-        avpu_read(s, ea, &w0, 4);
-        if (le32_to_cpu(w0) & (1u << 31)) {
+    /* the list's end as the coders find it: bit 31 of word 0, or an
+     * all-zero entry past the slices, whose predecessor was the last */
+    for (k = 0; k < CL_MAX_ENTRIES; k++) {
+        ea = j->addr + (hwaddr)k * avpu_entry_size(s);
+        avpu_load_entry(s, ea, e);
+        if (e[0] & (1u << 31)) {
+            last = ea;
             break;
         }
+        if (!e[0] && !e[0x78 / 4] && !e[0xF0 / 4]) {
+            break;
+        }
+        last = ea;
     }
-    avpu_read(s, ea + from, w, n);
+    if (k == CL_MAX_ENTRIES) {
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-avpu: a command list of "
+                      "%u entries with no last one\n", CL_MAX_ENTRIES);
+    }
+    avpu_read(s, last + from, w, n);
     for (i = 0; i < n / 4; i++) {
         page[i] = le32_to_cpu(w[i]);
     }
