@@ -5646,7 +5646,9 @@ def test_i6e_ipu_net(qemu, tmp):
         check('a buffer it does not fit in: refused',
               ask(6, ver - DRAM, 42), 1)
         # the digits are aligned, so the version has one to four zeros after it
-        for v in (b'version=22', b'version=333', b'version=4444'):
+        # (three is the MC-D80's)
+        for v in (b'version=22', b'version=333', b'version=4444',
+                  b'version=Q_0.1.0_verified_21110517'):
             pad = 4 - len(v) % 4
             qt.write(fw, b'%s\n\0\0\0\0\0' + v + b'\0' * pad + digits + b'\0')
             check('the version, %d zeros before the digits' % pad,

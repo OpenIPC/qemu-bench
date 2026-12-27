@@ -911,8 +911,8 @@ From a stock SSC359G camera, the MC-H12S, whose SDK is older:
   behind these registers the network is refused, and the log names them
   (`-d unimp`).
 - **The version** ends in one to four zeros, as the digits behind it are aligned
-  to a word. The MC-D80's (`Q_0.1.0_verified_21110517`) has two. Read as empty,
-  it made the library close the unit before it had loaded a network.
+  to a word. The MC-D80's (`Q_0.1.0_verified_21110517`) has three. Read as
+  empty, it made the library close the unit before it had loaded a network.
 - **A convolution's bias tensor** has four rows: after bias and multiplier a
   byte a filter of shifts before, and one of shifts after, each row padded to 16
   bytes. They give the scales of all 2,815 filters to 0.003%.
