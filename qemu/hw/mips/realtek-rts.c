@@ -227,31 +227,13 @@ static void rts3903_init(MachineState *machine)
      * no real exception vectors are installed yet.
      */
     {
-        static const uint32_t bev_stub[] = {
-            0x401a7000, /* mfc0 k0, EPC    */
-            0x275a0004, /* addiu k0,k0,4   */
-            0x409a7000, /* mtc0 k0, EPC    */
-            0x00000000, /* nop             */
-            0x42000010, /* rfe/eret (RLX)  */
-            0x00000000, /* nop             */
-        };
         uint8_t *rom = g_malloc0(0x1000);
         for (int base = 0x0; base < 0x1000; base += 0x80) {
-            if (base == 0x380) {
-                /* General exception: skip faulting insn (FPU/CpU probe hack). */
-                for (int i = 0; i < 6; i++) {
-                    uint32_t w = bev_stub[i];
-                    int o = base + i * 4;
-                    rom[o + 0] = w & 0xff; rom[o + 1] = (w >> 8) & 0xff;
-                    rom[o + 2] = (w >> 16) & 0xff; rom[o + 3] = (w >> 24) & 0xff;
-                }
-            } else {
-                /* TLB refill/other: eret retry (WIP; needs real TLB refill). */
-                uint32_t w0 = 0x42000010, w1 = 0x00000000;
-                int o = base;
-                rom[o+0]=w0&0xff; rom[o+1]=(w0>>8)&0xff; rom[o+2]=(w0>>16)&0xff; rom[o+3]=(w0>>24)&0xff;
-                rom[o+4]=w1&0xff; rom[o+5]=(w1>>8)&0xff; rom[o+6]=(w1>>16)&0xff; rom[o+7]=(w1>>24)&0xff;
-            }
+            /* WIP: all BEV vectors retry (no skip). COP1 is NOPed in translate. */
+            uint32_t w0 = 0x42000010, w1 = 0x00000000; /* eret/rfe; nop */
+            int o = base;
+            rom[o+0]=w0&0xff; rom[o+1]=(w0>>8)&0xff; rom[o+2]=(w0>>16)&0xff; rom[o+3]=(w0>>24)&0xff;
+            rom[o+4]=w1&0xff; rom[o+5]=(w1>>8)&0xff; rom[o+6]=(w1>>16)&0xff; rom[o+7]=(w1>>24)&0xff;
         }
         {
             MemoryRegion *mr = g_new(MemoryRegion, 1);
