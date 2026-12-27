@@ -110,7 +110,7 @@ typedef struct XmVcInst {
     uint64_t used;
 #ifdef XM_VC8000D_LIBAVCODEC
     AVCodecContext *ctx;
-    AVFrame *cur;
+    AVFrame *cur;               /* its size is the coded one */
 #endif
 } XmVcInst;
 
@@ -262,13 +262,16 @@ static size_t xm_vc8000d_ps_start(const uint8_t *buf, size_t len, int mode)
  * Nearest-neighbour scale of the decoded picture into the PP's NV12: any
  * planar YUV the decoders give (a JPEG's 4:2:2 / 4:4:4 / grey too) or NV12.
  */
-static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f)
+static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f, int vis_w,
+                              int vis_h)
 {
     const uint32_t *r = &s->regs[VC8000D_SWREG0 / 4];
     const AVPixFmtDescriptor *d = av_pix_fmt_desc_get(f->format);
     hwaddr lu = r[386], ch = r[388];
     uint32_t ys = r[391] >> 16, cs = r[391] & 0xffff;
     uint32_t ow = r[395] >> 16, oh = r[395] & 0xffff;
+    uint32_t x0 = 0, y0 = 0;
+    int iw = vis_w, ih = vis_h;
     bool nv12 = f->format == AV_PIX_FMT_NV12;
     bool grey;
     int n;
@@ -283,6 +286,20 @@ static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f)
             cs = u[329] & 0xffff;
             ow = u[332] >> 16;
             oh = u[332] & 0xffff;
+            /* the input's crop and size, the size halved when it scales */
+            iw = u[331] >> 16;
+            ih = u[331] & 0x3fff;
+            if (extract32(u[322], 23, 4)) {
+                iw *= 2;
+                ih *= 2;
+            }
+            x0 = (u[330] >> 16) * 2;
+            y0 = (u[330] & 0x1fff) * 2;
+            if (!iw || !ih || x0 + iw > f->width || y0 + ih > f->height) {
+                x0 = y0 = 0;
+                iw = vis_w;
+                ih = vis_h;
+            }
         }
     }
     /* no post-processing: the decoder's own output, raster NV12 at
@@ -303,23 +320,25 @@ static void xm_vc8000d_pp_out(XmVc8000dState *s, AVFrame *f)
         return;
     }
     grey = d->nb_components < 3;
-    cw = AV_CEIL_RSHIFT(f->width, d->log2_chroma_w);
-    chh = AV_CEIL_RSHIFT(f->height, d->log2_chroma_h);
+    cw = AV_CEIL_RSHIFT(iw, d->log2_chroma_w);
+    chh = AV_CEIL_RSHIFT(ih, d->log2_chroma_h);
     for (y = 0; y < oh; y++) {
         const uint8_t *src = f->data[0] +
-            (size_t)(y * (uint64_t)f->height / oh) * f->linesize[0];
+            (size_t)(y0 + y * (uint64_t)ih / oh) * f->linesize[0] + x0;
 
         for (x = 0; x < ow; x++) {
-            s->line[x] = src[x * (uint64_t)f->width / ow];
+            s->line[x] = src[x * (uint64_t)iw / ow];
         }
         address_space_write(&address_space_memory, lu + (hwaddr)y * ys,
                             MEMTXATTRS_UNSPECIFIED, s->line, ow);
     }
     for (y = 0; y < oh / 2; y++) {
-        size_t sy = y * (uint64_t)chh / (oh / 2);
+        size_t sy = (y0 >> d->log2_chroma_h) +
+                    y * (uint64_t)chh / (oh / 2);
 
         for (x = 0; x < ow / 2; x++) {
-            size_t sx = x * (uint64_t)cw / (ow / 2);
+            size_t sx = (x0 >> d->log2_chroma_w) +
+                        x * (uint64_t)cw / (ow / 2);
 
             if (grey) {
                 s->line[2 * x] = s->line[2 * x + 1] = 128;
@@ -377,7 +396,7 @@ static void xm_vc8000d_jpeg(XmVc8000dState *s)
         return;
     }
     while (avcodec_receive_frame(in->ctx, s->frame) >= 0) {
-        xm_vc8000d_pp_out(s, s->frame);
+        xm_vc8000d_pp_out(s, s->frame, s->frame->width, s->frame->height);
         av_frame_unref(s->frame);
     }
 }
@@ -441,9 +460,7 @@ static void xm_vc8000d_decode(XmVc8000dState *s, int mode)
         av_frame_unref(s->frame);
     }
     if (in->cur->buf[0]) {
-        in->cur->width = in->ctx->width;
-        in->cur->height = in->ctx->height;
-        xm_vc8000d_pp_out(s, in->cur);
+        xm_vc8000d_pp_out(s, in->cur, in->ctx->width, in->ctx->height);
         av_frame_unref(in->cur);
     }
 }
