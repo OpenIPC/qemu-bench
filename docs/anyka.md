@@ -389,14 +389,33 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
     interrupt and the kernel loops on "Division by zero".
   On the oQo ICF001 image majestic's 2560x1440 main stream decodes, H.264
   (125 pictures) and HEVC (351), fetched as `/video.mp4` inside the guest.
-  The JPEG channel does not open. With the second stream off, as the
-  harness runs it, the vendor heap already holds the ISP's buffers
-  (6.9 + 11.1 + 1.1 MB) and the main encoder's 12.6 MB (two 6.1 MB
-  references), and the JPEG encoder's 2.16 MB does not fit; with the
-  second stream on, its buffers come first and the JPEG asks for 1.2 MB
-  and still fails. The camera serves snapshots, so whether the twin
-  allocates more than silicon somewhere is open until the camera's own
-  allocation lines are compared (OpenIPC/majestic#511).
+  What fits in the vendor heap depends on the main stream's codec. With
+  the second stream off, as the camera ships and the harness runs it, the
+  heap holds the ISP's buffers (6.9 + 11.1 + 1.1 MB), then the main
+  encoder's and the JPEG encoder's. In HEVC, majestic's choice on the
+  AV100 and what the oQo ICF001 runs, the main encoder takes 12.1 MB plus
+  a 1.72 MB stream buffer, and the JPEG one 1.2 MB plus 1.72 MB. The camera
+  asks for the same: its kernel logged a 1720320-byte JPEG request (with
+  the second stream on, where it failed), which is the 25 fps size. So
+  `/image.jpg` works on both. In H.264 the main encoder takes 12.6 MB
+  (two 6.1 MB references) plus 2.16 MB, and the JPEG's 2.16 MB stream
+  buffer no longer fits. With the second stream on, the JPEG fails in
+  either codec, on the camera as here. A stream buffer is
+  `max(w*h*3/8, max_kbps*256)` (`ak_venc_open_ex`, `libmpi_venc`
+  `0x7258`), and majestic gives the JPEG channel the main stream's
+  bitrate. That bitrate is what differs by codec: majestic's default at
+  2560x1440 and 25 fps is lower for HEVC, and the kernel logs
+  `TargetBitRate = 8448 Kbits/s` in H.264 and `6720` in HEVC. Times 256
+  these are the 2162688 and 1720320 bytes above (`w*h*3/8` is only
+  1382400). A default `--soc av100` run covers HEVC only; `--codec h264`
+  runs the H.264 case, where `/image.jpg` is expected to fail.
+  majestic reads the sensor's rate with `ak_vi_get_dev_attr` before it
+  calls `ak_vi_set_dev_attr`. That reads 0 on silicon as well, and
+  majestic falls back to 25 fps. `ak_vi_open` (`libplat_vi` `0x4548`)
+  clears the device's 88-byte entry, and only `ak_vi_set_dev_attr`
+  (`0xf4a8`, a 56-byte copy into entry `+12`), `ak_vi_change_dev_fps`
+  (`0x8c00`) and `ak_vi_create_stitch_chn` (`0xa4b8`) write it.
+  `ak_vi_load_sensor_cfg` sets only `+76`. No ioctl fills it.
 - **ISP2** (`ak-isp`, EV200 and AK3918EV300): the frames of the ISP2 as
   OpenIPC's kernel drives it through the SDK-derived `ak39_isp2.c` -- on
   EV200 from `ak-cam`, on EV300 from the soc_camera host `ak_camera.c` --
@@ -834,7 +853,7 @@ latest nightly as released and checks Majestic end to end; CI's
 |---|---|---|---|
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
-| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (fails, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an
