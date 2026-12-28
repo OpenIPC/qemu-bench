@@ -3434,7 +3434,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
 
     .num_spis           = 2,
     .spi_bases          = { 0x11070000, 0x11071000 },
-    .spi_irqs           = { 19, 20 },
+    .spi_irqs           = { 26, 27 }, /* DV500 dtsi: SPI0/1 */
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x0F000000,
@@ -3442,7 +3442,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .gpio_base          = 0x11090000,
     .gpio_count         = 11,
     .gpio_stride        = 0x1000,
-    .gpio_irq_start     = 23,
+    .gpio_irq_start     = 32, /* DV500 dtsi: GPIO0..10 */
     .gpio0_input_high   = (1u << 0),    /* GPIO0_0 update-button pull-up (high) */
 
     /* SD: vendor dtsi mmc1 "SDIO" @0x10030000 (GIC_SPI 51) is the card slot,
@@ -3554,7 +3554,7 @@ static const HisiSoCConfig hi3516dv500_soc = {
 
     .num_spis           = 2,
     .spi_bases          = { 0x11070000, 0x11071000 },
-    .spi_irqs           = { 19, 20 },
+    .spi_irqs           = { 26, 27 }, /* DV500 dtsi: SPI0/1 */
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x0F000000,
@@ -3562,7 +3562,7 @@ static const HisiSoCConfig hi3516dv500_soc = {
     .gpio_base          = 0x11090000,
     .gpio_count         = 11,
     .gpio_stride        = 0x1000,
-    .gpio_irq_start     = 23,
+    .gpio_irq_start     = 32, /* DV500 dtsi: GPIO0..10 */
     .gpio0_input_high   = (1u << 0),    /* GPIO0_0 update-button pull-up (high) */
 
     /* SD: vendor dtsi mmc1 "SDIO" @0x10030000 (GIC_SPI 51) is the card slot,
