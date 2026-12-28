@@ -182,7 +182,10 @@ The MC6850's device tree has both ADC nodes off. The audio codec at I2C
 
 - **`mc-spic`**, the flash controller: one for NOR and NAND. The address
   length counts dummy bytes. Reads go to the m25p80 as plain READs. An erase
-  sends its address as data.
+  sends its address as data. A NAND page read with another ECC layout than it
+  was written with, or written without ECC, reports uncorrectable; the code is
+  a checksum, not the hardware's BCH, so no flipped bit is corrected. A
+  two-plane chip is `-global mc-spic.nand-planes=2`.
 - **`mc-dma64`**: 32 channels, a table that maps each request line to one.
   The SPL arms channel 31 *before* it starts the flash command, and the
   drivers write the request map *after* they enable the channel, so a

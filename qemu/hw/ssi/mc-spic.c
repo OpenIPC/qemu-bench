@@ -622,8 +622,8 @@ static void mc_spic_init(Object *obj)
 
 static const VMStateDescription vmstate_mc_spic = {
     .name = TYPE_MC_SPIC,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, McSpicState, NFC_NREGS),
         VMSTATE_UINT8_ARRAY(data, McSpicState, NFC_DATA_SIZE),
