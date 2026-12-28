@@ -406,6 +406,7 @@ cp qemu/hw/i2c/sensor-sync.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/include/hw/i2c/sensor-sync.h "$QEMU_DIR/include/hw/i2c/"
 cp qemu/hw/i2c/galaxycore.c        "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/ov2710.c            "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/ov9715.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imx577.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imagedesign-mis.c   "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-i2c-v1.c       "$QEMU_DIR/hw/i2c/"
@@ -1771,6 +1772,11 @@ if ! grep -q "'imx577.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'ov2710.c', /'ov2710.c', 'imx577.c', /" \
         "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added imx577.c"
+fi
+if ! grep -q "'ov9715.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'ov2710.c', /'ov2710.c', 'ov9715.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added ov9715.c"
 fi
 
 # hw/ssi/Kconfig

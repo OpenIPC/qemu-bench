@@ -333,8 +333,10 @@ sensor catalogue on the bus, where the ISP's `fisp_<sensor>.ko` probes it;
 the default is none. `ov2715` (the Longse cameras' sensor and
 `load_grainmedia`'s default, at 0x36, ID 0x2715 at 0x300A) is
 `ov2710-sensor`, which models the exposure, gain and frame timing (see
-"The digital twin"); `ov9715` is an ID-only stub, and with it the ISP
-keeps its neutral statistics.
+"The digital twin"). `ov9715` (0x30, one-byte registers, 1280x800) is
+`ov9715-sensor`, which models the same from `fisp_ov9715.ko`. The other
+OmniVision names are ID-only stubs, and with one the ISP keeps its neutral
+statistics.
 
 ### `gm-wdt` (FTWDT010)
 
@@ -493,6 +495,15 @@ registers, and shares its scene and its tools.
   length take effect at the next frame start, the group's when it is
   launched (`hw/i2c/sensor-sync.h`: `frame`, `latches`, `violations`,
   `trace-i2c`, `late-latch` on the sensor).
+- **`sensor=ov9715`** is `ov9715-sensor` (`hw/i2c/ov9715.c`), from what
+  `fisp_ov9715.ko` writes: exposure rows in 0x16:0x10 up to VTS - 7 and
+  the rest as dummy rows in 0x2E:0x2D, gain in 0x00, HTS 0x2B:0x2A, VTS
+  0x3E:0x3D, and the pixel clock from the XCLK through 0x5C / 0x5D / 0x11
+  (42.19 MHz from 27 MHz, `xclk`). No group hold; the same latching. The
+  driver divides by the VTS it reads back, so a stub that answered 0 filled
+  the kernel log with `Division by zero in kernel`; cameras do not
+  (OpenIPC/majestic#498). One such line is left at boot with either
+  sensor, from AE's first pass; whether a camera prints it is not known.
 - **The ISP** (`gm-isp`) measures the scene while the driver has it on
   (func0 bit 31), so the scene's clock starts with the ISP. Per frame:
   the reflectance on a grid of one sample per 8 x 8 pixels, times the
