@@ -420,7 +420,7 @@ SquashFS root from the NOR. See [docs/allwinner-cam.md](docs/allwinner-cam.md).
 | `fh8852v201` | Cortex-A7, 64 MB in package (the FT-C203 die) | GIC-400 | 4.9.129 vendor | yes⁴ |
 | `fh8852v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
 | `fh8856v100` | ARM1176JZF-S, 128 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC | yes |
-| `fh8626v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC 4.19 | yes |
+| `fh8626v100` | ARM1176JZF-S, 64 MB in package | DW ICTL | 3.0.8 vendor, OpenIPC 7.3 | yes |
 | `fh8632` | ARM1176JZF-S, 64 MB | DW ICTL | 3.0.8 vendor (SDK) | yes |
 
 Fullhan's camera SoCs, in `hw/arm/fullhan.c`: one memory map across five
@@ -438,12 +438,10 @@ with `-kernel` (`qemu-boot/test-fullhan-boot.sh`) to a login prompt with a
 DHCP lease; the open FH8626V200 firmware boots from its own NOR image through
 its loader and U-Boot 2026.07 to Linux 6.18, whose V4L2 camera driver's AE
 and AWB converge on the twin's scene (`qemu-boot/test-fh8626v200-boot.sh`);
-OpenIPC's `fh8626v100` boots that way too, its ARC600
-(`fh-arc`) runs OpenIPC's RPMsg echo firmware for the kernel's remoteproc,
-and its CSI, ISP and VPU (`fh-csi`, `fh-isp`) stream frames and statistics
-to OpenIPC's media drivers from a synthetic scene, enough for `fh8626-3ad`'s
-AE and AWB to converge, and its H.264 and JPEG encoders (`fh-pae`,
-`fh-jpeg`) code those frames into streams ffmpeg decodes. The vendors'
+OpenIPC's `fh8626v100` boots that way too, and its majestic streams 1080p
+H.264 and serves snapshots, through its CSI, ISP and VPU (`fh-csi`,
+`fh-isp`) and its H.264 and JPEG encoders (`fh-pae`, `fh-jpeg`), from a
+synthetic scene. The vendors'
 media pipeline (their ARC firmware,
 ISP, encoders) and audio (the ARC's) are not modelled. Map, boot chain and devices are in
 [docs/fullhan.md](docs/fullhan.md).

@@ -2028,11 +2028,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
-          # fh8626v100 also runs its ARC and encoders: the test builds its
-          # clients, and ffmpeg decodes the H.264 and JPEG they bring back
+          # ffmpeg decodes the video and snapshot fh8626v100 brings back
           if [ "${{ matrix.soc }}" = fh8626v100 ]; then
-            sudo apt-get install -y --no-install-recommends \
-              gcc-arm-linux-gnueabi ffmpeg
+            sudo apt-get install -y --no-install-recommends ffmpeg
           fi
 
       - name: Download QEMU binary
@@ -2047,7 +2045,7 @@ jobs:
       - name: Download OpenIPC firmware
         run: bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
 
-      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (and the ARC)
+      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (and video)
         timeout-minutes: 5
         run: bash qemu-boot/test-fullhan-boot.sh --soc ${{ matrix.soc }}
 
