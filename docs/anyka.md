@@ -363,6 +363,40 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   with ffmpeg to exactly the model's reconstruction, 20 pictures, and its
   JPEGs decode too. At 128x96 the library itself stops after six pictures
   ("the size of input stream buffer should not be smaller than ...").
+- **AV100 video encoder**: the same core and model at the same address,
+  driven by the AV100's `ak_venc_adapter.ko` ("AKV AV100 Encoder Lib
+  V1.1.06", driver V1.0.74), which needs two things V1.0.31 did not:
+  - ID3 `0x2FB246AF`. `AL_SchedulerCpu_Create` (`0x279a8` in the module)
+    reads `0x2140000C`, takes `0x2FB246AF` (and a 330 MHz core clock) and
+    refuses everything else, the EV300L's `0xE2BF9BBC` included, so with
+    the EV300L's ID every open failed with "pScheduler can not be
+    initialized" / "venc_encoder_init failed". The SoC config's `venc_id3`
+    gives each part its own.
+  - command lists. The library starts Enc1 and Enc2 as gen 2 does
+    (`AL_EncCore_Encode1` / `Encode2` -> `0x337fc` / `0x336dc`): the
+    entry's address at page `+0x00` / `+0x800`, its status area (entry
+    `+0x5C0` / `+0xDC0`) at `+0x08` / `+0x808`, the control word ORed with
+    `0x1000` / `0x10000000`, and 2 at `+0x18` / `+0x818`, and it takes the
+    status from the entry in memory. A start of 2 on the `regmode` model
+    is such a list; 1 is still the register-mode start, and JPEG stays
+    one on either part (`AL_EncCore_EncodeJpeg` writes its registers into
+    the page). After the done interrupt `HandleCoreInterrupt` (`0x294f8`)
+    still reads page `+0x600`, `+0x630`, `+0x274` and `+0x50` -- Enc1's
+    status words 0 and `+0x30`, command words `0x234` and `0x10` -- so the
+    model leaves the list's last entry, words and status, in the page as
+    the core's register file holds it. Fed nothing there, the library's
+    rate control (`0x6010c`) divides its block counts by zero in the
+    interrupt and the kernel loops on "Division by zero".
+  On the oQo ICF001 image majestic's 2560x1440 main stream decodes, H.264
+  (125 pictures) and HEVC (351), fetched as `/video.mp4` inside the guest.
+  The JPEG channel does not open. With the second stream off, as the
+  harness runs it, the vendor heap already holds the ISP's buffers
+  (6.9 + 11.1 + 1.1 MB) and the main encoder's 12.6 MB (two 6.1 MB
+  references), and the JPEG encoder's 2.16 MB does not fit; with the
+  second stream on, its buffers come first and the JPEG asks for 1.2 MB
+  and still fails. The camera serves snapshots, so whether the twin
+  allocates more than silicon somewhere is open until the camera's own
+  allocation lines are compared (OpenIPC/majestic#511).
 - **ISP2** (`ak-isp`, EV200 and AK3918EV300): the frames of the ISP2 as
   OpenIPC's kernel drives it through the SDK-derived `ak39_isp2.c` -- on
   EV200 from `ak-cam`, on EV300 from the soc_camera host `ak_camera.c` --
@@ -448,6 +482,24 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   sample packs it; chroma takes the top-left pixel of each 2x2 block.
   What the hardware does between transparency 0 and 15 is not known: the
   model mixes (16 - t) / 16 of the colour.
+- **The EV300L / AV100 OSD** (`aspen`, OpenIPC/majestic#511) is the same
+  idea in the vendor `ak_isp.ko`'s layout, which programs it from its frame
+  interrupt into the register table (`ak_isp_vpp_set_*_channel_osd_*`):
+  four regions on each of main and sub, each with its own depth, and one
+  16-entry table at `0xD88` whose words are `A << 24 | Y << 16 | U << 8 |
+  V`, as the vendor's own `libmpi_osd` builds them (entry 0 all zero,
+  visible entries alpha `0xFF`; there is no per-region transparency). A
+  main region r is its start at `0xDE8 + 8r` (x 0..12, y 13..25), its
+  inclusive end at `0xDEC + 8r` (x, y, depth 28..29 for 1 / 2 / 4 bits a
+  pixel, mode 30..31, 0 off), its stride (bytes - 1, two regions a word,
+  11:0 and 27:16) at `0xDD8` / `0xDDC`, and its bitmap address at `0xFF8 +
+  4r`, with bits 31:30 stripped as the driver writes it (the model puts DDR
+  back); the sub's are at `0xE08`, `0xDE0` / `0xDE4` and `0x1008`. The
+  driver copies each update into the half of the region's memory the ISP
+  is not reading and points the address word at it. The model mixes a / 255
+  of the colour (what silicon does with alpha between 0 and 255 is not
+  known); mode 1 ("mono") is drawn as 2; at 1 and 2 bits the lowest bits
+  are taken as the leftmost pixel.
 - **The IR-cut filter** (OpenIPC/majestic#468) is part of `ak-isp`, on
   the GPIO pads the machine's `ircut-gpios` names. It comes in two kinds:
   - **One pad** (`ircut-gpios=PAD`, `ak-isp`'s `ircut-single`): held high,
@@ -548,6 +600,15 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   streaming. The picture is the test pattern at the channel's size; the
   table's input crop, gamma, white balance, YUV effect and statistics are not
   read on this part, so the vendor AE swings the exposure frame to frame.
+  The frame is the sensor's output window from its registers: a sensor
+  model that reports none sends no frames ("capture is on and the sensor
+  sends no frames"). The oQo ICF001's MIS4001 (`mis4001@0x30:23`) has its
+  window at `0x3110`..`0x3117` and VTS at `0x310C`, not where the MIS2009's
+  are, which its tuning's 165-register table writes (rows `0xFC`..`0x69D`,
+  columns `0x10`..`0xA0F`); `imagedesign-mis` reads them there for ID
+  `0x1311`, latches the VTS at frame start as the MIS2009's, and times
+  the frame at 30000 rows a second: with that table the camera's driver
+  reads VTS 1500 back and reports 20 fps (OpenIPC/firmware#3242).
   - **Two SC1346 behind a MIPI switch**, the V380 dual-lens board
     (OpenIPC/firmware#3312, `hwname=EV3L_V2`):
     `sensors=sc1346@0x30:19;sc1346@0x30:18`. Both answer at 0x30 out of
@@ -765,14 +826,15 @@ Vendor firmware, each booted with `flash-file=` on a copy:
 
 ## Majestic on the nightlies
 
-`qemu-boot/test-anyka-majestic.sh --soc ev200|ev300` boots the latest
-nightly as released and checks Majestic end to end; CI's `majestic-anyka`
-job runs it for both:
+`qemu-boot/test-anyka-majestic.sh --soc ev200|ev300|av100` boots the
+latest nightly as released and checks Majestic end to end; CI's
+`majestic-anyka` job runs it for EV200 and EV300:
 
 | `--soc` | Image (latest release) | Machine | Checked |
 |---|---|---|---|
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (fails, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an
@@ -783,6 +845,17 @@ there, and majestic drives no pad it cannot first record). `--firmware`,
 `--kernel` and `--majestic` take local files in place of the release's, to
 try a fix before it ships. The Anyka twins need `-nic user` without
 `restrict=on`, which keeps the forwarded ports' replies from returning.
+
+The oQo ICF001 has no Ethernet: its device tree disables the MAC, and the
+camera is on a USB Wi-Fi dongle the twin does not model. Its image is
+booted as released, with its own kernel (another tree reserves memory
+differently, and the vendor encoder's pools are what is measured), so on
+`av100` the checks reach majestic from inside the guest: the root gets a
+shell on UART 2 (`ttySAK2`, the third `-serial`, a socket), and the script
+runs `curl` there against 127.0.0.1 and brings files back base64-encoded
+(`gsh`, `web`). The second stream stays at the camera's default, off. The
+split NOR layout is written as U-Boot reads it: `firmware.bin` at
+`0x50000`, the root on the next 64 KiB after the uImage.
 
 ## Ethernet checks
 

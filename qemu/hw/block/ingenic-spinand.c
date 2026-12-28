@@ -21,6 +21,9 @@
  *              the plane select of a two-plane part (the 4.4 driver sets
  *              it from the page number for every part, so a one-plane
  *              part ignores it).  Data runs to the end of page + OOB.
+ *   BB/EB c c  the same with the column and the dummy clocks on 2 or 4
+ *              lines; the clocks per part are those Linux's chip tables
+ *              use.  The mx35lf2ge4ab is not given the commands there.
  *   02/32 c c  PROGRAM LOAD: the cache is set to FF, then loaded from c
  *   84/34 c c  PROGRAM LOAD RANDOM DATA: the cache is kept
  *   10 r r r   PROGRAM EXECUTE: page &= cache (bits only go 1 -> 0)
@@ -74,6 +77,10 @@
  * Linux returns -EBADMSG from mtd_read, which mtdblock turns into an I/O
  * error and /dev/mtdN's read ignores.
  *
+ * ecc-corrected takes the same list for pages whose read reports corrected
+ * bit errors, ECC 5:4 = 01b, with the data as stored; ecc-fail wins where
+ * both name a page.
+ *
  * Backing store ("drive"): either the whole raw array, page by page
  * (data then OOB, pages * (page + oob) bytes), or the data alone
  * (pages * page bytes), in which case the OOB lives in RAM and reads
@@ -107,19 +114,20 @@ typedef struct SpiNandPart {
     uint32_t page_size, oob_size, pages_per_block, blocks;
     uint8_t planes;
     uint8_t prot_reset, cfg_reset;
+    uint8_t dio_clocks, qio_clocks;     /* dummies of BB and EB */
 } SpiNandPart;
 
 static const SpiNandPart spinand_parts[] = {
     { "w25n01gv",     { 0xef, 0xaa, 0x21 }, 2048, 64,  64, 1024, 1,
-      0x7c, 0x18 },
+      0x7c, 0x18, 4, 4 },
     { "gd5f1gq4ub",   { 0xc8, 0xd1, 0x00 }, 2048, 128, 64, 1024, 1,
-      0x38, 0x10 },
+      0x38, 0x10, 4, 2 },
     { "gd5f2gq4ub",   { 0xc8, 0xd2, 0x00 }, 2048, 128, 64, 2048, 1,
-      0x38, 0x10 },
+      0x38, 0x10, 4, 2 },
     { "mx35lf2ge4ab", { 0xc2, 0x22, 0x00 }, 2048, 64,  64, 2048, 2,
       0x38, 0x10 },
     { "gd5f1gq5ue",   { 0xc8, 0x51, 0x00 }, 2048, 128, 64, 1024, 1,
-      0x38, 0x10 },
+      0x38, 0x10, 4, 4 },
 };
 
 #define FEAT_PROT   0xa
@@ -132,6 +140,7 @@ static const SpiNandPart spinand_parts[] = {
 #define ST_PFAIL    (1u << 3)
 #define ST_ECC_MASK (3u << 4)
 #define ST_ECC_FAIL (2u << 4)
+#define ST_ECC_CORRECTED (1u << 4)
 #define CFG_ECC_EN  (1u << 4)
 #define PROT_BP     0x78
 
@@ -156,6 +165,9 @@ struct SpiNandState {
     char *ecc_fail;         /* "p[-q][,...]" */
     uint32_t *ecc_ranges;    /* first, last; n_ecc_ranges pairs */
     uint32_t n_ecc_ranges;
+    char *ecc_corrected;    /* "p[-q][,...]" */
+    uint32_t *corr_ranges;   /* first, last; n_corr_ranges pairs */
+    uint32_t n_corr_ranges;
     char *bad_blocks;       /* "b[-c][,...]" */
     uint32_t *bad_ranges;    /* first, last block; n_bad_ranges pairs */
     uint32_t n_bad_ranges;
@@ -282,14 +294,20 @@ static void spinand_page_read(SpiNandState *s, uint32_t row)
     }
     memcpy(s->cache, spinand_page(s, row), s->raw);
     s->feat[FEAT_STATUS] &= ~ST_ECC_MASK;
-    if ((s->feat[FEAT_CFG] & CFG_ECC_EN) && spinand_ecc_fails(s, s->row)) {
-        s->feat[FEAT_STATUS] |= ST_ECC_FAIL;
+    if (s->feat[FEAT_CFG] & CFG_ECC_EN) {
+        if (spinand_ecc_fails(s, s->row)) {
+            s->feat[FEAT_STATUS] |= ST_ECC_FAIL;
+        } else if (spinand_in_ranges(s->corr_ranges, s->n_corr_ranges,
+                                     s->row)) {
+            s->feat[FEAT_STATUS] |= ST_ECC_CORRECTED;
+        }
     }
     spinand_set_busy(s);
 }
 
 /*
- * One page (ecc-fail) or block (bad-blocks) number at *p, below limit:
+ * One page (ecc-fail, ecc-corrected) or block (bad-blocks) number at *p,
+ * below limit:
  * decimal, or hex after 0x -- never octal, so 010 is 10. Digits are
  * required: an empty end of a range, a sign or a space is an error, not 0.
  */
@@ -324,8 +342,8 @@ static bool spinand_parse_num(const char **p, uint32_t limit,
 }
 
 /*
- * ecc-fail and bad-blocks: "n[-m][,n[-m]...]" into *ranges, n_ranges
- * first / last pairs, each below limit.
+ * ecc-fail, ecc-corrected and bad-blocks: "n[-m][,n[-m]...]" into *ranges,
+ * n_ranges first / last pairs, each below limit.
  */
 static bool spinand_parse_ranges(SpiNandState *s, const char *prop,
                                  const char *str, const char *what,
@@ -472,6 +490,11 @@ static void spinand_addr_done(SpiNandState *s)
         s->nbytes = s->dummy_clocks;
         s->state = ST_DUMMY;
         return;
+    case 0xbb: case 0xeb:
+        s->pos = spinand_column(s, s->addr, true);
+        s->nbytes = s->cmd == 0xbb ? s->part->dio_clocks : s->part->qio_clocks;
+        s->state = ST_DUMMY;
+        return;
     case 0x02: case 0x32:
         memset(s->cache, 0xff, s->raw);
         /* fall through */
@@ -502,6 +525,13 @@ static void spinand_start(SpiNandState *s, uint8_t cmd)
     case 0x02: case 0x32: case 0x84: case 0x34:
         s->nbytes = 2;
         return;
+    case 0xbb: case 0xeb:
+        if (s->part->dio_clocks) {
+            s->nbytes = 2;
+            return;
+        }
+        qemu_log_mask(LOG_UNIMP, "%s: command 0x%02x\n", s->part->name, cmd);
+        break;
     case 0x0f: case 0x1f:
         s->nbytes = 1;
         return;
@@ -583,7 +613,7 @@ static uint32_t spinand_transfer(SSIPeripheral *ss, uint32_t tx)
         s->feat[s->addr] = tx;
         s->state = ST_IGNORE;
         break;
-    case 0x03: case 0x0b: case 0x3b: case 0x6b:
+    case 0x03: case 0x0b: case 0x3b: case 0x6b: case 0xbb: case 0xeb:
         if (s->pos < s->raw) {
             rx = s->cache[s->pos++];
         }
@@ -607,6 +637,9 @@ static void spinand_realize(SSIPeripheral *ss, Error **errp)
 
     if (!spinand_parse_ranges(s, "ecc-fail", s->ecc_fail, "page", s->pages,
                               &s->ecc_ranges, &s->n_ecc_ranges, errp) ||
+        !spinand_parse_ranges(s, "ecc-corrected", s->ecc_corrected, "page",
+                              s->pages, &s->corr_ranges, &s->n_corr_ranges,
+                              errp) ||
         !spinand_parse_ranges(s, "bad-blocks", s->bad_blocks, "block",
                               p->blocks, &s->bad_ranges, &s->n_bad_ranges,
                               errp)) {
@@ -690,6 +723,7 @@ static const Property spinand_props[] = {
     DEFINE_PROP_UINT32("dummy-clocks", SpiNandState, dummy_clocks,
                        DUMMY_CLOCKS),
     DEFINE_PROP_STRING("ecc-fail", SpiNandState, ecc_fail),
+    DEFINE_PROP_STRING("ecc-corrected", SpiNandState, ecc_corrected),
     DEFINE_PROP_STRING("bad-blocks", SpiNandState, bad_blocks),
 };
 

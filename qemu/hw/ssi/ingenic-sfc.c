@@ -178,7 +178,7 @@ static void sfc_cs(IngenicSfcState *s, bool active)
 /* Command, address and dummy clocks of a phase, chip select held. */
 static void sfc_phase_head(IngenicSfcState *s, const SfcPhase *p)
 {
-    int i, aw = TC_ADDR_WIDTH(p->conf);
+    int i, aw = TC_ADDR_WIDTH(p->conf), dummies = TC_DMYBITS(p->conf);
 
     sfc_cs(s, true);
     if (p->conf & TC_CMD_EN) {
@@ -187,7 +187,11 @@ static void sfc_phase_head(IngenicSfcState *s, const SfcPhase *p)
     for (i = aw - 1; i >= 0; i--) {
         ssi_transfer(s->spi, (p->addr >> (8 * i)) & 0xff);
     }
-    for (i = 0; i < TC_DMYBITS(p->conf); i++) {
+    /* the chip models take a transfer per clock, but READ ID's per byte */
+    if ((p->conf & TC_CMD_EN) && TC_CMD(p->conf) == 0x9f) {
+        dummies /= 8;
+    }
+    for (i = 0; i < dummies; i++) {
         ssi_transfer(s->spi, 0);
     }
 }

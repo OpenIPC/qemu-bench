@@ -35,6 +35,24 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicVdeState, INGENIC_VDE)
 #define HDMI_STATUS     0x80410
 #define HDMI_SIGNAL     0x3c
 #define HDMI_PLL_LOCK   (1u << 1)
+#define HDMI_HPD        (1u << 0)
+#define HDMI_REG(r)     (0x80000 + (r) * 4)
+#define HDMI_I2CM_STAT  HDMI_REG(0x0105)
+#define HDMI_I2CM_MUTE  HDMI_REG(0x0185)
+#define HDMI_MUTE       HDMI_REG(0x01FF)
+#define HDMI_I2CM_SLAVE HDMI_REG(0x7E00)
+#define HDMI_I2CM_ADDR  HDMI_REG(0x7E01)
+#define HDMI_I2CM_DATAI HDMI_REG(0x7E03)
+#define HDMI_I2CM_OP    HDMI_REG(0x7E04)
+#define HDMI_I2CM_SEGPTR HDMI_REG(0x7E0A)
+#define HDMI_I2CM_ERROR (1u << 0)
+#define HDMI_I2CM_DONE  (1u << 1)
+#define HDMI_EDID_ADDR  0x50
+
+#define PHY_PRE_PLL     0x280
+#define PHY_PRE_LOCK    0x2A4
+#define PHY_POST_PLL    0x2A8
+#define PHY_POST_LOCK   0x2BC
 
 #define VDE_SCREEN      0x30010
 #define VDE_GUI_FMT     0x00624
@@ -67,7 +85,7 @@ struct IngenicVdeState {
     SysBusDevice parent_obj;
 
     MemoryRegion vde_mr, hdmi_phy_mr, vga_phy_mr;
-    qemu_irq irq;
+    qemu_irq irq, hdmi_irq;
     QemuConsole *con;
     QEMUTimer *frame;
     uint32_t regs[VDE_SIZE / 4];
@@ -81,6 +99,69 @@ static void vde_update_irq(IngenicVdeState *s)
     qemu_set_irq(s->irq,
                  (s->regs[VDE_INT_ST1 >> 2] & s->regs[VDE_INT_EN1 >> 2]) ||
                  (s->regs[VDE_INT_ST2 >> 2] & s->regs[VDE_INT_EN2 >> 2]));
+}
+
+/* a 1080p monitor with stereo PCM on the HDMI connector */
+static const uint8_t vde_edid[256] = {
+    0x00, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0x00, 0x3d, 0x30, 0xa1, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x01, 0x24, 0x01, 0x03, 0x80, 0x34, 0x1d, 0x78,
+    0x0a, 0xee, 0x91, 0xa3, 0x54, 0x4c, 0x99, 0x26, 0x0f, 0x50, 0x54, 0x21,
+    0x08, 0x00, 0x81, 0x80, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x01, 0x01, 0x01, 0x01, 0x01, 0x01,
+    0x02, 0x3a, 0x80, 0x18, 0x71, 0x38, 0x2d, 0x40, 0x58, 0x2c, 0x45, 0x00,
+    0x08, 0x22, 0x21, 0x00, 0x00, 0x1e,
+    0x01, 0x1d, 0x00, 0x72, 0x51, 0xd0, 0x1e, 0x20, 0x6e, 0x28, 0x55, 0x00,
+    0x08, 0x22, 0x21, 0x00, 0x00, 0x1e,
+    0x00, 0x00, 0x00, 0xfc, 0x00, 'O', 'p', 'e', 'n', 'I', 'P', 'C', ' ',
+    'A', '1', 0x0a, 0x20, 0x20,
+    0x00, 0x00, 0x00, 0xfd, 0x00, 0x32, 0x4b, 0x1e, 0x50, 0x11, 0x00, 0x0a,
+    0x20, 0x20, 0x20, 0x20, 0x20, 0x20,
+    0x01, 0x00,
+    0x02, 0x03, 0x15, 0x40, 0x42, 0x90, 0x04, 0x23, 0x09, 0x07, 0x07, 0x83,
+    0x01, 0x00, 0x00, 0x65, 0x03, 0x0c, 0x00, 0x10, 0x00,
+};
+
+static uint8_t vde_edid_byte(uint8_t addr, bool high)
+{
+    const uint8_t *block = vde_edid + (high ? 128 : 0);
+    uint8_t sum = 0;
+    int i;
+
+    if (addr < 127) {
+        return block[addr];
+    }
+    for (i = 0; i < 127; i++) {
+        sum += block[i];
+    }
+    return -sum;
+}
+
+static void vde_update_hdmi_irq(IngenicVdeState *s)
+{
+    qemu_set_irq(s->hdmi_irq,
+                 !(s->regs[HDMI_MUTE >> 2] & 1) &&
+                 (s->regs[HDMI_I2CM_STAT >> 2] &
+                  ~s->regs[HDMI_I2CM_MUTE >> 2] & 3));
+}
+
+static void vde_i2cm(IngenicVdeState *s, uint32_t op)
+{
+    uint8_t addr = s->regs[HDMI_I2CM_ADDR >> 2];
+
+    if (!(op & 0x13)) {
+        return;
+    }
+    if ((s->regs[HDMI_I2CM_SLAVE >> 2] & 0x7f) != HDMI_EDID_ADDR ||
+        ((op & 2) && s->regs[HDMI_I2CM_SEGPTR >> 2])) {
+        s->regs[HDMI_I2CM_STAT >> 2] |= HDMI_I2CM_ERROR;
+    } else {
+        if (op & 3) {
+            s->regs[HDMI_I2CM_DATAI >> 2] =
+                vde_edid_byte(addr & 0x7f, addr & 0x80);
+        }
+        s->regs[HDMI_I2CM_STAT >> 2] |= HDMI_I2CM_DONE;
+    }
+    vde_update_hdmi_irq(s);
 }
 
 static void vde_frame(void *opaque)
@@ -361,7 +442,25 @@ static uint64_t vde_read(void *opaque, hwaddr off, unsigned size)
     case VDE_TOP_ACK:
         return s->top_ack ? 1 : s->regs[off >> 2];
     case HDMI_STATUS:
-        return s->regs[off >> 2] | HDMI_SIGNAL | HDMI_PLL_LOCK;
+        return s->regs[off >> 2] | HDMI_SIGNAL | HDMI_PLL_LOCK |
+               HDMI_HPD;
+    /* design and revision, product, then I2S audio and a vendor PHY */
+    case HDMI_REG(0x0000):
+        return 0x21;
+    case HDMI_REG(0x0001):
+        return 0x1a;
+    case HDMI_REG(0x0002):
+        return 0xa0;
+    case HDMI_REG(0x0003):
+        return 0x01;
+    case HDMI_REG(0x0004):
+        return 0x10;
+    case HDMI_REG(0x0005):
+        return 0x00;
+    case HDMI_REG(0x0006):
+        return 0xfe;
+    case HDMI_REG(0x0007):
+        return 0x00;
     default:
         return s->regs[off >> 2];
     }
@@ -395,6 +494,18 @@ static void vde_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         s->regs[off >> 2] = val;
         vde_update_irq(s);
         return;
+    case HDMI_I2CM_STAT:
+        s->regs[off >> 2] &= ~val;
+        vde_update_hdmi_irq(s);
+        return;
+    case HDMI_I2CM_MUTE:
+    case HDMI_MUTE:
+        s->regs[off >> 2] = val;
+        vde_update_hdmi_irq(s);
+        return;
+    case HDMI_I2CM_OP:
+        vde_i2cm(s, val);
+        return;
     case VDE_TOP_CTRL:
         s->regs[off >> 2] = val;
         s->top_ack = val & 3;
@@ -415,7 +526,16 @@ static const MemoryRegionOps vde_ops = {
 
 static uint64_t vde_phy_read(void *opaque, hwaddr off, unsigned size)
 {
-    return ((uint32_t *)opaque)[off >> 2];
+    uint32_t *regs = opaque;
+
+    switch (off) {
+    case PHY_PRE_LOCK:
+        return !(regs[PHY_PRE_PLL >> 2] & 1);
+    case PHY_POST_LOCK:
+        return !(regs[PHY_POST_PLL >> 2] & 1);
+    default:
+        return regs[off >> 2];
+    }
 }
 
 static void vde_phy_write(void *opaque, hwaddr off, uint64_t val,
@@ -442,6 +562,7 @@ static void vde_reset(DeviceState *dev)
     memset(s->vga_phy, 0, sizeof(s->vga_phy));
     s->top_ack = false;
     qemu_irq_lower(s->irq);
+    qemu_irq_lower(s->hdmi_irq);
 }
 
 static void vde_init(Object *obj)
@@ -459,6 +580,7 @@ static void vde_init(Object *obj)
     sysbus_init_mmio(sbd, &s->hdmi_phy_mr);
     sysbus_init_mmio(sbd, &s->vga_phy_mr);
     sysbus_init_irq(sbd, &s->irq);
+    sysbus_init_irq(sbd, &s->hdmi_irq);
     s->frame = timer_new_ns(QEMU_CLOCK_VIRTUAL, vde_frame, s);
 }
 

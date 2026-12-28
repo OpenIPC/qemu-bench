@@ -50,6 +50,7 @@
 #include "qemu/units.h"
 #include "hw/irq.h"
 #include "hw/misc/sstar-gop.h"
+#include "hw/misc/sstar-i6e-divp.h"
 #include "hw/misc/sstar-i6e-scl.h"
 #include "hw/misc/sstar-iford-isp.h"
 #include "hw/misc/sstar-riu.h"
@@ -85,6 +86,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI6eSclState, SSTAR_I6E_SCL)
 #define M6_R_ACT_RT         0x59
 #define M6_WDMA_EN          0x8000
 #define M6_WDMA_TRIG        0x0001
+/*
+ * A port's reg 3 (HalSclHwSetDmaConfig): 4 bytes a pixel instead of NV12, and
+ * the byte that holds G, B and R.  0xA100 is ARGB8888, B first in memory.  The
+ * stride is in pixels then, and the second address the first plus 16 bytes.
+ */
+#define M6_R_RGB            0x03
+#define M6_RGB_ON           0x8000
+#define M6_RGB_G(v)         ((v) >> 8 & 3)
+#define M6_RGB_B(v)         ((v) >> 10 & 3)
+#define M6_RGB_R(v)         ((v) >> 12 & 3)
 #define M6_R_IRQ_MASK       0x40
 #define M6_R_IRQ_FLAG       0x46
 #define M6_R_IRQ_CLEAR      0x49
@@ -411,6 +422,36 @@ static void scl_draw_stride(SstarI6eSclState *s, int w, int h, int stride,
     }
 }
 
+/* The same as 4 bytes a pixel in @fmt's order, @stride in pixels */
+static void scl_draw_rgb(SstarI6eSclState *s, int w, int h, int stride,
+                         uint64_t to, uint16_t fmt)
+{
+    g_autofree uint8_t *row = g_malloc(w * 4);
+    const uint8_t *py, *puv;
+    int pw, ph, x, y;
+
+    sstar_iford_isp_picture(s->isp, &py, &puv, &pw, &ph);
+    scl_map(s, w, pw);
+    for (y = 0; y < h; y++) {
+        int sy = (int64_t)y * ph / h;
+        const uint8_t *in = py + (int64_t)sy * pw;
+        const uint8_t *c = puv + (int64_t)MIN(sy / 2, ph / 2 - 1) * pw;
+
+        for (x = 0; x < w; x++) {
+            uint8_t p[3] = { in[s->map[x]], c[s->map[w + x]],
+                             c[s->map[w + x] + 1] };
+            uint8_t *d = row + x * 4;
+
+            sstar_yuv_to_rgb(p);
+            memset(d, 0xFF, 4);                 /* alpha [assumed] */
+            d[M6_RGB_R(fmt)] = p[0];
+            d[M6_RGB_G(fmt)] = p[1];
+            d[M6_RGB_B(fmt)] = p[2];
+        }
+        scl_put(to + (uint64_t)y * stride * 4, row, w * 4);
+    }
+}
+
 static uint64_t m6_addr(SstarRiuState *riu, uint32_t bank, int reg)
 {
     return ((uint64_t)sstar_riu_get(riu, bank, reg + 1) << 16 |
@@ -432,6 +473,7 @@ static void scl_frame_m6(SstarI6eSclState *s)
         int stride = sstar_riu_get(s->riu, bank, 0x30);
         uint64_t ya = m6_addr(s->riu, bank, 0x08);
         uint64_t ca = m6_addr(s->riu, bank, 0x10);
+        uint16_t rgb = sstar_riu_get(s->riu, bank, M6_R_RGB);
 
         if (!(ctl & M6_WDMA_EN)) {
             continue;
@@ -445,7 +487,11 @@ static void scl_frame_m6(SstarI6eSclState *s)
             sstar_iford_isp_frame(s->isp);
             s->fresh = true;
         }
-        scl_draw_stride(s, w, h, stride, ya, ca);
+        if (rgb & M6_RGB_ON) {
+            scl_draw_rgb(s, w, h, stride, ya, rgb);
+        } else {
+            scl_draw_stride(s, w, h, stride, ya, ca);
+        }
         sstar_riu_set(s->riu, bank, 0x01, ctl & ~M6_WDMA_TRIG);
         done |= 1 << p;
         if (s->trace) {

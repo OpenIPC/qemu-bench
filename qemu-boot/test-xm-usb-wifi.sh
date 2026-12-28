@@ -23,8 +23,7 @@
 #   --soc xm535d1     the X6E-WEQ's profile (atbm603x-xm535d1-x6e-weq) with
 #                     its ATBM6012B-X, the same full check.
 #                     --no-vbus-valid adds the fault of OpenIPC/firmware#3377:
-#                     an OTG core (GHWCFG2 op mode 0, assumed: not read from
-#                     a chip) whose PHY never reports VBUS valid.  The
+#                     a PHY that never reports VBUS valid.  The
 #                     release's open_dwc2 / open_xm_usb0 must then survive
 #                     it; --usb vendor takes them out of the image, so the
 #                     profile falls back to the vendor's dwc2 / xm_usb0.
@@ -87,8 +86,7 @@ case $USB in
     *) echo "--usb is open or vendor" >&2; exit 2 ;;
 esac
 FAULT=()
-[ -n "$NOVBUS" ] && FAULT=(-global dwc2-usb.no-vbus-valid=on
-    -global dwc2-usb.ghwcfg2=0x250dc050)
+[ -n "$NOVBUS" ] && FAULT=(-global dwc2-usb.no-vbus-valid=on)
 KERNEL=${KERNEL:-$DIR/uImage.$SOC}
 ROOTFS=${ROOTFS:-$DIR/rootfs.squashfs.$SOC}
 for f in "$KERNEL" "$ROOTFS"; do

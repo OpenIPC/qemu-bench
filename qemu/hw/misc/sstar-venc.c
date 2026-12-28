@@ -59,18 +59,29 @@
  * bitstream ring's control block (+0x00 its MIU base, +0x08 size, +0x40
  * the firmware's write offset, where the next picture goes).  In the
  * context: +0x19C the codec (1 H.264, 2 H.265), +0xFC4/+0xFC6 the width
- * and height.  The encode writes the picture into the ring and its result
- * block (MI_VENC_WRAPPER_EncodeFrameDone, CheckInstanceStatus,
- * MI_VENC_PASS_DequeueInputTask): +0x00 0 (1-3 have MI drop the picture),
- * +0x0B nonzero for a picture out (0 leaves the pass waiting for output, its
- * "output buff is too small"), +0x10 the stream's MIU address, +0x18 its
- * size in bits, +0x160 the status, 2 done (7 an error).  The firmware then
+ * and height, +0x1014 the GOP, which the firmware counts: the host only asks
+ * for an I picture out of turn (+0x03).  The encode writes the picture into
+ * the ring and its result block (MI_VENC_WRAPPER_EncodeFrameDone,
+ * CheckInstanceStatus, MI_VENC_PASS_DequeueInputTask): +0x00 0 (1-3 have MI
+ * drop the picture), +0x0B nonzero for a picture out (0 leaves the pass
+ * waiting for output, its "output buff is too small"), +0x0C the picture's
+ * place in its GOP, +0x10 the stream's MIU address, +0x18 its size in bits,
+ * +0x94 and +0x98 its type and the next one's (0 IDR, 2 P), +0x160 the
+ * status, 2 done (7 an error).  The firmware then
  * moves ctrl+0x08 on and tells the host with message 9 in ctrl+0x10
  * [23:16] on its interrupt (DRV_VENC_TOP_RiscHostReciveMbx), a picture's
  * time apart; MI reads the result and takes the stream from the ring.
- * Messages 1 and 3 (from 5) are "output buffer full", not modelled.  The picture is
- * coded as the other models' are: I and P slices of the model's encoders,
- * which only the stream structure has in common with the firmware's.
+ * Messages 1 and 3 (from 5) are "output buffer full", not modelled.
+ *
+ * At start the ring holds the firmware's parameters instead (magic
+ * 0xF1F2F3FA, then 24-byte buffer descriptors), and the firmware fills one
+ * of the buffers with its default rate control for each codec.  mi_venc
+ * gives a new channel those (DRV_VENC_RC_GetHalDefaultParam); zeroes
+ * fail its own check of a VBR channel's parameters.
+ *
+ * The picture is coded as the other models' are: I and P slices of the
+ * model's encoders, which only the stream structure has in common with the
+ * firmware's.
  *
  * To reconfigure (HalVencIosFirmWareDeInit) the driver writes enc+0x248
  * bit 0, waits for the firmware state ctrl+0x78 [3:0] = 8 (stopped),
@@ -167,10 +178,33 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define IFL_SYNC_CMD        0x18        /* Ifliegen: bit 0, a command pending */
 #define IFL_FW_STATE        0x14        /* Ifliegen: the firmware's state */
 #define IFL_FW_RUNNING      2
+#define IFL_FW_DEINIT       4           /* the host's request to stop */
+#define IFL_FW_STOPPED      5
+#define IFL_FW_SUSPEND      6
+#define IFL_FW_SLEEPING     0xF7
 #define IFL_WR_IDX          0x04        /* the host's write index; first, the ring */
 #define IFL_RD_IDX          0x08        /* the firmware's read index */
 #define IFL_MBOX            0x10        /* the firmware's message to the host */
 #define IFL_ENTRY           0x1B40      /* a command: header 0x180, context */
+#define IFL_ENTRY_HEADERS   0x02        /* parameter sets: the first picture */
+#define IFL_ENTRY_FORCE_I   0x03        /* the host asks for an I picture */
+#define IFL_GOP             0x1014      /* pictures from an IDR to the next */
+#define IFL_ENTRY_YUV       0x04        /* the scaled-down picture is wanted */
+#define IFL_YUV_W           0x16
+#define IFL_YUV_H           0x18
+#define IFL_YUV_STRIDE_Y    0xF66
+#define IFL_YUV_STRIDE_C    0xF68
+#define IFL_YUV_Y           0xF70       /* 64-bit addresses */
+#define IFL_YUV_C           0xF78
+#define IFL_YUV_SIZE_Y      0xF80
+#define IFL_YUV_SIZE_C      0xF84
+#define IFL_RGN_LIST        0x118       /* the picture's overlays */
+#define IFL_RGN_BYTES       0x12C
+#define IFL_INIT_MAGIC      0xF1F2F3FA  /* start-up parameters, at the ring */
+#define IFL_INIT_RC_SIZE    0x1E8       /* the default rate control's buffer */
+#define IFL_INIT_RC_ADDR    0x1F8
+#define IFL_RC_PARAM        0xC80       /* one codec's: H.264, then H.265 */
+#define IFL_RC_CODEC        0xA05
 #define IFL_ENTRIES         6
 #define IFL_IDX_WRAP        12
 #define IFL_TASK            0x180       /* a task's result block */
@@ -179,6 +213,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarVencState, SSTAR_VENC)
 #define IFL_CTXS            8
 #define IFL_CMD_ENCODE      8
 #define IFL_MSG_DONE        9           /* the picture */
+#define IFL_RES_POC         0x0C        /* 16 bits, in the result block */
+#define IFL_RES_TYPE        0x94        /* the picture's reference type */
+#define IFL_RES_NEXT_TYPE   0x98        /* the next one's */
+#define IFL_TYPE_IDR        0
+#define IFL_TYPE_P          2           /* BASE_P_REFBYBASE */
 #define IFL_STATUS_DONE     2
 #define IFL_STATUS_ERROR    7           /* CheckInstanceStatus: failed */
 #define IFL_OUT_MAX         (16 * MiB)  /* an 8192x8192 picture's room */
@@ -329,11 +368,17 @@ struct SstarVencState {
     /* the firmware's state, cmd-ring */
     uint32_t ifl_ring;          /* the command ring's MIU address */
     uint32_t ifl_rd, ifl_wr;    /* the firmware's and the host's index */
+    uint32_t ifl_ticket[IFL_ENTRIES];   /* the scaler's frame a command wants */
     uint32_t ifl_pics[IFL_CTXS];
     bool ifl_restart[IFL_CTXS];     /* the next picture an IDR */
     HevcEncRef *ifl_ref[IFL_CTXS];
     H264Enc ifl_h264[IFL_CTXS];
     QEMUTimer *ifl_timer;
+    /* the encoder's scaled-down picture, NV12, till its consumer takes it */
+    uint8_t *ifl_yuv;
+    uint64_t ifl_yuv_addr;
+    uint32_t ifl_yuv_w, ifl_yuv_h;
+    uint32_t ifl_scaled;                /* commands scaled ahead of their turn */
     struct VencLite *lite[CONTEXTS];
     uint32_t ifado_pics[CONTEXTS];
     HevcEncRef *ifado_ref[CONTEXTS];
@@ -1408,6 +1453,58 @@ static void ifl_st32(uint32_t miu, uint32_t v)
     ifl_mem(miu, &v, 4, true);
 }
 
+/*
+ * The default rate control the firmware leaves for the host: the fields
+ * mi_venc reads, with the values firmware 3.1.5-20251119 writes when it is
+ * run, the same for both codecs.
+ */
+static void ifl_rc_defaults(SstarVencState *s)
+{
+    static const uint8_t avbr[] = {
+        80, 80, 0, 5, 100, 0, 0, 0, 0,  /* change position, still percent.. */
+    };
+    static const uint32_t cvbr[] = {
+        3, 1000, 750, 1, 1500, 5,       /* long and short term, bit rates */
+    };
+    static const uint8_t qp[] = {
+        12, 0, 0, 0, 48, 0, 0, 0, 12, 48, 0, 0, /* P and I bounds, I-P delta */
+        0, 0, 0, 0, 0, 0, 0, 0,         /* I:P proportion, I size: no limit */
+    };
+    static const uint8_t ctu[] = {
+        6, 0, 0, 0, 1, 1, 0, 0,         /* chroma QP offset 0, IFBC, HVS */
+    };
+    static const uint8_t hevc[] = {
+        1, 1, 1, 1, 7, 1, 1, 0, 0, 1, 0, 0, 1, 1, 1, 1, 1, 1,
+        0, 0, 0xFF, 3, 1, 0, 0, 0, 0xA0, 0, 0, 0, 0x3E, 0, 1, 1, 1, 0,
+    };
+    static const uint8_t avc[] = { 0, 0, 0, 0, 0xFE, 0xFE, 0, 0 };
+    uint32_t rc, i, n;
+
+    if (ifl_ld32(s->ifl_ring) != IFL_INIT_MAGIC) {
+        return;
+    }
+    if (ifl_ld32(s->ifl_ring + IFL_INIT_RC_SIZE) != 2 * IFL_RC_PARAM) {
+        qemu_log_mask(LOG_UNIMP, "sstar-venc: rate control parameters of "
+                      "0x%x bytes, no defaults\n",
+                      ifl_ld32(s->ifl_ring + IFL_INIT_RC_SIZE));
+        return;
+    }
+    rc = ifl_ld32(s->ifl_ring + IFL_INIT_RC_ADDR);
+    for (n = 0; n < 2; n++, rc += IFL_RC_PARAM) {
+        uint8_t codec = n ? 1 : 2;
+
+        ifl_mem(rc + 0x0FA, (void *)avbr, sizeof(avbr), true);
+        for (i = 0; i < ARRAY_SIZE(cvbr); i++) {
+            ifl_st32(rc + 0x104 + i * 4, cvbr[i]);
+        }
+        ifl_mem(rc + 0x120, (void *)qp, sizeof(qp), true);
+        ifl_mem(rc + 0x1C0, (void *)ctu, sizeof(ctu), true);
+        ifl_mem(rc + 0x1D0, (void *)hevc, sizeof(hevc), true);
+        ifl_mem(rc + 0x1F4, (void *)avc, sizeof(avc), true);
+        ifl_mem(rc + IFL_RC_CODEC, &codec, 1, true);
+    }
+}
+
 /* A job's NV12 planes, padded to whole macroblocks of pw x ph. */
 static void venc_load(uint64_t ya, uint64_t ca, uint32_t ys, uint32_t cs,
                       uint32_t w, uint32_t h, uint32_t pw, uint32_t ph,
@@ -1558,8 +1655,8 @@ static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
             }
             len = hevc_enc_frame(&hevc_params_ctb32_sao, w & ~7, h & ~7,
                                  IFL_QP, !intra, s->ifado_pics[c],
-                                 s->ifado_ref[c], s->ifado_ref[c], y, pw, ph,
-                                 pw, uv, pw, out, cap);
+                                 s->ifado_ref[c], s->ifado_ref[c], y, w & ~7,
+                                 h & ~7, pw, uv, pw, out, cap);
             s->ifado_pics[c]++;
         }
     }
@@ -1568,24 +1665,147 @@ static void ifado_encode(SstarVencState *s, int n, uint32_t prog)
 }
 
 /* NV12 from the entry's planes, padded to whole macroblocks for H.264 */
-static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
-                         bool idr, uint8_t *out, size_t cap)
+/* The picture a command codes, from the scaler's ring if that is the source */
+static bool ifl_load(const uint8_t *e, uint8_t **y, uint8_t **uv, uint32_t *pw,
+                     uint32_t *ph)
 {
     uint32_t w = lduw_le_p(e + 0xFC4), h = lduw_le_p(e + 0xFC6);
     uint32_t ys = ldl_le_p(e + 0x4C), cs = ldl_le_p(e + 0x64);
-    uint32_t ya = ldl_le_p(e + 0x58), ca = ldl_le_p(e + 0x70);
-    bool avc = e[0x19C] == 1;
-    uint32_t pw = ROUND_UP(w, 16), ph = ROUND_UP(h, 16);
-    g_autofree uint8_t *y = NULL, *uv = NULL;
-    size_t n = 0;
 
     /* NV12: whole chroma pairs and rows */
     if (w < 2 || h < 2 || w > 8192 || h > 8192 || ys < w || cs < w) {
+        return false;
+    }
+    *pw = ROUND_UP(w, 16);
+    *ph = ROUND_UP(h, 16);
+    *y = g_malloc0(*pw * *ph);
+    *uv = g_malloc0(*pw * *ph / 2);
+    venc_load(ldl_le_p(e + 0x58), ldl_le_p(e + 0x70), ys, cs, w, h, *pw, *ph,
+              *y, *uv, true);
+    return true;
+}
+
+/* Rows into a buffer that may hold fewer than the picture has: a ring */
+static void ifl_store_rows(uint64_t to, uint32_t stride, uint32_t size,
+                           const uint8_t *rows, uint32_t w, uint32_t h)
+{
+    uint32_t lines = MAX(size / stride, 1), l;
+
+    for (l = 0; l < h; l++) {
+        sstar_miu_rw_cpu(to + (uint64_t)(l % lines) * stride,
+                         (void *)(rows + (size_t)l * w), w, true);
+    }
+}
+
+/*
+ * The encoder's own scaler ("SCDN"): the picture it codes, made smaller, for
+ * a channel whose input mi_venc binds to this one.  The two share a ring of
+ * some rows (144 of 360 on the MC-J40H), so the whole picture is kept here.
+ * Regions are each channel's own and come later.
+ */
+static void ifl_scale_down(SstarVencState *s, const uint8_t *e,
+                           const uint8_t *y, const uint8_t *uv, uint32_t pw)
+{
+    uint32_t w = lduw_le_p(e + 0xFC4), h = lduw_le_p(e + 0xFC6);
+    uint32_t ow = lduw_le_p(e + IFL_YUV_W) & ~1;
+    uint32_t oh = lduw_le_p(e + IFL_YUV_H) & ~1;
+    uint32_t ys = lduw_le_p(e + IFL_YUV_STRIDE_Y);
+    uint32_t cs = lduw_le_p(e + IFL_YUV_STRIDE_C);
+    uint64_t ya = ldq_le_p(e + IFL_YUV_Y), ca = ldq_le_p(e + IFL_YUV_C);
+    size_t luma = (size_t)ow * oh;
+
+    if (!ya || !ca || ow < 2 || oh < 2 || ow > w || oh > h || ys < ow ||
+        cs < ow) {
+        qemu_log_mask(LOG_GUEST_ERROR, "sstar-venc: %ux%u scaled to %ux%u, "
+                      "strides %u %u\n", w, h, ow, oh, ys, cs);
+        return;
+    }
+    if (s->trace) {
+        qemu_log("sstar-venc: ifliegen %ux%u scaled to %ux%u at 0x%08x, %u of "
+                 "%u bytes a row\n", w, h, ow, oh, (uint32_t)ya,
+                 ldl_le_p(e + IFL_YUV_SIZE_Y), ys);
+    }
+    g_free(s->ifl_yuv);
+    s->ifl_yuv = g_malloc(luma + luma / 2);
+    s->ifl_yuv_addr = ya;
+    s->ifl_yuv_w = ow;
+    s->ifl_yuv_h = oh;
+    sstar_ifado_scale(y, pw, w, h, s->ifl_yuv, ow, oh, 1);
+    sstar_ifado_scale(uv, pw, w & ~1, h / 2, s->ifl_yuv + luma, ow, oh / 2, 2);
+    ifl_store_rows(ya, ys, ldl_le_p(e + IFL_YUV_SIZE_Y), s->ifl_yuv, ow, oh);
+    ifl_store_rows(ca, cs, ldl_le_p(e + IFL_YUV_SIZE_C), s->ifl_yuv + luma, ow,
+                   oh / 2);
+}
+
+/*
+ * The consumer of a scaled-down picture is queued ahead of the command that
+ * makes it, and runs along with it.  Here that command is scaled first; false
+ * while its own source is not there yet.
+ */
+static bool ifl_feed(SstarVencState *s, const uint8_t *e)
+{
+    uint64_t ya = ldl_le_p(e + 0x58);
+    g_autofree uint8_t *p = NULL;
+    uint32_t i;
+
+    if (s->ifl_yuv && s->ifl_yuv_addr == ya) {
+        return true;                    /* made and not used yet */
+    }
+    p = g_malloc(IFL_ENTRY);
+    for (i = (s->ifl_rd + 1) % IFL_IDX_WRAP; i != s->ifl_wr;
+         i = (i + 1) % IFL_IDX_WRAP) {
+        g_autofree uint8_t *y = NULL, *uv = NULL;
+        uint32_t pw, ph;
+
+        ifl_mem(s->ifl_ring + (i % IFL_ENTRIES) * IFL_ENTRY, p, IFL_ENTRY,
+                false);
+        if (ldl_le_p(p + 0x10) != IFL_CMD_ENCODE || !p[IFL_ENTRY_YUV] ||
+            ldq_le_p(p + IFL_YUV_Y) != ya) {
+            continue;
+        }
+        if (!sstar_ifado_scl_written(s->ifl_ticket[i % IFL_ENTRIES])) {
+            return false;
+        }
+        if (ifl_load(p, &y, &uv, &pw, &ph)) {
+            ifl_scale_down(s, p, y, uv, pw);
+            s->ifl_scaled |= 1u << i;
+        }
+        break;
+    }
+    return true;
+}
+
+static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
+                         bool idr, bool scaled, uint8_t *out, size_t cap)
+{
+    uint32_t w = lduw_le_p(e + 0xFC4), h = lduw_le_p(e + 0xFC6), pw, ph, l;
+    uint64_t ya = ldl_le_p(e + 0x58);
+    bool avc = e[0x19C] == 1;
+    g_autofree uint8_t *y = NULL, *uv = NULL;
+    size_t n = 0;
+
+    if (s->trace) {
+        qemu_log("sstar-venc: ifliegen ctx %d source %ux%u at 0x%08x\n", ctx,
+                 w, h, (uint32_t)ya);
+    }
+    if (!ifl_load(e, &y, &uv, &pw, &ph)) {
         return 0;
     }
-    y = g_malloc0(pw * ph);
-    uv = g_malloc0(pw * ph / 2);
-    venc_load(ya, ca, ys, cs, w, h, pw, ph, y, uv, false);
+    if (s->ifl_yuv && s->ifl_yuv_addr == ya) {
+        for (l = 0; s->ifl_yuv_w == (w & ~1) && l < MIN(h, s->ifl_yuv_h);
+             l++) {
+            memcpy(y + l * pw, s->ifl_yuv + (size_t)l * s->ifl_yuv_w,
+                   s->ifl_yuv_w);
+            memcpy(uv + l / 2 * pw, s->ifl_yuv + (size_t)s->ifl_yuv_w *
+                   (s->ifl_yuv_h + l / 2), s->ifl_yuv_w);
+        }
+        g_clear_pointer(&s->ifl_yuv, g_free);
+    }
+    if (e[IFL_ENTRY_YUV] && !scaled) {
+        ifl_scale_down(s, e, y, uv, pw);
+    }
+    sstar_gop_ge(ldl_le_p(e + IFL_RGN_LIST), ldl_le_p(e + IFL_RGN_BYTES),
+                 &(SstarNv12) { y, uv, pw, pw, w, h });
     if (avc) {
         H264Enc *enc = &s->ifl_h264[ctx];
 
@@ -1605,25 +1825,57 @@ static size_t ifl_encode(SstarVencState *s, const uint8_t *e, int ctx,
     }
     return hevc_enc_frame(&hevc_params_ctb32_sao, w & ~7, h & ~7, IFL_QP,
                           !idr, idr ? 0 : s->ifl_pics[ctx], s->ifl_ref[ctx],
-                          s->ifl_ref[ctx], y, pw, ph, pw, uv, pw, out, cap);
+                          s->ifl_ref[ctx], y, w & ~7, h & ~7, pw,
+                          uv, pw, out, cap);
 }
 
 /* The next command in the ring, a picture's time after the last. */
+/* "dump": the channel's elementary stream, a new one replacing the last */
+static void ifl_dump(SstarVencState *s, int ctx, bool avc, bool first,
+                     const uint8_t *buf, size_t n)
+{
+    g_autofree char *name = NULL;
+    FILE *f;
+
+    if (!s->dump || !*s->dump) {
+        return;
+    }
+    name = g_strdup_printf("%s-ctx%d.%s", s->dump, ctx, avc ? "h264" : "h265");
+    f = fopen(name, first && s->ifl_restart[ctx] ? "wb" : "ab");
+    if (f) {
+        fwrite(buf, 1, n, f);
+        fclose(f);
+    }
+}
+
 static void ifl_run(void *opaque)
 {
     SstarVencState *s = opaque;
     g_autofree uint8_t *e = NULL, *out = NULL;
-    uint32_t ent, rb, base, size, cap, pos, res;
+    uint32_t ent, rb, base, size, cap, pos, res, gop;
     int ctx, task;
     size_t n;
-    bool idr;
+    bool idr, scaled;
 
     if (s->ifl_rd == s->ifl_wr || !s->ifl_ring) {
+        return;
+    }
+    if (s->ifl_ticket[s->ifl_rd % IFL_ENTRIES] &&
+        !sstar_ifado_scl_written(s->ifl_ticket[s->ifl_rd % IFL_ENTRIES])) {
+        timer_mod(s->ifl_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
         return;
     }
     ent = s->ifl_ring + (s->ifl_rd % IFL_ENTRIES) * IFL_ENTRY;
     e = g_malloc(IFL_ENTRY);
     ifl_mem(ent, e, IFL_ENTRY, false);
+    if (ldl_le_p(e + 0x10) == IFL_CMD_ENCODE && !ifl_feed(s, e)) {
+        timer_mod(s->ifl_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + SCALE_MS);
+        return;
+    }
+    scaled = s->ifl_scaled & 1u << s->ifl_rd;
+    s->ifl_scaled &= ~(1u << s->ifl_rd);
     s->ifl_rd = (s->ifl_rd + 1) % IFL_IDX_WRAP;
     ctx = e[0] % IFL_CTXS;
     task = e[1] % IFL_TASKS;
@@ -1631,11 +1883,13 @@ static void ifl_run(void *opaque)
         rb = ldl_le_p(e + 0xD0);
         base = ifl_ld32(rb);
         size = ifl_ld32(rb + 8);
-        idr = s->ifl_restart[ctx] || e[2];
+        gop = ldl_le_p(e + IFL_GOP);
+        idr = s->ifl_restart[ctx] || e[IFL_ENTRY_HEADERS] ||
+              e[IFL_ENTRY_FORCE_I] || (gop && s->ifl_pics[ctx] >= gop);
         /* the host's buffer is the ring's size; ours, what a picture needs */
         cap = MIN(size, IFL_OUT_MAX);
         out = g_malloc(MAX(cap, 1));
-        n = cap ? ifl_encode(s, e, ctx, idr, out, cap) : 0;
+        n = cap ? ifl_encode(s, e, ctx, idr, scaled, out, cap) : 0;
         res = s->ifl_ring + (IFL_ENTRIES + 1) * IFL_ENTRY +
               (ctx * IFL_TASKS + task) * IFL_TASK;
         /* the firmware's write offset, +0x40 of the ring's control block */
@@ -1656,6 +1910,7 @@ static void ifl_run(void *opaque)
             }
         } else {
             ifl_mem(base + pos, out, n, true);
+            ifl_dump(s, ctx, e[0x19C] == 1, idr, out, n);
             ifl_st32(rb + IFL_RING_WR, ROUND_UP(pos + n, 16) % size);
             ifl_st32(res + 0x00, 0);        /* 1-3 drop the picture */
             ifl_st32(res + 0x08, 1 << 24);  /* +0x0B: a picture came out */
@@ -1670,6 +1925,11 @@ static void ifl_run(void *opaque)
             }
             s->ifl_restart[ctx] = false;
             s->ifl_pics[ctx] = idr ? 1 : s->ifl_pics[ctx] + 1;
+            ifl_st32(res + IFL_RES_POC, (s->ifl_pics[ctx] - 1) & 0xFFFF);
+            ifl_st32(res + IFL_RES_TYPE, idr ? IFL_TYPE_IDR : IFL_TYPE_P);
+            ifl_st32(res + IFL_RES_NEXT_TYPE,
+                     gop && s->ifl_pics[ctx] >= gop ? IFL_TYPE_IDR
+                                                    : IFL_TYPE_P);
         }
         s->regs[(CTRL + IFL_MBOX) >> 2] = IFL_MSG_DONE << 16 | ctx << 8 | 1;
         qemu_irq_pulse(s->irq);
@@ -1685,7 +1945,15 @@ static uint32_t sstar_venc_reg_read(SstarVencState *s, hwaddr off)
     uint32_t v = *venc_reg(s, off);
 
     if (s->cmd_ring && off == CTRL + IFL_FW_STATE) {
-        return IFL_FW_RUNNING;
+        /* the host writes a request here and waits for the state it brings */
+        switch (s->regs[off >> 2]) {
+        case IFL_FW_DEINIT:
+            return IFL_FW_STOPPED;
+        case IFL_FW_SUSPEND:
+            return IFL_FW_SLEEPING;
+        default:
+            return IFL_FW_RUNNING;
+        }
     }
     if (s->cmd_ring && off == CTRL + IFL_RD_IDX) {
         return s->ifl_rd;
@@ -1785,11 +2053,20 @@ static void sstar_venc_reg_write(SstarVencState *s, hwaddr off, uint32_t v)
 
                 s->ifl_ring = v;
                 s->ifl_rd = s->ifl_wr = 0;
+                g_clear_pointer(&s->ifl_yuv, g_free);
+                s->ifl_scaled = 0;
                 for (i = 0; i < IFL_CTXS; i++) {
                     s->ifl_restart[i] = true;
                 }
+                ifl_rc_defaults(s);
             } else {
-                s->ifl_wr = v;
+                for (; s->ifl_wr != v;
+                     s->ifl_wr = (s->ifl_wr + 1) % IFL_IDX_WRAP) {
+                    uint32_t i = s->ifl_wr % IFL_ENTRIES;
+
+                    s->ifl_ticket[i] = sstar_ifado_scl_ticket(
+                        ifl_ld32(s->ifl_ring + i * IFL_ENTRY + 0x58));
+                }
                 if (!timer_pending(s->ifl_timer)) {
                     timer_mod(s->ifl_timer,
                               qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
@@ -1887,6 +2164,8 @@ static void sstar_venc_reset(DeviceState *dev)
     timer_del(s->job);
     timer_del(s->next);
     timer_del(s->ifl_timer);
+    g_clear_pointer(&s->ifl_yuv, g_free);
+    s->ifl_scaled = 0;
     s->ifl_ring = s->ifl_rd = s->ifl_wr = 0;
 
     qemu_set_irq(s->irq, 0);
@@ -1974,6 +2253,10 @@ static int sstar_venc_ifl_post_load(void *opaque, int version_id)
     for (i = 0; i < IFL_CTXS; i++) {
         s->ifl_restart[i] = true;
     }
+    /* the scaler's frames are not saved, so nothing may wait for one */
+    memset(s->ifl_ticket, 0, sizeof(s->ifl_ticket));
+    g_clear_pointer(&s->ifl_yuv, g_free);
+    s->ifl_scaled = 0;
     return 0;
 }
 

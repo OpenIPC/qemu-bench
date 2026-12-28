@@ -37,7 +37,7 @@ typedef struct ImageSensorSpec {
     bool reg16;         /* GALAXYCORE: 16-bit register addresses */
     uint8_t disc;       /* SMARTSENS: 0x3109 where parts share an ID */
     uint8_t gain_fine;  /* SMARTSENS: 0x3E09 at 1x, on the SC2310's layout */
-    uint32_t pclk;      /* SMARTSENS, GALAXYCORE, OV2710: pixel clock,
+    uint32_t pclk;      /* SMARTSENS, GALAXYCORE, OV2710, OMNIVISION: clock,
                          * when known:
                          * frame timing */
     uint16_t hts;       /* SMARTSENS: HTS at reset, where a mode leaves it */
@@ -67,6 +67,7 @@ static const ImageSensorSpec image_sensors[] = {
     { "imx347", "hisi-imx347", 0x1A },
     { "imx385", "hisi-imx385", 0x1A },
     { "imx415", "hisi-imx415", 0x1A },
+    { "imx585", "hisi-imx585", 0x1A },
     { "imx577", "imx577-sensor", 0x1A },
 
     /* SOI / JX */
@@ -96,6 +97,7 @@ static const ImageSensorSpec image_sensors[] = {
     GC16("gc4653", 0x29, 0x4653),
     GC16("gc4663", 0x29, 0x4653),
     { "gc5623", GALAXYCORE, 0x31, 0x5623, 0x03F2, true },
+    { "gc5603", GALAXYCORE, 0x31, 0x5603, 0x03F0, true, .pclk = 168000000, .hts = 3200 },
 
     /* SmartSens */
     /* OpenIPC's Anyka EV200 driver (sensor_sc1345.c), which programs the
@@ -148,9 +150,12 @@ static const ImageSensorSpec image_sensors[] = {
      * SigmaStar's drv_ss_sc431hai_mipi.c: 2560x1440 at 30 fps is VTS 1500 of
      * 22.222 us rows, with HTS left at reset; 4 lanes of 315 Mbps at 10 bits
      * are 126 Mpixel/s, so HTS is 2800.  The exposure counts half rows.
+     * Its gains are the SC465SL's layout with an HCG factor of 1.54, as
+     * OpenIPC's Ifado driver, Rockchip's kernel and openhisilicon's
+     * hi3516cv6xx driver write them.
      */
     { "sc431hai", SMARTSENS, 0x30, 0xCD6B, .pclk = 126000000, .hts = 2800,
-      .vts = 1500, .width = 2560, .height = 1440 },
+      .vts = 1500, .width = 2560, .height = 1440, .gain_hcg = 1577 },
     /* the AX620E camera boards' (sc450ai_reg.h: 0x3107:0x3108 = 0xbd2f) */
     SC("sc450ai", 0xBD2F),
     /*
@@ -184,6 +189,13 @@ static const ImageSensorSpec image_sensors[] = {
     { "sc465sl", SMARTSENS, 0x30, 0xBD82, .pclk = 108000000, .hts = 1350,
       .exp_rows = true, .gain_hcg = 3492 },
     SC("sc501ai", 0xCE1F),
+    /*
+     * An SSC385 Anjoy camera's driver: 2592x1944 at 30 fps is HTS 1500 x
+     * VTS 2000, 90 Mpixel/s.  Exposure in rows, the SC465SL's gain layout
+     * with an HCG factor of 2.53.
+     */
+    { "sc535hai", SMARTSENS, 0x30, 0xCE78, .pclk = 90000000, .hts = 1500,
+      .exp_rows = true, .gain_hcg = 2591 },
     SC("sc5035", 0x5035),
     SC("sc5238", 0x5235),
 
@@ -208,6 +220,10 @@ static const ImageSensorSpec image_sensors[] = {
     /* the AX620U boards' (Axera SDK ov_os04a10/os04a10.c: 0x36, chip ID
      * 0x300A:0x300B:0x300C = 0x530441) */
     { "os04a10", OMNIVISION, 0x36, 0x530441, 0x300A },
+    /* SSC385D Anjoy cameras' driver: it compares 0x300A:0x300B = 0x5304 and
+     * no third byte, here the OS04A10's.  Its 2560x1440 30 fps mode is
+     * HTS 1388 x VTS 1728: 72 MHz */
+    { "os03a10", OMNIVISION, 0x36, 0x530441, 0x300A, .pclk = 72000000 },
     /* the Reolink E340's, as its sensor reads: 0x530541 at 0x300A, and
      * 0x1c050a01 at 0x6000, the ID Novatek's nvt_sen_os05a10.ko probes */
     { "os05a10", OMNIVISION, 0x36, 0x530541, 0x300A,
@@ -221,8 +237,8 @@ static const ImageSensorSpec image_sensors[] = {
     { "mis2009", IMAGEDESIGN, 0x30, 0x2008 },
     /* MIS4001, 2560x1440 MIPI: the same 16-bit register file at 0x30, its
      * ID 0x1311 at 0x3000 (the Tuya F1602-D2's FH8852V200 library probes
-     * 8-bit 0x60 then 0x62).  The MIS2009 map's timing registers do not
-     * apply to it; on FH885xV200 the ISP model times the frames itself. */
+     * 8-bit 0x60 then 0x62).  Its window and VTS are at 0x3110 / 0x310C,
+     * its line rate the AV100 table's 30000 rows/s (imagedesign-mis.c). */
     { "mis4001", IMAGEDESIGN, 0x30, 0x1311 },
 
     /* others */
@@ -298,6 +314,7 @@ DeviceState *image_sensor_create_at(I2CBus *bus, const char *name,
         qdev_prop_set_uint8(dev, "id2", spec->id & 0xFF);
         qdev_prop_set_uint16(dev, "id_alt_reg", spec->alt_id_reg);
         qdev_prop_set_uint32(dev, "id_alt", spec->alt_id);
+        qdev_prop_set_uint32(dev, "pclk", spec->pclk);
     } else if (!strcmp(spec->type, OV2710)) {
         qdev_prop_set_uint16(dev, "id-reg", spec->id_reg);
         qdev_prop_set_uint16(dev, "id", spec->id);

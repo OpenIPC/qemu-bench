@@ -569,13 +569,13 @@ default). On an XM8536D and an XM8536E the PHY never reports VBUS valid:
 100 ms after the port is powered the core drops the power and latches
 "overcurrent changed", and `dwc2` logs `Overcurrent change detected`
 (OpenIPC/openxiongmai#119, #139). An XM535D1 with `open_dwc2` logs the same,
-and the vendor's `dwc2.ko` works there (OpenIPC/firmware#3377). The default
-core hides this: VBUS is always valid, and its GHWCFG2 (0x250dc056) is a
-host without OTG, so `open_dwc2` leaves HNP and SRP off. With
-`-global dwc2-usb.ghwcfg2=0x250dc050` it turns them on, as the vendor's
-module never does. Two parts of this are inferred from the report, not read
-from a chip: that GHWCFG2 value, and that the core only looks at VBUS with
-HNP or SRP on. GOTGCTL's VBUS-valid override (bits 2 and 3) keeps the port
+and the vendor's `dwc2.ko` works there (OpenIPC/firmware#3377): the core's
+GHWCFG2 offers HNP and SRP, which `open_dwc2` turns on and the vendor's
+module never does. `xm535` and `xm530v200` have the GHWCFG2 and GHWCFG4 read
+on an XM535D1 and an XM530V200 (0x228ea150 and 0xd3f08020, 11 host
+channels); the other machines' were not read, and theirs is a host without
+OTG. That the core only looks at VBUS with HNP or SRP on is inferred from
+the vendor's module working, not measured. GOTGCTL's VBUS-valid override (bits 2 and 3) keeps the port
 up either way. The hub driver powers the port again after each drop, so the
 message repeats in the guest; how often a board logs it was not compared.
 `test-xm-usb-wifi.sh --soc xm535d1 --no-vbus-valid` runs the release on it

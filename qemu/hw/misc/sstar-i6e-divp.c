@@ -169,7 +169,7 @@ static uint8_t clip8(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-static void yuv_to_rgb(uint8_t *p)
+void sstar_yuv_to_rgb(uint8_t *p)
 {
     int y = 298 * (p[0] - 16), u = p[1] - 128, v = p[2] - 128;
 
@@ -335,7 +335,7 @@ static void divp_convert(const DivpPic *in, const DivpPic *out,
 
             divp_get(in, il, ic, map[x], p);
             if (in_yuv && !out_yuv) {
-                yuv_to_rgb(p);
+                sstar_yuv_to_rgb(p);
             } else if (!in_yuv && out_yuv) {
                 rgb_to_yuv(p);
             }

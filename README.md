@@ -16,6 +16,7 @@ desk. Vendor families covered:
 - **Allwinner** V831 / V833
 - **Fullhan** FH8852 / FH8856 (V100 and V200), FH8858V200, FH865x,
   FH8626V100, FH8626V200, FH8852V201, FH8632
+- **Molchip** FY01 (MC6630, MC6830) and FY10P (MC6850) DVR / NVR SoCs
 - **Grain Media** GM8126, GM8135S, GM8136, GM8136S, GM8138S
 - **Ambarella** S3L
 - **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1), T40, T41 (XBurst2) and
@@ -25,11 +26,11 @@ The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
 
 Builds three QEMU targets:
-- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
+- `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 2 Molchip (2x Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
 
-## Supported Machines (149 total)
+## Supported Machines (151 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -311,6 +312,7 @@ the vendor's L2-resident code and the watchdog, as on the chip.
 | `ssc029` | Cortex-A32 ×2 (run as `max`), 128 MB | GICv3 | 5.10.117 vendor | to RTSP (synthetic scene, vendor AE/AWB beside it), suspend/resume, 2 CPUs |
 | `ssc029a`, `ssc029b` | Cortex-A32 ×2 (run as `max`), 512 / 256 MB | GICv3 | 5.10.117 vendor | `ssc029a`: SDK SPI NAND through OP-TEE to a shell; `ssc029b`: U-Boot with `bond=` |
 | `ssc034a`, `ssc034b` | Cortex-A7 ×2, 128 / 64 MB | GIC-400 + main-intc | 4.9.84 vendor (SDK build) | SDK IPL → TF-A → U-Boot → kernel → shell from NOR and SPI NAND, 2 CPUs, Ethernet, SD, SDK `venc_demo` to H.264/H.265 |
+| `ssc385`, `ssc385d` | Cortex-A7 ×2, 64 / 128 MB | GIC-400 + main-intc | 4.9.84 vendor | stock Anjoy cameras (SC535HAI, OS03A10) to their app's main and sub H.265 ([how](docs/sigmastar.md#stock-ssc385-and-ssc385d-cameras)) |
 | `ssc325`, `ssc325de`, `ssc327de`, `ssc333`, `ssc335`, `ssc335de`, `ssc337`, `ssc337de`, `ssc30kd`, `ssc30kq`, `ssc338q`, `ssc339g`, `ssc377`, `ssc377d`, `ssc377de`, `ssc377qe`, `ssc378de`, `ssc378qe` | Cortex-A7 / A35 (A35 run as QEMU's ARMv8 `max`) ×1-2, 64-512 MB | GIC-400 / GICv3 | OpenIPC 4.9.84 / 5.10.61 | vendor and OpenIPC U-Boot, OpenIPC to login on `ssc325`, `ssc337`, `ssc338q`, `ssc377`; H.265 through the vendor stack on `ssc337`, `ssc338q`, `ssc377`; a stock camera to RTSP on `ssc30kq`, `ssc335`, `ssc339g`, `ssc378de` |
 
 SigmaStar's (formerly MStar's) infinity2m, Ifado, infinity3, Iford, Ifliegen and infinity6 family dies, in `hw/arm/sigmastar.c`:
@@ -366,7 +368,7 @@ panorama, then the scaler and the Wave5, to H.265 over RTSP at 29.9 fps of
 guest time (`-icount shift=0,sleep=off`;
 [docs/sigmastar.md](docs/sigmastar.md#ssc359g-mercury6)). A stock Anjoy
 MC-H12S (IMX577) runs its whole, unmodified SPI NAND to its web page and both
-H.265 streams, 4000x3000 and 720x480
+H.265 streams, 4000x3000 and 720x480, and its person detection at night
 ([how](docs/sigmastar.md#a-stock-ssc359g-camera)).
 
 ### Allwinner V831 / V833 family (`qemu-system-arm`)
@@ -463,6 +465,23 @@ about 70 s, not yet looked into.
 from flash with `bash qemu-boot/run-fullhan.sh fh8852v201 copy-of-dump.bin`
 to its application, which finds the GC2053; boot a copy, flash writes go back
 to the file. See docs/fullhan.md, footnote 6.
+
+### Molchip family (`qemu-system-arm`)
+
+| Machine | CPU | IRQ | Kernel | Boot tested |
+|---------|-----|-----|--------|-------------|
+| `fy01` | 2x Cortex-A7, 512 MB (MC6630, MC6830) | GIC-400 | 4.9.138 vendor | yes |
+| `fy10p` | 2x Cortex-A7, 512 MB (MC6850) | GIC-400 | 4.9.138 vendor | yes |
+
+Molchip's DVR / NVR SoCs, in `hw/arm/molchip.c`. A SPI NOR dump boots
+through its own SPL and U-Boot to the vendor kernel on both cores
+(`bash qemu-boot/run-molchip.sh fy01 copy-of-dump.bin`), with Ethernet,
+SATA, USB, RTC and flash writes working. On `fy01` an MC6830 NVR's
+application then runs on the HDMI output, shows an IP camera's H.264 or
+H.265 and serves its web page and RTSP, and the MC6630 SDK's demo plays,
+records H.264 / H.265, takes snapshots and plays and records sound. On `fy10p`
+the vendor's media modules decode, scale, display and encode with test
+programs. Neural network blocks finish their jobs and compute nothing. See [docs/molchip.md](docs/molchip.md).
 
 ### Grain Media GM813x family (`qemu-system-arm`)
 
@@ -807,7 +826,7 @@ or `loader=off`: the stand-in). Notes in
 
 | Machine | Generation | CPU | IRQ | Boot tested |
 |---------|-----------|-----|-----|-------------|
-| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GIC | U-Boot¹ |
+| `hi3519dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GICv3 | U-Boot¹ |
 | `hi3516dv500` | V5 (HISI_OT) | **Cortex-A55** (ARMv8) | GIC | U-Boot¹ |
 | `gk7606v1` | Goke/XMedia | **Cortex-A55** (ARMv8) | GICv3 | no² |
 
@@ -815,6 +834,11 @@ The two Hi35xxDV500 parts share the V5/SS626 0x11xxxxxx peripheral map with
 CV610 but are 64-bit and boot the gzip self-extracting vendor U-Boot
 (`u-boot-z.bin`) via the on-die HW gzip engine — run locally with
 `qemu-boot/run-hi3519dv500.sh <u-boot-z.bin>`.
+
+Hi3519DV500 also accepts a [development ROM](qemu-boot/dv500/README.md)
+with `-bios`, which starts the guest's own GSL and BL31 on CPU0 and U-Boot on
+CPU1, from UART or SPI NAND. CI tests its registers, not a whole boot. `sensor=imx585` attaches an IMX585 on I²C3; the default
+configuration has no sensor.
 
 ¹ Boot-tested by OpenIPC/u-boot-hi3519dv500's `qemu_smoke` CI, which builds the
 U-Boot image fresh and boots it on this machine (so no vendor binary is vendored
@@ -825,7 +849,7 @@ placeholder: it builds and registers, but does not boot yet. Much of its config
 is inherited from GK7206 and several values — DDR size among them — are still
 unverified against the vendor SDK.
 
-All 151 machines build and register. Every machine marked "yes" above boots
+All 153 machines build and register. Every machine marked "yes" above boots
 OpenIPC or vendor firmware to a shell prompt (artifacts/scripts staged in
 `qemu-boot/run-<machine>.sh`); `-machine help` on either binary is the
 authoritative list.
@@ -923,6 +947,7 @@ qemu/
 ├── hw/i2c/nextchip-nvp1104.c    # NVP1104 4-channel analog video decoder (Hi3520 V100 DVR)
 ├── hw/i2c/hisi-gpio-i2c.c       # GPIO bit-banged I2C bridge, ACK-tolerant (Hi3520 V100 GPIO0)
 ├── chardev/hisi-mcu.c           # Hi3520 V100 DVR board MCU (8051) serial peer on UART2
+├── hw/i2c/hisi-imx585.c         # IMX585 linear RAW12 and exposure timing
 ├── hw/i2c/hisi-imx335.c         # IMX335 and IMX347 image sensor I2C device
 ├── include/hw/arm/hisilicon.h   # SoC config structure + constants
 ├── hw/arm/xiongmai.c            # Xiongmai XM510/XM530/XM550 cameras, XM8536E/XM8520D/XM8521DV200 NVR/DVRs
@@ -971,6 +996,32 @@ qemu/
 ├── hw/misc/fh-isp.c             # FH8626V100 ISP + VPU: frames, statistics, IRQs for OpenIPC's media drivers
 ├── hw/misc/fh-pae.c             # FH8626V100 PAE H.264 encoder (Main, CABAC) for OpenIPC's fh8626-encoder
 ├── hw/misc/fh-jpeg.c            # FH8626V100 JPEG encoder for OpenIPC's fh8626-jpeg
+├── hw/arm/molchip.c             # Molchip FY01 / FY10P machines, mask ROM stand-in
+├── hw/ssi/mc-spic.c             # Molchip SPI flash controller, NOR and NAND
+├── hw/dma/mc-dma64.c            # Molchip 32-channel DMA with request lines
+├── hw/misc/mc-regbank.c         # Molchip system registers: DDR done bits, core 1's release, reset
+├── hw/timer/mc-timer.c          # Molchip FY10P delay timers and the system counter
+├── hw/gpio/mc-gpio.c            # Molchip GPIO
+├── hw/rtc/mc-rtc.c              # Molchip RTC, command-based
+├── hw/watchdog/mc-wdt.c         # Molchip watchdog
+├── hw/misc/mc-vdu.c             # Molchip FY01 video decoder (Wave5): H.264 / H.265, over FFmpeg
+├── hw/misc/mc-vdu2.c            # Molchip FY10P video decoder, by slices: H.264 / H.265, over FFmpeg
+├── hw/misc/mc-bgm.c             # Molchip FY10P background model
+├── hw/misc/mc-nna.c             # Molchip FY10P neural network block: job lists only
+├── hw/misc/mc-vdsp.c            # Molchip FY01 vision DSP: the driver's handshake only
+├── hw/misc/mc-ir.c              # Molchip infrared receiver, keys by qom-set
+├── hw/misc/mc-pwm.c             # Molchip PWM, readable by qom-get
+├── hw/misc/mc-adc.c             # Molchip FY10P ADC and key pad
+├── hw/misc/mc-spinlock.c        # Molchip FY10P hardware spinlocks
+├── hw/misc/mc-codec.c           # Audio codecs' registers on I2C
+├── hw/misc/mc-vppu.c            # Molchip scaler, blitter and copier
+├── hw/misc/mc-vpu.c             # Molchip scaler in front of the encoders
+├── hw/misc/mc-jpeg.c            # Molchip JPEG encoder / decoder
+├── hw/display/mc-vou.c          # Molchip display: HDMI / VGA and CVBS consoles
+├── hw/display/mc-hdmi.c         # Molchip HDMI transmitter, with an EDID
+├── hw/audio/mc-i2s.c            # Molchip I2S: to an audiodev or WAV files, a tone in
+├── include/hw/misc/mc-dmu.h     # Molchip FY10P register lists (BGM, NNA)
+├── include/hw/misc/mc-media.h   # Molchip pixel formats the media blocks share
 ├── hw/arm/ambarella.c           # Ambarella S3L machine, generated device tree
 ├── hw/misc/amb-vic.c            # Ambarella VIC and the scratchpad that names the IRQ
 ├── hw/misc/amb-timer.c          # Eight Ambarella interval timers
@@ -1112,6 +1163,7 @@ qemu-boot/
 ├── run-xm530-camera.sh          # XM530 + OpenIPC as a camera on the NT98332's QEMU LAN
 ├── uboot-env.py                 # Write a U-Boot env (defaults + settings) into a flash image
 ├── run-fullhan.sh               # Fullhan: boot a NOR image (dump or OpenIPC) on any fh* machine
+├── run-molchip.sh               # Molchip: boot a DVR / NVR dump on fy01 or fy10p
 ├── fh-openipc-flash.sh          # Fullhan: OpenIPC release onto a dump's vendor U-Boot
 ├── test-fullhan-boot.sh         # Fullhan OpenIPC kernel: login, DHCP, JFFS2 written back
 ├── test-fullhan-wifi.sh         # Fullhan OpenIPC + MT7601U USB Wi-Fi: WPA2, DHCP, driver unload
@@ -1154,6 +1206,7 @@ docs/
 ├── goke-gk710x.md               # GK7101/GK7102: the HAL, real memory map, boot
 ├── anyka.md                     # AK39xx: L2 buffer, mask ROM, boot NOR
 ├── fullhan.md                   # Fullhan: generations, mask ROM, SPIC, DMACs
+├── molchip.md                   # Molchip FY01 / FY10P: map, boot, what is not modelled
 ├── ambarella.md                 # Ambarella S3L: map, what it proves and what it does not
 ├── grainmedia.md                # Grain Media GM813x: map, nsboot boot chain, video, audio, MJPEG
 ├── ingenic.md                   # Ingenic T-series: map, CPUs, mask ROM and cache-as-RAM, devices

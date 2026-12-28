@@ -786,6 +786,20 @@ def test_aip(qt, intc=CORE_INTC):
           (qt.readl(F + 0x04), (qt.readl(intc + 0x20) >> 7) & 1), (0, 0))
     check('the units also at 0x13090000', qt.readl(AIP_ALIAS + 0x208), 0x14)
 
+    # 1:2: the phase is negative, and the edge pixels repeat outwards
+    qt.write(src, bytes([0, 100, 200, 40]))
+    for r, v in {0x10: 0x8000, 0x14: 0x8000, 0x18: -0x4000 + 16 & 0xffffffff,
+                 0x1C: -0x4000 + 16 & 0xffffffff, 0x20: src, 0x28: dst,
+                 0x30: (1 << 16) | 4, 0x34: (1 << 16) | 8,
+                 0x38: (8 << 16) | 4}.items():
+        qt.writel(F + r, v)
+    qt.writel(F, 1)
+    qt.step(100000)
+    check('F: 4 pixels enlarged to 8', qt.read(dst, 8),
+          bytes([0, 25, 75, 125, 175, 160, 80, 40]))
+    qt.writel(F + 0x04, 1)
+    qt.write(src, pic)
+
     # a chain of two nodes through the 0x1309xxxx addresses
     words = []
     for d in (dst, dst2):
@@ -1417,6 +1431,35 @@ def test_pwm(qt):
     check('other channels untouched', chan(0), '0')
 
 
+def test_pwm_a1(qt):
+    """pwm-ingenic-v2.c's register sequence: config, enable, config, disable"""
+    print('ingenic-pwm (A1)')
+    PWM = 0x13460000
+    chan = lambda n: qt.qom_get('/machine/pwm', 'chan%d' % n)
+    check('output off after reset', chan(9), 'z')
+    qt.writel(PWM + 0x04, 2 << 4)                   # channel 9: a quarter
+    qt.writel(PWM + 0x30, (1 << 9) | (0 << 25))     # starts high, ends low
+    qt.writel(PWM + 0xB0 + 36, (3125 << 16) | 9375)
+    qt.writel(PWM + 0x300, 1 << 9)
+    check('before it runs: the initial level', chan(9), '1')
+    qt.writel(PWM + 0x10, 1 << 9)
+    check('enabling takes WCFG: 1 kHz, 25 %', chan(9), '3125/12500 x4')
+    qt.step(300000)
+    qt.writel(PWM + 0xB0 + 36, (6250 << 16) | 6250)
+    qt.writel(PWM + 0x20, 1 << 9)
+    check('an update waits for the period to end',
+          (qt.readl(PWM + 0x24), chan(9)), (1 << 9, '3125/12500 x4'))
+    qt.step(600000)
+    check('still in it', qt.readl(PWM + 0x24), 1 << 9)
+    qt.step(200000)
+    check('and is taken there', (qt.readl(PWM + 0x24), chan(9)),
+          (0, '6250/12500 x4'))
+    qt.writel(PWM + 0x14, 1 << 9)
+    check('stopped: the finish level', (qt.readl(PWM + 0x18), chan(9)),
+          (0, '0'))
+    check('sixteen channels, the others untouched', chan(15), 'z')
+
+
 # --- TCU channels as PWM ----------------------------------------------------
 
 def test_tcu_pwm(qt):
@@ -1472,6 +1515,25 @@ def test_dtrng(qt, intc=INTC):
     qt.writel(DTRNG, (8 << 1) | (1 << 11))
     check('cleared: not ready, line low',
           (qt.readl(DTRNG + 0x08), (qt.readl(intc + 0x20) >> 2) & 1), (0, 0))
+
+
+def test_dtrng_a1(qt):
+    """the A1's ingenic-rng.c: poll ready, read, pulse CFG bit 12"""
+    print('ingenic-dtrng (A1)')
+    qt.writel(DTRNG, 1)
+    check('not ready at once', qt.readl(DTRNG + 0x08), 0)
+    qt.step(100000)
+    check('ready, source 34 raised', (qt.readl(DTRNG + 0x08),
+          (qt.readl(CORE_INTC + 0x20) >> 2) & 1), (1, 1))
+    a = qt.readl(DTRNG + 0x04)
+    check('the same number until ready is cleared', qt.readl(DTRNG + 0x04), a)
+    qt.writel(DTRNG, 1 | (1 << 12))
+    qt.writel(DTRNG, 1)
+    check('cleared', qt.readl(DTRNG + 0x08), 0)
+    qt.step(100000)
+    check('the next one', (qt.readl(DTRNG + 0x08), qt.readl(DTRNG + 0x04) != a),
+          (1, True))
+    qt.writel(DTRNG, 0)
 
 
 def be_words(data):
@@ -1580,13 +1642,40 @@ def test_hash(qt, intc=INTC):
             qt.writel(HASH + 0x0C, SCRATCH + off)
             qt.writel(HASH + 0x00, qt.readl(HASH + 0x00) | 1 << 6)
         want = hashlib.new(alg, msg).digest()
-        got = b''.join(struct.pack('<I', qt.readl(HASH + 0x18))
+        # sample_hash's test prints the words with %x
+        got = b''.join(struct.pack('>I', qt.readl(HASH + 0x18))
                        for i in range(len(want) // 4))
         check('%s of %d bytes' % (alg, len(msg)), got, want)
     check('all rounds done and the INTC line',
           (qt.readl(HASH + 0x04) & 3, (qt.readl(intc) >> 22) & 1), (3, 1))
     qt.writel(HASH + 0x04, 3)
     check('HSSR write 1 clears the line', (qt.readl(intc) >> 22) & 1, 0)
+
+
+def test_crypto_faults(qt):
+    """block-ns=1000, hang-dma=2 on both engines"""
+    print('ingenic-aes and ingenic-hash: time and lost runs')
+    key, data = bytes(range(16)), bytes(64)
+    _, st, _ = aes_dma(qt, key, data, 'ecb')
+    check('AES: not done at once', st & 4, 0)
+    qt.cmd('clock_step 5000')
+    check('AES: done after its blocks', qt.readl(AES + 0x04) & 4, 4)
+    for name, base, done in (('AES', AES, 4), ('HASH', HASH, 2)):
+        for run in range(3 if name == 'HASH' else 2):
+            if name == 'AES':
+                aes_dma(qt, key, data, 'ecb')
+            else:
+                qt.writel(HASH + 0x00, 3 << 28 | 1 << 5 | 1)
+                qt.writel(HASH + 0x04, 3)
+                qt.writel(HASH + 0x10, 1)
+                qt.writel(HASH + 0x0C, SCRATCH)
+                qt.writel(HASH + 0x00, 3 << 28 | 1 << 6 | 1 << 5 | 1)
+            qt.cmd('clock_step 10000')
+            lost = run == (1 if name == 'HASH' else 0)
+            check('%s: run %d %s' % (name, run, 'lost' if lost else 'done'),
+                  qt.readl(base + 0x04) & done, 0 if lost else done)
+            qt.writel(base + 0x04, 7)
+            qt.writel(base + 0x00, 3 << 28)
 
 
 def test_hash_cpu(qt, intc=INTC):
@@ -2142,6 +2231,45 @@ def test_ssi(qt, intc=INTC):
     qt.writel(rxc + 0x10, 0)
     qt.writel(PDMA + 0x1004, 0)
     qt.writel(SSI1 + 0x04, 0)
+
+
+def test_ssi_a1_tail(qt):
+    """ingenic_spi.c's receive DMA: 300 frames in bursts of 16, a tail of 12"""
+    print('ingenic-ssi (A1): receive DMA with a tail')
+    n = 300
+    data = bytes((7 * i + 1) & 0xff for i in range(n))
+    src, dst = SCRATCH, SCRATCH + 0x1000
+    dcm8 = (1 << 14) | (1 << 12) | (1 << 8)
+    rxc, txc = PDMA + 0x20 * 6, PDMA + 0x20 * 7
+    qt.writel(PDMA + 0x1000, 1)
+
+    def run(tail):
+        qt.write(src, data)
+        qt.write(dst, bytes(n))
+        qt.writel(SSI1 + 0x04, 0)
+        qt.writel(SSI1 + 0x08, (6 << 3) | (1 << 23) | (2 << 16) | (2 << 8))
+        qt.writel(SSI1 + 0x04, (1 << 15) | (1 << 10) | 0x6)
+        if tail:
+            qt.writel(SSI1 + 0x20, 0x11)
+            qt.writel(SSI1 + 0x28, n | ((n % 16) << 16))
+            qt.writel(SSI1 + 0x24, 0x11)
+        for ch, sa, da, drt, dcm in ((rxc, SSI1, dst, 0x19, dcm8 | 1 << 22),
+                                     (txc, src, SSI1, 0x18, dcm8 | 1 << 23)):
+            qt.writel(ch + 0x00, sa)
+            qt.writel(ch + 0x04, da)
+            qt.writel(ch + 0x08, n)
+            qt.writel(ch + 0x0C, drt)
+            qt.writel(ch + 0x14, dcm)
+            qt.writel(ch + 0x10, (1 << 31) | 1)
+        res = qt.readl(rxc + 0x10) & 8, qt.read(dst, n) == data
+        for ch in (rxc, txc):
+            qt.writel(ch + 0x10, 0)
+        qt.writel(SSI1 + 0x20, 0)
+        qt.writel(SSI1 + 0x04, 0)
+        return res
+
+    check('with the tail count: all 300', run(True), (8, True))
+    check('without it the last frames stay behind', run(False)[1], False)
 
 
 def test_des(qt):
@@ -2792,6 +2920,22 @@ def test_sfc_nand_v2(qt, page):
           page)
     check('OOB from the image', qt.read(SCRATCH + NAND_PAGE, 128),
           bytes(range(128)))
+
+
+def test_sfc_nand_a1(qt, page):
+    """What mainline's SPI NAND core sends: READ ID with a dummy byte and
+    the 1-4-4 cache read; and the ECC bits of the injected pages."""
+    print('A1: READ ID dummies, quad I/O read and injected ECC states')
+    sfc_v1(qt, 0x9F, length=2, dummy=8)
+    check('READ ID after 8 dummy clocks', qt.readl(SFC + 0x1000) & 0xFFFF,
+          0xD1C8)
+    for row, ecc in ((100, 0), (101, 1), (102, 2), (103, 0)):
+        sfc_v1(qt, 0x13, addr=row, alen=3)
+        check('page %d: ECC status' % row, nand_feature(qt, 0xC0) >> 4 & 3,
+              ecc)
+    sfc_v1(qt, 0x13, addr=100, alen=3)
+    sfc_v1(qt, 0xEB, alen=2, length=NAND_PAGE, dma=SCRATCH, dummy=2)
+    check('EB, two dummy clocks', qt.read(SCRATCH, NAND_PAGE), page)
 
 
 # --- small blocks ----------------------------------------------------------
@@ -5049,6 +5193,25 @@ def test_rtc_a1(qt):
     check('RTCSR is read-only', qt.readl(RTC + 0x04) - s0, 2)
 
 
+def test_efuse_a1(qemu):
+    """the fuses as the A1's SPL reads them, directly"""
+    print('ingenic-efuse (A1)')
+    for var, code in (('a1n', 0x1111), ('a1l', 0x3333)):
+        qt = QTest(qemu, 'a1,variant=' + var)
+        check('%s: the chip type at 0x250' % var,
+              qt.readl(EFUSE + 0x250) >> 16, code)
+        check('no DDR parameters', (qt.readl(EFUSE + 0x244),
+                                    qt.readl(EFUSE + 0x248)), (0, 0))
+        n = lambda: qt.qom_get('/machine/efuse', 'ctrl-writes')
+        qt.writel(EFUSE + 0x250, 0xFFFFFFFF)
+        check('the array takes no writes',
+              (qt.readl(EFUSE + 0x250) >> 16, n()), (code, 0))
+        qt.writel(EFUSE + 0x00, 2)
+        check('a program is counted and changes nothing',
+              (qt.readl(EFUSE + 0x250) >> 16, n()), (code, 1))
+        qt.close()
+
+
 def test_ids(qemu):
     print('SoC identification (HARB0 0x2C, CPPSR, EFUSE grade words)')
     want = {'t10': 0x10005003, 't20': 0x12000002, 't21': 0x10021003,
@@ -5496,6 +5659,20 @@ def main():
         test_vde_a1(qt)
         test_aic_a1(qt)
         test_xgmac_a1(qt)
+        test_pwm_a1(qt)
+        test_dtrng_a1(qt)
+        test_aes(qt, CORE_INTC)
+        test_hash(qt, CORE_INTC)
+        qt.close()
+        qt = QTest(a.qemu, 'a1', sum((['-global', 'ingenic-%s.%s' % (d, o)]
+                                      for d in ('aes', 'hash')
+                                      for o in ('block-ns=1000', 'hang-dma=2')),
+                                     []))
+        test_crypto_faults(qt)
+        qt.close()
+        qt = QTest(a.qemu, 'a1', ['-device', 'w25q80,bus=ssi0'])
+        test_ssi(qt, CORE_INTC)
+        test_ssi_a1_tail(qt)
         qt.close()
         qt = QTest(a.qemu, 't30')
         test_dmic(qt, 0x10023000, 0x21, 'T30')
@@ -5634,6 +5811,13 @@ def main():
         test_nand_boot_rom(qt, spl)
         test_sfc_nand_v2(qt, page)
         qt.close()
+        qt = QTest(a.qemu, 'a1,flash-file=%s' % nand,
+                   ['-global', 'gd5f1gq4ub.ecc-corrected=101-102',
+                    '-global', 'gd5f1gq4ub.ecc-fail=102'])
+        test_nand_boot_rom(qt, spl)
+        test_sfc_nand_v2(qt, page)
+        test_sfc_nand_a1(qt, page)
+        qt.close()
         qt = QTest(a.qemu, 't41', ['-drive', 'if=mtd,index=1,format=raw,'
                                    'file=%s' % nand])
         print("T41's second SFC (0x13450000)")
@@ -5648,6 +5832,7 @@ def main():
         os.unlink(nand)
 
         test_ids(a.qemu)
+        test_efuse_a1(a.qemu)
         test_migration(a.qemu, 't31', tmp)
         test_migration(a.qemu, 't31,sensor=gc2053', tmp)
         test_migration(a.qemu, 't31,wifi=atbm6441', tmp)

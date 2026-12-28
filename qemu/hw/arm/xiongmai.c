@@ -339,6 +339,10 @@ static const XmSoCConfig *xm530v200_config(void)
     if (!c.desc) {
         c = xm53x_v2_base("Xiongmai XM530V200 / XM550V200 "
                           "(2x Cortex-A5 stand-in A9, GIC, uMCTL2)");
+        /* as read on an X6E-WEQ (XM535D1) and an X4C-WQ-BL (XM530V200),
+         * OpenIPC/firmware#3377: OTG with HNP and SRP, 11 host channels */
+        c.usb_ghwcfg2 = 0x228ea150;
+        c.usb_ghwcfg4 = 0xd3f08020;
         /* SDIO1 as on XM533 (sdio1_sd.ko of the X2S-WR-BL, wifi_pdn.ko
          * of the X4-WEQ): -drive if=sd,index=1 or wifi-slot=1 */
         c.num_sdhci = 2;
@@ -594,6 +598,9 @@ static const XmSoCConfig *xm535_config(void)
     if (!c.desc) {
         c = xm53x_v2_base("Xiongmai XM535 "
                           "(Cortex-A5 stand-in A9, GIC, uMCTL2)");
+        /* the same core as the XM530V200's, see there */
+        c.usb_ghwcfg2 = 0x228ea150;
+        c.usb_ghwcfg4 = 0xd3f08020;
         /* SDIO1, the X4C-WER-A's Wi-Fi slot (its wifi_pdn.ko) */
         c.num_sdhci = 2;
         c.sdhci_bases[1] = 0x50200000;
@@ -1470,6 +1477,15 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
             continue;
         }
         usb = qdev_new("dwc2-usb");
+        if (c->usb_ghwcfg2) {
+            qdev_prop_set_uint32(usb, "ghwcfg2", c->usb_ghwcfg2);
+            /* NumHstChnl, less one */
+            qdev_prop_set_uint32(usb, "host-channels",
+                                 extract32(c->usb_ghwcfg2, 14, 4) + 1);
+        }
+        if (c->usb_ghwcfg4) {
+            qdev_prop_set_uint32(usb, "ghwcfg4", c->usb_ghwcfg4);
+        }
         object_property_add_const_link(OBJECT(usb), "dma-mr",
                                        OBJECT(sysmem));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(usb), &error_fatal);

@@ -26,7 +26,9 @@
  * or a T40XP from a T40A (ipctool src/hal/ingenic.c) -- SUBSOCTYPE1 at
  * 0x238 on T10..T31, SUBSOCTYPE2 at 0x250 on XBurst2, the code in the
  * upper half.  A word reads both directly at 0x200 + 4 n and through
- * CTRL (index in bits 27:21) and DATA.
+ * CTRL (index in bits 27:21) and DATA.  The A1's SPL reads 0x244, 0x248 and
+ * 0x250 directly.  The read-only "ctrl-writes" property counts writes below
+ * the array, which reading it does not need.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -64,6 +66,7 @@ struct IngenicEfuseState {
     uint32_t ctrl, cfg;
     uint32_t subsoctype1, subsoctype2;
     uint32_t chipid[3];
+    uint32_t ctrl_writes;           /* a reader of the array makes none */
 };
 
 static uint32_t efuse_word(IngenicEfuseState *s, hwaddr off)
@@ -103,6 +106,9 @@ static void ingenic_efuse_write(void *opaque, hwaddr off, uint64_t val,
 {
     IngenicEfuseState *s = opaque;
 
+    if (off < R_FUSES) {
+        s->ctrl_writes++;
+    }
     switch (off) {
     case R_CTRL:
         s->ctrl = val;
@@ -126,7 +132,7 @@ static void ingenic_efuse_reset(DeviceState *dev)
 {
     IngenicEfuseState *s = INGENIC_EFUSE(dev);
 
-    s->ctrl = s->cfg = 0;
+    s->ctrl = s->cfg = s->ctrl_writes = 0;
 }
 
 static void ingenic_efuse_init(Object *obj)
@@ -136,6 +142,8 @@ static void ingenic_efuse_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &ingenic_efuse_ops, s,
                           TYPE_INGENIC_EFUSE, 0x1000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
+    object_property_add_uint32_ptr(obj, "ctrl-writes", &s->ctrl_writes,
+                                   OBJ_PROP_FLAG_READ);
 }
 
 static const VMStateDescription vmstate_ingenic_efuse = {

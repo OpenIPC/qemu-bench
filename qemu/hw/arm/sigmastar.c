@@ -237,6 +237,8 @@ static const ARMCPRegInfo ss_a32_cp_reginfo[] = {
 #define SS_SPI_IFL_TIMER2   103
 #define SS_SPI_IFL_WDT      162
 #define SS_SPI_IFL_VENC     174         /* INT_FIQ_HST_2, the DTS venc's */
+#define SS_SPI_IFL_IPU1     67          /* INT_IRQ_DLA_TOP_1 */
+#define SS_SPI_IFL_CMDQ1    77          /* INT_IRQ_CMDQ1, cmdq4-7 */
 #define SS_SPI_TIMER0       96
 #define SS_SPI_TIMER1       97
 #define SS_SPI_WDT          98
@@ -626,6 +628,29 @@ static const SsSoCConfig ssc034b_soc = {
     .ram_size_default   = 64 * MiB,
     .bond               = 0x00,             /* QFN88 DDR2 512 Mbit */
     SS_IFLIEGEN_COMMON,
+};
+
+/*
+ * The SSC385 family is the same die in SSC034B's QFN88 (bonds from the SDK's
+ * IPL table: 0 and 4 the 64 MiB DDR2, 1 and 5 the 128 MiB DDR3).  The chip
+ * ID byte is an SSC385 camera's; stock cameras of both boot these machines.
+ */
+static const SsSoCConfig ssc385_soc = {
+    .desc               = "SigmaStar SSC385 (ifliegen, 2x Cortex-A7)",
+    .ram_size_default   = 64 * MiB,
+    .bond               = 0x00,             /* QFN88 DDR2 512 Mbit */
+    SS_IFLIEGEN_COMMON,
+    .chip_id            = 0xAC,
+    .default_sensor     = "sc535hai",
+};
+
+static const SsSoCConfig ssc385d_soc = {
+    .desc               = "SigmaStar SSC385D (ifliegen, 2x Cortex-A7)",
+    .ram_size_default   = 128 * MiB,
+    .bond               = 0x01,             /* QFN88 DDR3 1 Gbit */
+    SS_IFLIEGEN_COMMON,
+    .chip_id            = 0xAC,
+    .default_sensor     = "os03a10",
 };
 
 /*
@@ -1897,7 +1922,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     sms->gicv3 = ss_gicv3(c);
     qdev_prop_set_uint16(riu, "gpio-bank", c->gpio_bank);
     qdev_prop_set_uint64(riu, "uuid", sms->uuid);
-    if (c->die == SS_DIE_MERCURY6 || c->die == SS_DIE_INFINITY6C) {
+    if (c->die == SS_DIE_MERCURY6 || c->die == SS_DIE_INFINITY6C ||
+        c->die == SS_DIE_IFLIEGEN) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x101F);
     } else if (c->die == SS_DIE_INFINITY6E) {
         qdev_prop_set_uint16(riu, "uuid-bank", 0x1018);
@@ -2495,6 +2521,70 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F34C800);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_IFL_VENC));
+
+        /* the image engine, the DTS "sgs,infinity-ive": infinity6c's */
+        dev = qdev_new("sstar-ive");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, 0x1F232000);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, 0x1F232200);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_I6C_IVE));
+
+        /* the JPEG encoder, the DTS "sgs,cedric-jpe" */
+        dev = qdev_new("sstar-jpe");
+        qdev_prop_set_bit(dev, "ifado", true);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1232, 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_JPE));
+
+        /* the neural network unit: two cores the CPU drives itself */
+        dev = sysbus_create_varargs("sstar-ifl-ipu", 0x18000000,
+                                    ss_spi(gic, intc, SS_SPI_I6E_IPU),
+                                    ss_spi(gic, intc, SS_SPI_IFL_IPU1), NULL);
+
+        /* the overlay planes of the scaler and of the JPEG encoder */
+        for (n = 0; n < 2; n++) {
+            dev = qdev_new("sstar-gop");
+            qdev_prop_set_uint32(dev, "index", n ? 2 : 0);
+            qdev_prop_set_bit(dev, "ifliegen", true);
+            object_property_set_link(OBJECT(dev), "riu", OBJECT(riu),
+                                     &error_fatal);
+            sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0,
+                            SSTAR_RIU_ADDR(n ? 0x1235 : 0x1281, 0));
+        }
+
+        dev = qdev_new("sstar-bach");
+        qdev_prop_set_uint32(dev, "unit-shift", 4);
+        qdev_prop_set_bit(dev, "rate-sel", true);
+        qdev_prop_set_bit(dev, "ifliegen", true);
+        qdev_prop_set_bit(dev, "playback", true);
+        if (machine->audiodev) {
+            qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+        }
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, SSTAR_RIU_ADDR(0x1502, 0));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_AUDIO));
+
+        /* two groups of four engines, an interrupt and a trigger mux each */
+        dev = qdev_new("sstar-cmdq");
+        qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
+        qdev_prop_set_bit(dev, "mask-hi", true);
+        qdev_prop_set_bit(dev, "end-inclusive", true);
+        qdev_prop_set_bit(dev, "trig-mux", true);
+        qdev_prop_set_bit(dev, "mux-ifl", true);
+        qdev_prop_set_uint32(dev, "irq-split", 4);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        for (n = 0; n < 8; n++) {
+            sysbus_mmio_map(SYS_BUS_DEVICE(dev), n,
+                            SSTAR_RIU_ADDR(n ? 0x1122 + n : 0x1120, 0));
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ss_spi(gic, intc, SS_SPI_CMDQ));
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 1,
+                           ss_spi(gic, intc, SS_SPI_IFL_CMDQ1));
     }
 
     /*
@@ -2612,9 +2702,9 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         dev = qdev_new("sstar-cmdq");
         if (i6c) {
             qdev_prop_set_uint32(dev, "idle-bits", 1u << 11);
-            /* HalCmdqSetIsrMsk: the mask is reg 0x47 */
-            qdev_prop_set_bit(dev, "mask-hi", true);
         }
+        /* HalCmdqSetIsrMsk, Hal_cmdq_SetIsrMsk: the mask is reg 0x47 */
+        qdev_prop_set_bit(dev, "mask-hi", true);
         /* _MHal_cmdq_SetBufInfo: the end is the ring's last 16 bytes */
         qdev_prop_set_bit(dev, "end-inclusive", true);
         qdev_prop_set_bit(dev, "trig-mux", c->die == SS_DIE_IFADO || i6c);
@@ -2960,10 +3050,11 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             object_property_set_bool(OBJECT(dev), "window", true,
                                      &error_fatal);
         }
-        if (c->die == SS_DIE_IFADO) {
+        if (c->die == SS_DIE_IFADO || ifl) {
             DeviceState *pipe = qdev_new("sstar-iford-isp");
             DeviceState *isp = qdev_new("sstar-ifado-isp");
 
+            qdev_prop_set_bit(isp, "ifliegen", ifl);
             qdev_prop_set_bit(pipe, "sensor-window", true);
             qdev_prop_set_bit(pipe, "ae-grid-32", true);
             qdev_prop_set_bit(pipe, "histo-grid", true);
@@ -2984,7 +3075,13 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             sysbus_realize_and_unref(SYS_BUS_DEVICE(isp), &error_fatal);
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 0, SSTAR_RIU_ADDR(0x1302, 0));
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 1, SSTAR_RIU_ADDR(0x1308, 0));
-            sysbus_mmio_map(SYS_BUS_DEVICE(isp), 2, SSTAR_RIU_ADDR(0x1218, 0));
+            if (ifl) {
+                sysbus_mmio_map(SYS_BUS_DEVICE(isp), 9,
+                                SSTAR_RIU_ADDR(0x1210, 0));
+            } else {
+                sysbus_mmio_map(SYS_BUS_DEVICE(isp), 2,
+                                SSTAR_RIU_ADDR(0x1218, 0));
+            }
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 3, SSTAR_RIU_ADDR(0x1358, 0));
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 4, SSTAR_RIU_ADDR(0x130C, 0));
             sysbus_mmio_map(SYS_BUS_DEVICE(isp), 5, SSTAR_RIU_ADDR(0x1368, 0));
@@ -2998,7 +3095,8 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 2,
                                ss_spi(gic, intc, SS_SPI_SC_TOP));
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 3,
-                               ss_spi(gic, intc, SS_SPI_IFADO_ISP_DMA));
+                               ss_spi(gic, intc, ifl ? SS_SPI_IFORD_ISP_DMA :
+                                                       SS_SPI_IFADO_ISP_DMA));
             sysbus_connect_irq(SYS_BUS_DEVICE(isp), 4,
                                ss_spi(gic, intc, SS_SPI_IFADO_CSI));
         }
@@ -3545,6 +3643,8 @@ DEFINE_SS_MACHINE("ssc029a", ssc029a, ssc029a_soc)
 DEFINE_SS_MACHINE("ssc029b", ssc029b, ssc029b_soc)
 DEFINE_SS_MACHINE("ssc034a", ssc034a, ssc034a_soc)
 DEFINE_SS_MACHINE("ssc034b", ssc034b, ssc034b_soc)
+DEFINE_SS_MACHINE("ssc385", ssc385, ssc385_soc)
+DEFINE_SS_MACHINE("ssc385d", ssc385d, ssc385d_soc)
 DEFINE_SS_MACHINE("ssc325", ssc325, ssc325_soc)
 DEFINE_SS_MACHINE("ssc325de", ssc325de, ssc325de_soc)
 DEFINE_SS_MACHINE("ssc327de", ssc327de, ssc327de_soc)

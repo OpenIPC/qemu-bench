@@ -825,6 +825,75 @@ def test_ev300l_dual(qemu, path):
         qt.close()
 
 
+def test_aspen_osd(qemu, path):
+    """The EV300L / AV100 ISP's OSD (OpenIPC/majestic#511), as the vendor
+    ak_isp.ko lays it into the register table: a 4-bit region on the main
+    output, its colours A << 24 | Y << 16 | U << 8 | V, entry 0 clear."""
+    print('aspen: the vendor ISP OSD, blended into the main picture')
+    qt = QTest(qemu, 'ak3918ev300l,flash-file=%s,sensors=sc1346@0x30:19:0'
+               % path, ['-serial', 'null'])
+    w, h = 320, 180
+    table, buf, bm = DDR + 0x100000, DDR + 0x200000, DDR + 0x300000
+
+    def qwrite(a, data):
+        qt.cmd('write 0x%x 0x%x 0x%s' % (a, len(data), data.hex()))
+
+    def qread(a, n):
+        return bytes.fromhex(qt.cmd('read 0x%x 0x%x' % (a, n)).split()[1][2:])
+
+    try:
+        # the output window an init table sets (1280 x 720), then stream on
+        for reg, val in ((0x3208, 0x05), (0x3209, 0x00), (0x320A, 0x02),
+                         (0x320B, 0xD0), (0x0100, 0x01)):
+            i2c3(qt, 0x30, False, reg.to_bytes(2, 'big') + bytes([val]))
+        qt.writel(MIPI_ASPEN + 0x04, 1)
+        qt.writel(MIPI_ASPEN + 0x100, 1)
+        qt.writel(VI_ASPEN + 0x404, 1 << 4)             # main slot 0 armed
+        qt.writel(VI_ASPEN + 0x408, 1 << 29)            # main written
+
+        def frame(region_on, alpha=0xFF):
+            t = bytearray(0x1198)
+            put = lambda off, v: struct.pack_into('<I', t, off, v)
+            put(0x140, (w - 1) | (h - 1) << 16)         # main size
+            put(0xE28 + 25 * 4, buf)                    # slot 0: Y, then UV
+            put(0xE28 + 26 * 4, buf + w * h)
+            put(0xD88 + 4 * 1, alpha << 24 | 200 << 16 | 90 << 8 | 160)
+            # region 0: 16 x 4 at (8, 6), 4 bits a pixel, mode 2 (colour)
+            put(0xDE8, 8 | 6 << 13)
+            put(0xDEC, 23 | 9 << 13 | 2 << 28 |
+                ((2 if region_on else 0) << 30))
+            put(0xDD8, 8 - 1)                           # stride 8 bytes
+            put(0xFF8, bm & 0x3FFFFFFF)                 # as the driver strips it
+            qwrite(table, bytes(t))
+            qt.writel(VI_ASPEN + 0x18, table)
+            qt.writel(VI_ASPEN + 0x1C, 1)               # load the table
+            qt.writel(VI_ASPEN + 0x404, 1 << 4)
+            qt.writel(VI_ASPEN + 0x00, 1 << 20)         # one frame
+            qt.cmd('clock_step 400000000')
+            return qread(buf + 6 * w, w), qread(buf + 5 * w, w), \
+                qread(buf + w * h + 3 * w, w)
+
+        # columns alternate index 1 and index 0 (pixel 2n, the low nibble)
+        qwrite(bm, bytes([0x01] * 8 * 4))
+        off, _, _ = frame(False)
+        check('aspen OSD: mode 0, the picture as it was (8 %d, 9 %d)'
+              % (off[8], off[9]), off[8] != 200, True)
+        row, above, uv = frame(True)
+        want = bytearray(off)
+        for x in range(8, 24, 2):
+            want[x] = 200
+        check('aspen OSD: index 1 at even pixels, index 0 clear',
+              row == bytes(want), True)
+        check('aspen OSD: nothing above the region', above == off or
+              above[8] != 200, True)
+        check('aspen OSD: NV12 chroma from each 2x2 block\'s top-left pixel',
+              (uv[8], uv[9], uv[22], uv[23]), (90, 160, 90, 160))
+        row, _, _ = frame(True, alpha=0)
+        check('aspen OSD: alpha 0 draws nothing', row == off, True)
+    finally:
+        qt.close()
+
+
 def test_ev300l_dual_migration(qemu, tmp, path):
     """The EV300L's five GPIO banks, the moved SC1346 and an I2C message
     held across the snapshot (bit 23) all survive a migration."""
@@ -916,6 +985,10 @@ def test_av100(qemu, tmp):
             qt.writel(SYSCTRL + 0x8C, (1 << 31) | (1 << 21))
             check('%s: eFuse read completes' % machine,
                   qt.readl(SYSCTRL + 0x8C) & (3 << 30), 0)
+            # the AV100's Allegro core: the ID its V1.1.06 library takes
+            # (AL_SchedulerCpu_Create refuses the EV300L's 0xE2BF9BBC)
+            check('%s: Allegro encoder ID at 0x0C' % machine,
+                  qt.readl(VENC_ASPEN + 0x0C), 0x2FB246AF)
         finally:
             qt.close()
 
@@ -1807,6 +1880,7 @@ def main():
     make_image(path300l2, b'AK_H322L')
     test_ev300l_dual(args.qemu, path300l2)
     test_ev300l_dual_migration(args.qemu, tmp, path300l2)
+    test_aspen_osd(args.qemu, path300l2)
     test_sar_inputs(args.qemu, path, path330)
     test_watchdog(args.qemu, path)
     test_watchdog_migration(args.qemu, tmp)

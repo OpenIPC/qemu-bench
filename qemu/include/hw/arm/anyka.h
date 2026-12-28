@@ -71,6 +71,12 @@ typedef struct AkSoCConfig {
      */
     bool        venc_regmode;
     /*
+     * Its ID3 (+0x0C), which AL_SchedulerCpu_Create tells the parts apart
+     * by: 0xE2BF9BBC the EV300L's core, 0x2FB246AF the AV100's; each
+     * library refuses the other's
+     */
+    uint32_t    venc_id3;
+    /*
      * The USB core is a MUSB host (hcd-musb behind ak-usb) on interrupts
      * 18 (core) and 19 (DMA), the DTs' usb@20200000: AV130, EV200
      */

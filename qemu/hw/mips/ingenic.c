@@ -121,6 +121,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 
 #define BOOTROM_BASE    0x1FC00000
 #define BOOTROM_SIZE    0x10000
+#define LOW_RAM_MAX     (256 * MiB)
+#define A1_DDR_BASE     0x20000000  /* all of the A1's DDR, from 0 */
 #define CAR_BASE        0x1F000000  /* the cache lines the ROM locks */
 #define CAR_SIZE        0x8000
 #define ORAM_BASE       0x12600000  /* XBurst2 ORAM: the NNA's, 1 MiB */
@@ -209,7 +211,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define IRQ_HASH        22
 #define IRQ_AES         23
 #define IRQ_DTRNG       34
-#define PWM_BASE        0x13460000  /* T41; the others use TCU channels */
+#define PWM_BASE        0x13460000  /* T41, A1; the others use TCU channels */
 #define AIP_BASE        0x12B00000  /* T41: T, F, P at +0, +0x200, +0x300 */
 #define AIP_ALIAS       0x13090000  /* the same units, as libaip maps them */
 #define IRQ_AIP_T       40
@@ -239,10 +241,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(IngenicMachineState, INGENIC_MACHINE)
 #define A1_HDMI_PHY_BASE 0x10075000
 #define A1_VGA_PHY_BASE 0x10076000
 #define IRQ_A1_VDE      20
+#define IRQ_A1_HDMI     18
 #define A1_AIC1_BASE    0x10021000
 #define A1_CODEC_BASE   0x10022000
 #define IRQ_A1_AIC1     0
 #define IRQ_A1_VC8000D  42
+#define A1_AIP_BASE     0x13090000  /* T41's units and interrupts */
 
 /* the SPL's place in the boot ROM's world (U-Boot isvp_<soc>.h) */
 #define SPL_LOAD        0x80001000
@@ -353,6 +357,7 @@ static const IngenicVariant ingenic_variants[] = {
     { "a1n",   INGENIC_A1,  0x01, 0x1111 },
     { "a1x",   INGENIC_A1,  0x01, 0x2222 },
     { "a1l",   INGENIC_A1,  0x01, 0x3333 },
+    { "a1a",   INGENIC_A1,  0x01, 0x4444 },
     { "a1nt",  INGENIC_A1,  0x01, 0x5555 },
 };
 
@@ -514,6 +519,9 @@ static void ingenic_vpu_create(IngenicMachineState *ims, DeviceState *cpm,
         break;
     case INGENIC_T41:
         ingenic_jpeg_t41(ims, cpm);
+        break;
+    case INGENIC_A1:                /* HELIX's JPEG half; SRBC0 bits 22..20 */
+        ingenic_vpu_one(ims, cpm, 0x13200000, 33, 0, 0x84, 22);
         break;
     default:
         break;                      /* T31, T40: the AVPU does JPEG too */
@@ -786,9 +794,10 @@ static void ingenic_nand_boot(IngenicMachineState *ims)
     }
 
     rom_add_blob_fixed("ingenic.spl", spl, spl_len,
-                       CAR_BASE + (SPL_LOAD & (CAR_SIZE - 1)));
-    bl_gen_jump_kernel(&p, true, SPL_SP, false, 0, false, 0, false, 0,
-                       false, 0, SPL_ENTRY);
+                       CAR_BASE + (SPL_LOAD &
+                                   (ingenic_car_size(ims->info) - 1)));
+    bl_gen_jump_kernel(&p, true, ingenic_spl_sp(ims->info), false, 0, false, 0,
+                       false, 0, false, 0, SPL_ENTRY);
     rom_add_blob_fixed("ingenic.bootrom", rom, (uint8_t *)p - rom,
                        BOOTROM_BASE);
 }
@@ -865,6 +874,12 @@ static char *ingenic_mem_args(uint64_t ram)
 {
     uint64_t os = ram >= 128 * MiB ? ram / 2 : ram * 5 / 8;
 
+    if (ram > LOW_RAM_MAX) {
+        os = 254 * MiB;
+        return g_strdup_printf("mem=%" PRIu64 "M rmem=%" PRIu64 "M@0x%" PRIx64,
+                               os / MiB, (ram - os) / MiB,
+                               (uint64_t)A1_DDR_BASE + os);
+    }
     return g_strdup_printf("mem=%" PRIu64 "M rmem=%" PRIu64 "M@0x%" PRIx64,
                            os / MiB, (ram - os) / MiB, os);
 }
@@ -875,6 +890,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
     const IngenicSocInfo *info = ims->info;
     g_autofree char *cmdline = NULL, *mem = NULL, *rd = NULL;
     const char *append = ms->kernel_cmdline;
+    uint64_t low_ram = MIN(ms->ram_size, LOW_RAM_MAX);
     hwaddr kend, uimage_start, args, initrd = 0;
     int64_t initrd_size = 0;
     uint64_t entry;
@@ -893,7 +909,7 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
             initrd = ROUND_UP(kend, 64 * KiB);
         }
         initrd_size = load_image_targphys(ms->initrd_filename, initrd,
-                                          ms->ram_size - initrd -
+                                          low_ram - initrd -
                                           KERNEL_ARGS_RESERVE, NULL);
         if (initrd_size < 0) {
             error_report("ingenic: cannot load initrd %s",
@@ -931,14 +947,14 @@ static void ingenic_kernel_boot(IngenicMachineState *ims)
         }
         g_free(s);
     }
-    if (initrd && initrd + initrd_size > ms->ram_size * 5 / 8 &&
+    if (initrd && initrd + initrd_size > low_ram * 5 / 8 &&
         ims->auto_mem && !(append && strstr(append, "mem="))) {
         warn_report("ingenic: the initrd ends past mem=; pass a larger "
                     "-m or a mem= that covers 0x%" PRIx64,
                     (uint64_t)(initrd + initrd_size));
     }
 
-    args = ms->ram_size - KERNEL_ARGS_RESERVE;
+    args = low_ram - KERNEL_ARGS_RESERVE;
     if (ms->dtb) {
         int dt_size, len = 0;
         void *fdt = load_device_tree(ms->dtb, &dt_size);
@@ -1180,6 +1196,13 @@ static void ingenic_a1_video(IngenicMachineState *ims)
 {
     SysBusDevice *sbd;
 
+    sbd = SYS_BUS_DEVICE(qdev_new("ingenic-aip"));
+    object_property_add_child(OBJECT(ims), "aip", OBJECT(sbd));
+    sysbus_realize_and_unref(sbd, &error_fatal);
+    sysbus_mmio_map(sbd, 0, A1_AIP_BASE);
+    sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_AIP_T));
+    sysbus_connect_irq(sbd, 1, ingenic_irq(ims, IRQ_AIP_F));
+    sysbus_connect_irq(sbd, 2, ingenic_irq(ims, IRQ_AIP_P));
     sysbus_create_simple("ingenic-vc8000d", A1_VC8000D_BASE,
                          ingenic_irq(ims, IRQ_A1_VC8000D));
     sbd = SYS_BUS_DEVICE(qdev_new("ingenic-vde"));
@@ -1190,6 +1213,7 @@ static void ingenic_a1_video(IngenicMachineState *ims)
     sysbus_mmio_map(sbd, 1, A1_HDMI_PHY_BASE);
     sysbus_mmio_map(sbd, 2, A1_VGA_PHY_BASE);
     sysbus_connect_irq(sbd, 0, ingenic_irq(ims, IRQ_A1_VDE));
+    sysbus_connect_irq(sbd, 1, ingenic_irq(ims, IRQ_A1_HDMI));
 }
 
 static void ingenic_init(MachineState *ms)
@@ -1227,9 +1251,9 @@ static void ingenic_init(MachineState *ms)
         exit(1);
     }
     soc_id = var->soc_id ? var->soc_id : info->soc_id;
-    if (ms->ram_size > 256 * MiB) {
-        error_report("ingenic: at most 256 MiB of RAM fit below the I/O "
-                     "space");
+    if (ms->ram_size > (info->nvr ? 2 * GiB : LOW_RAM_MAX)) {
+        error_report("ingenic: at most %s of RAM",
+                     info->nvr ? "2 GiB" : "256 MiB");
         exit(1);
     }
 
@@ -1285,7 +1309,19 @@ static void ingenic_init(MachineState *ms)
     qemu_register_reset(ingenic_tb_reset, ims->cpu[0]);
     env = &ims->cpu[0]->env;
 
-    memory_region_add_subregion(sysmem, 0, ms->ram);
+    if (info->nvr) {
+        MemoryRegion *low = g_new(MemoryRegion, 1);
+        MemoryRegion *all = g_new(MemoryRegion, 1);
+
+        memory_region_init_alias(low, NULL, "ingenic.ram-low", ms->ram, 0,
+                                 MIN(ms->ram_size, LOW_RAM_MAX));
+        memory_region_add_subregion(sysmem, 0, low);
+        memory_region_init_alias(all, NULL, "ingenic.ram-all", ms->ram, 0,
+                                 ms->ram_size);
+        memory_region_add_subregion(sysmem, A1_DDR_BASE, all);
+    } else {
+        memory_region_add_subregion(sysmem, 0, ms->ram);
+    }
     memory_region_init_rom(rom, NULL, "ingenic.bootrom", BOOTROM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, BOOTROM_BASE, rom);
@@ -1759,6 +1795,7 @@ static void ingenic_init(MachineState *ms)
         }
         dev = ssi[i] = qdev_new("ingenic-ssi");
         qdev_prop_set_string(dev, "bus-name", i ? "ssi1" : "ssi0");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
         sbd = SYS_BUS_DEVICE(dev);
         sysbus_realize_and_unref(sbd, &error_fatal);
         sysbus_mmio_map(sbd, 0, i ? SSI1_BASE : SSI0_BASE);
@@ -1858,9 +1895,10 @@ static void ingenic_init(MachineState *ms)
                                     qdev_get_gpio_in_named(pdma, "drq", 9));
     }
 
-    /* T41's PWM controller: /machine/pwm */
-    if (info->soc == INGENIC_T41) {
+    /* T41's and A1's PWM controller: /machine/pwm */
+    if (info->soc == INGENIC_T41 || info->soc == INGENIC_A1) {
         dev = qdev_new("ingenic-pwm");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
         object_property_add_child(OBJECT(ims), "pwm", OBJECT(dev));
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, PWM_BASE);
@@ -1957,8 +1995,12 @@ static void ingenic_init(MachineState *ms)
         info->soc != INGENIC_T30) {
         sysbus_create_simple("ingenic-hash", HASH_BASE,
                              ingenic_irq(ims, IRQ_HASH));
-        sysbus_create_simple("ingenic-dtrng", DTRNG_BASE,
-                             ingenic_irq(ims, IRQ_DTRNG));
+        dev = qdev_new("ingenic-dtrng");
+        qdev_prop_set_bit(dev, "a1", info->soc == INGENIC_A1);
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+        sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, DTRNG_BASE);
+        sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                           ingenic_irq(ims, IRQ_DTRNG));
         if (info->soc != INGENIC_T21) {
             sysbus_create_simple("ingenic-rsa", RSA_BASE, NULL);
         }
@@ -1974,6 +2016,7 @@ static void ingenic_init(MachineState *ms)
     memory_region_add_subregion(sysmem, USBPHY_BASE, usbphy);
 
     dev = qdev_new("ingenic-efuse");
+    object_property_add_child(OBJECT(ims), "efuse", OBJECT(dev));
     /* the chip ID's first word: the SoC ID, unless -global set one */
     if (!object_property_get_uint(OBJECT(dev), "chipid0", NULL)) {
         qdev_prop_set_uint32(dev, "chipid0", soc_id);
@@ -2091,6 +2134,10 @@ static void ingenic_init(MachineState *ms)
                                         &error_fatal);
                 qdev_realize_and_unref(card, qdev_get_child_bus(dev, "sd-bus"),
                                        &error_fatal);
+                if (i == 0 && info->nvr) {
+                    /* the A1 boards' card detect, PC11, low with a card */
+                    qemu_irq_lower(qdev_get_gpio_in(gpio, 2 * 32 + 11));
+                }
             } else if (i == 1 && ingenic_has_wifi(ims)) {
                 /* the SDIO Wi-Fi chip on MSC1, as on the XBurst1 parts */
                 ingenic_wifi_card(ims, dev);

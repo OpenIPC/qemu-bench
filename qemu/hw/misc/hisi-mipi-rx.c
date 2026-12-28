@@ -5,7 +5,8 @@
  * used by the vendor mipi_rx.ko kernel module on Hi3516EV200/EV300 and
  * Goke GK7205V200/V300/GK7605V100 SoCs.
  *
- * No actual video reception — interrupt status registers always read 0
+ * DV500 models VC0 frame acceptance and size detection for IMX585.
+ * No wire-level CSI-2 decoding. Interrupt status registers read 0
  * (no errors) so the driver's ISR and polling loops see a clean state.
  *
  * Register map (from mipi_rx_reg.h):
@@ -23,6 +24,8 @@
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
 #include "qemu/log.h"
+#include "hw/irq.h"
+#include "hw/qdev-properties.h"
 
 #define TYPE_HISI_MIPI_RX "hisi-mipi-rx"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiMipiRxState, HISI_MIPI_RX)
@@ -74,6 +77,8 @@ struct HisiMipiRxState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq ready[2]; /* full raster, 1080p window */
+    bool dv500;
     uint32_t regs[MIPI_RX_REG_COUNT];
 };
 
@@ -112,6 +117,35 @@ static bool is_int_status_reg(hwaddr offset)
     }
 }
 
+/*
+ * Hi3519DV500 mipi_rx_reg.h, SIP-K585K5 lane wiring. Only support the
+ * four-lane VC0 windows requested by the IMX585 driver. IMGSIZE encodes
+ * dimensions minus one, whereas the detected size holds actual pixels.
+ */
+static bool dv500_rx_ready(HisiMipiRxState *s, bool hd)
+{
+    const uint32_t *r = s->regs;
+    uint32_t size = hd ? ((1080 - 1) << 16 | (1920 - 1)) :
+                         ((2160 - 1) << 16 | (3840 - 1));
+
+    return (r[PHY_MODE_LINK / 4] & 0x3f) == 0x3f &&
+           (r[0x810 / 4] & 1) && (r[0x81c / 4] & 1) &&
+           (r[0x1800 / 4] & 0xffff) == 0x3210 &&
+           (r[MIPI_CTRL_MODE_PIXEL / 4] & 0x1f017) == 1 &&
+           r[0x1210 / 4] == (hd ? 0 : (20u << 16)) &&
+           r[MIPI_IMGSIZE / 4] == size;
+}
+
+static void dv500_rx_frame(void *opaque, int n, int level)
+{
+    HisiMipiRxState *s = opaque;
+
+    if (level && (dv500_rx_ready(s, false) || dv500_rx_ready(s, true))) {
+        s->regs[MIPI_IMGSIZE0_STATIS / 4] =
+            s->regs[MIPI_IMGSIZE / 4] + 0x10001;
+    }
+}
+
 static uint64_t hisi_mipi_rx_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiMipiRxState *s = HISI_MIPI_RX(opaque);
@@ -137,7 +171,20 @@ static void hisi_mipi_rx_write(void *opaque, hwaddr offset,
         return;
     }
 
+    if (s->dv500 && offset == MIPI_IMGSIZE0_STATIS) {
+        return;
+    }
     s->regs[offset / 4] = val;
+    if (s->dv500) {
+        bool full = dv500_rx_ready(s, false);
+        bool hd = dv500_rx_ready(s, true);
+
+        if (!full && !hd) {
+            s->regs[MIPI_IMGSIZE0_STATIS / 4] = 0;
+        }
+        qemu_set_irq(s->ready[0], full);
+        qemu_set_irq(s->ready[1], hd);
+    }
 }
 
 static const MemoryRegionOps hisi_mipi_rx_ops = {
@@ -157,17 +204,26 @@ static void hisi_mipi_rx_init(Object *obj)
                           "hisi-mipi-rx", MIPI_RX_REG_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
+    qdev_init_gpio_out_named(DEVICE(obj), s->ready, "ready", 2);
+    qdev_init_gpio_in_named(DEVICE(obj), dv500_rx_frame, "frame", 1);
 }
 
 static void hisi_mipi_rx_reset(DeviceState *dev)
 {
     HisiMipiRxState *s = HISI_MIPI_RX(dev);
     memset(s->regs, 0, sizeof(s->regs));
+    qemu_set_irq(s->ready[0], 0);
+    qemu_set_irq(s->ready[1], 0);
 }
+
+static const Property hisi_mipi_rx_properties[] = {
+    DEFINE_PROP_BOOL("dv500", HisiMipiRxState, dv500, false),
+};
 
 static void hisi_mipi_rx_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
+    device_class_set_props(dc, hisi_mipi_rx_properties);
     device_class_set_legacy_reset(dc, hisi_mipi_rx_reset);
 }
 
