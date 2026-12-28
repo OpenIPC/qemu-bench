@@ -1,66 +1,46 @@
 #!/usr/bin/env bash
-# WIP: boot a Realtek RTS3903 vendor dump in qemu-bench.
+# Boot a Realtek RTS3903 camera's flash dump to its shell (docs/realtek.md).
 #
-# Prerequisites (NOT satisfied in qemu-bench yet):
-#   - qemu-system-mipsel built with Lexra RLX4181 CPU support
-#   - qemu-bench RTS3903 machine model (hw/mips/realtek-rts.c)
+#   bash qemu-boot/run-rts3903-dump.sh dump.bin [QEMU arguments]
 #
-# This script extracts parts from a 16MB SPI NOR dump and prints
-# the intended QEMU command. It does NOT boot today.
+# dump.bin is a programmer's read (8 MiB, or 16 MiB holding the 8 MiB chip
+# twice) or an ipctool backup.  The guest writes to a copy, which is removed
+# at the end; set KEEP=file to keep it there.
 set -euo pipefail
 
-DUMP="${1:-}"
-if [ -z "$DUMP" ] || [ ! -f "$DUMP" ]; then
-  echo "usage: $0 /path/to/flash16m.bin" >&2
-  exit 2
+if [ $# -lt 1 ] || [ ! -f "$1" ]; then
+    echo "usage: $0 dump.bin [QEMU arguments]" >&2
+    exit 2
+fi
+dump=$1
+shift
+here=$(cd "$(dirname "$0")" && pwd)
+qemu=${QEMU:-$here/../qemu-src/build/qemu-system-mipsel}
+flash=${KEEP:-}
+if [ -z "$flash" ]; then
+    flash=$(mktemp)
+    trap 'rm -f "$flash"' EXIT
 fi
 
-WORK="${WORK:-$(pwd)/rts3903-dump}"
-mkdir -p "$WORK"
+python3 -I - "$dump" "$flash" <<'PY'
+import struct
+import sys
 
-python3 - "$DUMP" "$WORK" <<'PY'
-import sys, os, struct
-d=open(sys.argv[1],'rb').read()
-out=sys.argv[2]
-names=['boot','conf','kernel','rom','rootfs','ipc','conf.bak']
-parts={}
-if d.startswith(b'---'):
-    # ipctool backup format: YAML + NUL + [u32le size + bytes]...
-    nul=d.find(b'\x00')
-    pos=nul+1
-    for name in names:
-        if pos+4 > len(d): break
-        ln=struct.unpack('<I', d[pos:pos+4])[0]; pos+=4
-        parts[name]=d[pos:pos+ln]; pos+=ln
-        print(name, 'len', ln, '(ipctool-backup)')
-else:
-    layout=[
-        ('boot',    0x000000, 0x040000),
-        ('conf',    0x040000, 0x010000),
-        ('kernel',  0x050000, 0x1B0000),
-        ('rom',     0x200000, 0x100000),
-        ('rootfs',  0x300000, 0x200000),
-        ('ipc',     0x500000, 0x2F0000),
-        ('conf_bak',0x7F0000, 0x010000),
-    ]
-    for name,off,sz in layout:
-        parts[name]=d[off:off+sz]
-        print(name, hex(off), hex(sz), '(raw)')
-for name,blob in parts.items():
-    open(os.path.join(out,name+'.bin'),'wb').write(blob)
-k=parts.get('kernel',b'')
-if k:
-    open(os.path.join(out,'kernel.uimage'),'wb').write(k)
-    open(os.path.join(out,'kernel.payload'),'wb').write(k[64:])
-    print('kernel payload bytes', max(0,len(k)-64))
+MIB = 1 << 20
+d = open(sys.argv[1], 'rb').read()
+if d.startswith(b'---'):                # ipctool: YAML, NUL, partitions
+    # the last MTD partition, "all", is the whole chip again
+    pos, flat = d.index(b'\0') + 1, b''
+    while pos + 4 <= len(d) and len(flat) < 8 * MIB:
+        n = struct.unpack_from('<I', d, pos)[0]
+        flat += d[pos + 4:pos + 4 + n]
+        pos += 4 + n
+    d = flat
+elif len(d) == 16 * MIB and d[:8 * MIB] == d[8 * MIB:]:
+    d = d[:8 * MIB]
+if len(d) not in (8 * MIB, 16 * MIB):
+    sys.exit('not a whole 8 or 16 MiB flash image: %d bytes' % len(d))
+open(sys.argv[2], 'wb').write(d)
 PY
 
-echo
-echo "Intended command (once rts3903 machine + RLX4181 CPU exist):"
-cat <<CMD
-qemu-src/build/qemu-system-mipsel -M rts3903 -m 64M -nographic \\
-  -kernel $WORK/kernel.uimage \\
-  -drive if=mtd,file=$DUMP,format=raw \\
-  -append "console=ttyS1,115200 rts-quadspi.channels=dual mtdparts=m25p80:256k(boot),64k(conf),1728k(kernel),1M(rom),2M(rootfs),3008k(ipc),64k(conf.bak),-@0(all) root=/dev/mtdblock4 ro rootfstype=squashfs" \\
-  -serial mon:stdio
-CMD
+"$qemu" -M rts3903,flash-file="$flash" -nographic -nic user "$@"

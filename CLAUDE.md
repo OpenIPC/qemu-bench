@@ -19,7 +19,7 @@ scripts, and docs.
 HiSilicon entries to upstream `Kconfig`/`meson.build` files, patches
 `hw/sd/sd.c` for 1.8 V signalling, applies `qemu/patches/*.patch`, then
 configures `--target-list=arm-softmmu,aarch64-softmmu,mipsel-softmmu` and runs
-ninja (mipsel for the Ingenic family).
+ninja (mipsel for the Ingenic and Realtek families).
 
 ```bash
 bash qemu/setup.sh          # bootstrap AND incremental rebuild — re-run after every edit
@@ -105,7 +105,8 @@ python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-
                                            # JX-F37; test-ak-allegro.py, the EV300's Allegro
                                            # encoder as libakv drives it), test-sigmastar.py,
                                            # test-ambarella.py,
-                                           # test-ingenic.py (qemu-system-mipsel)
+                                           # test-ingenic.py, test-realtek-rts.py
+                                           # (qemu-system-mipsel)
 ```
 
 Full-boot tests need firmware, in one of two shapes.
@@ -417,7 +418,7 @@ sensor's exposure. A flash boot leaves the NOR's GPIO select an output, as the
 ROM does; the loader only writes its data bit.
 
 Ingenic T10/T20/T21/T23/T30/T31/T40/T41 (`hw/mips/ingenic.c`,
-`docs/ingenic.md`) are the one MIPS family, in `qemu-system-mipsel`, one
+`docs/ingenic.md`) are the main MIPS family, in `qemu-system-mipsel`, one
 table entry per SoC, devices `hw/*/ingenic-*.c` under INGENIC (Kconfig in
 `hw/mips`). QEMU's XBurstR1/R2 do not run these kernels: patch 0015 adds
 `XBurst1` (FPU, 32 TLB entries, Config7.WII because the kernel idles in
@@ -440,6 +441,15 @@ second core starts powered off and the CCU starts it at RER.
 OpenIPC publishes U-Boot and kernel/rootfs but no full image;
 `qemu-boot/test-ingenic-boot.sh --mode flash` lays them out and boots
 them, `--mode kernel` uses `-kernel` with the root on the NOR.
+
+Realtek RTS3903 (`hw/mips/realtek-rts.c`, `docs/realtek.md`) is the second
+MIPS family: a Lexra Taroko core (patch 0039) whose TLB, Status and
+interrupt lines 8-15 are not MIPS32's, and whose programs use Lexra
+instructions (`mflxc0`, `mazl`, Radiax). Its devices are the `rts-*` files
+under REALTEK_RTS, plus `fh-ahb-dmac` and `dw-i2c`. A NOR dump boots through
+its own U-Boot in place at 0x1FC00000. `rts-sysctl` must reset to the clocks
+U-Boot leaves: the kernel takes its timer rate from them. There is no video,
+so the vendor application stops feeding the watchdog and the camera resets.
 
 Grain Media GM8135S/GM8136/GM8136S (`hw/arm/grainmedia.c`,
 `docs/grainmedia.md`) put an FA626TE -- QEMU's arm926 with MIDR

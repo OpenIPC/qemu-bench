@@ -20,7 +20,8 @@ desk. Vendor families covered:
 - **Grain Media** GM8126, GM8135S, GM8136, GM8136S, GM8138S
 - **Ambarella** S3L
 - **Ingenic** T10, T20, T21, T23, T30, T31 (XBurst1), T40, T41 (XBurst2) and
-  the A1 NVR (XBurst2) — the one MIPS family
+  the A1 NVR (XBurst2) — MIPS
+- **Realtek** RTS3903 (Lexra Taroko) — MIPS
 
 The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
@@ -28,9 +29,9 @@ GitHub redirects the old URL.
 Builds three QEMU targets:
 - `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 2 Molchip (2x Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
-- `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
+- `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core) + 1 Realtek RTS3903 (Lexra)
 
-## Supported Machines (151 total)
+## Supported Machines (152 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -588,6 +589,18 @@ blocks, with two XGMACs, SATA, a VC8000D decoder and the VDE display. A
 stock NVR's NOR boots to the vendor application's GUI, web UI and a
 formatted disk ([docs/ingenic.md](docs/ingenic.md#a1-nvr-a1)).
 
+### Realtek RTS3903 (`qemu-system-mipsel`)
+
+| Machine | CPU | IRQ | Kernel | Boot tested |
+|---------|-----|-----|--------|-------------|
+| `rts3903` | Lexra Taroko (rx5281), 64 MB | CPU lines + LOPI | 3.10.27 vendor (camera dump) | yes |
+
+In `hw/mips/realtek-rts.c`; the Lexra core is `qemu/patches/0039`. A
+camera's NOR image boots through its own U-Boot to a shell, with Ethernet,
+SD, USB host, I2C, GPIO, RTC and the watchdog
+(`qemu-boot/run-rts3903-dump.sh dump.bin`). There is no video: the ISP and
+the encoders are not modelled. See [docs/realtek.md](docs/realtek.md).
+
 ### Novatek NT9856x family (`qemu-system-arm`)
 
 | Machine | CPU | IRQ | Kernel | Boot tested |
@@ -1052,6 +1065,14 @@ qemu/
 ├── hw/misc/ingenic-hash.c       # MD5 / SHA-1 / SHA-2 by DMA
 ├── hw/misc/ingenic-rsa.c        # RSA-1024/2048 modular exponentiation
 ├── hw/misc/ingenic-dtrng.c      # true random number generator
+├── hw/mips/realtek-rts.c        # Realtek RTS3903 machine: flash boot, bootm
+├── hw/misc/rts-sysctl.c         # clocks, PLLs, watchdog, chip ID
+├── hw/misc/rts-ddrc.c           # DDR controller / PHY: the DDR init polls
+├── hw/misc/rts-xb2.c            # PWM, SAR ADC, RTC and their interrupts
+├── hw/gpio/rts-gpio.c           # GPIO, pin control
+├── hw/ssi/rts-qspi.c            # quad SPI flash controller
+├── hw/sd/rts-sdhc.c             # SD host (Realtek card-reader core)
+├── hw/net/rts-r8168.c           # RTL8168-type Ethernet
 ├── hw/misc/gm-pmu.c             # FTPMU010: chip ID, strap, PLLs -> PCLK, FCS interrupt
 ├── hw/misc/gm-ddrc.c            # FTDDRC010: init done, DRAM size code
 ├── hw/intc/gm-intc.c            # FTINTC030 interrupt controller (per-CPU targets)
@@ -1171,6 +1192,7 @@ qemu-boot/
 ├── test-grainmedia-boot.sh      # Grain Media OpenIPC kernel: login, DHCP, JFFS2 written back
 ├── test-grainmedia-rtsp.sh      # Grain Media camera dump from flash: its RTSP H.264 decodes
 ├── test-ingenic-boot.sh         # Ingenic OpenIPC: -kernel or SPL+U-Boot from flash; login, DHCP, JFFS2
+├── run-rts3903-dump.sh          # Realtek RTS3903 camera dump, on a copy, to its shell
 ├── test-novatek-boot.sh         # NT9856x kernel to a PID-1 check script: NOR r/w, DHCP+HTTP, reboot
 ├── test-novatek-uboot.sh        # NT9856x vendor U-Boot: stop autoboot, dhcp, tftp, ping, SD card
 ├── build-novatek-test-kernel.sh # OpenIPC nt9856x kernel + EHCI/usb-storage/PWM/crypto, for the tests below
@@ -1210,6 +1232,7 @@ docs/
 ├── ambarella.md                 # Ambarella S3L: map, what it proves and what it does not
 ├── grainmedia.md                # Grain Media GM813x: map, nsboot boot chain, video, audio, MJPEG
 ├── ingenic.md                   # Ingenic T-series: map, CPUs, mask ROM and cache-as-RAM, devices
+├── realtek.md                   # RTS3903: Lexra core, map, boot, what is not modelled
 ├── sigmastar.md                 # SigmaStar/MStar infinity2m/infinity3: RIU banks, boot chain
 ├── novatek.md                   # NT9856x, NT9852x, NT9853x, NT9832x, NT98332, NT98633: DT, loader stand-in, media
 ├── ive-registers.md             # IVE register map (from live EV300 capture)
