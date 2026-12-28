@@ -22,7 +22,8 @@ Press Enter at `Please press Enter to activate this console`. That is about
 | `-kernel uImage` | skips U-Boot; `-append` replaces the default `bootargs` |
 | `-drive if=sd,format=raw,file=card.img` | an SD card |
 | `-device usb-storage,drive=...,port=1` | a USB device on the one host port |
-| `sensor=NAME` | an image sensor from the catalogue on the I2C bus |
+| `sensor=NAME` | the sensor the ISP reports, `sc1245` by default; `none` for no sensor |
+| `audiodev=ID` | where playback goes |
 
 A 16 MiB programmer's read of an 8 MiB chip holds the chip twice: cut it to
 the first half. An ipctool backup has to be flattened (each partition is a
@@ -36,15 +37,15 @@ and `bootm`; every partition mounted, JFFS2 written and kept over a reboot;
 `reboot`, through the watchdog; Ethernet with DHCP; an SD card written and
 read; a USB stick enumerated at high speed.
 
-**The camera itself is not modelled**: ISP, MIPI, H.264 (a Hantro H1,
-`hx280enc`), JPEG and OSD. Their drivers load and report no hardware. The
-vendor application starts, fails to load the ISP firmware, stops feeding the
-watchdog, and the camera resets about 20 s into each boot. Neither are the
-audio codec and I2S, the crypto engine and the USB device port. `-d unimp`
-lists every access to a block with no model.
+The vendor application runs as on the camera and feeds the watchdog. It
+finds an SC1245, starts four ISP streams, draws its clock into the picture and
+serves H.264 High 1280x720 with PCMA sound over RTSP. See
+[Video and sound](#video-and-sound).
 
-The board's SC1245 is not in the sensor catalogue: its chip ID is still to
-be confirmed.
+Not modelled: the USB device port (`0x18200000`, a DesignWare OTG core; the
+stock kernel has no driver for it, and QEMU's dwc2 is a host only) and the
+MIPI receiver as a block of its own. `-d unimp` lists every access to a block
+with no model.
 
 `qemu/tests/test-realtek-rts.py` checks the devices and the CPU without any
 firmware, and is what CI runs. No OpenIPC release exists for this chip, and a
@@ -57,7 +58,7 @@ vendor dump cannot be published, so CI does not boot one.
 a MIPS core in ways the kernel and every program depend on:
 
 - **TLB and Status.** EntryLo and the KU/IE stack in Status[5:0] have the
-  R3000 layout. The exception base is EBase, the general vector at +0x80.
+  R3000 layout, the page frame in EntryLo[31:12]. The exception base is EBase, the general vector at +0x80.
 - **LOPI.** Interrupts 8 to 15 are eight lines of Lexra's own, with their
   masks and vectors in LXC0 registers (`mflxc0` / `mtlxc0`). The CP0 timer is
   the last one. Count runs at the CPU clock, not half of it.
@@ -72,6 +73,47 @@ a MIPS core in ways the kernel and every program depend on:
   modelled; the others are logged. The arithmetic follows published
   descriptions of the instructions and was not compared with a chip.
 
+## Video and sound
+
+```bash
+bash qemu-boot/run-rts3903-dump.sh dump.bin -nic user,restrict=on,hostfwd=tcp::5554-:554
+# then rtsp://127.0.0.1:5554/onvif1
+```
+
+Keep `restrict=on`, or cut the network some other way: a stock application
+calls its vendor's cloud with the camera's identity. The camera sends RTP over
+UDP only, which SLIRP cannot deliver with `restrict=on`; use a TAP bridge
+without a route out, or take the packets from `-object filter-dump`. An image
+with the owner's settings asks for the owner's password; erase the partitions
+`conf`, `rom` and `conf.bak` (to `0xff`) in a copy for a camera out of its box.
+
+- **ISP** (`rts-isp`). The 8051 in the ISP is not executed: the model answers
+  its mailbox, whatever firmware the driver loads. Commands are done 100 us
+  after the write that starts them, because the driver arms its completion
+  after that write. A stream's reset keeps the buffers queued before it, which
+  the driver never queues again. Frames are `/machine/scene` (`hisi-scene`,
+  as on the [HiSilicon machines](hisilicon-digital-twin.md)) through an
+  exposure and white balance of the model's own. The settings the application
+  writes are kept and read back but do not change the picture. The sensor sits
+  behind the ISP's own I2C master; `sensor=` is the one its firmware reports.
+- **OSD2** (`rts-osd2`). The driver only starts it; the commands were worked
+  out from the application. The camera's 1 bpp clock comes out right. The
+  component order of the colour formats has not been seen in use.
+- **H.264** is a Hantro H1, `xm-h1` as in Xiongmai's parts. The vendor's
+  library waits for a job only on the builds `0x48314810` and `0x48317011`, so
+  the chip has one of the two; which one is not known, the model says the
+  first. The library writes the SPS and PPS into a buffer of their own, so the
+  model takes what its slice headers need from the registers. Pictures
+  between IDRs are coded as I slices too, never as differences.
+- **JPEG** (`rts-jpgenc`): whole files, 4:2:0 and 4:2:2. No rotation, restart
+  markers or rate control.
+- **Audio** (`rts-audio`): capture is a 1 kHz tone (`-global
+  rts-audio.tone-hz=`), playback goes to `-machine audiodev=`. The
+  application's noise suppression removes the tone, so its RTSP track is
+  close to silent; the samples it reads from ALSA are right.
+- **Cipher engine** (`rts-crypto`): AES, and DES / 3DES where QEMU was built
+  with a crypto library, in ECB, CBC, CTS and CTR.
+
 ## Map
 
 From the vendor kernel's `arch/rlx/bsp/bspchip.h`. IRQ 0-7 are the CPU's
@@ -82,13 +124,15 @@ interrupt lines, 8-15 LOPI 0-7.
 | `0x18010000`, `0x18080000` | | DDR controller, PHY | `rts-ddrc`: the status U-Boot waits for |
 | `0x18020000` | 4 | DW_ahb_dmac | `fh-ahb-dmac` (U-Boot copies the kernel with it) |
 | `0x18030000` | 5 | quad SPI flash controller | `rts-qspi` |
-| `0x18040000` | 13 | ISP | – |
-| `0x18060000` | 12 | H.264 encoder | – |
+| `0x18040000` | 13 | ISP | `rts-isp`: its MCU's mailbox, four NV12 streams |
+| `0x1805C000`, `0x1805E000` | 13 | OSD2, JPEG encoder | `rts-osd2`, `rts-jpgenc` |
+| `0x18060000` | 12 | H.264 encoder (Hantro H1) | `xm-h1` |
 | `0x18100000`, `0x18180000` | 11 | EHCI, OHCI (one port) | QEMU's |
 | `0x18300000` | 9 | SD host, a Realtek card-reader core | `rts-sdhc` |
 | `0x18400000` | 10 | RTL8168-type Ethernet | `rts-r8168` |
-| `0x18500000` | 14 | audio | – |
-| `0x18600000` | 8 | crypto | – |
+| `0x18200000` | 7 | USB device port (DWC OTG) | – |
+| `0x18500000` | 14 | audio DMA, codec, I2S | `rts-audio` |
+| `0x18600000` | 8 | AES / DES / 3DES | `rts-crypto` |
 | `0x18800000` | 6 | GPIO, pin control | `rts-gpio` |
 | `0x18810000` + n × `0x100` | 6 | 3 × 16550; the console is the second | `serial-mm` |
 | `0x18820000`, `0x18840000`, `0x18850000`, `0x18870000` | 6 | PWM, SAR ADC, RTC, their interrupts | `rts-xb2` |

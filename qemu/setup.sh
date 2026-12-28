@@ -2137,9 +2137,13 @@ if ! grep -q "'realtek-rts.c'" "$QEMU_DIR/hw/mips/meson.build" 2>/dev/null; then
         >> "$QEMU_DIR/hw/mips/meson.build"
     echo "  hw/mips/meson.build: added realtek-rts.c"
 fi
+# its H.264 encoder is the Hantro H1 that Xiongmai's parts carry; the slice
+# and JPEG coders and the scene are the shared ones
 for f in gpio/rts-gpio misc/rts-ddrc misc/rts-sysctl misc/rts-xb2 net/rts-r8168 \
-         sd/rts-sdhc ssi/rts-qspi dma/fh-ahb-dmac i2c/dw-i2c; do
-    # the last two are listed already, for other families: match the line
+         sd/rts-sdhc ssi/rts-qspi misc/rts-isp misc/rts-jpgenc misc/rts-osd2 \
+         misc/rts-crypto misc/rts-audio misc/xm-h1 misc/hantro-h264 \
+         misc/jpeg-enc misc/hisi-scene dma/fh-ahb-dmac i2c/dw-i2c; do
+    # from xm-h1 on they are listed already, for other families: match the line
     if ! grep -q "REALTEK_RTS.*'${f##*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_REALTEK_RTS', if_true: files('${f##*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"

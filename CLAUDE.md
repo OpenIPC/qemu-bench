@@ -448,8 +448,13 @@ interrupt lines 8-15 are not MIPS32's, and whose programs use Lexra
 instructions (`mflxc0`, `mazl`, Radiax). Its devices are the `rts-*` files
 under REALTEK_RTS, plus `fh-ahb-dmac` and `dw-i2c`. A NOR dump boots through
 its own U-Boot in place at 0x1FC00000. `rts-sysctl` must reset to the clocks
-U-Boot leaves: the kernel takes its timer rate from them. There is no video,
-so the vendor application stops feeding the watchdog and the camera resets.
+U-Boot leaves: the kernel takes its timer rate from them. The ISP is modelled
+at its 8051's mailbox (`rts-isp`), never running the firmware; the stock
+application streams H.264 over RTSP. Completions come from timers, not from
+inside the start write: the ISP driver and the encoder library both arm their
+wait after it. H.264 is `xm-h1` with `id=0x48314810` (the library does not
+wait for a job on other builds), `mb-ns` for the encode time, and slice
+headers from its registers, since no SPS/PPS precede the output.
 
 Grain Media GM8135S/GM8136/GM8136S (`hw/arm/grainmedia.c`,
 `docs/grainmedia.md`) put an FA626TE -- QEMU's arm926 with MIDR

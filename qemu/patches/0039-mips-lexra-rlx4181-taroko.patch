@@ -637,7 +637,23 @@ diff --git a/target/mips/tcg/meson.build b/target/mips/tcg/meson.build
 diff --git a/target/mips/tcg/system/cp0_helper.c b/target/mips/tcg/system/cp0_helper.c
 --- a/target/mips/tcg/system/cp0_helper.c
 +++ b/target/mips/tcg/system/cp0_helper.c
-@@ -1072,7 +1072,12 @@
+@@ -647,6 +647,15 @@
+ 
+ void helper_mtc0_entrylo0(CPUMIPSState *env, target_ulong arg1)
+ {
++    if (env->insn_flags & INSN_RLX4181) {
++        /*
++         * R3000-style: the page frame is at [31:12], not [29:6], so the
++         * mask below would take physical address bits 26 and up from it --
++         * all of the peripherals' in a user mapping.
++         */
++        env->CP0_EntryLo0 = arg1 & 0xffffff00;
++        return;
++    }
+     /* 1k pages not implemented */
+     target_ulong rxi = arg1 & (env->CP0_PageGrain & (3u << CP0PG_XIE));
+     env->CP0_EntryLo0 = (arg1 & MTC0_ENTRYLO_MASK(env))
+@@ -1072,7 +1081,12 @@
  void helper_mtc0_entryhi(CPUMIPSState *env, target_ulong arg1)
  {
      target_ulong old, val, mask;

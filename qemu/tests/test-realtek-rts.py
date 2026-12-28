@@ -11,10 +11,15 @@ Under qtest, this script playing U-Boot and the kernel's drivers:
   - fh-ahb-dmac: U-Boot's memory copy
   - rts-gpio, rts-xb2 (ADC, RTC), rts-r8168 (chip version, MAC address)
   - rts-sdhc: register access, a command list, a block written and read
+  - rts-isp: the MCU's start and commands, frames of the scene in memory
+  - rts-osd2: every pixel format blended; rts-jpgenc: a file Pillow decodes
+  - xm-h1: a picture without headers in front of it, which ffmpeg decodes
+  - rts-crypto: known answers; rts-audio: the tone, the pointers, the rate
 
 Under TCG, a hand-assembled kernel run from a uImage: the bootm hand-over,
 and the Lexra instructions the camera's programs use -- mazl, mflxc0 of
-UserLocal, mthc1, Radiax arithmetic, twin loads and the hardware loop.
+UserLocal, mthc1, a TLB entry's page frame, Radiax arithmetic, twin loads
+and the hardware loop.
 
     python3 qemu/tests/test-realtek-rts.py [--qemu PATH]
 """
@@ -27,6 +32,8 @@ from qtest_harness import QTest  # noqa: E402
 DDRC, DMAC, QSPI, DDRPHY = 0x18010000, 0x18020000, 0x18030000, 0x18080000
 SD, ETH, GPIO, ADC = 0x18300000, 0x18400000, 0x18800000, 0x18840000
 RTC, SYS, XIP = 0x18850000, 0x18860000, 0x1fc00000
+ISP, OSD, JPG, H1 = 0x18040000, 0x1805c000, 0x1805e000, 0x18060000
+AUDIO, CIPHER = 0x18500000, 0x18600000
 MIB = 1 << 20
 fails = 0
 
@@ -218,6 +225,324 @@ def devices(qemu, tmp):
           'sdhc: written through to the card image')
 
 
+# --- the media blocks --------------------------------------------------------
+
+def isp_cmd(q, code, index=0, length=0, param=0, addr=0):
+    """A mailbox command as rtscam_soc_exec_command() sends it."""
+    q.writel(ISP + 0x44, param << 16 | addr)
+    q.writel(ISP + 0x40, code << 16 | index << 8 | length)
+    busy = q.readl(ISP + 0x48) >> 31
+    q.cmd('clock_step 1000000')
+    st = q.readl(ISP + 0x48)
+    check(busy == 1 and not st >> 30 and q.readl(ISP + 0x508) & 1,
+          'isp: command 0x%03x is done after a while' % code)
+    q.writel(ISP + 0x508, 1)
+    return b''.join(struct.pack('<I', q.readl(ISP + 0x1100 + i))
+                    for i in range(0, length, 4))[:length]
+
+
+def isp(q):
+    w, h = 1280, 720
+    q.writel(ISP + 0x500, 0xffffffff)
+    q.writel(ISP + 0x504, 0xffffffff)
+    q.writel(ISP + 0x404, 1)                            # stop the MCU
+    equal(q.readl(ISP + 0x404) & 2, 2, 'isp: the MCU stops for its firmware')
+    q.writel(ISP + 0x404, 4)
+    q.cmd('clock_step 50000000')
+    equal(q.readl(ISP + 0x48) >> 30, 0, 'isp: the firmware is up')
+    q.writel(ISP + 0x508, 0xffffffff)
+    equal(isp_cmd(q, 0x18e, length=8).split(b'\0')[0].lower(), b'sc1245',
+          'isp: the sensor its firmware names')
+    # rtscam_soc_submit_buffer(), then the reset, as the driver starts
+    q.writel(ISP + 0x260, 2)
+    for i, at in enumerate((0x1000000, 0x1200000)):
+        q.writel(ISP + 0x100 + 4 * i, at)
+        q.writel(ISP + 0x180 + 4 * i, at + w * h)
+        q.writel(ISP + 0x2a4, 0xc << 4 * i)
+    q.writel(ISP + 0x264, 1)
+    q.writel(ISP + 0x264, 0x100)
+    isp_cmd(q, 0x202, 0, 0, w, h)
+    q.cmd('clock_step 200000000')
+    equal(q.readl(ISP + 0x2a4) & 0x88, 0x88,
+          'isp: both buffers queued before the reset are filled')
+    equal(q.readl(ISP + 0x50c) & 8, 8, 'isp: stream 0 raises its frame flag')
+    y = q.read(0x1000000 + w * 360, w)
+    bars = [y[w * (2 * i + 1) // 16] for i in range(8)]
+    check(all(a > b for a, b in zip(bars, bars[1:])),
+          'isp: the scene, eight grey bars %s' % bars)
+    c = q.read(0x1000000 + w * h + w * 180, w)
+    check(all(abs(v - 128) < 12 for v in c), 'isp: grey chroma')
+    isp_cmd(q, 0x203)                                   # stop
+    q.writel(ISP + 0x2a4, 0xcc)
+    q.cmd('clock_step 200000000')
+    equal(q.readl(ISP + 0x2a4) & 0x88, 0, 'isp: a stopped stream is still')
+
+
+def osd2(q):
+    w, h, luma, chroma = 64, 16, 0x1400000, 0x1410000
+    # a matrix whose rows are R, B and G alone: 1.0 is out of ten bits' reach
+    for i, v in enumerate((256, 0, 0, 0, 0, 256, 0, 256, 0)):
+        q.writel(OSD + 0x0c + 4 * i, v)
+    table = bytearray(194)
+    for at, bits in ((0, 5), (32, 5), (64, 5), (96, 1), (104, 4), (120, 4),
+                     (136, 4), (152, 4), (168, 2), (172, 2), (176, 2),
+                     (180, 2), (184, 1), (186, 1), (188, 1), (190, 1),
+                     (192, 1)):
+        for i in range(1 << bits):
+            table[at + i] = i * 255 // ((1 << bits) - 1)
+    q.write(0x1420000, bytes(table))
+
+    def blend(fmt, pixels, bw, colour=0):
+        q.write(luma, b'\x20' * (w * h))
+        q.write(chroma, b'\x80' * (w * h // 2))
+        q.write(0x1421000, pixels)
+        base = 0x1422000
+        cmds = [(0x00090000, w, h, luma, chroma, 0, 0, base + 32),
+                (0x01090000, 0x1420000, 0, 0, 0, 0, 0, base + 64),
+                (0x02030000, 8 << 16 | 2, bw << 16 | 1, 0x1421000,
+                 2 << 8 | fmt, colour, 0, 0)]
+        q.write(base, b''.join(struct.pack('<8I', *c) for c in cmds))
+        q.writel(OSD + 0x40, 0xffffffff)
+        q.writel(OSD + 0x04, base)
+        q.writel(OSD, 1)
+        busy = not q.readl(OSD + 0x38) & 1
+        q.cmd('clock_step 1000000')
+        check(busy and q.readl(OSD + 0x38) & 1 and
+              q.readl(OSD + 0x40) == 3, 'osd2: format %d, the list ends' % fmt)
+        return q.read(luma + 2 * w + 8, bw), q.read(luma + 2 * w, 8)
+
+    red = lambda v: min(v + 16, 255)                    # noqa: E731
+    y, left = blend(0, b'\xa0', 8, 0x00800000)
+    equal(y, bytes([red(128), 32, red(128)] + [32] * 5),
+          'osd2: 1 bpp, the first pixel at the top bit')
+    equal(left, b'\x20' * 8, 'osd2: the picture beside it untouched')
+    # opaque red, then transparent, in each format's ARGB
+    for fmt, px in ((1, b'\xc4'), (2, b'\xf0\x30'),
+                    (3, struct.pack('<2H', 0xfc00, 0x7c00)),
+                    (4, struct.pack('<2H', 0xff00, 0x0f00)),
+                    (5, struct.pack('<2I', 0xffff0000, 0x00ff0000))):
+        y, _ = blend(fmt, px, 2)
+        equal(y, bytes([255, 32]), 'osd2: format %d, opaque and clear' % fmt)
+    y, _ = blend(5, struct.pack('<I', 0x80600000), 1)
+    check(abs(y[0] - (32 * 127 + (0x60 + 16) * 128) // 255) <= 1,
+          'osd2: half alpha mixes')
+
+
+def picture(w, h):
+    """NV12: a ramp and two flat colours"""
+    y = bytes(min(16 + x * 200 // w + r, 235) for r in range(h)
+              for x in range(w))
+    uv = b''.join(b'\x60\xa0' * (w // 4) + b'\xa0\x60' * (w // 4)
+                  for _ in range(h // 2))
+    return y, uv
+
+
+def jpgenc(q):
+    w, h, src, out = 64, 48, 0x1500000, 0x1510000
+    y, uv = picture(w, h)
+    q.write(src, y + uv)
+    q.writel(JPG + 0x1c, 2)
+    for i in range(128):
+        q.writel(JPG + 0x20, i << 24 | 2)
+        q.writel(JPG + 0x1c, 3)
+    for reg, v in ((0x04, 1 << 3), (0x08, h << 16 | w), (0x30, w),
+                   (0x34, src), (0x38, src + w * h), (0x3c, out),
+                   (0x40, 0x10000), (0x60, 6), (0x64, 0xffffffff), (0x00, 1)):
+        q.writel(JPG + reg, v)
+    busy = not q.readl(JPG) & 4
+    q.cmd('clock_step 10000000')
+    check(busy and q.readl(JPG) & 4 and q.readl(JPG + 0x64) == 4,
+          'jpgenc: done after a while')
+    data = q.read(out, q.readl(JPG + 0x44))
+    check(data[:2] == b'\xff\xd8' and data[-2:] == b'\xff\xd9',
+          'jpgenc: a whole file, %d bytes' % len(data))
+    try:
+        from PIL import Image
+        import io
+    except ImportError:
+        print('skip jpgenc: no Pillow to decode the file')
+    else:
+        im = Image.open(io.BytesIO(data))
+        im.draft('YCbCr', None)
+        raw = im.convert('YCbCr').tobytes()
+        px = [raw[i:i + 3] for i in range(0, len(raw), 3)]
+        check(im.size == (w, h) and
+              max(abs(px[i][0] - y[i]) for i in range(w * h)) <= 6 and
+              abs(px[8][1] - 0x60) < 4 and abs(px[8][2] - 0xa0) < 4,
+              'jpgenc: the picture decodes to the source')
+    q.writel(JPG + 0x64, 0xffffffff)
+    q.writel(JPG + 0x40, 700)
+    q.writel(JPG, 1)
+    q.cmd('clock_step 10000000')
+    equal(q.readl(JPG + 0x64), 2, 'jpgenc: a buffer too small is reported')
+
+
+class Bits:
+    def __init__(self):
+        self.s = ''
+
+    def u(self, v, n):
+        self.s += format(v, '0%db' % n)
+        return self
+
+    def ue(self, v):
+        self.s += '0' * (len(bin(v + 1)) - 3) + bin(v + 1)[2:]
+        return self
+
+    def nal(self, head):
+        s = self.s + '1'
+        s += '0' * (-len(s) % 8)
+        body = bytes(int(s[i:i + 8], 2) for i in range(0, len(s), 8))
+        out = bytearray()
+        for b in body:
+            if len(out) > 1 and not out[-1] | out[-2] and b < 4:
+                out.append(3)
+            out.append(b)
+        return b'\0\0\0\1' + bytes([head]) + bytes(out)
+
+
+def h264(q, tmp):
+    w, h, src, out, qp = 64, 48, 0x1600000, 0x1610000, 26
+    equal(q.readl(H1) >> 16, 0x4831, 'h1: the product the library takes')
+    y, uv = picture(w, h)
+    q.write(src, y + uv)
+    q.write(out - 512, bytes(512))
+    ctrl = w // 16 << 19 | h // 16 << 10 | 1 << 3 | 3 << 1
+    for reg, v in ((0x14, out), (0x2c, src), (0x30, src + w * h),
+                   (0x3c, w << 12 | 1 << 2), (0x40, 30 << 26 | 2 << 13),
+                   (0x44, 0), (0x48, 1 << 21 | 1 << 18), (0x60, 0x10000),
+                   (0x6c, qp << 26), (0x38, ctrl), (0x38, ctrl | 1)):
+        q.writel(H1 + reg, v)
+    equal(q.readl(H1 + 4), 0, 'h1: a job takes time')
+    q.cmd('clock_step 1000000')
+    equal(q.readl(H1 + 4) & 5, 5, 'h1: the picture is done')
+    data = q.read(out, q.readl(H1 + 0x60) // 8)
+    equal(data[:5], b'\0\0\0\1\x65', 'h1: an IDR slice')
+    # the headers the vendor's library writes elsewhere: High, 16-bit
+    # frame_num, POC type 2; CABAC, QP 30, chroma offset 2, 8x8 transform
+    sps = Bits().u(100, 8).u(0, 8).u(41, 8).ue(0).ue(1).ue(0).ue(0).u(0, 2)
+    sps.ue(12).ue(2).ue(1).u(0, 1).ue(w // 16 - 1).ue(h // 16 - 1)
+    sps.u(1, 1).u(1, 1).u(0, 1).u(0, 1)
+    pps = Bits().ue(0).ue(0).u(1, 1).u(0, 1).ue(0).ue(0).ue(0).u(0, 3)
+    pps.ue(7).ue(0).ue(3).u(1, 1).u(0, 2).u(1, 1).u(0, 1).ue(3)
+    path = os.path.join(tmp, 'h1.h264')
+    open(path, 'wb').write(sps.nal(0x67) + pps.nal(0x68) + data)
+    try:
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-i', path, '-pix_fmt',
+                            'yuv420p', '-f', 'rawvideo', '-'],
+                           capture_output=True)
+    except FileNotFoundError:
+        print('skip h1: no ffmpeg to decode the picture')
+        return
+    got = r.stdout
+    check(not r.stderr and len(got) == w * h * 3 // 2 and
+          sum(abs(a - b) for a, b in zip(got, y)) / (w * h) < 8,
+          'h1: ffmpeg decodes it to the source %s' % r.stderr.decode()[:200])
+
+
+def cipher(q, ctl, key, iv, data):
+    for i in range(0, len(key), 4):
+        q.writel(CIPHER + i, int.from_bytes(key[i:i + 4], 'big'))
+    for i in range(0, len(iv), 4):
+        q.writel(CIPHER + 0x20 + i, int.from_bytes(iv[i:i + 4], 'big'))
+    a, b, tables = 0x1700000, 0x1710000, 0x1720000
+    q.write(a, data)
+    q.write(b, bytes(len(data)))
+    # the input in two pieces, as a scatterlist is
+    n = len(data) // 2 & ~7
+    q.write(tables, struct.pack('<6I', a, n, a + n, len(data) - n, b,
+                                len(data)))
+    for reg, v in ((0x40, tables), (0x44, 2), (0x48, tables + 16), (0x4c, 1),
+                   (0x64, len(data)), (0x58, 1), (0x50, ctl | 1)):
+        q.writel(CIPHER + reg, v)
+    q.cmd('clock_step 1000000')
+    if q.readl(CIPHER + 0x58) != 1 or not q.readl(CIPHER + 0x5c) & 1:
+        return None
+    return q.read(b, len(data))
+
+
+def crypto(q):
+    h = bytes.fromhex
+    k128 = h('2b7e151628aed2a6abf7158809cf4f3c')
+    text = h('6bc1bee22e409f96e93d7e117393172aae2d8a571e03ac9c9eb76fac45af8e51')
+    ivec = bytes(range(16))
+    plain = b'I would like the '
+    ker = b'chicken teriyaki'
+    cs3 = h('c6353568f2bf8cb4d8a580362da7ff7f97')
+    known = (                                   # SP 800-38A, RFC 3962
+        ('AES-128 ECB', 0, k128, b'', text,
+         h('3ad77bb40d7a3660a89ecaf32466ef97f5d3d58503b9699de785895a96fdbaaf')),
+        ('AES-256 ECB', 2 << 10,
+         h('603deb1015ca71be2b73aef0857d77811f352c073b6108d72d9810a30914dff4'),
+         b'', text,
+         h('f3eed1bdb5d2a03c064b5a7e3db181f8591ccb10d410ed26dc5ba74a31362870')),
+        ('AES-192 ECB', 1 << 10,
+         h('8e73b0f7da0e6452c810f32b809079e562f8ead2522c6b7b'), b'', text,
+         h('bd334f1d6e45f25ff712a214571fa5cc974104846d0ad3ad7734ecb3ecee4eef')),
+        ('AES-128 CBC', 1 << 5, k128, ivec, text,
+         h('7649abac8119b246cee98e9b12e9197d5086cb9b507219ee95db113a917678b2')),
+        ('AES-128 CTR', 5 << 5, k128, h('f0f1f2f3f4f5f6f7f8f9fafbfcfdfeff'),
+         text,
+         h('874d6191b620e3261bef6864990db6ce9806f66b7970fdff8617187bb9fffdff')),
+        ('AES-128 CBC-CS3', 4 << 5, ker, bytes(16), plain, cs3),
+        ('AES-128 CBC-CS2', 3 << 5, ker, bytes(16), plain, cs3),
+        ('AES-128 CBC-CS1', 2 << 5, ker, bytes(16), plain,
+         cs3[16:] + cs3[:16]),
+    )
+    for name, ctl, key, iv, pt, ct in known:
+        equal(cipher(q, ctl, key, iv, pt), ct, 'crypto: %s encrypts' % name)
+        equal(cipher(q, ctl | 8, key, iv, ct), pt, 'crypto: and decrypts')
+    key, pt = h('133457799bbcdff1'), h('0123456789abcdef') * 2
+    got = cipher(q, 1 << 8, key, b'', pt)
+    if got is None:
+        print('skip crypto: this QEMU has no DES')
+    else:
+        equal(got, h('85e813540f0ab405') * 2, 'crypto: DES encrypts')
+        got = cipher(q, 2 << 8, key * 3, b'', pt)
+        equal(got, h('85e813540f0ab405') * 2, 'crypto: 3DES encrypts')
+
+
+def audio(q):
+    buf, size = 0x1800000, 0x2000
+    q.writel(AUDIO + 0x98, 7 << 23 | 7 << 16)           # 8 kHz
+    q.writel(AUDIO + 0x30, 2 << 2)                      # one channel
+    for reg, v in ((0x08, buf), (0x0c, size), (0x14, buf),
+                   (0x3c, 1 << 20 | 160), (0x4c, 0x11), (0x50, 0xff),
+                   (0x28, 2)):
+        q.writel(AUDIO + reg, v)
+    q.cmd('clock_step 10000000')
+    equal(q.readl(AUDIO + 0x50) & 1, 0, 'audio: half a period, no interrupt')
+    q.cmd('clock_step 90000000')
+    equal(q.readl(AUDIO + 0x50) & 1, 1, 'audio: capture interrupts')
+    equal(q.readl(AUDIO + 0x14) - buf, 800 * 4,
+          'audio: 100 ms at 8 kHz are 800 samples')
+    q.writel(AUDIO + 0x28, 0)
+    # as rlx_pcm_copy() turns them into 16 bits
+    v = [((x << 7 & 0xffffffff) >> 16 ^ 0x8000) - 0x8000
+         for x in struct.unpack('<800I', q.read(buf, 3200))]
+    up = sum(a < 0 <= b for a, b in zip(v, v[1:]))
+    check(max(v) > 2000 and min(v) < -2000 and 98 <= up <= 100,
+          'audio: a 1 kHz tone')
+    for reg, x in ((0x18, buf), (0x1c, size), (0x20, buf), (0x50, 0xff),
+                   (0x48, 1 << 20 | 160), (0x28, 1)):
+        q.writel(AUDIO + reg, x)
+    q.cmd('clock_step 50000000')
+    equal(q.readl(AUDIO + 0x50) & 0x10, 0x10, 'audio: playback interrupts')
+
+
+def media(qemu, tmp):
+    q = QTest(qemu, 'rts3903,flash-file=' + os.path.join(tmp, 'flash.bin'))
+    try:
+        isp(q)
+        osd2(q)
+        jpgenc(q)
+        h264(q, tmp)
+        crypto(q)
+        audio(q)
+    finally:
+        q.close()
+
+
 # --- the CPU -----------------------------------------------------------------
 
 T0, T1, T2, T3, T4, S0, S1, S2, A0, A1, A2, A3 = (
@@ -308,6 +633,11 @@ def cpu(qemu, tmp):
     a.out(A3, 0x55667788, 'ltp: the second')
     a.out(S1, 0x80200008, 'ltp: the base moved on')
 
+    a.li(T0, 0x18840f00)
+    a(0x40801000 | T0 << 16, 0, 0, 0)                   # mtc0 t0, EntryLo0
+    a(0x40001000 | T1 << 16, 0)                         # mfc0 t1, EntryLo0
+    a.out(T1, 0x18840f00, "EntryLo0: a page frame among the peripherals")
+
     a.li(T3, 0)
     # nine instructions from here to the loop, which is two long
     a.li(T0, a.pc() + 4 * 9)
@@ -353,6 +683,7 @@ def main():
     a = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         devices(a.qemu, tmp)
+        media(a.qemu, tmp)
         cpu(a.qemu, tmp)
     print('%d failure(s)' % fails)
     sys.exit(fails != 0)

@@ -1,7 +1,8 @@
 /*
  * Realtek RTS3903 (Lexra Taroko) IP-camera SoC machine.
  *
- * Boots a stock camera's Linux 3.10.27 from its SPI NOR dump to a shell.
+ * Boots a stock camera's Linux 3.10.27 from its SPI NOR dump, to its RTSP
+ * stream.
  * Addresses and interrupts are the vendor kernel's own platform resources
  * (arch/rlx/bsp/bspchip.h): IRQ 0-7 are the CPU's IP lines, IRQ 8-15 its
  * LOPI lines, and there is no other interrupt controller or timer.
@@ -9,9 +10,10 @@
  * With flash-file= alone the CPU starts in the flash, as on the chip, and
  * the image's own U-Boot trains the DDR and boots; -kernel skips it.
  *
- * The camera itself -- ISP, MIPI, H.264, JPEG -- the audio, the crypto
- * engine and the USB device port are not modelled: their registers read as
- * zero and are logged (-d unimp).
+ * The picture path is the ISP (rts-isp, at its MCU's mailbox) in front of
+ * /machine/scene, OSD2, the JPEG encoder and a Hantro H1 for H.264 (xm-h1).
+ * The USB device port and MIPI are not modelled: like anything else with no
+ * model, their registers read as zero and are logged (-d unimp).
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -69,6 +71,16 @@
 #define RTS3903_DMAC_BASE   0x18020000
 #define RTS3903_DMAC_IRQ    4
 #define RTS3903_DDRPHY_BASE 0x18080000
+#define RTS3903_ISP_BASE    0x18040000
+#define RTS3903_OSD2_BASE   0x1805c000
+#define RTS3903_JPG_BASE    0x1805e000
+#define RTS3903_VIDEO_IRQ   13
+#define RTS3903_H264_BASE   0x18060000
+#define RTS3903_H264_IRQ    12
+#define RTS3903_AUDIO_BASE  0x18500000
+#define RTS3903_AUDIO_IRQ   14
+#define RTS3903_CRYPTO_BASE 0x18600000
+#define RTS3903_CRYPTO_IRQ  8
 /* The flash, readable in place where the CPU starts */
 #define RTS3903_XIP_BASE    0x1fc00000
 #define RTS3903_XIP_SIZE    (4 * MiB)
@@ -315,6 +327,63 @@ static void rts3903_create_sd(CPUMIPSState *env)
     }
 }
 
+/* The ISP, OSD2 and the JPEG encoder share an interrupt */
+static void rts3903_create_video(RtsMachineState *rms, CPUMIPSState *env)
+{
+    DeviceState *irq = rts3903_or(3, env->lx_irq[RTS3903_VIDEO_IRQ - 8]);
+    DeviceState *scene = qdev_new("hisi-scene"), *dev;
+
+    object_property_add_child(OBJECT(rms), "scene", OBJECT(scene));
+    qdev_realize_and_unref(scene, NULL, &error_fatal);
+
+    if (strcmp(rms->sensor, "none") && !image_sensor_known(rms->sensor)) {
+        /* lists the catalogue and exits */
+        image_sensor_create(NULL, rms->sensor);
+    }
+    dev = qdev_new("rts-isp");
+    object_property_set_link(OBJECT(dev), "scene", OBJECT(scene),
+                             &error_fatal);
+    qdev_prop_set_string(dev, "sensor", rms->sensor);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, RTS3903_ISP_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, qdev_get_gpio_in(irq, 0));
+
+    sysbus_create_simple("rts-osd2", RTS3903_OSD2_BASE,
+                         qdev_get_gpio_in(irq, 1));
+    sysbus_create_simple("rts-jpgenc", RTS3903_JPG_BASE,
+                         qdev_get_gpio_in(irq, 2));
+
+    /*
+     * The vendor's encoder library initialises on any 0x4831 product, but
+     * waits for a job on builds 0x4810 and 0x7011 alone, so the chip has one
+     * of these; which one is not known.  Both stream.
+     */
+    dev = qdev_new("xm-h1");
+    qdev_prop_set_uint32(dev, "id", 0x48314810);
+    /*
+     * The library clears its done flag after it has started a job, so an
+     * interrupt from inside the start is lost.  7 ms for a 720p picture.
+     */
+    qdev_prop_set_uint32(dev, "mb-ns", 2000);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, RTS3903_H264_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       env->lx_irq[RTS3903_H264_IRQ - 8]);
+}
+
+static void rts3903_create_audio(MachineState *machine, CPUMIPSState *env)
+{
+    DeviceState *dev = qdev_new("rts-audio");
+
+    if (machine->audiodev) {
+        qdev_prop_set_string(dev, "audiodev", machine->audiodev);
+    }
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, RTS3903_AUDIO_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
+                       env->lx_irq[RTS3903_AUDIO_IRQ - 8]);
+}
+
 static void rts3903_init(MachineState *machine)
 {
     RtsMachineState *rms = RTS3903_MACHINE(machine);
@@ -386,12 +455,12 @@ static void rts3903_init(MachineState *machine)
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 2, RTS3903_ADC_BASE);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 3, RTS3903_RTC_BASE);
 
-    dev = sysbus_create_simple("dw-i2c", RTS3903_I2C_BASE,
-                               qdev_get_gpio_in(others, 5));
-    if (rms->sensor && strcmp(rms->sensor, "none")) {
-        image_sensor_create(I2C_BUS(qdev_get_child_bus(dev, "i2c")),
-                            rms->sensor);
-    }
+    sysbus_create_simple("dw-i2c", RTS3903_I2C_BASE,
+                         qdev_get_gpio_in(others, 5));
+    sysbus_create_simple("rts-crypto", RTS3903_CRYPTO_BASE,
+                         env->lx_irq[RTS3903_CRYPTO_IRQ - 8]);
+    rts3903_create_audio(machine, env);
+    rts3903_create_video(rms, env);
 
     dev = qdev_new("rts-r8168");
     qemu_configure_nic_device(dev, true, NULL);
@@ -446,6 +515,11 @@ static void rts3903_set_sensor(Object *obj, const char *value, Error **errp)
     rms->sensor = g_strdup(value);
 }
 
+static void rts3903_machine_instance_init(Object *obj)
+{
+    RTS3903_MACHINE(obj)->sensor = g_strdup("sc1245");
+}
+
 static void rts3903_machine_finalize(Object *obj)
 {
     g_free(RTS3903_MACHINE(obj)->flash_file);
@@ -463,6 +537,7 @@ static void rts3903_machine_class_init(ObjectClass *oc, const void *data)
     mc->default_ram_size = 64 * MiB;
     mc->block_default_type = IF_SD;
     mc->ignore_memory_transaction_failures = true;
+    machine_add_audiodev_property(mc);
     object_class_property_add_str(oc, "flash-file",
         rts3903_get_flash_file, rts3903_set_flash_file);
     object_class_property_set_description(oc, "flash-file",
@@ -470,13 +545,15 @@ static void rts3903_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_add_str(oc, "sensor",
         rts3903_get_sensor, rts3903_set_sensor);
     object_class_property_set_description(oc, "sensor",
-        "image sensor on the I2C bus, from the catalogue; none by default");
+        "image sensor the ISP's MCU finds, from the catalogue; default "
+        "sc1245, none for an empty socket");
 }
 
 static const TypeInfo rts3903_machine_info = {
     .name = TYPE_RTS3903_MACHINE,
     .parent = TYPE_MACHINE,
     .instance_size = sizeof(RtsMachineState),
+    .instance_init = rts3903_machine_instance_init,
     .instance_finalize = rts3903_machine_finalize,
     .class_init = rts3903_machine_class_init,
 };

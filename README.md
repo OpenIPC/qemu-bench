@@ -596,8 +596,9 @@ formatted disk ([docs/ingenic.md](docs/ingenic.md#a1-nvr-a1)).
 In `hw/mips/realtek-rts.c`; the Lexra core is `qemu/patches/0039`. A
 camera's NOR image boots through its own U-Boot to a shell, with Ethernet,
 SD, USB host, I2C, GPIO, RTC and the watchdog
-(`qemu-boot/run-rts3903-dump.sh dump.bin`). There is no video: the ISP and
-the encoders are not modelled. See [docs/realtek.md](docs/realtek.md).
+(`qemu-boot/run-rts3903-dump.sh dump.bin`). The vendor application streams
+H.264 and audio over RTSP from the ISP, OSD, encoder and codec models. See
+[docs/realtek.md](docs/realtek.md).
 
 ### Novatek NT9856x family (`qemu-system-arm`)
 
@@ -1067,6 +1068,11 @@ qemu/
 ├── hw/misc/rts-sysctl.c         # clocks, PLLs, watchdog, chip ID
 ├── hw/misc/rts-ddrc.c           # DDR controller / PHY: the DDR init polls
 ├── hw/misc/rts-xb2.c            # PWM, SAR ADC, RTC and their interrupts
+├── hw/misc/rts-isp.c            # ISP at its MCU's mailbox: streams of the scene
+├── hw/misc/rts-osd2.c           # OSD blender: command lists, six pixel formats
+├── hw/misc/rts-jpgenc.c         # JPEG encoder
+├── hw/misc/rts-audio.c          # audio DMA, codec: tone in, audiodev out
+├── hw/misc/rts-crypto.c         # AES / DES / 3DES engine
 ├── hw/gpio/rts-gpio.c           # GPIO, pin control
 ├── hw/ssi/rts-qspi.c            # quad SPI flash controller
 ├── hw/sd/rts-sdhc.c             # SD host (Realtek card-reader core)

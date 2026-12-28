@@ -658,7 +658,7 @@ jobs:
       # Realtek RTS3903 (hw/mips/realtek-rts.c): what U-Boot and the kernel's
       # drivers ask of each block, then the Lexra core's own instructions
       # from a hand-assembled uImage.
-      - name: Realtek RTS3903 (rts-qspi, rts-sdhc, rts-r8168, Taroko CPU)
+      - name: Realtek RTS3903 (rts-qspi, rts-sdhc, rts-isp, rts-osd2, Taroko CPU)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-realtek-rts.py']
         run: python3 qemu/tests/test-realtek-rts.py
 
