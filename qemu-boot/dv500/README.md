@@ -111,6 +111,9 @@ ECC or simulate uncorrectable errors.
 * The camera model gates synthetic VC0 frames on sensor configuration,
   lane map, crop and the RAW10/12/16 mask. It recognizes full scan, 1080p
   crop and binning, fast linear and Clear HDR register combinations.
+  Both single-VC Clear HDR profiles require `COMBI_EN=2` (0x3024).
+  RAW12 uses `CCMP_EN=1` (0x36ef) and RAW16 uses `CCMP_EN=0`.
+  Separate gain streams on VC0 and VC1 are not modeled.
   It models online pipe 0, FE and BE statistics, one VPSS NV21 channel
   and B040 HEVC descriptors. The default scene is a grey chart with a
   frame-number band. There is no physical CSI-2 decoding, calibrated ISP

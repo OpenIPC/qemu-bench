@@ -50,10 +50,15 @@ static bool imx585_streaming(Object *obj)
     }
     /* Single-VC profiles of the DV500 adapter. No optical HDR simulation. */
     if (REG(s, 0x301a) == 0x10) {
+        /*
+         * COMBI_EN combines the two gains onto VC0 in both modes.
+         * Only the RAW12 profile also enables compression (CCMP_EN).
+         */
         return link == 2 && hmax == 550 && vmax >= 4500 && !(vmax % 4) &&
                REG(s, 0x3022) == 2 && !REG(s, 0x3030) &&
-               ((raw12 && REG(s, 0x3024) == 2 && REG(s, 0x36ef) == 1) ||
-                (REG(s, 0x3023) == 3 && !REG(s, 0x3024) && !REG(s, 0x36ef)));
+               REG(s, 0x3024) == 2 &&
+               ((raw12 && REG(s, 0x36ef) == 1) ||
+                (REG(s, 0x3023) == 3 && !REG(s, 0x36ef)));
     }
     if (REG(s, 0x301a) || REG(s, 0x3024) || REG(s, 0x36ef)) {
         return false;

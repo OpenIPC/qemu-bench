@@ -192,7 +192,7 @@ def test_profile(q, mode):
         put(q, 0x3046, *(1080 * scale).to_bytes(2, "little"))
     elif mode.startswith("hdr"):
         put(q, 0x301a, 0x10)
-        put(q, 0x3023, 3 if mode == "hdr16" else 1, 0 if mode == "hdr16" else 2)
+        put(q, 0x3023, 3 if mode == "hdr16" else 1, 2)
         put(q, 0x36ef, int(mode == "hdr12"))
     elif mode == "raw10":
         put(q, 0x3022, 0, 0)
@@ -220,6 +220,10 @@ def test_profile(q, mode):
         q.cmd(f"clock_step {FRAME}")
         check(not r(RX + 0x1250), f"{mode}: incorrect compression accepted")
         put(q, 0x36ef, int(mode == "hdr12"))
+        put(q, 0x3024, 0)
+        q.cmd(f"clock_step {FRAME}")
+        check(not r(RX + 0x1250), f"{mode}: uncombined gains accepted as one VC")
+        put(q, 0x3024, 2)
     q.cmd(f"clock_step {FRAME}")
     check(r(RX + 0x1250) == size and r(CAP + 0xf4), f"{mode}: missing frame")
 
