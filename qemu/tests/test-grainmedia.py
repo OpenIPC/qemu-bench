@@ -822,14 +822,73 @@ def test_isp_twin(qemu, path):
         qt.close()
 
     # an ID-only stub models no exposure: the ISP keeps the neutral grey
-    qt = QTest(qemu, 'gm8136,sensor=ov9715,flash-file=' + path)
+    qt = QTest(qemu, 'gm8136,sensor=ov9732,flash-file=' + path)
     try:
         qt.writel(ISP + 0x28C, 0)
         qt.writel(ISP + 0x290, 1919 | (1079 << 16))
         qt.writel(ISP + 0x008, (1 << 31) | (0xF << 11))
         isp_frame_end(qt)
         g = isp_frame_end(qt)[1]
-        check('sensor=ov9715: the neutral grey (luma 100)', round(g), 100)
+        check('sensor=ov9732: the neutral grey (luma 100)', round(g), 100)
+    finally:
+        qt.close()
+
+
+def test_ov9715(qemu, path):
+    print('the digital twin: gm-isp + OV9715')
+    qt = QTest(qemu, 'gm8135s,sensor=ov9715,flash-file=' + path, qmp=True)
+    sensor = '/machine/isp/sensor'
+
+    def write(reg, val):
+        i2c_byte(qt, 0x60, start=True)
+        i2c_byte(qt, reg)
+        i2c_byte(qt, val, stop=True)
+
+    try:
+        qt.writel(I2C + 0x00, 1)
+        # fisp_ov9715.ko's clock for 27 MHz, HTS 1698 (30 frames/s) and
+        # VTS 828; 20 rows at 1x
+        for reg, val in ((0x5C, 0x67), (0x5D, 0x00), (0x11, 0x01),
+                         (0x2B, 0x06), (0x2A, 0xA2),
+                         (0x3E, 0x03), (0x3D, 0x3C),
+                         (0x96, 0x21), (0x05, 0x40),
+                         (0x16, 0x00), (0x10, 20), (0x00, 0x00)):
+            write(reg, val)
+        qt.writel(ISP + 0x28C, 0)
+        qt.writel(ISP + 0x290, 1919 | (1079 << 16))
+        qt.writel(ISP + 0x250, 128)
+        qt.writel(ISP + 0x254, 128 | (128 << 12))
+        qt.writel(ISP + 0x258, 128)
+        qt.writel(ISP + 0x008, (1 << 31) | (0xF << 11))
+        isp_frame_end(qt)
+        base = isp_frame_end(qt)
+        check('VTS as written', qt.qom_get(sensor, 'vts'), 828)
+        n0 = qt.qom_get(sensor, 'frame')
+        qt.step(1000000000)
+        check('42.19 MHz / 1698 / 828: 30 frames a second',
+              29 <= qt.qom_get(sensor, 'frame') - n0 <= 31, True)
+        isp_frame_end(qt)
+        write(0x10, 40)
+        late = isp_frame_end(qt)
+        now = isp_frame_end(qt)
+        check('exposure applies a frame late', near(late[1], base[1]), True)
+        check('40 rows: G doubles', near(now[1], 2 * base[1]), True)
+        write(0x00, 0x18)                   # 2x and 8 sixteenths
+        isp_frame_end(qt)
+        isp_frame_end(qt)
+        check('gain 0x18: 3x', qt.qom_get(sensor, 'gain'), 3072)
+        # a long exposure: VTS - 7 rows and 828 dummy ones
+        write(0x00, 0x00)
+        write(0x16, 0x03)
+        write(0x10, 0x35)
+        write(0x2E, 0x03)
+        write(0x2D, 0x3C)
+        isp_frame_end(qt)
+        isp_frame_end(qt)
+        check('dummy rows stretch the exposure and the frame',
+              (qt.qom_get(sensor, 'lines'), qt.qom_get(sensor, 'vts')),
+              (821 + 828, 828 * 2))
+        check('violations: none', qt.qom_get(sensor, 'violations'), 0)
     finally:
         qt.close()
 
@@ -1309,6 +1368,7 @@ def main():
         finally:
             qt.close()
         test_isp_twin(args.qemu, path)
+        test_ov9715(args.qemu, path)
         test_rtc(args.qemu, 'gm8136,flash-file=' + path)
         test_gm8138s(args.qemu, path)
         test_machines(args.qemu)

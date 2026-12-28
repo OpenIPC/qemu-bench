@@ -25,6 +25,7 @@
 #define OMNIVISION      "axera-ov-sensor"
 #define IMAGEDESIGN     "imagedesign-mis"
 #define OV2710          "ov2710-sensor"
+#define OV9715          "ov9715-sensor"
 
 typedef struct ImageSensorSpec {
     const char *name;
@@ -206,7 +207,9 @@ static const ImageSensorSpec image_sensors[] = {
     { "ov2710", OV2710, 0x36, 0x2710, 0x300A, .pclk = 90000000 },
     { "ov2715", OV2710, 0x36, 0x2715, 0x300A, .pclk = 90000000 },
     OV16("ov4689", 0x36, 0x4688),
-    OV16("ov9715", 0x30, 0x9711),
+    /* one-byte registers; exposure, gain and timing from the Grain Media
+     * fisp_ov9715.ko (ov9715.c) */
+    { "ov9715", OV9715, 0x30 },
     /* GK7102C EYEPLUS pan/tilt (OpenIPC/firmware#3255): the GK710x SDK
      * ov9732_reg_tbl.c probes 0x6C>>1 for 0x97 0x32 at 0x300A/0x300B */
     OV16("ov9732", 0x36, 0x9732),

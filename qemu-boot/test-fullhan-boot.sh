@@ -200,8 +200,11 @@ cli -s .video0.size 1920x1080
 cli -s .video0.codec h264
 cli -s .jpeg.enabled true
 majestic -s > /tmp/m.log 2>&1 &
+# A hundred pictures, not the first: auto exposure starts from black and takes
+# up to about thirty to settle, and a snapshot from before that is not like
+# the video after it.
 i=0
-while [ $i -lt 40 ] && ! grep -q ' [1-9][0-9]* pictures' /proc/driver/vpu; do
+while [ $i -lt 40 ] && ! grep -q ' [1-9][0-9][0-9][0-9]* pictures' /proc/driver/vpu; do
     sleep 1; i=$((i + 1))
 done
 curl -s -m 20 -o /tmp/i.jpg http://127.0.0.1/image.jpg
