@@ -409,7 +409,7 @@ index 9d4d292..5ad10d0 100644
  /* MIPS CPU defines. */
  #define CPU_MIPS1       (ISA_MIPS1)
 diff --git a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
-index 566924b..a7e716e 100644
+index 566924b..905d405 100644
 --- a/target/mips/tcg/system/tlb_helper.c
 +++ b/target/mips/tcg/system/tlb_helper.c
 @@ -164,7 +164,7 @@ static void r4k_helper_tlbwr(CPUMIPSState *env)
@@ -434,14 +434,16 @@ index 566924b..a7e716e 100644
      env->tlb->map_address = &r4k_map_address;
      env->tlb->helper_tlbwi = r4k_helper_tlbwi;
      env->tlb->helper_tlbwr = r4k_helper_tlbwr;
-@@ -962,6 +968,16 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
+@@ -962,6 +968,18 @@ bool mips_cpu_tlb_fill(CPUState *cs, vaddr address, int size,
          return false;
      }
  
-+    /* WIP: RLX4181 bring-up hack - identity-map USEG misses into low RAM. */
-+    if (!probe && (env->CP0_PRid == 0x0000cd01) && address < 0x80000000 &&
-+        (ret == TLBRET_NOMATCH || ret == TLBRET_INVALID || ret == TLBRET_BADADDR)) {
-+        hwaddr phys = (hwaddr)address & 0x07ffffff;
++    /* WIP: RLX4181 bring-up hack - identity-map USEG/KSEG2 misses into low RAM.
++     * Needed because RLX4181 TLB refill/exception delivery is not fully modeled.
++     * Safe enough for single-process bring-up (no >64MB virtual aliasing). */
++    if (!probe && (env->CP0_PRid == 0x0000cd01) && ret != TLBRET_MATCH &&
++        (address < 0x80000000 || address >= 0xc0000000)) {
++        hwaddr phys = (hwaddr)address & 0x03ffffff; /* within 64MB RAM */
 +        tlb_set_page(cs, address & TARGET_PAGE_MASK,
 +                     phys & TARGET_PAGE_MASK, PAGE_READ | PAGE_WRITE | PAGE_EXEC,
 +                     mmu_idx, TARGET_PAGE_SIZE);
@@ -451,14 +453,14 @@ index 566924b..a7e716e 100644
      raise_mmu_exception(env, address, access_type, ret);
      do_raise_exception_err(env, cs->exception_index, env->error_code, retaddr);
  }
-@@ -981,6 +997,13 @@ hwaddr cpu_mips_translate_address(CPUMIPSState *env, target_ulong address,
+@@ -981,6 +999,13 @@ hwaddr cpu_mips_translate_address(CPUMIPSState *env, target_ulong address,
          return physical;
      }
  
-+    /* WIP: RLX4181 bring-up hack - identity-map USEG misses into low RAM. */
-+    if ((env->CP0_PRid == 0x0000cd01) && address < 0x80000000 &&
-+        (ret == TLBRET_NOMATCH || ret == TLBRET_INVALID || ret == TLBRET_BADADDR)) {
-+        hwaddr phys = (hwaddr)address & 0x07ffffff;
++    /* WIP: RLX4181 bring-up hack - identity-map USEG/KSEG2 misses into low RAM. */
++    if ((env->CP0_PRid == 0x0000cd01) && ret != TLBRET_MATCH &&
++        (address < 0x80000000 || address >= 0xc0000000)) {
++        hwaddr phys = (hwaddr)address & 0x03ffffff;
 +        return phys;
 +    }
 +
