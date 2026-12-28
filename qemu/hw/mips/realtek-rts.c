@@ -280,6 +280,11 @@ static void rts3903_init(MachineState *machine)
         }
         g_free(irq_inputs);
 
+        /* WIP bring-up: unmask UART/timer by default so tty IRQ works
+         * even when guest hasn't programmed this guessed INTC. */
+        s->gimr = (1u << RTS3903_IRQ_UART0) | (1u << RTS3903_IRQ_UART1) |
+                  (1u << RTS3903_IRQ_TC0) | (1u << RTS3903_IRQ_TC1);
+
         s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, rts3903_timer_cb, s);
         timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + 10 * 1000000);
 
