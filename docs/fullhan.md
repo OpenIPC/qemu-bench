@@ -222,7 +222,7 @@ qemu-system-arm -M fh8852v200,flash-file=qemu-boot/openipc-fh8852v200-nor-8mb.bi
 ```
 
 The MTD device is `spi_flash` under the 3.0.8 kernels and `spi0.0` under
-4.9 and FH8626V100's 4.19. OpenIPC's kernels have no RAM disk driver, so
+4.9 and FH8626V100's 4.19 and 7.3. OpenIPC's kernels have no RAM disk driver, so
 `-initrd` cannot carry the SquashFS; `qemu-boot/test-fullhan-boot.sh` (the
 CI's) boots `-kernel` with the rootfs in a synthetic NOR image and checks
 the login prompt, a DHCP lease and the JFFS2 overlay written back to the
@@ -230,7 +230,24 @@ image. The image's env partition holds a valid U-Boot environment, as a
 camera's does: with no `/etc/fw_env.config`, OpenIPC's `fw_printenv` looks
 for one by CRC, and when there is none it CRCs 64-256 KiB at every 4 KiB of
 the flash -- seconds per call under TCG, a dozen calls before login.
-FH8626V100's release reaches login in under 20 s, booted with
+
+FH8626V100 has had two firmwares. Since OpenIPC/firmware#3404 (2026-12-27)
+its release is Linux 7.3 with majestic on openfullhan's `fh_media` and
+`fh_audio`. It boots with the machine's defaults: the GMAC gets its lease,
+and `load_fullhan` finds the GC2053 on I2C0. A second boot in the test runs
+majestic and fetches `/image.jpg` and `/video.mp4` inside the guest, both
+1920x1080. majestic needs `video0.size` set to 1920x1080 there, as on a
+camera (OpenIPC/majestic#518). That kernel splits its `firmware` partition
+itself and ignores `mtdparts=`: the rootfs is still `mtdblock3`, but
+`rootfs_data` is `mtdblock5` and starts at the first erase block after the
+SquashFS. The image has no ARC firmware.
+
+The firmware before it, Linux 4.19 with V4L2 drivers, is what the rest of
+this section and the FH8626V100 blocks below describe where they say 4.19,
+`fh8626-3ad` or `fh8626-encoder`. Get it from a dated nightly
+(`fetch-openipc-lite.sh fh8626v100 DIR nightly-20261226-69a0349`); the test
+tells the two apart by the kernel version in the uImage, and CI runs both.
+It reaches login in under 20 s, booted with
 `sensor=gc1054`, its DT's sensor; the test checks that `fh8626-3ad` starts
 on it (**Image sensor**, below). Its kernel builds no Ethernet driver (the board it was brought up on is Wi-Fi only), so the
 DHCP check is skipped there, and it boots with `mem=64M` and `osmem=64M`
@@ -557,7 +574,8 @@ to its 16-bit one. Detection is as far as the vendor apps get: the V200
 `ipcam` prints `detected sensor gc4653_mipi`, then fails `FH_SYS_Init`
 (the media devices need the ARC, below) and reboots the camera.
 
-OpenIPC's FH8626V100 kernel (4.19) has its own open media drivers instead,
+OpenIPC's FH8626V100 4.19 kernel (the release until 2026-12-27, see
+**OpenIPC** above) has its own open media drivers instead,
 and its DT names the sensor: a GC1054 at I2C0 0x21, feeding the CSI
 (0xF1100000, wrapper 0xF1000000) and the ISP (0xE8400000). Boot that
 release with `sensor=gc1054`; the default GC2053 is the vendor dump's.
