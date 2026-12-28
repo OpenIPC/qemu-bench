@@ -2012,23 +2012,14 @@ jobs:
               bash qemu-boot/test-novatek-recovery.sh --soc nt98562
 
   boot-fullhan:
-    name: Boot ${{ matrix.soc }}${{ matrix.suffix }}
+    name: Boot ${{ matrix.soc }}
     needs: [select, build]
     if: fromJSON(needs.select.outputs.jobs)['boot-fullhan']
     runs-on: ubuntu-24.04
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - soc: fh8852v200
-          - soc: fh8852v100
-          - soc: fh8626v100
-          # The last release with Linux 4.19, the ARC's echo firmware, the 3A
-          # daemon and the V4L2 encoders (OpenIPC/firmware#3404 dropped them).
-          # OpenIPC keeps the 90 newest dated nightlies.
-          - soc: fh8626v100
-            suffix: " (4.19, ARC)"
-            release: nightly-20261226-69a0349
+        soc: [fh8852v200, fh8852v100, fh8626v100]
     steps:
       - uses: actions/checkout@v4
 
@@ -2037,11 +2028,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
-          # ffmpeg decodes the H.264 and JPEG fh8626v100 brings back; with
-          # 4.19 the test also builds its ARC and encoder clients
+          # ffmpeg decodes the video and snapshot fh8626v100 brings back
           if [ "${{ matrix.soc }}" = fh8626v100 ]; then
-            sudo apt-get install -y --no-install-recommends \
-              gcc-arm-linux-gnueabi ffmpeg
+            sudo apt-get install -y --no-install-recommends ffmpeg
           fi
 
       - name: Download QEMU binary
@@ -2054,9 +2043,9 @@ jobs:
         run: chmod +x qemu-src/build/qemu-system-arm
 
       - name: Download OpenIPC firmware
-        run: bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot ${{ matrix.release || 'latest' }}
+        run: bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
 
-      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (video, the ARC)
+      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (and video)
         timeout-minutes: 5
         run: bash qemu-boot/test-fullhan-boot.sh --soc ${{ matrix.soc }}
 

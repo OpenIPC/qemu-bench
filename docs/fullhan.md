@@ -222,7 +222,7 @@ qemu-system-arm -M fh8852v200,flash-file=qemu-boot/openipc-fh8852v200-nor-8mb.bi
 ```
 
 The MTD device is `spi_flash` under the 3.0.8 kernels and `spi0.0` under
-4.9 and FH8626V100's 4.19 and 7.3. OpenIPC's kernels have no RAM disk driver, so
+4.9 and FH8626V100's 7.3. OpenIPC's kernels have no RAM disk driver, so
 `-initrd` cannot carry the SquashFS; `qemu-boot/test-fullhan-boot.sh` (the
 CI's) boots `-kernel` with the rootfs in a synthetic NOR image and checks
 the login prompt, a DHCP lease and the JFFS2 overlay written back to the
@@ -231,36 +231,24 @@ camera's does: with no `/etc/fw_env.config`, OpenIPC's `fw_printenv` looks
 for one by CRC, and when there is none it CRCs 64-256 KiB at every 4 KiB of
 the flash -- seconds per call under TCG, a dozen calls before login.
 
-FH8626V100 has had two firmwares. Since OpenIPC/firmware#3404 (2026-12-27)
-its release is Linux 7.3 with majestic on openfullhan's `fh_media` and
-`fh_audio`. It boots with the machine's defaults: the GMAC gets its lease,
-and `load_fullhan` finds the GC2053 on I2C0. A second boot in the test runs
-majestic and fetches `/image.jpg` and `/video.mp4` inside the guest, both
-1920x1080. majestic needs `video0.size` set to 1920x1080 there, as on a
-camera (OpenIPC/majestic#518). That kernel splits its `firmware` partition
-itself and ignores `mtdparts=`: the rootfs is still `mtdblock3`, but
-`rootfs_data` is `mtdblock5` and starts at the first erase block after the
-SquashFS. The image has no ARC firmware.
+FH8626V100's release is Linux 7.3 with majestic on openfullhan's `fh_media`
+and `fh_audio` (since OpenIPC/firmware#3404, 2026-12-27). It boots with the
+machine's defaults: the GMAC gets its lease, and `load_fullhan` finds the
+GC2053 on I2C0. It needs `mem=64M`, and `osmem=64M` in the environment, or
+`load_fullhan` writes it and reboots. A second boot in the test runs a
+script as PID 1 -- written into rootfs_data, since the kernel command line
+holds 1024 bytes -- that starts majestic and fetches `/image.jpg` and
+`/video.mp4` inside the guest, both 1920x1080. majestic needs `video0.size`
+set to 1920x1080 there, as on a camera (OpenIPC/majestic#518). That kernel
+splits its `firmware` partition itself and ignores `mtdparts=`: the rootfs
+is still `mtdblock3`, but `rootfs_data` is `mtdblock5` and starts at the
+first erase block after the SquashFS. The first login asks the camera's
+owner to accept majestic's EULA.
 
-The firmware before it, Linux 4.19 with V4L2 drivers, is what the rest of
-this section and the FH8626V100 blocks below describe where they say 4.19,
-`fh8626-3ad` or `fh8626-encoder`. Get it from a dated nightly
-(`fetch-openipc-lite.sh fh8626v100 DIR nightly-20261226-69a0349`); the test
-tells the two apart by the kernel version in the uImage, and CI runs both.
-It reaches login in under 20 s, booted with
-`sensor=gc1054`, its DT's sensor; the test checks that `fh8626-3ad` starts
-on it (**Image sensor**, below). Its kernel builds no Ethernet driver (the board it was brought up on is Wi-Fi only), so the
-DHCP check is skipped there, and it boots with `mem=64M` and `osmem=64M`
-in that environment (its DT reserves CMA and the ARC's memory up to the
-top of 64 MB, and `load_fullhan` writes `osmem` and reboots until it reads
-64M). A second boot there runs a script as PID 1 -- written into
-rootfs_data with its clients, since the kernel command line holds 1024
-bytes -- that starts the ARC and echoes 64 messages through it (**ARC**,
-below), then starts `fh8626-3ad` and streams 100 frames from `/dev/video0`
-while the daemon's AE and AWB work on the ISP's statistics (**ISP**,
-below). Mind the host CPU: that
-kernel never issues WFI (`fh8626_idle()` is empty), so a guest at idle
-still takes a whole host core. The first login asks the camera's owner to accept majestic's EULA.
+The release before it was Linux 4.19 with V4L2 drivers, a 3A daemon
+(`fh8626-3ad`) and an echo firmware for the ARC. It is no longer published
+or tested. The blocks below still cite its sources, which are where much of
+what is known of the registers comes from.
 
 ## Devices
 
@@ -346,11 +334,9 @@ delay slot or a reserved opcode takes the instruction-error exception
 (vector 0x10); the firmware reports it to the ARM as a crash. `mips`
 (default 2) sets its rate; a slice that stores nothing is taken as
 polling and backs off to 10 ms until a store or the doorbell.
-Run on the release, the kernel's `remoteproc0` comes up and the firmware
-announces its channel. Through `rpmsg_char` (bound by `driver_override`;
-`qemu-boot/fh-rpmsg-echo.c`), 64 messages of 1 to 496 bytes come back
-unchanged, and the firmware's own diagnostics read ECHO_RUNNING with no
-error.
+Under the 4.19 release the kernel's `remoteproc0` came up and 64 messages
+came back unchanged through `rpmsg_char`; `qemu/tests/test-fullhan.py` runs
+the core without a firmware.
 
 **Vendor ARC services** (`fh-vbus`, FH8626V100). The stock cameras load an
 RT-Thread image instead (`rtthread_arc_human_detect.bin`, 16-bit code with
@@ -507,12 +493,8 @@ driver checks at probe and after every picture.
 - **Size:** the height may be a multiple of 8 only: `jpeg.ko` codes the
   IF26C53's 640x360 snapshot as it is.
 
-On the release, 20 camera frames through `fh8626-encoder` with a GOP of 10
-decode in ffmpeg as Main profile 1280x720, IDR every tenth frame. Each
-frame's mean luma is within 8 of the captured picture's, and the JPEG
-decodes at 1280x720. The 24 MiB CMA pool the DT gives the camera and both
-encoders does not hold all their buffers at once, so the test closes the
-H.264 encoder before it opens the JPEG one.
+majestic's 1080p H.264 and its snapshots come from these two on the 7.3
+release (**OpenIPC**, above).
 
 **SPI** (`fh-spi`). A DW SSI. SPI0 on V200 has Fullhan's "SPIC" additions:
 CCFGR (0xF4) with the data phase's wire count, a byte swap and 32-bit
@@ -574,23 +556,9 @@ to its 16-bit one. Detection is as far as the vendor apps get: the V200
 `ipcam` prints `detected sensor gc4653_mipi`, then fails `FH_SYS_Init`
 (the media devices need the ARC, below) and reboots the camera.
 
-OpenIPC's FH8626V100 4.19 kernel (the release until 2026-12-27, see
-**OpenIPC** above) has its own open media drivers instead,
-and its DT names the sensor: a GC1054 at I2C0 0x21, feeding the CSI
-(0xF1100000, wrapper 0xF1000000) and the ISP (0xE8400000). Boot that
-release with `sensor=gc1054`; the default GC2053 is the vendor dump's.
-With the GC1054 present, `fh8626-capture` registers its media graph:
-`fh8626-isp`, `fh8626-csi` and `gc1054 0-0021` subdevices, the camera,
-logo and VPU video nodes. Then `fh8626-3ad`, the ISP's 3A daemon, finds
-them and starts: it reads the ISP's gain range and tuning controls, then
-waits for statistics, which arrive once something streams (**ISP**,
-below). Without the sensor the capture driver's async notifier never
-completes, no subdevice appears, and the daemon gives up after 10 s.
-On this release nothing streams by itself: `divinus` needs the vendor
-SDK's `libvmm.so`, which this image does not ship, and exits. OpenIPC's
-H.264 and JPEG encoders (`fh8626-encoder`, `fh8626-jpeg`, V4L2 mem2mem)
-probe and encode on `fh-pae` and `fh-jpeg` (**H.264 encoder**, **JPEG
-encoder**, below).
+OpenIPC's FH8626V100 release has its own open media modules instead, and
+finds its sensor with `ipcinfo`: the default GC2053, a GC2083 or an SC2336,
+but not a GC1054.
 For the GC1054 the sensor model decodes what OpenIPC's `gc1054.c` writes:
 rows in page 0's 0x03:0x04, the gain as page 1's bracket 0xB6 times the
 Q6 step in 0xB1:0xB2 (the driver's bracket table), the frame as 720 + VB
@@ -608,23 +576,7 @@ once 0x023E has its MIPI bit (the init tables write 0x99 last). The
 analog PGA (0x00D0, 0x0DC1) has no curve in the datasheet and is not
 modelled: the drivers' gain tables step the column gain with it up to
 about 53x, and their last six steps (59x to 148x) raise the PGA alone,
-which the model does not see. No OpenIPC release has a GC2083 DT yet, so
-the boot test cannot run it; with #248's kernel it does (below).
-
-Running #248's kernel: build `fh8626_defconfig` with
-`ARM_APPENDED_DTB`, `ARM_ATAG_DTB_COMPAT` and
-`ARM_ATAG_DTB_COMPAT_CMDLINE_FROM_BOOTLOADER` (OpenIPC's kernel config
-has them) and the media drivers built in, append
-`fh8626v100-tenda-cp3-v22.dtb` to the zImage, wrap it with `mkimage`
-(load and entry 0xA0008000) and boot it like the release, on
-`fh8626v100,sensor=gc2083`, with `gc2083.ko` (a module only) from a
-`rootfs_data` slot. `fh-v4l2-capture.c` built with `-DWIDTH=1920
--DHEIGHT=1080` captures 100 frames and encodes 20 to H.264 and one to
-JPEG at 1080p. The client hands camera buffers to the encoders as
-dma-bufs (`VIDIOC_EXPBUF`), as a streamer does: their own MMAP input
-buffers would not fit the 28 MiB CMA pool beside three 1080p capture
-buffers and the H.264 references. The JPEG engine then encodes the
-camera buffer in place, which #248's larger capture planes allow.
+which the model does not see.
 
 `-global fh-isp.light=N` sets the scene's light to N % of the default
 (100: a grey card at 891 rows and 1x reads 2/3 of full scale), so AE has
