@@ -33,8 +33,8 @@ is header-encrypted and was not usable.
 | `ak3916ev300` | `0x20160100` | 64 MiB | 5 | the AK3916EV301 dump boots here |
 | `ak3918ev300` | `0x20160100` | 64 MiB | 5 | camera input: the HeimVision PE3020-W's JX-F37 (reset on GPIO 79), see below |
 | `ak3919ev300` | `0x20160100` | 128 MiB¹ | 5 | |
-| `ak3918ev330` | `0x20160101` | 64 MiB | 10 | eFuse reader, I2C v2, flash CS on GPIO 25 |
-| `ak3919ev330` | `0x20160101` | 128 MiB | 10 | U-Boot of the dump prints `ramsize: 08000000` |
+| `ak3918ev330` | `0x20160101` | 64 MiB | 10 | eFuse reader, I2C v2, flash CS on GPIO 25; camera input: OpenIPC's generic EV330 board (JX-F37, reset on GPIO 49), the EV330's ISP table; the Allegro encoder with the EV330's ID3 and L2 |
+| `ak3919ev330` | `0x20160101` | 128 MiB | 10 | U-Boot of the dump prints `ramsize: 08000000`; the Allegro encoder as `ak3918ev330`'s |
 | `ak3918ev300l` | `0x53543400` | 64 MiB | 10 | "ASPEN": SPI0 at `0x21100000`, clock block v2; `socinfo` prints `0x535434` |
 | `ak3918av100` | `0x53533500` | 64 MiB | 10 | ASPEN + AV100 blocks; AK3918AV100N/P, KM01N; boots the AnyCloud39AV100 SDK V1.12 firmware to login |
 | `ak3918av100x` | `0x53533500` | 128 MiB | 10 | same die, 128 MiB; AK3918AV100X/XP, KM01D |
@@ -71,8 +71,8 @@ appended DTB.
 |---|---|---|
 | `0x00000000` | mask ROM, 32 KiB | synthetic ROM (below) |
 | `0x08000000` | system control: chip ID, PLLs, clock gates, resets, the interrupt controller, timers, watchdog, RTC link, EV330 eFuse, SAR-ADC1 samples (`ain0` / `ain1` / `bat` in millivolts at the pin, default 3000 on AIN0/AIN1, settable with `qom-set /machine/sysctrl ain0 <mV>` while the guest runs; see below) | `ak-sysctrl` |
-| `0x20000000` | ISP / VI (interrupt 1) | EV200 and AK3918EV300 `ak-isp`, others storage |
-| `0x20020000` | video encoder: EV200 a Hantro 8290 (H.264, JPEG; interrupt 2), EV300 an Allegro core (registers from `+0x8000`; interrupt 2) | EV200 `ak-h8290`, EV300 `ingenic-avpu` (`anyka`), others storage |
+| `0x20000000` | ISP / VI (interrupt 1) | EV200, AK3918EV300 and AK3918EV330 `ak-isp` (`ev330`: the EV330's table), others storage |
+| `0x20020000` | video encoder: EV200 a Hantro 8290 (H.264, JPEG; interrupt 2), EV300 and EV330 an Allegro core (registers from `+0x8000`; interrupt 2) | EV200 `ak-h8290`, EV300 and EV330 `ingenic-avpu` (`anyka`), others storage |
 | `0x20100000` / `0x20108000` | MCI0 / MCI1; `-drive if=sd` is the TF slot: MCI0, but MCI1 on the EV300L and AV100 (their DTs put the card on mmc1, pads 31-36, power GPIO 50) | `ak-mci` |
 | `0x201B0000` | EV300L / AV100: MCI2, the SDIO Wi-Fi slot (interrupt 22), empty | `ak-mci` |
 | `0x20110000` / `0x20118000` | DAC / ADC | storage |
@@ -337,6 +337,50 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   snapshots run on it; `qemu/tests/test-ak-allegro.py` plays the library
   under qtest. Not modelled: the reset pulses at `+0x8010` and the clock
   gate at `+0x8020` (registers only), SYSCTRL's encoder reset.
+- **EV330 video encoder** (the same `ingenic-avpu` `anyka` core, `id3`
+  `0xC0FC73FC`): the EV330's own `libakv_encode` (V3.0.35, in the stock
+  firmware) reads ID3 at `0x2002800C` and gives the scheduler 0x28000
+  bytes of L2 prefetch when it reads `0xC0FC73FC`, 0x50000 otherwise; the
+  EV300 SDK's (V2.2.21) gives 0x48000 on any part. With 0x48000 an EV330
+  codes coloured blocks into its P pictures, clean I pictures and
+  snapshots (OpenIPC/majestic#521).
+- **L2 capacity** (`ingenic-avpu` `l2-size`: EV330 0x28000, EV300
+  0x50000; 0, not modelled, elsewhere; `-global ingenic-avpu.l2-size=`
+  overrides the part's). Each P / B command entry says how much L2 the
+  core is to use: W4C [31:16] + 1 units of 768 bytes (`0xFFFF` in I
+  entries). For majestic's 1080p main channel the 2.2 library writes
+  `0x017F` (the whole 0x48000), and `0x00D4` (163584 bytes) when its L2
+  is 0x28000 --
+  the reporter of #521 read `0x017F` / `0xFFFF` at `0x2002824C`, the
+  core's copy of W4C, and `0x00D4` with the vendor's library; W48 (the
+  search window the library derives) changes with it. The window is a band
+  of whole reference rows (1.5 × the width bytes a row) centred on the row
+  of blocks being coded. Where it is larger than `l2-size` and the L2 is
+  on for the picture, the model takes the L2 to be a ring of `l2-size` /
+  row-bytes rows addressed by row modulo that, holding the rows nearest the
+  blocks: a row of the window outside them reads as the row that shares
+  its place. The motion search and the mode decisions see the reference
+  as it is; the motion compensation, which fetches it again later, gets
+  the overwritten rows (`ref-row-view.h`), so blocks whose vector reaches
+  past the rows held are coded against the wrong prediction and decode
+  wrong, and stay wrong in what refers to them until the next I picture.
+  Still scenes and short vectors are untouched, and a window that fits,
+  or a bypassed L2, codes exactly as before. The first window too large
+  for each picture size is logged (`-d guest_errors`).
+- **EV330 ISP** (`ak-isp` `ev330`): the EV300's core with a longer
+  register table, 3728 bytes (92 more in block 3, 96 more at the end of
+  block 5: block 4 at 3280, block 5 at 3488; the YUV effect one word later;
+  channel 3 has no buffers), as OpenIPC/linux#932 reads it off the vendor's
+  `isp_ev33x.a`. An EV300 table there puts other words where the buffer
+  addresses are, so the nightly EV330 kernel, which writes the EV300's,
+  gets no usable picture, as on a camera. On every EV300-family table load
+  STATUS bit 15 (`REG_DMA_DONE`) is set, which that kernel's driver waits
+  for. The OSD's bitmap address (block 4, bit 31 its enable) is 30 bits
+  of DDR, so 0x80000000 is put back, as on the EV300L / AV100 (before,
+  the model read the bitmap from below DDR and drew nothing; the EV300
+  image's kernel has no OSD ioctls, so no run had shown it).
+  `qom-set /machine/isp play FILE` plays a YUV4MPEG2 recording from
+  the next frame on in place of the test pattern (`""` goes back).
 - **EV300L video encoder** (`ingenic-avpu` gen 2 with `regmode`, at
   `0x21400000`, interrupt 2): the same Allegro core in the T41's layout
   (common page, then a page per core; Enc1 / Enc2 at `+0` / `+0x800` of
@@ -845,14 +889,15 @@ Vendor firmware, each booted with `flash-file=` on a copy:
 
 ## Majestic on the nightlies
 
-`qemu-boot/test-anyka-majestic.sh --soc ev200|ev300|av100` boots the
+`qemu-boot/test-anyka-majestic.sh --soc ev200|ev300|ev330|av100` boots the
 latest nightly as released and checks Majestic end to end; CI's
 `majestic-anyka` job runs it for EV200 and EV300:
 
 | `--soc` | Image (latest release) | Machine | Checked |
 |---|---|---|---|
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
-| `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same |
+| `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same, and P pictures as clean as I pictures in a scene that scrolls 28 rows a frame (below) |
+| `ev330` | OpenIPC/firmware `openipc.ak3918ev330-nor-lite-split.tgz` and `u-boot-ak3918ev330-nor.bin`, with majestic, its json-c, init script, EULA files and the JX-F37 tuning from the `ev300` image (the generic EV330 image carries none); `--kernel` a build of OpenIPC/linux#932 until the nightly's kernel drives the EV330's ISP table and gives the encoder its ION carve-out | `ak3918ev330` (JX-F37 on GPIO 49 as OpenIPC's generic EV330 board, `ak-isp ev330`, `ingenic-avpu anyka` with the EV330's ID3 and 0x28000 of L2) | as `ev300`, the P-picture check included: a majestic that programs the 0x48000 window (W4C `0x017F`) on this core fails it, one that programs 0x28000 (`0x00D4`) passes; audio is not checked, as the generic EV330 kernel panics in its codec driver at the first capture (its clock driver sets the core PLL to 640 MHz with OD 0, `0x018203A0`, which `ak39_codec_get_asic_pll_clk()` refuses) |
 | `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
@@ -917,9 +962,9 @@ works end to end (OpenIPC/majestic#418):
 ## Not modelled
 
 The MCI's L2 DMA data path, the ISP's image processing and all but its AE
-statistics (EV200's and AK3918EV300's frames and AE statistics are
-`ak-isp`; the other parts' ISP is storage), the EV330 video encoder
-(EV200's is `ak-h8290`, EV300's and EV300L's `ingenic-avpu`), the codec's analog side
+statistics (EV200's, AK3918EV300's and AK3918EV330's frames and AE
+statistics are `ak-isp`; the other parts' ISP is storage; the EV330's
+statistics block layout is the EV300's), the codec's analog side
 and the audio codec on the parts other than the EV200 and the AK3918EV300.
 The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
 `jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the

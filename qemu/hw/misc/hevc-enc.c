@@ -418,6 +418,12 @@ typedef struct Pic {
     uint8_t *intra;                 /* intra (else skipped / inter) */
     int16_t *mvx, *mvy;             /* its vector, quarter samples */
     uint8_t *cbfy;                  /* luma coefficients */
+    /*
+     * P: the reference as the motion compensation reads it
+     * (HevcEncParams.ref_row), NULL: ref; mref is its HevcEncRef
+     */
+    RefRowView *mview;
+    const HevcEncRef *mref;
 } Pic;
 
 static void hevc_enc_ref_clear(HevcEncRef *r);
@@ -1306,7 +1312,24 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
                                        : (prm->cabac_init_flag ? 2 : 1),
                rbsp, rbsp + cap);
     const int ctbw = (w + ctb - 1) / ctb, ctbh = (h + ctb - 1) / ctb;
+    RefRowView view = { 0 };
+    HevcEncRef mref;
+
+    if (prm->ref_row && prm->inter && p_slice && !bslice && p.ref &&
+        p.ref->y) {
+        ref_row_view_init(&view, w, h, p.ref->y, p.ref->cb, p.ref->cr);
+        mref = *p.ref;
+        mref.y = view.y;
+        mref.cb = view.cb;
+        mref.cr = view.cr;
+        p.mview = &view;
+        p.mref = &mref;
+    }
     for (yy = 0; yy < ctbh; yy++) {
+        if (p.mview) {
+            ref_row_view_at(&view, p.ref->y, p.ref->cb, p.ref->cr,
+                            prm->ref_row, prm->ref_row_opaque, yy * ctb, ctb);
+        }
         for (x = 0; x < ctbw; x++) {
             if (prm->sao) {
                 /* sao(): not merged, type 0 (off) for luma and chroma */
@@ -1334,6 +1357,7 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
         }
     }
     pic_maps_free(&p);
+    ref_row_view_free(&view);
     if (prm->inter && !p_slice) {
         memset(intra, 1, ncu);          /* every CU of an I picture */
     }

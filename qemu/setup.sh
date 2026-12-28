@@ -63,7 +63,7 @@ cp qemu/hw/misc/xm-hevc.c qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-h1.c             "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hantro-h264.c qemu/hw/misc/hantro-h264.h qemu/hw/misc/hantro-h264-tables.h \
-   qemu/hw/misc/hantro-h264-inter.c.inc \
+   qemu/hw/misc/hantro-h264-inter.c.inc qemu/hw/misc/ref-row-view.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h qemu/hw/misc/hevc-enc-inter.c.inc \
                                     "$QEMU_DIR/hw/misc/"

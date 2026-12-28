@@ -8,6 +8,15 @@
 #                (the HeimVision PE3020-W of OpenIPC/builder#234: JX-F37,
 #                ak_camera, the Allegro core through uio_vcodec and the
 #                SDK's encoder library) on the ak3918ev300 machine
+#   --soc ev330  OpenIPC/firmware's openipc.ak3918ev330-nor-lite-split.tgz on
+#                the ak3918ev330 machine (JX-F37 on the EV330's ISP, the
+#                Allegro core with the EV330's ID3 and L2), with majestic,
+#                its json-c, init script and the JX-F37 tuning taken from the
+#                ev300 image (the generic EV330 image has none of them) and
+#                the firmware release's U-Boot. The kernel has to drive the
+#                EV330's ISP table and give the encoder its ION carve-out
+#                (OpenIPC/linux#932); until the nightly's does, pass one
+#                built from that branch with --kernel
 #
 # The image is the release's: its U-Boot, kernel and squashfs, written to
 # an 8 MiB NOR at OpenIPC's offsets (U-Boot at 0, the kernel at 0x50000, the
@@ -32,6 +41,11 @@
 #   - 50 pictures of each RTSP stream decode, by ffmpeg's own count, with
 #     ffmpeg saying nothing at error level (bar the RTP timestamps);
 #   - /image.jpg is a JPEG of the main stream's size;
+#   - EV300 and EV330 (OpenIPC/majestic#521): in a scene that scrolls 28
+#     rows a frame, played by the ISP for the check, every I picture and the
+#     last P picture before it that shows the same frame agree in every
+#     macroblock -- a majestic that gives the EV330's encoder more L2 window
+#     than its 0x28000 bytes codes coloured blocks into the P pictures;
 #   - automatic day and night from the ISP's own exposure state, with no
 #     light sensor (OpenIPC/majestic#420): /metrics carries isp_again, the
 #     camera is in day under the default light, goes to night when the
@@ -71,7 +85,7 @@
 #     looks for.  An EV200 kernel whose device tree still hands the pads to
 #     its user-gpio driver fails the first check.
 #
-#   test-anyka-majestic.sh --soc ev200|ev300 [--firmware TGZ] [--uboot BIN]
+#   test-anyka-majestic.sh --soc ev200|ev300|ev330|av100 [--firmware TGZ] [--uboot BIN]
 #                          [--kernel UIMAGE] [--majestic BIN] [--work DIR]
 #                          [--qemu Q] [--timeout SECONDS] [--keep]
 #                          [--codec h264|h265] [--sensor NAME]
@@ -183,7 +197,19 @@ av100) CHIP=ak3918av100; REPO=OpenIPC/builder
        # guest, through a shell on UART 2 (gsh below), not over the network.
        SENSORS=${SENSORS:-mis4001@0x30:23}
        NONET=1 ;;
-*) echo "--soc ev200, ev300 or av100" >&2; exit 2 ;;
+ev330) CHIP=ak3918ev330; REPO=OpenIPC/firmware
+       ASSET=openipc.ak3918ev330-nor-lite-split.tgz
+       # OpenIPC's generic EV330 image has no majestic and no sensor
+       # tuning; the EV300 board image (ev300 above) has both, built for
+       # the same toolchain and ISP: majestic (replaced by --majestic), its
+       # json-c, its init script and the EULA it ships with, and the
+       # JX-F37's tuning are taken from there (and the overlay's font from
+       # OpenIPC/firmware's majestic-fonts) -- what the reporter of
+       # OpenIPC/majestic#521 ran, the EV300 build of majestic on an EV330
+       MJ_REPO=OpenIPC/builder
+       MJ_ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz
+       MJ_CHIP=ak3918ev300 ;;
+*) echo "--soc ev200, ev300, ev330 or av100" >&2; exit 2 ;;
 esac
 if [ -z "$CODEC" ]; then
     case $SOC in av100) CODEC=h265 ;; *) CODEC=h264 ;; esac
@@ -206,7 +232,7 @@ esac
 case $SOC in
 ev200) OFFERED=h264
        if [ "$CODEC" = h265 ]; then PROBED=h264; fi ;;
-ev300|av100) OFFERED="h264 h265" ;;
+ev300|ev330|av100) OFFERED="h264 h265" ;;
 esac
 for t in ffmpeg ffprobe curl jq unsquashfs mksquashfs openssl file; do
     command -v $t >/dev/null || { echo "$t is not on PATH" >&2; exit 2; }
@@ -268,6 +294,30 @@ ROOT=$WORK/pkg/rootfs.squashfs.$CHIP
 RFS=$WORK/rfs
 rm -rf "$RFS"
 unsquashfs -q -d "$RFS" "$ROOT" >/dev/null
+if [ -n "${MJ_ASSET:-}" ]; then
+    fetch "$MJ_REPO" "$MJ_ASSET" "$WORK/$MJ_ASSET" ||
+        { echo "no $MJ_ASSET on $MJ_REPO's latest release" >&2; exit 1; }
+    rm -rf "$WORK/mjpkg" "$WORK/mjrfs"
+    mkdir -p "$WORK/mjpkg"
+    tar xzf "$WORK/$MJ_ASSET" -C "$WORK/mjpkg"
+    unsquashfs -q -d "$WORK/mjrfs" "$WORK/mjpkg/rootfs.squashfs.$MJ_CHIP" \
+        usr/bin/majestic usr/lib etc/init.d/S95majestic etc/sensor \
+        usr/share/openipc/eula >/dev/null
+    mkdir -p "$RFS/etc/sensor" "$RFS/usr/share/openipc"
+    cp -a "$WORK"/mjrfs/usr/lib/libjson-c.so* "$RFS/usr/lib/"
+    cp -a "$WORK/mjrfs/usr/bin/majestic" "$RFS/usr/bin/"
+    cp -a "$WORK/mjrfs/etc/init.d/S95majestic" "$RFS/etc/init.d/"
+    cp -a "$WORK"/mjrfs/etc/sensor/*.conf "$RFS/etc/sensor/"
+    cp -a "$WORK/mjrfs/usr/share/openipc/eula" "$RFS/usr/share/openipc/"
+    # neither Anyka image has OpenIPC's majestic-fonts, which the overlay
+    # needs: installed as that package installs it
+    mkdir -p "$RFS/usr/share/fonts/truetype"
+    curl -sfL --retry 3 -o "$RFS/usr/share/fonts/truetype/OpenIPCMono-Regular.ttf" \
+        https://raw.githubusercontent.com/OpenIPC/firmware/master/general/package/majestic-fonts/files/OpenIPCMono-Regular.ttf ||
+        { echo "no OpenIPCMono-Regular.ttf on OpenIPC/firmware" >&2; exit 1; }
+    ln -sf OpenIPCMono-Regular.ttf "$RFS/usr/share/fonts/truetype/UbuntuMono-Regular.ttf"
+    [ -n "$KEEP" ] || rm -rf "$WORK/mjpkg" "$WORK/mjrfs"
+fi
 if [ -n "$BIN" ]; then
     cp "$BIN" "$RFS/usr/bin/majestic"
     chmod 755 "$RFS/usr/bin/majestic"
@@ -790,6 +840,131 @@ no_sdk_error() {
     ! grep -aE 'Cannot start SDK|no encoder interrupt' "$CON"
 }
 
+# P pictures as clean as the I pictures (OpenIPC/majestic#521). An Allegro
+# core given an L2 prefetch window larger than its L2 -- 0x48000 on the
+# EV330, which has 0x28000 -- predicts from reference rows that have been
+# overwritten: coloured blocks wherever a vector reaches far, until the next
+# I picture. The test pattern moves sideways only, so the ISP plays a scene
+# that scrolls up 28 rows a frame (qom-set /machine/isp play, ak-isp.c): a
+# smooth colour texture, 960x540 stretched over the sensor, which repeats
+# every 20 frames, under a still band whose five cells give the frame's
+# number in the cycle (majestic codes what the encoder keeps up with, not
+# every frame). An I picture and the last P picture before it with the same
+# number then show the same frame: every macroblock of the two must agree
+# within 32 levels (Y, Cb or Cr; the twin's P pictures of the scene come
+# within 23 where the L2 holds the window, and corrupt blocks differ by 70
+# and more).
+vscroll_make() {
+    python3 - "$1" <<'PY2'
+import math, sys
+W, H, K, STEP = 960, 540, 20, 14
+T = K * STEP                        # the texture's period, in rows
+def row(Y):
+    return bytes(max(16, min(235, int(128 + 55 * math.sin(2 * math.pi * (x / 320 + Y / T))
+                                     + 35 * math.cos(2 * math.pi * (x / 150 - 2 * Y / T)))))
+                 for x in range(W))
+def crow(Y, ph, px):
+    return bytes(max(16, min(240, int(128 + 60 * math.sin(2 * math.pi * (x / px + Y / (T // 2)) + ph))))
+                 for x in range(W // 2))
+ly = [row(Y) for Y in range(T)]
+lu = [crow(Y, 0, 200) for Y in range(T // 2)]
+lv = [crow(Y, 2.1, 260) for Y in range(T // 2)]
+BAND = 32                           # rows: the frame number, still
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n' % (W, H))
+    for k in range(K):
+        cells = bytes(235 if (k >> (4 - x * 5 // W)) & 1 else 16 for x in range(W))
+        f.write(b'FRAME\n')
+        f.write(cells * BAND)
+        f.write(b''.join(ly[(y + STEP * k) % T] for y in range(BAND, H)))
+        f.write(bytes([128]) * (W // 2 * BAND // 2))
+        f.write(b''.join(lu[(y + STEP // 2 * k) % (T // 2)] for y in range(BAND // 2, H // 2)))
+        f.write(bytes([128]) * (W // 2 * BAND // 2))
+        f.write(b''.join(lv[(y + STEP // 2 * k) % (T // 2)] for y in range(BAND // 2, H // 2)))
+PY2
+}
+qom_set_str() {     # qom_set_str PATH PROPERTY STRING
+    python3 - "$QMP" "$@" <<'PY2'
+import json, socket, sys
+sock, path, prop, value = sys.argv[1:]
+s = socket.socket(socket.AF_UNIX)
+s.connect(sock)
+f = s.makefile('rw')
+f.readline()
+for cmd in ({'execute': 'qmp_capabilities'},
+            {'execute': 'qom-set', 'arguments': {
+                'path': path, 'property': prop, 'value': value}}):
+    f.write(json.dumps(cmd) + '\n')
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r:
+            break
+    if 'error' in r:
+        sys.exit(r['error']['desc'])
+PY2
+}
+p_clean() {
+    local rc=0
+    vscroll_make "$WORK/vscroll.y4m" || return 1
+    qom_set_str /machine/isp play "$WORK/vscroll.y4m" || return 1
+    sleep 8                         # the AE settles on the new scene
+    rm -f "$WORK/pclean.yuv"
+    timeout -k 10 300 ffmpeg -nostdin -v info -rtsp_transport tcp \
+        -allowed_media_types video -i "$URL/stream=0" -frames:v 200 \
+        -vf scale=480:270:flags=area,showinfo -fps_mode passthrough -pix_fmt yuv420p \
+        -f rawvideo -y "$WORK/pclean.yuv" 2>"$WORK/pclean.log" || rc=1
+    qom_set_str /machine/isp play "" || rc=1
+    [ $rc = 0 ] || { echo "    (ffmpeg could not record the main stream)"; return 1; }
+    python3 - "$WORK/pclean.yuv" "$WORK/pclean.log" <<'PY2'
+import re, sys
+W, H = 480, 270                     # a macroblock is 4x4 here
+FS = W * H * 3 // 2
+data = open(sys.argv[1], 'rb').read()
+types = re.findall(r'\btype:([IPB])\b', open(sys.argv[2], errors='replace').read())
+n = min(len(data) // FS, len(types))
+fr = [data[i * FS:(i + 1) * FS] for i in range(n)]
+BAND = 4                            # macroblock rows of the still band
+def number(a):                      # the five cells, at the band's middle
+    return sum((a[8 * W + W * (2 * c + 1) // 10] > 128) << (4 - c) for c in range(5))
+def blocks(a, b):
+    bad, worst = 0, 0
+    for by in range(BAND, H // 4):
+        for bx in range(W // 4):
+            e = []
+            e.append(sum(abs(a[(by * 4 + y) * W + bx * 4 + x] - b[(by * 4 + y) * W + bx * 4 + x])
+                         for y in range(4) for x in range(4)) / 16)
+            for pl in (W * H, W * H * 5 // 4):
+                e.append(sum(abs(a[pl + (by * 2 + y) * (W // 2) + bx * 2 + x] -
+                                 b[pl + (by * 2 + y) * (W // 2) + bx * 2 + x])
+                             for y in range(2) for x in range(2)) / 4)
+            m = max(e)
+            worst = max(worst, m)
+            bad += m > 32
+    return bad, worst
+num = [number(a) for a in fr]
+checked, failed = 0, 0
+for i in range(n):
+    if types[i] != 'I':
+        continue
+    cand = [j for j in range(max(0, i - 60), i)
+            if types[j] == 'P' and num[j] == num[i]]
+    if not cand:
+        continue
+    j = cand[-1]
+    bad, worst = blocks(fr[i], fr[j])
+    checked += 1
+    print('    (I picture %d against P picture %d, both frame %d of the cycle: '
+          '%d of %d macroblocks differ by more than 32, the worst by %.0f)' %
+          (i, j, num[i], bad, (W // 4) * (H // 4 - BAND), worst))
+    failed += bad > 0
+if checked < 2:
+    print('    (%d pictures, %d I pictures far enough in to compare)' % (n, checked))
+    sys.exit(1)
+sys.exit(1 if failed else 0)
+PY2
+}
+
 # stat KEY: one signalstats average of /image.jpg (YAVG, VAVG, SATAVG)
 stat() {
     curl -s -m 60 -u root:12345 -o "$WORK/stat.jpg" "http://127.0.0.1:$HTTP/image.jpg" &&
@@ -1222,6 +1397,10 @@ elif [ $fail = 0 ]; then
     check 'second stream decodes (50 pictures)' decodes stream=1
     check "second stream's automatic size is $SUB_AUTO" sub_auto
     check '/image.jpg is a JPEG of the main stream' snapshot
+    case $SOC in
+    ev300|ev330)
+        check 'P pictures as clean as I pictures, in a scene that moves fast (#521)' p_clean ;;
+    esac
     check 'the ISP reports its exposure (isp_again on /metrics)' reports_exposure
     check 'day under the default light' night_becomes 0 60
     check 'the lens covered (light 1): night' covered
@@ -1234,8 +1413,19 @@ elif [ $fail = 0 ]; then
         check 'AIN0 1250 mV: empty' battery_at 1250 0 false
         check 'AIN0 1700 mV: charging, charge unknown' battery_at 1700 null true
     fi
+    if [ "$SOC" = ev330 ]; then
+        # The generic EV330 tree enables the codec, and its kernel panics at
+        # the first capture: the clock driver sets the core PLL to the
+        # device tree's 640 MHz with OD 0 (0x018203A0 at SYSCTRL + 8), which
+        # ak39_codec_get_asic_pll_clk() refuses ("asic pll clk: 640(Mhz) is
+        # unusable"). Not the twin's: that is what the kernel writes.
+        echo "  SKIP: audio (the EV330 kernel panics in its codec driver)"
+    else
     check 'audio.enabled: majestic answers for the microphone' audio_on
-    if [ "$SOC" = ev200 ]; then
+    fi
+    if [ "$SOC" = ev330 ]; then
+        :
+    elif [ "$SOC" = ev200 ]; then
         check 'the microphone: the stream carries the 1 kHz the ADC hears' mic_tone
         check 'the speaker: /play_audio reaches the DAC at 440 Hz' speaker_tone
         check 'audio.volume live: 25 is 10 dB under 50 (codec), 75 6 dB over (software)' mic_gain

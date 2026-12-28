@@ -1674,11 +1674,17 @@ def test_ev200_ircut(qemu):
                          capture_output=True, text=True, timeout=30)
     check("a bridge side on the EV300's sensor reset (79) is refused",
           "GPIO 79 is the sensor's reset" in out.stderr, True)
-    out = subprocess.run([qemu, '-M', 'ak3918ev330,ircut-gpios=25',
+    out = subprocess.run([qemu, '-M', 'ak3919ev330,ircut-gpios=25',
                           '-display', 'none', '-nodefaults', '-S'],
                          capture_output=True, text=True, timeout=30)
     check('a machine with no ISP model refuses a filter, before its flash '
           'chip select (25) is pulled', 'no ISP model' in out.stderr and
+          out.returncode != 0, True)
+    out = subprocess.run([qemu, '-M', 'ak3918ev330,ircut-gpios=25',
+                          '-display', 'none', '-nodefaults', '-S'],
+                         capture_output=True, text=True, timeout=30)
+    check('the AK3918EV330, which has one, refuses it on the flash chip '
+          'select (25)', "boot flash's chip select" in out.stderr and
           out.returncode != 0, True)
 
 

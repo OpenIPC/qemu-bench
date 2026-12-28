@@ -9,6 +9,8 @@
 #ifndef HW_MISC_HANTRO_H264_H
 #define HW_MISC_HANTRO_H264_H
 
+#include "ref-row-view.h"
+
 typedef struct H264Enc {
     /* from the SPS / PPS the guest's encoder library wrote */
     bool have_sps, have_pps, unsupported;
@@ -169,6 +171,13 @@ void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16]);
  * the slice's QP, coded as mb_qp_delta -- an engine whose QP follows a map
  * (Fullhan's smart mode, hw/misc/fh-v200-veu.c); NULL: none */
 void h264_pic_set_qp_delta(H264Pic *pic, const int8_t *d);
+/*
+ * P slices: the reference rows the engine's motion compensation fetches
+ * (ref-row-view.h), where they are not the reference's own -- the search
+ * and the mode decisions still look at the reference, the coded prediction
+ * and the reconstruction take the rows fn gives; NULL (the default): none
+ */
+void h264_pic_set_ref_row(H264Pic *pic, RefRowFn fn, void *opaque);
 size_t h264_pic_slice_cabac(H264Pic *pic, bool p_slice, int r0, int rows,
                             int qp, int cabac_init_idc, uint8_t *out,
                             size_t cap, H264PStats *st);

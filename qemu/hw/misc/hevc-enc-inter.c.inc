@@ -677,6 +677,24 @@ static void mc_cu(const Pic *p, int x0, int y0, Mv mv, uint8_t py[64],
 }
 
 /*
+ * mc_cu() as the motion compensation fetches it: from the view of the
+ * reference the engine reads (Pic.mview, HevcEncParams.ref_row), where
+ * there is one.  The search and the decisions keep to the reference.
+ */
+static void mc_cu_coded(Pic *p, int x0, int y0, Mv mv, uint8_t py[64],
+                        uint8_t pc[2][16])
+{
+    const HevcEncRef *r = p->ref;
+
+    if (!p->mview) {
+        return;                 /* py / pc are mc_cu()'s already */
+    }
+    p->ref = p->mref;
+    mc_cu(p, x0, y0, mv, py, pc);
+    p->ref = r;
+}
+
+/*
  * interp() before the uni-directional weighting's rounding: the 14-bit
  * intermediate the bi-directional default weighting averages (8.5.3.3.4.2:
  * (a + b + 64) >> 7)
@@ -1166,6 +1184,7 @@ static void encode_cu_inter(Pic *p, Cabac *c, int x0, int y0)
         cabac_decision(c, CTX_SKIP + ctx, 1);
         put_merge_idx(p, c, 0);
         mc_cu(p, x0, y0, merge[0], py, pc);
+        mc_cu_coded(p, x0, y0, merge[0], py, pc);
         memset(&r, 0, sizeof(r));
         inter_recon(p, x0, y0, py, pc, &r);
         cu_motion(p, cu, false, merge[0], true);
@@ -1231,6 +1250,7 @@ static void encode_cu_inter(Pic *p, Cabac *c, int x0, int y0)
         cabac_decision(c, CTX_SKIP + ctx, 1);
         put_merge_idx(p, c, skip_idx);
         mc_cu(p, x0, y0, merge[skip_idx], py, pc);
+        mc_cu_coded(p, x0, y0, merge[skip_idx], py, pc);
         memset(&r, 0, sizeof(r));
         inter_recon(p, x0, y0, py, pc, &r);
         cu_motion(p, cu, false, merge[skip_idx], true);
@@ -1268,6 +1288,7 @@ static void encode_cu_inter(Pic *p, Cabac *c, int x0, int y0)
                 cabac_decision(c, CTX_MVP, aidx);
                 cabac_decision(c, CTX_ROOT_CBF, 0);
                 memset(&r, 0, sizeof(r));
+                mc_cu_coded(p, x0, y0, z, py, pc);
                 inter_recon(p, x0, y0, py, pc, &r);
                 cu_motion(p, cu, false, z, false);
                 p->cbfy[cu] = 0;
@@ -1307,6 +1328,11 @@ static void encode_cu_inter(Pic *p, Cabac *c, int x0, int y0)
         cu_motion(p, cu, true, best, false);
         p->cbfy[cu] = 1;
         return;
+    }
+    if (p->mview) {
+        /* the residual against what the motion compensation fetched */
+        mc_cu_coded(p, x0, y0, best, py, pc);
+        inter_residual(p, x0, y0, py, pc, &r);
     }
     {
         int midx = -1, aidx = 0;
