@@ -2123,6 +2123,7 @@ config REALTEK_RTS
     default y
     depends on MIPS && !MIPS64 && TCG
     select SERIAL_MM
+    select OR_IRQ
     select UNIMP
 KCONFIG
     echo "  hw/mips/Kconfig: added REALTEK_RTS"

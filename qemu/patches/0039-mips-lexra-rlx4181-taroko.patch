@@ -1,0 +1,858 @@
+diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
+--- a/hw/mips/mips_int.c
++++ b/hw/mips/mips_int.c
+@@ -26,6 +26,13 @@
+ #include "system/kvm.h"
+ #include "kvm_mips.h"
+ 
++/* A Lexra LOPI line is pending and unmasked (never true on other cores). */
++static bool cpu_mips_lx_pending(CPUMIPSState *env)
++{
++    return env->CP0_LXReg[2] != 0 &&
++           (env->CP0_LXReg[1] & env->CP0_LXReg[0] & 0x00ff0000) != 0;
++}
++
+ static void cpu_mips_irq_request(void *opaque, int irq, int level)
+ {
+     MIPSCPU *cpu = opaque;
+@@ -48,7 +55,7 @@
+         kvm_mips_set_interrupt(cpu, irq, level);
+     }
+ 
+-    if (env->CP0_Cause & CP0Ca_IP_mask) {
++    if ((env->CP0_Cause & CP0Ca_IP_mask) || cpu_mips_lx_pending(env)) {
+         cpu_interrupt(cs, CPU_INTERRUPT_HARD);
+     } else {
+         cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
+@@ -76,3 +83,49 @@
+ 
+     qemu_set_irq(env->irq[irq], level);
+ }
++
++/*
++ * Lexra RLX4181 LOPI (Level-0 Programmable Interrupt) inputs.
++ * LOPI lines are reflected into LX ECause bits [23:16] and drive
++ * CPU IRQ2 when any is pending and ESTATUS.IL accepts it.
++ */
++static void cpu_mips_lx_irq_request(void *opaque, int irq, int level)
++{
++    MIPSCPU *cpu = opaque;
++    CPUMIPSState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++    uint32_t mask;
++
++    if (irq < 0 || irq > 7) {
++        return;
++    }
++    mask = 1u << (irq + 16); /* ECause.IP[irq] */
++
++    BQL_LOCK_GUARD();
++
++    if (level) {
++        env->CP0_LXReg[1] |= mask;   /* ECause */
++    } else {
++        env->CP0_LXReg[1] &= ~mask;
++    }
++
++    if ((env->CP0_Cause & CP0Ca_IP_mask) ||
++        cpu_mips_lx_pending(env)) {
++        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++    } else {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++    }
++}
++
++void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu)
++{
++    CPUMIPSState *env = &cpu->env;
++    qemu_irq *qi;
++    int i;
++
++    qi = qemu_allocate_irqs(cpu_mips_lx_irq_request, cpu, 8);
++    for (i = 0; i < 8; i++) {
++        env->lx_irq[i] = qi[i];
++    }
++    g_free(qi);
++}
+diff --git a/target/mips/cpu.c b/target/mips/cpu.c
+--- a/target/mips/cpu.c
++++ b/target/mips/cpu.c
+@@ -311,6 +311,11 @@
+     }
+     env->CP0_EntryHi_ASID_mask = (env->CP0_Config5 & (1 << CP0C5_MI)) ?
+             0x0 : (env->CP0_Config4 & (1 << CP0C4_AE)) ? 0x3ff : 0xff;
++    if (env->insn_flags & INSN_RLX4181) {
++        /* Lexra RLX4181: ASID in EntryHi bits [11:6] (ASID_MASK 0xfc0). */
++        env->CP0_EntryHi_ASID_mask = 0xfc0;
++        memset(env->CP0_LXReg, 0, sizeof(env->CP0_LXReg));
++    }
+     env->CP0_Status = (1 << CP0St_BEV) | (1 << CP0St_ERL);
+     if (env->insn_flags & INSN_LOONGSON2F) {
+         /* Loongson-2F has those bits hardcoded to 1 */
+diff --git a/target/mips/cpu-defs.c.inc b/target/mips/cpu-defs.c.inc
+--- a/target/mips/cpu-defs.c.inc
++++ b/target/mips/cpu-defs.c.inc
+@@ -76,6 +76,56 @@
+         .mmu_type = MMU_TYPE_R4000,
+     },
+     {
++        /*
++         * Lexra RLX4181 (Realtek RTL8196E/RTS39xx core class).
++         * PRid from vendor kernel (PRID_IMP_RLX4181 = 0xcd00, Lexra company 0x0b).
++         * RTS3903 stock reports Taroko V0.2 / PRId 0xdc02; keep as separate alias later.
++         * No FPU (Config1.FP = 0). MIPS16 present.
++         */
++        .name = "rlx4181",
++        .CP0_PRid = 0x0000cd01,
++        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (15 << CP0C1_MMU) |
++                       (0 << CP0C1_IS) | (3 << CP0C1_IL) | (1 << CP0C1_IA) |
++                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA) |
++                       (0 << CP0C1_CA),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        /* All six KU/IE stack bits guest-writable (Lexra behavior). */
++        .CP0_Status_rw_bitmask = 0x1278FF3F,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16 | INSN_RLX4181,
++        .mmu_type = MMU_TYPE_R4000,
++    },
++    {
++        .name = "taroko",
++        .CP0_PRid = 0x0000dc02,
++        .CP0_Config0 = MIPS_CONFIG0 | (MMU_TYPE_R4000 << CP0C0_MT),
++        .CP0_Config1 = MIPS_CONFIG1 | (63 << CP0C1_MMU) | (1 << CP0C1_FP) |
++                       (0 << CP0C1_IS) | (3 << CP0C1_IL) | (1 << CP0C1_IA) |
++                       (0 << CP0C1_DS) | (3 << CP0C1_DL) | (1 << CP0C1_DA) |
++                       (0 << CP0C1_CA),
++        .CP0_Config2 = MIPS_CONFIG2,
++        .CP0_Config3 = MIPS_CONFIG3,
++        .CP0_LLAddr_rw_bitmask = 0,
++        .CP0_LLAddr_shift = 4,
++        .SYNCI_Step = 32,
++        .CCRes = 2,
++        /* All six KU/IE stack bits guest-writable (Lexra behavior). */
++        .CP0_Status_rw_bitmask = 0x3278FF3F,
++        .CP1_fcr0 = (1 << FCR0_W) | (1 << FCR0_D) | (1 << FCR0_S) | 0x01,
++        .CP1_fcr31_rw_bitmask = 0xFF83FFFF,
++        .SEGBITS = 32,
++        .PABITS = 32,
++        .insn_flags = CPU_MIPS32R1 | ASE_MIPS16 | INSN_RLX4181,
++        .mmu_type = MMU_TYPE_R4000,
++    },
++    {
+         .name = "4Km",
+         .CP0_PRid = 0x00018300,
+         /* Config1 implemented, fixed mapping MMU,
+diff --git a/target/mips/cpu.h b/target/mips/cpu.h
+--- a/target/mips/cpu.h
++++ b/target/mips/cpu.h
+@@ -840,6 +840,15 @@
+     target_ulong CP0_EBase;
+     target_ulong CP0_EBaseWG_rw_bitmask;
+ #define CP0EBase_WG 11
++    /*
++     * Lexra LX coprocessor registers (RLX4181): EStatus/ECause/IntVec.
++     * ECause bits 16..23 reflect LOPI input lines.
++     */
++    uint32_t CP0_LXReg[32];
++    qemu_irq lx_irq[8];
++    /* Radiax DSP state: user registers, accumulators (low, high/guard) */
++    uint32_t rlx_ru[32];
++    uint32_t rlx_acc[32][2];
+     target_ulong CP0_CMGCRBase;
+ /*
+  * CP0 Register 16 (after Release 1)
+@@ -1427,6 +1436,7 @@
+ void cpu_mips_irq_init_cpu(MIPSCPU *cpu);
+ void cpu_mips_clock_init(MIPSCPU *cpu);
+ 
++void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu);
+ #endif /* !CONFIG_USER_ONLY */
+ 
+ /* helper.c */
+diff --git a/target/mips/internal.h b/target/mips/internal.h
+--- a/target/mips/internal.h
++++ b/target/mips/internal.h
+@@ -201,9 +201,26 @@
+          */
+         r = (pending & status) != 0;
+     }
++    if (!r && (env->insn_flags & INSN_RLX4181)) {
++        /* Lexra LOPI: ECause IP & EStatus IM, once IntVec is programmed */
++        r = env->CP0_LXReg[2] != 0 &&
++            (env->CP0_LXReg[1] & env->CP0_LXReg[0] & 0x00ff0000) != 0;
++    }
+     return r;
+ }
+ 
++/* Lowest pending LOPI line (0..7), or -1 when none is deliverable. */
++static inline int mips_lx_lopi_line(CPUMIPSState *env)
++{
++    uint32_t pending;
++
++    if (!(env->insn_flags & INSN_RLX4181) || env->CP0_LXReg[2] == 0) {
++        return -1;
++    }
++    pending = (env->CP0_LXReg[1] & env->CP0_LXReg[0] & 0x00ff0000) >> 16;
++    return pending ? ctz32(pending) : -1;
++}
++
+ #endif /* !CONFIG_USER_ONLY */
+ 
+ void msa_reset(CPUMIPSState *env);
+diff --git a/target/mips/mips-defs.h b/target/mips/mips-defs.h
+--- a/target/mips/mips-defs.h
++++ b/target/mips/mips-defs.h
+@@ -41,6 +41,7 @@
+ #define INSN_LOONGSON2F   0x0000080000000000ULL
+ #define INSN_LOONGSON3A   0x0000100000000000ULL
+ #define INSN_OCTEON       0x0000200000000000ULL
++#define INSN_RLX4181      0x0000400000000000ULL
+ /*
+  *   bits 52-63: vendor-specific ASEs
+  */
+diff --git a/target/mips/system/cp0_timer.c b/target/mips/system/cp0_timer.c
+--- a/target/mips/system/cp0_timer.c
++++ b/target/mips/system/cp0_timer.c
+@@ -54,7 +54,7 @@
+ static void cpu_mips_timer_expire(CPUMIPSState *env)
+ {
+     cpu_mips_timer_update(env);
+-    if (env->insn_flags & ISA_MIPS_R2) {
++    if (env->insn_flags & (ISA_MIPS_R2 | INSN_RLX4181)) {
+         env->CP0_Cause |= 1 << CP0Ca_TI;
+     }
+     qemu_irq_raise(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
+@@ -102,7 +102,7 @@
+     if (!(env->CP0_Cause & (1 << CP0Ca_DC))) {
+         cpu_mips_timer_update(env);
+     }
+-    if (env->insn_flags & ISA_MIPS_R2) {
++    if (env->insn_flags & (ISA_MIPS_R2 | INSN_RLX4181)) {
+         env->CP0_Cause &= ~(1 << CP0Ca_TI);
+     }
+     qemu_irq_lower(env->irq[(env->CP0_IntCtl >> CP0IntCtl_IPTI) & 0x7]);
+diff --git a/target/mips/tcg/system/cp0_helper.c b/target/mips/tcg/system/cp0_helper.c
+--- a/target/mips/tcg/system/cp0_helper.c
++++ b/target/mips/tcg/system/cp0_helper.c
+@@ -1072,7 +1072,12 @@
+ void helper_mtc0_entryhi(CPUMIPSState *env, target_ulong arg1)
+ {
+     target_ulong old, val, mask;
+-    mask = (TARGET_PAGE_MASK << 1) | env->CP0_EntryHi_ASID_mask;
++    if (env->insn_flags & INSN_RLX4181) {
++        /* Single-page TLB entries: EntryHi keeps VA bit 12. */
++        mask = TARGET_PAGE_MASK | env->CP0_EntryHi_ASID_mask;
++    } else {
++        mask = (TARGET_PAGE_MASK << 1) | env->CP0_EntryHi_ASID_mask;
++    }
+     if (((env->CP0_Config4 >> CP0C4_IE) & 0x3) >= 2) {
+         mask |= 1 << CP0EnHi_EHINV;
+     }
+diff --git a/target/mips/tcg/system/special_helper.c b/target/mips/tcg/system/special_helper.c
+--- a/target/mips/tcg/system/special_helper.c
++++ b/target/mips/tcg/system/special_helper.c
+@@ -20,6 +20,7 @@
+ 
+ #include "qemu/osdep.h"
+ #include "qemu/log.h"
++#include "hw/irq.h"
+ #include "cpu.h"
+ #include "exec/helper-proto.h"
+ #include "exec/translation-block.h"
+@@ -115,6 +116,30 @@
+     debug_post_eret(env);
+ }
+ 
++/*
++ * Called after a guest mtlxc0 stored `val` into LX register `rd`:
++ * re-evaluate the Lexra LOPI pending state -- a line that was
++ * already high becomes deliverable the moment the kernel unmasks
++ * it in EStatus or programs IntVec, with no further line change
++ * to notice.
++ */
++void helper_lx_irq_update(CPUMIPSState *env, target_ulong val, uint32_t rd)
++{
++    int i;
++
++    (void)val;
++    (void)rd;
++    /*
++     * Re-drive the LOPI input lines from the ECause reflection;
++     * the line handler (which takes the iothread lock) then
++     * re-evaluates deliverability against the new EStatus/IntVec.
++     * cpu_interrupt() cannot be called from a TCG helper here.
++     */
++    for (i = 0; i < 8; i++) {
++        qemu_set_irq(env->lx_irq[i], (env->CP0_LXReg[1] >> (16 + i)) & 1);
++    }
++}
++
+ void helper_eret(CPUMIPSState *env)
+ {
+     exception_return(env);
+diff --git a/target/mips/tcg/system/tlb_helper.c b/target/mips/tcg/system/tlb_helper.c
+--- a/target/mips/tcg/system/tlb_helper.c
++++ b/target/mips/tcg/system/tlb_helper.c
+@@ -55,31 +55,73 @@
+ 
+     /* XXX: detect conflicting TLBs and raise a MCHECK exception when needed */
+     tlb = &env->tlb->mmu.r4k.tlb[idx];
+-    if (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) {
++    if (env->insn_flags & INSN_RLX4181) {
++        /*
++         * The RLX4181 has no EHINV: EntryHi bit 10 is the top bit
++         * of the ASID field [11:6]. Reading it as EHINV discards
++         * every fill for mms whose context has that bit set
++         * (contexts 0x400-0x7c0, 0xc00-0xfc0, ...) and the refill
++         * handler loops forever on the first fault in such an mm.
++         */
++        tlb->EHINV = 0;
++    } else if (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) {
+         tlb->EHINV = 1;
+         return;
++    } else {
++        tlb->EHINV = 0;
++    }
++    if (env->insn_flags & INSN_RLX4181) {
++        /*
++         * The Lexra RLX4181 TLB is R3000-style: one page per entry,
++         * tagged by the full VPN (EntryHi bit 12 is significant),
++         * data from EntryLo0 alone -- the vendor kernel's refill
++         * and TLB-change handlers load a single PTE into EntryLo0
++         * and never touch EntryLo1 (arch/rlx/mm/tlbex.c). The
++         * EntryLo layout is the R3000 one (arch/rlx/include/asm/
++         * pgtable-bits.h): PFN at [31:12], uncached at bit 11,
++         * dirty bit 10, valid bit 9, global bit 8.
++         */
++        tlb->VPN = env->CP0_EntryHi & TARGET_PAGE_MASK;
++    } else {
++        tlb->VPN = env->CP0_EntryHi & (TARGET_PAGE_MASK << 1);
+     }
+-    tlb->EHINV = 0;
+-    tlb->VPN = env->CP0_EntryHi & (TARGET_PAGE_MASK << 1);
+ #if defined(TARGET_MIPS64)
+     tlb->VPN &= env->SEGMask;
+ #endif
+     tlb->ASID = env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask;
+     tlb->MMID = env->CP0_MemoryMapID;
+     tlb->PageMask = env->CP0_PageMask;
++    if (env->insn_flags & INSN_RLX4181) {
++        tlb->G = (env->CP0_EntryLo0 >> 8) & 1;
++        tlb->V0 = (env->CP0_EntryLo0 >> 9) & 1;
++        tlb->D0 = (env->CP0_EntryLo0 >> 10) & 1;
++        tlb->C0 = (env->CP0_EntryLo0 & (1 << 11)) ? 2 : 3;
++        tlb->XI0 = 0;
++        tlb->RI0 = 0;
++        tlb->PFN[0] = (extract64(env->CP0_EntryLo0, 12, 20) & ~mask) << 12;
++        tlb->V1 = 0;
++        tlb->D1 = 0;
++        tlb->C1 = 0;
++        tlb->XI1 = 0;
++        tlb->RI1 = 0;
++        tlb->PFN[1] = 0;
++        return;
++    }
+     tlb->G = env->CP0_EntryLo0 & env->CP0_EntryLo1 & 1;
+     tlb->V0 = (env->CP0_EntryLo0 & 2) != 0;
+     tlb->D0 = (env->CP0_EntryLo0 & 4) != 0;
+     tlb->C0 = (env->CP0_EntryLo0 >> 3) & 0x7;
+     tlb->XI0 = (env->CP0_EntryLo0 >> CP0EnLo_XI) & 1;
+     tlb->RI0 = (env->CP0_EntryLo0 >> CP0EnLo_RI) & 1;
+-    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0) & ~mask) << 12;
++    tlb->PFN[0] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo0) &
++                   ~mask) << 12;
+     tlb->V1 = (env->CP0_EntryLo1 & 2) != 0;
+     tlb->D1 = (env->CP0_EntryLo1 & 4) != 0;
+     tlb->C1 = (env->CP0_EntryLo1 >> 3) & 0x7;
+     tlb->XI1 = (env->CP0_EntryLo1 >> CP0EnLo_XI) & 1;
+     tlb->RI1 = (env->CP0_EntryLo1 >> CP0EnLo_RI) & 1;
+-    tlb->PFN[1] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo1) & ~mask) << 12;
++    tlb->PFN[1] = (get_tlb_pfn_from_entrylo(env->CP0_EntryLo1) &
++                   ~mask) << 12;
+ }
+ 
+ static void r4k_helper_tlbinv(CPUMIPSState *env)
+@@ -127,6 +169,21 @@
+ 
+     idx = (env->CP0_Index & ~0x80000000) % env->tlb->nb_tlb;
+     tlb = &env->tlb->mmu.r4k.tlb[idx];
++    if (env->insn_flags & INSN_RLX4181) {
++        /* R3000-style single-page entries; see r4k_fill_tlb. */
++        VPN = env->CP0_EntryHi & TARGET_PAGE_MASK;
++        EHINV = 0; /* no EHINV on RLX; bit 10 is ASID, see fill. */
++        G = (env->CP0_EntryLo0 >> 8) & 1;
++        V0 = (env->CP0_EntryLo0 >> 9) & 1;
++        D0 = (env->CP0_EntryLo0 >> 10) & 1;
++        XI0 = 0;
++        RI0 = 0;
++        V1 = 0;
++        D1 = 0;
++        XI1 = 0;
++        RI1 = 0;
++        goto have_vpn;
++    }
+     VPN = env->CP0_EntryHi & (TARGET_PAGE_MASK << 1);
+ #if defined(TARGET_MIPS64)
+     VPN &= env->SEGMask;
+@@ -141,6 +198,7 @@
+     D1 = (env->CP0_EntryLo1 & 4) != 0;
+     XI1 = (env->CP0_EntryLo1 >> CP0EnLo_XI) &1;
+     RI1 = (env->CP0_EntryLo1 >> CP0EnLo_RI) &1;
++have_vpn:
+ 
+     tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
+     /*
+@@ -185,6 +243,9 @@
+         tlb = &env->tlb->mmu.r4k.tlb[i];
+         /* 1k pages are not supported. */
+         mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
++        if (env->insn_flags & INSN_RLX4181) {
++            mask = tlb->PageMask | ~TARGET_PAGE_MASK;
++        }
+         tag = env->CP0_EntryHi & ~mask;
+         VPN = tlb->VPN & ~mask;
+ #if defined(TARGET_MIPS64)
+@@ -204,6 +265,9 @@
+             tlb = &env->tlb->mmu.r4k.tlb[i];
+             /* 1k pages are not supported. */
+             mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
++            if (env->insn_flags & INSN_RLX4181) {
++                mask = tlb->PageMask | ~TARGET_PAGE_MASK;
++            }
+             tag = env->CP0_EntryHi & ~mask;
+             VPN = tlb->VPN & ~mask;
+ #if defined(TARGET_MIPS64)
+@@ -252,7 +316,7 @@
+ 
+     r4k_mips_tlb_flush_extra(env, env->tlb->nb_tlb);
+ 
+-    if (tlb->EHINV) {
++    if (tlb->EHINV && !(env->insn_flags & INSN_RLX4181)) {
+         env->CP0_EntryHi = 1 << CP0EnHi_EHINV;
+         env->CP0_PageMask = 0;
+         env->CP0_EntryLo0 = 0;
+@@ -261,14 +325,29 @@
+         env->CP0_EntryHi = mi ? tlb->VPN : tlb->VPN | tlb->ASID;
+         env->CP0_MemoryMapID = tlb->MMID;
+         env->CP0_PageMask = tlb->PageMask;
+-        env->CP0_EntryLo0 = tlb->G | (tlb->V0 << 1) | (tlb->D0 << 2) |
+-                        ((uint64_t)tlb->RI0 << CP0EnLo_RI) |
+-                        ((uint64_t)tlb->XI0 << CP0EnLo_XI) | (tlb->C0 << 3) |
+-                        get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12);
+-        env->CP0_EntryLo1 = tlb->G | (tlb->V1 << 1) | (tlb->D1 << 2) |
+-                        ((uint64_t)tlb->RI1 << CP0EnLo_RI) |
+-                        ((uint64_t)tlb->XI1 << CP0EnLo_XI) | (tlb->C1 << 3) |
+-                        get_entrylo_pfn_from_tlb(tlb->PFN[1] >> 12);
++        if (env->insn_flags & INSN_RLX4181) {
++            /*
++             * R3000-format readback: PFN at [31:12], uncached at
++             * bit 11, dirty bit 10, valid bit 9, global bit 8.
++             * EntryLo1 is unused on this core; read it back as 0.
++             */
++            env->CP0_EntryLo0 = (tlb->G << 8) | (tlb->V0 << 9) |
++                            (tlb->D0 << 10) |
++                            (tlb->C0 == 2 ? (1 << 11) : 0) |
++                            (tlb->PFN[0] & ~0xfffull);
++            env->CP0_EntryLo1 = 0;
++        } else {
++            env->CP0_EntryLo0 = tlb->G | (tlb->V0 << 1) | (tlb->D0 << 2) |
++                            ((uint64_t)tlb->RI0 << CP0EnLo_RI) |
++                            ((uint64_t)tlb->XI0 << CP0EnLo_XI) |
++                            (tlb->C0 << 3) |
++                            get_entrylo_pfn_from_tlb(tlb->PFN[0] >> 12);
++            env->CP0_EntryLo1 = tlb->G | (tlb->V1 << 1) | (tlb->D1 << 2) |
++                            ((uint64_t)tlb->RI1 << CP0EnLo_RI) |
++                            ((uint64_t)tlb->XI1 << CP0EnLo_XI) |
++                            (tlb->C1 << 3) |
++                            get_entrylo_pfn_from_tlb(tlb->PFN[1] >> 12);
++        }
+     }
+ }
+ 
+@@ -405,8 +484,14 @@
+         r4k_tlb_t *tlb = &env->tlb->mmu.r4k.tlb[i];
+         /* 1k pages are not supported. */
+         target_ulong mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
+-        target_ulong tag = address & ~mask;
+-        target_ulong VPN = tlb->VPN & ~mask;
++        target_ulong tag;
++        target_ulong VPN;
++        if (env->insn_flags & INSN_RLX4181) {
++            /* Single-page entries: the tag keeps VA bit 12. */
++            mask = tlb->PageMask | ~TARGET_PAGE_MASK;
++        }
++        tag = address & ~mask;
++        VPN = tlb->VPN & ~mask;
+ #if defined(TARGET_MIPS64)
+         tag &= env->SEGMask;
+ #endif
+@@ -415,7 +500,8 @@
+         tlb_mmid = mi ? tlb->MMID : (uint32_t) tlb->ASID;
+         if ((tlb->G == 1 || tlb_mmid == MMID) && VPN == tag && !tlb->EHINV) {
+             /* TLB match */
+-            int n = !!(address & mask & ~(mask >> 1));
++            int n = (env->insn_flags & INSN_RLX4181) ? 0 :
++                !!(address & mask & ~(mask >> 1));
+             /* Check access rights */
+             if (!(n ? tlb->V1 : tlb->V0)) {
+                 return TLBRET_INVALID;
+@@ -427,7 +513,12 @@
+                 return TLBRET_RI;
+             }
+             if (access_type != MMU_DATA_STORE || (n ? tlb->D1 : tlb->D0)) {
+-                *physical = tlb->PFN[n] | (address & (mask >> 1));
++                if (env->insn_flags & INSN_RLX4181) {
++                    /* 4 KiB pages only on this core. */
++                    *physical = tlb->PFN[0] | (address & ~TARGET_PAGE_MASK);
++                } else {
++                    *physical = tlb->PFN[n] | (address & (mask >> 1));
++                }
+                 *prot = PAGE_READ;
+                 if (n ? tlb->D1 : tlb->D0) {
+                     *prot |= PAGE_WRITE;
+@@ -565,11 +656,29 @@
+     if (!(env->hflags & MIPS_HFLAG_DM)) {
+         env->CP0_BadVAddr = address;
+     }
+-    env->CP0_Context = (env->CP0_Context & ~0x007fffff) |
+-                       ((address >> 9) & 0x007ffff0);
+-    env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
+-                       (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) |
+-                       (address & (TARGET_PAGE_MASK << 1));
++    if (env->insn_flags & INSN_RLX4181) {
++        /*
++         * The RLX refill/TLB-change handlers index the PTE page
++         * with Context & 0xFFC directly (arch/rlx/mm/tlbex.c):
++         * the core stores the full VPN (address >> 12) at bit 2,
++         * not the standard BadVPN2 (address >> 13) at bit 4.
++         */
++        env->CP0_Context = (env->CP0_Context & ~0x003fffff) |
++                           ((address >> 10) & 0x003ffffc);
++    } else {
++        env->CP0_Context = (env->CP0_Context & ~0x007fffff) |
++                           ((address >> 9) & 0x007ffff0);
++    }
++    if (env->insn_flags & INSN_RLX4181) {
++        /* Single-page entries: EntryHi keeps VA bit 12. */
++        env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
++                           (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) |
++                           (address & TARGET_PAGE_MASK);
++    } else {
++        env->CP0_EntryHi = (env->CP0_EntryHi & env->CP0_EntryHi_ASID_mask) |
++                           (env->CP0_EntryHi & (1 << CP0EnHi_EHINV)) |
++                           (address & (TARGET_PAGE_MASK << 1));
++    }
+ #if defined(TARGET_MIPS64)
+     env->CP0_EntryHi &= env->SEGMask;
+     env->CP0_XContext =
+@@ -1329,7 +1438,32 @@
+             env->active_tc.PC = env->CP0_EBase & ~0xfff;
+         }
+ 
+-        env->active_tc.PC += offset;
++        if ((env->insn_flags & INSN_RLX4181) &&
++            !(env->CP0_Status & (1 << CP0St_BEV)) && offset != 0) {
++            /*
++             * RLX cores vector every non-refill exception and all
++             * interrupts to ebase + 0x80 (the vendor kernel's
++             * RLX_TRAP_VEC_BASE; the refill vector stays +0x00).
++             */
++            offset = 0x80;
++            env->active_tc.PC = (env->CP0_EBase & ~0xfff) + offset;
++        } else {
++            env->active_tc.PC += offset;
++        }
++        if (cause == 0) {
++            int lopi = mips_lx_lopi_line(env);
++
++            if (lopi >= 0) {
++                /*
++                 * Lexra LOPI delivery: same exception frame as a
++                 * standard interrupt, but the vector is the slot
++                 * for this line in the branch table the kernel
++                 * pointed IntVec at (rlx_vec_dispatch).
++                 */
++                env->active_tc.PC = (target_long)(int32_t)
++                    env->CP0_LXReg[2] + 8 * lopi;
++            }
++        }
+         set_hflags_for_handler(env);
+         env->CP0_Cause = (env->CP0_Cause & ~(0x1f << CP0Ca_EC)) |
+                          (cause << CP0Ca_EC);
+@@ -1410,6 +1544,9 @@
+ 
+     /* 1k pages are not supported. */
+     mask = tlb->PageMask | ~(TARGET_PAGE_MASK << 1);
++    if (env->insn_flags & INSN_RLX4181) {
++        mask = tlb->PageMask | ~TARGET_PAGE_MASK;
++    }
+     if (tlb->V0) {
+         addr = tlb->VPN & ~mask;
+ #if defined(TARGET_MIPS64)
+diff --git a/target/mips/tcg/system_helper.h.inc b/target/mips/tcg/system_helper.h.inc
+--- a/target/mips/tcg/system_helper.h.inc
++++ b/target/mips/tcg/system_helper.h.inc
+@@ -171,6 +171,7 @@
+ /* Special */
+ DEF_HELPER_1(di, tl, env)
+ DEF_HELPER_1(ei, tl, env)
++DEF_HELPER_3(lx_irq_update, void, env, tl, i32)
+ DEF_HELPER_1(eret, void, env)
+ DEF_HELPER_1(eretnc, void, env)
+ DEF_HELPER_1(deret, void, env)
+diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
+--- a/target/mips/tcg/translate.c
++++ b/target/mips/tcg/translate.c
+@@ -894,9 +894,11 @@
+ 
+ enum {
+     OPC_MFC0     = (0x00 << 21) | OPC_CP0,
++    OPC_MFLXC0   = (0x03 << 21) | OPC_CP0, /* RLX4181 */
+     OPC_DMFC0    = (0x01 << 21) | OPC_CP0,
+     OPC_MFHC0    = (0x02 << 21) | OPC_CP0,
+     OPC_MTC0     = (0x04 << 21) | OPC_CP0,
++    OPC_MTLXC0   = (0x07 << 21) | OPC_CP0, /* RLX4181 */
+     OPC_DMTC0    = (0x05 << 21) | OPC_CP0,
+     OPC_MTHC0    = (0x06 << 21) | OPC_CP0,
+     OPC_MFTR     = (0x08 << 21) | OPC_CP0,
+@@ -1495,6 +1497,10 @@
+  */
+ void check_cop1x(DisasContext *ctx)
+ {
++    /* RLX4181 uses COP1X space for cache/diag ops; don't trap. */
++    if (ctx->insn_flags & INSN_RLX4181) {
++        return;
++    }
+     if (unlikely(!(ctx->hflags & MIPS_HFLAG_COP1X))) {
+         gen_reserved_instruction(ctx);
+     }
+@@ -5122,6 +5128,12 @@
+ {
+     const char *register_name = "invalid";
+ 
++    /* RLX4181 CCTL (CP0 $20) WIP: return 0. */
++    if ((ctx->insn_flags & INSN_RLX4181) && reg == 20) {
++        tcg_gen_movi_tl(arg, 0);
++        return;
++    }
++
+     if (sel != 0) {
+         check_insn(ctx, ISA_MIPS_R1);
+     }
+@@ -5875,6 +5887,11 @@
+ static void gen_mtc0(DisasContext *ctx, TCGv arg, int reg, int sel)
+ {
+     const char *register_name = "invalid";
++
++    /* RLX4181 CCTL (CP0 $20) WIP: ignore writes. */
++    if ((ctx->insn_flags & INSN_RLX4181) && reg == 20) {
++        return;
++    }
+     bool icount;
+ 
+     if (sel != 0) {
+@@ -8632,6 +8649,19 @@
+         }
+         gen_helper_tlbr(tcg_env);
+         break;
++    case OPC_RFE:
++        if (ctx->insn_flags & INSN_RLX4181) {
++            /* Lexra RLX4181 encodes ERET as RFE (0x42000010). */
++            opn = "eret";
++            check_insn(ctx, ISA_MIPS2);
++            gen_helper_eret(tcg_env);
++            ctx->base.is_jmp = DISAS_EXIT;
++            break;
++        }
++        /* Standard RFE not implemented; fall through to reserved/invalid. */
++        MIPS_INVAL("rfe");
++        gen_reserved_instruction(ctx);
++        break;
+     case OPC_ERET: /* OPC_ERETNC */
+         if ((ctx->insn_flags & ISA_MIPS_R6) &&
+             (ctx->hflags & MIPS_HFLAG_BMASK)) {
+@@ -8667,6 +8697,18 @@
+             ctx->base.is_jmp = DISAS_EXIT;
+         }
+         break;
++    case 0x38 | OPC_C0:
++        if (!(ctx->insn_flags & INSN_RLX4181)) {
++            goto die;
++        }
++        /* Lexra SLEEP: treat as WAIT for bring-up. */
++        opn = "sleep";
++        ctx->base.pc_next += 4;
++        save_cpu_state(ctx, 1);
++        ctx->base.pc_next -= 4;
++        gen_helper_wait(tcg_env);
++        ctx->base.is_jmp = DISAS_NORETURN;
++        break;
+     case OPC_WAIT:
+         opn = "wait";
+         check_insn(ctx, ISA_MIPS3 | ISA_MIPS_R1);
+@@ -10565,6 +10607,11 @@
+ static void gen_flt3_ldst(DisasContext *ctx, uint32_t opc,
+                           int fd, int fs, int base, int index)
+ {
++    if (ctx->insn_flags & INSN_RLX4181) {
++        /* RLX4181 repurposes COP1X indexed ld/st as cache/diag ops.
++         * Do not perform real memory access; treat as NOP for bring-up. */
++        return;
++    }
+     TCGv t0 = tcg_temp_new();
+ 
+     gen_base_index_addr(ctx, t0, base, index);
+@@ -14173,6 +14220,66 @@
+     uint32_t op1, op2;
+     int16_t imm;
+ 
++    /*
++     * Radiax register moves, which the kernel's context switch uses to
++     * save and restore the DSP state.  Storage only: no DSP arithmetic.
++     */
++    if (ctx->insn_flags & INSN_RLX4181) {
++        int r_s = extract32(ctx->opcode, 21, 5);
++        int r_t = extract32(ctx->opcode, 16, 5);
++        int r_d = extract32(ctx->opcode, 11, 5);
++        int r_a = extract32(ctx->opcode, 6, 5);
++        TCGv t = tcg_temp_new();
++
++        switch (ctx->opcode & 0x3f) {
++        case 0x24: /* mfru rt, ru */
++            tcg_gen_ld_tl(t, tcg_env, offsetof(CPUMIPSState, rlx_ru[r_d]));
++            gen_store_gpr(t, r_t);
++            return;
++        case 0x25: /* mtru rt, ru */
++            gen_load_gpr(t, r_t);
++            tcg_gen_st_tl(t, tcg_env, offsetof(CPUMIPSState, rlx_ru[r_d]));
++            return;
++        case 0x1c: /* mfa rd, acc[, 16] */
++            tcg_gen_ld_tl(t, tcg_env,
++                          offsetof(CPUMIPSState, rlx_acc[r_t][r_a != 0]));
++            gen_store_gpr(t, r_d);
++            return;
++        case 0x1d: /* mta[.g] rs, acc */
++            gen_load_gpr(t, r_s);
++            tcg_gen_st_tl(t, tcg_env,
++                          offsetof(CPUMIPSState, rlx_acc[r_d][r_a >> 2 & 1]));
++            return;
++        }
++    }
++
++    /* RLX4181/RAD1: cls rd, rt (count leading sign bits). 0x7c18100e seen in stock kernel. */
++    if ((ctx->insn_flags & INSN_RLX4181) && ((ctx->opcode & 0x3f) == 0x0e)) {
++        int _rs = (ctx->opcode >> 21) & 0x1f;
++        int _rt = (ctx->opcode >> 16) & 0x1f;
++        int _rd = (ctx->opcode >> 11) & 0x1f;
++        int _sa = (ctx->opcode >> 6) & 0x1f;
++        if (_rs == 0 && _sa == 0) {
++            if (_rd != 0) {
++                TCGv t0 = tcg_temp_new();
++                TCGv t1 = tcg_temp_new();
++                gen_load_gpr(t0, _rt);
++                tcg_gen_ext32s_tl(t0, t0);
++                tcg_gen_sari_tl(t1, t0, 31);
++                tcg_gen_xor_tl(t0, t0, t1);
++                tcg_gen_ext32u_tl(t0, t0);
++                tcg_gen_clzi_tl(t0, t0, 32);
++                tcg_gen_subi_tl(t0, t0, 1);
++                gen_store_gpr(t0, _rd);
++            }
++            return; /* rd==0 -> NOP */
++        }
++        /* non-CLS funct 0x0e form: unknown Lexra op, NOP but log. */
++        qemu_log_mask(LOG_UNIMP, "rlx4181: unknown SPECIAL3 funct=0x0e rs=%d rt=%d rd=%d sa=%d op=%08x\n",
++                      _rs, _rt, _rd, _sa, ctx->opcode);
++        return;
++    }
++
+     rs = (ctx->opcode >> 21) & 0x1f;
+     rt = (ctx->opcode >> 16) & 0x1f;
+     rd = (ctx->opcode >> 11) & 0x1f;
+@@ -14454,6 +14561,36 @@
+             gen_cp0(env, ctx, op1, rt, rd);
+ #endif /* !CONFIG_USER_ONLY */
+             break;
++        case OPC_MFLXC0:
++            if (!(ctx->insn_flags & INSN_RLX4181)) {
++                MIPS_INVAL("mflxc0");
++                gen_reserved_instruction(ctx);
++                break;
++            }
++            if (rt != 0) {
++                TCGv_i32 t = tcg_temp_new_i32();
++                tcg_gen_ld_i32(t, tcg_env,
++                               offsetof(CPUMIPSState, CP0_LXReg) +
++                               rd * sizeof(uint32_t));
++                tcg_gen_ext_i32_tl(cpu_gpr[rt], t);
++            }
++            break;
++        case OPC_MTLXC0:
++            if (!(ctx->insn_flags & INSN_RLX4181)) {
++                MIPS_INVAL("mtlxc0");
++                gen_reserved_instruction(ctx);
++                break;
++            }
++            {
++                TCGv_i32 t = tcg_temp_new_i32();
++                tcg_gen_trunc_tl_i32(t, cpu_gpr[rt]);
++                tcg_gen_st_i32(t, tcg_env,
++                               offsetof(CPUMIPSState, CP0_LXReg) +
++                               rd * sizeof(uint32_t));
++                gen_helper_lx_irq_update(tcg_env, cpu_gpr[rt],
++                                         tcg_constant_i32(rd));
++            }
++            break;
+         case OPC_C0:
+         case OPC_C0_1:
+         case OPC_C0_2:
+@@ -14881,23 +15018,28 @@
+         break;
+ 
+     case OPC_CP3:
+-        if (ctx->CP0_Config1 & (1 << CP0C1_FP)) {
+-            check_cp1_enabled(ctx);
++        if ((ctx->CP0_Config1 & (1 << CP0C1_FP)) || (ctx->insn_flags & INSN_RLX4181)) {
++            if (!(ctx->insn_flags & INSN_RLX4181)) {
++                check_cp1_enabled(ctx);
++            }
+             op1 = MASK_CP3(ctx->opcode);
+             switch (op1) {
+             case OPC_LUXC1:
+             case OPC_SUXC1:
+-                check_insn(ctx, ISA_MIPS5 | ISA_MIPS_R2);
++                if (!(ctx->insn_flags & INSN_RLX4181))
++                    check_insn(ctx, ISA_MIPS5 | ISA_MIPS_R2);
+                 /* Fallthrough */
+             case OPC_LWXC1:
+             case OPC_LDXC1:
+             case OPC_SWXC1:
+             case OPC_SDXC1:
+-                check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R2);
++                if (!(ctx->insn_flags & INSN_RLX4181))
++                    check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R2);
+                 gen_flt3_ldst(ctx, op1, sa, rd, rs, rt);
+                 break;
+             case OPC_PREFX:
+-                check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R2);
++                if (!(ctx->insn_flags & INSN_RLX4181))
++                    check_insn(ctx, ISA_MIPS4 | ISA_MIPS_R2);
+                 /* Treat as NOP. */
+                 break;
+             case OPC_ALNV_PS:
+@@ -15130,7 +15272,7 @@
+ #endif
+     ctx->default_tcg_memop_mask = (!(ctx->insn_flags & ISA_NANOMIPS32) &&
+                                   (ctx->insn_flags & (ISA_MIPS_R6 |
+-                                  INSN_LOONGSON3A))) ? MO_UNALN : MO_ALIGN;
++                                  INSN_LOONGSON3A | INSN_RLX4181))) ? MO_UNALN : MO_ALIGN;
+ 
+     /*
+      * Execute a branch and its delay slot as a single instruction.
