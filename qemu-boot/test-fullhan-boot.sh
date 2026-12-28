@@ -36,7 +36,8 @@
 #     seconds of /video.mp4, fetched inside the guest and brought out in
 #     rootfs_data, decode here as 1920x1080. majestic needs video0.size
 #     there: by default it asks this sensor for 2560x1440
-#     (OpenIPC/majestic#518). Without ffprobe on the host only their sizes
+#     (OpenIPC/majestic#518). Every picture's mean luma is within 4 of the
+#     snapshot's. Without ffprobe on the host only their sizes
 #     and markers are checked.
 #
 # The release before it is Linux 4.19 with V4L2 drivers, a 3A daemon and an
@@ -126,6 +127,12 @@ case $SOC in
     *v100) MTDID=spi_flash ;;          # the 3.0.8 m25p80 platform data's
     *)     MTDID=spi0.0 ;;
 esac
+# Where rootfs_data starts: 0x750000 by mtdparts=, but fh8626v100's 7.3
+# ignores that, splits its "firmware" partition (from 0x50000) itself, and
+# puts rootfs_data, mtd5, at the first erase block after the SquashFS.
+DATA=$((0x750000))
+[ $MAJESTIC -eq 1 ] &&
+    DATA=$((0x250000 + (($(stat -c %s "$ROOTFS") + 0xffff) & ~0xffff)))
 APPEND="mem=$MEM console=ttyS0,115200 panic=20 root=/dev/mtdblock3"
 APPEND="$APPEND rootfstype=squashfs init=/init"
 APPEND="$APPEND mtdparts=$MTDID:256k(boot),64k(env),2048k(kernel),5120k(rootfs),-(rootfs_data)"
@@ -229,13 +236,21 @@ EOF
 check_ffprobe() {
     local got
     got=$(ffprobe -v error -count_frames -select_streams v:0 \
-          -show_entries "$3" -of csv=p=0 "$2" 2>&1 | tr -d '\n' | tr -d ' ')
+          -show_entries "$3" -of csv=p=0 "$2" 2>&1 | tr -d '\n' | tr -d ' ') ||
+        true                  # its message is in $got, and fails the check
     if [ "$got" = "$4" ]; then
         echo "  PASS: $1"
     else
         echo "  FAIL: $1 ($got)"
         fail=1
     fi
+}
+
+# $1: file; the mean luma of each picture, as coded (no range conversion).
+luma() {
+    ffmpeg -v quiet -i "$1" -map 0:v:0 -vf \
+        "extractplanes=y,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-" \
+        -f null - | sed -n 's/.*YAVG=//p'
 }
 
 check() {
@@ -274,9 +289,9 @@ if [ $MAJESTIC -eq 1 ]; then
     check "load_fullhan found the GC2053" 'Writing gc2053 to U-Boot ENV'
 fi
 # A JFFS2 node starts 0x1985 (little-endian) at a 4-byte boundary.
-if python3 - "$IMG" <<'EOF'
+if python3 - "$IMG" "$DATA" <<'EOF'
 import sys
-d = open(sys.argv[1], 'rb').read()[0x750000:]
+d = open(sys.argv[1], 'rb').read()[int(sys.argv[2]):]
 sys.exit(0 if any(d[i:i + 2] == b'\x85\x19' for i in range(0, len(d), 4))
          else 1)
 EOF
@@ -422,10 +437,7 @@ fi
 if [ $MAJESTIC -eq 1 ]; then
     MLOG=$WORK/majestic.log
     make_image "$IMG"
-    # This kernel ignores mtdparts=: it splits its "firmware" partition (from
-    # 0x50000) itself, and rootfs_data, mtd5, starts at the first erase block
-    # after the SquashFS. It carries the script, then what the guest fetched.
-    DATA=$((0x250000 + (($(stat -c %s "$ROOTFS") + 0xffff) & ~0xffff)))
+    # rootfs_data carries the script, then what the guest fetched.
     cat > "$WORK/test.sh" <<'EOF'
 export PATH=/sbin:/bin:/usr/sbin:/usr/bin
 mount -t proc p /proc; mount -t sysfs s /sys; mount -t tmpfs r /run
@@ -487,8 +499,18 @@ jpg, mp4 = d[24:24 + j], d[24 + j:24 + j + v]
 if len(mp4) != v or jpg[:2] != b'\xff\xd8' or jpg[-2:] != b'\xff\xd9' or \
         mp4[4:8] != b'ftyp':
     sys.exit(1)
+# curl stops on time, not between fragments: leave out a last fragment that
+# is not all there, and only that. A size that is no box's is corruption.
+at = end = 0
+while at + 8 <= len(mp4):
+    size, kind = int.from_bytes(mp4[at:at + 4], 'big'), mp4[at + 4:at + 8]
+    if size < 8 or kind not in (b'ftyp', b'moov', b'moof', b'mdat'):
+        sys.exit('box %r of %d bytes at %d' % (kind, size, at))
+    at += size
+    if kind != b'moof' and at <= len(mp4):
+        end = at
 open(sys.argv[2] + '/out.jpg', 'wb').write(jpg)
-open(sys.argv[2] + '/out.mp4', 'wb').write(mp4)
+open(sys.argv[2] + '/out.mp4', 'wb').write(mp4[:end])
 EOF
     then
         echo "  PASS: /image.jpg and /video.mp4 fetched (lengths, markers)"
@@ -497,18 +519,27 @@ EOF
                 stream=codec_name,width,height 'mjpeg,1920,1080'
             check_ffprobe "/video.mp4: 1920x1080 H.264" "$WORK/out.mp4" \
                 stream=codec_name,width,height 'h264,1920,1080'
-            # The fetch ends mid-fragment, which the demuxer may remark on:
-            # what counts is the pictures, and the decoder's own errors.
-            ffmpeg -v error -i "$WORK/out.mp4" -map 0:v:0 -c copy \
-                -bsf:v h264_mp4toannexb "$WORK/out.264" 2>/dev/null || true
+            # Decode all of it; nothing may be reported on the way. ffprobe
+            # and not ffmpeg -f null, whose muxer complains of real-time
+            # timestamps that round to the same tick.
             n=$(ffprobe -v error -count_frames -select_streams v:0 \
                 -show_entries stream=nb_read_frames -of csv=p=0 \
-                "$WORK/out.264" 2>"$WORK/ffmpeg.err" | tr -dc 0-9)
+                "$WORK/out.mp4" 2>"$WORK/ffmpeg.err" | tr -dc 0-9) || true
             if [ "${n:-0}" -ge 25 ] && [ ! -s "$WORK/ffmpeg.err" ]; then
                 echo "  PASS: /video.mp4 decodes clean, $n pictures"
             else
                 echo "  FAIL: /video.mp4 decodes clean, ${n:-0} pictures"
                 head -5 "$WORK/ffmpeg.err"
+                fail=1
+            fi
+            # Damaged CABAC often decodes without a word, to other pictures.
+            y=$(luma "$WORK/out.jpg")
+            if luma "$WORK/out.mp4" | awk -v y="${y:-0}" '
+                    { n++; d = $1 - y; if (d < -4 || d > 4) bad++ }
+                    END { exit !(n >= 25 && y > 20 && !bad) }'; then
+                echo "  PASS: each picture's mean luma near the snapshot's, $y"
+            else
+                echo "  FAIL: each picture's mean luma near the snapshot's, $y"
                 fail=1
             fi
         else
