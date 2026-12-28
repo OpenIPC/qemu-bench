@@ -466,7 +466,7 @@ index 566924b..a7e716e 100644
      cpu_loop_exit_restore(cs, retaddr);
  }
 diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
-index 54849e9..83188e2 100644
+index 54849e9..8eaf04b 100644
 --- a/target/mips/tcg/translate.c
 +++ b/target/mips/tcg/translate.c
 @@ -894,9 +894,11 @@ enum {
@@ -733,3 +733,12 @@ index 54849e9..83188e2 100644
  
      /* ISA (from latest to oldest) */
      if (cpu_supports_isa(env, ISA_MIPS_R6) && decode_isa_rel6(ctx, ctx->opcode)) {
+@@ -15108,7 +15245,7 @@ static void mips_tr_init_disas_context(DisasContextBase *dcbase, CPUState *cs)
+ #endif
+     ctx->default_tcg_memop_mask = (!(ctx->insn_flags & ISA_NANOMIPS32) &&
+                                   (ctx->insn_flags & (ISA_MIPS_R6 |
+-                                  INSN_LOONGSON3A))) ? MO_UNALN : MO_ALIGN;
++                                  INSN_LOONGSON3A | INSN_RLX4181))) ? MO_UNALN : MO_ALIGN;
+ 
+     /*
+      * Execute a branch and its delay slot as a single instruction.
