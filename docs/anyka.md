@@ -403,7 +403,12 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   either codec, on the camera as here. A stream buffer is
   `max(w*h*3/8, max_kbps*256)` (`ak_venc_open_ex`, `libmpi_venc`
   `0x7258`), and majestic gives the JPEG channel the main stream's
-  bitrate.
+  bitrate. That bitrate is what differs by codec: majestic's default at
+  2560x1440 and 25 fps is lower for HEVC, and the kernel logs
+  `TargetBitRate = 8448 Kbits/s` in H.264 and `6720` in HEVC. Times 256
+  these are the 2162688 and 1720320 bytes above (`w*h*3/8` is only
+  1382400). A default `--soc av100` run covers HEVC only; `--codec h264`
+  runs the H.264 case, where `/image.jpg` is expected to fail.
   majestic reads the sensor's rate with `ak_vi_get_dev_attr` before it
   calls `ak_vi_set_dev_attr`. That reads 0 on silicon as well, and
   majestic falls back to 25 fps. `ak_vi_open` (`libplat_vi` `0x4548`)

@@ -90,14 +90,15 @@
 #   --ircut-gpios  the IR-cut filter's wiring (ircut-gpios=): one pad held
 #               high for night (EV200's default, 42), or a coil bridge's
 #               OUT:IN sides (42:41, OpenIPC's EV200 device tree)
-#   --codec     the main stream's codec (h264 by default, h265 on AV100;
-#               h265 also on EV300, whose Allegro core has HEVC, the
-#               EV200's 8290 has not). AV100's default is the oQo ICF001's
-#               as it ships: majestic picks HEVC there and the image's
-#               customizer sets none. It matters for the vendor heap: at
-#               2560x1440 an H.264 main stream takes 12.6 MB and a 2.16 MB
-#               stream buffer, HEVC 12.1 MB and 1.72 MB, and only the
-#               second leaves the JPEG encoder room (OpenIPC/majestic#511)
+#   --codec     the main stream's codec, h264 or h265 (h264 by default,
+#               h265 on AV100; the EV200's 8290 has no HEVC). AV100's
+#               default is the oQo ICF001's as it ships: majestic picks
+#               HEVC there and the image's customizer sets none. It matters
+#               for the vendor heap: at 2560x1440 an H.264 main stream
+#               takes 12.6 MB and a 2.16 MB stream buffer, HEVC 12.1 MB and
+#               1.72 MB, and only the second leaves the JPEG encoder room
+#               (OpenIPC/majestic#511). So a default av100 run covers HEVC;
+#               --codec h264 runs the H.264 case, where /image.jpg fails
 #   --timeout   seconds for the boot to reach the first frame, login prompt
 #               included (one deadline, so a hung boot still leaves the step
 #               time to print the console)
