@@ -483,7 +483,7 @@ static void sti7105_machine_init(MachineState *machine)
     create_sti7105_stub("sti7105.clockgen_b", 0xfe000000u,         0x1000);
     create_sti7105_stub("sti7105.lmi",       0xfe901000u,         0x1000);
     create_sti7105_stub("sti7105.emi",       0xfe700000u,         0x1000);
-    create_sti7105_stub("sti7105.st40_core", STI7105_ST40_BASE,   0x01000000);
+    /* ST40 core/P4 regs are handled by SH4 CPU model; do not map blanket stub here. */
 
     /* 6) Load kernel / initrd (direct -kernel boot). */
     sti7105_load_kernel(machine, reset_info);
