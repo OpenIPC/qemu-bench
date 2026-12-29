@@ -40,6 +40,7 @@
 #include "qemu/module.h"
 #include "hw/sh4/sh.h"
 #include "hw/sh4/sti7105.h"
+#include "elf.h"
 
 /*
  * Kernel load parameters (borrowed from the common SH4/r2d convention).
@@ -233,25 +234,50 @@ static void sti7105_load_kernel(MachineState *machine, ResetData *reset_info)
     }
 
     /*
-     * MVP loader: raw image (vmlinux.bin/zImage/uImage payload extracted) at a
-     * fixed offset. TODO: detect/load ELF and uImage headers properly (see
-     * hw/sh4/r2d.c and hw/sh4/sh.c patterns).
+     * Loader: try uImage, then ELF, then raw image.
+     * Entry is set to P2 (uncached) alias like r2d.
      */
-    kernel_size = load_image_targphys(kernel_filename,
+    {
+        hwaddr ep = 0;
+        hwaddr loadaddr = 0;
+        int is_linux = 0;
+        ssize_t uimage_size;
+
+        uimage_size = load_uimage(kernel_filename, &ep, &loadaddr, &is_linux,
+                                  NULL, NULL);
+        if (uimage_size > 0) {
+            kernel_size = uimage_size;
+            reset_info->vector = (uint32_t)(ep | 0xA0000000);
+        } else {
+            /* Try ELF */
+            uint64_t elf_entry = 0, elf_low = 0, elf_high = 0;
+            ssize_t elf_size = load_elf(kernel_filename, NULL, NULL, NULL,
+                                        &elf_entry, &elf_low, &elf_high, NULL,
+                                        1 /* big-endian */, EM_SH, 0, 0);
+            if (elf_size < 0) {
+                /* Try little-endian ELF too */
+                elf_size = load_elf(kernel_filename, NULL, NULL, NULL,
+                                    &elf_entry, &elf_low, &elf_high, NULL,
+                                    0 /* little-endian */, EM_SH, 0, 0);
+            }
+            if (elf_size > 0) {
+                kernel_size = elf_size;
+                reset_info->vector = (uint32_t)((hwaddr)elf_entry | 0xA0000000);
+            } else {
+                /* Raw image (vmlinux.bin / zImage payload / bare-metal) */
+                kernel_size = load_image_targphys(kernel_filename,
                                       ram_base + STI7105_KERNEL_LOAD_OFFSET,
                                       ram_size - STI7105_KERNEL_LOAD_OFFSET,
                                       NULL);
-    if (kernel_size < 0) {
-        error_report("vip1003g: could not load kernel '%s'", kernel_filename);
-        exit(1);
+                if (kernel_size < 0) {
+                    error_report("vip1003g: could not load kernel '%s'", kernel_filename);
+                    exit(1);
+                }
+                reset_info->vector = (uint32_t)((ram_base + STI7105_KERNEL_LOAD_OFFSET) |
+                                                 0xA0000000);
+            }
+        }
     }
-
-    /*
-     * Jump to the kernel in P2 (uncached) like r2d does. P2 base is 0xA0000000
-     * and maps to physical (addr & 0x1FFFFFFF).
-     */
-    reset_info->vector = (uint32_t)((ram_base + STI7105_KERNEL_LOAD_OFFSET) |
-                                     0xA0000000);
 
     if (initrd_filename) {
         long initrd_size;
