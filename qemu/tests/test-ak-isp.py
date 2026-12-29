@@ -384,6 +384,73 @@ def expect_bars(w):
     return bytes(BARS[x * 8 // w][0] for x in range(w))
 
 
+def play_y4m(path, w, h):
+    """A one-frame Y4M whose every pixel says where it is: Y from the row
+    and column, U and V from the chroma row and column."""
+    y = bytes((x * 7 + r * 13) & 0xFF for r in range(h) for x in range(w))
+    u = bytes((x * 11 + r * 5 + 40) & 0xFF for r in range(h // 2)
+              for x in range(w // 2))
+    v = bytes((x * 3 + r * 17 + 90) & 0xFF for r in range(h // 2)
+              for x in range(w // 2))
+    with open(path, 'wb') as f:
+        f.write(b'YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n' % (w, h))
+        f.write(b'FRAME\n' + y + u + v)
+    return y, u, v
+
+
+def test_play(a, check):
+    """A recording played in place of the pattern, half the sensor's size
+    each way: every sensor pixel is the recording's pixel it stretches,
+    rows that are the same row of the recording included (computed once
+    and written again since the 1080p scroll left the guest no time)."""
+    import tempfile
+    PW, PH = W // 2, H // 2
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'play.y4m')
+        py_, pu, pv = play_y4m(path, PW, PH)
+        lay = Layout(True)
+        q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.source=' + path])
+        try:
+            t = Table(lay)
+            t.crop(0, 0, W, H)
+            t.size(False, W, H)
+            t.frame_ctrl(0x0000FF)
+            t.buffer(0, BUF[0], BUF[0] + W * H * 3 // 2)
+            t.load(q)
+            f37_window(q, W, H)
+            q.writel(ISP + DMA_TABLE, TABLE)
+            q.writel(ISP + REG_UPDATE, 1)
+            q.writel(ISP + INTEN, 1 << 31 | 1)
+            q.writel(ISP + GEN_CTRL, UV_MODES | ISP_ENABLE)
+            step(q)
+            got = q.read(BUF[0], W * H)
+            uv = q.read(BUF[0] + W * H, W * H // 2)
+        finally:
+            q.close()
+    want = bytes(py_[(r * PH // H) * PW + x * PW // W]
+                 for r in range(H) for x in range(W))
+    # the picture is lit after the pattern: one luma out for each luma in
+    lit = {}
+    same = all(lit.setdefault(w_, g) == g for w_, g in zip(want, got))
+    check(same and len(set(lit.values())) > 64,
+          'play: main Y is the recording stretched 2x, pixel for pixel '
+          '(%d lumas)' % len(lit))
+    check(all(got[(2 * k) * W:(2 * k + 1) * W] ==
+              got[(2 * k + 1) * W:(2 * k + 2) * W] for k in range(H // 2)),
+          'play: rows that are one row of the recording come out the same')
+    cw = W // 2
+    wu = bytes(pu[(r * 2 * PH // H // 2) * (PW // 2) + (2 * x * PW // W) // 2]
+               for r in range(H // 2) for x in range(cw))
+    wv = bytes(pv[(r * 2 * PH // H // 2) * (PW // 2) + (2 * x * PW // W) // 2]
+               for r in range(H // 2) for x in range(cw))
+    gu, gv = uv[0::2], uv[1::2]
+    cu, cv = {}, {}
+    okc = all(cu.setdefault(w_, g) == g for w_, g in zip(wu, gu)) and \
+        all(cv.setdefault(w_, g) == g for w_, g in zip(wv, gv))
+    check(okc and len(cu) > 32 and len(cv) > 32,
+          'play: NV12 chroma is the recording\'s, U and V in place')
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default=os.path.join(os.path.dirname(__file__),
@@ -819,6 +886,7 @@ def main():
 
     # ---- aspen (the AV100): its statistics' layout and address ---------
     test_aspen_stats(a, check)
+    test_play(a, check)
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

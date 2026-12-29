@@ -430,6 +430,7 @@ struct AkIspState {
     bool exposed;               /* the sensor reported its exposure */
     bool shaped;                /* exposed, or a gamma in the table: ylut[] */
     uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
+    double ykeep[256];          /* how much colour that luma keeps */
     double lin[256];            /* pattern luma -> reflectance */
     double rgb_lin[256];        /* full-range R, G or B -> linear */
     bool wb_on;                 /* the WB gains do not balance the sensor */
@@ -472,6 +473,7 @@ struct AkIspState {
     uint8_t ramp_of[MAX_W];
     uint8_t cell_on[MAX_W];
     uint16_t xmap[MAX_W];
+    uint16_t src_col[MAX_W];    /* sensor column -> the recording's */
     uint8_t src[3][MAX_W];
     uint8_t row[MAX_W];
 };
@@ -692,6 +694,9 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
     if (s->src_f) {
         source_next(s);
     }
+    for (uint32_t x = 0; s->src_ok && x < fw; x++) {
+        s->src_col[x] = (uint64_t)x * s->src_w / fw;
+    }
     for (uint32_t x = 0; x < fw; x++) {
         s->bar_of[x] = s->lens ? 7 - x * 8 / fw : x * 8 / fw;
         s->ramp_of[x] = 16 + x * 219 / fw;
@@ -703,18 +708,21 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
  * Which band of the test pattern sensor row @sy is in: rows of one band come
  * out the same, columns and all (the moving block is the same columns on
  * each of its rows), so a picture computes one row per band and writes it
- * again for the rest.  -1 for a recording, whose rows all differ.  The
- * tests mirror pattern_row()'s, in its order.
+ * again for the rest.  A recording's band is its own row (5 + that row): a
+ * recording stretched taller than it is gives runs of sensor rows that are
+ * the same row of it, and a 960x540 one played at 1080p took 44 ms a frame
+ * computed row by row, past the 40 ms a frame has, which left the guest
+ * nothing.  The tests mirror pattern_row()'s, in its order.
  */
 static int pattern_band(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh)
 {
     uint32_t by = fh / 3;
 
-    if (s->src_ok) {
-        return -1;
-    }
     if (sy >= fh) {
         return 0;                       /* past the frame: black */
+    }
+    if (s->src_ok) {
+        return 5 + (int)((uint64_t)sy * s->src_h / fh);
     }
     if (sy >= fh - fh / 16) {
         return 1;                       /* the cells */
@@ -732,6 +740,17 @@ static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
     uint32_t bx = (s->frames % 64) * (fw - fw / 8) / 63;
     uint32_t by = fh / 3;
     bool block_row = sy >= by && sy < by + fh / 6;
+    const uint8_t *sy_y = NULL, *sy_u = NULL, *sy_v = NULL;
+
+    if (s->src_ok && sy < fh) {
+        /* the recording's row, stretched over the sensor frame */
+        uint32_t py = (uint64_t)sy * s->src_h / fh;
+        const uint8_t *u = s->src_pic + s->src_w * s->src_h;
+
+        sy_y = s->src_pic + py * s->src_w;
+        sy_u = u + (py / 2) * (s->src_w / 2);
+        sy_v = u + (s->src_w / 2) * (s->src_h / 2) + (py / 2) * (s->src_w / 2);
+    }
 
     for (uint32_t i = 0; i < n; i++) {
         uint32_t x = s->xmap[i * step];
@@ -741,17 +760,12 @@ static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
             /* the crop window reaches past the frame: black (a guess) */
             yuv[0] = 16;
             yuv[1] = yuv[2] = 128;
-        } else if (s->src_ok) {
-            /* the recording, stretched over the sensor frame */
-            uint32_t px = (uint64_t)x * s->src_w / fw;
-            uint32_t py = (uint64_t)sy * s->src_h / fh;
-            const uint8_t *u = s->src_pic + s->src_w * s->src_h;
-            const uint8_t *v = u + (s->src_w / 2) * (s->src_h / 2);
-            uint32_t c = (py / 2) * (s->src_w / 2) + px / 2;
+        } else if (sy_y) {
+            uint32_t px = s->src_col[x];
 
-            yuv[0] = s->src_pic[py * s->src_w + px];
-            yuv[1] = u[c];
-            yuv[2] = v[c];
+            yuv[0] = sy_y[px];
+            yuv[1] = sy_u[px / 2];
+            yuv[2] = sy_v[px / 2];
         } else if (sy >= fh - fh / 16) {
             yuv[0] = s->cell_on[x] ? 235 : 16;
             yuv[1] = yuv[2] = 128;
@@ -842,6 +856,10 @@ static void ak_isp_light_frame(AkIspState *s)
             continue;
         }
         s->ylut[y] = 16 + lround(219 * MIN(MAX(out, 0.0), 1.0));
+    }
+    for (int y = 0; y < 256; y++) {
+        s->ykeep[y] = y > 16 ? MIN((s->ylut[y] - 16) / (double)(y - 16), 1.0)
+                             : 0;
     }
 }
 
@@ -1090,7 +1108,7 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
 
         if (chroma) {
             /* the colour fades with the light, as it does through a CCM */
-            double k = y > 16 ? MIN((ly - 16) / (double)(y - 16), 1.0) : 0;
+            double k = s->ykeep[y];
 
             s->src[1][i] = 128 + lround((s->src[1][i] - 128) * k);
             s->src[2][i] = 128 + lround((s->src[2][i] - 128) * k);
@@ -1785,6 +1803,22 @@ static void ak_isp_frame(void *opaque)
         s->warned_ch3 = true;
     }
     s->frames++;
+    /*
+     * The picture is drawn on QEMU's main loop, where silicon draws it
+     * beside the CPU: one that took longer than the frame left the next
+     * frame due at once, and frames back to back held the main loop and
+     * left the guest no time at all (majestic: "no encoder interrupt for
+     * 3 s" while the encoder had been given nothing).  Half a frame is
+     * the guest's after each, at the cost of the frame rate on a host
+     * that cannot keep up.
+     */
+    {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        if (timer_expire_time_ns(s->timer) < now + frame_ns(s) / 2) {
+            timer_mod(s->timer, now + frame_ns(s) / 2);
+        }
+    }
 
     int n = next_enabled(main_en, s->cur);
     if (n >= 0) {
@@ -1899,7 +1933,10 @@ static void ak_isp_aspen_frame(void *opaque)
         if (n >= 0) {
             s->cur = n;
         }
-        timer_mod(s->timer, now + aspen_frame_ns(s) * 7 / 8);
+        /* and half a frame is the guest's, as in ak_isp_frame() */
+        timer_mod(s->timer, MAX(now + aspen_frame_ns(s) * 7 / 8,
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                aspen_frame_ns(s) / 2));
     } else {
         s->regs[REG_GEN_CTRL / 4] &= ~GEN_ISP_ENABLE;
     }

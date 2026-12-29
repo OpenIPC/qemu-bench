@@ -383,6 +383,16 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   image's kernel has no OSD ioctls, so no run had shown it).
   `qom-set /machine/isp play FILE` plays a YUV4MPEG2 recording from
   the next frame on in place of the test pattern (`""` goes back).
+  The picture is drawn on QEMU's main loop, where silicon draws it beside
+  the CPU, so its cost is the guest's: rows that are one row of the
+  recording (a 960x540 one stretched over 1080p gives pairs) are computed
+  once, as the pattern's bands are, and after every frame half a frame
+  period is left to the guest. Before, the P-picture check's 960x540
+  scroll took 44 ms a frame at 1080p against the 40 ms it has; frames
+  then ran back to back, the guest handed the encoder a picture every
+  few seconds, and majestic said "no encoder interrupt for 3 s" for an
+  encoder that had been given nothing. A host that still cannot keep up
+  now gets a lower frame rate, not a guest that stops.
 - **EV300L video encoder** (`ingenic-avpu` gen 2 with `regmode`, at
   `0x21400000`, interrupt 2): the same Allegro core in the T41's layout
   (common page, then a page per core; Enc1 / Enc2 at `+0` / `+0x800` of
