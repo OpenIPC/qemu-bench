@@ -11,7 +11,7 @@ against what devmem showed on a camera:
   - gated: the TRNG and SPAcc read 0, and a write to SPAcc is lost;
   - clocked again: the TRNG gives random words;
   - warn / off: the access is served, with and without a report;
-  - every gated access is reported once, naming the gate;
+  - a gated block is reported once per turn-off, naming the gate;
   - stall: a guest that reads the OTP with its clock off never runs the next
     instruction, takes no interrupt meanwhile, and a system reset, which puts
     the gate back, brings it up again.
@@ -55,13 +55,19 @@ def registers(qemu):
                 check(qt.readl(OTP) == 0, 'OTP answers, its gate is on')
             else:
                 check(len(words) > 1, '%s: gated TRNG is served' % mode)
+                qt.writel(CRG + 0x144, 0xa)     # another register
+                qt.readl(TRNG)
             qt.writel(CRYPTO, 0x2a)
             words = {qt.readl(TRNG) for _ in range(8)}
             check(len(words) > 1, '%s: TRNG runs again' % mode)
+            if mode == 'warn':
+                qt.writel(CRYPTO, 0)
+                qt.readl(TRNG)
         finally:
             qt.close()
         n = qt.err.count('of trng at')
-        check(n == (0 if mode == 'off' else 1),
+        # warn turned it off twice, with a write to another gate in between
+        check(n == {'silicon': 1, 'warn': 2, 'off': 0}[mode],
               '%s: gated TRNG reported %d time(s)' % (mode, n))
 
 

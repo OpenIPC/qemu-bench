@@ -69,6 +69,7 @@ typedef struct {
     void (*stall)(void);
     bool warn_only;
     bool reported;          /* once per turn-off, not once per poll */
+    bool forwarding;        /* warn_only: served until the next turn-off */
     bool boot_known;
     bool boot_on;           /* gate state the boot loader left */
 } HisiCrgGate;
@@ -146,10 +147,14 @@ static bool hisi_crg_gate_on(HisiCrgGate *g)
 
 static void hisi_crg_gate_update(HisiCrgGate *g)
 {
-    bool off = !hisi_crg_gate_on(g);
+    bool cover;
 
-    if (off != memory_region_is_mapped(&g->overlay)) {
-        if (off) {
+    if (hisi_crg_gate_on(g)) {
+        g->forwarding = false;
+    }
+    cover = !hisi_crg_gate_on(g) && !g->forwarding;
+    if (cover != memory_region_is_mapped(&g->overlay)) {
+        if (cover) {
             g->reported = false;
             memory_region_add_subregion_overlap(get_system_memory(),
                                                 g->cfg.base, &g->overlay, 10);
@@ -189,6 +194,7 @@ static uint64_t hisi_crg_gated_forward(HisiCrgGate *g, hwaddr offset,
 {
     uint8_t buf[8] = { 0 };
 
+    g->forwarding = true;
     memory_region_del_subregion(get_system_memory(), &g->overlay);
     if (wr) {
         stn_le_p(buf, size, val);
@@ -413,6 +419,7 @@ static void hisi_crg_reset(DeviceState *dev)
         }
         *reg = deposit32(*reg, g->cfg.bit, 1, g->boot_on);
         g->reported = false;
+        g->forwarding = false;
         hisi_crg_gate_update(g);
     }
 }

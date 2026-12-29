@@ -8,7 +8,8 @@ SquashFS as a RAM disk and runs load_hisilicon as PID 1's only work, after
 Linux has turned off the clocks nobody claimed.
 
 PASS needs, all of them:
-  - load_hisilicon comes back (a CPU stalled on a gated block does not);
+  - load_hisilicon comes back (a CPU stalled on a gated block does not),
+    with exit status 0;
   - it left at least the expected number of vendor modules loaded;
   - no oops, and no "something wrong" from the loader;
   - QEMU reported no access to a block whose clock is off.
@@ -100,9 +101,14 @@ def main():
         if not re.search(r'^NEO-NOLOADER', text, re.M):
             bad.append('the image has a load_hisilicon now: set its '
                        'module count in SOCS')
-    elif loaded < min_modules:
-        bad.append('%d vendor modules loaded, %d expected'
-                   % (loaded, min_modules))
+    else:
+        rc = re.search(r'^NEO-RC=(\d+)', text, re.M)
+        if not rc or rc[1] != '0':
+            bad.append('load_hisilicon exit status: %s'
+                       % (rc[1] if rc else 'not printed'))
+        if loaded < min_modules:
+            bad.append('%d vendor modules loaded, %d expected'
+                       % (loaded, min_modules))
     if 'something wrong' in text:
         bad.append('load_hisilicon reported an error')
     print('%s: %s, %d vendor modules, %.0f s, log %s'
