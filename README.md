@@ -24,12 +24,13 @@ desk. Vendor families covered:
 The project was called `qemu-hisilicon` until the other families arrived;
 GitHub redirects the old URL.
 
-Builds three QEMU targets:
+Builds four QEMU targets:
 - `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
+- `qemu-system-sh4eb` — 1 STMicroelectronics STi7105 STB (SH4/ST40)
 
-## Supported Machines (149 total)
+## Supported Machines (150 total)
 
 ### IPC family — V1 through V5 (`qemu-system-arm`)
 
@@ -526,6 +527,20 @@ A test bench for the Amcrest IP4M-1026E / Dahua IPC-HFW1430SN, in
 firmware's `load_ambarella` loads the shipped modules. `flash-file=` adds NAND,
 so a kernel can mount a camera's UBI volumes. See
 [docs/ambarella.md](docs/ambarella.md).
+
+### STMicroelectronics STi7105 / VIP1003G (`qemu-system-sh4eb`)
+
+| Machine | CPU | RAM | Kernel | Boot tested |
+|---------|-----|-----|--------|-------------|
+| `vip1003g` | ST40-300 (SH4, `sh7751r` model) | 256 MB @ 0x0C000000 | STLinux 2.6.23 (vendor, expected) | no (MVP skeleton) |
+
+Minimal MVP machine for the Motorola VIP1003G IPTV STB (`hw/sh4/sti7105.c`):
+SH4 CPU, 256 MB DDR at the STLinux 29-bit LMI base, 4 MB CFI NOR at EMI 0,
+a minimal ST ASC UART stub (ttyAS0 at `0xFD031000`), and unimplemented-device
+stubs for key STi7105 blocks (ILC, PIO, sysconf/clockgen, LMI/EMI, ST40 core).
+`-kernel` loads a raw image (MVP loader; uImage/ELF detection TODO). This is a
+bring-up draft — real STLinux kernels will need proper ILC/timers/ASC IRQs.
+See [docs/sti7105-vip1003g.md](docs/sti7105-vip1003g.md).
 
 ### Ingenic T-series (`qemu-system-mipsel`)
 

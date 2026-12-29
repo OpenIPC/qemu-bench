@@ -2088,6 +2088,30 @@ if ! grep -q "'ingenic.c'" "$QEMU_DIR/hw/mips/meson.build"; then
     echo "  hw/mips/meson.build: added ingenic.c"
 fi
 
+# STi7105 (Motorola VIP1003G, ST40/SH4 STB): minimal machine (hw/sh4/sti7105.c).
+# Upstream QEMU already provides hw/sh4/ (r2d, shix) and the sh4 targets; we
+# only ADD our machine and must not replace upstream sh4 files.
+mkdir -p "$QEMU_DIR/hw/sh4" "$QEMU_DIR/include/hw/sh4"
+for f in $(cd qemu && find hw/sh4 include/hw/sh4 -type f 2>/dev/null); do
+    cp "qemu/$f" "$QEMU_DIR/$f"
+done
+if ! grep -q "^config STI7105$" "$QEMU_DIR/hw/sh4/Kconfig"; then
+    cat >> "$QEMU_DIR/hw/sh4/Kconfig" <<'KCONFIG'
+
+config STI7105
+    bool
+    default y
+    depends on SH4
+    select PFLASH_CFI02
+    select UNIMP
+KCONFIG
+    echo "  hw/sh4/Kconfig: added STI7105"
+fi
+if ! grep -q "'sti7105.c'" "$QEMU_DIR/hw/sh4/meson.build"; then
+    echo "sh4_ss.add(when: 'CONFIG_STI7105', if_true: files('sti7105.c'))" >> "$QEMU_DIR/hw/sh4/meson.build"
+    echo "  hw/sh4/meson.build: added sti7105.c"
+fi
+
 # ── 4. Patch QEMU SD card model to accept 1.8V ─────────────────────────
 # The EV300 kernel DT forces UHS-I / HS200 1.8V signaling.  QEMU's SD
 # card model rejects 1.8V by default.  Patch it to accept 1.8V and
@@ -2106,15 +2130,15 @@ fi
 # arm-softmmu covers V1–V5 IPC and DVR/NVR (32-bit ARMv7-a / ARM926).
 # aarch64-softmmu adds Hi3798CV200 STB (Cortex-A53, ARMv8-a, 64-bit).
 # mipsel-softmmu adds the Ingenic T-series (XBurst, little-endian MIPS32).
-echo "Building QEMU (arm + aarch64 + mipsel targets)..."
+echo "Building QEMU (arm + aarch64 + mipsel + sh4eb targets)..."
 cd "$QEMU_DIR"
 mkdir -p build && cd build
 # Reconfigure if the existing build was scoped to arm-softmmu only.
-if [ -f build.ninja ] && ! grep -q "mipsel-softmmu" config-host.mak 2>/dev/null; then
+if [ -f build.ninja ] && ! grep -q "sh4eb-softmmu" config-host.mak 2>/dev/null; then
     rm -f config-host.mak
 fi
 if [ ! -f config-host.mak ]; then
-    ../configure --target-list=arm-softmmu,aarch64-softmmu,mipsel-softmmu --disable-docs
+    ../configure --target-list=arm-softmmu,aarch64-softmmu,mipsel-softmmu,sh4eb-softmmu --disable-docs
 fi
 ninja -j$(nproc)
 
@@ -2123,3 +2147,4 @@ echo "Done! Verify:"
 echo "  ./qemu-src/build/qemu-system-arm     -machine help | grep hi3516"
 echo "  ./qemu-src/build/qemu-system-aarch64 -machine help | grep hi3798"
 echo "  ./qemu-src/build/qemu-system-mipsel  -machine help | grep ingenic"
+echo "  ./qemu-src/build/qemu-system-sh4eb   -machine help | grep vip1003g"
