@@ -1823,7 +1823,7 @@ jobs:
       fail-fast: false
       matrix:
         soc: [hi3516ev300, hi3516av300, hi3516cv100, hi3516cv200,
-              hi3516cv300, hi3516av100, hi3520dv200]
+              hi3516cv300, hi3516av100, hi3516av200, hi3520dv200]
     steps:
       - uses: actions/checkout@v4
 
@@ -1857,6 +1857,57 @@ jobs:
         with:
           name: neo-modules-${{ matrix.soc }}-log
           path: ${{ runner.temp }}/neo-modules.log
+
+  # The neo images from power-on: U-Boot and the kernel out of an emulated
+  # SPI NOR flash, twice.  The jobs above hand the kernel a RAM disk, so they
+  # stay green when it cannot find its flash.
+  neo-flash-boot:
+    name: neo flash boot ${{ matrix.soc }}
+    needs: [select, build]
+    if: fromJSON(needs.select.outputs.jobs)['neo-flash-boot']
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        soc: [hi3516ev300, hi3516av300, hi3516cv100, hi3516cv200,
+              hi3516cv300, hi3516av100, hi3516av200, hi3520dv200]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
+
+      - name: Download QEMU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-arm
+          path: qemu-src/build/
+
+      - name: Make QEMU executable
+        run: chmod +x qemu-src/build/qemu-system-arm
+
+      - name: Download OpenIPC neo firmware and U-Boot
+        run: |
+          VARIANT=neo bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
+          curl -fsSL --retry 3 -o qemu-boot/u-boot-${{ matrix.soc }}-nor.bin \
+            https://github.com/OpenIPC/firmware/releases/download/latest/u-boot-${{ matrix.soc }}-nor.bin
+
+      - name: Power on from flash, twice
+        timeout-minutes: 12
+        run: |
+          python3 qemu-boot/test-hisi-neo-flash-boot.py --soc ${{ matrix.soc }} \
+            --timeout 300 --log "$RUNNER_TEMP/neo-flash-boot.log"
+
+      - name: Upload logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neo-flash-boot-${{ matrix.soc }}-log
+          path: ${{ runner.temp }}/neo-flash-boot.log*
 
   # USB Wi-Fi on the Xiongmai releases, brought up as a camera does it: the
   # env names the profile and the network, S40network loads the driver and
@@ -2838,6 +2889,7 @@ jobs:
       - boot-hi3516ev300-nand
       - vtund-neo
       - neo-modules
+      - neo-flash-boot
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

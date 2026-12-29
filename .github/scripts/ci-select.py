@@ -103,6 +103,7 @@ JOB_FAMILIES = {
     "boot-rockchip-openipc": {"rockchip"},
     "vtund-neo": {"hisilicon"},
     "neo-modules": {"hisilicon"},
+    "neo-flash-boot": {"hisilicon"},
     "wifi-xiongmai": {"xiongmai"},
 }
 # build-gcc11 runs with build (the same `if:`), so it has no family.
