@@ -192,7 +192,7 @@ case $SOC in
 ev200) CHIP=ak3918ev200; REPO=OpenIPC/firmware
        ASSET=openipc.ak3918ev200-nor-lite.tgz ;;
 ev300) CHIP=ak3918ev300; REPO=OpenIPC/builder
-       ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz ;;
+       ASSET=ak3918ev300_lite_heimvision-pe3020w-nor-split.tgz ;;
 av100) CHIP=ak3918av100; REPO=OpenIPC/builder
        ASSET=ak3918av100_lite_oqo-icf001-nor-split.tgz
        # the oQo ICF001 as released: its MIS5001, which answers MIS4001's
@@ -212,7 +212,7 @@ ev330) CHIP=ak3918ev330; REPO=OpenIPC/firmware
        # OpenIPC/firmware's majestic-fonts) -- what the reporter of
        # OpenIPC/majestic#521 ran, the EV300 build of majestic on an EV330
        MJ_REPO=OpenIPC/builder
-       MJ_ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz
+       MJ_ASSET=ak3918ev300_lite_heimvision-pe3020w-nor-split.tgz
        MJ_CHIP=ak3918ev300 ;;
 *) echo "--soc ev200, ev300, ev330 or av100" >&2; exit 2 ;;
 esac
@@ -271,13 +271,12 @@ else
         { echo "no $ASSET on $REPO's latest release" >&2; exit 1; }
     tar xzf "$FW" -C "$WORK/pkg"
 fi
-# builder's split package is one firmware.bin: the uImage, then the root
-if [ -f "$WORK/pkg/firmware.bin.$CHIP" ] && [ ! -f "$WORK/pkg/uImage.$CHIP" ]; then
-    # the split layout: firmware.bin goes to flash 0x50000 as it is, and
-    # the kernel takes the root from where it follows the uImage
-    SPLIT_ROOT=$(python3 - "$WORK/pkg/firmware.bin.$CHIP" "$WORK/pkg/uImage.$CHIP" \
-        "$WORK/pkg/rootfs.squashfs.$CHIP" <<'PY'
-
+# builder's split package is one firmware.bin: the uImage, then the root.
+# OpenIPC/builder publishes only the split layout now (its fixed-layout
+# packages stopped at 2026-12-19, with a majestic that has no Anyka overlay),
+# so both the image and the EV330's majestic come from one.
+unsplit() {     # unsplit DIR CHIP: firmware.bin into uImage / rootfs.squashfs
+    python3 - "$1/firmware.bin.$2" "$1/uImage.$2" "$1/rootfs.squashfs.$2" <<'PY'
 import struct, sys
 src, kout, rout = sys.argv[1:]
 d = open(src, 'rb').read()
@@ -289,7 +288,12 @@ open(kout, 'wb').write(d[:klen])
 open(rout, 'wb').write(d[root:])
 print(hex(root))
 PY
-) || { echo "$NAME: cannot split firmware.bin.$CHIP" >&2; exit 1; }
+}
+if [ -f "$WORK/pkg/firmware.bin.$CHIP" ] && [ ! -f "$WORK/pkg/uImage.$CHIP" ]; then
+    # the split layout: firmware.bin goes to flash 0x50000 as it is, and
+    # the kernel takes the root from where it follows the uImage
+    SPLIT_ROOT=$(unsplit "$WORK/pkg" "$CHIP") ||
+        { echo "$NAME: cannot split firmware.bin.$CHIP" >&2; exit 1; }
 fi
 KERNEL=${KERNEL:-$WORK/pkg/uImage.$CHIP}
 ROOT=$WORK/pkg/rootfs.squashfs.$CHIP
@@ -305,6 +309,10 @@ if [ -n "${MJ_ASSET:-}" ]; then
     rm -rf "$WORK/mjpkg" "$WORK/mjrfs"
     mkdir -p "$WORK/mjpkg"
     tar xzf "$WORK/$MJ_ASSET" -C "$WORK/mjpkg"
+    if [ ! -f "$WORK/mjpkg/rootfs.squashfs.$MJ_CHIP" ]; then
+        unsplit "$WORK/mjpkg" "$MJ_CHIP" >/dev/null ||
+            { echo "$MJ_ASSET: cannot split firmware.bin.$MJ_CHIP" >&2; exit 1; }
+    fi
     unsquashfs -q -d "$WORK/mjrfs" "$WORK/mjpkg/rootfs.squashfs.$MJ_CHIP" \
         usr/bin/majestic usr/lib etc/init.d/S95majestic etc/sensor \
         usr/share/openipc/eula >/dev/null
