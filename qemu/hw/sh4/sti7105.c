@@ -99,7 +99,7 @@ static void main_cpu_reset(void *opaque)
 typedef struct STAscState {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
-    CharBackend chr;
+    CharFrontend chr;
     uint32_t control;
     uint32_t inten;
     uint32_t status;
@@ -239,7 +239,8 @@ static void sti7105_load_kernel(MachineState *machine, ResetData *reset_info)
      */
     kernel_size = load_image_targphys(kernel_filename,
                                       ram_base + STI7105_KERNEL_LOAD_OFFSET,
-                                      ram_size - STI7105_KERNEL_LOAD_OFFSET);
+                                      ram_size - STI7105_KERNEL_LOAD_OFFSET,
+                                      NULL);
     if (kernel_size < 0) {
         error_report("vip1003g: could not load kernel '%s'", kernel_filename);
         exit(1);
@@ -257,16 +258,17 @@ static void sti7105_load_kernel(MachineState *machine, ResetData *reset_info)
 
         initrd_size = load_image_targphys(initrd_filename,
                                           ram_base + STI7105_INITRD_LOAD_OFFSET,
-                                          ram_size - STI7105_INITRD_LOAD_OFFSET);
+                                          ram_size - STI7105_INITRD_LOAD_OFFSET,
+                                          NULL);
         if (initrd_size < 0) {
             error_report("vip1003g: could not load initrd '%s'",
                          initrd_filename);
             exit(1);
         }
 
-        sti7105_boot_params.loader_type = tswap32(1);
-        sti7105_boot_params.initrd_start = tswap32(STI7105_INITRD_LOAD_OFFSET);
-        sti7105_boot_params.initrd_size = tswap32(initrd_size);
+        sti7105_boot_params.loader_type = cpu_to_be32(1);
+        sti7105_boot_params.initrd_start = cpu_to_be32(STI7105_INITRD_LOAD_OFFSET);
+        sti7105_boot_params.initrd_size = cpu_to_be32((uint32_t)initrd_size);
     }
 
     if (kernel_cmdline && kernel_cmdline[0]) {
@@ -294,9 +296,9 @@ static void sti7105_machine_init(MachineState *machine)
     ResetData *reset_info;
 
     /* 1) CPU: ST40-300 is SH-4; use sh7751r as the closest mainline model. */
-    machine->cpu = CPU(cpu_create(machine->cpu_type));
+    SuperHCPU *cpu = SUPERH_CPU(cpu_create(machine->cpu_type));
     reset_info = g_new0(ResetData, 1);
-    reset_info->cpu = SUPERH_CPU(machine->cpu);
+    reset_info->cpu = cpu;
     reset_info->vector = (uint32_t)(mc->ram_base | 0xA0000000);
     qemu_register_reset(main_cpu_reset, reset_info);
 
@@ -304,6 +306,15 @@ static void sti7105_machine_init(MachineState *machine)
     memory_region_init_ram(ram, NULL, "sti7105.ddr", mc->ram_size,
                            &error_fatal);
     memory_region_add_subregion(sysmem, mc->ram_base, ram);
+    /* P1/P2 aliases (SH4: P1=0x8..., P2=0xA..., map to phys & 0x1FFFFFFF). */
+    {
+        MemoryRegion *ram_p1 = g_new(MemoryRegion, 1);
+        MemoryRegion *ram_p2 = g_new(MemoryRegion, 1);
+        memory_region_init_alias(ram_p1, NULL, "sti7105.ddr.p1", ram, 0, mc->ram_size);
+        memory_region_init_alias(ram_p2, NULL, "sti7105.ddr.p2", ram, 0, mc->ram_size);
+        memory_region_add_subregion(sysmem, 0x80000000u + mc->ram_base, ram_p1);
+        memory_region_add_subregion(sysmem, 0xA0000000u + mc->ram_base, ram_p2);
+    }
 
     /*
      * 3) NOR flash at EMI 0x00000000 (4MB CFI, 16-bit bus).
@@ -360,7 +371,6 @@ static void vip1003g_machine_class_init(ObjectClass *oc, const void *data)
     mc->init = sti7105_machine_init;
     mc->default_cpu_type = TYPE_SH7751R_CPU;
     mc->default_ram_size = 256 * MiB;
-    mc->default_ram_id = "sti7105.ddr";
     mc->block_default_type = IF_PFLASH;
 
     smc->ram_base = STI7105_LMI_BASE;

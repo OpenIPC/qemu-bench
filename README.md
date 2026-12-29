@@ -28,7 +28,7 @@ Builds four QEMU targets:
 - `qemu-system-arm` — 34 IPC + 11 DVR/NVR + 1 STB (ARMv7-A) + 9 Xiongmai + 4 Goke GK710x/GK710xS (ARM1176) + 9 Anyka AK39xx (ARM926) + 31 SigmaStar (Cortex-A7, or `max` for the A32, A35 and A53 parts) + 4 Novatek NT9856x (Cortex-A9) + 4 Novatek NT9852x (2x Cortex-A9) + 2 Novatek NT9832x (2x Cortex-A9) + 2 Novatek NT98532/NT98533 (Cortex-A7 for the A32) + 2 Allwinner V83x (Cortex-A7) + 7 Fullhan (ARM1176) + 6 Fullhan FH865x / FT-C203 / FH8626V200 / FH8852V201 (Cortex-A7) + 5 Grain Media GM8126 / GM813x (FA626TE, FA726TE) + 1 Ambarella S3L (Cortex-A9) + 2 Axera AX620Q/AX620U (Cortex-A7)
 - `qemu-system-aarch64` — 3 IPC + 1 STB (ARMv8-A, Cortex-A53/A55) + 2 Novatek NT98332/NT98633 (Cortex-A53) + 2 Axera AX630C/AX620E (Cortex-A53)
 - `qemu-system-mipsel` — 6 Ingenic XBurst1 + 3 Ingenic XBurst2 (dual-core)
-- `qemu-system-sh4eb` — 1 STMicroelectronics STi7105 STB (SH4/ST40)
+- `qemu-system-sh4` / `qemu-system-sh4eb` — 1 STMicroelectronics STi7105 STB (SH4/ST40)
 
 ## Supported Machines (150 total)
 
@@ -528,7 +528,7 @@ firmware's `load_ambarella` loads the shipped modules. `flash-file=` adds NAND,
 so a kernel can mount a camera's UBI volumes. See
 [docs/ambarella.md](docs/ambarella.md).
 
-### STMicroelectronics STi7105 / VIP1003G (`qemu-system-sh4eb`)
+### STMicroelectronics STi7105 / VIP1003G (`qemu-system-sh4`)
 
 | Machine | CPU | RAM | Kernel | Boot tested |
 |---------|-----|-----|--------|-------------|
