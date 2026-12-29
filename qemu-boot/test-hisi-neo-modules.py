@@ -12,6 +12,8 @@ PASS needs, all of them:
     with exit status 0;
   - it left at least the expected number of vendor modules loaded;
   - no oops, and no "something wrong" from the loader;
+  - `ipcinfo -s` names the image sensor on the emulated I2C bus: some neo
+    kernels had no driver for their SoC's I2C controller;
   - QEMU reported no access to a block whose clock is off.
 
 A SoC whose neo image ships no load_hisilicon has nothing to load (SOCS says
@@ -41,15 +43,30 @@ SOCS = {
 }
 # Without a sensor this loader stops after its search and unloads everything.
 SENSOR = {'hi3516av200': 'imx385'}
+# The sensor on the I2C bus, one the image's ipcinfo can tell.  hi3516cv100 is
+# not here: the vendor's hi_i2c.ko drives its bus, and its image does not load
+# that by itself.
+ATTACH = {
+    'hi3516ev300': 'imx335',
+    'hi3516av300': 'imx335',
+    'hi3516cv200': 'sc2235',
+    'hi3516cv300': 'sc2235',
+    'hi3516av100': 'sc2235',
+    'hi3516av200': 'imx385',
+}
 # What fails in the published image; drop the entry once a release passes.
 KNOWN = {
+    'hi3516cv200': 'its kernel has no driver for the I2C controller',
+    'hi3516av100': 'its kernel has no driver for the I2C controller',
     'hi3516av200': 'the loader takes its modules from the 3.18.20 directory, '
                    'and they do not run on Linux 7.0 '
-                   '(OpenIPC/openhisilicon#347)',
+                   '(OpenIPC/openhisilicon#347); nor has the kernel a driver '
+                   'for the I2C controller',
 }
 SCRIPT = ('export PATH=/sbin:/usr/sbin:/bin:/usr/bin; mount -t proc p /proc; '
           'mount -t sysfs s /sys; mount -t devtmpfs d /dev; '
-          'mount -t tmpfs t /tmp; if [ -x /usr/bin/load_hisilicon ]; then '
+          'mount -t tmpfs t /tmp; echo NEO-SENSOR=$(ipcinfo -s 2>/dev/null); '
+          'if [ -x /usr/bin/load_hisilicon ]; then '
           'echo NEO-LOAD; load_hisilicon -i; echo NEO-RC=$?; '
           'else echo NEO-NOLOADER; fi; '
           'echo NEO-MODULES=$(grep -c ^open_ /proc/modules); sleep 3; '
@@ -79,7 +96,8 @@ def main():
     open(log, 'w').close()
 
     p = subprocess.Popen(
-        [a.qemu, '-M', a.soc, '-m', mem, '-display', 'none',
+        [a.qemu, '-M', a.soc + (',sensor=' + ATTACH[a.soc] if a.soc in ATTACH
+                                else ''), '-m', mem, '-display', 'none',
          '-monitor', 'none', '-serial', 'file:' + log, '-nic', 'user',
          '-kernel', kernel, '-initrd', rootfs, '-append',
          'console=ttyAMA0,115200 panic=20 root=/dev/ram0 rootfstype=squashfs '
@@ -121,10 +139,16 @@ def main():
         if loaded < min_modules:
             bad.append('%d vendor modules loaded, %d expected'
                        % (loaded, min_modules))
+    found = re.search(r'^NEO-SENSOR=(\S*)', text, re.M)
+    found = found[1] if found else ''
+    if a.soc in ATTACH and found != ATTACH[a.soc]:
+        bad.append('ipcinfo found the sensor "%s", not %s'
+                   % (found, ATTACH[a.soc]))
     if 'something wrong' in text:
         bad.append('load_hisilicon reported an error')
-    print('%s: %s, %d vendor modules, %.0f s, log %s'
-          % (a.soc, 'FAIL' if bad else 'PASS', loaded, took, log))
+    print('%s: %s, sensor %s, %d vendor modules, %.0f s, log %s'
+          % (a.soc, 'FAIL' if bad else 'PASS', found or '-', loaded, took,
+             log))
     for b in bad:
         print('  - ' + b)
     if err and not gated and bad:
