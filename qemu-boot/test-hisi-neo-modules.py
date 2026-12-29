@@ -9,15 +9,16 @@ Linux has turned off the clocks nobody claimed.
 
 PASS needs, all of them:
   - load_hisilicon comes back (a CPU stalled on a gated block does not);
-  - every module the loader left in /proc/modules is counted, --min-modules;
+  - it left at least the expected number of vendor modules loaded;
   - no oops, and no "something wrong" from the loader;
   - QEMU reported no access to a block whose clock is off.
 
-A SoC whose neo image ships no load_hisilicon has nothing to load: with
---no-loader the test only checks that this is still so, and that it boots.
+A SoC whose neo image ships no load_hisilicon has nothing to load (SOCS says
+0 modules): there the test only checks that this is still so, and that the
+image boots.
 
-    test-hisi-neo-modules.py --soc hi3516ev300 [--machine M] [--mem 128M]
-        [--kernel F --rootfs F] [--append ARGS] [--log F]
+    test-hisi-neo-modules.py --soc hi3516ev300 [--kernel F --rootfs F]
+        [--append ARGS] [--log F]
 
 --kernel/--rootfs default to qemu-boot/uImage.<soc> and rootfs.squashfs.<soc>
 (VARIANT=neo bash qemu-boot/fetch-openipc-lite.sh <soc> qemu-boot).
@@ -25,6 +26,19 @@ A SoC whose neo image ships no load_hisilicon has nothing to load: with
 import argparse, os, re, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
+# SoC: (-m, kernel arguments, least vendor modules; 0 = ships no loader).
+# hi3516av200 is missing: its hi_osal.ko does not match its kernel, so
+# nothing loads there.
+CMA = 'mmz_allocator=cma mmz=anonymous,0,'
+SOCS = {
+    'hi3516ev300': ('128M', 'mem=128M ' + CMA + '0x42000000,96M', 30),
+    'hi3516av300': ('1G', 'mem=1024M ' + CMA + '0x90000000,512M', 30),
+    'hi3516cv100': ('64M', 'mem=32M', 0),
+    'hi3516cv200': ('64M', 'mem=32M', 0),
+    'hi3516cv300': ('128M', 'mem=64M', 0),
+    'hi3516av100': ('256M', 'mem=32M', 0),
+    'hi3520dv200': ('256M', 'mem=256M', 0),
+}
 SCRIPT = ('export PATH=/sbin:/usr/sbin:/bin:/usr/bin; mount -t proc p /proc; '
           'mount -t sysfs s /sys; mount -t devtmpfs d /dev; '
           'mount -t tmpfs t /tmp; if [ -x /usr/bin/load_hisilicon ]; then '
@@ -36,31 +50,27 @@ SCRIPT = ('export PATH=/sbin:/usr/sbin:/bin:/usr/bin; mount -t proc p /proc; '
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--soc', required=True)
-    ap.add_argument('--machine')
+    ap.add_argument('--soc', required=True, choices=sorted(SOCS))
     ap.add_argument('--qemu', default=os.path.join(
         HERE, '../qemu-src/build/qemu-system-arm'))
     ap.add_argument('--kernel')
     ap.add_argument('--rootfs')
-    ap.add_argument('--mem', default='128M', help='-m')
-    ap.add_argument('--append', default='mem=128M mmz_allocator=cma '
-                    'mmz=anonymous,0,0x42000000,96M')
-    ap.add_argument('--min-modules', type=int, default=20)
-    ap.add_argument('--no-loader', action='store_true')
-    ap.add_argument('--timeout', type=float, default=120)
+    ap.add_argument('--append', default='', help='more kernel arguments')
+    ap.add_argument('--timeout', type=float, default=240)
     ap.add_argument('--log')
     a = ap.parse_args()
+    mem, args, min_modules = SOCS[a.soc]
     kernel = a.kernel or os.path.join(HERE, 'uImage.' + a.soc)
     rootfs = a.rootfs or os.path.join(HERE, 'rootfs.squashfs.' + a.soc)
     log = a.log or tempfile.mkstemp(suffix='.log')[1]
     open(log, 'w').close()
 
     p = subprocess.Popen(
-        [a.qemu, '-M', a.machine or a.soc, '-m', a.mem, '-display', 'none',
+        [a.qemu, '-M', a.soc, '-m', mem, '-display', 'none',
          '-monitor', 'none', '-serial', 'file:' + log, '-nic', 'user',
          '-kernel', kernel, '-initrd', rootfs, '-append',
          'console=ttyAMA0,115200 panic=20 root=/dev/ram0 rootfstype=squashfs '
-         'ignore_loglevel %s init=/bin/sh -- -c "%s"' % (a.append, SCRIPT)],
+         'ignore_loglevel %s init=/bin/sh -- -c "%s"' % (args + ' ' + a.append, SCRIPT)],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     start = time.time()
     text = ''
@@ -86,12 +96,13 @@ def main():
             else 'before the test script'
         bad.append('hung %s; last console line: %s' % (
             where, (text.strip().splitlines() or ['(none)'])[-1]))
-    elif a.no_loader:
+    elif not min_modules:
         if not re.search(r'^NEO-NOLOADER', text, re.M):
-            bad.append('the image has a load_hisilicon now: drop --no-loader')
-    elif loaded < a.min_modules:
+            bad.append('the image has a load_hisilicon now: set its '
+                       'module count in SOCS')
+    elif loaded < min_modules:
         bad.append('%d vendor modules loaded, %d expected'
-                   % (loaded, a.min_modules))
+                   % (loaded, min_modules))
     if 'something wrong' in text:
         bad.append('load_hisilicon reported an error')
     print('%s: %s, %d vendor modules, %.0f s, log %s'

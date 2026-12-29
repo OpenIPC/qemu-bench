@@ -1822,23 +1822,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - soc: hi3516ev300
-            args: --min-modules 30
-          - soc: hi3516av300
-            args: >-
-              --mem 1G --min-modules 30 --timeout 300 --append
-              "mem=1024M mmz_allocator=cma mmz=anonymous,0,0x90000000,512M"
-          - soc: hi3516cv100
-            args: --no-loader --mem 64M --append mem=32M
-          - soc: hi3516cv200
-            args: --no-loader --mem 64M --append mem=32M
-          - soc: hi3516cv300
-            args: --no-loader --append mem=64M
-          - soc: hi3516av100
-            args: --no-loader --mem 256M --append mem=32M
-          - soc: hi3520dv200
-            args: --no-loader --mem 256M --append mem=256M
+        soc: [hi3516ev300, hi3516av300, hi3516cv100, hi3516cv200,
+              hi3516cv300, hi3516av100, hi3520dv200]
     steps:
       - uses: actions/checkout@v4
 
@@ -1864,7 +1849,7 @@ jobs:
         timeout-minutes: 8
         run: |
           python3 qemu-boot/test-hisi-neo-modules.py --soc ${{ matrix.soc }} \
-            --timeout 240 --log "$RUNNER_TEMP/neo-modules.log" ${{ matrix.args }}
+            --log "$RUNNER_TEMP/neo-modules.log"
 
       - name: Upload log
         if: failure()
