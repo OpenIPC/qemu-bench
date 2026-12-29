@@ -7612,6 +7612,8 @@ static void hisilicon_common_init(MachineState *machine,
         }
         if (c == &hi3519dv500_soc) {
             qdev_prop_set_bit(vi, "dv500", true);
+            object_property_set_link(OBJECT(vi), "mipi-rx", OBJECT(mipi),
+                                     &error_fatal);
             qdev_prop_set_uint32(vi, "media-clock", c->arch_timer_freq);
         }
         object_property_set_link(OBJECT(vi), "scene", OBJECT(scene),
@@ -7623,13 +7625,9 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(busdev, 1, pic[c->vi_proc_irq]);
         if (c == &hi3519dv500_soc) {
             for (int i = 0; i < 2; i++) {
-                qdev_connect_gpio_out_named(mipi, "ready", i,
-                    qdev_get_gpio_in_named(vi, "rx-ready", i));
+                qdev_connect_gpio_out_named(vi, "timestamp", i,
+                    qdev_get_gpio_in_named(sysctl_dev, "vi-frame", i));
             }
-            qdev_connect_gpio_out_named(vi, "timestamp", 0,
-                qdev_get_gpio_in_named(sysctl_dev, "vi-frame", 0));
-            qdev_connect_gpio_out_named(vi, "rx-frame", 0,
-                qdev_get_gpio_in_named(mipi, "frame", 0));
         }
     }
 

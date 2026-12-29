@@ -5,7 +5,7 @@
  * used by the vendor mipi_rx.ko kernel module on Hi3516EV200/EV300 and
  * Goke GK7205V200/V300/GK7605V100 SoCs.
  *
- * DV500 models VC0 frame acceptance and size detection for IMX585.
+ * DV500 models VC0/VC1 frame acceptance and size detection for IMX585.
  * No wire-level CSI-2 decoding. Interrupt status registers read 0
  * (no errors) so the driver's ISR and polling loops see a clean state.
  *
@@ -26,9 +26,7 @@
 #include "qemu/log.h"
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
-
-#define TYPE_HISI_MIPI_RX "hisi-mipi-rx"
-OBJECT_DECLARE_SIMPLE_TYPE(HisiMipiRxState, HISI_MIPI_RX)
+#include "hw/misc/hisi-mipi-rx.h"
 
 #define MIPI_RX_REG_SIZE   0x10000
 #define MIPI_RX_REG_COUNT  (MIPI_RX_REG_SIZE / 4)
@@ -57,7 +55,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiMipiRxState, HISI_MIPI_RX)
 #define MIPI_PKT_INTR2_ST       0x1070
 #define MIPI_FRAME_INTR_ST      0x1080
 #define MIPI_LINE_INTR_ST       0x1090
+#define MIPI_USERDEF_DT         0x1100
+#define MIPI_USER_DEF           0x1104
 #define MIPI_CTRL_MODE_HS       0x1108
+#define MIPI_CROP_START0        0x1210
 #define MIPI_IMGSIZE            0x1224
 #define MIPI_CTRL_MODE_PIXEL    0x1230
 #define MIPI_IMGSIZE0_STATIS    0x1250
@@ -77,7 +78,6 @@ struct HisiMipiRxState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq;
-    qemu_irq ready[2]; /* full raster, 1080p window */
     bool dv500;
     uint32_t regs[MIPI_RX_REG_COUNT];
 };
@@ -118,32 +118,67 @@ static bool is_int_status_reg(hwaddr offset)
 }
 
 /*
- * Hi3519DV500 mipi_rx_reg.h, SIP-K585K5 lane wiring. Only support the
- * four-lane VC0 windows requested by the IMX585 driver. IMGSIZE encodes
- * dimensions minus one, whereas the detected size holds actual pixels.
+ * OT_MIPI_SET_EXT_DATA_TYPE: slot 0 is the main stream. Accept Sony
+ * optical-black packets (DT 0x37) in any additional RAW12 slot.
  */
-static bool dv500_rx_ready(HisiMipiRxState *s, bool hd)
+static bool dv500_rx_has_ob(const uint32_t *r)
 {
-    const uint32_t *r = s->regs;
-    uint32_t size = hd ? ((1080 - 1) << 16 | (1920 - 1)) :
-                         ((2160 - 1) << 16 | (3840 - 1));
-
-    return (r[PHY_MODE_LINK / 4] & 0x3f) == 0x3f &&
-           (r[0x810 / 4] & 1) && (r[0x81c / 4] & 1) &&
-           (r[0x1800 / 4] & 0xffff) == 0x3210 &&
-           (r[MIPI_CTRL_MODE_PIXEL / 4] & 0x1f017) == 1 &&
-           r[0x1210 / 4] == (hd ? 0 : (20u << 16)) &&
-           r[MIPI_IMGSIZE / 4] == size;
+    if (!(r[MIPI_CTRL_MODE_HS / 4] & (1u << 8))) {
+        return false;
+    }
+    for (unsigned i = 1; i < 4; i++) {
+        if (((r[MIPI_USER_DEF / 4] >> (8 * i)) & 0x3f) == 0x37 &&
+            ((r[MIPI_USERDEF_DT / 4] >> (4 * i)) & 7) == 2) {
+            return true;
+        }
+    }
+    return false;
 }
 
-static void dv500_rx_frame(void *opaque, int n, int level)
+/*
+ * B040 programs all four crop origins even for a single VC. The sensor
+ * determines which channels carry frames. IMGSIZE encodes dimensions
+ * minus one, the detected size registers report actual pixel counts.
+ */
+bool hisi_mipi_rx_frame(HisiMipiRxState *s, const ImageSensorExposure *e)
 {
-    HisiMipiRxState *s = opaque;
+    uint32_t *r = s->regs;
+    uint32_t *size = &r[MIPI_IMGSIZE0_STATIS / 4];
+    unsigned channels = e->short_lines ? 2 : 1;
+    bool complete = true;
 
-    if (level && (dv500_rx_ready(s, false) || dv500_rx_ready(s, true))) {
-        s->regs[MIPI_IMGSIZE0_STATIS / 4] =
-            s->regs[MIPI_IMGSIZE / 4] + 0x10001;
+    size[0] = size[1] = 0;
+    if ((r[PHY_MODE_LINK / 4] & 0x3f) != 0x3f ||
+        !(r[0x810 / 4] & 1) || !(r[0x81c / 4] & 1) ||
+        (r[0x1800 / 4] & 0xffff) != 0x3210 ||
+        (r[MIPI_CTRL_MODE_PIXEL / 4] & 0x1f017) != 1 ||
+        r[MIPI_IMGSIZE / 4] != (((e->height - 1) << 16) | (e->width - 1))) {
+        return false;
     }
+
+    for (unsigned vc = 0; vc < channels; vc++) {
+        uint32_t origin = r[MIPI_CROP_START0 / 4 + vc];
+        unsigned y = origin >> 16;
+        unsigned rows = e->height;
+
+        /*
+         * Full scan always includes the 20 leading rows. In window mode
+         * DT 0x37 must pass the packet filter to reach the crop counter.
+         */
+        if ((origin & 0xffff) || (!e->ob_lines && y != 20)) {
+            complete = false;
+            continue;
+        }
+        if (e->ob_lines && dv500_rx_has_ob(r)) {
+            rows += e->ob_lines;
+        }
+        if (e->ob_lines) {
+            rows = MIN(e->height, rows - MIN(rows, y));
+        }
+        size[vc] = (rows << 16) | e->width;
+        complete &= rows == e->height;
+    }
+    return complete;
 }
 
 static uint64_t hisi_mipi_rx_read(void *opaque, hwaddr offset, unsigned size)
@@ -171,20 +206,11 @@ static void hisi_mipi_rx_write(void *opaque, hwaddr offset,
         return;
     }
 
-    if (s->dv500 && offset == MIPI_IMGSIZE0_STATIS) {
+    if (s->dv500 && (offset == MIPI_IMGSIZE0_STATIS ||
+                     offset == MIPI_IMGSIZE1_STATIS)) {
         return;
     }
     s->regs[offset / 4] = val;
-    if (s->dv500) {
-        bool full = dv500_rx_ready(s, false);
-        bool hd = dv500_rx_ready(s, true);
-
-        if (!full && !hd) {
-            s->regs[MIPI_IMGSIZE0_STATIS / 4] = 0;
-        }
-        qemu_set_irq(s->ready[0], full);
-        qemu_set_irq(s->ready[1], hd);
-    }
 }
 
 static const MemoryRegionOps hisi_mipi_rx_ops = {
@@ -204,16 +230,12 @@ static void hisi_mipi_rx_init(Object *obj)
                           "hisi-mipi-rx", MIPI_RX_REG_SIZE);
     sysbus_init_mmio(sbd, &s->iomem);
     sysbus_init_irq(sbd, &s->irq);
-    qdev_init_gpio_out_named(DEVICE(obj), s->ready, "ready", 2);
-    qdev_init_gpio_in_named(DEVICE(obj), dv500_rx_frame, "frame", 1);
 }
 
 static void hisi_mipi_rx_reset(DeviceState *dev)
 {
     HisiMipiRxState *s = HISI_MIPI_RX(dev);
     memset(s->regs, 0, sizeof(s->regs));
-    qemu_set_irq(s->ready[0], 0);
-    qemu_set_irq(s->ready[1], 0);
 }
 
 static const Property hisi_mipi_rx_properties[] = {
