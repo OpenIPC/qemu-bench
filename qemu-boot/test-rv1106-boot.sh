@@ -217,6 +217,10 @@ if family.startswith('openipc'):
     steps += [
         (b'Run /sbin/init', 'init runs'),
         (b'Starting network', 'rcS passes fw_printenv'),
+    ]
+    if family == 'openipc-emmc':
+        steps += [(b'udhcpc: lease of', 'DHCP lease over the gmac')]
+    steps += [
         (b'Starting majestic', 'majestic started'),
         (b'login:', 'getty prompts for a login'),
     ]
