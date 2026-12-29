@@ -132,7 +132,12 @@ ECC or simulate uncorrectable errors.
   RAW12 uses `CCMP_EN=1` (0x36ef) and RAW16 uses `CCMP_EN=0`.
   DOL2 (`WDMODE=1`) samples the same scene twice with a common gain.
   WCH dumps and FE histograms keep the two RAW12 exposures separate.
-  The online picture uses the long exposure.
+  With ISP WDR enabled (VIPROC offset `0x20`, bit 12), the online BE
+  and VPSS blend the long exposure into the scaled short exposure
+  across the programmed WDR thresholds. A fixed curve rolls highlights
+  into SDR above half scale. Bypass selects the long exposure. This
+  static approximation omits motion compensation, vendor DRC and
+  separate Clear HDR gain streams.
 * The model provides one VPSS NV21 channel and B040 HEVC
   descriptors. The default scene is a grey chart with a
   frame-number band. There is no physical CSI-2 decoding, calibrated ISP

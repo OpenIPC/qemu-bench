@@ -346,7 +346,55 @@ def test_dol2(q):
             check(x == y // 16, "DOL2 RAW12 exposure ratio")
     check(r(long) and r(short), "empty DOL2 dump")
 
+    # Overexpose the white end of the chart. The first four patches clip
+    # in the long RAW, while the short one can still tell them apart.
+    put(q, 0x306c, 60, 0)
+    step(period - delay)
+    step(delay)
+    w(PROC + 0x780, BE)
+    w(PROC + 0x26000, 0x02000010)
+    w(PROC + 0x2606c, 0x0f0f0bb8)
+    for off, value in ((0x44c, WINDOW), (0x450, 0x81400000), (0x468, Y),
+                       (0x470, VU), (0x488, 0x0f000f00), (0x10, 3),
+                       (0xf8, 0x11e01), (0, 0x80600000)):
+        w(VPSS + off, value)
+
+    def picture(enable):
+        w(PROC + 0x20, 1 << 12 if enable else 0)
+        step(period - delay)
+        step(delay)
+        for reg in (0x100f0, 0x110f0, 0x200f0):
+            w(CAP + reg, 0xffffffff)
+        step(period // 4)
+        check(r(VPSS + 0x3a0) == 0x401, "VPSS did not deliver the pair")
+        w(VPSS + 0x3a0, 0xffffffff)
+        w(VPSS + 0x10, 3)
+        row = q.read(Y + 3840 * 256, 3840)
+        return row[240::480]
+
+    picture(False)  # prime the statistics addresses
+    clipped = picture(False)
     raw = [q.read(addr, 5760) for addr in (short, long)]
+    fe = q.read(FE, 8192)
+    be = q.read(BE, 4096)
+    merged = picture(True)
+    check(clipped[:4] == bytes([235] * 4), "long exposure did not clip")
+    check(235 > merged[0] > merged[1] > merged[2] > merged[3] and
+          merged[-2:] == clipped[-2:],
+          "missing highlight detail or changed shadows")
+    check(fe == q.read(FE, 8192) and be != q.read(BE, 4096), "FE/BE fusion")
+    check(raw == [q.read(addr, 5760) for addr in (short, long)], "merged pipe dump")
+    # Disable the transition below saturation without touching either
+    # exposure. The clipped patches should be indistinguishable again.
+    w(PROC + 0x2606c, 0x0fff0fff)
+    flat = picture(True)
+    check(len(set(flat[:4])) == 1, "WDR ignored fusion thresholds")
+    w(PROC + 0x26060, 0x0f0f0bb8)
+    w(PROC + 0x26000, 0)
+    check(picture(True) == merged, "WDR ignored the weight register")
+    check(picture(False) == clipped, "stale WDR frame after bypass")
+    w(VPSS, 0)
+
     # Change the pitch and move the buffer. Padding is not image data.
     base = 0x50000000
     w(CAP + 0x10094, base)
@@ -416,7 +464,7 @@ def main():
         test_dol2(q)
     finally:
         q.close()
-    print("PASS: DOL2 VC0/VC1, paired RAW12, PTS and independent WCH IRQs")
+    print("PASS: DOL2 VC0/VC1, paired RAW12, PTS, WCH IRQs and WDR fusion/bypass")
     for mode in ("fast", "hdr12", "hdr16", "raw10", "raw10-fast",
                  "crop", "bin", "crop60", "bin60"):
         q = QTest(args.qemu, "hi3519dv500,sensor=imx585")

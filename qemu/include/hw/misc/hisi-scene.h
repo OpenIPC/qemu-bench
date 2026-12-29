@@ -22,7 +22,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiSceneState, HISI_SCENE)
  */
 const float *hisi_scene_grid(HisiSceneState *s, int w, int h);
 
-/* The built-in vertical bars have identical rows. */
+/* Built-in bars and single-row source images have identical rows. */
 bool hisi_scene_is_bars(HisiSceneState *s);
 
 /*
@@ -43,6 +43,16 @@ double hisi_scene_light(HisiSceneState *s, double tint[3]);
  */
 void hisi_scene_set_frame(HisiSceneState *s, double level,
                           const double tint[3], double wb_r, double wb_b);
+
+/* Two RAW12 exposures at a common gain. A zero ratio selects linear. */
+typedef struct HisiSceneWdr {
+    double ratio;
+    unsigned low, high;
+} HisiSceneWdr;
+
+void hisi_scene_set_wdr(HisiSceneState *s, const HisiSceneWdr *wdr);
+double hisi_scene_merge(const HisiSceneWdr *wdr, unsigned long_raw,
+                        unsigned short_raw, double wb);
 
 /*
  * What the ISP makes of the scene for display: a row of w pixels of the

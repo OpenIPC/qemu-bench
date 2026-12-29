@@ -161,6 +161,12 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiViState, HISI_VI)
 #define DV500_PROC_INT      0x0360
 #define DV500_WCH_SYNC      (1u << 21)
 #define DV500_STT_AE_HIST   0x0780
+#define DV500_BE_CTRL0      0x0020
+#define DV500_WDR_EN        (1u << 12)
+#define DV500_WDR_CTRL      0x26000
+#define DV500_WDR_FUSION    (1u << 4)
+#define DV500_WDR_WEIGHT    0x26060
+#define DV500_WDR_THRESH    0x2606c
 #define DV500_PORT0_MASK    0x1010
 #define V5_PROC_INT_END     (1u << 0)
 /*
@@ -1222,6 +1228,52 @@ static void dv500_dol_raw(HisiViState *s, unsigned pipe)
     }
 }
 
+/* B040 viproc_ispbe_ctrl0 and the BE's two 12-bit WDR thresholds. */
+static HisiSceneWdr dv500_wdr(HisiViState *s)
+{
+    const ImageSensorExposure *e = &s->frame_expo;
+    bool fusion = s->proc[DV500_WDR_CTRL / 4] & DV500_WDR_FUSION;
+    uint32_t reg = s->proc[(fusion ? DV500_WDR_THRESH : DV500_WDR_WEIGHT) / 4];
+
+    if (!(s->proc[DV500_BE_CTRL0 / 4] & DV500_WDR_EN) ||
+        !e->short_lines || e->lines <= e->short_lines) {
+        return (HisiSceneWdr) { 0 };
+    }
+    return (HisiSceneWdr) {
+        .ratio = (double)e->lines / e->short_lines,
+        .low = reg & 0xfff,
+        .high = (reg >> 16) & 0xfff,
+    };
+}
+
+/* FE statistics and pipe dumps precede the merge. Only BE sees its result. */
+static void dv500_dol_pair(HisiViState *s, const HisiSceneWdr *wdr)
+{
+    g_autofree uint16_t *short_raw = NULL;
+    size_t count = (size_t)s->gw * s->gh * 3;
+    uint16_t *long_raw = s->raw;
+
+    vi_fe_stats(s, 1);
+    dv500_dol_raw(s, 1);
+    if (!s->offline && s->run) {
+        short_raw = g_new(uint16_t, count);
+        s->raw = short_raw;
+    }
+    vi_sample_scene(s, s->level * s->frame_expo.short_lines /
+                    s->frame_expo.lines);
+    dv500_dol_raw(s, 0);
+    vi_fe_stats(s, 0);
+    s->raw = long_raw;
+    if (short_raw && wdr->ratio > 1) {
+        for (size_t i = 0; i < count; i++) {
+            double sample = hisi_scene_merge(wdr, long_raw[i] >> 4,
+                                             short_raw[i] >> 4, 1.0);
+
+            s->raw[i] = sample * 65535.0;
+        }
+    }
+}
+
 static void vi_frame(void *opaque)
 {
     HisiViState *s = opaque;
@@ -1302,23 +1354,21 @@ static void vi_frame(void *opaque)
             vi_stt_latch(s);
             s->stt_latched = true;
         }
+        if (s->dv500) {
+            HisiSceneWdr wdr = dv500_wdr(s);
+
+            if (s->scene) {
+                hisi_scene_set_wdr(s->scene, &wdr);
+            }
+            if (dol) {
+                dv500_dol_pair(s, &wdr);
+            }
+        }
         if (!dol) {
             vi_fe_stats(s, 0);
         }
         if (!s->offline && s->run) {
             vi_be_stats(s);
-        }
-        if (dol) {
-            /*
-             * The BE uses the long exposure. Sample the short exposure
-             * from the same scene before clipping, without advancing it.
-             */
-            vi_fe_stats(s, 1);
-            dv500_dol_raw(s, 1);
-            vi_sample_scene(s, s->level * s->frame_expo.short_lines /
-                            s->frame_expo.lines);
-            dv500_dol_raw(s, 0);
-            vi_fe_stats(s, 0);
         }
         vi_stt_latch(s);
         s->cap[CAP_WCH_INT(0) / 4] |= WCH_INT_FSTART | WCH_INT_FEND;
