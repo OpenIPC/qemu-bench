@@ -883,6 +883,24 @@ with open(sys.argv[1], 'wb') as f:
         f.write(b''.join(lv[(y + STEP // 2 * k) % (T // 2)] for y in range(BAND // 2, H // 2)))
 PY2
 }
+qmp_exec() {        # qmp_exec COMMAND: a QMP command with no arguments
+    python3 - "$QMP" "$1" <<'PY2'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile('rw')
+f.readline()
+for cmd in ({'execute': 'qmp_capabilities'}, {'execute': sys.argv[2]}):
+    f.write(json.dumps(cmd) + '\n')
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r:
+            break
+    if 'error' in r:
+        sys.exit(r['error']['desc'])
+PY2
+}
 qom_set_str() {     # qom_set_str PATH PROPERTY STRING
     python3 - "$QMP" "$@" <<'PY2'
 import json, socket, sys
@@ -1354,6 +1372,105 @@ g_snapshot() {
         grep -oE '[0-9]+x[0-9]+' | tail -1)
     [ "$got" = 2560x1440 ] || { echo "    (/image.jpg: ${got:-not a JPEG})"; return 1; }
 }
+# The second stream turned on (OpenIPC/majestic#525): the oQo ICF001's
+# reserved memory (35 MB) holds the main stream's encoder, the sub stream's
+# and the JPEG encoder's only if the JPEG's stream buffer is sized for a
+# picture -- the kernel's encoder makes it 256 bytes a kbps of the target
+# bitrate it is opened with, and at the main stream's 6720 kbps (1.7 MB) the
+# third encoder does not fit, on the camera as here
+g_venc3() {         # the kernel's encoder has main, sub and JPEG open
+    gsh 'cat /proc/venc/stat' > "$WORK/venc.stat" || return 1
+    grep -qE '^[0-9]+ +800 +448 .* H264 ' "$WORK/venc.stat" &&
+        grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" ||
+        { echo "    (/proc/venc/stat: $(grep -E '^[0-9]+ ' "$WORK/venc.stat" | awk '{print $2"x"$3, $6}' | tr '\n' ' '))"; return 1; }
+}
+g_snapshot_sub() {
+    local from
+    web /api/v1/config "$WORK/cfg.out" '{"video1":{"enabled":true}}' || return 1
+    sleep 25                        # the pipeline is rebuilt in place
+    g_venc3 || return 1
+    g_snapshot || return 1
+    echo "    (/image.jpg: $(wc -c < "$WORK/snap.jpg") bytes)"
+    # and as the camera starts with it saved: a power cycle (QMP
+    # system_reset, the flash kept), the three encoders opened in one go at
+    # majestic's start
+    from=$(wc -l < "$CON")
+    gsh 'sync' >/dev/null || return 1
+    qmp_exec system_reset || return 1
+    DEADLINE=$((SECONDS + 240))
+    local t
+    for t in $(seq 240); do
+        tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' && break
+        sleep 1
+    done
+    sleep 15
+    gweb_ready || return 1
+    g_venc3 || return 1
+    g_snapshot || return 1
+    ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
+        { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
+}
+# Busy scenes (OpenIPC/majestic#525): the JPEG encoder's stream buffer is
+# now the kernel's smallest, and a detailed picture must still come back
+# whole. A textured scene (about 480 KB at 2560x1440) is a whole JPEG; noise
+# over the whole frame, which no JPEG of the core's own buffer (w*h/4)
+# holds at any quality, may be refused, but is never a picture cut short --
+# the core returns one without its end and no error -- and afterwards the
+# quality is what it was
+busy_make() {       # busy_make OUT AMPLITUDE: a ramp with noise on it
+    python3 - "$1" "$2" <<'PY2'
+import random, sys
+W, H, A = 2560, 1440, int(sys.argv[2])
+random.seed(1)
+noise = bytes(random.randrange(256) for _ in range(65536))
+ramp = [x * 200 // W + 28 for x in range(W)]
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n' % (W, H))
+    f.write(b'FRAME\n')
+    f.write(bytes(max(16, min(235, ramp[i % W] + (noise[(i * 7) & 0xFFFF] * A >> 8) - A // 2))
+                  for i in range(W * H)))
+    f.write(bytes([128]) * (W * H // 2))
+PY2
+}
+jpeg_whole() {      # jpeg_whole FILE: a JPEG from SOI to EOI that decodes
+    python3 -c "import sys; d = open(sys.argv[1], 'rb').read(); sys.exit(d[:2] != b'\xff\xd8' or d[-2:] != b'\xff\xd9')" "$1" &&
+        [ -z "$(ffmpeg -nostdin -v error -i "$1" -f null - 2>&1)" ]
+}
+g_snapshot_busy() {
+    local rc=0 before after
+    g_snapshot || return 1
+    before=$(wc -c < "$WORK/snap.jpg")
+    busy_make "$WORK/busy.y4m" 64 || return 1
+    qom_set_str /machine/isp play "$WORK/busy.y4m" || return 1
+    sleep 8
+    web /image.jpg "$WORK/busy.jpg" || rc=1
+    echo "    (textured scene: /image.jpg $(wc -c < "$WORK/busy.jpg" 2>/dev/null) bytes)"
+    jpeg_whole "$WORK/busy.jpg" || { echo "    (it is not a whole JPEG)"; rc=1; }
+    busy_make "$WORK/noise.y4m" 512 || return 1
+    qom_set_str /machine/isp play "$WORK/noise.y4m" || return 1
+    sleep 8
+    web /image.jpg "$WORK/noise.jpg" || rc=1
+    if [ "$(head -c 2 "$WORK/noise.jpg" | od -An -tx1 | tr -d ' ')" = ffd8 ]; then
+        echo "    (noise: /image.jpg $(wc -c < "$WORK/noise.jpg") bytes)"
+        jpeg_whole "$WORK/noise.jpg" || { echo "    (noise: a JPEG cut short)"; rc=1; }
+    else
+        echo "    (noise: refused, $(head -c 160 "$WORK/noise.jpg" | sed 's/<[^>]*>/ /g'))"
+    fi
+    qom_set_str /machine/isp play "" || rc=1
+    sleep 8
+    # and the quality comes back, a step a snapshot (av_jpeg_recover): within
+    # ten snapshots of the test pattern its JPEG is as large as before
+    local n
+    for n in $(seq 10); do
+        g_snapshot || return 1
+        after=$(wc -c < "$WORK/snap.jpg")
+        [ $((after * 5)) -ge $((before * 4)) ] && [ $((after * 4)) -le $((before * 5)) ] && break
+    done
+    echo "    (the test pattern: $before bytes before, $after after $n snapshot(s))"
+    [ $((after * 5)) -ge $((before * 4)) ] && [ $((after * 4)) -le $((before * 5)) ] ||
+        { echo "    (the quality did not come back)"; rc=1; }
+    return $rc
+}
 # the overlay over the guest's HTTP, as osd_shown() below, but judged on the
 # main stream's pictures: /image.jpg is that picture, and on the AV100 its
 # JPEG channel does not open yet (docs/anyka.md, the AV100 encoder)
@@ -1389,6 +1506,8 @@ if [ $fail = 0 ] && [ -n "${NONET:-}" ]; then
     check 'main stream decodes (fragmented MP4, 50 pictures)' g_main_decodes
     check '/image.jpg is a 2560x1440 JPEG' g_snapshot
     check 'the overlay: two lines on their plates in the picture, gone when off' g_osd_shown
+    check 'the second stream on: it streams, and /image.jpg is still 2560x1440 (#525)' g_snapshot_sub
+    check 'busy scenes: whole JPEGs, and never one cut short' g_snapshot_busy
     check 'still no SDK or encoder error' no_sdk_error
 elif [ $fail = 0 ]; then
     check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered

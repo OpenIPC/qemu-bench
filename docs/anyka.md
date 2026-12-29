@@ -455,6 +455,23 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   these are the 2162688 and 1720320 bytes above (`w*h*3/8` is only
   1382400). A default `--soc av100` run covers HEVC only; `--codec h264`
   runs the H.264 case, where `/image.jpg` is expected to fail.
+  With the second stream on as well (OpenIPC/majestic#525) the heap needs,
+  in HEVC, the ISP's 19.1 MB, the main encoder's 13.9, the sub encoder's
+  1.75 (1.5 plus a 245760-byte stream buffer at 960 kbps) and a JPEG
+  encoder's 1.2 plus at least 1.38: 35.55 MB, where the oQo ICF001's tree
+  reserved 35 MiB (`dma_reserved`, 0x2300000) -- 575488 bytes short even
+  with the JPEG's stream buffer at its floor. With 36 MiB (0x2400000) and
+  a JPEG channel opened at a low bitrate (the vendor's own snapshot
+  encoder, `anyka_ipc`, opens it at 204 kbps), the three open and 471 KB
+  is left; `--kernel` a build of that tree until the nightly has it. The
+  stream buffer is split: the core's own (`InnerStrmBuf`, `w*h/4`, the
+  largest JPEG it makes) and the rest (`OutStrmBuf`). A picture larger
+  than the first comes back cut short, without its EOI and without an
+  error; one larger than the second fails the frame with "stream buf is
+  too small". The vendor lowers `initqp` by 5 (down to 10) and encodes
+  again; the av100 row checks that a textured scene (about 480 KB) gives
+  a whole JPEG and that noise over the whole frame is refused or whole,
+  never cut short.
   majestic reads the sensor's rate with `ak_vi_get_dev_attr` before it
   calls `ak_vi_set_dev_attr`. That reads 0 on silicon as well, and
   majestic falls back to 25 fps. `ak_vi_open` (`libplat_vi` `0x4548`)
@@ -900,7 +917,7 @@ latest nightly as released and checks Majestic end to end; CI's
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same, and P pictures as clean as I pictures in a scene that scrolls 28 rows a frame (below) |
 | `ev330` | OpenIPC/firmware `openipc.ak3918ev330-nor-lite-split.tgz` and `u-boot-ak3918ev330-nor.bin`, with majestic, its json-c, init script, EULA files and the JX-F37 tuning from the `ev300` image (the generic EV330 image carries none); `--kernel` a build of OpenIPC/linux#932 until the nightly's kernel drives the EV330's ISP table and gives the encoder its ION carve-out | `ak3918ev330` (JX-F37 on GPIO 49 as OpenIPC's generic EV330 board, `ak-isp ev330`, `ingenic-avpu anyka` with the EV330's ID3 and 0x28000 of L2) | as `ev300`, the P-picture check included: a majestic that programs the 0x48000 window (W4C `0x017F`) on this core fails it, one that programs 0x28000 (`0x00D4`) passes; audio is not checked, as the generic EV330 kernel panics in its codec driver at the first capture (its clock driver sets the core PLL to 640 MHz with OD 0, `0x018203A0`, which `ak39_codec_get_asic_pll_clk()` refuses) |
-| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens) |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens); the second stream turned on, in place and then over a power cycle (QMP `system_reset`): `/proc/venc/stat` has the main, 800x448 sub and MJPEG channels open and `/image.jpg` is still 2560x1440 (OpenIPC/majestic#525: needs the 36 MiB tree above, `--kernel`); busy scenes give whole JPEGs or a refusal, never one cut short, and the quality comes back after them |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an
@@ -968,7 +985,13 @@ statistics (EV200's, AK3918EV300's and AK3918EV330's frames and AE
 statistics are `ak-isp`; the other parts' ISP is storage; the EV330's
 statistics block layout is the EV300's), the codec's analog side
 and the audio codec on the parts other than the EV200 and the AK3918EV300.
-The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
+Two consequences on the AV100 that a run sees: its AE reads a black picture
+(`/proc/umap/isp0`: `AvgLumi 0`, the gains at their ceiling), so majestic
+goes to night a few seconds after it starts and stays there; and `ak_pcm`'s
+capture and playback pause wait for a transfer that never stops, so a
+majestic that is stopped never ends (its audio threads stay in
+`capture_pause` / `playback_pause`) -- the av100 row power-cycles the board
+rather than restart it. The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
 `jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the
 EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
 `0x20400000` are `ak-isp` (`aspen`, below), and on the EV300L the encoder at
