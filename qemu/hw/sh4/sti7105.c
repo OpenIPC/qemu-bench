@@ -262,7 +262,8 @@ static void sti7105_load_kernel(MachineState *machine, ResetData *reset_info)
             }
             if (elf_size > 0) {
                 kernel_size = elf_size;
-                reset_info->vector = (uint32_t)((hwaddr)elf_entry | 0xA0000000);
+                /* ELF entry is already a virtual address (e.g. P1 0x8xxxxxxx). */
+                reset_info->vector = (uint32_t)elf_entry;
             } else {
                 /* Raw image (vmlinux.bin / zImage payload / bare-metal) */
                 kernel_size = load_image_targphys(kernel_filename,
@@ -328,30 +329,39 @@ static void sti7105_machine_init(MachineState *machine)
     reset_info->vector = (uint32_t)(mc->ram_base | 0xA0000000);
     qemu_register_reset(main_cpu_reset, reset_info);
 
-    /* 2) RAM at LMI0 0x0C000000 (29-bit STLinux layout). */
+    /* 2) RAM. Map at 0x00000000 (kernel phys link base for vip19x3 is ~0x00600000)
+     * and also alias at LMI0 0x0C000000 (29-bit STLinux layout). */
     memory_region_init_ram(ram, NULL, "sti7105.ddr", mc->ram_size,
                            &error_fatal);
-    memory_region_add_subregion(sysmem, mc->ram_base, ram);
+    memory_region_add_subregion(sysmem, 0x00000000, ram);
+    {
+        MemoryRegion *ram_lmi = g_new(MemoryRegion, 1);
+        memory_region_init_alias(ram_lmi, NULL, "sti7105.ddr.lmi", ram, 0, mc->ram_size);
+        memory_region_add_subregion(sysmem, mc->ram_base, ram_lmi);
+    }
     /* P1/P2 aliases (SH4: P1=0x8..., P2=0xA..., map to phys & 0x1FFFFFFF). */
     {
         MemoryRegion *ram_p1 = g_new(MemoryRegion, 1);
         MemoryRegion *ram_p2 = g_new(MemoryRegion, 1);
         memory_region_init_alias(ram_p1, NULL, "sti7105.ddr.p1", ram, 0, mc->ram_size);
         memory_region_init_alias(ram_p2, NULL, "sti7105.ddr.p2", ram, 0, mc->ram_size);
-        memory_region_add_subregion(sysmem, 0x80000000u + mc->ram_base, ram_p1);
-        memory_region_add_subregion(sysmem, 0xA0000000u + mc->ram_base, ram_p2);
+        memory_region_add_subregion(sysmem, 0x80000000u, ram_p1);
+        memory_region_add_subregion(sysmem, 0xA0000000u, ram_p2);
     }
 
     /*
-     * 3) NOR flash at EMI 0x00000000 (4MB CFI, 16-bit bus).
-     * Optional: back with -drive if=pflash,file=flash.bin,format=raw
+     * 3) NOR flash (optional). Mapped at 0x1F000000 in this MVP to avoid
+     * overlap with RAM-at-0 layout needed by the vip19x3 kernel image.
+     * TODO: model real EMI bank decode/window.
      */
     dinfo = drive_get(IF_PFLASH, 0, 0);
-    pflash_cfi02_register(STI7105_EMI_BASE, "sti7105.nor",
-                          STI7105_NOR_SIZE_DEFAULT,
-                          dinfo ? blk_by_legacy_dinfo(dinfo) : NULL,
-                          64 * KiB, 1, 2, 0x0001, 0x227e, 0x2220, 0x2200,
-                          0x555, 0x2aa, 0);
+    if (dinfo) {
+        pflash_cfi02_register(0x1F000000u, "sti7105.nor",
+                              STI7105_NOR_SIZE_DEFAULT,
+                              blk_by_legacy_dinfo(dinfo),
+                              64 * KiB, 1, 2, 0x0001, 0x227e, 0x2220, 0x2200,
+                              0x555, 0x2aa, 0);
+    }
 
     /*
      * 4) ST ASC console UART at 0xFD031000 (ttyAS0 on VIP1003G).
