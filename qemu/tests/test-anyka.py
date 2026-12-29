@@ -559,7 +559,7 @@ def test_rejections_and_migration(qemu, tmp, path):
                          capture_output=True, text=True, timeout=30)
     check('a 32 KiB flash image is refused',
           out.returncode != 0 and '64 KiB' in out.stderr, True)
-    for m in ('ak3918ev300', 'ak3919ev330', 'ak3918av130'):
+    for m in ('ak3918ev300', 'ak3918ev330', 'ak3919ev330', 'ak3918av130'):
         mig = os.path.join(tmp, m + '.mig')
         out = hmp(qemu, ['-M', m, '-S'],
                   ['migrate file:' + mig, 'info migrate'])
@@ -569,6 +569,36 @@ def test_rejections_and_migration(qemu, tmp, path):
                   ['info status'])
         check('%s: and loaded back' % m, 'error' not in out.lower() and
               'Assertion' not in out, True)
+    # a recording chosen with "play" goes with the state: the destination,
+    # started with no source=, plays it on; one whose file is gone refuses
+    y4m = os.path.join(tmp, 'play.y4m')
+    with open(y4m, 'wb') as f:
+        f.write(b'YUV4MPEG2 W64 H32 F15:1 C420jpeg\n')
+        for i in range(3):
+            f.write(b'FRAME\n' + bytes([i * 60]) * (64 * 32 * 3 // 2))
+    mig = os.path.join(tmp, 'play.mig')
+    out = hmp(qemu, ['-M', 'ak3918ev330', '-S'],
+              ['qom-set /machine/isp play ' + y4m, 'migrate file:' + mig,
+               'info migrate'])
+    check('ak-isp play: state saved', 'completed' in out, True)
+    out = hmp(qemu, ['-M', 'ak3918ev330', '-S', '-incoming', 'file:' + mig],
+              ['qom-get /machine/isp play'])
+    check('... and the destination plays the same recording', y4m in out,
+          True)
+    os.rename(y4m, y4m + '.gone')
+    out = hmp(qemu, ['-M', 'ak3918ev330', '-S', '-incoming', 'file:' + mig],
+              ['info status'])
+    check('... which, gone, fails the load', 'does not open here' in out,
+          True)
+    # l2-size: unset the part's, 0 forced (not modelled), any other forced
+    for arg, want in ((None, '0x28000'), ('0', '0x0'),
+                      ('4096', '0x1000')):
+        g = ['-global', 'ingenic-avpu.l2-size=' + arg] if arg else []
+        out = hmp(qemu, ['-M', 'ak3918ev330', '-S'] + g, ['info qtree'])
+        m = re.search(r'dev: ingenic-avpu.*?l2-size = \d+ \((0x[0-9a-f]+)\)',
+                      out, re.S)
+        check('ak3918ev330 l2-size %s: %s' % (arg or 'unset', want),
+              m and m.group(1), want)
     out = hmp(qemu, ['-M', 'ak3918ev300,flash-file=' + path, '-S'],
               ['migrate file:' + os.path.join(tmp, 'blocked.mig')])
     check('file-backed flash blocks migration', 'written through' in out,

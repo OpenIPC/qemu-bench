@@ -441,6 +441,7 @@ struct IngenicAvpuState {
     char *dump;
     uint8_t trace;          /* 1: command entries, 2: register writes too */
     uint32_t l2_size;       /* Anyka: the core's L2 in bytes, 0: no limit */
+#define AVPU_L2_PART UINT32_MAX /* l2-size unset: the machine's part's */
     uint32_t l2_said[AVPU_MAX_STREAMS];  /* windows reported as too large */
     uint32_t pcm_budget;
 
@@ -1435,7 +1436,7 @@ static int avpu_l2_row(void *opaque, int y0, int lcu, int r)
     return r;
 }
 
-/* Anyka: the L2 window of a P / B picture's entry against the core's */
+/* Anyka: the L2 window of a P picture's entry against the core's */
 static void avpu_l2_setup(IngenicAvpuState *s, AvpuFrame *f, const uint32_t *e)
 {
     const uint32_t units = extract32(e[0x4C / 4], 16, 16);
@@ -1444,7 +1445,13 @@ static void avpu_l2_setup(IngenicAvpuState *s, AvpuFrame *f, const uint32_t *e)
     int i;
 
     f->l2 = (struct AvpuL2) { 0 };
-    if (!s->anyka || !s->l2_size || f->type == 2 || units == 0xFFFF ||
+    /*
+     * P pictures only: the coders take the fetched rows in P slices, and a
+     * B picture's two references are not modelled (the Anyka libraries
+     * code IPPP), so its window is not reported as overwriting rows that
+     * nothing reads overwritten
+     */
+    if (!s->anyka || !s->l2_size || f->type != 1 || units == 0xFFFF ||
         !s->cur || !s->cur->l2_on || window <= s->l2_size || !row) {
         return;
     }
@@ -2863,6 +2870,10 @@ static void avpu_realize(DeviceState *dev, Error **errp)
     IngenicAvpuState *s = INGENIC_AVPU(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
+    if (s->l2_size == AVPU_L2_PART) {
+        s->l2_size = 0;         /* no machine gave one: not modelled */
+    }
+
     const uint32_t regs = s->anyka ? AVPU_REGS_SIZE_AK :
                           s->gen == 2 ? AVPU_REGS_SIZE2 : AVPU_REGS_SIZE;
 
@@ -2944,8 +2955,12 @@ static const Property avpu_props[] = {
     DEFINE_PROP_STRING("dump", IngenicAvpuState, dump),
     DEFINE_PROP_UINT8("trace", IngenicAvpuState, trace, 0),
     DEFINE_PROP_UINT32("pcm-budget", IngenicAvpuState, pcm_budget, 256 * 1024),
-    /* Anyka: the core's L2 prefetch memory, bytes; 0: not modelled */
-    DEFINE_PROP_UINT32("l2-size", IngenicAvpuState, l2_size, 0),
+    /*
+     * Anyka: the core's L2 prefetch memory, bytes; 0: not modelled.
+     * Unset (AVPU_L2_PART), the machine gives its part's; nothing does:
+     * not modelled.
+     */
+    DEFINE_PROP_UINT32("l2-size", IngenicAvpuState, l2_size, AVPU_L2_PART),
 };
 
 /*
@@ -2953,6 +2968,23 @@ static const Property avpu_props[] = {
  * after a migration P pictures code against no reference, i.e. as I_PCM
  * throughout, until the next IDR.
  */
+static bool avpu_job_l2_needed(void *opaque)
+{
+    return ((IngenicAvpuState *)opaque)->anyka;
+}
+
+/* Anyka: for each queued job, whether the L2 was on when it was started */
+static const VMStateDescription vmstate_avpu_job_l2 = {
+    .name = TYPE_INGENIC_AVPU "/job-l2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = avpu_job_l2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(job_l2, IngenicAvpuState, AVPU_MAX_JOBS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_avpu = {
     .name = TYPE_INGENIC_AVPU,
     .version_id = 3,
@@ -2974,6 +3006,10 @@ static const VMStateDescription vmstate_avpu = {
                           AVPU_NREGS - AVPU_REGS_SIZE2 / 4, 3,
                           vmstate_info_uint32, uint32_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_avpu_job_l2,
+        NULL
     }
 };
 

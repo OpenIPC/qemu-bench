@@ -304,6 +304,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
 
 #define TBL_MAX             0x1198        /* aspen; EV300 3540 */
 #define TBL_MAX_V6          3540          /* what versions 2..6 carry */
+#define TBL_EV330           (3540 + 92 + 96)  /* ak_isp_ev330's */
+QEMU_BUILD_BUG_ON(TBL_EV330 > TBL_MAX);
 #define MAX_W               4096
 #define MAX_H               4096
 
@@ -365,7 +367,7 @@ static const AkIspLayout ak_isp_ev300 = {
  * words where the buffer addresses are.
  */
 static const AkIspLayout ak_isp_ev330 = {
-    .tbl_size = 3540 + 92 + 96, .blk3 = 3188 - 168, .blk4 = 3188 + 92,
+    .tbl_size = TBL_EV330, .blk3 = 3188 - 168, .blk4 = 3188 + 92,
     .blk5 = 3396 + 92, .r3_effect = 41, .r3_tnr_rows = 16,
     .main_dst = 48, .sub_dst = 50, .dst_bits = 13, .frame_ctrl = 51,
     .r5_enable = 35, .r5_stat = 34, .r1_stat = 58,
@@ -439,6 +441,14 @@ struct AkIspState {
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
+    /*
+     * "play" was used: the source it chose is migrated ("" the pattern),
+     * in play_mig (NUL included, play_mig_len bytes), so a destination
+     * started with another source= or none resumes this one
+     */
+    bool played;
+    char *play_mig;
+    uint32_t play_mig_len;
     FILE *src_f;
     long src_first;             /* offset of the first FRAME */
     uint32_t src_w, src_h;
@@ -2190,9 +2200,10 @@ static char *ak_isp_get_play(Object *obj, Error **errp)
  * does not have (vertical motion: ingenic-avpu's L2 window) in a run whose
  * other checks read the pattern.
  */
-static void ak_isp_set_play(Object *obj, const char *value, Error **errp)
+/* source= becomes value ("" the test pattern); false: the old one stays */
+static bool ak_isp_switch_source(AkIspState *s, const char *value,
+                                 Error **errp)
 {
-    AkIspState *s = AK_ISP(obj);
     FILE *old_f = s->src_f;
     uint8_t *old_pic = s->src_pic;
     char *old_source = s->source;
@@ -2215,13 +2226,31 @@ static void ak_isp_set_play(Object *obj, const char *value, Error **errp)
         s->src_first = old_first;
         s->src_w = old_w;
         s->src_h = old_h;
-        return;
+        return false;
     }
     if (old_f) {
         fclose(old_f);
     }
     g_free(old_pic);
     g_free(old_source);
+    return true;
+}
+
+/*
+ * "play" (qom-set while the guest runs): a recording, as source= takes
+ * one, played from the next frame on in place of what the ISP had; "" goes
+ * back to the test pattern.  For a check that needs a scene the pattern
+ * does not have (vertical motion: ingenic-avpu's L2 window) in a run whose
+ * other checks read the pattern.
+ */
+static void ak_isp_set_play(Object *obj, const char *value, Error **errp)
+{
+    AkIspState *s = AK_ISP(obj);
+
+    if (!ak_isp_switch_source(s, value, errp)) {
+        return;
+    }
+    s->played = true;
     s->src_ok = false;
     s->src_index = 0;
 }
@@ -2291,6 +2320,8 @@ static void ak_isp_unrealize(DeviceState *dev)
         fclose(s->src_f);
     }
     g_free(s->src_pic);
+    g_free(s->play_mig);
+    s->play_mig = NULL;
 }
 
 static int ak_isp_pre_save(void *opaque)
@@ -2298,6 +2329,11 @@ static int ak_isp_pre_save(void *opaque)
     AkIspState *s = opaque;
 
     s->ircut_single_was = s->ircut_single;
+    if (s->played) {
+        g_free(s->play_mig);
+        s->play_mig = g_strdup(s->src_f && s->source ? s->source : "");
+        s->play_mig_len = strlen(s->play_mig) + 1;
+    }
     return 0;
 }
 
@@ -2369,6 +2405,63 @@ static const VMStateDescription ak_isp_vmstate_aspen = {
     },
 };
 
+static bool ak_isp_ev330_needed(void *opaque)
+{
+    return ((AkIspState *)opaque)->ev330;
+}
+
+/* the EV330's table runs past the 3540 bytes versions 2..6 carry */
+static const VMStateDescription ak_isp_vmstate_ev330 = {
+    .name = TYPE_AK_ISP "/ev330",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_isp_ev330_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_SUB_ARRAY(table, AkIspState, TBL_MAX_V6,
+                                TBL_EV330 - TBL_MAX_V6),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ak_isp_play_needed(void *opaque)
+{
+    return ((AkIspState *)opaque)->played;
+}
+
+/* before the parent's post_load, which seeks to the migrated frame */
+static int ak_isp_play_post_load(void *opaque, int version_id)
+{
+    AkIspState *s = opaque;
+    Error *err = NULL;
+
+    if (!s->play_mig || !s->play_mig_len ||
+        s->play_mig[s->play_mig_len - 1]) {
+        error_report("ak-isp: the migrated play source is malformed");
+        return -EINVAL;
+    }
+    if (!ak_isp_switch_source(s, s->play_mig, &err)) {
+        error_reportf_err(err, "ak-isp: the source played on the source VM, "
+                          "'%s', does not open here: ", s->play_mig);
+        return -EINVAL;
+    }
+    s->played = true;
+    return 0;
+}
+
+static const VMStateDescription ak_isp_vmstate_play = {
+    .name = TYPE_AK_ISP "/play",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_isp_play_needed,
+    .post_load = ak_isp_play_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(play_mig_len, AkIspState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(play_mig, AkIspState, 0, NULL,
+                                     play_mig_len),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
     .version_id = 6,
@@ -2394,6 +2487,8 @@ static const VMStateDescription ak_isp_vmstate = {
     },
     .subsections = (const VMStateDescription * const []) {
         &ak_isp_vmstate_aspen,
+        &ak_isp_vmstate_ev330,
+        &ak_isp_vmstate_play,
         NULL
     },
 };

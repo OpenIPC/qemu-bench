@@ -1227,8 +1227,12 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         if (c->venc_id3) {
             qdev_prop_set_uint32(dev, "id3", c->venc_id3);
         }
-        /* the part's L2, unless -global ingenic-avpu.l2-size gave one */
-        if (!object_property_get_uint(OBJECT(dev), "l2-size", NULL)) {
+        /*
+         * the part's L2, unless -global ingenic-avpu.l2-size gave one
+         * (0 included: not modelled); UINT32_MAX is the property's "unset"
+         */
+        if (object_property_get_uint(OBJECT(dev), "l2-size", NULL) ==
+            UINT32_MAX) {
             qdev_prop_set_uint32(dev, "l2-size", c->venc_l2_size);
         }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);

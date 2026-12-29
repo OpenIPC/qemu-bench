@@ -346,7 +346,7 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   snapshots (OpenIPC/majestic#521).
 - **L2 capacity** (`ingenic-avpu` `l2-size`: EV330 0x28000, EV300
   0x50000; 0, not modelled, elsewhere; `-global ingenic-avpu.l2-size=`
-  overrides the part's). Each P / B command entry says how much L2 the
+  overrides the part's, `=0` turning the model off). Each P / B command entry says how much L2 the
   core is to use: W4C [31:16] + 1 units of 768 bytes (`0xFFFF` in I
   entries). For majestic's 1080p main channel the 2.2 library writes
   `0x017F` (the whole 0x48000), and `0x00D4` (163584 bytes) when its L2
@@ -365,7 +365,9 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   past the rows held are coded against the wrong prediction and decode
   wrong, and stay wrong in what refers to them until the next I picture.
   Still scenes and short vectors are untouched, and a window that fits,
-  or a bypassed L2, codes exactly as before. The first window too large
+  or a bypassed L2, codes exactly as before. Only P pictures are
+  modelled: the Anyka libraries code IPPP, and a B picture's two
+  references keep reading true. The first window too large
   for each picture size is logged (`-d guest_errors`).
 - **EV330 ISP** (`ak-isp` `ev330`): the EV300's core with a longer
   register table, 3728 bytes (92 more in block 3, 96 more at the end of
