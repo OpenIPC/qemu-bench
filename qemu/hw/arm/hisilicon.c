@@ -7131,6 +7131,10 @@ static void hisilicon_common_init(MachineState *machine,
     if (c->crg_base) {
         DeviceState *crg = qdev_new("hisi-crg");
         crg_dev = crg;
+        if (c == &hi3519dv500_soc) {
+            /* B040 sys_hal_vi_ppc_reset: 0x11014500 + 0x4c40, bit 0. */
+            qdev_prop_set_uint32(crg, "ppc-rst-offset", 0x9140);
+        }
         if (c->pwm.channels && c->pwm.reset_mask) {
             qdev_prop_set_uint32(crg, "pwm-rst-offset", c->pwm.crg_offset);
             qdev_prop_set_uint32(crg, "pwm-rst-mask", c->pwm.reset_mask);
@@ -7624,6 +7628,8 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(busdev, 0, pic[c->vi_cap_irq]);
         sysbus_connect_irq(busdev, 1, pic[c->vi_proc_irq]);
         if (c == &hi3519dv500_soc) {
+            qdev_connect_gpio_out_named(crg_dev, "ppc-reset", 0,
+                qdev_get_gpio_in_named(vi, "ppc-reset", 0));
             for (int i = 0; i < 2; i++) {
                 qdev_connect_gpio_out_named(vi, "timestamp", i,
                     qdev_get_gpio_in_named(sysctl_dev, "vi-frame", i));

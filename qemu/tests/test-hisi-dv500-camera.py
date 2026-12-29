@@ -293,6 +293,7 @@ def test_dol2(q):
                        (0x1210, 20 << 16), (0x1224, WINDOW), (0x1230, 0x801)):
         w(RX + off, value)
     w(CAP + 0x1010, 0xfff00000)
+    w(CAP + 0x10a4, 4)  # two line-interleaved IDs on port 0
     w(CAP + 0xf8, 0x10300)
     w(CAP + 0x200f8, 0x128)
     channel(0, short)
@@ -346,6 +347,27 @@ def test_dol2(q):
             check(x == y // 16, "DOL2 RAW12 exposure ratio")
     check(r(long) and r(short), "empty DOL2 dump")
 
+    # RX still sees both VCs when the VI port expects only one ID.
+    # Vary CMUX independently, as with ss_mpi_vi_set_pipe_vc_number.
+    for mux in (0x11, 0x12):
+        w(CAP + 0x54, mux)
+        w(CAP + 0x10a4, 0)
+        w(long, 0xdeadbeef)
+        for _ in range(2):
+            w(CAP + 0x110f0, 0xffffffff)
+            w(CAP + 0x100f0, 0xffffffff)
+            step(period - delay)
+            step(delay)
+            check(r(RX + 0x1254) == SIZE and r(CAP + 0x100f0) == 3,
+                  "missing VC1 or primary completion")
+            check(r(CAP + 0x110f0) == 1 and r(long) == 0xdeadbeef,
+                  "single-ID port completed the second exposure")
+        w(CAP + 0x10a4, 4)
+        step(period - delay)
+        step(delay)
+        check(r(CAP + 0x110f0) == 3 and r(long) != 0xdeadbeef,
+              "dual-ID capture did not recover")
+
     # Overexpose the white end of the chart. The first four patches clip
     # in the long RAW, while the short one can still tell them apart.
     put(q, 0x306c, 60, 0)
@@ -392,6 +414,10 @@ def test_dol2(q):
     w(PROC + 0x26060, 0x0f0f0bb8)
     w(PROC + 0x26000, 0)
     check(picture(True) == merged, "WDR ignored the weight register")
+    w(CAP + 0x10a4, 0)
+    check(picture(True) == clipped, "WDR merged an incomplete capture")
+    w(CAP + 0x10a4, 4)
+    check(picture(True) == merged, "WDR did not recover with a complete pair")
     check(picture(False) == clipped, "stale WDR frame after bypass")
     w(VPSS, 0)
 
@@ -442,6 +468,16 @@ def test_dol2(q):
     step(period)
     check(r(RX + 0x1250) == SIZE and not r(RX + 0x1254), "stale VC1 size")
     check(r(0x11021060) == last and not r(CAP + 0x110f0), "stale pipe 1")
+
+    # A new VI session must program the port and its WCHs from scratch.
+    w(0x11019140, 0x6030)
+    check(r(CAP + 0x10a4) == 4, "clock enable reset capture")
+    w(0x11019140, 0x6031)
+    w(0x11019140, 0x6030)
+    check(not r(CAP + 0x10a4) and not r(CAP + 0x11080) and
+          not r(CAP + 0x100f0), "PPC reset kept the old WDR configuration")
+    check(r(CAP + 0xf4) == 0x10000, "PPC reset changed the pending FE IRQ")
+    check(r(PROC + 0x2606c) == 0x0fff0fff, "PPC reset changed BE state")
 
 
 def main():

@@ -168,6 +168,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiViState, HISI_VI)
 #define DV500_WDR_WEIGHT    0x26060
 #define DV500_WDR_THRESH    0x2606c
 #define DV500_PORT0_MASK    0x1010
+#define DV500_PORT0_ID_CFG  0x10a4
+#define DV500_PT_ID_COUNT   (3u << 2)   /* number of IDs minus one */
+#define DV500_PT_FRAME_ID   ((1u << 31) | (1u << 29))
 #define V5_PROC_INT_END     (1u << 0)
 /*
  * V5's ISP statistics (the open isp_viproc_reg_define.h, isp_stt_define.h,
@@ -1278,6 +1281,7 @@ static void vi_frame(void *opaque)
 {
     HisiViState *s = opaque;
     bool dol = false;
+    bool paired = false;
 
     if (!vi_running(s)) {
         s->next_frame = 0;
@@ -1300,6 +1304,13 @@ static void vi_frame(void *opaque)
             return;
         }
         dol = format.short_lines != 0;
+        /*
+         * RX counts VCs independently of the VI port. B040 programs the
+         * port's ID count in vi_drv_set_pt_id_cfg when creating the WDR
+         * group. Changing a pipe's CMUX ID alone cannot enable DOL2.
+         */
+        paired = dol && (s->cap[DV500_PORT0_ID_CFG / 4] &
+                         (DV500_PT_FRAME_ID | DV500_PT_ID_COUNT)) == (1u << 2);
         if (next && dol) {
             timer_mod(s->timer, next);
         } else {
@@ -1355,16 +1366,16 @@ static void vi_frame(void *opaque)
             s->stt_latched = true;
         }
         if (s->dv500) {
-            HisiSceneWdr wdr = dv500_wdr(s);
+            HisiSceneWdr wdr = paired ? dv500_wdr(s) : (HisiSceneWdr) { 0 };
 
             if (s->scene) {
                 hisi_scene_set_wdr(s->scene, &wdr);
             }
-            if (dol) {
+            if (paired) {
                 dv500_dol_pair(s, &wdr);
             }
         }
-        if (!dol) {
+        if (!paired) {
             vi_fe_stats(s, 0);
         }
         if (!s->offline && s->run) {
@@ -1373,9 +1384,14 @@ static void vi_frame(void *opaque)
         vi_stt_latch(s);
         s->cap[CAP_WCH_INT(0) / 4] |= WCH_INT_FSTART | WCH_INT_FEND;
         if (dol) {
-            /* B040 counts SYNC as an additional start in 2to1 mode. */
-            s->cap[CAP_WCH_INT(1) / 4] |= WCH_INT_FSTART | WCH_INT_FEND;
+            /*
+             * A single-ID port still reports each start. Without EOF
+             * the guest drops the previous buffer at the next start.
+             */
+            s->cap[CAP_WCH_INT(1) / 4] |= WCH_INT_FSTART |
+                                          (paired ? WCH_INT_FEND : 0);
         } else if (s->dv500) {
+            /* B040 counts SYNC as an additional start in 2to1 mode. */
             s->cap[CAP_WCH_INT(0) / 4] |= DV500_WCH_SYNC;
         }
         s->cap[CAP_FE_INT(0) / 4] |= FE_INT_FSTART | V5_FE_INT_FEND;
@@ -1605,12 +1621,32 @@ static const MemoryRegionOps vi_proc_ops = {
     .impl.max_access_size = 4,
 };
 
+/*
+ * B040 pulses PPC reset between VI sessions. Port and WCH registers
+ * precede the ISP FE bank at 0x20000. Leave VI_PROC and VPSS alone.
+ */
+static void dv500_ppc_reset(void *opaque, int n, int level)
+{
+    HisiViState *s = HISI_VI(opaque);
+
+    if (!level || !s->dv500) {
+        return;
+    }
+    timer_del(s->timer);
+    s->next_frame = 0;
+    s->wch_pending = false;
+    s->stt_latched = false;
+    memset(s->cap, 0, 0x20000);
+    vi_update(s);
+}
+
 static void hisi_vi_init(Object *obj)
 {
     HisiViState *s = HISI_VI(obj);
     SysBusDevice *sbd = SYS_BUS_DEVICE(obj);
 
     qdev_init_gpio_in_named(DEVICE(obj), vi_vpss_busy, "vpss-busy", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), dv500_ppc_reset, "ppc-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->timestamp, "timestamp", 2);
     sysbus_init_irq(sbd, &s->cap_irq);
     sysbus_init_irq(sbd, &s->proc_irq);
