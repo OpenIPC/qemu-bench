@@ -109,6 +109,97 @@ typedef struct STAscState {
 #define TYPE_ST_ASC "st-asc"
 OBJECT_DECLARE_SIMPLE_TYPE(STAscState, ST_ASC)
 
+/*
+ * Generic RAM-backed MMIO stub for early bring-up.
+ * Reads return last written value (default 0). Writes are stored.
+ * This avoids noisy unimplemented-device logs and gives deterministic behavior.
+ */
+typedef struct STI7105StubState {
+    SysBusDevice parent_obj;
+    MemoryRegion mmio;
+    uint8_t *ram;
+    uint32_t size;
+    char *name;
+} STI7105StubState;
+
+#define TYPE_STI7105_STUB "sti7105-mmio-stub"
+OBJECT_DECLARE_SIMPLE_TYPE(STI7105StubState, STI7105_STUB)
+
+static uint64_t sti7105_stub_read(void *opaque, hwaddr offset, unsigned size)
+{
+    STI7105StubState *s = opaque;
+    uint64_t val = 0;
+    if (offset + size <= s->size) {
+        for (unsigned i = 0; i < size; i++) {
+            val |= (uint64_t)s->ram[offset + i] << (8 * i);
+        }
+    }
+    return val;
+}
+
+static void sti7105_stub_write(void *opaque, hwaddr offset, uint64_t val, unsigned size)
+{
+    STI7105StubState *s = opaque;
+    if (offset + size <= s->size) {
+        for (unsigned i = 0; i < size; i++) {
+            s->ram[offset + i] = (val >> (8 * i)) & 0xff;
+        }
+    }
+}
+
+static const MemoryRegionOps sti7105_stub_ops = {
+    .read = sti7105_stub_read,
+    .write = sti7105_stub_write,
+    .endianness = DEVICE_NATIVE_ENDIAN,
+    .valid = { .min_access_size = 1, .max_access_size = 4 },
+};
+
+static void sti7105_stub_realize(DeviceState *dev, Error **errp)
+{
+    STI7105StubState *s = STI7105_STUB(dev);
+    (void)errp;
+    s->ram = g_malloc0(s->size);
+    memory_region_init_io(&s->mmio, OBJECT(s), &sti7105_stub_ops, s,
+                          s->name ? s->name : TYPE_STI7105_STUB, s->size);
+    sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->mmio);
+}
+
+static Property sti7105_stub_properties[] = {
+    DEFINE_PROP_UINT32("size", STI7105StubState, size, 0x1000),
+    DEFINE_PROP_STRING("name", STI7105StubState, name),
+};
+
+static void sti7105_stub_class_init(ObjectClass *oc, const void *data)
+{
+    DeviceClass *dc = DEVICE_CLASS(oc);
+    (void)data;
+    dc->realize = sti7105_stub_realize;
+    device_class_set_props_n(dc, sti7105_stub_properties, ARRAY_SIZE(sti7105_stub_properties));
+}
+
+static const TypeInfo sti7105_stub_type_info = {
+    .name = TYPE_STI7105_STUB,
+    .parent = TYPE_SYS_BUS_DEVICE,
+    .instance_size = sizeof(STI7105StubState),
+    .class_init = sti7105_stub_class_init,
+};
+
+static void sti7105_stub_register_types(void)
+{
+    type_register_static(&sti7105_stub_type_info);
+}
+type_init(sti7105_stub_register_types)
+
+static void create_sti7105_stub(const char *name, hwaddr addr, hwaddr size)
+{
+    DeviceState *dev = qdev_new(TYPE_STI7105_STUB);
+    qdev_prop_set_uint32(dev, "size", size);
+    qdev_prop_set_string(dev, "name", name);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, addr);
+}
+
+
 static uint64_t st_asc_read(void *opaque, hwaddr offset, unsigned size)
 {
     STAscState *s = opaque;
@@ -385,14 +476,14 @@ static void sti7105_machine_init(MachineState *machine)
      * 5) Stubs for key MMIO regions so early boot probes don't explode on
      * "bad memory access" (they will still need proper modelling later).
      */
-    create_unimplemented_device("sti7105.ilc",       STI7105_ILC_BASE,    0x1000);
-    create_unimplemented_device("sti7105.pio",       STI7105_COMMS_BASE + 0x20000, 0x6000);
-    create_unimplemented_device("sti7105.sysconf",   STI7105_SYSCONF_BASE, 0x2000);
-    create_unimplemented_device("sti7105.clockgen_a", 0xfe213000u,         0x1000);
-    create_unimplemented_device("sti7105.clockgen_b", 0xfe000000u,         0x1000);
-    create_unimplemented_device("sti7105.lmi",       0xfe901000u,         0x1000);
-    create_unimplemented_device("sti7105.emi",       0xfe700000u,         0x1000);
-    create_unimplemented_device("sti7105.st40_core", STI7105_ST40_BASE,   0x01000000);
+    create_sti7105_stub("sti7105.ilc",       STI7105_ILC_BASE,    0x1000);
+    create_sti7105_stub("sti7105.pio",       STI7105_COMMS_BASE + 0x20000, 0x6000);
+    create_sti7105_stub("sti7105.sysconf",   STI7105_SYSCONF_BASE, 0x2000);
+    create_sti7105_stub("sti7105.clockgen_a", 0xfe213000u,         0x1000);
+    create_sti7105_stub("sti7105.clockgen_b", 0xfe000000u,         0x1000);
+    create_sti7105_stub("sti7105.lmi",       0xfe901000u,         0x1000);
+    create_sti7105_stub("sti7105.emi",       0xfe700000u,         0x1000);
+    create_sti7105_stub("sti7105.st40_core", STI7105_ST40_BASE,   0x01000000);
 
     /* 6) Load kernel / initrd (direct -kernel boot). */
     sti7105_load_kernel(machine, reset_info);
