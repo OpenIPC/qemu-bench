@@ -28,8 +28,6 @@ import argparse, os, re, subprocess, sys, tempfile, time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 # SoC: (-m, kernel arguments, least vendor modules; 0 = ships no loader).
-# hi3516av200 is missing: its hi_osal.ko does not match its kernel, so
-# nothing loads there.
 CMA = 'mmz_allocator=cma mmz=anonymous,0,'
 SOCS = {
     'hi3516ev300': ('128M', 'mem=128M ' + CMA + '0x42000000,96M', 30),
@@ -38,7 +36,16 @@ SOCS = {
     'hi3516cv200': ('64M', 'mem=32M', 0),
     'hi3516cv300': ('128M', 'mem=64M', 0),
     'hi3516av100': ('256M', 'mem=32M', 0),
+    'hi3516av200': ('256M', 'mem=32M', 26),
     'hi3520dv200': ('256M', 'mem=256M', 0),
+}
+# Without a sensor this loader stops after its search and unloads everything.
+SENSOR = {'hi3516av200': 'imx385'}
+# What fails in the published image; drop the entry once a release passes.
+KNOWN = {
+    'hi3516av200': 'the loader takes its modules from the 3.18.20 directory, '
+                   'and they do not run on Linux 7.0 '
+                   '(OpenIPC/openhisilicon#347)',
 }
 SCRIPT = ('export PATH=/sbin:/usr/sbin:/bin:/usr/bin; mount -t proc p /proc; '
           'mount -t sysfs s /sys; mount -t devtmpfs d /dev; '
@@ -59,8 +66,13 @@ def main():
     ap.add_argument('--append', default='', help='more kernel arguments')
     ap.add_argument('--timeout', type=float, default=240)
     ap.add_argument('--log')
+    ap.add_argument('--strict', action='store_true',
+                    help='fail on what the published image is known to fail')
     a = ap.parse_args()
     mem, args, min_modules = SOCS[a.soc]
+    script = SCRIPT
+    if a.soc in SENSOR:
+        script = 'export SENSOR=%s; %s' % (SENSOR[a.soc], SCRIPT)
     kernel = a.kernel or os.path.join(HERE, 'uImage.' + a.soc)
     rootfs = a.rootfs or os.path.join(HERE, 'rootfs.squashfs.' + a.soc)
     log = a.log or tempfile.mkstemp(suffix='.log')[1]
@@ -71,7 +83,7 @@ def main():
          '-monitor', 'none', '-serial', 'file:' + log, '-nic', 'user',
          '-kernel', kernel, '-initrd', rootfs, '-append',
          'console=ttyAMA0,115200 panic=20 root=/dev/ram0 rootfstype=squashfs '
-         'ignore_loglevel %s init=/bin/sh -- -c "%s"' % (args + ' ' + a.append, SCRIPT)],
+         'ignore_loglevel %s init=/bin/sh -- -c "%s"' % (args + ' ' + a.append, script)],
         stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
     start = time.time()
     text = ''
@@ -117,6 +129,12 @@ def main():
         print('  - ' + b)
     if err and not gated and bad:
         print('  qemu: ' + err.strip()[-400:])
+    if a.soc in KNOWN and bad and not a.strict:
+        print('::warning::%s: known failure of the published image: %s'
+              % (a.soc, KNOWN[a.soc]))
+        return 0
+    if a.soc in KNOWN and not bad:
+        print('::notice::%s passes now: drop its KNOWN entry' % a.soc)
     return 1 if bad else 0
 
 

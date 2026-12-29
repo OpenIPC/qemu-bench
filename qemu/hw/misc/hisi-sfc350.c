@@ -159,6 +159,8 @@ struct HisiSfc350State {
     uint8_t  jedec_cap;
     uint8_t *flash;
     uint32_t flash_size;
+    hwaddr   win_home;      /* where the machine mapped the window */
+    bool     win_moved;
 };
 
 /* Write-back modified flash data to the backing file. */
@@ -444,6 +446,39 @@ static uint64_t hisi_sfc350_ctrl_read(void *opaque, hwaddr offset,
     }
 }
 
+/* The window's place in the bus: BUS_BASE_ADDR_CSn chooses a 64 KiB aligned
+ * address inside the 64 MiB the bus decodes to the controller. */
+#define WIN_SLOT_MASK           (~(hwaddr)(64 * 1024 * 1024 - 1))
+
+/*
+ * Each select has its own window, at the address its BUS_BASE_ADDR holds, and
+ * the flash is seen in the window of the select it is wired to. Linux puts
+ * select 0 at the second half of the slot; with the window left where the
+ * machine mapped it, that flash read as unmapped memory.
+ */
+static void hisi_sfc350_place_window(HisiSfc350State *s)
+{
+    hwaddr base = (s->flash_cs ? s->bus_base_addr_cs1 : s->bus_base_addr_cs0)
+                  & 0xffff0000;
+
+    if (!s->mem_iomem.container) {
+        return;
+    }
+    if (!s->win_moved) {
+        s->win_home = s->mem_iomem.addr;
+    }
+    if ((base & WIN_SLOT_MASK) != (s->win_home & WIN_SLOT_MASK)) {
+        qemu_log_mask(LOG_GUEST_ERROR, "hisi-sfc350: window of chip select %u "
+                      "at 0x%" HWADDR_PRIx " is outside the controller's "
+                      "slot, not moved\n", s->flash_cs, base);
+        return;
+    }
+    if (base != s->mem_iomem.addr) {
+        s->win_moved = true;
+        memory_region_set_address(&s->mem_iomem, base);
+    }
+}
+
 static void hisi_sfc350_ctrl_write(void *opaque, hwaddr offset,
                                     uint64_t val, unsigned size)
 {
@@ -468,8 +503,18 @@ static void hisi_sfc350_ctrl_write(void *opaque, hwaddr offset,
     case SFC_BUS_CONFIG1:       s->bus_config1 = val; break;
     case SFC_BUS_CONFIG2:       s->bus_config2 = val; break;
     case SFC_BUS_FLASH_SIZE:    s->bus_flash_size = val; break;
-    case SFC_BUS_BASE_ADDR_CS0: s->bus_base_addr_cs0 = val; break;
-    case SFC_BUS_BASE_ADDR_CS1: s->bus_base_addr_cs1 = val; break;
+    case SFC_BUS_BASE_ADDR_CS0:
+        s->bus_base_addr_cs0 = val;
+        if (s->flash_cs == 0) {
+            hisi_sfc350_place_window(s);
+        }
+        break;
+    case SFC_BUS_BASE_ADDR_CS1:
+        s->bus_base_addr_cs1 = val;
+        if (s->flash_cs == 1) {
+            hisi_sfc350_place_window(s);
+        }
+        break;
 
     case SFC_BUS_DMA_MEM_SADDR:   s->bus_dma_mem_saddr = val; break;
     case SFC_BUS_DMA_FLASH_SADDR: s->bus_dma_flash_saddr = val; break;
@@ -557,6 +602,12 @@ static void hisi_sfc350_reset(DeviceState *dev)
     HisiSfc350State *s = HISI_SFC350(dev);
 
     s->version_sel = 0;
+
+    /* A reboot starts from the window the boot ROM and U-Boot expect */
+    if (s->win_moved) {
+        memory_region_set_address(&s->mem_iomem, s->win_home);
+        s->win_moved = false;
+    }
 }
 
 static void hisi_sfc350_realize(DeviceState *dev, Error **errp)
