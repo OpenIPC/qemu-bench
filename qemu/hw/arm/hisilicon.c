@@ -1654,6 +1654,9 @@ static const HisiSoCConfig hi3519v101_soc = {
 
     .num_i2c            = 4,
     .i2c_bases          = { 0x12110000, 0x12111000, 0x12112000, 0x12113000 },
+    /* vendor DTB: "hisilicon,hisi-i2c-v110", not the HiBVT block that the
+     * V3 and V4 parts have at these addresses */
+    .i2c_type           = "hisi-i2c-dw",
 
     .mipi_rx_base       = 0x11300000,
     .mipi_rx_irq        = 28,
@@ -1765,6 +1768,9 @@ static const HisiSoCConfig hi3516av200_soc = {
 
     .num_i2c            = 4,
     .i2c_bases          = { 0x12110000, 0x12111000, 0x12112000, 0x12113000 },
+    /* vendor DTB: "hisilicon,hisi-i2c-v110", not the HiBVT block that the
+     * V3 and V4 parts have at these addresses */
+    .i2c_type           = "hisi-i2c-dw",
 
     .mipi_rx_base       = 0x11300000,
     .mipi_rx_irq        = 28,
