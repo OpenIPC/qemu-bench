@@ -14,6 +14,9 @@ as hisi-v5-venc-userframe traced it: the register image's address at
 statistics the engine writes back for rate control, two register sets
 queued back to back, and JPGE programmed through an image too.
 
+--machine hi3519dv500 runs the HEVC pair through B040's two command
+sets and resets the encoder with work in flight.
+
     python3 qemu/tests/test-hisi-vedu.py [--qemu PATH] [--machine M] [--gen 4|5]
 """
 import argparse
@@ -23,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -148,15 +152,103 @@ def decode(path, fmt):
     return err.returncode == 0 and not err.stderr.strip(), luma
 
 
+def test_dv500(q, check, tmp):
+    """B040 HEVC on the two command sets, with a guest PTS on each."""
+    ring = RINGS[1]
+    ps = b''.join(packet(t, bytes.fromhex('00000001' + h), 1)
+                  for t, h in H265_PS)
+
+    def start(k, idr, pts):
+        addr = (IMAGE, IMAGE1)[k]
+        src = SRC + k * 0x100000
+        ln, part1, part2 = H265_HDR[idr]
+        img = bytearray(0x1000)
+        for off, value in ((0xfc, W - 1 | (H - 1) << 16),
+                           (0x160, W | W << 16), (0x1e4, src),
+                           (0x1ec, src + W * H), (0x21c, WP_CELL),
+                           (0x224, RP_CELL), (0x26c, ring), (0x5a0, RING_SIZE)):
+            struct.pack_into('<I', img, off, value)
+        struct.pack_into('<Q', img, 0x5a4, pts)
+        struct.pack_into('<II', img, 0x504, ln, part1)
+        for i, word in enumerate(part2):
+            struct.pack_into('<I', img, 0x50c + 4 * i, word)
+        q.write(addr, img)
+        q.writel(VEDU + k * 0x20, 1)
+        q.writel(VEDU + k * 0x20 + 0x0c, addr)
+        q.writel(VEDU + k * 0x20 + 0x18, 1)
+
+    def wait(k, advance=False):
+        deadline = time.monotonic() + 5
+        while not q.readl(VEDU + 0x3000 + k * 0x14) & 1:
+            if time.monotonic() >= deadline:
+                raise RuntimeError(f'VEDU set {k} did not complete')
+            if advance:
+                q.cmd('clock_step 1000000')
+            time.sleep(0.001)
+
+    pics = [frame(0), frame(1)]
+    for k, pic in enumerate(pics):
+        q.write(SRC + k * 0x100000, b''.join(pic))
+    q.write(ring, ps)
+    q.writel(WP_CELL, len(ps))
+    pts = (1 << 32, (1 << 32) + 33333)
+    start(0, True, pts[0])
+    start(1, False, pts[1])
+    # One clock step runs timers but cannot dispatch the worker's completion.
+    # A synchronous encoder completes *both* jobs inside this step.
+    q.cmd('clock_step 5000000')
+    wait(0)
+    check(not q.readl(VEDU + 0x3014) and not q.readl(VEDU + 0x3050),
+          'set 1 waited for set 0 to return to the main loop')
+    q.cmd('clock_step 5000000')
+    wait(1)
+    check(q.readl(VEDU + 0x3050), 'bus idle after both pictures')
+    stream = b''.join(bytes.fromhex('00000001' + h) for _, h in H265_PS)
+    off = len(ps)
+    for k in range(2):
+        size, pad, tag, stamp = struct.unpack('<IIB7xQ', q.read(ring + off, 24))
+        check(stamp == pts[k] and tag == (19, 1)[k],
+              f'set {k}: PTS and NAL type')
+        stream += q.read(ring + off + 64, size - pad - 64)
+        off += size
+    check(q.readl(WP_CELL) == off, 'two packets in the ring')
+    path = os.path.join(tmp, 'dv500.h265')
+    with open(path, 'wb') as f:
+        f.write(stream)
+    ok, raw = decode(path, 'hevc')
+    check(ok and len(raw) == 2 * W * H, 'IDR and P frame decode cleanly')
+    for k, (y, _) in enumerate(pics):
+        psnr = luma_psnr(raw[k * W * H:(k + 1) * W * H], blocks4(y))
+        check(psnr > 35, f'set {k}: luma PSNR {psnr:.1f} dB')
+
+    # Reset during encoding, then start with the other set and a fresh ring.
+    start(0, False, pts[0])
+    q.cmd('clock_step 1000000')
+    q.writel(VEDU + 0x8c, 1)
+    check(q.readl(VEDU + 0x3050), 'reset released the bus')
+    q.write(ring, ps)
+    q.writel(WP_CELL, len(ps))
+    start(1, True, pts[1])
+    wait(1, advance=True)
+    check(not q.readl(VEDU + 0x3000) and
+          q.readl(WP_CELL) == len(ps) + q.readl(ring + len(ps)) and
+          q.readl(ring + len(ps) + 16) == 33333,
+          'only the post-reset picture completed')
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--qemu', default=os.path.join(os.path.dirname(__file__),
-                    '..', '..', 'qemu-src', 'build', 'qemu-system-arm'))
+    ap.add_argument('--qemu')
     ap.add_argument('--machine')
     ap.add_argument('--gen', type=int, default=4, choices=(4, 5))
     a = ap.parse_args()
     global VEDU, JPGE, GEN
-    GEN = a.gen
+    dv500 = a.machine == 'hi3519dv500'
+    GEN = 5 if dv500 else a.gen
+    if not a.qemu:
+        binary = 'qemu-system-aarch64' if dv500 else 'qemu-system-arm'
+        a.qemu = os.path.join(os.path.dirname(__file__), '..', '..',
+                              'qemu-src', 'build', binary)
     VEDU, JPGE = BASES[GEN]
     a.machine = a.machine or MACHINES[GEN]
     fails = 0
@@ -166,8 +258,16 @@ def main():
         print(('ok   ' if ok else 'FAIL ') + what)
         fails += not ok
 
-    tmp = tempfile.mkdtemp()
     q = QTest(a.qemu, a.machine)
+    if dv500:
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                test_dv500(q, check, tmp)
+        finally:
+            q.close()
+        return 1 if fails else 0
+
+    tmp = tempfile.mkdtemp()
     pics = [frame(0), frame(1)]
     refs = [blocks4(p[0]) for p in pics]
 

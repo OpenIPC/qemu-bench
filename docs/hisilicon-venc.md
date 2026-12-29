@@ -464,6 +464,19 @@ bash qemu-boot/test-hisi-v5-venc.sh --sdk ~/projects/cameras/sdk/Hi3516CV610_SDK
 H.264, H.265 and JPEG each encode 6 of 6 frames, and the counter decodes
 as 0..5.
 
+### Hi3519DV500 HEVC
+
+The B040 driver submits pictures through two command sets at `0x17140000`
+and `0x17140020`. A 4K HEVC slice can occupy the main loop long enough
+to miss the ISP sampling window for a RAW dump. VEDU reads the source
+planes, hands the slice to a worker and posts the packet and IRQ on
+completion. The second set waits for the first picture's reference.
+Reset drops pending output and interrupts, including a slice still
+being coded.
+
+`python3 qemu/tests/test-hisi-vedu.py --machine hi3519dv500` checks both
+sets, packet timestamps, decoded pictures and reset with work in flight.
+
 ### V5 VI and VPSS (online)
 
 `hisi-vi` and `hisi-vpss` take `gen=5` too. The cv6xx machines map them at
