@@ -281,6 +281,7 @@ static const AkSoCConfig ak3918av100_soc = {
     .has_efuse          = true,
     .aspen              = true,
     .av100              = true,
+    .adda               = true,
     .venc_regmode       = true,
     .venc_id3           = 0x2FB246AF,
 };
@@ -321,6 +322,7 @@ static const AkSoCConfig ak3918av100x_soc = {
     .has_efuse          = true,
     .aspen              = true,
     .av100              = true,
+    .adda               = true,
     .venc_regmode       = true,
     .venc_id3           = 0x2FB246AF,
 };
@@ -1177,6 +1179,8 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                                  &error_fatal);
         object_property_set_link(OBJECT(adda), "sysctrl", OBJECT(sysctrl),
                                  &error_fatal);
+        /* the AV100's codec is clocked from PLL3 (ak-adda.c) */
+        qdev_prop_set_bit(adda, "clk-v2", c->aspen);
         sysbus_realize_and_unref(SYS_BUS_DEVICE(adda), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(adda), 0, 0x20110000);
     }

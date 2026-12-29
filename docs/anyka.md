@@ -679,9 +679,42 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   at the target line (STATUS 16, slot ids 23:18) and the frame end after
   (bit 0), the slot's bit in `0x404` cleared when it is filled, channels on by
   `0x408` / `0x410` bit 29. Frames need the MIPI receiver enabled and
-  streaming. The picture is the test pattern at the channel's size; the
-  table's input crop, gamma, white balance, YUV effect and statistics are not
-  read on this part, so the vendor AE swings the exposure frame to frame.
+  streaming. The picture is the test pattern at the channel's size, lit
+  by the sensor's exposure and `light` as on the ISP2; the table's input
+  crop, gamma, white balance and YUV effect are not read on this part.
+  - **The statistics** the vendor AE and AWB read (OpenIPC/majestic#420 on
+    the AV100) are written beside each frame, as the oQo ICF001's AV100
+    `ak_isp.ko` (isp_drv_lib V0.2.43; the V0.2.30 of an EV300L / AV100
+    owner dump, r-8j92bnzv, reads the histograms and AWB zones at the same
+    offsets) reads them: `_get_raw_hist()`,
+    `_get_rgb_hist()`, `_get_yuv_hist()`, `_get_3dnr_stat()`,
+    `_get_af_stat()` and `_get_awb_stat_result()` give the layout, each
+    block on an 8-byte boundary, and `_isp_vo_set_stat_addr()` the
+    addresses:
+
+    | words | what | |
+    |---|---|---|
+    | 0..255, 256 | raw (green) histogram, its sum | written: AE meters sum / count |
+    | 258..513, 514 | RGB histogram, its sum | written |
+    | 516..771, 772 | Y histogram of the picture, its sum | written |
+    | 774..1157 | 3D-NR, 24 rows of 16 words | not written |
+    | 1158..1162 | AF | not written |
+    | 1166..1205 | ten AWB zones: R, G, B, count | written (grey samples, as on the ISP2) |
+    | 1206.. | 24 x 32 AWB blocks of R, G, B | not written: what they count is not known |
+
+    Slot 0's address is register block 5 word 34, bits 29:0, the driver
+    keeping 31:30 (DDR is put back, as for the OSD); slots 1..3 block 1
+    words 58..60, as on the EV300. That is the raw-sensor layout: the
+    driver's other one (its input flags' bit 2, no raw: the Y histogram at
+    word 0 and no AWB) is not modelled. The zone weights are not read here,
+    so every zone is metered alike, over the whole frame. So
+    `/proc/umap/isp0`'s `AvgLumi` follows the scene, and
+    `qom-set /machine/isp light 1` takes the AE to its digital gains,
+    which majestic reads as night. The MIS4001 driver writes its exposure
+    at `0x3100`..`0x3101` and its gain index at `0x3102`
+    (`mis4001_updata_exp_time_func()` / `mis4001_update_a_gain_func()`),
+    where `imagedesign-mis` reads them. The ISP's own digital gain is not
+    applied, as on the ISP2.
   The frame is the sensor's output window from its registers: a sensor
   model that reports none sends no frames ("capture is on and the sensor
   sends no frames"). The oQo ICF001's MIS4001 (`mis4001@0x30:23`) has its
@@ -917,7 +950,7 @@ latest nightly as released and checks Majestic end to end; CI's
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same, and P pictures as clean as I pictures in a scene that scrolls 28 rows a frame (below) |
 | `ev330` | OpenIPC/firmware `openipc.ak3918ev330-nor-lite-split.tgz` and `u-boot-ak3918ev330-nor.bin`, with majestic, its json-c, init script, EULA files and the JX-F37 tuning from the `ev300` image (the generic EV330 image carries none); `--kernel` a build of OpenIPC/linux#932 until the nightly's kernel drives the EV330's ISP table and gives the encoder its ION carve-out | `ak3918ev330` (JX-F37 on GPIO 49 as OpenIPC's generic EV330 board, `ak-isp ev330`, `ingenic-avpu anyka` with the EV330's ID3 and 0x28000 of L2) | as `ev300`, the P-picture check included: a majestic that programs the 0x48000 window (W4C `0x017F`) on this core fails it, one that programs 0x28000 (`0x00D4`) passes; audio is not checked, as the generic EV330 kernel panics in its codec driver at the first capture (its clock driver sets the core PLL to 640 MHz with OD 0, `0x018203A0`, which `ak39_codec_get_asic_pll_clk()` refuses) |
-| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens); the second stream turned on, in place and then over a power cycle (QMP `system_reset`): `/proc/venc/stat` has the main, 800x448 sub and MJPEG channels open and `/image.jpg` is still 2560x1440 (OpenIPC/majestic#525: needs the 36 MiB tree above, `--kernel`); busy scenes give whole JPEGs or a refusal, never one cut short, and the quality comes back after them |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens); the second stream turned on, in place, over a restart of majestic (`S95majestic stop`, until no majestic process is left, zombies included, then `start`) and over a power cycle (QMP `system_reset`): `/proc/venc/stat` has the main, 800x448 sub and MJPEG channels open and `/image.jpg` is still 2560x1440 (OpenIPC/majestic#525: needs the 36 MiB tree above, `--kernel`); busy scenes give whole JPEGs or a refusal, never one cut short, and the quality comes back after them; automatic day and night from the vendor AE's state (`/metrics` `isp_again`, day under the default light, night at `light 1`, day again at `light 100`, `/proc/umap/isp0`'s `AvgLumi` non-zero in light and lower covered); audio: majestic opens the microphone and the speaker at the camera's default 48 kHz, `/audio.pcm` carries the ADC's 1 kHz, `/play_audio`'s 440 Hz reaches the DAC |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an
@@ -936,8 +969,10 @@ differently, and the vendor encoder's pools are what is measured), so on
 `av100` the checks reach majestic from inside the guest: the root gets a
 shell on UART 2 (`ttySAK2`, the third `-serial`, a socket), and the script
 runs `curl` there against 127.0.0.1 and brings files back base64-encoded
-(`gsh`, `web`). The second stream stays at the camera's default, off. The
-split NOR layout is written as U-Boot reads it: `firmware.bin` at
+(`gsh`, `web`). The second stream stays at the camera's default, off. What
+the speaker check plays (two seconds of 440 Hz at 8 kHz) is put in the root
+(`/root/tone440.pcm`) when the image is made, as the UART would take a minute
+to carry it in. The split NOR layout is written as U-Boot reads it: `firmware.bin` at
 `0x50000`, the root on the next 64 KiB after the uImage.
 
 ## Ethernet checks
@@ -952,8 +987,8 @@ split NOR layout is written as U-Boot reads it: `firmware.bin` at
 
 ## Audio
 
-On the EV200 and the AK3918EV300 the kernel's `ak_pcm` ALSA card ("ADDA")
-works end to end (OpenIPC/majestic#418):
+On the EV200, the AK3918EV300 and the AV100 the kernel's `ak_pcm` ALSA card
+("ADDA") works end to end (OpenIPC/majestic#418):
 
 - `ak-adda` (0x20110000) is the codec. It takes its rate from the system
   controller's clocks:
@@ -974,24 +1009,37 @@ works end to end (OpenIPC/majestic#418):
   user of these interrupts; SPI and MCI poll.
 - The PE3020-W's device tree disables the codec, so there the card
   refuses the open (ENODEV), as on the camera.
+- The AV100's codec (`anyka,ak3918av100-adc-dac`, driven by the vendor
+  `ak_pcm.ko`) is the same block at the same address: its `dac_open()` /
+  `adc_open()` set the same DAC_CONFIG and ADC2_CONFIG bits, its microphone
+  gain is ANALOG_CTRL2 17:15, and the kernel's `ak_l2_dual.c` puts the DAC
+  and ADC (devices 5 and 6 there) in the same BUFASSIGN fields. Only the
+  clocks are another tree's (`ak3918av100_factor_clk.c`, `ak-adda`'s
+  `clk-v2`):
+  - PLL3 (0x14) = 24 MHz x (nf + 1) / (nr + 1) / (od + 1), 348.16 MHz for
+    every audio rate
+  - DAC = PLL3 / (0x0C 27:20 + 1) / OSR (0x70 2:0, the EV200's table)
+  - ADC = PLL3 / (0x10 7:0 + 1) / (0x70 bit 31 ? 256 : 512)
+
+  That is the rate the kernel itself reports: its 48 kHz is 48571 Hz from
+  the ADC and 47719 Hz from the DAC (`playback_prepare: rate 48000
+  actual_rate 47719`).
 
 `test-anyka-majestic.sh` checks that RTSP carries the ADC's 1 kHz and that
-`/play_audio`'s 440 Hz reaches the DAC.
+`/play_audio`'s 440 Hz reaches the DAC; on the AV100, from inside the
+guest, that `/audio.pcm` carries it, and that a majestic stopped with its
+microphone and speaker open ends, so that `S95majestic stop` and `start`
+bring up a new one.
 
 ## Not modelled
 
 The MCI's L2 DMA data path, the ISP's image processing and all but its AE
-statistics (EV200's, AK3918EV300's and AK3918EV330's frames and AE
-statistics are `ak-isp`; the other parts' ISP is storage; the EV330's
-statistics block layout is the EV300's), the codec's analog side
-and the audio codec on the parts other than the EV200 and the AK3918EV300.
-Two consequences on the AV100 that a run sees: its AE reads a black picture
-(`/proc/umap/isp0`: `AvgLumi 0`, the gains at their ceiling), so majestic
-goes to night a few seconds after it starts and stays there; and `ak_pcm`'s
-capture and playback pause wait for a transfer that never stops, so a
-majestic that is stopped never ends (its audio threads stay in
-`capture_pause` / `playback_pause`) -- the av100 row power-cycles the board
-rather than restart it. The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
+and AWB statistics (EV200's, AK3918EV300's, AK3918EV330's and the
+EV300L / AV100's frames and statistics are `ak-isp`; the other parts' ISP
+is storage; the EV330's statistics block layout is the EV300's), the
+codec's analog side and the audio codec on the parts other than the EV200,
+the AK3918EV300 and the AV100 (the EV300L's has the AV100's clock tree,
+but its `ak_pcm` has not been read). The EV200 and the AK3918EV300 have a sensor on I2C by default (`sc1345` /
 `jxf37`); the EV300L and AV100 take theirs from `sensors=` (below). On the
 EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
 `0x20400000` are `ak-isp` (`aspen`, below), and on the EV300L the encoder at

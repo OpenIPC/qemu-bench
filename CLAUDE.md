@@ -101,8 +101,9 @@ python3 qemu/tests/test-nvt-board-chips.py # Xiongmai NA51103 / NA51068 board ch
 python3 qemu/tests/test-nvt-ai103.py       # nt98331 / nt98332 AI engines: CNN rules, NUE2, idle bits, lists (aarch64 binary)
 python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-xm-*.py,
                                            # test-gk710x*.py, test-anyka.py (+ test-ak-h8290.py, EV200's
-                                           # 8290 encoder; test-ak-isp.py, the ISP2 and the EV300's
-                                           # JX-F37; test-ak-allegro.py, the EV300's Allegro
+                                           # 8290 encoder; test-ak-isp.py, the ISP2, the EV300's
+                                           # JX-F37 and the AV100's AE / AWB statistics;
+                                           # test-ak-allegro.py, the EV300's Allegro
                                            # encoder as libakv drives it, and its L2 window
                                            # against the core's L2), test-sigmastar.py,
                                            # test-ambarella.py,

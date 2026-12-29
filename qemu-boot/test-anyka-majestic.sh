@@ -57,7 +57,12 @@
 #   - audio (OpenIPC/majestic#418): on EV200 the twin's codec feeds the ADC a
 #     1 kHz sine, which RTSP must carry, and /play_audio's 440 Hz must reach
 #     the DAC (-global ak-adda.dac-sink); the PE3020-W disables its codec,
-#     so there audio is refused and video goes on;
+#     so there audio is refused and video goes on; on AV100 majestic opens
+#     both at the camera's 48 kHz, /audio.pcm carries the 1 kHz and the 440
+#     Hz reaches the DAC, and a majestic stopped with them open ends, so
+#     S95majestic stop and start give a new one;
+#   - AV100: day and night as above, through the guest, and the vendor AE's
+#     AvgLumi (/proc/umap/isp0) following the light;
 #   - an infrared night is grey: /night/on takes /image.jpg's saturation to
 #     0 (the tuning's night style), /night/off brings it back, and both
 #     streams survive the switches (OpenIPC/majestic#423), and image.mirror
@@ -343,6 +348,13 @@ EOF
 if [ -n "${NONET:-}" ]; then
     # the checks' way in: a root shell on UART 2 (the third -serial)
     echo 'ttySAK2::respawn:-/bin/sh' >> "$RFS/etc/inittab"
+    # and what the speaker check plays: two seconds of 440 Hz, s16le mono
+    # at 8 kHz, which majestic resamples to the speaker's rate -- the UART
+    # would take a minute to carry it in
+    python3 -c '
+import math, struct, sys
+sys.stdout.buffer.write(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000)))' \
+        > "$RFS/root/tone440.pcm"
 fi
 # the codec asked for, over the customizer's (S30) and before majestic (S95);
 # and day/night from the picture: the PE3020-W's customizer switches on its
@@ -1384,6 +1396,35 @@ g_venc3() {         # the kernel's encoder has main, sub and JPEG open
         grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" ||
         { echo "    (/proc/venc/stat: $(grep -E '^[0-9]+ ' "$WORK/venc.stat" | awk '{print $2"x"$3, $6}' | tr '\n' ' '))"; return 1; }
 }
+# majestic's own processes, zombies included: a process whose threads are
+# stuck in the kernel stays a zombie, which start-stop-daemon no longer sees
+g_majestic_gone() {
+    gsh '! cat /proc/[0-9]*/comm 2>/dev/null | grep -qx majestic' >/dev/null
+}
+# a restart of majestic, as its init script does it: stop, until it has
+# ended, then start in a session of its own (gsh sends ^C before each
+# command, which would end a supervisor started in the shell's own group)
+g_restart() {
+    local from t
+    from=$(wc -l < "$CON")
+    GSH_TIMEOUT=60 gsh '/etc/init.d/S95majestic stop' > "$WORK/stop.out" ||
+        { echo "    (S95majestic stop: $(tr '\n' ' ' < "$WORK/stop.out"))"; return 1; }
+    for t in $(seq 10); do
+        g_majestic_gone && break
+        sleep 2
+    done
+    g_majestic_gone ||
+        { echo "    (stopped, and majestic is still there: $(gsh 'for d in /proc/[0-9]*; do grep -qx majestic $d/comm 2>/dev/null && echo ${d#/proc/} $(grep State $d/status) $(cat $d/wchan); done' | tr '\n' ' '))"; return 1; }
+    gsh 'setsid /etc/init.d/S95majestic start </dev/null >/dev/null 2>&1' >/dev/null ||
+        return 1
+    for t in $(seq 120); do
+        tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' && break
+        sleep 1
+    done
+    tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' ||
+        { echo "    (the new majestic got no first frame)"; return 1; }
+    sleep 10
+}
 g_snapshot_sub() {
     local from
     web /api/v1/config "$WORK/cfg.out" '{"video1":{"enabled":true}}' || return 1
@@ -1391,9 +1432,16 @@ g_snapshot_sub() {
     g_venc3 || return 1
     g_snapshot || return 1
     echo "    (/image.jpg: $(wc -c < "$WORK/snap.jpg") bytes)"
+    # majestic restarted with it saved: the three encoders opened in one go
+    # at its start, in a kernel that has had them open before
+    from=$(wc -l < "$CON")
+    g_restart || return 1
+    g_venc3 || return 1
+    g_snapshot || return 1
+    ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
+        { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
     # and as the camera starts with it saved: a power cycle (QMP
-    # system_reset, the flash kept), the three encoders opened in one go at
-    # majestic's start
+    # system_reset, the flash kept)
     from=$(wc -l < "$CON")
     gsh 'sync' >/dev/null || return 1
     qmp_exec system_reset || return 1
@@ -1409,6 +1457,99 @@ g_snapshot_sub() {
     g_snapshot || return 1
     ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
         { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
+}
+# Day and night from the ISP's exposure (OpenIPC/majestic#420) on the AV100:
+# majestic reads its vendor AE state from /proc/umap/isp0, where a digital
+# gain above 1x says there is no light left. ggauge NAME [PATH]: a value off
+# /metrics (or /metrics/night), through the guest
+ggauge() {
+    web "${2:-/metrics}" "$WORK/metrics.txt" >/dev/null 2>&1 || return 0
+    sed -n "s/^$1 \([-0-9.]*\)\$/\1/p" "$WORK/metrics.txt" | head -1
+}
+g_reports_exposure() {
+    local got= end=$((SECONDS + 60))
+    while [ $SECONDS -lt $end ]; do
+        got=$(ggauge isp_again)
+        [ -n "$got" ] && return 0
+        sleep 2
+    done
+    echo "    (/metrics has no isp_again)"
+    return 1
+}
+# the vendor AE's own reading: AvgLumi, the first value under its heading
+g_avglumi() {
+    gsh 'cat /proc/umap/isp0' > "$WORK/umap.txt" || return 1
+    awk '/^ *AvgLumi/ { getline; print $1; exit }' "$WORK/umap.txt"
+}
+g_umap_ae() {       # the AE line, for the logs
+    awk '/^ *AvgLumi/ { h = $0; getline; print h; print; exit }' "$WORK/umap.txt" |
+        tr -s ' ' | sed 's/^/    (/; s/$/)/'
+}
+g_night_becomes() {     # g_night_becomes 0|1 SECONDS
+    local got= end=$((SECONDS + $2))
+    while [ $SECONDS -lt $end ]; do
+        got=$(ggauge night_enabled /metrics/night)
+        [ "$got" = "$1" ] && return 0
+        sleep 2
+    done
+    echo "    (night_enabled ${got:-absent} after $2 s; isp_again $(ggauge isp_again))"
+    g_avglumi >/dev/null && g_umap_ae
+    return 1
+}
+LUMI_DAY=
+g_day_lit() {           # day under the default light, and AE sees the scene
+    g_night_becomes 0 90 || return 1
+    sleep 10            # past AE's first steps
+    LUMI_DAY=$(g_avglumi) || return 1
+    g_umap_ae
+    [ "${LUMI_DAY:-0}" -gt 0 ] ||
+        { echo "    (AvgLumi ${LUMI_DAY:-absent} in a lit scene)"; return 1; }
+}
+g_covered() {
+    local l
+    qom_set /machine/isp light 1 && g_night_becomes 1 150 || return 1
+    l=$(g_avglumi) || return 1
+    g_umap_ae
+    [ "${l:-0}" -lt "${LUMI_DAY:-0}" ] ||
+        { echo "    (AvgLumi ${l:-absent} covered, ${LUMI_DAY:-absent} lit)"; return 1; }
+}
+g_uncovered() {
+    local l
+    qom_set /machine/isp light 100 && g_night_becomes 0 150 || return 1
+    sleep 10
+    l=$(g_avglumi) || return 1
+    g_umap_ae
+    [ "${l:-0}" -gt 0 ] || { echo "    (AvgLumi ${l:-absent} lit again)"; return 1; }
+}
+# Audio on the AV100's codec: majestic opens the microphone and the speaker
+# at the camera's default rate, the ADC hears the twin's 1 kHz, and what
+# /play_audio is given reaches the DAC
+mic_rate() { grep -a 'anyka: microphone at' "$CON" | tail -1 | sed -n 's/.*microphone at \([0-9]*\) Hz.*/\1/p'; }
+spk_rate() { grep -a 'anyka: speaker at' "$CON" | tail -1 | sed -n 's/.*speaker at \([0-9]*\) Hz.*/\1/p'; }
+g_audio_open() {
+    [ -n "$(mic_rate)" ] && [ -n "$(spk_rate)" ] &&
+        ! grep -aq -E 'microphone did not|speaker did not|no microphone|no speaker' "$CON" ||
+        { echo "    ($(grep -a -E 'anyka: (the )?(microphone|speaker|no microphone|no speaker)' "$CON" | tail -4 | sed 's/.*majestic\[[0-9]*\]: //' | tr '\n' ';'))"; return 1; }
+}
+g_mic_tone() {
+    local hz rate
+    rate=$(mic_rate)
+    gsh 'curl -s -m 3 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/audio.pcm; true' >/dev/null &&
+        gfetch /tmp/gsh.bin "$WORK/mic.raw" || return 1
+    hz=$(tone_hz "$WORK/mic.raw" 1 "${rate:-48000}")
+    near "$hz" 1000 ||
+        { echo "    (/audio.pcm at ${rate:-?} Hz, $(wc -c < "$WORK/mic.raw") bytes: ${hz:-no} Hz, not 1000)"; return 1; }
+}
+g_speaker_tone() {
+    local hz rate
+    rate=$(spk_rate)
+    : > "$WORK/dac.raw"
+    GSH_TIMEOUT=60 gsh "curl -s -m 30 -u root:12345 --data-binary @/root/tone440.pcm -H 'Content-Type: audio/L16;rate=8000;channels=1' http://127.0.0.1/play_audio" >/dev/null ||
+        return 1
+    sleep 4
+    hz=$(tone_hz "$WORK/dac.raw" 2 "${rate:-48000}")
+    near "$hz" 440 ||
+        { echo "    (the DAC at ${rate:-?} Hz played $(wc -c < "$WORK/dac.raw") bytes, ${hz:-nothing} Hz, not 440)"; return 1; }
 }
 # Busy scenes (OpenIPC/majestic#525): the JPEG encoder's stream buffer is
 # now the kernel's smallest, and a detailed picture must still come back
@@ -1508,6 +1649,14 @@ if [ $fail = 0 ] && [ -n "${NONET:-}" ]; then
     check 'the overlay: two lines on their plates in the picture, gone when off' g_osd_shown
     check 'the second stream on: it streams, and /image.jpg is still 2560x1440 (#525)' g_snapshot_sub
     check 'busy scenes: whole JPEGs, and never one cut short' g_snapshot_busy
+    check 'the ISP reports its exposure (isp_again on /metrics)' g_reports_exposure
+    check 'day under the default light, and AE sees the scene (AvgLumi)' g_day_lit
+    check 'the lens covered (light 1): night, AvgLumi down' g_covered
+    check 'lit again (light 100): day' g_uncovered
+    check 'the light monitor never gave up' monitor_kept
+    check 'audio: majestic opens the microphone and the speaker' g_audio_open
+    check 'the microphone: /audio.pcm carries the 1 kHz the ADC hears' g_mic_tone
+    check 'the speaker: /play_audio reaches the DAC at 440 Hz' g_speaker_tone
     check 'still no SDK or encoder error' no_sdk_error
 elif [ $fail = 0 ]; then
     check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered

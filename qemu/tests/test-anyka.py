@@ -41,6 +41,9 @@ script plays the vendor drivers (docs/anyka.md):
   - ak3918av100 / ak3918av100x: the ANYKA322 header whose payload the ROM
     copies from flash 0x600 (secure-boot keys behind the 0x200 header), the
     chip ID, and the eFuse read the vendor ak_efuse.ko polls;
+  - ak3918av100's codec, as the vendor ak_pcm.ko drives it: rates from
+    PLL3 and the kernel's dividers / OSR, the ADC's sine into its L2 buffer
+    and the DAC's buffer drained into the sink;
   - the ak-sysctrl watchdog: a feed defers expiry, magic close disables it,
     an expiry is reported with when it was last fed, and the kernel's
     two-count restart resets without being reported;
@@ -1023,6 +1026,71 @@ def test_av100(qemu, tmp):
             qt.close()
 
 
+L2C = 0x20140000
+L2MEM = 0x48000000
+ADDA = 0x20110000
+
+
+def test_av100_codec(qemu, tmp):
+    """The AV100's codec (ak-adda clk-v2) as its vendor ak_pcm.ko drives it:
+    clocks from PLL3 (the kernel's ak3918av100_factor_clk.c), the ADC filling
+    and the DAC draining their L2 buffers at those rates, the DAC to the
+    sink.  The block's own registers are the EV200's."""
+    print('ak3918av100: the codec on PLL3, ADC and DAC through L2')
+    sink = os.path.join(tmp, 'av100-dac.raw')
+    qt = QTest(qemu, 'ak3918av100',
+               ['-global', 'ak-adda.dac-sink=%s' % sink])
+    try:
+        # ak_set_pll3_freq(): 24 MHz * 2176 / 25 / 6 = 348.16 MHz, nf / nr /
+        # od less one in 12:0 / 18:13 / 22:19
+        qt.writel(SYSCTRL + 0x14, 5 << 19 | 24 << 13 | 2175)
+        # sdadc_set_div_osr() for 48 kHz: divider 28, OSR 256 (0x70 bit 31)
+        qt.writel(SYSCTRL + 0x70, 1 << 31)
+        qt.writel(SYSCTRL + 0x10, 1 << 8 | 27)
+        qt.writel(SYSCTRL + 0xA0, 7 << 15)          # the mic gain, at 7
+        # l2_alloc(ADDR_ADC = 6): buffer 1 in BUFASSIGN2 14:12, enabled
+        qt.writel(L2C + 0x94, 1 << 12)
+        qt.writel(L2C + 0x88, 1 << 17 | 1 << 18)
+        qt.writel(ADDA + 0x8000, 0xF0B)              # adc_open(): 1, 2, 8, 0xF00
+        qt.step(1100000)                             # the first block, 1 ms on
+        check('ADC: a block in its L2 buffer', qt.readl(L2C + 0xA0) >> 4 & 0xF, 1)
+        t = 7 * 32 * 1e9 / (348.16e6 / 28 / 256)    # seven more at 48571 Hz
+        qt.step(int(t) - 200000)
+        check('ADC at PLL3 / 28 / 256: not full 0.2 ms early',
+              qt.readl(L2C + 0xA0) >> 4 & 0xF, 7)
+        qt.step(400000)
+        check('ADC: and full on time', qt.readl(L2C + 0xA0) >> 4 & 0xF, 8)
+        pcm = struct.unpack('<32h', bytes.fromhex(
+            qt.cmd('read 0x%x 64' % (L2MEM + 512)).split()[1][2:]))
+        check('ADC: the 1 kHz sine at half scale, the offset on it',
+              (pcm[0], max(pcm) > 0, min(pcm) < -600),
+              (-630, True, True))
+        # OSR 512 (bit 31 clear) halves it: one block in 1.4 ms, not two
+        qt.writel(ADDA + 0x8000, 0)
+        qt.writel(L2C + 0x88, 1 << 25 | 1 << 17 | 1 << 18)     # clear buf 1
+        qt.writel(SYSCTRL + 0x70, 0)
+        qt.writel(ADDA + 0x8000, 0xF0B)
+        qt.step(1000000 + int(1.5 * 32 * 1e9 / (348.16e6 / 28 / 256)))
+        check('ADC at OSR 512: half the rate',
+              qt.readl(L2C + 0xA0) >> 4 & 0xF, 1)
+        qt.writel(ADDA + 0x8000, 0)
+        # l2_alloc(ADDR_DAC = 5): buffer 2 in BUFASSIGN1 29:27; the DAC at
+        # sddac_set_div_osr()'s 48 kHz: divider 57, OSR 128 (0x70 2:0 = 6)
+        qt.writel(L2C + 0x90, 2 << 27)
+        qt.writel(SYSCTRL + 0x70, 1 << 31 | 1 << 3 | 6)
+        qt.writel(SYSCTRL + 0x0C, 1 << 28 | 56 << 20)
+        data = bytes(range(128))
+        for i in range(0, 128, 4):                  # two blocks, CPU-filled
+            qt.writel(L2MEM + 1024 + i, int.from_bytes(data[i:i + 4], 'little'))
+        check('DAC: two blocks waiting', qt.readl(L2C + 0xA0) >> 8 & 0xF, 2)
+        qt.writel(ADDA + 0x0, 0x13)                  # dac_open(): 1, 2, 0x10
+        qt.step(1000000 + int(2 * 16 * 1e9 / (348.16e6 / 57 / 128)) + 50000)
+        check('DAC at PLL3 / 57 / 128: drained', qt.readl(L2C + 0xA0) >> 8 & 0xF, 0)
+        check('DAC: what it played is in the sink', open(sink, 'rb').read(), data)
+    finally:
+        qt.close()
+
+
 def test_av130(qemu, tmp):
     print('ak3918av130: an AKH322LS header as the first AV130 dump has it, '
           'timers and interrupts at 0x21100000, FIFO UART')
@@ -1921,6 +1989,7 @@ def main():
     test_watchdog(args.qemu, path)
     test_watchdog_migration(args.qemu, tmp)
     test_av100(args.qemu, tmp)
+    test_av100_codec(args.qemu, tmp)
     test_av130(args.qemu, tmp)
     test_av130_usb(args.qemu)
     test_uart_break(args.qemu, path)

@@ -264,7 +264,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
  *             0x24000000 on)
  *   table     block 5 at 0xE28 (the slot 0 addresses, words 25..30 as on
  *             EV300); the main / sub output size at 0x140 / 0x14C as
- *             (w - 1) | (h - 1) << 16
+ *             (w - 1) | (h - 1) << 16; each slot's statistics address
+ *             (block 5 word 34, block 1 words 58..60), where the core
+ *             writes the AE / AWB statistics of the frame it fills
+ *             (ak_isp_write_stats()), lit by "light" as on the ISP2
  *
  * The MIPI receiver: +0x04 block enable, +0x100 1 = stream on, +0x104 the
  * controller state (bit 31 running), +0x40 bit 9 the reset done the error
@@ -322,6 +325,12 @@ typedef struct AkIspLayout {
     uint32_t r5_stat;           /* block 5 word: buffer 1's statistics */
     uint32_t r1_stat;           /* block 1 words: buffers 2..4's */
     /*
+     * The statistics record's RGB and Y histograms and AWB zones, in words
+     * from its start (ak_isp_write_stats()); 0: the ISP2's, packed, its AWB
+     * zones after a 3D-NR block whose rows the table says.
+     */
+    uint32_t st_rgb, st_y, st_awb;
+    /*
      * The OSD (ak_isp_vpp_set_*_osd_*): block 4 words of the colour table
      * (12, from osd_ctab) and of each output's regions (3 words a region,
      * from osd_main / osd_sub); none on a layout with osd_regions 0.
@@ -334,6 +343,8 @@ typedef struct AkIspLayout {
 /* the slot ids are state, and so is ISP_UNDER_WORKING (14) */
 static const AkIspLayout ak_isp_aspen = {
     .tbl_size = TBL_MAX, .blk5 = 0xE28,
+    .r5_stat = 34, .r1_stat = 58,
+    .st_rgb = 258, .st_y = 516, .st_awb = 1166,
     .st_w1c = ~(ST_ID_MASK | ST_UNDER_WORKING), .irq_mask = 0xFFFFFFFF,
 };
 
@@ -1135,6 +1146,22 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * samples kept the EV300 twin's at its seed gains.  So the driver's grey
  * world finds the gains that balance the sensor, and auto white balance
  * leaves a grey scene grey.
+ *
+ * aspen (the oQo ICF001's AV100 vendor ak_isp.ko, isp_drv_lib V0.2.43, read
+ * off its _get_raw_hist(), _get_rgb_hist(), _get_yuv_hist(), _get_3dnr_stat(),
+ * _get_af_stat(), _get_awb_stat_result() and _isp_vo_set_stat_addr(); the
+ * V0.2.30 an EV300L / AV100 owner dump carries reads the histograms and the
+ * AWB zones at the same offsets): the
+ * same blocks, each started on an 8-byte boundary -- raw histogram at word
+ * 0 and its sum at 256, RGB at 258 / 514, Y at 516 / 772, 3D-NR 24 rows of
+ * 16 words at 774, AF at 1158, the ten AWB zones (R, G, B, count) at 1166,
+ * then 24 x 32 AWB blocks of R, G, B (not written: what they count is not
+ * known).  That is the layout of a raw sensor; with bit 2 of the driver's
+ * input flags set (no raw: the Y histogram at word 0, no AWB) it is not
+ * modelled.  Slot 0's address is register block 5 word 34 with bits 31:30
+ * the driver keeps, DDR put back as for the OSD; slots 1..3 block 1 words
+ * 58..60, as on the EV300.  The zone weights and the input crop are not
+ * read on this part: every zone is metered alike, over the whole frame.
  */
 static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                                uint32_t fh)
@@ -1151,11 +1178,18 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     hwaddr a = buf == 0 ?
         tbl_word(s, s->l->blk5 + s->l->r5_stat * 4) :
         tbl_word(s, (s->l->r1_stat + buf - 1) * 4);
+    uint32_t st_rgb = s->l->st_rgb ? s->l->st_rgb : 257;
+    uint32_t st_y = s->l->st_y ? s->l->st_y : 514;
+    uint32_t st_awb = s->l->st_awb ? s->l->st_awb : 771 + md_rows * 16 + 5;
 
+    if (s->aspen && buf == 0) {
+        /* _isp_vo_set_stat_addr() keeps bits 31:30: DDR is put back */
+        a = a & 0x3FFFFFFF ? (a & 0x3FFFFFFF) | 0x80000000 : 0;
+    }
     if (!a) {
         return;
     }
-    for (int j = 0; j < 16; j++) {
+    for (int j = 0; j < 16 && !s->aspen; j++) {
         uint32_t w = tbl_word(s, blk2 + (3 + j) * 4);
 
         for (int i = 0; i < 8; i++) {
@@ -1171,7 +1205,8 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     uint32_t cx = cut0 & 0x1FFF, cy = (cut0 >> 16) & 0x1FFF;
     uint32_t cw = MIN(cut1 & 0x1FFF, MAX_W), ch = (cut1 >> 16) & 0x1FFF;
 
-    if (!cw || !ch) {
+    /* aspen: the input crop's packing is not read (write_picture()) */
+    if (!cw || !ch || s->aspen) {
         cx = cy = 0;
         cw = MIN(fw, MAX_W);
         ch = fh;
@@ -1242,20 +1277,19 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     for (int i = 0; i < 257; i++) {
         stl_le_p(out + i * 4, rgbh[i]);
     }
-    dma_memory_write(&address_space_memory, a + 257 * 4, out, sizeof(out),
+    dma_memory_write(&address_space_memory, a + st_rgb * 4, out, sizeof(out),
                      MEMTXATTRS_UNSPECIFIED);
     for (int i = 0; i < 257; i++) {
         stl_le_p(out + i * 4, yh[i]);
     }
-    dma_memory_write(&address_space_memory, a + 514 * 4, out, sizeof(out),
+    dma_memory_write(&address_space_memory, a + st_y * 4, out, sizeof(out),
                      MEMTXATTRS_UNSPECIFIED);
     for (int z = 0; z < 10; z++) {
         for (int c = 0; c < 4; c++) {
             stl_le_p(out + (z * 4 + c) * 4, MIN(awb[c], UINT32_MAX));
         }
     }
-    dma_memory_write(&address_space_memory,
-                     a + (771 + md_rows * 16 + 5) * 4, out, 40 * 4,
+    dma_memory_write(&address_space_memory, a + st_awb * 4, out, 40 * 4,
                      MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -1849,6 +1883,7 @@ static void ak_isp_aspen_frame(void *opaque)
             write_channel(s, s->cur, false, fw, fh)) {
             done |= ST_MAIN_DONE;
             s->pregs[(REG_PP_BUF_EN - 0x400) / 4] &= ~(1u << (4 + s->cur));
+            ak_isp_write_stats(s, s->cur, fw, fh);
         }
         if ((sub_enables(s) & (1u << s->cur)) &&
             write_channel(s, s->cur, true, fw, fh)) {

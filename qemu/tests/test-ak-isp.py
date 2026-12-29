@@ -24,7 +24,11 @@ driver (branch anyka-ak3918ev300 of OpenIPC's kernel, release b0956f0):
     no wider than its 640-pixel scaler;
   - the AE statistics beside each frame (the raw histogram and its sum the
     in-kernel 3A reads, OpenIPC/majestic#420), at each buffer's address,
-    and the picture, lit by "light" x the sensor's rows / VTS x gain.
+    and the picture, lit by "light" x the sensor's rows / VTS x gain;
+  - the AK3918AV100's ISP (aspen) with the oQo ICF001's MIS4001: the
+    statistics in the layout its vendor ak_isp.ko reads them (V0.2.43:
+    raw, RGB and Y histograms 8-byte aligned, the AWB zones at word 1166),
+    slot 0's address with the bits 31:30 the driver keeps, lit the same way.
 
     python3 qemu/tests/test-ak-isp.py [--qemu PATH]
 """
@@ -253,6 +257,122 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
         return (sum(w1[:256]), w1[256]), y, (sum(w2[:256]), w2[256])
     finally:
         q.close()
+
+
+# ---- aspen: the AK3918AV100's ISP and its MIS4001 (the oQo ICF001) -------
+VI_A = 0x21200000
+MIPI_A = 0x20400000
+I2C0_A = 0x20150000
+AW, AH = 640, 360               # the MIS4001's window here, and the main size
+A_STATS = DDR + 0x00400000      # slot 0's statistics; slot 1's 0x4000 after
+A_RGB, A_Y, A_3DNR, A_AF, A_AWB = 258, 516, 774, 1158, 1166
+A_WORDS = A_AWB + 40
+
+
+def i2c3(q, addr, data):
+    """One write on the EV300L / AV100 controller (ak_i2c.ko)."""
+    q.writel(I2C0_A + 0x14, 0x300 | addr << 1)
+    buf = data.ljust(16, b'\0')
+    for i in range(4):
+        q.writel(I2C0_A + 0x24 + 4 * i,
+                 int.from_bytes(buf[4 * i:4 * i + 4], 'little'))
+    q.writel(I2C0_A, len(data) << 15 | 1 << 21)
+    q.writel(I2C0_A + 0x0C, q.readl(I2C0_A + 0x0C) & (1 << 13))
+
+
+def mis_write(q, reg, v):
+    i2c3(q, 0x30, reg.to_bytes(2, 'big') + bytes([v]))
+
+
+def aspen_frames(qemu, light, lines, vts, gain_idx, frames=2):
+    """Frames of the AV100's ISP as its vendor ak_isp.ko runs them, under
+    \"light\" and that MIS4001 exposure: slot 0's statistics after the first
+    frame, slot 1's after the second (continuous capture, both armed)."""
+    q = QTest(qemu, 'ak3918av100,sensors=mis4001@0x30:23',
+              ['-global', 'ak-isp.light=%d' % light])
+    try:
+        # the tuning's window (rows 0..AH-1, columns 0..AW-1), VTS,
+        # exposure and gain index, then out of standby
+        for reg, v in ((0x3110, 0), (0x3111, 0), (0x3112, (AH - 1) >> 8),
+                       (0x3113, (AH - 1) & 0xFF), (0x3114, 0), (0x3115, 0),
+                       (0x3116, (AW - 1) >> 8), (0x3117, (AW - 1) & 0xFF),
+                       (0x310C, vts >> 8), (0x310D, vts & 0xFF),
+                       (0x3100, lines >> 8), (0x3101, lines & 0xFF),
+                       (0x3102, gain_idx), (0x3006, 0)):
+            mis_write(q, reg, v)
+        t = bytearray(0x1198)
+        put = lambda off, v: struct.pack_into('<I', t, off, v)
+        put(0x140, (AW - 1) | (AH - 1) << 16)
+        put(0xE28 + 25 * 4, BUF[0])
+        put(0xE28 + 26 * 4, BUF[0] + AW * AH)
+        put(4 * 31, BUF[1])                             # slot 1: Y, UV
+        put(4 * 34, BUF[1] + AW * AH)
+        # _isp_vo_set_stat_addr(): slot 0 keeps the word's bits 31:30 and
+        # takes the address in 29:0; slot 1 is block 1 word 58
+        put(0xE28 + 34 * 4, 0x40000000 | (A_STATS & 0x3FFFFFFF))
+        put(4 * 58, A_STATS + 0x4000)
+        q.write(TABLE, bytes(t))
+        q.write(A_STATS, b'\xaa' * 0x8000)
+        q.writel(MIPI_A + 0x04, 1)
+        q.writel(MIPI_A + 0x100, 1)
+        q.writel(VI_A + 0x18, TABLE)
+        q.writel(VI_A + 0x1C, 1)
+        q.writel(VI_A + 0x404, 3 << 4)                  # main slots 0, 1
+        q.writel(VI_A + 0x408, 1 << 29)
+        q.writel(VI_A + 0x00, 1 << 13 | ISP_ENABLE)     # continuous
+        out = []
+        frame_ns = vts * 1000000000 // 30000            # MIS4001: 30000 rows/s
+        for n in range(frames):
+            step(q, frame_ns + 1000)
+            out.append(struct.unpack('<%dI' % A_WORDS,
+                                     q.read(A_STATS + n * 0x4000, 4 * A_WORDS)))
+        return out
+    finally:
+        q.close()
+
+
+def test_aspen_stats(a, check):
+    samples = (AH // 4) * (AW // 4)
+    rest = (AH // 8) * (AW // 8)
+    s0, s1 = aspen_frames(a.qemu, 100, 300, 400, 0)
+    check(sum(s0[:256]) == samples,
+          'aspen: the raw histogram at word 0, every 4th pixel of every 4th '
+          'row of the whole frame (%d counted, %d sampled)'
+          % (sum(s0[:256]), samples))
+    check(0 < s0[256] <= 255 * samples,
+          'aspen: its sum at word 256 (mean %.1f)' % (s0[256] / samples))
+    check(s0[257] == 0xaaaaaaaa,
+          'aspen: word 257, the 8-byte pad, is not written')
+    check(sum(s0[A_RGB:A_RGB + 256]) == rest and s0[A_RGB + 256] > 0,
+          'aspen: the RGB histogram at word 258, its sum at 514')
+    check(sum(s0[A_Y:A_Y + 256]) == rest and s0[A_Y + 256] > 16 * rest,
+          "aspen: the picture's Y histogram at word 516, its sum at 772")
+    check(s0[A_3DNR] == 0xaaaaaaaa and s0[A_AF] == 0xaaaaaaaa,
+          'aspen: the 3D-NR (774) and AF (1158) blocks are not written')
+    zone = s0[A_AWB:A_AWB + 4]
+    check(zone[3] > 0 and all(s0[A_AWB + 4 * z:A_AWB + 4 * z + 4] == zone
+                              for z in range(10)),
+          'aspen: ten AWB zones of R, G, B, count at word 1166 (count %d)'
+          % zone[3])
+    check(sum(s1[:256]) == samples and abs(s1[256] / s0[256] - 1) < 0.05,
+          "aspen: slot 1's at block 1 word 58 (mean %.1f)"
+          % (s1[256] / samples))
+    q25, _ = aspen_frames(a.qemu, 25, 300, 400, 0)
+    check(abs(q25[256] / s0[256] - 0.25) < 0.01,
+          'aspen: light 25, a quarter of the mean AE meters (%.3f)'
+          % (q25[256] / s0[256]))
+    half, _ = aspen_frames(a.qemu, 100, 150, 400, 0)
+    check(abs(half[256] / s0[256] - 0.5) < 0.01,
+          'aspen: half the rows, half the level (%.3f)' % (half[256] / s0[256]))
+    # gain index 32: 2x (the MIS4001 driver's table, imagedesign-mis.c)
+    gained, _ = aspen_frames(a.qemu, 100, 150, 400, 32)
+    check(abs(gained[256] / s0[256] - 1) < 0.01,
+          'aspen: half the rows at 2x, the whole level again (%.3f)'
+          % (gained[256] / s0[256]))
+    dark, _ = aspen_frames(a.qemu, 1, 400, 400, 0)
+    check(dark[256] / samples < 3,
+          'aspen: light 1, a scene AE has to find gain for (mean %.2f)'
+          % (dark[256] / samples))
 
 
 def step(q, ns=FRAME_NS + 1000):
@@ -696,6 +816,9 @@ def main():
           'old ones (OpenIPC/linux#392)')
     check(alll[0] == 15 * rcols * (H // 4),
           'a MODE_ALL load: the new ones')
+
+    # ---- aspen (the AV100): its statistics' layout and address ---------
+    test_aspen_stats(a, check)
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])
