@@ -112,6 +112,15 @@ typedef struct PPic {
                                  * reference's height (a slice of a picture
                                  * is a window: f and mb from its first row) */
     bool force_intra;           /* no reference: every macroblock intra */
+    /*
+     * P slices: the reference as the engine's motion compensation reads
+     * it (h264_pic_set_ref_row), NULL: ry / rcb / rcr.  The search and the
+     * mode decisions look at the reference itself; the prediction that is
+     * coded against, and the reconstruction built on it, come from here.
+     */
+    RefRowView *mview;
+    RefRowFn mrow;
+    void *mrow_opaque;
     bool force_skip;            /* no room left: every macroblock P_Skip */
     PMb *mb;
     int qp_slice, qp_target, qp_cur, cqp;
@@ -265,6 +274,25 @@ static void mc_mb(const PPic *p, int mx, int my, const int16_t mv[2],
             }
         }
     }
+}
+
+/*
+ * mc_mb() as the motion compensation fetches it: from the view of the
+ * reference the engine reads (PPic.mview), where there is one
+ */
+static void mc_mb_coded(const PPic *p, int mx, int my, const int16_t mv[2],
+                        uint8_t py[256], uint8_t pc[2][64])
+{
+    PPic q;
+
+    if (!p->mview) {
+        return;                 /* py / pc are mc_mb()'s already */
+    }
+    q = *p;
+    q.ry = p->mview->y;
+    q.rcb = p->mview->cb;
+    q.rcr = p->mview->cr;
+    mc_mb(&q, mx, my, mv, py, pc);
 }
 
 /* full-pel luma SAD (the integer search) */
@@ -1929,6 +1957,10 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
     p->last_qp_delta_nz = 0;
     memset(st, 0, sizeof(*st));
     for (my = 0; my < mbh; my++) {
+        if (p->mview) {
+            ref_row_view_at(p->mview, p->ry, p->rcb, p->rcr, p->mrow,
+                            p->mrow_opaque, p->ry0 + my * 16, 16);
+        }
         for (mx = 0; mx < mbw; mx++) {
             PMb *me = pmb_at(p, mx, my);
             const PMb *a = pmb_at(p, mx - 1, my), *b = pmb_at(p, mx, my - 1);
@@ -1959,6 +1991,7 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
             if (p->force_skip) {
                 put_skip_flag(p, &c, (a && a->type != PMB_SKIP) +
                               (b && b->type != PMB_SKIP), true);
+                mc_mb_coded(p, mx, my, mvs, py, pc);
                 put_skip(p, mx, my, me, mvs, py, pc);
                 st->skip++;
                 goto next;
@@ -1972,6 +2005,7 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
             }
             if (!r.cbp_luma && !r.cbp_chroma) {
                 put_skip_flag(p, &c, skip_inc, true);
+                mc_mb_coded(p, mx, my, mvs, py, pc);
                 put_skip(p, mx, my, me, mvs, py, pc);
                 st->skip++;
                 goto next;
@@ -2002,6 +2036,7 @@ static size_t p_slice_try(PPic *p, int cabac_init_idc, uint8_t *out,
                     goto next;
                 }
             }
+            mc_mb_coded(p, mx, my, mv, py, pc);
             residual_mb(p, mx, my, py, pc, p->qp_target, &r);
             if (mv[0] == mvs[0] && mv[1] == mvs[1] && !r.cbp_luma &&
                 !r.cbp_chroma) {
@@ -2346,6 +2381,10 @@ struct H264Pic {
     bool t8x8;
     uint8_t ws4[6][16];             /* the 4x4 scaling lists; 0: flat */
     int8_t *qp_delta;               /* P: per macroblock, NULL: none */
+    /* P: the rows the motion compensation fetches, NULL: the reference's */
+    RefRowFn ref_row;
+    void *ref_row_opaque;
+    RefRowView view;                /* made at the first P slice */
 };
 
 H264Pic *h264_pic_new(int mbw, int mbh, const uint8_t *y, int ys,
@@ -2401,6 +2440,12 @@ static void pic_window(const H264Pic *pic, Frame *f, int r0, int rows)
 void h264_pic_set_scaling(H264Pic *pic, const uint8_t ws4[6][16])
 {
     memcpy(pic->ws4, ws4, sizeof(pic->ws4));
+}
+
+void h264_pic_set_ref_row(H264Pic *pic, RefRowFn fn, void *opaque)
+{
+    pic->ref_row = fn;
+    pic->ref_row_opaque = opaque;
 }
 
 void h264_pic_set_qp_delta(H264Pic *pic, const int8_t *d)
@@ -2496,6 +2541,15 @@ static size_t pic_slice(H264Pic *pic, bool p_slice, bool b_slice, int r0,
         }
         ref1_same = ref1_same || !pic->ry || !pic->ry1;
         p.force_intra = !p.ry;
+    }
+    if (p_slice && !b_slice && pic->ry && pic->ref_row) {
+        if (!pic->view.y) {
+            ref_row_view_init(&pic->view, mbw * 16, pic->mbh * 16, pic->ry,
+                              pic->rcb, pic->rcr);
+        }
+        p.mview = &pic->view;
+        p.mrow = pic->ref_row;
+        p.mrow_opaque = pic->ref_row_opaque;
     }
     pic_window(pic, &p.f, r0, rows);
     for (;;) {
@@ -2618,6 +2672,7 @@ void h264_pic_free(H264Pic *pic)
         return;
     }
     g_free(pic->qp_delta);
+    ref_row_view_free(&pic->view);
     g_free(pic->y);
     g_free(pic->cb);
     g_free(pic->cr);

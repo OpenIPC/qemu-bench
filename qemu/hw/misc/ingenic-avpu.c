@@ -132,7 +132,33 @@
  * that tells the two apart.  The status: entropy at
  * 0x100 (bit 3 overflow) / 0x104 (bytes, no flags), Enc1's 0x130-0x16C,
  * the 64-bit counters at 0x158-0x16C high word first.  The bus is 32 bits
- * (DDR at 0x80000000).  libakv reads no ID register: the IDs are gen 1's.
+ * (DDR at 0x80000000).  libakv 2.2 reads no ID register: the IDs are
+ * gen 1's, but for ID3, which the EV330's own library (3.0) reads to size
+ * the L2 (below), and the machine sets per part ("id3").
+ *
+ * Anyka's L2 prefetch, the reference cache: the library sizes it once for
+ * the scheduler and each channel (libakv 2.2 0x48000 bytes on any part,
+ * the EV330's 3.0 0x28000 where ID3 reads 0xC0FC73FC, else 0x50000), and
+ * each P / B entry says how much of it the core is to use: W4C [31:16] + 1
+ * units of 768 bytes (0xFFFF in I entries).  1080p H.264 with 0x48000
+ * gives 0x017F (384 units, the whole 0x48000), with 0x28000 0x00D4 (213:
+ * 163584 bytes, what fits); W48 changes with it (the search window the
+ * library derives).  The window is a band of whole reference rows, luma
+ * and chroma (1.5 x the width bytes a row) centred on the row of blocks
+ * being coded.  "l2-size" is the L2 the part has (0: not modelled, the
+ * Ingenic parts); a window larger than that, on a picture the L2 is on for
+ * (+0x4004 bit 0, no bypass), cannot be held: the L2 is a ring of
+ * l2-size / row-bytes rows addressed by row modulo that, which holds the
+ * rows nearest the blocks being coded, and a row of the window outside
+ * them reads as the one that shares its place (avpu_l2_row).  The motion
+ * search ran on the data as it was fetched, so the vectors and modes are
+ * right, but the motion compensation, which fetches the reference again
+ * later, gets the overwritten rows: the residual is coded against them and
+ * the reconstruction built on them, while a decoder predicts from the
+ * picture -- blocks whose vector reaches past the rows held come out wrong,
+ * and stay wrong in what refers to them, until the next I picture.  Still
+ * parts of the picture (short vectors) are untouched, and a window that
+ * fits changes nothing (ref-row-view.h holds the coders' side).
  *
  * "regmode": the AK3918EV300L's and AK3918AV100's core (their vendor
  * ak_venc_adapter.ko, which runs Allegro's control software in the kernel:
@@ -321,6 +347,12 @@ typedef struct AvpuFrame {
     /* the reference the picture's slices build, H.264 */
     uint8_t *ry, *ruv;
     bool p_ref_missing;
+    /* Anyka: the L2 window the picture's entry programs, when it does
+     * not fit the core's L2 (avpu_l2_row); rows 0: it fits, or no L2 */
+    struct AvpuL2 {
+        int rows;                       /* the window, reference rows */
+        int held;                       /* the rows the L2 holds */
+    } l2;
     int cursor;                         /* the next MB a P picture sends */
     H264Pic *pic;                       /* H.264 CABAC: the picture coder */
 } AvpuFrame;
@@ -358,6 +390,7 @@ typedef struct AvpuJob {
     bool overflow;              /* and whether a slice ran out of room */
     bool coded;                 /* it wrote a stream */
     uint32_t *ent;              /* regmode: the entry the start copied */
+    bool l2_on;                 /* Anyka: the L2 prefetch on at the start */
 } AvpuJob;
 
 struct IngenicAvpuState {
@@ -396,6 +429,7 @@ struct IngenicAvpuState {
     uint32_t job_addr[AVPU_MAX_JOBS];
     uint32_t job_core[AVPU_MAX_JOBS];
     uint32_t *job_ent[AVPU_MAX_JOBS];   /* regmode: the page as started */
+    bool job_l2[AVPU_MAX_JOBS];         /* Anyka: the L2 on at the start */
     uint32_t pending;                   /* the done bits they raise */
 
     uint64_t seq;
@@ -406,6 +440,9 @@ struct IngenicAvpuState {
 
     char *dump;
     uint8_t trace;          /* 1: command entries, 2: register writes too */
+    uint32_t l2_size;       /* Anyka: the core's L2 in bytes, 0: no limit */
+#define AVPU_L2_PART UINT32_MAX /* l2-size unset: the machine's part's */
+    uint32_t l2_said[AVPU_MAX_STREAMS];  /* windows reported as too large */
     uint32_t pcm_budget;
 
     /*
@@ -1372,6 +1409,74 @@ static void avpu_code_slice(IngenicAvpuState *s, AvpuFrame *f, AvpuSlice *sl,
                             const uint32_t *e, hwaddr ea, bool by_enc1);
 static void avpu_frame_retire(AvpuFrame *f);
 
+/*
+ * Anyka, a window larger than the L2 (the header comment): for the row of
+ * blocks at y0, lcu rows high, the reference row the motion compensation
+ * gets for row r.  The window is the rows centred on the blocks; the L2
+ * holds the held of them nearest the blocks, a ring indexed by row modulo
+ * held, so a row of the window outside those reads as the row in that
+ * place now: the one a multiple of held nearer.  Rows outside the window
+ * are not fetched through it.
+ */
+static int avpu_l2_row(void *opaque, int y0, int lcu, int r)
+{
+    const struct AvpuL2 *l = opaque;
+    const int top = y0 - (l->rows - lcu) / 2;
+    const int first = y0 - (l->held - lcu) / 2;
+
+    if (r < top || r >= top + l->rows) {
+        return r;
+    }
+    while (r < first) {
+        r += l->held;
+    }
+    while (r >= first + l->held) {
+        r -= l->held;
+    }
+    return r;
+}
+
+/* Anyka: the L2 window of a P picture's entry against the core's */
+static void avpu_l2_setup(IngenicAvpuState *s, AvpuFrame *f, const uint32_t *e)
+{
+    const uint32_t units = extract32(e[0x4C / 4], 16, 16);
+    const uint32_t window = (units + 1) * 768;
+    const uint32_t row = f->w * 3 / 2;
+    int i;
+
+    f->l2 = (struct AvpuL2) { 0 };
+    /*
+     * P pictures only: the coders take the fetched rows in P slices, and a
+     * B picture's two references are not modelled (the Anyka libraries
+     * code IPPP), so its window is not reported as overwriting rows that
+     * nothing reads overwritten
+     */
+    if (!s->anyka || !s->l2_size || f->type != 1 || units == 0xFFFF ||
+        !s->cur || !s->cur->l2_on || window <= s->l2_size || !row) {
+        return;
+    }
+    f->l2.rows = window / row;
+    f->l2.held = MAX(s->l2_size / row, 1);
+    if (f->l2.rows <= f->l2.held) {
+        f->l2 = (struct AvpuL2) { 0 };  /* whole rows: it fits after all */
+        return;
+    }
+    for (i = 0; i < AVPU_MAX_STREAMS && s->l2_said[i] &&
+                s->l2_said[i] != (window ^ (f->pw << 20) ^ f->ph); i++) {
+        continue;
+    }
+    if (i < AVPU_MAX_STREAMS && !s->l2_said[i]) {
+        /* once for each picture size and window */
+        s->l2_said[i] = window ^ (f->pw << 20) ^ f->ph;
+        qemu_log_mask(LOG_GUEST_ERROR, "ingenic-avpu: the L2 prefetch window "
+                      "is 0x%x bytes (W4C 0x%04x), the core's L2 0x%x: a "
+                      "%dx%d picture's motion compensation reads %d of its "
+                      "%d reference rows overwritten\n", window, units,
+                      s->l2_size, f->pw, f->ph, f->l2.rows - f->l2.held,
+                      f->l2.rows);
+    }
+}
+
 static void avpu_enc1(IngenicAvpuState *s, hwaddr list)
 {
     AvpuFrame *f = NULL;
@@ -1420,6 +1525,7 @@ static void avpu_enc1(IngenicAvpuState *s, hwaddr list)
             f->uv = g_malloc((size_t)f->w * f->h / 2);
             avpu_load_nv12(s, e[0x80 / 4], e[0x84 / 4], pitch, pw, ph, f->w,
                            f->h, f->y, f->uv);
+            avpu_l2_setup(s, f, e);
         }
         if (f->nslices < AVPU_MAX_SLICES) {
             AvpuSlice *sl = &f->slices[f->nslices++];
@@ -1641,6 +1747,9 @@ static void avpu_code_slice(IngenicAvpuState *s, AvpuFrame *f, AvpuSlice *sl,
                                               : 1,
             .max_merge_cand = 5,
             .sign_hiding = st->hevc_pps && st->hevc.sign_hiding,
+            /* an L2 window the core cannot hold (avpu_l2_row) */
+            .ref_row = f->l2.rows ? avpu_l2_row : NULL,
+            .ref_row_opaque = &f->l2,
         };
         HevcEncRef *recon = hevc_enc_ref_new();
         AvpuRef *ref = NULL, *rec;
@@ -1779,6 +1888,10 @@ static void avpu_code_slice(IngenicAvpuState *s, AvpuFrame *f, AvpuSlice *sl,
                                       ref ? ref->y : NULL,
                                       ref ? ref->uv : NULL, cqp,
                                       st->h264_t8x8);
+                if (f->l2.rows) {
+                    /* an L2 window the core cannot hold (avpu_l2_row) */
+                    h264_pic_set_ref_row(f->pic, avpu_l2_row, &f->l2);
+                }
                 if (f->type == 0) {
                     AvpuRef *ref1 = avpu_ref_find(s, f->ref1_key, f->w, f->h);
 
@@ -2251,6 +2364,7 @@ static void avpu_done(void *opaque)
         j->addr = s->job_addr[i];
         j->core = s->job_core[i];
         j->ent = s->job_ent[i];
+        j->l2_on = s->job_l2[i];
         s->job_ent[i] = NULL;
         if (j->kind == START_JPEG) {
             for (k = 0; k < ARRAY_SIZE(j->jpeg); k++) {
@@ -2467,6 +2581,8 @@ static void avpu_start_ak(IngenicAvpuState *s, int core, uint32_t val)
         s->job_kind[s->njobs] = k[i].kind;
         s->job_addr[s->njobs] = list;
         s->job_core[s->njobs] = core;
+        s->job_l2[s->njobs] = (s->regs[AK_L2_CTRL / 4] & AK_L2_CTRL_ON) &&
+                              !(s->regs[AK_L2_CTRL / 4] & AK_L2_CTRL_BYPASS);
         s->njobs++;
         s->pending |= k[i].irq ? k[i].irq << (4 * core) : AK_IRQ_JPEG;
     }
@@ -2754,6 +2870,10 @@ static void avpu_realize(DeviceState *dev, Error **errp)
     IngenicAvpuState *s = INGENIC_AVPU(dev);
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
 
+    if (s->l2_size == AVPU_L2_PART) {
+        s->l2_size = 0;         /* no machine gave one: not modelled */
+    }
+
     const uint32_t regs = s->anyka ? AVPU_REGS_SIZE_AK :
                           s->gen == 2 ? AVPU_REGS_SIZE2 : AVPU_REGS_SIZE;
 
@@ -2828,12 +2948,19 @@ static const Property avpu_props[] = {
     DEFINE_PROP_BOOL("anyka", IngenicAvpuState, anyka, false),
     DEFINE_PROP_BOOL("regmode", IngenicAvpuState, regmode, false),
     /* ID3, the date word; Anyka's schedulers check it (EV300L 0xE2BF9BBC,
-     * AV100 0x2FB246AF) */
+     * AV100 0x2FB246AF), and the EV330's library sizes the L2 by it
+     * (EV330 0xC0FC73FC) */
     DEFINE_PROP_UINT32("id3", IngenicAvpuState, id3, 0x20220825),
     DEFINE_PROP_UINT32("hw-id", IngenicAvpuState, hw_id, 0x72000460),
     DEFINE_PROP_STRING("dump", IngenicAvpuState, dump),
     DEFINE_PROP_UINT8("trace", IngenicAvpuState, trace, 0),
     DEFINE_PROP_UINT32("pcm-budget", IngenicAvpuState, pcm_budget, 256 * 1024),
+    /*
+     * Anyka: the core's L2 prefetch memory, bytes; 0: not modelled.
+     * Unset (AVPU_L2_PART), the machine gives its part's; nothing does:
+     * not modelled.
+     */
+    DEFINE_PROP_UINT32("l2-size", IngenicAvpuState, l2_size, AVPU_L2_PART),
 };
 
 /*
@@ -2841,6 +2968,23 @@ static const Property avpu_props[] = {
  * after a migration P pictures code against no reference, i.e. as I_PCM
  * throughout, until the next IDR.
  */
+static bool avpu_job_l2_needed(void *opaque)
+{
+    return ((IngenicAvpuState *)opaque)->anyka;
+}
+
+/* Anyka: for each queued job, whether the L2 was on when it was started */
+static const VMStateDescription vmstate_avpu_job_l2 = {
+    .name = TYPE_INGENIC_AVPU "/job-l2",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = avpu_job_l2_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_BOOL_ARRAY(job_l2, IngenicAvpuState, AVPU_MAX_JOBS),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_avpu = {
     .name = TYPE_INGENIC_AVPU,
     .version_id = 3,
@@ -2862,6 +3006,10 @@ static const VMStateDescription vmstate_avpu = {
                           AVPU_NREGS - AVPU_REGS_SIZE2 / 4, 3,
                           vmstate_info_uint32, uint32_t),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_avpu_job_l2,
+        NULL
     }
 };
 

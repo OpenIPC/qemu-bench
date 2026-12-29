@@ -32,7 +32,13 @@ StartEncodingProcess, EncCmdRegs.c), with the encoder's window at
     cleared again by the next picture that fits;
   - JPEG: R0-R10 at 0x83C0, start 0x10, done bit 18, bytes at 0x83F4, no
     overflow at 0x83F8; the T31 layout's JPEG start (0x83E4 = R9 here)
-    starts nothing.
+    starts nothing;
+  - the L2 prefetch window (W4C [31:16] + 1 units of 768 bytes) against the
+    core's L2 ("l2-size", made small to fit the test picture): a window
+    that fits, or the L2 bypassed, codes as before; one that does not is
+    reported and corrupts the P picture whose vectors reach past the rows
+    the L2 holds, the same way each time; the EV300's 0x50000 holds it;
+    the AK3918EV330's ID3 reads 0xC0FC73FC (OpenIPC/majestic#521).
 
 The stream is decoded with ffmpeg if there is one: no errors, the I
 picture's macroblock means within 3 of the source's, the P pictures'
@@ -158,7 +164,7 @@ def slice_header(idr, k, first_mb):
 
 
 def picture(qt, k, y, uv, slices, room=None, l2_wrong=False,
-            l2_bypass=False, lost_irq=False):
+            l2_bypass=False, lost_irq=False, w4c=0):
     """One picture of len(slices) slices (their first MB rows), coded the
     way libakv starts it.  Returns ([(region, header length, bytes)],
     status of 0x8018, core status, core bytes)."""
@@ -192,6 +198,8 @@ def picture(qt, k, y, uv, slices, room=None, l2_wrong=False,
         e[5] = row << 12
         e[0x80 // 4], e[0x84 // 4] = src, src + PITCH * H
         e[0x88 // 4] = PITCH
+        # the L2 window: W4C [31:16] + 1 units of 768 bytes (0xFFFF in I)
+        e[0x4C // 4] = 0xFFFF0000 if idr else w4c << 16
         e[0x90 // 4], e[0x94 // 4] = rec, rec + W * H
         if not idr:
             e[0xA0 // 4], e[0xA4 // 4] = prev, prev + W * H
@@ -371,6 +379,101 @@ def run(qt, ff, tmp):
         check('JPEG %dx%d' % (W, H), len(raw), W * H)
 
 
+# The L2 prefetch window against the core's L2 (ingenic-avpu.c, avpu_l2_row):
+# the test picture is 240 bytes a row, so an L2 of 24 rows ("l2-size" 5760)
+# holds the rows from 4 above a macroblock row to 4 below it.  A window of
+# 64 units (49152 bytes, 204 rows) does not fit; 6 units (5376) does.
+L2_ROWS = 24
+L2_SIZE = L2_ROWS * W * 3 // 2
+
+
+def psnr_worst(ref_yuv, raw):
+    """luma PSNR of a decoded picture against its source, and the largest
+    difference of a macroblock's mean"""
+    ref = avpu.luma(ref_yuv)
+    e = sum((raw[i] - ref[i]) ** 2 for i in range(W * H)) / (W * H)
+    worst = 0
+    for my in range(MBH):
+        for mx in range(MBW):
+            px = [(my * 16 + j) * W + mx * 16 + x
+                  for j in range(16) for x in range(16)]
+            worst = max(worst, abs(sum(ref[q] for q in px) -
+                                   sum(raw[q] for q in px)) // 256)
+    return 10 * math.log10(255 * 255 / max(e, 1e-9)), worst
+
+
+def l2_case(qemu, ff, tmp, name, machine, extra, w4c, bypass=False):
+    """An IDR, then a P picture of the scene moved down 12 rows (vectors
+    reaching 12 rows up, past the 4 the L2 holds), with that window"""
+    qt = avpu.QTest(qemu, machine, ['-d', 'guest_errors'] + extra)
+    try:
+        core_init(qt)
+        pics = [avpu.picture(), avpu.shifted(0, 12)]
+        stream = b''
+        bs = A + 0x50000
+        for k, (y, uv) in enumerate(pics):
+            res, _, _ = picture(qt, k, y, uv, [0], w4c=w4c, l2_bypass=bypass)
+            for region, hlen, count, flags in res:
+                stream += qt.read(bs + region, hlen + count)
+        err = open(os.path.join(qt.dir, 'qemu.err')).read()
+    finally:
+        qt.close()
+    path = os.path.join(tmp, 'ak-allegro-l2-%s.h264' % name)
+    open(path, 'wb').write(stream)
+    if not ff:
+        return None, err
+    rc, raw, errs = avpu.decode(ff, path)
+    fs = W * H * 3 // 2
+    check('%s: both pictures decode without errors' % name,
+          (rc, len(raw) // fs, errs), (0, 2, []))
+    if len(raw) < 2 * fs:
+        return None, err
+    return psnr_worst(pics[1][0], raw[fs:fs + W * H]), err
+
+
+def l2(qemu, ff, tmp):
+    """The L2 prefetch: a window the core cannot hold corrupts the P
+    picture, deterministically, and changes nothing where it fits or the
+    L2 is bypassed; the EV330's ID3 and L2 (OpenIPC/majestic#521)"""
+    print('the L2 prefetch window against the core\'s L2')
+    small = ['-global', 'ingenic-avpu.l2-size=%d' % L2_SIZE]
+    fit, _ = l2_case(qemu, ff, tmp, 'fits', 'ak3918ev300', small, 6)
+    big, err = l2_case(qemu, ff, tmp, 'too-large', 'ak3918ev300', small, 63)
+    check('a window larger than the L2 is reported (guest_errors)',
+          'L2 prefetch window is 0xc000 bytes (W4C 0x003f), the core\'s '
+          'L2 0x1680' in err, True)
+    big2, _ = l2_case(qemu, ff, tmp, 'too-large-again', 'ak3918ev300',
+                      small, 63)
+    byp, err_b = l2_case(qemu, ff, tmp, 'bypassed', 'ak3918ev300', small,
+                         63, bypass=True)
+    check('not when the L2 is bypassed', 'L2 prefetch window' in err_b,
+          False)
+    ev300, _ = l2_case(qemu, ff, tmp, 'ev300', 'ak3918ev300', [], 63)
+    if fit is None:
+        print('  SKIP: no ffmpeg to decode')
+    else:
+        check('window that fits: P luma PSNR %.1f dB (>= 30), macroblocks '
+              'within 3 (worst %d)' % fit, fit[0] >= 30 and fit[1] <= 3, True)
+        check('window larger than the L2: the P picture has corrupt '
+              'macroblocks (PSNR %.1f dB, worst %d, > 20)' % big,
+              big[0] < 30 and big[1] > 20, True)
+        check('and the same corruption every time (deterministic)',
+              big2, big)
+        check('bypassed: as if it fitted (PSNR %.1f dB, worst %d)' % byp,
+              byp[0] >= 30 and byp[1] <= 3, True)
+        check('the EV300\'s own L2 (0x50000) holds that window (PSNR '
+              '%.1f dB, worst %d)' % ev300,
+              ev300[0] >= 30 and ev300[1] <= 3, True)
+    for machine, want in (('ak3918ev330', 0xC0FC73FC),
+                          ('ak3918ev300', 0x20220825)):
+        qt = avpu.QTest(qemu, machine)
+        try:
+            check('%s: ID3 at 0x2002800C reads 0x%08X' % (machine, want),
+                  qt.readl(R + 0x0C), want)
+        finally:
+            qt.close()
+
+
 def faults(qemu):
     """drop-irqs and the video reset: what OpenIPC's uio_vcodec does when
     a picture never reports back (AKUIO_UNBLOCK_CHANNEL, then a reset of
@@ -424,6 +527,7 @@ def main():
         finally:
             qt.close()
         faults(args.qemu)
+        l2(args.qemu, ff, tmp)
     finally:
         if not args.keep:
             shutil.rmtree(tmp, ignore_errors=True)
