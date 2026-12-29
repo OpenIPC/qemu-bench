@@ -475,3 +475,33 @@ and initialises it, then plays AO 0 at 8 kHz (the codec) and AO 1 at
   for later and optional.
 - **The focus of driver debugging:** kernel-side sensor control or
   user-side 3A tuning. It decides whether step 2 or step 5 comes next.
+
+## Clock gates
+
+On silicon a block whose CRG clock gate is off does not answer: depending on
+the block, a read returns 0 or never completes, and then the CPU hangs without
+an oops. Linux turns off every running clock that no driver claimed
+(`clk_disable_unused()`), and the vendor modules do not claim theirs. That
+hung hi3516ev300_neo on cameras while the same image booted here
+(OpenIPC/firmware#3399), for three reasons:
+
+- the CRG was a register file, a gate bit had no effect on its block;
+- the gates of the crypto blocks and the OTP started off, unlike after U-Boot,
+  so Linux had nothing to turn off;
+- no job ran that image's module loader. Without `mem=` on the command line
+  the machine adds `mem=32M`, the media memory can not be reserved, and the
+  loader fails before it reaches the module that hangs.
+
+`HisiSoCConfig.clk_gates` lists `{CRG offset, bit, block, behaviour}` and
+`crg_defaults` what U-Boot leaves. An access to a gated block is reported once
+per turn-off on stderr (`hisi-crg: read of otp at 0x100a0028 with its clock
+off ...`) and then does what the entry says. `-M <machine>,clock-gating=`
+picks `silicon` (default), `warn` (report, then serve the access) or `off`.
+
+Only hi3516ev300 has a table, measured on a camera. To add a SoC, read its CRG
+in U-Boot (`md.l 0x12010000 0x90`), then boot the kernel with `init=/bin/sh`
+and read each block with its gate cleared and set (`devmem`). An entry without
+`.measured` only warns.
+
+- `qemu/tests/test-hisi-clock-gates.py`: the registers and the stall.
+- `qemu-boot/test-hisi-neo-modules.py`: `load_hisilicon` of a neo image.

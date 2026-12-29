@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Load the vendor modules of an OpenIPC neo image, as the camera does.
+
+hi3516ev300_neo hung in load_hisilicon on every camera while CI stayed green
+(OpenIPC/firmware#3399): no job ran that image's module loader, and the CRG
+here had no clock gates to turn off.  This boots the release kernel with its
+SquashFS as a RAM disk and runs load_hisilicon as PID 1's only work, after
+Linux has turned off the clocks nobody claimed.
+
+PASS needs, all of them:
+  - load_hisilicon comes back (a CPU stalled on a gated block does not);
+  - every module the loader left in /proc/modules is counted, --min-modules;
+  - no oops, and no "something wrong" from the loader;
+  - QEMU reported no access to a block whose clock is off.
+
+A SoC whose neo image ships no load_hisilicon has nothing to load: with
+--no-loader the test only checks that this is still so, and that it boots.
+
+    test-hisi-neo-modules.py --soc hi3516ev300 [--machine M] [--mem 128M]
+        [--kernel F --rootfs F] [--append ARGS] [--log F]
+
+--kernel/--rootfs default to qemu-boot/uImage.<soc> and rootfs.squashfs.<soc>
+(VARIANT=neo bash qemu-boot/fetch-openipc-lite.sh <soc> qemu-boot).
+"""
+import argparse, os, re, subprocess, sys, tempfile, time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+SCRIPT = ('export PATH=/sbin:/usr/sbin:/bin:/usr/bin; mount -t proc p /proc; '
+          'mount -t sysfs s /sys; mount -t devtmpfs d /dev; '
+          'mount -t tmpfs t /tmp; if [ -x /usr/bin/load_hisilicon ]; then '
+          'echo NEO-LOAD; load_hisilicon -i; echo NEO-RC=$?; '
+          'else echo NEO-NOLOADER; fi; '
+          'echo NEO-MODULES=$(grep -c ^open_ /proc/modules); sleep 3; '
+          'echo NEO-END; sleep 999')
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument('--soc', required=True)
+    ap.add_argument('--machine')
+    ap.add_argument('--qemu', default=os.path.join(
+        HERE, '../qemu-src/build/qemu-system-arm'))
+    ap.add_argument('--kernel')
+    ap.add_argument('--rootfs')
+    ap.add_argument('--mem', default='128M', help='-m')
+    ap.add_argument('--append', default='mem=128M mmz_allocator=cma '
+                    'mmz=anonymous,0,0x42000000,96M')
+    ap.add_argument('--min-modules', type=int, default=20)
+    ap.add_argument('--no-loader', action='store_true')
+    ap.add_argument('--timeout', type=float, default=120)
+    ap.add_argument('--log')
+    a = ap.parse_args()
+    kernel = a.kernel or os.path.join(HERE, 'uImage.' + a.soc)
+    rootfs = a.rootfs or os.path.join(HERE, 'rootfs.squashfs.' + a.soc)
+    log = a.log or tempfile.mkstemp(suffix='.log')[1]
+    open(log, 'w').close()
+
+    p = subprocess.Popen(
+        [a.qemu, '-M', a.machine or a.soc, '-m', a.mem, '-display', 'none',
+         '-monitor', 'none', '-serial', 'file:' + log, '-nic', 'user',
+         '-kernel', kernel, '-initrd', rootfs, '-append',
+         'console=ttyAMA0,115200 panic=20 root=/dev/ram0 rootfstype=squashfs '
+         'ignore_loglevel %s init=/bin/sh -- -c "%s"' % (a.append, SCRIPT)],
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True)
+    start = time.time()
+    text = ''
+    while time.time() - start < a.timeout and p.poll() is None:
+        time.sleep(0.5)
+        text = open(log, errors='replace').read()
+        if re.search(r'^NEO-END', text, re.M) or 'Kernel panic' in text:
+            break
+    took = time.time() - start
+    p.kill()
+    err = p.communicate()[1]
+
+    bad = []
+    gated = [l.split('warning: ')[-1] for l in err.splitlines()
+             if 'with its clock off' in l]
+    bad += gated
+    m = re.search(r'^NEO-MODULES=(\d+)', text, re.M)
+    loaded = int(m[1]) if m else 0
+    if re.search(r'Kernel panic|Internal error|Unable to handle', text):
+        bad.append('the kernel crashed')
+    if not re.search(r'^NEO-END', text, re.M):
+        where = 'in load_hisilicon' if re.search(r'^NEO-LOAD', text, re.M) \
+            else 'before the test script'
+        bad.append('hung %s; last console line: %s' % (
+            where, (text.strip().splitlines() or ['(none)'])[-1]))
+    elif a.no_loader:
+        if not re.search(r'^NEO-NOLOADER', text, re.M):
+            bad.append('the image has a load_hisilicon now: drop --no-loader')
+    elif loaded < a.min_modules:
+        bad.append('%d vendor modules loaded, %d expected'
+                   % (loaded, a.min_modules))
+    if 'something wrong' in text:
+        bad.append('load_hisilicon reported an error')
+    print('%s: %s, %d vendor modules, %.0f s, log %s'
+          % (a.soc, 'FAIL' if bad else 'PASS', loaded, took, log))
+    for b in bad:
+        print('  - ' + b)
+    if err and not gated and bad:
+        print('  qemu: ' + err.strip()[-400:])
+    return 1 if bad else 0
+
+
+if __name__ == '__main__':
+    sys.exit(main())

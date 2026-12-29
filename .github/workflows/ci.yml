@@ -328,6 +328,12 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-pwm.py']
         run: python3 qemu/tests/test-hisi-pwm.py
 
+      # A block whose CRG clock gate is off stalls the CPU or reads 0, as
+      # measured on a Hi3516EV300 (OpenIPC/firmware#3399)
+      - name: HiSilicon clock gates (hisi-crg)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-clock-gates.py']
+        run: python3 qemu/tests/test-hisi-clock-gates.py
+
       # The Hi3536CV100 / DV100 and Hi3520DV200 display: a 720p60
       # channel's console, the mixer's background, ARGB1555 / ARGB8888
       # graphics and an SP420 video layer through screendump, the vsync
@@ -1800,6 +1806,73 @@ jobs:
           name: vtund-${{ matrix.soc }}-logs
           path: ${{ runner.temp }}/vtund-${{ matrix.soc }}
 
+  # The HiSilicon neo images' own module loader, after Linux has turned off the
+  # clocks nobody claimed: hi3516ev300_neo hung there on every camera while CI
+  # was green (OpenIPC/firmware#3399).  The images without a load_hisilicon
+  # only boot, until they get one.  hi3516av200_neo is left out: its hi_osal.ko
+  # does not match its kernel, so nothing loads there.
+  # It reports without blocking for now: the images come from the firmware
+  # nightly, so a change here is not what breaks them.
+  neo-modules:
+    name: neo modules ${{ matrix.soc }}
+    needs: [select, build]
+    if: fromJSON(needs.select.outputs.jobs)['neo-modules']
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - soc: hi3516ev300
+            args: --min-modules 30
+          - soc: hi3516av300
+            args: >-
+              --mem 1G --min-modules 30 --timeout 300 --append
+              "mem=1024M mmz_allocator=cma mmz=anonymous,0,0x90000000,512M"
+          - soc: hi3516cv100
+            args: --no-loader --mem 64M --append mem=32M
+          - soc: hi3516cv200
+            args: --no-loader --mem 64M --append mem=32M
+          - soc: hi3516cv300
+            args: --no-loader --append mem=64M
+          - soc: hi3516av100
+            args: --no-loader --mem 256M --append mem=32M
+          - soc: hi3520dv200
+            args: --no-loader --mem 256M --append mem=256M
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install runtime dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
+
+      - name: Download QEMU binary
+        uses: actions/download-artifact@v4
+        with:
+          name: qemu-arm
+          path: qemu-src/build/
+
+      - name: Make QEMU executable
+        run: chmod +x qemu-src/build/qemu-system-arm
+
+      - name: Download OpenIPC neo firmware
+        run: VARIANT=neo bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
+
+      - name: Load the vendor modules
+        timeout-minutes: 8
+        run: |
+          python3 qemu-boot/test-hisi-neo-modules.py --soc ${{ matrix.soc }} \
+            --timeout 240 --log "$RUNNER_TEMP/neo-modules.log" ${{ matrix.args }}
+
+      - name: Upload log
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: neo-modules-${{ matrix.soc }}-log
+          path: ${{ runner.temp }}/neo-modules.log
+
   # USB Wi-Fi on the Xiongmai releases, brought up as a camera does it: the
   # env names the profile and the network, S40network loads the driver and
   # joins (qemu-boot/test-xm-usb-wifi.sh).  xm530v200 runs its own profile
@@ -2779,6 +2852,7 @@ jobs:
       - boot-hi3516cv610
       - boot-hi3516ev300-nand
       - vtund-neo
+      - neo-modules
     if: always()
     runs-on: ubuntu-24.04
     timeout-minutes: 5

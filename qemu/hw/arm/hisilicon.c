@@ -1923,17 +1923,35 @@ static const HisiSoCConfig hi3516ev300_soc = {
     .gzip_base          = 0x11310000,
 
     /*
-     * CRG register defaults — mimic what U-Boot sets before booting Linux.
-     * Register map from drivers/clk/hisilicon/clk-hi3516ev300.c.
+     * CRG registers as U-Boot 2016.11 leaves them, read with md.l on a
+     * Hi3516EV300 camera (SPI NOR, IMX335).  The gates that are on matter as
+     * much as the ones that are off: Linux only turns off a clock that it
+     * finds running.
      */
-    .num_crg_defaults   = 4,
+    .num_crg_defaults   = 9,
     .crg_defaults       = {
-        { 0x144, (1 << 1) },            /* FMC clock enable */
-        { 0x16c, (1 << 1) },            /* ETH clock enable (resets deasserted=0) */
-        { 0x1b8, (1 << 0) | (1 << 1) | (1 << 2)
-               | (1 << 11) | (1 << 12) | (1 << 13) },
-                                         /* UART0/1/2 + I2C0/1/2 clock enable */
-        { 0x1bc, (1 << 12) | (1 << 13) },/* SPI0/1 clock enable */
+        { 0x000, 0x12000000 },          /* APLL */
+        { 0x004, 0x0100104b },
+        { 0x018, 0x14000000 },          /* VPLL */
+        { 0x01c, 0x01001063 },
+        { 0x144, 0x0000000a },          /* FMC clock on */
+        { 0x16c, 0x00000006 },          /* ETH clocks on, resets released */
+        { 0x1a0, 0x0000002a },          /* KLAD, TRNG, RSA clocks on */
+        { 0x1b8, 0x00000001 },          /* UART0 clock on */
+        { 0x1bc, 0x00000002 },          /* OTP clock on */
+    },
+    /*
+     * Measured on the same camera with devmem, gate off and on.  RSA and
+     * KLAD read 0 either way at their first register, so what is known of
+     * them is only that they do not hang.  A TRNG gated while it runs
+     * repeats its last word there; here it reads 0, as one that never ran.
+     */
+    .clk_gates          = {
+        { "otp",    0x1bc, 1, HISI_GATED_STALL,     true, 0x100a0000, 0x1000 },
+        { "klad",   0x1a0, 1, HISI_GATED_READ_ZERO, true, 0x10060000, 0x1000 },
+        { "trng",   0x1a0, 3, HISI_GATED_READ_ZERO, true, 0x10080000, 0x1000 },
+        { "rsa",    0x1a0, 5, HISI_GATED_READ_ZERO, true, 0x10070000, 0x1000 },
+        { "spacc",  0x1a0, 9, HISI_GATED_READ_ZERO, true, 0x10050000, 0x1000 },
     },
 
     /* Match real EV300 silicon — vendor open_vi.ko / open_vpss.ko /
@@ -5389,6 +5407,7 @@ typedef struct {
     char *flash_file;
     char *codec;
     char *gpio_high;    /* "BANK:MASK[,BANK:MASK...]": board straps */
+    char *clock_gating; /* "silicon" (default), "warn" or "off" */
 } HisiMachineState;
 
 /*
@@ -5721,6 +5740,20 @@ typedef struct HisiCpuRelease {
     ARMCPU *cpu;
     bool kernel_boot;
 } HisiCpuRelease;
+
+/*
+ * A load from a block whose clock is off can wait for ever for the bus.
+ * The core takes no interrupt while it does, so it is switched off, not
+ * halted: only a machine reset (on a camera, the watchdog or the power
+ * supply) brings it back.
+ */
+static void hisilicon_bus_stall(void)
+{
+    if (current_cpu) {
+        arm_set_cpu_off(arm_cpu_mp_affinity(ARM_CPU(current_cpu)));
+        cpu_exit(current_cpu);
+    }
+}
 
 static void hisilicon_cpu1_reset(void *opaque, int n, int level)
 {
@@ -7158,6 +7191,18 @@ static void hisilicon_common_init(MachineState *machine,
             }
         }
 
+        const char *gating = ((HisiMachineState *)machine)->clock_gating;
+
+        if (g_strcmp0(gating, "off")) {
+            for (n = 0; n < ARRAY_SIZE(c->clk_gates) && c->clk_gates[n].base;
+                 n++) {
+                hisi_crg_add_clk_gate(crg, &c->clk_gates[n],
+                                      !c->clk_gates[n].measured ||
+                                      !g_strcmp0(gating, "warn"),
+                                      hisilicon_bus_stall);
+            }
+        }
+
         /* Pre-enable clocks (mimics U-Boot init before kernel boot) */
         for (n = 0; n < c->num_crg_defaults; n++) {
             address_space_stl(&address_space_memory,
@@ -8374,6 +8419,26 @@ static void hisi_machine_set_gpio_high(Object *obj, const char *value,
     s->gpio_high = g_strdup(value);
 }
 
+static char *hisi_machine_get_clock_gating(Object *obj, Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    return g_strdup(s->clock_gating ? s->clock_gating : "silicon");
+}
+
+static void hisi_machine_set_clock_gating(Object *obj, const char *value,
+                                          Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+
+    if (strcmp(value, "silicon") && strcmp(value, "warn") &&
+        strcmp(value, "off")) {
+        error_setg(errp, "clock-gating must be silicon, warn or off");
+        return;
+    }
+    g_free(s->clock_gating);
+    s->clock_gating = g_strdup(value);
+}
+
 static char *hisi_machine_get_flash_file(Object *obj, Error **errp)
 {
     HisiMachineState *s = (HisiMachineState *)obj;
@@ -8430,6 +8495,13 @@ static void hisi_machine_set_flash_file(Object *obj, const char *value,
         object_class_property_set_description(oc, "gpio-high",       \
             "GPIO inputs strapped high, BANK:MASK[,BANK:MASK...] "   \
             "(board-ID pins; added to the SoC's pull-ups)");         \
+        object_class_property_add_str(oc, "clock-gating",            \
+            hisi_machine_get_clock_gating,                           \
+            hisi_machine_set_clock_gating);                          \
+        object_class_property_set_description(oc, "clock-gating",    \
+            "Access to a block whose CRG clock gate is off: "        \
+            "silicon (default) hangs or reads 0 as measured, "       \
+            "warn reports it and serves it, off ignores gates");     \
         if (config.max_cpus > 0) {                                   \
             mc->max_cpus = config.max_cpus;                          \
         }                                                            \
