@@ -25,7 +25,34 @@
 #define HISI_MAX_SDHCI    3
 #define HISI_MAX_I2C      8
 #define HISI_MAX_REGBANKS 20
-#define HISI_MAX_CRG_DEFAULTS 8
+#define HISI_MAX_CRG_DEFAULTS 16
+#define HISI_MAX_CLK_GATES    8
+
+/* What an access to a block does on silicon while its clock gate is off */
+typedef enum {
+    HISI_GATED_READ_ZERO,   /* reads 0, drops writes */
+    HISI_GATED_STALL,       /* the bus never answers: the CPU hangs for good */
+} HisiGatedAccess;
+
+/*
+ * A CRG clock-gate bit and the block behind it.  .measured says that
+ * .access was observed on a real chip; an entry without it only warns, so a
+ * guess can not fail a guest that silicon would run.
+ */
+typedef struct {
+    const char     *name;
+    uint32_t        crg_offset;
+    uint8_t         bit;            /* 1 = clock on */
+    HisiGatedAccess access;
+    bool            measured;
+    hwaddr          base;           /* 0 ends the list */
+    uint32_t        size;
+} HisiClkGate;
+
+/* hisi-crg.c: call on the realized CRG, before its registers are seeded.
+ * With @warn_only an access is reported and then served as if clocked. */
+void hisi_crg_add_clk_gate(DeviceState *crg, const HisiClkGate *gate,
+                           bool warn_only, void (*stall)(void));
 #define HISI_MAX_REG_PRESETS 8
 #define HISI_MAX_GPIO_EXTRAS 4
 
@@ -564,6 +591,8 @@ typedef struct HisiSoCConfig {
     /* CRG register defaults (mimics U-Boot clock init before kernel boot) */
     int             num_crg_defaults;
     struct { uint32_t offset; uint32_t value; } crg_defaults[HISI_MAX_CRG_DEFAULTS];
+    /* Blocks that stop answering when Linux turns their clock off */
+    HisiClkGate     clk_gates[HISI_MAX_CLK_GATES];
     /* Words stored into register banks once they exist: status a vendor
      * driver polls that nothing models (0 address ends the list) */
     struct { hwaddr addr; uint32_t value; } reg_presets[HISI_MAX_REG_PRESETS];
