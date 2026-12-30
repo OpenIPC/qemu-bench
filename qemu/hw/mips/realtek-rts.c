@@ -280,7 +280,7 @@ static void rts3903_load_kernel(RtsMachineState *rms)
         if (machine->initrd_filename) {
             int64_t isize = get_image_size(machine->initrd_filename, NULL);
             if (isize > 0) {
-                hwaddr initrd_offset = ROUND_UP(machine->ram_size - (hwaddr)isize - 128 * KiB, INITRD_PAGE_SIZE);
+                hwaddr initrd_offset = ROUND_UP(machine->ram_size - (hwaddr)isize - 128 * KiB, (4 * KiB));
                 ssize_t initrd_size = load_image_targphys(machine->initrd_filename, initrd_offset,
                                                           machine->ram_size - initrd_offset, NULL);
                 if (initrd_size > 0) {
