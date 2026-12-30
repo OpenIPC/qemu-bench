@@ -196,6 +196,15 @@ grep -a 'not found in modules.dep' "$C" | sort -u | sed 's/^/    /' || true
 grep -aq 'QEMU-WIFI: done' "$C" && pass "the report ran" || bad "no report"
 grep -aq "QEMU-WIFI: usb $USBID" "$C" && pass "the dongle enumerated" ||
     bad "no $USBID on the USB bus"
+if [ "$MACHINE" != xm550 ]; then
+    # the firmware falls back to the vendor's modules when an open one does
+    # not load, and the Wi-Fi works with either
+    P=; [ "$USB" = open ] && P=open_
+    for m in dwc2 xm_usb0; do
+        grep -aq "QEMU-WIFI: lsmod $P$m " "$C" && pass "$P$m is loaded" ||
+            bad "$P$m is not loaded"
+    done
+fi
 if [ -n "$WLANDEV" ]; then
     grep -aq 'EAPOL message 4 ok' "$WORK/qemu.log" &&
         pass "access point: WPA2 handshake completed" ||
