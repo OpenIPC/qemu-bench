@@ -246,9 +246,11 @@ esac
 # (OpenIPC/majestic#417). Asked for H.265 on the EV200, majestic puts the
 # saved value back to its default and streams H.264.
 # The second stream's automatic size: the EV200's sub channel is 640 wide, so
-# its 16:9 frame is 640x360 there; elsewhere 800x448 (OpenIPC/majestic#424)
+# its 16:9 frame is 640x360 there (OpenIPC/majestic#424), and the AV100's is
+# capped there too, or the JPEG encoder does not fit beside it
+# (OpenIPC/majestic#525); elsewhere 800x448
 case $SOC in
-ev200) SUB_AUTO=640x360 ;;
+ev200|av100) SUB_AUTO=640x360 ;;
 *) SUB_AUTO=800x448 ;;
 esac
 case $SOC in
@@ -1415,14 +1417,15 @@ g_snapshot() {
     [ "$got" = 2560x1440 ] || { echo "    (/image.jpg: ${got:-not a JPEG})"; return 1; }
 }
 # The second stream turned on (OpenIPC/majestic#525): the oQo ICF001's
-# reserved memory (35 MB) holds the main stream's encoder, the sub stream's
-# and the JPEG encoder's only if the JPEG's stream buffer is sized for a
-# picture -- the kernel's encoder makes it 256 bytes a kbps of the target
-# bitrate it is opened with, and at the main stream's 6720 kbps (1.7 MB) the
-# third encoder does not fit, on the camera as here
+# reserved memory (35 MiB) holds the main stream's encoder, the sub stream's
+# and the JPEG encoder's only with the sub at 640x360 and the JPEG's stream
+# buffer sized for a picture -- the kernel's encoder makes it 256 bytes a kbps
+# of the target bitrate it is opened with, and at the main stream's 6720 kbps
+# (1.7 MB), or with the sub at 800x448, the third encoder does not fit, on
+# the camera as here
 g_venc3() {         # the kernel's encoder has main, sub and JPEG open
     gsh 'cat /proc/venc/stat' > "$WORK/venc.stat" || return 1
-    grep -qE '^[0-9]+ +800 +448 .* H264 ' "$WORK/venc.stat" &&
+    grep -qE '^[0-9]+ +640 +360 .* H264 ' "$WORK/venc.stat" &&
         grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" ||
         { echo "    (/proc/venc/stat: $(grep -E '^[0-9]+ ' "$WORK/venc.stat" | awk '{print $2"x"$3, $6}' | tr '\n' ' '))"; return 1; }
 }
