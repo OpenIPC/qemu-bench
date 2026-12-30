@@ -314,6 +314,19 @@ Run it uniprocessor.
 which tells parts with one chip ID apart: `sensor-id=9b3a/00` (SC2336P /
 SC2337P).
 
+`sensor-dvp=on` wires the second sensor (0x32) of `xm530v200` to the DVP input,
+as on the X2-WQ2 and some X6C-WEQ, instead of a MIPI one. While that sensor
+streams in a DVP mode, pads 224-227, 232-235 and 237 read as GPIO inputs change
+at random. OpenIPC's libxmv200 tells the two kinds of lens apart by that. Two
+SC2331, one on each input:
+
+```sh
+qemu-system-arm -M xm530v200,flash-file=dump.bin,sensor-id=cb5c,sensor-dvp=on -m 128M ...
+```
+
+Only the pads differ: the picture is the same either way, and a board does not
+hang when the wrong input is chosen, as a real one can.
+
 ### Register write log (XM_REGTRACE)
 
 `XM_REGTRACE=<file>` in qemu's environment appends one line per guest
