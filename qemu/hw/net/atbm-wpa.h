@@ -138,6 +138,14 @@ size_t atbm_wpa_trailer(AtbmWpa *w, bool group, const uint8_t *da,
 /* WSM_ADD_KEY's body: the driver installs the handshake's keys */
 void atbm_wpa_add_key(AtbmWpa *w, const uint8_t *b, size_t n);
 
+/*
+ * CCMP over an MPDU f of n bytes (no FCS), its header hl bytes, then the
+ * 8-byte CCMP header (whose PN is used), the body, the 8-byte MIC last:
+ * encrypt the body and write the MIC, or decrypt it and check the MIC.
+ */
+bool atbm_ccmp(const uint8_t tk[16], uint8_t *f, size_t hl, size_t n,
+               bool encrypt);
+
 /* known-answer tests of the key derivation and the ciphers, for a
  * "selftest" property */
 bool atbm_wpa_selftest(void);
