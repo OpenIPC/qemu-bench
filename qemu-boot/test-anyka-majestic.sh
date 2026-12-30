@@ -63,6 +63,17 @@
 #     S95majestic stop and start give a new one;
 #   - AV100: day and night as above, through the guest, and the vendor AE's
 #     AvgLumi (/proc/umap/isp0) following the light;
+#   - AV100, the oQo ICF001's Wi-Fi (OpenIPC/majestic#525): its RTL8733BU
+#     (rtl8733bu-wifi) behind the GPIO 98 rail (usb-power-gpio=98) on the
+#     USB host, an access point with WPA2-PSK behind it.  As on the camera:
+#     the first boot's customizer sets wlandev, S40network raises the rail
+#     and loads 8733bu, which enumerates the dongle; wlanssid / wlanpass are
+#     set with fw_setenv and wlan0 joins and takes a DHCP lease.  The
+#     stream checks wait for S97qrscan's minute of QR scanning after boot
+#     (wlandev starts it) to end, with no OOM; after the power cycle with
+#     the sub stream saved wlan0 joins again at boot, and the memory left
+#     once that minute is over is reported (MemAvailable; the camera read
+#     ~3.5 MB, measured another way: docs/anyka.md);
 #   - an infrared night is grey: /night/on takes /image.jpg's saturation to
 #     0 (the tuning's night style), /night/off brings it back, and both
 #     streams survive the switches (OpenIPC/majestic#423), and image.mirror
@@ -201,6 +212,12 @@ av100) CHIP=ak3918av100; REPO=OpenIPC/builder
        # a USB Wi-Fi dongle), so the checks reach majestic from inside the
        # guest, through a shell on UART 2 (gsh below), not over the network.
        SENSORS=${SENSORS:-mis4001@0x30:23}
+       # its radio: an RTL8733BU on the USB host, its 3.3 V on GPIO 98
+       # (/etc/wireless/usb's rtl8733bu-oqo-icf001 raises it), joined to
+       # the model's WPA2-PSK access point
+       WIFI_PSK=openipc-twin
+       WIFI_ARGS="-netdev user,id=wl -device rtl8733bu-wifi,netdev=wl,port=1,ssid=OpenIPC,psk=$WIFI_PSK"
+       USB_POWER=98
        NONET=1 ;;
 ev330) CHIP=ak3918ev330; REPO=OpenIPC/firmware
        ASSET=openipc.ak3918ev330-nor-lite-split.tgz
@@ -422,12 +439,12 @@ QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
-"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSORS:+,sensors=$SENSORS}${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}" -display none \
+"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSORS:+,sensors=$SENSORS}${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}${USB_POWER:+,usb-power-gpio=$USB_POWER}" -display none \
     -serial file:"$CON" ${NONET:+-serial null -serial unix:"$QMPDIR/gsh.sock",server=on,wait=off} -monitor none \
     -qmp unix:"$QMP",server=on,wait=off \
     -global ak-adda.dac-sink="$WORK/dac.raw" \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
-    </dev/null 2>"$WORK/qemu.err" &
+    ${WIFI_ARGS:-} </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
 trap 'kill $QPID 2>/dev/null; rm -f "$QMP" "$QMPDIR/gsh.sock"; rmdir "$QMPDIR" 2>/dev/null' EXIT
 DEADLINE=$((SECONDS + TIMEOUT))
@@ -1382,8 +1399,13 @@ g_main_decodes() {
 g_frame() {
     gsh 'curl -s -m 4 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/video.mp4; true' >/dev/null &&
         gfetch /tmp/gsh.bin "$WORK/frame.mp4" || return 1
-    ffmpeg -nostdin -v error -y -sseof -0.5 -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1" 2>/dev/null ||
-        ffmpeg -nostdin -v error -y -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1"
+    # the last half second may hold no picture (a busy guest: S97qrscan
+    # decodes snapshots for a minute after boot), and ffmpeg then writes
+    # nothing and still exits 0: the first picture is as good
+    rm -f "$1"
+    ffmpeg -nostdin -v error -y -sseof -0.5 -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1" 2>/dev/null
+    [ -s "$1" ] || ffmpeg -nostdin -v error -y -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1"
+    [ -s "$1" ] || { echo "    (no picture in four seconds of /video.mp4)"; return 1; }
 }
 g_snapshot() {
     local got
@@ -1465,6 +1487,58 @@ g_snapshot_sub() {
     g_snapshot || return 1
     ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
         { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
+}
+# The oQo ICF001's Wi-Fi, set up as on the camera.  The first boot's
+# customizer has set wlandev, S40network has raised GPIO 98 and loaded
+# 8733bu, and the dongle enumerated after the rail came up; the network is
+# then given with fw_setenv, as the WebUI and the QR onboarding do, and
+# wlan0 brought up again with it.
+g_wifi_join() {
+    gsh 'fw_printenv -n wlandev; cat /sys/class/gpio/gpio98/value; dmesg | grep -c "idVendor=0bda, idProduct=b733"; ls /sys/class/net' > "$WORK/wifi.out" || return 1
+    [ "$(sed -n 1p "$WORK/wifi.out")" = rtl8733bu-oqo-icf001 ] &&
+        [ "$(sed -n 2p "$WORK/wifi.out")" = 1 ] &&
+        [ "$(sed -n 3p "$WORK/wifi.out")" = 1 ] &&
+        grep -qx wlan0 "$WORK/wifi.out" ||
+        { echo "    (wlandev, GPIO 98, the dongle's enumerations, the interfaces: $(tr '\n' ' ' < "$WORK/wifi.out"))"; return 1; }
+    GSH_TIMEOUT=60 gsh "fw_setenv wlanssid OpenIPC && fw_setenv wlanpass $WIFI_PSK && ifdown -f wlan0; ifup -f wlan0" > "$WORK/ifup.out" 2>&1 || true
+    g_wifi_up 60
+}
+# g_wifi_up SECONDS: wlan0 associated (iwgetid) and with a lease, in time
+g_wifi_up() {
+    local t got=
+    for t in $(seq "$1"); do
+        got=$(gsh 'ip -4 addr show wlan0 | grep -o "inet [0-9.]*"; iwgetid -r wlan0' | tr '\n' ' ')
+        case $got in "inet 10.0.2."*" OpenIPC ") return 0 ;; esac
+        sleep 1
+    done
+    echo "    (wlan0: '$got')"
+    return 1
+}
+# S97qrscan (wlandev set) reads /image.jpg for QR codes for about a minute
+# after boot, holding a 2560x1440 picture (3.7 MB): with the radio's share
+# of memory gone, majestic's live backlog is squeezed meanwhile ("Live
+# backlog under pressure", frames held back from /video.mp4), as on the
+# camera. The window's end, with no OOM in it (OpenIPC/majestic#525: the
+# camera's kernel killed qrscan there with the sub stream on).
+g_qrscan_done() {
+    local t
+    for t in $(seq 300); do
+        gsh 'ps | grep -v grep | grep -q qrscan.sh' >/dev/null || break
+        sleep 1
+    done
+    gsh "logread | grep -o 'qrscan: .*' | tail -1; dmesg | grep -i -E 'out of memory|oom-kill' | tail -2" > "$WORK/qr.out" || return 1
+    sed 's/^/    (/; s/$/)/' "$WORK/qr.out"
+    ! grep -qi -E 'out of memory|oom-kill' "$WORK/qr.out" &&
+        ! gsh 'ps | grep -v grep | grep -q qrscan.sh' >/dev/null
+}
+# after the power cycle with the sub stream saved: the camera's boot, Wi-Fi
+# joined from the saved network, majestic's three encoders, the QR scan's
+# window over; the memory that leaves
+g_wifi_memory() {
+    g_wifi_up 120 || return 1
+    g_qrscan_done || return 1
+    gsh "awk '/MemTotal|MemFree|MemAvailable/{printf \"%s %s kB  \", \$1, \$2}' /proc/meminfo; echo; dmesg | grep -i -E 'oom-kill|Killed process' | tail -3" > "$WORK/mem.out" || return 1
+    sed 's/^/    (/; s/ *$/)/' "$WORK/mem.out"
 }
 # Day and night from the ISP's exposure (OpenIPC/majestic#420) on the AV100:
 # majestic reads its vendor AE state from /proc/umap/isp0, where a digital
@@ -1652,10 +1726,13 @@ check 'boots to the login prompt' waitfor 'login:'
 check 'majestic starts its SDK and the encoder answers' no_sdk_error
 if [ $fail = 0 ] && [ -n "${NONET:-}" ]; then
     check 'the shell on UART 2 answers' gweb_ready
+    check 'Wi-Fi: the rail up, the RTL8733BU enumerated; fw_setenv, and wlan0 joins with a lease' g_wifi_join
+    check "S97qrscan's scan window after boot ends, with no OOM" g_qrscan_done
     check 'main stream decodes (fragmented MP4, 50 pictures)' g_main_decodes
     check '/image.jpg is a 2560x1440 JPEG' g_snapshot
     check 'the overlay: two lines on their plates in the picture, gone when off' g_osd_shown
     check 'the second stream on: it streams, and /image.jpg is still 2560x1440 (#525)' g_snapshot_sub
+    check 'Wi-Fi joined again at boot; the memory left (#525)' g_wifi_memory
     check 'busy scenes: whole JPEGs, and never one cut short' g_snapshot_busy
     check 'the ISP reports its exposure (isp_again on /metrics)' g_reports_exposure
     check 'day under the default light, and AE sees the scene (AvgLumi)' g_day_lit

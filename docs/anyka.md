@@ -81,11 +81,11 @@ appended DTB.
 | `0x20140000` | L2 buffer controller | `ak-l2` |
 | `0x20150000`, `0x20190000`, `0x201A0000` | I2C 0 (1, 2 on EV330; EV300L: I2C 2 at `0x201C0000`, UART 2 at `0x201A0000`) | `ak-i2c` |
 | `0x20170000` | GPIO | `ak-gpio` |
-| `0x20200000` | USB 2.0 OTG (MUSB-style) | `ak-usb`: a MUSB host on the AV130 and EV200 (`hcd-musb`), nothing plugged in elsewhere |
+| `0x20200000` | USB 2.0 OTG (MUSB-style), its DMA at `+0x200` | `ak-usb`: a MUSB host on the AV100, AV130 and EV200 (`hcd-musb`), its DMA through the second L2 controller on the AV100 / AV130; nothing plugged in elsewhere |
 | `0x20300000` | Ethernet: Synopsys GMAC, RMII PHY at MDIO 1 | `xm-dwmac` |
 | `0x21000000` | DDR2 controller | `ak-ddrc` |
 | `0x21100000` | EV300L / AV100: SPI0 (boot NOR), the old SPI0 register set plus `+0x20` RTIM and `+0x24` WORK_MODE | `ak-spi`, `ak-spinor` |
-| `0x201A8000` / `0x58000000` | AV100: second L2 buffer controller / its SRAM (`l2-buffer_1`, interrupt 25; disabled on the single-sensor boards) | unimplemented (reads 0) |
+| `0x201A8000` / `0x58000000` | EV300L / AV100: second L2 buffer controller / its SRAM (`l2-buffer_1`, interrupt 25; its DT node says disabled, and `ak_l2_dual.c` maps it all the same) | `ak-l2` (`index=1`, `/machine/l2-1`) |
 | `0x20400000` / `0x20500000` | AV100: MIPI0 / MIPI1 receiver (the GPIO node's second and third `reg`) | `ak-mipi` storage / unimplemented |
 | `0x21200000`--`0x21500000` | EV300L / AV100: VI/ISP (`0x21200000`), NPU/CNN (`0x21300000`), video encoder (`0x21400000`, interrupt 2), encoder bridge (`0x21500000`) | EV300L: the encoder `ingenic-avpu` (gen 2, `regmode`), the bridge storage; the rest, and the AV100's, the `ak-apb` catch-all (reads 0) |
 | `0x48000000` | L2 memory, 8 KiB, mirrored over 64 KiB | `ak-l2` |
@@ -281,6 +281,104 @@ from flash offset 0x1200 through L2 buffer 0 by DMA.
   `ifconfig usb0 down` within 20 ms of `up` hangs in
   `usbnet_terminate_urbs()` for good; with the fix, 200 up/down cycles
   run clean).
+- **AV100 USB host, and the oQo ICF001's Wi-Fi** (OpenIPC/majestic#525).
+  The AV100 is a MUSB host too (`usb@20200000`, interrupts 18 and 19, as
+  the AV130's), driven by the vendor's prebuilt `ak_hcd.ko` (1.0.43,
+  `ak_otg_hshcd.c`, from `/etc/modules`) over OpenIPC's `usbcore`. Beyond
+  what enumeration needed (the AV130 below), bulk traffic at high speed
+  needed:
+  - **EP0's interrupt is not gated by INTRTXE.** `ak_hcd` clears INTRTXE
+    and never sets bit 0, yet handles EP0 in its interrupt handler. Gated,
+    each stage of a control transfer waited for the root hub's 250 ms
+    status poll -- a setup, a data and a status stage 250 ms apart in
+    virtual time -- which enumeration's 5 s timeouts hide and Realtek's
+    500 ms vendor requests do not: the third read of the chip ID STALLed
+    and the probe gave up.
+  - **The DMA** at `+0x200` (MUSB HSDMA's layout: status at `0x200`, read
+    to clear; per channel CNTL / ADDR / COUNT at `0x204 + 0x10 n`) moves
+    an endpoint FIFO to or from an L2 buffer of the *second* L2 controller,
+    not DDR: `ak_hcd` gives FIFO n channel n - 1 and ADDR `0x70000000 +
+    0x01000000 (n - 1)`, and `ak_l2_alloc_nowait(ADDR_USB_EPn)` a buffer of
+    `l2-buffer_1` (BUFASSIGN1 fields 0..2 for EP1..3, BUFASSIGN2 15..21 for
+    EP4..6), whose L2 DMA moves it on to the URB in DDR. A transfer of 512
+    or more is split: the max-size packets by DMA (DMA request mode 1:
+    TX with AUTOSET and no TX interrupts; RX with AUTOCLEAR and AUTOREQ
+    while RQPKTCOUNT, `0x300 + 4 n`, lasts, and no RX interrupt for a full
+    packet), the short end by CPU through the FIFO. After a short receive
+    the driver waits for the L2 DMA's count (CON's progress fields,
+    `l2_get_dma_trans_len()`) to reach the USB DMA's ADDR, then stops it by
+    writing a count of 0. FIFOs are 512 bytes (EP0 64) at fixed places
+    (`ak_hcd` never writes FIFOADDR), and a packet is what was written to
+    the FIFO, not TXMAXP's worth.
+  - **A packet a device completes later** (USB_RET_ASYNC: usb-storage)
+    reports its own length: the 13-byte CSW was reported as 512 and
+    `ak_hcd` said `USB_PID_IN(OverFlow)`.
+
+  With that, `-device usb-storage` reads and writes 4 MiB through the DMA
+  byte for byte. **GPIO 98** is the 3.3 V switch of the ICF001's Wi-Fi
+  module (`ak3918av100-oqo-icf001.dts`; the rootfs raises it,
+  `/etc/wireless/usb`'s `rtl8733bu-oqo-icf001` arm: `set_gpio 98 1`, then
+  `modprobe 8733bu`). `usb-power-gpio=98` on the machine puts the device
+  on the port behind it: off the bus until the pad is an output driven
+  high (`ak-gpio` reads it low as an input, `input-low-hi`), gone again
+  when it falls, as a dongle whose 3.3 V goes. While it is off DEVCTL
+  shows no line state; before, the port kept the session of a device that
+  had gone, and the hub tried a device that was not there twice (`device
+  descriptor read/64, error -71`) before the rail came up.
+
+  `-device rtl8733bu-wifi,netdev=w,port=1[,ssid=S][,psk=P][,channel=N]
+  [,mac=M][,trace=on]` (`hw/usb/rtl8733bu-wifi.c`) is the module: a
+  Realtek RTL8733BU, `0bda:b733` as the ICF001's (OpenIPC/firmware#3229),
+  for Realtek's own driver (`8733bu.ko`, OpenIPC/realtek-wlan `rtl8733bu`,
+  v5.13.0.1-112, HALMAC 87xx), with the access point of the AltoBeam and
+  MediaTek models behind it (`hw/net/atbm-wpa.c`, open or WPA2-PSK CCMP);
+  `netdev=` bridges its data, so `-netdev user` gives the station DHCP.
+  The chip is its register file over EP0 vendor request 5 and the
+  behaviours the driver waits on (the file's header lists them): chip ID
+  0x16, cut D; off (`REG_CR` 0xEA) until APFM_ONMAC; a 512-byte eFuse
+  behind EFUSE_CTRL packed from a logical map (the MAC at 0x108, RFE type
+  4 and TSSI-offset power mode as devourer's BL-M8733BU2, board option 0:
+  no BT coexistence); the firmware downloaded through the reserved-page
+  queue (QSEL 0x10, 4 KiB chunks: BCN_VALID), the DDMA and checksum, and
+  ready once the MCU runs after it; the MAC hidden report (one antenna,
+  802.11n to 40 MHz); free H2C boxes, LLT init, an empty TX FIFO; the RF's
+  lock bit, the NCTL one-shot of IQK / DPK, the hardware TX counter;
+  the CAM. Frames travel behind 40-byte TX descriptors on bulk OUT 5 / 6 /
+  7 and 24-byte RX descriptors with PHY status on bulk IN 0x84, several to
+  a transfer, a transfer a packet at a time and NAKed while there is
+  nothing; firmware messages (C2H) come the same way, among them the CCX
+  report of a frame sent with SPE_RPT. The access point is heard only on
+  its channel (RF 0x18). Keys: the driver encrypts in software until it
+  has seen a frame the chip decrypted, so the access point decrypts real
+  CCMP (`atbm_ccmp()`, IEEE 802.11-2016 J.6.4's vector in `selftest`); a
+  protected frame is handed up decrypted when the CAM holds its key and
+  SECCFG has RXDEC, otherwise encrypted, and a frame whose descriptor asks
+  the chip to encrypt is encrypted with the CAM's key. Not modelled: the
+  radio, A-MPDU, power save (LPS is acknowledged by nothing; the driver
+  warns), the combo's BT function, 5 GHz.
+
+  On the twin the probe takes about 2000 vendor requests (the eFuse's
+  512 bytes alone are over a thousand; the 122 KB firmware goes down at
+  probe for the hidden report and again when the interface comes up),
+  `wlan0` and `wlan1` (the driver's concurrent interface) appear, and
+  wpa_supplicant (`-D nl80211,wext`)
+  completes the 4-way handshake, the first DHCP frame goes out encrypted
+  by the driver and the rest by the chip, and udhcpc takes a lease from
+  slirp. What it leaves (MemAvailable, the #525 test image, majestic at
+  2560x1440 with the sub stream on, after S97qrscan's minute):
+
+  | | no radio | radio joined |
+  |---|---|---|
+  | the AV100 row's way (majestic from the squashfs) | 9.6 MB | 6.8-7.3 MB |
+  | the camera's way (majestic run from `/tmp`, which keeps its 1.9 MB in tmpfs; S97qrscan off; 3 min up) | 7.8 MB | 5.2 MB, 5.0 MB with an SSH session over Wi-Fi |
+
+  The camera read about 3.5 MB the second way, so some 1.5 MB is still
+  not accounted for. The released `qrscan` peaks at 3.9 MB on a
+  2560x1440 snapshot and leaves 3.0 MB: the twin does not OOM where the
+  camera did. The twin's
+  AV100 also reboots now: its kernel restarts from code it copies to L2
+  memory and runs at `AK_VA_L2MEM`, as the AV130's (below), which the
+  machine maps for every AV100-map part.
 - **EV200 video encoder** (`ak-h8290`): the Hantro 8290 that OpenIPC's
   in-kernel V4L2 mem2mem driver `ak-venc` drives (`8290 encoder at
   /dev/videoN, irq 2`); the register map is the driver's
@@ -876,8 +974,9 @@ blocks it drives are not the AV100's:
     reaches the device;
   - FLUSHFIFO is a strobe.
 
-  The DMA block at `+0x200` is storage, and FIFOs are 64 bytes, so this
-  covers enumeration, not bulk traffic. With a device on the port the
+  The DMA block at `+0x200` moves data through the second L2 controller
+  as on the AV100 (above), but only the AV100 has been run with bulk
+  traffic. With a device on the port the
   machine does not migrate, because the transfer state is not in the
   stream; with the port empty it does. With
   `-device atbm-wifi,pid=0x6162,port=1`, the high-speed ATBM6132 as the
@@ -960,7 +1059,7 @@ latest nightly as released and checks Majestic end to end; CI's
 | `ev200` | OpenIPC/firmware `openipc.ak3918ev200-nor-lite.tgz`, `u-boot-ak3918ev200-nor.bin` | `ak3918ev200` (SC1345, `ak-isp`, `ak-h8290`) | majestic's first frame; 50 pictures of each RTSP stream decode; `/image.jpg` is the main stream's size; no `Cannot start SDK` or stuck encoder; the IR-cut on GPIO 42 (one pad) is majestic's to drive by night mode, and with `--ircut-gpios 42:41` (a bridge) by the pin search too |
 | `ev300` | OpenIPC/builder `ak3918ev300_lite_heimvision-pe3020w-nor-split.tgz`, firmware's `u-boot-ak3918ev300-nor.bin` | `ak3918ev300` (JX-F37, `ak-isp ev300`, `ingenic-avpu anyka`) | the same, and P pictures as clean as I pictures in a scene that scrolls 28 rows a frame (below) |
 | `ev330` | OpenIPC/firmware `openipc.ak3918ev330-nor-lite-split.tgz` and `u-boot-ak3918ev330-nor.bin`, with majestic, its json-c, init script, EULA files and the JX-F37 tuning from the `ev300` image (the generic EV330 image carries none); `--kernel` a build of OpenIPC/linux#932 until the nightly's kernel drives the EV330's ISP table and gives the encoder its ION carve-out | `ak3918ev330` (JX-F37 on GPIO 49 as OpenIPC's generic EV330 board, `ak-isp ev330`, `ingenic-avpu anyka` with the EV330's ID3 and 0x28000 of L2) | as `ev300`, the P-picture check included: a majestic that programs the 0x48000 window (W4C `0x017F`) on this core fails it, one that programs 0x28000 (`0x00D4`) passes; audio is not checked, as the generic EV330 kernel panics in its codec driver at the first capture (its clock driver sets the core PLL to 640 MHz with OD 0, `0x018203A0`, which `ak39_codec_get_asic_pll_clk()` refuses) |
-| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens); the second stream turned on, in place, over a restart of majestic (`S95majestic stop`, until no majestic process is left, zombies included, then `start`) and over a power cycle (QMP `system_reset`): `/proc/venc/stat` has the main, 800x448 sub and MJPEG channels open and `/image.jpg` is still 2560x1440 (OpenIPC/majestic#525: needs the 36 MiB tree above, `--kernel`); busy scenes give whole JPEGs or a refusal, never one cut short, and the quality comes back after them; automatic day and night from the vendor AE's state (`/metrics` `isp_again`, day under the default light, night at `light 1`, day again at `light 100`, `/proc/umap/isp0`'s `AvgLumi` non-zero in light and lower covered); audio: majestic opens the microphone and the speaker at the camera's default 48 kHz, `/audio.pcm` carries the ADC's 1 kHz, `/play_audio`'s 440 Hz reaches the DAC |
+| `av100` | OpenIPC/builder `ak3918av100_lite_oqo-icf001-nor-split.tgz`, firmware's `u-boot-ak3918av100-nor.bin` | `ak3918av100,sensors=mis4001@0x30:23` (the oQo ICF001: MIS5001 answering MIS4001's ID, `ak-isp aspen`, `ingenic-avpu` with the AV100's ID) | majestic's first frame; the main stream decodes (50 pictures of majestic's fragmented MP4); `/image.jpg` is a 2560x1440 JPEG (main stream in HEVC by default, as the camera runs it; in H.264 the JPEG does not fit, see the AV100 encoder above); two OSD lines in opposite corners show on their plates in the main stream's pictures and go when the OSD is off (checked on the stream: the snapshot is the same picture once its JPEG channel opens); the second stream turned on, in place, over a restart of majestic (`S95majestic stop`, until no majestic process is left, zombies included, then `start`) and over a power cycle (QMP `system_reset`): `/proc/venc/stat` has the main, 800x448 sub and MJPEG channels open and `/image.jpg` is still 2560x1440 (OpenIPC/majestic#525: needs the 36 MiB tree above, `--kernel`); busy scenes give whole JPEGs or a refusal, never one cut short, and the quality comes back after them; automatic day and night from the vendor AE's state (`/metrics` `isp_again`, day under the default light, night at `light 1`, day again at `light 100`, `/proc/umap/isp0`'s `AvgLumi` non-zero in light and lower covered); audio: majestic opens the microphone and the speaker at the camera's default 48 kHz, `/audio.pcm` carries the ADC's 1 kHz, `/play_audio`'s 440 Hz reaches the DAC; Wi-Fi (`usb-power-gpio=98`, `-device rtl8733bu-wifi`): the customizer's `wlandev`, GPIO 98 up and the dongle enumerated once, then `fw_setenv wlanssid` / `wlanpass` and `wlan0` associates (`iwgetid`) with a DHCP lease, and again at boot after the power cycle, where the memory left is reported |
 
 The image is written to an 8 MiB NOR at OpenIPC's offsets and boots from its
 own U-Boot. The root changes in four ways only: root's password is set (an
@@ -973,7 +1072,9 @@ try a fix before it ships. The Anyka twins need `-nic user` without
 `restrict=on`, which keeps the forwarded ports' replies from returning.
 
 The oQo ICF001 has no Ethernet: its device tree disables the MAC, and the
-camera is on a USB Wi-Fi dongle the twin does not model. Its image is
+camera is on its USB RTL8733BU, which the row puts on the port
+(`usb-power-gpio=98`, `-device rtl8733bu-wifi`, a WPA2-PSK access point
+whose data goes to its own `-netdev user`). Its image is
 booted as released, with its own kernel (another tree reserves memory
 differently, and the vendor encoder's pools are what is measured), so on
 `av100` the checks reach majestic from inside the guest: the root gets a
@@ -1056,8 +1157,7 @@ EV300L and AV100 the VI at `0x21200000` and the MIPI receiver at
 `0x21400000` is `ingenic-avpu` in register mode; the AV100's second MIPI/CSI
 input, the NPU (`0x21300000`) and the rest of the video pipe (`0x213`--`0x215`)
 are the `ak-apb` catch-all (reads 0). The AV130 keeps the catch-all for its
-VI too. The second L2 buffer (`0x201A8000` / `0x58000000`) is likewise
-unmodelled; the single-sensor boards' device trees disable it.
+VI too.
 
 The third MCI (`mmc2` at `0x201B0000`, interrupt 22, the SDIO Wi-Fi slot) is
 an `ak-mci` with no card. OpenIPC's `ak3918av100-demb` enables it. Before it

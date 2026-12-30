@@ -105,7 +105,9 @@ python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-
                                            # JX-F37 and the AV100's AE / AWB statistics;
                                            # test-ak-allegro.py, the EV300's Allegro
                                            # encoder as libakv drives it, and its L2 window
-                                           # against the core's L2), test-sigmastar.py,
+                                           # against the core's L2; test-ak-rtl8733bu.py,
+                                           # the AV100's USB host, its DMA through the
+                                           # second L2 and the oQo's RTL8733BU), test-sigmastar.py,
                                            # test-ambarella.py,
                                            # test-ingenic.py, test-realtek-rts.py
                                            # (qemu-system-mipsel)
