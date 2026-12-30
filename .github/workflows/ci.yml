@@ -562,6 +562,15 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-anyka.py']
         run: python3 qemu/tests/test-anyka.py
 
+      # The AV100's USB host with the oQo ICF001's RTL8733BU on it, driven
+      # as ak_hcd and Realtek's 8733bu drive them: the GPIO 98 rail, EP0
+      # with its interrupt enable clear, the chip over vendor request 5
+      # (eFuse, power, firmware ready, CAM), bulk OUT and IN through the
+      # USB DMA and the second L2 controller.
+      - name: Anyka AV100 USB host and RTL8733BU (ak-usb, rtl8733bu-wifi)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-ak-rtl8733bu.py']
+        run: python3 qemu/tests/test-ak-rtl8733bu.py
+
       # EV200's Hantro 8290 driven the way OpenIPC's ak-venc driver drives
       # it: IDR / P / IDR / P and a JPEG, decoded with ffmpeg.
       - name: Anyka EV200 video encoder (ak-h8290)
