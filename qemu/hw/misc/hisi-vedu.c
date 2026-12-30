@@ -75,10 +75,12 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "block/thread-pool.h"
 #include "qapi/error.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
 #include "hw/qdev-properties.h"
+#include "qemu/coroutine.h"
 #include "qemu/log.h"
 #include "qemu/units.h"
 #include "qemu/timer.h"
@@ -331,6 +333,7 @@ struct HisiVeduState {
      */
     uint32_t v5_img[2][IMG_WORDS];
     bool v5_queued[2];
+    bool encoding, cancelled;
     uint32_t jimg[V5_JPGE_IMG_BYTES / 4];    /* the running picture's */
     uint32_t v5_jimg[2][V5_JPGE_IMG_BYTES / 4];
     bool v5_jqueued[2];
@@ -1319,8 +1322,32 @@ static void vedu_v5_stats(HisiVeduState *s, bool h265, size_t bytes, int qp,
     vedu_dma_write(base, st, sizeof(st));
 }
 
+/*
+ * A 4K HEVC slice can take most of a sensor period. Coding it in the
+ * timer callback blocks the guest's SYS counter reads and ISP queries.
+ * Only the codec runs in the pool. DMA and IRQs stay in the main loop.
+ */
+typedef struct Dv500Slice {
+    VeduChannel channel;
+    const uint32_t *img;
+    const uint8_t *y, *uv;
+    uint8_t *nal;
+    int w, h, qp;
+    size_t cap, n;
+    bool idr;
+} Dv500Slice;
+
+static int dv500_encode_slice(void *opaque)
+{
+    Dv500Slice *p = opaque;
+
+    p->n = vedu_h265_picture(&p->channel, p->img, &p->idr, &p->qp,
+                             p->y, p->uv, p->w, p->h, p->nal, p->cap);
+    return 0;
+}
+
 /* one picture; returns the raw interrupt bits it ends with */
-static uint32_t vedu_encode(HisiVeduState *s)
+static uint32_t coroutine_mixed_fn vedu_encode(HisiVeduState *s)
 {
     const uint32_t *img = s->img;
     const uint32_t size_reg = s->gen == 5 ? img[V5_IMG_PIC_SIZE / 4]
@@ -1370,7 +1397,38 @@ static uint32_t vedu_encode(HisiVeduState *s)
                    img[IMG_SRC_CMP_HDR / 4] != 0);
 
     nal = g_malloc(cap + 64);
-    if (c->codec == CODEC_H265) {
+    if (s->gen == 5 && s->dv500 && c->codec == CODEC_H265) {
+        Dv500Slice p = {
+            .channel = {
+                .hevc = c->hevc, .no_search = c->no_search,
+                .hevc_ref = g_steal_pointer(&c->hevc_ref),
+                .hevc_spare = g_steal_pointer(&c->hevc_spare),
+            },
+            .img = img, .y = y, .uv = uv, .nal = nal, .cap = cap,
+            .w = mbw * 16, .h = mbh * 16,
+        };
+
+        /* START queues into v5_img while the running image stays latched. */
+        s->encoding = true;
+        thread_pool_submit_co(dv500_encode_slice, &p);
+        s->encoding = false;
+
+        /* JPGE can recycle or move channels while the coroutine sleeps. */
+        for (c = s->chn; c < s->chn + s->nchn; c++) {
+            if (c->ring == base && c->codec == CODEC_H265) {
+                break;
+            }
+        }
+        if (s->cancelled || c == s->chn + s->nchn) {
+            vedu_channel_free(&p.channel);
+            return VEDU_INT_EOP;
+        }
+        c->hevc_ref = p.channel.hevc_ref;
+        c->hevc_spare = p.channel.hevc_spare;
+        n = p.n;
+        idr = p.idr;
+        qp = p.qp;
+    } else if (c->codec == CODEC_H265) {
         n = vedu_h265_picture(c, img, &idr, &qp, y, uv, mbw * 16, mbh * 16,
                               nal, cap);
     } else {
@@ -1437,6 +1495,26 @@ static void g2_vedu_update_irq(HisiVeduState *s)
 
 static void vedu_v5_run(HisiVeduState *s, unsigned k);
 
+static void coroutine_mixed_fn vedu_v5_encode(void *opaque)
+{
+    HisiVeduState *s = opaque;
+    uint32_t raw = vedu_encode(s);
+
+    if (s->cancelled) {
+        /* A reset discarded this picture. Start the first post-reset set. */
+        s->cancelled = false;
+        if (s->v5_queued[s->vset]) {
+            vedu_v5_run(s, s->vset);
+        }
+        return;
+    }
+    s->v5_raw[s->vset] |= raw;
+    if (s->v5_queued[!s->vset]) {
+        vedu_v5_run(s, !s->vset);
+    }
+    vedu_v5_update_irq(s);
+}
+
 static void vedu_done(void *opaque)
 {
     HisiVeduState *s = opaque;
@@ -1460,11 +1538,11 @@ static void vedu_done(void *opaque)
         return;
     }
     if (s->gen == 5) {
-        s->v5_raw[s->vset] |= vedu_encode(s);
-        if (s->v5_queued[!s->vset]) {
-            vedu_v5_run(s, !s->vset);
+        if (s->dv500) {
+            qemu_coroutine_enter(qemu_coroutine_create(vedu_v5_encode, s));
+        } else {
+            vedu_v5_encode(s);
         }
-        vedu_v5_update_irq(s);
         return;
     }
     s->vedu_raw |= vedu_encode(s);
@@ -1549,7 +1627,8 @@ static void g2_vedu_write(HisiVeduState *s, hwaddr offset, uint32_t val)
 
 static uint32_t hisi_vedu_v5_read(HisiVeduState *s, hwaddr offset)
 {
-    const bool busy = timer_pending(s->vedu_timer);
+    const bool busy = timer_pending(s->vedu_timer) ||
+                      (s->encoding && (!s->cancelled || s->v5_queued[s->vset]));
     unsigned k;
 
     if (s->dv500 && offset == 0x3050) {
@@ -1581,6 +1660,7 @@ static uint32_t hisi_vedu_v5_read(HisiVeduState *s, hwaddr offset)
 static void vedu_v5_abandon(HisiVeduState *s)
 {
     timer_del(s->vedu_timer);
+    s->cancelled = s->encoding;
     memset(s->v5_queued, 0, sizeof(s->v5_queued));
     memset(s->v5_raw, 0, sizeof(s->v5_raw));
     s->vset = 0;
@@ -1644,8 +1724,11 @@ static void hisi_vedu_v5_write(HisiVeduState *s, hwaddr offset, uint32_t val)
             } else {
                 vedu_fetch(s, image, s->v5_img[k]);
             }
+            if (s->cancelled && !s->v5_queued[0] && !s->v5_queued[1]) {
+                s->vset = k;
+            }
             s->v5_queued[k] = true;
-            if (!timer_pending(s->vedu_timer)) {
+            if (!s->encoding && !timer_pending(s->vedu_timer)) {
                 vedu_v5_run(s, k);  /* else it follows the running one */
             }
         }
