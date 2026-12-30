@@ -1918,9 +1918,9 @@ jobs:
   # modules.dep left every modprobe in it failing; xm530 on -M xm550 has no
   # driver in the release, so it checks the vendor USB path enumerates.
   # xm535d1 runs its profile as shipped, then on a PHY that never reports
-  # VBUS valid: with the vendor's USB host modules, which survive it, and
-  # with the release's open ones, which do not yet (OpenIPC/firmware#3377).
-  # That row warns until a release has the fix; then drop --known-fail.
+  # VBUS valid, as that camera's does: with the vendor's USB host modules and
+  # with the release's open ones, the regression test for
+  # OpenIPC/firmware#3377, whose port lost its power.
   wifi-xiongmai:
     name: USB Wi-Fi ${{ matrix.soc }}${{ matrix.tag }}
     needs: [select, build]
@@ -1938,7 +1938,7 @@ jobs:
             args: --usb vendor --no-vbus-valid
           - soc: xm535d1
             tag: -no-vbus-valid-open
-            args: --no-vbus-valid --known-fail
+            args: --no-vbus-valid
     steps:
       - uses: actions/checkout@v4
 

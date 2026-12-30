@@ -27,15 +27,12 @@
 #                     release's open_dwc2 / open_xm_usb0 must then survive
 #                     it; --usb vendor takes them out of the image, so the
 #                     profile falls back to the vendor's dwc2 / xm_usb0.
-#                     --known-fail: the dongle and what needs it may be
-#                     missing (a warning, exit 0); a guest that does not
-#                     report, or oopses, still fails.
 #
 # No login and no claim: one init script is added to a copy of the root
 # (as in test-ingenic-eth-reboot.sh) and reports on the console.
 #
 #   bash qemu-boot/test-xm-usb-wifi.sh [--soc xm530v200|xm530|xm535d1]
-#       [--usb open|vendor] [--no-vbus-valid] [--known-fail]
+#       [--usb open|vendor] [--no-vbus-valid]
 #       [--kernel uImage] [--rootfs rootfs.squashfs] [--wlandev NAME]
 #       [--qemu PATH] [--dir qemu-boot] [--timeout 300] [--keep DIR]
 set -euo pipefail
@@ -48,7 +45,6 @@ ROOTFS=
 WLANDEV=
 USB=open
 NOVBUS=
-KNOWN=
 TIMEOUT=300
 KEEP=
 PSK=openipc-twin
@@ -60,7 +56,6 @@ while [ $# -gt 0 ]; do
         --wlandev) WLANDEV=$2; shift 2 ;;
         --usb) USB=$2; shift 2 ;;
         --no-vbus-valid) NOVBUS=1; shift ;;
-        --known-fail) KNOWN=1; shift ;;
         --qemu) QEMU=$2; shift 2 ;;
         --dir) DIR=$2; shift 2 ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
@@ -199,9 +194,17 @@ echo "$SOC on -M $MACHINE, atbm-wifi${WLANDEV:+, wlandev=$WLANDEV}, $USB USB hos
 # must not end the script under errexit / pipefail
 grep -a 'not found in modules.dep' "$C" | sort -u | sed 's/^/    /' || true
 grep -aq 'QEMU-WIFI: done' "$C" && pass "the report ran" || bad "no report"
-hard=$fail
 grep -aq "QEMU-WIFI: usb $USBID" "$C" && pass "the dongle enumerated" ||
     bad "no $USBID on the USB bus"
+if [ "$MACHINE" != xm550 ]; then
+    # the firmware falls back to the vendor's modules when an open one does
+    # not load, and the Wi-Fi works with either
+    P=; [ "$USB" = open ] && P=open_
+    for m in dwc2 xm_usb0; do
+        grep -aq "QEMU-WIFI: lsmod $P$m " "$C" && pass "$P$m is loaded" ||
+            bad "$P$m is not loaded"
+    done
+fi
 if [ -n "$WLANDEV" ]; then
     grep -aq 'EAPOL message 4 ok' "$WORK/qemu.log" &&
         pass "access point: WPA2 handshake completed" ||
@@ -219,11 +222,5 @@ else
     grep -aq 'QEMU-WIFI: modprobe wifi_pdn ok' "$C" &&
         pass "modprobe wifi_pdn value=96" || bad "modprobe wifi_pdn value=96"
 fi
-grep -aqiE 'Oops|Unable to handle|BUG:' "$C" && { bad "a kernel oops"; hard=1; } || true
-if [ -n "$KNOWN" ] && [ $hard = 0 ]; then
-    [ $fail = 0 ] &&
-        echo "::warning::$SOC now passes: drop --known-fail" ||
-        echo "::warning::$SOC fails as known"
-    exit 0
-fi
+grep -aqiE 'Oops|Unable to handle|BUG:' "$C" && bad "a kernel oops" || true
 exit $fail
