@@ -19,11 +19,12 @@ Under qtest, this script playing U-Boot and the kernel's drivers:
 Under TCG, a hand-assembled kernel run from a uImage: the bootm hand-over,
 and the Lexra instructions the camera's programs use -- mazl, mflxc0 of
 UserLocal, mthc1, a TLB entry's page frame, Radiax arithmetic, twin loads
-and the hardware loop.
+and the hardware loop, and a LOPI interrupt unmasked while it is pending.
+An -initrd is found through the command line, or refused.
 
     python3 qemu/tests/test-realtek-rts.py [--qemu PATH]
 """
-import argparse, os, struct, subprocess, sys, tempfile, time
+import argparse, os, signal, struct, subprocess, sys, tempfile, time
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.dirname(__file__))
@@ -32,6 +33,7 @@ from qtest_harness import QTest  # noqa: E402
 DDRC, DMAC, QSPI, DDRPHY = 0x18010000, 0x18020000, 0x18030000, 0x18080000
 SD, ETH, GPIO, ADC = 0x18300000, 0x18400000, 0x18800000, 0x18840000
 RTC, SYS, XIP = 0x18850000, 0x18860000, 0x1fc00000
+XB2 = 0x18870000
 ISP, OSD, JPG, H1 = 0x18040000, 0x1805c000, 0x1805e000, 0x18060000
 AUDIO, CIPHER = 0x18500000, 0x18600000
 MIB = 1 << 20
@@ -253,6 +255,11 @@ def isp(q):
     q.writel(ISP + 0x508, 0xffffffff)
     equal(isp_cmd(q, 0x18e, length=8).split(b'\0')[0].lower(), b'sc1245',
           'isp: the sensor its firmware names')
+    # a name of no length: refused, with nothing written past the answer
+    q.writel(ISP + 0x40, 0x18e << 16)
+    q.cmd('clock_step 1000000')
+    equal(q.readl(ISP + 0x48) >> 30, 1, 'isp: a name of length 0 is refused')
+    q.writel(ISP + 0x508, 1)
     # rtscam_soc_submit_buffer(), then the reset, as the driver starts
     q.writel(ISP + 0x260, 2)
     for i, at in enumerate((0x1000000, 0x1200000)):
@@ -276,6 +283,15 @@ def isp(q):
     q.writel(ISP + 0x2a4, 0xcc)
     q.cmd('clock_step 200000000')
     equal(q.readl(ISP + 0x2a4) & 0x88, 0, 'isp: a stopped stream is still')
+    # a buffer queued and never filled is the driver's again after a stop
+    isp_cmd(q, 0x203)
+    q.write(0x1000000, b'\x5a' * 64)
+    q.write(0x1200000, b'\x5a' * 64)
+    isp_cmd(q, 0x202, 0, 0, w, h)
+    q.cmd('clock_step 200000000')
+    check(q.read(0x1000000, 64) + q.read(0x1200000, 64) == b'\x5a' * 128,
+          'isp: a restart does not fill the buffers of the run before')
+    isp_cmd(q, 0x203)
 
 
 def osd2(q):
@@ -530,6 +546,28 @@ def audio(q):
     equal(q.readl(AUDIO + 0x50) & 0x10, 0x10, 'audio: playback interrupts')
 
 
+def rtc_alarm(qemu, tmp):
+    """The host's clock runs on while QEMU does not: an alarm still comes."""
+    q = QTest(qemu, 'rts3903,flash-file=' + os.path.join(tmp, 'flash.bin'))
+    try:
+        now = q.readl(RTC + 0x18)
+        for i, at in enumerate((now + 2, now + 60, now - 5)):
+            q.writel(RTC + 0x44 + 4 * i, at)
+        q.writel(RTC + 0x40, 7)
+        equal(q.readl(XB2 + 0x14) >> 4 & 7, 0, 'rtc: no alarm yet')
+        q.proc.send_signal(signal.SIGSTOP)
+        time.sleep(4)
+        q.proc.send_signal(signal.SIGCONT)
+        for _ in range(100):
+            if q.readl(XB2 + 0x14) >> 4 & 7:
+                break
+            time.sleep(0.01)
+        equal(q.readl(XB2 + 0x14) >> 4 & 7, 1,
+              'rtc: a late alarm, and neither a future nor a past one')
+    finally:
+        q.close()
+
+
 def media(qemu, tmp):
     q = QTest(qemu, 'rts3903,flash-file=' + os.path.join(tmp, 'flash.bin'))
     try:
@@ -648,6 +686,25 @@ def cpu(qemu, tmp):
     a(0x7c000025 | T0 << 16 | LPC0 << 11)
     a(0x256b0001, 0x256b0100)                           # addiu t3, 1 / 0x100
     a.out(T3, 5 * 0x101, 'the hardware loop: count + 1 passes')
+
+    # The CP0 timer, LOPI 7, comes while it is masked and is taken once it
+    # is not: its vector is IntVec + 8 * 7
+    a.li(T0, 0x00ff0000)
+    a(0x40e80000, 0x40e00000, 0x40690000)               # EStatus: on, off
+    a.out(T1, 0, 'mtlxc0 of $zero')
+    a.li(T0, a.pc() + 4 * 25 - 8 * 7)                   # 25 words on
+    a(0x40e81000)                                       # IntVec
+    a(0x40086000, 0x35080001, 0x40886000, 0, 0)         # Status.IEc on
+    a(0x40084800, 0x25084000, 0x40885800)               # Compare: soon
+    a(0x40680800, 0x00084dc2, 0x31290001,               # t1 = ECause bit 23
+      0x1120fffc, 0)                                    # beqz t1, back
+    a(0x240b0000)                                       # li t3, 0
+    a(0x3c080080, 0x40e80000)                           # EStatus: bit 23
+    a(0x24091000, 0x2529ffff, 0x1520fffe, 0)            # wait a little
+    a(0x10000003, 0)                                    # b done
+    a(0x240b0001, 0)                                    # the vector: t3 = 1
+    a(0x40e00000)                                       # done: masked again
+    a.out(T3, 1, 'a LOPI line unmasked while it is pending')
     a(0x1000ffff, 0)                                    # b .
 
     code = struct.pack('<%dI' % len(a.code), *a.code)
@@ -676,6 +733,38 @@ def cpu(qemu, tmp):
         equal(v, want, what)
 
 
+def initrd(qemu, tmp):
+    """Over the uImage that cpu() leaves."""
+    img, rd = os.path.join(tmp, 'uImage'), os.path.join(tmp, 'initrd')
+    data = os.urandom(10001)
+    open(rd, 'wb').write(data)
+    q = QTest(qemu, 'rts3903', ('-kernel', img, '-initrd', rd, '-append',
+                                'one=1'))
+    try:
+        words = q.read(0x2800, 0x200).split(b'\0')
+        want = [w.split(b'=')[1] for w in words if w.startswith(b'rd_')]
+        check(len(want) == 2 and int(want[1]) == len(data),
+              'initrd: rd_start and rd_size %s' % want)
+        at = int(want[0], 16) - 0x80000000 if want else 0
+        check(at % 4096 == 0 and q.read(at, len(data)) == data,
+              'initrd: in the RAM at rd_start')
+    finally:
+        q.close()
+    check('error' not in q.err and 'initrd' not in q.err,
+          'initrd: loaded without a word')
+    with open(rd, 'wb') as f:
+        f.truncate(100 * MIB)
+    for path, what in ((rd, 'larger than the RAM'),
+                       (rd + '.none', 'that is not there')):
+        p = subprocess.run([qemu, '-M', 'rts3903', '-S', '-kernel', img,
+                            '-initrd', path, '-display', 'none', '-nic',
+                            'none', '-monitor', 'none', '-serial', 'null'],
+                           stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=20)
+        check(p.returncode == 1 and path in p.stderr,
+              'initrd: one %s is refused' % what)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument('--qemu', default=os.path.join(os.path.dirname(__file__),
@@ -683,8 +772,10 @@ def main():
     a = ap.parse_args()
     with tempfile.TemporaryDirectory() as tmp:
         devices(a.qemu, tmp)
+        rtc_alarm(a.qemu, tmp)
         media(a.qemu, tmp)
         cpu(a.qemu, tmp)
+        initrd(a.qemu, tmp)
     print('%d failure(s)' % fails)
     sys.exit(fails != 0)
 

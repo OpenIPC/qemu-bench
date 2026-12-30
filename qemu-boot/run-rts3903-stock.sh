@@ -1,17 +1,17 @@
 #!/usr/bin/env bash
 # Boot the stock RTS3903 kernel (vendor dump) in qemu-bench for bring-up.
 #
-# Uses the dumped vendor uImage (kernel_good.uimage) with an optional initramfs.
+# Uses the dumped vendor uImage with an optional initramfs.
 # No real camera / no flash required.
 #
 # Usage:
 #   ./qemu-boot/run-rts3903-stock.sh [options] [-- <extra qemu args...>]
 #
 # Options:
-#   -k PATH   Kernel uImage (default: /home/thedayg0ne/work/rts3903/dumps/kernel_good.uimage)
-#   -i PATH   Initramfs cpio (default: none; e.g. /home/thedayg0ne/work/rts3903/initramfs-openipc.cpio)
+#   -k PATH   Kernel uImage (or KERNEL=; required)
+#   -i PATH   Initramfs cpio (default: none)
 #   -a STR    Kernel append/cmdline
-#             (default: "console=ttyS0,115200 rdinit=/init panic=1")
+#             (default: "console=ttyS1,115200 rdinit=/init panic=1")
 #   -s SPEC   Serial chardev (default: mon:stdio; e.g. file:/tmp/rts3903-stock.log)
 #   -m SIZE   RAM size (default: 64M)
 #   -n        Dry-run: print the command and exit
@@ -20,14 +20,10 @@
 # Environment overrides: QEMU, KERNEL, INITRD, APPEND, SERIAL, MEM
 #
 # Notes:
-#   - RTS3903 bring-up console is ttyS0 at MMIO 0x18810100 (regshift=2), 8250 16550A.
+#   - The vendor kernel calls the console UART, 0x18810100, ttyS1.
 #   - Stock firmware bootargs (for reference, when using real flash/rootfs):
 #       console=ttyS1,115200 rts-quadspi.channels=dual mtdparts=m25p80:256k(boot),64k(conf),1728k(kernel),1M(rom),2M(rootfs),3008k(ipc),64k(conf.bak),-@0(all) root=/dev/mtdblock4 ro rootfstype=squashfs
-#     (The qemu rts3903 machine maps serial_hd(0) to the UART at 0x18810100; use
-#      console=ttyS0 or ttyS1 depending on the kernel config/DTB naming.)
-#   - The rts3903 machine currently loads the kernel but does NOT wire -initrd into
-#     guest memory. If the kernel lacks a built-in initramfs, either use a kernel
-#     with CONFIG_INITRAMFS_SOURCE or extend hw/mips/realtek-rts.c to place the initrd.
+#   - The initramfs goes to the top of the RAM; the kernel gets rd_start / rd_size.
 #   - Extra args after "--" are passed through to QEMU.
 set -euo pipefail
 
@@ -35,9 +31,9 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 QEMU="${QEMU:-$REPO_ROOT/qemu-src/build/qemu-system-mipsel}"
-KERNEL="${KERNEL:-/home/thedayg0ne/work/rts3903/dumps/kernel_good.uimage}"
+KERNEL="${KERNEL:-}"
 INITRD="${INITRD:-}"
-APPEND="${APPEND:-console=ttyS0,115200 rdinit=/init panic=1}"
+APPEND="${APPEND:-console=ttyS1,115200 rdinit=/init panic=1}"
 SERIAL="${SERIAL:-mon:stdio}"
 MEM="${MEM:-64M}"
 DRY_RUN=0
@@ -72,6 +68,10 @@ fi
 if [ ! -x "$QEMU" ]; then
   echo "qemu binary not found/executable: $QEMU" >&2
   exit 1
+fi
+if [ -z "$KERNEL" ]; then
+  echo "no kernel: -k PATH or KERNEL=PATH" >&2
+  exit 2
 fi
 if [ ! -f "$KERNEL" ]; then
   echo "kernel not found: $KERNEL" >&2

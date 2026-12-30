@@ -24,10 +24,25 @@ diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
          cpu_interrupt(cs, CPU_INTERRUPT_HARD);
      } else {
          cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
-@@ -76,3 +83,49 @@
+@@ -76,3 +83,57 @@
  
      qemu_set_irq(env->irq[irq], level);
  }
++
++/* The kernel wrote an LXC0 register: what is deliverable may differ now. */
++void cpu_mips_lx_irq_update(MIPSCPU *cpu)
++{
++    CPUMIPSState *env = &cpu->env;
++    CPUState *cs = CPU(cpu);
++
++    BQL_LOCK_GUARD();
++
++    if ((env->CP0_Cause & CP0Ca_IP_mask) || cpu_mips_lx_pending(env)) {
++        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
++    } else {
++        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
++    }
++}
 +
 +/*
 + * Lexra RLX4181 LOPI (Level-0 Programmable Interrupt) inputs.
@@ -38,7 +53,6 @@ diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
 +{
 +    MIPSCPU *cpu = opaque;
 +    CPUMIPSState *env = &cpu->env;
-+    CPUState *cs = CPU(cpu);
 +    uint32_t mask;
 +
 +    if (irq < 0 || irq > 7) {
@@ -53,13 +67,7 @@ diff --git a/hw/mips/mips_int.c b/hw/mips/mips_int.c
 +    } else {
 +        env->CP0_LXReg[1] &= ~mask;
 +    }
-+
-+    if ((env->CP0_Cause & CP0Ca_IP_mask) ||
-+        cpu_mips_lx_pending(env)) {
-+        cpu_interrupt(cs, CPU_INTERRUPT_HARD);
-+    } else {
-+        cpu_reset_interrupt(cs, CPU_INTERRUPT_HARD);
-+    }
++    cpu_mips_lx_irq_update(cpu);
 +}
 +
 +void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu)
@@ -153,7 +161,7 @@ diff --git a/target/mips/cpu.c b/target/mips/cpu.c
 diff --git a/target/mips/cpu.h b/target/mips/cpu.h
 --- a/target/mips/cpu.h
 +++ b/target/mips/cpu.h
-@@ -840,6 +840,20 @@
+@@ -840,6 +840,19 @@
      target_ulong CP0_EBase;
      target_ulong CP0_EBaseWG_rw_bitmask;
  #define CP0EBase_WG 11
@@ -162,7 +170,6 @@ diff --git a/target/mips/cpu.h b/target/mips/cpu.h
 +     * ECause bits 16..23 reflect LOPI input lines.
 +     */
 +    uint32_t CP0_LXReg[32];
-+    qemu_irq lx_irq[8];
 +    /*
 +     * Radiax DSP state: the user registers, the 40-bit accumulators m0-m3
 +     * (low, high), and the loop ends (LPE0) that translated code checks.
@@ -174,11 +181,20 @@ diff --git a/target/mips/cpu.h b/target/mips/cpu.h
      target_ulong CP0_CMGCRBase;
  /*
   * CP0 Register 16 (after Release 1)
-@@ -1427,6 +1441,7 @@
+@@ -1209,6 +1222,7 @@
+ #if !defined(CONFIG_USER_ONLY)
+     CPUMIPSTLBContext *tlb;
+     qemu_irq irq[8];
++    qemu_irq lx_irq[8];         /* the Lexra LOPI inputs */
+     MemoryRegion *itc_tag; /* ITC Configuration Tags */
+ 
+     /* Loongson IOCSR memory */
+@@ -1427,6 +1441,8 @@
  void cpu_mips_irq_init_cpu(MIPSCPU *cpu);
  void cpu_mips_clock_init(MIPSCPU *cpu);
  
 +void cpu_mips_lx_irq_init_cpu(MIPSCPU *cpu);
++void cpu_mips_lx_irq_update(MIPSCPU *cpu);
  #endif /* !CONFIG_USER_ONLY */
  
  /* helper.c */
@@ -678,32 +694,20 @@ diff --git a/target/mips/tcg/system/special_helper.c b/target/mips/tcg/system/sp
  #include "cpu.h"
  #include "exec/helper-proto.h"
  #include "exec/translation-block.h"
-@@ -115,6 +116,30 @@
+@@ -115,6 +116,18 @@
      debug_post_eret(env);
  }
  
 +/*
-+ * Called after a guest mtlxc0 stored `val` into LX register `rd`:
-+ * re-evaluate the Lexra LOPI pending state -- a line that was
-+ * already high becomes deliverable the moment the kernel unmasks
-+ * it in EStatus or programs IntVec, with no further line change
-+ * to notice.
++ * Called after a guest mtlxc0: a LOPI line that was already high becomes
++ * deliverable the moment the kernel unmasks it in EStatus or programs
++ * IntVec, with no further line change to notice.  ECause itself is only
++ * read, under the lock: driving the lines again from a copy of it would
++ * drop one that the main loop raises meanwhile, the timer's above all.
 + */
-+void helper_lx_irq_update(CPUMIPSState *env, target_ulong val, uint32_t rd)
++void helper_lx_irq_update(CPUMIPSState *env)
 +{
-+    int i;
-+
-+    (void)val;
-+    (void)rd;
-+    /*
-+     * Re-drive the LOPI input lines from the ECause reflection;
-+     * the line handler (which takes the iothread lock) then
-+     * re-evaluates deliverability against the new EStatus/IntVec.
-+     * cpu_interrupt() cannot be called from a TCG helper here.
-+     */
-+    for (i = 0; i < 8; i++) {
-+        qemu_set_irq(env->lx_irq[i], (env->CP0_LXReg[1] >> (16 + i)) & 1);
-+    }
++    cpu_mips_lx_irq_update(env_archcpu(env));
 +}
 +
  void helper_eret(CPUMIPSState *env)
@@ -1015,7 +1019,7 @@ diff --git a/target/mips/tcg/system_helper.h.inc b/target/mips/tcg/system_helper
  /* Special */
  DEF_HELPER_1(di, tl, env)
  DEF_HELPER_1(ei, tl, env)
-+DEF_HELPER_3(lx_irq_update, void, env, tl, i32)
++DEF_HELPER_1(lx_irq_update, void, env)
  DEF_HELPER_1(eret, void, env)
  DEF_HELPER_1(eretnc, void, env)
  DEF_HELPER_1(deret, void, env)
@@ -1200,7 +1204,7 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
  static bool decode_opc_legacy(CPUMIPSState *env, DisasContext *ctx)
  {
      int32_t offset;
-@@ -14454,6 +14587,36 @@
+@@ -14454,6 +14587,42 @@
              gen_cp0(env, ctx, op1, rt, rd);
  #endif /* !CONFIG_USER_ONLY */
              break;
@@ -1225,19 +1229,25 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
 +                break;
 +            }
 +            {
++                TCGv val = tcg_temp_new();
 +                TCGv_i32 t = tcg_temp_new_i32();
-+                tcg_gen_trunc_tl_i32(t, cpu_gpr[rt]);
-+                tcg_gen_st_i32(t, tcg_env,
-+                               offsetof(CPUMIPSState, CP0_LXReg) +
-+                               rd * sizeof(uint32_t));
-+                gen_helper_lx_irq_update(tcg_env, cpu_gpr[rt],
-+                                         tcg_constant_i32(rd));
++
++                /* it may raise an interrupt: the last one in its block */
++                translator_io_start(&ctx->base);
++                gen_load_gpr(val, rt);
++                tcg_gen_trunc_tl_i32(t, val);
++                if (rd != 1) {          /* ECause: the input lines, read-only */
++                    tcg_gen_st_i32(t, tcg_env,
++                                   offsetof(CPUMIPSState, CP0_LXReg) +
++                                   rd * sizeof(uint32_t));
++                }
++                gen_helper_lx_irq_update(tcg_env);
 +            }
 +            break;
          case OPC_C0:
          case OPC_C0_1:
          case OPC_C0_2:
-@@ -14703,7 +14866,7 @@
+@@ -14703,7 +14872,7 @@
          case OPC_MFHC1:
          case OPC_MTHC1:
              check_cp1_enabled(ctx);
@@ -1246,7 +1256,7 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
              /* fall through */
          case OPC_MFC1:
          case OPC_CFC1:
-@@ -14881,23 +15044,28 @@
+@@ -14881,23 +15050,28 @@
          break;
  
      case OPC_CP3:
@@ -1280,7 +1290,7 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
                  /* Treat as NOP. */
                  break;
              case OPC_ALNV_PS:
-@@ -15040,6 +15208,10 @@
+@@ -15040,6 +15214,10 @@
          gen_set_label(l1);
      }
  
@@ -1291,7 +1301,7 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
      /* Transition to the auto-generated decoder.  */
  
      /* Vendor specific extensions */
-@@ -15130,7 +15302,7 @@
+@@ -15130,7 +15308,7 @@
  #endif
      ctx->default_tcg_memop_mask = (!(ctx->insn_flags & ISA_NANOMIPS32) &&
                                    (ctx->insn_flags & (ISA_MIPS_R6 |
@@ -1300,7 +1310,7 @@ diff --git a/target/mips/tcg/translate.c b/target/mips/tcg/translate.c
  
      /*
       * Execute a branch and its delay slot as a single instruction.
-@@ -15215,6 +15387,12 @@
+@@ -15215,6 +15393,12 @@
      if (ctx->base.is_jmp != DISAS_NEXT) {
          return;
      }

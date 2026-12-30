@@ -10,7 +10,7 @@ shell. The camera it was brought up on is a PS-Link PST-G90B (board
 bash qemu-boot/run-rts3903-dump.sh dump.bin        # works on a copy
 # or, with writes going back into the file:
 qemu-system-mipsel -M rts3903,flash-file=dump.bin -nographic \
-    -nic user,hostfwd=tcp::8080-:80
+    -nic user,restrict=on,hostfwd=tcp:127.0.0.1:8080-:80
 ```
 
 Press Enter at `Please press Enter to activate this console`. That is about
@@ -20,6 +20,7 @@ Press Enter at `Please press Enter to activate this console`. That is about
 |---|---|
 | `flash-file=` | an 8 or 16 MiB image; erases and programs go back into it |
 | `-kernel uImage` | skips U-Boot; `-append` replaces the default `bootargs` |
+| `-initrd FILE` | with `-kernel`: at the top of the RAM, `rd_start` / `rd_size` added to the command line |
 | `-drive if=sd,format=raw,file=card.img` | an SD card |
 | `-device usb-storage,drive=...,port=1` | a USB device on the one host port |
 | `sensor=NAME` | the sensor the ISP reports, `sc1245` by default; `none` for no sensor |
@@ -60,7 +61,10 @@ a MIPS core in ways the kernel and every program depend on:
 - **TLB and Status.** EntryLo and the KU/IE stack in Status[5:0] have the
   R3000 layout, the page frame in EntryLo[31:12]. The exception base is EBase, the general vector at +0x80.
 - **LOPI.** Interrupts 8 to 15 are eight lines of Lexra's own, with their
-  masks and vectors in LXC0 registers (`mflxc0` / `mtlxc0`). The CP0 timer is
+  masks and vectors in LXC0 registers (`mflxc0` / `mtlxc0`). A line raised while
+  it is masked is taken when the kernel unmasks it; the pending bits (ECause)
+  are the lines themselves, changed only under QEMU's lock, or a timer tick
+  gets lost and the 8 s watchdog resets the camera. The CP0 timer is
   the last one. Count runs at the CPU clock, not half of it.
 - **UserLocal** is LXC0 register 8. Programs read it with `mflxc0 rt, $8`,
   not `rdhwr`; without it nothing in uClibc gets past its first TLS access.
@@ -76,11 +80,12 @@ a MIPS core in ways the kernel and every program depend on:
 ## Video and sound
 
 ```bash
-bash qemu-boot/run-rts3903-dump.sh dump.bin -nic user,restrict=on,hostfwd=tcp::5554-:554
+bash qemu-boot/run-rts3903-dump.sh dump.bin -nic user,restrict=on,hostfwd=tcp:127.0.0.1:5554-:554
 # then rtsp://127.0.0.1:5554/onvif1
 ```
 
-Keep `restrict=on`, or cut the network some other way: a stock application
+The script's network is `-nic user,restrict=on` unless its arguments name
+another. Keep `restrict=on`, or cut the network some other way: a stock application
 calls its vendor's cloud with the camera's identity. The camera sends RTP over
 UDP only, which SLIRP cannot deliver with `restrict=on`; use a TAP bridge
 without a route out, or take the packets from `-object filter-dump`. An image
@@ -91,7 +96,7 @@ with the owner's settings asks for the owner's password; erase the partitions
   its mailbox, whatever firmware the driver loads. Commands are done 100 us
   after the write that starts them, because the driver arms its completion
   after that write. A stream's reset keeps the buffers queued before it, which
-  the driver never queues again. Frames are `/machine/scene` (`hisi-scene`,
+  the driver never queues again; its stop drops them, as the driver does. Frames are `/machine/scene` (`hisi-scene`,
   as on the [HiSilicon machines](hisilicon-digital-twin.md)) through an
   exposure and white balance of the model's own. The settings the application
   writes are kept and read back but do not change the picture. The sensor sits

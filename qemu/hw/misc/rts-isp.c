@@ -46,6 +46,7 @@
 
 #include "qemu/osdep.h"
 #include <math.h>
+#include "qemu/cutils.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
 #include "qapi/error.h"
@@ -359,12 +360,15 @@ static bool rts_isp_get(RtsIspState *s, uint32_t code, uint32_t index,
         return true;
     case 0x18c:
     case 0x18e:                                 /* the sensor's name */
+        if (!len) {
+            return false;
+        }
         if (s->sensor && strcmp(s->sensor, "none")) {
             g_autofree char *name = g_ascii_strup(s->sensor, -1);
 
-            strncpy((char *)out, name, MIN(len, 32) - 1);
+            pstrcpy((char *)out, MIN(len, 32), name);
         }
-        return len > 0;
+        return true;
     case 0x681:
         stw_le_p(out, s->width);
         stw_le_p(out + 2, s->height);
@@ -398,7 +402,7 @@ static bool rts_isp_set(RtsIspState *s, uint32_t code, uint32_t index,
     int i;
 
     switch (code) {
-    case 0x201:                                 /* a stream's interval */
+    case 0x201:         /* the sensor's interval: the driver sends index 0 */
         if (v < 10000000 / 120 || v > 100000000) {
             return false;
         }
@@ -425,7 +429,10 @@ static bool rts_isp_set(RtsIspState *s, uint32_t code, uint32_t index,
         if (index >= ISP_STREAMS) {
             return false;
         }
-        st->on = st->on && code != 0x203;
+        if (code == 0x203) {
+            st->on = false;
+            st->armed = 0;      /* the driver frees its buffers now */
+        }
         st->paused = code == 0x205;
         rts_isp_schedule(s);
         return true;
@@ -493,6 +500,7 @@ static void rts_isp_stop(RtsIspState *s)
     s->exposure = 100;
     for (i = 0; i < ISP_STREAMS; i++) {
         s->stream[i].on = false;
+        s->stream[i].armed = 0;
         s->stream[i].interval = s->interval;
     }
     g_hash_table_remove_all(s->settings);
@@ -599,7 +607,6 @@ static void rts_isp_reset(DeviceState *dev)
     memset(s->regs, 0, sizeof(s->regs));
     s->frames = 0;
     for (i = 0; i < ISP_STREAMS; i++) {
-        s->stream[i].armed = 0;
         s->stream[i].next = 0;
     }
     rts_isp_update_irq(s);

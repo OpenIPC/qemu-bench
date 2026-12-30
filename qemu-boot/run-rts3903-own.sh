@@ -8,9 +8,8 @@
 #   ./qemu-boot/run-rts3903-own.sh [options] [-- <extra qemu args...>]
 #
 # Options:
-#   -k PATH   Kernel uImage (default: /home/thedayg0ne/work/linux-3.10.27-rts3903/uImage)
-#   -i PATH   Initramfs cpio (default: /home/thedayg0ne/work/rts3903/initramfs-openipc.cpio;
-#             use "" or "none" to boot without -initrd)
+#   -k PATH   Kernel uImage (or KERNEL=; required)
+#   -i PATH   Initramfs cpio (default: none)
 #   -a STR    Kernel append/cmdline (default: "console=ttyS0,115200 rdinit=/init panic=1")
 #   -s SPEC   Serial chardev (default: mon:stdio; e.g. file:/tmp/rts3903.log)
 #   -m SIZE   RAM size (default: 64M)
@@ -20,10 +19,9 @@
 # Environment overrides: QEMU, KERNEL, INITRD, APPEND, SERIAL, MEM
 #
 # Notes:
-#   - RTS3903 bring-up console is ttyS0 at MMIO 0x18810100 (regshift=2), 8250 16550A.
-#   - The rts3903 machine currently loads the kernel but does NOT wire -initrd into
-#     guest memory. If the kernel lacks a built-in initramfs, either use a kernel
-#     with CONFIG_INITRAMFS_SOURCE or extend hw/mips/realtek-rts.c to place the initrd.
+#   - The first -serial is the UART at 0x18810100 (regshift=2, 16550A).  This
+#     expects a kernel that calls it ttyS0; the vendor's calls it ttyS1 (-a).
+#   - The initramfs goes to the top of the RAM; the kernel gets rd_start / rd_size.
 #   - Extra args after "--" are passed through to QEMU.
 set -euo pipefail
 
@@ -31,8 +29,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(dirname "$SCRIPT_DIR")"
 
 QEMU="${QEMU:-$REPO_ROOT/qemu-src/build/qemu-system-mipsel}"
-KERNEL="${KERNEL:-/home/thedayg0ne/work/linux-3.10.27-rts3903/uImage}"
-INITRD="${INITRD-/home/thedayg0ne/work/rts3903/initramfs-openipc.cpio}"
+KERNEL="${KERNEL:-}"
+INITRD="${INITRD:-}"
 APPEND="${APPEND:-console=ttyS0,115200 rdinit=/init panic=1}"
 SERIAL="${SERIAL:-mon:stdio}"
 MEM="${MEM:-64M}"
@@ -69,6 +67,10 @@ fi
 if [ ! -x "$QEMU" ]; then
   echo "qemu binary not found/executable: $QEMU" >&2
   exit 1
+fi
+if [ -z "$KERNEL" ]; then
+  echo "no kernel: -k PATH or KERNEL=PATH" >&2
+  exit 2
 fi
 if [ ! -f "$KERNEL" ]; then
   echo "kernel not found: $KERNEL" >&2

@@ -246,6 +246,43 @@ static void rts3903_create_flash(RtsMachineState *rms, DeviceState *qspi)
 
 /* --- machine ------------------------------------------------------------ */
 
+/*
+ * The initrd goes to the top of the RAM, a little below its end, and the
+ * kernel finds it by rd_start and rd_size, as U-Boot passes them.
+ */
+static void rts3903_load_initrd(RtsMachineState *rms, uint32_t kernel_end,
+                                const char *cmdline)
+{
+    MachineState *machine = MACHINE(rms);
+    const char *file = machine->initrd_filename;
+    const uint64_t top = machine->ram_size - 128 * KiB;
+    g_autofree char *with_initrd = NULL;
+    int64_t size;
+    hwaddr at;
+
+    if (!cmdline || !*cmdline) {
+        cmdline = rts3903_bootargs;
+    }
+    if (file) {
+        size = get_image_size(file, &error_fatal);
+        if (size <= 0) {
+            error_report("rts3903: %s: an empty initrd", file);
+            exit(1);
+        }
+        if (size > top || QEMU_ALIGN_DOWN(top - size, 4 * KiB) < kernel_end) {
+            error_report("rts3903: %s does not fit in the RAM above the "
+                         "kernel", file);
+            exit(1);
+        }
+        at = QEMU_ALIGN_DOWN(top - size, 4 * KiB);
+        load_image_targphys(file, at, size, &error_fatal);
+        with_initrd = g_strdup_printf("%s rd_start=0x%08x rd_size=%" PRId64,
+                                      cmdline, (uint32_t)(KSEG0 + at), size);
+        cmdline = with_initrd;
+    }
+    rts3903_boot_params(rms, cmdline);
+}
+
 static void rts3903_load_kernel(RtsMachineState *rms)
 {
     MachineState *machine = MACHINE(rms);
@@ -275,25 +312,7 @@ static void rts3903_load_kernel(RtsMachineState *rms)
     }
     rom_add_blob_fixed("kernel", buf + 64, size, load);
     rms->entry = ldl_be_p(buf + 20);
-    {
-        g_autofree char *boot = g_strdup(cmdline && *cmdline ? cmdline : rts3903_bootargs);
-        if (machine->initrd_filename) {
-            int64_t isize = get_image_size(machine->initrd_filename, NULL);
-            if (isize > 0) {
-                hwaddr initrd_offset = ROUND_UP(machine->ram_size - (hwaddr)isize - 128 * KiB, (4 * KiB));
-                ssize_t initrd_size = load_image_targphys(machine->initrd_filename, initrd_offset,
-                                                          machine->ram_size - initrd_offset, NULL);
-                if (initrd_size > 0) {
-                    g_autofree char *oldcmd = boot;
-                    boot = g_strdup_printf("%s rd_start=0x%" PRIx64 " rd_size=%zd", oldcmd,
-                                           cpu_mips_phys_to_kseg0(NULL, initrd_offset), initrd_size);
-                    error_report("rts3903: loaded initrd '%s' size=%zd at phys=0x%08x",
-                                 machine->initrd_filename, initrd_size, (uint32_t)initrd_offset);
-                }
-            }
-        }
-        rts3903_boot_params(rms, boot);
-    }
+    rts3903_load_initrd(rms, load + size, cmdline);
 }
 
 static DeviceState *rts3903_or(int lines, qemu_irq out)

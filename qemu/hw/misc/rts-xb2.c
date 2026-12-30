@@ -55,6 +55,7 @@ struct RtsXb2State {
     uint32_t adc[XB2_SIZE / 4];
     uint32_t rtc[XB2_SIZE / 4];
     int64_t rtc_offset;         /* guest seconds - host seconds */
+    uint32_t rtc_seen;          /* alarms up to this second were looked at */
     uint16_t adc_in[4];
 };
 
@@ -128,6 +129,7 @@ static void rtc_arm(RtsXb2State *s)
     uint32_t now = rtc_host_seconds() + s->rtc_offset;
     uint32_t best = UINT32_MAX;
 
+    s->rtc_seen = now;
     for (int i = 0; i < 4; i++) {
         uint32_t left = s->rtc[RTC_ALARM0 / 4 + i] - now;
 
@@ -144,18 +146,35 @@ static void rtc_arm(RtsXb2State *s)
     }
 }
 
-static void rtc_alarm(void *opaque)
+/*
+ * Raise the alarms whose second has come since the last look.  The clock is
+ * the host's by default and does not wait for QEMU, so the timer may run
+ * seconds after the one it was set for.
+ */
+static void rtc_check(RtsXb2State *s)
 {
-    RtsXb2State *s = opaque;
     uint32_t now = rtc_host_seconds() + s->rtc_offset;
+    uint32_t passed = now - s->rtc_seen;
 
+    if (passed > INT32_MAX) {
+        return;                 /* the host's clock was set back */
+    }
     for (int i = 0; i < 4; i++) {
-        if ((s->rtc[RTC_ALARM_EN / 4] & (1 << i)) &&
-            s->rtc[RTC_ALARM0 / 4 + i] == now) {
+        uint32_t left = s->rtc[RTC_ALARM0 / 4 + i] - s->rtc_seen;
+
+        if ((s->rtc[RTC_ALARM_EN / 4] & (1 << i)) && left &&
+            left <= passed) {
             s->regs[R_INT_FLAG / 4] |= 1 << (INT_RTC_SHIFT + i);
         }
     }
     xb2_update(s);
+}
+
+static void rtc_alarm(void *opaque)
+{
+    RtsXb2State *s = opaque;
+
+    rtc_check(s);
     rtc_arm(s);
 }
 
@@ -178,6 +197,7 @@ static void rtc_write(void *opaque, hwaddr addr, uint64_t val, unsigned size)
 {
     RtsXb2State *s = opaque;
 
+    rtc_check(s);               /* against the registers as they were */
     s->rtc[addr / 4] = val;
     switch (addr) {
     case RTC_CNT_RST:
