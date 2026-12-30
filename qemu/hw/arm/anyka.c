@@ -802,10 +802,10 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(l2), 0,
                        qdev_get_gpio_in(irqc, AK_IRQ_L2));
-    if (c->av130) {
+    if (c->av100) {
         /*
-         * The AV130 kernel reboots from code it copies into L2 memory and
-         * runs at its mapping, AK_VA_L2MEM = 0xF1000000 (ak_pm.c,
+         * The AV100 and AV130 kernels reboot from code they copy into L2
+         * memory and run at its mapping, AK_VA_L2MEM = 0xF1000000 (ak_pm.c,
          * REBOOT_DISABLE_CACHE_MMU): an mcr turns the MMU off and the next
          * instruction, a mov pc to the same code at 0x480000xx, is the one
          * the ARM926 had already fetched.  QEMU fetches it again, at
