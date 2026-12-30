@@ -61,6 +61,9 @@
 #define AK_IRQ_UART1        11
 #define AK_ASPEN_UART2_BASE 0x201A0000
 #define AK_ASPEN_IRQ_UART2  24
+#define AK_ASPEN_L2_1_BASE  0x201A8000      /* l2-buffer_1: */
+#define AK_ASPEN_L2_1_MEM   0x58000000      /*   its SRAM */
+#define AK_ASPEN_IRQ_L2_1   25
 #define AK_IRQ_L2           12
 #define AK_IRQ_ISP          1
 #define AK_IRQ_GPIO         15
@@ -727,7 +730,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     MemoryRegion *bootrom = g_new(MemoryRegion, 1);
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
-    DeviceState *sysctrl, *irqc, *l2, *dev, *gpio;
+    DeviceState *sysctrl, *irqc, *l2, *l2_1 = NULL, *dev, *gpio;
     DeviceState *spi[2] = { NULL, NULL };
     DeviceState *sensor = NULL;
     DeviceState *board_sns[AK_MAX_SENSORS] = { NULL };
@@ -802,6 +805,26 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
     sysbus_connect_irq(SYS_BUS_DEVICE(l2), 0,
                        qdev_get_gpio_in(irqc, AK_IRQ_L2));
+    /*
+     * The EV300L / AV100 / AV130 second L2 controller (l2-buffer_1,
+     * ak_l2_dual.c): the same block, whose common buffers SPI1 / SPI2 and
+     * the USB endpoints' DMA use.  Its registers' 64 KiB window would
+     * cover MCI2 at 0x201B0000; the DT gives it 0x1000, so MCI2 wins.
+     */
+    if (c->aspen) {
+        l2_1 = qdev_new(TYPE_AK_L2);
+        qdev_prop_set_uint8(l2_1, "index", 1);
+        object_property_add_child(OBJECT(machine), "l2-1", OBJECT(l2_1));
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(l2_1), &error_fatal);
+        sysbus_mmio_map_overlap(SYS_BUS_DEVICE(l2_1), 0, AK_ASPEN_L2_1_BASE,
+                                -1);
+        for (n = 0; n < 8; n++) {
+            sysbus_mmio_map(SYS_BUS_DEVICE(l2_1), 1 + n,
+                            AK_ASPEN_L2_1_MEM + n * AK_L2_MEM_SIZE);
+        }
+        sysbus_connect_irq(SYS_BUS_DEVICE(l2_1), 0,
+                           qdev_get_gpio_in(irqc, AK_ASPEN_IRQ_L2_1));
+    }
     if (c->av100) {
         /*
          * The AV100 and AV130 kernels reboot from code they copy into L2
@@ -1273,11 +1296,9 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
     /*
      * AV100 extras (anycloud_ak3918av100_common.dtsi): the second MIPI/CSI
-     * receiver (0x20500000, the GPIO node's third reg) and the second L2
-     * buffer's SRAM (0x58000000, l2-buffer_1) -- the latter sits outside
-     * the ak-apb catch-all, so back it with storage.  Their controllers
-     * (second L2 DMA, NPU, the 0x212-0x215 video pipe) stay in the
-     * catch-all: the vendor modules probe them but no frames flow.
+     * receiver (0x20500000, the GPIO node's third reg).  The NPU and the
+     * 0x212-0x215 video pipe stay in the catch-all: the vendor modules
+     * probe them but no frames flow.
      */
     if (c->av100) {
         static const struct {
@@ -1286,7 +1307,6 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
             uint32_t size;
         } extra[] = {
             { "ak-mipi1",      0x20500000, 0x100000 },
-            { "ak-l2-mem-1",   0x58000000, 0x10000 },
         };
 
         for (n = 0; n < ARRAY_SIZE(extra); n++) {
