@@ -46,6 +46,8 @@ uint32_t musb_core_intr_get(MUSBState *s);
 void musb_core_intr_clear(MUSBState *s, uint32_t mask);
 void musb_set_size(MUSBState *s, int epnum, int size, int is_tx);
 void musb_set_single_point(MUSBState *s, bool on);
+/* the device on the port powered (attached) or not (detached) */
+void musb_port_power(MUSBState *s, bool on);
 /* EP0's interrupt is not gated by INTRTXE bit 0 (the Anyka cores) */
 void musb_set_ep0_irq(MUSBState *s, bool ungated);
 

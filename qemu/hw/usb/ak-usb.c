@@ -37,7 +37,11 @@
  * bytes move at a time, the L2 buffer's block, so a full L2 buffer holds
  * the FIFO's packet back until the L2 DMA drains it.  Without "l2" (EV200,
  * AV130) the registers are storage.
-
+ *
+ * With "rail" set, the module on the port is behind a power switch the
+ * board drives from a GPIO ("port-power", wired by the machine: the oQo
+ * ICF001's RTL8733BU on GPIO 98): it is off the bus until the line goes
+ * high and leaves it when it falls, as a dongle does when its 3.3 V goes.
  */
 
 #include "qemu/osdep.h"
@@ -99,6 +103,8 @@ struct AkUsbState {
     qemu_irq dma_irq;
 
     AkL2State *l2;              /* the L2 controller the DMA streams through */
+    bool rail;                  /* the port's module is on a switched rail */
+    bool powered;
     AkUsbDma dma[AK_USB_DMA_CHANNELS];
     uint8_t dma_intr;
 };
@@ -227,6 +233,18 @@ static bool ak_usb_dma_pump(void *opaque)
         }
     }
     return progress;
+}
+
+/* the board's switch for the module on the port */
+static void ak_usb_port_power(void *opaque, int n, int level)
+{
+    AkUsbState *s = opaque;
+
+    if (!s->musb || s->powered == !!level) {
+        return;
+    }
+    s->powered = level;
+    musb_port_power(s->musb, level);
 }
 
 /* the core's DMA request: a packet to take, or room for one */
@@ -391,6 +409,11 @@ static void ak_usb_realize(DeviceState *dev, Error **errp)
         return;
     }
     qdev_init_gpio_in(dev, ak_usb_musb_line, musb_irq_max);
+    if (s->rail) {
+        /* until the line says otherwise: the first low takes it off */
+        s->powered = true;
+        qdev_init_gpio_in_named(dev, ak_usb_port_power, "port-power", 1);
+    }
     s->musb = musb_init(dev, 0);
     /* ak_hcd addresses the device through FADDR, not TXFUNCADDR. */
     musb_set_single_point(s->musb, true);
@@ -416,6 +439,7 @@ static void ak_usb_init(Object *obj)
 static const Property ak_usb_properties[] = {
     DEFINE_PROP_BOOL("host", AkUsbState, host, false),
     DEFINE_PROP_LINK("l2", AkUsbState, l2, TYPE_AK_L2, AkL2State *),
+    DEFINE_PROP_BOOL("rail", AkUsbState, rail, false),
 };
 
 static const VMStateDescription vmstate_ak_usb = {

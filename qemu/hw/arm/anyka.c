@@ -346,6 +346,9 @@ struct AkMachineState {
     /* ircut-gpios as parsed: set, and the pads ([1] -1 for one pad) */
     bool ircut_set;
     int ircut_pad[2];
+    /* usb-power-gpio: the pad switching the USB port's module, or -1 */
+    char *usb_power;
+    int usb_power_pad;
 };
 
 static char *ak_machine_get_sensor(Object *obj, Error **errp)
@@ -452,6 +455,27 @@ static void ak_machine_set_sensor_reset(Object *obj, const char *value,
     }
     g_free(s->sensor_reset);
     s->sensor_reset = g_strdup(value);
+}
+
+static char *ak_machine_get_usb_power(Object *obj, Error **errp)
+{
+    return g_strdup(AK_MACHINE(obj)->usb_power);
+}
+
+static void ak_machine_set_usb_power(Object *obj, const char *value,
+                                     Error **errp)
+{
+    AkMachineState *s = AK_MACHINE(obj);
+    uint64_t pin = 0;
+
+    if (strcmp(value, "none") &&
+        (qemu_strtou64(value, NULL, 0, &pin) || pin >= 128)) {
+        error_setg(errp, "usb-power-gpio: a GPIO number 0..127, or none");
+        return;
+    }
+    g_free(s->usb_power);
+    s->usb_power = g_strdup(value);
+    s->usb_power_pad = strcmp(value, "none") ? pin : -1;
 }
 
 static char *ak_machine_get_ircut_gpios(Object *obj, Error **errp)
@@ -732,7 +756,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     MemoryRegion *bootrom = g_new(MemoryRegion, 1);
     g_autofree uint8_t *img = NULL;
     gsize img_len = 0;
-    DeviceState *sysctrl, *irqc, *l2, *l2_1 = NULL, *dev, *gpio;
+    DeviceState *sysctrl, *irqc, *l2, *l2_1 = NULL, *dev, *gpio, *usb;
     DeviceState *spi[2] = { NULL, NULL };
     DeviceState *sensor = NULL;
     DeviceState *board_sns[AK_MAX_SENSORS] = { NULL };
@@ -1026,8 +1050,16 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
      * is what ak_hcd (AV100, AV130) or akotg (EV200, plat-anyka/usb-hc.c)
      * enumerates.  The other parts keep the empty port.
      */
+    /* the board's switch for the module on the port (usb-power-gpio) */
+    if (ams->usb_power_pad >= 0 && !c->usb_host) {
+        error_report("usb-power-gpio: this machine's USB core is not a "
+                     "host");
+        exit(1);
+    }
     dev = qdev_new("ak-usb");
     qdev_prop_set_bit(dev, "host", c->usb_host);
+    qdev_prop_set_bit(dev, "rail", ams->usb_power_pad >= 0);
+    usb = dev;
     /* ak_hcd's DMA streams through the second L2 controller's buffers */
     if (c->usb_host && l2_1) {
         object_property_set_link(OBJECT(dev), "l2", OBJECT(l2_1),
@@ -1103,16 +1135,41 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
      * low, the first sensor's lanes, as a pull-down would.  Not measured
      * on the board; the stock firmware drives it before every frame.
      */
-    if (ircut_single || nextra > 1) {
+    /*
+     * The USB module's power switch (usb-power-gpio): its enable is held
+     * low until the pad drives it, so the pad reads low as an input too
+     * (the oQo ICF001's rail stays off until the rootfs raises GPIO 98).
+     */
+    if (ams->usb_power_pad >= 0) {
+        int p = ams->usb_power_pad;
+
+        if ((ircut_fitted && (p == ircut[0] || p == ircut[1])) ||
+            p == reset_gpio || p == c->flash_cs_gpio || (nextra > 1 && p == 17)) {
+            error_report("usb-power-gpio: GPIO %d already carries something "
+                         "else", p);
+            exit(1);
+        }
+        if (p >= 64) {
+            qdev_prop_set_uint64(dev, "input-low-hi", 1ULL << (p - 64));
+        }
+    }
+    if (ircut_single || nextra > 1 ||
+        (ams->usb_power_pad >= 0 && ams->usb_power_pad < 64)) {
         qdev_prop_set_uint64(dev, "input-low",
                              (ircut_single ? 1ULL << ircut[0] : 0) |
-                             (nextra > 1 ? 1ULL << 17 : 0));
+                             (nextra > 1 ? 1ULL << 17 : 0) |
+                             (ams->usb_power_pad >= 0 && ams->usb_power_pad < 64
+                              ? 1ULL << ams->usb_power_pad : 0));
     }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_GPIO_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                        qdev_get_gpio_in(irqc, AK_IRQ_GPIO));
     gpio = dev;
+    if (ams->usb_power_pad >= 0) {
+        qdev_connect_gpio_out(dev, ams->usb_power_pad,
+                              qdev_get_gpio_in_named(usb, "port-power", 0));
+    }
     if (c->flash_cs_gpio >= 0) {
         qdev_connect_gpio_out(dev, c->flash_cs_gpio,
                               qdev_get_gpio_in_named(spi[0], "cs-gpio", 0));
@@ -1397,6 +1454,12 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor-reset",
         "the GPIO wired to the sensor's active-low reset (AK3918EV300 "
         "default 79, the PE3020-W's), or none");
+    object_class_property_add_str(oc, "usb-power-gpio",
+        ak_machine_get_usb_power, ak_machine_set_usb_power);
+    object_class_property_set_description(oc, "usb-power-gpio",
+        "the GPIO that switches the power of the module on the USB port "
+        "(the oQo ICF001's RTL8733BU: 98): the -device on the port is off "
+        "the bus until the pad is driven high; default none, always on");
     object_class_property_add_str(oc, "ircut-gpios",
         ak_machine_get_ircut_gpios, ak_machine_set_ircut_gpios);
     object_class_property_set_description(oc, "ircut-gpios",
@@ -1405,11 +1468,17 @@ static void ak_machine_class_init(ObjectClass *oc, const void *data)
         "a coil's two sides (42:41, OpenIPC's EV200 device tree), or none");
 }
 
+static void ak_machine_instance_init(Object *obj)
+{
+    AK_MACHINE(obj)->usb_power_pad = -1;
+}
+
 static const TypeInfo ak_machine_info = {
     .name           = TYPE_AK_MACHINE,
     .parent         = TYPE_MACHINE,
     .abstract       = true,
     .instance_size  = sizeof(AkMachineState),
+    .instance_init  = ak_machine_instance_init,
     .class_init     = ak_machine_class_init,
     .interfaces     = arm_machine_interfaces,
 };

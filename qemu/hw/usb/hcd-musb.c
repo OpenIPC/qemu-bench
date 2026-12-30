@@ -42,6 +42,8 @@
  *     limit runs out (musb_nak_retry());
  *   - a packet the device completes later (USB_RET_ASYNC) reports its own
  *     length, not the one it was sent out with;
+ *   - a device taken off the bus (musb_port_power(), a switched rail) is
+ *     not on the line: no session, DEVCTL's line state cleared;
  * and where the AV100's ak_hcd moves bulk data at high speed:
  *   - FIFOs of their real size: EP0's 64 bytes, the others' 512 (or what
  *     TXFIFOSZ / RXFIFOSZ say once a driver sizes them), each at its own
@@ -601,6 +603,24 @@ void musb_set_single_point(MUSBState *s, bool on)
     s->single_point = on;
 }
 
+/*
+ * The device on the port loses or gets its power (a board's switched rail
+ * for the module on the port): it goes off the bus, or comes on it.
+ */
+void musb_port_power(MUSBState *s, bool on)
+{
+    USBDevice *dev = s->port.dev;
+
+    if (!dev) {
+        return;
+    }
+    if (!on && dev->attached) {
+        usb_device_detach(dev);
+    } else if (on && !dev->attached) {
+        usb_device_attach(dev, &error_abort);
+    }
+}
+
 void musb_set_ep0_irq(MUSBState *s, bool ungated)
 {
     s->ep0_irq_ungated = ungated;
@@ -624,10 +644,21 @@ void musb_set_size(MUSBState *s, int epnum, int size, int is_tx)
     s->ep[epnum].fifolen[1] = 0;
 }
 
-static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess)
+/*
+ * Whether a device is on the port: one that is plugged in and attached.
+ * A device taken off the bus (usb_device_detach(): its power went,
+ * musb_port_power()) stays the port's device, detached.
+ */
+static bool musb_dev_present(MUSBState *s)
+{
+    return s->port.dev && s->port.dev->attached;
+}
+
+static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess,
+                                int dev_now)
 {
     int detect_prev = prev_dev && prev_sess;
-    int detect = !!s->port.dev && s->session;
+    int detect = dev_now && s->session;
 
     if (detect && !detect_prev) {
         /* Let's skip the ID pin sense and VBUS sense formalities and
@@ -655,6 +686,8 @@ static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess)
 #if 1
         musb_vbus_set(s, 0);
 #endif
+        /* nothing on the line now */
+        s->devctl &= ~(MGC_M_DEVCTL_FSDEV | MGC_M_DEVCTL_LSDEV);
     }
 }
 
@@ -679,7 +712,7 @@ static void musb_attach(USBPort *port)
         }
     }
     musb_intr_set(s, musb_irq_vbus_request, 1);
-    musb_session_update(s, 0, s->session);
+    musb_session_update(s, 0, s->session, 1);
 }
 
 static void musb_detach(USBPort *port)
@@ -692,7 +725,7 @@ static void musb_detach(USBPort *port)
     }
 
     musb_intr_set(s, musb_irq_disconnect, 1);
-    musb_session_update(s, 1, s->session);
+    musb_session_update(s, 1, s->session, 0);
 }
 
 static void musb_child_detach(USBPort *port, USBDevice *child)
@@ -1760,7 +1793,7 @@ static void musb_writeb(void *opaque, hwaddr addr, uint32_t value)
     case MUSB_HDRC_POWER:
         s->power = (value & 0xef) | (s->power & 0x10);
         /* MGC_M_POWER_RESET is also read-only in Peripheral Mode */
-        if ((value & MGC_M_POWER_RESET) && s->port.dev) {
+        if ((value & MGC_M_POWER_RESET) && musb_dev_present(s)) {
             usb_device_reset(s->port.dev);
             /* Negotiate high-speed operation if MGC_M_POWER_HSENAB is set.  */
             if ((value & MGC_M_POWER_HSENAB) &&
@@ -1797,8 +1830,9 @@ static void musb_writeb(void *opaque, hwaddr addr, uint32_t value)
     case MUSB_HDRC_DEVCTL:
         s->session = !!(value & MGC_M_DEVCTL_SESSION);
         musb_session_update(s,
-                        !!s->port.dev,
-                        !!(s->devctl & MGC_M_DEVCTL_SESSION));
+                        musb_dev_present(s),
+                        !!(s->devctl & MGC_M_DEVCTL_SESSION),
+                        musb_dev_present(s));
 
         /* It seems this is the only R/W bit in this register?  */
         s->devctl &= ~MGC_M_DEVCTL_SESSION;
