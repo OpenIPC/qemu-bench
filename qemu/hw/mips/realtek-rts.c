@@ -27,8 +27,7 @@
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/loader.h"
-#include "hw/mips/mips.h"
-#include "hw/mips/realtek-rts.h"#include "hw/qdev-clock.h"
+#include "hw/qdev-clock.h"
 #include "hw/qdev-properties.h"
 #include "hw/qdev-properties-system.h"
 #include "hw/sd/sd.h"
@@ -276,8 +275,25 @@ static void rts3903_load_kernel(RtsMachineState *rms)
     }
     rom_add_blob_fixed("kernel", buf + 64, size, load);
     rms->entry = ldl_be_p(buf + 20);
-    rts3903_boot_params(rms, cmdline && *cmdline ? cmdline :
-                        rts3903_bootargs);
+    {
+        g_autofree char *boot = g_strdup(cmdline && *cmdline ? cmdline : rts3903_bootargs);
+        if (machine->initrd_filename) {
+            int64_t isize = get_image_size(machine->initrd_filename, NULL);
+            if (isize > 0) {
+                hwaddr initrd_offset = ROUND_UP(machine->ram_size - (hwaddr)isize - 128 * KiB, INITRD_PAGE_SIZE);
+                ssize_t initrd_size = load_image_targphys(machine->initrd_filename, initrd_offset,
+                                                          machine->ram_size - initrd_offset, NULL);
+                if (initrd_size > 0) {
+                    g_autofree char *oldcmd = boot;
+                    boot = g_strdup_printf("%s rd_start=0x%" PRIx64 " rd_size=%zd", oldcmd,
+                                           cpu_mips_phys_to_kseg0(NULL, initrd_offset), initrd_size);
+                    error_report("rts3903: loaded initrd '%s' size=%zd at phys=0x%08x",
+                                 machine->initrd_filename, initrd_size, (uint32_t)initrd_offset);
+                }
+            }
+        }
+        rts3903_boot_params(rms, boot);
+    }
 }
 
 static DeviceState *rts3903_or(int lines, qemu_irq out)
@@ -434,123 +450,14 @@ static void rts3903_init(MachineState *machine)
     /* The slow blocks share CPU interrupt 6 */
     others = rts3903_or(6, env->irq[RTS3903_UART_IRQ]);
 
-    if (kernel_filename) {
-        uint64_t entry = 0;
-        ssize_t ksize;
-        hwaddr kernel_paddr = 0;
-        g_autofree char *cmdline = NULL;
+    /* The console is ttyS1, so the first -serial goes to UART1 */
+    for (int i = 0; i < 3; i++) {
+        static const int hd[3] = { 1, 0, 2 };
 
-        if (!kernel_cmdline || !*kernel_cmdline) {
-            kernel_cmdline = rts3903_bootargs;
-        }
-        /*
-         * WIP loader: RTS3903 stock uImage is uncompressed, load=entry=0x804bfc10.
-         * For now load the full image file at phys(load) and set PC=entry.
-         * TODO: parse uImage header properly and strip 64-byte header.
-         */
-        {
-            g_autofree uint8_t *buf = NULL;
-            gsize len = 0;
-            if (g_file_get_contents(kernel_filename, (gchar **)&buf, &len, NULL)) {
-                hwaddr paddr = 0x004bfc10; /* KSEG0 0x804bfc10 */
-                if (len > 64 && buf[0] == 0x27 && buf[1] == 0x05 && buf[2] == 0x19 && buf[3] == 0x56) {
-                    uint32_t ih_load = ((uint32_t)buf[16] << 24) | ((uint32_t)buf[17] << 16) | ((uint32_t)buf[18] << 8) | buf[19];
-                    uint32_t ih_ep   = ((uint32_t)buf[20] << 24) | ((uint32_t)buf[21] << 16) | ((uint32_t)buf[22] << 8) | buf[23];
-                    uint32_t ih_size = ((uint32_t)buf[12] << 24) | ((uint32_t)buf[13] << 16) | ((uint32_t)buf[14] << 8) | buf[15];
-                    /*
-                     * Stock RTS3903 uImage: uncompressed, load=entry=0x804bfc10.
-                     * Entry stub clears BSS and jumps to internal decompressor/relocator
-                     * which then jumps to the real kernel entry (observed 0x803bb550).
-                     */
-                    paddr = ih_load & 0x1fffffff;
-                    entry = ih_ep;
-                    rom_add_blob_fixed("kernel", buf + 64, ih_size, paddr);
-                    ksize = ih_size;
-                    kernel_paddr = paddr;
-                    error_report("rts3903: loaded uImage payload size=0x%x load=0x%08x entry=0x%08x (paddr=0x%08x)",
-                                 ih_size, ih_load, ih_ep, (uint32_t)paddr);
-                } else {
-                    entry = 0x804bfc10;
-                    rom_add_blob_fixed("kernel", buf, len, paddr);
-                    ksize = len;
-                    kernel_paddr = paddr;
-                    error_report("rts3903: loaded raw kernel size=%zd at 0x%08x entry=0x%08x",
-                                 ksize, (uint32_t)paddr, (uint32_t)entry);
-                }
-            } else {
-                ksize = -1;
-            }
-        }
-        if (ksize > 0) {
-            MIPSCPU *mcpu = MIPS_CPU(cpu);
-            CPUMIPSState *env = &mcpu->env;
-            hwaddr initrd_offset = 0;
-            ssize_t initrd_size = 0;
-            cmdline = g_strdup(kernel_cmdline);
-
-            if (machine->initrd_filename) {
-                int64_t isize = get_image_size(machine->initrd_filename, NULL);
-                if (isize <= 0) {
-                    error_report("rts3903: could not get initrd size '%s'",
-                                 machine->initrd_filename);
-                    exit(1);
-                }
-                initrd_offset = ROUND_UP(machine->ram_size - (hwaddr)isize - 128 * KiB,
-                                         INITRD_PAGE_SIZE);
-                if (initrd_offset < kernel_paddr + (hwaddr)ksize) {
-                    error_report("rts3903: memory too small for initrd '%s'",
-                                 machine->initrd_filename);
-                    exit(1);
-                }
-                initrd_size = load_image_targphys(machine->initrd_filename,
-                                                  initrd_offset,
-                                                  machine->ram_size - initrd_offset,
-                                                  NULL);
-                if (initrd_size < 0) {
-                    error_report("rts3903: could not load initrd '%s'",
-                                 machine->initrd_filename);
-                    exit(1);
-                }
-                {
-                    g_autofree char *old = cmdline;
-                    cmdline = g_strdup_printf(
-                        "%s rd_start=0x%" PRIx64 " rd_size=%zd",
-                        old,
-                        cpu_mips_phys_to_kseg0(NULL, initrd_offset),
-                        initrd_size);
-                }
-                error_report("rts3903: loaded initrd '%s' size=%zd at phys=0x%08x (kseg0=0x%08" PRIx64 ")",
-                             machine->initrd_filename, initrd_size,
-                             (uint32_t)initrd_offset,
-                             cpu_mips_phys_to_kseg0(NULL, initrd_offset));
-            }
-
-            env->active_tc.PC = entry;
-            /* Minimal MIPS/Linux boot args (WIP). */
-            env->active_tc.gpr[4] = 0; /* a0 */
-            env->active_tc.gpr[5] = 0; /* a1 */
-            env->active_tc.gpr[6] = 0; /* a2 */
-            env->active_tc.gpr[7] = 0; /* a3 */
-            /*
-             * Pass initrd info via cmdline (rd_start/rd_size). Place the
-             * composed command line in low RAM and expose its KSEG0 address
-             * in a1 as a best-effort boot-arg convention for direct boot.
-             */
-            if (machine->initrd_filename) {
-                hwaddr cmdline_paddr = 0x00010000;
-                size_t cmdline_size = strlen(cmdline) + 1;
-                if (cmdline_paddr + cmdline_size > kernel_paddr) {
-                    error_report("rts3903: cmdline blob overlaps kernel");
-                    exit(1);
-                }
-                rom_add_blob_fixed("cmdline", cmdline, cmdline_size, cmdline_paddr);
-                env->active_tc.gpr[5] = (target_ulong)cpu_mips_phys_to_kseg0(NULL, cmdline_paddr); /* a1 */
-                env->active_tc.gpr[6] = (target_ulong)cpu_mips_phys_to_kseg0(NULL, initrd_offset); /* a2 */
-                env->active_tc.gpr[7] = (target_ulong)(cpu_mips_phys_to_kseg0(NULL, initrd_offset) + initrd_size); /* a3 */
-            }
-        } else {
-            error_report("rts3903: failed to load kernel %s", kernel_filename);
-        }    }
+        serial_mm_init(sysmem, RTS3903_UART_BASE + i * 0x100, 2,
+                       qdev_get_gpio_in(others, i), 24000000 / 16,
+                       serial_hd(hd[i]), DEVICE_LITTLE_ENDIAN);
+    }
     dev = sysbus_create_varargs("rts-ddrc", RTS3903_DDRC_BASE, NULL);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 1, RTS3903_DDRPHY_BASE);
     /* A DesignWare DW_ahb_dmac, the one Fullhan's older dies have */
