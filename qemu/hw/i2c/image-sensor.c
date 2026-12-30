@@ -107,6 +107,8 @@ static const ImageSensorSpec image_sensors[] = {
      * ISP model saw 1x whatever the AE asked for, and an EV200 twin that
      * went to night never came back (OpenIPC/majestic#420). */
     { "sc1345", SMARTSENS, 0x30, 0xDA23, .gain_fine = 0x20 },
+    /* 720p; the ID is from the sensor table of an RTS3903 camera's isp.fw */
+    SC("sc1245", 0x1245),
     SC("sc2235", 0x2235),
     SC_DISC("sc2235e", 0x2232, 0x20),
     SC_DISC("sc2235p", 0x2232, 0x01),

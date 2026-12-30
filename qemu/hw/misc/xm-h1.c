@@ -6,6 +6,9 @@
  * EWL in the SDK reads the synthesis configuration (swreg63) before any
  * encoder initialises.
  *
+ * Realtek's RTS3903 has one too (0x18060000), under Hantro's own library:
+ * "id" and "mb-ns" are for it, and xm_h1_h264_from_regs().
+ *
  * Encoding follows the register contract of the open-source H1 driver in
  * mainline Linux (drivers/media/platform/verisilicon: hantro_h1_regs.h,
  * hantro_h1_jpeg_enc.c, hantro_jpeg.c), not any vendor code:
@@ -54,6 +57,7 @@
 #include "qom/object.h"
 #include "system/dma.h"
 #include "hw/qdev-properties.h"
+#include "qemu/timer.h"
 #include "hantro-h264.h"
 #include "jpeg-enc.h"
 
@@ -62,7 +66,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmH1State, XM_H1)
 
 #define H1_REGS_SIZE    0x1000
 #define H1_SWREG0_ID    0x000
-/* 8290 is the H1 in the driver's list; low half is the build. */
+/*
+ * 8290 is the H1 in the driver's list; low half is the build. Later H1s
+ * (RTS3903) say 0x4831 there: the id property.
+ */
 #define H1_ID           0x82901000u
 /* swreg63, the synthesis configuration Hantro's EWL reads before any
  * encoder will initialise (EWLReadAsicConfig): max width (bits 10:0,
@@ -100,11 +107,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmH1State, XM_H1)
 #define   H1_IN_FMT(v)              (((v) >> 2) & 0xf)
 #define H1_REG_ENC_CTRL0            0x040
 #define   H1_CTRL0_INIT_QP(v)       (((v) >> 26) & 0x3f)
+#define   H1_CTRL0_CHROMA_QP(v)     sextract32(v, 13, 5)
 #define   H1_ENC_PIC_INTRA          (1u << 3)
 #define   H1_ENC_MODE_H264          3
+#define H1_REG_ENC_CTRL1            0x044
+#define   H1_CTRL1_PPS_ID(v)        ((v) >> 24)
+#define H1_REG_ENC_CTRL2            0x048
+#define   H1_CTRL2_TRANS8X8         (1u << 21)
+#define   H1_CTRL2_CABAC            (1u << 18)
 #define H1_REG_STR_HDR_REM_MSB      0x058
 #define H1_REG_STR_HDR_REM_LSB      0x05c
 #define H1_REG_STR_BUF_LIMIT        0x060
+#define H1_REG_QP_VAL               0x06c
+#define   H1_QP_LUM(v)              ((v) >> 26)
 #define H1_REG_RLC_CTRL             0x094
 #define   H1_RLC_STR_OFFS(v)        (((v) >> 23) & 0x3f)
 #define H1_REG_JPEG_LUMA_QUAT       0x100
@@ -113,6 +128,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmH1State, XM_H1)
 struct XmH1State {
     SysBusDevice parent_obj;
     uint32_t max_width;
+    uint32_t id;                        /* swreg0 */
+    uint32_t mb_ns;                     /* encode time of a macroblock */
+    QEMUTimer *timer;
     MemoryRegion iomem;
     qemu_irq irq;
     uint32_t regs[H1_REGS_SIZE / 4];
@@ -129,6 +147,7 @@ struct XmH1State {
      */
     struct {
         H264Enc h264;
+        bool regs_only;     /* no SPS/PPS before the stream */
         uint32_t recon;     /* the last job's ADDR_RECON_LUMA */
         int mbw, mbh;
         uint32_t used;      /* job number of the last use, 0: free */
@@ -290,7 +309,8 @@ static uint32_t xm_h1_jpeg(XmH1State *s)
 }
 
 /* The stream state of the channel this job belongs to (see XmH1State). */
-static H264Enc *xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr)
+static H264Enc *xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr,
+                                bool **regs_only)
 {
     const uint32_t ref = s->regs[H1_REG_ADDR_REF_LUMA / 4];
     int i, pick = -1;
@@ -322,7 +342,32 @@ static H264Enc *xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr)
     s->chan[pick].mbw = mbw;
     s->chan[pick].mbh = mbh;
     s->chan[pick].used = s->jobs + 1;  /* jobs counts it after the job */
+    *regs_only = &s->chan[pick].regs_only;
     return &s->chan[pick].h264;
+}
+
+/*
+ * The hardware never reads the SPS and PPS: it writes slice headers from
+ * these registers, with a 16-bit frame_num and POC type 2, as the SPS of
+ * Hantro's library says.  The library of the RTS3903's vendor writes the two
+ * into a buffer of their own (H264EncStrmStart), so they are not in front of
+ * the picture's stream.
+ */
+static void xm_h1_h264_from_regs(XmH1State *s, H264Enc *enc)
+{
+    const uint32_t ctrl0 = s->regs[H1_REG_ENC_CTRL0 / 4];
+    const uint32_t ctrl2 = s->regs[H1_REG_ENC_CTRL2 / 4];
+
+    enc->have_sps = enc->have_pps = true;
+    enc->log2_max_frame_num = 16;
+    enc->poc_type = 2;
+    enc->pps_id = H1_CTRL1_PPS_ID(s->regs[H1_REG_ENC_CTRL1 / 4]);
+    enc->pic_init_qp = H1_CTRL0_INIT_QP(ctrl0);
+    enc->chroma_qp_offset = H1_CTRL0_CHROMA_QP(ctrl0);
+    enc->cabac = ctrl2 & H1_CTRL2_CABAC;
+    enc->transform_8x8 = ctrl2 & H1_CTRL2_TRANS8X8;
+    enc->deblocking_control = true;
+    memset(enc->ws4, 16, sizeof(enc->ws4));
 }
 
 static uint32_t xm_h1_h264(XmH1State *s)
@@ -342,6 +387,8 @@ static uint32_t xm_h1_h264(XmH1State *s)
     H264Enc *enc;
     size_t hdr_at = 512;                /* the headers' start in hdr, if any */
     int i, nrem = rem_bits / 8;
+    int qp = H1_CTRL0_INIT_QP(s->regs[H1_REG_ENC_CTRL0 / 4]);
+    bool *regs_only;
 
     if (H1_IN_FMT(img) != 1) {
         qemu_log_mask(LOG_UNIMP, "xm-h1: H.264 input format %d\n",
@@ -351,7 +398,7 @@ static uint32_t xm_h1_h264(XmH1State *s)
     if (!xm_h1_geometry_ok(s, "H.264", mbw, mbh, stride)) {
         return H1_INT_ERROR;
     }
-    enc = xm_h1_h264_chan(s, mbw, mbh, idr);
+    enc = xm_h1_h264_chan(s, mbw, mbh, idr, &regs_only);
     if (rem_bits % 8) {
         qemu_log_mask(LOG_UNIMP, "xm-h1: %d header bits, not whole bytes\n",
                       rem_bits);
@@ -377,6 +424,14 @@ static uint32_t xm_h1_h264(XmH1State *s)
         }
     }
 
+    if (idr && !enc->have_sps && !enc->have_pps) {
+        *regs_only = true;
+    }
+    if (*regs_only) {
+        xm_h1_h264_from_regs(s, enc);
+        qp = H1_QP_LUM(s->regs[H1_REG_QP_VAL / 4]);
+    }
+
     g_autofree uint8_t *y = g_malloc((size_t)stride * mbh * 16);
     g_autofree uint8_t *uv = g_malloc((size_t)stride * mbh * 8);
     dma_memory_read(&address_space_memory, s->regs[H1_REG_ADDR_IN_PLANE_0 / 4],
@@ -386,9 +441,7 @@ static uint32_t xm_h1_h264(XmH1State *s)
 
     g_autofree uint8_t *buf = g_malloc(MAX(cap, 16));
     memcpy(buf, rem_bytes, MIN(nrem, (int)cap));
-    size_t n = h264_enc_frame(enc, idr,
-                              H1_CTRL0_INIT_QP(s->regs[H1_REG_ENC_CTRL0 / 4]),
-                              mbw, mbh, y, stride, uv, stride,
+    size_t n = h264_enc_frame(enc, idr, qp, mbw, mbh, y, stride, uv, stride,
                               buf + nrem, cap > (uint32_t)nrem ? cap - nrem : 0);
     if (!n) {
         qemu_log_mask(LOG_UNIMP, "xm-h1: no SPS/PPS this encoder handles "
@@ -422,8 +475,9 @@ static void xm_h1_update_irq(XmH1State *s)
     qemu_set_irq(s->irq, (v & H1_INT_BIT) && !(v & H1_INT_DIS));
 }
 
-static void xm_h1_start(XmH1State *s)
+static void xm_h1_run(void *opaque)
 {
+    XmH1State *s = opaque;
     const uint32_t ctrl = s->regs[H1_REG_ENC_CTRL / 4];
     uint32_t status = H1_INT_ERROR;
 
@@ -443,12 +497,25 @@ static void xm_h1_start(XmH1State *s)
     xm_h1_update_irq(s);
 }
 
+static void xm_h1_start(XmH1State *s)
+{
+    const uint32_t ctrl = s->regs[H1_REG_ENC_CTRL / 4];
+
+    if (s->mb_ns) {
+        timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                  (int64_t)s->mb_ns * MAX(H1_ENC_WIDTH_MB(ctrl) *
+                                          H1_ENC_HEIGHT_MB(ctrl), 1));
+    } else {
+        xm_h1_run(s);
+    }
+}
+
 static uint64_t xm_h1_read(void *opaque, hwaddr off, unsigned size)
 {
     XmH1State *s = XM_H1(opaque);
 
     if (off == H1_SWREG0_ID) {
-        return H1_ID;
+        return s->id;
     }
     if (off == H1_SWREG63_CFG) {
         return H1_CFG | (s->max_width & H1_CFG_MAXW);
@@ -466,8 +533,11 @@ static void xm_h1_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
     s->regs[off / 4] = val;
     if (off == H1_REG_INTERRUPT) {
         xm_h1_update_irq(s);
-    } else if (off == H1_REG_ENC_CTRL && (val & H1_ENC_EN)) {
-        xm_h1_start(s);
+    } else if (off == H1_REG_ENC_CTRL) {
+        timer_del(s->timer);            /* cleared: the job is dropped */
+        if (val & H1_ENC_EN) {
+            xm_h1_start(s);
+        }
     }
 }
 
@@ -483,6 +553,7 @@ static void xm_h1_reset(DeviceState *dev)
 {
     XmH1State *s = XM_H1(dev);
 
+    timer_del(s->timer);
     memset(s->regs, 0, sizeof(s->regs));
     memset(s->chan, 0, sizeof(s->chan));
     qemu_irq_lower(s->irq);
@@ -496,11 +567,15 @@ static void xm_h1_init(Object *obj)
                           H1_REGS_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_h1_run, s);
 }
 
 static const Property xm_h1_props[] = {
     DEFINE_PROP_STRING("dump-dir", XmH1State, dump_dir),
     DEFINE_PROP_UINT32("max-width", XmH1State, max_width, 1920),
+    DEFINE_PROP_UINT32("id", XmH1State, id, H1_ID),
+    /* 0: a job is done inside the write that starts it */
+    DEFINE_PROP_UINT32("mb-ns", XmH1State, mb_ns, 0),
 };
 
 static void xm_h1_class_init(ObjectClass *klass, const void *data)

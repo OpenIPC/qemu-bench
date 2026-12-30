@@ -202,6 +202,8 @@ jobs:
           for m in t10 t20 t21 t23 t30 t31 t40 t41; do
             ./qemu-src/build/qemu-system-mipsel -machine help | grep -E "^$m "
           done
+          # Realtek (hw/mips/realtek-rts.c)
+          ./qemu-src/build/qemu-system-mipsel -machine help | grep -E "^rts3903 "
 
       # The selector runs a change to a HiSilicon model only on the machines
       # it derives from hisilicon.c; check that against what QEMU builds.
@@ -660,6 +662,13 @@ jobs:
       - name: Ingenic devices (ingenic-cpm, ingenic-sfc, ingenic-ost, ...)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-ingenic.py']
         run: python3 qemu/tests/test-ingenic.py
+
+      # Realtek RTS3903 (hw/mips/realtek-rts.c): what U-Boot and the kernel's
+      # drivers ask of each block, then the Lexra core's own instructions
+      # from a hand-assembled uImage.
+      - name: Realtek RTS3903 (rts-qspi, rts-sdhc, rts-isp, rts-osd2, Taroko CPU)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-realtek-rts.py']
+        run: python3 qemu/tests/test-realtek-rts.py
 
       - name: Upload QEMU binary
         uses: actions/upload-artifact@v4

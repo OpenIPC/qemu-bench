@@ -2117,6 +2117,47 @@ if ! grep -q "'rockchip.c'" "$QEMU_DIR/hw/arm/meson.build"; then
     echo "  hw/arm/meson.build: added rockchip.c"
 fi
 
+# Realtek RTS39xx: Lexra RLX4181/Taroko MIPS camera SoCs (WIP).
+for f in $(cd qemu && find hw -name 'realtek-rts*' -o -name 'rts-*'); do
+    cp "qemu/$f" "$QEMU_DIR/$f"
+done
+if ! grep -q "^config REALTEK_RTS$" "$QEMU_DIR/hw/mips/Kconfig" 2>/dev/null; then
+    cat >> "$QEMU_DIR/hw/mips/Kconfig" <<'KCONFIG'
+
+config REALTEK_RTS
+    bool
+    default y
+    depends on MIPS && !MIPS64 && TCG
+    select SERIAL_MM
+    select OR_IRQ
+    select SSI
+    select SSI_M25P80
+    select I2C
+    select SD
+    select USB_EHCI_SYSBUS
+    select USB_OHCI_SYSBUS
+KCONFIG
+    echo "  hw/mips/Kconfig: added REALTEK_RTS"
+fi
+if ! grep -q "'realtek-rts.c'" "$QEMU_DIR/hw/mips/meson.build" 2>/dev/null; then
+    echo "mips_ss.add(when: 'CONFIG_REALTEK_RTS', if_true: files('realtek-rts.c'))" \
+        >> "$QEMU_DIR/hw/mips/meson.build"
+    echo "  hw/mips/meson.build: added realtek-rts.c"
+fi
+# its H.264 encoder is the Hantro H1 that Xiongmai's parts carry; the slice
+# and JPEG coders and the scene are the shared ones
+for f in gpio/rts-gpio misc/rts-ddrc misc/rts-sysctl misc/rts-xb2 net/rts-r8168 \
+         sd/rts-sdhc ssi/rts-qspi misc/rts-isp misc/rts-jpgenc misc/rts-osd2 \
+         misc/rts-crypto misc/rts-audio misc/xm-h1 misc/hantro-h264 \
+         misc/jpeg-enc misc/hisi-scene dma/fh-ahb-dmac i2c/dw-i2c; do
+    # from xm-h1 on they are listed already, for other families: match the line
+    if ! grep -q "REALTEK_RTS.*'${f##*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_REALTEK_RTS', if_true: files('${f##*/}.c'))" \
+            >> "$QEMU_DIR/hw/${f%/*}/meson.build"
+        echo "  hw/${f%/*}/meson.build: added ${f##*/}.c"
+    fi
+done
+
 # Ingenic T-series: little-endian XBurst MIPS camera SoCs (hw/mips/ingenic.c),
 # the one non-ARM family.  It shares the LZMA decoder with Novatek.  Same
 # guarded appends as the ARM families, for a fresh tree and an existing one.
