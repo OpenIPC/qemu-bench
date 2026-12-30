@@ -55,6 +55,7 @@ typedef struct AkSoCConfig {
     /* the codec (ak-adda) in place of the DAC / ADC storage: EV200, EV300 */
     bool        adda;
     bool        isp2_ev300;     /* the EV300 core's buffer enables and table */
+    bool        isp2_ev330;     /* and the EV330's longer table (ak-isp ev330) */
     uint32_t    isp_fps;        /* 0: ak-isp's default */
     const char *default_sensor;
     /*
@@ -73,7 +74,8 @@ typedef struct AkSoCConfig {
     /*
      * Its ID3 (+0x0C), which AL_SchedulerCpu_Create tells the parts apart
      * by: 0xE2BF9BBC the EV300L's core, 0x2FB246AF the AV100's; each
-     * library refuses the other's
+     * library refuses the other's.  With venc_allegro (0: the model's
+     * default), the EV330's 0xC0FC73FC, by which its library sizes the L2
      */
     uint32_t    venc_id3;
     /*
@@ -97,6 +99,8 @@ typedef struct AkSoCConfig {
      * with its register block at +0x8000.
      */
     bool        venc_allegro;
+    /* its L2 prefetch memory in bytes (ingenic-avpu "l2-size") */
+    uint32_t    venc_l2_size;
     bool        sar_ev300;      /* SAR-ADC1 converts on demand, 12 bits */
 } AkSoCConfig;
 

@@ -1,7 +1,7 @@
 /*
- * Sony IMX585, single-VC master timing and window geometry. See OpenIPC/openhisilicon:
- * libraries/sensor/hi3519dv500/sony_starvis2 (sv2_ae_regs,
- * g_imx585_linear_4k30 and start_master).
+ * Sony IMX585, master timing and window geometry. See OpenIPC/openhisilicon
+ * libraries/sensor/hi3519dv500/sony_imx585 (imx585_cfg.h and
+ * imx585_update_regs).
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
@@ -48,29 +48,53 @@ static bool imx585_streaming(Object *obj)
         REG(s, 0x3014) != 1 || REG(s, 0x3040) != 3 || vmax < 2250) {
         return false;
     }
-    /* Single-VC profiles of the DV500 adapter. No optical HDR simulation. */
+    if (REG(s, 0x301a) == 1) {
+        unsigned rhs = rows(s, 0x3060);
+        unsigned shr0 = rows(s, 0x3050);
+        unsigned shr1 = rows(s, 0x3054);
+
+        /* DOL2: full scan, two RAW12 VCs, short readout before SHR0. */
+        return link == 2 && hmax == 550 && vmax == 4500 && raw12 &&
+               REG(s, 0x3018) == 0x10 && !REG(s, 0x301b) &&
+               !REG(s, 0x301c) && REG(s, 0x301e) == 1 &&
+               !REG(s, 0x3024) && !REG(s, 0x3030) &&
+               !REG(s, 0x3069) && !REG(s, 0x36ef) &&
+               rhs % 4 == 2 && shr1 % 4 == 2 && shr1 < rhs &&
+               rhs < shr0 && shr0 < vmax && !(shr0 % 4);
+    }
     if (REG(s, 0x301a) == 0x10) {
+        /*
+         * COMBI_EN combines the two gains onto VC0 in both modes.
+         * Only the RAW12 profile also enables compression (CCMP_EN).
+         */
         return link == 2 && hmax == 550 && vmax >= 4500 && !(vmax % 4) &&
                REG(s, 0x3022) == 2 && !REG(s, 0x3030) &&
-               ((raw12 && REG(s, 0x3024) == 2 && REG(s, 0x36ef) == 1) ||
-                (REG(s, 0x3023) == 3 && !REG(s, 0x3024) && !REG(s, 0x36ef)));
+               REG(s, 0x3024) == 2 &&
+               ((raw12 && REG(s, 0x36ef) == 1) ||
+                (REG(s, 0x3023) == 3 && !REG(s, 0x36ef)));
     }
     if (REG(s, 0x301a) || REG(s, 0x3024) || REG(s, 0x36ef)) {
         return false;
     }
     if (link == 3) {
-        return hmax == 550 && !REG(s, 0x3022) && !REG(s, 0x3023);
+        return (hmax == 550 || hmax == 1100) &&
+               !REG(s, 0x3022) && !REG(s, 0x3023);
     }
     return raw12 && ((link == 4 && hmax == 1100) ||
                      (link == 2 && hmax == 550));
+}
+
+/* HMAX counts 74.25 MHz ticks. Divide in MHz to keep 20x16 bits safe. */
+static int64_t imx585_rows_ns(Imx585State *s, unsigned count)
+{
+    return (int64_t)word(s, 0x302c) * count * 4000 / 297;
 }
 
 static int64_t imx585_frame_ns(Object *obj)
 {
     Imx585State *s = IMX585(obj);
 
-    /* HMAX counts 74.25 MHz ticks. Divide in MHz to keep 20x16 bits safe. */
-    return (int64_t)word(s, 0x302c) * rows(s, 0x3028) * 4000 / 297;
+    return imx585_rows_ns(s, rows(s, 0x3028));
 }
 
 static void imx585_exposure(Object *obj, ImageSensorExposure *e)
@@ -85,8 +109,19 @@ static void imx585_exposure(Object *obj, ImageSensorExposure *e)
     e->width = (crop ? word(s, 0x303e) : 3840) / divisor;
     e->height = (crop ? word(s, 0x3046) : 2160) / divisor;
     e->raw_bits = REG(s, 0x3023) == 3 ? 16 : REG(s, 0x3023) ? 12 : 10;
+    /* In window mode the sensor sends optical black as separate packets. */
+    e->ob_lines = crop ? 20 / divisor : 0;
     e->vts = rows(s, 0x3028);
     e->lines = e->vts > shr ? e->vts - shr : 1;
+    if (REG(s, 0x301a) == 1) {
+        unsigned rhs = rows(s, 0x3060);
+        unsigned shr1 = rows(s, 0x3054);
+
+        if (rhs > shr1 && rhs < shr && shr < e->vts) {
+            e->short_lines = rhs - shr1;
+            e->short_delay_ns = imx585_rows_ns(s, rhs - 1);
+        }
+    }
     e->gain = lrint(1024 * pow(10, gain * 0.3 / 20));
 }
 

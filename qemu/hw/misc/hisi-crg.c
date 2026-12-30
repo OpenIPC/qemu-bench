@@ -13,6 +13,13 @@
  * reset; default bit 2) and "cpu-srst-reset" the register's reset value,
  * for the SoCs that moved them (Goke xmorca: bits 7 and 20).
  *
+ * Clock gates: for each block given to hisi_crg_add_clk_gate() an overlay
+ * covers the block's registers while its gate bit is 0, and an access then
+ * does what it does on silicon: the CPU hangs, or the read returns 0.
+ * Without that a guest that turns off a clock somebody still needs runs
+ * fine here and hangs on the camera (OpenIPC/firmware#3399: Linux's
+ * clk_disable_unused() turned the OTP clock off under open_sys.ko).
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -24,7 +31,10 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
+#include "qemu/error-report.h"
+#include "system/address-spaces.h"
 #include "migration/vmstate.h"
+#include "hw/arm/hisilicon.h"
 
 #define TYPE_HISI_CRG "hisi-crg"
 OBJECT_DECLARE_SIMPLE_TYPE(HisiCrgState, HISI_CRG)
@@ -51,6 +61,18 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiCrgState, HISI_CRG)
 #define HISI_PLL_DPLL_STATUS  0x0014  /* DPLL */
 #define HISI_PLL_VPLL_STATUS  0x0024  /* VPLL */
 #define HISI_PLL_EPLL_STATUS  0x0034  /* EPLL */
+
+typedef struct {
+    HisiCrgState *crg;
+    HisiClkGate cfg;
+    MemoryRegion overlay;   /* enabled while the gate is off */
+    void (*stall)(void);
+    bool warn_only;
+    bool reported;          /* once per turn-off, not once per poll */
+    bool forwarding;        /* warn_only: served until the next turn-off */
+    bool boot_known;
+    bool boot_on;           /* gate state the boot loader left */
+} HisiCrgGate;
 
 struct HisiCrgState {
     SysBusDevice parent_obj;
@@ -96,6 +118,9 @@ struct HisiCrgState {
     uint32_t pwm_rst_offset;
     uint32_t pwm_rst_mask;
     qemu_irq pwm_reset;
+    /* Video capture front end (PPC), separate from the ISP backend. */
+    uint32_t ppc_rst_offset;
+    qemu_irq ppc_reset;
     /*
      * The JPEG decoder's soft reset ("jpgd-rst-offset" / "jpgd-rst-mask"),
      * forwarded as the "jpgd-reset" level: hisi-jpgd drops a decode and
@@ -114,7 +139,119 @@ struct HisiCrgState {
     uint32_t gmac_rst_offset;
     uint32_t gmac_rst_mask;
     qemu_irq gmac_reset;
+    HisiCrgGate *gates[HISI_MAX_CLK_GATES];
+    unsigned num_gates;
 };
+
+static bool hisi_crg_gate_on(HisiCrgGate *g)
+{
+    return (g->crg->regs[g->cfg.crg_offset / 4] >> g->cfg.bit) & 1;
+}
+
+static void hisi_crg_gate_update(HisiCrgGate *g)
+{
+    bool cover;
+
+    if (hisi_crg_gate_on(g)) {
+        g->forwarding = false;
+    }
+    cover = !hisi_crg_gate_on(g) && !g->forwarding;
+    if (cover != memory_region_is_mapped(&g->overlay)) {
+        if (cover) {
+            g->reported = false;
+            memory_region_add_subregion_overlap(get_system_memory(),
+                                                g->cfg.base, &g->overlay, 10);
+        } else {
+            memory_region_del_subregion(get_system_memory(), &g->overlay);
+        }
+    }
+}
+
+static void hisi_crg_gates_update(HisiCrgState *s)
+{
+    for (unsigned i = 0; i < s->num_gates; i++) {
+        hisi_crg_gate_update(s->gates[i]);
+    }
+}
+
+static void hisi_crg_gated_access(HisiCrgGate *g, hwaddr offset,
+                                  const char *what)
+{
+    if (!g->reported) {
+        g->reported = true;
+        warn_report("hisi-crg: %s of %s at 0x%" HWADDR_PRIx " with its clock "
+                    "off (CRG+0x%x bit %d): %s", what, g->cfg.name,
+                    g->cfg.base + offset, g->cfg.crg_offset, g->cfg.bit,
+                    g->warn_only ? "served, silicon may hang or read 0" :
+                    g->cfg.access == HISI_GATED_STALL ? "the CPU hangs" :
+                    "reads 0, writes are lost");
+    }
+    if (!g->warn_only && g->cfg.access == HISI_GATED_STALL && g->stall) {
+        g->stall();
+    }
+}
+
+/* warn_only: hand the access to whatever the overlay hides */
+static uint64_t hisi_crg_gated_forward(HisiCrgGate *g, hwaddr offset,
+                                       uint64_t val, unsigned size, bool wr)
+{
+    uint8_t buf[8] = { 0 };
+
+    g->forwarding = true;
+    memory_region_del_subregion(get_system_memory(), &g->overlay);
+    if (wr) {
+        stn_le_p(buf, size, val);
+    }
+    address_space_rw(&address_space_memory, g->cfg.base + offset,
+                     MEMTXATTRS_UNSPECIFIED, buf, size, wr);
+    /* Reported once: the overlay stays away until the next turn-off */
+    return wr ? 0 : ldn_le_p(buf, size);
+}
+
+static uint64_t hisi_crg_gated_read(void *opaque, hwaddr offset, unsigned size)
+{
+    HisiCrgGate *g = opaque;
+
+    hisi_crg_gated_access(g, offset, "read");
+    return g->warn_only ? hisi_crg_gated_forward(g, offset, 0, size, false) : 0;
+}
+
+static void hisi_crg_gated_write(void *opaque, hwaddr offset, uint64_t val,
+                                 unsigned size)
+{
+    HisiCrgGate *g = opaque;
+
+    hisi_crg_gated_access(g, offset, "write");
+    if (g->warn_only) {
+        hisi_crg_gated_forward(g, offset, val, size, true);
+    }
+}
+
+static const MemoryRegionOps hisi_crg_gated_ops = {
+    .read = hisi_crg_gated_read,
+    .write = hisi_crg_gated_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 1,
+    .valid.max_access_size = 4,
+};
+
+void hisi_crg_add_clk_gate(DeviceState *crg, const HisiClkGate *gate,
+                           bool warn_only, void (*stall)(void))
+{
+    HisiCrgState *s = HISI_CRG(crg);
+    HisiCrgGate *g = g_new0(HisiCrgGate, 1);
+    g_autofree char *name = g_strdup_printf("hisi-gated-%s", gate->name);
+
+    assert(s->num_gates < ARRAY_SIZE(s->gates));
+    g->crg = s;
+    g->cfg = *gate;
+    g->warn_only = warn_only;
+    g->stall = stall;
+    memory_region_init_io(&g->overlay, OBJECT(s), &hisi_crg_gated_ops, g,
+                          name, gate->size);
+    s->gates[s->num_gates++] = g;
+    hisi_crg_gate_update(g);
+}
 
 static bool is_pll_status_reg(hwaddr offset)
 {
@@ -217,6 +354,7 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
      * edges are forwarded; the machine owns what "reset" means for the
      * CPU.
      */
+    hisi_crg_gates_update(s);
     if (s->cpu_srst_offset && offset == s->cpu_srst_offset &&
         !(old & s->cpu_srst_mask) != !(val & s->cpu_srst_mask)) {
         qemu_set_irq(s->cpu1_reset, !!(val & s->cpu_srst_mask));
@@ -224,6 +362,9 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
     if (s->pwm_rst_mask && offset == s->pwm_rst_offset &&
         !(old & s->pwm_rst_mask) != !(val & s->pwm_rst_mask)) {
         qemu_set_irq(s->pwm_reset, !!(val & s->pwm_rst_mask));
+    }
+    if (s->ppc_rst_offset && offset == s->ppc_rst_offset && ((old ^ val) & 1)) {
+        qemu_set_irq(s->ppc_reset, val & 1);
     }
     if (s->jpgd_rst_mask && offset == s->jpgd_rst_offset &&
         !(old & s->jpgd_rst_mask) != !(val & s->jpgd_rst_mask)) {
@@ -252,6 +393,7 @@ static void hisi_crg_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->cpu1_reset, "cpu1-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->pwm_reset, "pwm-reset", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->ppc_reset, "ppc-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->jpgd_reset, "jpgd-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->gmac_reset, "gmac-reset", 1);
 }
@@ -268,6 +410,25 @@ static void hisi_crg_reset(DeviceState *dev)
     if (s->cpu_srst_offset) {
         s->regs[s->cpu_srst_offset / 4] = s->cpu_srst_reset;
     }
+
+    /*
+     * The gates do go back to what the boot loader leaves: a kernel that
+     * turned one off and restarted finds it on again, as on the camera.
+     * The first reset comes after machine init has seeded the registers.
+     */
+    for (unsigned i = 0; i < s->num_gates; i++) {
+        HisiCrgGate *g = s->gates[i];
+        uint32_t *reg = &s->regs[g->cfg.crg_offset / 4];
+
+        if (!g->boot_known) {
+            g->boot_known = true;
+            g->boot_on = hisi_crg_gate_on(g);
+        }
+        *reg = deposit32(*reg, g->cfg.bit, 1, g->boot_on);
+        g->reported = false;
+        g->forwarding = false;
+        hisi_crg_gate_update(g);
+    }
 }
 
 static const Property hisi_crg_properties[] = {
@@ -279,6 +440,7 @@ static const Property hisi_crg_properties[] = {
     DEFINE_PROP_UINT32("pll-lock-offset", HisiCrgState, pll_lock_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-offset", HisiCrgState, pwm_rst_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-mask", HisiCrgState, pwm_rst_mask, 0),
+    DEFINE_PROP_UINT32("ppc-rst-offset", HisiCrgState, ppc_rst_offset, 0),
     DEFINE_PROP_UINT32("jpgd-rst-offset", HisiCrgState, jpgd_rst_offset, 0),
     DEFINE_PROP_UINT32("jpgd-rst-mask", HisiCrgState, jpgd_rst_mask, 0),
     DEFINE_PROP_UINT32("gmac-rst-offset", HisiCrgState, gmac_rst_offset, 0),
@@ -295,14 +457,21 @@ static const Property hisi_crg_properties[] = {
 
 /*
  * The register file is the whole state. The reset lines it drives
- * (cpu1-reset, pwm-reset, jpgd-reset, gmac-reset) follow edges of these bits, and the
- * blocks on the other end migrate what the lines did to them, so with the
- * bits restored the next write's edge is the right one again.
+ * follow edges of these bits. The blocks on the other end migrate
+ * what the lines did to them, so restoring the bits preserves the
+ * next write's edge.
  */
+static int hisi_crg_post_load(void *opaque, int version_id)
+{
+    hisi_crg_gates_update(opaque);
+    return 0;
+}
+
 static const VMStateDescription vmstate_hisi_crg = {
     .name = TYPE_HISI_CRG,
     .version_id = 1,
     .minimum_version_id = 1,
+    .post_load = hisi_crg_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32_ARRAY(regs, HisiCrgState, HISI_CRG_REG_COUNT),
         VMSTATE_END_OF_LIST()

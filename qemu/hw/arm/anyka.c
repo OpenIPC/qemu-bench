@@ -123,6 +123,13 @@ static const AkSoCConfig ak3918ev200_soc = {
     .ircut_gpio         = { 42, -1 },
 };
 
+/*
+ * The EV300's L2 prefetch memory: no more than 0x50000 bytes is known to
+ * be used on it (the EV330's library gives any core but the EV330's
+ * 0x50000; the EV300 SDK's gives 0x48000, and the EV300 codes cleanly).
+ */
+#define AK_EV300_L2         0x50000
+
 /* AnyCloud39EV300: mach-ak39 cpu.c AKCPU_VALUE for all three parts. */
 static const AkSoCConfig ak3916ev300_soc = {
     .desc               = "Anyka AK3916EV300 (ARM926EJ-S, 64 MB DDR2)",
@@ -132,6 +139,7 @@ static const AkSoCConfig ak3916ev300_soc = {
     .flash_cs_gpio      = -1,
     .i2c_layout         = 1,
     .venc_allegro       = true,
+    .venc_l2_size       = AK_EV300_L2,
     .sar_ev300          = true,
 };
 
@@ -150,6 +158,7 @@ static const AkSoCConfig ak3918ev300_soc = {
     .flash_cs_gpio      = -1,
     .i2c_layout         = 1,
     .venc_allegro       = true,
+    .venc_l2_size       = AK_EV300_L2,
     .sar_ev300          = true,
     .isp2               = true,
     .adda               = true,
@@ -167,12 +176,32 @@ static const AkSoCConfig ak3919ev300_soc = {
     .flash_cs_gpio      = -1,
     .i2c_layout         = 1,
     .venc_allegro       = true,
+    .venc_l2_size       = AK_EV300_L2,
     .sar_ev300          = true,
 };
 
 /*
  * AnyCloud V500: mach-ak39ev330.c AKCPU_VALUE, ten timers, and the boot
  * flash's chip select on GPIO 25 (the dumps' DTS: spi0 cs-gpios).
+ *
+ * Its encoder is the EV300's Allegro core at 0x20020000 (the same
+ * anycloud_ak39ev330_common.dtsi vencoder node, uio_vcodec, interrupt 2),
+ * but with less L2: the EV330's own libakv_encode (V3.0.35, in the stock
+ * firmware of AK3918EV330 cameras) reads ID3 at 0x2002800C, and where it
+ * is 0xC0FC73FC -- what an AK3918EV330 reads (OpenIPC/majestic#521) --
+ * gives the scheduler 0x28000 bytes of L2 prefetch, where any other core
+ * gets 0x50000 and the EV300 SDK's library (V2.2.21) 0x48000 everywhere.
+ * With 0x48000 an EV330 codes coloured blocks into its P pictures, with
+ * 0x28000 not: the model's L2 is 0x28000 (ingenic-avpu "l2-size").
+ *
+ * The ISP2 and the sensor are those of OpenIPC's generic EV330 board
+ * (ak3918ev330-demb.dts on the EVB tree EVB_CBD_AK3918EV330_V1.0.0.dts:
+ * the open ISP2 host on isp@20000000, the sensor on I2C 0 with its reset
+ * on GPIO 49).  The ISP is the EV300's core with a longer register table
+ * (ak-isp "ev330"), which a kernel has to know (OpenIPC/linux#932); the
+ * encoder needs that kernel's ION carve-out and uio_vcodec binding too.  The reporter's Rollei IPC-88 has a CV2003, which that
+ * kernel has no driver for; its sensors are the EV300 SDK's, so the
+ * machine's default is the JX-F37 OpenIPC ships a tuning for.
  */
 static const AkSoCConfig ak3918ev330_soc = {
     .desc               = "Anyka AK3918EV330 (ARM926EJ-S, 64 MB DDR2)",
@@ -182,6 +211,16 @@ static const AkSoCConfig ak3918ev330_soc = {
     .has_efuse          = true,
     .flash_cs_gpio      = 25,
     .i2c_layout         = 2,
+    .venc_allegro       = true,
+    .venc_id3           = 0xC0FC73FC,
+    .venc_l2_size       = 0x28000,
+    .isp2               = true,
+    .adda               = true,
+    .isp2_ev300         = true,
+    .isp2_ev330         = true,
+    .isp_fps            = 25,
+    .default_sensor     = "jxf37",
+    .sensor_reset_gpio  = 49,
 };
 
 static const AkSoCConfig ak3919ev330_soc = {
@@ -192,6 +231,9 @@ static const AkSoCConfig ak3919ev330_soc = {
     .has_efuse          = true,
     .flash_cs_gpio      = 25,
     .i2c_layout         = 2,
+    .venc_allegro       = true,
+    .venc_id3           = 0xC0FC73FC,
+    .venc_l2_size       = 0x28000,
 };
 
 /*
@@ -1062,6 +1104,7 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         /* /machine/isp, for qom-set /machine/isp light (ak-isp.c) */
         object_property_add_child(OBJECT(machine), "isp", OBJECT(isp));
         qdev_prop_set_bit(isp, "ev300", c->isp2_ev300);
+        qdev_prop_set_bit(isp, "ev330", c->isp2_ev330);
         qdev_prop_set_bit(isp, "ircut-single", ircut_single);
         qdev_prop_set_bit(isp, "ircut", ircut_fitted);
         if (c->isp_fps) {
@@ -1171,8 +1214,8 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                              qdev_get_gpio_in(irqc, AK_IRQ_VENC));
     }
     /*
-     * EV300's Allegro core (OpenIPC's uio_vcodec: "Allegro encoder at [mem
-     * 0x20020000-0x2002ffff], irq 2"), interrupt mask and status at +0x8014
+     * EV300's and EV330's Allegro core (OpenIPC's uio_vcodec: "Allegro
+     * encoder at [mem 0x20020000-0x2002ffff], irq 2"), interrupt mask and status at +0x8014
      * and +0x8018: the AVPU's common registers from reg-base 0x8000, its
      * cores, list entries and L2 prefetch as libakv_encode drives them
      * ("anyka"), the whole 64 KiB window.
@@ -1181,6 +1224,17 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
         dev = qdev_new("ingenic-avpu");
         qdev_prop_set_uint32(dev, "reg-base", 0x8000);
         qdev_prop_set_bit(dev, "anyka", true);
+        if (c->venc_id3) {
+            qdev_prop_set_uint32(dev, "id3", c->venc_id3);
+        }
+        /*
+         * the part's L2, unless -global ingenic-avpu.l2-size gave one
+         * (0 included: not modelled); UINT32_MAX is the property's "unset"
+         */
+        if (object_property_get_uint(OBJECT(dev), "l2-size", NULL) ==
+            UINT32_MAX) {
+            qdev_prop_set_uint32(dev, "l2-size", c->venc_l2_size);
+        }
         sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
         sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_VENC_BASE);
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,

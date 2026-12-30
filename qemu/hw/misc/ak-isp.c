@@ -23,6 +23,11 @@
  *   channel        block 4 words 31 / 33,      block 4 words 48 / 50,
  *   sizes          12-bit width and height     13-bit width and height
  *
+ * The AK3918EV330's core is the EV300's with a longer table (ev330=on,
+ * ak_isp_ev330 below: 3728 bytes, block 4 at 3280, block 5 at 3488), and
+ * on both a table load sets STATUS bit 15 (REG_DMA_DONE), which OpenIPC's
+ * newer driver waits for before it starts capture.
+ *
  * MMIO:
  *
  *   +0x00 GEN_CTRL   bit 20 ISP_ENABLE starts and stops capture; bits 10 / 11
@@ -299,13 +304,17 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
 
 #define TBL_MAX             0x1198        /* aspen; EV300 3540 */
 #define TBL_MAX_V6          3540          /* what versions 2..6 carry */
+#define TBL_EV330           (3540 + 92 + 96)  /* ak_isp_ev330's */
+QEMU_BUILD_BUG_ON(TBL_EV330 > TBL_MAX);
 #define MAX_W               4096
 #define MAX_H               4096
 
 /* isp2_module_init()'s layout of the register table, per part */
 typedef struct AkIspLayout {
     uint32_t tbl_size;
-    uint32_t blk4, blk5;        /* block 1 is at 0 on both */
+    uint32_t blk3, blk4, blk5;  /* block 1 is at 0 on both */
+    uint32_t r3_effect;         /* block 3 word: the YUV effect's first */
+    uint32_t r3_tnr_rows;       /* block 3 word: [31] 24 rows of blocks */
     uint32_t main_dst, sub_dst; /* block 4 words */
     uint32_t dst_bits;
     uint32_t frame_ctrl;        /* block 4 word */
@@ -329,7 +338,8 @@ static const AkIspLayout ak_isp_aspen = {
 };
 
 static const AkIspLayout ak_isp_ev200 = {
-    .tbl_size = 3424, .blk4 = 3152, .blk5 = 3292,
+    .tbl_size = 3424, .blk3 = 3152 - 168, .blk4 = 3152, .blk5 = 3292,
+    .r3_effect = 40, .r3_tnr_rows = 20,
     .main_dst = 31, .sub_dst = 33, .dst_bits = 12, .frame_ctrl = 34,
     .r5_enable = 32, .r5_stat = 31, .r1_stat = 49,
     .osd_ctab = 11, .osd_main = 24, .osd_sub = 27, .osd_regions = 1,
@@ -338,7 +348,27 @@ static const AkIspLayout ak_isp_ev200 = {
 
 /* ISP_UNDER_WORKING (14) is a state, not an event */
 static const AkIspLayout ak_isp_ev300 = {
-    .tbl_size = 3540, .blk4 = 3188, .blk5 = 3396,
+    .tbl_size = 3540, .blk3 = 3188 - 168, .blk4 = 3188, .blk5 = 3396,
+    .r3_effect = 40, .r3_tnr_rows = 20,
+    .main_dst = 48, .sub_dst = 50, .dst_bits = 13, .frame_ctrl = 51,
+    .r5_enable = 35, .r5_stat = 34, .r1_stat = 58,
+    .osd_ctab = 16, .osd_main = 29, .osd_sub = 38, .osd_regions = 3,
+    .st_w1c = 0x3FFFF & ~(1u << 14), .irq_mask = 0xFFFFF,
+};
+
+/*
+ * The AK3918EV330's core ("H3B"): the EV300's, with 92 more bytes in block 3
+ * and 96 at the end of block 5, so blocks 4 and 5 move by 92 and the table
+ * is 3728 bytes; the YUV effect is one word later in block 3 (after FCS),
+ * the 3D-NR's row count flag in word 16, and channel 3 has no buffers.
+ * Read off the EV330 support in OpenIPC/linux (#932, from the vendor's
+ * isp_ev33x.a: isp2_module_init()'s sizes, _set_fcs_attr() and
+ * ak_isp_vp_set_effect_attr()'s words); an EV300 table on it puts other
+ * words where the buffer addresses are.
+ */
+static const AkIspLayout ak_isp_ev330 = {
+    .tbl_size = TBL_EV330, .blk3 = 3188 - 168, .blk4 = 3188 + 92,
+    .blk5 = 3396 + 92, .r3_effect = 41, .r3_tnr_rows = 16,
     .main_dst = 48, .sub_dst = 50, .dst_bits = 13, .frame_ctrl = 51,
     .r5_enable = 35, .r5_stat = 34, .r1_stat = 58,
     .osd_ctab = 16, .osd_main = 29, .osd_sub = 38, .osd_regions = 3,
@@ -372,6 +402,7 @@ struct AkIspState {
 
     /* aspen (above) */
     bool aspen;
+    bool ev330;                 /* the AK3918EV330's table (ak_isp_ev330) */
     uint32_t pregs[AK_ISP_PREGS];
     MemoryRegion mipi_mem;
     uint32_t mipi[AK_MIPI_NREGS];
@@ -410,6 +441,14 @@ struct AkIspState {
 
     /* source=: a Y4M recording played in place of the test pattern */
     char *source;
+    /*
+     * "play" was used: the source it chose is migrated ("" the pattern),
+     * in play_mig (NUL included, play_mig_len bytes), so a destination
+     * started with another source= or none resumes this one
+     */
+    bool played;
+    char *play_mig;
+    uint32_t play_mig_len;
     FILE *src_f;
     long src_first;             /* offset of the first FRAME */
     uint32_t src_w, src_h;
@@ -819,8 +858,8 @@ static void ak_isp_effect_row(AkIspState *s, uint32_t n, bool chroma)
     if (s->aspen) {
         return;                 /* nor the YUV effect */
     }
-    uint32_t blk3 = s->l->blk4 - 168;
-    uint32_t w40 = tbl_word(s, blk3 + 40 * 4), w41 = tbl_word(s, blk3 + 41 * 4);
+    uint32_t w40 = tbl_word(s, s->l->blk3 + s->l->r3_effect * 4);
+    uint32_t w41 = tbl_word(s, s->l->blk3 + (s->l->r3_effect + 1) * 4);
     int ya = w40 & 0xFF, yb = (int8_t)(w40 >> 8);
     int uva = sextract32(w40, 16, 9), uvb = sextract32(w41, 0, 9);
 
@@ -1104,8 +1143,9 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     uint64_t awb[4] = { 0 };
     uint8_t wgt[8][16];
     uint8_t out[257 * 4];
-    uint32_t blk2 = s->ev300 ? 272 : 236, blk3 = s->l->blk4 - 168;
-    uint32_t md_rows = s->ev300 && (tbl_word(s, blk3 + 20 * 4) >> 31) ?
+    uint32_t blk2 = s->ev300 ? 272 : 236;
+    uint32_t md_rows = s->ev300 &&
+                       (tbl_word(s, s->l->blk3 + s->l->r3_tnr_rows * 4) >> 31) ?
                        24 : 16;
     bool any = false;
     hwaddr a = buf == 0 ?
@@ -1342,8 +1382,8 @@ static bool channel_on(AkIspState *s, unsigned ch)
  * (0..12) and y (13..25); the end x and y, inclusive, and the transparency
  * (28..31). The table is 12 words: for entries 4g..4g+3, a word of V bytes,
  * one of U, one of Y, entry 4g + k in byte k. The enable is EV200's block 5
- * bits 22 (main) and 23 (sub), and on EV300 bit 31 of the address word,
- * which there holds a 30-bit address.
+ * bits 22 (main) and 23 (sub), and on EV300 / EV330 bit 31 of the address
+ * word, which there holds a 30-bit DDR address (0x80000000 put back).
  *
  * Pixel 2n of a row is the low nibble of byte n, pixel 2n + 1 the high one,
  * as Anyka's own OSD sample packs them (ak_osd_sample.c). Chroma takes the
@@ -1366,7 +1406,11 @@ static void ak_isp_osd(AkIspState *s, const AkIspPlanes *p, bool nv12,
         if (!(a0 & (1u << 31))) {
             return;
         }
-        addr = a0 & 0x3FFFFFFF;
+        /*
+         * bit 31 is the enable, so the address is 30 bits: DDR (at
+         * 0x80000000) is put back, as on the EV300L / AV100 (ak_isp_osd_aspen)
+         */
+        addr = (a0 & 0x3FFFFFFF) | 0x80000000;
     } else {
         uint32_t r5 = tbl_word(s, s->l->blk5 + s->l->r5_enable * 4);
 
@@ -1946,6 +1990,16 @@ static void ak_isp_write(void *opaque, hwaddr off, uint64_t val,
             if (!(val & 1)) {
                 memcpy(s->table + zw + 3 * 4, keep, sizeof(keep));
             }
+            /*
+             * REG_DMA_DONE (STATUS bit 15, its enable bit 15 too): the
+             * fetch is done, at once here.  OpenIPC's EV300 / EV330 driver
+             * waits for it after a MODE_ALL load before it starts capture
+             * (isp2_wait_regtable(), OpenIPC/linux#932)
+             */
+            if (s->ev300) {
+                s->regs[REG_STATUS / 4] |= ST_TABLE_LOADED;
+                ak_isp_update_irq(s);
+            }
         }
         /* the load bits clear themselves; EV300's MIPI fields stay */
         s->regs[off / 4] = s->ev300 ? val & UPDATE_MIPI : 0;
@@ -2134,6 +2188,73 @@ static void ak_isp_set_stuck_busy(Object *obj, bool value, Error **errp)
  * Not qdev properties: they are set while the guest runs (and by -global).
  * "light" is the scene's light in percent (above).
  */
+static char *ak_isp_get_play(Object *obj, Error **errp)
+{
+    return g_strdup(AK_ISP(obj)->src_f ? AK_ISP(obj)->source : "");
+}
+
+/*
+ * "play" (qom-set while the guest runs): a recording, as source= takes
+ * one, played from the next frame on in place of what the ISP had; "" goes
+ * back to the test pattern.  For a check that needs a scene the pattern
+ * does not have (vertical motion: ingenic-avpu's L2 window) in a run whose
+ * other checks read the pattern.
+ */
+/* source= becomes value ("" the test pattern); false: the old one stays */
+static bool ak_isp_switch_source(AkIspState *s, const char *value,
+                                 Error **errp)
+{
+    FILE *old_f = s->src_f;
+    uint8_t *old_pic = s->src_pic;
+    char *old_source = s->source;
+    long old_first = s->src_first;
+    uint32_t old_w = s->src_w, old_h = s->src_h;
+
+    s->src_f = NULL;
+    s->src_pic = NULL;
+    s->source = g_strdup(value);
+    s->src_w = s->src_h = 0;
+    if (*value && !source_open(s, errp)) {
+        if (s->src_f) {
+            fclose(s->src_f);
+        }
+        g_free(s->src_pic);
+        g_free(s->source);
+        s->src_f = old_f;
+        s->src_pic = old_pic;
+        s->source = old_source;
+        s->src_first = old_first;
+        s->src_w = old_w;
+        s->src_h = old_h;
+        return false;
+    }
+    if (old_f) {
+        fclose(old_f);
+    }
+    g_free(old_pic);
+    g_free(old_source);
+    return true;
+}
+
+/*
+ * "play" (qom-set while the guest runs): a recording, as source= takes
+ * one, played from the next frame on in place of what the ISP had; "" goes
+ * back to the test pattern.  For a check that needs a scene the pattern
+ * does not have (vertical motion: ingenic-avpu's L2 window) in a run whose
+ * other checks read the pattern.
+ */
+static void ak_isp_set_play(Object *obj, const char *value, Error **errp)
+{
+    AkIspState *s = AK_ISP(obj);
+
+    if (!ak_isp_switch_source(s, value, errp)) {
+        return;
+    }
+    s->played = true;
+    s->src_ok = false;
+    s->src_index = 0;
+}
+
 static void ak_isp_init(Object *obj)
 {
     AkIspState *s = AK_ISP(obj);
@@ -2154,6 +2275,7 @@ static void ak_isp_init(Object *obj)
                                    OBJ_PROP_FLAG_READ);
     object_property_add_uint32_ptr(obj, "lens-frames1", &s->lens_frames[1],
                                    OBJ_PROP_FLAG_READ);
+    object_property_add_str(obj, "play", ak_isp_get_play, ak_isp_set_play);
     ak_isp_lin_init(s);
 }
 
@@ -2161,8 +2283,11 @@ static void ak_isp_realize(DeviceState *dev, Error **errp)
 {
     AkIspState *s = AK_ISP(dev);
 
-    s->l = s->aspen ? &ak_isp_aspen : s->ev300 ? &ak_isp_ev300
-                                               : &ak_isp_ev200;
+    s->l = s->aspen ? &ak_isp_aspen : s->ev330 ? &ak_isp_ev330 :
+           s->ev300 ? &ak_isp_ev300 : &ak_isp_ev200;
+    if (s->ev330) {
+        s->ev300 = true;        /* the EV300's core, in all but the table */
+    }
     s->sensor0 = s->sensor;
     memory_region_init_io(&s->iomem, OBJECT(s), &ak_isp_ops, s, TYPE_AK_ISP,
                           AK_ISP_SIZE);
@@ -2195,6 +2320,8 @@ static void ak_isp_unrealize(DeviceState *dev)
         fclose(s->src_f);
     }
     g_free(s->src_pic);
+    g_free(s->play_mig);
+    s->play_mig = NULL;
 }
 
 static int ak_isp_pre_save(void *opaque)
@@ -2202,6 +2329,11 @@ static int ak_isp_pre_save(void *opaque)
     AkIspState *s = opaque;
 
     s->ircut_single_was = s->ircut_single;
+    if (s->played) {
+        g_free(s->play_mig);
+        s->play_mig = g_strdup(s->src_f && s->source ? s->source : "");
+        s->play_mig_len = strlen(s->play_mig) + 1;
+    }
     return 0;
 }
 
@@ -2273,6 +2405,63 @@ static const VMStateDescription ak_isp_vmstate_aspen = {
     },
 };
 
+static bool ak_isp_ev330_needed(void *opaque)
+{
+    return ((AkIspState *)opaque)->ev330;
+}
+
+/* the EV330's table runs past the 3540 bytes versions 2..6 carry */
+static const VMStateDescription ak_isp_vmstate_ev330 = {
+    .name = TYPE_AK_ISP "/ev330",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_isp_ev330_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT8_SUB_ARRAY(table, AkIspState, TBL_MAX_V6,
+                                TBL_EV330 - TBL_MAX_V6),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
+static bool ak_isp_play_needed(void *opaque)
+{
+    return ((AkIspState *)opaque)->played;
+}
+
+/* before the parent's post_load, which seeks to the migrated frame */
+static int ak_isp_play_post_load(void *opaque, int version_id)
+{
+    AkIspState *s = opaque;
+    Error *err = NULL;
+
+    if (!s->play_mig || !s->play_mig_len ||
+        s->play_mig[s->play_mig_len - 1]) {
+        error_report("ak-isp: the migrated play source is malformed");
+        return -EINVAL;
+    }
+    if (!ak_isp_switch_source(s, s->play_mig, &err)) {
+        error_reportf_err(err, "ak-isp: the source played on the source VM, "
+                          "'%s', does not open here: ", s->play_mig);
+        return -EINVAL;
+    }
+    s->played = true;
+    return 0;
+}
+
+static const VMStateDescription ak_isp_vmstate_play = {
+    .name = TYPE_AK_ISP "/play",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_isp_play_needed,
+    .post_load = ak_isp_play_post_load,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(play_mig_len, AkIspState),
+        VMSTATE_VBUFFER_ALLOC_UINT32(play_mig, AkIspState, 0, NULL,
+                                     play_mig_len),
+        VMSTATE_END_OF_LIST()
+    },
+};
+
 static const VMStateDescription ak_isp_vmstate = {
     .name = TYPE_AK_ISP,
     .version_id = 6,
@@ -2298,6 +2487,8 @@ static const VMStateDescription ak_isp_vmstate = {
     },
     .subsections = (const VMStateDescription * const []) {
         &ak_isp_vmstate_aspen,
+        &ak_isp_vmstate_ev330,
+        &ak_isp_vmstate_play,
         NULL
     },
 };
@@ -2311,6 +2502,7 @@ static const Property ak_isp_props[] = {
     DEFINE_PROP_BOOL("ircut", AkIspState, ircut_fitted, false),
     DEFINE_PROP_BOOL("ev300", AkIspState, ev300, false),
     DEFINE_PROP_BOOL("aspen", AkIspState, aspen, false),
+    DEFINE_PROP_BOOL("ev330", AkIspState, ev330, false),
     DEFINE_PROP_LINK("sensor1", AkIspState, sensor1, TYPE_DEVICE,
                      DeviceState *),
     DEFINE_PROP_STRING("source", AkIspState, source),

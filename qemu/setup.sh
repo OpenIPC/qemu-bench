@@ -63,7 +63,7 @@ cp qemu/hw/misc/xm-hevc.c qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-h1.c             "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hantro-h264.c qemu/hw/misc/hantro-h264.h qemu/hw/misc/hantro-h264-tables.h \
-   qemu/hw/misc/hantro-h264-inter.c.inc \
+   qemu/hw/misc/hantro-h264-inter.c.inc qemu/hw/misc/ref-row-view.h \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h qemu/hw/misc/hevc-enc-inter.c.inc \
                                     "$QEMU_DIR/hw/misc/"
@@ -365,6 +365,7 @@ cp qemu/include/hw/misc/hisi-ive-ops.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/hisi-scene.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/hisi-viu.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/lotus-vpss.h "$QEMU_DIR/include/hw/misc/"
+cp qemu/include/hw/misc/hisi-mipi-rx.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/hw/misc/hisi-mipi-rx.c      "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/hisi-rtc.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/lotus-rtc.c         "$QEMU_DIR/hw/misc/"
@@ -406,6 +407,7 @@ cp qemu/hw/i2c/sensor-sync.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/include/hw/i2c/sensor-sync.h "$QEMU_DIR/include/hw/i2c/"
 cp qemu/hw/i2c/galaxycore.c        "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/ov2710.c            "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/ov9715.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imx577.c            "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/imagedesign-mis.c   "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-i2c-v1.c       "$QEMU_DIR/hw/i2c/"
@@ -1771,6 +1773,11 @@ if ! grep -q "'imx577.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
     sed -i "s/'ov2710.c', /'ov2710.c', 'imx577.c', /" \
         "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added imx577.c"
+fi
+if ! grep -q "'ov9715.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
+    sed -i "s/'ov2710.c', /'ov2710.c', 'ov9715.c', /" \
+        "$QEMU_DIR/hw/i2c/meson.build"
+    echo "  hw/i2c/meson.build: added ov9715.c"
 fi
 
 # hw/ssi/Kconfig

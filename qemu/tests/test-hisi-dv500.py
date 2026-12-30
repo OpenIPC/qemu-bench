@@ -18,6 +18,33 @@ def check(ok, message):
         raise RuntimeError(message)
 
 
+def test_spi_gpio_irqs(qemu, machine):
+    # GICD_ISPENDR1 starts at SPI 0, after the 32 private interrupts.
+    pending = 0x12400204
+
+    def check_irq(mask, enable, spi, name):
+        reg = pending + 4 * (spi // 32)
+        vm.writel(mask, enable)
+        value = vm.readl(reg)
+        check(value == 1 << (spi % 32),
+              f"{machine} {name}: expected SPI {spi}, pending {value:#x}")
+        vm.writel(mask, 0)
+        check(vm.readl(reg) == 0, f"{machine} {name}: still pending after masking")
+
+    vm = QTest(qemu, machine)
+    try:
+        for i in range(2):
+            # Unmask TX while the SPI FIFO is empty.
+            check_irq(0x11070014 + i * 0x1000, 8, 26 + i, f"SPI{i}")
+        for i in range(11):
+            base = 0x11090000 + i * 0x1000
+            vm.writel(base + 0x404, 2)  # pin 1, active low level
+            check_irq(base + 0x410, 2, 32 + i, f"GPIO{i}")
+    finally:
+        vm.close()
+    print(f"PASS: {machine} SPI and GPIO interrupt routing")
+
+
 def test_device(qemu, rom, mib):
     vm = QTest(qemu, "hi3519dv500", ["-bios", rom, "-m", f"{mib}M", "-smp", "2"])
     try:
@@ -189,6 +216,8 @@ def main():
         rom.write_bytes(struct.pack("<16sHHIQQQIHHHHHH", b"\x7fELF\2\1\1", 2, 183, 1,
                                     0, 64, 0, 0, 64, 56, 1, 0, 0, 0) +
                         struct.pack("<IIQQQQQQI", 1, 5, 120, 0, 0, 4, 4, 4, 0x14000000))
+        for machine in ("hi3519dv500", "hi3516dv500"):
+            test_spi_gpio_irqs(args.qemu, machine)
         for mib in (512, 1024):
             test_device(args.qemu, rom, mib)
         test_nand(args.qemu, rom, Path(tmp) / "nand.bin")

@@ -1654,6 +1654,9 @@ static const HisiSoCConfig hi3519v101_soc = {
 
     .num_i2c            = 4,
     .i2c_bases          = { 0x12110000, 0x12111000, 0x12112000, 0x12113000 },
+    /* vendor DTB: "hisilicon,hisi-i2c-v110", not the HiBVT block that the
+     * V3 and V4 parts have at these addresses */
+    .i2c_type           = "hisi-i2c-dw",
 
     .mipi_rx_base       = 0x11300000,
     .mipi_rx_irq        = 28,
@@ -1765,6 +1768,9 @@ static const HisiSoCConfig hi3516av200_soc = {
 
     .num_i2c            = 4,
     .i2c_bases          = { 0x12110000, 0x12111000, 0x12112000, 0x12113000 },
+    /* vendor DTB: "hisilicon,hisi-i2c-v110", not the HiBVT block that the
+     * V3 and V4 parts have at these addresses */
+    .i2c_type           = "hisi-i2c-dw",
 
     .mipi_rx_base       = 0x11300000,
     .mipi_rx_irq        = 28,
@@ -1923,17 +1929,35 @@ static const HisiSoCConfig hi3516ev300_soc = {
     .gzip_base          = 0x11310000,
 
     /*
-     * CRG register defaults — mimic what U-Boot sets before booting Linux.
-     * Register map from drivers/clk/hisilicon/clk-hi3516ev300.c.
+     * CRG registers as U-Boot 2016.11 leaves them, read with md.l on a
+     * Hi3516EV300 camera (SPI NOR, IMX335).  The gates that are on matter as
+     * much as the ones that are off: Linux only turns off a clock that it
+     * finds running.
      */
-    .num_crg_defaults   = 4,
+    .num_crg_defaults   = 9,
     .crg_defaults       = {
-        { 0x144, (1 << 1) },            /* FMC clock enable */
-        { 0x16c, (1 << 1) },            /* ETH clock enable (resets deasserted=0) */
-        { 0x1b8, (1 << 0) | (1 << 1) | (1 << 2)
-               | (1 << 11) | (1 << 12) | (1 << 13) },
-                                         /* UART0/1/2 + I2C0/1/2 clock enable */
-        { 0x1bc, (1 << 12) | (1 << 13) },/* SPI0/1 clock enable */
+        { 0x000, 0x12000000 },          /* APLL */
+        { 0x004, 0x0100104b },
+        { 0x018, 0x14000000 },          /* VPLL */
+        { 0x01c, 0x01001063 },
+        { 0x144, 0x0000000a },          /* FMC clock on */
+        { 0x16c, 0x00000006 },          /* ETH clocks on, resets released */
+        { 0x1a0, 0x0000002a },          /* KLAD, TRNG, RSA clocks on */
+        { 0x1b8, 0x00000001 },          /* UART0 clock on */
+        { 0x1bc, 0x00000002 },          /* OTP clock on */
+    },
+    /*
+     * Measured on the same camera with devmem, gate off and on.  RSA and
+     * KLAD read 0 either way at their first register, so what is known of
+     * them is only that they do not hang.  A TRNG gated while it runs
+     * repeats its last word there; here it reads 0, as one that never ran.
+     */
+    .clk_gates          = {
+        { "otp",    0x1bc, 1, HISI_GATED_STALL,     true, 0x100a0000, 0x1000 },
+        { "klad",   0x1a0, 1, HISI_GATED_READ_ZERO, true, 0x10060000, 0x1000 },
+        { "trng",   0x1a0, 3, HISI_GATED_READ_ZERO, true, 0x10080000, 0x1000 },
+        { "rsa",    0x1a0, 5, HISI_GATED_READ_ZERO, true, 0x10070000, 0x1000 },
+        { "spacc",  0x1a0, 9, HISI_GATED_READ_ZERO, true, 0x10050000, 0x1000 },
     },
 
     /* Match real EV300 silicon — vendor open_vi.ko / open_vpss.ko /
@@ -3434,7 +3458,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
 
     .num_spis           = 2,
     .spi_bases          = { 0x11070000, 0x11071000 },
-    .spi_irqs           = { 19, 20 },
+    .spi_irqs           = { 26, 27 }, /* DV500 dtsi: SPI0/1 */
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x0F000000,
@@ -3442,7 +3466,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .gpio_base          = 0x11090000,
     .gpio_count         = 11,
     .gpio_stride        = 0x1000,
-    .gpio_irq_start     = 23,
+    .gpio_irq_start     = 32, /* DV500 dtsi: GPIO0..10 */
     .gpio0_input_high   = (1u << 0),    /* GPIO0_0 update-button pull-up (high) */
 
     /* SD: vendor dtsi mmc1 "SDIO" @0x10030000 (GIC_SPI 51) is the card slot,
@@ -3554,7 +3578,7 @@ static const HisiSoCConfig hi3516dv500_soc = {
 
     .num_spis           = 2,
     .spi_bases          = { 0x11070000, 0x11071000 },
-    .spi_irqs           = { 19, 20 },
+    .spi_irqs           = { 26, 27 }, /* DV500 dtsi: SPI0/1 */
 
     .fmc_ctrl_base      = 0x10000000,
     .fmc_mem_base       = 0x0F000000,
@@ -3562,7 +3586,7 @@ static const HisiSoCConfig hi3516dv500_soc = {
     .gpio_base          = 0x11090000,
     .gpio_count         = 11,
     .gpio_stride        = 0x1000,
-    .gpio_irq_start     = 23,
+    .gpio_irq_start     = 32, /* DV500 dtsi: GPIO0..10 */
     .gpio0_input_high   = (1u << 0),    /* GPIO0_0 update-button pull-up (high) */
 
     /* SD: vendor dtsi mmc1 "SDIO" @0x10030000 (GIC_SPI 51) is the card slot,
@@ -5389,6 +5413,7 @@ typedef struct {
     char *flash_file;
     char *codec;
     char *gpio_high;    /* "BANK:MASK[,BANK:MASK...]": board straps */
+    char *clock_gating; /* "silicon" (default), "warn" or "off" */
 } HisiMachineState;
 
 /*
@@ -5721,6 +5746,20 @@ typedef struct HisiCpuRelease {
     ARMCPU *cpu;
     bool kernel_boot;
 } HisiCpuRelease;
+
+/*
+ * A load from a block whose clock is off can wait for ever for the bus.
+ * The core takes no interrupt while it does, so it is switched off, not
+ * halted: only a machine reset (on a camera, the watchdog or the power
+ * supply) brings it back.
+ */
+static void hisilicon_bus_stall(void)
+{
+    if (current_cpu) {
+        arm_set_cpu_off(arm_cpu_mp_affinity(ARM_CPU(current_cpu)));
+        cpu_exit(current_cpu);
+    }
+}
 
 static void hisilicon_cpu1_reset(void *opaque, int n, int level)
 {
@@ -7092,6 +7131,10 @@ static void hisilicon_common_init(MachineState *machine,
     if (c->crg_base) {
         DeviceState *crg = qdev_new("hisi-crg");
         crg_dev = crg;
+        if (c == &hi3519dv500_soc) {
+            /* B040 sys_hal_vi_ppc_reset: 0x11014500 + 0x4c40, bit 0. */
+            qdev_prop_set_uint32(crg, "ppc-rst-offset", 0x9140);
+        }
         if (c->pwm.channels && c->pwm.reset_mask) {
             qdev_prop_set_uint32(crg, "pwm-rst-offset", c->pwm.crg_offset);
             qdev_prop_set_uint32(crg, "pwm-rst-mask", c->pwm.reset_mask);
@@ -7155,6 +7198,18 @@ static void hisilicon_common_init(MachineState *machine,
                 qemu_allocate_irq(hisilicon_cpu1_reset, r, 0));
             if (!r->kernel_boot) {
                 qemu_register_reset(hisilicon_cpu1_sys_reset, r);
+            }
+        }
+
+        const char *gating = ((HisiMachineState *)machine)->clock_gating;
+
+        if (g_strcmp0(gating, "off")) {
+            for (n = 0; n < ARRAY_SIZE(c->clk_gates) && c->clk_gates[n].base;
+                 n++) {
+                hisi_crg_add_clk_gate(crg, &c->clk_gates[n],
+                                      !c->clk_gates[n].measured ||
+                                      !g_strcmp0(gating, "warn"),
+                                      hisilicon_bus_stall);
             }
         }
 
@@ -7561,6 +7616,8 @@ static void hisilicon_common_init(MachineState *machine,
         }
         if (c == &hi3519dv500_soc) {
             qdev_prop_set_bit(vi, "dv500", true);
+            object_property_set_link(OBJECT(vi), "mipi-rx", OBJECT(mipi),
+                                     &error_fatal);
             qdev_prop_set_uint32(vi, "media-clock", c->arch_timer_freq);
         }
         object_property_set_link(OBJECT(vi), "scene", OBJECT(scene),
@@ -7571,14 +7628,12 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(busdev, 0, pic[c->vi_cap_irq]);
         sysbus_connect_irq(busdev, 1, pic[c->vi_proc_irq]);
         if (c == &hi3519dv500_soc) {
+            qdev_connect_gpio_out_named(crg_dev, "ppc-reset", 0,
+                qdev_get_gpio_in_named(vi, "ppc-reset", 0));
             for (int i = 0; i < 2; i++) {
-                qdev_connect_gpio_out_named(mipi, "ready", i,
-                    qdev_get_gpio_in_named(vi, "rx-ready", i));
+                qdev_connect_gpio_out_named(vi, "timestamp", i,
+                    qdev_get_gpio_in_named(sysctl_dev, "vi-frame", i));
             }
-            qdev_connect_gpio_out_named(vi, "timestamp", 0,
-                qdev_get_gpio_in_named(sysctl_dev, "vi-frame", 0));
-            qdev_connect_gpio_out_named(vi, "rx-frame", 0,
-                qdev_get_gpio_in_named(mipi, "frame", 0));
         }
     }
 
@@ -8374,6 +8429,26 @@ static void hisi_machine_set_gpio_high(Object *obj, const char *value,
     s->gpio_high = g_strdup(value);
 }
 
+static char *hisi_machine_get_clock_gating(Object *obj, Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+    return g_strdup(s->clock_gating ? s->clock_gating : "silicon");
+}
+
+static void hisi_machine_set_clock_gating(Object *obj, const char *value,
+                                          Error **errp)
+{
+    HisiMachineState *s = (HisiMachineState *)obj;
+
+    if (strcmp(value, "silicon") && strcmp(value, "warn") &&
+        strcmp(value, "off")) {
+        error_setg(errp, "clock-gating must be silicon, warn or off");
+        return;
+    }
+    g_free(s->clock_gating);
+    s->clock_gating = g_strdup(value);
+}
+
 static char *hisi_machine_get_flash_file(Object *obj, Error **errp)
 {
     HisiMachineState *s = (HisiMachineState *)obj;
@@ -8430,6 +8505,13 @@ static void hisi_machine_set_flash_file(Object *obj, const char *value,
         object_class_property_set_description(oc, "gpio-high",       \
             "GPIO inputs strapped high, BANK:MASK[,BANK:MASK...] "   \
             "(board-ID pins; added to the SoC's pull-ups)");         \
+        object_class_property_add_str(oc, "clock-gating",            \
+            hisi_machine_get_clock_gating,                           \
+            hisi_machine_set_clock_gating);                          \
+        object_class_property_set_description(oc, "clock-gating",    \
+            "Access to a block whose CRG clock gate is off: "        \
+            "silicon (default) hangs or reads 0 as measured, "       \
+            "warn reports it and serves it, off ignores gates");     \
         if (config.max_cpus > 0) {                                   \
             mc->max_cpus = config.max_cpus;                          \
         }                                                            \

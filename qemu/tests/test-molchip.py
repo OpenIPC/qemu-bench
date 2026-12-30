@@ -10,7 +10,8 @@ loaders and drivers (docs/molchip.md):
   - mc-spic with a NOR: the JEDEC ID, a dual read with its dummy byte by
     PIO, the same by a DMA channel armed before the command starts, as the
     SPL does it, and an erase and program that reach the image;
-  - mc-spic with a NAND: its ID, a page through the cache;
+  - mc-spic with a NAND: its ID, a page through the cache, the controller's
+    ECC in the layout it was written with and in another, two planes;
   - fh-uart + mc-dma64: bytes received one fragment each into the driver's
     ring, the length register counting down, the request mapped last;
   - axera-eqos: the bus width probe on the tail pointer, the PHY's ID;
@@ -161,6 +162,55 @@ def test_nor(qemu, m, tmp):
     qt.close()
 
 
+def nand(qt, op, addr=b'', rlen=0, data=b'', ecc=None):
+    """One NAND command; ecc is (the code's place, the spare bytes covered).
+    Returns the data and ECC_INFO, two bits for each KiB."""
+    a = addr + bytes(5 - len(addr))
+    n = len(data) or rlen
+    if data:
+        qt.write(SPIC + 0x1000, data + bytes(-len(data) % 4))
+        qt.write(SPIC + 0xF00, b'\xff' * 0x80)
+    pos, info = ecc or (0, 0)
+    qt.writel(SPIC + 0x108, (n - 1 if n else 0) << 16 | 31 << 8 | len(addr))
+    qt.writel(SPIC + 0x10C, op | a[0] << 8 | a[1] << 16 | a[2] << 24)
+    qt.writel(SPIC + 0x110, a[3] | a[4] << 8 | pos << 16 | info << 24)
+    qt.writel(SPIC + 0x100, (1 if data else 2) |
+              ((0x10 | 4 if ecc else 0x08) if n else 0))
+    qt.writel(SPIC + 0x104, 1)
+    return (qt.read(SPIC + 0x1000, rlen) if rlen else b'',
+            qt.readl(SPIC + 0x114))
+
+
+def test_nand_ecc(qt, m, page):
+    rom, other = (18, 18), (16, 16)     # the mask ROM's layout, another one
+
+    def read(row, ecc):
+        nand(qt, 0x13, row.to_bytes(3, 'big'))
+        data, info = nand(qt, 0x03, bytes(3), 2048, ecc=ecc)
+        return data == page, info
+
+    def program(row, ecc):
+        nand(qt, 0x06)
+        nand(qt, 0x02, bytes(2), data=page, ecc=ecc)
+        nand(qt, 0x10, row.to_bytes(3, 'big'))
+
+    check(m + ' NAND ECC: the image, as the ROM reads it', read(5, rom),
+          (True, 0))
+    check(m + ' NAND ECC: in another layout', read(5, other), (True, 0xA))
+    check(m + ' NAND ECC: an erased page', read(200, rom)[1], 0xA)
+    nand(qt, 0x1F, b'\xa0', data=b'\0')         # unlocked
+    nand(qt, 0x1F, b'\xb0', data=b'\x08')       # the chip's own ECC off
+    program(130, other)
+    check(m + ' NAND ECC: written and read alike', read(130, other), (True, 0))
+    check(m + ' NAND ECC: and as the ROM would', read(130, rom), (True, 0xA))
+    program(131, None)
+    check(m + ' NAND ECC: written without', read(131, rom), (True, 0xA))
+    nand(qt, 0x1F, b'\xb0', data=b'\x18')
+    program(132, rom)
+    check(m + " NAND ECC: written with the chip's on too", read(132, rom),
+          (True, 0xA))
+
+
 def test_nand(qemu, m, tmp):
     path = os.path.join(tmp, m + '-nand.bin')
     page = bytes(i * 3 & 0xFF for i in range(2048))
@@ -168,6 +218,10 @@ def test_nand(qemu, m, tmp):
         f.write(perf(m, bytes(64)))
         f.seek(5 * 2048)
         f.write(page)
+        f.seek(64 * 2048)
+        f.write(page)
+        f.seek(128 * 2048)              # two erased blocks
+        f.write(b'\xff' * (128 * 2048))
         f.truncate(128 << 20)
     qt = QTest(qemu, '%s,flash-file=%s' % (m, path))
     check(m + ' NAND: strapped for NAND', qt.readl(GLB + STRAP[m]) & 2, 2)
@@ -182,6 +236,16 @@ def test_nand(qemu, m, tmp):
     qt.writel(a + 0x100, 2 | 8)
     qt.writel(a + 0x104, 1)
     check(m + ' NAND: page 5', qt.read(a + 0x1000, 2048), page)
+    test_nand_ecc(qt, m, page)
+    qt.close()
+    qt = QTest(qemu, '%s,flash-file=%s' % (m, path),
+               ['-global', 'mc-spic.nand-planes=2'])
+    qt.writel(SPIC + 0x10, 1)
+    for p, col, want in ((5, 0, page), (5, 0x1000, b'\xff' * 2048),
+                         (64, 0x1000, page), (64, 0, b'\xff' * 2048)):
+        nand(qt, 0x13, p.to_bytes(3, 'big'))
+        check('%s NAND, two planes: page %d at column 0x%x' % (m, p, col),
+              nand(qt, 0x03, col.to_bytes(2, 'big') + b'\0', 2048)[0], want)
     qt.close()
 
 

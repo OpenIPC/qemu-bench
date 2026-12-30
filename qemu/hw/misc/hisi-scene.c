@@ -93,6 +93,7 @@ struct HisiSceneState {
     double level;               /* the frame's white, 16-bit raw */
     double tint[3];             /* the light it was captured under */
     double wb[3];               /* the driver's white balance gains */
+    HisiSceneWdr wdr;
     uint32_t frame_seq;         /* hisi_scene_set_frame() calls */
     uint8_t gamma[GAMMA_STEPS + 1];
 };
@@ -255,7 +256,7 @@ static void scene_render(HisiSceneState *s, float *rgb, int w, int h)
 
 bool hisi_scene_is_bars(HisiSceneState *s)
 {
-    return !s->img;
+    return !s->img || s->ih == 1;
 }
 
 const float *hisi_scene_grid(HisiSceneState *s, int w, int h)
@@ -505,6 +506,52 @@ double hisi_scene_get_frame(HisiSceneState *s, double tint[3], double wb[3])
     return s->level;
 }
 
+void hisi_scene_set_wdr(HisiSceneState *s, const HisiSceneWdr *wdr)
+{
+    if (s->wdr.ratio != wdr->ratio || s->wdr.low != wdr->low ||
+        s->wdr.high != wdr->high) {
+        s->wdr = *wdr;
+        s->gen++;   /* invalidate the VPSS picture even at unchanged gain */
+    }
+}
+
+/*
+ * Static scene model, no motion compensation. Keep shadows from the
+ * long exposure, fade to the scaled short sample before the long clips.
+ * Fit the extra stops into SDR with a smooth shoulder above half scale.
+ */
+double hisi_scene_merge(const HisiSceneWdr *wdr, unsigned long_raw,
+                        unsigned short_raw, double wb)
+{
+    double x = long_raw;
+
+    if (long_raw > wdr->low) {
+        double weight = long_raw >= wdr->high ? 1.0 :
+            (double)(long_raw - wdr->low) / (wdr->high - wdr->low);
+
+        x += weight * (short_raw * wdr->ratio - x);
+    }
+    x = MIN(x * wb / 4095.0, wdr->ratio);
+    if (x <= 0.5) {
+        return x;
+    }
+    x -= 0.5;
+    return MIN(1.0, 0.5 + x / (1.0 + x * (2.0 - 1.0 / (wdr->ratio - 0.5))));
+}
+
+static double scene_component(HisiSceneState *s, double raw, int c)
+{
+    if (s->wdr.ratio > 1) {
+        /* Sample the same pair as VI, at the display grid's resolution. */
+        unsigned long_raw = MIN(raw * 65535.0, 65535.0);
+        unsigned short_raw = MIN(raw * 65535.0 / s->wdr.ratio, 65535.0);
+
+        return hisi_scene_merge(&s->wdr, long_raw >> 4, short_raw >> 4,
+                                s->wb[c]);
+    }
+    return MIN(MIN(raw, 1.0) * s->wb[c], 1.0);
+}
+
 void hisi_scene_display_row(HisiSceneState *s, const float *rgb, int w,
                             uint8_t *y, uint8_t *vu)
 {
@@ -520,7 +567,7 @@ void hisi_scene_display_row(HisiSceneState *s, const float *rgb, int w,
         double e[3], luma;
 
         for (c = 0; c < 3; c++) {
-            const double v = MIN(MIN(p[c] * k[c], 1.0) * s->wb[c], 1.0);
+            const double v = scene_component(s, p[c] * k[c], c);
 
             e[c] = s->gamma[(int)(v * GAMMA_STEPS)] / 255.0;
         }
@@ -548,7 +595,7 @@ void hisi_scene_display_lut(HisiSceneState *s, int n, double pmax,
         for (i = 0; i < n; i++) {
             const double q = (double)i / (n - 1);
             const double p = q * q * pmax;
-            const double v = MIN(MIN(p * k[c], 1.0) * s->wb[c], 1.0);
+            const double v = scene_component(s, p * k[c], c);
             const double e = s->gamma[(int)(v * GAMMA_STEPS)] / 255.0;
             int32_t *o = lut[c * n + i];
 

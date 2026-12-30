@@ -8,6 +8,8 @@
 #ifndef HW_MISC_HEVC_ENC_H
 #define HW_MISC_HEVC_ENC_H
 
+#include "ref-row-view.h"
+
 /*
  * What the vendor library's parameter sets choose, which the slice data
  * has to follow: the CTB size (TBs up to it, CUs always 8x8), the
@@ -77,6 +79,15 @@ typedef struct HevcEncParams {
      */
     const int8_t *qp_delta;
     int qp_delta_w, qp_delta_h;     /* its size, in 16x16s */
+    /*
+     * P slices with inter: the reference rows the engine's motion
+     * compensation fetches (ref-row-view.h), where they are not the
+     * reference's own -- the search and the decisions still look at the
+     * reference, the coded prediction and the reconstruction take the rows
+     * ref_row gives, CTB row by CTB row.  NULL (the default): none.
+     */
+    RefRowFn ref_row;
+    void *ref_row_opaque;
 } HevcEncParams;
 
 /* XM535 / XM533's library: CTB 16, no SAO; XM530V200's: CTB 32, SAO */
