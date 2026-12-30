@@ -38,6 +38,23 @@ QTest checks the frame deadline at 960,000 guest counter ticks (40 ms at
 24 MHz) and the VMAX change to 800,000 ticks (30 Hz). VI and SYS use the
 same integer nanoseconds per tick as QEMU's ARM generic timer.
 
+At 1920 × 1080 the IMX585 sends optical-black lines as CSI-2 data
+type `0x37`. With `OT_MIPI_SET_EXT_DATA_TYPE` accepting them as RAW12,
+set RX Y to 10 for 2×2 binning or 20 for 1:1 crop. If the receiver
+filters them out, use Y=0. Applying the offset twice leaves 1070 or
+1060 rows. The model reports the detected height and drops the short
+frame before ISP processing. It does not synthesize the black lines
+or the VPSS error interrupts.
+
+For IMX585 DOL2 at 3840 × 2160, B040 maps long VC0 to pipe 1 and short
+VC1 to pipe 0. Both carry packed RAW12. QTest checks the two FE histograms,
+Bayer samples, independent WCH acknowledgements and the return to VC0.
+The model accepts the two uncompressed RAW12 descriptors seen on B040
+(WCH + 0x80 = `0xc000000c` or `0xc437c00c`). It reads the size, base
+and stride from each WCH and skips transfers outside a single RAM region.
+At HMAX 550 and RHS1 278 the second timestamp follows the first by
+49,244 counter ticks (about 2,052 µs).
+
 On the B040 online path VI waits for the early WCH interrupt to be
 acknowledged. VPSS holds the VI timestamp until the driver services its
 interrupts and commits the next buffers via REGUP. A missed sensor period
@@ -108,13 +125,20 @@ ECC or simulate uncorrectable errors.
   and PHY completion conditions. DDR capacity follows RAM aliases.
   PLL settling, signal integrity, calibration, real straps and silicon
   timing require hardware tests.
-* The camera model gates synthetic VC0 frames on sensor configuration,
+* The camera model gates synthetic frames on sensor configuration,
   lane map, crop and the RAW10/12/16 mask. It recognizes full scan, 1080p
   crop and binning, fast linear and Clear HDR register combinations.
   Both single-VC Clear HDR profiles require `COMBI_EN=2` (0x3024).
   RAW12 uses `CCMP_EN=1` (0x36ef) and RAW16 uses `CCMP_EN=0`.
-  Separate gain streams on VC0 and VC1 are not modeled.
-  It models online pipe 0, FE and BE statistics, one VPSS NV21 channel
-  and B040 HEVC descriptors. The default scene is a grey chart with a
+  DOL2 (`WDMODE=1`) samples the same scene twice with a common gain.
+  WCH dumps and FE histograms keep the two RAW12 exposures separate.
+  With ISP WDR enabled (VIPROC offset `0x20`, bit 12), the online BE
+  and VPSS blend the long exposure into the scaled short exposure
+  across the programmed WDR thresholds. A fixed curve rolls highlights
+  into SDR above half scale. Bypass selects the long exposure. This
+  static approximation omits motion compensation, vendor DRC and
+  separate Clear HDR gain streams.
+* The model provides one VPSS NV21 channel and B040 HEVC
+  descriptors. The default scene is a grey chart with a
   frame-number band. There is no physical CSI-2 decoding, calibrated ISP
-  image processing, HDR fusion, real-time 4K60 guarantee, sensor reset wiring or NAND validation.
+  image processing, real-time 4K60 guarantee, sensor reset wiring or NAND validation.

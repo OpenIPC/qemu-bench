@@ -118,6 +118,9 @@ struct HisiCrgState {
     uint32_t pwm_rst_offset;
     uint32_t pwm_rst_mask;
     qemu_irq pwm_reset;
+    /* Video capture front end (PPC), separate from the ISP backend. */
+    uint32_t ppc_rst_offset;
+    qemu_irq ppc_reset;
     /*
      * The JPEG decoder's soft reset ("jpgd-rst-offset" / "jpgd-rst-mask"),
      * forwarded as the "jpgd-reset" level: hisi-jpgd drops a decode and
@@ -360,6 +363,9 @@ static void hisi_crg_write(void *opaque, hwaddr offset,
         !(old & s->pwm_rst_mask) != !(val & s->pwm_rst_mask)) {
         qemu_set_irq(s->pwm_reset, !!(val & s->pwm_rst_mask));
     }
+    if (s->ppc_rst_offset && offset == s->ppc_rst_offset && ((old ^ val) & 1)) {
+        qemu_set_irq(s->ppc_reset, val & 1);
+    }
     if (s->jpgd_rst_mask && offset == s->jpgd_rst_offset &&
         !(old & s->jpgd_rst_mask) != !(val & s->jpgd_rst_mask)) {
         qemu_set_irq(s->jpgd_reset, !!(val & s->jpgd_rst_mask));
@@ -387,6 +393,7 @@ static void hisi_crg_init(Object *obj)
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     qdev_init_gpio_out_named(DEVICE(obj), &s->cpu1_reset, "cpu1-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->pwm_reset, "pwm-reset", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->ppc_reset, "ppc-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->jpgd_reset, "jpgd-reset", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->gmac_reset, "gmac-reset", 1);
 }
@@ -433,6 +440,7 @@ static const Property hisi_crg_properties[] = {
     DEFINE_PROP_UINT32("pll-lock-offset", HisiCrgState, pll_lock_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-offset", HisiCrgState, pwm_rst_offset, 0),
     DEFINE_PROP_UINT32("pwm-rst-mask", HisiCrgState, pwm_rst_mask, 0),
+    DEFINE_PROP_UINT32("ppc-rst-offset", HisiCrgState, ppc_rst_offset, 0),
     DEFINE_PROP_UINT32("jpgd-rst-offset", HisiCrgState, jpgd_rst_offset, 0),
     DEFINE_PROP_UINT32("jpgd-rst-mask", HisiCrgState, jpgd_rst_mask, 0),
     DEFINE_PROP_UINT32("gmac-rst-offset", HisiCrgState, gmac_rst_offset, 0),
@@ -449,9 +457,9 @@ static const Property hisi_crg_properties[] = {
 
 /*
  * The register file is the whole state. The reset lines it drives
- * (cpu1-reset, pwm-reset, jpgd-reset, gmac-reset) follow edges of these bits, and the
- * blocks on the other end migrate what the lines did to them, so with the
- * bits restored the next write's edge is the right one again.
+ * follow edges of these bits. The blocks on the other end migrate
+ * what the lines did to them, so restoring the bits preserves the
+ * next write's edge.
  */
 static int hisi_crg_post_load(void *opaque, int version_id)
 {

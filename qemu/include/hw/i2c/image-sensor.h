@@ -20,6 +20,9 @@ typedef struct ImageSensorExposure {
     uint32_t gain;          /* total gain, 1.0 = 1024 */
     uint32_t width;         /* output window; 0 if unset */
     uint32_t height;
+    uint8_t ob_lines;       /* optional optical black rows before active data */
+    uint32_t short_lines;   /* VC1 integration time, 0 for single exposure */
+    uint32_t short_delay_ns; /* VC1 frame start relative to VC0 */
     uint8_t raw_bits;       /* VC0 Bayer sample width, 0 if unknown */
 } ImageSensorExposure;
 

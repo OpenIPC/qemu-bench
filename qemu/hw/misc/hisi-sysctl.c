@@ -165,7 +165,7 @@ static void hisi_sysctl_frame(void *opaque, int n, int level)
     HisiSysctlState *s = opaque;
 
     if (level && s->media_clock) {
-        sysctl_latch_counter(s, SYS_VI0_CNT);
+        sysctl_latch_counter(s, SYS_VI0_CNT + 8 * n);
     }
 }
 
@@ -284,7 +284,7 @@ static void hisi_sysctl_init(Object *obj)
     memory_region_init_io(&s->iomem, obj, &hisi_sysctl_ops, s,
                           TYPE_HISI_SYSCTL, HISI_SYSCTL_MMIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
-    qdev_init_gpio_in_named(DEVICE(obj), hisi_sysctl_frame, "vi-frame", 1);
+    qdev_init_gpio_in_named(DEVICE(obj), hisi_sysctl_frame, "vi-frame", 2);
     qdev_init_gpio_out_named(DEVICE(obj), &s->remap_clear, "remap-clear", 1);
     qdev_init_gpio_out_named(DEVICE(obj), s->timer_clk_sel, "timer-clk-sel",
                              HISI_SYSCTL_NTIMERS);
