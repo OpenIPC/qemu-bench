@@ -33,6 +33,7 @@ fi
 echo "Copying HiSilicon SoC sources..."
 
 cp qemu/hw/arm/hisilicon.c          "$QEMU_DIR/hw/arm/"
+cp qemu/hw/arm/hisilicon-dv500.c.inc "$QEMU_DIR/hw/arm/"
 cp qemu/hw/arm/hisilicon-hi3520v100.c "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/hisilicon.h  "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/arm/xiongmai.c           "$QEMU_DIR/hw/arm/"
@@ -56,6 +57,7 @@ cp qemu/hw/misc/xm-jpeg.c qemu/hw/misc/jpeg-enc.c qemu/hw/misc/jpeg-enc.h \
 cp qemu/hw/misc/xm-audio.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/usb/atbm-wifi.c          "$QEMU_DIR/hw/usb/"
 cp qemu/hw/usb/mt7601u-wifi.c       "$QEMU_DIR/hw/usb/"
+cp qemu/hw/usb/nvt-aic8800-wifi.c    "$QEMU_DIR/hw/usb/"
 cp qemu/hw/misc/xm-hevc.c qemu/hw/misc/hevc-enc.c qemu/hw/misc/hevc-enc.h \
    qemu/hw/misc/hevc-enc-inter.c.inc \
                                     "$QEMU_DIR/hw/misc/"
@@ -114,6 +116,11 @@ for f in $(cd qemu && find hw include -name 'aw-*' 2>/dev/null); do
     cp "qemu/$f" "$QEMU_DIR/$f"
 done
 cp qemu/hw/arm/fullhan.c            "$QEMU_DIR/hw/arm/"
+cp qemu/hw/arm/molchip.c            "$QEMU_DIR/hw/arm/"
+for f in $(cd qemu && find hw include -name 'mc-*' 2>/dev/null); do
+    mkdir -p "$QEMU_DIR/$(dirname "$f")"
+    cp "qemu/$f" "$QEMU_DIR/$f"
+done
 for f in $(cd qemu && find hw include -name 'fh-*' 2>/dev/null); do
     cp "qemu/$f" "$QEMU_DIR/$f"
 done
@@ -156,6 +163,7 @@ cp qemu/include/hw/misc/sstar-xzdec.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/sstar-i6e-scl.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/sstar-iford-isp.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/sstar-gop.h "$QEMU_DIR/include/hw/misc/"
+cp qemu/include/hw/misc/sstar-sim-net.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/sstar-i6e-divp.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/sstar-ifado-isp.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/hw/intc/sstar-intc.c        "$QEMU_DIR/hw/intc/"
@@ -201,6 +209,7 @@ cp qemu/hw/misc/sstar-iford-scl.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-iford-isp.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-ifado-isp.c   "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-ifado-ipu.c   "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/sstar-sim-net.c     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-gop.c         "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-adclp.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/sstar-jpe.c         "$QEMU_DIR/hw/misc/"
@@ -377,6 +386,7 @@ cp qemu/hw/i2c/hisi-i2c.c          "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-imx335.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-imx307.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-imx291.c       "$QEMU_DIR/hw/i2c/"
+cp qemu/hw/i2c/hisi-imx585.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-imx415.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-imx385.c       "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/i2c/hisi-f37.c          "$QEMU_DIR/hw/i2c/"
@@ -688,6 +698,12 @@ for cfg in XIONGMAI INGENIC; do
         echo "  hw/usb/meson.build: added atbm-wifi.c for $cfg"
     fi
 done
+# the USB AIC8800 dongle: Novatek NT9856x boards (the Reolink E1 Pro)
+if ! grep -q nvt-aic8800-wifi "$QEMU_DIR/hw/usb/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_NOVATEK', if_true: files('nvt-aic8800-wifi.c'))" \
+        >> "$QEMU_DIR/hw/usb/meson.build"
+    echo "  hw/usb/meson.build: added nvt-aic8800-wifi.c"
+fi
 if ! grep -q jpeg-enc "$QEMU_DIR/hw/misc/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('jpeg-enc.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
@@ -1006,7 +1022,7 @@ else
         fi
     done
 fi
-for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-ifado-isp misc/sstar-ifado-ipu misc/sstar-adclp misc/sstar-gop misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio gpio/sstar-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp ssi/sstar-mspi dma/sstar-bdma dma/sstar-movedma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
+for f in rtc/sstar-rtcpwc i2c/os04d10 misc/sstar-iford-scl misc/sstar-iford-isp misc/sstar-ifado-isp misc/sstar-ifado-ipu misc/sstar-sim-net misc/sstar-adclp misc/sstar-gop misc/sstar-riu misc/sstar-xzdec misc/sstar-crypto rtc/sstar-rtc misc/sstar-vip-gamma misc/sstar-i3-isp misc/sstar-i3-scl misc/sstar-mfe misc/sstar-mhe misc/sstar-i3-jpe misc/sstar-vhe misc/sstar-wave5 misc/sstar-ive misc/sstar-i6e-scl misc/sstar-i6e-divp misc/sstar-i6e-ipu misc/sstar-m6-media misc/sstar-isp misc/sstar-vif misc/sstar-jpe misc/sstar-bach misc/sstar-i3-bach gpio/sstar-i3-gpio gpio/sstar-gpio sd/sstar-fcie misc/sstar-cmdq i2c/sstar-i2c intc/sstar-intc timer/sstar-timer char/sstar-uart ssi/sstar-fsp ssi/sstar-mspi dma/sstar-bdma dma/sstar-movedma net/sstar-emac display/mstar-ge display/mstar-disp usb/sstar-uhc; do
     if ! grep -q "'${f#*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
         echo "system_ss.add(when: 'CONFIG_SIGMASTAR', if_true: files('${f#*/}.c'))" \
             >> "$QEMU_DIR/hw/${f%/*}/meson.build"
@@ -1697,6 +1713,10 @@ if ! grep -q "'image-sensor.c'" "$QEMU_DIR/hw/i2c/meson.build"; then
         >> "$QEMU_DIR/hw/i2c/meson.build"
     echo "  hw/i2c/meson.build: added the image sensors"
 fi
+if ! grep -q hisi-imx585 "$QEMU_DIR/hw/i2c/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_I2C', if_true: files('hisi-imx585.c'))" \
+        >> "$QEMU_DIR/hw/i2c/meson.build"
+fi
 # The MS32006 stepper driver: Ingenic's motor= and Novatek's ptz= attach
 # the one model.  A tree from before that has ingenic-ms32006.c instead.
 sed -i "/'ingenic-ms32006.c'/d" "$QEMU_DIR/hw/i2c/meson.build"
@@ -1886,6 +1906,73 @@ for b in jpeg-enc.c hantro-h264.c; do
     fi
 done
 
+# Molchip (hw/arm/molchip.c): FY01 / FY10P DVR and NVR SoCs.  Its own
+# devices are the hw/*/mc-*.c files.  The UART, AES engine and eFuse are
+# Fullhan's (fh-*.c), so it needs FULLHAN; the Ethernet is axera-eqos.c and
+# the I2C dw-i2c.c.
+if ! grep -q "^config MOLCHIP$" "$QEMU_DIR/hw/arm/Kconfig"; then
+    cat >> "$QEMU_DIR/hw/arm/Kconfig" <<'KCONFIG'
+
+config MOLCHIP
+    bool
+    default y
+    depends on TCG && ARM && FULLHAN
+    select UNIMP
+    select PTIMER
+    select A15MPCORE
+    select SSI
+    select SSI_M25P80
+    select HISI_I2C
+    select AHCI_SYSBUS
+    select USB_DWC2
+    select EDID
+KCONFIG
+    echo "  hw/arm/Kconfig: added MOLCHIP"
+fi
+# mc-vdu and mc-vdu2 decode with libavcodec when it is there (pkg-config)
+if ! grep -q MC_VDU_LIBAVCODEC "$QEMU_DIR/hw/misc/meson.build"; then
+    cat >> "$QEMU_DIR/hw/misc/meson.build" <<'EOF'
+mc_avcodec = dependency('libavcodec', version: '>=58', required: false)
+mc_avutil = dependency('libavutil', version: '>=56', required: false)
+if mc_avcodec.found() and mc_avutil.found()
+  system_ss.add(when: 'CONFIG_MOLCHIP', if_true: [files('mc-vdu.c',
+    'mc-vdu2.c'), mc_avcodec, mc_avutil,
+    declare_dependency(compile_args: '-DMC_VDU_LIBAVCODEC')])
+else
+  system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('mc-vdu.c', 'mc-vdu2.c'))
+endif
+EOF
+    echo "  hw/misc/meson.build: added mc-vdu.c, mc-vdu2.c"
+fi
+for f in $(cd qemu && find hw -name 'mc-*.c' 2>/dev/null); do
+    d=$(dirname "$f"); b=$(basename "$f")
+    if ! grep -q "'$b'" "$QEMU_DIR/$d/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('$b'))" \
+            >> "$QEMU_DIR/$d/meson.build"
+        echo "  $d/meson.build: added $b"
+    fi
+done
+# the shared JPEG codec behind mc-jpeg
+for b in jpeg-enc.c jpeg-dec.c; do
+    if ! grep -q "CONFIG_MOLCHIP', if_true: files('$b')" \
+            "$QEMU_DIR/hw/misc/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('$b'))" \
+            >> "$QEMU_DIR/hw/misc/meson.build"
+        echo "  hw/misc/meson.build: added $b for MOLCHIP"
+    fi
+done
+if ! grep -q "CONFIG_MOLCHIP', if_true: files('axera-eqos.c')" \
+        "$QEMU_DIR/hw/net/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('axera-eqos.c'))" \
+        >> "$QEMU_DIR/hw/net/meson.build"
+    echo "  hw/net/meson.build: axera-eqos.c for MOLCHIP too"
+fi
+if ! grep -q "'molchip.c'" "$QEMU_DIR/hw/arm/meson.build"; then
+    echo "arm_ss.add(when: 'CONFIG_MOLCHIP', if_true: files('molchip.c'))" \
+        >> "$QEMU_DIR/hw/arm/meson.build"
+    echo "  hw/arm/meson.build: added molchip.c"
+fi
+
 # Grain Media (hw/arm/grainmedia.c): FA626TE camera SoCs with Faraday
 # peripherals.  Its own devices are the hw/*/gm-*.c files, each built
 # under GRAINMEDIA; the Ethernet is QEMU's FTGMAC100.
@@ -2024,8 +2111,7 @@ if ! grep -q "'rockchip.c'" "$QEMU_DIR/hw/arm/meson.build"; then
 fi
 
 # Realtek RTS39xx: Lexra RLX4181/Taroko MIPS camera SoCs (WIP).
-mkdir -p "$QEMU_DIR/include/hw/mips"
-for f in $(cd qemu && find hw include -name 'realtek-rts*' 2>/dev/null); do
+for f in $(cd qemu && find hw -name 'realtek-rts*' -o -name 'rts-*'); do
     cp "qemu/$f" "$QEMU_DIR/$f"
 done
 if ! grep -q "^config REALTEK_RTS$" "$QEMU_DIR/hw/mips/Kconfig" 2>/dev/null; then
@@ -2036,7 +2122,13 @@ config REALTEK_RTS
     default y
     depends on MIPS && !MIPS64 && TCG
     select SERIAL_MM
-    select UNIMP
+    select OR_IRQ
+    select SSI
+    select SSI_M25P80
+    select I2C
+    select SD
+    select USB_EHCI_SYSBUS
+    select USB_OHCI_SYSBUS
 KCONFIG
     echo "  hw/mips/Kconfig: added REALTEK_RTS"
 fi
@@ -2045,6 +2137,19 @@ if ! grep -q "'realtek-rts.c'" "$QEMU_DIR/hw/mips/meson.build" 2>/dev/null; then
         >> "$QEMU_DIR/hw/mips/meson.build"
     echo "  hw/mips/meson.build: added realtek-rts.c"
 fi
+# its H.264 encoder is the Hantro H1 that Xiongmai's parts carry; the slice
+# and JPEG coders and the scene are the shared ones
+for f in gpio/rts-gpio misc/rts-ddrc misc/rts-sysctl misc/rts-xb2 net/rts-r8168 \
+         sd/rts-sdhc ssi/rts-qspi misc/rts-isp misc/rts-jpgenc misc/rts-osd2 \
+         misc/rts-crypto misc/rts-audio misc/xm-h1 misc/hantro-h264 \
+         misc/jpeg-enc misc/hisi-scene dma/fh-ahb-dmac i2c/dw-i2c; do
+    # from xm-h1 on they are listed already, for other families: match the line
+    if ! grep -q "REALTEK_RTS.*'${f##*/}.c'" "$QEMU_DIR/hw/${f%/*}/meson.build"; then
+        echo "system_ss.add(when: 'CONFIG_REALTEK_RTS', if_true: files('${f##*/}.c'))" \
+            >> "$QEMU_DIR/hw/${f%/*}/meson.build"
+        echo "  hw/${f%/*}/meson.build: added ${f##*/}.c"
+    fi
+done
 
 # Ingenic T-series: little-endian XBurst MIPS camera SoCs (hw/mips/ingenic.c),
 # the one non-ARM family.  It shares the LZMA decoder with Novatek.  Same

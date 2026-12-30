@@ -71,6 +71,22 @@
  * never masked and storms the CPU.  Everything else in the banks is
  * storage.
  *
+ * Ifliegen ("ifliegen", the vendor's hal_audio.c) is Ifado's block in 16-byte
+ * units with these differences:
+ *
+ *   - 0x90 bit 1 is the level at or over 0x9A and bit 5 the buffer full,
+ *     latched until 0x80 bit 9: the enables are still 0x80 bits 14 and 11.
+ *     Bit 5 is an overrun to the driver, which stops the stream.
+ *   - writing 1 to bit 13 of 0x92 or 0x82 takes the count, and to bit 14
+ *     resets the DMA, which sets bit 3 or 2 of 0xB6; 0xB4 bits 5 and 4 clear
+ *     those.
+ *   - the counts have four more bits, in bytes: 0xAA the sizes', 0xAC those
+ *     read or added, 0xA2 the levels', [11:8] the writer's and [15:12] the
+ *     reader's.
+ *   - a period interrupt: every 0xB0 units written (0xAE + 1 read [assumed
+ *     from the driver's n / 16 - 1]) set 0xF6 bit 5 (4), enabled by 0xA4
+ *     bit 9 (8) and cleared by a 1 in 0xB2 bit 5 (4).
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -139,6 +155,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarBachState, SSTAR_BACH)
 #define TEST_CTRL7          R(0xEE)
 #define RD_MONO             (1u << 15)
 #define WR_MONO             (1u << 14)
+/* Ifliegen */
+#define IFL_LEVEL_LO        R(0xA2)
+#define IFL_PERIOD_EN       R(0xA4)
+#define IFL_SIZE_LO         R(0xAA)
+#define IFL_COUNT_LO        R(0xAC)
+#define IFL_RD_PERIOD       R(0xAE)
+#define IFL_WR_PERIOD       R(0xB0)
+#define IFL_PERIOD_CLR      R(0xB2)
+#define IFL_INIT_CLR        R(0xB4)
+#define IFL_INIT_DONE       R(0xB6)
+#define IFL_PERIOD_FLAG     R(0xF6)
+#define IFL_WR              (1u << 5)
+#define IFL_RD              (1u << 4)
 #define OUT_RING            (64 * KiB)
 
 struct SstarBachState {
@@ -159,6 +188,10 @@ struct SstarBachState {
     int64_t rd_t;               /* virtual ns played up to */
     bool rd_empty;              /* RD_EMPTY, latched */
 
+    /* Ifliegen: bytes towards the next period interrupt */
+    uint32_t wr_period;
+    uint32_t rd_period;
+
     AudioBackend *audio_be;
     SWVoiceOut *vout;
     uint32_t voice_rate;
@@ -172,6 +205,7 @@ struct SstarBachState {
     uint32_t channels;          /* interleaved in the ring: mi_ai takes one */
     bool playback;
     bool rate_sel;              /* the writer's rate and mode are registers */
+    bool ifliegen;
     bool trace;
 };
 
@@ -195,9 +229,32 @@ static uint32_t rd_byte_rate(SstarBachState *s)
     return rd_rate(s) * rd_chans(s) * 2;
 }
 
+/* a count of units, with its bytes on Ifliegen, [11:8] the writer's */
+static uint32_t bach_bytes(SstarBachState *s, int hi, int lo, bool rd)
+{
+    uint32_t v = (uint32_t)s->regs[hi] << s->unit_shift;
+
+    return s->ifliegen ? v | extract32(s->regs[lo], rd ? 12 : 8, 4) : v;
+}
+
+static void ifl_period(SstarBachState *s, uint32_t *have, uint32_t n, bool rd)
+{
+    uint32_t units = rd ? s->regs[IFL_RD_PERIOD] + 1 : s->regs[IFL_WR_PERIOD];
+    uint32_t period = units << s->unit_shift;
+
+    if (!s->ifliegen || !period) {
+        return;
+    }
+    *have += n;
+    if (*have >= period) {
+        *have %= period;
+        s->regs[IFL_PERIOD_FLAG] |= rd ? IFL_RD : IFL_WR;
+    }
+}
+
 static uint32_t rd_size(SstarBachState *s)
 {
-    return (uint32_t)s->regs[RD_BUF_SIZE] << s->unit_shift;
+    return bach_bytes(s, RD_BUF_SIZE, IFL_SIZE_LO, true);
 }
 
 static uint64_t rd_base(SstarBachState *s)
@@ -218,7 +275,7 @@ static uint32_t rd_level_units(SstarBachState *s)
 
 static void rd_init(SstarBachState *s)
 {
-    s->rd_level = s->rd_ptr = 0;
+    s->rd_level = s->rd_ptr = s->rd_period = 0;
     s->rd_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 }
 
@@ -321,6 +378,7 @@ static void rd_sync(SstarBachState *s)
     } else if (n) {
         n = MIN(n, s->rd_level);
         rd_play(s, n);
+        ifl_period(s, &s->rd_period, n, true);
         s->rd_level -= n;
         s->rd_t += n * NANOSECONDS_PER_SECOND / br;
         if (!s->rd_level) {
@@ -376,13 +434,13 @@ static uint64_t bach_base(SstarBachState *s)
 
 static uint32_t bach_size(SstarBachState *s)
 {
-    return (uint32_t)s->regs[AI_SIZE] << s->unit_shift;
+    return bach_bytes(s, AI_SIZE, IFL_SIZE_LO, false);
 }
 
 static void bach_update(SstarBachState *s)
 {
     uint32_t thresh = (uint32_t)s->regs[AI_THRESH] << s->unit_shift;
-    uint16_t f = s->regs[AI_FLAGS] & ~(FLAG_HIGH | FLAG_FULL);
+    uint16_t f = s->regs[AI_FLAGS] & ~FLAG_FULL;
     uint16_t en = s->regs[AI_IRQEN];
     bool on = s->regs[AI_ADDR_LO] & AI_RUN;
     bool rd = false;
@@ -390,12 +448,26 @@ static void bach_update(SstarBachState *s)
     if (s->level >= bach_size(s) && bach_size(s)) {
         f |= FLAG_FULL;
     }
-    if (thresh && s->level >= thresh) {
-        f |= FLAG_HIGH;
+    if (s->ifliegen) {
+        /* bit 1 is live, bit 5 latched */
+        f &= ~FLAG_OVERRUN;
+        if (f & FLAG_FULL) {
+            f |= FLAG_HIGH;
+        }
+        if (thresh && s->level >= thresh) {
+            f |= FLAG_OVERRUN;
+        }
+        rd = extract32(s->regs[IFL_PERIOD_FLAG], 4, 2) &
+             extract32(s->regs[IFL_PERIOD_EN], 8, 2);
+    } else {
+        f &= ~FLAG_HIGH;
+        if (thresh && s->level >= thresh) {
+            f |= FLAG_HIGH;
+        }
     }
     if (s->playback) {
         f = (f & ~RD_FLAGS) | rd_flags(s);
-        rd = ((f & RD_UNDERRUN) && (en & RD_UNDERRUN_EN)) ||
+        rd |= ((f & RD_UNDERRUN) && (en & RD_UNDERRUN_EN)) ||
              ((f & RD_EMPTY) && (en & RD_EMPTY_EN));
     }
     s->regs[AI_FLAGS] = f;
@@ -449,6 +521,7 @@ static void ai_tick(SstarBachState *s, int64_t now)
 
         if (n) {
             bach_fill(s, n);
+            ifl_period(s, &s->wr_period, n, false);
             s->level += n;
             s->last += (int64_t)(n * NANOSECONDS_PER_SECOND /
                                  wr_byte_rate(s));
@@ -522,6 +595,24 @@ static void sstar_bach_write(void *opaque, hwaddr off, uint64_t val,
         mask = 0xFFFF;
         v = val;
     }
+    if (s->ifliegen) {
+        uint16_t set = v & mask;
+
+        switch (reg) {
+        case IFL_LEVEL_LO:
+        case IFL_INIT_DONE:
+        case IFL_PERIOD_FLAG:
+            return;
+        case IFL_PERIOD_CLR:
+            s->regs[IFL_PERIOD_FLAG] &= ~(set & (IFL_WR | IFL_RD));
+            v &= ~(IFL_WR | IFL_RD);
+            break;
+        case IFL_INIT_CLR:
+            s->regs[IFL_INIT_DONE] &= ~((set & (IFL_WR | IFL_RD)) >> 2);
+            v &= ~(IFL_WR | IFL_RD);
+            break;
+        }
+    }
     if (reg == AI_LEVEL || reg == AI_FLAGS ||
         (s->playback && reg == RD_LEVEL)) {
         return;
@@ -537,7 +628,7 @@ static void sstar_bach_write(void *opaque, hwaddr off, uint64_t val,
     switch (reg) {
     case AI_IRQEN:
         if (s->regs[reg] & CLR_OVERRUN) {
-            s->regs[AI_FLAGS] &= ~FLAG_OVERRUN;
+            s->regs[AI_FLAGS] &= ~(s->ifliegen ? FLAG_HIGH : FLAG_OVERRUN);
         }
         if (s->regs[reg] & RD_EMPTY_CLR) {
             s->rd_empty = false;
@@ -549,14 +640,18 @@ static void sstar_bach_write(void *opaque, hwaddr off, uint64_t val,
         }
         if ((s->regs[reg] & RD_INIT) && !(old & RD_INIT)) {
             rd_init(s);
+            s->regs[IFL_INIT_DONE] |= s->ifliegen ? IFL_RD >> 2 : 0;
         }
         if ((s->regs[reg] & RD_ENABLE) && !(old & RD_ENABLE)) {
             /* the stream starts now; nothing has played yet */
             s->rd_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
         }
         if ((s->regs[reg] ^ old) & RD_TRIG) {
-            uint32_t n = (uint32_t)s->regs[RD_SIZE] << s->unit_shift;
+            uint32_t n = bach_bytes(s, RD_SIZE, IFL_COUNT_LO, true);
 
+            if (s->ifliegen) {
+                s->regs[reg] &= ~RD_TRIG;
+            }
             if (!s->rd_level) {
                 s->rd_t = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
             }
@@ -564,6 +659,10 @@ static void sstar_bach_write(void *opaque, hwaddr off, uint64_t val,
         }
         if (s->regs[reg] & RD_LATCH) {
             s->regs[RD_LEVEL] = rd_level_units(s);
+            if (s->ifliegen) {
+                s->regs[IFL_LEVEL_LO] = deposit32(s->regs[IFL_LEVEL_LO],
+                                                  12, 4, s->rd_level);
+            }
         }
         bach_voice(s);
         break;
@@ -575,18 +674,32 @@ static void sstar_bach_write(void *opaque, hwaddr off, uint64_t val,
         }
         break;
     case AI_ADDR_LO:
+        if (s->ifliegen && (s->regs[reg] & RD_INIT) && !(old & RD_INIT)) {
+            s->level = s->wptr = s->wr_period = 0;
+            s->regs[AI_FLAGS] &= ~FLAG_HIGH;
+            s->regs[IFL_INIT_DONE] |= IFL_WR >> 2;
+        }
         if ((s->regs[reg] & AI_RUN) && !(old & AI_RUN)) {
-            s->regs[AI_FLAGS] &= ~FLAG_OVERRUN;
+            s->regs[AI_FLAGS] &= ~(FLAG_OVERRUN |
+                                   (s->ifliegen ? FLAG_HIGH : 0));
+            s->wr_period = 0;
             s->level = s->wptr = 0;
             s->last = 0;
             bach_tick(s);
         }
         if (s->regs[reg] & AI_LATCH) {
             s->regs[AI_LEVEL] = MIN(s->level >> s->unit_shift, 0xFFFF);
+            if (s->ifliegen) {
+                s->regs[IFL_LEVEL_LO] = deposit32(s->regs[IFL_LEVEL_LO],
+                                                  8, 4, s->level);
+            }
         }
         if ((s->regs[reg] ^ old) & AI_TRIG) {
-            uint32_t n = (uint32_t)s->regs[AI_READ] << s->unit_shift;
+            uint32_t n = bach_bytes(s, AI_READ, IFL_COUNT_LO, false);
 
+            if (s->ifliegen) {
+                s->regs[reg] &= ~AI_TRIG;
+            }
             s->level -= MIN(n, s->level);
         }
         break;
@@ -614,7 +727,7 @@ static void sstar_bach_reset(DeviceState *dev)
     SstarBachState *s = SSTAR_BACH(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
-    s->level = s->wptr = 0;
+    s->level = s->wptr = s->wr_period = 0;
     s->sample = 0;
     s->last = 0;
     rd_init(s);
@@ -666,6 +779,7 @@ static const Property sstar_bach_props[] = {
     DEFINE_PROP_BOOL("playback", SstarBachState, playback, false),
     DEFINE_PROP_BOOL("trace", SstarBachState, trace, false),
     DEFINE_PROP_BOOL("rate-sel", SstarBachState, rate_sel, false),
+    DEFINE_PROP_BOOL("ifliegen", SstarBachState, ifliegen, false),
     DEFINE_AUDIO_PROPERTIES(SstarBachState, audio_be),
 };
 
@@ -691,7 +805,7 @@ static int sstar_bach_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_sstar_bach = {
     .name = TYPE_SSTAR_BACH,
-    .version_id = 2,
+    .version_id = 3,
     .minimum_version_id = 1,
     .post_load = sstar_bach_post_load,
     .fields = (const VMStateField[]) {
@@ -708,6 +822,8 @@ static const VMStateDescription vmstate_sstar_bach = {
         VMSTATE_UINT8_ARRAY_V(out, SstarBachState, OUT_RING, 2),
         VMSTATE_UINT32_V(out_head, SstarBachState, 2),
         VMSTATE_UINT32_V(out_len, SstarBachState, 2),
+        VMSTATE_UINT32_V(wr_period, SstarBachState, 3),
+        VMSTATE_UINT32_V(rd_period, SstarBachState, 3),
         VMSTATE_END_OF_LIST()
     }
 };

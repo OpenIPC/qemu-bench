@@ -561,6 +561,11 @@ cyclic link lists; channel abort (CCR bit 15) reports through EAISR. The
 PMU's ADDA clock divider (0x74 bits 29:24) starts at the codec driver's
 value, which `irda.ko` divides by.
 
+The codec's microphone gain (reg 1), output gain (reg 3) and speaker switch
+scale or mute the samples, and it runs only with its clock gate (reg 4 bit 29)
+on. `gm-vcap` mirrors and flips a channel by bits 28 and 29 of its +0x08.
+`qemu-boot/test-grainmedia-majestic.py` checks all of it with majestic.
+
 The Longse application captures only with audio enabled in its
 configuration: the byte at offset 0x98C of `/mnt/mtd/sysenv.cfg` (and
 `sysenvcopy.cfg`; struct offset 0x988 after the 4-byte magic, no

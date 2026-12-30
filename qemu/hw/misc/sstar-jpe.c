@@ -49,6 +49,7 @@
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "hw/misc/sstar-jpeg.h"
+#include "hw/misc/sstar-gop.h"
 #include "hw/misc/sstar-ifado-isp.h"
 #include "hw/misc/sstar-riu.h"
 #include "aw-vinc-logo.h"
@@ -332,7 +333,7 @@ static uint32_t jpe_get32(SstarJpeState *s, int reg)
     return s->regs[reg] | (uint32_t)s->regs[reg + 1] << 16;
 }
 
-static bool jpe_load(SstarJpeState *s, JpeSource *src, int w, int h)
+static bool jpe_load_source(SstarJpeState *s, JpeSource *src, int w, int h)
 {
     uint32_t y = jpe_get32(s, R_SRC_Y), c = jpe_get32(s, R_SRC_C);
     int py = (s->regs[R_SRC_PITCH_Y] & 0xFFF) * 16;
@@ -377,6 +378,19 @@ static bool jpe_load(SstarJpeState *s, JpeSource *src, int w, int h)
 }
 
 /* The tables of a scan whose header the driver writes itself. */
+static bool jpe_load(SstarJpeState *s, JpeSource *src, int w, int h)
+{
+    if (!jpe_load_source(s, src, w, h)) {
+        return false;
+    }
+    if (!src->packed && !src->cr_first) {
+        /* Ifliegen has a plane for overlays here */
+        sstar_gop_jpe(&(SstarNv12) { src->y, src->uv, src->stride,
+                                     src->stride, w, h });
+    }
+    return true;
+}
+
 static bool jpe_reg_tables(SstarJpeState *s, JpeTables *t)
 {
     int c;

@@ -126,6 +126,9 @@ static void fh_timer_set_ctrl(FhTimerChan *c, uint32_t val)
     if (!(c->ctrl & CTRL_EN)) {
         ptimer_stop(c->pt);
         ptimer_set_count(c->pt, 0);
+        /* Disabling drops the interrupt: Molchip's U-Boot udelay() clears
+         * the enable bit, never reads EOI, and waits for a new one. */
+        c->raw = false;
         return;
     }
     if (!was) {

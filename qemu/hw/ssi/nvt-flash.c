@@ -1425,6 +1425,7 @@ typedef struct NvtNandPart {
 /* The SPI NAND parts, in the order an image's length picks them. */
 static const NvtNandPart nvt_nand_parts[] = {
     { 0xCD7000,  64 * MiB },                /* FORESEE F35SQA512M */
+    { 0xEFAA20,  64 * MiB },                /* Winbond W25N512GV */
     { 0xEFAA21, 128 * MiB },                /* Winbond W25N01GV */
     { 0xEFAA22, 256 * MiB },                /* Winbond W25N02KV */
 };

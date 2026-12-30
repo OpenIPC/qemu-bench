@@ -85,6 +85,7 @@ MCP100 = 0x92020000
 MCP_NODE = 0x92008000
 DMAWRP = 0x92400000
 GM2D = 0x92200000
+SSP0 = 0x91300000
 SSP1 = 0x91400000
 AES = 0x92700000
 SARADC = 0x90A00000
@@ -1088,6 +1089,18 @@ def test_ssp(qt):
     qt.writel(SSP1 + 0x08, 0)
     qt.writel(0x90B00000, 0xF << 4)             # ADDA: 48 kHz capture
     check('ADDA308 holds its registers', qt.readl(0x90B00000), 0xF0)
+    qt.writel(0x90B00000, 3 << 4)               # 8 kHz, on SSP0
+    mic = qt.readl(0x90B00004)
+    qt.writel(0x90B00004, mic - (20 << 6))      # the microphone 20 dB down
+    qt.writel(SSP0 + 0x00, 0x3120)
+    qt.writel(SSP0 + 0x10, 4 << 7)
+    qt.writel(SSP0 + 0x08, 0x81)
+    qt.step(2000000)
+    smp = [qt.readl(SSP0 + 0x18) for _ in range(12)]
+    peak = max(v if v < 0x8000 else 0x10000 - v for v in smp)
+    check('20 dB less gain is a tenth of the peak', 700 < peak < 900, True)
+    qt.writel(SSP0 + 0x08, 0)
+    qt.writel(0x90B00004, mic)
 
 
 def aes_run(qt, src, dst, ctl, chunks):

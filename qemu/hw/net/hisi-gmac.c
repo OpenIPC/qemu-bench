@@ -471,15 +471,21 @@ static ssize_t hisi_gmac_receive(NetClientState *nc, const uint8_t *buf,
     uint32_t w1 = desc[1];
     uint32_t buffer_len = (w1 & 0x7FF) + 1;
 
-    /* DMA the frame at the configured RX offset (rx-pkt-offset): the gmac-v5
-     * driver skb_reserve()s NET_IP_ALIGN and expects the frame 2 bytes into
-     * the buffer; hi_gmac_v200's buffer address already includes it (offset
-     * 0).  Wrong offset => every frame delivered shifted and dropped. */
-    if (size + s->rx_pkt_offset > buffer_len) {
+    /*
+     * On DV500 Linux reserves two bytes for an aligned RX buffer
+     * (gmac_rx_skbput). U-Boot's gmac_recv_rx_fq already includes those
+     * bytes in the descriptor address. Applying the offset twice shifts
+     * the Ethernet header and breaks even the first ARP reply.
+     */
+    uint32_t offset = s->rx_pkt_offset;
+    if (offset == 2 && (data_addr & 2)) {
+        offset = 0;
+    }
+    if (size + offset > buffer_len) {
         return -1;
     }
 
-    dma_memory_write(&address_space_memory, data_addr + s->rx_pkt_offset,
+    dma_memory_write(&address_space_memory, data_addr + offset,
                      buf, size, MEMTXATTRS_UNSPECIFIED);
 
     /* Advance RX_FQ read pointer */

@@ -1,4 +1,4 @@
-# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `ssc373`, `ssc359g`, `msc313e`, `ssc029`, `ssc034`, infinity6 dies)
+# SigmaStar / MStar ARMv7 (`ssr621q`, `ssd201`, `ssd202d`, `ssc375`, `ssc373`, `ssc359g`, `msc313e`, `ssc029`, `ssc034`, `ssc385`, infinity6 dies)
 
 SigmaStar's (formerly MStar's) Cortex-A7 SoCs share one memory map whatever
 the family: DRAM (the MIU0 window) at `0x20000000`, the SPI NOR read window at
@@ -35,6 +35,8 @@ from there too.
 | `ssc029b` | Iford | 2× Cortex-A32 (`max` here)² | 256 MiB | none: `bond=` needed³ | `0xF0`³ | IPL → U-Boot with `bond=0x10` |
 | `ssc034a` | Ifliegen | 2× Cortex-A7 | 128 MiB | `0x09`⁵ | `0xF0`⁵ | SDK IPL → TF-A → U-Boot → SDK kernel → shell from NOR and SPI NAND, 2 CPUs, Ethernet, SD, SDK `venc_demo` H.264/H.265 |
 | `ssc034b` | Ifliegen | 2× Cortex-A7 | 64 MiB | `0x00`⁵ | `0xF0`⁵ | the same, from its QFN88 IPL |
+| `ssc385` | Ifliegen | 2× Cortex-A7 | 64 MiB | `0x00` | `0xAC` | a [stock camera](#stock-ssc385-and-ssc385d-cameras), SC535HAI: IPL → app, main and sub H.265 |
+| `ssc385d` | Ifliegen | 2× Cortex-A7 | 128 MiB | `0x01` | `0xAC` | [two of them](#stock-ssc385-and-ssc385d-cameras), OS03A10: the same |
 
 | `ssc325` | infinity6 | 1× Cortex-A7 | 128 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login, NOR and SPI NAND |
 | `ssc325de` | infinity6 | 1× Cortex-A7 | 256 MiB⁴ | — | `0xEF` | IPL → vendor U-Boot → OpenIPC login from SPI NAND |
@@ -319,10 +321,81 @@ What differs from Iford:
 | Encoder | `sstar-venc`, a command-ring firmware ABI | `sstar-venc`, job slots |
 | Crypto | the AES and RSA reset-done bits (`0x7F` bit 4, `0x29` bit 3), which its driver waits for at probe | |
 
-Not done: the rest of the media path (VIF, ISP, scaler): no sensor runs
-on this machine, so the encoder is fed from memory only. U-Boot's `DRAM: 48 MiB` is its
+U-Boot's `DRAM: 48 MiB` is its
 build's `CONFIG_UBOOT_RAM_SIZE`; mstar-88 found SP_MIN stays resident at
 `0x23FE0000`, so a U-Boot relocating above it overwrites it.
+
+### Ifliegen media
+
+The camera path from the sensor to H.265 is [Ifado's](#ifado-media) blocks
+(CSI, VIF, ISP, JPE, `sstar-ifado-isp` with `ifliegen`) with these
+differences, from the vendor modules' sources and the stock cameras below:
+
+- **Scaler.** Ports at banks `0x1253` + n, formats `0x1227` + n, crops and
+  covers `0x1215` + n, interrupts and CMDQ events `0x1210` / `0x1211`.
+- **CMDQ.** Eight engines in two groups of four, each with an interrupt (SPI
+  49 and 77) and a trigger mux. A write command's low type bits raise status
+  bits 4 to 7 (`WriteRegCmdqMaskWithInt`, on every die that has them), and
+  `mi_isp` collects a finished frame on that interrupt: without it the ISP
+  took two frames of four. Polls wait, and see at once what another engine
+  writes. A write to an engine's own reg `0x5A` puts a time stamp in its FIFO.
+- **The encoder's scaled-down picture ("SCDN").** The sub stream is not a
+  scaler port: `mi_venc` binds it to the main one, and the encoder makes its
+  picture smaller as it codes it (entry +0x04, sizes +0x16 / +0x18, strides
+  +0xF66 / +0xF68, addresses +0xF70 / +0xF78). They share a ring of 144 rows
+  for a 640x360 picture, so it is never whole in memory, and the sub stream's
+  command is queued before the one that feeds it.
+- **The firmware's state**, ctrl+0x14: the host writes 4 (end) or 6 (suspend)
+  and waits for 5 or `0xF7`.
+- **The firmware's defaults.** While it starts, the firmware fills a buffer the
+  driver names (descriptor at ring +0x1E8) with its default rate control, and
+  `mi_venc` gives that to a new channel. Left at zero, they fail the
+  driver's own check when a VBR channel's parameters are set ("Vbr err advance
+  param ... changPos 0"), and majestic stopped there. The model writes
+  the values of firmware 3.1.5-20251119, read by running it.
+- **The GOP is the firmware's.** The driver gives its length (+0x1014) and may
+  force an I picture (+0x03). The result says what each picture was (+0x94, 0
+  for an IDR) and what the next will be (+0x98). A player that joins later
+  waits for the next IDR.
+- **Overlays** (`sstar-gop`, `ifliegen`): one plane for the scaler at bank
+  `0x1281`, one for JPEG at `0x1235`, and for the encoder a list of register
+  values with each command (entry +0x118, bytes +0x12C). The encoder's list and
+  the scaler's plane are tested; JPEG's follows the sources. No camera has
+  drawn the last two yet.
+- **IPU** (`sstar-ifl-ipu`, `0x18000000`): the CPU drives it, no DLA core. Jobs
+  complete and compute nothing, so detection finds nothing.
+- **Audio.** BACH counts in 16-byte units with period interrupts.
+
+`-global sstar-venc.dump=PREFIX` writes each channel's stream to
+`PREFIX-ctxN.h264` or `.h265`.
+
+### Stock SSC385 and SSC385D cameras
+
+`ssc385d` runs the whole NOR image of an Anjoy MC-J40H (OS03A10,
+OpenIPC/firmware#3383), unmodified, from the IPL to the vendor application's
+two H.265 streams, 2880x1616 and 640x360. `ssc385` does the same with an
+SC535HAI camera's, 2592x1944 and 704x576:
+
+```
+qemu-system-arm -M ssc385d,flash-file=cam.bin -icount shift=2,sleep=off \
+    -global sstar-venc.dump=/path/cam -display none -serial mon:stdio \
+    -nic user,restrict=on
+```
+
+- **No web page or RTSP yet.** `mainctrl` checks the camera's serial number
+  against the die's 128-bit ID (`uuid=`, OTP2 bank `0x101F` regs
+  `0x7C`-`0x7F`) and starts the network only when they agree. That takes the
+  camera's own ID, which a flash dump does not hold; until then the streams
+  are seen through `dump`.
+- **OS03A10.** The driver compares `0x300A`:`0x300B` with `0x5304`. Its
+  2560x1440 mode is HTS 1388 x VTS 1728 at 30 fps, so 72 MHz.
+- **SC535HAI.** ID `0xCE78`. The driver reads `0x8037` before its mode table
+  and gives up unless it is 0. HTS 1500 x VTS 2000 at 30 fps, 90 MHz.
+
+OpenIPC's own image for the OS03A10 board (OpenIPC/firmware release
+`test-ssc385d-3383-1`, the full 16 MB one) runs on `ssc385d` too: majestic
+streams 2560x1440 H.265 over RTSP and serves `/image.jpg` once root has a
+password.
 
 ## infinity6 dies
 
@@ -462,7 +535,7 @@ application needs, each found by it failing without:
 
 - **The IPU answering.** Its power switch (bank `0x101E` reg `0x6C`) is polled
   for bit 2 without a timeout, and a network that never loads holds the streams
-  back 5 s at start and 20 s a request. Detection does not work here.
+  back 5 s at start and 20 s a request.
 - **Wave5's busy (`0x70`) ending when the command is queued**, not with the
   picture: the driver spins on it. The supervisor, `procman`, restarts the
   camera when `venc0_P0_MAIN` or `divp0_P0_MAIN` stays above 20% of a CPU.
@@ -545,7 +618,8 @@ The camera itself stretches the sensor's 16:9 picture to its 4:3 main stream.
 
 Limits:
 
-- Detection does not work: the IPU refuses every request, as on the SSC339G.
+- [Detection](#networks-on-the-ipu-infinity6e) runs at night only, as the camera
+  ships, and the test scene has nobody in it.
 - The driver's IMX347 HDR modes, two exposures a frame, were not run: the
   camera's settings have WDR off.
 
@@ -595,7 +669,8 @@ Limits:
   writes and lit by the first sensor's exposure.
 - Bit 15 of the ISP's second group is taken for "nothing in the ISP", and a frame
   is given 8 ms there. Neither is confirmed on a camera.
-- The 4G modem, night mode and the detection were not tried.
+- The 4G modem was not tried. [Detection](#networks-on-the-ipu-infinity6e) runs
+  at night only, as the camera ships.
 
 ### A stock SSC378DE camera
 
@@ -635,8 +710,8 @@ failed" in the title's place. What the firmware needs beyond OpenIPC's on
   is on the encoder's (bank `0x1687`), whose registers `mi_rgn` does not write
   itself: they are in a command list that goes with each picture, Wave5 regs
   `0x1B0` (start) and `0x1B4` (end), in 16-byte units.
-- **The IPU.** `mi_ipu` starts jobs in the unit's own space and waits for their
-  end.
+- **The IPU**, which runs the application's person detector:
+  [below](#networks-on-the-ipu-infinity6c).
 - **The CPU's window on the MIU MMU as an IOMMU**, not as MMIO: the 4K pipeline
   copies its statistics through it every frame.
 - **The SC850SL**: its clock and frame length, exposure in whole rows, and the
@@ -646,7 +721,9 @@ failed" in the title's place. What the firmware needs beyond OpenIPC's on
 
 Limits:
 
-- Detection does not work: the IPU's jobs compute nothing.
+- The test scene has nobody in it, so the detector finds nobody. With a
+  photograph in its place (a private build: the scene is not an option) the
+  application draws its boxes around the people in it, on both units.
 - The time and title have not been seen: that needs the unit's own `uuid=`,
   which a flash dump does not hold. What the planes were seen to draw is the
   notice above.
@@ -654,6 +731,249 @@ Limits:
   LDC are not modelled. This firmware does not write them.
 - Each stream has some 14 pictures a second of the guest's time, not the 20 it
   is set to: at `shift=2` the CPU has no idle time left.
+
+### The IPU by die
+
+Two designs, told apart by who runs the network. This is read from drivers,
+firmware and network files, not from a datasheet or the silicon, and the order
+of the rows is not a release order.
+
+| Die | Runs the network | Base | Interrupt | The graph in its files | Here |
+|---|---|---|---|---|---|
+| infinity3, infinity2m, infinity6 | no IPU found | - | none | - | - |
+| infinity6b0 | no IPU by the kernel, though one driver has code for it: see below | - | none | - | - |
+| Mercury6 | a RISC-V, asked through a mailbox | `0x18000000` | SPI 85 | `TFL3` | [computed](#mercury6s-networks) |
+| infinity6e | the same | `0x18000000` | SPI 85 | `TFL3` | [computed](#networks-on-the-ipu-infinity6e) |
+| infinity6c | the CPU's driver, one core | `0x19000000` | SPI 85 | `SIM2` | [computed](#networks-on-the-ipu-infinity6c) |
+| Ifado | the same | through a 512-byte page | SPI 86 | `SIM2` | [computed](#networks-on-ifados-ipu) |
+| Ifliegen | the same, two cores | `0x18000000` | SPI 85, 67 | not examined | jobs end, nothing computed |
+| Iford | not examined | `0x19000000` | not examined | not examined | plain storage |
+
+- **The boundary** is firm: a mailbox with `ipu_firmware.bin` on one side, job
+  registers on the other. It does not follow the names: infinity6e and
+  infinity6c are on different sides. A network file is for one side only.
+- **infinity6c, Ifado and Ifliegen** have the start, state and interrupt
+  registers at the same offsets (`0x24`, `0x68`, `0x6C`-`0x74`). Their weights
+  are packed differently, by the chip's need or the compiler's choice.
+- **No IPU found** means: no such interrupt or clock in OpenIPC's kernels for
+  these dies. infinity6's `mhal.ko` and an infinity2m NVR's have no IPU code
+  either.
+- **infinity6b0**: everything the kernel says of the hardware is against an
+  IPU. Its memory controller's list of clients has none: the slot that is
+  `DLA_RW` on infinity6e (group 2, `0xB`) is a dummy, and the dies with an IPU
+  (infinity6e, Mercury6, infinity6c) all list it. There is no IPU interrupt
+  or clock either, and the vendor's board configurations build no `mi_ipu` for
+  it (`INTERFACE_IPU`, on for infinity6e and Mercury6). Still, OpenIPC's
+  `mhal.ko` of October 2020 has code to start a RISC-V IPU at `0x18000000`; a
+  stock SSC335 camera's of July 2020 has not. It is infinity6e's sequence and
+  registers with two writes more, one to the UART clocks (bank `0x1038` reg
+  `0x31`) and one to bank `0x103C` reg `0x6D`, and nothing in the package calls
+  it. Only a board can show that the silicon has nothing there.
+- **A compiled network does not move between infinity6c and Ifado.** Compared:
+  two public infinity6c files (`S1.1.6`) and the one a stock SSC375 camera has
+  in RAM (`L10.0.3`).
+  - `mi_ipu` refuses it by the version in the file: `S1` on infinity6c, `L10`
+    on Ifado.
+  - The header has the same fields, but packed on infinity6c and not on Ifado,
+    so they part after `0xC0` (the version is at `0xDA` and `0xE0`).
+  - The commands are in the same container: 16 codes, one a nibble, read from
+    the low bit, in the first `0x60` bytes, then the packed length / 16 and the
+    count of nibbles. Unpacked, infinity6c's are packets, `0xF00000n1` and n
+    words, 13,384 of them in one file from the first word to the last. Ifado's
+    have no such packets, and set other registers.
+  - Of the infinity6c file's instructions of two words and more, 65% start
+    with a form (the low 16 bits) that is nowhere in Ifado's; in the other
+    infinity6c file none is missing. So changing the version and the header is
+    not enough. That was not tried on a board.
+
+  The network the file was made from can be compiled again, with a compiler
+  that has an `L10` target.
+- **Not known**: SigmaStar's own generation numbers. The drivers of Ifado and
+  Ifliegen call the unit `ipu_v2`; that the mailbox design is v1 is a guess.
+  Nor is it known what the commands mean on any die, and so whether the engines
+  behind the two interfaces differ. mercury5 was not looked at.
+
+### Networks on the IPU (infinity6c)
+
+What the IPU's commands mean is not known. The file SigmaStar's compiler
+writes (`*_sgsimg.img`) also carries the graph they were made from, and
+`mi_ipu` loads both, so `sstar-ifado-ipu` runs the graph (`sstar-sim-net.c`).
+
+| What | Where |
+|---|---|
+| Addresses / 16 of a job | IPU `0x10600`: word 0 the model, word 4 on the input, then the outputs (`Hal_Ipu_SetIO`) |
+| Commands | IPU `0x0C`, / 16. The graph lies between the model's address and this one |
+| The graph | a FlatBuffer, identifier `SIM2`, laid out like a TensorFlow Lite model with its operator numbers |
+| Input | NV12 (tensor field 8 = 5), made RGB (field 11 = 1) by the unit; full-range BT.709, the inverse of the SDK's matrix |
+| Outputs | int16, no gaps |
+
+- **A convolution's bias tensor** has rows of one element a filter: int16 bias,
+  int16 multiplier, a byte of shift before and a byte of shift after.
+  `out = ((sum >> before) + bias) * multiplier >> after`, then the output
+  type's range, from 0 up if the tensor's recorded range starts at 0.
+- **Weights** are packed as the unit loads them. Option 40 of the convolution
+  lists the parts (offset, bytes): groups of filters, and in a group the input
+  channels 16, 32 or 48 at a time, padded to 32 bytes. A 3x3 part has four
+  filters, eight channels of each in turn; a 1x1 part a filter's channels
+  together, but 48 wide ones 16 filters, 16 channels of each in turn. The
+  table does not say how many filters and channels a part has, and more than one
+  answer can fit its sizes. The file records each filter's smallest and largest
+  weight, and the model takes the answer that agrees with them. All 62
+  convolutions of the stock detector do (three filters of 2,815 are off by one).
+- **Operators**: 1x1 and 3x3 convolution, addition, concatenation, max pool,
+  nearest resize, reshape (the custom `Reshape_Alias`) and transpose, one
+  picture at a time. A network with anything else, in another input format, or
+  too large (128 M values and weights, 16 G multiply-adds) is refused as a whole: `-d unimp` says why, the job
+  ends and its outputs are left as they were.
+- **Assumed**: that each shift rounds to nearest. A result can differ from the
+  silicon's in the last bits.
+- **Time**: a job takes `done-us` (5 ms) of the guest's time or, if that is
+  longer, until the network has run on a thread of the host. The stock detector,
+  800x480, takes 0.2 s. The driver waits 3 s of the guest's time, so when a job
+  is 1 s old the machine stops until its network is done.
+
+`qemu/tests/test-sigmastar.py` runs a small network of its own making through
+all of this.
+
+### Networks on the IPU (infinity6e)
+
+Mercury6 has the same unit; [what differs](#mercury6s-networks) is below.
+
+Here a RISC-V core stands between the CPU and the unit, and its firmware
+(`ipu_firmware.bin`, a TensorFlow Lite interpreter) takes requests through a
+mailbox. `sstar-i6e-ipu` answers them in its place; the core is not run. A
+request has ten words: the channel, the command and its size, then data.
+
+| Command | Data | What the model does |
+|---|---|---|
+| 7, 4 | the firmware's place, a log buffer | says yes |
+| 6 | a buffer, its size | writes `digits-version`, as the firmware prints it: 32 digits that name the interface, and the version. Both are read from the firmware the guest loaded |
+| 0 | the file, a buffer for the tensors' description | loads the network, describes its tensors |
+| 1 | | ends the channel |
+| 2 | a block of 1984 bytes: inputs at +16, outputs at +1000, 16 bytes each | runs the network |
+
+Addresses are the bus's, the CPU's less `0x20000000`. Without a firmware every
+request is refused, as is a network that cannot be run (`-d unimp` says why):
+the application goes on without detection.
+
+- **Several channels**: the driver sends for one while another waits, and gives
+  up after 10,000 reads of a busy mailbox. Requests are taken at once and
+  answered in turn, a run included.
+- **The file** (`*_sgsimg.img`) has its graph at `0x2000`, identifier `TFL3`: a
+  TensorFlow Lite model again, older than infinity6c's. A second one behind it,
+  of another layout, is not read.
+- **The description** is 320 bytes a tensor, 61 inputs and then as many outputs:
+  rank, bytes a row, bytes, type (2 is int16), whether the application is given
+  floats, scale, zero point, shape at +32, name at +64. The rows of an output are
+  padded to eight elements. For floats the buffer has twice the size, the unit
+  writes int16 to its upper half, and the library converts them.
+- **The input** is B, G, R, A.
+- **A convolution's bias tensor** is int16 bias and int16 multiplier, each row
+  padded to eight; the two shifts are options 35 and 37, for all filters.
+- **Weights** are in nested cuts of filters by channels: options 13 and 11, then
+  12 and 10 (16 if there is none; the files seen name option 10 wherever there
+  are more than 16 channels), then 16 by 16, each row of a pixel padded to 32
+  bytes. All 12,065 filters of the stock detector have the smallest
+  and largest weight that the file records.
+- **Operators** beyond infinity6c's: leaky ReLU, zero points, and an upsampling
+  made of a `TILE` and a concatenation that takes its output for another shape.
+- **Assumed**: that shifts round to nearest, that the network is given R, G, B
+  (it finds people either way, with RGB a little more surely), and that every
+  output is floats, which is what both stock applications decode.
+- **Time**: a run takes `job-us` (30 ms, assumed) of the guest's time or, if that
+  is longer, until the network has run on a thread of the host: 0.35 s for the
+  stock detectors, 640x352. When a run is 1 s old the machine stops until it is
+  done. A picture that has not changed is not run again. `trace=on` logs the
+  requests.
+
+The networks of the MC-K45 and the MC-040-4G detect at night only, as shipped
+(`EnableDay="0"`), as does the MC-H12S's. `qom-set /machine/isp light 1` on the monitor makes it night:
+the application goes by the brightness its exposure control works out. The test
+scene has nobody in it. With a photograph of a street in its place (a private
+build: the scene is not an option) both applications get to their "Human shape
+detected" alarm. What an alarm does after that was not looked at. The
+MC-040-4G squeezes its double-wide picture into the network's input, so people
+must be large or wide in the scene for it to find them.
+
+An SSC339G camera, the MC800G, loads its network too; it was not made night
+there.
+
+#### Mercury6's networks
+
+From a stock SSC359G camera, the MC-H12S, whose SDK is older:
+
+- **Registers.** The driver tells the RISC-V where the firmware's data is at
+  `0x614114`, `0x614118` and `0x61411C`, for infinity6e's `0x6241xx`.
+- **The description** has 328 bytes a tensor, eight more at the end, use not
+  known. The library belongs to an interface, so the model goes by the
+  firmware's 32 digits. With 320 the library read a size of 0 for the second
+  output, and `mi_sys` stopped the kernel at it. So with any other digits
+  behind these registers the network is refused, and the log names them
+  (`-d unimp`).
+- **The version** ends in one to four zeros, as the digits behind it are aligned
+  to a word. The MC-D80's (`Q_0.1.0_verified_21110517`) has three. Read as
+  empty, it made the library close the unit before it had loaded a network.
+- **A convolution's bias tensor** has four rows: after bias and multiplier a
+  byte a filter of shifts before, and one of shifts after, each row padded to 16
+  bytes. They give the scales of all 2,815 filters to 0.003%.
+- **Weights** are in the same cuts, 16 channels where option 10 is missing, but
+  rows of 3 channels are padded to 4 and rows of 12 to 16. One 3x3 convolution
+  has whole filters one after another, nine pixels of 16 channels. Nothing in the
+  file tells that order from others: it is the one of five tried with which the
+  detector finds people.
+- **Operators**: a ReLU in the convolution (option 3), a product with one constant
+  for all elements, and nearest-neighbour resizing for the `TILE`.
+
+The network is given 800x480 and takes about 0.25 s of the host's time.
+
+### Networks on Ifado's IPU
+
+The same approach, with another table, another file and another weight order.
+All of it was read from the object detector (YOLOv6, 512x288) in an SSC375
+camera's vendor firmware and the driver that runs it.
+
+| What | Where |
+|---|---|
+| Addresses / 16 of a job | IPU `0x10080`: word 0 the constants, word 4 on the input, then the outputs |
+| Commands | IPU `0x0C`, / 16 |
+| The file | `SGSI`, which the library loads whole: the constants' offset and size at `0x0C` and `0x10`, the commands' offset at `0x44`, the graph at `0x2000` |
+| Constants | outside the graph: a buffer's fields 1 and 2 are the offset in the file and the size, 64 bits each |
+| Outputs | int16 or float32, no gaps |
+
+No register has the file's address. The model looks for the header in the
+4 MiB below the constants and takes the one whose offsets agree with both
+addresses.
+
+- **Bias**: as on infinity6c, but the two shifts of a filter are next to each
+  other.
+- **Weights** come in tiles of option 12 filters by option 10 input channels
+  (16 where the option is missing), all channels of the first filters first. A
+  tile is made of blocks of 8 filters by 8 channels: for each pixel, 8 filters
+  with 8 channels each. Thirteen of the 3x3 convolutions have blocks of 2
+  filters by 4 channels instead: 9 pixels of a filter together, 72 bytes
+  padded to 80.
+- **Checked** without silicon. This file records no ranges, but the scale of a
+  filter is its largest weight / 127, so one weight of each must be 127 or
+  -127: true for all 5,550 filters of the 69 convolutions, against 3,004 in
+  infinity6c's order. The multipliers and shifts give the recorded scales
+  within 0.004 %. With the order of a kernel's pixels transposed the detector
+  finds nothing.
+- **Operators** besides infinity6c's: subtraction, multiplication, sigmoid,
+  concatenation on any axis, constants as operands, and SigmaStar's
+  `PostProcess_Unpack`, `TFLite_Detection_NMS` and `Fix2Float`. A box is
+  `y1, x1, y2, x2`, as the vendor application reads it.
+- **Assumed**: rounding to nearest everywhere; the sigmoid as the exact
+  function, where the unit probably uses a table; and the NMS as TensorFlow
+  Lite's fast one: classes suppress each other, equal scores keep their order,
+  the rest of the lists is 0. None of this was compared with silicon.
+- **Not run**: the same firmware's sound detector, whose input is int16 and not
+  a picture. Its jobs end with the output left as it was, and `-d unimp` says
+  so.
+
+The stock application runs both networks for as long as it is up. The test
+scene has nobody in it; with a photograph of a street in its place (a private
+build: the scene is not an option) the detector finds the people and vehicles.
+A run of the detector takes some 0.1 s of the host's time.
 
 ### H.264 on the Wave5
 
@@ -685,7 +1005,7 @@ driver compares the build digits in the image.
 | MIU MMU | infinity6e: bank `0x1013`; infinity6b0 has none | bank `0x1659` as Iford, init done bit 9, regions in regs 5 and 6, and the CPU's window at `0x60000000` |
 | OSD | `sstar-gop` (`i6e`): MI_RGN's planes, eight windows each, and four covers a port, drawn on the scaler's ports and the DIVP's output. infinity6e has three planes (`0x1231`, `0x1234`, `0x1237`), and `0x1218` `0x03` says where each goes; infinity6b0 has a fourth at `0x1220`, the DIVP's, and each has its place. The colour key is a colour, for palette formats too. Not modelled: a window's x offset, mirror and flip, colour inversion, and the LDC's plane | `sstar-gop` (`i6c`): the same registers, the scaler's plane at bank `0x1281` and the encoder's at `0x1687`. `0x1210` `0x0F` bits 11:9 say which port has the scaler's, bank `0x1215` + port reg `0x50` turns it on there, and that bank's regs `0x20` up are the port's covers. The encoder's is set by the list that goes with each picture (Wave5 regs `0x1B0`, `0x1B4`) and drawn on it |
 | DIVP | `sstar-i6e-divp`, bank `0x123B` with the crop in `0x123A`, SPI 95: scale, crop, mirror and convert, no rotation. The interrupt mask and clear are regs `0x58`/`0x59` on infinity6e, `0x08`/`0x09` on infinity6b0 | — |
-| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox only: it comes up and refuses every request | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: jobs end and compute nothing |
+| IPU | infinity6e: `sstar-i6e-ipu` at `0x18000000`, the RISC-V's mailbox: [answers its firmware's requests](#networks-on-the-ipu-infinity6e) | `sstar-ifado-ipu` with `flat`, `0x19000000`, SPI 85: [runs the network's graph](#networks-on-the-ipu-infinity6c) |
 | Encoder | `sstar-wave5` at `0x1F345200`: host commands, H.265 from `hevc-enc.c` | `sstar-wave5` at `0x1F34D000`: the same, pictures through a queue, and cascaded channels |
 | CPU | Cortex-A7 | QEMU's ARMv8 `max`, saying A35: userland built for the A35 traps on a plain A7 |
 
@@ -1217,7 +1537,17 @@ qemu-system-arm -M ssc375,flash-file=cam.bin -serial mon:stdio \
 `sensor=` picks the image sensor on MIIC1 at `0x30` (the DTB's sensorif
 `snr0_mipi_i2c = <1>`): `sc431hai`, the board's and the default (ID
 `0xCD6B` in `0x3107`/`0x3108`, as its `sc431hai_mipi.ko` reads it), or
-`none`. It is the generic `hisi-smartsens` model.
+`none`. It is the generic `hisi-smartsens` model. OpenIPC's image has a
+driver for `sc4336p` as well.
+
+majestic runs on both Ifado machines
+([OpenIPC/majestic#506](https://github.com/OpenIPC/majestic/issues/506)) under
+`-icount shift=2,sleep=off`: H.265 and H.264 over RTSP, a sub-stream and
+`/image.jpg`, 1920x1080 on `ssc373` and 2560x1440 on `ssc375`. The scene is
+the ISP model's own (`-global sstar-iford-isp.light=N`, 8000 by default), not
+`hisi-scene`. When the frame rate drops, look at the exposure first: majestic
+lengthens the frame once 33 ms at its gain limit is too dark, and with the
+SC2337P the default light is just below that (27 fps; 30 at 20000).
 
 `uuid=` is the die's unique ID, which the kernel's `msys_read_uuid` reads
 from OTP2 (bank `0x0022`, regs `0x7C`-`0x7F` at `0x1F0045F0`, low word
@@ -1460,8 +1790,9 @@ marked as assumed.
   RISC-V core runs before the frame: program register `0xD4` << 4 points at
   the frame's parameters, whose words at `0x106` and `0x10A` are the list's
   start and end >> 4. Assumed: the RGB matrix (BT.601) and rounding.
-- **IPU** (`sstar-ifado-ipu`): the job interface only. Jobs end and compute
-  nothing.
+- **IPU** (`sstar-ifado-ipu`): a job runs the network's graph
+  ([Networks on Ifado's IPU](#networks-on-ifados-ipu)). The commands
+  themselves are not decoded.
 - **Crypto** (`sstar-crypto`): AES ECB / CBC / CTR through the DMA at
   `0x1122` `0x50`, SHA-1 / 256 with continuation (state in, length so far),
   RSA and the random generator (`0x02`, ready in `0x03`).
@@ -1575,7 +1906,11 @@ recent x86 core (`sleep=on`: about 6).
   bank `0x1210`. A port's reg 1 bit 15 enables it and bit 0 asks for one
   frame (the hardware clears it, as an SSC359G reads `0x800e` while
   streaming). At each ISP frame an asked-for port gets the ISP's picture
-  as NV12 at its size and stride; then its bit is set in the RT done
+  as NV12 at its size and stride, or with reg 3 bit 15 as 4 bytes a pixel:
+  bits 9:8, 11:10 and 13:12 are the bytes of G, B and R, the stride is in
+  pixels, and the second address is the first plus 16 bytes. A stock
+  MC-H12S takes its detector's 800x480 ARGB8888 so, from port 2 (`0xA100`).
+  Then its bit is set in the RT done
   register (bank `0x121B` reg `0x58`, active ports in `0x59`), the RT
   interrupt group (SPI 52; mask regs `0x40`-`0x42`, flags `0x46`-`0x48`,
   clear `0x49`-`0x4B`, a pulse) takes vsync `0x1` and done `0x200`, and
@@ -1663,8 +1998,9 @@ own for its serial number and login. What this camera needs beyond the MC-D80:
   Wrapping at the end pointer lost one now and then; when it was a fence,
   `mi_sys` said "CMDQ is idle while u16LastKickOffFence is not written out".
 - **The IVE** (`0x1F232000`, SPI 77) and **the IPU's mailbox**, whose stop
-  registers are at `0x611020`/`0x611120`. No network runs, so there is no
-  detection.
+  registers are at `0x611020`/`0x611120`.
+  [Detection](#networks-on-the-ipu-infinity6e) runs at night only, as the
+  camera ships.
 
 The VIF and ISP run at 30 frames/s, as on the other SigmaStar machines; the
 camera runs this sensor at 25.

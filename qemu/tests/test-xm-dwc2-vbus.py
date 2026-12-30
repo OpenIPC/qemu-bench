@@ -2,7 +2,8 @@
 """The DWC2 host port on a PHY that never reports VBUS valid
 (dwc2-usb.no-vbus-valid, OpenIPC/firmware#3377): 100 ms after power-on the
 core drops the port power and latches "overcurrent changed", unless
-GOTGCTL's VBUS-valid override is set or HNP and SRP are both off.
+GOTGCTL's VBUS-valid override is set or HNP and SRP are both off.  Also the
+port's power-off with a transfer waiting, and the cameras' GHWCFG2/4.
 
 No guest: QEMU runs under qtest and this script writes the registers.
 
@@ -23,8 +24,30 @@ PRTRST, PWR = 1 << 8, 1 << 12
 HCCHAR0, HCINT0 = BASE + 0x500, BASE + 0x508
 HCTSIZ0, HCDMA0 = BASE + 0x510, BASE + 0x514
 NAK, CHENA = 1 << 4, 1 << 31
-FAULT = ('-device', 'usb-kbd,bus=usb-bus.0,port=1',
-         '-global', 'dwc2-usb.no-vbus-valid=on')
+GHWCFG2, GHWCFG4 = BASE + 0x48, BASE + 0x50
+KBD = ('-device', 'usb-kbd,bus=usb-bus.0,port=1')
+FAULT = KBD + ('-global', 'dwc2-usb.no-vbus-valid=on')
+
+
+def wait_for_keys(q):
+    """Enable the port and leave a transfer waiting on the keyboard, 15 ms
+    after the power-on; whether it does wait."""
+    q.writel(HPRT0, PWR)
+    q.writel(HPRT0, PWR | PRTRST)
+    q.writel(HPRT0, PWR)
+    # device 0, IN endpoint 1, 8 bytes, as bulk: the core retries NAKs.
+    # The keyboard has at most one report, so the second one waits.  Its
+    # port=1 keeps QEMU from putting a hub, which always answers, there
+    for _ in range(2):
+        q.writel(HCINT0, 0xffffffff)
+        q.writel(HCTSIZ0, 1 << 19 | 8)
+        q.writel(HCDMA0, 0x80001000)
+        q.writel(HCCHAR0, CHENA | 2 << 18 | 1 << 15 | 1 << 11 | 8)
+        q.cmd('clock_step 5000000')
+    q.writel(HCINT0, 0xffffffff)
+    q.cmd('clock_step 5000000')
+    return (q.readl(HPRT0) & ENA and q.readl(HCINT0) & NAK and
+            q.readl(HCCHAR0) & CHENA)
 
 
 def main():
@@ -98,23 +121,7 @@ def main():
     q = QTest(a.qemu, 'xm535', FAULT)
     try:
         q.writel(GUSBCFG, 0x1408 | HNP_SRP)
-        q.writel(HPRT0, PWR)
-        q.writel(HPRT0, PWR | PRTRST)
-        q.writel(HPRT0, PWR)
-        check(q.readl(HPRT0) & ENA, 'the port is enabled after a reset')
-        # device 0, IN endpoint 1, 8 bytes, as bulk: the core retries NAKs.
-        # The keyboard has at most one report, so the second one waits.  Its
-        # port=1 keeps QEMU from putting a hub, which always answers, there
-        for _ in range(2):
-            q.writel(HCINT0, 0xffffffff)
-            q.writel(HCTSIZ0, 1 << 19 | 8)
-            q.writel(HCDMA0, 0x80001000)
-            q.writel(HCCHAR0, CHENA | 2 << 18 | 1 << 15 | 1 << 11 | 8)
-            q.cmd('clock_step 5000000')
-        q.writel(HCINT0, 0xffffffff)
-        q.cmd('clock_step 5000000')
-        check(q.readl(HCINT0) & NAK and q.readl(HCCHAR0) & CHENA,
-              'a transfer waits for the keyboard')
+        check(wait_for_keys(q), 'a transfer waits for the keyboard')
         q.cmd('clock_step 86000000')
         check(not q.readl(HPRT0) & PWR, '... no power at 101 ms')
         q.writel(HCINT0, 0xffffffff)
@@ -122,6 +129,29 @@ def main():
         check(not q.readl(HCINT0), '... and it does not run on the dead port')
     finally:
         q.close()
+
+    # the guest's own power-off, as when the host driver is unloaded, with
+    # the same transfer waiting: QEMU used to die on it
+    q = QTest(a.qemu, 'xm535', KBD)
+    try:
+        check(wait_for_keys(q),
+              'VBUS valid: a transfer waits for the keyboard')
+        q.writel(HPRT0, 0)
+        q.writel(HCINT0, 0xffffffff)
+        q.cmd('clock_step 50000000')
+        check(not q.readl(HPRT0) & (PWR | ENA) and not q.readl(HCINT0),
+              '... and does not run once the guest powers the port off')
+    finally:
+        q.close()
+
+    # the core as read on an XM535D1 and an XM530V200
+    for machine in 'xm535', 'xm530v200':
+        q = QTest(a.qemu, machine)
+        try:
+            check((q.readl(GHWCFG2), q.readl(GHWCFG4)) ==
+                  (0x228ea150, 0xd3f08020), machine + ': GHWCFG2 and GHWCFG4')
+        finally:
+            q.close()
     return 1 if fails else 0
 
 

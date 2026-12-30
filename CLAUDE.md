@@ -19,7 +19,7 @@ scripts, and docs.
 HiSilicon entries to upstream `Kconfig`/`meson.build` files, patches
 `hw/sd/sd.c` for 1.8 V signalling, applies `qemu/patches/*.patch`, then
 configures `--target-list=arm-softmmu,aarch64-softmmu,mipsel-softmmu` and runs
-ninja (mipsel for the Ingenic family).
+ninja (mipsel for the Ingenic and Realtek families).
 
 ```bash
 bash qemu/setup.sh          # bootstrap AND incremental rebuild — re-run after every edit
@@ -105,7 +105,8 @@ python3 qemu/tests/test-novatek.py         # one per non-HiSilicon family: test-
                                            # JX-F37; test-ak-allegro.py, the EV300's Allegro
                                            # encoder as libakv drives it), test-sigmastar.py,
                                            # test-ambarella.py,
-                                           # test-ingenic.py (qemu-system-mipsel)
+                                           # test-ingenic.py, test-realtek-rts.py
+                                           # (qemu-system-mipsel)
 ```
 
 Full-boot tests need firmware, in one of two shapes.
@@ -374,6 +375,14 @@ aw-ve.dump=DIR` saves the streams for checking with a decoder. `aw-g2d`
 runs the 2D engine's register queue (scale + convert, for the app's
 motion detection). `aw-audio` captures silence so the AAC encoder and recorder run.
 
+Molchip (`hw/arm/molchip.c`, `docs/molchip.md`), Fullhan's DVR / NVR line,
+is two dies in one `McSoCConfig` table (FY01, FY10P), its own devices the
+`hw/*/mc-*.c` files under MOLCHIP; it borrows `fh-uart`, `fh-timer`,
+`fh-aes`, `fh-efuse`, `fh-v200-veu`, `fh-v200-bgm`, `axera-eqos`, `dw-i2c`
+and `dwc2-usb`, so a change there reaches it. A DMA channel starts on
+whichever comes last of its enable, its request map entry and the request. Dumps are booted by hand
+(`run-molchip.sh`); CI has `test-molchip.py`.
+
 Fullhan (`hw/arm/fullhan.c`, `docs/fullhan.md`) is one memory map of
 DesignWare blocks across five generations (FH885xV200, FH865x, FH885x V100,
 FH8626V100, FH8632), its own devices the `hw/*/fh-*.c` files under
@@ -409,7 +418,7 @@ sensor's exposure. A flash boot leaves the NOR's GPIO select an output, as the
 ROM does; the loader only writes its data bit.
 
 Ingenic T10/T20/T21/T23/T30/T31/T40/T41 (`hw/mips/ingenic.c`,
-`docs/ingenic.md`) are the one MIPS family, in `qemu-system-mipsel`, one
+`docs/ingenic.md`) are the main MIPS family, in `qemu-system-mipsel`, one
 table entry per SoC, devices `hw/*/ingenic-*.c` under INGENIC (Kconfig in
 `hw/mips`). QEMU's XBurstR1/R2 do not run these kernels: patch 0015 adds
 `XBurst1` (FPU, 32 TLB entries, Config7.WII because the kernel idles in
@@ -432,6 +441,20 @@ second core starts powered off and the CCU starts it at RER.
 OpenIPC publishes U-Boot and kernel/rootfs but no full image;
 `qemu-boot/test-ingenic-boot.sh --mode flash` lays them out and boots
 them, `--mode kernel` uses `-kernel` with the root on the NOR.
+
+Realtek RTS3903 (`hw/mips/realtek-rts.c`, `docs/realtek.md`) is the second
+MIPS family: a Lexra Taroko core (patch 0039) whose TLB, Status and
+interrupt lines 8-15 are not MIPS32's, and whose programs use Lexra
+instructions (`mflxc0`, `mazl`, Radiax). Its devices are the `rts-*` files
+under REALTEK_RTS, plus `fh-ahb-dmac` and `dw-i2c`. A NOR dump boots through
+its own U-Boot in place at 0x1FC00000. `rts-sysctl` must reset to the clocks
+U-Boot leaves: the kernel takes its timer rate from them. The ISP is modelled
+at its 8051's mailbox (`rts-isp`), never running the firmware; the stock
+application streams H.264 over RTSP. Completions come from timers, not from
+inside the start write: the ISP driver and the encoder library both arm their
+wait after it. H.264 is `xm-h1` with `id=0x48314810` (the library does not
+wait for a job on other builds), `mb-ns` for the encode time, and slice
+headers from its registers, since no SPS/PPS precede the output.
 
 Grain Media GM8135S/GM8136/GM8136S (`hw/arm/grainmedia.c`,
 `docs/grainmedia.md`) put an FA626TE -- QEMU's arm926 with MIDR

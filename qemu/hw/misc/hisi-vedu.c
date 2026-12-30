@@ -317,6 +317,7 @@ struct HisiVeduState {
     uint32_t g2_size;           /* gen 2: the picture size from the image */
     VeduChannel chn[VEDU_MAX_CHN];
     unsigned nchn;
+    bool dv500;
     bool trace;
     char *dump_dir;
     uint32_t inter_max_pixels, skip_min_pixels;
@@ -1349,6 +1350,10 @@ static uint32_t vedu_encode(HisiVeduState *s)
     c = vedu_channel(s, base, false);
     start = vedu_ldl(wp_cell) % size;
     idr = vedu_scan_packets(s, c, base, size, start);
+    if (s->dv500) {
+        /* Bound 4K motion search. Changed regions still get coded intra. */
+        c->no_search = (uint64_t)w * h > s->inter_max_pixels;
+    }
     room = ring_room(size, start, img[IMG_STRM_RP / 4]);
 
     want = mbw * mbh * 512 + 4096;
@@ -1545,8 +1550,16 @@ static void g2_vedu_write(HisiVeduState *s, hwaddr offset, uint32_t val)
 static uint32_t hisi_vedu_v5_read(HisiVeduState *s, hwaddr offset)
 {
     const bool busy = timer_pending(s->vedu_timer);
-    const unsigned k = (offset >> 4) & 1;
+    unsigned k;
 
+    if (s->dv500 && offset == 0x3050) {
+        return !busy;               /* vedu_hal_read_bus_idle_flag */
+    }
+    /* B040 polls the second set's status at +0x14 instead of +0x10. */
+    if (s->dv500 && offset >= 0x3014 && offset <= 0x301c) {
+        offset -= 4;
+    }
+    k = (offset >> 4) & 1;
     switch (offset) {
     case V5_VEDU_INTSTAT:
     case V5_VEDU_INTSTAT + V5_SET_STRIDE:
@@ -1571,6 +1584,32 @@ static void vedu_v5_abandon(HisiVeduState *s)
     memset(s->v5_queued, 0, sizeof(s->v5_queued));
     memset(s->v5_raw, 0, sizeof(s->v5_raw));
     s->vset = 0;
+}
+
+/*
+ * DV500 B040 H.265 online channel, from the register image that the
+ * driver's START submits. Pointers are low/high pairs here. Normalize the
+ * low words for the existing V5 encoder (the board has 32-bit DDR PAs).
+ * The slice header consists of bit lengths, part 1 and eight part 2 words.
+ */
+static void dv500_vedu_image(HisiVeduState *s, uint32_t addr, uint32_t *img)
+{
+    g_autofree uint32_t *dv = g_new(uint32_t, IMG_WORDS);
+
+    vedu_fetch(s, addr, dv);
+    memset(img, 0, IMG_WORDS * sizeof(*img));
+    img[V5_IMG_PIC_SIZE / 4] = dv[0x0fc / 4];
+    img[V5_IMG_STATS / 4] = dv[0x2fc / 4];
+    img[IMG_SRC_Y / 4] = dv[0x1e4 / 4];
+    img[IMG_SRC_C / 4] = dv[0x1ec / 4];
+    img[IMG_SRC_STRIDE / 4] = dv[0x160 / 4];
+    img[IMG_STRM_WP / 4] = dv[0x21c / 4];
+    img[IMG_STRM_RP / 4] = dv[0x224 / 4];
+    img[IMG_STRM_BASE / 4] = dv[0x26c / 4];
+    img[IMG_STRM_SIZE / 4] = dv[0x5a0 / 4];
+    img[IMG_PTS_LO / 4] = dv[0x5a4 / 4];
+    img[IMG_PTS_HI / 4] = dv[0x5a8 / 4];
+    memcpy(&img[IMG_SLC_HDR_LEN / 4], &dv[0x504 / 4], 10 * sizeof(*dv));
 }
 
 static void hisi_vedu_v5_write(HisiVeduState *s, hwaddr offset, uint32_t val)
@@ -1600,7 +1639,11 @@ static void hisi_vedu_v5_write(HisiVeduState *s, hwaddr offset, uint32_t val)
         if (val & 1) {
             const uint32_t image = s->vedu_regs[(V5_VEDU_IMAGE + k * 0x10) / 4];
 
-            vedu_fetch(s, image, s->v5_img[k]);
+            if (s->dv500) {
+                dv500_vedu_image(s, image, s->v5_img[k]);
+            } else {
+                vedu_fetch(s, image, s->v5_img[k]);
+            }
             s->v5_queued[k] = true;
             if (!timer_pending(s->vedu_timer)) {
                 vedu_v5_run(s, k);  /* else it follows the running one */
@@ -1675,6 +1718,30 @@ static void hisi_vedu_write(void *opaque, hwaddr offset,
         return;
     }
     if (s->gen == 5) {
+        if (s->dv500 && offset == 0x8c) {
+            offset = V5_VEDU_RESET;
+        } else if (s->dv500 && offset < 0x40) {
+            /* DV500 has two 0x20-byte command sets. The image pointer
+             * is high word first. Keep the V5 internal set stride. */
+            unsigned base = (offset / 0x20) * V5_SET_STRIDE;
+
+            switch (offset % 0x20) {
+            case 0x00:
+                offset = base + V5_VEDU_INTEN;
+                break;
+            case 0x04:
+                offset = base + V5_VEDU_INTCLR;
+                break;
+            case 0x0c:
+                offset = base + V5_VEDU_IMAGE;
+                break;
+            case 0x18:
+                offset = base + V5_VEDU_START;
+                break;
+            default:
+                return;
+            }
+        }
         hisi_vedu_v5_write(s, offset, val);
         return;
     }
@@ -2086,6 +2153,7 @@ static void hisi_vedu_reset(DeviceState *dev)
 }
 
 static const Property hisi_vedu_properties[] = {
+    DEFINE_PROP_BOOL("dv500", HisiVeduState, dv500, false),
     DEFINE_PROP_BOOL("trace", HisiVeduState, trace, false),
     DEFINE_PROP_STRING("dump-dir", HisiVeduState, dump_dir),
     /*

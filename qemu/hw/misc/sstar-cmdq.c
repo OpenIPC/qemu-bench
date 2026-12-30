@@ -57,6 +57,17 @@
  * loses whatever lands there, mi_sys's fence once every few laps: "CMDQ is
  * idle while u16LastKickOffFence is not written out".
  *
+ * "mux-ifl" (Ifliegen, the vendor's hal_cmdq.c): eight engines in two groups
+ * of four, whose first has the lines' inputs, set by the driver as it needs
+ * them.  Two engines take the frames in turn, and each polls for the fence
+ * the other writes, so a poll here holds the engine until it is met.  Each
+ * engine also has a FIFO of times: a command that writes a frame's number to
+ * reg 0x5A adds an entry with the counter's value, in microseconds [assumed
+ * from mi_sys, which subtracts it from its own clock].  Reg 0x56 bit 0
+ * empties it and bit 8 takes the first entry out; 0x57 bit 0 is empty and
+ * [15:8] the entry's number, 0x58 its time.  Reg 0x53 bit 8 of the group's
+ * first engine latches the counter into 0x54.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -100,6 +111,19 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarCmdqState, SSTAR_CMDQ)
 #define R_MASK_I3           0x47
 #define R_CLEAR_LO          0x48
 #define R_TRIG_CLR          0x54
+#define R_PTS_LATCH         0x53
+#define   PTS_LATCH         (1u << 8)
+#define R_PTS_CONFIG        0x56
+#define   PTS_RESET         (1u << 0)
+#define   PTS_POP           (1u << 8)
+#define R_PTS_STATUS        0x57
+#define   PTS_EMPTY         (1u << 0)
+#define R_PTS_TIME          0x58
+#define R_PTS_INDEX         0x5A
+#define PTS_ENTRIES         16          /* [assumed] */
+#define POLL_RETRY_NS       (50 * SCALE_US)
+#define POLL_LIMIT_NS       (300 * SCALE_MS)
+#define R_CLK_READY         0x5B        /* Ifliegen, all ones when it is */
 #define R_TRIG_MUX          0x60        /* 8 bits a line, in engine 0 on Ifado
                                          * and in each fourth on infinity6c */
 #define TRIG_MUX_MASK       0x3F
@@ -111,7 +135,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarCmdqState, SSTAR_CMDQ)
  * 0x1700 of the high half, for a queue still busy or in error.
  */
 #define STATUS_HI_IDLE      (3u << 11)
-#define SW_INT(n)           (1u << (n))     /* a guess; see the ISR */
+/*
+ * A write command's low type bits, WriteRegCmdqMaskWithInt's (1 << sel):
+ * status bits 4 to 7, CMDQ_IRQ_RUN_CMD_MASK.
+ */
+#define RUN_CMD_INT(type)   (((type) & 0xF) << 4)
 #define I3_STATE_TRIG       (1u << 0)
 #define I3_STATE_DONE       (1u << 2)
 #define I3_START            (1u << 1)
@@ -125,6 +153,10 @@ typedef struct SstarCmdqEngine {
     uint32_t x32_mask;
     uint16_t events;
     uint16_t wait;
+    int64_t poll_since;         /* 0: not held by a poll */
+    uint32_t pts_time[PTS_ENTRIES];
+    uint8_t pts_index[PTS_ENTRIES];
+    uint8_t pts_n;
 } SstarCmdqEngine;
 
 typedef struct SstarCmdqBank {
@@ -149,6 +181,7 @@ struct SstarCmdqState {
     bool end_inclusive;
     bool trig_mux;
     bool mux_i6c;
+    bool mux_ifl;
     DECLARE_BITMAP(bus_known, CMDQ_BUSES);
     DECLARE_BITMAP(bus_level, CMDQ_BUSES);
     QEMUTimer wake;
@@ -161,7 +194,7 @@ static uint32_t eng32(SstarCmdqEngine *e, int lo)
     return e->regs[lo] | ((uint32_t)e->regs[lo + 1] << 16);
 }
 
-/* the register that masks the status: 0x47 on infinity3 and infinity6c */
+/* the register that masks the status: 0x47 on infinity3 and with mask-hi */
 static int sstar_cmdq_mask_reg(SstarCmdqState *s)
 {
     return s->infinity3 || s->mask_hi ? R_MASK_I3 : R_MASK_LO;
@@ -180,6 +213,25 @@ static void sstar_cmdq_update_irq(SstarCmdqState *s)
     }
     qemu_set_irq(s->irq, level[0]);
     qemu_set_irq(s->irq1, level[1]);
+}
+
+static uint32_t cmdq_time(void)
+{
+    return qemu_clock_get_us(QEMU_CLOCK_VIRTUAL);
+}
+
+static void cmdq_pts_pop(SstarCmdqEngine *e)
+{
+    if (e->pts_n) {
+        e->pts_n--;
+        memmove(e->pts_time, e->pts_time + 1, e->pts_n * sizeof(uint32_t));
+        memmove(e->pts_index, e->pts_index + 1, e->pts_n);
+    }
+}
+
+static bool cmdq_idle(const SstarCmdqEngine *e)
+{
+    return !e->wait && !e->poll_since;
 }
 
 static uint64_t sstar_cmdq_read(void *opaque, hwaddr off, unsigned size);
@@ -259,13 +311,23 @@ static const uint8_t cmdq_inputs_i6c[] = {
     [12] = 33,
 };
 
+/* Ifliegen (g_stCmdMappingTrigEvt): the driver sets a line's input itself. */
+static const uint8_t cmdq_inputs_ifl[] = {
+    74, 75, 51, 52, 53, 54, 55, 42, 43, 46, 33, 84, 105, 106,
+};
+
 static bool cmdq_lines_up(SstarCmdqState *s, int n, uint16_t lines)
 {
     const uint8_t *inputs = s->mux_i6c ? cmdq_inputs_i6c : cmdq_inputs;
     int count = s->mux_i6c ? ARRAY_SIZE(cmdq_inputs_i6c)
                            : ARRAY_SIZE(cmdq_inputs);
-    const uint16_t *regs = s->eng[s->mux_i6c ? n & ~3 : 0].regs;
+    const uint16_t *regs = s->eng[s->mux_i6c || s->mux_ifl ? n & ~3 : 0].regs;
     int i;
+
+    if (s->mux_ifl) {
+        inputs = cmdq_inputs_ifl;
+        count = ARRAY_SIZE(cmdq_inputs_ifl);
+    }
 
     for (i = 0; i < 16; i++) {
         uint16_t mux = regs[R_TRIG_MUX + i / 4 * 2 + (i % 4) / 2];
@@ -293,17 +355,23 @@ static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
 
     if (s->trace && type) {
         qemu_log("sstar-cmdq%d: %02x reg 0x%06x (0x%08" PRIx64 ") data "
-                 "0x%04x mask 0x%04x\n", n, type, hi & 0xFFFFFF,
-                 (uint64_t)a, data, mask);
+                 "0x%04x mask 0x%04x at %" PRId64 " us\n", n, type,
+                 hi & 0xFFFFFF, (uint64_t)a, data, mask,
+                 qemu_clock_get_us(QEMU_CLOCK_VIRTUAL));
     }
     switch (type) {
     case 0x00:
         break;
-    case 0x10: case 0x11: case 0x12: case 0x13:
+    case 0x10 ... 0x1F:
         cur = mask == 0xFFFF ? 0 : riu_read16(s, a);
         riu_write16(s, a, (cur & ~mask) | (data & mask));
-        if (type & 3) {
-            e->regs[R_STATUS_LO] |= SW_INT(type & 3);
+        if (s->mux_ifl && e->pts_n < PTS_ENTRIES &&
+            a == s->iomem[n].addr + R_PTS_INDEX * 4) {
+            e->pts_time[e->pts_n] = cmdq_time();
+            e->pts_index[e->pts_n++] = data & mask;
+        }
+        if (type & 0xF) {
+            e->regs[R_STATUS_LO] |= RUN_CMD_INT(type);
             sstar_cmdq_update_irq(s);
         }
         break;
@@ -329,11 +397,21 @@ static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
     case 0xB0:
         cur = riu_read16(s, a);
         if (((cur & mask) == (data & mask)) != (type == 0x30)) {
+            int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+            if (s->mux_ifl && !e->poll_since) {
+                e->poll_since = MAX(now, 1);
+            }
+            if (s->mux_ifl && now - e->poll_since < POLL_LIMIT_NS) {
+                timer_mod_anticipate(&s->wake, now + POLL_RETRY_NS);
+                return false;
+            }
             qemu_log_mask(LOG_UNIMP, "sstar-cmdq%d: poll %s 0x%04x/0x%04x "
                           "at 0x%08" PRIx64 " reads 0x%04x; going on\n", n,
                           type == 0x30 ? "for" : "past", data, mask,
                           (uint64_t)a, cur);
         }
+        e->poll_since = 0;
         break;
     case 0x90:
         e->x32_mask = ~lo;
@@ -364,11 +442,12 @@ static bool sstar_cmdq_exec(SstarCmdqState *s, int n, uint32_t lo,
  * the end itself, and moves to the start only for a command there: that
  * keeps a ring filled from start to end distinct from an empty one.
  */
-static void sstar_cmdq_run(SstarCmdqState *s, int n)
+static bool cmdq_run_engine(SstarCmdqState *s, int n)
 {
     SstarCmdqEngine *e = &s->eng[n];
     uint32_t start = eng32(e, R_START_LO) << 4, end = eng32(e, R_END_LO) << 4;
     uint32_t wptr = eng32(e, R_WPTR_LO) << 4;
+    uint32_t from;
     int count = 0;
 
     if (s->end_inclusive) {
@@ -376,8 +455,9 @@ static void sstar_cmdq_run(SstarCmdqState *s, int n)
     }
     if (!(e->regs[R_CTRL_HI] & 1) || end <= start ||
         wptr < start || wptr > end) {
-        return;
+        return false;
     }
+    from = e->rptr;
     if (e->rptr < start || e->rptr > end) {
         e->rptr = start;
     }
@@ -411,6 +491,28 @@ static void sstar_cmdq_run(SstarCmdqState *s, int n)
     e->regs[R_BRPTR_LO] = (e->rptr >> 4) & 0xFFFF;
     e->regs[R_BRPTR_HI] = e->rptr >> 20;
     sstar_cmdq_update_irq(s);
+    return e->rptr != from;
+}
+
+/*
+ * Ifliegen's engines poll for what another one writes: at the end of a frame
+ * two of the ISP's three jobs wait for the third to count it.  They see it
+ * at once.  Their fences must be there when the ISP's interrupt has the
+ * driver look, which does not look again before the next frame.
+ */
+static void sstar_cmdq_run(SstarCmdqState *s, int n)
+{
+    bool moved = cmdq_run_engine(s, n);
+    int i, rounds;
+
+    for (rounds = 0; s->mux_ifl && moved && rounds < CMDQ_ENGINES; rounds++) {
+        moved = false;
+        for (i = 0; i < CMDQ_ENGINES; i++) {
+            if (s->eng[i].poll_since) {
+                moved |= cmdq_run_engine(s, i);
+            }
+        }
+    }
 }
 
 static uint64_t sstar_cmdq_read(void *opaque, hwaddr off, unsigned size)
@@ -429,7 +531,14 @@ static uint64_t sstar_cmdq_read(void *opaque, hwaddr off, unsigned size)
     } else if (b->s->mask_hi && reg == R_STATUS_HI) {
         v |= e->regs[R_STATUS_LO];          /* HalCmdqReadIrqStatus, raw */
     }
-    if (reg == R_STATUS_HI && !e->wait) {
+    if (b->s->mux_ifl && reg == R_CLK_READY) {
+        v = 0xFFFF;                         /* HAL_CMDQ_PLATFORM_WaitClkReady */
+    } else if (b->s->mux_ifl && reg == R_PTS_STATUS) {
+        v = e->pts_n ? e->pts_index[0] << 8 : PTS_EMPTY;
+    } else if (b->s->mux_ifl && (reg & ~1) == R_PTS_TIME) {
+        v = e->pts_n ? e->pts_time[0] >> (reg & 1 ? 16 : 0) : 0;
+    }
+    if (reg == R_STATUS_HI && cmdq_idle(e)) {
         v |= b->s->idle_bits;
     }
     if (off & 1) {
@@ -473,6 +582,7 @@ static void sstar_cmdq_write(void *opaque, hwaddr off, uint64_t val,
         e->regs[reg] = (e->regs[reg] & ~mask) | (v & mask);
         e->rptr = eng32(e, R_START_LO) << 4;
         e->wait = 0;
+        e->poll_since = 0;
         e->regs[R_RPTR_LO] = (e->rptr >> 4) & 0xFFFF;
         e->regs[R_RPTR_HI] = e->rptr >> 20;
         return;
@@ -497,6 +607,21 @@ static void sstar_cmdq_write(void *opaque, hwaddr off, uint64_t val,
     }
     if (reg == R_CTRL_HI && !(e->regs[reg] & 1)) {
         e->wait = 0;
+        e->poll_since = 0;
+    }
+    if (s->mux_ifl && reg == R_PTS_LATCH && (e->regs[reg] & PTS_LATCH)) {
+        uint32_t t = cmdq_time();
+
+        e->regs[reg] &= ~PTS_LATCH;
+        e->regs[R_TRIG_CLR] = t;
+        e->regs[R_TRIG_CLR + 1] = t >> 16;
+    } else if (s->mux_ifl && reg == R_PTS_CONFIG) {
+        if (e->regs[reg] & PTS_RESET) {
+            e->pts_n = 0;
+        } else if (e->regs[reg] & PTS_POP) {
+            cmdq_pts_pop(e);
+        }
+        e->regs[reg] &= ~(PTS_RESET | PTS_POP);
     }
     switch (reg) {
     case R_WPTR_LO:
@@ -552,7 +677,7 @@ static void sstar_cmdq_wake(void *opaque)
     int n;
 
     for (n = 0; n < CMDQ_ENGINES; n++) {
-        if (s->eng[n].wait) {
+        if (!cmdq_idle(&s->eng[n])) {
             sstar_cmdq_run(s, n);
         }
     }
@@ -589,6 +714,7 @@ static void sstar_cmdq_reset(DeviceState *dev)
 
     int n;
 
+    timer_del(&s->wake);
     memset(s->eng, 0, sizeof(s->eng));
     for (n = 0; n < CMDQ_ENGINES; n++) {
         s->eng[n].x32_mask = UINT32_MAX;
@@ -643,6 +769,7 @@ static const Property sstar_cmdq_props[] = {
     DEFINE_PROP_UINT32("wait-events", SstarCmdqState, wait_events, 0),
     DEFINE_PROP_BOOL("trig-mux", SstarCmdqState, trig_mux, false),
     DEFINE_PROP_BOOL("mux-i6c", SstarCmdqState, mux_i6c, false),
+    DEFINE_PROP_BOOL("mux-ifl", SstarCmdqState, mux_ifl, false),
 };
 
 static const VMStateDescription vmstate_sstar_cmdq_engine = {
@@ -659,14 +786,50 @@ static const VMStateDescription vmstate_sstar_cmdq_engine = {
     }
 };
 
+static const VMStateDescription vmstate_sstar_cmdq_engine_ifl = {
+    .name = TYPE_SSTAR_CMDQ "-engine-ifl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_INT64(poll_since, SstarCmdqEngine),
+        VMSTATE_UINT32_ARRAY(pts_time, SstarCmdqEngine, PTS_ENTRIES),
+        VMSTATE_UINT8_ARRAY(pts_index, SstarCmdqEngine, PTS_ENTRIES),
+        VMSTATE_UINT8(pts_n, SstarCmdqEngine),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool sstar_cmdq_ifl_needed(void *opaque)
+{
+    return ((SstarCmdqState *)opaque)->mux_ifl;
+}
+
+/* Ifliegen's polls and times, apart so that older snapshots still load */
+static const VMStateDescription vmstate_sstar_cmdq_ifl = {
+    .name = TYPE_SSTAR_CMDQ "/ifl",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = sstar_cmdq_ifl_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(eng, SstarCmdqState, CMDQ_ENGINES, 1,
+                             vmstate_sstar_cmdq_engine_ifl, SstarCmdqEngine),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static const VMStateDescription vmstate_sstar_cmdq = {
     .name = TYPE_SSTAR_CMDQ,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 3,
     .fields = (const VMStateField[]) {
         VMSTATE_STRUCT_ARRAY(eng, SstarCmdqState, CMDQ_ENGINES, 1,
                              vmstate_sstar_cmdq_engine, SstarCmdqEngine),
+        VMSTATE_TIMER_V(wake, SstarCmdqState, 4),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_sstar_cmdq_ifl,
+        NULL
     }
 };
 

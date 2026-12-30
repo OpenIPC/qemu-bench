@@ -15,7 +15,8 @@
  *                         bit 0 self-clearing
  *   T40                   PHY+0x108 bit 3, PHY+0x10C low nibble 0xF,
  *                         APB+0x04 bit 0 (DFI init), DDRC LMR (+0x18)
- *   T41, A1               PHY+0x180 bit 2, PHY+0x184 low nibble 3,
+ *   T41, A1               PHY+0x180 bit 2, PHY+0x184 low nibble 3 (A1:
+ *                         the byte lanes on in PHY+0x34, 3 or 0xF),
  *                         APB+0x04 bit 0, DDRC LMR (+0x18)
  *
  * The remap registers the SPL swaps around are kept as written and remap
@@ -115,6 +116,9 @@ static uint64_t ingenic_ddr_phy_read(void *opaque, hwaddr off, unsigned size)
         if (f[i].off == (off & ~3)) {
             v = (v & ~f[i].mask) | f[i].val;
         }
+    }
+    if (s->soc == INGENIC_A1 && (off & ~3) == PHY + 0x184) {
+        v = (v & ~0xfu) | (s->phy[(PHY + 0x34) >> 2] & 0xf);
     }
     return v;
 }

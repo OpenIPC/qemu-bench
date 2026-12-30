@@ -55,7 +55,7 @@ VENC_MATRIX = ".github/ci/venc-matrix.yml"
 FAMILIES = [
     "hisilicon", "xiongmai", "goke710x", "novatek", "ingenic", "fullhan",
     "grainmedia", "sigmastar", "anyka", "ambarella", "allwinner", "rockchip",
-    "axera",
+    "axera", "molchip", "realtek",
 ]
 
 # File-name prefix -> family.  Longest match wins, so "xm510-" and "xm-" both
@@ -67,6 +67,7 @@ PREFIX_FAMILY = {
     "nvt-": "novatek", "novatek": "novatek",
     "ingenic": "ingenic",
     "fh-": "fullhan", "fullhan": "fullhan",
+    "mc-": "molchip", "molchip": "molchip",
     "gm-": "grainmedia", "grainmedia": "grainmedia",
     "sstar-": "sigmastar", "mstar-": "sigmastar", "sigmastar": "sigmastar",
     "ak-": "anyka", "anyka": "anyka",
@@ -74,6 +75,7 @@ PREFIX_FAMILY = {
     "aw-": "allwinner", "allwinner": "allwinner",
     "rk-": "rockchip", "rockchip": "rockchip", "rv1106": "rockchip",
     "axera": "axera",
+    "rts-": "realtek", "realtek": "realtek",
 }
 
 # Jobs in ci.yml, by the families whose code they exercise.  `boot` is
@@ -1377,6 +1379,7 @@ CONFIG_FAMILY = {
     "CONFIG_ANYKA": "anyka", "CONFIG_AMBARELLA": "ambarella",
     "CONFIG_ALLWINNER_V83X": "allwinner", "CONFIG_ALLWINNER_CAM": "allwinner",
     "CONFIG_ROCKCHIP_RV11XX": "rockchip", "CONFIG_AXERA": "axera",
+    "CONFIG_MOLCHIP": "molchip", "CONFIG_REALTEK_RTS": "realtek",
 }
 
 

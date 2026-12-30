@@ -186,6 +186,10 @@ jobs:
                    fh8852v201 fh8852v100 fh8856v100 fh8626v100 fh8632; do
             ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
           done
+          # Molchip DVR / NVR (hw/arm/molchip.c)
+          for m in fy01 fy10p; do
+            ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
+          done
           # Rockchip RV1103 / RV1106 (hw/arm/rockchip.c)
           for m in rv1103 rv1106 rv1106g3 rv1103b rv1126 rv1109; do
             ./qemu-src/build/qemu-system-arm -machine help | grep -E "^$m "
@@ -198,6 +202,8 @@ jobs:
           for m in t10 t20 t21 t23 t30 t31 t40 t41; do
             ./qemu-src/build/qemu-system-mipsel -machine help | grep -E "^$m "
           done
+          # Realtek (hw/mips/realtek-rts.c)
+          ./qemu-src/build/qemu-system-mipsel -machine help | grep -E "^rts3903 "
 
       # The selector runs a change to a HiSilicon model only on the machines
       # it derives from hisilicon.c; check that against what QEMU builds.
@@ -297,6 +303,18 @@ jobs:
       - name: HiSilicon V5 ISP statistics (hisi-vi gen 5)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-isp.py']
         run: python3 qemu/tests/test-hisi-isp.py --gen 5
+
+      - name: Hi3519DV500 boot peripherals and board selection
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-dv500.py']
+        run: python3 qemu/tests/test-hisi-dv500.py
+
+      - name: Hi3519DV500 GMAC Ethernet DMA and reset
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-dv500-gmac.py']
+        run: python3 qemu/tests/test-hisi-dv500-gmac.py
+
+      - name: Hi3519DV500 I2C3 IMX585 and online video
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-hisi-dv500-camera.py']
+        run: python3 qemu/tests/test-hisi-dv500-camera.py
 
       # V5 IVE: ops as tasks on the SVP NPU's scheduler, a ring that links
       # its tasks, the finish on IVE's interrupt group, the ops' outputs
@@ -582,6 +600,14 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-fullhan.py']
         run: python3 qemu/tests/test-fullhan.py
 
+      # The Molchip DVR / NVR SoCs over qtest, the way the vendor SPL, U-Boot
+      # and kernel drive them, and a synthetic flash image whose SPL releases
+      # the second core, and both chips' media blocks from decoder to screen
+      # and encoder.  Booting an NVR's dump needs vendor firmware.
+      - name: Molchip devices (mc-spic, mc-dma64, mc-vdu, mc-vou, mc-vpu, ...)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-molchip.py']
+        run: python3 qemu/tests/test-molchip.py
+
       # The AX630C NAND boards' flash (OpenIPC/firmware#3176): axera-spi-nand
       # as a GD5F2GM7 read with its spare area, behind spi4, and an SC850SL
       # on i2c0 -- driven the way Linux's spinand core drives them.
@@ -628,6 +654,13 @@ jobs:
       - name: Ingenic devices (ingenic-cpm, ingenic-sfc, ingenic-ost, ...)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-ingenic.py']
         run: python3 qemu/tests/test-ingenic.py
+
+      # Realtek RTS3903 (hw/mips/realtek-rts.c): what U-Boot and the kernel's
+      # drivers ask of each block, then the Lexra core's own instructions
+      # from a hand-assembled uImage.
+      - name: Realtek RTS3903 (rts-qspi, rts-sdhc, rts-isp, rts-osd2, Taroko CPU)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-realtek-rts.py']
+        run: python3 qemu/tests/test-realtek-rts.py
 
       - name: Upload QEMU binary
         uses: actions/upload-artifact@v4
@@ -2004,11 +2037,9 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
-          # fh8626v100 also runs its ARC and encoders: the test builds its
-          # clients, and ffmpeg decodes the H.264 and JPEG they bring back
+          # ffmpeg decodes the video and snapshot fh8626v100 brings back
           if [ "${{ matrix.soc }}" = fh8626v100 ]; then
-            sudo apt-get install -y --no-install-recommends \
-              gcc-arm-linux-gnueabi ffmpeg
+            sudo apt-get install -y --no-install-recommends ffmpeg
           fi
 
       - name: Download QEMU binary
@@ -2023,7 +2054,7 @@ jobs:
       - name: Download OpenIPC firmware
         run: bash qemu-boot/fetch-openipc-lite.sh ${{ matrix.soc }} qemu-boot
 
-      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (and the ARC)
+      - name: Boot to login, DHCP over the GMAC, JFFS2 on the NOR (and video)
         timeout-minutes: 5
         run: bash qemu-boot/test-fullhan-boot.sh --soc ${{ matrix.soc }}
 
@@ -2173,6 +2204,17 @@ jobs:
         run: >-
           bash qemu-boot/test-ingenic-majestic.sh --audio --reboot
           --work "$RUNNER_TEMP/majestic"
+
+      # failed/ holds the recording of each stream that did not decode
+      - name: Upload the failed streams and logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: majestic-t40-logs
+          path: |
+            ${{ runner.temp }}/majestic/failed/
+            ${{ runner.temp }}/majestic/console.*.log
+            ${{ runner.temp }}/majestic/isp-trace.log
 
   # docs/fullhan.md, "FH885xV200: the media stack and majestic": the
   # release's own load_fullhan, vendor modules and majestic on fh8852v200 --

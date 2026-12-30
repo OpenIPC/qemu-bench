@@ -22,6 +22,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiSceneState, HISI_SCENE)
  */
 const float *hisi_scene_grid(HisiSceneState *s, int w, int h);
 
+/* The built-in vertical bars have identical rows. */
+bool hisi_scene_is_bars(HisiSceneState *s);
+
 /*
  * A frame begins (from the ISP, before it measures the scene): the
  * timeline's events that are due apply.  Returns the timeline's clock,

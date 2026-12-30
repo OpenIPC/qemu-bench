@@ -831,6 +831,52 @@ def main():
             check(same * 100 >= tot * 99, 'P picture %d is the I picture '
                   'moved (%d, %d): %d of %d interior samples'
                   % (f, 8 * f, 4 * f, same, tot))
+    # the A1's JPEG engine: HELIX's registers, reset through SRBC0 (CPM
+    # 0xF0) bits 22/21/20, INTC source 33
+    print('== a1: JPEG (HELIX)')
+    base, srbc0, isr1 = 0x13200000, 0x100000F0, 0x12300000 + 0x20
+    q = QTest(a.qemu, 'a1')
+    try:
+        ql, qc = qscale(QL, 80), qscale(QC, 80)
+        y, uv = picture(w, h, 0)
+        q.write(SRC, y)
+        q.write(SRC + w * h, uv)
+        regs = [(0xE1400 + 4 * i, qmem_word(ql[ZIGZAG[i]])) for i in range(64)]
+        regs += [(0xE1500 + 4 * i, qmem_word(qc[ZIGZAG[i]])) for i in range(64)]
+        regs += [(0xE0008, 0), (0xE000C, BS),
+                 (0x40004, ((mbh - 1) << 16) | (mbw - 1)), (0x40010, SRC),
+                 (0x40014, SRC + w * h), (0x40038, (w << 16) | w),
+                 (0x40000, 0x400b)]
+        chain(q, regs)
+        q.writel(srbc0, 1 << 21)
+        check(q.readl(srbc0) & (1 << 20), 'SRBC0 acknowledges the stop')
+        q.writel(srbc0, (1 << 21) | (1 << 22))
+        q.writel(srbc0, 0)
+        check(not q.readl(srbc0) & (1 << 20), 'and the end of it')
+        q.writel(base + 0x00, (1 << 9) | (1 << 29) | (1 << 20) | (1 << 17) |
+                 (1 << 16))
+        q.writel(base + 0x84, CHAIN | 1)
+        check(not q.readl(base + 0x34) & 1 and not q.readl(isr1) & 2,
+              'nothing done at the start')
+        q.step(2000000)
+        check(q.readl(isr1) & 2, 'done: INTC source 33 up')
+        q.writel(base + 0x00, 1 << 9)
+        check(not q.readl(isr1) & 2, 'interrupt down after the ISR')
+        jst = q.readl(base + 0xE0008)
+        check(jst & (1 << 31) and q.readl(base + 0x34) & 0x11 == 0x11,
+              'JPEG done (JPGC_STAT end, SCH_STAT JPGEND)')
+        jpega1 = jpeg_header(w, h, ql, qc) + q.read(BS, jst & 0xffffff) + \
+            b'\xff\xd9'
+    finally:
+        q.close()
+    path = os.path.join(out, 'a1.jpg')
+    open(path, 'wb').write(jpega1)
+    if ffmpeg:
+        raw, err = decode(ffmpeg, path, 'yuvj420p')
+        check(not err and len(raw) == w * h * 3 // 2, 'the JPEG decodes')
+        p = psnr_y(raw, w, h, 0)
+        check(p >= 35, 'against the source picture: Y %.1f dB' % p)
+
     # T41's JPEG engine: HELIX's JPEG half with its units renumbered (SCH
     # 0, VDMA 1, EFE 2, JPGC 3; the chain sets bit 19), reset through SRBC
     # 28/27/26, core INTC source 0

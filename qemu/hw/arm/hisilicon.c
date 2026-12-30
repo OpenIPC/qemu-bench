@@ -3380,6 +3380,7 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .desc               = "HiSilicon Hi3519DV500 (Cortex-A55, V5/aarch64)",
     .cpu_type           = ARM_CPU_TYPE_NAME("cortex-a55"),
     .soc_id             = HISI_SOC_ID_DV500,
+    .arch_timer_freq    = 24000000,     /* hi3519dv500.dtsi armv8-timer */
     .aarch64            = true,
     .max_cpus           = 2,            /* dual Cortex-A55 */
     .default_cpus       = 2,            /* boot both cores by default */
@@ -3417,6 +3418,11 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .gmac_irq           = 54,
     .gmac_desc_size     = 16,
     .gmac_rx_offset     = 2,            /* gmac-v5 driver reserves NET_IP_ALIGN */
+
+    /* hi3519dv500.dtsi: port_reset clears GMAC DMA queues independently
+     * of macif_reset (0x37c0) and phy_reset (0x37cc). */
+    .gmac_crg_rst_offset = 0x37c4,
+    .gmac_crg_rst_mask  = 1u << 0,
 
     /* U-Boot udelay() polls an SP804-style countdown timer at 0x11000000
      * (vendor platform.h CFG_TIMERBASE, 3 MHz) — wire one so the flash boot
@@ -3458,8 +3464,29 @@ static const HisiSoCConfig hi3519dv500_soc = {
     .xhci_slots         = 4,
     .xhci_intrs         = 1,
 
-    .num_regbanks       = 11,
+    /* vendor/hi3519dv500.dtsi. Port 0 on SIP-K585K5 uses I2C3. */
+    .num_i2c            = 8,
+    .i2c_bases          = { 0x11060000, 0x11061000, 0x11062000, 0x11063000,
+                            0x11064000, 0x11065000, 0x11066000, 0x11067000 },
+    .media_gen          = 5,
+    .mipi_rx_base       = 0x173c0000,
+    .mipi_rx_irq        = 72,
+    .vi_cap_base        = 0x17400000,
+    .vi_cap_irq         = 73,
+    .vi_proc_base       = 0x17800000,
+    .vi_proc_irq        = 75,
+    .vpss_base          = 0x17900000,
+    .vpss_irq           = 77,
+    .vedu_base          = 0x17140000,
+    .vedu_irq           = 101,
+    .jpge_base          = 0x171c0000,
+    .jpge_irq           = 103,
+    .crg_rst_ack        = { 0x9b40, 0x9ec0, 0x6680 },
+
+    .num_regbanks       = 12,
     .regbanks           = {
+        /* GMAC's second resource, speed/duplex and interface selection. */
+        { "hisi-macif",      0x1029300C, 0x4     },
         { "hisi-usb-dwc3",   0x1032C000, 0x4000  },   /* DWC3 globals */
         { "hisi-usb2phy",    0x17350000, 0x1000  },
         { "hisi-usb3misc",   0x17A40000, 0x5000  },
@@ -6272,6 +6299,8 @@ static void hisilicon_maskrom_cpu_reset(void *opaque)
     cpu_set_pc(cs, info->entry);
 }
 
+#include "hisilicon-dv500.c.inc"
+
 /*
  * SC_CTRL bit 8 ("clear boot remap"), driven by hisi-sysctl.  The
  * mask-ROM sets it in its last step before jumping to the loaded image;
@@ -6486,6 +6515,8 @@ static void hisilicon_common_init(MachineState *machine,
     bool fmc_nand_boot = false; /* true when the FMC boot flash is SPI NAND */
     bool snfc_boot = false;
     bool bios_boot = machine->firmware && machine->firmware[0];
+    bool dv500_rom = bios_boot && c->soc_id == HISI_SOC_ID_DV500;
+    bool dv500_rom_nand = false;
     HisiMaskromReset *maskrom = NULL;
                                 /* true when -bios loads a mask-ROM ELF */
 
@@ -6575,6 +6606,7 @@ static void hisilicon_common_init(MachineState *machine,
                     st.st_size > 16 * 1024 * 1024) {
                     qdev_prop_set_uint32(fmc, "flash-type", 1 /* SPI NAND */);
                     fmc_nand_boot = true;
+                    dv500_rom_nand = dv500_rom;
                 }
             }
         }
@@ -6599,6 +6631,7 @@ static void hisilicon_common_init(MachineState *machine,
             char *nf = object_property_get_str(OBJECT(fmc), "nand-file", NULL);
             if (nf && nf[0]) {
                 fmc_nand_boot = true;
+                dv500_rom_nand = false;
             }
             g_free(nf);
         }
@@ -6642,6 +6675,14 @@ static void hisilicon_common_init(MachineState *machine,
             char *ff = object_property_get_str(OBJECT(fmc), "flash-file", NULL);
             if (ff && ff[0]) {
                 flash_boot = true;
+                /* -global hisi-fmc.flash-file= with flash-type=1. A
+                 * nand-file has set fmc_nand_boot: still two devices. */
+                if (dv500_rom && !fmc_nand_boot &&
+                    object_property_get_uint(OBJECT(fmc), "flash-type",
+                                             &error_abort) == 1) {
+                    fmc_nand_boot = true;
+                    dv500_rom_nand = true;
+                }
             }
             g_free(ff);
         }
@@ -6651,7 +6692,18 @@ static void hisilicon_common_init(MachineState *machine,
      * Address 0 page — either a boot ROM (for flash boot) or a trap page
      * (for normal -kernel boot where NULL function pointers must be safe).
      */
-    if (flash_boot) {
+    if (dv500_rom) {
+        /* A NAND image on the primary FMC can supply the ROM boot window
+         * as well as the normal page interface. Do not mix in NOR or a
+         * second flash device, or bypass the ROM with a Linux payload. */
+        if (((flash_boot || fmc_nand_boot) && !dv500_rom_nand) ||
+            machine->kernel_filename ||
+            smp_cpus != 2 || strcmp(machine->cpu_type, c->cpu_type)) {
+            error_report("hi3519dv500: -bios requires two Cortex-A55 CPUs "
+                         "and no -kernel, NOR or secondary flash image");
+            exit(1);
+        }
+    } else if (flash_boot) {
         hisilicon_write_bootrom(sysmem, c, machine,
                                 snfc_boot ? c->snfc_mem_base
                                           : c->fmc_mem_base);
@@ -6701,14 +6753,17 @@ static void hisilicon_common_init(MachineState *machine,
      */
     if (c->ram_base && is_power_of_2(machine->ram_size) &&
         !(c->v1_xip_boot && flash_boot)) {
-        for (uint64_t off = machine->ram_size; off < 1 * GiB;
+        /* DV500 GSL probes beyond 1 GiB, starting at 0x40000000. */
+        uint64_t window = dv500_rom ? 3 * GiB : GiB;
+
+        for (uint64_t off = machine->ram_size; off < window;
              off += machine->ram_size) {
             MemoryRegion *mirror = g_new(MemoryRegion, 1);
             char *name = g_strdup_printf("hisilicon.ram-wrap@0x%" PRIx64,
                                          (uint64_t)c->ram_base + off);
 
             memory_region_init_alias(mirror, NULL, name, machine->ram, 0,
-                                     machine->ram_size);
+                                     MIN(machine->ram_size, window - off));
             memory_region_add_subregion_overlap(sysmem, c->ram_base + off,
                                                 mirror, -1000);
             g_free(name);
@@ -6744,7 +6799,8 @@ static void hisilicon_common_init(MachineState *machine,
                                      &error_fatal);
         }
         if (c->aarch64) {
-            /* Reset straight into EL1 (no EL2, no EL3).  Two reasons:
+            /*
+             * Without a ROM, reset straight into EL1. Two reasons:
              *  - qemu -kernel: entering at EL2 makes the kernel turn on VHE and
              *    use the EL2 (hyp) physical timer (PPI 10), which the vendor dtb's
              *    arm,armv8-timer does not declare (only sec-EL1 PPI 13 / NS-EL1
@@ -6753,9 +6809,15 @@ static void hisilicon_common_init(MachineState *machine,
              *  - Flash boot: U-Boot would otherwise reset at EL3 and its bootm
              *    EL-drop ("exception return") to the (now absent) EL2 faults
              *    with "Illegal exception return at EL3".  At EL1 U-Boot just
-             *    jumps to the kernel directly. */
-            object_property_set_bool(cpuobj[n], "has_el2", false, &error_fatal);
-            object_property_set_bool(cpuobj[n], "has_el3", false, &error_fatal);
+             *    jumps to the kernel directly.
+             *
+             * In -bios mode GSL and TF-A own EL3 and execute their own
+             * exception returns. Keep EL2 for their EL1 setup.
+             */
+            object_property_set_bool(cpuobj[n], "has_el2", dv500_rom,
+                                     &error_fatal);
+            object_property_set_bool(cpuobj[n], "has_el3", dv500_rom,
+                                     &error_fatal);
             /* Match the vendor dtb's MPIDR scheme: each core is its own
              * cluster (cpu@0 reg=0x0, cpu@1 reg=0x100, ... i.e. Aff1=index).
              * QEMU would otherwise default to Aff0=index (0,1,...), so PSCI
@@ -6770,7 +6832,7 @@ static void hisilicon_common_init(MachineState *machine,
              * trap as an Undefined instruction at EL1 (no EL3 to service
              * it) and the kernel panics in psci_get_version().  Setting it
              * here covers both boot paths. */
-            if (c->psci_conduit) {
+            if (c->psci_conduit && !dv500_rom) {
                 object_property_set_int(cpuobj[n], "psci-conduit",
                                         c->psci_conduit, &error_fatal);
             }
@@ -6794,7 +6856,9 @@ static void hisilicon_common_init(MachineState *machine,
 
     /* Mask-ROM ELF (-bios) is loaded once CPU 0 exists; the registered
      * reset hook fires after cpu_reset() to redirect PC to the ELF entry. */
-    if (bios_boot) {
+    if (dv500_rom) {
+        dv500_init_rom(machine, sysmem, cpu);
+    } else if (bios_boot) {
         maskrom = hisilicon_load_maskrom(sysmem, c, machine, cpu[0]);
     }
 
@@ -6823,6 +6887,7 @@ static void hisilicon_common_init(MachineState *machine,
             QList *redist_region_count = qlist_new();
             gicdev = qdev_new(gicv3_class_name());
             qdev_prop_set_uint32(gicdev, "revision", 3);
+            qdev_prop_set_bit(gicdev, "has-security-extensions", dv500_rom);
             qdev_prop_set_uint32(gicdev, "num-cpu", smp_cpus);
             qdev_prop_set_uint32(gicdev, "num-irq", num_irq);
             qlist_append_int(redist_region_count, smp_cpus);
@@ -6917,6 +6982,9 @@ static void hisilicon_common_init(MachineState *machine,
 
         sysctl_dev = sysctl;
         qdev_prop_set_uint32(sysctl, "soc-id", c->soc_id);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_uint32(sysctl, "media-clock", c->arch_timer_freq);
+        }
         qdev_prop_set_bit(sysctl, "byte-layout-id", c->chipid_byte_layout);
         qdev_prop_set_uint8(sysctl, "chip-variant", c->chip_variant);
         qdev_prop_set_uint32(sysctl, "v1-chip-id-88", c->v1_chip_id_88);
@@ -7406,9 +7474,13 @@ static void hisilicon_common_init(MachineState *machine,
     }
 
     /* MIPI RX */
+    DeviceState *mipi = NULL;
     if (c->mipi_rx_base) {
-        DeviceState *mipi = qdev_new("hisi-mipi-rx");
+        mipi = qdev_new("hisi-mipi-rx");
         SysBusDevice *busdev = SYS_BUS_DEVICE(mipi);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(mipi, "dv500", true);
+        }
         sysbus_realize_and_unref(busdev, &error_fatal);
         sysbus_mmio_map(busdev, 0, c->mipi_rx_base);
         sysbus_connect_irq(busdev, 0, pic[c->mipi_rx_irq]);
@@ -7427,6 +7499,9 @@ static void hisilicon_common_init(MachineState *machine,
     if (c->vedu_base) {
         DeviceState *vedu = qdev_new("hisi-vedu");
         SysBusDevice *busdev = SYS_BUS_DEVICE(vedu);
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vedu, "dv500", true);
+        }
         if (c->vedu_gen || c->media_gen) {
             qdev_prop_set_uint8(vedu, "gen", c->vedu_gen ?: c->media_gen);
         }
@@ -7458,6 +7533,11 @@ static void hisilicon_common_init(MachineState *machine,
     DeviceState *scene = NULL;
     if (c->vi_cap_base || c->lotus_media || c->viu_irq) {
         scene = qdev_new("hisi-scene");
+        if (c == &hi3519dv500_soc) {
+            /* IMX585 starts at 2692 rows and +5.4 dB. Give the grey
+             * chart headroom at that integration time (units/row). */
+            object_property_set_uint(OBJECT(scene), "light", 8, &error_fatal);
+        }
         object_property_add_child(OBJECT(machine), "scene", OBJECT(scene));
         qdev_realize_and_unref(scene, NULL, &error_fatal);
     }
@@ -7479,6 +7559,10 @@ static void hisilicon_common_init(MachineState *machine,
         if (c->media_gen) {
             qdev_prop_set_uint8(vi, "gen", c->media_gen);
         }
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vi, "dv500", true);
+            qdev_prop_set_uint32(vi, "media-clock", c->arch_timer_freq);
+        }
         object_property_set_link(OBJECT(vi), "scene", OBJECT(scene),
                                  &error_fatal);
         sysbus_realize_and_unref(busdev, &error_fatal);
@@ -7486,6 +7570,16 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_mmio_map(busdev, 1, c->vi_proc_base);
         sysbus_connect_irq(busdev, 0, pic[c->vi_cap_irq]);
         sysbus_connect_irq(busdev, 1, pic[c->vi_proc_irq]);
+        if (c == &hi3519dv500_soc) {
+            for (int i = 0; i < 2; i++) {
+                qdev_connect_gpio_out_named(mipi, "ready", i,
+                    qdev_get_gpio_in_named(vi, "rx-ready", i));
+            }
+            qdev_connect_gpio_out_named(vi, "timestamp", 0,
+                qdev_get_gpio_in_named(sysctl_dev, "vi-frame", 0));
+            qdev_connect_gpio_out_named(vi, "rx-frame", 0,
+                qdev_get_gpio_in_named(mipi, "frame", 0));
+        }
     }
 
     /* VPSS, the online pipeline's frame source */
@@ -7494,6 +7588,9 @@ static void hisilicon_common_init(MachineState *machine,
         SysBusDevice *busdev = SYS_BUS_DEVICE(vpss);
         if (c->media_gen) {
             qdev_prop_set_uint8(vpss, "gen", c->media_gen);
+        }
+        if (c == &hi3519dv500_soc) {
+            qdev_prop_set_bit(vpss, "dv500", true);
         }
         if (scene) {
             object_property_set_link(OBJECT(vpss), "scene", OBJECT(scene),
@@ -7507,6 +7604,10 @@ static void hisilicon_common_init(MachineState *machine,
                 qdev_get_gpio_in_named(vpss, "vi-frame", 0));
             qdev_connect_gpio_out_named(vpss, "running", 0,
                 qdev_get_gpio_in_named(vi, "run", 0));
+            if (c == &hi3519dv500_soc) {
+                qdev_connect_gpio_out_named(vpss, "busy", 0,
+                    qdev_get_gpio_in_named(vi, "vpss-busy", 0));
+            }
         }
     }
 
@@ -7990,8 +8091,9 @@ static void hisilicon_common_init(MachineState *machine,
             DeviceState *sensor = qdev_new("hisi-imx122");
             qdev_realize_and_unref(sensor, ssi_bus, &error_fatal);
         } else if (sensor_name && c->num_i2c > 0 && i2c_devs[0]) {
+            unsigned bus = c == &hi3519dv500_soc ? 3 : 0;
             DeviceState *sensor = image_sensor_create(
-                I2C_BUS(qdev_get_child_bus(i2c_devs[0], "i2c")), sensor_name);
+                I2C_BUS(qdev_get_child_bus(i2c_devs[bus], "i2c")), sensor_name);
 
             if (viu && sensor) {
                 object_property_set_link(OBJECT(viu), "sensor",
@@ -8059,7 +8161,24 @@ static void hisilicon_common_init(MachineState *machine,
         sysbus_connect_irq(SYS_BUS_DEVICE(vgs), 0, pic[c->vgs_v2_irq]);
     }
 
-    if (flash_boot) {
+    if (dv500_rom) {
+        /* SIP-K585K5 board switch and development-mode boot profile. */
+        address_space_stl_le(&address_space_memory, 0x11020018,
+                             (7U << 27) | (dv500_rom_nand ? 4 : 0),
+                             MEMTXATTRS_UNSPECIFIED, NULL);
+        if (dv500_rom_nand) {
+            /* ROM data channel. A UART download can override this value
+             * with -device loader while keeping the same NAND straps. */
+            address_space_stl_le(&address_space_memory, 0x1102031c,
+                                 0x96a54b78, MEMTXATTRS_UNSPECIFIED, NULL);
+        }
+        address_space_stl_le(&address_space_memory, 0x101e0120,
+                             0x220101, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(&address_space_memory, 0x101e0010,
+                             0x420000, MEMTXATTRS_UNSPECIFIED, NULL);
+        address_space_stl_le(&address_space_memory, 0x101e8154,
+                             0x424242, MEMTXATTRS_UNSPECIFIED, NULL);
+    } else if (flash_boot) {
         if (c->aarch64) {
             /* aarch64 V5 (Hi3519DV500/Hi3516DV500): place the gzip
              * self-extracting u-boot-z.bin at its DDR link address and start

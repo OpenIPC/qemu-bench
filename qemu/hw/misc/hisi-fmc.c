@@ -264,6 +264,7 @@ struct HisiFmcState {
     uint32_t nand_jedec;          /* optional: NAND READ_ID override (e.g. 0xEFAA21
                                    * to present W25N01GV instead of GD5F1GM7) */
     uint32_t nand_oob_size;       /* spare bytes/page (128 GD5F1GM7, 64 W25N01GV) */
+    char *nand_boot_oob;          /* optional HiFMC 2K+64/128 spare image */
     uint32_t ecc_strap;
     uint32_t dma_ctrl;
 
@@ -425,6 +426,12 @@ static void hisi_fmc_flush_nand(HisiFmcState *s, uint32_t offset, uint32_t len)
     const char *file = (s->flash_type == FLASH_TYPE_SPI_NAND)
                        ? s->flash_file : s->nand_file;
     hisi_fmc_flush(file, s->nand_data, s->nand_size, offset, len);
+    if (s->nand_boot_oob) {
+        hisi_fmc_flush(s->nand_boot_oob, s->nand_oob,
+                       s->nand_size / NAND_PAGE_SIZE * s->nand_oob_size,
+                       offset / NAND_PAGE_SIZE * s->nand_oob_size,
+                       len / NAND_PAGE_SIZE * s->nand_oob_size);
+    }
 }
 
 /* The chip is busy for another `us` past whatever it is already doing. */
@@ -1071,8 +1078,7 @@ static void hisi_fmc_exec_dma_nand(HisiFmcState *s)
                 }
                 g_free(oob_buf);
             }
-            /* Persist the page so saveenv / UBI writes survive (matches the
-             * NOR write-back behaviour; OOB lives only in RAM). */
+            /* Persist the page and, when configured, its spare area. */
             hisi_fmc_flush_nand(s, flash_off, NAND_PAGE_SIZE);
             s->sr &= ~SPI_SR_WEL;
         }
@@ -1434,6 +1440,51 @@ static const MemoryRegionOps hisi_fmc_ctrl_ops = {
 
 /* ── Memory window access (register-mode I/O buffer) ─────────────────── */
 
+/*
+ * Hi3519DV500 data sheet 5.3.4 and FMC V100 porting guide 2.6. In
+ * the 2K+64 (ECC8) and 2K+128 (ECC24) layouts the BB byte is at 0 and EB
+ * ends the 32-byte control area. An ECC write of all ones differs from an
+ * erased page. No ECC faults are injected here.
+ */
+static bool hisi_fmc_boot_page_valid(HisiFmcState *s, uint32_t page)
+{
+    const uint8_t *oob = s->nand_oob + page * s->nand_oob_size;
+
+    return oob[0] == 0xff && lduw_le_p(oob + 30) == 0;
+}
+
+/*
+ * Boot reads see a logical stream of good blocks. Block zero is assumed
+ * good. A fifth consecutive reject exhausts the search for a good block.
+ */
+static hwaddr hisi_fmc_boot_offset(HisiFmcState *s, hwaddr offset)
+{
+    uint32_t want = offset / NAND_BLOCK_SIZE;
+    uint32_t phys = 0;
+    unsigned skipped = 0;
+
+    while (want) {
+        uint32_t first;
+
+        phys++;
+        if (phys >= s->nand_size / NAND_BLOCK_SIZE) {
+            return HWADDR_MAX;
+        }
+        first = phys * NAND_PAGES_PER_BLOCK;
+        if (hisi_fmc_boot_page_valid(s, first) &&
+            hisi_fmc_boot_page_valid(s, first + NAND_PAGES_PER_BLOCK - 1)) {
+            want--;
+            skipped = 0;
+        } else {
+            skipped++;
+            if (skipped > 4) {
+                return HWADDR_MAX;
+            }
+        }
+    }
+    return phys * NAND_BLOCK_SIZE + offset % NAND_BLOCK_SIZE;
+}
+
 static uint64_t hisi_fmc_mem_read(void *opaque, hwaddr offset, unsigned size)
 {
     HisiFmcState *s = HISI_FMC(opaque);
@@ -1462,9 +1513,18 @@ static uint64_t hisi_fmc_mem_read(void *opaque, hwaddr offset, unsigned size)
     /* Direct flash read — memory-mapped XIP access used by the boot ROM and
      * U-Boot to read flash from the FMC memory window.  The boot/XIP chip is
      * NOR when present (dual NOR+NAND or NOR-only boards); on NAND-only boards
-     * the boot ROM XIPs the NAND data area linearly (data-only dump). */
+     * data-only dumps retain the linear mapping unless OOB was supplied. */
     const uint8_t *xip = s->has_nor ? s->flash : s->nand_data;
     uint32_t xip_size = s->has_nor ? s->flash_size : s->nand_size;
+    if (s->nand_boot_oob && offset < 0x100000 &&
+        hisi_fmc_current_flash_sel(s) == FLASH_TYPE_SPI_NAND &&
+        !(s->cfg & FMC_CFG_OP_MODE_NORMAL)) {
+        offset = hisi_fmc_boot_offset(s, offset);
+        if (offset == HWADDR_MAX) {
+            /* Represent boot failure as an unmapped read. */
+            return UINT64_MAX;
+        }
+    }
     if (xip && offset < xip_size) {
         if (size == 4 && (offset & 3) == 0) {
             return ldl_le_p(&xip[offset]);
@@ -1554,6 +1614,16 @@ static void hisi_fmc_realize(DeviceState *dev, Error **errp)
 {
     HisiFmcState *s = HISI_FMC(dev);
 
+    if (s->nand_boot_oob &&
+        (s->variant != FMC_VARIANT_HIFMC ||
+         s->flash_type != FLASH_TYPE_SPI_NAND ||
+         (s->nand_oob_size != 64 && s->nand_oob_size != 128) ||
+         !s->flash_file || !s->flash_file[0])) {
+        error_setg(errp, "hisi-fmc: nand-boot-oob requires a primary "
+                   "HiFMC SPI NAND flash-file with 64- or 128-byte OOB");
+        return;
+    }
+
     if (s->reg_window &&
         (!is_power_of_2(s->reg_window) || s->reg_window > CTRL_REG_SIZE)) {
         error_setg(errp, "hisi-fmc: reg-window 0x%x is not a power of two "
@@ -1603,7 +1673,26 @@ static void hisi_fmc_realize(DeviceState *dev, Error **errp)
         }
         uint32_t npages = s->nand_size / NAND_PAGE_SIZE;
         s->nand_oob = g_malloc(npages * s->nand_oob_size);
-        memset(s->nand_oob, 0xFF, npages * s->nand_oob_size);
+        if (s->nand_boot_oob) {
+            size_t len = npages * s->nand_oob_size;
+            FILE *oob = fopen(s->nand_boot_oob, "r+b");
+
+            if (!oob) {
+                error_setg_errno(errp, errno, "hisi-fmc: cannot open '%s'",
+                                 s->nand_boot_oob);
+                return;
+            }
+            if (fread(s->nand_oob, 1, len, oob) != len ||
+                fgetc(oob) != EOF || ferror(oob)) {
+                error_setg(errp, "hisi-fmc: expected %zu OOB bytes in '%s'",
+                           len, s->nand_boot_oob);
+                fclose(oob);
+                return;
+            }
+            fclose(oob);
+        } else {
+            memset(s->nand_oob, 0xFF, npages * s->nand_oob_size);
+        }
         /* On NAND-only boards the boot ROM XIPs NAND and the guest starts in
          * NAND mode; on dual boards FMC_CFG stays NOR for the NOR-resident
          * u-boot+env and the driver flips it before NAND ops. */
@@ -1783,6 +1872,7 @@ static const Property hisi_fmc_properties[] = {
     DEFINE_PROP_UINT32("nand-jedec", HisiFmcState, nand_jedec, 0),
     /* NAND spare bytes per page: 128 (GD5F1GM7), 64 (W25N01GV). */
     DEFINE_PROP_UINT32("nand-oob-size", HisiFmcState, nand_oob_size, 128),
+    DEFINE_PROP_STRING("nand-boot-oob", HisiFmcState, nand_boot_oob),
     DEFINE_PROP_UINT32("ecc-strap", HisiFmcState, ecc_strap, 1),
     /* Start the chip in the as-shipped factory-locked state for SPI NOR.
      * When on: SR3.WPS = 1, every block individually locked, no block

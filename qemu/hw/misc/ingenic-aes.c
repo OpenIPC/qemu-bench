@@ -12,7 +12,11 @@
  *   0x04 ASSR   bit 0 key done, 1 block done, 2 DMA done; write 1 clears
  *   0x08 ASINTM bit n enables ASSR bit n's interrupt
  *   0x0C ASSA / 0x10 ASDA   DMA source / destination (physical)
- *   0x14 ASTC   DMA length in 16-byte blocks (the sample driver's len / 16)
+ *   0x14 ASTC   DMA length in 16-byte blocks: "Number of Blocks( 1Block ==
+ *               128bit)" in Ingenic's X1600 and X2000 programming manuals
+ *               (same registers), len / 16 in the 3.10 kernels' jz_aes and
+ *               in sample_aes.  The 4.4 driver's len / 8 is a bug: no
+ *               vendor configuration builds it
  *   0x18 ASDI / 0x1C ASDO   one block in / out, four words each
  *   0x20 ASKY / 0x24 ASIV   the key / IV, a word per write
  *
@@ -20,7 +24,13 @@
  * first word written to ASKY, and the DMA reads and writes memory as
  * little-endian words whose top byte comes first -- the 4.4 driver
  * byte-swaps every word of its data before and after (prep_sgdata).
- * Everything completes at once.
+ * The manuals also have ASCR bit 11, big-endian data input, which no
+ * driver here uses; it is not modelled.
+ *
+ * Everything completes at once, unless block-ns gives a DMA block a time.
+ * hang-dma=N makes the Nth DMA start (and hang-count - 1 after it) never
+ * finish, and block-size= counts ASTC in another unit: for testing how a
+ * driver takes hardware that does not do what it expects.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -32,7 +42,9 @@
 #include "qemu/module.h"
 #include "qemu/bswap.h"
 #include "crypto/aes.h"
+#include "qemu/timer.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "system/dma.h"
 #include "migration/vmstate.h"
@@ -79,6 +91,9 @@ struct IngenicAesState {
     uint32_t nkey, niv, ndin, ndout;
     uint8_t chain[16];              /* the CBC chaining value */
     uint32_t keyd;                  /* the key is expanded */
+
+    QEMUTimer timer;                /* the end of a DMA run */
+    uint32_t block_ns, hang_dma, hang_count, block_size, starts;
 
     AES_KEY enc, dec;               /* rebuilt from key[] after migration */
 };
@@ -134,7 +149,7 @@ static void aes_dma(IngenicAesState *s)
     uint32_t n;
     int i;
 
-    for (n = 0; n < s->astc; n++) {
+    for (n = 0; n < (uint64_t)s->astc * s->block_size / 16; n++) {
         if (dma_memory_read(&address_space_memory, s->assa + 16 * n, in, 16,
                             MEMTXATTRS_UNSPECIFIED) != MEMTX_OK) {
             qemu_log_mask(LOG_GUEST_ERROR, "ingenic-aes: bad source 0x%x\n",
@@ -154,6 +169,30 @@ static void aes_dma(IngenicAesState *s)
     s->assr |= ASSR_DMAD;
 }
 
+static void aes_dma_end(void *opaque)
+{
+    IngenicAesState *s = opaque;
+
+    if (s->ascr & ASCR_EN) {
+        aes_dma(s);
+        aes_update(s);
+    }
+}
+
+static void aes_dma_start(IngenicAesState *s)
+{
+    if (++s->starts >= s->hang_dma && s->hang_dma &&
+        s->starts - s->hang_dma < s->hang_count) {
+        return;
+    }
+    if (!s->block_ns) {
+        aes_dma(s);
+        return;
+    }
+    timer_mod(&s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              (uint64_t)s->astc * s->block_ns);
+}
+
 static void aes_command(IngenicAesState *s, uint32_t cmd)
 {
     uint8_t in[16], out[16];
@@ -167,6 +206,7 @@ static void aes_command(IngenicAesState *s, uint32_t cmd)
         s->keyd = 0;
     }
     if (!(s->ascr & ASCR_EN)) {
+        timer_del(&s->timer);
         return;
     }
     if (cmd & ASCR_INIT_IV) {
@@ -193,7 +233,7 @@ static void aes_command(IngenicAesState *s, uint32_t cmd)
         s->assr |= ASSR_AESD;
     }
     if ((cmd & ASCR_DMAS) && (s->ascr & ASCR_DMAE) && s->keyd) {
-        aes_dma(s);
+        aes_dma_start(s);
     }
 }
 
@@ -278,6 +318,8 @@ static void ingenic_aes_reset(DeviceState *dev)
     memset(s->chain, 0, sizeof(s->chain));
     s->nkey = s->niv = s->ndin = s->ndout = 0;
     s->keyd = 0;
+    s->starts = 0;
+    timer_del(&s->timer);
     aes_update(s);
 }
 
@@ -289,7 +331,15 @@ static void ingenic_aes_init(Object *obj)
                           TYPE_INGENIC_AES, 0x10000);
     sysbus_init_mmio(SYS_BUS_DEVICE(obj), &s->iomem);
     sysbus_init_irq(SYS_BUS_DEVICE(obj), &s->irq);
+    timer_init_ns(&s->timer, QEMU_CLOCK_VIRTUAL, aes_dma_end, s);
 }
+
+static const Property ingenic_aes_props[] = {
+    DEFINE_PROP_UINT32("block-ns", IngenicAesState, block_ns, 0),
+    DEFINE_PROP_UINT32("hang-dma", IngenicAesState, hang_dma, 0),
+    DEFINE_PROP_UINT32("hang-count", IngenicAesState, hang_count, 1),
+    DEFINE_PROP_UINT32("block-size", IngenicAesState, block_size, 16),
+};
 
 static int ingenic_aes_post_load(void *opaque, int version_id)
 {
@@ -303,8 +353,8 @@ static int ingenic_aes_post_load(void *opaque, int version_id)
 
 static const VMStateDescription vmstate_ingenic_aes = {
     .name = TYPE_INGENIC_AES,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .post_load = ingenic_aes_post_load,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(ascr, IngenicAesState),
@@ -323,6 +373,8 @@ static const VMStateDescription vmstate_ingenic_aes = {
         VMSTATE_UINT32(ndout, IngenicAesState),
         VMSTATE_UINT8_ARRAY(chain, IngenicAesState, 16),
         VMSTATE_UINT32(keyd, IngenicAesState),
+        VMSTATE_TIMER(timer, IngenicAesState),
+        VMSTATE_UINT32(starts, IngenicAesState),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -333,6 +385,7 @@ static void ingenic_aes_class_init(ObjectClass *klass, const void *data)
 
     device_class_set_legacy_reset(dc, ingenic_aes_reset);
     dc->vmsd = &vmstate_ingenic_aes;
+    device_class_set_props(dc, ingenic_aes_props);
 }
 
 static const TypeInfo ingenic_aes_info = {

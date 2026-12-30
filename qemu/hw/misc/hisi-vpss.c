@@ -71,6 +71,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(HisiVpssState, HISI_VPSS)
 #define VPSS_REG_SIZE       0x10000
 #define VPSS_CTRL           0x0000  /* bit 31 online video enable */
 #define VPSS_REGUP          0x0010
+#define DV500_VPSS_INTMASK  0x00f8
+#define DV500_VPSS_RAWINT   0x03a0
 #define VPSS_INTMASK        0x00f0
 #define VPSS_RAWINT         0x0310
 #define VPSS_INTSTAT        0x0314
@@ -167,6 +169,7 @@ struct HisiVpssState {
     SysBusDevice parent_obj;
     MemoryRegion iomem;
     qemu_irq irq;
+    qemu_irq busy;              /* DV500 VI0 timestamp still in use */
     qemu_irq running;           /* to hisi-vi: the online pipeline runs */
     QEMUTimer *timer;
     QEMUTimer *phase_timer;     /* the frame's later interrupts */
@@ -183,22 +186,28 @@ struct HisiVpssState {
     uint32_t fps;               /* VI's frame rate, until it is measured */
     int64_t vi_ns;              /* VI's last frame */
     int64_t period_ns;          /* ... and the interval before it */
+    bool dv500;
     bool trace;
     uint8_t gen;                /* 4: Hi3516EV200 family, 5: Hi3516CV610 */
     HisiSceneState *scene;      /* what the pictures show */
     VpssPicCache pic[VPSS_CHN]; /* each channel's picture, as last drawn */
 };
 
+static uint32_t vpss_mask(HisiVpssState *s)
+{
+    return s->regs[(s->dv500 ? DV500_VPSS_INTMASK : VPSS_INTMASK) / 4];
+}
+
 static void vpss_update_irq(HisiVpssState *s)
 {
-    qemu_set_irq(s->irq, (s->raw & s->regs[VPSS_INTMASK / 4]) != 0);
+    qemu_set_irq(s->irq, (s->raw & vpss_mask(s)) != 0);
 }
 
 /* the online video is enabled and its frame interrupt unmasked */
 static bool vpss_running(HisiVpssState *s)
 {
     return (s->regs[VPSS_CTRL / 4] & (1u << 31)) &&
-           (s->regs[VPSS_INTMASK / 4] & VPSS_INT_START);
+           (vpss_mask(s) & VPSS_INT_START);
 }
 
 /*
@@ -239,6 +248,20 @@ static VpssPicCache *vpss_pic(HisiVpssState *s, int c, int w, int h,
     p->level = level;
     memcpy(p->tint, tint, sizeof(tint));
     memcpy(p->wb, wb, sizeof(wb));
+    /* The 4K grey chart changes on every exposure update. Render its
+     * one distinct scanline once, even while the AE loop is settling. */
+    if (s->dv500 && !half && !(w & 1) && h >= 2 &&
+        hisi_scene_is_bars(s->scene)) {
+        grid = hisi_scene_grid(s->scene, w, 1);
+        hisi_scene_display_row(s->scene, grid, w, p->y, p->vu);
+        for (r = 1; r < h; r++) {
+            memcpy(p->y + (size_t)r * w, p->y, w);
+        }
+        for (r = 1; r < h / 2; r++) {
+            memcpy(p->vu + (size_t)r * w, p->vu, w);
+        }
+        return p;
+    }
     grid = hisi_scene_grid(s->scene, w, h);
     line = g_malloc(w + 1);
     for (r = 0; r < h; r += step) {
@@ -304,15 +327,24 @@ static void vpss_paint(HisiVpssState *s, int c, uint32_t ya, uint32_t ca,
 static void vpss_chn_out(HisiVpssState *s, const uint32_t *r, int c,
                          VpssOut *o)
 {
-    const VpssChnRegs *ch = s->gen == 5 ? &vpss_chn_v5[c] : &vpss_chn_v4[c];
-    const int yw = s->gen == 5 ? 2 : 4, cw = s->gen == 5 ? 3 : 6;
+    /* DV500 B040 channel 0, uncompressed YVU420. The low words of
+     * the two 64-bit pixel addresses are at 0x468 and 0x470. */
+    static const VpssChnRegs dv500 = { 0x44c, 0x450, 0x458, 0x488 };
+    const bool cv610 = s->gen == 5 && !s->dv500;
+    const VpssChnRegs *ch = s->dv500 ? &dv500 :
+                            cv610 ? &vpss_chn_v5[c] : &vpss_chn_v4[c];
+    const int yw = cv610 ? 2 : 4, cw = cv610 ? 3 : 6;
     const uint32_t size = r[ch->size / 4];
 
+    if (s->dv500 && c != 0) {
+        o->w = 0;
+        return;
+    }
     o->w = (size & 0xffff) + 1;
     o->h = (size >> 16) + 1;
     o->ya = r[ch->addr / 4 + yw];
     o->ca = r[ch->addr / 4 + cw];
-    o->cmp = c == 0 && (r[VPSS_CHN0_CMP / 4] & 1);
+    o->cmp = !s->dv500 && c == 0 && (r[VPSS_CHN0_CMP / 4] & 1);
     o->stride = o->cmp ? o->w : r[ch->stride / 4] & 0xffff;
     if (!(r[ch->ctrl / 4] & (1u << 31)) || !o->ya || !o->ca ||
         o->w > PIC_MAX || o->h > PIC_MAX) {
@@ -430,7 +462,7 @@ static void vpss_frame(void *opaque)
             apart |= s->tunl_addr[c] != 0;
         }
     }
-    if (apart || (s->regs[VPSS_INTMASK / 4] & VPSS_INT_DELAY)) {
+    if (apart || (vpss_mask(s) & VPSS_INT_DELAY)) {
         s->raw |= VPSS_INT_START;
         vpss_next_phase(s, VPSS_PH_TUNL);
     } else {
@@ -465,7 +497,7 @@ static void vpss_phase(void *opaque)
         vpss_next_phase(s, VPSS_PH_DELAY);
         break;
     case VPSS_PH_DELAY:
-        if (s->regs[VPSS_INTMASK / 4] & VPSS_INT_DELAY) {
+        if (vpss_mask(s) & VPSS_INT_DELAY) {
             s->raw |= VPSS_INT_DELAY;
         }
         vpss_next_phase(s, VPSS_PH_EOF);
@@ -497,7 +529,10 @@ static void vpss_vi_frame(void *opaque, int n, int level)
     if (s->node_armed) {
         vpss_load_nodes(s);     /* node mode: the list is loaded at start */
     }
-    if ((s->regs[VPSS_INTMASK / 4] & VPSS_INT_START) || s->node_armed) {
+    if ((vpss_mask(s) & VPSS_INT_START) || s->node_armed) {
+        if (s->dv500) {
+            qemu_set_irq(s->busy, 1);
+        }
         timer_mod(s->timer, now + vpss_period(s) / 8);
     }
 }
@@ -507,16 +542,14 @@ static uint64_t hisi_vpss_read(void *opaque, hwaddr offset, unsigned size)
     HisiVpssState *s = HISI_VPSS(opaque);
     uint32_t val;
 
-    switch (offset) {
-    case VPSS_RAWINT:
+    const hwaddr raw = s->dv500 ? DV500_VPSS_RAWINT : VPSS_RAWINT;
+
+    if (offset == raw) {
         val = s->raw;
-        break;
-    case VPSS_INTSTAT:
-        val = s->raw & s->regs[VPSS_INTMASK / 4];
-        break;
-    default:
+    } else if (offset == raw + 4) {
+        val = s->raw & vpss_mask(s);
+    } else {
         val = s->regs[offset / 4];
-        break;
     }
     if (s->trace) {
         fprintf(stderr, "vpss R %04x = %08x\n", (int)offset, val);
@@ -532,8 +565,7 @@ static void hisi_vpss_write(void *opaque, hwaddr offset, uint64_t val,
     if (s->trace) {
         fprintf(stderr, "vpss W %04x : %08x\n", (int)offset, (uint32_t)val);
     }
-    switch (offset) {
-    case VPSS_RAWINT:
+    if (offset == (s->dv500 ? DV500_VPSS_RAWINT : VPSS_RAWINT)) {
         s->raw &= ~(uint32_t)val;
         vpss_update_irq(s);
         return;
@@ -541,11 +573,22 @@ static void hisi_vpss_write(void *opaque, hwaddr offset, uint64_t val,
     s->regs[offset / 4] = val;
     if (offset == VPSS_REGUP && (val & 1)) {
         s->regup = true;
+        /*
+         * B040 clears START/EOF, submits the previous picture to VEDU,
+         * reads the VI time for this one and commits the next buffers.
+         * W1C alone is too early to release VI0's single PTS latch:
+         * a delayed ISR would read the following picture's timestamp.
+         */
+        if (s->dv500 && !(s->raw & vpss_mask(s)) &&
+            !timer_pending(s->timer) && !timer_pending(s->phase_timer)) {
+            qemu_set_irq(s->busy, 0);
+        }
     }
-    if (offset == VPSS_NODE_START && (val & 1)) {
+    if (!s->dv500 && offset == VPSS_NODE_START && (val & 1)) {
         s->node_armed = true;   /* runs on VI's output, from PNEXT */
     }
-    if (offset == VPSS_INTMASK || offset == VPSS_CTRL) {
+    if (offset == (s->dv500 ? DV500_VPSS_INTMASK : VPSS_INTMASK) ||
+        offset == VPSS_CTRL) {
         /* VI runs while the online video is enabled and its frame
          * interrupt unmasked: from VPSS_OnlineEn to the group's stop.
          * A frame due after the stop is not written. */
@@ -553,6 +596,7 @@ static void hisi_vpss_write(void *opaque, hwaddr offset, uint64_t val,
         if (!vpss_running(s)) {
             timer_del(s->timer);
             timer_del(s->phase_timer);
+            qemu_set_irq(s->busy, 0);
         }
         vpss_update_irq(s);
     }
@@ -577,6 +621,7 @@ static void hisi_vpss_init(Object *obj)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vpss_frame, s);
     s->phase_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, vpss_phase, s);
     qdev_init_gpio_in_named(DEVICE(obj), vpss_vi_frame, "vi-frame", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->busy, "busy", 1);
     qdev_init_gpio_out_named(DEVICE(obj), &s->running, "running", 1);
     object_property_add_link(obj, "scene", TYPE_HISI_SCENE,
                              (Object **)&s->scene,
@@ -615,12 +660,14 @@ static void hisi_vpss_reset(DeviceState *dev)
     s->frame = 0;
     qemu_set_irq(s->irq, 0);
     qemu_set_irq(s->running, 0);
+    qemu_set_irq(s->busy, 0);
 }
 
 static const Property hisi_vpss_properties[] = {
     DEFINE_PROP_UINT32("fps", HisiVpssState, fps, 25),
     DEFINE_PROP_BOOL("trace", HisiVpssState, trace, false),
     /* register layout: 4 (Hi3516EV200 family) or 5 (Hi3516CV610) */
+    DEFINE_PROP_BOOL("dv500", HisiVpssState, dv500, false),
     DEFINE_PROP_UINT8("gen", HisiVpssState, gen, 4),
 };
 

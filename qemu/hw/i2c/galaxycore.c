@@ -350,6 +350,17 @@ bool galaxycore_exposure(Object *sensor, IngenicSensorExposure *e)
         e->gain = (s->p0[0xB8] << 6 | (s->p0[0xB9] & 0x3F)) * 16;
         e->gain = e->gain ? e->gain : 1024;
         return true;
+    } else if (s->id == 0x5603) {
+        /* GC5603: exposure lines 0x0202:0x0203 as the GC4653, but the
+         * driver's gain tables write the gain's high bits to 0x00B8:0x00B9
+         * (sen_gc5603.c sen_set_gain_gc5603), not 0x02B8:0x02B9. */
+        e->lines = s->applied[0x0202] << 8 | s->applied[0x0203];
+        e->gain = (s->applied[0x00B8] << 6 |
+                   (s->applied[0x00B9] & 0x3F)) * 16;
+        if (!e->gain) {
+            e->gain = 1024;
+        }
+        return true;
     } else if (GC_D_LAYOUT(s)) {
         uint32_t col = (s->applied[0x00B8] & 0x3F) << 6 |
                        (s->applied[0x00B9] & 0x3F);

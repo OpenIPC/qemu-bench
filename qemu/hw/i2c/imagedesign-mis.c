@@ -64,16 +64,28 @@ struct MisSensorState {
     SensorSync sync;
 };
 
-/* What the drivers write every frame and the sensor takes at frame start */
+/*
+ * What the drivers write every frame and the sensor takes at frame start;
+ * the MIS4001 keeps its VTS at 0x310C:0x310D (below), which it latches the
+ * same way
+ */
 static const uint16_t mis_latched[] = {
     0x3100, 0x3101, 0x3102, 0x3200, 0x3201, 0x3A02, 0x3A07, 0x3A1C,
+    0x310C, 0x310D,
 };
+#define MIS2009_LATCHED (ARRAY_SIZE(mis_latched) - 2)
+#define MIS4001_ID  0x1311
 
-static bool mis_is_latched(uint16_t a)
+static unsigned mis_nlatched(MisSensorState *s)
 {
-    int i;
+    return s->id == MIS4001_ID ? ARRAY_SIZE(mis_latched) : MIS2009_LATCHED;
+}
 
-    for (i = 0; i < ARRAY_SIZE(mis_latched); i++) {
+static bool mis_is_latched(MisSensorState *s, uint16_t a)
+{
+    unsigned i;
+
+    for (i = 0; i < mis_nlatched(s); i++) {
         if (mis_latched[i] == a) {
             return true;
         }
@@ -109,7 +121,7 @@ static int mis_send(I2CSlave *i2c, uint8_t data)
         return 0;
     }
     sensor_sync_write(&s->sync, s->ptr, data);
-    if (!s->sync.latching || !mis_is_latched(s->ptr)) {
+    if (!s->sync.latching || !mis_is_latched(s, s->ptr)) {
         s->applied[s->ptr] = data;
     }
     s->regs[s->ptr] = data;
@@ -142,15 +154,30 @@ static uint16_t mis_reg16(const uint8_t *r, uint16_t a, uint16_t mask)
     return (r[a] << 8 | r[a + 1]) & mask;
 }
 
+/*
+ * The MIS4001 (ID 0x1311) keeps exposure and gain where the MIS2009 does but
+ * moves the timing: VTS at 0x310C:0x310D, HTS at 0x310E:0x310F, and the
+ * output window at 0x3110..0x3117 -- row start / end, column start / end,
+ * 16 bits each, high byte first. Its init tables write those and not
+ * 0x3200..0x320B (the AV100 tuning's: rows 0xFC..0x69D, columns
+ * 0x10..0xA0F; the open AV100 driver's REG_VTS_H / REG_FLIP_*START). Its
+ * line rate is the table's PLL setup: with the AV100 RAW10 table the
+ * driver reads VTS 1500 back and reports 20 fps for it on the oQo ICF001
+ * (OpenIPC/firmware#3242), 30000 rows a second.
+ */
+#define MIS4001_LINE_RATE 30000
+
 static void mis_exposure(Object *sensor, ImageSensorExposure *e)
 {
     MisSensorState *s = IMAGEDESIGN_MIS(sensor);
     const uint8_t *r = s->applied;
-    uint16_t r0 = mis_reg16(r, 0x3204, 0x7FF), r1 = mis_reg16(r, 0x3206, 0x7FF);
-    uint16_t c0 = mis_reg16(r, 0x3208, 0x7FF), c1 = mis_reg16(r, 0x320A, 0x7FF);
+    const bool m4 = s->id == MIS4001_ID;
+    const uint16_t win = m4 ? 0x3110 : 0x3204, mask = m4 ? 0x1FFF : 0x7FF;
+    uint16_t r0 = mis_reg16(r, win, mask), r1 = mis_reg16(r, win + 2, mask);
+    uint16_t c0 = mis_reg16(r, win + 4, mask), c1 = mis_reg16(r, win + 6, mask);
 
     e->lines = mis_reg16(r, 0x3100, 0xFFFF);
-    e->vts = mis_reg16(r, 0x3200, 0xFFFF);
+    e->vts = mis_reg16(r, m4 ? 0x310C : 0x3200, 0xFFFF);
     e->gain = mis_again(r[0x3102]);
     e->width = c1 > c0 ? c1 - c0 + 1 : 0;
     e->height = r1 > r0 ? r1 - r0 + 1 : 0;
@@ -169,7 +196,8 @@ static int64_t mis_frame_ns(Object *sensor)
     if (!e.vts) {
         return 0;
     }
-    return muldiv64(e.vts, NANOSECONDS_PER_SECOND, MIS_LINE_RATE);
+    return muldiv64(e.vts, NANOSECONDS_PER_SECOND,
+                    s->id == MIS4001_ID ? MIS4001_LINE_RATE : MIS_LINE_RATE);
 }
 
 static bool mis_frame_start(Object *sensor)
@@ -177,22 +205,23 @@ static bool mis_frame_start(Object *sensor)
     MisSensorState *s = IMAGEDESIGN_MIS(sensor);
     ImageSensorExposure e = { 0 };
     bool pending = false;
-    int i;
+    unsigned i;
 
-    for (i = 0; i < ARRAY_SIZE(mis_latched); i++) {
+    for (i = 0; i < mis_nlatched(s); i++) {
         if (s->applied[mis_latched[i]] != s->regs[mis_latched[i]]) {
             pending = true;
         }
     }
     if (sensor_sync_frame_start(&s->sync, mis_frame_ns(sensor), 0, pending)) {
-        for (i = 0; i < ARRAY_SIZE(mis_latched); i++) {
+        for (i = 0; i < mis_nlatched(s); i++) {
             s->applied[mis_latched[i]] = s->regs[mis_latched[i]];
         }
     }
     mis_exposure(sensor, &e);
     s->sync.vts = e.vts;
     s->sync.frame_ns = mis_frame_ns(sensor);    /* the VMAX just latched */
-    if (e.vts && e.lines + MIS_EXP_MARGIN > e.vts) {
+    /* the MIS2009 drivers' margin; the MIS4001's is not known */
+    if (s->id != MIS4001_ID && e.vts && e.lines + MIS_EXP_MARGIN > e.vts) {
         sensor_sync_violation(&s->sync, "exposure %u rows beyond the frame "
                               "(VMAX %u - %u)", e.lines, e.vts,
                               MIS_EXP_MARGIN);

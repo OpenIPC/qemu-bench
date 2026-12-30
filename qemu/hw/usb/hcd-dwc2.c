@@ -1244,6 +1244,10 @@ static void dwc2_hreg0_write(void *ptr, hwaddr addr, int index, uint64_t val,
             val = (val & ~HPRT0_SPD_MASK) | (*mmio & HPRT0_SPD_MASK) |
                   HPRT0_CONNSTS | HPRT0_CONNDET;
         }
+        if ((old & HPRT0_ENA) && !(val & HPRT0_ENA)) {
+            /* a transfer left running would find no device on the port */
+            dwc2_cancel_packets(s);
+        }
         if ((val & HPRT0_PWR) && !(val & HPRT0_RST) && (old & HPRT0_RST)) {
             if (dev && dev->attached) {
                 val |= HPRT0_ENA | HPRT0_ENACHG;

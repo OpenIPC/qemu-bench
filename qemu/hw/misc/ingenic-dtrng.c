@@ -17,6 +17,10 @@
  * The interrupt is ready & enabled & not masked: the sample's interrupt
  * mode reads the number, then clears ready and disables the block.
  *
+ * The A1's driver clears ready after every read.  With the "a1" property
+ * RANDOMNUM keeps its number until then (assumed: a driver that forgets to
+ * clear it gets the same one again).
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -27,6 +31,7 @@
 #include "qemu/timer.h"
 #include "qemu/guest-random.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "migration/vmstate.h"
 #include "qom/object.h"
@@ -52,6 +57,8 @@ struct IngenicDtrngState {
     QEMUTimer *timer;
     uint32_t cfg;
     uint32_t ready;
+    uint32_t num;                   /* A1: the number ready stands for */
+    bool a1;
 };
 
 static void dtrng_update(IngenicDtrngState *s)
@@ -66,6 +73,7 @@ static void dtrng_ready(void *opaque)
 
     if ((s->cfg & CFG_EN) && !(s->cfg & CFG_RDY_CLR)) {
         s->ready = 1;
+        qemu_guest_getrandom_nofail(&s->num, sizeof(s->num));
         dtrng_update(s);
     }
 }
@@ -79,11 +87,19 @@ static uint64_t ingenic_dtrng_read(void *opaque, hwaddr off, unsigned size)
     case R_CFG:
         return s->cfg;
     case R_RANDOMNUM:
+        if (s->a1) {
+            return s->num;
+        }
         if (s->ready) {
             qemu_guest_getrandom_nofail(&v, sizeof(v));
         }
         return v;
     case R_STAT:
+        /* a busy host may run the timer later than a guest's timeout */
+        if (timer_expired(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+            timer_del(s->timer);
+            dtrng_ready(s);
+        }
         return s->ready;
     }
     return 0;
@@ -122,8 +138,13 @@ static void ingenic_dtrng_reset(DeviceState *dev)
     timer_del(s->timer);
     s->cfg = 0;
     s->ready = 0;
+    s->num = 0;
     dtrng_update(s);
 }
+
+static const Property ingenic_dtrng_props[] = {
+    DEFINE_PROP_BOOL("a1", IngenicDtrngState, a1, false),
+};
 
 static void ingenic_dtrng_init(Object *obj)
 {
@@ -138,11 +159,12 @@ static void ingenic_dtrng_init(Object *obj)
 
 static const VMStateDescription vmstate_ingenic_dtrng = {
     .name = TYPE_INGENIC_DTRNG,
-    .version_id = 1,
-    .minimum_version_id = 1,
+    .version_id = 2,
+    .minimum_version_id = 2,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT32(cfg, IngenicDtrngState),
         VMSTATE_UINT32(ready, IngenicDtrngState),
+        VMSTATE_UINT32(num, IngenicDtrngState),
         VMSTATE_TIMER_PTR(timer, IngenicDtrngState),
         VMSTATE_END_OF_LIST()
     }
@@ -153,6 +175,7 @@ static void ingenic_dtrng_class_init(ObjectClass *klass, const void *data)
     DeviceClass *dc = DEVICE_CLASS(klass);
 
     device_class_set_legacy_reset(dc, ingenic_dtrng_reset);
+    device_class_set_props(dc, ingenic_dtrng_props);
     dc->vmsd = &vmstate_ingenic_dtrng;
 }
 
