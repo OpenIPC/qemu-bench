@@ -1387,6 +1387,9 @@ def test_av130_usb(qemu):
             for b in range(80):
                 qt.writeb(USB + 0x24, b)
             qt.writeb(USB + 0x12, 0x01)         # TXCSR: TXPKTRDY
+        # each TXPKTRDY sent the FIFO's 8 bytes to nobody: H_ERROR on EP1
+        check('a packet is what the FIFO held: sent, and failed (H_ERROR)',
+              (qt.readw(USB + 0x02), qt.readb(USB + 0x12) & 0x04), (2, 0x04))
         qt.writeb(USB + 0x00, 5)
         ok, again = usb_get_device_descriptor(qt)
         check('FIFO writes past the end of FIFO RAM are dropped; EP0 works',

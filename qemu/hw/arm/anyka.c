@@ -287,6 +287,7 @@ static const AkSoCConfig ak3918av100_soc = {
     .adda               = true,
     .venc_regmode       = true,
     .venc_id3           = 0x2FB246AF,
+    .usb_host           = true,
 };
 
 /*
@@ -328,6 +329,7 @@ static const AkSoCConfig ak3918av100x_soc = {
     .adda               = true,
     .venc_regmode       = true,
     .venc_id3           = 0x2FB246AF,
+    .usb_host           = true,
 };
 
 #define TYPE_AK_MACHINE MACHINE_TYPE_NAME("anyka")
@@ -1018,14 +1020,19 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
     }
     /*
      * The USB core: a MUSB host (hw/usb/hcd-musb.c behind ak-usb) where the
-     * part's interrupts are known -- the AV130's DT and the EV200's
-     * (anycloud_ak39ev330_common.dtsi, which the EV200's includes) both put
-     * usb@20200000 on 18 and its DMA on 19 -- so a -device on its bus is
-     * what ak_hcd (AV130) or akotg (EV200, plat-anyka/usb-hc.c) enumerates.
-     * The other parts keep the empty port.
+     * part's interrupts are known -- the AV100's and AV130's DTs and the
+     * EV200's (anycloud_ak39ev330_common.dtsi, which the EV200's includes)
+     * put usb@20200000 on 18 and its DMA on 19 -- so a -device on its bus
+     * is what ak_hcd (AV100, AV130) or akotg (EV200, plat-anyka/usb-hc.c)
+     * enumerates.  The other parts keep the empty port.
      */
     dev = qdev_new("ak-usb");
     qdev_prop_set_bit(dev, "host", c->usb_host);
+    /* ak_hcd's DMA streams through the second L2 controller's buffers */
+    if (c->usb_host && l2_1) {
+        object_property_set_link(OBJECT(dev), "l2", OBJECT(l2_1),
+                                 &error_fatal);
+    }
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AK_USB_BASE);
     if (c->usb_host) {
