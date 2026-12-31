@@ -105,6 +105,7 @@
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/misc/hisi-scene.h"
 #include "hw/misc/hisi-mipi-rx.h"
@@ -390,16 +391,26 @@ static void vi_update(HisiViState *s)
     qemu_set_irq(s->proc_irq, s->proc[PROC_INT / 4] != 0);
 }
 
-static int64_t vi_clock_ns(HisiViState *s, int64_t ns)
+static int64_t vi_deadline_ns(HisiViState *s, int64_t now, int64_t interval)
 {
-    if (s->media_clock) {
-        /* Match hisi-sysctl's integer nanoseconds per guest clock tick. */
-        int64_t ticks = (ns * s->media_clock + NANOSECONDS_PER_SECOND / 2) /
-                        NANOSECONDS_PER_SECOND;
+    uint32_t hz = s->media_clock;
+    uint64_t tick;
 
-        ns = ticks * MAX(1, NANOSECONDS_PER_SECOND / s->media_clock);
+    if (!hz) {
+        return now + interval;
     }
-    return ns;
+
+    /*
+     * Start from the tick SYS would latch now. Rounding a relative
+     * interval up to ns can cross an extra tick at the current phase.
+     */
+    tick = muldiv64(now, hz, NANOSECONDS_PER_SECOND);
+    tick += (interval * hz + NANOSECONDS_PER_SECOND / 2) /
+            NANOSECONDS_PER_SECOND;
+    if (tick > muldiv64(INT64_MAX, hz, NANOSECONDS_PER_SECOND)) {
+        return INT64_MAX;
+    }
+    return muldiv64_round_up(tick, NANOSECONDS_PER_SECOND, hz);
 }
 
 /*
@@ -407,15 +418,19 @@ static int64_t vi_clock_ns(HisiViState *s, int64_t ns)
  * pclk, so a driver's slow shutter or frame rate change shows), or the
  * "fps" property when the sensor does not model its timing.
  */
-static void vi_arm(HisiViState *s)
+static void vi_arm_at(HisiViState *s, int64_t now)
 {
     int64_t ns = image_sensor_frame_ns(s->sensor);
 
     if (ns < NANOSECONDS_PER_SECOND / 240 || ns > NANOSECONDS_PER_SECOND * 2) {
         ns = NANOSECONDS_PER_SECOND / MAX(s->fps, 1);
     }
-    ns = vi_clock_ns(s, ns);
-    timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + ns);
+    timer_mod(s->timer, vi_deadline_ns(s, now, ns));
+}
+
+static void vi_arm(HisiViState *s)
+{
+    vi_arm_at(s, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL));
 }
 
 static bool vi_running(HisiViState *s)
@@ -1290,6 +1305,7 @@ static void vi_frame(void *opaque)
     if (s->dv500) {
         ImageSensorExposure format;
         int64_t next = s->next_frame;
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
 
         s->next_frame = 0;
         if (!s->sensor || !image_sensor_streaming(s->sensor) ||
@@ -1300,7 +1316,7 @@ static void vi_frame(void *opaque)
             !(s->cap[V5_CAP_PORT0 / 4] & (1u << 31)) ||
             !format.raw_bits || format.raw_bits > 16 ||
             s->cap[DV500_PORT0_MASK / 4] != (UINT32_MAX << (32 - format.raw_bits))) {
-            vi_arm(s);
+            vi_arm_at(s, now);
             return;
         }
         dol = format.short_lines != 0;
@@ -1314,7 +1330,7 @@ static void vi_frame(void *opaque)
         if (next && dol) {
             timer_mod(s->timer, next);
         } else {
-            vi_arm(s);
+            vi_arm_at(s, now);
         }
         if ((!dol || next) && !hisi_mipi_rx_frame(s->rx, &format)) {
             return;
@@ -1337,10 +1353,8 @@ static void vi_frame(void *opaque)
              * B040 routes long VC0 to pipe 1 and short VC1 to pipe 0.
              * Keep the next frame anchored to the long exposure.
              */
-            int64_t delay = vi_clock_ns(s, format.short_delay_ns);
-
             s->next_frame = timer_expire_time_ns(s->timer);
-            timer_mod(s->timer, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + delay);
+            timer_mod(s->timer, vi_deadline_ns(s, now, format.short_delay_ns));
             qemu_irq_pulse(s->timestamp[1]);
             return;
         }

@@ -7,8 +7,9 @@ from pathlib import Path
 from qtest_harness import QTest
 
 RX, CAP, PROC, VPSS = 0x173c0000, 0x17400000, 0x17800000, 0x17900000
-TICK = 1_000_000_000 // 24_000_000  # QEMU Arm generic timer resolution
-FRAME = 960_000 * TICK             # 40 ms on the guest clock
+TICK = 42  # Upper bound in ns for one 24 MHz tick, rounded up
+FRAME = 40_000_000    # 25 Hz in virtual nanoseconds
+FRAME30 = 33_333_334  # 800,000 ticks at 24 MHz, rounded up to ns
 ID = 0x5a1d
 SIZE = 2160 << 16 | 3840
 WINDOW = SIZE - 0x10001
@@ -18,6 +19,17 @@ FE, BE, Y, VU = 0x44000000, 0x44010000, 0x45000000, 0x46000000
 def check(ok, what):
     if not ok:
         raise RuntimeError(what)
+
+
+def test_sys_counter(q):
+    # Three ticks per 125 ns. Check the first and third ticks and the
+    # high word after 180 seconds (the low word wraps at about 179 s).
+    for ns, ticks in ((TICK - 1, 0), (TICK, 1), (124, 2), (125, 3),
+                      (180_000_000_000, 4_320_000_000)):
+        q.cmd(f"clock_set {ns}")
+        q.writel(0x1102104c, 0xc3)
+        count = q.readl(0x11021050) | (q.readl(0x11021054) << 32)
+        check(count == ticks, f"SYS counter: expected {ticks}, got {count}")
 
 
 def transfer(q, bus=3, tx=(), rx=0, stop=True, address=0x1a):
@@ -133,10 +145,10 @@ def test(q):
     clear()
     w(VPSS + 0x10, 3)  # B040 commits the next buffers after reading VI PTS
     w(0x1102104c, 0xc3)
-    check(timestamp(0x11021050) == first + 5_000_000 // TICK, "local time snapshot")
+    check(timestamp(0x11021050) == first + 120_000, "local time snapshot")
     step(FRAME - 5_000_000)
     check(timestamp(0x11021058) == first + 960_000, "VI timestamp did not advance")
-    check(timestamp(0x11021050) == first + 5_000_000 // TICK, "local snapshot changed")
+    check(timestamp(0x11021050) == first + 120_000, "local snapshot changed")
     for base in (BE, FE):
         hist = struct.unpack("<1024I", q.read(base, 4096))
         check(sum(hist) == 3840 * 2160 // 4 and any(hist[256:]), "1024-bin AE")
@@ -164,7 +176,7 @@ def test(q):
     step()
     check(timestamp(0x11021058) == second + 4 * 960_000, "skipped periods missing in PTS")
     clear()
-    step(800_000 * TICK - 1)
+    step(FRAME30 - 1)
     check(not r(CAP + 0xf4), "early frame after VMAX change")
     check(r(VPSS + 0x3a0) == 0x401, "preceding VPSS completion")
     w(VPSS + 0x3a0, 0xffffffff)
@@ -307,14 +319,9 @@ def test_profile(q, mode):
         check(r(0x11021058) != first, f"{mode}: uncropped capture stopped")
 
 
-def test_dol2(q):
+def configure_dol2(q):
     r, w = q.readl, q.writel
-    period = 800_000 * TICK
-    delay = 49_244 * TICK  # (RHS1 - 1) * HMAX at 74.25 MHz
     short, long = 0x58000000, 0x59000000
-
-    def step(ns=period):
-        q.cmd(f"clock_step {ns}")
 
     def channel(pipe, base):
         ch = CAP + 0x10000 + pipe * 0x1000
@@ -348,6 +355,39 @@ def test_dol2(q):
     w(CAP + 0x1000, 1 << 31)
     put(q, 0x3000, 0)
     put(q, 0x3002, 0)
+    return short, long
+
+
+def test_dol2_phase(q, phase):
+    # At 41 ns the first frame used to gain a tick. At 82 ns the old
+    # first VC0 fell at 41 ns modulo 125, skewing both following events.
+    q.cmd(f"clock_set {phase}")
+    configure_dol2(q)
+    q.writel(RX + 0x1214, 20 << 16)
+    q.cmd(f"clock_step {FRAME30}")
+    start = q.readl(0x11021060)
+    q.cmd(f"clock_step {FRAME30}")
+    first = start - phase * 3 // 125
+    offset = q.readl(0x11021058) - start
+    period = q.readl(0x11021060) - start
+    check((first, offset, period) == (800_000, 49_244, 800_000),
+          f"DOL2 at {phase} ns: first={first}, offset={offset}, period={period}")
+
+
+def test_dol2(q):
+    r, w = q.readl, q.writel
+    short, long = configure_dol2(q)
+    period = 800_000
+    delay = 49_244  # (RHS1 - 1) * HMAX at 74.25 MHz, in 24 MHz ticks
+    tick = 0
+
+    def step(ticks=period, *, early=False):
+        nonlocal tick
+        tick += ticks
+        # Three counter ticks per 125 ns. Round only the absolute deadline.
+        ns = (tick * 125 + 2) // 3
+        q.cmd(f"clock_set {ns - 1 if early else ns}")
+
     w(RX + 0x1254, SIZE)
     check(not r(RX + 0x1254), "writable size counter")
     for reg, bad, good in ((0x3024, 2, 0), (0x3030, 1, 0),
@@ -364,9 +404,9 @@ def test_dol2(q):
     w(RX + 0x1214, 20 << 16)
     step(period - delay)
     start = r(0x11021060)
-    step(delay - 1)
+    step(delay, early=True)
     check(start and not r(0x11021058), "early short exposure")
-    step(1)
+    q.cmd("clock_step 1")
     check(r(RX + 0x1250) == r(RX + 0x1254) == SIZE, "DOL2 VC dimensions")
     check(r(0x11021058) - start == 49_244, "DOL2 PTS offset")
     check(r(CAP + 0x100f0) == r(CAP + 0x110f0) == 3, "duplicate WCH start")
@@ -427,13 +467,19 @@ def test_dol2(q):
                        (0xf8, 0x11e01), (0, 0x80600000)):
         w(VPSS + off, value)
 
+    # The wait for VPSS is part of the frame period. Adding it to every
+    # period eventually crosses the next VC0 deadline with VPSS still busy.
+    elapsed = 0
+
     def picture(enable):
+        nonlocal elapsed
         w(PROC + 0x20, 1 << 12 if enable else 0)
-        step(period - delay)
+        step(period - delay - elapsed)
         step(delay)
         for reg in (0x100f0, 0x110f0, 0x200f0):
             w(CAP + reg, 0xffffffff)
-        step(period // 4)
+        elapsed = period // 4
+        step(elapsed)
         check(r(VPSS + 0x3a0) == 0x401, "VPSS did not deliver the pair")
         w(VPSS + 0x3a0, 0xffffffff)
         w(VPSS + 0x10, 3)
@@ -472,7 +518,7 @@ def test_dol2(q):
     w(CAP + 0x10094, base)
     w(CAP + 0x100a0, 5888)
     w(base + 5760, 0xaabbccdd)
-    step(period - delay)
+    step(period - delay - elapsed)
     step(delay)
     check(q.read(base, 5760) == raw[0] and r(base + 5760) == 0xaabbccdd and
           r(base + 5888) == r(short + 5760), "WCH pitch or base ignored")
@@ -504,7 +550,7 @@ def test_dol2(q):
     put(q, 0x3060, 26, 1, 0)  # RHS1 = 282
     put(q, 0x3054, 26, 0, 0)
     step(period)
-    step(49_956 * TICK)
+    step(49_956)
     check(r(0x11021058) - r(0x11021060) == 49_956, "fixed VC1 offset")
     w(CAP + 0x110f0, 0xffffffff)
 
@@ -534,6 +580,7 @@ def main():
     q = QTest(args.qemu, "hi3519dv500,sensor=none")
     try:
         check(transfer(q) is None, "sensor=none acknowledged a probe")
+        test_sys_counter(q)
     finally:
         q.close()
     q = QTest(args.qemu, "hi3519dv500,sensor=imx585")
@@ -552,6 +599,13 @@ def main():
         test_dol2(q)
     finally:
         q.close()
+    for phase in (41, 82):
+        q = QTest(args.qemu, "hi3519dv500,sensor=imx585", ["-m", "1G"])
+        try:
+            test_dol2_phase(q, phase)
+        finally:
+            q.close()
+    print("PASS: DOL2 frame and short exposure timing at a fractional tick")
     print("PASS: DOL2 VC0/VC1, paired RAW12, PTS, WCH IRQs and WDR fusion/bypass")
     for mode in ("fast", "hdr12", "hdr16", "raw10", "raw10-fast",
                  "crop", "bin", "crop60", "bin60"):

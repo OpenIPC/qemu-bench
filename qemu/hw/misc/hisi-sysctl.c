@@ -18,6 +18,7 @@
 #include "migration/vmstate.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "system/runstate.h"
 #include "qapi/visitor.h"
 
@@ -148,13 +149,9 @@ static void hisi_sysctl_update_timer_clk(HisiSysctlState *s)
 
 static void sysctl_latch_counter(HisiSysctlState *s, unsigned reg)
 {
-    /*
-     * Match target/arm/cpu.c:gt_cntfrq_period_ns. TCG uses whole ns per
-     * tick (41 at 24 MHz). B040 compares SYS_GET_SCT with sched_clock,
-     * so using an exact rational here causes spurious VEDU resets.
-     */
-    uint32_t period = MAX(1, NANOSECONDS_PER_SECOND / s->media_clock);
-    uint64_t count = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / period;
+    /* B040 compares this timestamp with the Arm system counter. */
+    uint64_t count = muldiv64(qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL),
+                              s->media_clock, NANOSECONDS_PER_SECOND);
 
     s->regs[reg / 4] = count;
     s->regs[reg / 4 + 1] = count >> 32;

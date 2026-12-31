@@ -35,8 +35,12 @@ python3 qemu/tests/test-hisi-dv500-camera.py
 ```
 
 QTest checks the frame deadline at 960,000 guest counter ticks (40 ms at
-24 MHz) and the VMAX change to 800,000 ticks (30 Hz). VI and SYS use the
-same integer nanoseconds per tick as QEMU's ARM generic timer.
+24 MHz) and the VMAX change to 800,000 ticks (30 Hz). On Hi3519DV500
+the Arm generic timer and SYS count three ticks per 125 ns. Timer and
+VI deadlines round up to the first whole nanosecond at which the tick
+is due. VI adds the frame period and short exposure offset to the
+same latched counter value before rounding each absolute deadline.
+Firmware must advertise the same 24 MHz rate in CNTFRQ.
 
 At 1920 × 1080 the IMX585 sends optical-black lines as CSI-2 data
 type `0x37`. With `OT_MIPI_SET_EXT_DATA_TYPE` accepting them as RAW12,
