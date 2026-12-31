@@ -39,7 +39,7 @@
  * data[cmd >> 16]} is a call.  media_process.ko opens "v_score" and
  * "v_venc" (its softcore) and calls four commands on them: 0x0004430A the
  * version (0x091C70B3 back in data[0]), 0x017C4305 a VEU CTU table
- * (0x01A04305 on FT-C203, its settings longer),
+ * (0x01A04305 on FT-C203, its settings longer, 0x01804305 on FH8852V201),
  * 0x00A04302 a BGM confidence map, 0x00304301 a macroblock resize.
  * FT-C203's enc.ko also registers and unregisters the encoder's interrupt
  * lines with the ARC (0x00144307 / 0x00144308, five words each) and hands
@@ -458,30 +458,34 @@ static int32_t xb_bgm_confid(const uint8_t *d)
  */
 enum { XB_CTU_TABLE = 37, XB_CTU_CONF = 41, XB_CTU_PREV = 45,
        XB_CTU_USE = 58, XB_CTU_WORDS = 95 };
+/* FH8852V201's 0x01804305, 96 words: the same, these five and one later */
+enum { XB_CTU_V201_BUFS = 5, XB_CTU_V201_USE = 59, XB_CTU_V201_WORDS = 96 };
 #define XB_CTU_REC      176
 #define XB_CTU_MARK     0x50515754u     /* "TWQP" */
 
-static void xb_smart_ctu(const uint8_t *d)
+static void xb_smart_ctu(const uint8_t *d, int bufs, int use_word)
 {
+    const uint8_t *table = d + 4 * (XB_CTU_TABLE + bufs);
+    const uint8_t *cmap = d + 4 * (XB_CTU_CONF + bufs);
+    const uint8_t *pmap = d + 4 * (XB_CTU_PREV + bufs);
     const uint32_t w = ldl_le_p(d), h = ldl_le_p(d + 4);
     const int qp = ldl_le_p(d + 12) & 0x3F;
     const int delta = ldl_le_p(d + 16), max = ldl_le_p(d + 80);
     /* without both maps there is nothing to call background */
-    const bool use = (ldl_le_p(d + 4 * XB_CTU_USE) & 1) &&
-                     ldl_le_p(d + 4 * XB_CTU_CONF) &&
-                     ldl_le_p(d + 4 * XB_CTU_PREV);
-    const hwaddr tab = (uint32_t)ldl_le_p(d + 4 * XB_CTU_TABLE);
-    const hwaddr conf = (uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF);
-    const hwaddr prev = (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV);
+    const bool use = (ldl_le_p(d + 4 * use_word) & 1) &&
+                     ldl_le_p(cmap) && ldl_le_p(pmap);
+    const hwaddr tab = (uint32_t)ldl_le_p(table);
+    const hwaddr conf = (uint32_t)ldl_le_p(cmap);
+    const hwaddr prev = (uint32_t)ldl_le_p(pmap);
     const int mbw = (w + 15) / 16, mbh = (h + 15) / 16;
     const int cw = (w + 63) / 64, ch = (h + 63) / 64;
     const int bkg = qp >= max ? qp : MIN(qp + delta, max);
     g_autofree uint8_t *cur = NULL, *old = NULL, *rec = NULL;
     int cx, cy, k;
 
-    const uint32_t tab_size = ldl_le_p(d + 4 * XB_CTU_TABLE + 8);
-    const uint32_t map_size = MIN((uint32_t)ldl_le_p(d + 4 * XB_CTU_CONF + 8),
-                                  (uint32_t)ldl_le_p(d + 4 * XB_CTU_PREV + 8));
+    const uint32_t tab_size = ldl_le_p(table + 8);
+    const uint32_t map_size = MIN((uint32_t)ldl_le_p(cmap + 8),
+                                  (uint32_t)ldl_le_p(pmap + 8));
     bool bkg_ok = use;
 
     if (!tab || w < 16 || h < 16 || w > 8192 || h > 8192) {
@@ -581,9 +585,16 @@ static void xb_vbus(FhXbusState *s, uint8_t queue, uint32_t seq,
             break;
         case 0x017C4305:
             if (len >= 12 + 4 * XB_CTU_WORDS) {
-                xb_smart_ctu(pl + 12);
+                xb_smart_ctu(pl + 12, 0, XB_CTU_USE);
             }
-            /* fall through */
+            hevc_cb = true;
+            break;
+        case 0x01804305:
+            if (len >= 12 + 4 * XB_CTU_V201_WORDS) {
+                xb_smart_ctu(pl + 12, XB_CTU_V201_BUFS, XB_CTU_V201_USE);
+            }
+            hevc_cb = true;
+            break;
         case 0x01A04305:
             /*
              * A VEU CTU table, FT-C203's (hhe_kickoff_and_set_ctu_info(),

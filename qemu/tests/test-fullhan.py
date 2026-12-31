@@ -634,6 +634,23 @@ def test_v200_media(qt):
     check('CTU table answered, then HEVC_CB', str([t for t, _, _ in r]),
           str([0x2B, 0x2A]))
     check('HEVC_CB', r[1][2][:8], b'HEVC_CB\0')
+    # FH8852V201's: 96 words, the buffers five words later, "use the maps"
+    # one.  A 64x64 picture, its left half still in both of them
+    TAB, CONF, PREV = 0xA1300000, 0xA1301000, 0xA1302000
+    for a in (CONF, PREV):
+        qt.write(a, bytes([1, 1, 7, 7]) * 4)
+    w = [0] * 96
+    w[0], w[1], w[3], w[4], w[20] = 64, 64, 30, 8, 38
+    w[42], w[44], w[46], w[48], w[50], w[52] = TAB, 176, CONF, 16, PREV, 16
+    w[59] = 1
+    xb_send(qt, 0x10000000, 9,
+            struct.pack('<III', ch, 4, 0x01804305) + struct.pack('<96I', *w))
+    qt.step(100000)
+    r = xb_recv(qt)
+    check('FH8852V201\'s CTU table answered, then HEVC_CB',
+          str([t for t, _, _ in r]), str([0x2B, 0x2A]))
+    check('its QP deltas: 8 on what is still', qt.read(TAB, 16),
+          bytes([8, 8, 0, 0]) * 4)
     # FT-C203's enc.ko: ft_veu_register_interrupt(), 32 bytes, five
     # interrupt numbers from the media base 0x20; it wants status >= 0 and
     # keeps the words that come back (+0x0C) for the unregister
@@ -1501,6 +1518,7 @@ def test_fh8626v200(qemu, tmp):
               lum[1] > lum[0] + 10, True)
         vu = []
         for r in (0x200, 0x400):
+            qt.writel(ISPP + 0x28, 2 << 3 | 2 << 1)     # BGGR
             qt.writel(ISPP + 0x570, 0x200 << 16 | 0x200)
             qt.writel(ISPP + 0x574, r << 16 | 0x200)
             for _ in range(2):
@@ -1647,12 +1665,16 @@ def test_ftc203_window(qemu):
         check('the JPEG\'s block, on for another window, says nothing',
               qt.readl(LOOPJPG + 0x14), 0)
         glb = struct.unpack('<4096I', qt.read(STAT, 0x4000))
-        check('global statistics at ISPP+0x4EC: 256 windows of R, Gr, Gb, '
-              'B, a count of 256 each',
+        check('global statistics at ISPP+0x4EC: 256 windows of each Bayer '
+              'site, a count of 256 each',
               all(glb[i] == 256 for i in range(1, 4096, 4)), True)
         check('sums lit (the vendor AE sees the scene)',
               all(glb[i] == glb[i + 1] * glb[i + 2] and glb[i + 2] > 0
                   for i in range(0, 4096, 4)), True)
+        check('of 10-bit samples', max(glb[2::4]) <= 1023, True)
+        check('the two greens in the middle planes (RGGB)',
+              glb[1024:2048] == glb[2048:3072] and
+              glb[:1024] != glb[1024:2048], True)
         check('channel 1 painted in DDR', qt.read(Y1 + W * 4, 16) != bytes(16),
               True)
         check('the loop window\'s DDR untouched',
@@ -1723,15 +1745,18 @@ class Bits:
         return self.v.to_bytes(self.n // 8, 'big')
 
 
-def test_veu_scaling_lists(qemu, where='sps'):
+def test_veu_scaling_lists(qemu, where='sps', soc='fh8852v200'):
     """The parameter sets FT-C203's enc.ko writes (OpenIPC/qemu-bench#427)
     are High profile with seq_scaling_matrix_present_flag and every list
     absent: the default matrices of fall-back rule A, which a decoder
     dequantises with (6 for an intra DC, not 16).  The VEU codes to them:
     a flat picture decodes at its own level, an intra one and a P one.
     where='pps': the lists in the PPS alone, all absent -- rule A again,
-    as no SPS lists are there to fall back to."""
-    print('fh-v200-veu: H.264 with the default scaling lists (%s)' % where)
+    as no SPS lists are there to fall back to.  On FT-C203's die the job
+    also says what the NAL is (F+0x2F4), for the driver to write its start
+    code and header from."""
+    print('fh-v200-veu: H.264 with the default scaling lists (%s, %s)' %
+          (where, soc))
     ffmpeg = shutil.which('ffmpeg')
     if not ffmpeg:
         print('  SKIP: no ffmpeg')
@@ -1783,7 +1808,8 @@ def test_veu_scaling_lists(qemu, where='sps'):
         pps.se(0)                           # second_chroma_qp_index_offset
     hdr = b'\0\0\0\1\x67' + sps.rbsp() + b'\0\0\0\1\x68' + pps.rbsp()
     hdr += bytes(-len(hdr) % 16)
-    qt = QTest(qemu, 'fh8852v200')
+    ft = soc != 'fh8852v200'
+    qt = QTest(qemu, soc)
     tmp = tempfile.mkdtemp()
     try:
         qt.writel(VEU + 0x18, 0xFFFFFFFF)
@@ -1812,8 +1838,13 @@ def test_veu_scaling_lists(qemu, where='sps'):
             done = qt.readl(VEU + 0x00) & 1
             qt.writel(VEU + 0x00, 0xFFFFFFFF)
             check('%s: done, no overflow' % ('IDR' if idr else 'P'),
-                  (done, qt.readl(F + 0x264)), (1, 0))
+                  (done, qt.readl(F + 0x264)), (0 if ft else 1, 0))
             off, size = struct.unpack('<II', qt.read(NALT, 8))
+            nh = qt.read(BASE + off, 5)[4]
+            check('F+0x2F4: %s' % ('the NAL\'s type and nal_ref_idc' if ft
+                                   else 'left alone'), qt.readl(F + 0x2F4),
+                  (nh & 0x1F) | (nh >> 5 & 3) << 8 if ft else 0)
+            check('an IDR or a P slice', nh & 0x1F, 5 if idr else 1)
             stream += qt.read(BASE + off, size)
         path = os.path.join(tmp, 'veu.h264')
         with open(path, 'wb') as f:
@@ -3306,6 +3337,7 @@ def main():
     test_ftc203_window(args.qemu)
     test_veu_scaling_lists(args.qemu)
     test_veu_scaling_lists(args.qemu, 'pps')
+    test_veu_scaling_lists(args.qemu, soc='fh8852v201')
     test_fh8626v200(args.qemu, tmp)
     test_sd_late_cmd_done(args.qemu)
     test_fh8626(args.qemu, path)

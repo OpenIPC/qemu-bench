@@ -25,7 +25,9 @@
  *   - the result: after the parameter sets, each NAL a 16-byte prefix
  *     ending in its start code and header, then the payload, padded to 16;
  *     F+0x260 the units written, F+0x27C the padding, F+0x290 the NAL count,
- *     F+0x291 the QP, F+0x264 non-zero on overflow; the NAL table at
+ *     F+0x291 the QP, F+0x264 non-zero on overflow, on FT-C203's die
+ *     F+0x2F4 the NAL's type ([7:0]) and H.264's nal_ref_idc ([15:8]), from
+ *     which its driver writes the prefix again; the NAL table at
  *     0xE70C7B00, {offset of the start code from the base, size}.
  * The slices are coded by hantro-h264.c / hevc-enc.c with slice headers for
  * the parameter sets the driver wrote, which only come with an IDR: they,
@@ -475,6 +477,12 @@ static void veu_job(void *opaque)
     F[0x291] = qp;
     stl_le_p(F + 0x294, 1000000);
     stl_le_p(F + 0x2EC, 0);
+    if (s->done_via_arc) {
+        const uint8_t nh = out[lead - (h265 ? 2 : 1)];
+
+        stl_le_p(F + 0x2F4, h265 ? extract32(nh, 1, 6) :
+                 extract32(nh, 0, 5) | extract32(nh, 5, 2) << 8);
+    }
     /* the start code's offset from the base: 11 (H.264) / 10 (H.265) in */
     stl_le_p(tab, P - base + (h265 ? 10 : 11));
     stl_le_p(tab + 4, (h265 ? 6 : 5) + payload);

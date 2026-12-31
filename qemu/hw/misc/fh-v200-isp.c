@@ -124,12 +124,13 @@
  *     or not bit 1 is enabled.
  *   - The frame is lit as the sensor ("sensor" link) exposed it: white's
  *     level is rows x gain x the scene's light, through the white balance
- *     at ISPP+0x570 ([15:0] B, [31:16] G) and +0x574 ([15:0] G, [31:16]
- *     R), 0x200 = 1.0, all as they were at the frame's start (the
- *     exposure the sensor latched then).  The driver's AE and AWB run on
- *     the NV12 itself, so they close the loop on the scene; the vendor
- *     AE (FT-C203's) on the global statistics written to ISPP+0x4EC at
- *     the frame's end.  The frame clock is the sensor's.
+ *     at ISPP+0x570 and +0x574, 16 bits a site of the Bayer square (for
+ *     BGGR B, G, G, R from +0x570 bit 0), 0x200 = 1.0, all as they were at
+ *     the frame's start (the exposure the sensor latched then).  The
+ *     driver's AE and AWB run on the NV12 itself, so they close the loop
+ *     on the scene; the vendor AE (FT-C203's) on the global statistics
+ *     written to ISPP+0x4EC at the frame's end.  The frame clock is the
+ *     sensor's.
  *
  * "trace" prints every guest write to stderr with the virtual time, which is
  * how a driver whose sources are not to hand shows the order it programs the
@@ -172,8 +173,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(FhV200IspState, FH_V200_ISP)
 #define P_FT_CTRL       0x100       /* FT-C203: the control word, 0 paused */
 #define P_WIN_VPU       0x030       /* window: bit 20 + c channel c on */
 #define P_WIN_CHN       0xF00       /* window: channel 0's block */
-#define P_WB_BG         0x570       /* window: WB [15:0] B, [31:16] G */
-#define P_WB_GR         0x574       /* window: WB [15:0] G, [31:16] R */
+#define P_WIN_BAYER     0x028       /* window: [4:3] the Bayer format */
+#define P_WB_BG         0x570       /* window: WB of sites 0 and 1 */
+#define P_WB_GR         0x574       /* window: WB of sites 2 and 3 */
 #define P_WIN_Y         0x1350
 #define P_WIN_C         0x1354
 #define P_WIN_STRIDE    0x1358      /* Y [15:0], C [31:16] */
@@ -458,12 +460,25 @@ static void isp_window_start(FhV200IspState *s)
 static void isp_window_stats(FhV200IspState *s, double level,
                              const double tint[3]);
 
+/* the 2 x 2 site of R, Gr, Gb and B, by the Bayer format in ISPP+0x28 */
+static const uint8_t *isp_window_sites(FhV200IspState *s)
+{
+    static const uint8_t site[4][4] = {
+        { 0, 1, 2, 3 }, { 1, 0, 3, 2 }, { 3, 2, 1, 0 }, { 2, 3, 0, 1 },
+    };
+
+    return site[extract32(s->ispp[P_WIN_BAYER / 4], 3, 2)];
+}
+
 static void isp_window_look(FhV200IspState *s)
 {
     double tint[3] = { s->look_r / 1000.0, 1.0, s->look_b / 1000.0 };
-    double g[3] = { extract32(s->look_gr, 16, 16),
-                    extract32(s->look_bg, 16, 16),
-                    extract32(s->look_bg, 0, 16) };
+    const uint8_t *site = isp_window_sites(s);
+    const uint32_t wb[4] = { extract32(s->look_bg, 0, 16),
+                             extract32(s->look_bg, 16, 16),
+                             extract32(s->look_gr, 0, 16),
+                             extract32(s->look_gr, 16, 16) };
+    double g[3] = { wb[site[0]], wb[site[1]], wb[site[3]] };
     double level = 32768;
     int c;
 
@@ -481,20 +496,25 @@ static void isp_window_look(FhV200IspState *s)
 /*
  * window: the global statistics, DMAed at the frame's end to the address
  * in ISPP+0x4EC (FT-C203's ispp_set_stat_addr(): +0x2030 into each
- * 0x60C8-byte stat buffer): 16 x 16 windows of R, Gr, Gb, B, each {sum,
- * cnt, max, min} (the SDK's GLOBE_STAT), raw 12-bit before the white
- * balance, measured on the scene at the exposure the frame is lit with.
+ * 0x60C8-byte stat buffer): a plane of 0x1000 bytes for each site of the
+ * 2 x 2 Bayer square, 16 x 16 windows of {sum, cnt, max, min} each (the
+ * vendor's isp_core_get_globe_stat() makes the SDK's GLOBE_STAT of them),
+ * raw 10-bit before the white balance, as measured on an FH8626V200
+ * (OpenIPC/openfullhan#14); here on the scene at the exposure the frame is
+ * lit with.
  * The vendor AE runs on these; with nothing there it saw black and
  * opened up to the slowest shutter it has.
  */
 #define P_GLB_ADDR      0x4EC
 #define GLB_N           16
 #define GLB_CNT         256     /* pixels of a channel in a window */
+#define GLB_PLANE       0x1000
 
 static void isp_window_stats(FhV200IspState *s, double level,
                              const double tint[3])
 {
     const uint32_t a = s->ispp[P_GLB_ADDR / 4];
+    const uint8_t *site = isp_window_sites(s);
     const float *refl;
     uint32_t *out;
     int i, c;
@@ -510,8 +530,8 @@ static void isp_window_stats(FhV200IspState *s, double level,
             const int k = c == 0 ? 0 : c == 3 ? 2 : 1;     /* R, G, G, B */
             /* before the white balance: the raw Bayer channel */
             double v = refl[i * 3 + k] * tint[k] * level / 16;
-            uint32_t raw = (uint32_t)MIN(MAX(v, 0), 4095);
-            uint32_t *w = &out[i * 16 + c * 4];
+            uint32_t raw = (uint32_t)MIN(MAX(v, 0), 4095) >> 2;
+            uint32_t *w = &out[site[c] * GLB_PLANE / 4 + i * 4];
 
             w[0] = cpu_to_le32(raw * GLB_CNT);
             w[1] = cpu_to_le32(GLB_CNT);

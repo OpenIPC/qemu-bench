@@ -1098,7 +1098,8 @@ address):
    (`vpu_send_loopbuf2veu`), and `enc.ko`'s `hhe_encode_frame` stages its
    job (0x00804306) and asks the ARC for the frame's CTU table
    (0x01A04305, 0x1A0 bytes of picture and ROI settings, the per-frame
-   kick). The ARC answers with "HEVC_CB", as `media_process_no_sc.ko`'s
+   kick; FH8852V201's is 0x01804305, 96 words, with the CTU table and the
+   confidence maps five words later than in 0x017C4305). The ARC answers with "HEVC_CB", as `media_process_no_sc.ko`'s
    `softcore_gen_hhe_ctu_info()` ends in `ft_hevc_callback()`, and the ARM
    rings the VEU through the PMU as above.
 4. The VEU reads the window (F+0x174 / +0x178 = 0xA0000000 / 0xA01FE000,
@@ -1112,13 +1113,17 @@ without error, the twin's frame number rising along the top.
 
 The vendor AE runs on the ISP's global statistics, which the hardware
 DMAs at every frame end to the address in ISPP+0x4EC (`ispp_set_stat_addr()`
-points it 0x2030 into each 0x60C8-byte stat buffer): 16 x 16 windows of R,
-Gr, Gb and B, each {sum, cnt, max, min}, raw 12-bit before the white
-balance (the SDK's `GLOBE_STAT`). With nothing written there it read
-black and opened up to 7180 lines at 1x gain, and the picture clipped
-(mean luma about 220). The window now writes them from the scene at the
-exposure the frame is lit with, and the AE settles (mean luma about 64 on
-the default scene).
+points it 0x2030 into each 0x60C8-byte stat buffer): four planes of 0x1000
+bytes, one for each site of the 2 x 2 Bayer square (its format is in
+ISPP+0x28), of 16 x 16 windows of {sum, cnt, max, min}, raw 10-bit before
+the white balance. The vendor's library makes the SDK's `GLOBE_STAT` of
+them; the 10 bits are as measured on an FH8626V200
+(OpenIPC/openfullhan#14). With nothing written there it read black and
+opened up to 7180 lines at 1x gain, and the picture clipped (mean luma
+about 220). The window writes them from the scene at the exposure the frame
+is lit with, and the AE settles: on `fh8852v201` the stock application of
+report r-nsnsfacf at a mean luma of about 102, where 12-bit values had it at
+66.
 
 Its parameter sets ask for the default scaling matrices: the SPS has
 `seq_scaling_matrix_present_flag` with every list absent (fall-back rule A,
