@@ -15,6 +15,9 @@ OBJECT_DECLARE_SIMPLE_TYPE(Imx585State, IMX585)
 
 #define BASE 0x3000
 #define REG_COUNT 0x3000
+#define WDMODE 0x301a
+#define FDG_SEL0 0x3030
+#define IMX585_HCG_STEPS 51 /* 15.3 dB at 0.3 dB per step */
 #define REG(s, a) ((s)->regs[(a) - BASE])
 
 struct Imx585State {
@@ -48,7 +51,7 @@ static bool imx585_streaming(Object *obj)
         REG(s, 0x3014) != 1 || REG(s, 0x3040) != 3 || vmax < 2250) {
         return false;
     }
-    if (REG(s, 0x301a) == 1) {
+    if (REG(s, WDMODE) == 1) {
         unsigned rhs = rows(s, 0x3060);
         unsigned shr0 = rows(s, 0x3050);
         unsigned shr1 = rows(s, 0x3054);
@@ -57,23 +60,23 @@ static bool imx585_streaming(Object *obj)
         return link == 2 && hmax == 550 && vmax == 4500 && raw12 &&
                REG(s, 0x3018) == 0x10 && !REG(s, 0x301b) &&
                !REG(s, 0x301c) && REG(s, 0x301e) == 1 &&
-               !REG(s, 0x3024) && !REG(s, 0x3030) &&
+               !REG(s, 0x3024) && !REG(s, FDG_SEL0) &&
                !REG(s, 0x3069) && !REG(s, 0x36ef) &&
                rhs % 4 == 2 && shr1 % 4 == 2 && shr1 < rhs &&
                rhs < shr0 && shr0 < vmax && !(shr0 % 4);
     }
-    if (REG(s, 0x301a) == 0x10) {
+    if (REG(s, WDMODE) == 0x10) {
         /*
          * COMBI_EN combines the two gains onto VC0 in both modes.
          * Only the RAW12 profile also enables compression (CCMP_EN).
          */
         return link == 2 && hmax == 550 && vmax >= 4500 && !(vmax % 4) &&
-               REG(s, 0x3022) == 2 && !REG(s, 0x3030) &&
+               REG(s, 0x3022) == 2 && !REG(s, FDG_SEL0) &&
                REG(s, 0x3024) == 2 &&
                ((raw12 && REG(s, 0x36ef) == 1) ||
                 (REG(s, 0x3023) == 3 && !REG(s, 0x36ef)));
     }
-    if (REG(s, 0x301a) || REG(s, 0x3024) || REG(s, 0x36ef)) {
+    if (REG(s, WDMODE) || REG(s, 0x3024) || REG(s, 0x36ef)) {
         return false;
     }
     if (link == 3) {
@@ -113,7 +116,7 @@ static void imx585_exposure(Object *obj, ImageSensorExposure *e)
     e->ob_lines = crop ? 20 / divisor : 0;
     e->vts = rows(s, 0x3028);
     e->lines = e->vts > shr ? e->vts - shr : 1;
-    if (REG(s, 0x301a) == 1) {
+    if (REG(s, WDMODE) == 1) {
         unsigned rhs = rows(s, 0x3060);
         unsigned shr1 = rows(s, 0x3054);
 
@@ -121,6 +124,13 @@ static void imx585_exposure(Object *obj, ImageSensorExposure *e)
             e->short_lines = rhs - shr1;
             e->short_delay_ns = imx585_rows_ns(s, rhs - 1);
         }
+    }
+    /*
+     * WDMODE 0 is linear. FDG_SEL0 adds conversion gain after the
+     * register limit (measured on SIP-K585K5 in OpenIPC/openhisilicon#343).
+     */
+    if (REG(s, WDMODE) == 0 && (REG(s, FDG_SEL0) & 1)) {
+        gain += IMX585_HCG_STEPS;
     }
     e->gain = lrint(1024 * pow(10, gain * 0.3 / 20));
 }
