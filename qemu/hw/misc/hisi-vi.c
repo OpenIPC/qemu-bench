@@ -105,6 +105,7 @@
 #include "hw/qdev-properties.h"
 #include "qemu/log.h"
 #include "qemu/timer.h"
+#include "qemu/host-utils.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/misc/hisi-scene.h"
 #include "hw/misc/hisi-mipi-rx.h"
@@ -393,11 +394,11 @@ static void vi_update(HisiViState *s)
 static int64_t vi_clock_ns(HisiViState *s, int64_t ns)
 {
     if (s->media_clock) {
-        /* Match hisi-sysctl's integer nanoseconds per guest clock tick. */
+        /* Round the sensor interval to ticks, then to the first ns due. */
         int64_t ticks = (ns * s->media_clock + NANOSECONDS_PER_SECOND / 2) /
                         NANOSECONDS_PER_SECOND;
 
-        ns = ticks * MAX(1, NANOSECONDS_PER_SECOND / s->media_clock);
+        ns = muldiv64_round_up(ticks, NANOSECONDS_PER_SECOND, s->media_clock);
     }
     return ns;
 }

@@ -6876,6 +6876,10 @@ static void hisilicon_common_init(MachineState *machine,
                                         c->psci_conduit, &error_fatal);
             }
         }
+        if (c == &hi3519dv500_soc) {
+            /* Keep the architectural counter in step with the 24 MHz SYS clock. */
+            ARM_CPU(cpuobj[n])->gt_exact_period = true;
+        }
         if (c->arch_timer_freq) {
             object_property_set_uint(cpuobj[n], "cntfrq", c->arch_timer_freq,
                                      &error_fatal);

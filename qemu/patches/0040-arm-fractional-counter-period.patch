@@ -1,0 +1,101 @@
+target/arm: allow boards to use a fractional generic timer period in TCG
+
+A 24 MHz system counter advances every 41 2/3 ns. Using a 41 ns scale
+makes it run 1.626% fast. Let boards with an explicit sub-GHz clock opt
+in to integer conversion of absolute times. Keep the existing QEMUTimer
+scale for other machines and use nanosecond deadlines for opted-in CPUs.
+The counter frequency is the input clock, independent of CNTFRQ writes.
+
+---
+diff --git a/target/arm/cpu.h b/target/arm/cpu.h
+index d5e14b5..5925776 100644
+--- a/target/arm/cpu.h
++++ b/target/arm/cpu.h
+@@ -1163,6 +1163,8 @@ struct ArchCPU {
+
+     /* Generic timer counter frequency, in Hz */
+     uint64_t gt_cntfrq_hz;
++    /* Board opt-in for TCG clocks with a fractional nanosecond period. */
++    bool gt_exact_period;
+ };
+
+ typedef struct ARMCPUInfo {
+diff --git a/target/arm/helper.c b/target/arm/helper.c
+index 524ce69..d8c8f4d 100644
+--- a/target/arm/helper.c
++++ b/target/arm/helper.c
+@@ -16,6 +16,7 @@
+ #include "exec/mmap-lock.h"
+ #include "qemu/main-loop.h"
+ #include "qemu/timer.h"
++#include "qemu/host-utils.h"
+ #include "qemu/bitops.h"
+ #include "qemu/qemu-print.h"
+ #include "exec/cputlb.h"
+@@ -1357,8 +1358,27 @@ static CPAccessResult gt_sel2timer_access(CPUARMState *env,
+ uint64_t gt_get_countervalue(CPUARMState *env)
+ {
+     ARMCPU *cpu = env_archcpu(env);
++    uint64_t ns = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+-    return qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) / gt_cntfrq_period_ns(cpu);
++    if (cpu->gt_exact_period) {
++        return muldiv64(ns, cpu->gt_cntfrq_hz, NANOSECONDS_PER_SECOND);
++    }
++    return ns / gt_cntfrq_period_ns(cpu);
++}
++
++/*
++ * First virtual nanosecond at which the counter reaches tick. Round up
++ * so that rearming from the callback cannot schedule the same deadline.
++ * Saturate before multiplying: a disabled transition can be UINT64_MAX.
++ */
++int64_t gt_tick_to_ns(ARMCPU *cpu, uint64_t tick)
++{
++    uint32_t hz = cpu->gt_cntfrq_hz;
++
++    if (tick > muldiv64(INT64_MAX, hz, NANOSECONDS_PER_SECOND)) {
++        return INT64_MAX;
++    }
++    return muldiv64_round_up(tick, NANOSECONDS_PER_SECOND, hz);
+ }
+
+ static void gt_update_irq(ARMCPU *cpu, int timeridx)
+@@ -1528,7 +1548,9 @@ static void gt_recalc_timer(ARMCPU *cpu, int timeridx)
+          * set the timer for as far in the future as possible. When the
+          * timer expires we will reset the timer for any remaining period.
+          */
+-        if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
++        if (cpu->gt_exact_period) {
++            timer_mod_ns(cpu->gt_timer[timeridx], gt_tick_to_ns(cpu, nexttick));
++        } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+             timer_mod_ns(cpu->gt_timer[timeridx], INT64_MAX);
+         } else {
+             timer_mod(cpu->gt_timer[timeridx], nexttick);
+diff --git a/target/arm/internals.h b/target/arm/internals.h
+index 7567794..97f3dd8 100644
+--- a/target/arm/internals.h
++++ b/target/arm/internals.h
+@@ -1879,6 +1879,7 @@ int delete_hw_watchpoint(vaddr addr, vaddr len, int type);
+
+ /* Return the current value of the system counter in ticks */
+ uint64_t gt_get_countervalue(CPUARMState *env);
++int64_t gt_tick_to_ns(ARMCPU *cpu, uint64_t tick);
+ /*
+  * Return the currently applicable offset between the system counter
+  * and the counter for the specified timer, as used for direct register
+diff --git a/target/arm/tcg/op_helper.c b/target/arm/tcg/op_helper.c
+index dfb247a..178a227 100644
+--- a/target/arm/tcg/op_helper.c
++++ b/target/arm/tcg/op_helper.c
+@@ -459,7 +459,9 @@ void HELPER(wfit)(CPUARMState *env, uint64_t timeout)
+     if (uadd64_overflow(timeout, offset, &nexttick)) {
+         nexttick = UINT64_MAX;
+     }
+-    if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
++    if (cpu->gt_exact_period) {
++        timer_mod_ns(cpu->wfxt_timer, gt_tick_to_ns(cpu, nexttick));
++    } else if (nexttick > INT64_MAX / gt_cntfrq_period_ns(cpu)) {
+         /*
+          * If the timeout is too long for the signed 64-bit range
+          * of a QEMUTimer, let it expire early.
