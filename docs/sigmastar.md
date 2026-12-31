@@ -1306,6 +1306,17 @@ ROM). A synthetic ROM does the same: it repeats the ROM's own register writes
 jumps to the IPL QEMU has placed in IMI. `-bios rom.bin` runs a real ROM dump
 instead, which loads the IPL itself through the DID strap, the FSP and BDMA.
 
+The synthetic ROM knows the flash only. **A machine with a card and neither
+`flash-file=`, `-kernel` nor `-bios` runs nothing**: the ROM area is zeros and
+the card sees no command, which says nothing of what a chip does. Whether a
+mask ROM reads a card takes a dump of it to tell. No infinity6 dump has been
+run here; its size, 32 KiB, is from the version tag an SSC325 shows at
+`0x7FE0`. The infinity6 kernel's `soc.c` names two NOR straps in DID key reg
+`0x70`, `STORAGE_SPI_NOR` (BIT5) and `STORAGE_SPI_NOR_SKIPSD` (BIT4), so that
+ROM probably has a card source, in a form not known. To run a kernel from a
+card, go through a U-Boot in the flash image (`fatload`, `bootm`); OpenIPC's
+saves its environment to the flash on its first start, so give it a copy.
+
 On Ifado and infinity6c the synthetic ROM also refuses, with an error, an IPL
 that a chip is expected to refuse:
 
@@ -1348,7 +1359,7 @@ The U-Boot console is password protected.
 
 | Address | Block | Model |
 |---|---|---|
-| `0x00000000` | mask ROM, 16 KiB | synthetic ROM, or `-bios` |
+| `0x00000000` | mask ROM, 16 KiB; 32 KiB on infinity6 | synthetic ROM, or `-bios` |
 | `0x14000000` | SPI NOR read window (XIU) | `sstar-fsp` |
 | `0x16000000` | A7 private region: GIC-400 (distributor +0x1000, CPU interface +0x2000) | `a15mpcore_priv` |
 | `0x1F000000` | RIU: banks of 128 16-bit registers on a 4-byte stride | `sstar-riu` under the models below |

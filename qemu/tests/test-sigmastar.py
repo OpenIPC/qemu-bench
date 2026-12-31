@@ -9251,6 +9251,29 @@ def test_nand(qemu, tmp):
           b'sstar-nand-image' in r.stderr, True)
 
 
+def test_i6_bios(qemu, tmp):
+    print('-bios: infinity6 has a 32 KiB mask ROM, the others 16 KiB')
+    tag = b'MVX1##I6ga0348edCMN_ROM######XVM'
+    path = os.path.join(tmp, 'rom32.bin')
+    open(path, 'wb').write(bytes(0x7FE0) + tag)
+    qt = QTest(qemu, 'ssc325', ['-bios', path])
+    try:
+        check('ssc325: the end of a 32 KiB ROM',
+              b''.join(struct.pack('<I', qt.readl(0x7FE0 + i))
+                       for i in range(0, 32, 4)), tag)
+    finally:
+        qt.close()
+    big = os.path.join(tmp, 'rom33.bin')
+    open(big, 'wb').write(bytes(0x8001))
+    for machine, rom, size in (('ssc325', big, b'32 KiB'),
+                               ('ssc337', path, b'16 KiB')):
+        r = subprocess.run([qemu, '-M', machine, '-bios', rom, '-display',
+                            'none', '-S'], capture_output=True,
+                           stdin=subprocess.DEVNULL, timeout=20)
+        check(machine + ': a longer ROM is refused, with the size',
+              (r.returncode, size in r.stderr), (1, True))
+
+
 def test_i6(qemu, tmp):
     print('infinity6 dies: straps, the MIU BIST, BDMA, card detect, the bond')
     path = i6_image(tmp, 'i6.bin')
@@ -9423,6 +9446,7 @@ def main():
     test_iford_storage(args.qemu, tmp)
     test_infinity2m_rtcpwc(args.qemu, tmp)
     test_i6(args.qemu, tmp)
+    test_i6_bios(args.qemu, tmp)
     test_nand(args.qemu, tmp)
     test_i6e_media(args.qemu, tmp)
     test_i6_media(args.qemu, tmp)

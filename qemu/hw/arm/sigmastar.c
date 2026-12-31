@@ -57,6 +57,12 @@
 
 #define SS_BOOTROM_BASE     0x00000000
 #define SS_BOOTROM_SIZE     (16 * KiB)
+/*
+ * infinity6: U-Boot on an SSC325 reads the ROM's own version tag,
+ * "MVX1##I6ga0348edCMN_ROM######XVM", at 0x7FE0, the last 32 bytes of 32 KiB
+ * (openipc.org's SSC325 page).  There is no dump to check the size against.
+ */
+#define SS_I6_BOOTROM_SIZE  (32 * KiB)
 #define SS_XIU_BASE         0x14000000
 #define SS_PERIPHBASE       0x16000000
 #define SS_DRAM_BASE        0x20000000
@@ -1381,6 +1387,11 @@ static bool ss_ipl_sealed(const uint8_t *ipl, uint32_t size, const char *path)
     return true;
 }
 
+static uint64_t ss_bootrom_size(const SsSoCConfig *c)
+{
+    return c->die == SS_DIE_INFINITY6 ? SS_I6_BOOTROM_SIZE : SS_BOOTROM_SIZE;
+}
+
 static bool ss_boot_rom_setup(const uint8_t *img, gsize len, const char *path,
                               uint32_t ipl_offset, bool monitor, bool sealed)
 {
@@ -1820,7 +1831,7 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
                            &error_fatal);
     memory_region_add_subregion(sysmem, SS_IMI_BASE, imi);
     memory_region_init_rom(bootrom, NULL, "sigmastar.bootrom",
-                           SS_BOOTROM_SIZE, &error_fatal);
+                           ss_bootrom_size(c), &error_fatal);
     memory_region_add_subregion(sysmem, SS_BOOTROM_BASE, bootrom);
 
     if (ss_gicv3(c)) {
@@ -3489,8 +3500,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     if (machine->firmware) {
         /* A real mask ROM dump: it loads the IPL itself, through BDMA. */
         if (load_image_targphys(machine->firmware, SS_BOOTROM_BASE,
-                                SS_BOOTROM_SIZE, NULL) < 0) {
-            error_report("sigmastar: cannot load ROM %s", machine->firmware);
+                                ss_bootrom_size(c), NULL) < 0) {
+            error_report("sigmastar: cannot load ROM %s (this part's is "
+                         "%" PRIu64 " KiB)", machine->firmware,
+                         ss_bootrom_size(c) / KiB);
             exit(1);
         }
     } else if (nand) {
