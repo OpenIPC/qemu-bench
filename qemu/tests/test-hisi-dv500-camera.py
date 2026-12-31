@@ -53,6 +53,27 @@ def get(q, reg, n):
     return transfer(q, rx=n)
 
 
+def configure_linear(q, vmax, shr):
+    r, w = q.readl, q.writel
+    put(q, 0x3014, 1, 4)
+    put(q, 0x3040, 3)
+    put(q, 0x302c, 0x4c, 4)
+    put(q, 0x3028, *vmax.to_bytes(3, "little"))
+    put(q, 0x3050, *shr.to_bytes(3, "little"))
+    check(get(q, 0x3028, 3) == vmax.to_bytes(3, "little"), "VMAX readback")
+    for off, value in ((0, 0x1203f), (0x810, 1), (0x81c, 1), (0x1800, 0x3210),
+                       (0x1210, 20 << 16), (0x1224, WINDOW), (0x1230, 0x801)):
+        w(RX + off, value)
+    w(RX + 0x1250, SIZE)
+    w(CAP + 0x1010, 0xfff00000)
+    w(CAP + 0x100f8, 0x200001)
+    q.cmd(f"writeq {CAP + 0x200f8:#x} 0x128")  # AArch64 ISP's 64-bit write
+    check(r(CAP + 0x200f8) == 0x128, "64-bit FE mask")
+    w(CAP + 0xf8, 0x10100)
+    w(CAP + 0x10208, FE)
+    w(CAP + 0x22010, 0x0f11)
+
+
 def test(q):
     r, w = q.readl, q.writel
 
@@ -73,23 +94,7 @@ def test(q):
     check(get(q, ID, 2) == b"\x59\x02", "combined read of IMX585 ID")
     put(q, ID, 0, 0)
     check(get(q, ID, 2) == b"\x59\x02", "ID must be read-only")
-    put(q, 0x3014, 1, 4)
-    put(q, 0x3040, 3)
-    put(q, 0x302c, 0x4c, 4)
-    put(q, 0x3028, 0x8c, 10, 0)
-    put(q, 0x3050, 8, 0, 0)
-    check(get(q, 0x3028, 3) == b"\x8c\x0a\x00", "VMAX readback")
-    for off, value in ((0, 0x1203f), (0x810, 1), (0x81c, 1), (0x1800, 0x3210),
-                       (0x1210, 20 << 16), (0x1224, WINDOW), (0x1230, 0x801)):
-        w(RX + off, value)
-    w(RX + 0x1250, SIZE)
-    w(CAP + 0x1010, 0xfff00000)
-    w(CAP + 0x100f8, 0x200001)
-    q.cmd(f"writeq {CAP + 0x200f8:#x} 0x128")  # AArch64 ISP's 64-bit write
-    check(r(CAP + 0x200f8) == 0x128, "64-bit FE mask")
-    w(CAP + 0xf8, 0x10100)
-    w(CAP + 0x10208, FE)
-    w(CAP + 0x22010, 0x0f11)
+    configure_linear(q, 2700, 8)
     for i in range(4):
         w(PROC + 0x780 + 8 * i, BE + 4096 * i)
     w(PROC + 0x22010, 0x0f11)
@@ -170,6 +175,33 @@ def test(q):
     put(q, 0x3000, 1)
     step()
     check(not r(CAP + 0xf4), "capture continued in standby")
+
+
+def test_conversion_gain(q):
+    """Measure linear gain on the FE histogram at a fixed 500-line exposure."""
+    w = q.writel
+    configure_linear(q, 2250, 2250 - 500)
+    w(CAP + 0x1000, 1 << 31)
+    put(q, 0x3000, 0)
+    put(q, 0x3002, 0)
+
+    def mean(code, hcg):
+        put(q, 0x306c, code, 0)
+        put(q, 0x3030, hcg)
+        for _ in range(3):  # allow the new registers to reach the statistics
+            q.cmd(f"clock_step {800_000 * TICK}")
+            check(q.readl(CAP + 0x100f0), "missing IMX585 frame")
+            w(CAP + 0x100f0, 0xffffffff)
+            w(CAP + 0x200f0, 0xffffffff)
+        hist = struct.unpack("<1024I", q.read(FE, 4096))
+        check(sum(hist) == 3840 * 2160 // 4 and not hist[-1], "invalid FE histogram")
+        return sum(i * n for i, n in enumerate(hist)) / sum(hist)
+
+    # Linear AUTO enters HCG at index 64 and exits below 51.
+    before, after = mean(63, 0), mean(13, 1)
+    check(1.02 * before < after < 1.05 * before, f"HCG entry: {before} -> {after}")
+    before, after = mean(0, 1), mean(50, 0)
+    check(0.95 * before < after < 0.98 * before, f"HCG exit: {before} -> {after}")
 
 
 def test_profile(q, mode):
@@ -495,6 +527,12 @@ def main():
         test(q)
     finally:
         q.close()
+    q = QTest(args.qemu, "hi3519dv500,sensor=imx585")
+    try:
+        test_conversion_gain(q)
+    finally:
+        q.close()
+    print("PASS: IMX585 linear gain across HCG entry and exit")
     q = QTest(args.qemu, "hi3519dv500,sensor=imx585", ["-m", "1G"])
     try:
         test_dol2(q)

@@ -122,6 +122,13 @@ static void imx585_exposure(Object *obj, ImageSensorExposure *e)
             e->short_delay_ns = imx585_rows_ns(s, rhs - 1);
         }
     }
+    /*
+     * In linear mode FDG_SEL0 adds 15.3 dB on top of the gain register
+     * (51 steps, measured on SIP-K585K5 in OpenIPC/openhisilicon#343).
+     */
+    if (!REG(s, 0x301a) && (REG(s, 0x3030) & 1)) {
+        gain += 51;
+    }
     e->gain = lrint(1024 * pow(10, gain * 0.3 / 20));
 }
 
