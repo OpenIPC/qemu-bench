@@ -275,6 +275,10 @@ def test_profile(q, mode):
               f"{mode}: incorrect optical black height")
         w(RX + 0x1210, y << 16)
     if mode.startswith("hdr"):
+        put(q, 0x3030, 1)
+        q.cmd(f"clock_step {FRAME}")
+        check(not r(RX + 0x1250), f"{mode}: linear FDG_SEL0 accepted")
+        put(q, 0x3030, 0)
         put(q, 0x36ef, int(mode != "hdr12"))
         q.cmd(f"clock_step {FRAME}")
         check(not r(RX + 0x1250), f"{mode}: incorrect compression accepted")
@@ -337,7 +341,8 @@ def test_dol2(q):
     put(q, 0x3002, 0)
     w(RX + 0x1254, SIZE)
     check(not r(RX + 0x1254), "writable size counter")
-    for reg, bad, good in ((0x3024, 2, 0), (0x3055, 1, 0), (0x3060, 23, 22)):
+    for reg, bad, good in ((0x3024, 2, 0), (0x3030, 1, 0),
+                           (0x3055, 1, 0), (0x3060, 23, 22)):
         put(q, reg, bad)
         step()
         check(not r(RX + 0x1250), f"invalid DOL2 register {reg:#x}")
