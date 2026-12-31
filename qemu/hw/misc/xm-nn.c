@@ -10,6 +10,14 @@
  * detections.  Without the completion every job waits out nn.ko's timeout
  * ("cnn wait for timeout") and the library's error path takes Sofia down.
  *
+ * With `person-net=on` the XM535's person detector (pd_s_d1_xmdpu1_1.dpu,
+ * two commands of 27 and 8 layers) answers all the same: the first command's
+ * first layer names the NV12 picture, 640x224, and the last two layers of the
+ * second write the box and the score maps, 40x14 cells of 16 pixels.  The
+ * block of xm-isp2's person colour in that picture gets a score of 0.95 and
+ * its box, any other picture an empty map.  So what the guest gave the
+ * network is what decides, not where the test put the person.
+ *
  * Copyright (c) 2026 OpenIPC.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
@@ -17,9 +25,14 @@
 
 #include "qemu/osdep.h"
 #include "hw/irq.h"
+#include "hw/misc/xm-ptz-head.h"
+#include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
 #include "qemu/timer.h"
 #include "qom/object.h"
+#include "system/dma.h"
+
+#include <math.h>
 
 #define TYPE_XM_NN "xm-nn"
 OBJECT_DECLARE_SIMPLE_TYPE(XmNnState, XM_NN)
@@ -28,6 +41,27 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmNnState, XM_NN)
 #define NN_CTRL         0x04    /* 4: acknowledge / clear; else: start */
 #define NN_STATUS       0x08    /* bit 0: done */
 #define NN_CTRL_ACK     4
+#define NN_LAYERS       0x0C    /* XM535: a command's layers */
+#define NN_IMAGE        0x18    /* its first layer's register image */
+
+/* pd_s_d1_xmdpu1_1.dpu: its commands' layers, the input, and where the box
+ * and score layers' images are after the second command's first */
+#define PD_LAYERS0      27
+#define PD_LAYERS1      8
+#define PD_W            640
+#define PD_H            224
+#define PD_BOX_IMAGE    0xCC0
+#define PD_CLS_IMAGE    0xE20
+#define PD_CELLS_W      40
+#define PD_CELLS_H      14
+#define PD_PITCH        48
+#define PD_CELL         16
+#define PD_BOX_ZP       148     /* a distance is exp((q - zp) * scale) cells */
+#define PD_BOX_SCALE    0.02417
+#define PD_SCORE        244     /* 0.95, of 1/257 each */
+/* in a layer's image: the input picture's chroma, the output */
+#define IMG_C           184
+#define IMG_OUT         75
 
 struct XmNnState {
     SysBusDevice parent_obj;
@@ -35,7 +69,78 @@ struct XmNnState {
     qemu_irq irq;
     QEMUTimer *timer;
     uint32_t regs[XM_NN_SIZE / 4];
+    bool person_net;
+    uint32_t in_c;              /* the picture's chroma, off the first command */
 };
+
+static uint32_t xm_nn_addr(uint32_t at)
+{
+    uint8_t b[4] = { 0 };
+
+    dma_memory_read(&address_space_memory, at, b, 4, MEMTXATTRS_UNSPECIFIED);
+    return ldl_le_p(b);
+}
+
+static uint8_t xm_nn_distance(double px)
+{
+    const double q = log(MAX(px, 0.5) / PD_CELL) / PD_BOX_SCALE + PD_BOX_ZP;
+
+    return q < 0 ? 0 : q > 255 ? 255 : (uint8_t)(q + 0.5);
+}
+
+static void xm_nn_person(XmNnState *s)
+{
+    const uint32_t img = s->regs[NN_IMAGE / 4];
+    g_autofree uint8_t *c = NULL;
+    g_autofree uint8_t *box = NULL, *cls = NULL;
+    const int plane = PD_PITCH * PD_CELLS_H;
+    int x0 = PD_W, x1 = 0, y0 = PD_H, y1 = 0;
+
+    if (s->regs[NN_LAYERS / 4] == PD_LAYERS0) {
+        s->in_c = xm_nn_addr(img + IMG_C);
+        return;
+    }
+    if (s->regs[NN_LAYERS / 4] != PD_LAYERS1 || !s->in_c) {
+        return;
+    }
+    c = g_malloc0(PD_W * PD_H / 2);
+    box = g_malloc0(4 * plane);
+    cls = g_malloc0(plane);
+    dma_memory_read(&address_space_memory, s->in_c, c, PD_W * PD_H / 2,
+                    MEMTXATTRS_UNSPECIFIED);
+    for (int y = 0; y < PD_H; y += 2) {
+        const uint8_t *row = c + y / 2 * PD_W;
+
+        for (int x = 0; x < PD_W; x += 2) {
+            if (row[x] == XM_PERSON_CB && row[x + 1] == XM_PERSON_CR) {
+                x0 = MIN(x0, x);
+                x1 = MAX(x1, x + 2);
+                y0 = MIN(y0, y);
+                y1 = MAX(y1, y + 2);
+            }
+        }
+    }
+    if (x1 > x0) {
+        /* a cell counts where two of the three right of and below it do */
+        const int cx = MIN((x0 + x1) / 2 / PD_CELL, PD_CELLS_W - 2);
+        const int cy = MIN((y0 + y1) / 2 / PD_CELL, PD_CELLS_H - 2);
+        const int at = cy * PD_PITCH + cx;
+        const double mx = (cx + 0.5) * PD_CELL, my = (cy + 0.5) * PD_CELL;
+
+        cls[at] = cls[at + 1] = PD_SCORE;
+        cls[at + PD_PITCH] = cls[at + PD_PITCH + 1] = PD_SCORE;
+        box[at] = xm_nn_distance(mx - x0);
+        box[plane + at] = xm_nn_distance(my - y0);
+        box[2 * plane + at] = xm_nn_distance(x1 - mx);
+        box[3 * plane + at] = xm_nn_distance(y1 - my);
+    }
+    dma_memory_write(&address_space_memory,
+                     xm_nn_addr(img + PD_BOX_IMAGE + IMG_OUT), box, 4 * plane,
+                     MEMTXATTRS_UNSPECIFIED);
+    dma_memory_write(&address_space_memory,
+                     xm_nn_addr(img + PD_CLS_IMAGE + IMG_OUT), cls, plane,
+                     MEMTXATTRS_UNSPECIFIED);
+}
 
 static void xm_nn_update(XmNnState *s)
 {
@@ -46,6 +151,9 @@ static void xm_nn_done(void *opaque)
 {
     XmNnState *s = XM_NN(opaque);
 
+    if (s->person_net) {
+        xm_nn_person(s);
+    }
     s->regs[NN_STATUS / 4] |= 1;
     xm_nn_update(s);
 }
@@ -107,8 +215,13 @@ static void xm_nn_init(Object *obj)
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_nn_done, s);
 }
 
+static const Property xm_nn_props[] = {
+    DEFINE_PROP_BOOL("person-net", XmNnState, person_net, false),
+};
+
 static void xm_nn_class_init(ObjectClass *klass, const void *data)
 {
+    device_class_set_props(DEVICE_CLASS(klass), xm_nn_props);
     device_class_set_legacy_reset(DEVICE_CLASS(klass), xm_nn_reset);
 }
 

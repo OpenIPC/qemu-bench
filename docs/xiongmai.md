@@ -290,7 +290,9 @@ logo with a moving dot, as the Allwinner models do:
     streams use the HEVC engine's own overlay regions instead.
   - **xm-nn**: nn.ko's accelerator completes its jobs (nothing is
     computed). Without it Sofia times out (`cnn wait for timeout`) and,
-    on XM530V200, crashes.
+    on XM530V200, crashes. `-global xm-nn.person-net=on` answers the XM535's
+    person detector (`pd_s_d1_xmdpu1_1.dpu`, that model only): see
+    [the head](#a-pantilt-head-and-somebody-to-follow-xm535).
 
 On `xm535` the sensors need their clock (OpenIPC/firmware#3376). The clock
 registers, 0x20000000 below +0x80, drop a write unless +0 is 1, and a sensor
@@ -300,6 +302,29 @@ probe. An OpenIPC image without openxiongmai#161 finds no sensor here, as on
 the camera. `-d guest_errors` names each dropped write, and `XM_REGTRACE` logs
 it as `sysctl-locked`. The capture blocks still draw a picture without a
 sensor, so frames alone do not prove a working one.
+
+#### A pan/tilt head and somebody to follow (XM535)
+
+`xm535` has the IPG-X6E-WEQ's head (`xm-ptz-head`): pan on GPIO 80-83, tilt on
+87-84, turned by the coils as `gpiostep.ko` drives them, 377 by 145 steps from
+stop to stop, one picture 92 by 52 steps. xm-isp2's second lens hangs from it.
+Somebody can be put in front of both lenses while the guest runs:
+
+- `person-x`, `person-y`, `person-w`, `person-h` of the xm-isp2 device: a plain
+  block, on the 1920x1080 picture of a lens looking straight ahead. Width 0, the
+  default, is nobody. The fixed lens shows it there; the head's lens shows it
+  moved by as much as the head has turned.
+- `xm-nn.person-net=on`: the block is found by its colour in the picture the
+  guest hands the network, so a detector that reads the wrong lens gets the
+  wrong lens's box. It says nothing about how well the real network sees people.
+- `pan` and `tilt` of `/machine/ptz-head`: where the head is, in half steps from
+  the left and the bottom stop, eight to a step.
+
+All of them over QMP (`qom-set`, `qom-get`). With `sensor-id=cb5c` (SC2331) and
+`-global xm-isp2.vicus=2`, OpenIPC's image for that board finds its stops, then
+follows. That is how OpenIPC/majestic#536 was reproduced: the head stepped to
+its stop after a person the fixed lens saw. `test-xm-ptz-head.py` covers the
+head and the network.
 
 Some boards need flags: XM535W1 `sensor-id=da4d` and
 `-global xm-isp2.vicus=1 -global xm-isp2.sensor-width=1280 -global xm-isp2.sensor-lines=728`,

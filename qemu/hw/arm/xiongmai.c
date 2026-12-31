@@ -30,6 +30,7 @@
 #include "hw/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/image-sensor.h"
+#include "hw/misc/xm-ptz-head.h"
 #include "hw/misc/xm-regtrace.h"
 #include "hw/sysbus.h"
 #include "qobject/qlist.h"
@@ -611,6 +612,11 @@ static const XmSoCConfig *xm535_config(void)
          * active low: low at boot makes Sofia reboot to factory reset. */
         c.num_gpio_high = 1;
         c.gpio_high[0] = 95;
+        /* and its pan/tilt head's coils, a to d: pan, then tilt */
+        for (int i = 0; i < 4; i++) {
+            c.ptz_pads[i] = 80 + i;
+            c.ptz_pads[4 + i] = 87 - i;
+        }
         /* nn.ko's NN accelerator (xm-nn) */
         c.nn_base = 0x21500000;
         c.nn_irq = 43;
@@ -1734,6 +1740,17 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
             }
         }
         sysbus_mmio_map(SYS_BUS_DEVICE(gpio), 0, c->gpio_base);
+        if (c->ptz_pads[0]) {
+            DeviceState *head = qdev_new(TYPE_XM_PTZ_HEAD);
+
+            object_property_add_child(OBJECT(machine), "ptz-head",
+                                      OBJECT(head));
+            qdev_realize_and_unref(head, NULL, &error_fatal);
+            for (n = 0; n < ARRAY_SIZE(c->ptz_pads); n++) {
+                qdev_connect_gpio_out(gpio, c->ptz_pads[n],
+                                      qdev_get_gpio_in(head, n));
+            }
+        }
         /* Pulled-up inputs: an idle active-low button reads high. */
         for (n = 0; n < c->num_gpio_high; n++) {
             qemu_set_irq(qdev_get_gpio_in(gpio, c->gpio_high[n]), 1);
