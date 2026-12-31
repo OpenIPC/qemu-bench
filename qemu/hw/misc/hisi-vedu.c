@@ -632,23 +632,33 @@ static void vedu_load_nv12(uint32_t ya, uint32_t ca, int ys, int cs,
                            uint8_t *y, uint8_t *uv, bool half)
 {
     const int pw = mbw * 16, ph = mbh * 16, step = half ? 2 : 1;
-    g_autofree uint8_t *line = g_malloc(MAX(w, 1));
     int r, x;
 
     for (r = 0; r < ph; r++) {
-        vedu_dma_read(ya + (uint64_t)(MIN(r, h - 1) / step) * ys, line, w);
-        memcpy(y + r * pw, line, w);
-        memset(y + r * pw + w, line[w - 1], pw - w);
+        uint8_t *d = y + r * pw;
+
+        vedu_dma_read(ya + (uint64_t)(MIN(r, h - 1) / step) * ys, d, w);
+        memset(d + w, d[w - 1], pw - w);
     }
     for (r = 0; r < ph / 2; r++) {
         uint8_t *d = uv + r * pw;
 
-        vedu_dma_read(ca + (uint64_t)(MIN(r, h / 2 - 1) / step) * cs, line, w);
-        for (x = 0; x < pw / 2; x++) {
-            int sx = MIN(x, w / 2 - 1) * 2;
+        vedu_dma_read(ca + (uint64_t)(MIN(r, h / 2 - 1) / step) * cs, d, w);
+        /*
+         * Extend the last complete pair before swapping. pw is a
+         * multiple of 16, so the pair swap can be vectorized.
+         */
+        for (x = w & ~1; x < pw; x += 2) {
+            d[x] = d[x - 2];
+            d[x + 1] = d[x - 1];
+        }
+        if (vu) {
+            for (x = 0; x < pw; x += 2) {
+                uint8_t v = d[x];
 
-            d[x * 2] = line[sx + (vu ? 1 : 0)];
-            d[x * 2 + 1] = line[sx + (vu ? 0 : 1)];
+                d[x] = d[x + 1];
+                d[x + 1] = v;
+            }
         }
     }
 }

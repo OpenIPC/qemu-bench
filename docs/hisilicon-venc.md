@@ -475,7 +475,15 @@ Reset drops pending output and interrupts, including a slice still
 being coded.
 
 `python3 qemu/tests/test-hisi-vedu.py --machine hi3519dv500` checks both
-sets, packet timestamps, decoded pictures and reset with work in flight.
+sets, packet timestamps, the byte stream of a moving NV21 pattern,
+decoded pictures and reset with work in flight.
+
+The HEVC intra/skip path scores each 8x8 block against the reference
+once and reuses that error when comparing against intra coding. Hosts
+built with SSE2 use integer SIMD for the block sums, squared errors,
+luma reconstruction and chroma separation. Other builds use C. Both
+paths make the same coding decisions even during a change of exposure.
+The DV500 worker finishes the picture before posting the interrupt.
 
 ### V5 VI and VPSS (online)
 
