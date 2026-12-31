@@ -1395,9 +1395,15 @@ static void vi_frame(void *opaque)
             s->cap[CAP_WCH_INT(0) / 4] |= DV500_WCH_SYNC;
         }
         s->cap[CAP_FE_INT(0) / 4] |= FE_INT_FSTART | V5_FE_INT_FEND;
+        /*
+         * On DV500, stopping the downstream VPSS does not stop VIPROC.
+         * B040 drains the online VI channel on subsequent frame IRQs.
+         * Only notify VPSS (and wait for its buffers) while it runs.
+         */
+        if (!s->offline && (s->run || s->dv500)) {
+            s->proc[vi_proc_raw(s) / 4] |= PROC_INT_FSTART | V5_PROC_INT_END;
+        }
         if (!s->offline && s->run) {
-            s->proc[vi_proc_raw(s) / 4] |= PROC_INT_FSTART |
-                                             V5_PROC_INT_END;
             if (s->dv500 && (vi_cap_status(s) & s->cap[CAP_INT_MASK / 4] &
                              DV500_WCH_MASK)) {
                 /* VPSS consumes the buffer programmed by the early ISR. */

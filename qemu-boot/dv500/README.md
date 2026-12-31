@@ -61,6 +61,11 @@ interrupts and commits the next buffers via REGUP. A missed sensor period
 is logged as `skipped VC0`. This keeps late IRQ handling from stamping two
 frames with the same time.
 
+Stopping VPSS releases that hold. While the sensor and VI port are
+still active, online VIPROC continues to signal frame interrupts so
+B040 can drain VI. QTest checks two such frames with VPSS stopped,
+then puts the sensor in standby and checks that capture goes quiet.
+
 ## Ethernet
 
 ```sh
