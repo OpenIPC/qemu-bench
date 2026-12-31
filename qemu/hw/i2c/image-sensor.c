@@ -113,6 +113,13 @@ static const ImageSensorSpec image_sensors[] = {
     SC_DISC("sc2235e", 0x2232, 0x20),
     SC_DISC("sc2235p", 0x2232, 0x01),
     SC("sc2239", 0xCB10),
+    /* The parts of the MSC316DM cameras of OpenIPC/majestic#527, with their
+     * stock drivers' IDs and gain layout (coarse 0x3E08, fine 0x3E09 from
+     * 0x20 on the SC5235, from 0x10 on the SC4236). The SC4236's SID pin
+     * puts it at 0x30 or 0x32; the stock firmware probes both. */
+    { "sc5235", SMARTSENS, 0x30, 0x5235, .gain_fine = 0x20 },
+    { "sc4236", SMARTSENS, 0x30, 0x3235, .gain_fine = 0x10 },
+    { "sc4236s1", SMARTSENS, 0x32, 0x3235, .gain_fine = 0x10 },
     /* 74.25 MHz: the SC2315E's init table runs HTS 2200 x VTS 1125 at
      * 1080p30 (sc2315e_sensor_ctl.c), and its driver's VTS is 33750 / fps */
     { "sc2310", SMARTSENS, 0x30, 0x2311, .gain_fine = 0x20,
