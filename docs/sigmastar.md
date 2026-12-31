@@ -2106,7 +2106,13 @@ those models serve it unchanged. What differs:
   field maps. Three interrupt groups (1: `0x28` mask, `0x29` force,
   `0x2A` clear, `0x2B` final, `0x2C` raw; 2: packed in `0x2D`-`0x2F`; 3:
   `0x4A`-`0x4E`), mask 1 = masked. While group 1's vsync is unmasked,
-  each frame (30 a second) raises ISPIF_VSYNC (group 1 bit 14); at 60 %
+  each frame raises ISPIF_VSYNC (group 1 bit 14). It is as long as the
+  sensor's registers make it, with the rows outside its window, less 40, as
+  the gap between frames (SC5235: 6.1 ms at 18 fps, SC4236: 3.7 ms at 25, as
+  the driver measures on cameras), or 30 a second
+  with a tenth for the gap where the sensor's clock is not known. The gap is
+  the time the scaler driver has to re-arm a single-frame DMA: too late, and
+  the main stream misses a frame. At 60 %
   it makes the picture and the statistics and raises AE/AWB done and the
   AE block row; at 90 % the frame end (group 3 bits 4, 5 and 8), the
   frame-done count in `0x7A` [14:8] (which the scaler driver reads too)
