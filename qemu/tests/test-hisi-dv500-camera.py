@@ -166,10 +166,19 @@ def test(q):
     w(VPSS + 0x10, 3)
     step(1)
     check(r(CAP + 0xf4), "30 Hz frame missing")
+    # B040 stops VPSS before it drains VI. VIPROC still delivers the
+    # last channel interrupts while the sensor and VI port are running.
+    w(VPSS, 0)
     clear()
+    for _ in range(2):
+        step()  # Each of these two steps crosses one 30 Hz frame boundary.
+        check(r(CAP + 0xf4) == 0x10100, "capture stalled without VPSS")
+        check(r(PROC + 0x364) == 0x400, "VIPROC stalled without VPSS")
+        check(not r(VPSS + 0x3a0), "stopped VPSS received another frame")
+        clear()
     put(q, 0x3000, 1)
     step()
-    check(not r(CAP + 0xf4), "capture continued in standby")
+    check(not (r(CAP + 0xf4) | r(PROC + 0x364)), "capture continued in standby")
 
 
 def test_profile(q, mode):
