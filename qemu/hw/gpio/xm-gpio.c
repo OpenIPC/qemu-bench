@@ -28,6 +28,11 @@
  * The pad "mclk-pad" can carry the sensors' clock: its "mclk" line is high
  * while the pad's function (bits 3:0) is 2 and it is not a GPIO output.
  *
+ * A sensor on the DVP (parallel) input drives that input's data and clock
+ * pads while its "dvp" line is high: read as GPIO inputs, they then change
+ * at random, as the pixel clock's pad does on an X2-WQ2 (about half of the
+ * reads; OpenIPC's libxmv200 tells a DVP lens from a MIPI one by it).
+ *
  * Copyright (c) 2026 OpenIPC.
  * Written by Dmitry Ilyin
  *
@@ -68,6 +73,8 @@ struct XmGpioState {
     uint32_t i2c_scl, i2c_sda;  /* bit-banged I2C pads, or UINT32_MAX */
     uint32_t mclk_pad;          /* the sensors' clock, or UINT32_MAX */
     qemu_irq mclk;
+    bool dvp;                   /* a sensor drives the DVP pads */
+    uint32_t dvp_noise;         /* what they show, a xorshift */
     I2CBus *i2c;
     bitbang_i2c_interface bb;
 };
@@ -76,6 +83,14 @@ struct XmGpioState {
 static int xm_gpio_driven(uint32_t reg)
 {
     return reg & PAD_OUT_EN ? !!(reg & PAD_OUT_HIGH) : -1;
+}
+
+/* XM530V200's DVP data and clock pads (X2-WQ2: muxed 0x88 for its second
+ * lens) */
+static bool xm_gpio_is_dvp(uint32_t pad)
+{
+    return (pad >= 224 && pad <= 227) || (pad >= 232 && pad <= 235) ||
+           pad == 237;
 }
 
 static uint64_t xm_gpio_read(void *opaque, hwaddr off, unsigned size)
@@ -100,7 +115,14 @@ static uint64_t xm_gpio_read(void *opaque, hwaddr off, unsigned size)
     }
     if (pad < s->pads) {
         const int driven = xm_gpio_driven(v);
-        const bool level = driven >= 0 ? driven : s->in_level[pad];
+        bool level = driven >= 0 ? driven : s->in_level[pad];
+
+        if (s->dvp && driven < 0 && (v & PAD_IN_EN) && xm_gpio_is_dvp(pad)) {
+            s->dvp_noise ^= s->dvp_noise << 13;
+            s->dvp_noise ^= s->dvp_noise >> 17;
+            s->dvp_noise ^= s->dvp_noise << 5;
+            level = s->dvp_noise >> 31;
+        }
 
         v = (v & ~PAD_IN_LEVEL) | (level ? PAD_IN_LEVEL : 0);
     }
@@ -166,12 +188,18 @@ static void xm_gpio_set_input(void *opaque, int pad, int level)
     }
 }
 
+static void xm_gpio_set_dvp(void *opaque, int n, int level)
+{
+    XM_GPIO(opaque)->dvp = level;
+}
+
 static void xm_gpio_reset(DeviceState *dev)
 {
     XmGpioState *s = XM_GPIO(dev);
     uint32_t pad;
 
     memset(s->regs, 0, sizeof(s->regs));
+    s->dvp_noise = 0x2545f491;
     /* Every pad comes out of reset undriven, so whatever its output line
      * was holding drops with it. */
     for (pad = 0; pad < s->pads; pad++) {
@@ -197,6 +225,7 @@ static void xm_gpio_realize(DeviceState *dev, Error **errp)
                           TYPE_XM_GPIO, XM_GPIO_SIZE);
     sysbus_init_mmio(SYS_BUS_DEVICE(dev), &s->iomem);
     qdev_init_gpio_in(dev, xm_gpio_set_input, s->pads);
+    qdev_init_gpio_in_named(dev, xm_gpio_set_dvp, "dvp", 1);
     qdev_init_gpio_out(dev, s->out, s->pads);
     qdev_init_gpio_out_named(dev, &s->mclk, "mclk", 1);
     if (s->i2c_scl < s->pads && s->i2c_sda < s->pads) {

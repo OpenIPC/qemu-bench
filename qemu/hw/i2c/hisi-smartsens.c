@@ -33,6 +33,7 @@
 
 #include "qemu/osdep.h"
 #include "hw/misc/xm-regtrace.h"
+#include "hw/irq.h"
 #include "hw/i2c/i2c.h"
 #include "hw/i2c/image-sensor.h"
 #include "hw/i2c/ingenic-sensor.h"
@@ -71,6 +72,7 @@ struct HisiSmartSensState {
     uint8_t strap;     /* the address its SID pin gives it, at realize */
     bool    held;      /* reset-n low: no acknowledge, registers lost */
     bool    noclk;     /* mclk low: no acknowledge, registers kept */
+    qemu_irq dvp;      /* high while it drives its DVP outputs */
     uint8_t bus;       /* board bus number (XM_REGTRACE) */
 
     /* I2C state */
@@ -118,6 +120,17 @@ static bool ss_is_latched(uint16_t a)
     return false;
 }
 
+/*
+ * The "dvp" output: streaming, with the parallel outputs enabled (0x3000,
+ * 0x3001: the SC2331, SC2336 and SC2336P tables set them in their DVP modes
+ * only).  A board that wires the part to a DVP input connects it.
+ */
+static void hisi_smartsens_update_dvp(HisiSmartSensState *s)
+{
+    qemu_set_irq(s->dvp, s->streaming && s->regs[0x3000 - SS_REG_BASE] &&
+                         s->regs[0x3001 - SS_REG_BASE]);
+}
+
 static void hisi_smartsens_reset_regs(HisiSmartSensState *s)
 {
     memset(s->regs, 0, sizeof(s->regs));
@@ -150,6 +163,7 @@ static void hisi_smartsens_power_on(HisiSmartSensState *s)
     s->streaming = false;
     sensor_sync_reset(&s->sync);
     hisi_smartsens_reset_regs(s);
+    hisi_smartsens_update_dvp(s);
     if (s->addr_reg && s->strap &&
         I2C_SLAVE(s)->address != s->strap) {
         i2c_slave_set_address(I2C_SLAVE(s), s->strap);
@@ -224,6 +238,7 @@ static int hisi_smartsens_send(I2CSlave *i2c, uint8_t data)
                 sensor_sync_hold(&s->sync, data == 0x00);
             }
         }
+        hisi_smartsens_update_dvp(s);
         s->reg_buf[1]++;
         if (s->reg_buf[1] == 0) {
             s->reg_buf[0]++;
@@ -508,6 +523,7 @@ static void hisi_smartsens_init(Object *obj)
     qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_reset_n,
                             "reset-n", 1);
     qdev_init_gpio_in_named(DEVICE(obj), hisi_smartsens_set_mclk, "mclk", 1);
+    qdev_init_gpio_out_named(DEVICE(obj), &s->dvp, "dvp", 1);
     object_property_add(obj, "lines", "uint32", smartsens_get_applied, NULL,
                         NULL, NULL);
     object_property_add(obj, "vts", "uint32", smartsens_get_applied, NULL,

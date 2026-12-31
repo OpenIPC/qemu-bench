@@ -357,6 +357,8 @@ static const XmSoCConfig *xm530v200_config(void)
         c.isp2_layout = "xm530v200";
         /* its HEVC engine: an earlier revision of XM533's */
         c.hevc_layout = "xm530v200";
+        /* pads up to 240: its second MCLK (236) and the DVP input's */
+        c.gpio_pads = 241;
         /* rgn.ko's OSD engine at 0x21300000 (osd_int SPI 62 as XM535) */
         c.osd_base = 0x21300000;
         /* vo.ko's video output: 0x31000000, IRQ 59 (SPI 27) */
@@ -739,6 +741,7 @@ typedef struct XmMachineState {
     uint32_t timer_clock;       /* SP804 Hz (SP805 / 256); 0: the SoC's */
     int32_t wifi_slot;          /* with wifi_slot_set: SDHCI with an SDIO card */
     bool wifi_slot_set;
+    bool sensor_dvp;            /* the second sensor is on the DVP input */
 } XmMachineState;
 
 #define XM_MACHINE(obj) ((XmMachineState *)(obj))
@@ -782,6 +785,16 @@ static void xm_machine_set_sensor_id(Object *obj, const char *value,
     }
     XM_MACHINE(obj)->sensor_id = v;
     XM_MACHINE(obj)->sensor_ext = ext;
+}
+
+static bool xm_machine_get_sensor_dvp(Object *obj, Error **errp)
+{
+    return XM_MACHINE(obj)->sensor_dvp;
+}
+
+static void xm_machine_set_sensor_dvp(Object *obj, bool value, Error **errp)
+{
+    XM_MACHINE(obj)->sensor_dvp = value;
 }
 
 static char *xm_machine_get_sensor(Object *obj, Error **errp)
@@ -975,6 +988,29 @@ static void xm_clock_sensors(DeviceState *sys, DeviceState *gpio,
             }
         }
     }
+}
+
+/* sensor-dvp=on: the board's second sensor is wired to the DVP pads (the
+ * X2-WQ2, some X6C-WEQ), which it drives while it streams in a DVP mode */
+static void xm_wire_dvp(const XmSoCConfig *c, DeviceState *gpio,
+                        I2CBus **buses, int num_buses)
+{
+    for (int i = 0; i < num_buses; i++) {
+        BusChild *kid;
+
+        QTAILQ_FOREACH(kid, &BUS(buses[i])->children, sibling) {
+            if (c->sensor_addr2 && c->gpio_pads > 237 &&
+                object_dynamic_cast(OBJECT(kid->child), "hisi-smartsens") &&
+                I2C_SLAVE(kid->child)->address == c->sensor_addr2) {
+                qdev_connect_gpio_out_named(kid->child, "dvp", 0,
+                    qdev_get_gpio_in_named(gpio, "dvp", 0));
+                return;
+            }
+        }
+    }
+    error_report("sensor-dvp: this board has no second SmartSens sensor or "
+                 "no DVP pads");
+    exit(1);
 }
 
 /*
@@ -1686,6 +1722,9 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         if (c->mclk_div) {
             xm_clock_sensors(sys, gpio, sensor_bus, num_sensor_buses);
         }
+        if (XM_MACHINE(machine)->sensor_dvp) {
+            xm_wire_dvp(c, gpio, sensor_bus, num_sensor_buses);
+        }
         if (c->eeprom_scl) {
             /* AT24C16: 2 KiB as eight 256-byte slaves, 0x50..0x57 */
             I2CBus *bus = I2C_BUS(qdev_get_child_bus(gpio, "i2c"));
@@ -1857,6 +1896,11 @@ static void xiongmai_common_init(MachineState *machine, const XmSoCConfig *c)
         object_class_property_set_description(OBJECT_CLASS(mc),      \
             "sensor", "image sensor model in place of the board's: an " \
             "I2C device type (xm-sensor for a generic one), or none");            \
+        object_class_property_add_bool(OBJECT_CLASS(mc), "sensor-dvp", \
+            xm_machine_get_sensor_dvp, xm_machine_set_sensor_dvp);   \
+        object_class_property_set_description(OBJECT_CLASS(mc),      \
+            "sensor-dvp", "the second sensor is wired to the DVP pads, " \
+            "not to a MIPI input");                                  \
         object_class_property_add(OBJECT_CLASS(mc), "sensor-addr",   \
             "uint32", xm_machine_get_sensor_addr,                    \
             xm_machine_set_sensor_addr, NULL, NULL);                 \

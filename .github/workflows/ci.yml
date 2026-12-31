@@ -446,6 +446,11 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-mclk.py']
         run: python3 qemu/tests/test-xm-mclk.py
 
+      # The DVP input's pads change under a lens wired to them, and only then
+      - name: Xiongmai DVP pads qtest (XM530V200 sensor-dvp)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-dvp.py']
+        run: python3 qemu/tests/test-xm-dvp.py
+
       # The XM530 pad controller as the gpio-xm530 kernel driver and the
       # vendor ISP drive it: output levels, input lines, mux bits kept.
       - name: XM530 pad GPIO (xm-gpio)
