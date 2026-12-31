@@ -274,14 +274,9 @@ def test_profile(q, mode):
         check(r(0x11021058) != first, f"{mode}: uncropped capture stopped")
 
 
-def test_dol2(q):
+def configure_dol2(q):
     r, w = q.readl, q.writel
-    period = FRAME30
-    delay = 2_051_834  # (RHS1 - 1) * HMAX at 74.25 MHz
     short, long = 0x58000000, 0x59000000
-
-    def step(ns=period):
-        q.cmd(f"clock_step {ns}")
 
     def channel(pipe, base):
         ch = CAP + 0x10000 + pipe * 0x1000
@@ -315,6 +310,39 @@ def test_dol2(q):
     w(CAP + 0x1000, 1 << 31)
     put(q, 0x3000, 0)
     put(q, 0x3002, 0)
+    return short, long
+
+
+def test_dol2_phase(q, phase):
+    # At 41 ns the first frame used to gain a tick. At 82 ns the old
+    # first VC0 fell at 41 ns modulo 125, skewing both following events.
+    q.cmd(f"clock_set {phase}")
+    configure_dol2(q)
+    q.writel(RX + 0x1214, 20 << 16)
+    q.cmd(f"clock_step {FRAME30}")
+    start = q.readl(0x11021060)
+    q.cmd(f"clock_step {FRAME30}")
+    first = start - phase * 3 // 125
+    offset = q.readl(0x11021058) - start
+    period = q.readl(0x11021060) - start
+    check((first, offset, period) == (800_000, 49_244, 800_000),
+          f"DOL2 at {phase} ns: first={first}, offset={offset}, period={period}")
+
+
+def test_dol2(q):
+    r, w = q.readl, q.writel
+    short, long = configure_dol2(q)
+    period = 800_000
+    delay = 49_244  # (RHS1 - 1) * HMAX at 74.25 MHz, in 24 MHz ticks
+    tick = 0
+
+    def step(ticks=period, *, early=False):
+        nonlocal tick
+        tick += ticks
+        # Three counter ticks per 125 ns. Round only the absolute deadline.
+        ns = (tick * 125 + 2) // 3
+        q.cmd(f"clock_set {ns - 1 if early else ns}")
+
     w(RX + 0x1254, SIZE)
     check(not r(RX + 0x1254), "writable size counter")
     for reg, bad, good in ((0x3024, 2, 0), (0x3055, 1, 0), (0x3060, 23, 22)):
@@ -330,9 +358,9 @@ def test_dol2(q):
     w(RX + 0x1214, 20 << 16)
     step(period - delay)
     start = r(0x11021060)
-    step(delay - 1)
+    step(delay, early=True)
     check(start and not r(0x11021058), "early short exposure")
-    step(1)
+    q.cmd("clock_step 1")
     check(r(RX + 0x1250) == r(RX + 0x1254) == SIZE, "DOL2 VC dimensions")
     check(r(0x11021058) - start == 49_244, "DOL2 PTS offset")
     check(r(CAP + 0x100f0) == r(CAP + 0x110f0) == 3, "duplicate WCH start")
@@ -476,7 +504,7 @@ def test_dol2(q):
     put(q, 0x3060, 26, 1, 0)  # RHS1 = 282
     put(q, 0x3054, 26, 0, 0)
     step(period)
-    step(2_081_500)  # 49,956 ticks at 24 MHz
+    step(49_956)
     check(r(0x11021058) - r(0x11021060) == 49_956, "fixed VC1 offset")
     w(CAP + 0x110f0, 0xffffffff)
 
@@ -519,6 +547,13 @@ def main():
         test_dol2(q)
     finally:
         q.close()
+    for phase in (41, 82):
+        q = QTest(args.qemu, "hi3519dv500,sensor=imx585", ["-m", "1G"])
+        try:
+            test_dol2_phase(q, phase)
+        finally:
+            q.close()
+    print("PASS: DOL2 frame and short exposure timing at a fractional tick")
     print("PASS: DOL2 VC0/VC1, paired RAW12, PTS, WCH IRQs and WDR fusion/bypass")
     for mode in ("fast", "hdr12", "hdr16", "raw10", "raw10-fast",
                  "crop", "bin", "crop60", "bin60"):
