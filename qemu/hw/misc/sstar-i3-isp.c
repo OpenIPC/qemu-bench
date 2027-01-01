@@ -330,14 +330,40 @@ static bool i3_isp_streaming(SstarI3IspState *s)
     return !(s->isp0[G1_MASK] & G1_VSYNC);
 }
 
+/* The frame the sensor's registers set, or "fps" where they do not say. */
 static int64_t i3_isp_period(SstarI3IspState *s)
 {
-    return NANOSECONDS_PER_SECOND / (s->fps ? s->fps : 30);
+    int64_t ns = s->sensor ? image_sensor_frame_ns(s->sensor) : 0;
+
+    return ns > 0 ? ns : NANOSECONDS_PER_SECOND / (s->fps ? s->fps : 30);
+}
+
+/*
+ * Frame start to frame end.  What is left of the period is the gap the
+ * scaler driver has to re-arm a capture in: the sensor's own rows outside
+ * its window, less the rows the frame end comes after the last one, or a
+ * tenth.  The driver's own measure on two MSC316DM cameras is 6.08 ms for an
+ * SC5235 at 18 fps, 3.74 and 13.75 ms for an SC4236 at 25 and 20: 40 rows
+ * less than the registers give, each time.
+ */
+#define I3_ISP_END_ROWS 40
+
+static int64_t i3_isp_active(SstarI3IspState *s, int64_t period)
+{
+    ImageSensorExposure e = { 0 };
+
+    if (s->sensor && image_sensor_frame_ns(s->sensor) > 0 &&
+        image_sensor_exposure(s->sensor, &e) && e.height &&
+        e.vts > e.height + I3_ISP_END_ROWS) {
+        return period * (e.height + I3_ISP_END_ROWS) / e.vts;
+    }
+    return period * 9 / 10;
 }
 
 static void i3_isp_schedule(SstarI3IspState *s)
 {
     int64_t when, now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int64_t period = i3_isp_period(s), active = i3_isp_active(s, period);
 
     if (!i3_isp_streaming(s)) {
         timer_del(s->timer);
@@ -347,10 +373,10 @@ static void i3_isp_schedule(SstarI3IspState *s)
         return;
     }
     if (s->phase == PHASE_START) {
-        when = now + i3_isp_period(s) / 10;
+        when = now + period - active;
     } else {
         when = s->frame_start +
-               i3_isp_period(s) * (s->phase == PHASE_STATS ? 6 : 9) / 10;
+               (s->phase == PHASE_STATS ? active * 2 / 3 : active);
         when = MAX(when, now);
     }
     timer_mod(s->timer, when);
