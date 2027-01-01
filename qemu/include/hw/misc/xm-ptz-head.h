@@ -11,6 +11,7 @@
 #define HW_MISC_XM_PTZ_HEAD_H
 
 #include "hw/qdev-core.h"
+#include "qemu/timer.h"
 #include "qom/object.h"
 
 #define TYPE_XM_PTZ_HEAD "xm-ptz-head"
@@ -19,6 +20,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmPtzHeadState, XM_PTZ_HEAD)
 /* [0] pan, [1] tilt */
 struct XmPtzHeadState {
     DeviceState parent_obj;
+    QEMUTimer *settle;          /* the coils as they are now take hold */
     uint8_t coils[2];
     int phase[2];
     uint32_t pos[2];            /* half steps from the left / bottom stop */

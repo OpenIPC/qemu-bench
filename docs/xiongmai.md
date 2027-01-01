@@ -313,10 +313,13 @@ Somebody can be put in front of both lenses while the guest runs:
 - `person-x`, `person-y`, `person-w`, `person-h` of the xm-isp2 device: a plain
   block, on the 1920x1080 picture of a lens looking straight ahead. Width 0, the
   default, is nobody. The fixed lens shows it there; the head's lens shows it
-  moved by as much as the head has turned.
+  moved by as much as the head has turned. Lenses are numbered by their first
+  VPSS job, and by new 3DNR buffers after that, so check with a snapshot of each
+  camera that the right one moves.
 - `xm-nn.person-net=on`: the block is found by its colour in the picture the
   guest hands the network, so a detector that reads the wrong lens gets the
-  wrong lens's box. It says nothing about how well the real network sees people.
+  wrong lens's box. A strip under about 24 pixels of the network's 640x224 at
+  the right or bottom edge is not found. It says nothing about how well the real network sees people.
 - `pan` and `tilt` of `/machine/ptz-head`: where the head is, in half steps from
   the left and the bottom stop, eight to a step.
 

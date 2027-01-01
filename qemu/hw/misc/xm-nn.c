@@ -73,12 +73,32 @@ struct XmNnState {
     uint32_t in_c;              /* the picture's chroma, off the first command */
 };
 
+/* RAM only: a pointer the guest got wrong reaches no device */
+#define NN_RAM ((MemTxAttrs) { .memory = 1 })
+
+/* the address at `at`, 0 where there is none to read */
 static uint32_t xm_nn_addr(uint32_t at)
 {
-    uint8_t b[4] = { 0 };
+    uint8_t b[4];
 
-    dma_memory_read(&address_space_memory, at, b, 4, MEMTXATTRS_UNSPECIFIED);
+    if (dma_memory_read(&address_space_memory, at, b, 4, NN_RAM)) {
+        return 0;
+    }
     return ldl_le_p(b);
+}
+
+/*
+ * The cell of a side that answers for lo..hi: its middle has to be inside, as
+ * the distances to the edges cannot be negative. The last cell has no
+ * neighbour for the decoder to count, so it never does. -1: none, for a sliver
+ * narrower than a cell or at the very edge.
+ */
+static int xm_nn_cell(int lo, int hi, int cells)
+{
+    const int c = MIN((lo + hi) / 2 / PD_CELL, cells - 2);
+    const int mid = c * PD_CELL + PD_CELL / 2;
+
+    return mid > lo && mid < hi ? c : -1;
 }
 
 static uint8_t xm_nn_distance(double px)
@@ -94,20 +114,31 @@ static void xm_nn_person(XmNnState *s)
     g_autofree uint8_t *c = NULL;
     g_autofree uint8_t *box = NULL, *cls = NULL;
     const int plane = PD_PITCH * PD_CELLS_H;
-    int x0 = PD_W, x1 = 0, y0 = PD_H, y1 = 0;
+    uint32_t in_c, out_box, out_cls;
+    int cx, cy, x0 = PD_W, x1 = 0, y0 = PD_H, y1 = 0;
 
     if (s->regs[NN_LAYERS / 4] == PD_LAYERS0) {
         s->in_c = xm_nn_addr(img + IMG_C);
         return;
     }
-    if (s->regs[NN_LAYERS / 4] != PD_LAYERS1 || !s->in_c) {
+    /* one second command for each first */
+    in_c = s->in_c;
+    s->in_c = 0;
+    if (s->regs[NN_LAYERS / 4] != PD_LAYERS1 || !in_c) {
+        return;
+    }
+    out_box = xm_nn_addr(img + PD_BOX_IMAGE + IMG_OUT);
+    out_cls = xm_nn_addr(img + PD_CLS_IMAGE + IMG_OUT);
+    if (!out_box || !out_cls) {
         return;
     }
     c = g_malloc0(PD_W * PD_H / 2);
     box = g_malloc0(4 * plane);
     cls = g_malloc0(plane);
-    dma_memory_read(&address_space_memory, s->in_c, c, PD_W * PD_H / 2,
-                    MEMTXATTRS_UNSPECIFIED);
+    if (dma_memory_read(&address_space_memory, in_c, c, PD_W * PD_H / 2,
+                        NN_RAM)) {
+        return;
+    }
     for (int y = 0; y < PD_H; y += 2) {
         const uint8_t *row = c + y / 2 * PD_W;
 
@@ -120,10 +151,10 @@ static void xm_nn_person(XmNnState *s)
             }
         }
     }
-    if (x1 > x0) {
+    cx = x1 > x0 ? xm_nn_cell(x0, x1, PD_CELLS_W) : -1;
+    cy = x1 > x0 ? xm_nn_cell(y0, y1, PD_CELLS_H) : -1;
+    if (cx >= 0 && cy >= 0) {
         /* a cell counts where two of the three right of and below it do */
-        const int cx = MIN((x0 + x1) / 2 / PD_CELL, PD_CELLS_W - 2);
-        const int cy = MIN((y0 + y1) / 2 / PD_CELL, PD_CELLS_H - 2);
         const int at = cy * PD_PITCH + cx;
         const double mx = (cx + 0.5) * PD_CELL, my = (cy + 0.5) * PD_CELL;
 
@@ -134,12 +165,8 @@ static void xm_nn_person(XmNnState *s)
         box[2 * plane + at] = xm_nn_distance(x1 - mx);
         box[3 * plane + at] = xm_nn_distance(y1 - my);
     }
-    dma_memory_write(&address_space_memory,
-                     xm_nn_addr(img + PD_BOX_IMAGE + IMG_OUT), box, 4 * plane,
-                     MEMTXATTRS_UNSPECIFIED);
-    dma_memory_write(&address_space_memory,
-                     xm_nn_addr(img + PD_CLS_IMAGE + IMG_OUT), cls, plane,
-                     MEMTXATTRS_UNSPECIFIED);
+    dma_memory_write(&address_space_memory, out_box, box, 4 * plane, NN_RAM);
+    dma_memory_write(&address_space_memory, out_cls, cls, plane, NN_RAM);
 }
 
 static void xm_nn_update(XmNnState *s)
@@ -201,6 +228,7 @@ static void xm_nn_reset(DeviceState *dev)
 
     timer_del(s->timer);
     memset(s->regs, 0, sizeof(s->regs));
+    s->in_c = 0;
     xm_nn_update(s);
 }
 

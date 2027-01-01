@@ -417,14 +417,15 @@ static int xm_isp2_vpss_lens(XmIsp2State *s)
  * canvas of a lens looking straight ahead; no width, nobody. They can be set
  * while the guest runs. The first lens is fixed; the second hangs from the
  * pan/tilt head where the board has one, and what it sees moves the other way
- * as it turns.
+ * as it turns. Which lens is which is the order of their first jobs
+ * (xm_isp2_vpss_lens()), the sensors' own with OpenIPC's image.
  */
 static void xm_isp2_person(XmIsp2State *s, hwaddr ya, hwaddr ca, int w, int h,
                            int ys, int cs, int lens)
 {
     Object *o = lens == 1 ? object_resolve_path_type("", TYPE_XM_PTZ_HEAD,
                                                      NULL) : NULL;
-    int px = s->person_x, py = s->person_y;
+    int64_t px = s->person_x, py = s->person_y;
     int x0, x1, y0, y1;
 
     if (!s->person_w || w <= 1 || h <= 1 || w > 4096 || h > 4096 ||
@@ -434,15 +435,15 @@ static void xm_isp2_person(XmIsp2State *s, hwaddr ya, hwaddr ca, int w, int h,
     if (o) {
         XmPtzHeadState *t = XM_PTZ_HEAD(o);
 
-        px -= ((int)t->pos[0] - (int)t->travel[0] * 4) * PAT_W /
-              (int)(8 * t->frame[0]);
-        py += ((int)t->pos[1] - (int)t->travel[1] * 4) * PAT_H /
-              (int)(8 * t->frame[1]);
+        px -= ((int64_t)t->pos[0] - (int64_t)t->travel[0] * 4) * PAT_W /
+              ((int64_t)t->frame[0] * 8);
+        py += ((int64_t)t->pos[1] - (int64_t)t->travel[1] * 4) * PAT_H /
+              ((int64_t)t->frame[1] * 8);
     }
-    x0 = MAX((px - (int)s->person_w / 2) * w / PAT_W, 0) & ~1;
-    x1 = MIN((px + (int)s->person_w / 2) * w / PAT_W, w) & ~1;
-    y0 = MAX((py - (int)s->person_h / 2) * h / PAT_H, 0) & ~1;
-    y1 = MIN((py + (int)s->person_h / 2) * h / PAT_H, h) & ~1;
+    x0 = CLAMP((px - s->person_w / 2) * w / PAT_W, 0, w) & ~1;
+    x1 = CLAMP((px + s->person_w / 2) * w / PAT_W, 0, w) & ~1;
+    y0 = CLAMP((py - s->person_h / 2) * h / PAT_H, 0, h) & ~1;
+    y1 = CLAMP((py + s->person_h / 2) * h / PAT_H, 0, h) & ~1;
     if (x1 <= x0 || y1 <= y0) {
         return;                 /* out of this lens's sight */
     }

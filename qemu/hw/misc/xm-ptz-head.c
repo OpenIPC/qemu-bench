@@ -3,8 +3,10 @@
  * 80..83, tilt on 87..84 (coils a, b, c, d), driven in half steps by
  * OpenIPC's gpiostep.ko. A step there is a whole cycle of eight.
  *
- * Each input is a coil. A change of the coils turns the rotor to the
- * nearest half step they hold it at; no coil on leaves it where it is, and
+ * Each input is a coil. The coils turn the rotor to the nearest half step
+ * they hold it at, once they have been left alone for SETTLE_US: a rotor is
+ * too slow for the sets in between, as the pins change one after another
+ * (and as a reset of the GPIO block lets them go); no coil on leaves it where it is, and
  * a stop is a wall: the rotor slips there, as it does when the driver looks
  * for the end of the travel. The travel is the camera's, measured on one
  * (OpenIPC/firmware#3376). Forward is right, and up.
@@ -22,7 +24,10 @@
 #include "hw/irq.h"
 #include "hw/misc/xm-ptz-head.h"
 #include "hw/qdev-properties.h"
+#include "qapi/error.h"
 #include "qemu/module.h"
+
+#define SETTLE_US 50
 
 /* the half step a set of coils holds, a = bit 0; -1 for none or a set the
  * sequence has not */
@@ -38,13 +43,10 @@ static int xm_ptz_phase(uint8_t coils)
     return -1;
 }
 
-static void xm_ptz_coil(void *opaque, int n, int level)
+static void xm_ptz_turn(XmPtzHeadState *s, int ax)
 {
-    XmPtzHeadState *s = XM_PTZ_HEAD(opaque);
-    const int ax = n / 4;
     int phase, d;
 
-    s->coils[ax] = deposit32(s->coils[ax], n % 4, 1, !!level);
     phase = xm_ptz_phase(s->coils[ax]);
     if (phase < 0) {
         return;
@@ -58,10 +60,34 @@ static void xm_ptz_coil(void *opaque, int n, int level)
     s->pos[ax] = MIN(MAX((int)s->pos[ax] + d, 0), (int)s->travel[ax] * 8);
 }
 
+static void xm_ptz_settled(void *opaque)
+{
+    xm_ptz_turn(opaque, 0);
+    xm_ptz_turn(opaque, 1);
+}
+
+static void xm_ptz_coil(void *opaque, int n, int level)
+{
+    XmPtzHeadState *s = XM_PTZ_HEAD(opaque);
+
+    s->coils[n / 4] = deposit32(s->coils[n / 4], n % 4, 1, !!level);
+    timer_mod(s->settle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+              SETTLE_US * SCALE_US);
+}
+
 static void xm_ptz_head_realize(DeviceState *dev, Error **errp)
 {
     XmPtzHeadState *s = XM_PTZ_HEAD(dev);
 
+    for (int i = 0; i < 2; i++) {
+        if (!s->frame[i] || !s->travel[i] || s->travel[i] > INT32_MAX / 8) {
+            error_setg(errp, "xm-ptz-head: %s-frame and %s-travel must be at "
+                       "least 1, and the travel at most %d",
+                       i ? "tilt" : "pan", i ? "tilt" : "pan", INT32_MAX / 8);
+            return;
+        }
+    }
+    s->settle = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_ptz_settled, s);
     /* left anywhere, as a head is: a third of the way, not the middle */
     s->pos[0] = s->travel[0] * 8 / 3;
     s->pos[1] = s->travel[1] * 8 / 3;

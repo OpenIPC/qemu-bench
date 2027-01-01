@@ -61,6 +61,7 @@ def main():
     def coils(q, pads, bits):
         for i, p in enumerate(pads):
             q.writel(PAD + p * 4, 0x400 | (bits >> i & 1) << 11)
+        q.cmd('clock_step 100000')
 
     def turn(q, pads, steps):
         """steps whole steps, eight half steps each, then the coils off"""
@@ -101,12 +102,19 @@ def main():
                 value=377 * 8 - 8)
             turn(q, PAN, 4)
             check(pos()[0] == 377 * 8, 'the right stop holds')
+            qmp('qom-set', path='/machine/ptz-head', property='pan', value=80)
+            coils(q, PAN, SEQ[1])       # two coils on
+            at = pos()[0]
+            qmp('system_reset')
+            q.readl(PAD)
+            q.cmd('clock_step 100000')
+            check(pos()[0] == at, 'a reset lets the coils go, not the head')
 
             # the person network: two commands, their images as the model has them
             img, pic, box, cls = RAM, RAM + 0x10000, RAM + 0x40000, RAM + 0x50000
             plane = PITCH * CELLS_H
 
-            def look(x0, y0, x1, y1):
+            def look(x0, y0, x1, y1, commands=(27, 8), reset=False):
                 c = bytearray(b'\x80' * (W * H // 2))
                 for y in range(y0, y1, 2):
                     for x in range(x0, x1, 2):
@@ -116,7 +124,10 @@ def main():
                 write(q, img + 184, pic.to_bytes(4, 'little'))
                 write(q, img + 0xCC0 + 75, box.to_bytes(4, 'little'))
                 write(q, img + 0xE20 + 75, cls.to_bytes(4, 'little'))
-                for layers in (27, 8):
+                write(q, cls, bytes(plane))
+                for layers in commands:
+                    if reset and layers == 8:
+                        qmp('system_reset')
                     q.writel(NN + 0x0C, layers)
                     q.writel(NN + 0x18, img)
                     q.writel(NN + 0x04, 1)
@@ -140,6 +151,16 @@ def main():
                   all(abs(g - w) < 4 for g, w in zip(got, want)),
                   'the person is found where the picture has it (%s)' % (got,))
             check(look(0, 0, 0, 0) is None, 'and nobody in a picture without')
+            for want in ((600, 40, 640, 180), (120, 190, 220, 224)):
+                got = look(*want)
+                check(isinstance(got, tuple) and
+                      all(abs(g - w) < 4 for g, w in zip(got, want)),
+                      'cut by an edge, no wider than is seen (%s)' % (got,))
+            check(look(630, 40, 640, 180) is None, 'a sliver is nobody')
+            check(look(120, 40, 220, 180, (8,)) is None,
+                  'a second command needs its own first')
+            check(look(120, 40, 220, 180, reset=True) is None,
+                  'and a reset forgets the first')
         finally:
             q.close()
     fails += sns.failures       # QEMU's stderr
