@@ -724,7 +724,7 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
     bool ac = p->prm->intra_ac;
     uint8_t pred[64];
     int x, y, comp, k;
-    int lev_c[2], pred_c[2], r_c[2];
+    int lev_y = 0, lev_c[2] = { 0 }, pred_c[2], r_c[2];
     const int cw = p->w >> 3, cu = (y0 >> 3) * cw + (x0 >> 3);
     const int cs = p->w / 2;
 
@@ -754,7 +754,7 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
     pred_dc(p->y, p->w, x0, y0, 8, pred);
     int sum = block_sum(p->cy + yo, p->w, 8) - block_sum(pred, 8, 8);
     qp = p->qp;
-    int lev_y = dc_level((sum + (sum < 0 ? -32 : 32)) / 64, qp, 3);
+    lev_y = dc_level((sum + (sum < 0 ? -32 : 32)) / 64, qp, 3);
     const int r_y = dc_residual(lev_y, qp, 3);
 
     /* chroma, 4x4 at (x0/2, y0/2) */
