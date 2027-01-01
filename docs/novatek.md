@@ -2106,39 +2106,45 @@ registers.
     ordered [set][channel][ky][kx]. `0x0D4` holds their length in bits.
     MODE bit 16 makes them FCD-compressed (below).
   - The accumulator is wide, and 16-bit inputs lose 8 bits first.
+    `CONV_SHIFT_ACC` (`0x068` [22:20]) shifts it right before anything
+    else.
 - **Scale-shift stages.** Six stages (`0x0A8..0x0BC`), each
   `(x * scale) >> shift`, or `<<` with bit 0. The scale is [27:12], the
-  shift [8:4].
+  shift [8:4]. Every right shift on the CNN rounds half away from zero.
 - **The chain.**
   1. conv;
   2. `0x0AC`;
-  3. BN (MODE bit 8), or without BN the bias;
-  4. element-wise (bit 11);
-  5. `0x0B0`;
-  6. a clamp to 16 bits and the activation (bit 9; a ReLU with a leaky
+  3. the bias;
+  4. a ReLU (MODE bit 13, slope at `0x08C`; without a convolution it is
+     after step 7);
+  5. BN (bit 8);
+  6. element-wise (bit 11);
+  7. `0x0B0`, its result clamped to signed 16 bits;
+  8. a clamp to 16 bits and the activation (bit 9; a ReLU with a leaky
      slope at `0x090` / `0x094`, whose bit 16 negates the input first).
 
   A job without a convolution but with BN or element-wise starts at
   `0x0AC` with its input as it is.
 
-  MODE bit 13 adds a ReLU (`0x08C`) before the clamp. What MODE bit 4
-  changes is not known. `kdrv_ai` sets it for its activation types 1 and
-  2, gives type 1 the same parameters as a ReLU, and refuses type 2. It
+  What MODE bit 4 changes is not known. `kdrv_ai` sets it for its
+  activation types 1 and 2, gives type 1 the same parameters as a ReLU, and refuses type 2. It
   also has a LUT mode, bit 6, which it leaves at 0. So bit 4 may select a
   table (tanh, sigmoid): such a job runs as a ReLU, its output may be
   wrong, and it is logged.
 - **Bias.** Without BN the record at `0x038` is 2 bytes a set: a signed
   12-bit bias in the low bits, `<< CONV_SHIFT_B` (`0x06C` [12:8]). It is
-  added after `0x0AC`, whatever the output's width.
+  added after `0x0AC`, whatever the output's width. With BN it is in
+  BN's own record.
 - **Element-wise.** The second map is at `0x03C` (pitches `0x028` /
   `0x02C`, type `0x084` [1:0]) and goes through `0x0A8`. The result is
   `((a * coef0) >> shift0) + ((b * coef1) >> shift1)`, or the larger of
   the two terms (MODE [3:2] = 2), then `>> outshf`. The coefficients are
   `0x088`, the shifts `0x084` [8:4], [16:12] and [24:20].
 - **BN.** The record at `0x038` is 8 bytes an output channel: alpha
-  [23:0] signed 24-bit, mean [35:24] and beta [47:36], both signed
-  12-bit.
-  The stage is
+  [23:0] signed 24-bit, then mean [35:24], beta [47:36] and, after a
+  convolution, its bias [59:48], all signed 12-bit. The bias is shifted as
+  without BN and added before the ReLU of bit 13, `x` being what comes
+  after it. The stage is
 
       y = ((x - (mean << m)) * alpha >> a) + (beta << b)
 
@@ -2209,16 +2215,16 @@ fitting was done offline against those dumps, and the C model matches
 that reference bit for bit.
 
 Not modelled, and logged as unimplemented:
-- on the CNN: element-wise multiply, FCD sparse mode, CONV_SHIFT_ACC,
-  channel stripes, out0's intermediate mode and row offset, batches with
-  element-wise; and tanh and sigmoid, except that a job with MODE bit 4,
-  which may mean them, is not refused but runs as a ReLU (above);
+- on the CNN: element-wise multiply, FCD sparse mode, channel stripes,
+  out0's intermediate mode and row offset, batches with element-wise;
+  and tanh and sigmoid, except that a job with MODE bit 4, which may
+  mean them, is not refused but runs as a ReLU (above);
 - on the NUE: ROI pooling, reorg, anchors, FCD sparse mode, the
   other SVM kernels;
 - on NUE2: pad, HSV and rotation.
 
 Some details are guesses that the networks do not pin down:
-- rounding, which is half up at each right shift;
+- NUE's and NUE2's rounding, which is half up at each right shift;
 - the YUV to RGB matrix;
 - NUE2's output channel order (R first);
 - the element-wise main input's scale;
@@ -2760,8 +2766,11 @@ way: `bash qemu-boot/run-nt98562.sh -drive if=sd,format=raw,file=sd.img`.
   silicon's (below).
 - AI: the CNN's tanh / sigmoid, FCD sparse mode and
   channel stripes; NUE's ROI pooling, reorg, anchors and
-  other SVM kernels; NUE2's pad, HSV and rotation. Rounding, NUE2's
-  colour matrix and the element-wise main input's scale are guesses.
+  other SVM kernels; NUE2's pad, HSV and rotation. NUE's and NUE2's
+  rounding, NUE2's colour matrix and the element-wise main input's scale are
+  guesses. The CNN's arithmetic is not: it follows the rules measured on an
+  NT98566 (OpenIPC/nvtnpu-models, `HARDWARE.md`), and that repository's YuNet
+  gives here, element for element, what its chip-exact simulator gives.
 - Display: DSI reads (bus turnaround returns no bytes), the IDE's 1/2/4-bit
   palettes and ARGB8565 / 4565, its colour pipeline (gamma, CST), face
   boxes and lines, and `/dev/fb0`. The release kernel has no
