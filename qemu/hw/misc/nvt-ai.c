@@ -51,7 +51,10 @@
  * recognition network, which then name, find and tell apart what their
  * pictures hold.
  *
- * Nothing in the SDK fixes the rounding (half up here), NUE2's colour
+ * The CNN's rounding, saturation and order of stages are the chip's: the
+ * networks of OpenIPC/nvtnpu-models give here, bit for bit, what an NT98566
+ * gives (its HARDWARE.md has the rules).  Nothing in the SDK fixes NUE's and
+ * NUE2's rounding (half up here), NUE2's colour
  * matrix (full-range BT.601, chroma replicated) or its output channel
  * order.  The engines' other modes log as unimplemented.
  *
@@ -946,34 +949,30 @@ typedef struct {
 } CnnMap;
 
 /*
- * What differs between the CNNs.  NA51089's model was fitted to the SDK's
- * networks; NA51103's follows the bit-exact rules measured on NA51089
- * silicon (the same datapath, cnn_reg.h): every stage rounds half away
- * from zero, the accumulator first loses CONV_SHIFT_ACC bits, BN adds the
- * convolution's bias from its words' [59:48] (<< CONV_SHIFT_B) before the
- * mean, the eltwise-out scale saturates to 16 bits, and the leaky slope
- * is 12 bits.  NA51103 also has address bits 35:32 for each DMA address
+ * The CNNs are one datapath (cnn_reg.h), with the bit-exact rules measured
+ * on NA51089 silicon: every stage rounds half away from zero, the
+ * accumulator first loses CONV_SHIFT_ACC bits, BN adds the convolution's
+ * bias from its words' [59:48] (<< CONV_SHIFT_B) before the mean, and the
+ * eltwise-out scale saturates to 16 bits.  What differs: NA51103's leaky
+ * slope is 12 bits, and it has address bits 35:32 for each DMA address
  * (0x240 SAI0, 0x244 SAI4, 0x248 SAI5, 0x24C SAI6, 0x250 SAI7, 0x258
  * SAO0, 0x25C SAO1).
  */
 typedef struct {
-    bool away;
-    bool shift_acc;
-    bool bn_cbias;
-    bool sat16;
     unsigned leaky_bits;
     bool msb;
 } CnnVar;
 
-static const CnnVar cnn_na51089 = { false, false, false, false, 11, false };
-static const CnnVar cnn_na51103 = { true, true, true, true, 12, true };
+static const CnnVar cnn_na51089 = { 11, false };
+static const CnnVar cnn_na51103 = { 12, true };
 
-static int64_t cnn_shr(int64_t v, unsigned s, const CnnVar *cv)
+/* v >> s, rounded half away from zero */
+static int64_t cnn_shr(int64_t v, unsigned s)
 {
     if (!s) {
         return v;
     }
-    if (cv->away && v < 0) {
+    if (v < 0) {
         return -((-v + (1ll << (s - 1))) >> s);
     }
     return (v + (1ll << (s - 1))) >> s;
@@ -995,12 +994,12 @@ static int64_t cnn_shl(int64_t v, unsigned s)
 }
 
 /* a scale-shift stage: [27:12] scale, [8:4] shift, bit 0 left */
-static int64_t cnn_ss(int64_t v, uint32_t reg, const CnnVar *cv)
+static int64_t cnn_ss(int64_t v, uint32_t reg)
 {
     unsigned s = extract32(reg, 4, 5);
 
     v = cnn_clamp(v) * extract32(reg, 12, 16);
-    return reg & 1 ? cnn_shl(v, s) : cnn_clamp(cnn_shr(v, s, cv));
+    return reg & 1 ? cnn_shl(v, s) : cnn_clamp(cnn_shr(v, s));
 }
 
 /* a DMA address register, with NA51103's bits 35:32 */
@@ -1128,8 +1127,7 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
     g_autofree int32_t *xp = NULL;
     g_autofree int32_t *acc = NULL;
 
-    if (sel >= ARRAY_SIZE(cnn_ker) || st > 4 || !sets ||
-        (sacc && !cv->shift_acc)) {
+    if (sel >= ARRAY_SIZE(cnn_ker) || st > 4 || !sets) {
         qemu_log_mask(LOG_UNIMP, "nvt-ai: CNN conv 0x%x / 0x%x\n", conv0,
                       pads);
         return false;
@@ -1235,42 +1233,7 @@ static bool cnn_conv(const uint32_t *regs, const CnnMap *in, CnnMap *out,
         size_t i, n = (size_t)out->c * out->h * out->w;
 
         for (i = 0; i < n; i++) {
-            out->v[i] = cnn_shr(out->v[i], sacc, cv);
-        }
-    }
-    return true;
-}
-
-/*
- * per output channel: alpha [23:0], mean [35:24], beta [47:36] and (NA51103)
- * the convolution's bias [59:48], signed
- */
-static bool cnn_bn(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
-{
-    uint32_t bn = R(CNN_BN);
-    unsigned shm = extract32(bn, 0, 5), shb = extract32(bn, 8, 5);
-    unsigned sha = extract32(bn, 21, 5), c;
-    unsigned shcb = extract32(R(CNN_CONV1), 8, 5);
-    size_t i, n = (size_t)m->h * m->w;
-    g_autofree uint64_t *rec = g_new(uint64_t, m->c);
-
-    if (!rd(cnn_addr(regs, CNN_BN_ADDR, CNN_MSB_SAI6, cv) & ~3ull, rec,
-            (size_t)m->c * 8)) {
-        return false;
-    }
-    for (c = 0; c < m->c; c++) {
-        uint64_t r = le64_to_cpu(rec[c]);
-        int64_t alpha = sextract64(r, 0, 24);     /* PReLU's are negative */
-        int64_t mean = cnn_shl(sextract64(r, 24, 12), shm);
-        int64_t beta = cnn_shl(sextract64(r, 36, 12), shb);
-        int64_t cb = cv->bn_cbias ? cnn_shl(sextract64(r, 48, 12), shcb) : 0;
-        int64_t *v = m->v + (size_t)c * n;
-
-        for (i = 0; i < n; i++) {
-            /* x alpha (24 bits) of a difference within 2^38 */
-            int64_t d = MIN(MAX(v[i] + cb - mean, -(1ll << 38)), 1ll << 38);
-
-            v[i] = cnn_clamp(cnn_shr(d * alpha, sha, cv) + beta);
+            out->v[i] = cnn_shr(out->v[i], sacc);
         }
     }
     return true;
@@ -1290,7 +1253,47 @@ static int64_t cnn_act(int64_t v, uint32_t reg, const CnnVar *cv)
         return v;
     }
     return cnn_shr(v * sextract32(reg, 0, cv->leaky_bits),
-                   7 + extract32(reg, 12, 4), cv);
+                   7 + extract32(reg, 12, 4));
+}
+
+/*
+ * per output channel: alpha [23:0], mean [35:24], beta [47:36] and the
+ * convolution's bias [59:48], signed.  A convolution's pre-activation comes
+ * between its bias and the mean.
+ */
+static bool cnn_bn(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
+{
+    uint32_t bn = R(CNN_BN);
+    unsigned shm = extract32(bn, 0, 5), shb = extract32(bn, 8, 5);
+    unsigned sha = extract32(bn, 21, 5), c;
+    unsigned shcb = extract32(R(CNN_CONV1), 8, 5);
+    bool pre = (R(CNN_MODE) & CNN_M_CONV) && (R(CNN_MODE) & CNN_M_PRE_ACT);
+    size_t i, n = (size_t)m->h * m->w;
+    g_autofree uint64_t *rec = g_new(uint64_t, m->c);
+
+    if (!rd(cnn_addr(regs, CNN_BN_ADDR, CNN_MSB_SAI6, cv) & ~3ull, rec,
+            (size_t)m->c * 8)) {
+        return false;
+    }
+    for (c = 0; c < m->c; c++) {
+        uint64_t r = le64_to_cpu(rec[c]);
+        int64_t alpha = sextract64(r, 0, 24);     /* PReLU's are negative */
+        int64_t mean = cnn_shl(sextract64(r, 24, 12), shm);
+        int64_t beta = cnn_shl(sextract64(r, 36, 12), shb);
+        int64_t cb = cnn_shl(sextract64(r, 48, 12), shcb);
+        int64_t *v = m->v + (size_t)c * n;
+
+        for (i = 0; i < n; i++) {
+            /* x alpha (24 bits) of a difference within 2^38 */
+            int64_t d = v[i] + cb;
+
+            d = (pre ? cnn_act(cnn_clamp(d), R(CNN_PRE_ACT), cv) : d) - mean;
+            d = MIN(MAX(d, -(1ll << 38)), 1ll << 38);
+
+            v[i] = cnn_clamp(cnn_shr(d * alpha, sha) + beta);
+        }
+    }
+    return true;
 }
 
 static void cnn_pool(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
@@ -1312,8 +1315,7 @@ static void cnn_pool(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
                 for (r = 0, i = 0; i < n; i++) {
                     r += v[i];
                 }
-                r = cnn_shr(MIN(MAX(r, -(1ll << 48)), 1ll << 48) * mul, sh,
-                            cv);
+                r = cnn_shr(MIN(MAX(r, -(1ll << 48)), 1ll << 48) * mul, sh);
             } else {
                 for (i = 1; i < n; i++) {
                     r = MAX(r, v[i]);
@@ -1382,7 +1384,7 @@ static void cnn_pool(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
         }
     } else {
         for (n = 0; n < (size_t)m->c * m->h * m->w; n++) {
-            m->v[n] = cnn_shr(m->v[n], extract32(p1, 4, 3), cv);
+            m->v[n] = cnn_shr(m->v[n], extract32(p1, 4, 3));
         }
     }
 }
@@ -1487,12 +1489,12 @@ static bool cnn_eltwise(const uint32_t *regs, CnnMap *m, const CnnVar *cv)
     ok = cnn_read(cnn_addr(regs, CNN_ELT_ADDR, CNN_MSB_SAI7, cv), lofs, cofs,
                   e0 & 1, wide, &b);
     for (i = 0; ok && i < n; i++) {
-        int64_t va = cnn_clamp(cnn_shr(cnn_clamp(m->v[i]) * c0, s0, cv));
-        int64_t vb = cnn_clamp(cnn_shr(cnn_ss(b.v[i], R(CNN_SS_ELT_IN), cv) *
-                                       c1, s1, cv));
+        int64_t va = cnn_clamp(cnn_shr(cnn_clamp(m->v[i]) * c0, s0));
+        int64_t vb = cnn_clamp(cnn_shr(cnn_ss(b.v[i], R(CNN_SS_ELT_IN)) *
+                                       c1, s1));
 
         m->v[i] = cnn_shr(R(CNN_MODE) & CNN_M_ELT_MAX ? MAX(va, vb) : va + vb,
-                          so, cv);
+                          so);
     }
     g_free(b.v);
     return ok;
@@ -1550,7 +1552,7 @@ static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
             goto out;
         }
         for (i = 0; i < (size_t)v.c * v.h * v.w; i++) {
-            v.v[i] = cnn_ss(v.v[i], R(CNN_SS_OUT0), cv);
+            v.v[i] = cnn_ss(v.v[i], R(CNN_SS_OUT0));
         }
         cnn_out(regs, wl, cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv),
                 R(CNN_OUT0_LOFS), R(CNN_OUT0_COFS), io & CNN_IO_OUT0_SIGNED,
@@ -1579,10 +1581,15 @@ static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
     n = (size_t)v.c * v.h * v.w;
     bias = (mode & CNN_M_CONV) && !(mode & CNN_M_BN);
     for (i = 0; i < n; i++) {
-        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_CONV), cv);
+        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_CONV));
     }
     if (bias && !cnn_bias(regs, &v, cv)) {
         goto out;
+    }
+    if (bias && (mode & CNN_M_PRE_ACT)) {
+        for (i = 0; i < n; i++) {
+            v.v[i] = cnn_act(v.v[i], R(CNN_PRE_ACT), cv);
+        }
     }
     if ((mode & CNN_M_BN) && !cnn_bn(regs, &v, cv)) {
         goto out;
@@ -1591,14 +1598,12 @@ static void cnn_batch(const uint32_t *regs, NvtAiWrites *wl, const CnnVar *cv,
         goto out;
     }
     for (i = 0; i < n; i++) {
-        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_BN), cv);
-        if (cv->sat16) {
-            v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
-        }
+        v.v[i] = cnn_ss(v.v[i], R(CNN_SS_BN));
+        v.v[i] = MIN(MAX(v.v[i], INT16_MIN), INT16_MAX);
     }
 stages_done:
     n = (size_t)v.c * v.h * v.w;
-    if (mode & CNN_M_PRE_ACT) {
+    if ((mode & CNN_M_PRE_ACT) && !(mode & CNN_M_CONV)) {
         for (i = 0; i < n; i++) {
             v.v[i] = cnn_act(v.v[i], R(CNN_PRE_ACT), cv);
         }
@@ -1618,7 +1623,7 @@ stages_done:
         for (i = 0; i < n; i++) {
             a1.v[i] = cnn_ss(mode & CNN_M_ACT ?
                              cnn_act(v.v[i], R(CNN_ACT1), cv) : v.v[i],
-                             R(CNN_SS_ACT1), cv);
+                             R(CNN_SS_ACT1));
             if (io & CNN_IO_OUT1_WIDE) {
                 a1.v[i] = cnn_shl(a1.v[i], 8);
             }
@@ -1626,7 +1631,7 @@ stages_done:
         if (mode & CNN_M_POOL) {
             cnn_pool(regs, &a1, cv);
             for (i = 0; i < (size_t)a1.c * a1.h * a1.w; i++) {
-                a1.v[i] = cnn_ss(a1.v[i], R(CNN_SS_POOL), cv);
+                a1.v[i] = cnn_ss(a1.v[i], R(CNN_SS_POOL));
             }
         }
         cnn_out(regs, wl, cnn_addr(regs, CNN_OUT1_ADDR, CNN_MSB_SAO1, cv),
@@ -1642,8 +1647,8 @@ stages_done:
         for (i = 0; i < n; i++) {
             v.v[i] = cnn_shr(cnn_ss(mode & CNN_M_ACT ?
                                     cnn_act(v.v[i], R(CNN_ACT0), cv) : v.v[i],
-                                    R(CNN_SS_OUT0), cv),
-                             io & CNN_IO_OUT0_WIDE ? 0 : 8, cv);
+                                    R(CNN_SS_OUT0)),
+                             io & CNN_IO_OUT0_WIDE ? 0 : 8);
         }
         cnn_out(regs, wl, cnn_addr(regs, CNN_OUT0_ADDR, CNN_MSB_SAO0, cv),
                 R(CNN_OUT0_LOFS), R(CNN_OUT0_COFS), io & CNN_IO_OUT0_SIGNED,

@@ -3248,6 +3248,29 @@ def test_ai_fcd_batch(qt):
     check('CNN pre-ReLU (0x08C), IO bit 20 ignored',
           list(struct.unpack('<2h', qt.read(AI_OUT, 4))), [-2, 5])
 
+    # The chip's rules, as measured on an NT98566 (nvtnpu-models'
+    # HARDWARE.md): every shift rounds half away from zero, and BN's word
+    # has the convolution's bias in [59:48], which the pre-ReLU sees and
+    # the mean comes after.  Scale-shift / 2, bias 6, leaky 0.5, mean 1,
+    # alpha 1, on [-5, 5, -19]: [-3, 3, -10] + 6, leaky, - 1
+    def chip_rules(mode):
+        cnn_job(qt, {
+            0x004: mode, 0x010: AI_IN, 0x020: 3, 0x024: 3,
+            0x030: AI_W, 0x038: AI_W + 0x200, 0x044: AI_OUT, 0x04C: 6,
+            0x050: 6, 0x05C: 3 | 1 << 12, 0x060: 1 | 1 << 12,
+            0x064: 1 << 4 | 1 << 6 | 1 << 8 | 1 << 9,
+            0x068: 4 | 1 << 8, 0x06C: 0, 0x08C: 64,
+            0x0AC: 1 << 12 | 1 << 4, 0x0B0: 1 << 12, 0x0B4: 1 << 12,
+        })
+        return list(struct.unpack('<3h', qt.read(AI_OUT, 6)))
+
+    qt.write(AI_IN, struct.pack('<3b', -5, 5, -19))
+    qt.write(AI_W + 0x200, struct.pack('<Q', 1 | 1 << 24 | 6 << 48))
+    check('CNN rounds half away from zero; BN adds the conv bias, then mean',
+          chip_rules(1 << 12 | 1 << 8), [2, 8, -5])
+    check('CNN pre-ReLU between the conv bias and the mean',
+          chip_rules(1 << 12 | 1 << 8 | 1 << 13), [2, 8, -3])
+
 
 PX_RAW, PX_YUV = 0x01200000, 0x01400000
 

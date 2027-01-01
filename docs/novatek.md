@@ -2760,8 +2760,11 @@ way: `bash qemu-boot/run-nt98562.sh -drive if=sd,format=raw,file=sd.img`.
   silicon's (below).
 - AI: the CNN's tanh / sigmoid, FCD sparse mode and
   channel stripes; NUE's ROI pooling, reorg, anchors and
-  other SVM kernels; NUE2's pad, HSV and rotation. Rounding, NUE2's
-  colour matrix and the element-wise main input's scale are guesses.
+  other SVM kernels; NUE2's pad, HSV and rotation. NUE's and NUE2's
+  rounding, NUE2's colour matrix and the element-wise main input's scale are
+  guesses. The CNN's arithmetic is not: it follows the rules measured on an
+  NT98566 (OpenIPC/nvtnpu-models, `HARDWARE.md`), and that repository's YuNet
+  gives here, element for element, what its chip-exact simulator gives.
 - Display: DSI reads (bus turnaround returns no bytes), the IDE's 1/2/4-bit
   palettes and ARGB8565 / 4565, its colour pipeline (gamma, CST), face
   boxes and lines, and `/dev/fb0`. The release kernel has no
