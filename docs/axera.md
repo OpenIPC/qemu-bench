@@ -323,6 +323,9 @@ busybox `watchdog`.
     H.264/HEVC/JPEG encoder, run in a worker thread (`AXERA_VCMD_SYNC=1`
     runs it inline). If a source picture is still empty it paints the
     scene itself.
+    A JPEG job gets the scan alone when the encoder API has written the
+    header in front of its output, as on the chip; the scan is then coded
+    with that header's quantiser tables.
   - AE statistics: written from the painted scene scaled by the
     sensor's programmed exposure x gain (AX620E: ITP AE grid +
     histogram; AX620U: the IFE raw-downscaler frame its App's CPU 3A
