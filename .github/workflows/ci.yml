@@ -54,7 +54,7 @@ jobs:
       # reach) rather than letting coverage fall out quietly.
       - name: Check the selector still describes the tree
         run: |
-          python3 -c 'import yaml' 2>/dev/null || sudo apt-get install -y python3-yaml
+          python3 -c 'import yaml' 2>/dev/null || bash .github/scripts/apt-install.sh python3-yaml
           python3 .github/scripts/ci-select.py --self-test
 
       - name: Pick the jobs this change reaches
@@ -99,8 +99,7 @@ jobs:
       # libx264-164 / libx265-199 wherever it runs (the jobs below).
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             build-essential ninja-build meson pkg-config \
             libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev libslirp-dev \
             python3 python3-venv git gcc-arm-linux-gnueabi libc6-dev-armel-cross \
@@ -725,8 +724,7 @@ jobs:
       # the encoder paths they enable compile here too.
       - name: Install build dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             build-essential ninja-build pkg-config \
             libglib2.0-dev libpixman-1-dev libfdt-dev zlib1g-dev libslirp-dev \
             python3 python3-venv python3-tomli git ccache \
@@ -780,8 +778,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
+          bash .github/scripts/apt-install.sh libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -847,8 +844,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfdt1 \
+          bash .github/scripts/apt-install.sh libfdt1 \
             libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools cpio
 
       - name: Download QEMU binary
@@ -904,8 +900,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       # The vendor's VENC stack (OpenIPC release modules and MPI library)
@@ -966,8 +961,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base curl
 
       - name: Download QEMU binary
@@ -1016,8 +1010,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
             gcc-arm-none-eabi make
 
@@ -1229,8 +1222,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
+          bash .github/scripts/apt-install.sh libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 dnsmasq-base
 
       - name: Download QEMU binary
         uses: actions/download-artifact@v4
@@ -1445,8 +1437,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       - name: "majestic H.264 end to end"
@@ -1460,7 +1451,7 @@ jobs:
 
       - name: "Flash-level firmware tests: dependencies"
         if: matrix.flash_tests
-        run: sudo apt-get install -y --no-install-recommends mtd-utils attr squashfs-tools dosfstools
+        run: bash .github/scripts/apt-install.sh mtd-utils attr squashfs-tools dosfstools
 
       - name: "sysupgrade from a local archive"
         if: matrix.flash_tests
@@ -1722,8 +1713,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools cpio
 
       - name: Download QEMU binary
@@ -1795,8 +1785,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
@@ -1851,8 +1840,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
@@ -1899,8 +1887,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
@@ -1964,8 +1951,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 squashfs-tools
 
       - name: Download QEMU binary
@@ -2007,8 +1993,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
@@ -2045,8 +2030,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
             gcc-arm-none-eabi make
 
@@ -2156,12 +2140,11 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
           # ffmpeg decodes the video and snapshot fh8626v100 brings back
           if [ "${{ matrix.soc }}" = fh8626v100 ]; then
-            sudo apt-get install -y --no-install-recommends ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       - name: Download QEMU binary
@@ -2194,8 +2177,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0
 
       - name: Download QEMU binary
@@ -2241,8 +2223,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 curl
 
       - name: Download QEMU binary
@@ -2285,8 +2266,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
@@ -2317,8 +2297,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       - name: majestic, audio, streams, day and night, power cycle
@@ -2354,8 +2333,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
@@ -2386,8 +2364,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       # --night-adc and --audio: the light sensor (OpenIPC/majestic#411) and
@@ -2412,8 +2389,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
@@ -2444,8 +2420,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       # --osd: the time and a text on every stream, drawn where majestic
@@ -2472,8 +2447,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 \
             python3-pil
 
@@ -2497,7 +2471,7 @@ jobs:
         if: steps.fwcache.outputs.cache-hit != 'true'
         timeout-minutes: 60
         run: |
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             build-essential gcc-arm-none-eabi binutils-arm-none-eabi \
             gcc-arm-linux-gnueabi binutils-arm-linux-gnueabi libc6-dev-armel-cross \
             bc bison flex libssl-dev libelf-dev cpio kmod rsync lzop lz4 zstd \
@@ -2541,8 +2515,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl squashfs-tools
 
       - name: Download QEMU binary
@@ -2573,8 +2546,7 @@ jobs:
             echo "$PWD/ffmpeg-static" >> "$GITHUB_PATH"
           else
             rm -rf ffmpeg-static
-            sudo apt-get install -y --no-install-recommends \
-              -o Acquire::Retries=5 -o Acquire::http::Timeout=30 ffmpeg
+            bash .github/scripts/apt-install.sh ffmpeg
           fi
 
       # majestic as master builds it, from the S3 key majestic's release and
@@ -2613,8 +2585,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 u-boot-tools
 
       - name: Download QEMU binary
@@ -2749,8 +2720,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 mtd-utils
 
       - name: Download QEMU binary
@@ -2851,8 +2821,7 @@ jobs:
 
       - name: Install runtime dependencies
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          bash .github/scripts/apt-install.sh \
             libfdt1 libglib2.0-0 libpixman-1-0 libx264-164 libx265-199 libslirp0 curl mtd-utils
 
       - name: Download QEMU binary

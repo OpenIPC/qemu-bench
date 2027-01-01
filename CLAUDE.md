@@ -1217,6 +1217,10 @@ boots ~14 SoCs (HiSilicon, Goke, Xiongmai) to a login prompt, plus dedicated
 Linux ping+curl, and SPI-NOR erase/program steps. Everything runs under TCG on
 GitHub runners, so a boot iteration is minutes — smoke-test locally first.
 
+Jobs install packages with `.github/scripts/apt-install.sh <package>...`, never
+`apt-get` directly: a mirror that stopped answering held a job for GitHub's six
+hours, and the script bounds and retries each step that uses the network.
+
 A PR or master push runs only the jobs its paths reach; the weekly `schedule`
 run (and `workflow_dispatch`) runs everything. The `select` job's
 `.github/scripts/ci-select.py` decides. A model reaches the family its file
