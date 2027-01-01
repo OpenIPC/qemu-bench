@@ -125,6 +125,14 @@ OBJECT_DECLARE_SIMPLE_TYPE(XmH1State, XM_H1)
 #define H1_REG_JPEG_LUMA_QUAT       0x100
 #define H1_REG_JPEG_CHROMA_QUAT     0x140
 
+typedef struct XmH1Chan {
+    H264Enc h264;
+    bool regs_only;         /* no SPS/PPS before the stream */
+    uint32_t recon;         /* the last picture's ADDR_RECON_LUMA */
+    int mbw, mbh;
+    uint32_t used;          /* job number of the last use, 0: free */
+} XmH1Chan;
+
 struct XmH1State {
     SysBusDevice parent_obj;
     uint32_t max_width;
@@ -143,15 +151,13 @@ struct XmH1State {
      * The model's numbering and the SPS/PPS it codes against are per
      * stream, so a job is matched to its channel by that chain -- with the
      * main and a sub channel interleaved, one shared state coded the main
-     * channel's slices against the sub channel's headers.
+     * channel's slices against the sub channel's headers.  Channels may
+     * share the buffer they reconstruct into (openxiongmai's libxmv200:
+     * one spare for all of a size, which then changes places with the
+     * channel's reference), so a job moves its channel on only when it
+     * succeeds, and a channel whose last picture is written over is gone.
      */
-    struct {
-        H264Enc h264;
-        bool regs_only;     /* no SPS/PPS before the stream */
-        uint32_t recon;     /* the last job's ADDR_RECON_LUMA */
-        int mbw, mbh;
-        uint32_t used;      /* job number of the last use, 0: free */
-    } chan[4];
+    XmH1Chan chan[4];
 };
 
 /* ---- JPEG (jpeg-enc.c) ---------------------------------------------- */
@@ -308,9 +314,10 @@ static uint32_t xm_h1_jpeg(XmH1State *s)
     return overflow ? H1_INT_BUF_FULL : H1_INT_FRAME_RDY;
 }
 
-/* The stream state of the channel this job belongs to (see XmH1State). */
-static H264Enc *xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr,
-                                bool **regs_only)
+/* The channel this job belongs to (see XmH1State): its index, and in next
+ * the state to code the picture with, which xm_h1_h264_done() keeps. */
+static int xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr,
+                           XmH1Chan *next)
 {
     const uint32_t ref = s->regs[H1_REG_ADDR_REF_LUMA / 4];
     int i, pick = -1;
@@ -329,21 +336,36 @@ static H264Enc *xm_h1_h264_chan(XmH1State *s, int mbw, int mbh, bool idr,
             pick = i;
         }
     }
-    if (pick < 0) {
+    if (pick >= 0) {
+        *next = s->chan[pick];
+    } else {
         pick = 0;
         for (i = 1; i < ARRAY_SIZE(s->chan); i++) {
             if (s->chan[i].used < s->chan[pick].used) {
                 pick = i;
             }
         }
-        memset(&s->chan[pick], 0, sizeof(s->chan[pick]));
+        memset(next, 0, sizeof(*next));
     }
-    s->chan[pick].recon = s->regs[H1_REG_ADDR_RECON_LUMA / 4];
-    s->chan[pick].mbw = mbw;
-    s->chan[pick].mbh = mbh;
-    s->chan[pick].used = s->jobs + 1;  /* jobs counts it after the job */
-    *regs_only = &s->chan[pick].regs_only;
-    return &s->chan[pick].h264;
+    next->recon = s->regs[H1_REG_ADDR_RECON_LUMA / 4];
+    next->mbw = mbw;
+    next->mbh = mbh;
+    next->used = s->jobs + 1;           /* jobs counts it after the job */
+    return pick;
+}
+
+/* The picture is out: the channel goes on from it, and any other whose last
+ * picture was in the same buffer (a program that ended) has lost it. */
+static void xm_h1_h264_done(XmH1State *s, int chan, const XmH1Chan *next)
+{
+    int i;
+
+    for (i = 0; i < ARRAY_SIZE(s->chan); i++) {
+        if (i != chan && s->chan[i].recon == next->recon) {
+            s->chan[i].used = 0;
+        }
+    }
+    s->chan[chan] = *next;
 }
 
 /*
@@ -384,11 +406,12 @@ static uint32_t xm_h1_h264(XmH1State *s)
                          s->regs[H1_REG_STR_HDR_REM_LSB / 4];
     uint8_t rem_bytes[8];
     uint8_t hdr[512 + 8];
-    H264Enc *enc;
+    XmH1Chan next;
+    H264Enc *enc = &next.h264;
     size_t hdr_at = 512;                /* the headers' start in hdr, if any */
     int i, nrem = rem_bits / 8;
     int qp = H1_CTRL0_INIT_QP(s->regs[H1_REG_ENC_CTRL0 / 4]);
-    bool *regs_only;
+    int chan;
 
     if (H1_IN_FMT(img) != 1) {
         qemu_log_mask(LOG_UNIMP, "xm-h1: H.264 input format %d\n",
@@ -398,7 +421,7 @@ static uint32_t xm_h1_h264(XmH1State *s)
     if (!xm_h1_geometry_ok(s, "H.264", mbw, mbh, stride)) {
         return H1_INT_ERROR;
     }
-    enc = xm_h1_h264_chan(s, mbw, mbh, idr, &regs_only);
+    chan = xm_h1_h264_chan(s, mbw, mbh, idr, &next);
     if (rem_bits % 8) {
         qemu_log_mask(LOG_UNIMP, "xm-h1: %d header bits, not whole bytes\n",
                       rem_bits);
@@ -425,9 +448,9 @@ static uint32_t xm_h1_h264(XmH1State *s)
     }
 
     if (idr && !enc->have_sps && !enc->have_pps) {
-        *regs_only = true;
+        next.regs_only = true;
     }
-    if (*regs_only) {
+    if (next.regs_only) {
         xm_h1_h264_from_regs(s, enc);
         qp = H1_QP_LUM(s->regs[H1_REG_QP_VAL / 4]);
     }
@@ -465,6 +488,7 @@ static uint32_t xm_h1_h264(XmH1State *s)
         xm_h1_dump(s, "h264", file, 512 - hdr_at + n);
     }
     s->regs[H1_REG_STR_BUF_LIMIT / 4] = n * 8;
+    xm_h1_h264_done(s, chan, &next);
     return H1_INT_FRAME_RDY;
 }
 
