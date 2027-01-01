@@ -179,6 +179,8 @@ typedef struct XmSoCConfig {
     uint32_t    gpio_pads;      /* 0 = the model's 100 */
     uint32_t    gpio_adc_off;   /* xm-gpio adc-offset; 0 = none */
     int         gpio_high[4];
+    /* a pan/tilt head (xm-ptz-head): pan coils a..d, tilt coils a..d; 0: none */
+    uint8_t     ptz_pads[8];
     const char *vi_layout;
     int         vi_irq, vi_irqs;
     int         isp_irq, isp_irqs;

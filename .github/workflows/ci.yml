@@ -446,6 +446,12 @@ jobs:
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-mclk.py']
         run: python3 qemu/tests/test-xm-mclk.py
 
+      # The pan/tilt head turns by its coils and stops at its ends; the
+      # person network finds the person in the picture it is given.
+      - name: XM535 pan/tilt head and person network (xm-ptz-head, xm-nn)
+        if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-ptz-head.py']
+        run: python3 qemu/tests/test-xm-ptz-head.py
+
       # The DVP input's pads change under a lens wired to them, and only then
       - name: Xiongmai DVP pads qtest (XM530V200 sensor-dvp)
         if: fromJSON(needs.select.outputs.qtests)['qemu/tests/test-xm-dvp.py']

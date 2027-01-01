@@ -32,6 +32,7 @@
  */
 
 #include "qemu/osdep.h"
+#include "hw/misc/xm-ptz-head.h"
 #include "hw/misc/xm-regtrace.h"
 #include "hw/irq.h"
 #include "hw/sysbus.h"
@@ -203,6 +204,7 @@ struct XmIsp2State {
     bool bpu_started;           /* a BPU_START not yet followed by RDMA_KICK */
     uint32_t bpu_pending;       /* offline BPU starts not yet completed */
     bool trace;
+    uint32_t person_x, person_y, person_w, person_h;
 };
 
 static void xm_isp2_update(XmIsp2State *s)
@@ -410,6 +412,58 @@ static int xm_isp2_vpss_lens(XmIsp2State *s)
 }
 
 /*
+ * Somebody in the room, a plain block on the test picture: `person-x` and
+ * `person-y` its middle, `person-w` and `person-h` its size, on the 1920x1080
+ * canvas of a lens looking straight ahead; no width, nobody. They can be set
+ * while the guest runs. The first lens is fixed; the second hangs from the
+ * pan/tilt head where the board has one, and what it sees moves the other way
+ * as it turns. Which lens is which is the order of their first jobs
+ * (xm_isp2_vpss_lens()), the sensors' own with OpenIPC's image.
+ */
+static void xm_isp2_person(XmIsp2State *s, hwaddr ya, hwaddr ca, int w, int h,
+                           int ys, int cs, int lens)
+{
+    Object *o = lens == 1 ? object_resolve_path_type("", TYPE_XM_PTZ_HEAD,
+                                                     NULL) : NULL;
+    int64_t px = s->person_x, py = s->person_y;
+    int x0, x1, y0, y1;
+
+    if (!s->person_w || w <= 1 || h <= 1 || w > 4096 || h > 4096 ||
+        ys < w || cs < w) {
+        return;
+    }
+    if (o) {
+        XmPtzHeadState *t = XM_PTZ_HEAD(o);
+
+        px -= ((int64_t)t->pos[0] - (int64_t)t->travel[0] * 4) * PAT_W /
+              ((int64_t)t->frame[0] * 8);
+        py += ((int64_t)t->pos[1] - (int64_t)t->travel[1] * 4) * PAT_H /
+              ((int64_t)t->frame[1] * 8);
+    }
+    x0 = CLAMP((px - s->person_w / 2) * w / PAT_W, 0, w) & ~1;
+    x1 = CLAMP((px + s->person_w / 2) * w / PAT_W, 0, w) & ~1;
+    y0 = CLAMP((py - s->person_h / 2) * h / PAT_H, 0, h) & ~1;
+    y1 = CLAMP((py + s->person_h / 2) * h / PAT_H, 0, h) & ~1;
+    if (x1 <= x0 || y1 <= y0) {
+        return;                 /* out of this lens's sight */
+    }
+    g_autofree uint8_t *line = g_malloc(x1 - x0);
+    memset(line, XM_PERSON_Y, x1 - x0);
+    for (int y = y0; y < y1; y++) {
+        dma_memory_write(&address_space_memory, ya + (hwaddr)y * ys + x0,
+                         line, x1 - x0, MEMTXATTRS_UNSPECIFIED);
+    }
+    for (int x = 0; x < x1 - x0; x += 2) {
+        line[x] = XM_PERSON_CB;
+        line[x + 1] = XM_PERSON_CR;
+    }
+    for (int y = y0 / 2; y < y1 / 2; y++) {
+        dma_memory_write(&address_space_memory, ca + (hwaddr)y * cs + x0,
+                         line, x1 - x0, MEMTXATTRS_UNSPECIFIED);
+    }
+}
+
+/*
  * The VPSS behind an offline BPU job (newer XM535 isp.ko, "VpssMode
  * Online"): no input registers, the BPU's output goes straight to the
  * scalers, so each enabled output gets the picture at its own size.
@@ -424,10 +478,14 @@ static void xm_isp2_vpss_inline(XmIsp2State *s)
         const int ow = r[VPSS_OUT_W(c) / 4], oh = r[VPSS_OUT_H(c) / 4];
 
         if (r[(st + 0x34) / 4] && r[st / 4] && r[(st + 0x10) / 4]) {
-            xm_pattern_draw(0x80000000ULL + (hwaddr)r[st / 4] * 16,
-                         0x80000000ULL + (hwaddr)r[(st + 0x10) / 4] * 16,
-                         ow, oh, r[(st + 0x20) / 4] * 16,
-                         r[(st + 0x28) / 4] * 16, s->vpss_jobs, lens);
+            const hwaddr ya = 0x80000000ULL + (hwaddr)r[st / 4] * 16;
+            const hwaddr ca = 0x80000000ULL +
+                              (hwaddr)r[(st + 0x10) / 4] * 16;
+            const int ys = r[(st + 0x20) / 4] * 16;
+            const int cs = r[(st + 0x28) / 4] * 16;
+
+            xm_pattern_draw(ya, ca, ow, oh, ys, cs, s->vpss_jobs, lens);
+            xm_isp2_person(s, ya, ca, ow, oh, ys, cs, lens);
         }
     }
     s->vpss_jobs++;
@@ -453,8 +511,10 @@ static void xm_isp2_vpss_job(XmIsp2State *s)
         g_autofree uint8_t *iy = g_malloc((size_t)ys * h);
         g_autofree uint8_t *ic = g_malloc((size_t)cs * (h / 2));
 
-        xm_pattern_draw(ya, ca, w, h, ys, cs, s->vpss_jobs,
-                     xm_isp2_vpss_lens(s));
+        const int lens = xm_isp2_vpss_lens(s);
+
+        xm_pattern_draw(ya, ca, w, h, ys, cs, s->vpss_jobs, lens);
+        xm_isp2_person(s, ya, ca, w, h, ys, cs, lens);
         dma_memory_read(&address_space_memory, ya, iy, (size_t)ys * h,
                         MEMTXATTRS_UNSPECIFIED);
         dma_memory_read(&address_space_memory, ca, ic, (size_t)cs * (h / 2),
@@ -706,6 +766,17 @@ static void xm_isp2_init(Object *obj)
     for (n = 0; n < NUM_IRQ; n++) {
         sysbus_init_irq(sbd, &s->irq[n]);
     }
+    s->person_x = PAT_W / 2;
+    s->person_y = PAT_H / 2;
+    s->person_h = 600;
+    object_property_add_uint32_ptr(obj, "person-x", &s->person_x,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "person-y", &s->person_y,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "person-w", &s->person_w,
+                                   OBJ_PROP_FLAG_READWRITE);
+    object_property_add_uint32_ptr(obj, "person-h", &s->person_h,
+                                   OBJ_PROP_FLAG_READWRITE);
     s->timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_isp2_frame, s);
     s->bpu_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_isp2_bpu_done, s);
     s->vpss_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, xm_isp2_vpss_done, s);

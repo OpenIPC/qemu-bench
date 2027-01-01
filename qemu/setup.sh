@@ -38,6 +38,7 @@ cp qemu/hw/arm/hisilicon-hi3520v100.c "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/hisilicon.h  "$QEMU_DIR/include/hw/arm/"
 cp qemu/hw/arm/xiongmai.c           "$QEMU_DIR/hw/arm/"
 cp qemu/include/hw/arm/xiongmai.h   "$QEMU_DIR/include/hw/arm/"
+cp qemu/include/hw/misc/xm-ptz-head.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/misc/xm-regtrace.h "$QEMU_DIR/include/hw/misc/"
 cp qemu/include/hw/block/spinand-onfi.h "$QEMU_DIR/include/hw/block/"
 cp qemu/hw/misc/xm-sfc.c            "$QEMU_DIR/hw/misc/"
@@ -50,6 +51,7 @@ cp qemu/hw/misc/xm-vimu.c qemu/hw/misc/xm-pattern.c.inc qemu/hw/misc/xm-vta.c \
                                     "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-osd.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-nn.c             "$QEMU_DIR/hw/misc/"
+cp qemu/hw/misc/xm-ptz-head.c       "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-fft.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-vo.c             "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/xm-jpeg.c qemu/hw/misc/jpeg-enc.c qemu/hw/misc/jpeg-enc.h \
@@ -720,6 +722,11 @@ if ! grep -q xm-nn "$QEMU_DIR/hw/misc/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('xm-nn.c'))" \
         >> "$QEMU_DIR/hw/misc/meson.build"
     echo "  hw/misc/meson.build: added xm-nn.c"
+fi
+if ! grep -q xm-ptz-head "$QEMU_DIR/hw/misc/meson.build"; then
+    echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('xm-ptz-head.c'))" \
+        >> "$QEMU_DIR/hw/misc/meson.build"
+    echo "  hw/misc/meson.build: added xm-ptz-head.c"
 fi
 if ! grep -q xm-fft "$QEMU_DIR/hw/misc/meson.build"; then
     echo "system_ss.add(when: 'CONFIG_XIONGMAI', if_true: files('xm-fft.c'))" \
