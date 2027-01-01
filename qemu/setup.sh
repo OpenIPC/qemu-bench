@@ -111,6 +111,8 @@ cp qemu/hw/misc/gk-remap.c          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-dma.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-dsp.c            "$QEMU_DIR/hw/misc/"
 cp qemu/hw/misc/gk-crypto.c         "$QEMU_DIR/hw/misc/"
+# DES for gk-crypto.c and ingenic-des.c
+cp qemu/hw/misc/soft-des.h          "$QEMU_DIR/hw/misc/"
 cp qemu/hw/i2c/gk-idc.c             "$QEMU_DIR/hw/i2c/"
 cp qemu/hw/arm/allwinner-v83x.c     "$QEMU_DIR/hw/arm/"
 cp qemu/hw/arm/allwinner-cam.c      "$QEMU_DIR/hw/arm/"

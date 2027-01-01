@@ -16,11 +16,10 @@
 
 #include "qemu/osdep.h"
 #include "hw/sysbus.h"
-#include "crypto/cipher.h"
-#include "qapi/error.h"
 #include "qemu/bswap.h"
 #include "qemu/log.h"
 #include "qemu/module.h"
+#include "soft-des.h"
 
 #define TYPE_GK_CRYPTO "gk-crypto"
 OBJECT_DECLARE_SIMPLE_TYPE(GkCryptoState, GK_CRYPTO)
@@ -41,40 +40,28 @@ struct GkCryptoState {
     SysBusDevice parent_obj;
     MemoryRegion mmio;
     uint32_t regs[GK_CRYPTO_SIZE / 4];
-    QCryptoCipher *des;                 /* NULL: the key has changed */
+    uint64_t des_key[16];               /* the schedule */
 };
 
 static void gk_crypto_des(GkCryptoState *s)
 {
-    uint8_t key[8], in[8], out[8] = { 0 };
-    Error *err = NULL;
+    uint8_t in[8], out[8];
 
-    if (!s->des) {
-        stl_le_p(key, s->regs[REG_DES_KEY0 / 4]);
-        stl_le_p(key + 4, s->regs[REG_DES_KEY1 / 4]);
-        s->des = qcrypto_cipher_new(QCRYPTO_CIPHER_ALGO_DES,
-                                    QCRYPTO_CIPHER_MODE_ECB, key, sizeof(key),
-                                    &err);
-        if (!s->des) {
-            qemu_log_mask(LOG_UNIMP, "gk-crypto: %s\n", error_get_pretty(err));
-            error_free(err);
-            return;
-        }
-    }
     stl_le_p(in, s->regs[REG_DES_IN0 / 4]);
     stl_le_p(in + 4, s->regs[REG_DES_IN1 / 4]);
-    if (s->regs[REG_DES_OPCODE / 4] & 1) {
-        qcrypto_cipher_decrypt(s->des, in, out, sizeof(in), NULL);
-    } else {
-        qcrypto_cipher_encrypt(s->des, in, out, sizeof(in), NULL);
-    }
+    stq_be_p(out, des_rounds(ldq_be_p(in), s->des_key,
+                             s->regs[REG_DES_OPCODE / 4] & 1));
     s->regs[REG_DES_OUT0 / 4] = ldl_le_p(out);
     s->regs[REG_DES_OUT1 / 4] = ldl_le_p(out + 4);
 }
 
-static void gk_crypto_forget_key(GkCryptoState *s)
+static void gk_crypto_des_key(GkCryptoState *s)
 {
-    g_clear_pointer(&s->des, qcrypto_cipher_free);
+    uint8_t key[8];
+
+    stl_le_p(key, s->regs[REG_DES_KEY0 / 4]);
+    stl_le_p(key + 4, s->regs[REG_DES_KEY1 / 4]);
+    des_subkeys(ldq_be_p(key), s->des_key);
 }
 
 static uint64_t gk_crypto_read(void *opaque, hwaddr off, unsigned size)
@@ -96,7 +83,7 @@ static void gk_crypto_write(void *opaque, hwaddr off, uint64_t val,
     switch (off) {
     case REG_DES_KEY0:
     case REG_DES_KEY1:
-        gk_crypto_forget_key(s);
+        gk_crypto_des_key(s);
         break;
     case REG_DES_IN1:
         gk_crypto_des(s);
@@ -123,7 +110,7 @@ static void gk_crypto_reset(DeviceState *dev)
     GkCryptoState *s = GK_CRYPTO(dev);
 
     memset(s->regs, 0, sizeof(s->regs));
-    gk_crypto_forget_key(s);
+    gk_crypto_des_key(s);
 }
 
 static void gk_crypto_init(Object *obj)
