@@ -8,12 +8,17 @@ counted in RLC_CTRL[28:23]).  The headers below are the ones majestic's XM530
 backend writes (Main profile, CABAC); the model has to fit its slices to them.
 
     python3 qemu/tests/test-xm-h1-h264.py [--qemu PATH] [--keep OUT.h264]
-        [--interleave]
+        [--interleave | --shared]
 
 --interleave: two channels of one size, as majestic runs its main and D1
 channels on the one H1, with different headers (majestic's Main/CABAC and a
 Baseline/CAVLC pair) and their own reference / reconstruction buffers, the
 jobs alternating; each channel's stream must decode on its own.
+
+--shared: the same two channels, reconstructing into one buffer they share,
+as openxiongmai's libxmv200 has it: it changes places with the channel's
+reference after each picture that came out.  One job overruns its output and
+is dropped, and the program that runs them starts again on the same buffers.
 """
 import argparse, atexit, math, os, shutil, subprocess, sys, tempfile
 
@@ -86,7 +91,11 @@ def main():
                     help="Sofia's Baseline (CAVLC) SPS/PPS instead of majestic's")
     ap.add_argument('--interleave', action='store_true',
                     help='two channels of one size, different headers, alternating')
+    ap.add_argument('--shared', action='store_true',
+                    help='two channels that share their reconstruction buffer')
     a = ap.parse_args()
+    if a.shared:
+        return shared(a)
     if a.interleave:
         return interleave(a)
     global HEADERS, REMAINDER, H1
@@ -275,6 +284,93 @@ def interleave(a):
         check(frames == a.frames, 'channel %s: %d of %d frames' %
               (c['name'], frames, a.frames))
     print('=== %s: H1 H.264, two channels interleaved ===' %
+          ('PASS' if not fails else 'FAIL'))
+    return 1 if fails else 0
+
+
+def shared(a):
+    """Channels A (Baseline) and B (majestic's headers) at 704x576: three
+    buffers, a spare that each picture is rebuilt into and each channel's
+    reference.  A first program codes one picture of A and ends; the next
+    starts both again on the same buffers, and a P picture of each overruns:
+    it is dropped, and the channel goes on from its last one."""
+    global H1
+    H1 = H1_BASE.get(a.machine, H1)
+    w, h, rounds = 704, 576, 8
+    fails = 0
+
+    def check(ok, what):
+        nonlocal fails
+        print(('ok   ' if ok else 'FAIL ') + what)
+        fails += not ok
+
+    y_plane, uv = jt.to_nv12(jt.test_frame(w, h))
+    q = jt.QTest(a.qemu, a.machine, ())
+
+    def program():
+        return [0x84000000], [
+            dict(name='A', hdr=baseline_headers(w, h), rem=None, ref=0x84200000,
+                 stream=b'', n=0),
+            dict(name='B', hdr=HEADERS, rem=REMAINDER, ref=0x84400000,
+                 stream=b'', n=0)]
+
+    def job(c, spare, room):
+        idr = c['n'] == 0
+        pre = c['hdr'] if idr else b''
+        rem = c['rem'] if idr and c['rem'] is not None else None
+        q.write(BUF_ADDR, pre)
+        for reg, v in ((REG['IN_IMG_CTRL'], (w << 12) | (jt.FMT_YUV420SP << 2)),
+                       (REG['OUT'], BUF_ADDR + len(pre)),
+                       (REG['STR_BUF_LIMIT'], room),
+                       (REG['IN0'], IN_ADDR), (REG['IN1'], IN_ADDR + w * h),
+                       (REF_LUMA, c['ref']), (RECON_LUMA, spare[0]),
+                       (REG['HDR_REM_MSB'], rem << 24 if rem is not None else 0),
+                       (REG['HDR_REM_LSB'], 0),
+                       (REG['RLC_CTRL'], (8 if rem is not None else 0) << 23),
+                       (REG['ENC_CTRL0'], 28 << 26),
+                       (REG['ENC_CTRL'], ((w // 16) << 19) | ((h // 16) << 10) |
+                        MODE_H264 | (PIC_INTRA if idr else 0) | ENC_EN)):
+            q.writel(H1 + reg, v)
+        irq = q.readl(H1 + REG['INTERRUPT'])
+        q.writel(H1 + REG['INTERRUPT'], 0)
+        if irq & jt.INT_FRAME_RDY:
+            n = q.readl(H1 + REG['STR_BUF_LIMIT']) // 8
+            c['stream'] += pre + q.read(BUF_ADDR + len(pre), n)
+            c['n'] += 1
+            c['ref'], spare[0] = spare[0], c['ref']
+        return irq
+
+    try:
+        q.write(IN_ADDR, y_plane)
+        q.write(IN_ADDR + w * h, uv)
+        spare, chans = program()
+        check(job(chans[0], spare, BUF_SIZE) & jt.INT_FRAME_RDY,
+              'the first program: a picture')
+        spare, chans = program()
+        for f in range(rounds):
+            for i, c in enumerate(chans):
+                over = f == 3 + i
+                irq = job(c, spare, 64 if over else BUF_SIZE)
+                check(irq & (INT_BUF_FULL if over else jt.INT_FRAME_RDY),
+                      '%s, round %d: %s (0x%x)' % (
+                          c['name'], f, 'overruns' if over else 'FRAME_RDY', irq))
+    finally:
+        q.close()
+
+    tmp = tempfile.mkdtemp()
+    atexit.register(shutil.rmtree, tmp, True)
+    for c in chans:
+        path = os.path.join(tmp, c['name'] + '.h264')
+        open(path, 'wb').write(c['stream'])
+        r = subprocess.run(['ffmpeg', '-v', 'error', '-err_detect', 'explode',
+                            '-i', path, '-f', 'rawvideo', '-pix_fmt', 'yuv420p', '-'],
+                           capture_output=True)
+        check(r.returncode == 0 and not r.stderr, 'channel %s decodes on its own%s' %
+              (c['name'], ': ' + r.stderr.decode()[-200:] if r.stderr else ''))
+        frames = len(r.stdout) // (w * h * 3 // 2)
+        check(frames == rounds - 1, 'channel %s: %d of %d frames' %
+              (c['name'], frames, rounds - 1))
+    print('=== %s: H1 H.264, two channels sharing a buffer ===' %
           ('PASS' if not fails else 'FAIL'))
     return 1 if fails else 0
 
