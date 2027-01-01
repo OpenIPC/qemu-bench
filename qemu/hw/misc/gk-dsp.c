@@ -34,10 +34,12 @@
  * only given addresses and re-reads both every frame -- libadi redraws by
  * writing the memory -- so every frame blends the areas as they are then.
  *
- * The firmware itself is never run: the ARM loads it, decrypts it with the
- * crypto block (gk-crypto, which does not compute) and inflates it, and
- * none of that is looked at here.  docs/goke-gk710x.md has the protocol and
- * where each piece of it was read.
+ * The firmware itself is never run, but it has to be there: the cores are
+ * OpenRISC, and both of its code sections begin with the same four vectors,
+ * an l.j with an l.nop in its delay slot each.  A core let go where there are
+ * none stays dead -- no interrupt, no video -- as it would on a camera whose
+ * ARM failed to load or decrypt the firmware.  docs/goke-gk710x.md has the
+ * protocol and where each piece of it was read.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
@@ -47,6 +49,7 @@
 #include "hw/irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sysbus.h"
+#include "qemu/log.h"
 #include "qemu/module.h"
 #include "qemu/timer.h"
 #include "qemu/units.h"
@@ -59,6 +62,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(GkDspState, GK_DSP)
 
 /* Register window: core A at +0 (0xA0150000), core B at +0x10000. */
 #define GK_DSP_MMIO_SIZE    0x20000
+#define REG_ENTRY           0x00008     /* of either core: its first code */
+#define REG_B               0x10000
 #define REG_B_RESET         0x10000     /* 0xF: out of reset, 0xF0: in */
 #define REG_CHIP_ID0        0x10188     /* "S201", "C201", ... */
 #define REG_CHIP_ID1        0x1018C     /* "7KG" */
@@ -554,9 +559,36 @@ static void gk_dsp_tick(void *opaque)
     qemu_irq_pulse(s->irq_vcore);
 }
 
+#define OR1K_NOP            0x15000000u
+#define OR1K_VECTORS        4
+
+static bool gk_dsp_code_at(GkDspState *s, hwaddr core)
+{
+    uint32_t at = phys(s->regs[(core + REG_ENTRY) / 4]);
+
+    for (unsigned i = 0; i < OR1K_VECTORS; i++) {
+        uint32_t jump = ld32(at + 8 * i), slot = ld32(at + 8 * i + 4);
+
+        if (!jump || jump >> 26 || slot != OR1K_NOP) {      /* l.j is 0 */
+            qemu_log_mask(LOG_GUEST_ERROR, "gk-dsp: no firmware for core %c "
+                          "at 0x%08x (0x%08x 0x%08x): it does not start\n",
+                          core ? 'B' : 'A', at, jump, slot);
+            return false;
+        }
+    }
+    return true;
+}
+
 static void gk_dsp_boot(GkDspState *s)
 {
     uint32_t def = phys(hdr(HDR_DEFCMD));
+
+    if (!gk_dsp_code_at(s, 0) || !gk_dsp_code_at(s, REG_B)) {
+        if (s->debug) {
+            fprintf(stderr, "gk-dsp: no firmware, not booting\n");
+        }
+        return;
+    }
 
     if (s->debug) {
         fprintf(stderr, "gk-dsp: boot, default commands %u\n",

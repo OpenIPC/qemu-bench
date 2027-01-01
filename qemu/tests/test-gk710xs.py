@@ -234,7 +234,9 @@ def test_idc_ov9732(qt):
 # gk-dsp and gk-crypto (OpenIPC/majestic#491): what the vendor hal.ko reads
 # before the DSP runs -- the chip id HAL_DSP_GetChipId classes the part by,
 # the GPIO 39 / 40 strap that makes a GK7102C a GK7102C-A, and the done
-# words hw_crypto.ko spins on while the firmware is decrypted.
+# words hw_crypto.ko spins on while the firmware is decrypted.  Then what
+# depends on that firmware: DES itself, and a DSP that does not start
+# without code at both of its entry points.
 DSP = 0xA0150000
 GPIO = 0xA0009000
 CRYPTO = 0x90005000
@@ -251,6 +253,57 @@ def test_dsp_identity(qt, chip, id0, strap):
           qt.readb(DSP + 0x10188), id0 & 0xFF)
     check('crypto DES done (+0x18)', qt.readl(CRYPTO + 0x18), 1)
     check('crypto AES done (+0x88)', qt.readl(CRYPTO + 0x88), 1)
+
+
+def test_des(qt):
+    print('gk-crypto: DES')
+    # the worked example every DES tutorial uses (J. Orlin Grabbe's)
+    key, plain, crypt = ('133457799BBCDFF1', '0123456789ABCDEF',
+                         '85E813540F0AB405')
+
+    def words(h):
+        return struct.unpack('<2I', bytes.fromhex(h))
+
+    def block(opcode, h):
+        qt.writel(CRYPTO + 0x04, opcode)
+        for reg, w in zip((0x14, 0x10), words(h)):
+            qt.writel(CRYPTO + reg, w)
+        out = (qt.readl(CRYPTO + 0x20), qt.readl(CRYPTO + 0x1C))
+        return struct.pack('<2I', *out).hex().upper()
+
+    for reg, w in zip((0x0C, 0x08), words(key)):
+        qt.writel(CRYPTO + reg, w)
+    check('decrypts', block(1, crypt), plain)
+    check('encrypts', block(0, plain), crypt)
+    qt.writel(CRYPTO + 0x08, 0)
+    check('a new key word is taken', block(1, crypt) != plain, True)
+
+
+def test_dsp_boot(qt):
+    print('gk-dsp: needs its firmware')
+    hdr, msgs = 0xC0001000, RAM + 0x10000
+    main, hw = 0xC0020000, 0xC0140000
+    qt.writel(hdr + 0x0C, msgs & 0x3FFFFFFF)
+    qt.writel(hdr + 0x10, 4096)
+
+    def boots(a, b):
+        """go with code at the entries as given; does a message come?"""
+        for core, at, code in ((DSP + 0x10000, main, a), (DSP, hw, b)):
+            for i in range(4):
+                qt.writel(at + 8 * i, 0x2B + i if code else 0x5A5A5A5A)
+                qt.writel(at + 8 * i + 4, 0x15000000)
+            qt.writel(core, 0xF0)
+            qt.writel(core + 8, at & 0x3FFFFFFF)
+        for i in range(16):
+            qt.writel(msgs + 256 * i + 4, 0)
+        qt.writel(DSP, 0xF)
+        qt.writel(DSP + 0x10000, 0xF)
+        qt.step(100000000)
+        return any(qt.readl(msgs + 256 * i + 4) for i in range(16))
+
+    check('no code for the main core: dead', boots(False, True), False)
+    check('no code for the other core: dead', boots(True, False), False)
+    check('code for both: messages', boots(True, True), True)
 
 
 def test_dma(qt):
@@ -525,6 +578,8 @@ def main():
     qt = QTest(args.qemu, 'gk7102s,flash-file=%s,chip=gk7102c-a' % path)
     try:
         test_dsp_identity(qt, 'gk7102c-a', 0x31303243, True)
+        test_des(qt)
+        test_dsp_boot(qt)
     finally:
         qt.close()
     test_sd_card(args.qemu, card, sector0)

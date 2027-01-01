@@ -352,8 +352,10 @@ dump.
 The DSP is Ambarella A5s lineage. `media.ko` and `hal.ko` (SDK v2.1.0)
 talk to it almost entirely through DRAM. The firmware it would run
 (`gk_fw_7102c_a.bin` and the rest) is loaded, decrypted and inflated by the
-ARM, and is never executed here. `gk-dsp` (`hw/misc/gk-dsp.c`) answers in
-its place, and its software encoders produce what the camera asks for, so
+ARM. It is never executed here, but it has to be in place: the cores are
+OpenRISC, both code sections start with four vectors (`l.j`, `l.nop`), and a
+core started where there are none stays dead, so a failed load means no video
+as on a camera. `gk-dsp` (`hw/misc/gk-dsp.c`) answers in its place, and its software encoders produce what the camera asks for, so
 the vendor stack and majestic stream unchanged
 (`qemu-boot/test-goke-majestic.sh`).
 
@@ -419,8 +421,9 @@ The ARM keeps a header at PPM + 0x1000 (phys 0xC0001000):
 The rest of the media stack needs two other models:
 - **`gk-crypto`** (`hw/misc/gk-crypto.c`, 0x90005000): `hw_crypto.ko`
   decrypts the firmware eight bytes at a time and spins on a done word
-  (+0x18 DES, +0x88 AES). Those read 1. The cipher is not computed, because
-  nothing runs the result.
+  (+0x18 DES, +0x88 AES). DES is computed, checked against a published
+  vector and by the DSP's vectors coming out of it. AES is not; nothing
+  uses it.
 - **The OV9732 at reset** (`galaxycore.c`): HTS 1650 and VTS 750. Goke's
   `ov9732_reg_tbl.c` writes HTS per mode but never VTS, and
   `sensor_set_fps` reads both back; a 0 there is a kernel BUG (`ops.c:1020`).
