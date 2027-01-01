@@ -739,7 +739,12 @@ gm-h264e.dump=DIR` save the encoded streams.
   0x00) and the raw gains: AE records (a Y sum a window in the mode
   `ae_init` picks), AWB records (20-bit R, G, B sums over half the
   window's pixels) and a 64-bin histogram, the layouts the vendor
-  `fisp_gm_ae.ko` / `fisp_gm_awb.ko` parse. On the TV-IP862IC's flash
+  `fisp_gm_ae.ko` / `fisp_gm_awb.ko` parse. AE's Y is after the colour
+  gains (0x098 / 0x09C), AWB's sums before them. Written during frame n,
+  the colour gains show in frame n + 1, the OV9710's gain in n + 2 and its
+  exposure in n + 3. Both were measured on the TV-IP862IC
+  (OpenIPC/linux#976); where the histogram is taken was not, and here it is
+  before the colour gains. On the TV-IP862IC's flash
   both converge (AE at its target of 70, AWB to the gains that cancel
   the light's tint, in the raw R and B gains 0x090, as the camera keeps
   them) and the capture paints the scene through the gains they set,
