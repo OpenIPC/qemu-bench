@@ -285,21 +285,26 @@ static void vpss_paint(HisiVpssState *s, int c, uint32_t ya, uint32_t ca,
 {
     const int sq = MAX(w / 16, 1), step = half ? 2 : 1;
     const VpssPicCache *p = s->scene ? vpss_pic(s, c, w, h, half) : NULL;
-    g_autofree uint8_t *line = g_malloc(MAX(stride, w) + 1);
-    g_autofree uint8_t *vu = g_malloc(w + 2);
+    g_autofree uint8_t *counter = g_malloc(w);
+    g_autofree uint8_t *grey = p ? NULL : g_malloc(w);
+    g_autofree uint8_t *vu = g_malloc(w);
     int r, x;
 
+    /* Every row of the counter band carries the same 16 bits. */
+    for (x = 0; x < w; x++) {
+        counter[x] = (n >> (15 - MIN(x / sq, 15))) & 1 ? 235 : 16;
+    }
+    if (!p) {
+        memset(grey, 126, w);
+    }
+    memset(vu, 128, w & ~1);
     for (r = 0; r < h; r += step) {
-        const uint8_t *row = line;
+        const uint8_t *row = grey;
 
         if (r < h / 12) {
-            for (x = 0; x < w; x++) {
-                line[x] = (n >> (15 - MIN(x / sq, 15))) & 1 ? 235 : 16;
-            }
+            row = counter;
         } else if (p) {
             row = p->y + (size_t)(r / step) * w;
-        } else {
-            memset(line, 126, w);
         }
         dma_memory_write(&address_space_memory,
                          ya + (uint64_t)(r / step) * stride, row, w,
@@ -308,9 +313,7 @@ static void vpss_paint(HisiVpssState *s, int c, uint32_t ya, uint32_t ca,
     for (r = 0; r < h / 2; r += step) {
         const uint8_t *row = vu;
 
-        if (2 * r < h / 12 || !p) {
-            memset(vu, 128, w & ~1);
-        } else {
+        if (2 * r >= h / 12 && p) {
             row = p->vu + (size_t)(r / step) * w;
         }
         dma_memory_write(&address_space_memory,

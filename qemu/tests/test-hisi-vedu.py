@@ -20,6 +20,7 @@ sets and resets the encoder with work in flight.
     python3 qemu/tests/test-hisi-vedu.py [--qemu PATH] [--machine M] [--gen 4|5]
 """
 import argparse
+import hashlib
 import math
 import os
 import struct
@@ -212,6 +213,11 @@ def test_dv500(q, check, tmp):
         stream += q.read(ring + off + 64, size - pad - 64)
         off += size
     check(q.readl(WP_CELL) == off, 'two packets in the ring')
+    # Full intra/skip encoding before the HEVC fast paths. PSNR alone
+    # cannot catch a change to the chroma planes or the skip decision.
+    check(hashlib.sha256(stream).hexdigest() ==
+          'a33cebd1cd220d832b6c6f16d1d16bf9bb84865fb28f80b6bf4cd5380fb645b6',
+          'bit-exact HEVC IDR and P stream')
     path = os.path.join(tmp, 'dv500.h265')
     with open(path, 'wb') as f:
         f.write(stream)

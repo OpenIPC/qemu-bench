@@ -29,6 +29,11 @@
 #include "qemu/thread.h"
 #include "qemu/atomic.h"
 #include <math.h>
+/* SSE2 is part of the x86-64 ABI. Keep the C path testable on this host. */
+#if defined(HOST_X86_64) && !defined(HEVC_DISABLE_SIMD)
+#define HEVC_SSE2
+#include <emmintrin.h>
+#endif
 #include "hevc-enc.h"
 #include "hantro-h264-tables.h"
 
@@ -407,7 +412,8 @@ typedef struct Pic {
     bool bslice;                    /* B: every inter CU bi-predicted */
     bool ref1_same;                 /* the L1 reference is the L0 picture */
     int16_t *mvx1, *mvy1;           /* B: each CU's L1 vector */
-    uint8_t *cy, *ccb, *ccr;        /* the source scaled to w x h */
+    const uint8_t *cy;              /* source luma, borrowed if contiguous */
+    uint8_t *ccb, *ccr;             /* planar source chroma */
     uint8_t *skip;                  /* per 8x8 CU: skipped (else intra) */
     uint8_t *cuqp;                  /* per 8x8 CU: its QpY */
     int skip_thr;                   /* skip_threshold() at qp */
@@ -444,73 +450,41 @@ static uint8_t clip1(int v)
     return v < 0 ? 0 : v > 255 ? 255 : v;
 }
 
-/* is the luma sample (x, y) available for intra prediction (6.4.1) */
-static bool avail(Pic *p, int x, int y)
-{
-    return x >= 0 && y >= 0 && x < p->w && y < p->h &&
-           p->done[(y >> 3) * (p->w >> 3) + (x >> 3)];
-}
-
 /*
- * 8.4.4.2.2 reference samples of an n x n block at (x0, y0) of a plane whose
- * samples are scale x luma ones, then 8.4.4.2.6 DC: pred[] (n x n).
+ * DC (8.4.4.2.2, 8.4.4.2.6) uses only the adjacent top and left CUs,
+ * already reconstructed in z-scan. Extend the nearest sample across a
+ * missing side at picture edges. Only luma needs filtered predictions.
  */
-static void pred_dc(Pic *p, const uint8_t *plane, int stride, int scale,
-                    int x0, int y0, int n, bool luma, int *pred)
+static inline int pred_dc(const uint8_t *plane, int stride, int x0, int y0,
+                          int n, uint8_t *pred)
 {
-    int ref[4 * 32 + 1];            /* p[-1][2n-1] .. p[-1][-1] .. p[2n-1][-1] */
-    bool av[4 * 32 + 1];
-    const int cnt = 4 * n + 1;
-    int i, k, any = 0;
+    const uint8_t *pos = plane + y0 * stride + x0;
+    int sum = n;
 
-    for (i = 0; i < cnt; i++) {
-        int x, y;
-        if (i < 2 * n) {            /* left column, bottom up */
-            x = x0 - 1;
-            y = y0 + 2 * n - 1 - i;
-        } else if (i == 2 * n) {    /* corner */
-            x = x0 - 1;
-            y = y0 - 1;
-        } else {                    /* top row, left to right */
-            x = x0 + i - 2 * n - 1;
-            y = y0 - 1;
+    if (!x0 && !y0) {
+        if (pred) {
+            memset(pred, 128, n * n);
         }
-        av[i] = avail(p, x * scale, y * scale);
-        ref[i] = av[i] ? plane[y * stride + x] : 0;
-        any |= av[i];
+        return 128;
     }
-    if (!any) {
-        for (i = 0; i < cnt; i++) {
-            ref[i] = 128;
-        }
-    } else {
-        if (!av[0]) {
-            for (k = 1; k < cnt && !av[k]; k++) {
-            }
-            ref[0] = ref[k];
-        }
-        for (i = 1; i < cnt; i++) {
-            if (!av[i]) {
-                ref[i] = ref[i - 1];
-            }
+    for (int i = 0; i < n; i++) {
+        sum += y0 ? pos[i - stride] : pos[-1];
+        sum += x0 ? pos[i * stride - 1] : pos[-stride];
+    }
+    int dc = sum / (2 * n);
+
+    if (pred) {
+        int left = x0 ? pos[-1] : pos[-stride];
+        int top = y0 ? pos[-stride] : pos[-1];
+
+        memset(pred, dc, n * n);
+        pred[0] = (left + 2 * dc + top + 2) >> 2;
+        for (int i = 1; i < n; i++) {
+            pred[i] = ((y0 ? pos[i - stride] : top) + 3 * dc + 2) >> 2;
+            pred[i * n] = ((x0 ? pos[i * stride - 1] : left) + 3 * dc + 2) >> 2;
         }
     }
-    /* left p[-1][y] = ref[2n-1-y], top p[x][-1] = ref[2n+1+x] */
-    int sum = n, log2n = 31 - __builtin_clz(n);
-    for (i = 0; i < n; i++) {
-        sum += ref[2 * n - 1 - i] + ref[2 * n + 1 + i];
-    }
-    const int dc = sum >> (log2n + 1);
-    for (i = 0; i < n * n; i++) {
-        pred[i] = dc;
-    }
-    if (luma && n < 32) {
-        pred[0] = (ref[2 * n - 1] + 2 * dc + ref[2 * n + 1] + 2) >> 2;
-        for (i = 1; i < n; i++) {
-            pred[i] = (ref[2 * n + 1 + i] + 3 * dc + 2) >> 2;          /* row 0 */
-            pred[i * n] = (ref[2 * n - 1 - i] + 3 * dc + 2) >> 2;      /* col 0 */
-        }
-    }
+    return dc;
 }
 
 static const int level_scale[6] = { 40, 45, 51, 57, 64, 72 };
@@ -676,13 +650,81 @@ static void dequant_inv(const Pic *p, const int *lev, int log2, int qp,
                         bool inter, int *res);
 static void residual_full(Pic *p, Cabac *c, int *lev, int log2, int cidx);
 
+#ifdef HEVC_SSE2
+/* No vector load may straddle a source row at the right picture edge. */
+static inline __m128i load_row(const uint8_t *p, int n)
+{
+    if (n == 8) {
+        return _mm_loadl_epi64((const __m128i *)p);
+    }
+    int32_t word;
+
+    memcpy(&word, p, sizeof(word));
+    return _mm_cvtsi32_si128(word);
+}
+#endif
+
+static inline int block_sum(const uint8_t *p, int stride, int n)
+{
+#ifdef HEVC_SSE2
+    __m128i sum = _mm_setzero_si128();
+
+    for (int i = 0; i < n; i++) {
+        sum = _mm_add_epi32(sum, _mm_sad_epu8(load_row(p + i * stride, n),
+                                             _mm_setzero_si128()));
+    }
+    return _mm_cvtsi128_si32(sum);
+#else
+    int sum = 0;
+
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            sum += p[i * stride + j];
+        }
+    }
+    return sum;
+#endif
+}
+
+/* The maximum squared error for all three planes is 96 * 255^2. */
+static inline int block_ssd(const uint8_t *a, int as, const uint8_t *b, int bs,
+                            int n)
+{
+#ifdef HEVC_SSE2
+    const __m128i zero = _mm_setzero_si128();
+    __m128i acc = zero;
+
+    for (int i = 0; i < n; i++) {
+        __m128i va = load_row(a + i * as, n);
+        __m128i vb = load_row(b + i * bs, n);
+        __m128i d = _mm_sub_epi16(_mm_unpacklo_epi8(va, zero),
+                                  _mm_unpacklo_epi8(vb, zero));
+        acc = _mm_add_epi32(acc, _mm_madd_epi16(d, d));
+    }
+    acc = _mm_add_epi32(acc, _mm_srli_si128(acc, 8));
+    return _mm_cvtsi128_si32(_mm_add_epi32(acc, _mm_srli_si128(acc, 4)));
+#else
+    int sum = 0;
+
+    for (int i = 0; i < n; i++) {
+        for (int j = 0; j < n; j++) {
+            int d = a[i * as + j] - b[i * bs + j];
+            sum += d * d;
+        }
+    }
+    return sum;
+#endif
+}
+
 static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
 {
     /* with prm->intra_ac: the whole residual, transformed, as levels */
-    int lev8[64], lev4[2][16], rec_y[64], rec_c[2][16];
+    int lev8[64], lev4[2][16];
+    uint8_t rec_y[64], rec_c[2][16];
     bool ac = p->prm->intra_ac;
-    int pred[64], x, y, comp, k;
-    int lev_c[2], pred_c[2][16], r_c[2];
+    uint8_t pred[64];
+    int x, y, comp, k;
+    int lev_y = 0, lev_c[2] = { 0 }, pred_c[2], r_c[2];
     const int cw = p->w >> 3, cu = (y0 >> 3) * cw + (x0 >> 3);
     const int cs = p->w / 2;
 
@@ -693,43 +735,26 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
      * analysis -- most of this function's time -- to the CUs that move.
      * Bit-exact with the full decision.
      */
-    bool early_skip = p_slice && p->ref && !p->force_intra && p->late;
-    if (p_slice && p->ref && !p->force_intra && !early_skip) {
-        int sse_s = 0;
-        for (y = 0; y < 8 && sse_s <= p->skip_thr; y++) {
-            const int o = (y0 + y) * p->w + x0;
-            for (x = 0; x < 8; x++) {
-                const int ds = p->ref->y[o + x] - p->cy[o + x];
-                sse_s += ds * ds;
-            }
-        }
-        for (comp = 0; comp < 2 && sse_s <= p->skip_thr; comp++) {
-            const uint8_t *src = comp ? p->ccr : p->ccb;
-            const uint8_t *ref = comp ? p->ref->cr : p->ref->cb;
-            for (y = 0; y < 4; y++) {
-                const int o = (y0 / 2 + y) * cs + x0 / 2;
-                for (x = 0; x < 4; x++) {
-                    const int ds = ref[o + x] - src[o + x];
-                    sse_s += ds * ds;
-                }
-            }
-        }
-        early_skip = sse_s <= p->skip_thr;
+    const int yo = y0 * p->w + x0, co = y0 / 2 * cs + x0 / 2;
+    const bool may_skip = p_slice && p->ref && !p->force_intra;
+    int sse_s = 0;
+
+    if (may_skip && !p->late) {
+        sse_s = block_ssd(p->cy + yo, p->w, p->ref->y + yo, p->w, 8) +
+                block_ssd(p->ccb + co, cs, p->ref->cb + co, cs, 4) +
+                block_ssd(p->ccr + co, cs, p->ref->cr + co, cs, 4);
     }
+    bool early_skip = may_skip && (p->late || sse_s <= p->skip_thr);
+
     if (early_skip) {
         goto p_cu;
     }
 
     /* the intra candidate: DC prediction, DC residual, luma 8x8 */
-    pred_dc(p, p->y, p->w, 1, x0, y0, 8, true, pred);
-    int sum = 0;
-    for (y = 0; y < 8; y++) {
-        for (x = 0; x < 8; x++) {
-            sum += p->cy[(y0 + y) * p->w + x0 + x] - pred[y * 8 + x];
-        }
-    }
+    pred_dc(p->y, p->w, x0, y0, 8, pred);
+    int sum = block_sum(p->cy + yo, p->w, 8) - block_sum(pred, 8, 8);
     qp = p->qp;
-    int lev_y = dc_level((sum + (sum < 0 ? -32 : 32)) / 64, qp, 3);
+    lev_y = dc_level((sum + (sum < 0 ? -32 : 32)) / 64, qp, 3);
     const int r_y = dc_residual(lev_y, qp, 3);
 
     /* chroma, 4x4 at (x0/2, y0/2) */
@@ -737,15 +762,8 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
     for (comp = 0; comp < 2; comp++) {
         const uint8_t *plane = comp ? p->cr : p->cb;
         const uint8_t *src = comp ? p->ccr : p->ccb;
-        pred_dc(p, (uint8_t *)plane, cs, 2, x0 / 2, y0 / 2, 4, false,
-                pred_c[comp]);
-        int t = 0;
-        for (y = 0; y < 4; y++) {
-            for (x = 0; x < 4; x++) {
-                t += src[(y0 / 2 + y) * cs + x0 / 2 + x] -
-                     pred_c[comp][y * 4 + x];
-            }
-        }
+        pred_c[comp] = pred_dc(plane, cs, x0 / 2, y0 / 2, 4, NULL);
+        int t = block_sum(src + co, cs, 4) - 16 * pred_c[comp];
         lev_c[comp] = dc_level((t + (t < 0 ? -8 : 8)) / 16, qpc, 2);
         r_c[comp] = dc_residual(lev_c[comp], qpc, 2);
     }
@@ -796,7 +814,7 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
             for (y = 0; y < 4; y++) {
                 for (x = 0; x < 4; x++) {
                     res[y * 4 + x] = src[(y0 / 2 + y) * cs + x0 / 2 + x] -
-                                     pred_c[comp][y * 4 + x];
+                                     pred_c[comp];
                 }
             }
             fwd_quant(p, res, 2, qpc, false, lev4[comp]);
@@ -806,17 +824,28 @@ static void encode_cu(Pic *p, Cabac *c, int x0, int y0, int qp, bool p_slice)
             lev_c[comp] = nz;
             dequant_inv(p, lev4[comp], 2, qpc, false, res);
             for (k = 0; k < 16; k++) {
-                rec_c[comp][k] = clip1(pred_c[comp][k] + (nz ? res[k] : 0));
+                rec_c[comp][k] = clip1(pred_c[comp] + (nz ? res[k] : 0));
             }
         }
     } else {
+#ifdef HEVC_SSE2
+        __m128i bias = _mm_set1_epi16(r_y);
+
+        for (k = 0; k < 64; k += 16) {
+            __m128i a = _mm_loadu_si128((const __m128i *)(pred + k));
+            __m128i lo = _mm_unpacklo_epi8(a, _mm_setzero_si128());
+            __m128i hi = _mm_unpackhi_epi8(a, _mm_setzero_si128());
+            __m128i rec = _mm_packus_epi16(_mm_add_epi16(lo, bias),
+                                          _mm_add_epi16(hi, bias));
+            _mm_storeu_si128((__m128i *)(rec_y + k), rec);
+        }
+#else
         for (k = 0; k < 64; k++) {
             rec_y[k] = clip1(pred[k] + r_y);
         }
+#endif
         for (comp = 0; comp < 2; comp++) {
-            for (k = 0; k < 16; k++) {
-                rec_c[comp][k] = clip1(pred_c[comp][k] + r_c[comp]);
-            }
+            memset(rec_c[comp], clip1(pred_c[comp] + r_c[comp]), 16);
         }
     }
 
@@ -827,31 +856,10 @@ p_cu:
                         (y0 > 0 && p->skip[cu - cw]);
         bool skip = early_skip;
 
-        if (!skip && p->ref && !p->force_intra) {
-            int sse_i = 0, sse_s = 0;
-            for (y = 0; y < 8; y++) {
-                const int o = (y0 + y) * p->w + x0;
-                for (x = 0; x < 8; x++) {
-                    const int src = p->cy[o + x];
-                    const int di = rec_y[y * 8 + x] - src;
-                    const int ds = p->ref->y[o + x] - src;
-                    sse_i += di * di;
-                    sse_s += ds * ds;
-                }
-            }
-            for (comp = 0; comp < 2; comp++) {
-                const uint8_t *src = comp ? p->ccr : p->ccb;
-                const uint8_t *ref = comp ? p->ref->cr : p->ref->cb;
-                for (y = 0; y < 4; y++) {
-                    const int o = (y0 / 2 + y) * cs + x0 / 2;
-                    for (x = 0; x < 4; x++) {
-                        const int di = rec_c[comp][y * 4 + x] - src[o + x];
-                        const int ds = ref[o + x] - src[o + x];
-                        sse_i += di * di;
-                        sse_s += ds * ds;
-                    }
-                }
-            }
+        if (!skip && may_skip) {
+            int sse_i = block_ssd(p->cy + yo, p->w, rec_y, 8, 8) +
+                        block_ssd(p->ccb + co, cs, rec_c[0], 4, 4) +
+                        block_ssd(p->ccr + co, cs, rec_c[1], 4, 4);
             skip = sse_s <= sse_i + p->skip_thr;
         }
         if (skip) {
@@ -860,11 +868,13 @@ p_cu:
             cabac_decision(c, CTX_SKIP + ctx, 1);
             cabac_decision(c, CTX_MERGE_IDX, 0);
             for (y = 0; y < 8; y++) {
-                memcpy(&p->y[(y0 + y) * p->w + x0],
-                       &p->ref->y[(y0 + y) * p->w + x0], 8);
+                int o = yo + y * p->w;
+
+                memcpy(p->y + o, p->ref->y + o, 8);
             }
             for (y = 0; y < 4; y++) {
-                const int o = (y0 / 2 + y) * cs + x0 / 2;
+                int o = co + y * cs;
+
                 memcpy(&p->cb[o], &p->ref->cb[o], 4);
                 memcpy(&p->cr[o], &p->ref->cr[o], 4);
             }
@@ -920,17 +930,11 @@ p_cu:
 
     /* reconstruct */
     for (y = 0; y < 8; y++) {
-        for (x = 0; x < 8; x++) {
-            p->y[(y0 + y) * p->w + x0 + x] = rec_y[y * 8 + x];
-        }
+        memcpy(p->y + yo + y * p->w, &rec_y[y * 8], 8);
     }
-    for (comp = 0; comp < 2; comp++) {
-        uint8_t *plane = comp ? p->cr : p->cb;
-        for (y = 0; y < 4; y++) {
-            for (x = 0; x < 4; x++) {
-                plane[(y0 / 2 + y) * cs + x0 / 2 + x] = rec_c[comp][y * 4 + x];
-            }
-        }
+    for (y = 0; y < 4; y++) {
+        memcpy(p->cb + co + y * cs, &rec_c[0][y * 4], 4);
+        memcpy(p->cr + co + y * cs, &rec_c[1][y * 4], 4);
     }
     p->cuqp[cu] = p->qp_delta_coded ? p->qp : p->qg_pred;
     p->qp_prev = p->cuqp[cu];
@@ -1098,6 +1102,20 @@ static void deblock_chroma(uint8_t *pix, int xs, int ls, int n, int tc)
     }
 }
 
+/* A constant neighbourhood is unchanged by either deblocking filter. */
+static inline bool flat_edge(const uint8_t *pix, int xs, int stride, int n)
+{
+    const uint8_t *start = pix - n / 2 * xs;
+    const uint64_t same = (uint64_t)*start * UINT64_C(0x0101010101010101);
+
+    for (int i = 0; i < n; i++) {
+        if (memcmp(start + i * stride, &same, n)) {
+            return false;
+        }
+    }
+    return true;
+}
+
 static void deblock(Pic *p, const HevcEncParams *prm)
 {
     const int cw = p->w >> 3, ch = p->h >> 3, cs = p->w / 2;
@@ -1117,8 +1135,10 @@ static void deblock(Pic *p, const HevcEncParams *prm)
                 const int xs = dir ? p->w : 1, ls = dir ? 1 : p->w;
                 uint8_t *pix = &p->y[by * 8 * p->w + bx * 8];
 
-                deblock_luma(pix, xs, ls, beta, tc);
-                deblock_luma(pix + 4 * ls, xs, ls, beta, tc);
+                if (beta && tc && !flat_edge(pix, xs, p->w, 8)) {
+                    deblock_luma(pix, xs, ls, beta, tc);
+                    deblock_luma(pix + 4 * ls, xs, ls, beta, tc);
+                }
                 /* chroma edges on the 8x8 chroma grid: luma 16 */
                 if ((dir ? by : bx) & 1) {
                     continue;
@@ -1126,9 +1146,18 @@ static void deblock(Pic *p, const HevcEncParams *prm)
                 const int qpc = chroma_qp(qpl + prm->chroma_qp_offset);
                 const int tcc = tc_table[MIN(MAX(qpc + 2 +
                                           2 * prm->tc_offset_div2, 0), 53)];
+                if (!tcc) {
+                    continue;
+                }
                 const int o = by * 4 * cs + bx * 4;
-                deblock_chroma(&p->cb[o], dir ? cs : 1, dir ? 1 : cs, 4, tcc);
-                deblock_chroma(&p->cr[o], dir ? cs : 1, dir ? 1 : cs, 4, tcc);
+                if (!flat_edge(&p->cb[o], dir ? cs : 1, cs, 4)) {
+                    deblock_chroma(&p->cb[o], dir ? cs : 1,
+                                   dir ? 1 : cs, 4, tcc);
+                }
+                if (!flat_edge(&p->cr[o], dir ? cs : 1, cs, 4)) {
+                    deblock_chroma(&p->cr[o], dir ? cs : 1,
+                                   dir ? 1 : cs, 4, tcc);
+                }
             }
         }
     }
@@ -1205,6 +1234,30 @@ static void quadtree(Pic *p, Cabac *c, int x0, int y0, int log2, int qp,
  */
 #define HEVC_QP_MAX     22
 
+/* The input has interleaved Cb, Cr bytes. Width is in chroma samples. */
+static void split_uv(const uint8_t *uv, uint8_t *cb, uint8_t *cr, int width)
+{
+    int x = 0;
+#ifdef HEVC_SSE2
+    const __m128i mask = _mm_set1_epi16(0xff);
+
+    for (; x + 16 <= width; x += 16) {
+        __m128i a = _mm_loadu_si128((const __m128i *)(uv + 2 * x));
+        __m128i b = _mm_loadu_si128((const __m128i *)(uv + 2 * x + 16));
+        __m128i u = _mm_packus_epi16(_mm_and_si128(a, mask),
+                                     _mm_and_si128(b, mask));
+        __m128i v = _mm_packus_epi16(_mm_srli_epi16(a, 8),
+                                     _mm_srli_epi16(b, 8));
+        _mm_storeu_si128((__m128i *)(cb + x), u);
+        _mm_storeu_si128((__m128i *)(cr + x), v);
+    }
+#endif
+    for (; x < width; x++) {
+        cb[x] = uv[2 * x];
+        cr[x] = uv[2 * x + 1];
+    }
+}
+
 /* slice_segment_data() of a picture: CABAC from its first byte */
 static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
                          bool p_slice, const HevcEncRef *ref,
@@ -1231,53 +1284,58 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
               .cqp_offset = prm->chroma_qp_offset,
               .log2_qg = prm->log2_qg ? prm->log2_qg : prm->log2_ctb,
               .prm = prm };
-    g_autofree uint8_t *ry = g_malloc0((size_t)w * h);
-    g_autofree uint8_t *rcb = g_malloc0((size_t)w * h / 4);
-    g_autofree uint8_t *rcr = g_malloc0((size_t)w * h / 4);
+    /*
+     * Every CU writes all three planes. Reuse an independent output
+     * picture, but keep aliased references alive until coding is done.
+     */
+    bool reuse = recon && recon != ref && recon != ref1 && recon->y != y &&
+                 recon->w == w && recon->h == h;
+    g_autofree uint8_t *ry = reuse ? NULL : g_malloc((size_t)w * h);
+    g_autofree uint8_t *rcb = reuse ? NULL : g_malloc((size_t)w * h / 4);
+    g_autofree uint8_t *rcr = reuse ? NULL : g_malloc((size_t)w * h / 4);
     g_autofree uint8_t *done = g_malloc0((size_t)(w / 8) * (h / 8));
     g_autofree uint8_t *skip = g_malloc0((size_t)(w / 8) * (h / 8));
     g_autofree uint8_t *cuqp = g_malloc0((size_t)(w / 8) * (h / 8));
-    g_autofree uint8_t *cy = g_malloc((size_t)w * h);
+    bool direct = sw == w && sh == h && ys == w;
+    g_autofree uint8_t *cy = direct ? NULL : g_malloc((size_t)w * h);
     g_autofree uint8_t *ccb = g_malloc((size_t)w * h / 4);
     g_autofree uint8_t *ccr = g_malloc((size_t)w * h / 4);
-    const size_t ncu = (size_t)(w / 8) * (h / 8);
+    const size_t ncu = prm->inter ? (size_t)(w / 8) * (h / 8) : 0;
     g_autofree uint8_t *intra = g_malloc0(ncu);
     g_autofree int16_t *mvx = g_new0(int16_t, ncu);
     g_autofree int16_t *mvy = g_new0(int16_t, ncu);
     g_autofree uint8_t *cbfy = g_malloc0(ncu);
-    g_autofree int16_t *mvx1 = g_new0(int16_t, ncu);
-    g_autofree int16_t *mvy1 = g_new0(int16_t, ncu);
+    g_autofree int16_t *mvx1 = g_new0(int16_t, bslice ? ncu : 0);
+    g_autofree int16_t *mvy1 = g_new0(int16_t, bslice ? ncu : 0);
     p.mvx1 = mvx1;
     p.mvy1 = mvy1;
     p.intra = intra;
     p.mvx = mvx;
     p.mvy = mvy;
     p.cbfy = cbfy;
-    p.y = ry;
-    p.cb = rcb;
-    p.cr = rcr;
+    p.y = reuse ? recon->y : ry;
+    p.cb = reuse ? recon->cb : rcb;
+    p.cr = reuse ? recon->cr : rcr;
     p.done = done;
     p.skip = skip;
     p.cuqp = cuqp;
-    p.cy = cy;
+    p.cy = direct ? y : cy;
     p.ccb = ccb;
     p.ccr = ccr;
-    pic_maps(&p);
     if (sw == w && sh == h) {
-        /* no scaling: the maps are the identity, copy whole rows */
-        for (yy = 0; yy < h; yy++) {
-            memcpy(&cy[yy * w], &y[(size_t)yy * ys], w);
+        if (!direct) {
+            for (yy = 0; yy < h; yy++) {
+                memcpy(&cy[yy * w], &y[(size_t)yy * ys], w);
+            }
         }
         for (yy = 0; yy < h / 2; yy++) {
             const uint8_t *s2 = &uv[(size_t)yy * cs];
             uint8_t *db = &ccb[yy * (w / 2)], *dr = &ccr[yy * (w / 2)];
 
-            for (x = 0; x < w / 2; x++) {
-                db[x] = s2[2 * x];
-                dr[x] = s2[2 * x + 1];
-            }
+            split_uv(s2, db, dr, w / 2);
         }
     } else {
+        pic_maps(&p);
         for (yy = 0; yy < h; yy++) {
             for (x = 0; x < w; x++) {
                 cy[yy * w + x] = src_y(&p, x, yy);
@@ -1289,6 +1347,7 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
                 ccr[yy * (w / 2) + x] = src_c(&p, 1, x, yy);
             }
         }
+        pic_maps_free(&p);
     }
     if (p_slice && ref && ref->w == w && ref->h == h) {
         p.ref = ref;
@@ -1356,7 +1415,6 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
             }
         }
     }
-    pic_maps_free(&p);
     ref_row_view_free(&view);
     if (prm->inter && !p_slice) {
         memset(intra, 1, ncu);          /* every CU of an I picture */
@@ -1369,17 +1427,14 @@ static size_t slice_data(const HevcEncParams *prm, int w, int h, int qp,
         } else {
             deblock(&p, prm);
         }
-        if (recon->w != w || recon->h != h) {
+        if (!reuse) {
             hevc_enc_ref_clear(recon);
             recon->w = w;
             recon->h = h;
-            recon->y = g_malloc((size_t)w * h);
-            recon->cb = g_malloc((size_t)w * h / 4);
-            recon->cr = g_malloc((size_t)w * h / 4);
+            recon->y = g_steal_pointer(&ry);
+            recon->cb = g_steal_pointer(&rcb);
+            recon->cr = g_steal_pointer(&rcr);
         }
-        memcpy(recon->y, ry, (size_t)w * h);
-        memcpy(recon->cb, rcb, (size_t)w * h / 4);
-        memcpy(recon->cr, rcr, (size_t)w * h / 4);
         g_free(recon->intra);
         g_free(recon->mvx);
         g_free(recon->mvy);
@@ -1454,7 +1509,7 @@ size_t hevc_enc_slice_data(const HevcEncParams *prm,
     /* an inter CU's residual may take a few hundred bytes */
     const size_t rbsp_cap = (size_t)(w / 8) * (h / 8) *
                             (prm->inter ? 320 : 48) + 256;
-    g_autofree uint8_t *rbsp = g_malloc0(rbsp_cap);
+    g_autofree uint8_t *rbsp = g_malloc(rbsp_cap);
     const size_t n = slice_data(prm, w, h, MIN(MAX(qp, 0), 51), p_slice,
                                 ref, NULL, false, false, recon, y, sw, sh,
                                 ys, uv, cs, rbsp, rbsp_cap);
@@ -1472,7 +1527,7 @@ size_t hevc_enc_slice_data_b(const HevcEncParams *prm, int w, int h, int qp,
         return 0;
     }
     const size_t rbsp_cap = (size_t)(w / 8) * (h / 8) * 400 + 256;
-    g_autofree uint8_t *rbsp = g_malloc0(rbsp_cap);
+    g_autofree uint8_t *rbsp = g_malloc(rbsp_cap);
     const size_t n = slice_data(prm, w, h, MIN(MAX(qp, 0), 51), true,
                                 ref0, ref1, true, ref1_same, recon, y, sw,
                                 sh, ys, uv, cs, rbsp, rbsp_cap);
