@@ -20,7 +20,8 @@
 # the console.
 #
 # The checks, from outside:
-#   - majestic starts its SDK (no "Cannot start SDK");
+#   - majestic starts its SDK (no "Cannot start SDK"), twice: it is restarted
+#     once it has streamed, and what follows is checked on the second start;
 #   - both RTSP streams decode 50 pictures with no error-level output;
 #   - /image.jpg is a JPEG of the main stream's size;
 #   - --osd (OpenIPC/majestic#491): with the time on overlay 0 and a text
@@ -118,6 +119,19 @@ INIT
 chmod 755 "$RFS/etc/init.d/S00twin"
 sed -i 's#^exit 0$#logread -f | grep -E "majestic" > /dev/console 2>\&1 \&\nexit 0#' "$RFS/etc/rc.local"
 grep -q '^logread -f' "$RFS/etc/rc.local" || { echo "rc.local: no exit 0 to insert before" >&2; exit 1; }
+# once it has streamed, majestic is started a second time (see AGAIN)
+cat > "$RFS/etc/init.d/S99again" <<'INIT'
+#!/bin/sh
+[ "$1" = start ] || exit 0
+{
+    until logread | grep -q "first picture"; do sleep 1; done
+    sleep 3
+    /etc/init.d/S95majestic restart
+    until [ "$(logread | grep -c "RTSP server started")" -ge 2 ]; do sleep 1; done
+    echo "twin: second start" > /dev/console
+} > /dev/null 2>&1 &
+INIT
+chmod 755 "$RFS/etc/init.d/S99again"
 mksquashfs "$RFS" "$WORK/root.sq" -comp xz -noappend -quiet -all-root >/dev/null
 [ -n "$KEEP" ] || rm -rf "${RFS:?}"
 
@@ -183,7 +197,7 @@ decodes() {     # decodes STREAM: 50 pictures, nothing at error level
         -rtsp_transport tcp -allowed_media_types video -i "$URL/$1" \
         -frames:v 50 -f null - 2>"$WORK/ffmpeg.err") || rc=$?
     n=$(printf '%s\n' "$out" | sed -n 's/^frame=//p' | tail -1)
-    err=$(grep -v 'non monotonically increasing dts' "$WORK/ffmpeg.err" || true)
+    err=$(grep -vE 'non monotonically increasing dts|Last message repeated' "$WORK/ffmpeg.err" || true)
     [ -z "$err" ] || echo "$err" | head -3
     if [ "$rc" != 0 ] || [ -n "$err" ] || [ "${n:-0}" -lt 50 ]; then
         echo "    ($1: ffmpeg exit $rc, ${n:-0} pictures)"
@@ -259,6 +273,12 @@ PY
 echo "== majestic on the GK7102C twin${OSD:+, OSD}"
 if ! waitfor "RTSP server started|Cannot start SDK" "$TIMEOUT"; then
     echo "  FAIL: majestic did not come up in ${TIMEOUT}s"
+    tail -20 "$CON"
+    exit 1
+fi
+# AGAIN: media.ko has the DSP go idle first, and the checks run on this start
+if ! waitfor "twin: second start|Cannot start SDK" "$TIMEOUT"; then
+    echo "  FAIL: majestic did not come up a second time in ${TIMEOUT}s"
     tail -20 "$CON"
     exit 1
 fi

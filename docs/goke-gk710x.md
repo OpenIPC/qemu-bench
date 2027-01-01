@@ -407,6 +407,11 @@ The ARM keeps a header at PPM + 0x1000 (phys 0xC0001000):
   - The PTS goes last, because 0xC0C0C0C0 there means "empty".
   - A stop leaves an end-of-stream descriptor, which is what wakes a reader
     blocked in `gadi_venc_get_stream`.
+  - Command `0x1008` ends video: the message says state 6 and no picture
+    until `0x3001` sets the sensor's picture up again. media.ko waits for
+    that whenever a streamer starts a second time.
+  - A start with no stream running begins at descriptor 0 and session 0,
+    where media.ko starts to read again.
   - An H.264 stream gets SPS + PPS + IDR every frame (`hantro-h264.c`); an
     MJPEG stream gets a whole JPEG (`jpeg-enc.c`).
   - The picture is colour bars with a bar moving across them.

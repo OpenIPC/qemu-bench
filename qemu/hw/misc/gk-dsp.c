@@ -107,7 +107,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(GkDspState, GK_DSP)
 #define CMD_ENC_STOP        0x3007
 #define CMD_JPEG_START      0x4006
 #define CMD_ENC_SIZE        0x6003
+#define CMD_IDLE            0x1008      /* media.ko waits for STATE_IDLE */
+#define CMD_VIDEO           0x3001      /* the sensor's picture: video again */
 #define CMD_OSD             0x6007
+
+#define STATE_IDLE          6           /* in MSG_ENC_STATE */
 
 #define DESC_SIZE           32
 #define PTS_EMPTY           0xC0C0C0C0u
@@ -151,9 +155,10 @@ struct GkDspState {
 
     uint32_t chip_id0;
     bool booted;
+    bool idle;                          /* told to stop video */
     uint32_t last_seq;
     uint32_t msg_count;                 /* messages ever written */
-    uint32_t desc_idx;                  /* next descriptor, never reset */
+    uint32_t desc_idx;                  /* next descriptor */
     uint32_t desc_total;
     uint32_t bsb_off;                   /* next free byte in the BSB */
     GkDspStream st[STREAMS];
@@ -219,6 +224,16 @@ static void gk_dsp_osd(GkDspState *s, GkDspStream *st, uint32_t c)
 
 static void gk_dsp_emit_end(GkDspState *s, unsigned sid);
 
+static bool gk_dsp_running(GkDspState *s)
+{
+    for (unsigned i = 0; i < STREAMS; i++) {
+        if (s->st[i].running) {
+            return true;
+        }
+    }
+    return false;
+}
+
 static void gk_dsp_command(GkDspState *s, uint32_t c)
 {
     uint32_t word = ld32(c);
@@ -251,6 +266,16 @@ static void gk_dsp_command(GkDspState *s, uint32_t c)
         break;
     case CMD_H264_START:
     case CMD_JPEG_START:
+        /*
+         * media.ko reads the ring from its start, and counts descriptors and
+         * sessions from nothing, whenever no stream was running before.
+         */
+        if (!gk_dsp_running(s)) {
+            s->desc_idx = s->desc_total = 0;
+            for (unsigned i = 0; i < STREAMS; i++) {
+                s->st[i].session = -1;
+            }
+        }
         /* sub_240D0: -1 at first, one up at every start, 15 then 0 */
         st->session = (st->session + 1) & 0xF;
         st->running = true;
@@ -260,6 +285,15 @@ static void gk_dsp_command(GkDspState *s, uint32_t c)
             st->running = false;
             gk_dsp_emit_end(s, sid);
         }
+        break;
+    case CMD_IDLE:
+        s->idle = true;
+        for (unsigned i = 0; i < STREAMS; i++) {
+            s->st[i].running = false;
+        }
+        break;
+    case CMD_VIDEO:
+        s->idle = false;
         break;
     case CMD_OSD:
         gk_dsp_osd(s, st, c);
@@ -510,7 +544,7 @@ static void gk_dsp_message(GkDspState *s)
     uint32_t q = phys(hdr(HDR_MSGQ)), qsize = hdr(HDR_MSGQ_SIZE);
     uint32_t slots = qsize / MSG_SIZE, dd = phys(hdr(HDR_DEFDATA));
     uint8_t m[MSG_SIZE] = { 0 };
-    bool any = false;
+    bool any = gk_dsp_running(s);
 
     if (!slots || q == DDR_BASE) {
         return;
@@ -518,13 +552,12 @@ static void gk_dsp_message(GkDspState *s)
     stl_le_p(m + MSG_MODE, 0);
     stl_le_p(m + MSG_COUNT, ++s->msg_count);
     stl_le_p(m + MSG_BSB_WP, ld32(dd + DD_BSB) + s->bsb_off);
-    stl_le_p(m + MSG_PREVIEW, 1);
+    stl_le_p(m + MSG_PREVIEW, !s->idle);
     stl_le_p(m + MSG_DESC_TOTAL, s->desc_total);
     for (unsigned i = 0; i < STREAMS; i++) {
         m[MSG_STREAM_STATE + 2 * i] = s->st[i].running;
-        any |= s->st[i].running;
     }
-    stl_le_p(m + MSG_ENC_STATE, any);
+    stl_le_p(m + MSG_ENC_STATE, s->idle ? STATE_IDLE : any);
     stw_le_p(m + MSG_ENC_ACTIVE, any);
     stl_le_p(m + MSG_LIMIT, 0);
     dma_memory_write(&address_space_memory,
@@ -640,6 +673,7 @@ static void gk_dsp_write(void *opaque, hwaddr off, uint64_t val,
              * them, so they must go on where they were.
              */
             s->booted = false;
+            s->idle = false;
             timer_del(&s->tick);
             for (unsigned i = 0; i < STREAMS; i++) {
                 s->st[i].running = false;
@@ -672,6 +706,7 @@ static void gk_dsp_reset(DeviceState *dev)
         s->st[i].session = -1;
     }
     s->booted = false;
+    s->idle = false;
     s->last_seq = 0;
     s->msg_count = 0;
     s->desc_idx = 0;
