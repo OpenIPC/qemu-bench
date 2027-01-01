@@ -719,6 +719,59 @@ static bool axera_vcmd_h264_api_headers(AxeraVcmdState *s, uint32_t *reg,
 }
 
 /*
+ * The same for JPEG: the API writes SOI to SOS in software right in front of
+ * the job's output and the core adds the scan alone, so a header of the
+ * model's own there makes two pictures of one (seen with
+ * AX_VENC_JpegEncodeOneFrame: no decoder takes it). True if such a header
+ * ends at out_base; ql/qc are then its tables, natural order.
+ */
+#define JPEG_API_HDR_MAX   1024
+static bool axera_vcmd_jpeg_api_header(AxeraVcmdState *s, hwaddr out_base,
+                                       uint8_t ql[64], uint8_t qc[64])
+{
+    uint8_t buf[JPEG_API_HDR_MAX];
+    size_t start, p;
+
+    if (out_base < sizeof(buf)) {
+        return false;
+    }
+    vcmd_dma_read(s, out_base - sizeof(buf), buf, sizeof(buf),
+                  MEMTXATTRS_UNSPECIFIED);
+    for (start = 0; start + 4 <= sizeof(buf); start++) {
+        unsigned have = 0;
+
+        if (buf[start] != 0xff || buf[start + 1] != 0xd8) {
+            continue;
+        }
+        for (p = start + 2; p + 4 <= sizeof(buf) && buf[p] == 0xff;) {
+            uint8_t marker = buf[p + 1];
+            size_t end = p + 2 + lduw_be_p(buf + p + 2);
+
+            if (end > sizeof(buf)) {
+                break;
+            }
+            if (marker == 0xdb) {
+                size_t q;
+
+                for (q = p + 4; q + 65 <= end; q += 65) {
+                    if (buf[q] <= 1) {  /* 8-bit, table 0 or 1 */
+                        jpeg_enc_dezigzag(buf + q + 1, buf[q] ? qc : ql);
+                        have |= 1u << buf[q];
+                    }
+                }
+            } else if (marker == 0xda) {
+                if (end == sizeof(buf) && have == 3) {
+                    return true;
+                }
+                break;
+            }
+            p = end;
+        }
+    }
+    return false;
+}
+
+/*
  * The same for HEVC: the VPS, SPS and PPS the API wrote in front of an IDR
  * job's output (AX620E main: 27/50/11 bytes) -- the ones the SDP's
  * sprop-vps/sps/pps carry. Seen on the Xiongmai App: CTB 64, 16-bit POC
@@ -997,9 +1050,12 @@ static void axera_vcmd_run_encode_job(AxeraVcmdState *s, uint32_t *reg)
         g_autofree uint8_t *cb = g_malloc(cw * ch);
         g_autofree uint8_t *cr = g_malloc(cw * ch);
         bool overflow = false;
+        bool api_header = axera_vcmd_jpeg_api_header(s, out_base, ql, qc);
 
-        jpeg_quant_table(quality, jpeg_base_luma, ql);
-        jpeg_quant_table(quality, jpeg_base_chroma, qc);
+        if (!api_header) {
+            jpeg_quant_table(quality, jpeg_base_luma, ql);
+            jpeg_quant_table(quality, jpeg_base_chroma, qc);
+        }
         /* interleaved Cb/Cr rows are stride_c apart (the AX620U
          * snapshot's 800-wide picture has a stride of 832) */
         for (i = 0; i < ch; i++) {
@@ -1010,9 +1066,13 @@ static void axera_vcmd_run_encode_job(AxeraVcmdState *s, uint32_t *reg)
                 cr[i * cw + j] = uv[i * stride_c + 2 * j + 1];
             }
         }
-        jpeg_enc_header(hdrb, w, h, ql, qc);
+        if (!api_header) {
+            jpeg_enc_header(hdrb, w, h, ql, qc);
+        }
         if (hdrb->len <= cap) {
-            memcpy(out, hdrb->data, hdrb->len);
+            if (hdrb->len) {
+                memcpy(out, hdrb->data, hdrb->len);
+            }
             n = jpeg_enc_scan(y, stride_y, cb, cr, cw, w, h, ql, qc, true,
                               out + hdrb->len, cap - hdrb->len, &overflow);
             n = (n && !overflow) ? n + hdrb->len : 0;
