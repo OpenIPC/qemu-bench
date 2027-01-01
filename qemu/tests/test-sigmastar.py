@@ -78,6 +78,7 @@ type, its scaled-down second output and an output buffer that fills up.
 import re
 import argparse
 import base64
+import json
 import lzma
 import math
 import atexit
@@ -733,6 +734,62 @@ def test_msc316(qemu, tmp):
                   [qt.readw(riu(0x1012, 0x69))], [0, 0, 0, 0])
         finally:
             qt.close()
+
+
+def i3_lens_xfer(qt, data):
+    """Three bytes to the lens chip over MSPI0, each bit-reversed, as
+    majestic-af sends them; returns what came back, reversed again."""
+    spi = 0x1F222000
+    rev = lambda v: int('{:08b}'.format(v)[::-1], 2)
+    b = [rev(v) for v in data]
+    qt.writew(spi + 0x49 * 4, 3)
+    qt.writew(spi + 0x48 * 4, 3)
+    qt.writew(spi + 0x4C * 4, 0x0FFF)
+    qt.writew(spi + 0x40 * 4, b[0] | b[1] << 8)
+    qt.writew(spi + 0x41 * 4, b[2])
+    qt.writew(spi + 0x5F * 4, 0xFFFE)           # CS0 low
+    qt.writew(spi + 0x5A * 4, 1)
+    qt.step(1000000)
+    qt.writew(spi + 0x5C * 4, 1)
+    qt.writew(spi + 0x5F * 4, 0xFFFF)
+    rx = qt.readw(spi + 0x78 * 4), qt.readw(spi + 0x79 * 4)
+    return [rev(rx[0] & 0xFF), rev(rx[0] >> 8), rev(rx[1] & 0xFF)]
+
+
+def test_msc316_lens(qemu, tmp):
+    print('msc316dm,lens=ms41929: the IR-cut filter on the lens chip')
+    path = os.path.join(tmp, 'i3-lens.bin')
+    make_i3_image(path)
+    mon = os.path.join(tmp, 'i3-lens.sock')
+    qt = QTest(qemu, 'msc316dm,lens=ms41929,flash-file=' + path,
+               ['-qmp', 'unix:%s,server=on,wait=off' % mon])
+    get = lambda p: qmp(mon, 'qom-get', path='/machine/lens-chip', property=p)
+    wr = lambda a, v: i3_lens_xfer(qt, [a, v & 0xFF, v >> 8])
+
+    def rd(a):
+        rx = i3_lens_xfer(qt, [a | 0x40, 0, 0])
+        return rx[1] | rx[2] << 8
+
+    def pulse(v, ms):
+        wr(0x2C, v)
+        qt.step(ms * 1000 * 1000)
+        wr(0x2C, 4)
+        return get('ircut'), get('ircut-moves')
+
+    try:
+        wr(0x20, 0x1E03)
+        check('a register written bit-reversed reads back', rd(0x20), 0x1E03)
+        check('5 for 100 ms takes the filter out', pulse(5, 100), ('open', 1))
+        check('6 for 100 ms puts it in', pulse(6, 100), ('closed', 2))
+        check('a pulse of 10 ms does not move it', pulse(5, 10),
+              ('closed', 2))
+        qt.writeb(SAR + 0x11 * 4 + 1, 0x0E)     # SAR_GPIO0, the reset: low
+        qt.writeb(SAR + 0x12 * 4, 0)
+        check('held in reset, it does not answer', rd(0x20), 0)
+    finally:
+        qt.close()
+    out = hmp(qemu, ['-M', 'msc316dm,lens=nosuch', '-S'], [])
+    check('another lens is refused', 'lens is ms41929 or none' in out, True)
 
 
 IVE0 = 0x1F2A4000
@@ -2226,6 +2283,21 @@ def hmp(qemu, args, cmds):
                        input='\n'.join(cmds + ['quit']) + '\n',
                        capture_output=True, text=True, timeout=60)
     return p.stdout + p.stderr
+
+
+def qmp(sock_path, cmd, **args):
+    """One QMP command on the monitor socket; returns its 'return'."""
+    with socket.socket(socket.AF_UNIX) as sk:
+        sk.connect(sock_path)
+        f = sk.makefile('rw', buffering=1)
+        f.readline()                            # greeting
+        for c, a in (('qmp_capabilities', {}), (cmd, args)):
+            f.write(json.dumps({'execute': c, 'arguments': a}) + '\n')
+            while True:
+                r = json.loads(f.readline())
+                if 'return' in r or 'error' in r:
+                    break
+    return r.get('return', r.get('error'))
 
 
 def test_migration(qemu, tmp, path):
@@ -9425,6 +9497,7 @@ def main():
     test_migration(args.qemu, tmp, path)
     test_msc313e(args.qemu, tmp)
     test_msc316(args.qemu, tmp)
+    test_msc316_lens(args.qemu, tmp)
     test_i3_ive(args.qemu, tmp)
     test_ive_irq(args.qemu, 'ssc373', IVE0, 85)
     test_ive_irq(args.qemu, 'ssc377d', 0x1F232000, 87)
