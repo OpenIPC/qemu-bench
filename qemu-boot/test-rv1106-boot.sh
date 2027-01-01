@@ -38,12 +38,20 @@
 # firmware.bin and mounts its squashfs).  Its milestones run to the
 # login prompt, with user networking for its DHCP.
 #
+# The rv1109's eMMC release boots the same way, but there is no flash to
+# hand the machine: --openipc-emmc DIR, the directory
+# qemu-boot/rv1109-openipc-image.py writes (the camera's GPT eMMC image
+# and the package's kernel and devicetree) boots -kernel with the image
+# on -drive if=sd,index=2, the eMMC slot.  system_a, its sixth
+# partition, is the root, as the vendor U-Boot's PARTUUID says.
+#
 #   [--machine rv1106] [--qemu ./qemu-src/build/qemu-system-arm]
 #   [--timeout 180] [--log console.log]
 set -euo pipefail
 
 FLASH=
 OPENIPC=
+OPENIPC_EMMC=
 MACHINE=rv1106
 QEMU=./qemu-src/build/qemu-system-arm
 TIMEOUT=180
@@ -54,6 +62,7 @@ while [ $# -gt 0 ]; do
         --openipc) OPENIPC=$(realpath "$2"); FLASH=$OPENIPC/nand.bin
                    [ -f "$FLASH" ] || FLASH=$OPENIPC/nor.bin
                    shift 2 ;;
+        --openipc-emmc) OPENIPC_EMMC=$(realpath "$2"); shift 2 ;;
         --machine) MACHINE=$2; shift 2 ;;
         --qemu) QEMU=$2; shift 2 ;;
         --timeout) TIMEOUT=$2; shift 2 ;;
@@ -61,14 +70,25 @@ while [ $# -gt 0 ]; do
         *) echo "unknown option $1" >&2; exit 2 ;;
     esac
 done
-if [ ! -f "$FLASH" ]; then
+if [ -n "$OPENIPC_EMMC" ]; then
+    FAMILY=openipc-emmc
+    MACHINE=rv1109
+    for f in emmc.img zImage rk-kernel.dtb cmdline; do
+        [ -f "$OPENIPC_EMMC/$f" ] || {
+            echo "need $OPENIPC_EMMC/$f: run qemu-boot/rv1109-openipc-image.py" >&2
+            exit 2
+        }
+    done
+elif [ ! -f "$FLASH" ]; then
     echo "need --flash <image>: an RV1103/RV1106 SPI NOR dump (RKNS at 0x10000)" >&2
     exit 2
 fi
-case "$MACHINE" in
-    rv1126|rv1109) FAMILY=rv1126 ;;
-    *) FAMILY=rv1106 ;;
-esac
+if [ -z "$OPENIPC_EMMC" ]; then
+    case "$MACHINE" in
+        rv1126|rv1109) FAMILY=rv1126 ;;
+        *) FAMILY=rv1106 ;;
+    esac
+fi
 FLASHTYPE=
 if [ -n "$OPENIPC" ]; then
     case "$FLASH" in
@@ -85,9 +105,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-cp "$FLASH" "$WORK/flash.bin"
+if [ -z "$OPENIPC_EMMC" ]; then
+    cp "$FLASH" "$WORK/flash.bin"
+fi
 
-[ "$FAMILY" = rv1106 ] && python3 - "$WORK/flash.bin" <<'PY'
+[ "$FAMILY" = rv1106 ] && [ -z "$OPENIPC_EMMC" ] && python3 - "$WORK/flash.bin" <<'PY'
 import struct, sys, zlib
 
 path = sys.argv[1]
@@ -112,7 +134,17 @@ open(path, 'wb').write(d)
 print('note Xiongmai image: xmuart=0 added to the environment copy')
 PY
 
-if [ -n "$OPENIPC" ]; then
+if [ -n "$OPENIPC_EMMC" ]; then
+    # the firmware writes its settings back: boot a copy, the original
+    # stays as the script built it
+    cp --sparse=always "$OPENIPC_EMMC/emmc.img" "$WORK/emmc.img"
+    "$QEMU" -M "rv1109,sensor=imx335,gmac-phy=1" -m 512 \
+        -kernel "$OPENIPC_EMMC/zImage" -dtb "$OPENIPC_EMMC/rk-kernel.dtb" \
+        -append "$(cat "$OPENIPC_EMMC/cmdline")" \
+        -drive "if=sd,index=2,file=$WORK/emmc.img,format=raw" -nographic \
+        -monitor none -serial "unix:$WORK/ser.sock,server=on,wait=on" \
+        -nic user &
+elif [ -n "$OPENIPC" ]; then
     "$QEMU" -M "$MACHINE,flash-file=$WORK/flash.bin$FLASHTYPE" \
         -kernel "$OPENIPC/zImage" -dtb "$OPENIPC/rv1106.dtb" \
         -append "$(cat "$OPENIPC/cmdline")" -nographic \
@@ -174,10 +206,21 @@ if family == 'openipc-nor':
         (b'VFS: Mounted root (squashfs filesystem) readonly on device 31:4',
          'root on the rootfs it split off'),
     ]
+if family == 'openipc-emmc':
+    steps = [
+        (b'Linux version', 'Linux starts from -kernel'),
+        (b'MMC card at address', 'the eMMC answers CMD1'),
+        (b'VFS: Mounted root (ext4 filesystem)',
+         'root mounted from system_a'),
+    ]
 if family.startswith('openipc'):
     steps += [
         (b'Run /sbin/init', 'init runs'),
         (b'Starting network', 'rcS passes fw_printenv'),
+    ]
+    if family == 'openipc-emmc':
+        steps += [(b'udhcpc: lease of', 'DHCP lease over the gmac')]
+    steps += [
         (b'Starting majestic', 'majestic started'),
         (b'login:', 'getty prompts for a login'),
     ]
