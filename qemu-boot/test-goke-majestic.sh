@@ -183,7 +183,7 @@ decodes() {     # decodes STREAM: 50 pictures, nothing at error level
         -rtsp_transport tcp -allowed_media_types video -i "$URL/$1" \
         -frames:v 50 -f null - 2>"$WORK/ffmpeg.err") || rc=$?
     n=$(printf '%s\n' "$out" | sed -n 's/^frame=//p' | tail -1)
-    err=$(grep -v 'non monotonically increasing dts' "$WORK/ffmpeg.err" || true)
+    err=$(grep -vE 'non monotonically increasing dts|Last message repeated' "$WORK/ffmpeg.err" || true)
     [ -z "$err" ] || echo "$err" | head -3
     if [ "$rc" != 0 ] || [ -n "$err" ] || [ "${n:-0}" -lt 50 ]; then
         echo "    ($1: ffmpeg exit $rc, ${n:-0} pictures)"
