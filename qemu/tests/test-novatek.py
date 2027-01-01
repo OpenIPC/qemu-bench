@@ -2491,9 +2491,12 @@ def pack12(vals):
     return bits.to_bytes((12 * len(vals) + 7) // 8 + 1, 'little')
 
 
-def rshr(v, sh):
-    """The engines' right shift, rounding half up."""
-    return (v + (1 << (sh - 1))) >> sh if sh else v
+def cnn_rshr(v, sh):
+    """The CNN's right shift, rounding half away from zero."""
+    if not sh:
+        return v
+    r = (abs(v) + (1 << (sh - 1))) >> sh
+    return -r if v < 0 else r
 
 
 def test_ai_compute(qt):
@@ -2532,10 +2535,10 @@ def test_ai_compute(qt):
                           for c in range(C) for ky in range(3)
                           for kx in range(3)
                           if 0 <= oy + ky - 1 < H and 0 <= ox + kx - 1 < W)
-                v = rshr(acc * 3, 4)
-                v = rshr((v - (m << 1)) * a, 10) + (b << 2)
+                v = cnn_rshr(acc * 3, 4)
+                v = cnn_rshr((v - (m << 1)) * a, 10) + (b << 2)
                 v = max(min(v, 32767), 0)                  # 16 bits, ReLU
-                want.append(max(min(rshr(v * 255, 7 + 8), 127), -128))
+                want.append(max(min(cnn_rshr(v * 255, 7 + 8), 127), -128))
     check('CNN 3x3 conv, BN, ReLU: out0 (s8), and frame end',
           (list(struct.unpack('<%db' % (S * H * W),
                               qt.read(AI_OUT, S * H * W))),
@@ -2576,7 +2579,7 @@ def test_ai_compute(qt):
     ai_settle(qt, CNN + 0x00C, 1)
     check('CNN global average pooling',
           list(qt.read(AI_OUT, 3)),
-          [rshr(sum(px[16 * c:16 * c + 16]) * 64, 10) for c in range(3)])
+          [cnn_rshr(sum(px[16 * c:16 * c + 16]) * 64, 10) for c in range(3)])
     qt.writel(CNN + 0x00C, 0xFFFFFFFF)
     # NUE, output path 0: u8 inputs (x 16) by 12-bit weights, per-product
     # >> 8, x 3 >> 2, >> rho_fmt 6, less a 12-bit rho per row, s16 out
@@ -2651,7 +2654,7 @@ def test_ai_face(qt):
     want = []
     for c, (a, m, b) in enumerate(bn):
         for v in x[c * W * H:(c + 1) * W * H]:
-            want.append(max(min(rshr((v - m) * a, 10) + b, 127), -128))
+            want.append(max(min(cnn_rshr((v - m) * a, 10) + b, 127), -128))
     check('CNN BN: alpha is signed',
           list(struct.unpack('<%db' % (W * H * C), qt.read(AI_OUT, W * H * C))),
           want)
@@ -2665,7 +2668,7 @@ def test_ai_face(qt):
                  0x0B8: 1 << 12, 0x0BC: 1 << 12})
     check('CNN global average into a 16-bit out1 keeps 8 fraction bits',
           list(struct.unpack('<3h', qt.read(AI_OUT, 6))),
-          [rshr(sum(px[16 * c:16 * c + 16]) * 256 * 64, 10)
+          [cnn_rshr(sum(px[16 * c:16 * c + 16]) * 256 * 64, 10)
            for c in range(3)])
     # NUE FC on s16 inputs: their top 12 bits enter the multiplier
     xv = [rnd.randint(-32768, 32767) for _ in range(4)]
@@ -2950,9 +2953,9 @@ def test_ai_detect(qt):
                           for c in range(C) for ky in range(3)
                           for kx in range(3)
                           if 0 <= oy + ky - 1 < H and 0 <= ox + kx - 1 < W)
-                v = rshr(acc * 5, 6) + (bias[st] << 3)
+                v = cnn_rshr(acc * 5, 6) + (bias[st] << 3)
                 v = max(min(v, 32767), 0)
-                want.append(min(rshr(v * 255, 7 + 8), 255))
+                want.append(min(cnn_rshr(v * 255, 7 + 8), 255))
     check('CNN conv with a plain bias, after its scale-shift (u8 out)',
           list(qt.read(AI_OUT, S * H * W)), want)
     # the same into a 16-bit out0 (a detector's head): the bias still
@@ -2971,7 +2974,7 @@ def test_ai_detect(qt):
                           for c in range(C) for ky in range(3)
                           for kx in range(3)
                           if 0 <= oy + ky - 1 < H and 0 <= ox + kx - 1 < W)
-                v = rshr(rshr(acc * 5, 6) + (bias[st] << 3), 4)
+                v = cnn_rshr(cnn_rshr(acc * 5, 6) + (bias[st] << 3), 4)
                 want.append(max(min(v, 32767), -32768))
     check('CNN conv into a 16-bit out0: the bias after the scale-shift',
           list(struct.unpack('<%dh' % (S * H * W), qt.read(AI_OUT, 2 * S * H * W))),
@@ -3010,7 +3013,7 @@ def test_ai_detect(qt):
                  0x064: 0x170, 0x084: 3 | 9 << 4 | 9 << 20,
                  0x088: 527 | 1 << 16, 0x0A8: 1 << 12, 0x0AC: 1 << 12,
                  0x0B0: 1 << 12, 0x0B4: 1 << 12 | 8 << 4 | 1})
-    want = [max(min(rshr(rshr(a[i] * 527, 9) + b[i], 9), 127), -128)
+    want = [max(min(cnn_rshr(cnn_rshr(a[i] * 527, 9) + b[i], 9), 127), -128)
             for i in range(8)]
     check('CNN element-wise add of two s16 maps (s8 out)',
           list(struct.unpack('<8b', qt.read(AI_OUT, 8))), want)
@@ -3252,7 +3255,8 @@ def test_ai_fcd_batch(qt):
     # HARDWARE.md): every shift rounds half away from zero, and BN's word
     # has the convolution's bias in [59:48], which the pre-ReLU sees and
     # the mean comes after.  Scale-shift / 2, bias 6, leaky 0.5, mean 1,
-    # alpha 1, on [-5, 5, -19]: [-3, 3, -10] + 6, leaky, - 1
+    # alpha 1, on [-5, 5, -17]: [-3, 3, -9] + 6, leaky, - 1.
+    # The last tells the order: a leaky after the mean gives -2
     def chip_rules(mode):
         cnn_job(qt, {
             0x004: mode, 0x010: AI_IN, 0x020: 3, 0x024: 3,
@@ -3264,10 +3268,10 @@ def test_ai_fcd_batch(qt):
         })
         return list(struct.unpack('<3h', qt.read(AI_OUT, 6)))
 
-    qt.write(AI_IN, struct.pack('<3b', -5, 5, -19))
+    qt.write(AI_IN, struct.pack('<3b', -5, 5, -17))
     qt.write(AI_W + 0x200, struct.pack('<Q', 1 | 1 << 24 | 6 << 48))
     check('CNN rounds half away from zero; BN adds the conv bias, then mean',
-          chip_rules(1 << 12 | 1 << 8), [2, 8, -5])
+          chip_rules(1 << 12 | 1 << 8), [2, 8, -4])
     check('CNN pre-ReLU between the conv bias and the mean',
           chip_rules(1 << 12 | 1 << 8 | 1 << 13), [2, 8, -3])
 
