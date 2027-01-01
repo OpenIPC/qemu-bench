@@ -20,7 +20,8 @@ gm8126 machine has instead of the GM813x's (docs/grainmedia.md, "GM8126"):
     the mask, the statistics only unmasked, write 1 to clear, a CMI list
     applied at once and one held for the vertical blanking, one that starts
     the frames, the AE / AWB records (ping-pong) and the histogram of a
-    neutral grey;
+    neutral grey, the colour gains in the AE's only; how many frames the
+    OV9710's exposure and gain and the colour gains take to show;
   - gm-scal010: a 4:2:2 job; gm-mcp100: MPEG-4 I and P VOPs through the
     mailbox, the command latched, decoded with ffmpeg when it is there and
     compared with the source; gm-h264e mcp200: an IDR and a P picture
@@ -262,8 +263,8 @@ def test_gates(qt):
 I2C = 0x99600000
 
 
-def sccb_write(qt, reg, val):
-    for byte, cr in ((0x42, 0x92), (reg, 0x82), (val, 0xA2)):
+def sccb_write(qt, reg, val, addr=0x21):
+    for byte, cr in ((addr << 1, 0x92), (reg, 0x82), (val, 0xA2)):
         qt.writel(I2C + 0x0C, byte)
         qt.writel(I2C, cr)
         qt.step(50000)
@@ -465,6 +466,30 @@ def test_isp(qt):
           tuple(int.from_bytes(rec[i:i + 3], 'little') & 0xFFFFF
                 for i in (0, 4, 8)), (70 * 256,) * 3)
     check('AWB: and that count', (rec[10] >> 4) | rec[11] << 4, 256)
+    # the colour gains (0x098 R and B, 0x09C G): in the AE's Y, as on the
+    # TV-IP862IC, not in the AWB's sums
+    qt.writel(ISP + 0x98, 1536 << 16 | 1536)
+    qt.writel(ISP + 0x9C, 1536)
+    qt.step(FRAME)              # the frame under way has its gains
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.step(2 * FRAME)
+    check('AE: through the colour gains, both buffers',
+          tuple(int.from_bytes(qt.read(a + 4, 3), 'little')
+                for a in (ae, ae + 0x800)), (105 * 64 * 36,) * 2)
+    check('AWB: before them', int.from_bytes(qt.read(awb + 4, 3), 'little') &
+          0xFFFFF, 70 * 256)
+    qt.writel(ISP + 0x98, 4095 << 16 | 4095)
+    qt.writel(ISP + 0x9C, 4095)
+    qt.step(FRAME)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.step(2 * FRAME)
+    check('AE: clipped at full scale',
+          int.from_bytes(qt.read(ae + 4, 3), 'little'), 255 * 64 * 36)
+    qt.writel(ISP + 0x98, 1024 << 16 | 1024)
+    qt.writel(ISP + 0x9C, 1024)
+    qt.step(FRAME)
+    qt.writel(ISP + 0x3E0, 0xFFFFFFFF)
+    qt.step(2 * FRAME)
     bins = struct.unpack('<64I', qt.read(hist + 4, 256))
     check('every pixel in Y bin 70 / 4', (bins[17], sum(bins)),
           (1280 * 720, 1280 * 720))
@@ -534,6 +559,76 @@ def test_isp(qt):
           (qt.readl(ISP + 0x4904), qt.readl(ISP + 0x4944)), (0x887F, 0x887F))
     check('...0x4900 as it was', qt.readl(ISP + 0x4900), 0x00084210)
     qt.writel(ISP + 0x3E8, 0xFFFFFFFF)
+
+
+def test_isp_delays(qemu, path):
+    """Settings written once a frame's AE is in: the colour gains show in
+    the next frame, the OV9710's gain in the one after, its exposure in the
+    third, as measured on a TV-IP862IC (OpenIPC/linux#976)"""
+    print('gm-isp210: when the OV9710\'s settings show')
+    qt = QTest(qemu, 'gm8126,sensor=ov9710,flash-file=' + path,
+               ('-net', 'none'))
+
+    def lines(n):
+        sccb_write(qt, 0x10, n & 0xFF, 0x30)
+        sccb_write(qt, 0x16, n >> 8, 0x30)
+
+    def gain(twice):
+        sccb_write(qt, 0x00, 0x10 if twice else 0, 0x30)
+
+    def rgb(g):
+        qt.writel(ISP + 0x98, g << 16 | g)
+        qt.writel(ISP + 0x9C, g)
+
+    def frame():
+        """The next frame's AE: its one window's sum of Y"""
+        for _ in range(100):
+            if qt.readl(ISP + 0x3E8) & 1:
+                break
+            qt.step(1000000)
+        qt.writel(ISP + 0x3E8, 1)
+        return int.from_bytes(qt.read(BUF + 4, 3), 'little')
+
+    def after(*writes):
+        """Four frames' AE, a write after each, against the one before"""
+        base = frame()
+        out = []
+        for i in range(4):
+            if i < len(writes):
+                writes[i]()
+            out.append(round(frame() / base, 1))
+        return tuple(out)
+
+    try:
+        lines(20)
+        gain(False)
+        # one window of the middle; one interrupt, one buffer, overwritten
+        for off, v in ((0x20, 800 << 16 | 1280), (0x28, 720 << 16 | 1280),
+                       (0x100, 1 << 8 | 1 << 10 | 1 << 5 | 1 << 4),
+                       (0x110, 400 | 200 << 16), (0x114, 400 | 400 << 16),
+                       (0x118, 1 | 1 << 16), (0x290, BUF >> 2),
+                       (0x294, BUF >> 2), (0x3EC, 0xFFFFFFFE)):
+            qt.writel(ISP + off, v)
+        qt.writel(ISP, 1 << 31 | 1 << 16)
+        for _ in range(4):
+            frame()
+        check('the picture is neither black nor clipped',
+              5 < frame() / 160000 < 60, True)
+        check('colour gains x2: the next frame', after(lambda: rgb(2048)),
+              (2.0, 2.0, 2.0, 2.0))
+        check('back to 1x', after(lambda: rgb(1024)), (0.5,) * 4)
+        check('sensor gain x2: the second', after(lambda: gain(True)),
+              (1.0, 2.0, 2.0, 2.0))
+        check('back to 1x', after(lambda: gain(False)), (1.0, 0.5, 0.5, 0.5))
+        check('exposure x2: the third', after(lambda: lines(40)),
+              (1.0, 1.0, 2.0, 2.0))
+        # what gm-isp210.c does to trade one for the other without a flash
+        check('exposure / 2, a frame later gain x2: no flash',
+              after(lambda: lines(20), lambda: gain(True)), (1.0,) * 4)
+        check('and back', after(lambda: lines(40), lambda: gain(False)),
+              (1.0,) * 4)
+    finally:
+        qt.close()
 
 
 def hmp(path, line):
@@ -847,6 +942,7 @@ def main():
         test_capture_stall(args.qemu, path)
         test_sdc_detect(args.qemu, tmp)
         test_ov9710(args.qemu, path)
+        test_isp_delays(args.qemu, path)
         test_mac(args.qemu)
         test_isp_migration(args.qemu, tmp)
         print('migration')

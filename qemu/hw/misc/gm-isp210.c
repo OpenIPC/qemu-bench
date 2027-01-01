@@ -84,10 +84,16 @@
  *
  * They measure the scene in front of the camera (hisi-scene, the "scene"
  * link) through the exposure the sensor applied (the "sensor" link,
- * image_sensor_exposure(); written a frame earlier, as the OV9710 applies
- * writes at once) and the raw gains, before the colour gains: the AWB
- * divides the raw gains it set out again and converges on raw gain x
- * ratio = 1.
+ * image_sensor_exposure()) and the raw gains.  The AWB's are before the
+ * colour gains: it divides the raw gains it set out again and converges on
+ * raw gain x ratio = 1.  The AE's Y is after them: on a TV-IP862IC it went
+ * 3.6, 5.8, 3.7 with 0x098 / 0x09C at 1x, 1.5x, 1x (OpenIPC/linux#976).
+ * Where the histogram is taken is not known; here, before them.
+ *
+ * Written during frame n, the colour gains show in frame n + 1, the
+ * OV9710's gain in n + 2 and its exposure in n + 3, in the picture and in
+ * the statistics, as measured there.
+ *
  * Raw gains 0x090 R | B << 16, 0x094 Gr | Gb << 16; colour gains 0x098
  * R | B << 16, 0x09C G; 1x = 1024 for both (the AWB's arithmetic and the
  * camera's isp_ov9710.cfg), and both read 1x from reset (the data sheet's
@@ -235,6 +241,8 @@ struct GmIsp210State {
     Object *sensor;
     HisiSceneState *scene;
     ImageSensorExposure expo;   /* written, for the next frame */
+    uint32_t next_lines;        /* the exposure takes a frame longer */
+    uint32_t rgb_gain[2];       /* the frame's 0x098 and 0x09C */
     uint8_t *grid;              /* the frame's samples, 8-bit R G B */
     uint32_t grid_len;
     int32_t gw, gh, fw, fh;
@@ -363,6 +371,14 @@ static double isp_gain(uint32_t v)
     return v ? v / GAIN_ONE : 1.0;
 }
 
+/* The frame's colour gains */
+static void isp_rgb_gain(GmIsp210State *s, double g[3])
+{
+    g[0] = isp_gain(s->rgb_gain[0]);
+    g[1] = isp_gain(s->rgb_gain[1]);
+    g[2] = isp_gain(s->rgb_gain[0] >> 16);
+}
+
 /* The frame's samples: the scene through the exposure and the raw gains */
 static void isp_sample(GmIsp210State *s)
 {
@@ -384,6 +400,8 @@ static void isp_sample(GmIsp210State *s)
     g[1] = (isp_gain(s->regs[R_RAW_GAIN1 / 4]) +
             isp_gain(s->regs[R_RAW_GAIN1 / 4] >> 16)) / 2;
     g[2] = isp_gain(s->regs[R_RAW_GAIN0 / 4] >> 16);
+    s->rgb_gain[0] = s->regs[R_RGB_GAIN0 / 4];
+    s->rgb_gain[1] = s->regs[R_RGB_GAIN1 / 4];
     if (!s->sensor) {
         memset(s->grid, 70, (size_t)n * 3);
         return;
@@ -396,11 +414,14 @@ static void isp_sample(GmIsp210State *s)
     image_sensor_exposure(s->sensor, &now);
     if (!s->expo.gain) {
         s->expo = now;  /* the first frame: what was in force before */
+        s->next_lines = now.lines;
     }
     if (image_sensor_frame_start(s->sensor)) {
         frame = now;
     } else {
         frame = s->expo;
+        frame.lines = s->next_lines;
+        s->next_lines = s->expo.lines;
         s->expo = now;
     }
     level = (double)frame.lines * frame.gain / GAIN_ONE * light;
@@ -410,9 +431,10 @@ static void isp_sample(GmIsp210State *s)
     if (s->scene) {
         double out[3];
 
-        out[0] = g[0] * isp_gain(s->regs[R_RGB_GAIN0 / 4]);
-        out[1] = g[1] * isp_gain(s->regs[R_RGB_GAIN1 / 4]);
-        out[2] = g[2] * isp_gain(s->regs[R_RGB_GAIN0 / 4] >> 16);
+        isp_rgb_gain(s, out);
+        for (c = 0; c < 3; c++) {
+            out[c] *= g[c];
+        }
         hisi_scene_set_frame_gains(s->scene, level, tint, out);
     }
     for (i = 0; i < n; i++) {
@@ -425,9 +447,9 @@ static void isp_sample(GmIsp210State *s)
     }
 }
 
-/* Means of the samples inside a window; false for an empty one */
+/* Means of the samples inside a window, times @gain; false for an empty one */
 static bool isp_window(GmIsp210State *s, int x, int y, int w, int h,
-                       double mean[3], double *sat)
+                       const double gain[3], double mean[3], double *sat)
 {
     int gx0 = x / GRID_DIV, gy0 = y / GRID_DIV;
     int gx1 = DIV_ROUND_UP(x + w, GRID_DIV), gy1 = DIV_ROUND_UP(y + h, GRID_DIV);
@@ -438,9 +460,11 @@ static bool isp_window(GmIsp210State *s, int x, int y, int w, int h,
     gy1 = MIN(MAX(gy1, gy0 + 1), s->gh);
     for (int gy = gy0; gy < gy1; gy++) {
         for (int gx = gx0; gx < gx1; gx++) {
-            const uint8_t *p = &s->grid[(gy * s->gw + gx) * 3];
+            const uint8_t *in = &s->grid[(gy * s->gw + gx) * 3];
+            double p[3];
 
             for (int c = 0; c < 3; c++) {
+                p[c] = MIN(in[c] * gain[c], 255);
                 sum[c] += p[c];
             }
             nsat += (p[0] + 2 * p[1] + p[2]) / 4 >= 255;
@@ -491,18 +515,20 @@ static void isp_stats_ae(GmIsp210State *s)
     int nx = extract32(cnt, 0, 6), ny = extract32(cnt, 16, 6);
     bool mode1 = extract32(cfg, 8, 2) == 1, by_area = extract32(cfg, 10, 4);
     uint32_t area = w * h;
+    double gain[3];
     g_autofree uint8_t *rec = NULL;
 
     if (!nx || !ny || !w || !h) {
         return;
     }
+    isp_rgb_gain(s, gain);
     rec = g_malloc0((size_t)nx * ny * 12);
     for (int j = 0; j < ny; j++) {
         for (int i = 0; i < nx; i++) {
             uint8_t *r = &rec[(j * nx + i) * 12];
             double m[3], sat, y;
 
-            if (!isp_window(s, x0 + i * w, y0 + j * h, w, h, m, &sat)) {
+            if (!isp_window(s, x0 + i * w, y0 + j * h, w, h, gain, m, &sat)) {
                 continue;
             }
             y = (m[0] + 2 * m[1] + m[2]) / 4;
@@ -536,6 +562,7 @@ static void isp_stats_awb(GmIsp210State *s)
     int nx = extract32(cnt, 0, 8), ny = extract32(cnt, 16, 7);
     int mode = extract32(cfg, 24, 2);
     uint32_t n = w * h / 2;
+    const double unity[3] = { 1.0, 1.0, 1.0 };
     g_autofree uint8_t *rec = NULL;
 
     if (!nx || !ny || !w || !h) {
@@ -547,7 +574,7 @@ static void isp_stats_awb(GmIsp210State *s)
             uint8_t *r = &rec[(j * nx + i) * 12];
             double m[3], sat;
 
-            if (!isp_window(s, x0 + i * w, y0 + j * h, w, h, m, &sat)) {
+            if (!isp_window(s, x0 + i * w, y0 + j * h, w, h, unity, m, &sat)) {
                 continue;
             }
             if (mode == 3) {
@@ -1058,6 +1085,9 @@ static void isp_reset(DeviceState *dev)
         s->regs[isp_reset_values[i].addr / 4] = isp_reset_values[i].val;
     }
     memset(&s->expo, 0, sizeof(s->expo));
+    s->next_lines = 0;
+    s->rgb_gain[0] = s->regs[R_RGB_GAIN0 / 4];
+    s->rgb_gain[1] = s->regs[R_RGB_GAIN1 / 4];
     s->cmi_pending = 0;
     s->pingpong = 0;
     s->frames = 0;
@@ -1096,7 +1126,8 @@ static void isp_realize(DeviceState *dev, Error **errp)
 
 /*
  * A version 2 stream has no statistics plan: one for the frame it may be
- * in, all of it drained at the frame's end, as that model did
+ * in, all of it drained at the frame's end, as that model did.  Before
+ * version 4 the exposure had no frame of its own, nor the colour gains
  */
 static int isp_post_load(void *opaque, int version_id)
 {
@@ -1106,12 +1137,17 @@ static int isp_post_load(void *opaque, int version_id)
         isp_sta_plan(s);
         timer_del(s->sta_timer);
     }
+    if (version_id < 4) {
+        s->next_lines = s->expo.lines;
+        s->rgb_gain[0] = s->regs[R_RGB_GAIN0 / 4];
+        s->rgb_gain[1] = s->regs[R_RGB_GAIN1 / 4];
+    }
     return 0;
 }
 
 static const VMStateDescription vmstate_isp = {
     .name = TYPE_GM_ISP210,
-    .version_id = 3,
+    .version_id = 4,
     .minimum_version_id = 2,
     .post_load = isp_post_load,
     .fields = (const VMStateField[]) {
@@ -1141,6 +1177,8 @@ static const VMStateDescription vmstate_isp = {
         VMSTATE_INT32_V(fh, GmIsp210State, 3),
         VMSTATE_UINT32_V(grid_len, GmIsp210State, 3),
         VMSTATE_VBUFFER_ALLOC_UINT32(grid, GmIsp210State, 3, NULL, grid_len),
+        VMSTATE_UINT32_V(next_lines, GmIsp210State, 4),
+        VMSTATE_UINT32_ARRAY_V(rgb_gain, GmIsp210State, 2, 4),
         VMSTATE_END_OF_LIST()
     },
 };
