@@ -19,6 +19,14 @@
 #   2. a saved setting planted in rootfs_data survives the upgrade (no -n)
 #   3. a second boot from that flash reaches login
 #
+# A camera does not run the sysupgrade in its image when firmware master has a
+# newer one: self_update fetches that to /tmp/sysupgrade and execs it, for
+# --archive too.  The guest has no internet, so the host does that step: it
+# fetches master's script, and when it is newer than the image's the hook runs
+# it from /tmp/sysupgrade, where it takes the RAM it takes on a camera.
+# --sysupgrade FILE offers that file instead of master's; "installed" runs the
+# image's own whatever master has.
+#
 # The archive's rootfs must differ from the one on flash, or (1) proves
 # nothing -- and sysupgrade skips a rootfs whose GITHUB_VERSION matches the
 # running one ("Same version, nothing to update").  Without --new-rootfs the
@@ -30,7 +38,8 @@
 #   test-sysupgrade.sh --soc xm510 --machine xm510 --mtd-name xm_sfc \
 #       --flash-mb 8 --mem 32M [--new-rootfs <squashfs>] \
 #       --qemu ./qemu-src/build/qemu-system-arm --output-dir <dir> \
-#       [--kernel <uImage>] [--rootfs <squashfs>] [--timeout 300]
+#       [--kernel <uImage>] [--rootfs <squashfs>] [--timeout 300] \
+#       [--sysupgrade <file>|installed]
 #
 set -u
 
@@ -46,6 +55,8 @@ NEW_ROOTFS=""
 MTD_NAME="hi_sfc"
 CMDLINE_PREFIX=""
 FLASH_MB=16
+SYSUPGRADE=""
+SU_URL=https://raw.githubusercontent.com/OpenIPC/firmware/master/general/overlay/usr/sbin/sysupgrade
 
 while [ $# -gt 0 ]; do
     case "$1" in
@@ -61,6 +72,7 @@ while [ $# -gt 0 ]; do
         --mtd-name)   MTD_NAME="$2"; shift 2 ;;
         --cmdline-prefix) CMDLINE_PREFIX="$2"; shift 2 ;;
         --flash-mb)   FLASH_MB="$2"; shift 2 ;;
+        --sysupgrade) SYSUPGRADE="$2"; shift 2 ;;
         *) echo "unknown arg: $1" >&2; exit 2 ;;
     esac
 done
@@ -93,6 +105,33 @@ for f in "$KERNEL" "$ROOTFS" "$NEW_ROOTFS"; do
 done
 cmp -s "$ROOTFS" "$NEW_ROOTFS" &&
     { echo "=== FAIL: --new-rootfs is the rootfs already on flash ==="; exit 1; }
+
+# self_update's choice (see the top): a newer script than the image's, or the
+# image's.  A failed fetch fails the test: falling back, as a camera would,
+# would test another script than the run before without a word.
+su_version() { sed -n 's/^scr_version=//p' "$1" | head -1; }
+SU_FILES=()
+if [ "$SYSUPGRADE" != installed ]; then
+    SU_NEW="$OUTDIR/sysupgrade"; rm -f "$SU_NEW"
+    if [ -n "$SYSUPGRADE" ]; then
+        cp "$SYSUPGRADE" "$SU_NEW"
+    else
+        curl -fsSL --retry 5 --retry-all-errors --connect-timeout 20 -m 120 \
+            -o "$SU_NEW" "$SU_URL"
+    fi || { echo "=== FAIL: no sysupgrade from ${SYSUPGRADE:-$SU_URL} ==="; exit 1; }
+    SU_TREE="$OUTDIR/installed-sysupgrade"; rm -rf "$SU_TREE"
+    unsquashfs -q -n -d "$SU_TREE" "$ROOTFS" usr/sbin/sysupgrade >/dev/null
+    have=$(su_version "$SU_TREE/usr/sbin/sysupgrade"); new=$(su_version "$SU_NEW")
+    [ -n "$have" ] && [ -n "$new" ] ||
+        { echo "=== FAIL: no scr_version (image '$have', offered '$new') ==="; exit 1; }
+    if [ "$have" != "$new" ] &&
+       [ "$(printf '%s\n' "$have" "$new" | sort -V | tail -1)" = "$new" ]; then
+        echo "=== sysupgrade $new, as self_update would fetch it (the image has $have) ==="
+        SU_FILES=("$SU_NEW")
+    else
+        echo "=== sysupgrade $have, the image's own (offered: $new) ==="
+    fi
+fi
 
 kb() { echo $(( ( ($(stat -c %s "$1") + 65535) / 65536 ) * 64 )); }
 BOOT_KB=256; ENV_KB=64; KERN_KB=2048
@@ -151,8 +190,13 @@ echo "SU_SEEN_SETTING=\$(grep -c sysupgrade-test- /etc/majestic.yaml 2>/dev/null
 echo "SU_START_MARK"
 # sysupgrade unmounts /mnt before its RAM pivot and refuses while this very
 # script holds the card open, so run it from /tmp, detached, once we are gone.
+SU=sysupgrade
+if [ -f /mnt/mmcblk0p1/sysupgrade ]; then
+	SU=/tmp/sysupgrade
+	cp /mnt/mmcblk0p1/sysupgrade \$SU && chmod +x \$SU || SU=false
+fi
 cp /mnt/mmcblk0p1/${ARCHIVE} /tmp/ && cd / &&
-	( sleep 3; sysupgrade --archive=/tmp/${ARCHIVE} -z; echo "SU_RC=\$?" ) \
+	( sleep 3; \$SU --archive=/tmp/${ARCHIVE} -z; echo "SU_RC=\$?" ) \
 		</dev/null &
 AUTOSTART
 
@@ -167,7 +211,7 @@ LOOP=$(sudo losetup --find --show --partscan "$SD") || {
 MNT="$OUTDIR/sdmnt"; mkdir -p "$MNT"
 sudo mkfs.vfat -F 16 -n SDTEST "${LOOP}p1" >/dev/null
 sudo mount "${LOOP}p1" "$MNT"
-sudo cp "$OUTDIR/autostart.sh" "$OUTDIR/$ARCHIVE" "$MNT/"
+sudo cp "$OUTDIR/autostart.sh" "$OUTDIR/$ARCHIVE" "${SU_FILES[@]}" "$MNT/"
 sudo sync; sudo umount "$MNT"; sudo losetup -d "$LOOP"
 
 run_guest() {   # $1 console file; returns when QEMU exits or $2 s pass
