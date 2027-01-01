@@ -70,6 +70,12 @@ static void xm_ptz_coil(void *opaque, int n, int level)
 {
     XmPtzHeadState *s = XM_PTZ_HEAD(opaque);
 
+    /* the set before this one held long enough, but on a busy host its timer
+     * has not run yet: without this its half step would be lost */
+    if (timer_expired(s->settle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL))) {
+        timer_del(s->settle);
+        xm_ptz_settled(s);
+    }
     s->coils[n / 4] = deposit32(s->coils[n / 4], n % 4, 1, !!level);
     timer_mod(s->settle, qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
               SETTLE_US * SCALE_US);
