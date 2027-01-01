@@ -329,8 +329,10 @@ static void residual_full(Pic *p, Cabac *c, int *lev, int log2, int cidx)
         }
 
         /* sign hiding: the lowest scan position's sign is the parity of
-         * the sub-block's sum, made so by one more on its magnitude */
-        const bool hide = p->prm->sign_hiding && nz_k[0] - nz_k[nnz - 1] > 3;
+         * the sub-block's sum, made so by one more on its magnitude.  The
+         * first sub-block is coded without a flag, so it may be empty */
+        const bool hide = p->prm->sign_hiding && nnz > 0 &&
+                          nz_k[0] - nz_k[nnz - 1] > 3;
         if (hide) {
             const int xl = xs * 4 + diag4[nz_k[nnz - 1]][0];
             const int yl = ys * 4 + diag4[nz_k[nnz - 1]][1];
