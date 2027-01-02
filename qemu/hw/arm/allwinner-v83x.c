@@ -73,6 +73,8 @@
 #define AW_TWI0_BASE        0x05002000
 #define AW_SPI0_BASE        0x05010000
 #define AW_EMAC_BASE        0x05020000
+#define AW_EHCI0_BASE       0x05101000
+#define AW_OHCI0_BASE       0x05101400
 #define AW_RTC_BASE         0x07000000
 #define AW_PRCM_BASE        0x07010000
 #define AW_R_PIO_BASE       0x07022000
@@ -99,6 +101,8 @@
 #define AW_IRQ_VE           25
 #define AW_IRQ_G2D          21
 #define AW_IRQ_EMAC         27
+#define AW_IRQ_EHCI0        65
+#define AW_IRQ_OHCI0        66
 #define AW_IRQ_MMC0         46
 #define AW_IRQ_UART0        49
 #define AW_IRQ_SPI0         54
@@ -503,6 +507,19 @@ static void aw_v83x_common_init(MachineState *machine, const AwSoCConfig *c)
     sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
     sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AW_EMAC_BASE);
     sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[AW_IRQ_EMAC]);
+
+    /* USB0 as a host: one port, high speed on EHCI, the rest on OHCI */
+    dev = qdev_new("platform-ehci-usb");
+    qdev_prop_set_bit(dev, "companion-enable", true);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map(SYS_BUS_DEVICE(dev), 0, AW_EHCI0_BASE);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[AW_IRQ_EHCI0]);
+    dev = qdev_new("sysbus-ohci");
+    qdev_prop_set_string(dev, "masterbus", "usb-bus.0");
+    qdev_prop_set_uint32(dev, "num-ports", 1);
+    sysbus_realize_and_unref(SYS_BUS_DEVICE(dev), &error_fatal);
+    sysbus_mmio_map_overlap(SYS_BUS_DEVICE(dev), 0, AW_OHCI0_BASE, 1);
+    sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0, pic[AW_IRQ_OHCI0]);
 
     /*
      * The IOMMU in front of the media masters (VE, CSI, ISP, G2D, ...), the

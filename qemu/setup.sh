@@ -1832,10 +1832,13 @@ config ALLWINNER_V83X
     select OR_IRQ
     select ALLWINNER_SUN8I_EMAC
     select HISI_I2C
+    select USB_EHCI_SYSBUS
+    select USB_OHCI_SYSBUS
 KCONFIG
     echo "  hw/arm/Kconfig: added ALLWINNER_V83X"
 else
-    for sym in ALLWINNER_A10_PIT I2C ALLWINNER_I2C OR_IRQ ALLWINNER_SUN8I_EMAC HISI_I2C; do
+    for sym in ALLWINNER_A10_PIT I2C ALLWINNER_I2C OR_IRQ ALLWINNER_SUN8I_EMAC HISI_I2C \
+            USB_EHCI_SYSBUS USB_OHCI_SYSBUS; do
         if ! sed -n '/^config ALLWINNER_V83X$/,/^$/p' "$QEMU_DIR/hw/arm/Kconfig" | \
                 grep -q "select $sym\$"; then
             sed -i "/^config ALLWINNER_V83X\$/,/^\$/{/select SSI\$/a\\    select $sym
