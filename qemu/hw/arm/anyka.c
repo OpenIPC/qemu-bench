@@ -1149,6 +1149,10 @@ static void anyka_common_init(MachineState *machine, const AkSoCConfig *c)
                          "else", p);
             exit(1);
         }
+        if (p >= (c->aspen ? 5 : 3) * 32) {
+            error_report("usb-power-gpio: this SoC has no GPIO %d", p);
+            exit(1);
+        }
         if (p >= 64) {
             qdev_prop_set_uint64(dev, "input-low-hi", 1ULL << (p - 64));
         }

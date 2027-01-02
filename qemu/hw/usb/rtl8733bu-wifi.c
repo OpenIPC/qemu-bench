@@ -711,11 +711,15 @@ static ssize_t rt_receive(NetClientState *nc, const uint8_t *buf, size_t size)
 {
     Rtl8733State *s = qemu_get_nic_opaque(nc);
     uint8_t f[24 + 8 + 6 + 2048 + ATBM_WPA_TRAILER_MAX];
-    const bool group = buf[0] & 1;
+    bool group;
     uint32_t flags = 0;
     size_t n = 24, mic;
 
-    if (size < 14 || !s->associated || !atbm_wpa_port_open(&s->wpa) ||
+    if (size < 14) {
+        return size;
+    }
+    group = buf[0] & 1;
+    if (!s->associated || !atbm_wpa_port_open(&s->wpa) ||
         24 + 8 + 6 + size - 12 + ATBM_WPA_TRAILER_MAX > sizeof(f) ||
         (!group && memcmp(buf, s->sta, 6)) || !rt_tuned(s)) {
         return size;
@@ -1094,7 +1098,7 @@ static void rt_reg_write(Rtl8733State *s, uint32_t addr, const uint8_t *data,
     while (i < len) {
         uint32_t a = (addr + i) & 0xffff, base = a & ~3, val = 0, mask = 0;
 
-        for (; i < len && ((addr + i) & ~3) == base; i++) {
+        for (; i < len && ((addr + i) & 0xfffc) == base; i++) {
             unsigned sh = 8 * ((addr + i) & 3);
 
             val |= (uint32_t)data[i] << sh;
@@ -1177,12 +1181,17 @@ static void rt_handle_data(USBDevice *dev, USBPacket *p)
             p->status = USB_RET_STALL;
             return;
         }
-        if (s->txlen[i] + n > TXBUF_MAX) {
+        if (n > TXBUF_MAX - s->txlen[i]) {
             s->txlen[i] = 0;            /* nothing the driver sends */
+            if (n > TXBUF_MAX) {
+                p->status = USB_RET_STALL;
+                return;
+            }
         }
         usb_packet_copy(p, s->txbuf[i] + s->txlen[i], n);
         s->txlen[i] += n;
-        if (n % 512) {
+        /* a zero-length packet ends a transfer of whole packets */
+        if ((n % 512 || !n) && s->txlen[i]) {
             rt_tx(s, s->txbuf[i], s->txlen[i]);
             s->txlen[i] = 0;
         }

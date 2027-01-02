@@ -470,7 +470,7 @@ static void ak_l2_ctrl_write(void *opaque, hwaddr offset, uint64_t val,
          */
         n = offset / 4 - R_CON(0);
         s->regs[offset / 4] = val;
-        if (!(val & 0x00FF00FF)) {
+        if (!(val & 0xFF)) {            /* no blocks: whatever the loops */
             s->buf[n].dma_left = 0;
             s->regs[R_DMAREQ] &= ~DMAREQ_BUF(n);
         }
@@ -546,7 +546,7 @@ static void ak_l2_init(Object *obj)
 
 static const VMStateDescription vmstate_ak_l2_buf = {
     .name = "ak-l2-buf",
-    .version_id = 2,
+    .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_UINT8(status, AkL2Buf),
@@ -555,7 +555,34 @@ static const VMStateDescription vmstate_ak_l2_buf = {
         VMSTATE_INT8(frac_blk, AkL2Buf),
         VMSTATE_UINT32(dma_left, AkL2Buf),
         VMSTATE_UINT32(dma_addr, AkL2Buf),
-        VMSTATE_UINT32_V(dma_done, AkL2Buf, 2),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+/* the DMA's progress, kept out of the buffer's own layout above */
+static const VMStateDescription vmstate_ak_l2_buf_done = {
+    .name = "ak-l2-buf-done",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dma_done, AkL2Buf),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ak_l2_dma_done_needed(void *opaque)
+{
+    return true;
+}
+
+static const VMStateDescription vmstate_ak_l2_dma_done = {
+    .name = TYPE_AK_L2 "/dma-done",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_l2_dma_done_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(buf, AkL2State, AK_L2_COMBUF_NUM, 1,
+                             vmstate_ak_l2_buf_done, AkL2Buf),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -578,6 +605,10 @@ static const VMStateDescription vmstate_ak_l2 = {
         VMSTATE_BOOL(irq_pending, AkL2State),
         VMSTATE_UINT8_V(uart_cleared, AkL2State, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ak_l2_dma_done,
+        NULL
     }
 };
 

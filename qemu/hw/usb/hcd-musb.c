@@ -396,6 +396,7 @@ struct MUSBState {
     uint8_t buf[0x8000];
 
     Error *migration_blocker;   /* while a device is on the port */
+    bool rail_off;              /* the port's device being powered down */
 
     void (*dma_request)(void *opaque, int ep, int dir);
     void *dma_opaque;
@@ -615,7 +616,10 @@ void musb_port_power(MUSBState *s, bool on)
         return;
     }
     if (!on && dev->attached) {
+        /* still fitted: its state stays unmigratable while the rail is off */
+        s->rail_off = true;
         usb_device_detach(dev);
+        s->rail_off = false;
     } else if (on && !dev->attached) {
         usb_device_attach(dev, &error_abort);
     }
@@ -720,7 +724,7 @@ static void musb_detach(USBPort *port)
     MUSBState *s = (MUSBState *) port->opaque;
 
     musb_async_cancel_device(s, port->dev);
-    if (s->migration_blocker) {
+    if (s->migration_blocker && !s->rail_off) {
         migrate_del_blocker(&s->migration_blocker);
     }
 
@@ -1355,7 +1359,7 @@ int musb_dma_tx_room(MUSBState *s, int epnum)
         (ep->csr[0] & MGC_M_TXCSR_TXPKTRDY) || ep->dma_tx) {
         return 0;
     }
-    return (ep->maxp[0] & 0x7ff) - ep->fifolen[0];
+    return MAX((ep->maxp[0] & 0x7ff) - ep->fifolen[0], 0);
 }
 
 /* Bytes into that FIFO; at TXMAXP AUTOSET sends the packet. */

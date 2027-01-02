@@ -1426,7 +1426,8 @@ g_snapshot() {
 g_venc3() {         # the kernel's encoder has main, sub and JPEG open
     gsh 'cat /proc/venc/stat' > "$WORK/venc.stat" || return 1
     grep -qE '^[0-9]+ +640 +360 .* H264 ' "$WORK/venc.stat" &&
-        grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" ||
+        grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" &&
+        grep -E '^[0-9]+ +2560 +1440 ' "$WORK/venc.stat" | grep -qv ' MJPEG ' ||
         { echo "    (/proc/venc/stat: $(grep -E '^[0-9]+ ' "$WORK/venc.stat" | awk '{print $2"x"$3, $6}' | tr '\n' ' '))"; return 1; }
 }
 # majestic's own processes, zombies included: a process whose threads are
@@ -1507,10 +1508,10 @@ g_wifi_join() {
     g_wifi_up 60
 }
 # g_wifi_up SECONDS: wlan0 associated (iwgetid) and with a lease, in time
-g_wifi_up() {
-    local t got=
-    for t in $(seq "$1"); do
-        got=$(gsh 'ip -4 addr show wlan0 | grep -o "inet [0-9.]*"; iwgetid -r wlan0' | tr '\n' ' ')
+g_wifi_up() {         # g_wifi_up SECONDS: a deadline, each probe within it
+    local got= end=$((SECONDS + $1))
+    while [ $SECONDS -lt $end ]; do
+        got=$(GSH_TIMEOUT=$((end - SECONDS + 5)) gsh 'ip -4 addr show wlan0 | grep -o "inet [0-9.]*"; iwgetid -r wlan0' | tr '\n' ' ')
         case $got in "inet 10.0.2."*" OpenIPC ") return 0 ;; esac
         sleep 1
     done
@@ -1532,7 +1533,8 @@ g_qrscan_done() {
     gsh "logread | grep -o 'qrscan: .*' | tail -1; dmesg | grep -i -E 'out of memory|oom-kill' | tail -2" > "$WORK/qr.out" || return 1
     sed 's/^/    (/; s/$/)/' "$WORK/qr.out"
     ! grep -qi -E 'out of memory|oom-kill' "$WORK/qr.out" &&
-        ! gsh 'ps | grep -v grep | grep -q qrscan.sh' >/dev/null
+        gsh 'ps | grep -v grep | grep -q qrscan.sh && echo running || echo gone' |
+        grep -qx gone
 }
 # after the power cycle with the sub stream saved: the camera's boot, Wi-Fi
 # joined from the saved network, majestic's three encoders, the QR scan's
@@ -1595,7 +1597,8 @@ g_covered() {
     qom_set /machine/isp light 1 && g_night_becomes 1 150 || return 1
     l=$(g_avglumi) || return 1
     g_umap_ae
-    [ "${l:-0}" -lt "${LUMI_DAY:-0}" ] ||
+    case $l in ''|*[!0-9]*) echo "    (no AvgLumi reading covered)"; return 1 ;; esac
+    [ "$l" -lt "${LUMI_DAY:-0}" ] ||
         { echo "    (AvgLumi ${l:-absent} covered, ${LUMI_DAY:-absent} lit)"; return 1; }
 }
 g_uncovered() {

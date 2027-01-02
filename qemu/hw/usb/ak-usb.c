@@ -442,12 +442,30 @@ static const Property ak_usb_properties[] = {
     DEFINE_PROP_BOOL("rail", AkUsbState, rail, false),
 };
 
-static const VMStateDescription vmstate_ak_usb = {
-    .name = TYPE_AK_USB,
+static const VMStateDescription vmstate_ak_usb_dma = {
+    .name = TYPE_AK_USB "-dma",
     .version_id = 1,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(cntl, AkUsbDma),
+        VMSTATE_UINT32(addr, AkUsbDma),
+        VMSTATE_UINT32(count, AkUsbDma),
+        VMSTATE_UINT8_ARRAY(stage, AkUsbDma, DMA_MAXP),
+        VMSTATE_UINT32(staged, AkUsbDma),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static const VMStateDescription vmstate_ak_usb = {
+    .name = TYPE_AK_USB,
+    .version_id = 2,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
         VMSTATE_UINT8_ARRAY(regs, AkUsbState, AK_USB_SIZE),
+        VMSTATE_BOOL_V(powered, AkUsbState, 2),
+        VMSTATE_STRUCT_ARRAY(dma, AkUsbState, AK_USB_DMA_CHANNELS, 2,
+                             vmstate_ak_usb_dma, AkUsbDma),
+        VMSTATE_UINT8_V(dma_intr, AkUsbState, 2),
         VMSTATE_END_OF_LIST()
     }
 };
