@@ -12,6 +12,14 @@ bash qemu/setup.sh
 bash qemu-boot/test-v831-boot.sh --flash full.bin    # milestones + shell
 ```
 
+OpenIPC's own image, on Linux 7.3, has its test: flash, SD card, Wi-Fi
+(or `--eth`), SSH, the boot counter, a panic and its log.
+
+```bash
+bash qemu-boot/test-v831-openipc.sh --uboot u-boot-v831-nor.bin \
+    --firmware firmware.bin
+```
+
 Flash erases and programs go back to `flash-file` (the firmware saves its
 settings there): boot a copy. `flash-jedec=` sets the ID the NOR answers
 with (default GD25Q64, 0xC84017).
@@ -48,6 +56,7 @@ boot package.
 | `0x05002000` | TWI0..3 | upstream `allwinner.i2c-sun6i` + `aw-twi` at +0x200 |
 | `0x05010000` | SPI0..2 | `aw-spi`; the NOR is `ak-spinor` on SPI0 CS0 |
 | `0x05020000` | EMAC ("sunxi-gmac") + internal PHY | upstream `allwinner-sun8i-emac` |
+| `0x05101000` | USB0 host: EHCI, OHCI at +0x400 | upstream `platform-ehci-usb`, `sysbus-ohci` as its companion |
 | `0x07000000` | RTC, PRCM | storage |
 | `0x07022000` | R_PIO | `aw-pio` |
 | `0x07081400` | R_TWI | upstream `allwinner.i2c-sun6i` |
