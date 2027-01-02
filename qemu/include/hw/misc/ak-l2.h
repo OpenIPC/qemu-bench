@@ -41,6 +41,13 @@ enum {
     AK_L2_DEV_ADC = 14,
 };
 
+/*
+ * The second controller's (AV100, EV300L: l2-buffer_1): USB endpoint FIFO
+ * n's DMA (1..6), as ak_l2_dual.c l2_select_combuf() places
+ * ADDR_USB_EP1..3 in BUFASSIGN1 and ADDR_USB_EP4..6 in BUFASSIGN2.
+ */
+#define AK_L2_1_DEV_USB_EP(n)   ((n) <= 3 ? (n) - 1 : 10 + (n) + 1)
+
 typedef bool (*AkL2PumpFn)(void *opaque);
 
 typedef struct AkL2Buf {
@@ -50,6 +57,7 @@ typedef struct AkL2Buf {
     int8_t frac_blk;    /* block a fraction DMA filled, or -1 */
     uint32_t dma_left;  /* blocks the running DMA still has to move */
     uint32_t dma_addr;
+    uint32_t dma_done;  /* blocks it has moved */
 } AkL2Buf;
 
 struct AkL2State {
@@ -71,6 +79,7 @@ struct AkL2State {
     bool rerun;
     /* UART buffers 8-15 cleared through 0x8C, not yet seen by their UART */
     uint8_t uart_cleared;
+    uint8_t index;      /* which controller: 0, or 1 (l2-buffer_1) */
 };
 
 void ak_l2_register_client(AkL2State *s, AkL2PumpFn pump, void *opaque);

@@ -24,7 +24,11 @@ driver (branch anyka-ak3918ev300 of OpenIPC's kernel, release b0956f0):
     no wider than its 640-pixel scaler;
   - the AE statistics beside each frame (the raw histogram and its sum the
     in-kernel 3A reads, OpenIPC/majestic#420), at each buffer's address,
-    and the picture, lit by "light" x the sensor's rows / VTS x gain.
+    and the picture, lit by "light" x the sensor's rows / VTS x gain;
+  - the AK3918AV100's ISP (aspen) with the oQo ICF001's MIS4001: the
+    statistics in the layout its vendor ak_isp.ko reads them (V0.2.43:
+    raw, RGB and Y histograms 8-byte aligned, the AWB zones at word 1166),
+    slot 0's address with the bits 31:30 the driver keeps, lit the same way.
 
     python3 qemu/tests/test-ak-isp.py [--qemu PATH]
 """
@@ -255,6 +259,122 @@ def lit_frame(qemu, light, lines, vts, gain_reg, lut=None, effect=None, uv=False
         q.close()
 
 
+# ---- aspen: the AK3918AV100's ISP and its MIS4001 (the oQo ICF001) -------
+VI_A = 0x21200000
+MIPI_A = 0x20400000
+I2C0_A = 0x20150000
+AW, AH = 640, 360               # the MIS4001's window here, and the main size
+A_STATS = DDR + 0x00400000      # slot 0's statistics; slot 1's 0x4000 after
+A_RGB, A_Y, A_3DNR, A_AF, A_AWB = 258, 516, 774, 1158, 1166
+A_WORDS = A_AWB + 40
+
+
+def i2c3(q, addr, data):
+    """One write on the EV300L / AV100 controller (ak_i2c.ko)."""
+    q.writel(I2C0_A + 0x14, 0x300 | addr << 1)
+    buf = data.ljust(16, b'\0')
+    for i in range(4):
+        q.writel(I2C0_A + 0x24 + 4 * i,
+                 int.from_bytes(buf[4 * i:4 * i + 4], 'little'))
+    q.writel(I2C0_A, len(data) << 15 | 1 << 21)
+    q.writel(I2C0_A + 0x0C, q.readl(I2C0_A + 0x0C) & (1 << 13))
+
+
+def mis_write(q, reg, v):
+    i2c3(q, 0x30, reg.to_bytes(2, 'big') + bytes([v]))
+
+
+def aspen_frames(qemu, light, lines, vts, gain_idx, frames=2):
+    """Frames of the AV100's ISP as its vendor ak_isp.ko runs them, under
+    \"light\" and that MIS4001 exposure: slot 0's statistics after the first
+    frame, slot 1's after the second (continuous capture, both armed)."""
+    q = QTest(qemu, 'ak3918av100,sensors=mis4001@0x30:23',
+              ['-global', 'ak-isp.light=%d' % light])
+    try:
+        # the tuning's window (rows 0..AH-1, columns 0..AW-1), VTS,
+        # exposure and gain index, then out of standby
+        for reg, v in ((0x3110, 0), (0x3111, 0), (0x3112, (AH - 1) >> 8),
+                       (0x3113, (AH - 1) & 0xFF), (0x3114, 0), (0x3115, 0),
+                       (0x3116, (AW - 1) >> 8), (0x3117, (AW - 1) & 0xFF),
+                       (0x310C, vts >> 8), (0x310D, vts & 0xFF),
+                       (0x3100, lines >> 8), (0x3101, lines & 0xFF),
+                       (0x3102, gain_idx), (0x3006, 0)):
+            mis_write(q, reg, v)
+        t = bytearray(0x1198)
+        put = lambda off, v: struct.pack_into('<I', t, off, v)
+        put(0x140, (AW - 1) | (AH - 1) << 16)
+        put(0xE28 + 25 * 4, BUF[0])
+        put(0xE28 + 26 * 4, BUF[0] + AW * AH)
+        put(4 * 31, BUF[1])                             # slot 1: Y, UV
+        put(4 * 34, BUF[1] + AW * AH)
+        # _isp_vo_set_stat_addr(): slot 0 keeps the word's bits 31:30 and
+        # takes the address in 29:0; slot 1 is block 1 word 58
+        put(0xE28 + 34 * 4, 0x40000000 | (A_STATS & 0x3FFFFFFF))
+        put(4 * 58, A_STATS + 0x4000)
+        q.write(TABLE, bytes(t))
+        q.write(A_STATS, b'\xaa' * 0x8000)
+        q.writel(MIPI_A + 0x04, 1)
+        q.writel(MIPI_A + 0x100, 1)
+        q.writel(VI_A + 0x18, TABLE)
+        q.writel(VI_A + 0x1C, 1)
+        q.writel(VI_A + 0x404, 3 << 4)                  # main slots 0, 1
+        q.writel(VI_A + 0x408, 1 << 29)
+        q.writel(VI_A + 0x00, 1 << 13 | ISP_ENABLE)     # continuous
+        out = []
+        frame_ns = vts * 1000000000 // 30000            # MIS4001: 30000 rows/s
+        for n in range(frames):
+            step(q, frame_ns + 1000)
+            out.append(struct.unpack('<%dI' % A_WORDS,
+                                     q.read(A_STATS + n * 0x4000, 4 * A_WORDS)))
+        return out
+    finally:
+        q.close()
+
+
+def test_aspen_stats(a, check):
+    samples = (AH // 4) * (AW // 4)
+    rest = (AH // 8) * (AW // 8)
+    s0, s1 = aspen_frames(a.qemu, 100, 300, 400, 0)
+    check(sum(s0[:256]) == samples,
+          'aspen: the raw histogram at word 0, every 4th pixel of every 4th '
+          'row of the whole frame (%d counted, %d sampled)'
+          % (sum(s0[:256]), samples))
+    check(0 < s0[256] <= 255 * samples,
+          'aspen: its sum at word 256 (mean %.1f)' % (s0[256] / samples))
+    check(s0[257] == 0xaaaaaaaa,
+          'aspen: word 257, the 8-byte pad, is not written')
+    check(sum(s0[A_RGB:A_RGB + 256]) == rest and s0[A_RGB + 256] > 0,
+          'aspen: the RGB histogram at word 258, its sum at 514')
+    check(sum(s0[A_Y:A_Y + 256]) == rest and s0[A_Y + 256] > 16 * rest,
+          "aspen: the picture's Y histogram at word 516, its sum at 772")
+    check(s0[A_3DNR] == 0xaaaaaaaa and s0[A_AF] == 0xaaaaaaaa,
+          'aspen: the 3D-NR (774) and AF (1158) blocks are not written')
+    zone = s0[A_AWB:A_AWB + 4]
+    check(zone[3] > 0 and all(s0[A_AWB + 4 * z:A_AWB + 4 * z + 4] == zone
+                              for z in range(10)),
+          'aspen: ten AWB zones of R, G, B, count at word 1166 (count %d)'
+          % zone[3])
+    check(sum(s1[:256]) == samples and abs(s1[256] / s0[256] - 1) < 0.05,
+          "aspen: slot 1's at block 1 word 58 (mean %.1f)"
+          % (s1[256] / samples))
+    q25, _ = aspen_frames(a.qemu, 25, 300, 400, 0)
+    check(abs(q25[256] / s0[256] - 0.25) < 0.01,
+          'aspen: light 25, a quarter of the mean AE meters (%.3f)'
+          % (q25[256] / s0[256]))
+    half, _ = aspen_frames(a.qemu, 100, 150, 400, 0)
+    check(abs(half[256] / s0[256] - 0.5) < 0.01,
+          'aspen: half the rows, half the level (%.3f)' % (half[256] / s0[256]))
+    # gain index 32: 2x (the MIS4001 driver's table, imagedesign-mis.c)
+    gained, _ = aspen_frames(a.qemu, 100, 150, 400, 32)
+    check(abs(gained[256] / s0[256] - 1) < 0.01,
+          'aspen: half the rows at 2x, the whole level again (%.3f)'
+          % (gained[256] / s0[256]))
+    dark, _ = aspen_frames(a.qemu, 1, 400, 400, 0)
+    check(dark[256] / samples < 3,
+          'aspen: light 1, a scene AE has to find gain for (mean %.2f)'
+          % (dark[256] / samples))
+
+
 def step(q, ns=FRAME_NS + 1000):
     q.cmd('clock_step %d' % ns)
 
@@ -262,6 +382,73 @@ def step(q, ns=FRAME_NS + 1000):
 def expect_bars(w):
     """The top row of the pattern, at the bar each column falls in."""
     return bytes(BARS[x * 8 // w][0] for x in range(w))
+
+
+def play_y4m(path, w, h):
+    """A one-frame Y4M whose every pixel says where it is: Y from the row
+    and column, U and V from the chroma row and column."""
+    y = bytes((x * 7 + r * 13) & 0xFF for r in range(h) for x in range(w))
+    u = bytes((x * 11 + r * 5 + 40) & 0xFF for r in range(h // 2)
+              for x in range(w // 2))
+    v = bytes((x * 3 + r * 17 + 90) & 0xFF for r in range(h // 2)
+              for x in range(w // 2))
+    with open(path, 'wb') as f:
+        f.write(b'YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n' % (w, h))
+        f.write(b'FRAME\n' + y + u + v)
+    return y, u, v
+
+
+def test_play(a, check):
+    """A recording played in place of the pattern, half the sensor's size
+    each way: every sensor pixel is the recording's pixel it stretches,
+    rows that are the same row of the recording included (computed once
+    and written again since the 1080p scroll left the guest no time)."""
+    import tempfile
+    PW, PH = W // 2, H // 2
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, 'play.y4m')
+        py_, pu, pv = play_y4m(path, PW, PH)
+        lay = Layout(True)
+        q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.source=' + path])
+        try:
+            t = Table(lay)
+            t.crop(0, 0, W, H)
+            t.size(False, W, H)
+            t.frame_ctrl(0x0000FF)
+            t.buffer(0, BUF[0], BUF[0] + W * H * 3 // 2)
+            t.load(q)
+            f37_window(q, W, H)
+            q.writel(ISP + DMA_TABLE, TABLE)
+            q.writel(ISP + REG_UPDATE, 1)
+            q.writel(ISP + INTEN, 1 << 31 | 1)
+            q.writel(ISP + GEN_CTRL, UV_MODES | ISP_ENABLE)
+            step(q)
+            got = q.read(BUF[0], W * H)
+            uv = q.read(BUF[0] + W * H, W * H // 2)
+        finally:
+            q.close()
+    want = bytes(py_[(r * PH // H) * PW + x * PW // W]
+                 for r in range(H) for x in range(W))
+    # the picture is lit after the pattern: one luma out for each luma in
+    lit = {}
+    same = all(lit.setdefault(w_, g) == g for w_, g in zip(want, got))
+    check(same and len(set(lit.values())) > 64,
+          'play: main Y is the recording stretched 2x, pixel for pixel '
+          '(%d lumas)' % len(lit))
+    check(all(got[(2 * k) * W:(2 * k + 1) * W] ==
+              got[(2 * k + 1) * W:(2 * k + 2) * W] for k in range(H // 2)),
+          'play: rows that are one row of the recording come out the same')
+    cw = W // 2
+    wu = bytes(pu[(r * 2 * PH // H // 2) * (PW // 2) + (2 * x * PW // W) // 2]
+               for r in range(H // 2) for x in range(cw))
+    wv = bytes(pv[(r * 2 * PH // H // 2) * (PW // 2) + (2 * x * PW // W) // 2]
+               for r in range(H // 2) for x in range(cw))
+    gu, gv = uv[0::2], uv[1::2]
+    cu, cv = {}, {}
+    okc = all(cu.setdefault(w_, g) == g for w_, g in zip(wu, gu)) and \
+        all(cv.setdefault(w_, g) == g for w_, g in zip(wv, gv))
+    check(okc and len(cu) > 32 and len(cv) > 32,
+          'play: NV12 chroma is the recording\'s, U and V in place')
 
 
 def main():
@@ -696,6 +883,10 @@ def main():
           'old ones (OpenIPC/linux#392)')
     check(alll[0] == 15 * rcols * (H // 4),
           'a MODE_ALL load: the new ones')
+
+    # ---- aspen (the AV100): its statistics' layout and address ---------
+    test_aspen_stats(a, check)
+    test_play(a, check)
 
     # ---- fault injection: a core that never finishes its frame ---------
     q = QTest(a.qemu, 'ak3918ev300', ['-global', 'ak-isp.stuck-busy=on'])

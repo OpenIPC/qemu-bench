@@ -264,7 +264,10 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkIspState, AK_ISP)
  *             0x24000000 on)
  *   table     block 5 at 0xE28 (the slot 0 addresses, words 25..30 as on
  *             EV300); the main / sub output size at 0x140 / 0x14C as
- *             (w - 1) | (h - 1) << 16
+ *             (w - 1) | (h - 1) << 16; each slot's statistics address
+ *             (block 5 word 34, block 1 words 58..60), where the core
+ *             writes the AE / AWB statistics of the frame it fills
+ *             (ak_isp_write_stats()), lit by "light" as on the ISP2
  *
  * The MIPI receiver: +0x04 block enable, +0x100 1 = stream on, +0x104 the
  * controller state (bit 31 running), +0x40 bit 9 the reset done the error
@@ -322,6 +325,12 @@ typedef struct AkIspLayout {
     uint32_t r5_stat;           /* block 5 word: buffer 1's statistics */
     uint32_t r1_stat;           /* block 1 words: buffers 2..4's */
     /*
+     * The statistics record's RGB and Y histograms and AWB zones, in words
+     * from its start (ak_isp_write_stats()); 0: the ISP2's, packed, its AWB
+     * zones after a 3D-NR block whose rows the table says.
+     */
+    uint32_t st_rgb, st_y, st_awb;
+    /*
      * The OSD (ak_isp_vpp_set_*_osd_*): block 4 words of the colour table
      * (12, from osd_ctab) and of each output's regions (3 words a region,
      * from osd_main / osd_sub); none on a layout with osd_regions 0.
@@ -334,6 +343,8 @@ typedef struct AkIspLayout {
 /* the slot ids are state, and so is ISP_UNDER_WORKING (14) */
 static const AkIspLayout ak_isp_aspen = {
     .tbl_size = TBL_MAX, .blk5 = 0xE28,
+    .r5_stat = 34, .r1_stat = 58,
+    .st_rgb = 258, .st_y = 516, .st_awb = 1166,
     .st_w1c = ~(ST_ID_MASK | ST_UNDER_WORKING), .irq_mask = 0xFFFFFFFF,
 };
 
@@ -419,6 +430,7 @@ struct AkIspState {
     bool exposed;               /* the sensor reported its exposure */
     bool shaped;                /* exposed, or a gamma in the table: ylut[] */
     uint8_t ylut[256];          /* pattern luma -> the luma it is lit to */
+    double ykeep[256];          /* how much colour that luma keeps */
     double lin[256];            /* pattern luma -> reflectance */
     double rgb_lin[256];        /* full-range R, G or B -> linear */
     bool wb_on;                 /* the WB gains do not balance the sensor */
@@ -461,6 +473,7 @@ struct AkIspState {
     uint8_t ramp_of[MAX_W];
     uint8_t cell_on[MAX_W];
     uint16_t xmap[MAX_W];
+    uint16_t src_col[MAX_W];    /* sensor column -> the recording's */
     uint8_t src[3][MAX_W];
     uint8_t row[MAX_W];
 };
@@ -681,6 +694,9 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
     if (s->src_f) {
         source_next(s);
     }
+    for (uint32_t x = 0; s->src_ok && x < fw; x++) {
+        s->src_col[x] = (uint64_t)x * s->src_w / fw;
+    }
     for (uint32_t x = 0; x < fw; x++) {
         s->bar_of[x] = s->lens ? 7 - x * 8 / fw : x * 8 / fw;
         s->ramp_of[x] = 16 + x * 219 / fw;
@@ -692,18 +708,21 @@ static void pattern_prepare(AkIspState *s, uint32_t fw)
  * Which band of the test pattern sensor row @sy is in: rows of one band come
  * out the same, columns and all (the moving block is the same columns on
  * each of its rows), so a picture computes one row per band and writes it
- * again for the rest.  -1 for a recording, whose rows all differ.  The
- * tests mirror pattern_row()'s, in its order.
+ * again for the rest.  A recording's band is its own row (5 + that row): a
+ * recording stretched taller than it is gives runs of sensor rows that are
+ * the same row of it, and a 960x540 one played at 1080p took 44 ms a frame
+ * computed row by row, past the 40 ms a frame has, which left the guest
+ * nothing.  The tests mirror pattern_row()'s, in its order.
  */
 static int pattern_band(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh)
 {
     uint32_t by = fh / 3;
 
-    if (s->src_ok) {
-        return -1;
-    }
     if (sy >= fh) {
         return 0;                       /* past the frame: black */
+    }
+    if (s->src_ok) {
+        return 5 + (int)((uint64_t)sy * s->src_h / fh);
     }
     if (sy >= fh - fh / 16) {
         return 1;                       /* the cells */
@@ -721,6 +740,17 @@ static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
     uint32_t bx = (s->frames % 64) * (fw - fw / 8) / 63;
     uint32_t by = fh / 3;
     bool block_row = sy >= by && sy < by + fh / 6;
+    const uint8_t *sy_y = NULL, *sy_u = NULL, *sy_v = NULL;
+
+    if (s->src_ok && sy < fh) {
+        /* the recording's row, stretched over the sensor frame */
+        uint32_t py = (uint64_t)sy * s->src_h / fh;
+        const uint8_t *u = s->src_pic + s->src_w * s->src_h;
+
+        sy_y = s->src_pic + py * s->src_w;
+        sy_u = u + (py / 2) * (s->src_w / 2);
+        sy_v = u + (s->src_w / 2) * (s->src_h / 2) + (py / 2) * (s->src_w / 2);
+    }
 
     for (uint32_t i = 0; i < n; i++) {
         uint32_t x = s->xmap[i * step];
@@ -730,17 +760,12 @@ static void pattern_row(AkIspState *s, uint32_t sy, uint32_t fw, uint32_t fh,
             /* the crop window reaches past the frame: black (a guess) */
             yuv[0] = 16;
             yuv[1] = yuv[2] = 128;
-        } else if (s->src_ok) {
-            /* the recording, stretched over the sensor frame */
-            uint32_t px = (uint64_t)x * s->src_w / fw;
-            uint32_t py = (uint64_t)sy * s->src_h / fh;
-            const uint8_t *u = s->src_pic + s->src_w * s->src_h;
-            const uint8_t *v = u + (s->src_w / 2) * (s->src_h / 2);
-            uint32_t c = (py / 2) * (s->src_w / 2) + px / 2;
+        } else if (sy_y) {
+            uint32_t px = s->src_col[x];
 
-            yuv[0] = s->src_pic[py * s->src_w + px];
-            yuv[1] = u[c];
-            yuv[2] = v[c];
+            yuv[0] = sy_y[px];
+            yuv[1] = sy_u[px / 2];
+            yuv[2] = sy_v[px / 2];
         } else if (sy >= fh - fh / 16) {
             yuv[0] = s->cell_on[x] ? 235 : 16;
             yuv[1] = yuv[2] = 128;
@@ -831,6 +856,10 @@ static void ak_isp_light_frame(AkIspState *s)
             continue;
         }
         s->ylut[y] = 16 + lround(219 * MIN(MAX(out, 0.0), 1.0));
+    }
+    for (int y = 0; y < 256; y++) {
+        s->ykeep[y] = y > 16 ? MIN((s->ylut[y] - 16) / (double)(y - 16), 1.0)
+                             : 0;
     }
 }
 
@@ -1079,7 +1108,7 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
 
         if (chroma) {
             /* the colour fades with the light, as it does through a CCM */
-            double k = y > 16 ? MIN((ly - 16) / (double)(y - 16), 1.0) : 0;
+            double k = s->ykeep[y];
 
             s->src[1][i] = 128 + lround((s->src[1][i] - 128) * k);
             s->src[2][i] = 128 + lround((s->src[2][i] - 128) * k);
@@ -1135,6 +1164,22 @@ static void ak_isp_light_row(AkIspState *s, uint32_t n, bool chroma)
  * samples kept the EV300 twin's at its seed gains.  So the driver's grey
  * world finds the gains that balance the sensor, and auto white balance
  * leaves a grey scene grey.
+ *
+ * aspen (the oQo ICF001's AV100 vendor ak_isp.ko, isp_drv_lib V0.2.43, read
+ * off its _get_raw_hist(), _get_rgb_hist(), _get_yuv_hist(), _get_3dnr_stat(),
+ * _get_af_stat(), _get_awb_stat_result() and _isp_vo_set_stat_addr(); the
+ * V0.2.30 an EV300L / AV100 owner dump carries reads the histograms and the
+ * AWB zones at the same offsets): the
+ * same blocks, each started on an 8-byte boundary -- raw histogram at word
+ * 0 and its sum at 256, RGB at 258 / 514, Y at 516 / 772, 3D-NR 24 rows of
+ * 16 words at 774, AF at 1158, the ten AWB zones (R, G, B, count) at 1166,
+ * then 24 x 32 AWB blocks of R, G, B (not written: what they count is not
+ * known).  That is the layout of a raw sensor; with bit 2 of the driver's
+ * input flags set (no raw: the Y histogram at word 0, no AWB) it is not
+ * modelled.  Slot 0's address is register block 5 word 34 with bits 31:30
+ * the driver keeps, DDR put back as for the OSD; slots 1..3 block 1 words
+ * 58..60, as on the EV300.  The zone weights and the input crop are not
+ * read on this part: every zone is metered alike, over the whole frame.
  */
 static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
                                uint32_t fh)
@@ -1151,11 +1196,18 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     hwaddr a = buf == 0 ?
         tbl_word(s, s->l->blk5 + s->l->r5_stat * 4) :
         tbl_word(s, (s->l->r1_stat + buf - 1) * 4);
+    uint32_t st_rgb = s->l->st_rgb ? s->l->st_rgb : 257;
+    uint32_t st_y = s->l->st_y ? s->l->st_y : 514;
+    uint32_t st_awb = s->l->st_awb ? s->l->st_awb : 771 + md_rows * 16 + 5;
 
+    if (s->aspen && buf == 0) {
+        /* _isp_vo_set_stat_addr() keeps bits 31:30: DDR is put back */
+        a = a & 0x3FFFFFFF ? (a & 0x3FFFFFFF) | 0x80000000 : 0;
+    }
     if (!a) {
         return;
     }
-    for (int j = 0; j < 16; j++) {
+    for (int j = 0; j < 16 && !s->aspen; j++) {
         uint32_t w = tbl_word(s, blk2 + (3 + j) * 4);
 
         for (int i = 0; i < 8; i++) {
@@ -1171,7 +1223,8 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     uint32_t cx = cut0 & 0x1FFF, cy = (cut0 >> 16) & 0x1FFF;
     uint32_t cw = MIN(cut1 & 0x1FFF, MAX_W), ch = (cut1 >> 16) & 0x1FFF;
 
-    if (!cw || !ch) {
+    /* aspen: the input crop's packing is not read (write_picture()) */
+    if (!cw || !ch || s->aspen) {
         cx = cy = 0;
         cw = MIN(fw, MAX_W);
         ch = fh;
@@ -1242,20 +1295,19 @@ static void ak_isp_write_stats(AkIspState *s, unsigned buf, uint32_t fw,
     for (int i = 0; i < 257; i++) {
         stl_le_p(out + i * 4, rgbh[i]);
     }
-    dma_memory_write(&address_space_memory, a + 257 * 4, out, sizeof(out),
+    dma_memory_write(&address_space_memory, a + st_rgb * 4, out, sizeof(out),
                      MEMTXATTRS_UNSPECIFIED);
     for (int i = 0; i < 257; i++) {
         stl_le_p(out + i * 4, yh[i]);
     }
-    dma_memory_write(&address_space_memory, a + 514 * 4, out, sizeof(out),
+    dma_memory_write(&address_space_memory, a + st_y * 4, out, sizeof(out),
                      MEMTXATTRS_UNSPECIFIED);
     for (int z = 0; z < 10; z++) {
         for (int c = 0; c < 4; c++) {
             stl_le_p(out + (z * 4 + c) * 4, MIN(awb[c], UINT32_MAX));
         }
     }
-    dma_memory_write(&address_space_memory,
-                     a + (771 + md_rows * 16 + 5) * 4, out, 40 * 4,
+    dma_memory_write(&address_space_memory, a + st_awb * 4, out, 40 * 4,
                      MEMTXATTRS_UNSPECIFIED);
 }
 
@@ -1751,6 +1803,22 @@ static void ak_isp_frame(void *opaque)
         s->warned_ch3 = true;
     }
     s->frames++;
+    /*
+     * The picture is drawn on QEMU's main loop, where silicon draws it
+     * beside the CPU: one that took longer than the frame left the next
+     * frame due at once, and frames back to back held the main loop and
+     * left the guest no time at all (majestic: "no encoder interrupt for
+     * 3 s" while the encoder had been given nothing).  Half a frame is
+     * the guest's after each, at the cost of the frame rate on a host
+     * that cannot keep up.
+     */
+    {
+        int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+
+        if (timer_expire_time_ns(s->timer) < now + frame_ns(s) / 2) {
+            timer_mod(s->timer, now + frame_ns(s) / 2);
+        }
+    }
 
     int n = next_enabled(main_en, s->cur);
     if (n >= 0) {
@@ -1849,6 +1917,7 @@ static void ak_isp_aspen_frame(void *opaque)
             write_channel(s, s->cur, false, fw, fh)) {
             done |= ST_MAIN_DONE;
             s->pregs[(REG_PP_BUF_EN - 0x400) / 4] &= ~(1u << (4 + s->cur));
+            ak_isp_write_stats(s, s->cur, fw, fh);
         }
         if ((sub_enables(s) & (1u << s->cur)) &&
             write_channel(s, s->cur, true, fw, fh)) {
@@ -1864,7 +1933,10 @@ static void ak_isp_aspen_frame(void *opaque)
         if (n >= 0) {
             s->cur = n;
         }
-        timer_mod(s->timer, now + aspen_frame_ns(s) * 7 / 8);
+        /* and half a frame is the guest's, as in ak_isp_frame() */
+        timer_mod(s->timer, MAX(now + aspen_frame_ns(s) * 7 / 8,
+                                qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) +
+                                aspen_frame_ns(s) / 2));
     } else {
         s->regs[REG_GEN_CTRL / 4] &= ~GEN_ISP_ENABLE;
     }

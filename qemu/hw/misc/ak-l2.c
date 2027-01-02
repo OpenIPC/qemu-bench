@@ -17,7 +17,9 @@
  * moves the odd tail of up to 64 bytes.  Registers (offsets in 0x20140000):
  *
  *   0x00 + 4n  DMA DDR address of buffer n   0x40 + 4n  DMA count:
- *              blocks = (bits 7:0) * (bits 23:16 + 1)
+ *              blocks = (bits 7:0) * (bits 23:16 + 1); reads back the
+ *              progress, blocks into the loop in 15:8 and loops done in
+ *              31:24 (l2_get_dma_trans_len()); 0 written stops the DMA
  *   0x80  DMAREQ: bit 24+n starts / is busy for buffer n; bit 9 starts a
  *         fraction DMA of bits 15:10 + 1 bytes to L2 block bits 7:1
  *         (buffer << 3 | block), bit 8 = towards L2
@@ -33,6 +35,11 @@
  *         buffer is not busy), 0 fraction DMA done (latched)
  *   0xA0  BUFSTAT1        0xA8  BUFSTAT2 (UART buffers, always 0 here)
  *
+ * The AV100 and EV300L have a second controller (0x201A8000, its SRAM at
+ * 0x58000000, interrupt 25: l2-buffer_1, ak_l2_dual.c), the same block,
+ * whose common buffers the USB endpoints' DMA streams through
+ * (AK_L2_1_DEV_USB_EP()).
+ *
  * Code runs from L2 memory at boot (the EV330 mask ROM loads its first
  * stage to 0x48000000), so the SRAM is a ROM device: plain RAM to reads
  * while no common buffer is enabled, MMIO (to see the block handshakes)
@@ -44,6 +51,7 @@
 #include "qemu/log.h"
 #include "qemu/module.h"
 #include "hw/irq.h"
+#include "hw/qdev-properties.h"
 #include "hw/misc/ak-l2.h"
 #include "migration/vmstate.h"
 #include "system/address-spaces.h"
@@ -210,6 +218,7 @@ static bool ak_l2_dma_step(AkL2State *s, int n)
     }
     b->mem_blk = (b->mem_blk + 1) % AK_L2_COMBUF_BLOCKS;
     b->dma_addr += AK_L2_BLOCK;
+    b->dma_done++;
     if (!--b->dma_left) {
         s->regs[R_DMAREQ] &= ~DMAREQ_BUF(n);   /* the level: update_irq */
     }
@@ -379,6 +388,18 @@ static uint64_t ak_l2_ctrl_read(void *opaque, hwaddr offset, unsigned size)
         return v;
     case R_BUFSTAT2:
         return 0;
+    case R_CON(0) ... R_CON(AK_L2_COMBUF_NUM - 1): {
+        /* the setting, and how far the DMA has gone: loops and blocks */
+        uint32_t con = s->regs[offset / 4];
+        uint32_t per = con & 0xFF;
+        uint32_t done = s->buf[offset / 4 - R_CON(0)].dma_done;
+
+        if (!per) {
+            return con;
+        }
+        return (con & 0x00FF00FF) | (done % per) << 8 |
+               MIN(done / per, 0xFF) << 24;
+    }
     default:
         return s->regs[offset / 4];
     }
@@ -408,6 +429,7 @@ static void ak_l2_ctrl_write(void *opaque, hwaddr offset, uint64_t val,
                 AkL2Buf *b = &s->buf[n];
 
                 b->dma_left = (con & 0xFF) * (((con >> 16) & 0xFF) + 1);
+                b->dma_done = 0;
                 b->dma_addr = s->regs[R_ADDR(n)];
                 if (!(b->dma_addr & AK_DDR_BASE)) {
                     b->dma_addr |= AK_DDR_BASE;
@@ -440,6 +462,19 @@ static void ak_l2_ctrl_write(void *opaque, hwaddr offset, uint64_t val,
     case R_BUFSTAT1:
     case R_BUFSTAT2:
         return;
+    case R_CON(0) ... R_CON(AK_L2_COMBUF_NUM - 1):
+        /*
+         * A count of 0 stops the buffer's DMA (l2_free() and the drivers'
+         * time-outs write it to give a transfer up: a USB bulk IN that
+         * ended short leaves its DMA waiting for blocks that never come).
+         */
+        n = offset / 4 - R_CON(0);
+        s->regs[offset / 4] = val;
+        if (!(val & 0xFF)) {            /* no blocks: whatever the loops */
+            s->buf[n].dma_left = 0;
+            s->regs[R_DMAREQ] &= ~DMAREQ_BUF(n);
+        }
+        break;
     default:
         s->regs[offset / 4] = val;
         break;
@@ -479,9 +514,13 @@ static void ak_l2_realize(DeviceState *dev, Error **errp)
     SysBusDevice *sbd = SYS_BUS_DEVICE(dev);
     int n;
 
+    /* the SRAM's RAM block needs a name of its own per controller */
+    g_autofree char *name = s->index ? g_strdup_printf("ak-l2-%u.mem",
+                                                       s->index)
+                                     : g_strdup("ak-l2.mem");
+
     if (!memory_region_init_rom_device(&s->mem, OBJECT(dev), &ak_l2_mem_ops,
-                                       s, "ak-l2.mem", AK_L2_MEM_SIZE,
-                                       errp)) {
+                                       s, name, AK_L2_MEM_SIZE, errp)) {
         return;
     }
     /* The window: the SRAM, then its mirrors. */
@@ -520,6 +559,34 @@ static const VMStateDescription vmstate_ak_l2_buf = {
     }
 };
 
+/* the DMA's progress, kept out of the buffer's own layout above */
+static const VMStateDescription vmstate_ak_l2_buf_done = {
+    .name = "ak-l2-buf-done",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .fields = (const VMStateField[]) {
+        VMSTATE_UINT32(dma_done, AkL2Buf),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
+static bool ak_l2_dma_done_needed(void *opaque)
+{
+    return true;
+}
+
+static const VMStateDescription vmstate_ak_l2_dma_done = {
+    .name = TYPE_AK_L2 "/dma-done",
+    .version_id = 1,
+    .minimum_version_id = 1,
+    .needed = ak_l2_dma_done_needed,
+    .fields = (const VMStateField[]) {
+        VMSTATE_STRUCT_ARRAY(buf, AkL2State, AK_L2_COMBUF_NUM, 1,
+                             vmstate_ak_l2_buf_done, AkL2Buf),
+        VMSTATE_END_OF_LIST()
+    }
+};
+
 static int ak_l2_post_load(void *opaque, int version_id)
 {
     ak_l2_update_romd(opaque);
@@ -538,13 +605,23 @@ static const VMStateDescription vmstate_ak_l2 = {
         VMSTATE_BOOL(irq_pending, AkL2State),
         VMSTATE_UINT8_V(uart_cleared, AkL2State, 2),
         VMSTATE_END_OF_LIST()
+    },
+    .subsections = (const VMStateDescription * const []) {
+        &vmstate_ak_l2_dma_done,
+        NULL
     }
+};
+
+static const Property ak_l2_properties[] = {
+    /* 0: l2-buffer, 1: l2-buffer_1 (AV100, EV300L) */
+    DEFINE_PROP_UINT8("index", AkL2State, index, 0),
 };
 
 static void ak_l2_class_init(ObjectClass *klass, const void *data)
 {
     DeviceClass *dc = DEVICE_CLASS(klass);
 
+    device_class_set_props(dc, ak_l2_properties);
     dc->realize = ak_l2_realize;
     dc->vmsd = &vmstate_ak_l2;
     device_class_set_legacy_reset(dc, ak_l2_reset);

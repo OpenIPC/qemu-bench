@@ -39,7 +39,26 @@
  *     a device's scheduled completions too;
  *   - a device on the port blocks migration (none of it is in the stream);
  *   - a NAK is retried by the core, not reported, until the endpoint's NAK
- *     limit runs out (musb_nak_retry()).
+ *     limit runs out (musb_nak_retry());
+ *   - a packet the device completes later (USB_RET_ASYNC) reports its own
+ *     length, not the one it was sent out with;
+ *   - a device taken off the bus (musb_port_power(), a switched rail) is
+ *     not on the line: no session, DEVCTL's line state cleared;
+ * and where the AV100's ak_hcd moves bulk data at high speed:
+ *   - FIFOs of their real size: EP0's 64 bytes, the others' 512 (or what
+ *     TXFIFOSZ / RXFIFOSZ say once a driver sizes them), each at its own
+ *     place in FIFO RAM until FIFOADDR moves it; a packet is what was
+ *     written to the FIFO before TXPKTRDY, not TXMAXP's worth;
+ *   - TXTYPE / RXTYPE speed 0 is the core's own speed (the port's device);
+ *   - AUTOCLEAR clears RXPKTRDY once a whole packet is read out, not when
+ *     RXCSR is read; AUTOREQ asks again while RQPKTCOUNT (0x300 + 4 n)
+ *     lasts;
+ *   - DMA request mode 1 (musb_set_dma()): with DMAENAB and DMAMODE set a
+ *     received max-size packet is the DMA's, with no RX interrupt (a short
+ *     one interrupts as without DMA), and with AUTOSET a packet the DMA
+ *     wrote to the FIFO goes out when it reaches TXMAXP and completes with
+ *     no TX interrupt.  The DMA controller itself is the SoC's: the core
+ *     only raises its requests (hw/usb/ak-usb.c).
  */
 #include "qemu/osdep.h"
 #include "qemu/timer.h"
@@ -105,6 +124,9 @@
 
 /* Per-EP registers in flat mode */
 #define MUSB_HDRC_EP            0x100
+
+/* Per-EP RX request counts, 16 bits every 4 bytes from EP1 (MHDRC) */
+#define MUSB_HDRC_RQPKTCOUNT    0x300
 
 /* offsets to registers in flat model */
 #define MUSB_HDRC_TXMAXP        0x00    /* 16 bit apparently */
@@ -288,13 +310,14 @@ static void musb_attach(USBPort *port);
 static void musb_detach(USBPort *port);
 static void musb_child_detach(USBPort *port, USBDevice *child);
 static void musb_schedule_cb(USBPort *port, USBPacket *p);
+static void musb_async_complete(USBPort *port, USBPacket *p);
 static void musb_async_cancel_device(MUSBState *s, USBDevice *dev);
 
 static USBPortOps musb_port_ops = {
     .attach = musb_attach,
     .detach = musb_detach,
     .child_detach = musb_child_detach,
-    .complete = musb_schedule_cb,
+    .complete = musb_async_complete,
 };
 
 static USBBusOps musb_bus_ops = {
@@ -311,6 +334,10 @@ struct MUSBPacket {
 
 struct MUSBEndPoint {
     uint16_t faddr[2];
+    uint16_t reqpkt_count;      /* RQPKTCOUNT: IN tokens AUTOREQ may send */
+    uint8_t fifosz[2];          /* TXFIFOSZ / RXFIFOSZ, 0: never sized */
+    bool dma_rx;                /* the packet in the RX FIFO is the DMA's */
+    bool dma_tx;                /* the packet in flight came from the DMA */
     uint8_t haddr[2];
     uint8_t hport[2];
     uint16_t csr[2];
@@ -359,6 +386,7 @@ struct MUSBState {
     int setup_len;
     int session;
     bool single_point;
+    uint16_t ep0_irq_ungated;   /* 1: EP0 interrupts whatever INTRTXE says */
 
     /*
      * 32 KiB of FIFO RAM, as FIFOADDR (8-byte units, 12 bits) can name.
@@ -368,6 +396,10 @@ struct MUSBState {
     uint8_t buf[0x8000];
 
     Error *migration_blocker;   /* while a device is on the port */
+    bool rail_off;              /* the port's device being powered down */
+
+    void (*dma_request)(void *opaque, int ep, int dir);
+    void *dma_opaque;
 
         /* Duplicating the world since 2008!...  probably we should have 32
          * logical, single endpoints instead.  */
@@ -404,8 +436,13 @@ void musb_reset(MUSBState *s)
             ep->interval[dir] = 0;
             ep->timeout[dir] = 0;
             ep->nak_since[dir] = 0;
-            /* EP0's FIFO is fixed at 0; the others start there until set. */
-            ep->buf[dir] = s->buf;
+            /*
+             * EP0's FIFO is fixed at 0; each other endpoint's has its own
+             * place, two 512-byte FIFOs an endpoint after EP0's, until
+             * FIFOADDR moves it.
+             */
+            ep->buf[dir] = s->buf + (i ? 64 + (i - 1) * 1024 + dir * 512 : 0);
+            ep->fifosz[dir] = 0;
             ep->fifolen[dir] = 0;
             ep->fifostart[dir] = 0;
             ep->fifoaddr[dir] = 0;
@@ -416,6 +453,9 @@ void musb_reset(MUSBState *s)
             ep->maxp[dir] = 0x40;
         }
         ep->rxcount = 0;
+        ep->reqpkt_count = 0;
+        ep->dma_rx = false;
+        ep->dma_tx = false;
         ep->config = 0;
         ep->fifosize = 64;
     }
@@ -502,12 +542,17 @@ static void musb_intr_set(MUSBState *s, int line, int level)
 
 /*
  * INTRTX / INTRRX latch an endpoint's event whether or not INTRTXE /
- * INTRRXE enable it; the enables only gate the interrupt line.  ak_hcd
- * runs EP0 with its interrupt disabled and polls INTRTX.
+ * INTRRXE enable it; the enables only gate the interrupt line.  On the
+ * Anyka cores EP0's interrupt is not gated at all (musb_set_ep0_irq()):
+ * the AV100's ak_hcd clears INTRTXE and never sets bit 0, yet takes EP0's
+ * completions in its interrupt handler, and Realtek's driver gives a
+ * control transfer 500 ms -- which the root hub's 250 ms status poll, the
+ * only other thing that ran the handler, could not meet.
  */
 static void musb_txrx_irq_update(MUSBState *s)
 {
-    qemu_set_irq(s->irqs[musb_irq_tx], !!(s->tx_intr & s->tx_mask));
+    qemu_set_irq(s->irqs[musb_irq_tx],
+                 !!(s->tx_intr & (s->tx_mask | s->ep0_irq_ungated)));
     qemu_set_irq(s->irqs[musb_irq_rx], !!(s->rx_intr & s->rx_mask));
 }
 
@@ -559,6 +604,41 @@ void musb_set_single_point(MUSBState *s, bool on)
     s->single_point = on;
 }
 
+/*
+ * The device on the port loses or gets its power (a board's switched rail
+ * for the module on the port): it goes off the bus, or comes on it.
+ */
+void musb_port_power(MUSBState *s, bool on)
+{
+    USBDevice *dev = s->port.dev;
+
+    if (!dev) {
+        return;
+    }
+    if (!on && dev->attached) {
+        /* still fitted: its state stays unmigratable while the rail is off */
+        s->rail_off = true;
+        usb_device_detach(dev);
+        s->rail_off = false;
+    } else if (on && !dev->attached) {
+        usb_device_attach(dev, &error_abort);
+    }
+}
+
+void musb_set_ep0_irq(MUSBState *s, bool ungated)
+{
+    s->ep0_irq_ungated = ungated;
+    musb_txrx_irq_update(s);
+}
+
+void musb_set_dma(MUSBState *s,
+                  void (*request)(void *opaque, int ep, int dir),
+                  void *opaque)
+{
+    s->dma_request = request;
+    s->dma_opaque = opaque;
+}
+
 void musb_set_size(MUSBState *s, int epnum, int size, int is_tx)
 {
     s->ep[epnum].ext_size[!is_tx] = size;
@@ -568,10 +648,21 @@ void musb_set_size(MUSBState *s, int epnum, int size, int is_tx)
     s->ep[epnum].fifolen[1] = 0;
 }
 
-static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess)
+/*
+ * Whether a device is on the port: one that is plugged in and attached.
+ * A device taken off the bus (usb_device_detach(): its power went,
+ * musb_port_power()) stays the port's device, detached.
+ */
+static bool musb_dev_present(MUSBState *s)
+{
+    return s->port.dev && s->port.dev->attached;
+}
+
+static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess,
+                                int dev_now)
 {
     int detect_prev = prev_dev && prev_sess;
-    int detect = !!s->port.dev && s->session;
+    int detect = dev_now && s->session;
 
     if (detect && !detect_prev) {
         /* Let's skip the ID pin sense and VBUS sense formalities and
@@ -599,6 +690,8 @@ static void musb_session_update(MUSBState *s, int prev_dev, int prev_sess)
 #if 1
         musb_vbus_set(s, 0);
 #endif
+        /* nothing on the line now */
+        s->devctl &= ~(MGC_M_DEVCTL_FSDEV | MGC_M_DEVCTL_LSDEV);
     }
 }
 
@@ -623,7 +716,7 @@ static void musb_attach(USBPort *port)
         }
     }
     musb_intr_set(s, musb_irq_vbus_request, 1);
-    musb_session_update(s, 0, s->session);
+    musb_session_update(s, 0, s->session, 1);
 }
 
 static void musb_detach(USBPort *port)
@@ -631,12 +724,12 @@ static void musb_detach(USBPort *port)
     MUSBState *s = (MUSBState *) port->opaque;
 
     musb_async_cancel_device(s, port->dev);
-    if (s->migration_blocker) {
+    if (s->migration_blocker && !s->rail_off) {
         migrate_del_blocker(&s->migration_blocker);
     }
 
     musb_intr_set(s, musb_irq_disconnect, 1);
-    musb_session_update(s, 1, s->session);
+    musb_session_update(s, 1, s->session, 0);
 }
 
 static void musb_child_detach(USBPort *port, USBDevice *child)
@@ -662,12 +755,21 @@ static void musb_cb_tick1(void *opaque)
 
 #define musb_cb_tick    (dir ? musb_cb_tick1 : musb_cb_tick0)
 
-/* A frame of the device's speed, in microframes: 1 high speed, else 8. */
+/*
+ * A frame of the device's speed, in microframes: 1 high speed, else 8.
+ * Speed 0 in TXTYPE / RXTYPE is the core's own: the device on the port.
+ */
 static int musb_frame_uframes(MUSBEndPoint *ep, int dir)
 {
     int idx = ep->epnum && dir;
+    int speed = ep->type[idx] >> 6;
 
-    return (ep->type[idx] >> 6) == 1 ? 1 : 8;
+    if (!speed) {
+        USBDevice *dev = ep->musb->port.dev;
+
+        return dev && dev->speed == USB_SPEED_HIGH ? 1 : 8;
+    }
+    return speed == 1 ? 1 : 8;
 }
 
 /*
@@ -735,6 +837,21 @@ static void musb_schedule_cb(USBPort *port, USBPacket *packey)
                    muldiv64(timeout, NANOSECONDS_PER_SECOND, 8000));
 }
 
+/*
+ * A packet the device completed later (USB_RET_ASYNC: usb-storage's data
+ * and status stages): its outcome is the packet's own, not the length
+ * musb_packet() set it out with, so a 13-byte CSW is not reported as a
+ * full 512-byte packet.
+ */
+static void musb_async_complete(USBPort *port, USBPacket *packey)
+{
+    MUSBPacket *p = container_of(packey, MUSBPacket, p);
+
+    p->ep->status[p->dir] = packey->status == USB_RET_SUCCESS ?
+                            packey->actual_length : packey->status;
+    musb_schedule_cb(port, packey);
+}
+
 static int musb_timeout(int ttype, int speed, int val)
 {
 #if 1
@@ -777,6 +894,20 @@ static int musb_timeout(int ttype, int speed, int val)
 static int musb_fifo_room(MUSBEndPoint *ep, int dir)
 {
     return sizeof(ep->musb->buf) - (ep->buf[dir] - ep->musb->buf);
+}
+
+/*
+ * The size of an endpoint's FIFO, one packet's room: EP0's is 64 bytes;
+ * the others' 512 until TXFIFOSZ / RXFIFOSZ size them (8 << SZ, bits 3:0),
+ * and never past the end of FIFO RAM.
+ */
+static int musb_fifo_cap(MUSBEndPoint *ep, int dir)
+{
+    int idx = ep->epnum && dir;
+    int cap = !ep->epnum ? 64 :
+              ep->fifosz[idx] ? 8 << MIN(ep->fifosz[idx] & 0xf, 9) : 512;
+
+    return MIN(cap, musb_fifo_room(ep, idx));
 }
 
 static void musb_packet(MUSBState *s, MUSBEndPoint *ep,
@@ -907,6 +1038,7 @@ static void musb_tx_packet_complete(USBPacket *packey, void *opaque)
         else
             ep->csr[0] |= MGC_M_CSR0_H_ERROR;
 
+        ep->dma_tx = false;
         musb_tx_intr_set(s, epnum, 1);
         return;
     }
@@ -917,8 +1049,20 @@ static void musb_tx_packet_complete(USBPacket *packey, void *opaque)
         s->setup_len = ep->packey[0].data[6];
 #endif
 
-    /* In DMA mode: if no error, assert DMA request for this EP,
-     * and skip the interrupt.  */
+    /*
+     * A packet the DMA put in the FIFO (DMA request mode 1, AUTOSET): the
+     * FIFO is free again, which is the DMA's request for the next, and no
+     * interrupt.  The DMA controller interrupts at the end of its count.
+     */
+    if (ep->dma_tx && !(ep->csr[0] & (MGC_M_TXCSR_H_RXSTALL |
+                                      MGC_M_TXCSR_H_NAKTIMEOUT))) {
+        ep->dma_tx = false;
+        if (s->dma_request) {
+            s->dma_request(s->dma_opaque, epnum, 0);
+        }
+        return;
+    }
+    ep->dma_tx = false;
     musb_tx_intr_set(s, epnum, 1);
 }
 
@@ -1004,10 +1148,26 @@ static void musb_rx_packet_complete(USBPacket *packey, void *opaque)
             ep->csr[0] |= MGC_M_CSR0_RXPKTRDY;
 
         ep->rxcount = ep->status[1]; /* XXX: MIN(packey->len, ep->maxp[1]); */
-        /* In DMA mode: assert DMA request for this EP */
+        /* a block of RQPKTCOUNT packets, which a short one ends */
+        if (ep->rxcount < (ep->maxp[1] & 0x7ff)) {
+            ep->reqpkt_count = 0;
+        } else if (ep->reqpkt_count) {
+            ep->reqpkt_count--;
+        }
+        /*
+         * DMA request mode 1: a max-size packet is the DMA's, and raises
+         * no interrupt; a short one (the end of a transfer) interrupts.
+         */
+        if (epnum && s->dma_request &&
+            (ep->csr[1] & (MGC_M_RXCSR_DMAENAB | MGC_M_RXCSR_DMAMODE)) ==
+                (MGC_M_RXCSR_DMAENAB | MGC_M_RXCSR_DMAMODE) &&
+            ep->rxcount && ep->rxcount == (ep->maxp[1] & 0x7ff)) {
+            ep->dma_rx = true;
+            s->dma_request(s->dma_opaque, epnum, 1);
+            return;
+        }
     }
 
-    /* Only if DMA has not been asserted */
     musb_rx_intr_set(s, epnum, 1);
 }
 
@@ -1029,6 +1189,7 @@ static void musb_async_cancel_device(MUSBState *s, USBDevice *dev)
             if (s->ep[ep].intv_timer[dir]) {
                 timer_del(s->ep[ep].intv_timer[dir]);
             }
+
         }
     }
 }
@@ -1042,22 +1203,18 @@ static void musb_tx_rdy(MUSBState *s, int epnum)
     ep->fifostart[0] += ep->fifolen[0];
     ep->fifolen[0] = 0;
 
-    /* XXX: how's the total size of the packet retrieved exactly in
-     * the generic case?  */
-    total = ep->maxp[0] & 0x3ff;
-
+    /*
+     * The packet is what was written to the FIFO since the last one went
+     * (the upstream model waited for TXMAXP's worth, a TUSB6010 segment
+     * scheme, so a short bulk OUT never left).
+     */
+    total = ep->fifostart[0];
     if (ep->ext_size[0]) {
         total = ep->ext_size[0];
         ep->ext_size[0] = 0;
         valid = 1;
     }
-
-    /* If the packet is not fully ready yet, wait for a next segment.  */
-    if (epnum && (ep->fifostart[0]) < total)
-        return;
-
-    if (!valid)
-        total = ep->fifostart[0];
+    (void)valid;
 
     pid = USB_TOKEN_OUT;
     if (!epnum && (ep->csr[0] & MGC_M_CSR0_H_SETUPPKT)) {
@@ -1112,40 +1269,114 @@ static void musb_rx_req(MUSBState *s, int epnum)
     musb_packet(s, ep, epnum, USB_TOKEN_IN, total, musb_rx_packet_complete, 1);
 }
 
+/*
+ * A whole max-size packet has been read out of an endpoint's RX FIFO (by
+ * the CPU or the DMA): with AUTOCLEAR that clears RXPKTRDY, and with
+ * AUTOREQ the core asks for the next while RQPKTCOUNT lasts.
+ */
+static void musb_rx_unloaded(MUSBEndPoint *ep)
+{
+    MUSBState *s = ep->musb;
+
+    if (!ep->epnum || !(ep->csr[1] & MGC_M_RXCSR_RXPKTRDY) ||
+        ep->fifolen[1] < (ep->maxp[1] & 0x7ff) ||
+        !(ep->csr[1] & MGC_M_RXCSR_AUTOCLEAR)) {
+        return;
+    }
+    ep->csr[1] &= ~(MGC_M_RXCSR_RXPKTRDY | MGC_M_RXCSR_FIFOFULL);
+    ep->dma_rx = false;
+    ep->fifostart[1] = 0;
+    ep->fifolen[1] = 0;
+    if ((ep->csr[1] & MGC_M_RXCSR_H_AUTOREQ) && ep->reqpkt_count) {
+        ep->csr[1] |= MGC_M_RXCSR_H_REQPKT;
+        musb_rx_req(s, ep->epnum);
+    }
+}
+
 static uint8_t musb_read_fifo(MUSBEndPoint *ep)
 {
     uint8_t value;
-    if (ep->fifolen[1] >= 64) {
+
+    if (ep->fifolen[1] >= musb_fifo_cap(ep, 1)) {
         /* We have a FIFO underrun */
         TRACE("EP%d FIFO is now empty, stop reading", ep->epnum);
         return 0x00000000;
     }
-    /* In DMA mode clear RXPKTRDY and set REQPKT automatically
-     * (if AUTOREQ is set) */
-
-    if (ep->fifostart[1] + ep->fifolen[1] >= musb_fifo_room(ep, 1)) {
-        return 0;                       /* past the end of FIFO RAM */
-    }
     ep->csr[1] &= ~MGC_M_RXCSR_FIFOFULL;
     value=ep->buf[1][ep->fifostart[1] + ep->fifolen[1] ++];
     TRACE("EP%d 0x%02x, %d", ep->epnum, value, ep->fifolen[1] );
+    musb_rx_unloaded(ep);
     return value;
 }
 
 static void musb_write_fifo(MUSBEndPoint *ep, uint8_t value)
 {
     TRACE("EP%d = %02x", ep->epnum, value);
-    if (ep->fifolen[0] >= 64) {
+    if (ep->fifostart[0] + ep->fifolen[0] >= musb_fifo_cap(ep, 0)) {
         /* We have a FIFO overrun */
-        TRACE("EP%d FIFO exceeded 64 bytes, stop feeding data", ep->epnum);
+        TRACE("EP%d FIFO is full, stop feeding data", ep->epnum);
         return;
-     }
+    }
+    ep->buf[0][ep->fifostart[0] + ep->fifolen[0] ++] = value;
+    ep->csr[0] |= MGC_M_TXCSR_FIFONOTEMPTY;
+}
 
-     if (ep->fifostart[0] + ep->fifolen[0] >= musb_fifo_room(ep, 0)) {
-        return;                         /* past the end of FIFO RAM */
-     }
-     ep->buf[0][ep->fifostart[0] + ep->fifolen[0] ++] = value;
-     ep->csr[0] |= MGC_M_TXCSR_FIFONOTEMPTY;
+/*
+ * The DMA's side of the FIFOs (request mode 1).  The packet waiting for
+ * it in endpoint epnum's RX FIFO: its length, or 0 when there is none.
+ */
+int musb_dma_rx_pending(MUSBState *s, int epnum)
+{
+    MUSBEndPoint *ep = &s->ep[epnum & 0xf];
+
+    return ep->dma_rx ? ep->rxcount - ep->fifolen[1] : 0;
+}
+
+/* Up to len bytes of that packet; reading the last of it unloads it. */
+int musb_dma_rx_read(MUSBState *s, int epnum, uint8_t *buf, int len)
+{
+    MUSBEndPoint *ep = &s->ep[epnum & 0xf];
+    int n = MIN(len, musb_dma_rx_pending(s, epnum));
+    int i;
+
+    for (i = 0; i < n; i++) {
+        buf[i] = musb_read_fifo(ep);
+    }
+    return n;
+}
+
+/*
+ * Whether endpoint epnum's TX FIFO takes a packet from the DMA: DMAENAB,
+ * DMAMODE and AUTOSET set, and the last packet gone.  Its room in bytes.
+ */
+int musb_dma_tx_room(MUSBState *s, int epnum)
+{
+    MUSBEndPoint *ep = &s->ep[epnum & 0xf];
+    uint16_t want = MGC_M_TXCSR_DMAENAB | MGC_M_TXCSR_DMAMODE |
+                    MGC_M_TXCSR_AUTOSET;
+
+    if (!epnum || (ep->csr[0] & want) != want ||
+        (ep->csr[0] & MGC_M_TXCSR_TXPKTRDY) || ep->dma_tx) {
+        return 0;
+    }
+    return MAX((ep->maxp[0] & 0x7ff) - ep->fifolen[0], 0);
+}
+
+/* Bytes into that FIFO; at TXMAXP AUTOSET sends the packet. */
+void musb_dma_tx_write(MUSBState *s, int epnum, const uint8_t *buf, int len)
+{
+    MUSBEndPoint *ep = &s->ep[epnum & 0xf];
+    int i;
+
+    len = MIN(len, musb_dma_tx_room(s, epnum));
+    for (i = 0; i < len; i++) {
+        musb_write_fifo(ep, buf[i]);
+    }
+    if (ep->fifolen[0] && ep->fifolen[0] >= (ep->maxp[0] & 0x7ff)) {
+        ep->csr[0] |= MGC_M_TXCSR_TXPKTRDY;
+        ep->dma_tx = true;
+        musb_tx_rdy(s, epnum);
+    }
 }
 
 static void musb_ep_frame_cancel(MUSBEndPoint *ep, int dir)
@@ -1360,13 +1591,8 @@ static uint16_t musb_ep_readh(void *opaque, int ep, int addr)
     case MUSB_HDRC_RXMAXP:
         return s->ep[ep].maxp[1];
     case MUSB_HDRC_RXCSR:
+        /* AUTOCLEAR acts when a packet is read out (musb_rx_unloaded()) */
         ret = s->ep[ep].csr[1];
-
-        /* TODO: This and other bits probably depend on
-         * ep->csr[1] & MGC_M_RXCSR_AUTOCLEAR.  */
-        if (s->ep[ep].csr[1] & MGC_M_RXCSR_AUTOCLEAR)
-            s->ep[ep].csr[1] &= ~MGC_M_RXCSR_RXPKTRDY;
-
         return ret;
     case MUSB_HDRC_RXCOUNT:
         return s->ep[ep].rxcount;
@@ -1450,12 +1676,19 @@ static void musb_ep_writeh(void *opaque, int ep, int addr, uint16_t value)
         s->ep[ep].maxp[1] = value;
         break;
     case MUSB_HDRC_RXCSR:
-        /* (DMA mode only) */
+        /*
+         * AUTOREQ: clearing RXPKTRDY asks for the next packet while
+         * RQPKTCOUNT lasts; a short packet ended the block.
+         */
         if (
                 (value & MGC_M_RXCSR_H_AUTOREQ) &&
                 !(value & MGC_M_RXCSR_RXPKTRDY) &&
-                (s->ep[ep].csr[1] & MGC_M_RXCSR_RXPKTRDY))
+                (s->ep[ep].csr[1] & MGC_M_RXCSR_RXPKTRDY) &&
+                s->ep[ep].reqpkt_count)
             value |= MGC_M_RXCSR_H_REQPKT;
+        if (!(value & MGC_M_RXCSR_RXPKTRDY)) {
+            s->ep[ep].dma_rx = false;
+        }
 
         s->ep[ep].csr[1] &= 0x102 | (value & 0x4d);
         s->ep[ep].csr[1] |= value & 0xfeb0;
@@ -1519,7 +1752,9 @@ static uint32_t musb_readb(void *opaque, hwaddr addr)
         return s->devctl;
 
     case MUSB_HDRC_TXFIFOSZ:
+        return s->ep[s->idx].fifosz[0];
     case MUSB_HDRC_RXFIFOSZ:
+        return s->ep[s->idx].fifosz[1];
     case MUSB_HDRC_VCTRL:
         /* TODO */
         return 0x00;
@@ -1562,7 +1797,7 @@ static void musb_writeb(void *opaque, hwaddr addr, uint32_t value)
     case MUSB_HDRC_POWER:
         s->power = (value & 0xef) | (s->power & 0x10);
         /* MGC_M_POWER_RESET is also read-only in Peripheral Mode */
-        if ((value & MGC_M_POWER_RESET) && s->port.dev) {
+        if ((value & MGC_M_POWER_RESET) && musb_dev_present(s)) {
             usb_device_reset(s->port.dev);
             /* Negotiate high-speed operation if MGC_M_POWER_HSENAB is set.  */
             if ((value & MGC_M_POWER_HSENAB) &&
@@ -1599,8 +1834,9 @@ static void musb_writeb(void *opaque, hwaddr addr, uint32_t value)
     case MUSB_HDRC_DEVCTL:
         s->session = !!(value & MGC_M_DEVCTL_SESSION);
         musb_session_update(s,
-                        !!s->port.dev,
-                        !!(s->devctl & MGC_M_DEVCTL_SESSION));
+                        musb_dev_present(s),
+                        !!(s->devctl & MGC_M_DEVCTL_SESSION),
+                        musb_dev_present(s));
 
         /* It seems this is the only R/W bit in this register?  */
         s->devctl &= ~MGC_M_DEVCTL_SESSION;
@@ -1608,7 +1844,11 @@ static void musb_writeb(void *opaque, hwaddr addr, uint32_t value)
         break;
 
     case MUSB_HDRC_TXFIFOSZ:
+        s->ep[s->idx].fifosz[0] = value & 0x1f;
+        break;
     case MUSB_HDRC_RXFIFOSZ:
+        s->ep[s->idx].fifosz[1] = value & 0x1f;
+        break;
     case MUSB_HDRC_VCTRL:
         /* TODO */
         break;
@@ -1689,6 +1929,9 @@ static uint32_t musb_readh(void *opaque, hwaddr addr)
         i = musb_read_fifo(s->ep + ep);
         return i | musb_read_fifo(s->ep + ep) << 8;
 
+    case MUSB_HDRC_RQPKTCOUNT ... (MUSB_HDRC_RQPKTCOUNT + 0x3f):
+        return s->ep[((addr - MUSB_HDRC_RQPKTCOUNT) >> 2) & 0xf].reqpkt_count;
+
     default:
         return musb_readb(s, addr) | (musb_readb(s, addr | 1) << 8);
     };
@@ -1744,6 +1987,10 @@ static void musb_writeh(void *opaque, hwaddr addr, uint32_t value)
         ep = ((addr - MUSB_HDRC_FIFO) >> 2) & 0xf;
         musb_write_fifo(s->ep + ep, value & 0xff);
         musb_write_fifo(s->ep + ep, (value >> 8) & 0xff);
+        break;
+
+    case MUSB_HDRC_RQPKTCOUNT ... (MUSB_HDRC_RQPKTCOUNT + 0x3f):
+        s->ep[((addr - MUSB_HDRC_RQPKTCOUNT) >> 2) & 0xf].reqpkt_count = value;
         break;
 
     default:

@@ -253,9 +253,125 @@ static void michael_msdu(const uint8_t key[8], const uint8_t *da,
 }
 
 /*
+ * CCMP (IEEE 802.11-2016 12.5.3): AES-CCM with an 8-byte MIC and a 2-byte
+ * length, the nonce the priority, A2 and the PN, the AAD the header with
+ * its mutable bits masked.  For a chip model whose driver encrypts in
+ * software (rtl8733bu-wifi.c): the access point has to read that, and to
+ * send what the driver can decrypt when the chip does not hold the key.
+ */
+static void ccmp_block(const AES_KEY *k, uint8_t x[16])
+{
+    AES_encrypt(x, x, k);
+}
+
+bool atbm_ccmp(const uint8_t tk[16], uint8_t *f, size_t hl, size_t n,
+               bool encrypt)
+{
+    const bool data = (f[0] & 0x0c) == 0x08;
+    const bool qos = data && (f[0] & 0x80);
+    const bool a4 = (f[1] & 3) == 3;
+    uint8_t nonce[13], aad[32], b[16], x[16], s0[16], mic[8];
+    size_t alen = 22, mlen, i, j;
+    uint8_t *c = f + hl + ATBM_WPA_CCMP_HDR;
+    const uint8_t *iv = f + hl;
+    AES_KEY k;
+
+    if (n < hl + ATBM_WPA_CCMP_HDR + ATBM_WPA_CCMP_MIC || hl > 32) {
+        return false;
+    }
+    mlen = n - hl - ATBM_WPA_CCMP_HDR - ATBM_WPA_CCMP_MIC;
+    /* nonce: flags (priority, management), A2, PN5..PN0 */
+    nonce[0] = (qos ? f[hl - 2] & 0x0f : 0) | (data ? 0 : 0x10);
+    memcpy(nonce + 1, f + 10, 6);
+    nonce[7] = iv[7];
+    nonce[8] = iv[6];
+    nonce[9] = iv[5];
+    nonce[10] = iv[4];
+    nonce[11] = iv[1];
+    nonce[12] = iv[0];
+    /* AAD: FC (subtype of data, retry, power, more data and, with QoS,
+     * order masked; protected set), A1..A3, SC's fragment, A4, QC's TID */
+    aad[0] = data ? f[0] & 0x8f : f[0];
+    aad[1] = (f[1] & ~(0x38 | (qos ? 0x80 : 0))) | 0x40;
+    memcpy(aad + 2, f + 4, 18);
+    aad[20] = f[22] & 0x0f;
+    aad[21] = 0;
+    if (a4) {
+        memcpy(aad + alen, f + 24, 6);
+        alen += 6;
+    }
+    if (qos) {
+        aad[alen++] = f[hl - 2] & 0x0f;
+        aad[alen++] = 0;
+    }
+    AES_set_encrypt_key(tk, 128, &k);
+    /* CBC-MAC over B0, the AAD and the plaintext */
+    x[0] = 0x59;
+    memcpy(x + 1, nonce, 13);
+    x[14] = mlen >> 8;
+    x[15] = mlen;
+    ccmp_block(&k, x);
+    memset(b, 0, 16);
+    b[0] = alen >> 8;
+    b[1] = alen;
+    for (i = 0, j = 2; i < alen; i++) {
+        b[j++] = aad[i];
+        if (j == 16) {
+            for (j = 0; j < 16; j++) {
+                x[j] ^= b[j];
+            }
+            ccmp_block(&k, x);
+            memset(b, 0, 16);
+            j = 0;
+        }
+    }
+    if (j) {
+        for (j = 0; j < 16; j++) {
+            x[j] ^= b[j];
+        }
+        ccmp_block(&k, x);
+    }
+    /* counter mode, interleaved with the MAC over the plaintext */
+    for (i = 0; i < mlen; i += 16) {
+        size_t m = MIN(16, mlen - i);
+        uint8_t a[16] = { 0x01 };
+
+        memcpy(a + 1, nonce, 13);
+        a[14] = (i / 16 + 1) >> 8;
+        a[15] = i / 16 + 1;
+        ccmp_block(&k, a);
+        if (encrypt) {
+            for (j = 0; j < m; j++) {
+                x[j] ^= c[i + j];
+                c[i + j] ^= a[j];
+            }
+        } else {
+            for (j = 0; j < m; j++) {
+                c[i + j] ^= a[j];
+                x[j] ^= c[i + j];
+            }
+        }
+        ccmp_block(&k, x);
+    }
+    memset(s0, 0, 16);
+    s0[0] = 0x01;
+    memcpy(s0 + 1, nonce, 13);
+    ccmp_block(&k, s0);
+    for (j = 0; j < 8; j++) {
+        mic[j] = x[j] ^ s0[j];
+    }
+    if (encrypt) {
+        memcpy(f + n - ATBM_WPA_CCMP_MIC, mic, 8);
+        return true;
+    }
+    return !memcmp(f + n - ATBM_WPA_CCMP_MIC, mic, 8);
+}
+
+/*
  * Known-answer tests: IEEE 802.11-2016 J.4.2 PSK and J.3 PRF, RFC 3394
- * 4.1 key wrap, RFC 2202 HMAC-MD5 test 1, the classic RC4 vector, and the
- * Michael test vectors of IEEE 802.11i (each MIC the next one's key)
+ * 4.1 key wrap, RFC 2202 HMAC-MD5 test 1, the classic RC4 vector, the
+ * Michael test vectors of IEEE 802.11i (each MIC the next one's key) and
+ * IEEE 802.11-2016 J.6.4's CCMP MPDU
  */
 bool atbm_wpa_selftest(void)
 {
@@ -300,8 +416,27 @@ bool atbm_wpa_selftest(void)
         { "Mich",    { 0xd5, 0x5e, 0x10, 0x05, 0x10, 0x12, 0x89, 0x86 } },
         { "Michael", { 0x0a, 0x94, 0x2b, 0x12, 0x4e, 0xca, 0xa5, 0x46 } },
     };
+    static const uint8_t ccmp_tk[16] = {
+        0xc9, 0x7c, 0x1f, 0x67, 0xce, 0x37, 0x11, 0x85,
+        0x51, 0x4a, 0x8a, 0x19, 0xf2, 0xbd, 0xd5, 0x2f,
+    };
+    static const uint8_t ccmp_plain[24 + 8 + 20 + 8] = {
+        0x08, 0x48, 0xc3, 0x2c, 0x0f, 0xd2, 0xe1, 0x28,
+        0xa5, 0x7c, 0x50, 0x30, 0xf1, 0x84, 0x44, 0x08,
+        0xab, 0xae, 0xa5, 0xb8, 0xfc, 0xba, 0x80, 0x33,
+        0x0c, 0xe7, 0x00, 0x20, 0x76, 0x97, 0x03, 0xb5,
+        0xf8, 0xba, 0x1a, 0x55, 0xd0, 0x2f, 0x85, 0xae,
+        0x96, 0x7b, 0xb6, 0x2f, 0xb6, 0xcd, 0xa8, 0xeb,
+        0x7e, 0x78, 0xa0, 0x50,
+    };
+    static const uint8_t ccmp_kat[20 + 8] = {
+        0xf3, 0xd0, 0xa2, 0xfe, 0x9a, 0x3d, 0xbf, 0x23,
+        0x42, 0xa6, 0x43, 0xe4, 0x32, 0x46, 0xe8, 0x0c,
+        0x3c, 0x04, 0xd0, 0x19, 0x78, 0x45, 0xce, 0x0b,
+        0x16, 0xf9, 0x76, 0x23,
+    };
     uint8_t key[20], out[64], pmk[32], wrapped[24], md5[16], mkey[8] = { 0 };
-    uint8_t r[9];
+    uint8_t r[9], mpdu[sizeof(ccmp_plain)];
     bool ok;
 
     rsn_pmk("password", "IEEE", pmk);
@@ -323,6 +458,13 @@ bool atbm_wpa_selftest(void)
         ok &= !memcmp(m, mich[i].mic, 8);
         memcpy(mkey, mich[i].mic, 8);
     }
+    memcpy(mpdu, ccmp_plain, sizeof(mpdu));
+    ok &= atbm_ccmp(ccmp_tk, mpdu, 24, sizeof(mpdu), true) &&
+          !memcmp(mpdu + 32, ccmp_kat, sizeof(ccmp_kat)) &&
+          atbm_ccmp(ccmp_tk, mpdu, 24, sizeof(mpdu), false) &&
+          !memcmp(mpdu, ccmp_plain, 52);
+    mpdu[40] ^= 1;
+    ok &= !atbm_ccmp(ccmp_tk, mpdu, 24, sizeof(mpdu), false);
     return ok;
 }
 

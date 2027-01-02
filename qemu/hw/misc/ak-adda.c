@@ -24,6 +24,25 @@
  *
  * (400 MHz and the driver's dividers give 7992 Hz and 8012 Hz for 8 kHz.)
  *
+ * The AK3918AV100 ("clk-v2", its vendor ak_pcm.ko on "anyka,ak3918av100-
+ * adc-dac") has the same block at the same address: DAC_CONFIG and
+ * ADC2_CONFIG with these bits, the microphone gain in ANALOG_CTRL2 17:15,
+ * the DAC and ADC on L2 buffers in the same BUFASSIGN fields (the kernel's
+ * ak_l2_dual.c numbers them 5 and 6).  Only its clocks are another tree's,
+ * the kernel's ak3918av100_factor_clk.c, from PLL3 rather than the ASIC PLL:
+ *
+ *   0x14  PLL3: 24 MHz * (nf + 1) / (nr + 1) / (od + 1), nf 12:0, nr 18:13,
+ *         od 22:19 (348.16 MHz for every audio rate)
+ *   0x0C  SD DAC: clock enable bit 28, divider 27:20
+ *   0x10  SD ADC: clock enable bit 8, divider 7:0
+ *   0x70  DAC oversampling 2:0 (the table above); bit 31 the ADC's, 256 set,
+ *         512 clear
+ *
+ *   DAC rate = PLL3 / (div + 1) / OSR      ADC rate = PLL3 / (div + 1) / OSR
+ *
+ * which is the rate the kernel's sdadc_get_clk() / sddac_get_clk() report
+ * (its 48 kHz is 348.16 MHz / 28 / 256, 48571 Hz).
+ *
  * Data moves through the common buffer the driver assigned the device
  * (BUFASSIGN: DAC 9, ADC 14), a 64-byte block at a time, at the rate:
  *
@@ -82,6 +101,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(AkAddaState, AK_ADDA)
 #define SYS_DAC_CLK         0x0C
 #define SYS_ADC_CLK         0x10
 #define SYS_DAC_OSR         0x70
+#define SYS_PLL3            0x14        /* clk-v2 */
+#define ADC_OSR_256         (1u << 31)  /* clk-v2: 0x70 */
 #define SYS_ANALOG_CTRL2    0xA0        /* ANALOG_CTRL_REG2 */
 #define MIC_GAIN(v)         (((v) >> 15) & 7)
 #define DAC_CLK_EN          (1u << 28)
@@ -110,11 +131,19 @@ struct AkAddaState {
     uint32_t tone_hz;
     uint32_t phase;             /* of the tone: 2^32 is one turn */
     int32_t adc_dc;             /* the ADC's offset at MIC_GAIN 7 */
+    bool clk_v2;                /* the AV100's clock tree (above) */
 };
 
 static double ak_adda_pll(AkAddaState *s)
 {
-    uint32_t v = ak_sysctrl_reg(s->sysctrl, SYS_ASIC_PLL);
+    uint32_t v;
+
+    if (s->clk_v2) {
+        v = ak_sysctrl_reg(s->sysctrl, SYS_PLL3);
+        return 24e6 * ((v & 0x1FFF) + 1) / (((v >> 13) & 0x3F) + 1) /
+               (((v >> 19) & 0xF) + 1);
+    }
+    v = ak_sysctrl_reg(s->sysctrl, SYS_ASIC_PLL);
     unsigned m = v & 0xFF, n = (v >> 8) & 0xF, od = (v >> 12) & 3;
 
     return n ? 12e6 * m / (n << od) : 0;
@@ -125,7 +154,7 @@ static double ak_adda_dac_rate(AkAddaState *s)
 {
     static const unsigned osr[8] = { 256, 272, 264, 248, 240, 136, 128, 120 };
     uint32_t clk = ak_sysctrl_reg(s->sysctrl, SYS_DAC_CLK);
-    unsigned div = (clk >> 4) & 0xFF;
+    unsigned div = (clk >> (s->clk_v2 ? 20 : 4)) & 0xFF;
 
     if (!(clk & DAC_CLK_EN)) {
         return 0;
@@ -137,11 +166,16 @@ static double ak_adda_dac_rate(AkAddaState *s)
 static double ak_adda_adc_rate(AkAddaState *s)
 {
     uint32_t clk = ak_sysctrl_reg(s->sysctrl, SYS_ADC_CLK);
+    unsigned osr = 256;
 
     if (!(clk & ADC2_CLK_EN)) {
         return 0;
     }
-    return ak_adda_pll(s) / ((clk & 0xFF) + 1) / 256;
+    if (s->clk_v2 &&
+        !(ak_sysctrl_reg(s->sysctrl, SYS_DAC_OSR) & ADC_OSR_256)) {
+        osr = 512;
+    }
+    return ak_adda_pll(s) / ((clk & 0xFF) + 1) / osr;
 }
 
 static void ak_adda_arm(QEMUTimer *t, double rate, unsigned frames)
@@ -394,6 +428,7 @@ static const Property ak_adda_props[] = {
     DEFINE_PROP_STRING("dac-sink", AkAddaState, dac_sink),
     DEFINE_PROP_STRING("adc-source", AkAddaState, adc_source),
     DEFINE_PROP_INT32("adc-dc", AkAddaState, adc_dc, -630),
+    DEFINE_PROP_BOOL("clk-v2", AkAddaState, clk_v2, false),
 };
 
 static void ak_adda_class_init(ObjectClass *oc, const void *data)

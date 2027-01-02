@@ -17,9 +17,9 @@
  * in bank 2's OUT, and a sensor's reset never rose (OpenIPC/firmware#3312).
  *
  * Nothing drives the pins from outside, so an input reads what its pull-up
- * gives it, 1, unless input-low (a mask of pins 0..63) names it: that is
- * "button not pressed" and "no SD card" (both active low on the boards
- * seen).  The kernel's level interrupts are compared against that level;
+ * gives it, 1, unless input-low (a mask of pins 0..63) or input-low-hi
+ * (pins 64..127) names it: that is "button not pressed" and "no SD card"
+ * (both active low on the boards seen), and a pad the board pulls down.  The kernel's level interrupts are compared against that level;
  * edges never happen.
  *
  * Each pin is also an output line carrying its level, for things wired to
@@ -61,6 +61,7 @@ struct AkGpioState {
 
     uint32_t regs[R_NUM][AK_GPIO_BANKS];
     uint64_t input_low;
+    uint64_t input_low_hi;      /* pins 64..127 */
     uint32_t banks;             /* 3, or 5 on the aspen parts */
     /* migration: version 1's 7 x 3 registers, and whether a stream had
      * the five-bank set (subsection) */
@@ -82,7 +83,9 @@ static bool ak_gpio_decode(AkGpioState *s, hwaddr offset, unsigned *r,
 
 static uint32_t ak_gpio_level(AkGpioState *s, int b)
 {
-    uint32_t in = b < 2 ? ~(uint32_t)(s->input_low >> (32 * b)) : 0xFFFFFFFF;
+    uint32_t in = b < 2 ? ~(uint32_t)(s->input_low >> (32 * b)) :
+                  b < 4 ? ~(uint32_t)(s->input_low_hi >> (32 * (b - 2))) :
+                  0xFFFFFFFF;
 
     return (s->regs[R_DIR][b] & s->regs[R_OUT][b]) |
            (~s->regs[R_DIR][b] & in);
@@ -182,6 +185,7 @@ static void ak_gpio_init(Object *obj)
 
 static const Property ak_gpio_properties[] = {
     DEFINE_PROP_UINT64("input-low", AkGpioState, input_low, 0),
+    DEFINE_PROP_UINT64("input-low-hi", AkGpioState, input_low_hi, 0),
     DEFINE_PROP_UINT32("banks", AkGpioState, banks, 3),
 };
 

@@ -57,7 +57,23 @@
 #   - audio (OpenIPC/majestic#418): on EV200 the twin's codec feeds the ADC a
 #     1 kHz sine, which RTSP must carry, and /play_audio's 440 Hz must reach
 #     the DAC (-global ak-adda.dac-sink); the PE3020-W disables its codec,
-#     so there audio is refused and video goes on;
+#     so there audio is refused and video goes on; on AV100 majestic opens
+#     both at the camera's 48 kHz, /audio.pcm carries the 1 kHz and the 440
+#     Hz reaches the DAC, and a majestic stopped with them open ends, so
+#     S95majestic stop and start give a new one;
+#   - AV100: day and night as above, through the guest, and the vendor AE's
+#     AvgLumi (/proc/umap/isp0) following the light;
+#   - AV100, the oQo ICF001's Wi-Fi (OpenIPC/majestic#525): its RTL8733BU
+#     (rtl8733bu-wifi) behind the GPIO 98 rail (usb-power-gpio=98) on the
+#     USB host, an access point with WPA2-PSK behind it.  As on the camera:
+#     the first boot's customizer sets wlandev, S40network raises the rail
+#     and loads 8733bu, which enumerates the dongle; wlanssid / wlanpass are
+#     set with fw_setenv and wlan0 joins and takes a DHCP lease.  The
+#     stream checks wait for S97qrscan's minute of QR scanning after boot
+#     (wlandev starts it) to end, with no OOM; after the power cycle with
+#     the sub stream saved wlan0 joins again at boot, and the memory left
+#     once that minute is over is reported (MemAvailable; the camera read
+#     ~3.5 MB, measured another way: docs/anyka.md);
 #   - an infrared night is grey: /night/on takes /image.jpg's saturation to
 #     0 (the tuning's night style), /night/off brings it back, and both
 #     streams survive the switches (OpenIPC/majestic#423), and image.mirror
@@ -187,7 +203,7 @@ case $SOC in
 ev200) CHIP=ak3918ev200; REPO=OpenIPC/firmware
        ASSET=openipc.ak3918ev200-nor-lite.tgz ;;
 ev300) CHIP=ak3918ev300; REPO=OpenIPC/builder
-       ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz ;;
+       ASSET=ak3918ev300_lite_heimvision-pe3020w-nor-split.tgz ;;
 av100) CHIP=ak3918av100; REPO=OpenIPC/builder
        ASSET=ak3918av100_lite_oqo-icf001-nor-split.tgz
        # the oQo ICF001 as released: its MIS5001, which answers MIS4001's
@@ -196,6 +212,12 @@ av100) CHIP=ak3918av100; REPO=OpenIPC/builder
        # a USB Wi-Fi dongle), so the checks reach majestic from inside the
        # guest, through a shell on UART 2 (gsh below), not over the network.
        SENSORS=${SENSORS:-mis4001@0x30:23}
+       # its radio: an RTL8733BU on the USB host, its 3.3 V on GPIO 98
+       # (/etc/wireless/usb's rtl8733bu-oqo-icf001 raises it), joined to
+       # the model's WPA2-PSK access point
+       WIFI_PSK=openipc-twin
+       WIFI_ARGS="-netdev user,id=wl -device rtl8733bu-wifi,netdev=wl,port=1,ssid=OpenIPC,psk=$WIFI_PSK"
+       USB_POWER=98
        NONET=1 ;;
 ev330) CHIP=ak3918ev330; REPO=OpenIPC/firmware
        ASSET=openipc.ak3918ev330-nor-lite-split.tgz
@@ -207,7 +229,7 @@ ev330) CHIP=ak3918ev330; REPO=OpenIPC/firmware
        # OpenIPC/firmware's majestic-fonts) -- what the reporter of
        # OpenIPC/majestic#521 ran, the EV300 build of majestic on an EV330
        MJ_REPO=OpenIPC/builder
-       MJ_ASSET=ak3918ev300_lite_heimvision-pe3020w-nor.tgz
+       MJ_ASSET=ak3918ev300_lite_heimvision-pe3020w-nor-split.tgz
        MJ_CHIP=ak3918ev300 ;;
 *) echo "--soc ev200, ev300, ev330 or av100" >&2; exit 2 ;;
 esac
@@ -224,9 +246,11 @@ esac
 # (OpenIPC/majestic#417). Asked for H.265 on the EV200, majestic puts the
 # saved value back to its default and streams H.264.
 # The second stream's automatic size: the EV200's sub channel is 640 wide, so
-# its 16:9 frame is 640x360 there; elsewhere 800x448 (OpenIPC/majestic#424)
+# its 16:9 frame is 640x360 there (OpenIPC/majestic#424), and the AV100's is
+# capped there too, or the JPEG encoder does not fit beside it
+# (OpenIPC/majestic#525); elsewhere 800x448
 case $SOC in
-ev200) SUB_AUTO=640x360 ;;
+ev200|av100) SUB_AUTO=640x360 ;;
 *) SUB_AUTO=800x448 ;;
 esac
 case $SOC in
@@ -266,13 +290,12 @@ else
         { echo "no $ASSET on $REPO's latest release" >&2; exit 1; }
     tar xzf "$FW" -C "$WORK/pkg"
 fi
-# builder's split package is one firmware.bin: the uImage, then the root
-if [ -f "$WORK/pkg/firmware.bin.$CHIP" ] && [ ! -f "$WORK/pkg/uImage.$CHIP" ]; then
-    # the split layout: firmware.bin goes to flash 0x50000 as it is, and
-    # the kernel takes the root from where it follows the uImage
-    SPLIT_ROOT=$(python3 - "$WORK/pkg/firmware.bin.$CHIP" "$WORK/pkg/uImage.$CHIP" \
-        "$WORK/pkg/rootfs.squashfs.$CHIP" <<'PY'
-
+# builder's split package is one firmware.bin: the uImage, then the root.
+# OpenIPC/builder publishes only the split layout now (its fixed-layout
+# packages stopped at 2026-12-19, with a majestic that has no Anyka overlay),
+# so both the image and the EV330's majestic come from one.
+unsplit() {     # unsplit DIR CHIP: firmware.bin into uImage / rootfs.squashfs
+    python3 - "$1/firmware.bin.$2" "$1/uImage.$2" "$1/rootfs.squashfs.$2" <<'PY'
 import struct, sys
 src, kout, rout = sys.argv[1:]
 d = open(src, 'rb').read()
@@ -284,7 +307,12 @@ open(kout, 'wb').write(d[:klen])
 open(rout, 'wb').write(d[root:])
 print(hex(root))
 PY
-) || { echo "$NAME: cannot split firmware.bin.$CHIP" >&2; exit 1; }
+}
+if [ -f "$WORK/pkg/firmware.bin.$CHIP" ] && [ ! -f "$WORK/pkg/uImage.$CHIP" ]; then
+    # the split layout: firmware.bin goes to flash 0x50000 as it is, and
+    # the kernel takes the root from where it follows the uImage
+    SPLIT_ROOT=$(unsplit "$WORK/pkg" "$CHIP") ||
+        { echo "$NAME: cannot split firmware.bin.$CHIP" >&2; exit 1; }
 fi
 KERNEL=${KERNEL:-$WORK/pkg/uImage.$CHIP}
 ROOT=$WORK/pkg/rootfs.squashfs.$CHIP
@@ -300,6 +328,10 @@ if [ -n "${MJ_ASSET:-}" ]; then
     rm -rf "$WORK/mjpkg" "$WORK/mjrfs"
     mkdir -p "$WORK/mjpkg"
     tar xzf "$WORK/$MJ_ASSET" -C "$WORK/mjpkg"
+    if [ ! -f "$WORK/mjpkg/rootfs.squashfs.$MJ_CHIP" ]; then
+        unsplit "$WORK/mjpkg" "$MJ_CHIP" >/dev/null ||
+            { echo "$MJ_ASSET: cannot split firmware.bin.$MJ_CHIP" >&2; exit 1; }
+    fi
     unsquashfs -q -d "$WORK/mjrfs" "$WORK/mjpkg/rootfs.squashfs.$MJ_CHIP" \
         usr/bin/majestic usr/lib etc/init.d/S95majestic etc/sensor \
         usr/share/openipc/eula >/dev/null
@@ -343,6 +375,13 @@ EOF
 if [ -n "${NONET:-}" ]; then
     # the checks' way in: a root shell on UART 2 (the third -serial)
     echo 'ttySAK2::respawn:-/bin/sh' >> "$RFS/etc/inittab"
+    # and what the speaker check plays: two seconds of 440 Hz, s16le mono
+    # at 8 kHz, which majestic resamples to the speaker's rate -- the UART
+    # would take a minute to carry it in
+    python3 -c '
+import math, struct, sys
+sys.stdout.buffer.write(b"".join(struct.pack("<h", int(12000 * math.sin(2 * math.pi * 440 * i / 8000))) for i in range(16000)))' \
+        > "$RFS/root/tone440.pcm"
 fi
 # the codec asked for, over the customizer's (S30) and before majestic (S95);
 # and day/night from the picture: the PE3020-W's customizer switches on its
@@ -402,12 +441,12 @@ QMP=$QMPDIR/qmp.sock
 : > "$CON"
 # not restrict=on: on the Anyka machines it keeps the forwarded ports'
 # replies from coming back
-"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSORS:+,sensors=$SENSORS}${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}" -display none \
+"$QEMU" -M "$CHIP,flash-file=$WORK/nor.bin${SENSORS:+,sensors=$SENSORS}${SENSOR:+,sensor=$SENSOR}${SENSOR_RESET:+,sensor-reset=$SENSOR_RESET}${IRCUT:+,ircut-gpios=$IRCUT}${USB_POWER:+,usb-power-gpio=$USB_POWER}" -display none \
     -serial file:"$CON" ${NONET:+-serial null -serial unix:"$QMPDIR/gsh.sock",server=on,wait=off} -monitor none \
     -qmp unix:"$QMP",server=on,wait=off \
     -global ak-adda.dac-sink="$WORK/dac.raw" \
     -nic user,hostfwd=tcp:127.0.0.1:$RTSP-:554,hostfwd=tcp:127.0.0.1:$HTTP-:80 \
-    </dev/null 2>"$WORK/qemu.err" &
+    ${WIFI_ARGS:-} </dev/null 2>"$WORK/qemu.err" &
 QPID=$!
 trap 'kill $QPID 2>/dev/null; rm -f "$QMP" "$QMPDIR/gsh.sock"; rmdir "$QMPDIR" 2>/dev/null' EXIT
 DEADLINE=$((SECONDS + TIMEOUT))
@@ -883,6 +922,24 @@ with open(sys.argv[1], 'wb') as f:
         f.write(b''.join(lv[(y + STEP // 2 * k) % (T // 2)] for y in range(BAND // 2, H // 2)))
 PY2
 }
+qmp_exec() {        # qmp_exec COMMAND: a QMP command with no arguments
+    python3 - "$QMP" "$1" <<'PY2'
+import json, socket, sys
+s = socket.socket(socket.AF_UNIX)
+s.connect(sys.argv[1])
+f = s.makefile('rw')
+f.readline()
+for cmd in ({'execute': 'qmp_capabilities'}, {'execute': sys.argv[2]}):
+    f.write(json.dumps(cmd) + '\n')
+    f.flush()
+    while True:
+        r = json.loads(f.readline())
+        if 'return' in r or 'error' in r:
+            break
+    if 'error' in r:
+        sys.exit(r['error']['desc'])
+PY2
+}
 qom_set_str() {     # qom_set_str PATH PROPERTY STRING
     python3 - "$QMP" "$@" <<'PY2'
 import json, socket, sys
@@ -1344,8 +1401,13 @@ g_main_decodes() {
 g_frame() {
     gsh 'curl -s -m 4 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/video.mp4; true' >/dev/null &&
         gfetch /tmp/gsh.bin "$WORK/frame.mp4" || return 1
-    ffmpeg -nostdin -v error -y -sseof -0.5 -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1" 2>/dev/null ||
-        ffmpeg -nostdin -v error -y -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1"
+    # the last half second may hold no picture (a busy guest: S97qrscan
+    # decodes snapshots for a minute after boot), and ffmpeg then writes
+    # nothing and still exits 0: the first picture is as good
+    rm -f "$1"
+    ffmpeg -nostdin -v error -y -sseof -0.5 -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1" 2>/dev/null
+    [ -s "$1" ] || ffmpeg -nostdin -v error -y -i "$WORK/frame.mp4" -frames:v 1 -q:v 2 "$1"
+    [ -s "$1" ] || { echo "    (no picture in four seconds of /video.mp4)"; return 1; }
 }
 g_snapshot() {
     local got
@@ -1353,6 +1415,290 @@ g_snapshot() {
     got=$(file "$WORK/snap.jpg" | grep -o 'JPEG image data.*' |
         grep -oE '[0-9]+x[0-9]+' | tail -1)
     [ "$got" = 2560x1440 ] || { echo "    (/image.jpg: ${got:-not a JPEG})"; return 1; }
+}
+# The second stream turned on (OpenIPC/majestic#525): the oQo ICF001's
+# reserved memory (35 MiB) holds the main stream's encoder, the sub stream's
+# and the JPEG encoder's only with the sub at 640x360 and the JPEG's stream
+# buffer sized for a picture -- the kernel's encoder makes it 256 bytes a kbps
+# of the target bitrate it is opened with, and at the main stream's 6720 kbps
+# (1.7 MB), or with the sub at 800x448, the third encoder does not fit, on
+# the camera as here
+g_venc3() {         # the kernel's encoder has main, sub and JPEG open
+    gsh 'cat /proc/venc/stat' > "$WORK/venc.stat" || return 1
+    grep -qE '^[0-9]+ +640 +360 .* H264 ' "$WORK/venc.stat" &&
+        grep -qE '^[0-9]+ +2560 +1440 .* MJPEG ' "$WORK/venc.stat" &&
+        grep -E '^[0-9]+ +2560 +1440 ' "$WORK/venc.stat" | grep -qv ' MJPEG ' ||
+        { echo "    (/proc/venc/stat: $(grep -E '^[0-9]+ ' "$WORK/venc.stat" | awk '{print $2"x"$3, $6}' | tr '\n' ' '))"; return 1; }
+}
+# majestic's own processes, zombies included: a process whose threads are
+# stuck in the kernel stays a zombie, which start-stop-daemon no longer sees
+g_majestic_gone() {
+    gsh '! cat /proc/[0-9]*/comm 2>/dev/null | grep -qx majestic' >/dev/null
+}
+# a restart of majestic, as its init script does it: stop, until it has
+# ended, then start in a session of its own (gsh sends ^C before each
+# command, which would end a supervisor started in the shell's own group)
+g_restart() {
+    local from t
+    from=$(wc -l < "$CON")
+    GSH_TIMEOUT=60 gsh '/etc/init.d/S95majestic stop' > "$WORK/stop.out" ||
+        { echo "    (S95majestic stop: $(tr '\n' ' ' < "$WORK/stop.out"))"; return 1; }
+    for t in $(seq 10); do
+        g_majestic_gone && break
+        sleep 2
+    done
+    g_majestic_gone ||
+        { echo "    (stopped, and majestic is still there: $(gsh 'for d in /proc/[0-9]*; do grep -qx majestic $d/comm 2>/dev/null && echo ${d#/proc/} $(grep State $d/status) $(cat $d/wchan); done' | tr '\n' ' '))"; return 1; }
+    gsh 'setsid /etc/init.d/S95majestic start </dev/null >/dev/null 2>&1' >/dev/null ||
+        return 1
+    for t in $(seq 120); do
+        tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' && break
+        sleep 1
+    done
+    tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' ||
+        { echo "    (the new majestic got no first frame)"; return 1; }
+    sleep 10
+}
+g_snapshot_sub() {
+    local from
+    web /api/v1/config "$WORK/cfg.out" '{"video1":{"enabled":true}}' || return 1
+    sleep 25                        # the pipeline is rebuilt in place
+    g_venc3 || return 1
+    g_snapshot || return 1
+    echo "    (/image.jpg: $(wc -c < "$WORK/snap.jpg") bytes)"
+    # majestic restarted with it saved: the three encoders opened in one go
+    # at its start, in a kernel that has had them open before
+    from=$(wc -l < "$CON")
+    g_restart || return 1
+    g_venc3 || return 1
+    g_snapshot || return 1
+    ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
+        { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
+    # and as the camera starts with it saved: a power cycle (QMP
+    # system_reset, the flash kept)
+    from=$(wc -l < "$CON")
+    gsh 'sync' >/dev/null || return 1
+    qmp_exec system_reset || return 1
+    DEADLINE=$((SECONDS + 240))
+    local t
+    for t in $(seq 240); do
+        tail -n +"$from" "$CON" | grep -aq -E 'anyka: (video0: )?first frame' && break
+        sleep 1
+    done
+    sleep 15
+    gweb_ready || return 1
+    g_venc3 || return 1
+    g_snapshot || return 1
+    ! tail -n +"$from" "$CON" | grep -q -E 'snapshots stay off|ion_alloc fail' ||
+        { echo "    (restarted: $(tail -n +"$from" "$CON" | grep -m1 -E 'ion_alloc fail|snapshots stay off'))"; return 1; }
+}
+# The oQo ICF001's Wi-Fi, set up as on the camera.  The first boot's
+# customizer has set wlandev, S40network has raised GPIO 98 and loaded
+# 8733bu, and the dongle enumerated after the rail came up; the network is
+# then given with fw_setenv, as the WebUI and the QR onboarding do, and
+# wlan0 brought up again with it.
+g_wifi_join() {
+    gsh 'fw_printenv -n wlandev; cat /sys/class/gpio/gpio98/value; dmesg | grep -c "idVendor=0bda, idProduct=b733"; ls /sys/class/net' > "$WORK/wifi.out" || return 1
+    [ "$(sed -n 1p "$WORK/wifi.out")" = rtl8733bu-oqo-icf001 ] &&
+        [ "$(sed -n 2p "$WORK/wifi.out")" = 1 ] &&
+        [ "$(sed -n 3p "$WORK/wifi.out")" = 1 ] &&
+        grep -qx wlan0 "$WORK/wifi.out" ||
+        { echo "    (wlandev, GPIO 98, the dongle's enumerations, the interfaces: $(tr '\n' ' ' < "$WORK/wifi.out"))"; return 1; }
+    GSH_TIMEOUT=60 gsh "fw_setenv wlanssid OpenIPC && fw_setenv wlanpass $WIFI_PSK && ifdown -f wlan0; ifup -f wlan0" > "$WORK/ifup.out" 2>&1 || true
+    g_wifi_up 60
+}
+# g_wifi_up SECONDS: wlan0 associated (iwgetid) and with a lease, in time
+g_wifi_up() {         # g_wifi_up SECONDS: a deadline, each probe within it
+    local got= end=$((SECONDS + $1))
+    while [ $SECONDS -lt $end ]; do
+        got=$(GSH_TIMEOUT=$((end - SECONDS + 5)) gsh 'ip -4 addr show wlan0 | grep -o "inet [0-9.]*"; iwgetid -r wlan0' | tr '\n' ' ')
+        case $got in "inet 10.0.2."*" OpenIPC ") return 0 ;; esac
+        sleep 1
+    done
+    echo "    (wlan0: '$got')"
+    return 1
+}
+# S97qrscan (wlandev set) reads /image.jpg for QR codes for about a minute
+# after boot, holding a 2560x1440 picture (3.7 MB): with the radio's share
+# of memory gone, majestic's live backlog is squeezed meanwhile ("Live
+# backlog under pressure", frames held back from /video.mp4), as on the
+# camera. The window's end, with no OOM in it (OpenIPC/majestic#525: the
+# camera's kernel killed qrscan there with the sub stream on).
+g_qrscan_done() {
+    local t
+    for t in $(seq 300); do
+        gsh 'ps | grep -v grep | grep -q qrscan.sh' >/dev/null || break
+        sleep 1
+    done
+    gsh "logread | grep -o 'qrscan: .*' | tail -1; dmesg | grep -i -E 'out of memory|oom-kill' | tail -2" > "$WORK/qr.out" || return 1
+    sed 's/^/    (/; s/$/)/' "$WORK/qr.out"
+    ! grep -qi -E 'out of memory|oom-kill' "$WORK/qr.out" &&
+        gsh 'ps | grep -v grep | grep -q qrscan.sh && echo running || echo gone' |
+        grep -qx gone
+}
+# after the power cycle with the sub stream saved: the camera's boot, Wi-Fi
+# joined from the saved network, majestic's three encoders, the QR scan's
+# window over; the memory that leaves
+g_wifi_memory() {
+    g_wifi_up 120 || return 1
+    g_qrscan_done || return 1
+    gsh "awk '/MemTotal|MemFree|MemAvailable/{printf \"%s %s kB  \", \$1, \$2}' /proc/meminfo; echo; dmesg | grep -i -E 'oom-kill|Killed process' | tail -3" > "$WORK/mem.out" || return 1
+    sed 's/^/    (/; s/ *$/)/' "$WORK/mem.out"
+}
+# Day and night from the ISP's exposure (OpenIPC/majestic#420) on the AV100:
+# majestic reads its vendor AE state from /proc/umap/isp0, where a digital
+# gain above 1x says there is no light left. ggauge NAME [PATH]: a value off
+# /metrics (or /metrics/night), through the guest
+ggauge() {
+    web "${2:-/metrics}" "$WORK/metrics.txt" >/dev/null 2>&1 || return 0
+    sed -n "s/^$1 \([-0-9.]*\)\$/\1/p" "$WORK/metrics.txt" | head -1
+}
+g_reports_exposure() {
+    local got= end=$((SECONDS + 60))
+    while [ $SECONDS -lt $end ]; do
+        got=$(ggauge isp_again)
+        [ -n "$got" ] && return 0
+        sleep 2
+    done
+    echo "    (/metrics has no isp_again)"
+    return 1
+}
+# the vendor AE's own reading: AvgLumi, the first value under its heading
+g_avglumi() {
+    gsh 'cat /proc/umap/isp0' > "$WORK/umap.txt" || return 1
+    awk '/^ *AvgLumi/ { getline; print $1; exit }' "$WORK/umap.txt"
+}
+g_umap_ae() {       # the AE line, for the logs
+    awk '/^ *AvgLumi/ { h = $0; getline; print h; print; exit }' "$WORK/umap.txt" |
+        tr -s ' ' | sed 's/^/    (/; s/$/)/'
+}
+g_night_becomes() {     # g_night_becomes 0|1 SECONDS
+    local got= end=$((SECONDS + $2))
+    while [ $SECONDS -lt $end ]; do
+        got=$(ggauge night_enabled /metrics/night)
+        [ "$got" = "$1" ] && return 0
+        sleep 2
+    done
+    echo "    (night_enabled ${got:-absent} after $2 s; isp_again $(ggauge isp_again))"
+    g_avglumi >/dev/null && g_umap_ae
+    return 1
+}
+LUMI_DAY=
+g_day_lit() {           # day under the default light, and AE sees the scene
+    g_night_becomes 0 90 || return 1
+    sleep 10            # past AE's first steps
+    LUMI_DAY=$(g_avglumi) || return 1
+    g_umap_ae
+    [ "${LUMI_DAY:-0}" -gt 0 ] ||
+        { echo "    (AvgLumi ${LUMI_DAY:-absent} in a lit scene)"; return 1; }
+}
+g_covered() {
+    local l
+    qom_set /machine/isp light 1 && g_night_becomes 1 150 || return 1
+    l=$(g_avglumi) || return 1
+    g_umap_ae
+    case $l in ''|*[!0-9]*) echo "    (no AvgLumi reading covered)"; return 1 ;; esac
+    [ "$l" -lt "${LUMI_DAY:-0}" ] ||
+        { echo "    (AvgLumi ${l:-absent} covered, ${LUMI_DAY:-absent} lit)"; return 1; }
+}
+g_uncovered() {
+    local l
+    qom_set /machine/isp light 100 && g_night_becomes 0 150 || return 1
+    sleep 10
+    l=$(g_avglumi) || return 1
+    g_umap_ae
+    [ "${l:-0}" -gt 0 ] || { echo "    (AvgLumi ${l:-absent} lit again)"; return 1; }
+}
+# Audio on the AV100's codec: majestic opens the microphone and the speaker
+# at the camera's default rate, the ADC hears the twin's 1 kHz, and what
+# /play_audio is given reaches the DAC
+mic_rate() { grep -a 'anyka: microphone at' "$CON" | tail -1 | sed -n 's/.*microphone at \([0-9]*\) Hz.*/\1/p'; }
+spk_rate() { grep -a 'anyka: speaker at' "$CON" | tail -1 | sed -n 's/.*speaker at \([0-9]*\) Hz.*/\1/p'; }
+g_audio_open() {
+    [ -n "$(mic_rate)" ] && [ -n "$(spk_rate)" ] &&
+        ! grep -aq -E 'microphone did not|speaker did not|no microphone|no speaker' "$CON" ||
+        { echo "    ($(grep -a -E 'anyka: (the )?(microphone|speaker|no microphone|no speaker)' "$CON" | tail -4 | sed 's/.*majestic\[[0-9]*\]: //' | tr '\n' ';'))"; return 1; }
+}
+g_mic_tone() {
+    local hz rate
+    rate=$(mic_rate)
+    gsh 'curl -s -m 3 -u root:12345 -o /tmp/gsh.bin http://127.0.0.1/audio.pcm; true' >/dev/null &&
+        gfetch /tmp/gsh.bin "$WORK/mic.raw" || return 1
+    hz=$(tone_hz "$WORK/mic.raw" 1 "${rate:-48000}")
+    near "$hz" 1000 ||
+        { echo "    (/audio.pcm at ${rate:-?} Hz, $(wc -c < "$WORK/mic.raw") bytes: ${hz:-no} Hz, not 1000)"; return 1; }
+}
+g_speaker_tone() {
+    local hz rate
+    rate=$(spk_rate)
+    : > "$WORK/dac.raw"
+    GSH_TIMEOUT=60 gsh "curl -s -m 30 -u root:12345 --data-binary @/root/tone440.pcm -H 'Content-Type: audio/L16;rate=8000;channels=1' http://127.0.0.1/play_audio" >/dev/null ||
+        return 1
+    sleep 4
+    hz=$(tone_hz "$WORK/dac.raw" 2 "${rate:-48000}")
+    near "$hz" 440 ||
+        { echo "    (the DAC at ${rate:-?} Hz played $(wc -c < "$WORK/dac.raw") bytes, ${hz:-nothing} Hz, not 440)"; return 1; }
+}
+# Busy scenes (OpenIPC/majestic#525): the JPEG encoder's stream buffer is
+# now the kernel's smallest, and a detailed picture must still come back
+# whole. A textured scene (about 480 KB at 2560x1440) is a whole JPEG; noise
+# over the whole frame, which no JPEG of the core's own buffer (w*h/4)
+# holds at any quality, may be refused, but is never a picture cut short --
+# the core returns one without its end and no error -- and afterwards the
+# quality is what it was
+busy_make() {       # busy_make OUT AMPLITUDE: a ramp with noise on it
+    python3 - "$1" "$2" <<'PY2'
+import random, sys
+W, H, A = 2560, 1440, int(sys.argv[2])
+random.seed(1)
+noise = bytes(random.randrange(256) for _ in range(65536))
+ramp = [x * 200 // W + 28 for x in range(W)]
+with open(sys.argv[1], 'wb') as f:
+    f.write(b'YUV4MPEG2 W%d H%d F25:1 Ip A1:1 C420jpeg\n' % (W, H))
+    f.write(b'FRAME\n')
+    f.write(bytes(max(16, min(235, ramp[i % W] + (noise[(i * 7) & 0xFFFF] * A >> 8) - A // 2))
+                  for i in range(W * H)))
+    f.write(bytes([128]) * (W * H // 2))
+PY2
+}
+jpeg_whole() {      # jpeg_whole FILE: a JPEG from SOI to EOI that decodes
+    python3 -c "import sys; d = open(sys.argv[1], 'rb').read(); sys.exit(d[:2] != b'\xff\xd8' or d[-2:] != b'\xff\xd9')" "$1" &&
+        [ -z "$(ffmpeg -nostdin -v error -i "$1" -f null - 2>&1)" ]
+}
+g_snapshot_busy() {
+    local rc=0 before after
+    g_snapshot || return 1
+    before=$(wc -c < "$WORK/snap.jpg")
+    busy_make "$WORK/busy.y4m" 64 || return 1
+    qom_set_str /machine/isp play "$WORK/busy.y4m" || return 1
+    sleep 8
+    web /image.jpg "$WORK/busy.jpg" || rc=1
+    echo "    (textured scene: /image.jpg $(wc -c < "$WORK/busy.jpg" 2>/dev/null) bytes)"
+    jpeg_whole "$WORK/busy.jpg" || { echo "    (it is not a whole JPEG)"; rc=1; }
+    busy_make "$WORK/noise.y4m" 512 || return 1
+    qom_set_str /machine/isp play "$WORK/noise.y4m" || return 1
+    sleep 8
+    web /image.jpg "$WORK/noise.jpg" || rc=1
+    if [ "$(head -c 2 "$WORK/noise.jpg" | od -An -tx1 | tr -d ' ')" = ffd8 ]; then
+        echo "    (noise: /image.jpg $(wc -c < "$WORK/noise.jpg") bytes)"
+        jpeg_whole "$WORK/noise.jpg" || { echo "    (noise: a JPEG cut short)"; rc=1; }
+    else
+        echo "    (noise: refused, $(head -c 160 "$WORK/noise.jpg" | sed 's/<[^>]*>/ /g'))"
+    fi
+    qom_set_str /machine/isp play "" || rc=1
+    sleep 8
+    # and the quality comes back, a step a snapshot (av_jpeg_recover): within
+    # ten snapshots of the test pattern its JPEG is as large as before
+    local n
+    for n in $(seq 10); do
+        g_snapshot || return 1
+        after=$(wc -c < "$WORK/snap.jpg")
+        [ $((after * 5)) -ge $((before * 4)) ] && [ $((after * 4)) -le $((before * 5)) ] && break
+    done
+    echo "    (the test pattern: $before bytes before, $after after $n snapshot(s))"
+    [ $((after * 5)) -ge $((before * 4)) ] && [ $((after * 4)) -le $((before * 5)) ] ||
+        { echo "    (the quality did not come back)"; rc=1; }
+    return $rc
 }
 # the overlay over the guest's HTTP, as osd_shown() below, but judged on the
 # main stream's pictures: /image.jpg is that picture, and on the AV100 its
@@ -1386,9 +1732,22 @@ check 'boots to the login prompt' waitfor 'login:'
 check 'majestic starts its SDK and the encoder answers' no_sdk_error
 if [ $fail = 0 ] && [ -n "${NONET:-}" ]; then
     check 'the shell on UART 2 answers' gweb_ready
+    check 'Wi-Fi: the rail up, the RTL8733BU enumerated; fw_setenv, and wlan0 joins with a lease' g_wifi_join
+    check "S97qrscan's scan window after boot ends, with no OOM" g_qrscan_done
     check 'main stream decodes (fragmented MP4, 50 pictures)' g_main_decodes
     check '/image.jpg is a 2560x1440 JPEG' g_snapshot
     check 'the overlay: two lines on their plates in the picture, gone when off' g_osd_shown
+    check 'the second stream on: it streams, and /image.jpg is still 2560x1440 (#525)' g_snapshot_sub
+    check 'Wi-Fi joined again at boot; the memory left (#525)' g_wifi_memory
+    check 'busy scenes: whole JPEGs, and never one cut short' g_snapshot_busy
+    check 'the ISP reports its exposure (isp_again on /metrics)' g_reports_exposure
+    check 'day under the default light, and AE sees the scene (AvgLumi)' g_day_lit
+    check 'the lens covered (light 1): night, AvgLumi down' g_covered
+    check 'lit again (light 100): day' g_uncovered
+    check 'the light monitor never gave up' monitor_kept
+    check 'audio: majestic opens the microphone and the speaker' g_audio_open
+    check 'the microphone: /audio.pcm carries the 1 kHz the ADC hears' g_mic_tone
+    check 'the speaker: /play_audio reaches the DAC at 440 Hz' g_speaker_tone
     check 'still no SDK or encoder error' no_sdk_error
 elif [ $fail = 0 ]; then
     check "the schema offers the encoder's codecs ($OFFERED)" codecs_offered

@@ -52,7 +52,8 @@ typedef struct AkSoCConfig {
      * sensor= overrides it, "none" leaves the bus empty.
      */
     bool        isp2;
-    /* the codec (ak-adda) in place of the DAC / ADC storage: EV200, EV300 */
+    /* the codec (ak-adda) in place of the DAC / ADC storage: EV200, EV300,
+     * AV100 (clocked from PLL3 there: ak-adda "clk-v2" on aspen) */
     bool        adda;
     bool        isp2_ev300;     /* the EV300 core's buffer enables and table */
     bool        isp2_ev330;     /* and the EV330's longer table (ak-isp ev330) */
