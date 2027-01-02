@@ -57,7 +57,11 @@
  * The writer's level count includes the 64-byte local buffer, as the
  * driver expects (InfinityDmaGetLevelCnt takes 8 units off).
  *
- * BANK3 (0x1034, the analog codec) is RIU storage.
+ * The two digital gains between the DMA and the codec (BANK1 0x42 for
+ * playback, 0x4A for the microphone) are applied to the samples.
+ *
+ * BANK3 (0x1034, the analog codec) is RIU storage, so the microphone's analog
+ * gains change nothing.
  *
  * Copyright (c) 2026 OpenIPC.
  *
@@ -89,6 +93,8 @@ OBJECT_DECLARE_SIMPLE_TYPE(SstarI3BachState, SSTAR_I3_BACH)
 
 /* BANK1 */
 #define SR0_SEL             R(0x02)
+#define MMC1_DPGA_GAIN      R(0x42)     /* the playback path's, L and R */
+#define ADC_DPGA_GAIN       R(0x4A)     /* the microphone's, L only */
 #define DMA_CTRL            R(0x80)
 #define WR_UNDERRUN_EN      (1u << 15)
 #define WR_OVERRUN_EN       (1u << 14)
@@ -290,11 +296,27 @@ static void bach_voice(SstarI3BachState *s)
     }
 }
 
+/*
+ * A digital gain stage, as InfinityDpgaSetGain programs it: bits 7..0 the left
+ * (or only) gain, a signed count of -0.5 dB steps; 0x7F, -63.5 dB, is also how
+ * the driver switches a path off.  Fading is not modelled.
+ */
+static double dpga_gain(SstarI3BachState *s, int reg)
+{
+    return pow(10.0, (int8_t)(s->regs1[reg] & 0xFF) * -0.5 / 20);
+}
+
+static int16_t dpga_apply(int16_t v, double gain)
+{
+    return (int16_t)MIN(MAX(v * gain, INT16_MIN), INT16_MAX);
+}
+
 /* the reader plays n bytes from its pointer */
 static void rd_play(SstarI3BachState *s, uint32_t n)
 {
     BachChan *ch = &s->ch[RD];
     uint32_t size = ch_size(s, RD);
+    double gain = dpga_gain(s, MMC1_DPGA_GAIN);
     uint8_t buf[1024];
 
     while (n) {
@@ -305,6 +327,10 @@ static void rd_play(SstarI3BachState *s, uint32_t n)
 
             dma_memory_read(&address_space_memory, ch_base(s, RD) + ch->ptr,
                             buf, k, MEMTXATTRS_UNSPECIFIED);
+            for (i = 0; i + 1 < k; i += 2) {
+                stw_le_p(buf + i, dpga_apply((int16_t)lduw_le_p(buf + i),
+                                             gain));
+            }
             for (i = 0; i < k && s->out_len < OUT_RING; i++) {
                 s->out[(s->out_head + s->out_len++) % OUT_RING] = buf[i];
             }
@@ -321,6 +347,7 @@ static void wr_record(SstarI3BachState *s, uint32_t n)
     uint32_t size = ch_size(s, WR);
     uint32_t chans = ch_chans(s, WR);
     uint32_t rate = ch_rate(s, WR);
+    double gain = dpga_gain(s, ADC_DPGA_GAIN);
     uint8_t buf[1024];
 
     while (n) {
@@ -335,6 +362,7 @@ static void wr_record(SstarI3BachState *s, uint32_t n)
             int16_t v = (int16_t)(8000 * sin(2 * M_PI * s->tone_hz *
                                              (double)(frame % rate) / rate));
 
+            v = dpga_apply(v, gain);
             if ((i / 2 + 1) % chans == 0) {
                 s->sample++;
             }
