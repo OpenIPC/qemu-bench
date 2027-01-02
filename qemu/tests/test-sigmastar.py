@@ -783,6 +783,14 @@ def test_msc316_lens(qemu, tmp):
         check('6 for 100 ms puts it in', pulse(6, 100), ('closed', 2))
         check('a pulse of 10 ms does not move it', pulse(5, 10),
               ('closed', 2))
+        wr(0x2C, 5)
+        qt.step(60 * 1000 * 1000)
+        check('it has moved before the pulse ends',
+              (get('ircut'), get('ircut-moves')), ('open', 3))
+        wr(0x2C, 4)
+        check('and is counted once', get('ircut-moves'), 3)
+        r = qmp(mon, 'qom-set', path='/machine', property='lens', value='none')
+        check('no other lens on a running machine', 'before' in str(r), True)
         qt.writeb(SAR + 0x11 * 4 + 1, 0x0E)     # SAR_GPIO0, the reset: low
         qt.writeb(SAR + 0x12 * 4, 0)
         check('held in reset, it does not answer', rd(0x20), 0)
@@ -790,6 +798,8 @@ def test_msc316_lens(qemu, tmp):
         qt.close()
     out = hmp(qemu, ['-M', 'msc316dm,lens=nosuch', '-S'], [])
     check('another lens is refused', 'lens is ms41929 or none' in out, True)
+    out = hmp(qemu, ['-M', 'ssc338q,lens=ms41929', '-S'], [])
+    check('and a lens on another chip', "lens= is infinity3's" in out, True)
 
 
 IVE0 = 0x1F2A4000
@@ -2288,6 +2298,7 @@ def hmp(qemu, args, cmds):
 def qmp(sock_path, cmd, **args):
     """One QMP command on the monitor socket; returns its 'return'."""
     with socket.socket(socket.AF_UNIX) as sk:
+        sk.settimeout(30)
         sk.connect(sock_path)
         f = sk.makefile('rw', buffering=1)
         f.readline()                            # greeting

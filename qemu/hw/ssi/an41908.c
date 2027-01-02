@@ -115,6 +115,7 @@ OBJECT_DECLARE_SIMPLE_TYPE(An41908State, AN41908)
 
 #define DC_ENABLE       (1u << 2)
 #define DC_PULSE_NS     (50 * SCALE_MS)
+#define DC_MOVED        INT64_MAX
 
 #define MODE_FZ_POL     (1u << 9)
 #define CH_PSUM         0xffu
@@ -160,7 +161,7 @@ struct An41908State {
 
     bool in_reset;
     bool ircut_open;
-    int64_t dc_since;           /* when the DC output was last switched on */
+    int64_t dc_since;           /* DC output switched on; DC_MOVED: done */
     uint32_t ircut_moves;
 };
 
@@ -241,10 +242,26 @@ static void an41908_vd(void *opaque, int n, int level)
 }
 
 /* Registers back to 0; the motors stop where they are. */
+/* The DC output moves the filter once it has driven one way long enough. */
+static void an_dc_settle(An41908State *s)
+{
+    uint16_t dc = s->regs[REG_DC];
+    int dir = dc & 3;
+
+    if (s->ircut && (dc & DC_ENABLE) && (dir == 1 || dir == 2) &&
+        s->dc_since != DC_MOVED &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dc_since >= DC_PULSE_NS) {
+        s->ircut_open = dir == 1;
+        s->ircut_moves++;
+        s->dc_since = DC_MOVED;
+    }
+}
+
 static void an41908_clear(An41908State *s)
 {
     int i;
 
+    an_dc_settle(s);
     for (i = 0; i < 2; i++) {
         an_settle(s, i);
         s->ch[i].psum = s->ch[i].done = 0;
@@ -264,10 +281,7 @@ static void an41908_rstb(void *opaque, int n, int level)
     }
 }
 
-/*
- * The DC output moves the filter once it has driven one way for long enough;
- * both inputs alike brake it.
- */
+/* Both inputs alike brake the DC output. */
 static void an_dc_write(An41908State *s, uint16_t old, uint16_t val)
 {
     int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
@@ -276,15 +290,12 @@ static void an_dc_write(An41908State *s, uint16_t old, uint16_t val)
     if (old == val) {
         return;
     }
-    if ((old & DC_ENABLE) && (dir == 1 || dir == 2)) {
-        if (now - s->dc_since >= DC_PULSE_NS) {
-            s->ircut_open = dir == 1;
-            s->ircut_moves++;
-        } else {
-            qemu_log_mask(LOG_GUEST_ERROR, "an41908: a pulse of %" PRId64
-                          " ms does not move the filter\n",
-                          (now - s->dc_since) / SCALE_MS);
-        }
+    an_dc_settle(s);
+    if ((old & DC_ENABLE) && (dir == 1 || dir == 2) &&
+        s->dc_since != DC_MOVED) {
+        qemu_log_mask(LOG_GUEST_ERROR, "an41908: a pulse of %" PRId64
+                      " ms does not move the filter\n",
+                      (now - s->dc_since) / SCALE_MS);
     }
     s->dc_since = now;
 }
@@ -414,7 +425,15 @@ static void an41908_realize(SSIPeripheral *dev, Error **errp)
 
 static char *an41908_get_ircut(Object *obj, Error **errp)
 {
+    an_dc_settle(AN41908(obj));
     return g_strdup(AN41908(obj)->ircut_open ? "open" : "closed");
+}
+
+static void an41908_get_moves(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    an_dc_settle(AN41908(obj));
+    visit_type_uint32(v, name, &AN41908(obj)->ircut_moves, errp);
 }
 
 static void an41908_init(Object *obj)
@@ -423,9 +442,8 @@ static void an41908_init(Object *obj)
     int i;
 
     object_property_add_str(obj, "ircut", an41908_get_ircut, NULL);
-    object_property_add_uint32_ptr(obj, "ircut-moves",
-                                   &AN41908(obj)->ircut_moves,
-                                   OBJ_PROP_FLAG_READ);
+    object_property_add(obj, "ircut-moves", "uint32", an41908_get_moves,
+                        NULL, NULL, NULL);
     for (i = 0; i < 2; i++) {
         g_autofree char *pos = g_strdup_printf("pos-%s", suffix[i]);
         g_autofree char *lost = g_strdup_printf("lost-%s", suffix[i]);
@@ -464,7 +482,7 @@ static const VMStateDescription vmstate_an41908_channel = {
 static const VMStateDescription vmstate_an41908 = {
     .name = TYPE_AN41908,
     .version_id = 2,
-    .minimum_version_id = 2,
+    .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_SSI_PERIPHERAL(parent_obj, An41908State),
         VMSTATE_UINT16_ARRAY(regs, An41908State, NREGS),
@@ -474,10 +492,10 @@ static const VMStateDescription vmstate_an41908 = {
         VMSTATE_UINT32(vd, An41908State),
         VMSTATE_STRUCT_ARRAY(ch, An41908State, 2, 1,
                              vmstate_an41908_channel, An41908Channel),
-        VMSTATE_BOOL(in_reset, An41908State),
-        VMSTATE_BOOL(ircut_open, An41908State),
-        VMSTATE_INT64(dc_since, An41908State),
-        VMSTATE_UINT32(ircut_moves, An41908State),
+        VMSTATE_BOOL_V(in_reset, An41908State, 2),
+        VMSTATE_BOOL_V(ircut_open, An41908State, 2),
+        VMSTATE_INT64_V(dc_since, An41908State, 2),
+        VMSTATE_UINT32_V(ircut_moves, An41908State, 2),
         VMSTATE_END_OF_LIST()
     }
 };

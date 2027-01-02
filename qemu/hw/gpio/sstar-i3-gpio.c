@@ -460,6 +460,7 @@ static void set_sar_pad(void *opaque, int n, int level)
     SstarI3GpioState *s = opaque;
 
     s->sar_ext = deposit32(s->sar_ext, n, 1, !!level);
+    sar_update(s);
 }
 
 static void set_pm_irq(void *opaque, int n, int level)

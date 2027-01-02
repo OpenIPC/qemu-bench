@@ -1031,6 +1031,10 @@ static void ss_machine_set_lens(Object *obj, const char *value, Error **errp)
         error_setg(errp, "lens is ms41929 or none");
         return;
     }
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "lens is set before the machine starts");
+        return;
+    }
     g_free(s->lens);
     s->lens = g_strdup(value);
 }
@@ -1758,6 +1762,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
     if (sensor2 && (c->die != SS_DIE_INFINITY6E || !sensor1 ||
                     !strcmp(sensor1, "none"))) {
         error_report("sigmastar: sensor2= is infinity6e's, next to sensor=");
+        exit(1);
+    }
+    if (sms->lens && strcmp(sms->lens, "none") && c->die != SS_DIE_INFINITY3) {
+        error_report("sigmastar: lens= is infinity3's");
         exit(1);
     }
     if (sms->flash_file) {
