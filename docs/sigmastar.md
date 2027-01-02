@@ -2323,6 +2323,15 @@ U-Boot. The model does no DDR training, so none of these values is checked
 against anything but the IPL's own tables. `msc313e` itself still takes the
 SSD202D capture: its IPL does not read that fuse.
 
+`-M msc316dm,lens=ms41929` adds the lens chip of an SC5235 camera
+(OpenIPC/majestic#527) on MSPI0, as `/machine/lens-chip` (`an41908`). Its
+driver sends every byte bit-reversed, because MSPI sends the high bit first;
+the chip's reset is on gpio 98 and VD_FZ on 99, where other boards have the
+IR-cut motor. Here the filter is on the chip's DC output: register `0x2C` takes
+6 to put it in and 5 to take it out, as seen on the camera, then 4. `ircut`
+reads `closed` or `open`, and `ircut-moves` counts the pulses. The travel of the
+two motors is not known: 20000 units each, a round figure.
+
 ## Not modelled
 
 - HDMI TX: no EDID, so the NVR falls back to its default output mode.

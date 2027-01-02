@@ -43,6 +43,7 @@
 #include "hw/or-irq.h"
 #include "hw/qdev-properties.h"
 #include "hw/sd/sd.h"
+#include "hw/ssi/ssi.h"
 #include "hw/ssi/sstar-fsp.h"
 #include "hw/sysbus.h"
 #include "net/net.h"
@@ -887,6 +888,7 @@ struct SsMachineState {
     uint32_t flash_nand_id;
     char *sensor;
     char *sensor2;
+    char *lens;
     char *rtc;
     uint64_t uuid;
     bool night;
@@ -1014,6 +1016,62 @@ static void ss_machine_set_uuid(Object *obj, Visitor *v, const char *name,
                                 void *opaque, Error **errp)
 {
     visit_type_uint64(v, name, &SS_MACHINE(obj)->uuid, errp);
+}
+
+static char *ss_machine_get_lens(Object *obj, Error **errp)
+{
+    return g_strdup(SS_MACHINE(obj)->lens ?: "none");
+}
+
+static void ss_machine_set_lens(Object *obj, const char *value, Error **errp)
+{
+    SsMachineState *s = SS_MACHINE(obj);
+
+    if (strcmp(value, "ms41929") && strcmp(value, "none")) {
+        error_setg(errp, "lens is ms41929 or none");
+        return;
+    }
+    if (phase_check(PHASE_MACHINE_INITIALIZED)) {
+        error_setg(errp, "lens is set before the machine starts");
+        return;
+    }
+    g_free(s->lens);
+    s->lens = g_strdup(value);
+}
+
+/*
+ * lens=ms41929: the zoom / focus lens of an MSC316DM camera with an SC5235
+ * (OpenIPC/majestic#527), as /machine/lens-chip.  Its stock firmware drives
+ * an MS41929 through /dev/spidev0.0 with the bytes bit-reversed, its reset
+ * on GPIO 98 (SAR_GPIO0) and VD_FZ on 99 (SAR_GPIO1); the chip's DC output
+ * moves the IR-cut filter.  The controller selects low and the chip high,
+ * so the board turns the line around.  The travels are not known: a round
+ * figure each, which -global an41908.travel-ab=... overrides.
+ */
+static void ss_i3_lens(MachineState *machine, DeviceState *mspi,
+                       DeviceState *gpio)
+{
+    SsMachineState *sms = SS_MACHINE(machine);
+    DeviceState *d;
+
+    if (!sms->lens || !strcmp(sms->lens, "none")) {
+        return;
+    }
+    d = qdev_new("an41908");
+    object_property_add_child(OBJECT(machine), "lens-chip", OBJECT(d));
+    qdev_prop_set_uint32(d, "travel-ab", 20000);
+    qdev_prop_set_uint32(d, "travel-cd", 20000);
+    qdev_prop_set_bit(d, "msb-first", true);
+    qdev_prop_set_bit(d, "dc-ircut", true);
+    qdev_prop_set_globals(d);
+    ssi_realize_and_unref(d, (SSIBus *)qdev_get_child_bus(mspi, "spi"),
+                          &error_fatal);
+    qdev_connect_gpio_out_named(mspi, "cs", 0,
+        qemu_irq_invert(qdev_get_gpio_in_named(d, SSI_GPIO_CS, 0)));
+    qdev_connect_gpio_out_named(gpio, "sar-out", 0,
+                                qdev_get_gpio_in_named(d, "rstb", 0));
+    qdev_connect_gpio_out_named(gpio, "sar-out", 1,
+                                qdev_get_gpio_in_named(d, "vd-fz", 0));
 }
 
 static char *ss_machine_get_daynight(Object *obj, Error **errp)
@@ -1706,6 +1764,10 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         error_report("sigmastar: sensor2= is infinity6e's, next to sensor=");
         exit(1);
     }
+    if (sms->lens && strcmp(sms->lens, "none") && c->die != SS_DIE_INFINITY3) {
+        error_report("sigmastar: lens= is infinity3's");
+        exit(1);
+    }
     if (sms->flash_file) {
         GError *gerr = NULL;
 
@@ -2286,6 +2348,16 @@ static void sigmastar_common_init(MachineState *machine, const SsSoCConfig *c)
         sysbus_connect_irq(SYS_BUS_DEVICE(dev), 0,
                            ss_spi(gic, intc, SS_SPI_PM_SLEEP));
         sms->i3_gpio = dev;
+
+        /* MSPI0 and MSPI1, banks 0x1110 and 0x1111 */
+        {
+            DeviceState *mspi = sysbus_create_simple("sstar-mspi", 0x1F222000,
+                                    ss_spi(gic, intc, SS_SPI_MSPI0));
+
+            sysbus_create_simple("sstar-mspi", 0x1F222200,
+                                 ss_spi(gic, intc, SS_SPI_MSPI0 + 1));
+            ss_i3_lens(machine, mspi, dev);
+        }
 
         /*
          * The SD slot: SDIO0 (banks 0x1410-0x1411), an FCIE5 on its SDIO
@@ -3588,6 +3660,11 @@ static void ss_machine_class_init(ObjectClass *oc, const void *data)
     object_class_property_set_description(oc, "sensor2",
         "infinity6e: a second image sensor, on the first I2C bus (sensor pad "
         "2), by its catalogue name; none is the default");
+    object_class_property_add_str(oc, "lens",
+        ss_machine_get_lens, ss_machine_set_lens);
+    object_class_property_set_description(oc, "lens",
+        "infinity3: a zoom / focus lens chip on MSPI0, ms41929, whose DC "
+        "output moves the IR-cut filter; none is the default");
     object_class_property_add_str(oc, "daynight",
         ss_machine_get_daynight, ss_machine_set_daynight);
     object_class_property_set_description(oc, "daynight",

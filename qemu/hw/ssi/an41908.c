@@ -54,6 +54,17 @@
  * read true during a burst.  The positions are mechanical state: a reset
  * keeps them, and writing the properties places the lens.
  *
+ * The MS41929 adds a DC output at 0x2C, which an MSC316DM camera wires to
+ * its IR-cut filter: bit 2 enables it, bits 0 and 1 drive it one way or the
+ * other, and the stock firmware writes 5 or 6, waits 100 ms and writes 4
+ * (OpenIPC/majestic#527).  On that camera 6 puts the filter in and 5 takes
+ * it out.  With "dc-ircut" set, "ircut" reads where the filter stands
+ * (closed is in) and "ircut-moves" counts its pulses; the 50 ms a pulse
+ * needs here are assumed.  "msb-first" is for a master
+ * that can only send the high bit first, whose driver reverses the bytes.
+ * The "rstb" input holds the chip in reset while low; unconnected, it is
+ * never asserted.
+ *
  * Not known, and so only assumed here:
  *   - the active edge of VD_FZ.  0x0B bit 9 (MODESEL_FZ) selects its
  *     polarity [ds]; falling with the bit clear is taken from the two
@@ -69,8 +80,8 @@
  *     first unit;
  *   - the reset values (0 here), and whether a reset keeps the registers
  *     (it clears them);
- *   - BRAKE, the iris block (0x00..0x0F are storage), the PLS1 / PLS2
- *     test outputs (0x21) and the RSTB pin, none of which is modelled;
+ *   - BRAKE, the iris block (0x00..0x0F are storage) and the PLS1 / PLS2
+ *     test outputs (0x21), none of which is modelled;
  *   - INTCT 0, taken as no motion and logged.
  *
  * Copyright (c) 2026 OpenIPC.
@@ -100,6 +111,11 @@ OBJECT_DECLARE_SIMPLE_TYPE(An41908State, AN41908)
 #define REG_IRSAD       0x0C
 #define REG_MODE        0x0B
 #define REG_DT1         0x20
+#define REG_DC          0x2C        /* MS41929: the DC output */
+
+#define DC_ENABLE       (1u << 2)
+#define DC_PULSE_NS     (50 * SCALE_MS)
+#define DC_MOVED        INT64_MAX
 
 #define MODE_FZ_POL     (1u << 9)
 #define CH_PSUM         0xffu
@@ -140,6 +156,13 @@ struct An41908State {
     uint32_t oscin;
     uint32_t travel[2];
     bool invert[2];
+    bool msb_first;             /* the master sends the high bit first */
+    bool ircut;                 /* an MS41929 with a filter on its DC output */
+
+    bool in_reset;
+    bool ircut_open;
+    int64_t dc_since;           /* DC output switched on; DC_MOVED: done */
+    uint32_t ircut_moves;
 };
 
 /* Count the units channel i has turned by now. */
@@ -218,13 +241,75 @@ static void an41908_vd(void *opaque, int n, int level)
     s->vd = level;
 }
 
+/* Registers back to 0; the motors stop where they are. */
+/* The DC output moves the filter once it has driven one way long enough. */
+static void an_dc_settle(An41908State *s)
+{
+    uint16_t dc = s->regs[REG_DC];
+    int dir = dc & 3;
+
+    if (s->ircut && (dc & DC_ENABLE) && (dir == 1 || dir == 2) &&
+        s->dc_since != DC_MOVED &&
+        qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) - s->dc_since >= DC_PULSE_NS) {
+        s->ircut_open = dir == 1;
+        s->ircut_moves++;
+        s->dc_since = DC_MOVED;
+    }
+}
+
+static void an41908_clear(An41908State *s)
+{
+    int i;
+
+    an_dc_settle(s);
+    for (i = 0; i < 2; i++) {
+        an_settle(s, i);
+        s->ch[i].psum = s->ch[i].done = 0;
+    }
+    memset(s->regs, 0, sizeof(s->regs));
+    s->byte = 0;
+}
+
+/* The chip's RSTB pin, low in reset. */
+static void an41908_rstb(void *opaque, int n, int level)
+{
+    An41908State *s = opaque;
+
+    s->in_reset = !level;
+    if (s->in_reset) {
+        an41908_clear(s);
+    }
+}
+
+/* Both inputs alike brake the DC output. */
+static void an_dc_write(An41908State *s, uint16_t old, uint16_t val)
+{
+    int64_t now = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL);
+    int dir = old & 3;
+
+    if (old == val) {
+        return;
+    }
+    an_dc_settle(s);
+    if ((old & DC_ENABLE) && (dir == 1 || dir == 2) &&
+        s->dc_since != DC_MOVED) {
+        qemu_log_mask(LOG_GUEST_ERROR, "an41908: a pulse of %" PRId64
+                      " ms does not move the filter\n",
+                      (now - s->dc_since) / SCALE_MS);
+    }
+    s->dc_since = now;
+}
+
 static uint32_t an41908_transfer(SSIPeripheral *dev, uint32_t tx)
 {
     An41908State *s = AN41908(dev);
     uint8_t a = s->addr & ADDR_MASK;
     uint32_t rx = 0;
 
-    tx &= 0xff;
+    if (s->in_reset) {
+        return 0;
+    }
+    tx = s->msb_first ? revbit8(tx) : tx & 0xff;
     switch (s->byte) {
     case 0:
         s->addr = tx;
@@ -237,6 +322,9 @@ static uint32_t an41908_transfer(SSIPeripheral *dev, uint32_t tx)
             rx &= 0xff;
         } else {
             s->value |= tx << (8 * (s->byte - 1));
+            if (s->byte == 2 && a == REG_DC && s->ircut) {
+                an_dc_write(s, s->regs[a], s->value);
+            }
             if (s->byte == 2 && a != REG_IRSAD) {
                 s->regs[a] = s->value;
             }
@@ -244,7 +332,7 @@ static uint32_t an41908_transfer(SSIPeripheral *dev, uint32_t tx)
         break;
     }
     s->byte = (s->byte + 1) % 3;
-    return rx;
+    return s->msb_first ? revbit8(rx) : rx;
 }
 
 static int an41908_set_cs(SSIPeripheral *dev, bool level)
@@ -255,15 +343,7 @@ static int an41908_set_cs(SSIPeripheral *dev, bool level)
 
 static void an41908_reset(DeviceState *dev)
 {
-    An41908State *s = AN41908(dev);
-    int i;
-
-    for (i = 0; i < 2; i++) {
-        an_settle(s, i);
-        s->ch[i].psum = s->ch[i].done = 0;
-    }
-    memset(s->regs, 0, sizeof(s->regs));
-    s->byte = 0;
+    an41908_clear(AN41908(dev));
 }
 
 static void an41908_get_pos(Object *obj, Visitor *v, const char *name,
@@ -340,6 +420,20 @@ static void an41908_realize(SSIPeripheral *dev, Error **errp)
         return;
     }
     qdev_init_gpio_in_named(DEVICE(dev), an41908_vd, "vd-fz", 1);
+    qdev_init_gpio_in_named(DEVICE(dev), an41908_rstb, "rstb", 1);
+}
+
+static char *an41908_get_ircut(Object *obj, Error **errp)
+{
+    an_dc_settle(AN41908(obj));
+    return g_strdup(AN41908(obj)->ircut_open ? "open" : "closed");
+}
+
+static void an41908_get_moves(Object *obj, Visitor *v, const char *name,
+                              void *opaque, Error **errp)
+{
+    an_dc_settle(AN41908(obj));
+    visit_type_uint32(v, name, &AN41908(obj)->ircut_moves, errp);
 }
 
 static void an41908_init(Object *obj)
@@ -347,6 +441,9 @@ static void an41908_init(Object *obj)
     static const char *const suffix[2] = { "ab", "cd" };
     int i;
 
+    object_property_add_str(obj, "ircut", an41908_get_ircut, NULL);
+    object_property_add(obj, "ircut-moves", "uint32", an41908_get_moves,
+                        NULL, NULL, NULL);
     for (i = 0; i < 2; i++) {
         g_autofree char *pos = g_strdup_printf("pos-%s", suffix[i]);
         g_autofree char *lost = g_strdup_printf("lost-%s", suffix[i]);
@@ -384,7 +481,7 @@ static const VMStateDescription vmstate_an41908_channel = {
 
 static const VMStateDescription vmstate_an41908 = {
     .name = TYPE_AN41908,
-    .version_id = 1,
+    .version_id = 2,
     .minimum_version_id = 1,
     .fields = (const VMStateField[]) {
         VMSTATE_SSI_PERIPHERAL(parent_obj, An41908State),
@@ -395,6 +492,10 @@ static const VMStateDescription vmstate_an41908 = {
         VMSTATE_UINT32(vd, An41908State),
         VMSTATE_STRUCT_ARRAY(ch, An41908State, 2, 1,
                              vmstate_an41908_channel, An41908Channel),
+        VMSTATE_BOOL_V(in_reset, An41908State, 2),
+        VMSTATE_BOOL_V(ircut_open, An41908State, 2),
+        VMSTATE_INT64_V(dc_since, An41908State, 2),
+        VMSTATE_UINT32_V(ircut_moves, An41908State, 2),
         VMSTATE_END_OF_LIST()
     }
 };
@@ -405,6 +506,8 @@ static const Property an41908_properties[] = {
     DEFINE_PROP_UINT32("travel-cd", An41908State, travel[1], 0),
     DEFINE_PROP_BOOL("invert-ab", An41908State, invert[0], false),
     DEFINE_PROP_BOOL("invert-cd", An41908State, invert[1], false),
+    DEFINE_PROP_BOOL("msb-first", An41908State, msb_first, false),
+    DEFINE_PROP_BOOL("dc-ircut", An41908State, ircut, false),
 };
 
 static void an41908_class_init(ObjectClass *klass, const void *data)

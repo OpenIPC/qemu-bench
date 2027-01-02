@@ -24,7 +24,8 @@
  * An output reads back what it drives.  An input reads its pad, which
  * nothing drives: high, as the board's pull-ups hold it, unless the
  * machine sets it through the named GPIO inputs "pad", "pm-pad" (by
- * register) and "sar-pad".  So PM_SD_CDZ, the SD card detect (active low,
+ * register) and "sar-pad".  The SAR_GPIO pads' levels come out as
+ * "sar-out".  So PM_SD_CDZ, the SD card detect (active low,
  * hal_card_platform_iNF3.c), reads "no card" unless "sd-card" is set.
  *
  * PM-sleep interrupt controller, PMSLEEP bank 0x000E regs 0x00-0x0F (the
@@ -151,6 +152,7 @@ struct SstarI3GpioState {
     MemoryRegion padgpio_mr;
     MemoryRegion sar_mr;
     qemu_irq irq;
+    qemu_irq sar_out[4];        /* the SAR_GPIO pads' levels */
 
     uint16_t pmsleep[PMSLEEP_REGS];
     uint16_t pmgpio[BANK_REGS];
@@ -188,6 +190,16 @@ static uint8_t sar_levels(SstarI3GpioState *s)
     uint8_t out = s->sar[SAR_GPIO];
 
     return ((oen & s->sar_ext) | (~oen & out)) & 0xF;
+}
+
+static void sar_update(SstarI3GpioState *s)
+{
+    uint8_t levels = sar_levels(s);
+    int i;
+
+    for (i = 0; i < 4; i++) {
+        qemu_set_irq(s->sar_out[i], levels >> i & 1);
+    }
 }
 
 static uint32_t ps_fiq_final(SstarI3GpioState *s)
@@ -405,6 +417,7 @@ static void sar_write(void *opaque, hwaddr off, uint64_t val, unsigned size)
         return;
     }
     s->sar[reg] = merge(s->sar[reg], off, val, size);
+    sar_update(s);
 }
 
 #define RIU_OPS(name)                                       \
@@ -447,6 +460,7 @@ static void set_sar_pad(void *opaque, int n, int level)
     SstarI3GpioState *s = opaque;
 
     s->sar_ext = deposit32(s->sar_ext, n, 1, !!level);
+    sar_update(s);
 }
 
 static void set_pm_irq(void *opaque, int n, int level)
@@ -496,6 +510,7 @@ static void sstar_i3_gpio_reset(DeviceState *dev)
     s->pmsleep[PS_IRQ_MASK] = 0xFF;
     s->raw = 0;
     ps_update(s);
+    sar_update(s);
 }
 
 static void sstar_i3_gpio_realize(DeviceState *dev, Error **errp)
@@ -536,6 +551,7 @@ static void sstar_i3_gpio_init(Object *obj)
     qdev_init_gpio_in_named(dev, set_pad, "pad", BANK_REGS);
     qdev_init_gpio_in_named(dev, set_sar_pad, "sar-pad", 4);
     qdev_init_gpio_in_named(dev, set_pm_irq, "pm-irq", 8);
+    qdev_init_gpio_out_named(dev, s->sar_out, "sar-out", 4);
     object_property_add_bool(obj, "night", get_night, set_night);
     object_property_set_description(obj, "night",
         "Night: PM_IRIN reads low and SAR channel 2 (the light sensor) "
